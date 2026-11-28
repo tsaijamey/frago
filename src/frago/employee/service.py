@@ -63,6 +63,8 @@ from frago.ontology import (
     project_employee_post_dict,
 )
 
+_UNSET: Any = object()
+
 
 class EmployeeOntologyService:
     """End-to-end ontology service for `EmployeePostResource` and `DomainEmployeeRole`."""
@@ -702,6 +704,8 @@ class EmployeeOntologyService:
         *,
         limit_per_slot: int = 10,
         auto_sync: bool = True,
+        record: EmployeePostRecord | None = None,
+        ledger: EmployeeLedger | None | Any = _UNSET,
     ) -> str:
         """Render the block prepended to the first message of a new conversation for this post.
 
@@ -719,11 +723,13 @@ class EmployeeOntologyService:
         every conversation. An unbound post still gets its identity block.
         """
         post_id = validate_post_id(member_post_id)
-        record = get_post(post_id, base_dir=self._base_dir)
+        if record is None:
+            record = get_post(post_id, base_dir=self._base_dir)
         if record is None:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
 
-        ledger = load_ledger(post_id, base_dir=self._base_dir)
+        if ledger is _UNSET:
+            ledger = load_ledger(post_id, base_dir=self._base_dir)
         if ledger is None and auto_sync:
             self._sync_ledger_quietly(post_id)
             ledger = load_ledger(post_id, base_dir=self._base_dir)
