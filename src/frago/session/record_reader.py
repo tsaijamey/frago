@@ -666,7 +666,11 @@ def sort_key(card: SessionCard) -> int:
     return card.created_at
 
 
-def list_sessions(liveness: Mapping[str, bool] | None = None) -> list[SessionCard]:
+def list_sessions(
+    liveness: Mapping[str, bool] | None = None,
+    *,
+    probes: Any | None = None,
+) -> list[SessionCard]:
     """五家的会话合并成一份清单，按创建时刻倒序（见 :func:`sort_key`）。
 
     一家读不出来（库不存在、目录不存在）不影响其余几家——各家的读取层各自把失败收敛成
@@ -712,11 +716,12 @@ def list_sessions(liveness: Mapping[str, bool] | None = None) -> list[SessionCar
         core_alive = getattr(liveness, "_core_alive", None) if liveness is not None else None
         if liveness is not None:
             live_tmux_ids = set(liveness)
-        probes = collect_live_runtime_probes(
-            live_tmux_ids=live_tmux_ids,
-            core_alive=core_alive,
-            now_s=now_s,
-        )
+        if probes is None:
+            probes = collect_live_runtime_probes(
+                live_tmux_ids=live_tmux_ids,
+                core_alive=core_alive,
+                now_s=now_s,
+            )
         pending_heals: list[tuple[Any, ...]] = []
         for card in cards:
             rec = onto_by_sid.get(card.session_id)

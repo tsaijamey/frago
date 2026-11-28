@@ -236,6 +236,29 @@ def _dispatch_states_by_caller(
         return set(), set()
 
 
+def _scan_existing_observer_dirs() -> dict[str, set[str]]:
+    """一次 scandir 列出 5 个家族目录下实际存在的会话目录，避免对不存在的数千历史会话逐个 stat。"""
+    existing: dict[str, set[str]] = {}
+    try:
+        from frago.server.services import session_observer
+        from frago.session.storage import get_session_base_dir
+
+        base_dir = get_session_base_dir()
+        for family, subdir in session_observer._FAMILY_DIR.items():
+            fam_dir = base_dir / subdir
+            names: set[str] = set()
+            try:
+                with os.scandir(fam_dir) as it:
+                    for entry in it:
+                        names.add(entry.name)
+            except OSError:
+                pass
+            existing[family] = names
+    except Exception:  # noqa: BLE001 — 扫描异常时返回空表触发保守全量回退
+        return {}
+    return existing
+
+
 def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
     """从已落盘的 observer-slots.json 返回 (need_decision, all_tasks_done)。"""
     try:
@@ -247,9 +270,12 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
             session_observer.session_dir(session_id, family)
             / session_observer.SLOTS_FILENAME
         )
-        if not slots_path.is_file():
+        try:
+            st = slots_path.stat()
+        except OSError:
             return False, False
-        st = slots_path.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return False, False
         key = (st.st_mtime_ns, st.st_size)
         cached = _OBSERVER_DECISION_CACHE.get(str(slots_path))
         if cached is not None and cached[0] == key:
@@ -300,6 +326,9 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
         return result
     except Exception:  # noqa: BLE001
         return False, False
+
+
+_DEFAULT_OBSERVER_SLOTS_STATE = _observer_slots_state
 
 
 def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
@@ -447,26 +476,27 @@ async def collect_workbench_session_rows(
     )
     liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
     sig = inspect.signature(record_reader.list_sessions)
-    accepts_liveness = "liveness" in sig.parameters or any(
+    has_var_kw = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
-    cards = await asyncio.to_thread(
-        record_reader.list_sessions,
-        **({"liveness": liveness} if accepts_liveness else {}),
-    )
+    list_kwargs: dict[str, Any] = {}
+    if "liveness" in sig.parameters or has_var_kw:
+        list_kwargs["liveness"] = liveness
+    if "probes" in sig.parameters or has_var_kw:
+        list_kwargs["probes"] = probes
+    cards = await asyncio.to_thread(record_reader.list_sessions, **list_kwargs)
     onto_svc = get_default_session_service()
-    onto_by_sid = {
-        rec.session_id: rec
-        for rec in await asyncio.to_thread(onto_svc.list_sessions)
-        if rec.session_id
-    }
+    onto_records, titles, local_ops_ids, employee_posts = await asyncio.gather(
+        asyncio.to_thread(onto_svc.list_sessions),
+        asyncio.to_thread(workbench_titles.load),
+        asyncio.to_thread(workbench_groups.local_ops_session_ids),
+        asyncio.to_thread(list_posts),
+    )
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     now_s = time.time()
     # ``tmux_name``：开着时那个 tmux 会话的名字，页面「关闭 tmux 会话」的弹窗原样摆出来，
     # 命名规则不在前端再抄一份。没开着为 null。
     # 会话页上起过的名字盖在各家自己的标题上（见 ``workbench_titles``）。
-    titles = await asyncio.to_thread(workbench_titles.load)
-    local_ops_ids = await asyncio.to_thread(workbench_groups.local_ops_session_ids)
-    employee_posts = await asyncio.to_thread(list_posts)
     posts_by_id = {post.member_post_id: post for post in employee_posts}
     active_employee_by_sid: dict[str, str] = {
         sid: post.member_post_id
@@ -474,85 +504,104 @@ async def collect_workbench_session_rows(
         for sid in post.active_session_ids
         if sid
     }
-    direct_employee_by_sid: dict[str, str] = {}
-    parent_by_sid: dict[str, str | None] = {}
-    computed_states: list[tuple[Any, str, bool, str, bool, str, bool, str | None]] = []
-    running_worker_parents: set[str] = set()
-    active_target_ids: set[str] = set()
-    caller_last_reply_ms: dict[str, int] = {}
-    pending_onto_heals: list[tuple[Any, ...]] = []
-    seen_card_sids: set[str] = set()
-    for card in cards:
-        if not card.session_id or card.session_id in seen_card_sids:
-            continue
-        seen_card_sids.add(card.session_id)
-        parent_by_sid[card.session_id] = card.parent_session_id
-        onto_rec = onto_by_sid.get(card.session_id)
-        emp_id = (
-            card.employee_id
-            or (onto_rec.employee_id if onto_rec is not None else None)
-            or active_employee_by_sid.get(card.session_id)
-        )
-        if emp_id:
-            direct_employee_by_sid[card.session_id] = emp_id
-        name = tmux_name_for(card.session_id)
-        alive = name in open_names
-        reply_ts = getattr(card, "last_reply_at", None)
-        last_reply_s = (
-            (reply_ts / 1000.0) if isinstance(reply_ts, int | float) and reply_ts > 0 else None
-        )
-        ev = evaluate_session_liveness_and_state(
-            session_id=card.session_id,
-            onto_rec=onto_rec,
-            card_status=card.status,
-            last_kind=getattr(card, "last_kind", None),
-            last_active_s=float(getattr(card, "last_active_at", 0) or 0) / 1000.0,
-            last_reply_s=last_reply_s,
-            digest_stuck=getattr(card, "digest_stuck", None),
-            in_tmux=alive,
-            liveness_flag=liveness[card.session_id],
-            core_alive=core_alive,
-            probes=probes,
-            now_s=now_s,
-            collapse_unmanaged_dead=True,
-        )
-        status = ev.ui_status
-        lifecycle_state = ev.lifecycle_state
-        is_alive = _still_alive(card.session_id, in_tmux=alive, core_alive=core_alive) or (
-            ev.actively_running
-        )
-        if ev.heal_target is not None:
-            pending_onto_heals.append(
-                (card.session_id, ev.heal_target, ev.heal_summary, ev.heal_waiting_reason)
+    def _evaluate_cards() -> tuple[
+        dict[str, str],
+        dict[str, str | None],
+        list[tuple[Any, str, bool, str, bool, str, bool, str | None]],
+        set[str],
+        set[str],
+        dict[str, int],
+        list[tuple[Any, ...]],
+    ]:
+        direct_emp: dict[str, str] = {}
+        parent_map: dict[str, str | None] = {}
+        states: list[tuple[Any, str, bool, str, bool, str, bool, str | None]] = []
+        worker_parents: set[str] = set()
+        target_ids: set[str] = set()
+        reply_ms: dict[str, int] = {}
+        heals: list[tuple[Any, ...]] = []
+        seen_card_sids: set[str] = set()
+        for card in cards:
+            if not card.session_id or card.session_id in seen_card_sids:
+                continue
+            seen_card_sids.add(card.session_id)
+            parent_map[card.session_id] = card.parent_session_id
+            onto_rec = onto_by_sid.get(card.session_id)
+            emp_id = (
+                card.employee_id
+                or (onto_rec.employee_id if onto_rec is not None else None)
+                or active_employee_by_sid.get(card.session_id)
             )
-        if status == "running" or (card.family == "coreagent" and is_alive):
-            active_target_ids.add(card.session_id)
-        reply_ts = getattr(card, "last_reply_at", None)
-        if isinstance(reply_ts, int) and reply_ts > 0:
-            caller_last_reply_ms[card.session_id] = reply_ts
-        if (
-            getattr(card, "origin", "human") == "worker"
-            and card.parent_session_id
-            and status == "running"
-        ):
-            running_worker_parents.add(card.parent_session_id)
-        abort_reason = (
-            ev.heal_summary
-            or (getattr(onto_rec, "summary", None) if onto_rec is not None else None)
-            or getattr(card, "digest_stuck", None)
-        ) if lifecycle_state == "error" else None
-        computed_states.append(
-            (
-                card,
-                name,
-                alive,
-                status,
-                is_alive,
-                str(lifecycle_state or "completed"),
-                bool(ev.tool_aborted),
-                str(abort_reason).strip() or None if abort_reason else None,
+            if emp_id:
+                direct_emp[card.session_id] = emp_id
+            name = tmux_name_for(card.session_id)
+            alive = name in open_names
+            reply_ts = getattr(card, "last_reply_at", None)
+            last_reply_s = (
+                (reply_ts / 1000.0) if isinstance(reply_ts, int | float) and reply_ts > 0 else None
             )
-        )
+            ev = evaluate_session_liveness_and_state(
+                session_id=card.session_id,
+                onto_rec=onto_rec,
+                card_status=card.status,
+                last_kind=getattr(card, "last_kind", None),
+                last_active_s=float(getattr(card, "last_active_at", 0) or 0) / 1000.0,
+                last_reply_s=last_reply_s,
+                digest_stuck=getattr(card, "digest_stuck", None),
+                in_tmux=alive,
+                liveness_flag=liveness[card.session_id],
+                core_alive=core_alive,
+                probes=probes,
+                now_s=now_s,
+                collapse_unmanaged_dead=True,
+            )
+            status = ev.ui_status
+            lifecycle_state = ev.lifecycle_state
+            is_alive = _still_alive(card.session_id, in_tmux=alive, core_alive=core_alive) or (
+                ev.actively_running
+            )
+            if ev.heal_target is not None:
+                heals.append(
+                    (card.session_id, ev.heal_target, ev.heal_summary, ev.heal_waiting_reason)
+                )
+            if status == "running" or (card.family == "coreagent" and is_alive):
+                target_ids.add(card.session_id)
+            if isinstance(reply_ts, int) and reply_ts > 0:
+                reply_ms[card.session_id] = reply_ts
+            if (
+                getattr(card, "origin", "human") == "worker"
+                and card.parent_session_id
+                and status == "running"
+            ):
+                worker_parents.add(card.parent_session_id)
+            abort_reason = (
+                ev.heal_summary
+                or (getattr(onto_rec, "summary", None) if onto_rec is not None else None)
+                or getattr(card, "digest_stuck", None)
+            ) if lifecycle_state == "error" else None
+            states.append(
+                (
+                    card,
+                    name,
+                    alive,
+                    status,
+                    is_alive,
+                    str(lifecycle_state or "completed"),
+                    bool(ev.tool_aborted),
+                    str(abort_reason).strip() or None if abort_reason else None,
+                )
+            )
+        return direct_emp, parent_map, states, worker_parents, target_ids, reply_ms, heals
+
+    (
+        direct_employee_by_sid,
+        parent_by_sid,
+        computed_states,
+        running_worker_parents,
+        active_target_ids,
+        caller_last_reply_ms,
+        pending_onto_heals,
+    ) = await asyncio.to_thread(_evaluate_cards)
     if pending_onto_heals and can_write_ontology_store(onto_svc):
         with contextlib.suppress(Exception):
             await asyncio.to_thread(onto_svc.store.batch_reconcile_states, pending_onto_heals)
@@ -585,6 +634,11 @@ async def collect_workbench_session_rows(
         )
         callback_inbox_map = _callback_inbox_summaries_by_caller()
         effective_running_parents = running_worker_parents | running_callers
+        existing_observer_dirs = (
+            _scan_existing_observer_dirs()
+            if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE
+            else None
+        )
         built: list[dict[str, Any]] = []
         for (
             card,
@@ -599,15 +653,8 @@ async def collect_workbench_session_rows(
             employee_id = _resolve_employee_id(card)
             if filter_employee_id is not None and employee_id != filter_employee_id:
                 continue
-            slots_need_decision, all_tasks_done = _observer_slots_state(
-                card.session_id, card.family
-            )
             has_running_worker = card.session_id in effective_running_parents
             callback_queued = card.session_id in callback_callers
-            # 与右侧 Observer 进展账本强一致收敛：若总控表全为已办结且会话当前未在跑，强制清零残留的在跑/待回传状态
-            if all_tasks_done and status != "running":
-                has_running_worker = False
-                callback_queued = False
             onto_rec = onto_by_sid.get(card.session_id)
             is_local_ops = card.session_id in local_ops_ids
             effective_origin = getattr(card, "origin", "human")
@@ -616,6 +663,32 @@ async def collect_workbench_session_rows(
                 or (is_local_ops and effective_origin == "human")
             ):
                 effective_origin = "schedule"
+
+            # 无损活跃集剪枝：仅当 all_tasks_done 或 slots_need_decision 可能影响结果时才读盘校验；
+            # 任何存在未决决策或活跃回调可能性的会话（含已停主进程）均完整保留读盘判定。
+            needs_all_done_check = (has_running_worker or callback_queued) and status != "running"
+            eligible_for_decision = (
+                effective_origin not in {"worker", "schedule"}
+                and not is_local_ops
+                and status != "error"
+                and (not (has_running_worker or callback_queued) or needs_all_done_check)
+            )
+            missing_observer_dir = (
+                bool(existing_observer_dirs)
+                and card.family in existing_observer_dirs
+                and card.session_id not in existing_observer_dirs[card.family]
+            )
+            if not (needs_all_done_check or eligible_for_decision) or missing_observer_dir:
+                slots_need_decision, all_tasks_done = False, False
+            else:
+                slots_need_decision, all_tasks_done = _observer_slots_state(
+                    card.session_id, card.family
+                )
+
+            # 与右侧 Observer 进展账本强一致收敛：若总控表全为已办结且会话当前未在跑，强制清零残留的在跑/待回传状态
+            if all_tasks_done and status != "running":
+                has_running_worker = False
+                callback_queued = False
             need_decision = _session_needs_decision(
                 card,
                 status=status,
