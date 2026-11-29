@@ -2361,7 +2361,7 @@ class DecisionInboxStateEnum(StrEnum):
 
 
 DECISION_INBOX_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
-    {"single-choice", "multi-choice", "binary", "text-answer"}
+    {"single-choice", "multi-choice", "binary", "text-answer", "choice-and-text"}
 )
 DECISION_INBOX_ALLOWED_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 
@@ -2390,7 +2390,7 @@ def build_propose_decision_contract(
                 ),
             ),
             ConditionCheck(
-                description="action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer'}.",
+                description="action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer', 'choice-and-text'}.",
                 predicate=lambda args: (
                     str(args.get("action_type", "")) in DECISION_INBOX_ALLOWED_ACTION_TYPES
                 ),

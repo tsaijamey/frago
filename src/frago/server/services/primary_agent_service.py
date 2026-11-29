@@ -195,6 +195,32 @@ class PrimaryAgentService:
         """Register recipe scheduler for result write-back."""
         self._scheduler_service = scheduler
 
+    def _register_decision_channel_hook(self) -> None:
+        """向 DecisionInboxService 注册渠道推卡钩子（依赖倒置，避免核心层反向依赖 server）。"""
+        from frago.decision_inbox.service import (
+            build_outbound_decision_card,
+            register_channel_delivery_hook,
+        )
+
+        def _deliver_proposal_card(item: dict[str, Any]) -> dict[str, Any] | None:
+            ch = str(item.get("channel") or "").strip()
+            ck = str(item.get("conv_key") or "").strip()
+            if not ch or ch == "cli":
+                return None
+            rc = (
+                item.get("reply_context")
+                or (self._reply_context_cache.get(f"conv:{ck}") if ck else None)
+                or self._reply_context_cache.get(f"channel:{ch}")
+            )
+            card = build_outbound_decision_card(item)
+            return self._lifecycle.deliver(
+                ch,
+                {"text": "", "decision_card": card},
+                reply_context=rc if isinstance(rc, dict) else None,
+            )
+
+        register_channel_delivery_hook(_deliver_proposal_card)
+
     @classmethod
     def get_instance(cls) -> "PrimaryAgentService":
         if cls._instance is None:
@@ -211,6 +237,7 @@ class PrimaryAgentService:
         """
         # 预构造常驻执行器，避免多个 conv worker 首次并发派发时竞争 lazy-init。
         self._get_pa_tmux_runner()
+        self._register_decision_channel_hook()
         self._queue_consumer_task = asyncio.create_task(self._queue_consumer_loop())
         self._transcript_watch_task = asyncio.create_task(self._transcript_watch_loop())
         # 后台预热最近用过的 conv（串行、不阻塞 server 启动），消首句冷启动。
@@ -253,6 +280,12 @@ class PrimaryAgentService:
             self._preheat_task = None
 
         await self._stop_heartbeat()
+        try:
+            from frago.decision_inbox.service import register_channel_delivery_hook
+
+            register_channel_delivery_hook(None)
+        except Exception:
+            logger.debug("Unregister decision channel delivery hook failed", exc_info=True)
         if self._pa_tmux_runner is not None:
             try:
                 self._pa_tmux_runner.shutdown()

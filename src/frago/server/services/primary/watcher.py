@@ -124,9 +124,14 @@ async def watch_tick(svc: Any, fallback_key: str) -> None:
         # 推进 marker 后再投：投递失败不回退 marker，避免失败重投把同一终答刷屏。
         svc._last_delivered_marker[conv_key] = marker
         text = (tc.final_text or "").strip()
-        if text:
+        tool_cards = list(getattr(tc, "tool_decision_cards", None) or [])
+        if text or tool_cards:
             logger.info(
-                "Transcript watcher: delivering new终答 (%d chars, conv=%s)",
-                len(text), conv_key,
+                "Transcript watcher: delivering new终答 (%d chars, %d tool cards, conv=%s)",
+                len(text), len(tool_cards), conv_key,
             )
-            await svc.deliver(text, route)
+            route_payload = dict(route)
+            route_payload["turn_marker"] = marker
+            if tool_cards:
+                route_payload["tool_decision_cards"] = tool_cards
+            await svc.deliver(text, route_payload)

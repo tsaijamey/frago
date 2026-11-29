@@ -63,7 +63,12 @@ CREATE TABLE IF NOT EXISTS proposals (
     occurrence_count INTEGER NOT NULL DEFAULT 1,
     last_reversible_from_state TEXT,
     resolution_json TEXT,
-    schedule_notified_at REAL
+    schedule_notified_at REAL,
+    conv_key TEXT,
+    channel TEXT,
+    external_message_id TEXT,
+    reply_context_json TEXT,
+    idempotency_key TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status);
@@ -71,6 +76,43 @@ CREATE INDEX IF NOT EXISTS idx_proposals_dedup ON proposals(dedup_key, status);
 CREATE INDEX IF NOT EXISTS idx_proposals_schedule ON proposals(schedule_id, status);
 CREATE INDEX IF NOT EXISTS idx_proposals_session ON proposals(session_id, status);
 """
+
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("conv_key", "TEXT"),
+    ("channel", "TEXT"),
+    ("external_message_id", "TEXT"),
+    ("reply_context_json", "TEXT"),
+    ("idempotency_key", "TEXT"),
+)
+
+_POST_MIGRATION_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_proposals_conv ON proposals(conv_key, status);
+CREATE INDEX IF NOT EXISTS idx_proposals_idem ON proposals(idempotency_key);
+"""
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    """使用 ``PRAGMA table_info`` 幂等补齐新增渠道列与索引，平滑升级旧库。"""
+    rows = conn.execute("PRAGMA table_info(proposals)").fetchall()
+    if not rows:
+        return
+    existing_cols = {str(r[1]) for r in rows}
+    changed = False
+    for col_name, col_type in _MIGRATION_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE proposals ADD COLUMN {col_name} {col_type}")
+            changed = True
+    # 检查新增索引是否已存在，避免无谓写盘
+    existing_indexes = {
+        str(r[1]) for r in conn.execute("PRAGMA index_list(proposals)").fetchall()
+    }
+    if (
+        changed
+        or "idx_proposals_conv" not in existing_indexes
+        or "idx_proposals_idem" not in existing_indexes
+    ):
+        conn.executescript(_POST_MIGRATION_INDEX_SQL)
+        conn.commit()
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -91,6 +133,17 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
                 resolution = parsed
         except json.JSONDecodeError:
             resolution = None
+
+    row_keys = set(row.keys())
+    reply_context: dict[str, Any] | None = None
+    rc_raw = row["reply_context_json"] if "reply_context_json" in row_keys else None
+    if rc_raw:
+        try:
+            parsed_rc = json.loads(rc_raw)
+            if isinstance(parsed_rc, dict):
+                reply_context = parsed_rc
+        except json.JSONDecodeError:
+            reply_context = None
 
     return {
         "proposal_id": str(row["proposal_id"]),
@@ -118,6 +171,15 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "employee_id": row["employee_id"],
         "employee_name": row["employee_name"],
         "employee_color": row["employee_color"],
+        "conv_key": row["conv_key"] if "conv_key" in row_keys else None,
+        "channel": row["channel"] if "channel" in row_keys else None,
+        "external_message_id": (
+            row["external_message_id"] if "external_message_id" in row_keys else None
+        ),
+        "reply_context": reply_context,
+        "idempotency_key": (
+            row["idempotency_key"] if "idempotency_key" in row_keys else None
+        ),
         "status": str(row["status"]),
         "ttl_hours": float(row["ttl_hours"]),
         "created_at": float(row["created_at"]),
@@ -160,6 +222,7 @@ class DecisionInboxStore:
         conn = sqlite3.connect(str(self.db_path), timeout=10.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        _ensure_schema(conn)
         return conn
 
     def _connect_init(self) -> sqlite3.Connection:
@@ -168,6 +231,7 @@ class DecisionInboxStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA_SQL)
+        _ensure_schema(conn)
         return conn
 
     def append_event(self, event: dict[str, Any]) -> None:
@@ -220,6 +284,8 @@ class DecisionInboxStore:
         statuses: tuple[str, ...] | None = None,
         source: str | None = None,
         schedule_id: str | None = None,
+        conv_key: str | None = None,
+        session_id: str | None = None,
     ) -> list[dict[str, Any]]:
         with self._lock:
             conn = self._connect_existing()
@@ -238,12 +304,37 @@ class DecisionInboxStore:
                 if schedule_id:
                     clauses.append("schedule_id = ?")
                     params.append(schedule_id)
+                if conv_key:
+                    clauses.append("conv_key = ?")
+                    params.append(conv_key)
+                if session_id:
+                    clauses.append("session_id = ?")
+                    params.append(session_id)
                 where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
                 sql = f"SELECT * FROM proposals {where} ORDER BY updated_at DESC, created_at DESC"
                 rows = conn.execute(sql, params).fetchall()
                 return [_row_to_dict(r) for r in rows]
             except sqlite3.OperationalError:
                 return []
+            finally:
+                conn.close()
+
+    def find_by_idempotency_key(self, idempotency_key: str) -> dict[str, Any] | None:
+        clean_key = str(idempotency_key or "").strip()
+        if not clean_key:
+            return None
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return None
+            try:
+                row = conn.execute(
+                    "SELECT * FROM proposals WHERE idempotency_key = ? LIMIT 1",
+                    (clean_key,),
+                ).fetchone()
+                return _row_to_dict(row) if row is not None else None
+            except sqlite3.OperationalError:
+                return None
             finally:
                 conn.close()
 
@@ -262,7 +353,9 @@ class DecisionInboxStore:
                         employee_id, employee_name, employee_color,
                         status, ttl_hours, created_at, updated_at, last_seen_at,
                         expires_at, occurrence_count, last_reversible_from_state,
-                        resolution_json, schedule_notified_at
+                        resolution_json, schedule_notified_at,
+                        conv_key, channel, external_message_id,
+                        reply_context_json, idempotency_key
                     ) VALUES (
                         :proposal_id, :dedup_key, :source, :source_label, :action_type,
                         :risk, :risk_label, :irreversible, :title, :summary, :why,
@@ -272,7 +365,9 @@ class DecisionInboxStore:
                         :employee_id, :employee_name, :employee_color,
                         :status, :ttl_hours, :created_at, :updated_at, :last_seen_at,
                         :expires_at, :occurrence_count, :last_reversible_from_state,
-                        :resolution_json, :schedule_notified_at
+                        :resolution_json, :schedule_notified_at,
+                        :conv_key, :channel, :external_message_id,
+                        :reply_context_json, :idempotency_key
                     )
                     ON CONFLICT(proposal_id) DO UPDATE SET
                         dedup_key=excluded.dedup_key,
@@ -307,7 +402,12 @@ class DecisionInboxStore:
                         occurrence_count=excluded.occurrence_count,
                         last_reversible_from_state=excluded.last_reversible_from_state,
                         resolution_json=excluded.resolution_json,
-                        schedule_notified_at=excluded.schedule_notified_at
+                        schedule_notified_at=excluded.schedule_notified_at,
+                        conv_key=excluded.conv_key,
+                        channel=excluded.channel,
+                        external_message_id=excluded.external_message_id,
+                        reply_context_json=excluded.reply_context_json,
+                        idempotency_key=excluded.idempotency_key
                     """,
                     {
                         "proposal_id": item["proposal_id"],
@@ -349,6 +449,15 @@ class DecisionInboxStore:
                             else None
                         ),
                         "schedule_notified_at": item.get("schedule_notified_at"),
+                        "conv_key": item.get("conv_key"),
+                        "channel": item.get("channel"),
+                        "external_message_id": item.get("external_message_id"),
+                        "reply_context_json": (
+                            json.dumps(item["reply_context"], ensure_ascii=False)
+                            if isinstance(item.get("reply_context"), dict)
+                            else None
+                        ),
+                        "idempotency_key": item.get("idempotency_key"),
                     },
                 )
                 conn.commit()
@@ -367,6 +476,72 @@ class DecisionInboxStore:
         saved = self.get(item["proposal_id"])
         assert saved is not None
         return saved
+
+    def update_delivery_binding(
+        self,
+        proposal_id: str,
+        *,
+        external_message_id: str | None = None,
+        channel: str | None = None,
+        conv_key: str | None = None,
+        reply_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """回写渠道消息外部 ID 与回复上下文绑定。"""
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return None
+            try:
+                row = conn.execute(
+                    "SELECT * FROM proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                cur = _row_to_dict(row)
+                new_ext = external_message_id or cur.get("external_message_id")
+                new_ch = channel or cur.get("channel")
+                new_ck = conv_key or cur.get("conv_key")
+                new_rc = (
+                    reply_context
+                    if isinstance(reply_context, dict) and reply_context
+                    else cur.get("reply_context")
+                )
+                now_ts = time.time()
+                conn.execute(
+                    """
+                    UPDATE proposals
+                    SET external_message_id = ?,
+                        channel = ?,
+                        conv_key = ?,
+                        reply_context_json = ?,
+                        updated_at = ?
+                    WHERE proposal_id = ?
+                    """,
+                    (
+                        new_ext,
+                        new_ch,
+                        new_ck,
+                        json.dumps(new_rc, ensure_ascii=False) if isinstance(new_rc, dict) else None,
+                        now_ts,
+                        proposal_id,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        if external_message_id:
+            self.append_event(
+                {
+                    "event_type": "proposal_delivery_bound",
+                    "proposal_id": proposal_id,
+                    "external_message_id": external_message_id,
+                    "channel": channel,
+                    "conv_key": conv_key,
+                }
+            )
+        return self.get(proposal_id)
 
     def mark_schedule_notified(self, proposal_ids: list[str], notified_at: float) -> None:
         if not proposal_ids:

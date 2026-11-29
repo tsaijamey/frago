@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from frago.decision_inbox.card_parser import render_decision_card_fallback_text
 from frago.decision_inbox.store import DecisionInboxStore
 from frago.ontology import (
     DECISION_INBOX_ALLOWED_ACTION_TYPES,
@@ -20,7 +23,67 @@ from frago.ontology import (
     project_decision_inbox_item_dict,
 )
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_TTL_HOURS = 72.0
+
+ChannelDeliverer = Callable[[dict[str, Any]], dict[str, Any] | None]
+_DEFAULT_CHANNEL_DELIVERER: ChannelDeliverer | None = None
+
+
+def register_channel_delivery_hook(deliverer: ChannelDeliverer | None) -> None:
+    """注册渠道推卡回调（依赖倒置，避免 decision_inbox 导入 server/cli）。"""
+    global _DEFAULT_CHANNEL_DELIVERER
+    _DEFAULT_CHANNEL_DELIVERER = deliverer
+
+
+def get_channel_delivery_hook() -> ChannelDeliverer | None:
+    """读取当前全局注册的渠道推卡回调。"""
+    return _DEFAULT_CHANNEL_DELIVERER
+
+
+def build_outbound_decision_card(
+    item: dict[str, Any],
+    *,
+    source_card: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """将统一决策收件箱条目装配为出站渠道配方所需的 ``decision_card`` 字典。"""
+    raw_type = str(item.get("action_type") or "single-choice").strip()
+    outbound_type = "single-choice" if raw_type == "binary" else raw_type
+    if outbound_type not in {"single-choice", "multi-choice", "text-answer", "choice-and-text"}:
+        outbound_type = "single-choice" if item.get("options") else "text-answer"
+
+    card: dict[str, Any] = {
+        "type": outbound_type,
+        "correlation_id": str(item["proposal_id"]),
+        "proposal_id": str(item["proposal_id"]),
+        "question": str(item.get("title") or ""),
+    }
+    if item.get("why"):
+        card["why"] = str(item["why"])
+    options = item.get("options") or []
+    if options and outbound_type != "text-answer":
+        card["options"] = options
+    if item.get("recommended"):
+        card["recommended"] = item["recommended"]
+    if item.get("draft") is not None:
+        card["draft"] = item["draft"]
+    if item.get("suggestion"):
+        card["suggestions"] = [
+            s.strip() for s in str(item["suggestion"]).split(" / ") if s.strip()
+        ]
+    if isinstance(source_card, dict):
+        if source_card.get("multi") is True and outbound_type == "choice-and-text":
+            card["multi"] = True
+        if source_card.get("allow_note") is True:
+            card["allow_note"] = True
+        for extra_key in ("from", "request", "changes", "title"):
+            if source_card.get(extra_key):
+                card[extra_key] = source_card[extra_key]
+        if not card.get("suggestions") and source_card.get("suggestions"):
+            card["suggestions"] = list(source_card["suggestions"])
+    card["fallback_text"] = render_decision_card_fallback_text(card)
+    return card
 
 
 class DecisionInboxError(RuntimeError):
@@ -117,8 +180,14 @@ def _normalize_options(
 class DecisionInboxService:
     """统一决策收件箱核心领域服务。"""
 
-    def __init__(self, store: DecisionInboxStore | None = None) -> None:
+    def __init__(
+        self,
+        store: DecisionInboxStore | None = None,
+        *,
+        channel_deliverer: ChannelDeliverer | None = None,
+    ) -> None:
         self._store = store if store is not None else DecisionInboxStore()
+        self._channel_deliverer = channel_deliverer
         self._propose_contract = build_propose_decision_contract()
         self._transition_contract = build_transition_decision_inbox_item_contract()
 
@@ -182,6 +251,11 @@ class DecisionInboxService:
         employee_color: str | None = None,
         draft: str | None = None,
         suggestion: str | None = None,
+        conv_key: str | None = None,
+        channel: str | None = None,
+        reply_context: dict[str, Any] | None = None,
+        external_message_id: str | None = None,
+        deliver_to_channel: bool = True,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
@@ -203,8 +277,24 @@ class DecisionInboxService:
         if irreversible and clean_risk == "low":
             clean_risk = "high"
 
-        clean_source = "session" if source == "session" else "schedule"
-        source_label = "在线等待" if clean_source == "session" else "定时任务跳过"
+        raw_source = str(source or "schedule").strip().lower()
+        if raw_source == "session":
+            clean_source = "session"
+            source_label = "在线等待"
+        elif raw_source == "channel_card":
+            clean_source = "channel_card"
+            source_label = "渠道交互卡"
+        else:
+            clean_source = "schedule"
+            source_label = "定时任务跳过"
+
+        clean_conv_key = (conv_key or "").strip() or None
+        clean_channel = (channel or "").strip() or None
+        clean_ext_msg_id = (external_message_id or "").strip() or None
+        clean_reply_context = (
+            dict(reply_context) if isinstance(reply_context, dict) and reply_context else None
+        )
+
         clean_rec = str(recommended).strip() if recommended else None
         norm_options = _normalize_options(
             options, action_type=clean_type, recommended=clean_rec
@@ -219,7 +309,7 @@ class DecisionInboxService:
             dedup_key=dedup_key,
             question=clean_title,
             schedule_id=schedule_id,
-            session_id=session_id,
+            session_id=session_id or clean_conv_key,
             employee_id=employee_id,
         )
 
@@ -258,6 +348,10 @@ class DecisionInboxService:
                     "employee_id": employee_id or existing.get("employee_id"),
                     "employee_name": employee_name or existing.get("employee_name"),
                     "employee_color": employee_color or existing.get("employee_color"),
+                    "conv_key": clean_conv_key or existing.get("conv_key"),
+                    "channel": clean_channel or existing.get("channel"),
+                    "external_message_id": clean_ext_msg_id or existing.get("external_message_id"),
+                    "reply_context": clean_reply_context or existing.get("reply_context"),
                     # 关键不变量：去重命中时严禁重置 created_at/expires_at，也不把 snoozed 翻回 pending
                     "status": existing["status"],
                     "created_at": existing["created_at"],
@@ -294,6 +388,11 @@ class DecisionInboxService:
                     "employee_id": (employee_id or "").strip() or None,
                     "employee_name": (employee_name or "").strip() or None,
                     "employee_color": (employee_color or "").strip() or None,
+                    "conv_key": clean_conv_key,
+                    "channel": clean_channel,
+                    "external_message_id": clean_ext_msg_id,
+                    "reply_context": clean_reply_context,
+                    "idempotency_key": None,
                     "status": "pending",
                     "ttl_hours": float(ttl_hours),
                     "created_at": ts,
@@ -316,7 +415,7 @@ class DecisionInboxService:
             return {**saved, "deduped": is_dedup}
 
         try:
-            return self._exec_propose(
+            saved = self._exec_propose(
                 proposal_id=target_id,
                 dedup_key=resolved_dedup_key,
                 action_type=clean_type,
@@ -330,6 +429,132 @@ class DecisionInboxService:
             )
         except ActionContractError as exc:
             raise InvalidDecisionTransitionError(str(exc)) from exc
+
+        if (
+            deliver_to_channel
+            and clean_conv_key
+            and clean_channel
+            and clean_channel != "cli"
+            and not saved.get("external_message_id")
+        ):
+            deliverer = (
+                self._channel_deliverer
+                if self._channel_deliverer is not None
+                else _DEFAULT_CHANNEL_DELIVERER
+            )
+            if deliverer is not None:
+                try:
+                    delivery_res = deliverer(saved)
+                except Exception:
+                    logger.warning(
+                        "Channel delivery hook failed for proposal %s (conv=%s, channel=%s)",
+                        saved["proposal_id"],
+                        clean_conv_key,
+                        clean_channel,
+                        exc_info=True,
+                    )
+                    delivery_res = None
+                if isinstance(delivery_res, dict):
+                    ext_id = delivery_res.get("external_message_id") or delivery_res.get("message_id")
+                    if ext_id:
+                        bound = self._store.update_delivery_binding(
+                            saved["proposal_id"],
+                            external_message_id=str(ext_id),
+                            channel=clean_channel,
+                            conv_key=clean_conv_key,
+                            reply_context=clean_reply_context,
+                        )
+                        if bound is not None:
+                            saved = {**bound, "deduped": is_dedup}
+        return saved
+
+    def register_channel_card(
+        self,
+        *,
+        card: dict[str, Any],
+        conv_key: str,
+        channel: str,
+        turn_marker: str | None = None,
+        reply_context: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        employee_id: str | None = None,
+        ttl_hours: float = DEFAULT_TTL_HOURS,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """为即将外发到渠道的结构化决策卡登记唯一单真源条目（分配 ``dec_<hex12>``）。"""
+        clean_conv = str(conv_key or "").strip()
+        clean_channel = str(channel or "").strip()
+        if not clean_conv or not clean_channel:
+            raise InvalidDecisionTransitionError("register_channel_card 需要非空的 conv_key 与 channel。")
+
+        action_type = str(card.get("action_type") or card.get("type") or "single-choice").strip()
+        if action_type not in DECISION_INBOX_ALLOWED_ACTION_TYPES:
+            action_type = "single-choice" if card.get("options") else "text-answer"
+
+        options = [o for o in (card.get("options") or []) if isinstance(o, dict)]
+        question = str(card.get("question") or card.get("title") or "").strip()
+        if not question:
+            question = "需要你的决策确认"
+        why = str(card.get("why") or "").strip()
+        recommended = card.get("recommended")
+        irreversible = bool(card.get("irreversible")) or any(
+            opt.get("reversible") is False for opt in options
+        )
+        risk = "high" if irreversible else "medium"
+        suggestions_raw = card.get("suggestions")
+        suggestion_str: str | None = None
+        if isinstance(suggestions_raw, list):
+            cleaned_sugs = [str(s).strip() for s in suggestions_raw if str(s).strip()]
+            suggestion_str = " / ".join(cleaned_sugs) if cleaned_sugs else None
+        elif isinstance(card.get("suggestion"), str) and card["suggestion"].strip():
+            suggestion_str = card["suggestion"].strip()
+
+        clean_marker = (turn_marker or "").strip()
+        dedup_key = (
+            f"channel:{clean_conv}:{clean_marker}"
+            if clean_marker
+            else build_dedup_key(question=question, session_id=clean_conv, employee_id=employee_id)
+        )
+
+        return self.propose(
+            question=question,
+            action_type=action_type,
+            options=options or None,
+            recommended=str(recommended).strip() if recommended else None,
+            why=why,
+            risk=risk,
+            irreversible=irreversible,
+            ttl_hours=ttl_hours,
+            dedup_key=dedup_key,
+            source="channel_card",
+            session_id=session_id,
+            employee_id=employee_id,
+            draft=card.get("draft"),
+            suggestion=suggestion_str,
+            conv_key=clean_conv,
+            channel=clean_channel,
+            reply_context=reply_context,
+            deliver_to_channel=False,
+            now=now,
+        )
+
+    def bind_delivery_result(
+        self,
+        proposal_id: str,
+        *,
+        external_message_id: str | None = None,
+        channel: str | None = None,
+        conv_key: str | None = None,
+        reply_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """回写外发渠道消息 ID 与回复上下文绑定。"""
+        return self._store.update_delivery_binding(
+            proposal_id,
+            external_message_id=external_message_id,
+            channel=channel,
+            conv_key=conv_key,
+            reply_context=reply_context,
+        )
 
     def sweep_expired(self, *, now: float | None = None) -> list[dict[str, Any]]:
         """对超期活跃提案执行保守收口（不可逆或无推荐项安全中止；可逆且有推荐项按推荐项落盘）。"""
@@ -398,6 +623,8 @@ class DecisionInboxService:
         statuses: tuple[str, ...] | None = None,
         source: str | None = None,
         schedule_id: str | None = None,
+        conv_key: str | None = None,
+        session_id: str | None = None,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
         self.sweep_expired(now=now)
@@ -405,6 +632,8 @@ class DecisionInboxService:
             statuses=statuses,
             source=source,
             schedule_id=schedule_id,
+            conv_key=conv_key,
+            session_id=session_id,
         )
 
     def _apply_transition(

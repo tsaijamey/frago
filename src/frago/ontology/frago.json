@@ -1885,7 +1885,7 @@
       "contract": {
         "preconditions": [
           "dedup_key and title MUST be non-empty strings.",
-          "action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer'}.",
+          "action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer', 'choice-and-text'}.",
           "risk MUST be one of {'low', 'medium', 'high'}.",
           "ttl_hours MUST be > 0."
         ],
