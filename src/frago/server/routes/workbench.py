@@ -817,6 +817,7 @@ class CreateSessionRequest(BaseModel):
     documents: list[Document] = []
     skills: list[str] = []
     employee: str = ""
+    profile: str = ""
 
 
 def _with_employee_context(prompt: str, employee_id: str) -> str:
@@ -945,6 +946,19 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         if not cwd_path.is_dir():
             raise HTTPException(status_code=400, detail=f"起始目录不是文件夹：{session_cwd}")
 
+    from frago.server.services.profile_launch import (
+        ProfileLaunchError,
+        resolve_kernel_profile_launch,
+    )
+    from frago.server.services.ui_session_runner import _accepts_kw
+
+    if request.profile.strip():
+        try:
+            workbench_agents.require_selectable(request.agent)
+            resolve_kernel_profile_launch(request.agent, request.profile)
+        except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     # 附件要落盘，落盘要有个目录名，而目录名该是这场会话自己的编号——事后回头看
     # ``~/.frago/webui_uploads/`` 时，一眼就知道这几张图是哪一场的。编号在这里先 mint
     # 出来：编号由页面定的那一家（claude）拿它当真编号，由 agent 自己分配编号的那两家
@@ -971,14 +985,17 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
     )
 
     try:
+        start_kwargs: dict[str, Any] = {"session_id": launch_id}
+        if _accepts_kw(workbench_new_session.start_with_id, "profile"):
+            start_kwargs["profile"] = request.profile
         launch = await asyncio.to_thread(
             workbench_new_session.start_with_id,
             request.agent,
             session_cwd,
             prompt,
-            session_id=launch_id,
+            **start_kwargs,
         )
-    except workbench_agents.AgentUnavailable as e:
+    except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     if employee_record is not None:
