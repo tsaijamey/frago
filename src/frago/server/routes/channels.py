@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from frago.server.security import _is_proxied, _peer_is_trusted, read_token
 from frago.server.services.channel_card_coordinator import handle_card_action
+from frago.server.services.routing.channel_route_resolver import (
+    ChannelNotFoundError,
+    ChannelRouteError,
+    get_channel_route_resolver,
+)
 
 router = APIRouter(prefix="/channels", tags=["channels"])
 
@@ -93,6 +98,15 @@ def _require_channel_auth(request: Request) -> None:
     )
 
 
+class ChannelBindingsUpdatePayload(BaseModel):
+    """渠道默认绑定与会话路由规则更新载荷（G3）。"""
+
+    default_employee_id: str | None = None
+    default_agent_kernel: str | None = None
+    default_profile_id: str | None = None
+    bindings: list[dict[str, Any]] = Field(default_factory=list)
+
+
 @router.post("/card-action")
 async def channel_card_action(
     body: ChannelCardActionPayload,
@@ -102,3 +116,42 @@ async def channel_card_action(
     _require_channel_auth(request)
     status_code, result = await handle_card_action(body.model_dump())
     return JSONResponse(status_code=status_code, content=result)
+
+
+@router.get("/{channel_name}/bindings")
+async def get_channel_bindings(
+    channel_name: str,
+    request: Request,
+) -> JSONResponse:
+    """查询指定渠道的默认绑定与路由规则列表。"""
+    _require_channel_auth(request)
+    resolver = get_channel_route_resolver()
+    try:
+        data = resolver.get_channel_bindings(channel_name)
+    except ChannelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return JSONResponse(status_code=200, content=data)
+
+
+@router.put("/{channel_name}/bindings")
+async def put_channel_bindings(
+    channel_name: str,
+    body: ChannelBindingsUpdatePayload,
+    request: Request,
+) -> JSONResponse:
+    """强校验并原子更新指定渠道绑定配置，同时立即热重载路由。"""
+    _require_channel_auth(request)
+    resolver = get_channel_route_resolver()
+    try:
+        data = resolver.update_channel_bindings(
+            channel_name,
+            default_employee_id=body.default_employee_id,
+            default_agent_kernel=body.default_agent_kernel,
+            default_profile_id=body.default_profile_id,
+            bindings=body.bindings,
+        )
+    except ChannelNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ChannelRouteError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return JSONResponse(status_code=200, content=data)

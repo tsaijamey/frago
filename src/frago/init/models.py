@@ -51,6 +51,56 @@ class APIEndpoint(BaseModel):
         return self
 
 
+class ChannelSessionBinding(BaseModel):
+    """Per-conversation / per-chat / per-sender routing binding for a channel."""
+
+    match_conv_key: str | None = None
+    match_chat_id: str | None = None
+    match_sender_id: str | None = None
+    employee_id: str | None = None
+    agent_kernel: str | None = None
+    profile_id: str | None = None
+    cwd: str | None = None
+    enabled: bool = True
+
+    @field_validator(
+        "match_conv_key",
+        "match_chat_id",
+        "match_sender_id",
+        "employee_id",
+        "agent_kernel",
+        "profile_id",
+        "cwd",
+        mode="before",
+    )
+    @classmethod
+    def _strip_optional_str(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s or None
+
+    @field_validator("agent_kernel")
+    @classmethod
+    def _valid_kernel(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        allowed = known_agent_cores()
+        if v not in allowed:
+            raise ValueError(
+                f"Unknown agent_kernel {v!r}; expected one of {sorted(allowed)}"
+            )
+        return v
+
+    @model_validator(mode="after")
+    def _require_match_target(self) -> "ChannelSessionBinding":
+        if not any((self.match_conv_key, self.match_chat_id, self.match_sender_id)):
+            raise ValueError(
+                "Binding must specify at least one of match_conv_key, match_chat_id, match_sender_id"
+            )
+        return self
+
+
 class TaskIngestionChannel(BaseModel):
     """One declared ingestion channel. Field names match ingestion/scheduler.py
     `ChannelConfig` so `ChannelConfig(**channel.model_dump())` works."""
@@ -64,6 +114,35 @@ class TaskIngestionChannel(BaseModel):
     # subprocess emitting one JSON event per stdout line. See
     # server/services/ingestion/scheduler.py for the full contract.
     mode: Literal["poll", "stream"] = "poll"
+    default_employee_id: str | None = None
+    default_agent_kernel: str | None = None
+    default_profile_id: str | None = None
+    bindings: list[ChannelSessionBinding] = Field(default_factory=list)
+
+    @field_validator(
+        "default_employee_id",
+        "default_agent_kernel",
+        "default_profile_id",
+        mode="before",
+    )
+    @classmethod
+    def _strip_optional_defaults(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        s = str(v).strip()
+        return s or None
+
+    @field_validator("default_agent_kernel")
+    @classmethod
+    def _valid_default_kernel(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        allowed = known_agent_cores()
+        if v not in allowed:
+            raise ValueError(
+                f"Unknown default_agent_kernel {v!r}; expected one of {sorted(allowed)}"
+            )
+        return v
 
     @field_validator("name")
     @classmethod

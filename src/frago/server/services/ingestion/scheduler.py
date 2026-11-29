@@ -18,7 +18,7 @@ board.timeline.jsonl is the only persistence layer.
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -42,6 +42,10 @@ class ChannelConfig:
     # documented in config.json without spamming the log when its secrets /
     # recipe aren't configured (e.g. email needing email/password).
     enabled: bool = True
+    default_employee_id: str | None = None
+    default_agent_kernel: str | None = None
+    default_profile_id: str | None = None
+    bindings: list[Any] = field(default_factory=list)
 
 
 class IngestionScheduler:

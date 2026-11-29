@@ -146,6 +146,8 @@ class PrimaryAgentService:
         #   mtime 没变就跳过全量解析——空闲会话（绝大多数时间）不再每 1.5s 重读重解几 MB。
         self._watch_mtime: dict[str, float] = {}
         self._bootstrapping_convs: set[str] = set()
+        # G3: conv_key → 最近一次调度绑定的路由元数据（agent_kernel / cwd / employee_id / profile_id / fingerprint）
+        self._conv_session_meta: dict[str, dict[str, Any]] = {}
         # Phase 7 (token-rotation 改就地 /compact)：正在执行 /compact 的 conv 集合，
         # 比照 _bootstrapping_convs——转发器 _watch_tick 在此窗口内跳过该 conv，避免把
         # /compact 那一轮的 transcript 产出当新终答投到 channel（baseline 在 compact
@@ -320,6 +322,32 @@ class PrimaryAgentService:
     def _set_msg_thread_id(msg: dict, thread_id: str | None) -> None:
         """Backfill thread_id on msg dict (delegates to dispatcher)."""
         pa_dispatcher.set_msg_thread_id(msg, thread_id)
+
+    def reload_channel_routes(self) -> None:
+        """热重载渠道路由绑定；若已有常驻会话的绑定指纹发生变化，驱逐旧会话以便按新绑定重建。"""
+        from frago.server.services.routing.channel_route_resolver import (
+            get_channel_route_resolver,
+        )
+
+        resolver = get_channel_route_resolver()
+        resolver.reload()
+        runner = self._pa_tmux_runner
+        if runner is None:
+            return
+        for conv_key, prev_meta in list(self._conv_session_meta.items()):
+            channel = conv_key.split(":", 1)[0] if ":" in conv_key else ""
+            reply_ctx = self._reply_context_cache.get(f"conv:{conv_key}") or {}
+            resolved = resolver.resolve(channel, conv_key, reply_ctx)
+            if prev_meta.get("fingerprint") and prev_meta.get("fingerprint") != resolved.fingerprint:
+                if self._is_truly_idle(conv_key):
+                    logger.info(
+                        "Channel route changed for idle conv=%s; evicting old session for rebuild",
+                        conv_key,
+                    )
+                    runner.evict(conv_key)
+                    self._conv_session_meta.pop(conv_key, None)
+                    self._last_delivered_marker.pop(conv_key, None)
+                    self._watch_mtime.pop(conv_key, None)
 
     def _build_bootstrap_prompt(self, thread_id: str | None = None, create_reason: str | None = None) -> tuple[str, str]:
         """Build bootstrap context (board view + conversation history + knowledge).
@@ -499,20 +527,67 @@ class PrimaryAgentService:
                 # 预热 MUST 把 bootstrap 那轮也跑掉（真实提交+等答完），NEVER 只 open 会话：
                 # 只 open 会让会话进池（has()=True），首条真实消息那轮便跳过 bootstrap，
                 # 成为刚 --resume、尚未可交互会话的第一次提交→回车被吞→卡死。详见 warm()。
+                from frago.server.services.pa_tmux_runner import _accepts_kwarg
+                from frago.server.services.routing.channel_route_resolver import (
+                    get_channel_route_resolver,
+                )
+
+                ch_name = conv_key.split(":", 1)[0] if ":" in conv_key else ""
+                reply_ctx = self._reply_context_cache.get(f"conv:{conv_key}") or {}
+                resolved = get_channel_route_resolver().resolve(ch_name, conv_key, reply_ctx)
+
                 bootstrap, _ = self._build_bootstrap_prompt(
                     thread_id=conv_key, create_reason="preheat"
                 )
-                full_bootstrap = PRIMARY_AGENT_SYSTEM_PROMPT + "\n\n" + bootstrap
+                parts = [PRIMARY_AGENT_SYSTEM_PROMPT]
+                if resolved.business_context_block:
+                    parts.append(resolved.business_context_block)
+                parts.append(bootstrap)
+                full_bootstrap = "\n\n".join(parts)
+                if resolved.skills:
+                    try:
+                        from frago.skills.skill_prompt import embed_skills, load_skills
+
+                        loaded_skills = load_skills(resolved.skills)
+                        if loaded_skills:
+                            full_bootstrap = embed_skills(
+                                full_bootstrap, loaded_skills, user_text=bootstrap
+                            )
+                    except Exception:
+                        logger.debug("Preheat embed_skills failed for conv=%s", conv_key, exc_info=True)
+
+                self._conv_session_meta[conv_key] = {
+                    "agent_kernel": resolved.agent_kernel,
+                    "cwd": resolved.cwd,
+                    "employee_id": resolved.employee_id,
+                    "profile_id": resolved.profile_id,
+                    "fingerprint": resolved.fingerprint,
+                    "skills": list(resolved.skills),
+                }
                 self._bootstrapping_convs.add(conv_key)
 
                 def _on_ready(_key: str, _ck: str = conv_key) -> None:
                     self._seed_marker(_ck)
                     self._bootstrapping_convs.discard(_ck)
 
+                warm_kwargs: dict[str, Any] = {
+                    "bootstrap": full_bootstrap,
+                    "on_ready": _on_ready,
+                }
+                if _accepts_kwarg(runner.warm, "agent_type"):
+                    warm_kwargs.update(
+                        agent_type=resolved.agent_kernel,
+                        cwd=resolved.cwd,
+                        env=resolved.env,
+                        model=resolved.model,
+                        profile_id=resolved.kernel_profile_id or resolved.profile_id,
+                        employee_id=resolved.employee_id,
+                        binding_fingerprint=resolved.fingerprint,
+                    )
+
                 try:
                     created = await asyncio.to_thread(
-                        runner.warm, conv_key,
-                        bootstrap=full_bootstrap, on_ready=_on_ready,
+                        runner.warm, conv_key, **warm_kwargs
                     )
                 finally:
                     self._bootstrapping_convs.discard(conv_key)

@@ -308,3 +308,105 @@ def channel_card_action_cmd(payload_json: str, server_url: str | None) -> None:
     if status_code >= 400 or not result.get("ok"):
         sys.exit(1)
 
+
+@channel_group.group(name="bindings", cls=AgentFriendlyGroup)
+def channel_bindings_group() -> None:
+    """Inspect or hot-reload channel session/employee/kernel bindings."""
+
+
+@channel_bindings_group.command(name="get", cls=AgentFriendlyCommand)
+@click.argument("channel_name")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def channel_bindings_get(channel_name: str, as_json: bool) -> None:
+    """Show default bindings and per-conv/chat/sender rules for a channel."""
+    import json
+
+    from frago.server.services.routing.channel_route_resolver import (
+        ChannelNotFoundError,
+        get_channel_route_resolver,
+    )
+
+    resolver = get_channel_route_resolver()
+    try:
+        data = resolver.get_channel_bindings(channel_name)
+    except ChannelNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    click.echo(f"Channel: {data['channel']}")
+    click.echo(f"  default_employee_id : {data['default_employee_id'] or '-'}")
+    click.echo(f"  default_agent_kernel: {data['default_agent_kernel'] or '-'}")
+    click.echo(f"  default_profile_id  : {data['default_profile_id'] or '-'}")
+    bindings = data.get("bindings") or []
+    click.echo(f"  bindings ({len(bindings)}):")
+    for idx, b in enumerate(bindings):
+        click.echo(f"    [{idx}] {json.dumps(b, ensure_ascii=False)}")
+
+
+@channel_bindings_group.command(name="set", cls=AgentFriendlyCommand)
+@click.argument("channel_name")
+@click.option("--default-employee", default=None, help="Default employee_id (pass '' to clear)")
+@click.option("--default-kernel", default=None, help="Default agent_kernel (pass '' to clear)")
+@click.option("--default-profile", default=None, help="Default profile_id (pass '' to clear)")
+@click.option(
+    "--bindings-json",
+    default=None,
+    help="JSON array string of binding rules (omit to keep existing bindings)",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def channel_bindings_set(
+    channel_name: str,
+    default_employee: str | None,
+    default_kernel: str | None,
+    default_profile: str | None,
+    bindings_json: str | None,
+    as_json: bool,
+) -> None:
+    """Validate and update channel bindings in config.json with hot reload."""
+    import json
+
+    from frago.server.services.routing.channel_route_resolver import (
+        ChannelNotFoundError,
+        ChannelRouteError,
+        get_channel_route_resolver,
+    )
+
+    resolver = get_channel_route_resolver()
+    try:
+        current = resolver.get_channel_bindings(channel_name)
+    except ChannelNotFoundError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if bindings_json is not None:
+        try:
+            parsed_bindings = json.loads(bindings_json)
+        except json.JSONDecodeError as exc:
+            raise click.ClickException(f"Invalid --bindings-json: {exc}") from exc
+        if not isinstance(parsed_bindings, list):
+            raise click.ClickException("--bindings-json must decode to a JSON array")
+    else:
+        parsed_bindings = current.get("bindings") or []
+
+    next_emp = current["default_employee_id"] if default_employee is None else (default_employee or None)
+    next_kernel = current["default_agent_kernel"] if default_kernel is None else (default_kernel or None)
+    next_profile = current["default_profile_id"] if default_profile is None else (default_profile or None)
+
+    try:
+        updated = resolver.update_channel_bindings(
+            channel_name,
+            default_employee_id=next_emp,
+            default_agent_kernel=next_kernel,
+            default_profile_id=next_profile,
+            bindings=parsed_bindings,
+        )
+    except (ChannelNotFoundError, ChannelRouteError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if as_json:
+        click.echo(json.dumps(updated, ensure_ascii=False, indent=2))
+        return
+    click.secho(f"[OK] Updated & hot-reloaded bindings for channel '{channel_name}'", fg="green")
+

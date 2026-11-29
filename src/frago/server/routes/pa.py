@@ -18,25 +18,32 @@ logger = logging.getLogger(__name__)
 _GROUP_NAME_RE = re.compile(r"<group_name>([^<]*)</group_name>")
 
 
-def _group_name_from_transcript(sid: str) -> str | None:
-    """Best-effort recovery of a conv's display name from its own transcript.
-
-    The in-memory reply_context cache (keyed by conv_key) is empty right after
-    a server restart until that conv gets a new message. But bootstrap embeds
-    ``<group_name>...</group_name>`` in the prompt text whenever the triggering
-    message's reply_context happened to carry ``chat_name`` — which lands in
-    the same jsonl transcript this conv's resident session uses, so it can
-    survive restarts. That injection is NOT guaranteed on every turn (only
-    when the inbound reply_context included it), so this scans the whole file
-    rather than assuming it recurs near the tail, and returns the *last*
-    occurrence (freshest name PA has ever seen for this conv — but note it can
-    still be stale if the Feishu group was renamed since).
-    """
+def _group_name_from_transcript(
+    sid: str,
+    *,
+    agent_kernel: str = "claude",
+    cwd: str | None = None,
+) -> str | None:
+    """Best-effort recovery of a conv's display name from its own transcript."""
     from pathlib import Path
 
-    from frago.session.transcript_completion import locate_transcript
+    kernel = (agent_kernel or "claude").strip().lower()
+    path: Path | None = None
+    if kernel == "claude":
+        from frago.session.transcript_completion import locate_transcript
 
-    path = locate_transcript(sid, cwd=str(Path.home()))
+        path = locate_transcript(sid, cwd=cwd or str(Path.home()))
+    elif kernel == "coreagent":
+        from frago.session import coreagent_store
+
+        path = coreagent_store.find_session_file(sid)
+    else:
+        from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+        try:
+            path = get_kernel_session_adapter(kernel).locate_transcript(sid)
+        except Exception:  # noqa: BLE001
+            path = None
     if path is None:
         return None
     try:
@@ -84,29 +91,38 @@ class PaSendRequest(BaseModel):
 
 @router.get("/pa/sessions")
 async def list_pa_sessions() -> dict:
-    """List PA's resident conversations (``primary_agent.warm_convs``, most recent first).
-
-    Each entry's ``sid`` is the same uuid5-derived claude session id the resident
-    tmux session and transcript watcher already key off of (``claude_session_uuid``),
-    so it lines up 1:1 with ``/api/claude-sessions/{sid}`` and ``claude --resume``.
-    ``group_name`` prefers the channel's cached reply_context (freshest, but
-    empty until this conv gets a message after a server restart), then falls
-    back to reading the last ``<group_name>`` the bootstrap ever embedded in
-    this conv's own transcript (survives restarts), then the raw conv native id.
-    """
-    from frago.agent_driver.drivers.claude import claude_session_uuid
+    """List PA's resident conversations (``primary_agent.warm_convs``, most recent first)."""
     from frago.server.services.primary.lifecycle import load_warm_convs
     from frago.server.services.primary_agent_service import CONFIG_FILE, PrimaryAgentService
+    from frago.server.services.routing.channel_route_resolver import (
+        get_channel_route_resolver,
+        session_id_for_conv_kernel,
+    )
+    from frago.session.search import _resume_command
 
     pa = PrimaryAgentService.get_instance()
+    resolver = get_channel_route_resolver()
+    runner = pa._pa_tmux_runner
     sessions = []
     for conv_key in load_warm_convs(CONFIG_FILE):
         channel, _, native_id = conv_key.partition(":")
-        sid = claude_session_uuid(conv_key)
         reply_ctx = pa._reply_context_cache.get(f"conv:{conv_key}") or {}
+        meta = pa._conv_session_meta.get(conv_key)
+        if meta is None and runner is not None and hasattr(runner, "session_meta"):
+            meta = runner.session_meta(conv_key)
+        resolved = resolver.resolve(channel, conv_key, reply_ctx)
+        agent_kernel = str((meta or {}).get("agent_kernel") or resolved.agent_kernel)
+        cwd = str((meta or {}).get("cwd") or resolved.cwd or "")
+        employee_id = (
+            (meta or {}).get("employee_id") if meta is not None else resolved.employee_id
+        )
+        profile_id = (
+            (meta or {}).get("profile_id") if meta is not None else resolved.profile_id
+        )
+        sid = session_id_for_conv_kernel(conv_key, agent_kernel)
         group_name = (
             reply_ctx.get("chat_name")
-            or _group_name_from_transcript(sid)
+            or _group_name_from_transcript(sid, agent_kernel=agent_kernel, cwd=cwd or None)
             or native_id
             or conv_key
         )
@@ -115,23 +131,24 @@ async def list_pa_sessions() -> dict:
             "channel": channel,
             "group_name": group_name,
             "sid": sid,
-            "resume_command": f"claude --resume {sid}",
+            "agent_kernel": agent_kernel,
+            "employee_id": employee_id,
+            "profile_id": profile_id or "",
+            "cwd": cwd,
+            "resume_command": _resume_command(agent_kernel, sid),
         })
     return {"sessions": sessions}
 
 
 @router.post("/pa/sessions/send")
 async def send_pa_session_message(request: PaSendRequest) -> dict:
-    """Forward WebUI PA-tab input into PA's own resident session for ``conv_key``.
-
-    Deliberately reuses PA's own pool/session (keyed by conv_key), not the
-    UI-only ``UiSessionRunner`` pool: routing through ``enqueue_message`` lands
-    this on the same per-conv serial worker Feishu messages for this conv use,
-    so it can never race a live Feishu turn into the same tmux pane, and it
-    reuses the existing resident tmux session when warm (only cold-starts one
-    when none exists yet).
-    """
+    """Forward WebUI PA-tab input into PA's own resident session for ``conv_key``."""
+    from frago.server.services import coreagent_runner
     from frago.server.services.primary_agent_service import PrimaryAgentService
+    from frago.server.services.routing.channel_route_resolver import (
+        get_channel_route_resolver,
+        session_id_for_conv_kernel,
+    )
     from frago.server.services.webui_uploads import (
         ImageUploadError,
         build_prompt_with_images,
@@ -145,17 +162,33 @@ async def send_pa_session_message(request: PaSendRequest) -> dict:
     if pa._queue_consumer_task is None or pa._queue_consumer_task.done():
         raise HTTPException(503, "PA is not running")
 
-    from frago.agent_driver.drivers.claude import claude_session_uuid
+    runner = pa._get_pa_tmux_runner()
+    meta = pa._conv_session_meta.get(request.conv_key)
+    if meta is None and hasattr(runner, "session_meta"):
+        meta = runner.session_meta(request.conv_key)
+    if meta and meta.get("agent_kernel"):
+        agent_kernel = str(meta["agent_kernel"])
+    else:
+        channel_prefix = (
+            request.conv_key.split(":", 1)[0] if ":" in request.conv_key else ""
+        )
+        reply_ctx = pa._reply_context_cache.get(f"conv:{request.conv_key}") or {}
+        agent_kernel = (
+            get_channel_route_resolver()
+            .resolve(channel_prefix, request.conv_key, reply_ctx)
+            .agent_kernel
+        )
 
-    # 图像落盘键用 conv 对应的 claude sid，和该 conv 的常驻会话、transcript 对齐。
-    sid = claude_session_uuid(request.conv_key)
+    sid = session_id_for_conv_kernel(request.conv_key, agent_kernel)
     try:
         image_paths = save_uploaded_images(request.images, sid)
     except ImageUploadError as e:
         raise HTTPException(400, f"image upload failed: {e}") from e
     prompt = build_prompt_with_images(request.text, image_paths)
 
-    was_warm = pa._get_pa_tmux_runner().session(request.conv_key) is not None
+    was_warm = runner.session(request.conv_key) is not None or (
+        agent_kernel == "coreagent" and coreagent_runner.running(sid)
+    )
 
     msg_id = f"webui_{uuid4().hex[:8]}"
     msg = {
@@ -170,6 +203,7 @@ async def send_pa_session_message(request: PaSendRequest) -> dict:
 
     return {
         "sid": sid,
+        "agent_kernel": agent_kernel,
         "status": "ready" if was_warm else "activating",
         "msg_id": msg_id,
     }
