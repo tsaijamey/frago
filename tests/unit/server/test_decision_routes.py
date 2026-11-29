@@ -314,7 +314,7 @@ class TestDecisionRoutesActions:
         assert r_res.status_code == 200
         assert len(sent_calls) == 1
         assert sent_calls[0][0] == "ses-online-9"
-        assert "A（立即推送）" in sent_calls[0][1]
+        assert "【answer】A · 立即推送 —— 触发上线" in sent_calls[0][1]
         assert "稳妥推送" in sent_calls[0][1]
         assert sent_calls[0][2] is False
 

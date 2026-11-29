@@ -543,6 +543,90 @@ class DecisionInboxStore:
             )
         return self.get(proposal_id)
 
+    def conditional_transition(
+        self,
+        proposal_id: str,
+        *,
+        expected_status: str,
+        updated_item: dict[str, Any],
+        event_type: str,
+        event_detail: dict[str, Any] | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """原子条件状态跃迁：仅当 SQLite 行仍处于 ``expected_status`` 时提交更新。
+
+        返回 ``("ok", saved)``、``("not_found", None)`` 或 ``("conflict", current)``。
+        """
+        with self._lock:
+            conn = self._connect_existing()
+            if conn is None:
+                return "not_found", None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if row is None:
+                    conn.rollback()
+                    return "not_found", None
+                cur = _row_to_dict(row)
+                if cur["status"] != expected_status:
+                    conn.rollback()
+                    return "conflict", cur
+
+                res_json = (
+                    json.dumps(updated_item["resolution"], ensure_ascii=False)
+                    if updated_item.get("resolution") is not None
+                    else None
+                )
+                cursor = conn.execute(
+                    """
+                    UPDATE proposals
+                    SET status = ?,
+                        updated_at = ?,
+                        last_reversible_from_state = ?,
+                        resolution_json = ?,
+                        selected_opt = ?,
+                        idempotency_key = ?
+                    WHERE proposal_id = ? AND status = ?
+                    """,
+                    (
+                        updated_item["status"],
+                        float(updated_item["updated_at"]),
+                        updated_item.get("last_reversible_from_state"),
+                        res_json,
+                        updated_item.get("selected_opt"),
+                        updated_item.get("idempotency_key"),
+                        proposal_id,
+                        expected_status,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    conn.rollback()
+                    latest = conn.execute(
+                        "SELECT * FROM proposals WHERE proposal_id = ?",
+                        (proposal_id,),
+                    ).fetchone()
+                    return "conflict", (_row_to_dict(latest) if latest is not None else None)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        self.append_event(
+            {
+                "event_type": event_type,
+                "proposal_id": updated_item["proposal_id"],
+                "dedup_key": updated_item["dedup_key"],
+                "status": updated_item["status"],
+                **(event_detail or {}),
+            }
+        )
+        saved = self.get(proposal_id)
+        return "ok", saved
+
     def mark_schedule_notified(self, proposal_ids: list[str], notified_at: float) -> None:
         if not proposal_ids:
             return

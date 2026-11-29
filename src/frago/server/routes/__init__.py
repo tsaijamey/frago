@@ -22,6 +22,7 @@ This package contains FastAPI routers for different API domains:
 from frago.server.routes.agent import router as agent_router
 from frago.server.routes.app_pages import router as app_pages_router
 from frago.server.routes.browser_dashboard import router as browser_dashboard_router
+from frago.server.routes.channels import router as channels_router
 from frago.server.routes.claude_sessions import router as claude_sessions_router
 from frago.server.routes.config import router as config_router
 from frago.server.routes.data_repo import router as data_repo_router
@@ -58,6 +59,7 @@ __all__ = [
     "guide_router",
     "pa_router",
     "browser_dashboard_router",
+    "channels_router",
     "claude_sessions_router",
     "workbench_router",
     "decisions_router",

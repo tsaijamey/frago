@@ -239,3 +239,72 @@ def channel_recipes() -> None:
         return
     for name in names:
         click.echo(name)
+
+
+@channel_group.command(name="card-action", cls=AgentFriendlyCommand)
+@click.option(
+    "--payload-json",
+    required=True,
+    help="卡片动作回执 JSON 字符串（传 '-' 从标准输入读取）",
+)
+@click.option(
+    "--server-url",
+    default=None,
+    help="可选 Frago 服务基址（默认读 FRAGO_BUS_URL；未设置时在本地进程内直接处理）",
+)
+def channel_card_action_cmd(payload_json: str, server_url: str | None) -> None:
+    """Submit an inbound channel interactive card action payload."""
+    import asyncio
+    import json
+    import os
+    import sys
+    import urllib.error
+    import urllib.request
+
+    raw_text = sys.stdin.read() if payload_json.strip() == "-" else payload_json
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(f"Invalid --payload-json: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise click.ClickException("--payload-json must decode to a JSON object")
+
+    target_base = (server_url or os.environ.get("FRAGO_BUS_URL") or "").strip().rstrip("/")
+    if target_base:
+        url = f"{target_base}/api/channels/card-action"
+        headers = {"Content-Type": "application/json"}
+        token = (os.environ.get("FRAGO_BUS_TOKEN") or "").strip()
+        if not token:
+            from frago.server.security import read_token
+
+            token = read_token() or ""
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                status_code = int(resp.status)
+                result = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            status_code = int(exc.code)
+            body_text = exc.read().decode("utf-8", errors="replace")
+            try:
+                result = json.loads(body_text)
+            except json.JSONDecodeError:
+                result = {"ok": False, "error_code": f"HTTP_{status_code}", "detail": body_text}
+        except urllib.error.URLError as exc:
+            raise click.ClickException(f"Failed to reach {url}: {exc}") from exc
+    else:
+        from frago.server.services.channel_card_coordinator import handle_card_action
+
+        status_code, result = asyncio.run(handle_card_action(payload))
+
+    click.echo(json.dumps(result, ensure_ascii=False))
+    if status_code >= 400 or not result.get("ok"):
+        sys.exit(1)
+

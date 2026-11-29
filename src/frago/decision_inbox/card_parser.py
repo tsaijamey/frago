@@ -290,3 +290,75 @@ def render_decision_card_fallback_text(card: dict[str, Any]) -> str:
     else:
         lines.append("回复【选项KEY】或直接回复选项/说明即可。")
     return "\n".join(lines).strip()
+
+
+def format_decision_answer(
+    item: dict[str, Any],
+    *,
+    approved: bool = True,
+    choice: str | None = None,
+    choices: list[str] | None = None,
+    answer_text: str | None = None,
+    note: str | None = None,
+) -> str:
+    """将决策回执格式化为与 ``decisionBlock.ts`` 一致的规范 ``【answer】`` 回复串。"""
+    options = {
+        str(o.get("key") or "").strip(): o
+        for o in (item.get("options") or [])
+        if isinstance(o, dict) and str(o.get("key") or "").strip()
+    }
+    clean_note = str(note or "").strip()
+    clean_answer = str(answer_text or "").strip()
+
+    if not approved:
+        title = str(item.get("title") or item.get("question") or "").strip()
+        head = f"【answer】驳回：{title}" if title else "【answer】已驳回"
+        return f"{head}\n\n{clean_note}" if clean_note else head
+
+    keys = [str(c).strip() for c in (choices or []) if str(c).strip()]
+    if not keys and choice is not None and str(choice).strip():
+        raw_choice = str(choice).strip()
+        if "," in raw_choice and raw_choice not in options:
+            keys = [part.strip() for part in raw_choice.split(",") if part.strip()]
+        else:
+            keys = [raw_choice]
+
+    parts: list[str] = []
+    for k in keys:
+        opt = options.get(k)
+        if opt is not None:
+            label = str(opt.get("label") or "").strip()
+            effect = str(opt.get("effect") or "").strip()
+            if label and effect:
+                parts.append(f"{k} · {label} —— {effect}")
+            elif label:
+                parts.append(f"{k} · {label}")
+            else:
+                parts.append(k)
+        else:
+            parts.append(k)
+
+    head = "、".join(parts)
+    if head:
+        base = f"【answer】{head}"
+        extra_bits: list[str] = []
+        if clean_answer and clean_answer != head:
+            extra_bits.append(clean_answer)
+        if clean_note and clean_note != head and clean_note != clean_answer:
+            extra_bits.append(clean_note)
+        if extra_bits:
+            return f"{base}\n\n" + "\n".join(extra_bits)
+        return base
+
+    if clean_answer:
+        base = f"【answer】{clean_answer}"
+        if clean_note and clean_note != clean_answer:
+            return f"{base}\n\n{clean_note}"
+        return base
+
+    if clean_note:
+        return f"【answer】{clean_note}"
+
+    title = str(item.get("title") or item.get("question") or "").strip()
+    return f"【answer】确认批准：{title}" if title else "【answer】确认批准"
+

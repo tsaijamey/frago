@@ -707,6 +707,9 @@ def create_app(
     from frago.server.routes.decisions import router as decisions_router
     app.include_router(decisions_router, prefix="/api", tags=["workbench"])
 
+    from frago.server.routes.channels import router as channels_router
+    app.include_router(channels_router, prefix="/api", tags=["channels"])
+
     # vibe teaming: the right-hand column of the paired view. The left column is
     # this machine's own session and already has a route; only the peer's side
     # has to come from the relay.

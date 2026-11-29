@@ -98,6 +98,10 @@ class InvalidDecisionTransitionError(DecisionInboxError):
     """违反 DecisionInboxState 状态机的非法跃迁或参数校验失败。"""
 
 
+class DecisionConflictError(InvalidDecisionTransitionError):
+    """并发竞争或幂等冲突导致的状态跃迁冲突（映射 HTTP 409）。"""
+
+
 class UndoNotAllowedError(DecisionInboxError):
     """不可撤销的操作（终态/不可逆已落盘动作严禁伪撤销）。"""
 
@@ -647,6 +651,7 @@ class DecisionInboxService:
         resolution: dict[str, Any] | None = None,
         reversible_from: str | None = None,
         selected_opt: str | None = None,
+        idempotency_key: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
@@ -656,7 +661,7 @@ class DecisionInboxService:
             raise DecisionNotFoundError(f"找不到决策提案：{proposal_id}")
         from_state = str(item["status"])
         if not is_legal_decision_inbox_transition(from_state, to_state):
-            raise InvalidDecisionTransitionError(
+            raise DecisionConflictError(
                 f"提案 {proposal_id} 当前状态为 '{from_state}'，无法执行 '{action_verb}' 跃迁至 '{to_state}'。"
             )
         try:
@@ -672,6 +677,7 @@ class DecisionInboxService:
         except ActionContractError as exc:
             raise InvalidDecisionTransitionError(str(exc)) from exc
 
+        clean_idem = (idempotency_key or "").strip() or None
         updated = {
             **item,
             "status": to_state,
@@ -679,13 +685,24 @@ class DecisionInboxService:
             "last_reversible_from_state": reversible_from,
             "resolution": resolution if resolution is not None else item.get("resolution"),
             "selected_opt": selected_opt if selected_opt is not None else item.get("selected_opt"),
+            "idempotency_key": clean_idem if clean_idem is not None else item.get("idempotency_key"),
         }
         project_decision_inbox_item_dict(updated)
-        return self._store.upsert(
-            updated,
+        outcome, saved = self._store.conditional_transition(
+            proposal_id,
+            expected_status=from_state,
+            updated_item=updated,
             event_type=f"proposal_{action_verb}",
             event_detail={"from_state": from_state, "to_state": to_state, "actor": actor},
         )
+        if outcome == "not_found":
+            raise DecisionNotFoundError(f"找不到决策提案：{proposal_id}")
+        if outcome == "conflict" or saved is None:
+            cur_status = (saved or {}).get("status")
+            raise DecisionConflictError(
+                f"提案 {proposal_id} 已被并发更新为 '{cur_status}'，无法重复执行 '{action_verb}'。"
+            )
+        return saved
 
     def resolve(
         self,
@@ -696,6 +713,7 @@ class DecisionInboxService:
         answer_text: str | None = None,
         note: str | None = None,
         actor: str = "human",
+        idempotency_key: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = float(now if now is not None else time.time())
@@ -726,8 +744,56 @@ class DecisionInboxService:
             resolution=resolution,
             reversible_from=None,
             selected_opt=chosen,
+            idempotency_key=idempotency_key,
             now=ts,
         )
+
+    def resolve_idempotent(
+        self,
+        proposal_id: str,
+        *,
+        choice: str | None = None,
+        choices: list[str] | None = None,
+        answer_text: str | None = None,
+        note: str | None = None,
+        actor: str = "human",
+        idempotency_key: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """带幂等键的原子批复：同 ``idempotency_key`` 重放返回 ``(item, True)``，并发竞争抛出 ``DecisionConflictError``。"""
+        ts = float(now if now is not None else time.time())
+        clean_idem = (idempotency_key or "").strip() or None
+        self.sweep_expired(now=ts)
+        if clean_idem:
+            existing = self._store.find_by_idempotency_key(clean_idem)
+            if (
+                existing is not None
+                and existing["proposal_id"] == proposal_id
+                and existing["status"] == "resolved"
+            ):
+                return existing, True
+        try:
+            saved = self.resolve(
+                proposal_id,
+                choice=choice,
+                choices=choices,
+                answer_text=answer_text,
+                note=note,
+                actor=actor,
+                idempotency_key=clean_idem,
+                now=ts,
+            )
+            return saved, False
+        except DecisionConflictError:
+            if clean_idem:
+                latest = self._store.get(proposal_id)
+                if (
+                    latest is not None
+                    and latest.get("idempotency_key") == clean_idem
+                    and latest.get("status") == "resolved"
+                ):
+                    return latest, True
+            raise
 
     def reject(
         self,
@@ -843,6 +909,44 @@ class DecisionInboxService:
             reversible_from=None,
             now=ts,
         )
+
+    def supersede_pending_for_conv(
+        self,
+        *,
+        conv_key: str | None = None,
+        session_id: str | None = None,
+        reason: str = "同会话已有新回复，原待决卡片自动失效",
+        actor: str = "system",
+        exclude_proposal_id: str | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """将同一会话（``conv_key`` 或 ``session_id``）下其余活跃提案批量置为 ``superseded``。"""
+        clean_conv = (conv_key or "").strip() or None
+        clean_sid = (session_id or "").strip() or None
+        if not clean_conv and not clean_sid:
+            return []
+
+        ts = float(now if now is not None else time.time())
+        self.sweep_expired(now=ts)
+
+        candidates: dict[str, dict[str, Any]] = {}
+        if clean_conv:
+            for item in self._store.list_all(statuses=("pending", "snoozed"), conv_key=clean_conv):
+                candidates[item["proposal_id"]] = item
+        if clean_sid:
+            for item in self._store.list_all(statuses=("pending", "snoozed"), session_id=clean_sid):
+                candidates[item["proposal_id"]] = item
+
+        superseded: list[dict[str, Any]] = []
+        for pid, item in candidates.items():
+            if exclude_proposal_id and pid == exclude_proposal_id:
+                continue
+            try:
+                updated = self.supersede(pid, reason=reason, actor=actor, now=ts)
+            except (DecisionNotFoundError, InvalidDecisionTransitionError):
+                continue
+            superseded.append(updated)
+        return superseded
 
     def note_for_schedule(
         self,
