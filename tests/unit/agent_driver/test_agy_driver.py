@@ -1359,6 +1359,49 @@ def test_ut04_completion_probe_detects_startup_silent_exit_and_idle_unfinished_t
         assert vb is not None and vb.done is False
 
 
+def test_agy_submit_with_baseline_retries_with_backoff_clears_and_raises(app_dir, monkeypatch):
+    """Phase 1 (3A)：agy 已有 transcript 基线且吞回车耗尽 2 次退避重试时，清框并显性抛出 TmuxSendError。"""
+    from frago.agent_driver.tmux_session import TmuxSendError
+
+    _write_transcript(
+        app_dir,
+        [{"step_index": 0, "type": "USER_INPUT", "content": "prev"}],
+    )
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: CONVERSATION_ID)
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: CONVERSATION_ID)
+
+    keys_sent: list[str] = []
+    sleeps: list[float] = []
+
+    class _StuckAgySession:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+        tmux_name = "frago-agy-stuck"
+        _poll_interval_s = 0.0
+
+        def capture_pane(self) -> str:
+            return READY_PANE
+
+        def send_text(self, _text: str) -> None:
+            pass
+
+        def send_keys(self, key: str) -> None:
+            keys_sent.append(key)
+
+        def _sleep(self, seconds: float) -> None:
+            sleeps.append(seconds)
+
+    with pytest.raises(TmuxSendError) as exc_info:
+        agy_driver._submit(_StuckAgySession(), "next turn")
+
+    assert keys_sent.count("Enter") == 1 + agy_driver._ENTER_RETRIES == 3
+    assert "C-u" in keys_sent
+    assert exc_info.value.attempts == 3
+    assert [s for s in sleeps if s > 0] == [0.5, 1.0]
+
+
+
 
 
 

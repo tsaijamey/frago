@@ -881,12 +881,16 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             attempt + 1,
             session.session_id,
         )
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
     if not landed:
         attempts = 1 + _ENTER_RETRIES
         if had_baseline:
             tail = ""
             with contextlib.suppress(Exception):
                 tail = _pane_tail(session.capture_pane())
+            with contextlib.suppress(Exception):
+                _clear_input(session)
             logger.warning(
                 "codex submit unconfirmed after %d enters with baseline=%s (session=%s)",
                 attempts,

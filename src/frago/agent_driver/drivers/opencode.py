@@ -69,8 +69,25 @@ _READY = PaneMatcher(
 # ``Build · <model> <provider>`` 状态栏没有耗时，不会误命中（而 ``220ms`` 这类以
 # ``ms`` 结尾的也不会——``[\d.]+s`` 要求 s 紧跟数字，``220m`` 不满足）。
 _DONE = PaneMatcher(name="opencode-done", pattern=r"Build\b.*·\s*[\d.]+s\b")
-# 忙碌：页脚的中断提示 ``esc interrupt``（伴随进度块）。当前 driver 契约没有忙碌
-# 槽位——完成判定走会话库探针，不需要靠"忙碌消失"反推——故只记录不接线。
+# 忙碌：页脚的中断提示 ``esc interrupt`` / ``esc to interrupt`` / ``esc to cancel``
+# 或活跃进度转轮行（仅截取非空末 8 行，避免历史 scrollback 残片误命中）。
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BUSY_INTERRUPT = re.compile(r"(?i:\besc\s+(?:to\s+)?(?:interrupt|cancel)\b)")
+_BUSY_SPINNER = re.compile(r"(?m)^\s*[✻✽✶✢✳✺✷✸✹✦·*∗•◦⠋⠙⠹⠸⠼⠴⠦⠧][^\n]*…")
+
+
+def is_terminal_busy(pane: str) -> bool:
+    """判断 opencode 终端窗格末屏是否正处于忙碌生成态。"""
+    if not pane:
+        return False
+    plain = _ANSI_ESCAPE_RE.sub("", pane)
+    lines = [ln for ln in plain.splitlines() if ln.strip()]
+    tail = "\n".join(lines[-8:]) if lines else ""
+    if not tail:
+        return False
+    return bool(_BUSY_INTERRUPT.search(tail) or _BUSY_SPINNER.search(tail))
+
+
 # 启动期 Update 模态。
 _UPDATE_MODAL = PaneMatcher(name="opencode-update", pattern=r"(?i)\bUpdate\b.*available")
 
@@ -410,6 +427,8 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             attempt + 1,
             session.session_id,
         )
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
     # 顺手认一次领：短提示词的会话行这时往往已经写进库了，认到就省得等到探针那一拍。
     # 认不到什么也不做——整轮里每次完成探针都会再试，会话行几十秒后才出现也罩得住。
     _claim_once(session)
@@ -981,6 +1000,7 @@ register_driver(
         done_signal=_DONE,
         extract=_extract,
         needs_input_signal=_NEEDS_INPUT,
+        is_busy=is_terminal_busy,
         completion_probe=_completion_probe,
         # attached 流式据此读会话库的片段增量（spec 20260725 Phase 2）。
         transcript_source=_transcript_source,

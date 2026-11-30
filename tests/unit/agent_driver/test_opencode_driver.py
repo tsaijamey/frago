@@ -993,3 +993,28 @@ def test_probe_empty_answer_separates_needs_input_and_error(live_db: sqlite3.Con
     v_perm = driver.completion_probe(_session(FakeTmux([_PERMISSION_PANE]), "p_empty"))
     assert v_perm is not None and v_perm.done is True and v_perm.status == "needs_input"
 
+
+def test_opencode_is_terminal_busy_and_retry_backoff() -> None:
+    """Phase 1 (3A)：opencode driver 接线 is_busy 且吞回车重发带指数退避。"""
+    driver = load_driver("opencode")
+    assert driver.is_busy is not None
+    assert driver.facets.busy_probe.capability_level == "adapted"
+    assert driver.is_busy("Press esc interrupt") is True
+    assert driver.is_busy("⠋ Working…") is True
+    noise = "\n".join(f"line {i}" for i in range(15)) + "\nesc interrupt\n" + "\n".join(f"ok {i}" for i in range(10))
+    assert driver.is_busy(noise) is False
+
+    clock = _VirtualClock()
+    sleeps: list[float] = []
+
+    def _rec_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.sleep(seconds)
+
+    fake = _SwallowingTmux(_PROMPT, swallow=99)
+    sess = _session(fake, "oc-backoff", sleep=_rec_sleep, clock=clock)
+    driver.submit(sess, _PROMPT)
+    assert fake.enters == 3
+    assert [s for s in sleeps if s >= 0.5] == [0.5, 1.0]
+
+

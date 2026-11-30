@@ -338,7 +338,7 @@ class WarmSessionPool:
                 (
                     sid
                     for sid, s in self._sessions.items()
-                    if sid != protect and s.status != "busy"
+                    if sid != protect and s.status not in ("busy", "timed_out")
                 ),
                 None,
             )
