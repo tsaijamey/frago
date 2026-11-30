@@ -32,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -85,6 +85,9 @@ _OBSERVER_DECISION_CACHE: OrderedDict[str, tuple[tuple[int, int], tuple[bool, bo
 _TRAILING_CARD_CACHE: OrderedDict[str, tuple[int, bool]] = OrderedDict()
 _ENSURE_WATCHING_INFLIGHT: set[str] = set()
 _ENSURE_WATCHING_TASKS: set[asyncio.Task[None]] = set()
+_SESSION_ROWS_INFLIGHT: dict[
+    tuple[Any, ...], asyncio.Task[tuple[list[dict[str, Any]], int]]
+] = {}
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
 _DISPATCH_STARTUP_GRACE_MS = 60_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
@@ -447,32 +450,129 @@ class _WorkbenchLiveness(Mapping[str, bool]):
         return sum(1 for _ in self)
 
 
+def _parse_include_ids(raw: str | None) -> frozenset[str]:
+    if not raw:
+        return frozenset()
+    ids = [part.strip() for part in raw.split(",") if part.strip()]
+    return frozenset(ids[:200])
+
+
+def _expand_window_family_sids(
+    seed_sids: set[str],
+    parent_by_sid: dict[str, str | None],
+) -> set[str]:
+    """把种子会话集合扩展为其所属完整父子上下文组（主会话 + 分支 + worker）。"""
+    if not seed_sids:
+        return set()
+    kids_of: dict[str, list[str]] = {}
+    for sid, parent in parent_by_sid.items():
+        if not parent or parent == sid or parent not in parent_by_sid:
+            continue
+        kids_of.setdefault(parent, []).append(sid)
+
+    def _find_root(sid: str) -> str:
+        cur = sid
+        seen = {cur}
+        while True:
+            nxt = parent_by_sid.get(cur)
+            if not nxt or nxt not in parent_by_sid or nxt in seen:
+                return cur
+            seen.add(nxt)
+            cur = nxt
+
+    out: set[str] = set()
+    visited_roots: set[str] = set()
+    for sid in seed_sids:
+        out.add(sid)
+        if sid not in parent_by_sid:
+            continue
+        root = _find_root(sid)
+        if root in visited_roots:
+            continue
+        visited_roots.add(root)
+        stack = [root]
+        while stack:
+            cur = stack.pop()
+            if cur in out and cur != root:
+                continue
+            out.add(cur)
+            for child in kids_of.get(cur, ()):
+                if child not in out:
+                    stack.append(child)
+    return out
+
+
 @router.get("/workbench/sessions")
-async def list_workbench_sessions() -> list[dict[str, Any]]:
+async def list_workbench_sessions(
+    response: Response,
+    window_hours: float | None = Query(default=None, gt=0, le=24 * 3650),
+    include_ids: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
     """两家的会话合并成一份清单，按最后活动时刻倒序。
 
-    每条卡片带四档状态与两格摘要（已完成 / 卡在）。这三样在核心数据层跟会话索引一起算、
-    一起缓存，本模块一个字都不推导——判据摆在两处迟早各走各的。「要你做」那一格判不出来，
-    连字段都不给。
-
-    落盘扫描是同步的，丢进工作线程跑，免得清单一慢整个事件循环跟着停。
-
-    ``in_tmux``：这一场此刻开在某个 tmux 会话里，左栏据此给卡片挂流光。**不进核心数据层
-    的缓存**——它是 tmux 此刻的样子，不是记录文件推出来的，缓存一轮就不准了。只按名字
-    对（``frago-agent-<编号>``），名字是业务把手的飞书、语音会话开着也是 false。
-
-    ``alive``：这一场此刻还活着，判据见 :func:`_still_alive`。会话详情页照它决定要不要
-    盯住记录文件、要不要持续取增量。它比 ``in_tmux`` 宽一格，**不要用它替 ``in_tmux``**：
-    左栏的流光说的是"终端还开着"，CoreAgent 没有终端、流光不该亮。
+    支持可选的 ``window_hours``（例如 ``24``）与 ``include_ids``（逗号分隔会话编号）：
+    传入窗口时仅对窗口内、运行中/存活、含未决异步回调或显式指定的会话及其父子家族
+    执行昂贵的逐场观察者槽位检查与序列化，并在 ``X-Frago-Total-Sessions`` 响应头返回
+    本机累计会话总数；不传参数时保持全量返回，兼容时间轴与既有调用方。
     """
-    return await collect_workbench_session_rows()
+    parsed_include_ids = _parse_include_ids(include_ids)
+    rows, total_count = await _collect_workbench_session_rows_coalesced(
+        window_hours=window_hours,
+        include_ids=parsed_include_ids or None,
+    )
+    response.headers["X-Frago-Total-Sessions"] = str(total_count)
+    return rows
 
 
 async def collect_workbench_session_rows(
     *,
     filter_employee_id: str | None = None,
+    window_hours: float | None = None,
+    include_ids: set[str] | frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """复用工作台同源状态机与四级血缘判定，构建会话行；可选按 `employee_id` 过滤以跳过无关卡片开销。"""
+    """复用工作台同源状态机与四级血缘判定，构建会话行；可选按 `employee_id` 或时间窗口裁剪。"""
+    rows, _total = await _collect_workbench_session_rows_coalesced(
+        filter_employee_id=filter_employee_id,
+        window_hours=window_hours,
+        include_ids=frozenset(include_ids) if include_ids else None,
+    )
+    return rows
+
+
+async def _collect_workbench_session_rows_coalesced(
+    *,
+    filter_employee_id: str | None = None,
+    window_hours: float | None = None,
+    include_ids: frozenset[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """合并同一时刻到达的相同参数并发请求（单飞），避免页面刷新重复扫描。"""
+    key = (filter_employee_id, window_hours, include_ids or frozenset())
+    existing = _SESSION_ROWS_INFLIGHT.get(key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+
+    task = asyncio.create_task(
+        _collect_workbench_session_rows_impl(
+            filter_employee_id=filter_employee_id,
+            window_hours=window_hours,
+            include_ids=include_ids,
+        )
+    )
+    _SESSION_ROWS_INFLIGHT[key] = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if _SESSION_ROWS_INFLIGHT.get(key) is task:
+            _SESSION_ROWS_INFLIGHT.pop(key, None)
+
+
+async def _collect_workbench_session_rows_impl(
+    *,
+    filter_employee_id: str | None = None,
+    window_hours: float | None = None,
+    include_ids: frozenset[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """复用工作台同源状态机与四级血缘判定，构建会话行并返回 `(rows, total_count)`。"""
     from frago.agent_driver.tmux_session import tmux_name_for
     from frago.server.services import tmux_sessions_service as tsvc
     from frago.session.service import (
@@ -528,6 +628,7 @@ async def collect_workbench_session_rows(
         for sid in post.active_session_ids
         if sid
     }
+
     def _evaluate_cards() -> tuple[
         dict[str, str],
         dict[str, str | None],
@@ -626,6 +727,7 @@ async def collect_workbench_session_rows(
         caller_last_reply_ms,
         pending_onto_heals,
     ) = await asyncio.to_thread(_evaluate_cards)
+    total_count = len(computed_states)
     if pending_onto_heals and can_write_ontology_store(onto_svc):
         with contextlib.suppress(Exception):
             await asyncio.to_thread(onto_svc.store.batch_reconcile_states, pending_onto_heals)
@@ -649,6 +751,9 @@ async def collect_workbench_session_rows(
         return None
 
     now_ms = int(time.time() * 1000)
+    cutoff_ms = (
+        int(now_ms - window_hours * 3600.0 * 1000.0) if window_hours is not None else None
+    )
 
     def _build_rows() -> list[dict[str, Any]]:
         running_callers, callback_callers = _dispatch_states_by_caller(
@@ -663,6 +768,39 @@ async def collect_workbench_session_rows(
             if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE
             else None
         )
+
+        keep_sids: set[str] | None = None
+        if cutoff_ms is not None:
+            seed_sids: set[str] = set(include_ids or ())
+            for (
+                card,
+                _name,
+                _alive,
+                status,
+                is_alive,
+                _lifecycle_state,
+                _tool_aborted,
+                _abort_reason,
+            ) in computed_states:
+                sid = card.session_id
+                if (
+                    sid in seed_sids
+                    or status == "running"
+                    or is_alive
+                    or sid in effective_running_parents
+                    or sid in callback_callers
+                    or sid in callback_inbox_map
+                ):
+                    seed_sids.add(sid)
+                    continue
+                reply_ts = getattr(card, "last_reply_at", None)
+                if isinstance(reply_ts, int | float) and reply_ts >= cutoff_ms:
+                    seed_sids.add(sid)
+                    continue
+                if reply_ts is None and (getattr(card, "created_at", 0) or 0) >= cutoff_ms:
+                    seed_sids.add(sid)
+            keep_sids = _expand_window_family_sids(seed_sids, parent_by_sid)
+
         built: list[dict[str, Any]] = []
         for (
             card,
@@ -674,6 +812,8 @@ async def collect_workbench_session_rows(
             tool_aborted,
             abort_reason,
         ) in computed_states:
+            if keep_sids is not None and card.session_id not in keep_sids:
+                continue
             employee_id = _resolve_employee_id(card)
             if filter_employee_id is not None and employee_id != filter_employee_id:
                 continue
@@ -784,7 +924,7 @@ async def collect_workbench_session_rows(
         # 就够）。清单本来就每 15 秒取一次、手上正好有 tmux 此刻的样子，顺带收一道。
         still_alive = {row["session_id"] for row in rows if row["alive"]}
         await asyncio.to_thread(_keep_watching_only, still_alive)
-    return rows
+    return rows, total_count
 
 
 @router.get("/workbench/agents")

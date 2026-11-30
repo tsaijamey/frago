@@ -212,7 +212,7 @@ export default function SessionWorkbenchPage() {
     () => new Set([...rawToday.picked, ...promotedTodayIds]),
     [rawToday.picked, promotedTodayIds]
   );
-  const sessions = useWorkbenchSessions(isForYou, rawPickedToday);
+  const sessions = useWorkbenchSessions(isForYou, rawPickedToday, { selectedId });
   const pickedToday = useMemo(
     () => expandSessionGroupIds(sessions.sessions, rawToday.picked),
     [sessions.sessions, rawToday.picked]
@@ -239,6 +239,12 @@ export default function SessionWorkbenchPage() {
   const views = useSessionViews();
   const pins = useSessionPins();
   const [timelineOpen, setTimelineOpen] = useState(false);
+  // 首屏只拉轻量 24h 窗口；用户真正打开时间轴时再按需加载全量历史。
+  useEffect(() => {
+    if (timelineOpen && !sessions.hasFullHistory && !sessions.loadingHistory) {
+      void sessions.loadFullHistory?.();
+    }
+  }, [timelineOpen, sessions.hasFullHistory, sessions.loadingHistory, sessions.loadFullHistory]);
   /** 顶栏点击数字员工头像或岗位芯片时打开自定义头像弹窗。 */
   const [avatarTarget, setAvatarTarget] = useState<EmployeeAvatarTarget | null>(null);
   /** 中栏是否正在展示内联「新建会话」起始页（替代原模态弹窗）。 */
