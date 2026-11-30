@@ -36,6 +36,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from frago.session import opencode_store
+from frago.session.adapters.record_cache import RecordListCache
 from frago.session.unified_record import RecordKind, ToolFamily, UnifiedRecord
 from frago.session.usage_tick import breakdown_from_opencode_tokens, build_tick
 
@@ -43,6 +44,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "OpencodeRecordAdapter",
+    "clear_cache",
     "read_raw",
     "to_unified",
 ]
@@ -795,6 +797,32 @@ def _with_usage_ticks(
     return out
 
 
+_record_cache: RecordListCache[UnifiedRecord] = RecordListCache(name="opencode_records")
+
+
+def clear_cache() -> None:
+    """清空 opencode 会话记录热缓存。"""
+    _record_cache.clear()
+
+
+def _session_fingerprint(session_id: str) -> tuple[str, Any] | None:
+    """取 opencode 单场会话指纹；库不可读或会话不存在时返回 ``None``。
+
+    附带当前数据库路径，避免测试切换 ``FRAGO_OPENCODE_DB`` 且复用同名会话与时间戳时串味。
+    """
+    try:
+        fp = opencode_store.session_fingerprint(session_id)
+    except Exception:
+        return None
+    if fp is None:
+        return None
+    try:
+        db = str(opencode_store.db_path())
+    except Exception:
+        db = ""
+    return (db, fp)
+
+
 def translate_session(session_id: str) -> list[UnifiedRecord]:
     """把整场会话翻成统一记录，按物理序编号，从 0 递增。
 
@@ -804,6 +832,11 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
     一条消息一个片段都没有（本机 4 条，全是被中断或出错的助手消息）照常处理，不当作损坏：
     它的信封里还有报错可渲染。
     """
+    fp = _session_fingerprint(session_id)
+    if fp is not None:
+        cached = _record_cache.get(session_id, fp)
+        if cached is not None:
+            return cached
     envelopes = _read_envelopes(session_id)
     parts_by_message: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in opencode_store.session_parts(session_id):
@@ -854,7 +887,7 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
     model_by_msg = {e.message_id: e.model_id for e in envelopes if e.model_id}
     drafts = _with_usage_ticks(drafts, model_by_msg=model_by_msg)
 
-    return [
+    records = [
         UnifiedRecord(
             id=draft.id,
             session_id=session_id,
@@ -870,6 +903,9 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
         )
         for index, draft in enumerate(drafts)
     ]
+    if fp is not None:
+        _record_cache.put(session_id, fp, records)
+    return records
 
 
 def to_unified(
