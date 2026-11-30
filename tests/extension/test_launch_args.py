@@ -89,7 +89,7 @@ def test_extension_bundle_declares_options_page_and_proxy_permission():
     manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
     assert "proxy" in manifest["permissions"]
     assert manifest.get("options_page") == "options/options.html"
-    assert manifest.get("version") == "0.3.3"
+    assert manifest.get("version") == "0.4.0"
     assert manifest["background"]["service_worker"] == "background/service-worker-v14.js"
 
     options_html = (bundle / "options" / "options.html").read_text(encoding="utf-8")
@@ -142,6 +142,7 @@ def test_service_worker_proxy_address_only_semantics():
             runtime: {{
                 id: "test-id",
                 connectNative: () => ({{ onMessage: noopEvent, onDisconnect: noopEvent }}),
+                onConnect: noopEvent,
                 onMessage: noopEvent,
                 onStartup: noopEvent,
                 onInstalled: noopEvent,

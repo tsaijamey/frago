@@ -545,12 +545,12 @@ def test_windows_detached_subprocess_kwargs(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001, raising=False)
     monkeypatch.setattr(subprocess, "SW_HIDE", 0, raising=False)
 
-    # Default (hide_window=True): background daemon hides console window.
+    # Default (hide_window=True): background daemon hides console window without DETACHED_PROCESS.
     kw_hidden = tr.detached_subprocess_kwargs()
     assert "start_new_session" not in kw_hidden
     assert "creationflags" in kw_hidden
-    assert kw_hidden["creationflags"] & 0x08000000  # CREATE_NO_WINDOW
-    assert kw_hidden["creationflags"] & 0x00000008  # DETACHED_PROCESS
+    assert kw_hidden["creationflags"] == (0x08000000 | 0x00000200)  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    assert not (kw_hidden["creationflags"] & 0x00000008)  # mutually exclusive with DETACHED_PROCESS
     assert "startupinfo" in kw_hidden
     assert kw_hidden["startupinfo"].dwFlags & 0x00000001
     assert kw_hidden["startupinfo"].wShowWindow == 0
@@ -754,3 +754,179 @@ async def test_daemon_tcp_handshake_timeout_closes_stalled_peer(
         handle.server.close()
         await handle.server.wait_closed()
         handle.close_cleanup()
+
+
+# ─────────────── 7. Batch 1: Win32 flags handoff, lockfile probe, OS PID resolution ───────────────
+
+
+def test_hand_app_window_to_running_passes_gui_creationflags_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """_hand_app_window_to_running passes detached_subprocess_kwargs(hide_window=False) on Windows."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(lc, "_daemon_alive", lambda: True)
+    monkeypatch.setattr(lc, "_read_profile_lock_pid", lambda _p: 4242)
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return types.SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(lc.subprocess, "run", _fake_run)
+    profile = tmp_path / "profile"
+    profile.mkdir()
+
+    res = lc._hand_app_window_to_running(
+        r"C:\cft\chrome.exe", "cft", profile, tmp_path / "bundle", "http://127.0.0.1:8093"
+    )
+    assert res.handed_to_running is True
+    assert res.browser_pid == 4242
+    kw = captured["kwargs"]
+    assert isinstance(kw, dict)
+    assert kw["creationflags"] == (0x00000008 | 0x00000200)
+    assert not (kw["creationflags"] & 0x08000000)
+    assert "startupinfo" not in kw
+
+
+def test_find_profile_browser_pids_matches_windows_user_data_dir_and_filters_subprocesses(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Windows OS process table resolution normalizes case/slashes and skips --type=/crashpad."""
+    import psutil
+
+    monkeypatch.setattr(tr.sys, "platform", "win32")
+
+    target_profile = Path(r"C:\Users\Alice\.frago\profiles\cft\extension")
+    fake_procs = [
+        # Main browser with mixed case and forward slashes + trailing slash
+        types.SimpleNamespace(info={
+            "pid": 2001,
+            "cmdline": [
+                r"C:\cft\chrome.exe",
+                r"--user-data-dir=c:/users/alice/.frago/profiles/cft/extension/",
+                "--load-extension=C:\\ext",
+            ],
+        }),
+        # Renderer subprocess (must be excluded)
+        types.SimpleNamespace(info={
+            "pid": 2002,
+            "cmdline": [
+                r"C:\cft\chrome.exe",
+                "--type=renderer",
+                r"--user-data-dir=C:\Users\Alice\.frago\profiles\cft\extension",
+            ],
+        }),
+        # GPU subprocess with separate --type flag (must be excluded)
+        types.SimpleNamespace(info={
+            "pid": 2003,
+            "cmdline": [
+                r"C:\cft\chrome.exe",
+                "--type",
+                "gpu-process",
+                "--user-data-dir",
+                r"C:\Users\Alice\.frago\profiles\cft\extension",
+            ],
+        }),
+        # Crashpad handler (must be excluded)
+        types.SimpleNamespace(info={
+            "pid": 2004,
+            "cmdline": [
+                r"C:\cft\chrome_crashpad_handler.exe",
+                r"--user-data-dir=C:\Users\Alice\.frago\profiles\cft\extension",
+            ],
+        }),
+        # Different profile (must be excluded)
+        types.SimpleNamespace(info={
+            "pid": 2005,
+            "cmdline": [
+                r"C:\cft\chrome.exe",
+                r"--user-data-dir=C:\Users\Alice\.frago\profiles\cft\9222",
+            ],
+        }),
+    ]
+
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(fake_procs))
+    pids = tr.find_profile_browser_pids(target_profile)
+    assert pids == [2001]
+    assert tr.read_profile_lock_pid(target_profile) == 2001
+
+
+def test_windows_lockfile_probe_and_no_browser_pid_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Windows lockfile probe uses OS exclusive lock check and never touches browser.pid."""
+    import ctypes
+
+    monkeypatch.setattr(tr.sys, "platform", "win32")
+    monkeypatch.delattr(ctypes, "WinDLL", raising=False)
+    monkeypatch.delattr(ctypes, "windll", raising=False)
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    lockfile = profile / "lockfile"
+
+    # Absent lockfile -> False
+    assert tr._probe_windows_lockfile(lockfile) is False
+
+    # Present lockfile held by Chromium -> msvcrt.locking raises PermissionError -> True
+    lockfile.write_bytes(b"")
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=2,
+        LK_UNLCK=0,
+        locking=lambda _fd, _mode, _n: (_ for _ in ()).throw(PermissionError("locked")),
+    )
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    assert tr._probe_windows_lockfile(lockfile) is True
+    assert lockfile.exists()  # never deletes held lockfile
+
+    # Unlocked/stale lockfile -> locking succeeds and unlocks -> False
+    calls: list[int] = []
+
+    def _unlockable(_fd: int, mode: int, _n: int) -> None:
+        calls.append(mode)
+
+    fake_msvcrt_free = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=_unlockable)
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt_free)
+    assert tr._probe_windows_lockfile(lockfile) is False
+    assert calls == [2, 0]
+    assert not (profile / "browser.pid").exists()
+
+
+def test_lifecycle_profile_locked_and_stop_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """lifecycle._profile_locked and stop_extension_bridge resolve Windows lockfile + OS PID."""
+    monkeypatch.setattr(tr.sys, "platform", "win32")
+    monkeypatch.setattr(lc.sys, "platform", "win32")
+
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    lockfile = profile / "lockfile"
+    lockfile.write_bytes(b"")
+
+    monkeypatch.setattr(tr, "_probe_windows_lockfile", lambda p: p == lockfile)
+    monkeypatch.setattr(lc, "_probe_windows_lockfile", lambda p: p == lockfile)
+    monkeypatch.setattr(tr, "find_profile_browser_pids", lambda _p: [7788])
+    monkeypatch.setattr(lc, "_find_daemon_pid", lambda: None)
+    monkeypatch.setattr(lc, "cleanup_bridge_endpoint", lambda _s: False)
+
+    assert lc._profile_locked(profile) is True
+    assert lc._read_profile_lock_pid(profile) == 7788
+
+    killed: list[int] = []
+
+    def _fake_kill(pid: int, timeout: float = 10.0):
+        killed.append(pid)
+        return (True, False)
+
+    monkeypatch.setattr(lc, "_kill_with_grace", _fake_kill)
+    res = lc.stop_extension_bridge(profile_dir=profile)
+    assert res.browser_pid == 7788
+    assert res.browser_stopped is True
+    assert killed == [7788]
+    # Never created a browser.pid sidecar and did not unlink lockfile while _probe_windows_lockfile is True.
+    assert not (profile / "browser.pid").exists()
+    assert lockfile.exists()

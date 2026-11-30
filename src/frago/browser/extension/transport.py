@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import io
 import json
+import ntpath
 import os
 import secrets
 import shlex
@@ -508,10 +510,12 @@ def detached_subprocess_kwargs(*, hide_window: bool = True) -> dict[str, Any]:
 
     Args:
         hide_window: When ``True`` (default, for headless background daemons),
-            suppresses any console window on Windows. When ``False`` (for
-            headful GUI browsers like Chrome/CfT), detaches the process group
-            without passing ``CREATE_NO_WINDOW`` or ``SW_HIDE`` so the browser
-            window displays normally.
+            suppresses any console window on Windows using
+            ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`` (never combining
+            ``CREATE_NO_WINDOW`` with the mutually exclusive ``DETACHED_PROCESS``
+            flag). When ``False`` (for headful GUI browsers like Chrome/CfT),
+            detaches the process group without passing ``CREATE_NO_WINDOW`` or
+            ``SW_HIDE`` so the browser window displays normally.
     """
     if sys.platform == "win32":
         DETACHED_PROCESS = 0x00000008
@@ -526,5 +530,251 @@ def detached_subprocess_kwargs(*, hide_window: bool = True) -> dict[str, Any]:
             return kwargs
         # Fallback when sys.platform is monkeypatched to win32 during tests on POSIX.
         CREATE_NO_WINDOW = 0x08000000
-        return {"creationflags": CREATE_NO_WINDOW | DETACHED_PROCESS}
+        return {"creationflags": CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP}
     return {"start_new_session": True}
+
+
+def _normalize_profile_path(raw: str | Path, *, windows: bool | None = None) -> str:
+    """Normalize a browser ``--user-data-dir`` path for cross-platform matching."""
+    is_win = (sys.platform == "win32") if windows is None else windows
+    s = os.path.expanduser(str(raw).strip())
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1].strip()
+    if is_win:
+        s = s.replace("/", "\\")
+        if s.startswith("\\\\?\\UNC\\"):
+            s = "\\\\" + s[8:]
+        elif s.startswith("\\\\?\\"):
+            s = s[4:]
+        return ntpath.normcase(ntpath.normpath(s))
+    return os.path.normpath(os.path.realpath(s))
+
+
+def _extract_user_data_dir(
+    cmdline: list[str] | tuple[str, ...] | str,
+    *,
+    windows: bool = False,
+) -> str | None:
+    """Extract ``--user-data-dir`` value from a process command line."""
+    if isinstance(cmdline, str):
+        try:
+            args = shlex.split(cmdline, posix=not windows)
+        except ValueError:
+            args = cmdline.split()
+    else:
+        args = list(cmdline)
+
+    for idx, arg in enumerate(args):
+        if arg.startswith("--user-data-dir="):
+            return arg.split("=", 1)[1]
+        if arg == "--user-data-dir" and idx + 1 < len(args):
+            return args[idx + 1]
+    return None
+
+
+def _is_chromium_subprocess(cmdline: list[str] | tuple[str, ...]) -> bool:
+    """Return True for Chromium helper/child processes (``--type=...``, crashpad)."""
+    if not cmdline:
+        return True
+    exe_name = Path(cmdline[0].replace("\\", "/")).name.lower()
+    if "crashpad" in exe_name:
+        return True
+    return any(a == "--type" or a.startswith("--type=") for a in cmdline)
+
+
+def find_profile_browser_pids(profile_dir: Path) -> list[int]:
+    """Return PIDs of live main browser processes using ``profile_dir``.
+
+    Inspects OS process command lines via ``psutil`` (no ``browser.pid`` sidecar),
+    matches ``--user-data-dir`` with platform-aware path normalization, and filters
+    out Chromium child processes (``--type=...`` and crashpad handlers).
+    """
+    try:
+        import psutil
+    except ImportError:
+        return []
+
+    is_win = sys.platform == "win32"
+    target = _normalize_profile_path(profile_dir, windows=is_win)
+    self_pid = os.getpid()
+    pids: list[int] = []
+
+    try:
+        proc_iter = psutil.process_iter(["pid", "cmdline"])
+    except Exception:
+        return []
+
+    for proc in proc_iter:
+        try:
+            info = getattr(proc, "info", None)
+            if isinstance(info, dict):
+                pid = info.get("pid")
+                cmdline = info.get("cmdline")
+            else:
+                pid = getattr(proc, "pid", None)
+                cmdline = proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+        if not pid or pid <= 0 or pid == self_pid or not cmdline:
+            continue
+        args = list(cmdline) if not isinstance(cmdline, str) else shlex.split(cmdline, posix=not is_win)
+        if _is_chromium_subprocess(args):
+            continue
+        udd = _extract_user_data_dir(args, windows=is_win)
+        if not udd:
+            continue
+        if _normalize_profile_path(udd, windows=is_win) == target:
+            pids.append(int(pid))
+
+    return pids
+
+
+def _probe_windows_lockfile(lockfile: Path) -> bool:
+    """Probe whether Chromium's Windows ``<profile>/lockfile`` is held by a live process.
+
+    Chromium opens ``<profile>/lockfile`` via Win32 ``CreateFileW`` with
+    ``dwShareMode=0`` and ``FILE_FLAG_DELETE_ON_CLOSE``. Using ``OPEN_EXISTING``
+    with exclusive share mode (``0``) tests the OS kernel lock without creating
+    residue or deleting a real lockfile.
+    """
+    if not lockfile.exists():
+        return False
+
+    import ctypes
+
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    windll = getattr(ctypes, "windll", None)
+    if win_dll_cls is not None or windll is not None:
+        GENERIC_READ = 0x80000000
+        GENERIC_WRITE = 0x40000000
+        OPEN_EXISTING = 3
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        ERROR_ACCESS_DENIED = 5
+        ERROR_SHARING_VIOLATION = 32
+        ERROR_LOCK_VIOLATION = 33
+
+        if win_dll_cls is not None:
+            kernel32 = win_dll_cls("kernel32", use_last_error=True)
+            get_err = ctypes.get_last_error  # type: ignore[attr-defined]
+        else:
+            kernel32 = windll.kernel32
+            get_err = kernel32.GetLastError
+
+        kernel32.CreateFileW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        ]
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        handle = kernel32.CreateFileW(
+            str(lockfile),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        invalid_handle = ctypes.c_void_p(-1).value
+        if handle is None or handle == 0 or handle == -1 or handle == invalid_handle:
+            err = int(get_err())
+            return err in (ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION)
+        try:
+            return False
+        finally:
+            with contextlib.suppress(Exception):
+                kernel32.CloseHandle(handle)
+
+    # POSIX test fallback when sys.platform is monkeypatched to "win32" and
+    # a test injects a mock ``msvcrt`` module.
+    msvcrt = sys.modules.get("msvcrt")
+    if msvcrt is None:
+        try:
+            import msvcrt as _msvcrt  # type: ignore[import-not-found]
+
+            msvcrt = _msvcrt
+        except ImportError:
+            return False
+
+    fd: int | None = None
+    try:
+        fd = os.open(str(lockfile), os.O_RDWR)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        with contextlib.suppress(OSError):
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return False
+    except FileNotFoundError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EBUSY):
+            return True
+        return getattr(exc, "winerror", None) in (5, 32, 33)
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_posix_singleton_lock_pid(profile_dir: Path) -> int | None:
+    """Extract PID from POSIX ``SingletonLock`` symlink ``<hostname>-<pid>``."""
+    lock = profile_dir / "SingletonLock"
+    if not lock.is_symlink() and not lock.exists():
+        return None
+    try:
+        target = os.readlink(lock) if lock.is_symlink() else lock.resolve(strict=False).name
+        target_name = Path(target).name
+        if "-" not in target_name:
+            return None
+        host_part, pid_str = target_name.rsplit("-", 1)
+        if not host_part:
+            return None
+        pid = int(pid_str)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def read_profile_lock_pid(profile_dir: Path) -> int | None:
+    """Return PID of the main browser process holding ``profile_dir``, or None."""
+    if sys.platform == "win32":
+        pids = find_profile_browser_pids(profile_dir)
+        return pids[0] if pids else None
+    return _read_posix_singleton_lock_pid(profile_dir)
+
+
+def probe_profile_lock(profile_dir: Path) -> tuple[bool, int | None]:
+    """Cross-platform profile lock check returning ``(is_locked, owner_pid)``.
+
+    POSIX: checks ``SingletonLock`` symlink + ``is_pid_alive(pid)``.
+    Windows: probes OS kernel exclusive lock on ``<profile>/lockfile`` and
+    resolves the main browser process PID from OS command lines
+    (``--user-data-dir``), without creating any ``browser.pid`` sidecar.
+    """
+    if sys.platform == "win32":
+        lockfile_locked = _probe_windows_lockfile(profile_dir / "lockfile")
+        pids = find_profile_browser_pids(profile_dir)
+        pid = pids[0] if pids else None
+        return (lockfile_locked or pid is not None, pid)
+
+    lock = profile_dir / "SingletonLock"
+    if not lock.exists() and not lock.is_symlink():
+        return (False, None)
+    pid = _read_posix_singleton_lock_pid(profile_dir)
+    if pid is None:
+        return (True, None)
+    return (is_pid_alive(pid), pid)
+
+
+def is_profile_locked(profile_dir: Path) -> bool:
+    """Return True when a live browser instance currently holds ``profile_dir``."""
+    locked, _pid = probe_profile_lock(profile_dir)
+    return locked

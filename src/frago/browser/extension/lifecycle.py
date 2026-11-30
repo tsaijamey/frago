@@ -32,13 +32,16 @@ from .native_host import (
     install_manifest,
 )
 from .transport import (
+    _probe_windows_lockfile,
     cleanup_bridge_endpoint,
     detached_subprocess_kwargs,
     ensure_native_host_launcher,
     is_pid_alive,
+    is_profile_locked,
     native_host_launcher_path,
     probe_bridge_endpoint,
     read_endpoint_pid,
+    read_profile_lock_pid,
 )
 
 
@@ -138,20 +141,13 @@ def _ensure_native_host_launcher() -> Path:
 
 
 def _read_profile_lock_pid(profile_dir: Path) -> int | None:
-    """Return PID of the browser holding this profile, or None.
+    """Return PID of the main browser process holding ``profile_dir``, or None.
 
-    Chromium writes ``SingletonLock`` as a symlink whose target name is
-    ``<hostname>-<pid>``. We don't verify host (assume single-host) and
-    just extract the pid.
+    POSIX reads ``SingletonLock`` symlink (``<hostname>-<pid>``); Windows queries
+    live OS process command lines matching ``--user-data-dir=<profile_dir>``
+    without relying on any ``browser.pid`` sidecar file.
     """
-    lock = profile_dir / "SingletonLock"
-    if not lock.is_symlink() and not lock.exists():
-        return None
-    try:
-        target_name = lock.resolve(strict=False).name
-        return int(target_name.rsplit("-", 1)[-1])
-    except (OSError, ValueError):
-        return None
+    return read_profile_lock_pid(profile_dir)
 
 
 def _find_daemon_pid() -> int | None:
@@ -238,19 +234,12 @@ def _kill_with_grace(pid: int, timeout: float = 10.0) -> tuple[bool, bool]:
 def _profile_locked(profile_dir: Path) -> bool:
     """Detect if a Chrome instance currently holds this profile.
 
-    Three states:
-      - no lock file → not locked
-      - lock pid is alive → locked (we mustn't race)
-      - lock pid is dead (stale lock) → not locked (Chrome itself
-        overwrites stale locks on next start; we mirror that semantics)
+    Delegates to :func:`transport.is_profile_locked`:
+      - POSIX: ``SingletonLock`` symlink + PID liveness check.
+      - Windows: OS kernel exclusive lock probe on ``<profile>/lockfile``
+        plus live main-process ``--user-data-dir`` verification.
     """
-    lock = profile_dir / "SingletonLock"
-    if not lock.exists() and not lock.is_symlink():
-        return False
-    pid = _read_profile_lock_pid(profile_dir)
-    if pid is None:
-        return True  # lock present but unparseable — defensive
-    return is_pid_alive(pid)
+    return is_profile_locked(profile_dir)
 
 
 def _read_bundle_permissions(bundle_dir: Path | None) -> list[str] | None:
@@ -508,6 +497,7 @@ def _hand_app_window_to_running(
             [binary, f"--user-data-dir={profile}", f"--app={app_url}"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, timeout=HANDOFF_TIMEOUT, check=False,
+            **detached_subprocess_kwargs(hide_window=False),
         )
     except subprocess.TimeoutExpired as e:
         raise RuntimeError(
@@ -931,6 +921,11 @@ def stop_extension_bridge(
                     f.unlink()
             except OSError:
                 pass
+        if sys.platform == "win32":
+            lockfile = profile / "lockfile"
+            if lockfile.exists() and not _probe_windows_lockfile(lockfile):
+                with contextlib.suppress(OSError):
+                    lockfile.unlink()
 
     # 2. Daemon
     daemon_pid = _find_daemon_pid()
