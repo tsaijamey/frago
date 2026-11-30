@@ -659,6 +659,32 @@ CALLBACK_DELIVERY_STATES: tuple[str, ...] = ("queued", "delivering", "delivered"
 CALLBACK_DELIVERY_CHANNELS: tuple[str, ...] = ("idle_batch", "hook_piggyback")
 CALLBACK_INBOX_PENDING_STATES: frozenset[str] = frozenset({"queued", "delivering"})
 CALLBACK_DELIVERY_FAILURE_KINDS: frozenset[str] = frozenset({"transient", "permanent"})
+CALLBACK_WAIT_DISPOSITIONS: tuple[str, ...] = (
+    "eligible",
+    "blocked_by_card",
+    "human_queue_pending",
+    "session_busy",
+    "not_stopped",
+    "caller_unreachable",
+)
+CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS: frozenset[str] = frozenset(
+    {
+        "eligible",
+        "blocked_by_card",
+        "human_queue_pending",
+        "session_busy",
+        "not_stopped",
+    }
+)
+CALLBACK_ORPHAN_REAP_REASONS: frozenset[str] = frozenset(
+    {"orphan_watcher_dead", "orphan_caller_unreachable"}
+)
+CALLBACK_ORPHAN_REAP_TRIGGERS: frozenset[str] = frozenset(
+    {"startup_reconcile", "periodic_reconcile", "manual"}
+)
+CALLBACK_ORPHAN_RUNNING_GRACE_S: float = 300.0
+CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S: float = 1800.0
+CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS: int = 2
 CALLBACK_DELIVERY_TRANSITIONS: Mapping[str, frozenset[str]] = {
     "queued": frozenset({"delivering", "failed"}),
     "delivering": frozenset({"delivered", "queued", "failed"}),
@@ -722,6 +748,14 @@ class CallbackDeliveryProjection:
     delivery_channel: str | None = None
     delivery_failure_kind: str | None = None
     next_retry_at: str | None = None
+    wait_disposition: str | None = None
+    wait_disposition_state: QualityState | None = None
+    first_eligible_at: str | None = None
+    failure_kind: str | None = None
+    reaped_at: str | None = None
+    reap_reason: str | None = None
+    reap_trigger: str | None = None
+    prior_wait_disposition: str | None = None
 
 
 def project_callback_delivery_dict(
@@ -813,8 +847,64 @@ def project_callback_delivery_dict(
         delivery_channel = ch
     raw_failure_kind = raw_job.get("delivery_failure_kind")
     delivery_failure_kind = str(raw_failure_kind).strip().lower() if raw_failure_kind else None
+    raw_job_failure_kind = raw_job.get("failure_kind")
+    failure_kind = (
+        str(raw_job_failure_kind).strip().lower()
+        if raw_job_failure_kind is not None and str(raw_job_failure_kind).strip()
+        else delivery_failure_kind
+    )
+    if failure_kind and failure_kind not in CALLBACK_DELIVERY_FAILURE_KINDS:
+        raise ProjectionValidationError(
+            f"Unknown callback failure_kind '{failure_kind}'. Allowed: {sorted(CALLBACK_DELIVERY_FAILURE_KINDS)}."
+        )
     raw_next_retry = raw_job.get("next_retry_at")
     next_retry_at = str(raw_next_retry).strip() if raw_next_retry else None
+
+    raw_wait_disp = raw_job.get("wait_disposition")
+    wait_disposition: str | None = None
+    wait_disposition_state: QualityState | None = None
+    if raw_wait_disp is not None and str(raw_wait_disp).strip():
+        wd = str(raw_wait_disp).strip().lower()
+        if wd not in CALLBACK_WAIT_DISPOSITIONS:
+            raise ProjectionValidationError(
+                f"Unknown callback wait_disposition '{wd}'. Allowed: {list(CALLBACK_WAIT_DISPOSITIONS)}."
+            )
+        wait_disposition = wd
+        ws = registry.create(
+            "CallbackWaitDisposition",
+            bearer_id=process.ontological_id(),
+            context_id=f"caller:{caller}",
+            value=wd,
+        )
+        assert isinstance(ws, QualityState)
+        g.link(process, "exhibits_state", ws, replace_functional=True)
+        wait_disposition_state = ws
+
+    raw_prior_wd = raw_job.get("prior_wait_disposition")
+    prior_wait_disposition: str | None = None
+    if raw_prior_wd is not None and str(raw_prior_wd).strip():
+        pwd = str(raw_prior_wd).strip().lower()
+        if pwd not in CALLBACK_WAIT_DISPOSITIONS:
+            raise ProjectionValidationError(
+                f"Unknown callback prior_wait_disposition '{pwd}'. Allowed: {list(CALLBACK_WAIT_DISPOSITIONS)}."
+            )
+        prior_wait_disposition = pwd
+
+    raw_first_eligible = raw_job.get("first_eligible_at")
+    first_eligible_at = str(raw_first_eligible).strip() if raw_first_eligible else None
+    raw_reaped_at = raw_job.get("reaped_at")
+    reaped_at = str(raw_reaped_at).strip() if raw_reaped_at else None
+    raw_reap_reason = raw_job.get("reap_reason")
+    reap_reason: str | None = None
+    if raw_reap_reason is not None and str(raw_reap_reason).strip():
+        rr = str(raw_reap_reason).strip()
+        if rr not in CALLBACK_ORPHAN_REAP_REASONS:
+            raise ProjectionValidationError(
+                f"Unknown callback reap_reason '{rr}'. Allowed: {sorted(CALLBACK_ORPHAN_REAP_REASONS)}."
+            )
+        reap_reason = rr
+    raw_reap_trigger = raw_job.get("reap_trigger")
+    reap_trigger = str(raw_reap_trigger).strip() if raw_reap_trigger else None
 
     return CallbackDeliveryProjection(
         job_id=job_id,
@@ -827,6 +917,14 @@ def project_callback_delivery_dict(
         delivery_channel=delivery_channel,
         delivery_failure_kind=delivery_failure_kind,
         next_retry_at=next_retry_at,
+        wait_disposition=wait_disposition,
+        wait_disposition_state=wait_disposition_state,
+        first_eligible_at=first_eligible_at,
+        failure_kind=failure_kind,
+        reaped_at=reaped_at,
+        reap_reason=reap_reason,
+        reap_trigger=reap_trigger,
+        prior_wait_disposition=prior_wait_disposition,
     )
 
 

@@ -281,11 +281,18 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
 
     workbench_queue.mark_server_process(True)
-    # 启动时先做一次可恢复回调对账，把因服务重启/瞬态导入失败滞留的回传单放回队列
+    # 启动时先做一次可恢复回调对账与全量回调/孤儿对账，自愈索引并清理死孤儿
     try:
-        from frago.session.async_dispatch import reconcile_recoverable_callback_deliveries
+        from frago.session.async_dispatch import (
+            reconcile_callback_ledger_and_orphans,
+            reconcile_recoverable_callback_deliveries,
+        )
 
         await asyncio.to_thread(reconcile_recoverable_callback_deliveries)
+        await asyncio.to_thread(
+            reconcile_callback_ledger_and_orphans,
+            trigger="startup_reconcile",
+        )
     except Exception:
         logger.debug("Initial recoverable callback reconciliation failed", exc_info=True)
     queue_patrol = WorkbenchQueuePatrolService.get_instance()

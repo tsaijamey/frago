@@ -81,7 +81,6 @@ _OBSERVER_DECISION_CACHE: dict[str, tuple[tuple[int, int], tuple[bool, bool]]] =
 _TRAILING_CARD_CACHE: dict[str, tuple[int, bool]] = {}
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
 _DISPATCH_STARTUP_GRACE_MS = 60_000
-_DISPATCH_STALE_DELIVERING_MS = 1_800_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
 
 
@@ -140,6 +139,8 @@ def _callback_inbox_summaries_by_caller() -> dict[str, dict[str, Any]]:
                         "task_summary": j.task_summary,
                         "exit_code": j.exit_code,
                         "delivery_state": (getattr(j, "delivery_state", "queued") or "queued"),
+                        "wait_disposition": getattr(j, "wait_disposition", None),
+                        "first_eligible_at": getattr(j, "first_eligible_at", None),
                         "worker_finished_at": getattr(j, "worker_finished_at", None),
                         "updated_at": j.updated_at,
                     }
@@ -217,17 +218,8 @@ def _dispatch_states_by_caller(
             if not is_cb:
                 continue
 
-            tid = (job.target_session_id or "").strip()
             completed_ms = _iso_to_epoch_ms(getattr(job, "completed_at", None))
             updated_ms = _iso_to_epoch_ms(getattr(job, "updated_at", None))
-            if (
-                st == "delivering"
-                and completed_ms is None
-                and updated_ms is not None
-                and (cur_ms - updated_ms) > _DISPATCH_STALE_DELIVERING_MS
-                and tid not in live_targets
-            ):
-                continue
 
             job_ts_ms = completed_ms or updated_ms
             last_reply = reply_map.get(cid)

@@ -32,8 +32,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -2070,6 +2072,273 @@ def build_claim_callback_inbox_contract(
                     isinstance(ctx.get("result"), (list, tuple))
                     and list(ctx["result"]) == [str(j).strip() for j in ctx.get("job_ids", ())]
                 ),
+            ),
+        ),
+    )
+
+
+def compute_callback_wait_disposition(
+    blocked_reason: str | None,
+    *,
+    caller_reachable: bool = True,
+) -> str:
+    """Normalize runtime blocking reasons into the 6-state `CallbackWaitDisposition` enum."""
+    from frago.ontology.projectors import CALLBACK_WAIT_DISPOSITIONS
+
+    if not caller_reachable:
+        return "caller_unreachable"
+    raw = str(blocked_reason or "").strip().lower()
+    if not raw:
+        return "eligible"
+    if raw == "injecting":
+        return "session_busy"
+    if raw in CALLBACK_WAIT_DISPOSITIONS:
+        return raw
+    if raw == "invalid_session":
+        return "caller_unreachable"
+    return "session_busy"
+
+
+def _parse_utc_epoch_seconds(value: str | None) -> float | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def compute_callback_delivery_metrics(
+    *,
+    worker_finished_at: str | None,
+    first_eligible_at: str | None,
+    delivered_at: str | None,
+    delivery_channel: str | None = None,
+    wait_disposition: str | None = None,
+    prior_wait_disposition: str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Separate `legitimate_wait_s` from `true_dispatch_latency_s` (and `end_to_end_s`).
+
+    - When `first_eligible_at` is recorded:
+      - `legitimate_wait_s = max(0, first_eligible_at - worker_finished_at)`
+      - `true_dispatch_latency_s = max(0, (delivered_at or now) - first_eligible_at)`
+    - When `first_eligible_at` is None and already `delivered_at` (e.g., early `hook_piggyback`):
+      - `legitimate_wait_s = max(0, delivered_at - worker_finished_at)`
+      - `true_dispatch_latency_s = 0.0`
+    - When `first_eligible_at` is None and still in flight:
+      - `legitimate_wait_s = max(0, now - worker_finished_at)`
+      - `true_dispatch_latency_s = None`
+    """
+    wait_bucket = (
+        str(wait_disposition or "").strip().lower()
+        or str(prior_wait_disposition or "").strip().lower()
+        or None
+    )
+    wf_s = _parse_utc_epoch_seconds(worker_finished_at)
+    if wf_s is None:
+        return {
+            "end_to_end_s": None,
+            "legitimate_wait_s": None,
+            "true_dispatch_latency_s": None,
+            "wait_bucket": wait_bucket,
+            "delivery_channel": delivery_channel,
+        }
+
+    now_s = float(now_ts) if now_ts is not None else time.time()
+    deliv_s = _parse_utc_epoch_seconds(delivered_at)
+    elig_s = _parse_utc_epoch_seconds(first_eligible_at)
+
+    ref_end_s = deliv_s if deliv_s is not None else now_s
+    end_to_end_s = max(0.0, ref_end_s - wf_s)
+
+    if elig_s is not None:
+        legitimate_wait_s = max(0.0, elig_s - wf_s)
+        true_dispatch_latency_s: float | None = max(0.0, ref_end_s - elig_s)
+    elif deliv_s is not None:
+        legitimate_wait_s = max(0.0, deliv_s - wf_s)
+        true_dispatch_latency_s = 0.0
+    else:
+        legitimate_wait_s = max(0.0, now_s - wf_s)
+        true_dispatch_latency_s = None
+
+    return {
+        "end_to_end_s": end_to_end_s,
+        "legitimate_wait_s": legitimate_wait_s,
+        "true_dispatch_latency_s": true_dispatch_latency_s,
+        "wait_bucket": wait_bucket,
+        "delivery_channel": delivery_channel,
+    }
+
+
+def build_reap_orphan_dispatch_job_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `reap_orphan_dispatch_job` contract enforcing 5 hard orphan-reap guardrails."""
+    from frago.ontology.projectors import (
+        CALLBACK_DELIVERY_STATES,
+        CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
+        CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
+        CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS,
+        CALLBACK_ORPHAN_REAP_REASONS,
+        CALLBACK_ORPHAN_REAP_TRIGGERS,
+        CALLBACK_ORPHAN_RUNNING_GRACE_S,
+    )
+
+    terminal_job_statuses = frozenset({"completed", "failed", "superseded", "cancelled"})
+
+    def _norm_str(val: Any) -> str:
+        return str(val or "").strip()
+
+    def _norm_lower(val: Any) -> str:
+        return str(val or "").strip().lower()
+
+    def _as_float(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _as_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _not_terminal_or_delivered(args: Mapping[str, Any]) -> bool:
+        p_ds = _norm_lower(args.get("prior_delivery_state"))
+        p_st = _norm_lower(args.get("prior_job_status"))
+        if not p_ds or p_ds not in CALLBACK_DELIVERY_STATES:
+            return False
+        if p_ds == "delivered":
+            return False
+        return bool(p_st and p_st not in terminal_job_statuses)
+
+    def _not_legitimate_wait_disposition(args: Mapping[str, Any]) -> bool:
+        p_wd = _norm_lower(args.get("prior_wait_disposition"))
+        return not (p_wd and p_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS)
+
+    def _type_a_watcher_dead_ok(args: Mapping[str, Any]) -> bool:
+        if _norm_str(args.get("reap_reason")) != "orphan_watcher_dead":
+            return True
+        if _norm_lower(args.get("prior_job_status")) not in {"pending", "running"}:
+            return False
+        if args.get("watcher_alive") is not False:
+            return False
+        if args.get("target_session_alive") is not False:
+            return False
+        grace = _as_float(args.get("grace_s"))
+        upd_s = _as_float(args.get("elapsed_since_update_s"))
+        cre_s = _as_float(args.get("elapsed_since_create_s"))
+        if grace is None or upd_s is None or cre_s is None:
+            return False
+        if grace < CALLBACK_ORPHAN_RUNNING_GRACE_S:
+            return False
+        return upd_s >= grace and cre_s >= grace
+
+    def _type_b_caller_unreachable_ok(args: Mapping[str, Any]) -> bool:
+        if _norm_str(args.get("reap_reason")) != "orphan_caller_unreachable":
+            return True
+        if _norm_lower(args.get("prior_job_status")) != "delivering":
+            return False
+        if _norm_lower(args.get("prior_delivery_state")) != "queued":
+            return False
+        if _norm_lower(args.get("prior_wait_disposition")) != "caller_unreachable":
+            return False
+        if args.get("caller_alive") is not False:
+            return False
+        if args.get("caller_permanently_gone") is not True:
+            return False
+        grace = _as_float(args.get("grace_s"))
+        unreach_s = _as_float(args.get("elapsed_unreachable_s"))
+        scans = _as_int(args.get("consecutive_unreachable_scans"))
+        if grace is None or unreach_s is None or scans is None:
+            return False
+        if grace < CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S:
+            return False
+        return unreach_s >= grace and scans >= CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS
+
+    def _postcondition_audit_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        required_keys = (
+            "reaped_at",
+            "reap_reason",
+            "reap_trigger",
+            "prior_job_status",
+            "prior_delivery_state",
+            "prior_wait_disposition",
+            "elapsed_since_update_s",
+            "grace_s",
+            "failure_kind",
+        )
+        if any(k not in res for k in required_keys):
+            return False
+        return (
+            res.get("status") == "failed"
+            and res.get("delivery_state") == "failed"
+            and res.get("failure_kind") == "permanent"
+            and bool(str(res.get("reaped_at") or "").strip())
+            and res.get("reap_reason") == ctx.get("reap_reason")
+            and res.get("reap_trigger") == ctx.get("reap_trigger")
+        )
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "reap_orphan_dispatch_job",
+        preconditions=(
+            ConditionCheck(
+                description="job_id MUST be a non-empty string.",
+                predicate=lambda args: bool(_norm_str(args.get("job_id"))),
+            ),
+            ConditionCheck(
+                description="reap_reason MUST be one of {'orphan_watcher_dead', 'orphan_caller_unreachable'}.",
+                predicate=lambda args: _norm_str(args.get("reap_reason")) in CALLBACK_ORPHAN_REAP_REASONS,
+            ),
+            ConditionCheck(
+                description="reap_trigger MUST be a valid trigger string.",
+                predicate=lambda args: _norm_str(args.get("reap_trigger")) in CALLBACK_ORPHAN_REAP_TRIGGERS,
+            ),
+            ConditionCheck(
+                description="prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be terminal.",
+                predicate=_not_terminal_or_delivered,
+            ),
+            ConditionCheck(
+                description="prior_wait_disposition MUST NOT be any legitimate waiting state (blocked_by_card, human_queue_pending, session_busy, not_stopped, eligible).",
+                predicate=_not_legitimate_wait_disposition,
+            ),
+            ConditionCheck(
+                description="Type A (orphan_watcher_dead) requires pending/running, watcher_alive=False, target_session_alive=False, and elapsed update/create >= grace_s >= 300.",
+                predicate=_type_a_watcher_dead_ok,
+            ),
+            ConditionCheck(
+                description="Type B (orphan_caller_unreachable) requires delivering+queued, wait_disposition='caller_unreachable', caller_alive=False, caller_permanently_gone=True, elapsed_unreachable_s >= grace_s >= 1800, and consecutive_unreachable_scans >= 2.",
+                predicate=_type_b_caller_unreachable_ok,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Once delivered, a CallbackDeliveryProcess NEVER transitions out and is NEVER overwritten by orphan reaping.",
+                predicate=lambda args: _norm_lower(args.get("prior_delivery_state")) != "delivered",
+            ),
+            ConditionCheck(
+                description="A callback in blocked_by_card or any legitimate waiting disposition is NEVER reaped.",
+                predicate=_not_legitimate_wait_disposition,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Reaped job transitions to failed/failed with failure_kind='permanent' and all 9 audit fields persisted.",
+                predicate=_postcondition_audit_ok,
             ),
         ),
     )
