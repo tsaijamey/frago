@@ -42,7 +42,7 @@ from frago.agent_driver.driver import (
     PaneMatcher,
     register_driver,
 )
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.compat import find_agent_cli
 from frago.session import opencode_store
 
@@ -401,7 +401,17 @@ def _prompt_stuck_in_box(session: TmuxAgentSession, tail: str) -> bool:
     )
 
 
+def _clear_input(session: TmuxAgentSession) -> bool:
+    """发送 Ctrl-U 清空 opencode 输入框中的滞留草稿，避免残留文本污染下一轮。"""
+    session.send_keys("C-u")
+    with contextlib.suppress(Exception):
+        return _input_box_text(session.capture_pane()) == ""
+    return False
+
+
 def _submit(session: TmuxAgentSession, prompt: str) -> None:
+    bound_sid = _bound_session_id(session)
+    had_baseline = bool(bound_sid and opencode_store.latest_turn(bound_sid) is not None)
     # 认领的起算点 MUST 锚在提交动作之前：会话行是提交那一刻才建的，锚晚了会错过它。
     # 与起算点一起记下这份提示词的尾段——它是**唯一的认人依据**（会话行上没有任何
     # 东西能把"这一条就是我"连起来，见 opencode_store.claim_session）。存进
@@ -433,12 +443,33 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     # 认不到什么也不做——整轮里每次完成探针都会再试，会话行几十秒后才出现也罩得住。
     _claim_once(session)
     if not landed:
-        # 全部重试之后提示词仍卡在框里：不抛不卡，交给完成轮询的超时兜底。这条日志是
-        # 事后排查"整段提示词滞留输入框"的唯一线索，NEVER 静默走掉。
+        attempts = 1 + _ENTER_RETRIES
+        if had_baseline:
+            tail_pane = ""
+            with contextlib.suppress(Exception):
+                tail_pane = session.capture_pane()[-400:]
+            with contextlib.suppress(Exception):
+                _clear_input(session)
+            logger.warning(
+                "opencode submit unconfirmed after %d enters with baseline; "
+                "cleared input box and aborting (session=%s, bound=%s)",
+                attempts,
+                session.session_id,
+                bound_sid,
+            )
+            raise TmuxSendError(
+                session.session_id,
+                f"opencode 消息投喂未落地：已尝试 {attempts} 次回车，提示词仍滞留输入框"
+                f"（session={bound_sid}），已清理输入框",
+                tmux_name=getattr(session, "tmux_name", ""),
+                attempts=attempts,
+                tail=tail_pane,
+            )
+        # 冷启动无基线且仍滞留时保持宽容路径，交给完成轮询的超时兜底。
         logger.debug(
             "opencode submit unconfirmed after %d enters; falling through to "
             "completion polling (session=%s)",
-            1 + _ENTER_RETRIES,
+            attempts,
             session.session_id,
         )
 
@@ -997,6 +1028,7 @@ register_driver(
         accepts_session_id=False,
         ready_signal=_READY,
         submit=_submit,
+        clear_input=_clear_input,
         done_signal=_DONE,
         extract=_extract,
         needs_input_signal=_NEEDS_INPUT,

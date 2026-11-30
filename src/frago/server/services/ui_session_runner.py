@@ -285,6 +285,13 @@ class UiSessionRunner:
         """驱逐该会话（kill tmux）。返回是否命中。"""
         return self._pool.evict(session_id)
 
+    def detach(self, session_id: str) -> bool:
+        """从热池摘除该会话句柄但不 kill tmux（选项 A 保全卡死现场用）。"""
+        detach_fn = getattr(self._pool, "detach", None)
+        if callable(detach_fn):
+            return detach_fn(session_id) is not None
+        return False
+
     def shutdown(self) -> None:
         """关闭全部常驻会话（server 停机用）。"""
         self._pool.shutdown()
@@ -326,6 +333,21 @@ def _idle_age(session: TmuxAgentSession, now: float) -> float | None:
     return now - last_active.timestamp()
 
 
+def _is_ontology_error_settled(session: TmuxAgentSession, resolved_sid: str) -> bool:
+    """检查本体层是否已将卡死轮次收口为 ``error`` 且其后尚无新轮次转录写入。"""
+    try:
+        from frago.server.services.workbench_queue import _get_ontology_error_settled_ts
+
+        if _get_ontology_error_settled_ts(resolved_sid) is not None:
+            return True
+        raw_sid = getattr(session, "session_id", None)
+        if raw_sid and str(raw_sid) != resolved_sid:
+            return _get_ontology_error_settled_ts(str(raw_sid)) is not None
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _turn_finished(session: TmuxAgentSession) -> bool:
     """这场会话最新一轮确已终结且承载处于安全空闲态吗——统一委托 KernelSessionAdapter 契约。
 
@@ -355,8 +377,14 @@ def _turn_finished(session: TmuxAgentSession) -> bool:
             sid = opencode_store.get_binding(sid) or sid
 
         completion = adapter.probe_turn_completion(sid)
+        error_settled = False
         if not completion.done and not getattr(completion, "unknown", False):
-            return False
+            # 若协调器选项 A 已将死锁旧轮次收口为本体 error 且其后无新轮次写入，
+            # 允许在「重命名保全旧现场并新起 --resume 继承会话」后凭真实空闲窗格放行；
+            # 若仍卡在旧死锁窗格上（无 ready 提示符或仍忙碌），绝不放行。
+            error_settled = _is_ontology_error_settled(session, sid)
+            if not error_settled:
+                return False
 
         pane = ""
         capture = getattr(session, "capture_pane", None)
@@ -367,11 +395,27 @@ def _turn_finished(session: TmuxAgentSession) -> bool:
                 pane = ""
 
         if not completion.done:
+            if not pane.strip():
+                return False
+            ready_matcher = getattr(driver, "ready_signal", None)
+            if ready_matcher is not None and not ready_matcher.matches(pane):
+                return False
+            if error_settled:
+                is_busy_fn = getattr(driver, "is_busy", None)
+                if callable(is_busy_fn) and is_busy_fn(pane):
+                    return False
+                if family not in ("codex", "coreagent"):
+                    idle_verdict = adapter.probe_harness_idle(sid, pane)
+                    return bool(
+                        not getattr(idle_verdict, "is_busy", False)
+                        and idle_verdict.is_terminal_idle
+                        and not idle_verdict.has_running_subshells
+                    )
+                return True
+
             # 转录无法判定轮次完成态（unknown=True，如文件未包含 USER_INPUT）时，
             # 仅对「已有非空转录落盘」且「实抓到非空终端就绪画面」的会话退回读屏信号；
             # 新建刚启动尚未落盘或无屏幕快照的会话一律保持 False 不放行。
-            if not pane.strip():
-                return False
             transcript = adapter.locate_transcript(sid)
             if transcript is None or not transcript.is_file():
                 return False
@@ -379,9 +423,6 @@ def _turn_finished(session: TmuxAgentSession) -> bool:
                 if transcript.stat().st_size <= 0:
                     return False
             except OSError:
-                return False
-            ready_matcher = getattr(driver, "ready_signal", None)
-            if ready_matcher is not None and not ready_matcher.matches(pane):
                 return False
 
         idle_verdict = adapter.probe_harness_idle(sid, pane)

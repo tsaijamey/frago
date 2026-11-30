@@ -239,6 +239,20 @@ class WarmSessionPool:
         self._safe_close(session)
         return True
 
+    def detach(self, session_id: str) -> TmuxAgentSession | None:
+        """从热池槽位摘除会话句柄及别名，但**绝不**调用 ``close()`` / ``kill-session``。
+
+        用于选项 A 卡死现场保全：旧 tmux 已重命名为取证名（如 ``frago-wedged-...``），
+        将旧句柄从内存热池摘除后，后续 ``acquire()`` 将沿 ``--resume`` 路径新建继承会话，
+        同时完整保留旧 tmux 现场供人工排查。返回被摘除的句柄（未命中返回 None）。
+        """
+        key = self._key(session_id)
+        session = self._sessions.pop(key, None)
+        if session is None:
+            return None
+        self._drop_aliases(key)
+        return session
+
     def _drop_aliases(self, session_id: str) -> None:
         for alias_id in [a for a, target in self._aliases.items() if target == session_id]:
             del self._aliases[alias_id]

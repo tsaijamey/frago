@@ -866,3 +866,412 @@ def test_type3_wedged_backstop_option_a_preserves_tmux_alerts_deduped_and_unlock
     workbench_queue.reset_runtime_state()
 
 
+def test_wedged_backstop_option_a_e2e_preserves_tmux_and_delivers_queue_and_callback_via_resume(
+    coordinator: AgentHarnessLifecycleCoordinator,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[P0-1] 真实隔离 tmux 端到端回归：
+
+    严禁 mock try_auto_inject / try_deliver_callback_inbox / submit_when_idle：
+    1. 选项 A 将卡死 tmux 会话重命名为取证名 frago-wedged-<sid>-<ts>（不 kill-session 完整保全现场），
+       并从真实 WarmSessionPool 摘除旧句柄（不干扰其他活跃会话）；
+    2. 真实 workbench_queue.try_auto_inject(sid) 沿 --resume 路径拉起新 frago-agent-<sid> 继承会话，
+       _turn_finished 放行且成功投递后续排队消息（不再返回 not_now，不重放卡死指令）；
+    3. 真实 callback_inbox_dispatcher.try_deliver_callback_inbox(sid_cb) 同样沿 --resume 路径
+       成功将异步回执投递进新继承会话。
+    """
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import time
+    import uuid
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    if shutil.which("tmux") is None:
+        pytest.skip("tmux not installed")
+
+    from frago.agent_driver import tmux_session as tmux_session_mod
+    from frago.agent_driver.pool import WarmSessionPool
+    from frago.server.services import (
+        harness_lifecycle_coordinator as coord_mod,
+    )
+    from frago.server.services import (
+        ui_session_runner as usr_mod,
+    )
+    from frago.server.services import (
+        workbench_queue,
+    )
+    from frago.session import (
+        async_dispatch,
+        claude_sessions,
+        transcript_completion,
+    )
+    from frago.session import (
+        service as session_service_mod,
+    )
+    from frago.session.monitor import encode_project_path
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    home_dir = tmp_path / "home"
+    home_dir.mkdir(parents=True)
+    projects_dir = home_dir / ".claude" / "projects"
+    projects_dir.mkdir(parents=True)
+    work_dir = tmp_path / "work"
+    work_dir.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(claude_sessions, "CLAUDE_PROJECTS_DIR", projects_dir)
+    monkeypatch.setattr(transcript_completion, "CLAUDE_PROJECTS_DIR", projects_dir)
+    workbench_queue.reset_runtime_state()
+
+    launches_log = tmp_path / "launches.jsonl"
+    prompts_log = tmp_path / "prompts.jsonl"
+    proj_sub = projects_dir / encode_project_path(str(work_dir))
+    proj_sub.mkdir(parents=True, exist_ok=True)
+
+    fake_claude = bin_dir / "claude"
+    fake_claude.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, uuid\n"
+        "from datetime import UTC, datetime\n"
+        "from pathlib import Path\n"
+        f"launches = Path({str(launches_log)!r})\n"
+        f"prompts = Path({str(prompts_log)!r})\n"
+        f"proj_dir = Path({str(proj_sub)!r})\n"
+        "argv = sys.argv[1:]\n"
+        "sid = ''\n"
+        "for flag in ('--resume', '--session-id'):\n"
+        "    if flag in argv:\n"
+        "        idx = argv.index(flag)\n"
+        "        if idx + 1 < len(argv):\n"
+        "            sid = argv[idx + 1]\n"
+        "            break\n"
+        "with launches.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'sid': sid, 'argv': argv}) + '\\n')\n"
+        "print('────────────────────────', flush=True)\n"
+        "print('❯ ', flush=True)\n"
+        "print('────────────────────────', flush=True)\n"
+        "for raw in sys.stdin:\n"
+        "    line = raw.rstrip('\\r\\n')\n"
+        "    if not line.strip():\n"
+        "        continue\n"
+        "    with prompts.open('a', encoding='utf-8') as f:\n"
+        "        f.write(json.dumps({'sid': sid, 'line': line}) + '\\n')\n"
+        "    if sid:\n"
+        "        tf = proj_dir / f'{sid}.jsonl'\n"
+        "        rec = {\n"
+        "            'type': 'user',\n"
+        "            'uuid': str(uuid.uuid4()),\n"
+        "            'timestamp': datetime.now(UTC).isoformat(),\n"
+        "            'message': {'role': 'user', 'content': line},\n"
+        "        }\n"
+        "        with tf.open('a', encoding='utf-8') as tfh:\n"
+        "            tfh.write(json.dumps(rec, ensure_ascii=False) + '\\n')\n"
+        "    print(f'ECHO:{line}', flush=True)\n"
+        "    print('❯ ', flush=True)\n",
+        encoding="utf-8",
+    )
+    fake_claude.chmod(0o755)
+
+    sock_name = f"frago-test-opt-a-{uuid.uuid4().hex[:10]}"
+
+    def iso_tmux_runner(argv: list[str]) -> str:
+        cmd = ["tmux", "-L", sock_name, *argv[1:]]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        return proc.stdout
+
+    def iso_tmux_override(*args: str) -> str:
+        return iso_tmux_runner(["tmux", *args]).strip()
+
+    monkeypatch.setattr(tmux_session_mod, "_default_runner", iso_tmux_runner)
+    monkeypatch.setattr(coord_mod, "_tmux_executor_override", iso_tmux_override)
+
+    store = SessionOntologyStore(
+        tmp_path / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+
+    real_pool = WarmSessionPool(runner=iso_tmux_runner, default_env={"FRAGO_SURFACE": "webui"})
+    real_runner = usr_mod.UiSessionRunner(pool=real_pool, cwd=str(work_dir))
+    monkeypatch.setattr(usr_mod, "get_runner", lambda: real_runner)
+
+    sid_queue = str(uuid.uuid4())
+    sid_cb = str(uuid.uuid4())
+    sid_other = str(uuid.uuid4())
+
+    def _seed_wedged_transcript(sid_val: str, prompt_text: str) -> Path:
+        tf = proj_sub / f"{sid_val}.jsonl"
+        old_ts = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+        tf.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": str(uuid.uuid4()),
+                    "timestamp": old_ts,
+                    "message": {"role": "user", "content": prompt_text},
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.utime(tf, (time.time() - 3600.0, time.time() - 3600.0))
+        return tf
+
+    _seed_wedged_transcript(sid_queue, "wedged command queue")
+    _seed_wedged_transcript(sid_cb, "wedged command callback")
+
+    svc.launch_agent_session(
+        session_id=sid_queue,
+        agent_kernel_id="claude",
+        origin="web",
+        initial_prompt="wedged command queue",
+        cwd=str(work_dir),
+    )
+    svc.launch_agent_session(
+        session_id=sid_cb,
+        agent_kernel_id="claude",
+        origin="web",
+        initial_prompt="wedged command callback",
+        cwd=str(work_dir),
+    )
+
+    # 准备队列现场：陈旧注入锁 + 排队中的后续消息
+    workbench_queue.enqueue(
+        sid_queue,
+        text="follow-up-after-wedge",
+        prompt="follow-up-after-wedge",
+        cwd=str(work_dir),
+        auto_schedule=False,
+    )
+    qdir = workbench_queue.queue_dir(sid_queue)
+    st = workbench_queue._read_queue_state(qdir)
+    st.update(
+        {
+            "injecting_pid": os.getpid(),
+            "injecting_started_at_ms": 9_000_000,
+            "inflight_item_id": "item-wedged-old",
+        }
+    )
+    workbench_queue._write_queue_state(qdir, st)
+
+    # 准备 CallbackInbox 现场（已完成、超过 3s 防抖窗口的异步回执）
+    finished_iso = (datetime.now(UTC) - timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
+    cb_job = async_dispatch.AsyncDispatchJob(
+        job_id="job-cb-opt-a-1",
+        kind="worker",
+        mode="new",
+        caller_session_id=sid_cb,
+        caller_employee_id=None,
+        caller_cwd=str(work_dir),
+        target_session_id=str(uuid.uuid4()),
+        target_name="worker-done",
+        employee_id=None,
+        agent="claude",
+        cwd=str(work_dir),
+        prompt="sub task",
+        task_summary="sub task",
+        status="delivering",
+        delivery_state="queued",
+        worker_finished_at=finished_iso,
+        output="CALLBACK_RESULT_OK",
+        created_at=finished_iso,
+        updated_at=finished_iso,
+    )
+    async_dispatch.save_dispatch_job(cb_job)
+
+    try:
+        # 1) 在隔离 tmux server 中起两个真实"卡死进程"和一个正常活跃会话（sid_other）
+        wedged_script = (
+            "import sys, time; "
+            "print('Claude wedged mid-stream...', flush=True); "
+            "time.sleep(300)"
+        )
+        for wsid in (sid_queue, sid_cb):
+            tname = tmux_session_mod.tmux_name_for(wsid)
+            iso_tmux_runner(
+                [
+                    "tmux",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    tname,
+                    "-c",
+                    str(work_dir),
+                    f"exec {sys.executable} -c {wedged_script!r}",
+                ]
+            )
+            # 注入真实池内旧句柄（模拟正在跑的卡死会话）
+            from frago.agent_driver.driver import load_driver
+            from frago.agent_driver.tmux_session import TmuxAgentSession
+
+            old_handle = TmuxAgentSession(
+                driver=load_driver("claude"),
+                session_id=wsid,
+                cwd=str(work_dir),
+                runner=iso_tmux_runner,
+                tmux_name=tname,
+            )
+            old_handle.status = "busy"
+            real_pool._sessions[wsid] = old_handle
+
+        other_sess = real_pool.acquire("claude", sid_other, str(work_dir), native_session_id=True)
+        assert other_sess.status == "ready"
+        # 模拟另一场会话当前正在执行任务，确保选项 A 与本轮扫描均不得干扰或摘除它
+        other_sess.status = "busy"
+
+        # 确认 pane 输出就位
+        for wsid in (sid_queue, sid_cb):
+            tname = tmux_session_mod.tmux_name_for(wsid)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if "Claude wedged mid-stream" in iso_tmux_runner(
+                    ["tmux", "capture-pane", "-p", "-t", tname]
+                ):
+                    break
+                time.sleep(0.05)
+
+        cfg_mock = MagicMock()
+        cfg_mock.idle_timeout_secs = 1800
+        cfg_mock.worker_idle_timeout_secs = 300
+        cfg_mock.observed_cooling_grace_secs = 120
+        cfg_mock.wedged_grace_secs = 1800
+        cfg_mock.wedged_min_unchanged_scans = 3
+        cfg_mock.global_reclaim_enabled = True
+
+        now_box = {"t": time.time()}
+        monkeypatch.setattr(
+            "frago.server.services.harness_lifecycle_coordinator.time.time",
+            lambda: now_box["t"],
+        )
+
+        # 不 mock try_auto_inject / try_deliver_callback_inbox / submit_when_idle / discover_harnesses！
+        with patch("frago.server.services.session_watchdog._notify"):
+            # 第 1~2 轮积累不变扫描次数与静默时间；sid_other 保持近期活跃心跳
+            other_sess.last_active_at = datetime.fromtimestamp(now_box["t"], tz=UTC)
+            assert coordinator._scan_and_reclaim_sync(cfg_mock) == []
+            now_box["t"] += 950.0
+            other_sess.last_active_at = datetime.fromtimestamp(now_box["t"], tz=UTC)
+            assert coordinator._scan_and_reclaim_sync(cfg_mock) == []
+            now_box["t"] += 950.0
+            other_sess.last_active_at = datetime.fromtimestamp(now_box["t"], tz=UTC)
+            # 第 3 轮：触发选项 A！
+            res3 = coordinator._scan_and_reclaim_sync(cfg_mock)
+
+        by_sid = {item["session_id"]: item for item in res3}
+        assert by_sid[sid_queue]["status"] == "wedged_backstop_option_a"
+        assert by_sid[sid_cb]["status"] == "wedged_backstop_option_a"
+
+        forensic_q = by_sid[sid_queue]["forensic_tmux"]
+        forensic_cb = by_sid[sid_cb]["forensic_tmux"]
+        assert forensic_q.startswith(f"frago-wedged-{sid_queue}-")
+        assert forensic_cb.startswith(f"frago-wedged-{sid_cb}-")
+
+        # 2) 验证旧 tmux 现场未被 kill，已重命名保全且内容可读
+        live_tmux_names = iso_tmux_runner(
+            ["tmux", "list-sessions", "-F", "#{session_name}"]
+        ).splitlines()
+        assert forensic_q in live_tmux_names
+        assert forensic_cb in live_tmux_names
+        assert "Claude wedged mid-stream..." in iso_tmux_runner(
+            ["tmux", "capture-pane", "-p", "-t", forensic_q]
+        )
+        assert "Claude wedged mid-stream..." in iso_tmux_runner(
+            ["tmux", "capture-pane", "-p", "-t", forensic_cb]
+        )
+
+        # 3) 验证池内其他活跃会话完全不受影响
+        assert real_pool.peek(sid_other) is other_sess
+
+        # 4) 等待真实 try_auto_inject(sid_queue) 后台线程与 try_deliver_callback_inbox(sid_cb) 彻底收尾
+        deadline = time.monotonic() + 20.0
+        delivered_lines: list[dict[str, str]] = []
+        cb_after = None
+        while time.monotonic() < deadline:
+            if prompts_log.exists():
+                delivered_lines = [
+                    json.loads(ln)
+                    for ln in prompts_log.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+            has_q = any(
+                d["sid"] == sid_queue and "follow-up-after-wedge" in d["line"]
+                for d in delivered_lines
+            )
+            has_cb = any(
+                d["sid"] == sid_cb and "job-cb-opt-a-1" in d["line"]
+                for d in delivered_lines
+            )
+            q_state = workbench_queue._read_queue_state(qdir)
+            q_done = (
+                sid_queue not in workbench_queue._injecting_sessions
+                and "inflight_item_id" not in q_state
+                and bool(q_state.get("delivered_items"))
+            )
+            cb_after = async_dispatch.load_dispatch_job("job-cb-opt-a-1")
+            if (
+                has_q
+                and has_cb
+                and q_done
+                and workbench_queue.list_queue(sid_queue) == []
+                and cb_after is not None
+                and cb_after.delivery_state == "delivered"
+            ):
+                break
+            time.sleep(0.1)
+
+        assert any(
+            d["sid"] == sid_queue and "follow-up-after-wedge" in d["line"]
+            for d in delivered_lines
+        ), f"排队后续消息未送达新继承会话，已收={delivered_lines}"
+        assert not any(
+            "wedged command" in d["line"] for d in delivered_lines
+        ), "绝不允许重放卡死指令"
+        assert workbench_queue.list_queue(sid_queue) == []
+
+        assert any(
+            d["sid"] == sid_cb and "job-cb-opt-a-1" in d["line"]
+            for d in delivered_lines
+        ), f"异步回执未送达新继承会话，已收={delivered_lines}"
+        cb_after = async_dispatch.load_dispatch_job("job-cb-opt-a-1")
+        assert cb_after is not None and cb_after.delivery_state == "delivered"
+
+        # 5) 核实新拉起的 tmux 会话走了 --resume 路径
+        launch_records = [
+            json.loads(ln)
+            for ln in launches_log.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        assert any(r["sid"] == sid_queue and "--resume" in r["argv"] for r in launch_records)
+        assert any(r["sid"] == sid_cb and "--resume" in r["argv"] for r in launch_records)
+        assert real_pool.peek(sid_queue) is not None
+        assert real_pool.peek(sid_cb) is not None
+    finally:
+        real_pool.shutdown()
+        workbench_queue.reset_runtime_state()
+        subprocess.run(
+            ["tmux", "-L", sock_name, "kill-server"],
+            capture_output=True,
+            check=False,
+        )
+
+

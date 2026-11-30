@@ -15,7 +15,7 @@ import pytest
 
 from frago.agent_driver.driver import LaunchCtx, load_driver
 from frago.agent_driver.drivers import opencode as opencode_driver
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.session import opencode_store
 from tests.agent_driver.test_tmux_session import FakeTmux
 
@@ -408,12 +408,15 @@ def test_submit_resends_enter_when_swallowed() -> None:
 
 
 def test_submit_gives_up_after_retry_budget(live_db: sqlite3.Connection) -> None:
-    """文本一直卡着：Enter 次数不超过 1 + 重试上限，照常返回不抛。"""
+    """存在基线且文本一直卡着：耗尽重试后发送 C-u 清框并显性抛出 TmuxSendError。"""
     _seed_bound_turn(live_db, "t4", "ses_stuck")
     driver = load_driver("opencode")
     fake = _SwallowingTmux(_PROMPT, swallow=99)
-    driver.submit(_session(fake, "t4"), _PROMPT)
+    with pytest.raises(TmuxSendError) as exc_info:
+        driver.submit(_session(fake, "t4"), _PROMPT)
+    assert exc_info.value.attempts == 3
     assert fake.enters == 3
+    assert any(k[-1] == "C-u" for k in fake.sent_keys())
     # 绑定没被改写——认领只读会话库，NEVER 顺手改已有状态。
     assert opencode_store.get_binding("t4") == "ses_stuck"
 
@@ -608,12 +611,15 @@ def test_echo_in_message_area_does_not_count_as_stuck() -> None:
 
 
 def test_resend_when_prompt_still_in_input_box(live_db: sqlite3.Connection) -> None:
-    """输入框里仍看得见尾段 → Enter 确实被吞了，补发。"""
+    """输入框里仍看得见尾段 → Enter 确实被吞了，补发；有基线且耗尽重试后清框并显性报错。"""
     _seed_bound_turn(live_db, "g2", "ses_gate2")
     driver = load_driver("opencode")
     fake = FakeTmux([_stuck_pane(_PROMPT)])
-    driver.submit(_session(fake, "g2"), _PROMPT)
+    with pytest.raises(TmuxSendError) as exc_info:
+        driver.submit(_session(fake, "g2"), _PROMPT)
+    assert exc_info.value.attempts == 1 + opencode_driver._ENTER_RETRIES
     assert _enters(fake) == 1 + opencode_driver._ENTER_RETRIES
+    assert any(k[-1] == "C-u" for k in fake.sent_keys())
 
 
 def test_gate_sees_tail_across_wrapped_box_lines() -> None:

@@ -169,6 +169,28 @@ def _run_tmux(*args: str) -> str:
         return ""
 
 
+def _run_tmux_checked(*args: str) -> tuple[bool, str]:
+    """执行 tmux 命令并返回 ``(是否成功, stdout)``。"""
+    if _tmux_executor_override is not None:
+        try:
+            return True, _tmux_executor_override(*args)
+        except (OSError, subprocess.SubprocessError) as err:
+            logger.debug("tmux override command %s failed: %s", args, err)
+            return False, ""
+    try:
+        proc = subprocess.run(
+            ["tmux", *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0, proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as err:
+        logger.debug("tmux command %s failed: %s", args, err)
+        return False, ""
+
+
 @dataclass(frozen=True)
 class TmuxHarnessMeta:
     """物理承载实例元数据。"""
@@ -853,17 +875,22 @@ class AgentHarnessLifecycleCoordinator:
                 "status": "wedged_preserved_already_reconciled",
             }
 
+        preserved_tmux_name = harness.name
         if not already_reconciled:
-            # 1) 严禁 kill-session / reclaim_harness：仅释放热池残留锁状态，保留 tmux 现场
+            # 1) 严禁 kill-session / reclaim_harness：
+            #    先将卡死 tmux 会话重命名为取证名（frago-wedged-<sid>-<ts>）完整保全现场供人工排查，
+            #    并从热池槽位摘除旧句柄，使下游 acquire() 沿 --resume 拉起全新的继承会话。
             pooled = self._find_pooled_session(sid)
             if pooled is not None and getattr(pooled, "status", None) in ("busy", "timed_out"):
                 with contextlib.suppress(Exception):
                     pooled.status = "idle"
+            preserved_tmux_name = self._preserve_wedged_tmux_scene(harness, now=now)
+            self._detach_pooled_session(sid)
 
             # 2) 通过本体受控写路径落盘 error，复用 workbench 既有会话错误提示通道
             diag = (
                 f"检测到会话卡死（静默 {int(silent_age)}s、窗格连续 {unchanged_scans} 轮无变化"
-                f"且无活跃子进程）；已保全 tmux 现场 {harness.name} 并解锁后续队列（不重放卡死指令）"
+                f"且无活跃子进程）；已保全 tmux 现场 {preserved_tmux_name}（原 {harness.name}）并解锁后续队列（不重放卡死指令）"
             )
             with contextlib.suppress(Exception):
                 from frago.session.service import get_default_session_service
@@ -959,20 +986,24 @@ class AgentHarnessLifecycleCoordinator:
                     if caller_sid != sid:
                         callback_inbox_dispatcher.try_deliver_callback_inbox(caller_sid)
 
-            self._wedged_reconciled.add(harness.name)
+            if preserved_tmux_name == harness.name:
+                self._wedged_reconciled.add(harness.name)
+            else:
+                self._pane_hash_tracker.pop(harness.name, None)
 
         if due_for_alert:
             with contextlib.suppress(Exception):
                 session_watchdog._notify(
                     f"会话卡死告警（已保全现场）\n"
                     f"会话：{sid}\n"
-                    f"Tmux：{harness.name}\n"
+                    f"Tmux：{preserved_tmux_name}\n"
                     f"静默：{int(silent_age)}s（连续 {unchanged_scans} 轮无输出且无活跃子进程）"
                 )
             self._wedged_alerted_at[sid] = now
 
         return {
             "harness": harness.name,
+            "forensic_tmux": preserved_tmux_name,
             "session_id": sid,
             "status": "wedged_backstop_option_a",
         }
@@ -1013,6 +1044,47 @@ class AgentHarnessLifecycleCoordinator:
         except (ImportError, AttributeError) as exc:
             logger.debug("查找常驻会话失败 session_id=%s: %s", session_id, exc)
             return None
+
+    def _detach_pooled_session(self, session_id: str) -> bool:
+        """从 UI 常驻池摘除会话句柄及别名，不 kill tmux 进程。"""
+        try:
+            from frago.server.services.ui_session_runner import get_runner
+
+            runner = get_runner()
+            detach_fn = getattr(runner, "detach", None)
+            if callable(detach_fn):
+                return bool(detach_fn(session_id))
+            pool = getattr(runner, "_pool", None)
+            pool_detach = getattr(pool, "detach", None)
+            if callable(pool_detach):
+                return pool_detach(session_id) is not None
+        except (ImportError, AttributeError) as exc:
+            logger.debug("摘除常驻会话句柄失败 session_id=%s: %s", session_id, exc)
+        return False
+
+    def _preserve_wedged_tmux_scene(self, harness: TmuxHarnessMeta, *, now: float) -> str:
+        """将卡死 tmux 会话重命名为取证名 ``frago-wedged-<sid>-<ts>``，绝不 ``kill-session``。"""
+        if harness.is_borrowed or not harness.name.startswith(_PREFIX):
+            return harness.name
+        exists, _ = _run_tmux_checked("has-session", "-t", harness.name)
+        if not exists:
+            return harness.name
+        base = f"frago-wedged-{harness.session_id}-{int(now)}"
+        candidates = [base, *(f"{base}-{idx}" for idx in range(1, 10))]
+        for candidate in candidates:
+            occupied, _ = _run_tmux_checked("has-session", "-t", candidate)
+            if occupied:
+                continue
+            renamed, _ = _run_tmux_checked("rename-session", "-t", harness.name, candidate)
+            if renamed:
+                logger.info(
+                    "选项 A 已将卡死 tmux 会话重命名为取证现场：%s -> %s（session_id=%s）",
+                    harness.name,
+                    candidate,
+                    harness.session_id,
+                )
+                return candidate
+        return harness.name
 
     def _is_async_dispatch_active(self, session_id: str) -> bool:
         """检查会话作为 caller 或 target 是否有未决未送达的异步派发任务。"""

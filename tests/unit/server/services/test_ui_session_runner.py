@@ -481,3 +481,63 @@ def test_timed_out_session_is_treated_as_busy_by_submit_when_idle_and_idle_age(m
     assert runner.submit_when_idle("s-timed-out", "别误投", landed=lambda: False) == "not_now"
     assert usr._idle_age(session, now=5000.0) is None
 
+
+def test_turn_finished_releases_ontology_settled_error_only_on_ready_idle_pane(monkeypatch):
+    """P0-1：选项 A 将死锁轮次收口为本体 error 后，仅当新继承会话窗格已就绪且空闲时放行。"""
+    from frago.agent_driver.driver import load_driver
+    from frago.server.services import ui_session_runner as usr
+
+    claude_driver = load_driver("claude")
+
+    class _Adapter:
+        def probe_turn_completion(self, _sid):
+            return SimpleNamespace(done=False, unknown=False)
+
+        def probe_harness_idle(self, _sid, pane):
+            ready = "❯ " in pane and "wedged" not in pane.lower()
+            return SimpleNamespace(
+                is_terminal_idle=ready,
+                is_busy=not ready,
+                has_running_subshells=False,
+            )
+
+    monkeypatch.setattr(
+        "frago.session.adapters.kernel_adapters.get_kernel_session_adapter",
+        lambda _family: _Adapter(),
+    )
+
+    # 1) 未进入本体 error 收口时：即便窗格就绪也不放行
+    monkeypatch.setattr(
+        "frago.server.services.workbench_queue._get_ontology_error_settled_ts",
+        lambda _sid: None,
+    )
+    ready_session = SimpleNamespace(
+        driver=claude_driver,
+        session_id="sid-1",
+        capture_pane=lambda: "────────────────\n❯ \n────────────────\n",
+    )
+    assert usr._turn_finished(ready_session) is False
+
+    # 2) 已进入本体 error 收口，但仍停留在旧死锁窗格（无 ready_signal）：绝不放行
+    monkeypatch.setattr(
+        "frago.server.services.workbench_queue._get_ontology_error_settled_ts",
+        lambda _sid: 1800000000.0,
+    )
+    wedged_session = SimpleNamespace(
+        driver=claude_driver,
+        session_id="sid-1",
+        capture_pane=lambda: "Claude wedged mid-stream...",
+    )
+    assert usr._turn_finished(wedged_session) is False
+
+    # 3) 已进入本体 error 收口且处于忙碌窗格（esc to interrupt）：绝不放行
+    busy_session = SimpleNamespace(
+        driver=claude_driver,
+        session_id="sid-1",
+        capture_pane=lambda: "❯ \nesc to interrupt",
+    )
+    assert usr._turn_finished(busy_session) is False
+
+    # 4) 已进入本体 error 收口且新 --resume 会话已就绪空闲：允许放行
+    assert usr._turn_finished(ready_session) is True
+
