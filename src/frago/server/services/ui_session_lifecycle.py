@@ -431,17 +431,50 @@ class UiSessionLifecycleService:
                         len(reclaimed_names),
                         ", ".join(reclaimed_names),
                     )
-            return
+        else:
+            from frago.server.services.ui_session_runner import get_runner
 
-        from frago.server.services.ui_session_runner import get_runner
+            timeout_s = cfg.idle_timeout_secs
+            runner = get_runner()
+            # 探针读 jsonl + tmux kill 都是阻塞 IO，挪到线程里跑。
+            evicted = await asyncio.to_thread(runner.evict_idle, float(timeout_s))
+            if evicted:
+                logger.info(
+                    "Reclaimed %d idle WebUI session(s): %s",
+                    len(evicted),
+                    ", ".join(evicted),
+                )
 
-        timeout_s = cfg.idle_timeout_secs
-        runner = get_runner()
-        # 探针读 jsonl + tmux kill 都是阻塞 IO，挪到线程里跑。
-        evicted = await asyncio.to_thread(runner.evict_idle, float(timeout_s))
-        if evicted:
-            logger.info(
-                "Reclaimed %d idle WebUI session(s): %s",
-                len(evicted),
-                ", ".join(evicted),
-            )
+        # 顺带触发进程内热数据缓存 TTL 过期回收，形成「懒加载 → 指纹校验 → LRU + 周期 TTL 回收」闭环。
+        self._evict_expired_hot_caches()
+
+    @staticmethod
+    def _evict_expired_hot_caches() -> dict[str, int]:
+        """回收已注册的进程内热缓存过期条目（含可选软联动 adapters.record_cache）。"""
+        evicted: dict[str, int] = {}
+        try:
+            from frago.session import hot_cache
+
+            evicted.update(hot_cache.evict_all_expired())
+        except Exception as exc:  # noqa: BLE001 — 热缓存清理失败绝不拖垮主巡检
+            logger.warning("Hot cache periodic eviction failed: %s", exc)
+
+        with contextlib.suppress(ImportError):
+            from frago.session.adapters import record_cache  # type: ignore[attr-defined]
+
+            adapter_evict = getattr(record_cache, "evict_all_expired", None)
+            if callable(adapter_evict):
+                try:
+                    extra = adapter_evict()
+                    if isinstance(extra, dict):
+                        for k, v in extra.items():
+                            evicted[str(k)] = max(0, int(v))
+                    elif isinstance(extra, (int, float)) and not isinstance(extra, bool):
+                        evicted["adapters.record_cache"] = max(0, int(extra))
+                except Exception as exc:  # noqa: BLE001 — 软联动异常隔离
+                    logger.warning("Adapter record_cache eviction failed: %s", exc)
+
+        reclaimed = {k: v for k, v in evicted.items() if v > 0}
+        if reclaimed:
+            logger.info("Evicted expired hot cache entries: %s", reclaimed)
+        return evicted
