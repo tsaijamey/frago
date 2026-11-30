@@ -25,6 +25,8 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="用到符号链
     ("Linux", "x86_64", "linux64"),
     ("Linux", "aarch64", "linux-arm64"),
     ("Windows", "AMD64", "win64"),
+    ("Windows", "ARM64", "win64"),
+    ("Windows", "arm64", "win64"),
     ("Windows", "x86", "win32"),
 ])
 def test_platform_keys_match_the_manifest(system, machine, key):
@@ -33,7 +35,6 @@ def test_platform_keys_match_the_manifest(system, machine, key):
 
 def test_unknown_platform_has_no_key():
     assert cf.platform_key("FreeBSD", "amd64") is None
-    assert cf.platform_key("Windows", "ARM64") is None
 
 
 def test_unknown_platform_says_so_without_touching_the_network(monkeypatch, tmp_path):
@@ -570,12 +571,20 @@ def test_codesign_preserves_bundle_identifier_on_real_bin_and_app(tmp_path):
 
 
 def test_cookie_guard_blocks_when_profile_locked_by_live_pid(tmp_path, monkeypatch):
+    key = cf.platform_key()
+    if key is None:
+        pytest.skip("本机平台没有 CfT")
+    rel = cf._relative_binary(key)
+
     profiles_root = tmp_path / "profiles" / "cft"
     prof = _seed_cft_profile_assets(profiles_root, "extension")
     os.symlink(f"localhost-{os.getpid()}", prof / "SingletonLock")
 
     root = tmp_path / "chrome-for-testing"
-    _app, binary = _make_fake_cft_app(root)
+    binary = root / rel
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    binary.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+    binary.chmod(0o755)
 
     monkeypatch.setattr(cf, "fetch_manifest_entry",
                         lambda k, proxy: ("158.0.8127.36", f"https://example/{k}.zip"))
@@ -743,3 +752,47 @@ def test_cookie_guard_prunes_old_backups_keeping_latest_five(tmp_path):
     backups_root = profiles_root / cf._COOKIE_GUARD_BACKUP_DIR_NAME
     kept = [p for p in backups_root.iterdir() if p.is_dir()]
     assert len(kept) == cf._MAX_COOKIE_GUARD_BACKUPS
+
+
+def test_windows_verify_and_manifest_version(tmp_path, monkeypatch):
+    win_dir = tmp_path / "chrome-win64"
+    win_dir.mkdir()
+    exe = win_dir / "chrome.exe"
+
+    # Missing or empty exe fails verify.
+    with pytest.raises(cf.CftFetchError) as exc:
+        cf.verify(exe, system="Windows")
+    assert exc.value.kind == "verify"
+
+    exe.write_bytes(b"")
+    with pytest.raises(cf.CftFetchError) as exc:
+        cf.verify(exe, system="Windows")
+    assert exc.value.kind == "verify"
+
+    # Non-empty exe + side-by-side <version>.manifest yields exact version.
+    exe.write_bytes(b"MZ-stub")
+    (win_dir / "158.0.8127.36.manifest").write_text("<assembly/>", encoding="utf-8")
+    monkeypatch.setattr(cf._platform, "system", lambda: "Windows")
+    assert cf.verify(exe, system="Windows") == "158.0.8127.36"
+    assert cf.installed_cft_version(exe) == "158.0.8127.36"
+
+
+def test_cft_fetch_is_profile_locked_uses_windows_lockfile_probe(tmp_path, monkeypatch):
+    from frago.browser.extension import transport as tr
+
+    profile = tmp_path / "profiles" / "cft" / "extension"
+    profile.mkdir(parents=True)
+
+    monkeypatch.setattr(tr.sys, "platform", "win32")
+    monkeypatch.setattr(tr, "_probe_windows_lockfile", lambda p: p == profile / "lockfile")
+    monkeypatch.setattr(tr, "find_profile_browser_pids", lambda _p: [4321])
+
+    locked, pid = cf._is_profile_locked(profile)
+    assert locked is True
+    assert pid == 4321
+
+    monkeypatch.setattr(tr, "_probe_windows_lockfile", lambda _p: False)
+    monkeypatch.setattr(tr, "find_profile_browser_pids", lambda _p: [])
+    locked2, pid2 = cf._is_profile_locked(profile)
+    assert locked2 is False
+    assert pid2 is None

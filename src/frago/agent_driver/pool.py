@@ -122,6 +122,7 @@ class WarmSessionPool:
         conv_key: str | None = None,
         resume_hook: ResumeHook | None = None,
         env: dict[str, str] | None = None,
+        model: str | None = None,
         origin: Literal["human", "worker"] | None = None,
     ) -> TmuxAgentSession:
         # 别名先翻成真实键：认领来的原生编号与新建时那个把手指的是同一个 TUI，
@@ -156,6 +157,7 @@ class WarmSessionPool:
             conv_key=conv_key,
             runner=self._runner,
             env=merged_env or None,
+            model=model,
             origin=origin,
         )
         # 内存池不认识这场会话，但同名 tmux 会话可能还在——服务重启就是这个状态：
@@ -200,6 +202,7 @@ class WarmSessionPool:
         timeout_s: float | None = None,
         resume_hook: ResumeHook | None = None,
         env: dict[str, str] | None = None,
+        model: str | None = None,
         origin: Literal["human", "worker"] | None = None,
     ) -> TurnResult:
         """取活会话 → 投喂一轮；会话保活留待复用。
@@ -215,6 +218,7 @@ class WarmSessionPool:
             conv_key=conv_key,
             resume_hook=resume_hook,
             env=env,
+            model=model,
             origin=origin,
         )
         return session.send(prompt, timeout_s=timeout_s)

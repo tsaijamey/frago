@@ -18,11 +18,13 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from frago.decision_inbox import (
+    DecisionConflictError,
     DecisionInboxError,
     DecisionNotFoundError,
     InvalidDecisionTransitionError,
     UndoNotAllowedError,
     extract_decision_card_detail,
+    format_decision_answer,
     get_decision_inbox_service,
 )
 from frago.server.routes.workbench import (
@@ -31,6 +33,10 @@ from frago.server.routes.workbench import (
     send_to_session,
 )
 from frago.server.services import workbench_today
+from frago.server.services.channel_card_coordinator import (
+    _dispatch_wakeup,
+    trigger_patch_card_for_items,
+)
 from frago.server.websocket import broadcast_decision_inbox_update
 from frago.session import record_reader
 
@@ -46,6 +52,7 @@ class ResolveDecisionBody(BaseModel):
     answer_text: str | None = None
     note: str | None = None
     actor: str = "human"
+    idempotency_key: str | None = None
 
 
 class RejectDecisionBody(BaseModel):
@@ -388,31 +395,14 @@ def _format_session_reply(
     answer_text: str | None = None,
     note: str | None = None,
 ) -> str:
-    options = {str(o.get("key")): o for o in (item.get("options") or []) if isinstance(o, dict)}
-    clean_note = (note or "").strip()
-    clean_answer = (answer_text or "").strip()
-
-    if not approved:
-        base = f"驳回执行「{item.get('title') or ''}」"
-        return f"{base}（备注：{clean_note}）" if clean_note else base
-
-    if choices:
-        parts = []
-        for c in choices:
-            opt = options.get(c)
-            parts.append(f"{c}（{opt['label']}）" if opt and opt.get("label") else c)
-        base = f"已选择：{', '.join(parts)}"
-    elif choice:
-        opt = options.get(choice)
-        base = f"已选择：{choice}（{opt['label']}）" if opt and opt.get("label") else f"已选择：{choice}"
-    elif clean_answer:
-        base = clean_answer
-    else:
-        base = f"确认批准执行「{item.get('title') or ''}」"
-
-    if clean_note and clean_note != base:
-        return f"{base}\n备注：{clean_note}"
-    return base
+    return format_decision_answer(
+        item,
+        approved=approved,
+        choice=choice,
+        choices=choices,
+        answer_text=answer_text,
+        note=note,
+    )
 
 
 async def _find_session_item(sid: str) -> dict[str, Any] | None:
@@ -473,6 +463,18 @@ async def resolve_workbench_decision(
                 answer_text=body.answer_text,
                 note=body.note,
                 actor=body.actor,
+                idempotency_key=body.idempotency_key,
+            )
+        superseded_cards = svc.supersede_pending_for_conv(
+            session_id=sid,
+            reason="WebUI 已批复同会话待决卡，旧卡自动失效",
+            actor="system",
+        )
+        if superseded_cards:
+            trigger_patch_card_for_items(
+                superseded_cards,
+                status="superseded",
+                summary_text="WebUI 已批复同会话待决卡，旧卡已失效",
             )
         all_items = await _collect_all_items()
         counts = _compute_counts(all_items)
@@ -494,11 +496,38 @@ async def resolve_workbench_decision(
             answer_text=body.answer_text,
             note=body.note,
             actor=body.actor,
+            idempotency_key=body.idempotency_key,
         )
     except DecisionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (InvalidDecisionTransitionError, DecisionInboxError) as exc:
+    except (DecisionConflictError, InvalidDecisionTransitionError, DecisionInboxError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    canonical_answer = format_decision_answer(
+        updated,
+        approved=True,
+        choice=body.choice,
+        choices=body.choices,
+        answer_text=body.answer_text,
+        note=body.note,
+    )
+    trigger_patch_card_for_items([updated], status="answered", summary_text=canonical_answer)
+    if updated.get("conv_key") or updated.get("session_id"):
+        superseded_others = svc.supersede_pending_for_conv(
+            conv_key=updated.get("conv_key"),
+            session_id=updated.get("session_id"),
+            reason="WebUI 已批复同会话决策，旧卡自动失效",
+            actor="system",
+            exclude_proposal_id=proposal_id,
+        )
+        if superseded_others:
+            trigger_patch_card_for_items(
+                superseded_others,
+                status="superseded",
+                summary_text="WebUI 已批复同会话决策，旧卡已失效",
+            )
+    if updated.get("conv_key"):
+        await _dispatch_wakeup(updated, canonical_answer=canonical_answer)
 
     all_items = await _collect_all_items()
     counts = _compute_counts(all_items)
@@ -522,6 +551,17 @@ async def reject_workbench_decision(
         shadow = svc.store.find_active_by_dedup_key(proposal_id)
         if shadow is not None:
             svc.reject(shadow["proposal_id"], note=body.note, actor=body.actor)
+        superseded_cards = svc.supersede_pending_for_conv(
+            session_id=sid,
+            reason="WebUI 已驳回同会话待决卡，旧卡自动失效",
+            actor="system",
+        )
+        if superseded_cards:
+            trigger_patch_card_for_items(
+                superseded_cards,
+                status="superseded",
+                summary_text="WebUI 已驳回同会话待决卡，旧卡已失效",
+            )
         all_items = await _collect_all_items()
         counts = _compute_counts(all_items)
         await broadcast_decision_inbox_update(counts, action="reject", proposal_id=proposal_id)
@@ -536,8 +576,27 @@ async def reject_workbench_decision(
         updated = svc.reject(proposal_id, note=body.note, actor=body.actor)
     except DecisionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (InvalidDecisionTransitionError, DecisionInboxError) as exc:
+    except (DecisionConflictError, InvalidDecisionTransitionError, DecisionInboxError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    canonical_reject = format_decision_answer(updated, approved=False, note=body.note)
+    trigger_patch_card_for_items([updated], status="rejected", summary_text=canonical_reject)
+    if updated.get("conv_key") or updated.get("session_id"):
+        superseded_others = svc.supersede_pending_for_conv(
+            conv_key=updated.get("conv_key"),
+            session_id=updated.get("session_id"),
+            reason="WebUI 已驳回同会话决策，旧卡自动失效",
+            actor="system",
+            exclude_proposal_id=proposal_id,
+        )
+        if superseded_others:
+            trigger_patch_card_for_items(
+                superseded_others,
+                status="superseded",
+                summary_text="WebUI 已驳回同会话决策，旧卡已失效",
+            )
+    if updated.get("conv_key"):
+        await _dispatch_wakeup(updated, canonical_answer=canonical_reject)
 
     all_items = await _collect_all_items()
     counts = _compute_counts(all_items)

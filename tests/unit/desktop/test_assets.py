@@ -230,5 +230,30 @@ def test_app_js_handles_all_toolbar_postmessages_and_bidirectional_sync():
         assert f'#stage[data-view-app="{app_key}"]' in css
 
 
+def test_stage_assets_support_three_state_narration_mode_and_silent_collapse():
+    """验证舞台 assets 落地三态角标、静默折叠条、仅闭声耗额提示及双向同步，且不影响录制机位与原有音频控制。"""
+    assets = files("frago.desktop").joinpath("assets")
+    index = assets.joinpath("index.html").read_text(encoding="utf-8")
+    css = assets.joinpath("style.css").read_text(encoding="utf-8")
+    js = assets.joinpath("app.js").read_text(encoding="utf-8")
+
+    for req_id in (
+        "stage-narration-badge",
+        "stage-caption-mode-meta",
+        "stage-caption-silent-bar",
+        "stage-restore-broadcast",
+    ):
+        assert f'id="{req_id}"' in index, req_id
+
+    assert '.stage-status-badge' in css
+    assert '.caption-silent-bar' in css
+    assert '#caption[data-mode="silent"] .caption-line' in css
+    assert "function setNarrationMode(" in js
+    assert "state.narrationMode" in js
+    assert 'n.classList.contains("caption-line")' in js
+    assert "/api/workbench/desktop-voice/narration-mode" in js
+
+
+
 
 

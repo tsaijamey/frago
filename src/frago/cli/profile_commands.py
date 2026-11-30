@@ -151,13 +151,60 @@ def profile_bind(role: str, connection: str, targets: tuple[str, ...]):
     help="Emit the frago agent usage preamble plus the live profile roster "
          "(consumed by the builtin-bash-frago-agent hook rule).",
 )
-def profile_list(for_hook: bool):
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    help="Output saved profiles in JSON format with API keys masked.",
+)
+def profile_list(for_hook: bool, json_output: bool):
     """列出已保存的 API profile（api_key 脱敏）。"""
+    import json
+
     from frago.init.configurator import _mask_api_key
-    from frago.init.profile_manager import load_profiles
+    from frago.init.profile_manager import load_profiles, profile_channels
 
     store = load_profiles()
     profiles = store.profiles
+
+    if json_output:
+        payload = {
+            "profiles": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "kind": p.kind,
+                    "endpoint_type": p.endpoint_type,
+                    "agent_type": p.agent_type,
+                    "api_key_masked": _mask_api_key(p.api_key) if p.api_key else "",
+                    "url": p.url,
+                    "default_model": p.default_model,
+                    "sonnet_model": p.sonnet_model,
+                    "haiku_model": p.haiku_model,
+                    "context_window": p.context_window,
+                    "agy_context_window": p.agy_context_window,
+                    "channels": [
+                        {
+                            "protocol": c.protocol,
+                            "url": c.url,
+                            "models": list(c.models),
+                        }
+                        for c in profile_channels(p)
+                    ],
+                    "is_active": p.id == store.active_profile_id,
+                }
+                for p in profiles
+            ],
+            "active_profile_id": store.active_profile_id,
+            "active_targets": list(store.active_targets),
+            "worker_profile_id": store.worker_profile_id,
+            "lightagent_profile_id": store.lightagent_profile_id,
+            "observer_profile_id": store.observer_profile_id,
+            "coreagent_profile_id": store.coreagent_profile_id,
+            "asr_profile_id": store.asr_profile_id,
+        }
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
 
     if for_hook:
         click.echo(_AGENT_USAGE)

@@ -148,6 +148,8 @@ import type {
   FileListing,
   ViewerPrep,
   PathProbe,
+  DesktopNarrationMode,
+  DesktopNarrationModeResponse,
 } from '@/types/api';
 
 export type {
@@ -281,6 +283,8 @@ export type {
   FileListing,
   ViewerPrep,
   PathProbe,
+  DesktopNarrationMode,
+  DesktopNarrationModeResponse,
 };
 
 // API base URL - defaults to same origin in production, configurable for dev
@@ -1965,13 +1969,15 @@ export async function getSessionFiles(sessionId: string): Promise<SessionFileRow
   return fetchApi<SessionFileRow[]>(`/workbench/sessions/${encodeURIComponent(sessionId)}/files`);
 }
 
-/** 取清单里某一份文件的内容，给浮窗预览用。清单外的路径服务端回 403。 */
+/** 取清单里某一份文件的内容，给浮窗预览用。`scope='cited'` 允许只读查看会话引用的安全区文件。 */
 export async function getSessionFileContent(
   sessionId: string,
-  path: string
+  path: string,
+  scope?: 'touched' | 'cited'
 ): Promise<SessionFileContent> {
+  const scopeParam = scope ? `&scope=${encodeURIComponent(scope)}` : '';
   return fetchApi<SessionFileContent>(
-    `/workbench/sessions/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}`
+    `/workbench/sessions/${encodeURIComponent(sessionId)}/file?path=${encodeURIComponent(path)}${scopeParam}`
   );
 }
 
@@ -2168,11 +2174,24 @@ export type {
   ResolveDecisionRequest,
 } from '@/types/api';
 import type {
+  CallbackInboxBlockedReason,
+  CallbackInboxItem,
+  CallbackInboxResponse,
+  CallbackInboxSummary,
   DecisionInboxListResponse,
   DecisionInboxMutationResponse,
+  DrainCallbackInboxResponse,
   RejectDecisionRequest,
   ResolveDecisionRequest,
 } from '@/types/api';
+
+export type {
+  CallbackInboxBlockedReason,
+  CallbackInboxItem,
+  CallbackInboxResponse,
+  CallbackInboxSummary,
+  DrainCallbackInboxResponse,
+};
 
 /** 拉取统一待拍板收件箱列表与同源聚合计数。 */
 export async function getDecisionInbox(params?: {
@@ -2233,6 +2252,44 @@ export async function undoDecisionItem(proposalId: string): Promise<DecisionInbo
     { method: 'POST', body: JSON.stringify({}) }
   );
 }
+
+/** 读取指定会话的异步回执收件箱摘要（只读，不改变状态）。 */
+export async function fetchSessionCallbackInbox(
+  sessionId: string
+): Promise<CallbackInboxResponse> {
+  return fetchApi<CallbackInboxResponse>(
+    `/workbench/sessions/${encodeURIComponent(sessionId)}/callback-inbox`
+  );
+}
+
+/** 受控触发指定会话的异步回执摘要并入（人工触发默认 immediate=true，后台唤醒传 immediate=false）。 */
+export async function drainSessionCallbackInbox(
+  sessionId: string,
+  opts?: { immediate?: boolean }
+): Promise<DrainCallbackInboxResponse> {
+  const immediate = opts?.immediate ?? true;
+  return fetchApi<DrainCallbackInboxResponse>(
+    `/workbench/sessions/${encodeURIComponent(sessionId)}/callback-inbox/drain?immediate=${immediate ? 'true' : 'false'}`,
+    { method: 'POST', body: JSON.stringify({ immediate }) }
+  );
+}
+
+/** 读取虚拟桌面旁白播报模式（broadcast / mute_audio / silent）。 */
+export async function getDesktopNarrationMode(): Promise<DesktopNarrationModeResponse> {
+  return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode');
+}
+
+/** 更新虚拟桌面旁白播报模式并持久化至服务端配置。 */
+export async function setDesktopNarrationMode(
+  narration_mode: DesktopNarrationMode
+): Promise<DesktopNarrationModeResponse> {
+  return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode', {
+    method: 'PUT',
+    body: JSON.stringify({ narration_mode }),
+  });
+}
+
+
 
 
 

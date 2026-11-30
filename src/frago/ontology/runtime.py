@@ -32,8 +32,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
@@ -156,8 +158,14 @@ SESSION_ORIGIN_ALIASES: Mapping[str, str] = {
     "workbench": "web",
     "subagent": "worker",
     "subtask": "worker",
+    "employee-invoke": "worker",
+    "employee_invoke": "worker",
     "cron": "schedule",
     "timer": "schedule",
+    "schedule-employee": "schedule",
+    "schedule_employee": "schedule",
+    "employee-schedule": "schedule",
+    "employee_schedule": "schedule",
     "feishu": "channel",
     "slack": "channel",
     "email": "channel",
@@ -1856,9 +1864,27 @@ def build_record_callback_delivery_outcome_contract(
 ) -> OntologicalActionContract:
     """Build the `record_callback_delivery_outcome` contract with Ring 3 state transition checks."""
     from frago.ontology.projectors import (
+        CALLBACK_DELIVERY_FAILURE_KINDS,
         CALLBACK_DELIVERY_STATES,
         is_legal_callback_delivery_transition,
     )
+
+    def _valid_failure_kind(args: Mapping[str, Any]) -> bool:
+        raw = args.get("failure_kind")
+        if raw is None:
+            return True
+        norm = str(raw).strip().lower()
+        return not norm or norm in CALLBACK_DELIVERY_FAILURE_KINDS
+
+    def _controlled_recovery_guard(args: Mapping[str, Any]) -> bool:
+        state = _persisted_delivery_state(args)
+        if state != "failed":
+            return True
+        if args.get("to_state") != "queued":
+            return False
+        reason = str(args.get("reason") or "").strip()
+        failure_kind = str(args.get("failure_kind") or "").strip().lower()
+        return bool(reason) and failure_kind != "permanent"
 
     insp = introspector if introspector is not None else OntologyIntrospector()
     return insp.build_action_contract(
@@ -1876,18 +1902,26 @@ def build_record_callback_delivery_outcome_contract(
                 ),
             ),
             ConditionCheck(
-                description="(from_state, to_state) MUST be a legal edge: queued→delivering, delivering→delivered, delivering→queued, delivering→failed, queued→failed.",
+                description="(from_state, to_state) MUST be a legal edge: queued→delivering, delivering→delivered, delivering→queued, delivering→failed, queued→failed, or controlled recovery failed→queued.",
                 predicate=lambda args: is_legal_callback_delivery_transition(
                     str(args.get("from_state", "")), str(args.get("to_state", ""))
                 ),
             ),
             ConditionCheck(
-                description="Caller MUST inject prior_delivery_state read from the persisted dispatch job; it MUST match from_state and not be terminal (delivered/failed).",
+                description="Caller MUST inject prior_delivery_state read from the persisted dispatch job; it MUST match from_state and MUST NOT be terminal (delivered).",
                 predicate=lambda args: (
                     (state := _persisted_delivery_state(args)) is not None
-                    and state not in ("delivered", "failed")
+                    and state != "delivered"
                     and state == args.get("from_state")
                 ),
+            ),
+            ConditionCheck(
+                description="Controlled recovery failed→queued REQUIRES a non-empty reason and failure_kind != 'permanent'.",
+                predicate=_controlled_recovery_guard,
+            ),
+            ConditionCheck(
+                description="When failure_kind is provided (non-empty), it MUST be one of {'transient', 'permanent'}.",
+                predicate=_valid_failure_kind,
             ),
         ),
         invariants=(
@@ -1966,6 +2000,350 @@ def build_finalize_dispatch_job_contract(
     )
 
 
+def build_claim_callback_inbox_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `claim_callback_inbox` contract enforcing physical separation, three-tier priority, and atomic claim."""
+    from frago.ontology.projectors import CALLBACK_DELIVERY_CHANNELS
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+
+    def _valid_job_ids(args: Mapping[str, Any]) -> bool:
+        raw_ids = args.get("job_ids")
+        if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+            return False
+        cleaned = [str(j).strip() for j in raw_ids]
+        return all(bool(j) for j in cleaned) and len(set(cleaned)) == len(cleaned)
+
+    def _all_queued(args: Mapping[str, Any]) -> bool:
+        if not _valid_job_ids(args):
+            return False
+        prior_states = args.get("prior_states")
+        if not isinstance(prior_states, Mapping):
+            return False
+        for jid in args["job_ids"]:
+            if str(prior_states.get(str(jid).strip(), "")).strip() != "queued":
+                return False
+        return True
+
+    def _idle_priority_clear(args: Mapping[str, Any]) -> bool:
+        if args.get("delivery_channel") != "idle_batch":
+            return True
+        if args.get("has_human_next_task") is not False:
+            return False
+        if args.get("blocked_by_card") is not False:
+            return False
+        return args.get("is_session_busy") is False
+
+    return insp.build_action_contract(
+        "claim_callback_inbox",
+        preconditions=(
+            ConditionCheck(
+                description="caller_session_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("caller_session_id", "")).strip()),
+            ),
+            ConditionCheck(
+                description="delivery_channel MUST be one of {'idle_batch', 'hook_piggyback'}.",
+                predicate=lambda args: args.get("delivery_channel") in CALLBACK_DELIVERY_CHANNELS,
+            ),
+            ConditionCheck(
+                description="job_ids MUST be a non-empty list of unique non-empty job_id strings.",
+                predicate=_valid_job_ids,
+            ),
+            ConditionCheck(
+                description="Every claimed job_id MUST currently have persisted prior_delivery_state == 'queued'.",
+                predicate=_all_queued,
+            ),
+            ConditionCheck(
+                description="idle_batch MUST satisfy Tier 1 > Tier 2 > Tier 3 gates: has_human_next_task is False, blocked_by_card is False, and is_session_busy is False.",
+                predicate=_idle_priority_clear,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="CallbackDeliveryProcess is physically separated from Next Task and MUST NEVER be enqueued to workbench-queue.json.",
+                predicate=lambda args: not bool(args.get("enqueue_to_next_task")),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returned claimed job_ids match the requested job_ids transitioned to delivering.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), (list, tuple))
+                    and list(ctx["result"]) == [str(j).strip() for j in ctx.get("job_ids", ())]
+                ),
+            ),
+        ),
+    )
+
+
+def compute_callback_wait_disposition(
+    blocked_reason: str | None,
+    *,
+    caller_reachable: bool = True,
+) -> str:
+    """Normalize runtime blocking reasons into the 6-state `CallbackWaitDisposition` enum."""
+    from frago.ontology.projectors import CALLBACK_WAIT_DISPOSITIONS
+
+    if not caller_reachable:
+        return "caller_unreachable"
+    raw = str(blocked_reason or "").strip().lower()
+    if not raw:
+        return "eligible"
+    if raw == "injecting":
+        return "session_busy"
+    if raw in CALLBACK_WAIT_DISPOSITIONS:
+        return raw
+    if raw == "invalid_session":
+        return "caller_unreachable"
+    return "session_busy"
+
+
+def _parse_utc_epoch_seconds(value: str | None) -> float | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def compute_callback_delivery_metrics(
+    *,
+    worker_finished_at: str | None,
+    first_eligible_at: str | None,
+    delivered_at: str | None,
+    delivery_channel: str | None = None,
+    wait_disposition: str | None = None,
+    prior_wait_disposition: str | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Separate `legitimate_wait_s` from `true_dispatch_latency_s` (and `end_to_end_s`).
+
+    - When `first_eligible_at` is recorded:
+      - `legitimate_wait_s = max(0, first_eligible_at - worker_finished_at)`
+      - `true_dispatch_latency_s = max(0, (delivered_at or now) - first_eligible_at)`
+    - When `first_eligible_at` is None and already `delivered_at` (e.g., early `hook_piggyback`):
+      - `legitimate_wait_s = max(0, delivered_at - worker_finished_at)`
+      - `true_dispatch_latency_s = 0.0`
+    - When `first_eligible_at` is None and still in flight:
+      - `legitimate_wait_s = max(0, now - worker_finished_at)`
+      - `true_dispatch_latency_s = None`
+    """
+    wait_bucket = (
+        str(wait_disposition or "").strip().lower()
+        or str(prior_wait_disposition or "").strip().lower()
+        or None
+    )
+    wf_s = _parse_utc_epoch_seconds(worker_finished_at)
+    if wf_s is None:
+        return {
+            "end_to_end_s": None,
+            "legitimate_wait_s": None,
+            "true_dispatch_latency_s": None,
+            "wait_bucket": wait_bucket,
+            "delivery_channel": delivery_channel,
+        }
+
+    now_s = float(now_ts) if now_ts is not None else time.time()
+    deliv_s = _parse_utc_epoch_seconds(delivered_at)
+    elig_s = _parse_utc_epoch_seconds(first_eligible_at)
+
+    ref_end_s = deliv_s if deliv_s is not None else now_s
+    end_to_end_s = max(0.0, ref_end_s - wf_s)
+
+    if elig_s is not None:
+        legitimate_wait_s = max(0.0, elig_s - wf_s)
+        true_dispatch_latency_s: float | None = max(0.0, ref_end_s - elig_s)
+    elif deliv_s is not None:
+        legitimate_wait_s = max(0.0, deliv_s - wf_s)
+        true_dispatch_latency_s = 0.0
+    else:
+        legitimate_wait_s = max(0.0, now_s - wf_s)
+        true_dispatch_latency_s = None
+
+    return {
+        "end_to_end_s": end_to_end_s,
+        "legitimate_wait_s": legitimate_wait_s,
+        "true_dispatch_latency_s": true_dispatch_latency_s,
+        "wait_bucket": wait_bucket,
+        "delivery_channel": delivery_channel,
+    }
+
+
+def build_reap_orphan_dispatch_job_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `reap_orphan_dispatch_job` contract enforcing 5 hard orphan-reap guardrails."""
+    from frago.ontology.projectors import (
+        CALLBACK_DELIVERY_STATES,
+        CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
+        CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
+        CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS,
+        CALLBACK_ORPHAN_REAP_REASONS,
+        CALLBACK_ORPHAN_REAP_TRIGGERS,
+        CALLBACK_ORPHAN_RUNNING_GRACE_S,
+    )
+
+    terminal_job_statuses = frozenset({"completed", "failed", "superseded", "cancelled"})
+
+    def _norm_str(val: Any) -> str:
+        return str(val or "").strip()
+
+    def _norm_lower(val: Any) -> str:
+        return str(val or "").strip().lower()
+
+    def _as_float(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _as_int(val: Any) -> int | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _not_terminal_or_delivered(args: Mapping[str, Any]) -> bool:
+        p_ds = _norm_lower(args.get("prior_delivery_state"))
+        p_st = _norm_lower(args.get("prior_job_status"))
+        if not p_ds or p_ds not in CALLBACK_DELIVERY_STATES:
+            return False
+        if p_ds == "delivered":
+            return False
+        return bool(p_st and p_st not in terminal_job_statuses)
+
+    def _not_legitimate_wait_disposition(args: Mapping[str, Any]) -> bool:
+        p_wd = _norm_lower(args.get("prior_wait_disposition"))
+        return not (p_wd and p_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS)
+
+    def _type_a_watcher_dead_ok(args: Mapping[str, Any]) -> bool:
+        if _norm_str(args.get("reap_reason")) != "orphan_watcher_dead":
+            return True
+        if _norm_lower(args.get("prior_job_status")) not in {"pending", "running"}:
+            return False
+        if args.get("watcher_alive") is not False:
+            return False
+        if args.get("target_session_alive") is not False:
+            return False
+        grace = _as_float(args.get("grace_s"))
+        upd_s = _as_float(args.get("elapsed_since_update_s"))
+        cre_s = _as_float(args.get("elapsed_since_create_s"))
+        if grace is None or upd_s is None or cre_s is None:
+            return False
+        if grace < CALLBACK_ORPHAN_RUNNING_GRACE_S:
+            return False
+        return upd_s >= grace and cre_s >= grace
+
+    def _type_b_caller_unreachable_ok(args: Mapping[str, Any]) -> bool:
+        if _norm_str(args.get("reap_reason")) != "orphan_caller_unreachable":
+            return True
+        if _norm_lower(args.get("prior_job_status")) != "delivering":
+            return False
+        if _norm_lower(args.get("prior_delivery_state")) != "queued":
+            return False
+        if _norm_lower(args.get("prior_wait_disposition")) != "caller_unreachable":
+            return False
+        if args.get("caller_alive") is not False:
+            return False
+        if args.get("caller_permanently_gone") is not True:
+            return False
+        grace = _as_float(args.get("grace_s"))
+        unreach_s = _as_float(args.get("elapsed_unreachable_s"))
+        scans = _as_int(args.get("consecutive_unreachable_scans"))
+        if grace is None or unreach_s is None or scans is None:
+            return False
+        if grace < CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S:
+            return False
+        return unreach_s >= grace and scans >= CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS
+
+    def _postcondition_audit_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        required_keys = (
+            "reaped_at",
+            "reap_reason",
+            "reap_trigger",
+            "prior_job_status",
+            "prior_delivery_state",
+            "prior_wait_disposition",
+            "elapsed_since_update_s",
+            "grace_s",
+            "failure_kind",
+        )
+        if any(k not in res for k in required_keys):
+            return False
+        return (
+            res.get("status") == "failed"
+            and res.get("delivery_state") == "failed"
+            and res.get("failure_kind") == "permanent"
+            and bool(str(res.get("reaped_at") or "").strip())
+            and res.get("reap_reason") == ctx.get("reap_reason")
+            and res.get("reap_trigger") == ctx.get("reap_trigger")
+        )
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "reap_orphan_dispatch_job",
+        preconditions=(
+            ConditionCheck(
+                description="job_id MUST be a non-empty string.",
+                predicate=lambda args: bool(_norm_str(args.get("job_id"))),
+            ),
+            ConditionCheck(
+                description="reap_reason MUST be one of {'orphan_watcher_dead', 'orphan_caller_unreachable'}.",
+                predicate=lambda args: _norm_str(args.get("reap_reason")) in CALLBACK_ORPHAN_REAP_REASONS,
+            ),
+            ConditionCheck(
+                description="reap_trigger MUST be a valid trigger string.",
+                predicate=lambda args: _norm_str(args.get("reap_trigger")) in CALLBACK_ORPHAN_REAP_TRIGGERS,
+            ),
+            ConditionCheck(
+                description="prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be terminal.",
+                predicate=_not_terminal_or_delivered,
+            ),
+            ConditionCheck(
+                description="prior_wait_disposition MUST NOT be any legitimate waiting state (blocked_by_card, human_queue_pending, session_busy, not_stopped, eligible).",
+                predicate=_not_legitimate_wait_disposition,
+            ),
+            ConditionCheck(
+                description="Type A (orphan_watcher_dead) requires pending/running, watcher_alive=False, target_session_alive=False, and elapsed update/create >= grace_s >= 300.",
+                predicate=_type_a_watcher_dead_ok,
+            ),
+            ConditionCheck(
+                description="Type B (orphan_caller_unreachable) requires delivering+queued, wait_disposition='caller_unreachable', caller_alive=False, caller_permanently_gone=True, elapsed_unreachable_s >= grace_s >= 1800, and consecutive_unreachable_scans >= 2.",
+                predicate=_type_b_caller_unreachable_ok,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Once delivered, a CallbackDeliveryProcess NEVER transitions out and is NEVER overwritten by orphan reaping.",
+                predicate=lambda args: _norm_lower(args.get("prior_delivery_state")) != "delivered",
+            ),
+            ConditionCheck(
+                description="A callback in blocked_by_card or any legitimate waiting disposition is NEVER reaped.",
+                predicate=_not_legitimate_wait_disposition,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Reaped job transitions to failed/failed with failure_kind='permanent' and all 9 audit fields persisted.",
+                predicate=_postcondition_audit_ok,
+            ),
+        ),
+    )
+
+
 # ============================================================================
 # Unified Decision Inbox Action Contracts (Gate 3)
 # ============================================================================
@@ -1983,7 +2361,7 @@ class DecisionInboxStateEnum(StrEnum):
 
 
 DECISION_INBOX_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
-    {"single-choice", "multi-choice", "binary", "text-answer"}
+    {"single-choice", "multi-choice", "binary", "text-answer", "choice-and-text"}
 )
 DECISION_INBOX_ALLOWED_RISKS: frozenset[str] = frozenset({"low", "medium", "high"})
 
@@ -2012,7 +2390,7 @@ def build_propose_decision_contract(
                 ),
             ),
             ConditionCheck(
-                description="action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer'}.",
+                description="action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer', 'choice-and-text'}.",
                 predicate=lambda args: (
                     str(args.get("action_type", "")) in DECISION_INBOX_ALLOWED_ACTION_TYPES
                 ),

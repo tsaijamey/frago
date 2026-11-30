@@ -1,6 +1,6 @@
 """Compute each employee post's most-recent session usage timestamp from real session history.
 
-Truth source hierarchy (no fragile sidecar state):
+Truth source hierarchy (no fragile sidecar state; strictly in-process memory SWR cache):
 1. Real session cards from :func:`frago.session.record_reader.list_sessions`
    (direct `employee_id`, `post.active_session_ids`, and human branch/handoff parent inheritance).
 2. In-process recent-launch marks recorded when workbench creates/branches/handoffs an employee
@@ -27,7 +27,15 @@ _cached_env_key: tuple[str, str, str] | None = None
 _cached_records_sig: tuple[tuple[str, tuple[str, ...]], ...] | None = None
 _cached_ms_by_emp: dict[str, int] = {}
 _cached_counts_by_emp: dict[str, dict[str, int]] = {}
+_last_known_ms_by_env: dict[tuple[str, str, str], dict[str, int]] = {}
 _recent_selection_ms: dict[tuple[str, str, str], dict[str, int]] = {}
+
+# In-process Singleflight state (strictly memory-only, never persisted to disk)
+_inflight_key: tuple[tuple[str, str, str], tuple[tuple[str, tuple[str, ...]], ...]] | None = None
+_inflight_event: threading.Event | None = None
+_inflight_result: tuple[dict[str, int], dict[str, dict[str, int]]] | None = None
+_inflight_error: BaseException | None = None
+_bg_refresh_keys: set[tuple[tuple[str, str, str], tuple[tuple[str, tuple[str, ...]], ...]]] = set()
 
 
 def _env_key() -> tuple[str, str, str]:
@@ -53,7 +61,12 @@ def epoch_ms_to_iso(ts_ms: int | None) -> str | None:
 
 
 def invalidate_employee_usage_cache(member_post_id: str | None = None) -> None:
-    """Clear the usage cache and optionally record an immediate launch timestamp for `member_post_id`."""
+    """Clear the usage cache and optionally record an immediate launch timestamp for `member_post_id`.
+
+    When `member_post_id` is provided (session launch/branch/handoff event), preserve
+    `_last_known_ms_by_env` so `?view=picker` retains MRU ordering for all other posts while
+    immediately promoting `member_post_id`. When `member_post_id` is None, perform a full reset.
+    """
     global _cached_at, _cached_env_key, _cached_records_sig, _cached_ms_by_emp, _cached_counts_by_emp
     env = _env_key()
     now_ms = int(time.time() * 1000)
@@ -67,6 +80,9 @@ def invalidate_employee_usage_cache(member_post_id: str | None = None) -> None:
             bucket = _recent_selection_ms.setdefault(env, {})
             pid = member_post_id.strip()
             bucket[pid] = max(bucket.get(pid, 0), now_ms)
+        else:
+            _last_known_ms_by_env.pop(env, None)
+            _recent_selection_ms.pop(env, None)
 
 
 class _UsageLiveness(Mapping[str, bool]):
@@ -178,17 +194,6 @@ def _compute_usage_and_counts_from_sessions(
         cards = []
 
     try:
-        from frago.session.service import get_default_session_service
-
-        onto_by_sid: dict[str, Any] = {
-            rec.session_id: rec
-            for rec in get_default_session_service().list_sessions()
-            if getattr(rec, "session_id", None)
-        }
-    except Exception:  # noqa: BLE001
-        onto_by_sid = {}
-
-    try:
         from frago.server.routes.workbench import (
             _dispatch_states_by_caller,
             _observer_slots_state,
@@ -202,26 +207,52 @@ def _compute_usage_and_counts_from_sessions(
     now_s = time.time()
     now_ms = int(now_s * 1000)
 
-    probes = None
-    try:
-        from frago.session.service import collect_live_runtime_probes
+    # 仅在卡片缺失 record_reader 已收敛的 lifecycle_state（例如单测 stub）或存在未落盘
+    # active_session_ids 时才按需懒加载本体与探针，彻底消除全量第二遍重复扫描。
+    onto_by_sid: dict[str, Any] | None = None
+    probes: Any | None = None
+    probes_loaded = False
 
-        live_tmux_ids = {
-            n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
-        }
-        probes = collect_live_runtime_probes(
-            live_tmux_ids=live_tmux_ids,
-            core_alive=core_alive,
-            now_s=now_s,
-        )
-    except Exception:  # noqa: BLE001
-        probes = None
+    def _get_onto_by_sid() -> dict[str, Any]:
+        nonlocal onto_by_sid
+        if onto_by_sid is None:
+            try:
+                from frago.session.service import get_default_session_service
+
+                onto_by_sid = {
+                    rec.session_id: rec
+                    for rec in get_default_session_service().list_sessions()
+                    if getattr(rec, "session_id", None)
+                }
+            except Exception:  # noqa: BLE001
+                onto_by_sid = {}
+        return onto_by_sid
+
+    def _get_probes() -> Any | None:
+        nonlocal probes, probes_loaded
+        if not probes_loaded:
+            probes_loaded = True
+            try:
+                from frago.session.service import collect_live_runtime_probes
+
+                live_tmux_ids = {
+                    n[len("frago-agent-") :]
+                    for n in open_names
+                    if n.startswith("frago-agent-")
+                }
+                probes = collect_live_runtime_probes(
+                    live_tmux_ids=live_tmux_ids,
+                    core_alive=core_alive,
+                    now_s=now_s,
+                )
+            except Exception:  # noqa: BLE001
+                probes = None
+        return probes
 
     direct_employee_by_sid: dict[str, str] = {}
     parent_by_sid: dict[str, str | None] = {}
-    deduped_cards: list[Any] = []
     seen_sids: set[str] = set()
-    computed_cards: list[tuple[Any, Any | None, str, str, bool, bool]] = []
+    computed_cards: list[tuple[Any, str, str]] = []
     running_worker_parents: set[str] = set()
     active_target_ids: set[str] = set()
     caller_last_reply_ms: dict[str, int] = {}
@@ -231,14 +262,9 @@ def _compute_usage_and_counts_from_sessions(
         if not sid or sid in seen_sids:
             continue
         seen_sids.add(sid)
-        deduped_cards.append(card)
         parent_by_sid[sid] = getattr(card, "parent_session_id", None)
-        onto_rec = onto_by_sid.get(sid)
-        emp_id = (
-            getattr(card, "employee_id", None)
-            or (getattr(onto_rec, "employee_id", None) if onto_rec is not None else None)
-            or active_employee_by_sid.get(sid)
-        )
+
+        emp_id = getattr(card, "employee_id", None) or active_employee_by_sid.get(sid)
         if emp_id:
             direct_employee_by_sid[sid] = emp_id
 
@@ -248,16 +274,31 @@ def _compute_usage_and_counts_from_sessions(
         else:
             is_alive = in_tmux or bool(core_alive.get(sid, False))
         is_busy_core = core_alive.get(sid) is True
-        resolved_status, resolved_lifecycle = _resolve_card_state_for_usage(
-            card,
-            onto_rec=onto_rec,
-            is_alive=is_alive,
-            is_busy_core=is_busy_core,
-            now_s=now_s,
-            core_alive=core_alive,
-            probes=probes,
-        )
-        if resolved_status == "running" or (getattr(card, "family", None) == "coreagent" and is_alive):
+
+        # 优先复用 record_reader.list_sessions(liveness=...) 已收敛的 status 与 lifecycle_state，
+        # 避免对 5,000+ 已完成历史会话重复执行第二遍本体状态机与实时进程探针。
+        card_status = str(getattr(card, "status", "done") or "done")
+        card_lifecycle = getattr(card, "lifecycle_state", None)
+        if card_lifecycle:
+            resolved_status = card_status
+            resolved_lifecycle = str(card_lifecycle)
+        elif card_status == "running":
+            resolved_status, resolved_lifecycle = _resolve_card_state_for_usage(
+                card,
+                onto_rec=None,
+                is_alive=is_alive,
+                is_busy_core=is_busy_core,
+                now_s=now_s,
+                core_alive=core_alive,
+                probes=None,
+            )
+        else:
+            resolved_status = card_status
+            resolved_lifecycle = "error" if card_status == "error" else "completed"
+
+        if resolved_status == "running" or (
+            getattr(card, "family", None) == "coreagent" and is_alive
+        ):
             active_target_ids.add(sid)
         reply_ts = getattr(card, "last_reply_at", None)
         if isinstance(reply_ts, int) and reply_ts > 0:
@@ -269,7 +310,7 @@ def _compute_usage_and_counts_from_sessions(
         ):
             running_worker_parents.add(card.parent_session_id)
 
-        computed_cards.append((card, onto_rec, resolved_status, resolved_lifecycle, is_alive, is_busy_core))
+        computed_cards.append((card, resolved_status, resolved_lifecycle))
 
     if _dispatch_states_by_caller is not None:
         try:
@@ -306,7 +347,7 @@ def _compute_usage_and_counts_from_sessions(
     counts: dict[str, dict[str, int]] = {
         post.member_post_id: {"active": 0, "total": 0} for post in records
     }
-    for card, _onto_rec, resolved_status, resolved_lifecycle, _is_alive, _is_busy_core in computed_cards:
+    for card, resolved_status, resolved_lifecycle in computed_cards:
         emp_id = _resolve_employee_id(card)
         if not emp_id:
             continue
@@ -322,12 +363,13 @@ def _compute_usage_and_counts_from_sessions(
 
         sid = card.session_id
         has_running_worker = sid in effective_running_parents
-        if _observer_slots_state is not None:
+        # 剪枝：仅当候选会话挂有运行中子工且主会话未运行，才读取观察槽位校验 all_tasks_done
+        if has_running_worker and resolved_status != "running" and _observer_slots_state is not None:
             try:
                 _slots_need_decision, all_tasks_done = _observer_slots_state(
                     sid, getattr(card, "family", "")
                 )
-                if all_tasks_done and resolved_status != "running":
+                if all_tasks_done:
                     has_running_worker = False
             except Exception:  # noqa: BLE001
                 pass
@@ -340,44 +382,57 @@ def _compute_usage_and_counts_from_sessions(
             bucket["active"] += 1
 
     # 尚在创建落盘窗口、尚未出现在 record_reader 中的 active_session_ids 也计入在办数与总数
-    from frago.session.service import _parse_iso_epoch
+    has_unflushed = any(
+        sid and sid not in seen_sids for post in records for sid in post.active_session_ids
+    )
+    if has_unflushed:
+        from frago.session.service import _parse_iso_epoch
 
-    env_recent = _recent_selection_ms.get(_env_key(), {})
-    for post in records:
-        bucket = counts.setdefault(post.member_post_id, {"active": 0, "total": 0})
-        recent_ts = env_recent.get(post.member_post_id, 0)
-        post_updated_s = _parse_iso_epoch(getattr(post, "updated_at", None))
-        within_flush_window = (
-            (recent_ts > 0 and (now_ms - recent_ts) <= 60_000)
-            or (post_updated_s is not None and (now_s - post_updated_s) <= 60.0)
-        )
-        for sid in post.active_session_ids:
-            if sid and sid not in seen_sids:
-                seen_sids.add(sid)
-                onto_rec = onto_by_sid.get(sid)
-                if onto_rec is not None:
-                    is_unflushed_active = (
-                        getattr(onto_rec, "lifecycle_state", None) in ("running", "queued")
-                    )
-                else:
-                    is_unflushed_active = bool(
-                        sid in probes.live_drive_pids
-                        or sid in probes.live_core_markers
-                        or sid in probes.live_dispatch_targets
-                        or core_alive.get(sid) is True
-                        or (
-                            _still_alive is not None
-                            and _still_alive(
-                                sid,
-                                in_tmux=tmux_name_for(sid) in open_names,
-                                core_alive=core_alive,
+        env_recent = _recent_selection_ms.get(_env_key(), {})
+        loaded_onto = _get_onto_by_sid()
+        loaded_probes = _get_probes()
+        for post in records:
+            bucket = counts.setdefault(post.member_post_id, {"active": 0, "total": 0})
+            recent_ts = env_recent.get(post.member_post_id, 0)
+            post_updated_s = _parse_iso_epoch(getattr(post, "updated_at", None))
+            within_flush_window = (
+                (recent_ts > 0 and (now_ms - recent_ts) <= 60_000)
+                or (post_updated_s is not None and (now_s - post_updated_s) <= 60.0)
+            )
+            for sid in post.active_session_ids:
+                if sid and sid not in seen_sids:
+                    seen_sids.add(sid)
+                    onto_rec = loaded_onto.get(sid)
+                    if onto_rec is not None:
+                        is_unflushed_active = getattr(onto_rec, "lifecycle_state", None) in (
+                            "running",
+                            "queued",
+                        )
+                    else:
+                        probe_alive = (
+                            loaded_probes is not None
+                            and (
+                                sid in loaded_probes.live_drive_pids
+                                or sid in loaded_probes.live_core_markers
+                                or sid in loaded_probes.live_dispatch_targets
                             )
                         )
-                        or within_flush_window
-                    )
-                if is_unflushed_active:
-                    bucket["active"] += 1
-                    bucket["total"] += 1
+                        is_unflushed_active = bool(
+                            probe_alive
+                            or core_alive.get(sid) is True
+                            or (
+                                _still_alive is not None
+                                and _still_alive(
+                                    sid,
+                                    in_tmux=tmux_name_for(sid) in open_names,
+                                    core_alive=core_alive,
+                                )
+                            )
+                            or within_flush_window
+                        )
+                    if is_unflushed_active:
+                        bucket["active"] += 1
+                        bucket["total"] += 1
 
     return usage, counts
 
@@ -387,51 +442,202 @@ def _compute_usage_from_sessions(records: Sequence[EmployeePostRecord]) -> dict[
     return usage
 
 
-def get_employee_usage_summary(
+def _merge_snapshot(
+    env: tuple[str, str, str],
     records: Sequence[EmployeePostRecord],
+    base_ms: Mapping[str, int],
+    base_counts: Mapping[str, Mapping[str, int]],
 ) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
-    """Return `({member_post_id: last_used_ms}, {member_post_id: {'active': n, 'total': m}})`."""
+    merged_ms = dict(base_ms)
+    for pid, ts_ms in _recent_selection_ms.get(env, {}).items():
+        if ts_ms > merged_ms.get(pid, 0):
+            merged_ms[pid] = ts_ms
+    merged_counts = {pid: dict(cnt) for pid, cnt in base_counts.items()}
+    for post in records:
+        merged_counts.setdefault(post.member_post_id, {"active": 0, "total": 0})
+    return merged_ms, merged_counts
+
+
+def _store_cache_locked(
+    env: tuple[str, str, str],
+    sig: tuple[tuple[str, tuple[str, ...]], ...],
+    computed_ms: dict[str, int],
+    computed_counts: dict[str, dict[str, int]],
+) -> None:
     global _cached_at, _cached_env_key, _cached_records_sig, _cached_ms_by_emp, _cached_counts_by_emp
+    _cached_env_key = env
+    _cached_records_sig = sig
+    _cached_at = time.monotonic()
+    _cached_ms_by_emp = dict(computed_ms)
+    _cached_counts_by_emp = {pid: dict(cnt) for pid, cnt in computed_counts.items()}
+    _last_known_ms_by_env[env] = dict(computed_ms)
+
+
+def _schedule_background_refresh(
+    env: tuple[str, str, str],
+    sig: tuple[tuple[str, tuple[str, ...]], ...],
+    records: tuple[EmployeePostRecord, ...],
+) -> bool:
+    """Singleflight 后台异步刷新进程内内存快照；同 key 已在飞则合并跳过。"""
+    key = (env, sig)
+    with _lock:
+        if key in _bg_refresh_keys or _inflight_key == key:
+            return False
+        _bg_refresh_keys.add(key)
+
+    def _worker() -> None:
+        try:
+            computed_ms, computed_counts = _compute_usage_and_counts_from_sessions(records)
+            with _lock:
+                # 仅当当前运行环境仍匹配（未在测试中被切环境）时落回内存快照
+                if _env_key() == env:
+                    _store_cache_locked(env, sig, computed_ms, computed_counts)
+        except Exception:  # noqa: BLE001 — 后台刷新异常不向上冒泡，保留旧内存快照
+            pass
+        finally:
+            with _lock:
+                _bg_refresh_keys.discard(key)
+
+    thread = threading.Thread(
+        target=_worker,
+        name="frago-employee-usage-swr",
+        daemon=True,
+    )
+    thread.start()
+    return True
+
+
+def get_employee_last_used_ms_snapshot(
+    records: Sequence[EmployeePostRecord],
+    *,
+    trigger_bg_refresh: bool | None = None,
+) -> dict[str, int]:
+    """只读进程内内存快照（O(员工数)），绝不同步扫描会话，专供 `?view=picker` 轻视图使用。
+
+    若服务刚冷启动且内存快照尚未就绪，返回 `{}`（叠加 `_recent_selection_ms`）并可按需在后台
+    非阻塞触发单飞预热；调用方直接返回 `last_used_at: null`，绝不阻塞新建会话弹窗。
+    """
     env = _env_key()
     sig = _records_signature(records)
     now_mono = time.monotonic()
 
+    needs_refresh = False
     with _lock:
-        if (
-            _cached_env_key == env
-            and _cached_records_sig == sig
-            and (now_mono - _cached_at) < _CACHE_TTL_S
-        ):
-            merged_ms = dict(_cached_ms_by_emp)
-            for pid, ts_ms in _recent_selection_ms.get(env, {}).items():
-                if ts_ms > merged_ms.get(pid, 0):
-                    merged_ms[pid] = ts_ms
-            merged_counts = {
-                pid: dict(cnt) for pid, cnt in _cached_counts_by_emp.items()
-            }
-            for post in records:
-                merged_counts.setdefault(post.member_post_id, {"active": 0, "total": 0})
-            return merged_ms, merged_counts
-
-    computed_ms, computed_counts = _compute_usage_and_counts_from_sessions(records)
-    with _lock:
-        _cached_env_key = env
-        _cached_records_sig = sig
-        _cached_at = time.monotonic()
-        _cached_ms_by_emp = dict(computed_ms)
-        _cached_counts_by_emp = {
-            pid: dict(cnt) for pid, cnt in computed_counts.items()
-        }
-        merged_ms = dict(computed_ms)
+        if _cached_env_key == env:
+            base_ms = dict(_cached_ms_by_emp)
+            needs_refresh = (now_mono - _cached_at) >= _CACHE_TTL_S or _cached_records_sig != sig
+        else:
+            base_ms = dict(_last_known_ms_by_env.get(env, {}))
+            needs_refresh = True
+        merged_ms = dict(base_ms)
         for pid, ts_ms in _recent_selection_ms.get(env, {}).items():
             if ts_ms > merged_ms.get(pid, 0):
                 merged_ms[pid] = ts_ms
-        merged_counts = {
-            pid: dict(cnt) for pid, cnt in computed_counts.items()
-        }
-        for post in records:
-            merged_counts.setdefault(post.member_post_id, {"active": 0, "total": 0})
-        return merged_ms, merged_counts
+
+    should_bg = (
+        trigger_bg_refresh
+        if trigger_bg_refresh is not None
+        else not bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if should_bg and needs_refresh and records:
+        _schedule_background_refresh(env, sig, tuple(records))
+    return merged_ms
+
+
+def get_employee_usage_summary(
+    records: Sequence[EmployeePostRecord],
+) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """Return `({member_post_id: last_used_ms}, {member_post_id: {'active': n, 'total': m}})`.
+
+    Uses in-process memory SWR + Singleflight:
+    - Fresh cache hit: immediate return.
+    - Stale cache hit (TTL expired for same env/sig): return stale snapshot immediately and kick
+      off one background Singleflight refresh thread.
+    - Cold cache / invalidated / signature changed: Singleflight coalescing so concurrent callers
+      share a single scan instead of triggering duplicate full scans.
+    """
+    global _inflight_key, _inflight_event, _inflight_result, _inflight_error
+    env = _env_key()
+    sig = _records_signature(records)
+    key = (env, sig)
+    now_mono = time.monotonic()
+
+    wait_event: threading.Event | None = None
+    is_leader = False
+
+    with _lock:
+        if _cached_env_key == env and _cached_records_sig == sig:
+            if (now_mono - _cached_at) < _CACHE_TTL_S:
+                return _merge_snapshot(env, records, _cached_ms_by_emp, _cached_counts_by_emp)
+            if _cached_at > 0.0:
+                stale_result = _merge_snapshot(
+                    env, records, _cached_ms_by_emp, _cached_counts_by_emp
+                )
+                # 释放锁后启动后台 Singleflight 异步刷新
+                needs_bg = key not in _bg_refresh_keys and _inflight_key != key
+                if not needs_bg:
+                    return stale_result
+                # 通过标志位在锁外启动后台线程，避免持锁起线程
+                _start_bg = True
+            else:
+                _start_bg = False
+        else:
+            _start_bg = False
+
+        if not _start_bg:
+            if _inflight_key == key and _inflight_event is not None:
+                wait_event = _inflight_event
+            else:
+                _inflight_key = key
+                _inflight_event = threading.Event()
+                _inflight_result = None
+                _inflight_error = None
+                wait_event = _inflight_event
+                is_leader = True
+
+    if _start_bg:
+        _schedule_background_refresh(env, sig, tuple(records))
+        return stale_result
+
+    if is_leader:
+        try:
+            computed_ms, computed_counts = _compute_usage_and_counts_from_sessions(records)
+        except BaseException as exc:  # noqa: BLE001
+            with _lock:
+                _inflight_error = exc
+                if _inflight_event is wait_event:
+                    _inflight_key = None
+                    _inflight_event = None
+                if wait_event is not None:
+                    wait_event.set()
+            raise
+        with _lock:
+            _store_cache_locked(env, sig, computed_ms, computed_counts)
+            _inflight_result = (dict(computed_ms), {pid: dict(c) for pid, c in computed_counts.items()})
+            if _inflight_event is wait_event:
+                _inflight_key = None
+                _inflight_event = None
+            if wait_event is not None:
+                wait_event.set()
+            return _merge_snapshot(env, records, computed_ms, computed_counts)
+
+    # Follower: wait for the in-flight Singleflight leader to finish
+    if wait_event is not None:
+        wait_event.wait()
+    with _lock:
+        if _cached_env_key == env and _cached_records_sig == sig and _cached_at > 0.0:
+            return _merge_snapshot(env, records, _cached_ms_by_emp, _cached_counts_by_emp)
+        if _inflight_result is not None:
+            res_ms, res_counts = _inflight_result
+            return _merge_snapshot(env, records, res_ms, res_counts)
+        if _inflight_error is not None:
+            raise _inflight_error
+
+    # Fallback if cache was invalidated concurrently during wait
+    computed_ms, computed_counts = _compute_usage_and_counts_from_sessions(records)
+    with _lock:
+        _store_cache_locked(env, sig, computed_ms, computed_counts)
+        return _merge_snapshot(env, records, computed_ms, computed_counts)
 
 
 def get_employee_last_used_ms(records: Sequence[EmployeePostRecord]) -> dict[str, int]:

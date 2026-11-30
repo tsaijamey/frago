@@ -84,6 +84,8 @@
     actorModeError: null,
     // 顶部工具条双向同步状态 & 动态操作员 Agent 选择
     selectedAgent: null,
+    narrationMode: "broadcast",
+    narrationFromParent: false,
     narratorMuted: false,
     soundUnlocked: false,
     fpsLimit: 30,
@@ -897,6 +899,7 @@
   var CAPTION_MAX_MS = 8000;
 
   function showCaption(text, ms, speech) {
+    if (state.narrationMode === "silent" && ROLE !== "camera") return;
     var line = document.createElement("div");
     line.className = "caption-line";
     line.textContent = text;
@@ -920,7 +923,8 @@
 
   function liveCaptions() {
     return Array.prototype.filter.call(
-      els.caption.children, function (n) { return !n._gone; }
+      els.caption.children,
+      function (n) { return n.classList && n.classList.contains("caption-line") && !n._gone; }
     );
   }
 
@@ -1021,6 +1025,49 @@
     }
     if (changed && !(opts && opts.silentParent)) {
       notifyParentState({ narrator: !state.narratorMuted });
+    }
+  }
+
+  var NARRATION_STAGE_TEXT = {
+    broadcast: "播报中 · 旁白与语音正常",
+    mute_audio: "仅闭声 · 字幕实时生成中",
+    silent: "完全静默 · 零 Token 消耗"
+  };
+
+  function normalizeNarrationMode(raw) {
+    if (raw === "broadcast" || raw === "mute_audio" || raw === "silent") return raw;
+    return "broadcast";
+  }
+
+  function setNarrationMode(nextMode, opts) {
+    var mode = normalizeNarrationMode(nextMode);
+    var changed = state.narrationMode !== mode;
+    state.narrationMode = mode;
+    setNarratorEnabled(mode === "broadcast", { silentParent: true });
+    if (els.stage) els.stage.dataset.narration = mode;
+    if (els.narrationBadge) {
+      els.narrationBadge.hidden = (ROLE === "camera");
+      els.narrationBadge.dataset.mode = mode;
+    }
+    if (els.narrationBadgeText) {
+      els.narrationBadgeText.textContent = NARRATION_STAGE_TEXT[mode] || NARRATION_STAGE_TEXT.broadcast;
+    }
+    if (els.caption) els.caption.dataset.mode = mode;
+    if (ROLE !== "camera") {
+      if (els.captionSilentBar) els.captionSilentBar.hidden = (mode !== "silent");
+      if (els.captionModeMeta) {
+        els.captionModeMeta.hidden = (mode !== "mute_audio");
+        if (mode === "mute_audio") {
+          if (els.captionTag) els.captionTag.textContent = "静音字幕 · 仅闭扬声器";
+          if (els.captionHint) els.captionHint.textContent = "声音已关，后台仍消耗旁白总结额度";
+        }
+      }
+      if (mode === "silent") {
+        liveCaptions().forEach(dropCaption);
+      }
+    }
+    if (changed && !(opts && opts.silentParent)) {
+      notifyParentState({ narrationMode: mode, narrator: !state.narratorMuted });
     }
   }
 
@@ -3293,8 +3340,12 @@
         }
       }
     }
-    if (typeof d.narrator === "boolean") {
-      setNarratorEnabled(d.narrator, { silentParent: true });
+    if (typeof d.narrationMode === "string") {
+      state.narrationFromParent = true;
+      setNarrationMode(d.narrationMode, { silentParent: true });
+    } else if (typeof d.narrator === "boolean") {
+      state.narrationFromParent = true;
+      setNarrationMode(d.narrator ? "broadcast" : "mute_audio", { silentParent: true });
     }
     if ((d.mode === "takeover" || d.mode === "observe") && ROLE !== "camera") {
       var wantTakeover = d.mode === "takeover";
@@ -3409,6 +3460,13 @@
     els.dockImage = $("dock-image");
     els.dockVideo = $("dock-video");
     els.caption = $("caption");
+    els.narrationBadge = $("stage-narration-badge");
+    els.narrationBadgeText = $("stage-narration-badge-text");
+    els.captionModeMeta = $("stage-caption-mode-meta");
+    els.captionTag = $("stage-caption-tag");
+    els.captionHint = $("stage-caption-hint");
+    els.captionSilentBar = $("stage-caption-silent-bar");
+    els.restoreBroadcast = $("stage-restore-broadcast");
     els.overlayLayer = $("overlay-layer");
     els.vcursor = $("vcursor");
     els.rippleLayer = $("ripple-layer");
@@ -3427,8 +3485,22 @@
       els.stage.dataset.resolution = CONFIG.desktop.w + "×" + CONFIG.desktop.h;
       els.stage.dataset.fps = String(state.fpsLimit);
       els.stage.dataset.narrator = state.narratorMuted ? "muted" : "on";
+      els.stage.dataset.narration = state.narrationMode;
       els.stage.dataset.viewApp = state.viewApp;
       els.stage.dataset.soundUnlocked = state.soundUnlocked ? "true" : "false";
+    }
+    setNarrationMode(state.narrationMode, { silentParent: true });
+    if (els.restoreBroadcast && ROLE !== "camera") {
+      els.restoreBroadcast.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        setNarrationMode("broadcast");
+        fetch("/api/workbench/desktop-voice/narration-mode", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ narration_mode: "broadcast" })
+        }).catch(function () {});
+      });
     }
 
     fitStage();
@@ -3489,6 +3561,9 @@
         if (cfg.contentId) CONFIG.contentId = cfg.contentId;
         if (cfg.instanceId) CONFIG.instanceId = cfg.instanceId;
         if (cfg.desktop) { CONFIG.desktop = cfg.desktop; fitStage(); }
+        if (!state.narrationFromParent && typeof cfg.narrationMode === "string") {
+          setNarrationMode(cfg.narrationMode, { silentParent: true });
+        }
       })
       .catch(function () { /* 无 config.json 时用默认值 */ })
       .then(function () {

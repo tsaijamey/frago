@@ -27,6 +27,23 @@ async def compact_tmux_session(
 
     runner = svc._get_pa_tmux_runner()
 
+    meta = getattr(svc, "_conv_session_meta", {}).get(session_key)
+    if meta is None and hasattr(runner, "session_meta"):
+        meta = runner.session_meta(session_key)
+    is_coreagent = (
+        (meta or {}).get("agent_kernel") == "coreagent"
+        or session_key in getattr(runner, "_coreagent_keys", ())
+    )
+    if is_coreagent:
+        if not await asyncio.to_thread(svc._is_truly_idle, session_key):
+            logger.warning("PA compact (%s): coreagent session busy, skipping rotation", tag)
+            return
+        logger.info("PA compact (%s, rotation_count=%d): evicting coreagent session for clean rotation", tag, count)
+        if hasattr(runner, "evict"):
+            await asyncio.to_thread(runner.evict, session_key)
+        svc._reset_rotation_counters(thread_id, count)
+        return
+
     # 无活会话：无可压缩，直接复位计数（下条消息走 --resume 干净重建）。
     if runner.session(session_key) is None:
         logger.info(

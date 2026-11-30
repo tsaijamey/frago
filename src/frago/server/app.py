@@ -8,6 +8,7 @@ Creates and configures the FastAPI application with:
 - Background session synchronization
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -280,6 +281,20 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
 
     workbench_queue.mark_server_process(True)
+    # 启动时先做一次可恢复回调对账与全量回调/孤儿对账，自愈索引并清理死孤儿
+    try:
+        from frago.session.async_dispatch import (
+            reconcile_callback_ledger_and_orphans,
+            reconcile_recoverable_callback_deliveries,
+        )
+
+        await asyncio.to_thread(reconcile_recoverable_callback_deliveries)
+        await asyncio.to_thread(
+            reconcile_callback_ledger_and_orphans,
+            trigger="startup_reconcile",
+        )
+    except Exception:
+        logger.debug("Initial recoverable callback reconciliation failed", exc_info=True)
     queue_patrol = WorkbenchQueuePatrolService.get_instance()
     await queue_patrol.start()
 
@@ -394,8 +409,6 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
     # Initialize workbench stream bridge (lazy — starts watching when a
     # session is first viewed, pushes record deltas via WebSocket).
-    import asyncio
-
     from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
 
     loop = asyncio.get_running_loop()
@@ -693,6 +706,9 @@ def create_app(
 
     from frago.server.routes.decisions import router as decisions_router
     app.include_router(decisions_router, prefix="/api", tags=["workbench"])
+
+    from frago.server.routes.channels import router as channels_router
+    app.include_router(channels_router, prefix="/api", tags=["channels"])
 
     # vibe teaming: the right-hand column of the paired view. The left column is
     # this machine's own session and already has a route; only the peer's side

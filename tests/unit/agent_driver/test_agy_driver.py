@@ -872,10 +872,12 @@ def test_claim_once_finalizes_rename_when_hook_bound_first(app_dir, monkeypatch)
 
 
 def test_submit_refuses_to_type_into_input_box_when_pane_is_busy(app_dir, monkeypatch):
-    """回归（98dae23a 忙碌态敲字滞留）：当 agy 终端窗格处于 Generating / esc to cancel 忙碌状态时，
-    _submit 必须在调用 send_text 前直接返回 None（遵守 LifecycleActionFacet.submit 签名），
+    """回归（98dae23a + RCA 02-rca-report）：当 agy 终端窗格处于前台生成忙碌状态时，
+    _submit 必须在调用 send_text 前立即抛出 TmuxSendError（不再静默 return None 导致 180s 空等假死），
     禁止把长文本或载体文件引用敲入输入框滞留。
     """
+    from frago.agent_driver.tmux_session import TmuxSendError
+
     texts_sent: list[str] = []
     keys_sent: list[str] = []
 
@@ -883,6 +885,7 @@ def test_submit_refuses_to_type_into_input_box_when_pane_is_busy(app_dir, monkey
         session_id = "98dae23a-483c-45a1-b335-5464cb994225"
         cwd = "/tmp/proj"
         native_session_id = True
+        tmux_name = "frago-agent-98dae23a"
         _poll_interval_s = 0.0
 
         def capture_pane(self) -> str:
@@ -900,13 +903,98 @@ def test_submit_refuses_to_type_into_input_box_when_pane_is_busy(app_dir, monkey
     assert agy_driver._pane_looks_busy(BUSY_PANE) is True
     assert agy_driver._pane_looks_busy(READY_PANE) is False
 
-    ret = agy_driver._submit(
-        _BusySubmitSession(),
-        '<frago-async-callback kind="worker" mode="new" job_id="disp-0c1150941a47">...</frago-async-callback>',
-    )
-    assert ret is None
+    with pytest.raises(TmuxSendError):
+        agy_driver._submit(
+            _BusySubmitSession(),
+            '<frago-async-callback kind="worker" mode="new" job_id="disp-0c1150941a47">...</frago-async-callback>',
+        )
     assert texts_sent == []
     assert keys_sent == []
+
+
+def test_cron_status_with_idle_input_box_is_not_busy_and_submits(app_dir, monkeypatch):
+    """回归（RCA 02-rca-report）：后台常驻 cron 导致底部状态栏带 `esc to cancel` 但同时存在
+    空闲输入提示符 `>` 且无实时生成转轮时，is_terminal_busy 必须为 False、_READY 为 True，可正常提交。
+    """
+    cid = "65d3f6ba-2501-43b5-977c-16e116f0c415"
+    path = _write_transcript(
+        app_dir,
+        [{"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>init</USER_REQUEST>"}],
+        cid,
+    )
+    cron_idle_pane = (
+        "● 已设好 5 分钟轮询。\n\n"
+        ">\n\n"
+        "esc to cancel · 1 cron active · ? for shortcuts\n"
+    )
+    assert agy_driver.is_terminal_busy(cron_idle_pane) is False
+    assert agy_driver._READY.matches(cron_idle_pane) is True
+
+    # 但若同时有实时生成转轮 + esc to cancel，即使有 > 也必须判忙并立即抛 TmuxSendError
+    live_spinner_pane = (
+        "⠋ Generating response...\n\n"
+        ">\n\n"
+        "esc to cancel\n"
+    )
+    assert agy_driver.is_terminal_busy(live_spinner_pane) is True
+    assert agy_driver._READY.matches(live_spinner_pane) is False
+
+    texts_sent: list[str] = []
+    keys_sent: list[str] = []
+
+    class _CronIdleSession:
+        session_id = cid
+        cwd = "/tmp/proj"
+        native_session_id = True
+        _poll_interval_s = 0.0
+
+        def capture_pane(self) -> str:
+            return cron_idle_pane
+
+        def send_text(self, text: str) -> None:
+            texts_sent.append(text)
+
+        def send_keys(self, key: str) -> None:
+            keys_sent.append(key)
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "ok"}) + "\n")
+
+        def _sleep(self, _seconds: float) -> None:
+            pass
+
+    agy_driver._submit(_CronIdleSession(), "【answer】A · 继续")
+    assert len(texts_sent) == 1
+    assert keys_sent == ["Enter"]
+
+
+def test_send_when_idle_catches_tmux_send_error_and_returns_not_now(monkeypatch):
+    """P0 修复：当底层 submit_when_idle / driver.submit 抛出 TmuxSendError 时，
+    session_send.send_when_idle 必须立刻捕获并退回 not_now（0.3s 级失败回退，而非卡死或漏掉异常）。
+    """
+    from frago.agent_driver.tmux_session import TmuxSendError
+    from frago.server.services import session_send, ui_session_runner
+
+    sid = "98dae23a-483c-45a1-b335-5464cb994225"
+    monkeypatch.setattr(
+        session_send,
+        "resolve_target",
+        lambda _sid, **_k: session_send.SendTarget(
+            session_id=sid,
+            family="agy",
+            agent_type="agy",
+            cwd="/tmp/proj",
+            is_new=False,
+        ),
+    )
+
+    class _BusyFakeRunner:
+        def submit_when_idle(self, _sid, _prompt, **_kwargs):
+            raise TmuxSendError(sid, "agy busy", tmux_name="frago-agy-test", tail="⏳ Running")
+
+    monkeypatch.setattr(ui_session_runner, "get_runner", lambda: _BusyFakeRunner())
+
+    verdict = session_send.send_when_idle(sid, "hi", landed=lambda: False)
+    assert verdict == "not_now"
 
 
 def test_prose_generating_in_upper_pane_never_locks_out_idle_session(app_dir):
@@ -1118,6 +1206,158 @@ def test_completion_probe_done_turn_separates_error_empty_and_needs_input(app_di
     )
     v_ok = agy_driver._completion_probe(_Sess(READY_PANE))
     assert v_ok is not None and v_ok.done is True and v_ok.status == "ok" and v_ok.text == "完成答复"
+
+
+# ── UT-02 / UT-03 / UT-04：范围化 _NEEDS_INPUT 与启动/空闲空回探针 ────────
+def test_ut02_needs_input_accepts_real_blocking_prompts():
+    """UT-02：真实人工阻塞提示（信任菜单、密钥失效、未登录、401/403/429、配额耗尽）准确命中 needs_input。"""
+    assert agy_driver._NEEDS_INPUT.matches(TRUST_PANE) is True
+    for prompt_line in (
+        "Error: invalid api key provided",
+        "API error (attempt 1): UNAUTHENTICATED (code 401)",
+        "401 Unauthorized: check credentials",
+        "Please run /login to continue",
+        "Quota exceeded for current plan",
+        "not logged in — run login first",
+    ):
+        pane = f"{prompt_line}\n\n>\n\n? for shortcuts\n"
+        assert agy_driver._NEEDS_INPUT.matches(pane) is True, prompt_line
+
+
+def test_ut03_needs_input_blocks_upper_pane_prose_and_thought_false_positives():
+    """UT-03：历史正文、折叠思考块、Markdown 表格、工具框线内出现 unauthorized/please sign in/quota exceeded
+    等散文词，而底部控制区为就绪或忙碌态时，绝不误触发 _NEEDS_INPUT。
+    """
+    prose_above_ready = (
+        "○ Thought for 9s · Earlier the server returned unauthorized so user may please sign in later.\n"
+        "| Case | Message |\n"
+        "| --- | --- |\n"
+        "| 401 | quota exceeded when token expires |\n"
+        "│ API returned unauthorized during dry-run test │\n"
+        "\n"
+        "● The tool returned unauthorized during the check; everything else is ready.\n"
+        "\n"
+        ">\n\n"
+        "? for shortcuts                                                                 Gemini 4 Argon · high\n"
+    )
+    assert agy_driver._NEEDS_INPUT.matches(prose_above_ready) is False
+
+    # 忙碌生成态即使尾部出现上述词也不触发 needs_input
+    busy_with_prose = (
+        "The tool returned unauthorized on step 1.\n"
+        "⣻  Generating...\n"
+        "esc to cancel                                                                  Gemini 4 Argon · high\n"
+    )
+    assert agy_driver._NEEDS_INPUT.matches(busy_with_prose) is False
+
+
+def test_ut04_completion_probe_detects_startup_silent_exit_and_idle_unfinished_turn(
+    app_dir, monkeypatch
+):
+    """UT-04：agy 启动期无声退出（未认领或已认领但无转录且 shell 已死）与未完结转录退回空闲态。"""
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: None)
+
+    # 1) 尚未认领时前台已退回登录 shell -> 立即判定为启动空退 error（非阻塞弹窗）
+    class _DeadBeforeClaim:
+        session_id = "pre-handle-dead"
+        cwd = "/tmp/proj"
+        native_session_id = False
+
+        def capture_pane(self) -> str:
+            return SHELL_ECHO_PANE
+
+        def has_live_agent(self):
+            return False
+
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: None)
+    v_dead_pre = agy_driver._completion_probe(_DeadBeforeClaim())
+    assert v_dead_pre is not None and v_dead_pre.done is True and v_dead_pre.status == "error"
+
+    # 若退回前屏幕是信任菜单，仍准确归为 needs_input
+    class _DeadOnTrust:
+        session_id = "pre-handle-trust"
+        cwd = "/tmp/proj"
+        native_session_id = False
+
+        def capture_pane(self) -> str:
+            return TRUST_PANE
+
+        def has_live_agent(self):
+            return False
+
+    v_trust_pre = agy_driver._completion_probe(_DeadOnTrust())
+    assert v_trust_pre is not None and v_trust_pre.done is True and v_trust_pre.status == "needs_input"
+
+    # 2) 已认领会话，但无转录文件且进程已退出 -> error
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: CONVERSATION_ID)
+
+    class _DeadAfterClaim:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+
+        def capture_pane(self) -> str:
+            return SHELL_ECHO_PANE
+
+        def has_live_agent(self):
+            return False
+
+    v_dead_post = agy_driver._completion_probe(_DeadAfterClaim())
+    assert v_dead_post is not None and v_dead_post.done is True and v_dead_post.status == "error"
+
+    # 3) 转录停在 USER_INPUT/tool.result（done=False, pending_bg_tasks=False），底部已回到 READY_PANE ->
+    #    连续空闲 3 拍（带 _poll_interval_s 的真实会话模型）后收口为 error，而非永久空等
+    _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>do work</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]},
+        ],
+    )
+
+    class _IdleUnfinishedSession:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+        _poll_interval_s = 0.0
+
+        def __init__(self, pane: str) -> None:
+            self.pane = pane
+
+        def capture_pane(self) -> str:
+            return self.pane
+
+        def has_live_agent(self):
+            return True
+
+    idle_sess = _IdleUnfinishedSession(READY_PANE)
+    v1 = agy_driver._completion_probe(idle_sess)
+    v2 = agy_driver._completion_probe(idle_sess)
+    v3 = agy_driver._completion_probe(idle_sess)
+    assert v1 is not None and v1.done is False
+    assert v2 is not None and v2.done is False
+    assert v3 is not None and v3.done is True and v3.status == "error"
+    assert v3.marker == "0:idle-empty-exit"
+
+    # 4) 若 pending_bg_tasks=True（后台任务运行中），即使底部在 READY_PANE 也绝不误判失败
+    _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>bg</USER_REQUEST>"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {CONVERSATION_ID}/task-9\n",
+            },
+        ],
+    )
+    bg_sess = _IdleUnfinishedSession(READY_PANE)
+    for _ in range(4):
+        vb = agy_driver._completion_probe(bg_sess)
+        assert vb is not None and vb.done is False
+
 
 
 

@@ -571,10 +571,9 @@ def _run_agent_turn_for_employee(
     employee_id: str | None = None,
 ) -> tuple[str, str, str]:
     """驱动目标员工内核执行单轮同步问答，返回 `(real_session_id, turn_status, answer_text)`。"""
-    import contextlib
     import uuid
 
-    from frago.agent_driver.driver import listed_session_id, runs_on_kernel
+    from frago.agent_driver.driver import resolve_canonical_session_id, runs_on_kernel
 
     effective_timeout = float(timeout_s) if timeout_s > 0 else None
     emp_id = (employee_id or os.environ.get("FRAGO_EMPLOYEE_ID") or "").strip()
@@ -605,6 +604,11 @@ def _run_agent_turn_for_employee(
     if emp_id:
         env["FRAGO_EMPLOYEE_ID"] = emp_id
     _inherit_unattended_env(env)
+    persist_source = (
+        "schedule-employee"
+        if env.get("FRAGO_SESSION_ORIGIN", "").strip().lower() == "schedule"
+        else "employee-invoke"
+    )
     res = SessionLauncher().run(
         prompt,
         agent_type=agent_kernel,
@@ -613,17 +617,16 @@ def _run_agent_turn_for_employee(
         cwd=cwd,
         env=env,
         timeout_s=effective_timeout,
+        persist_turn=True,
+        source=persist_source,
     )
-    with contextlib.suppress(Exception):
-        from frago.agent_driver.transcript import write_turn
 
-        write_turn(sid, agent_kernel, cwd, prompt, res, source="employee-invoke")
-
-    real_sid = sid
-    with contextlib.suppress(Exception):
-        resolved = listed_session_id(agent_kernel, sid, native_session_id=native_flag)
-        if resolved:
-            real_sid = resolved
+    real_sid = (
+        getattr(res, "canonical_session_id", None)
+        or resolve_canonical_session_id(
+            agent_kernel, sid, native_session_id=native_flag
+        )
+    )
     _register_schedule_origin_if_needed(real_sid, agent_kernel)
     return real_sid, str(res.status or "ok"), str(res.text or "").strip()
 
@@ -707,27 +710,43 @@ def _execute_employee_sync_turn(
         prompt,
         **turn_kwargs,
     )
-    mapped_status = "needs_input" if turn_status == "needs_input" else "ok"
-    err = (
-        None
-        if turn_status in ("ok", "needs_input")
-        else f"Employee turn ended with status '{turn_status}'"
-    )
-    return {
+    norm_status = str(turn_status or "error").strip().lower()
+    clean_ans = str(answer_text or "").strip()
+    if norm_status == "ok":
+        mapped_status = "ok"
+        err = None
+        notice: str | None = None
+    elif norm_status == "needs_input":
+        mapped_status = "needs_input"
+        err = None
+        notice = "【等待人工输入】子会话命中人工阻塞提示，需确认或介入处理后继续。"
+    else:
+        mapped_status = "error"
+        err = (
+            f"Employee turn ended with status '{norm_status}': {clean_ans}"
+            if clean_ans
+            else f"Employee turn ended with status '{norm_status}'"
+        )
+        notice = err
+    payload: dict[str, Any] = {
         "status": mapped_status,
         "session_id": real_sid,
         "cwd": session_cwd,
         "agent": record.agent_kernel,
-        "turn_status": turn_status,
-        "completion_state": "completed" if turn_status == "ok" else turn_status,
-        "is_completed": turn_status == "ok",
+        "turn_status": norm_status,
+        "completion_state": "completed" if mapped_status == "ok" else norm_status,
+        "is_completed": mapped_status == "ok",
         "text": answer_text,
         "answer_summary": (
-            answer_text
+            clean_ans
+            or err
             or f"DomainEmployeeRole(post:{record.member_post_id}) executed '{query_or_task}'"
         ),
         "error": err,
     }
+    if notice is not None:
+        payload["notice"] = notice
+    return payload
 
 
 def _dispatch_employee_async_turn(

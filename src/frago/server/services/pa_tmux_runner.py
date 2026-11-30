@@ -1,36 +1,40 @@
-"""PA tmux 常驻执行后端 —— 把 PrimaryAgent 本体接到 WarmSessionPool。
+"""PA 多内核常驻执行后端 —— 统一承接 WarmSessionPool（tmux CLI）与 CoreAgent。
 
-Phase 3（spec 20260623-pa-tmux-resident-activation）：PA 本体不再每轮冷启动
-``claude -p`` 子进程，而是按 session_key（=thread_id，无 thread 时用固定
-``__fallback__``）取一个常驻 tmux claude TUI 会话，复用其上下文。
-
-设计要点：
-- 一个 session_key 对应 pool 里一个常驻会话（tmux_name=frago-agent-<key>）。
-- 首次创建该 key 的会话时，把 bootstrap（PA system prompt + 历史视图）拼在本轮
-  prompt 前一次性注入；会话已活时只发 prompt（claude TUI 自留上下文）。
-  "是否首次"以 pool 当前是否持有该 key 的活会话判定——这同时覆盖 pool 因崩溃
-  重建的情形：重建后 has() 为假，bootstrap 会被重新注入。
-- ``evict`` 供 rotation 调用：kill 掉该 key 的会话，下一轮 run 自然重发 bootstrap。
-- agent_type=claude，claude recipe 的 launch_command 已带
-  ``--dangerously-skip-permissions``，TUI 启动即免权限门。
-
-本类只包 WarmSessionPool，NEVER 重写 driver/pool/transcript（母 spec 已落地）。
+Phase 3（spec 20260623-pa-tmux-resident-activation）：PA 本体不再每轮冷启动子进程，
+而是按 session_key（=conv_key，无 conv_key 时用固定 ``__fallback__``）维持常驻会话。
+G3（20261129-feishu-channel-base-plan）：解除对 ``claude`` 与 ``$HOME`` 的硬编码，
+支持按绑定路由动态切换 ``claude`` / ``codex`` / ``opencode`` / ``agy`` / ``coreagent``、
+透传 ``cwd`` / ``env`` / ``model`` / ``profile_id``，并在绑定指纹变更时自动驱逐旧会话重建。
 """
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from frago.agent_driver.pool import WarmSessionPool
+from frago.agent_driver.tmux_session import TurnResult
 
 if TYPE_CHECKING:
-    from frago.agent_driver.tmux_session import TmuxAgentSession, TurnResult
+    from frago.agent_driver.tmux_session import TmuxAgentSession
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """检查目标方法是否接收指定关键字参数（兼容测试 FakePool 签名）。"""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind == inspect.Parameter.VAR_KEYWORD
+        for p in params
+    )
 
 
 class PaTmuxRunner:
-    """把 PA 一轮 send→answer 跑进常驻 tmux 会话的薄封装。"""
+    """把 PA 一轮 send→answer 跑进常驻会话（tmux CLI 或 CoreAgent）的统一执行器。"""
 
     FALLBACK_KEY = "__fallback__"
 
@@ -46,36 +50,154 @@ class PaTmuxRunner:
         self._pool = pool
         self._cwd = cwd or str(Path.home())
         self._agent_type = agent_type
+        self._session_fingerprints: dict[str, str] = {}
+        self._session_meta: dict[str, dict[str, Any]] = {}
+        self._coreagent_keys: set[str] = set()
 
     def _key(self, session_key: str | None) -> str:
         return session_key or self.FALLBACK_KEY
 
     def session(self, session_key: str | None) -> TmuxAgentSession | None:
-        """取该 key 当前常驻的会话对象（真空闲判定 / 喂料门用）。无则 None。"""
+        """取该 key 当前常驻的 tmux 会话对象（真空闲判定 / 喂料门用）。无则 None。"""
         return self._pool.peek(self._key(session_key))
 
+    def session_meta(self, session_key: str | None) -> dict[str, Any] | None:
+        """返回该 key 最近一次路由/启动元数据。"""
+        return self._session_meta.get(self._key(session_key))
+
     def active_session_keys(self) -> list[str]:
-        """当前常驻的全部 session_key（transcript 持续转发器遍历用）。"""
-        return self._pool.active_ids()
+        """当前常驻的全部 session_key（包含 tmux 会话与 coreagent 常驻会话）。"""
+        keys = list(self._pool.active_ids())
+        seen = set(keys)
+        if self._coreagent_keys:
+            from frago.server.services import coreagent_runner
+            from frago.server.services.routing.channel_route_resolver import (
+                core_session_id_for_conv,
+            )
 
-    def _inject_bootstrap(self, key: str, session_key: str | None, bootstrap: str) -> None:
-        """把 bootstrap 作为**独立一轮**注入并等它答完（``run`` / ``warm`` 唯一入口）。
+            for key in list(self._coreagent_keys):
+                core_sid = (self._session_meta.get(key) or {}).get(
+                    "core_sid"
+                ) or core_session_id_for_conv(key)
+                if coreagent_runner.running(core_sid) and key not in seen:
+                    keys.append(key)
+                    seen.add(key)
+        return keys
 
-        两条路径注入的是同一件事，故 MUST 只有这一处：从前 ``run`` 给这一轮压了
-        180 秒墙钟而 ``warm`` 不设上限，同一件事两个值——一个会在 bootstrap 还没
-        答完时就返回，把后面那条真实消息提交进一个仍在忙的会话。
+    def _call_pool_run(
+        self,
+        prompt: str,
+        *,
+        agent_type: str,
+        session_id: str,
+        cwd: str,
+        conv_key: str | None,
+        timeout_s: float | None = None,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+    ) -> TurnResult:
+        kwargs: dict[str, Any] = {
+            "agent_type": agent_type,
+            "session_id": session_id,
+            "cwd": cwd,
+            "conv_key": conv_key,
+        }
+        if timeout_s is not None:
+            kwargs["timeout_s"] = timeout_s
+        if env and _accepts_kwarg(self._pool.run, "env"):
+            kwargs["env"] = dict(env)
+        if model is not None and _accepts_kwarg(self._pool.run, "model"):
+            kwargs["model"] = model
+        return self._pool.run(prompt, **kwargs)
 
-        这一轮**不设时间上限**（``timeout_s`` 不传 = ``None``，见
-        ``TmuxAgentSession.send``）：注入没答完就往下走，等于在会话还在生成时锚
-        baseline、再提交真实 prompt——转发器会把 bootstrap 那一轮的回复当成用户
-        那句话的答案投出去。
-        """
-        self._pool.run(
+    def _call_pool_acquire(
+        self,
+        agent_type: str,
+        session_id: str,
+        cwd: str,
+        *,
+        conv_key: str | None = None,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {"conv_key": conv_key}
+        if env and _accepts_kwarg(self._pool.acquire, "env"):
+            kwargs["env"] = dict(env)
+        if model is not None and _accepts_kwarg(self._pool.acquire, "model"):
+            kwargs["model"] = model
+        return self._pool.acquire(agent_type, session_id, cwd, **kwargs)
+
+    def _inject_bootstrap(
+        self,
+        key: str,
+        session_key: str | None,
+        bootstrap: str,
+        *,
+        agent_type: str,
+        cwd: str,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+    ) -> None:
+        """把 bootstrap 作为**独立一轮**注入并等它答完（``run`` / ``warm`` 唯一入口）。"""
+        self._call_pool_run(
             bootstrap,
-            agent_type=self._agent_type,
+            agent_type=agent_type,
             session_id=key,
-            cwd=self._cwd,
+            cwd=cwd,
             conv_key=session_key,
+            env=env,
+            model=model,
+        )
+
+    def _run_coreagent(
+        self,
+        key: str,
+        prompt: str,
+        *,
+        cwd: str,
+        bootstrap: str | None = None,
+        timeout_s: float | None = None,
+        on_ready: Callable[[str], None] | None = None,
+        env: dict[str, str] | None = None,
+        profile_id: str | None = None,
+    ) -> TurnResult:
+        from frago.server.services import coreagent_runner
+        from frago.server.services.routing.channel_route_resolver import (
+            core_session_id_for_conv,
+        )
+
+        core_sid = core_session_id_for_conv(key)
+        self._session_meta.setdefault(key, {})["core_sid"] = core_sid
+        wait_s = float(timeout_s) if timeout_s is not None else coreagent_runner.WAIT_S
+        is_new = key not in self._coreagent_keys and not coreagent_runner.running(core_sid)
+
+        if bootstrap and is_new:
+            coreagent_runner.send(
+                core_sid,
+                bootstrap,
+                cwd=cwd,
+                profile_id=profile_id or None,
+                extra_env=env,
+                wait_s=wait_s,
+            )
+
+        self._coreagent_keys.add(key)
+        if on_ready is not None:
+            on_ready(key)
+
+        act = coreagent_runner.send(
+            core_sid,
+            prompt,
+            cwd=cwd,
+            profile_id=profile_id or None,
+            extra_env=env,
+            wait_s=wait_s,
+        )
+        return TurnResult(
+            text=act.text or "",
+            raw_delta="",
+            status="ok",
+            duration_ms=0,
         )
 
     def run(
@@ -86,53 +208,67 @@ class PaTmuxRunner:
         bootstrap: str | None = None,
         timeout_s: float | None = None,
         on_ready: Callable[[str], None] | None = None,
+        agent_type: str | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+        profile_id: str | None = None,
+        employee_id: str | None = None,
+        binding_fingerprint: str | None = None,
     ) -> TurnResult:
-        """取/建该 key 的常驻会话，投喂一轮，返回完整 ``TurnResult``。
-
-        首次创建（pool 未持有活会话）且给了 bootstrap 时，bootstrap 作为独立一轮
-        先注入（丢弃回复），再发本轮 prompt；之后只发 prompt。阻塞调用（tmux +
-        轮询），调用方应在线程里跑以免阻塞事件循环。
-
-        ``timeout_s`` 缺省 ``None`` = **这一轮不设墙钟上限**，与 ``pool.run`` /
-        ``TmuxAgentSession.send`` / ``warm`` 同一口径（ffb902a 已在驱动层定下：
-        一轮该跑多久由任务决定，不由一个拍脑袋的秒数决定）。PA 恰恰是最可能跑长
-        任务的那个，从前这里压着 180 秒缺省：到点了会话没被杀、活还在干，但
-        ``send`` 已按超时返回——它把仍在生成的会话标成 ``idle``，于是这场正干活的
-        会话变得可被池的数量上限当"闲会话"挤掉（``WarmSessionPool._evict_if_needed``
-        只跳过 ``status == "busy"``），一轮的工具调用与后台 worker 连同产出一起丢。
-        真要卡表的调用方自己传一个正数，opt-in 的老行为一点没少。
-
-        投递不依赖本方法返回：transcript 持续转发器独立盯着同一份 jsonl，每条新终答
-        自己投（见 ``primary/watcher.py``）。所以去掉上限不会让回复变慢，只是让本方法
-        如实等到这一轮真的结束。
-
-        返回整个 ``TurnResult``（含 ``status`` / ``raw_delta``）而非只取 ``.text``：
-        调用方据 ``status==needs_input`` 把阻断门的可见提示投递回 chat 并挂起会话。
-        """
+        """取/建该 key 的常驻会话，投喂一轮，返回完整 ``TurnResult``。"""
         key = self._key(session_key)
+        eff_kernel = (agent_type or self._agent_type or "claude").strip()
+        eff_cwd = cwd or self._cwd
 
-        # 首轮（pool 未持有该 key 的活会话）且有 bootstrap 时，把 bootstrap 作为
-        # **独立一轮**先注入、丢弃其回复，再发真实消息。NEVER 把 bootstrap 和消息
-        # 拼成一个巨型多行 prompt 一次发——claude recipe 的 read_answer 靠"prompt
-        # 回显行"定位本轮答案，巨型多行 prompt 在屏上找不到匹配回显会回退整屏、抠出
-        # 启动垃圾。分两轮后，真实消息是一条干净可定位的 prompt。
+        if binding_fingerprint is not None:
+            prev_fp = self._session_fingerprints.get(key)
+            if prev_fp is not None and prev_fp != binding_fingerprint:
+                self.evict(session_key)
+            self._session_fingerprints[key] = binding_fingerprint
+
+        self._session_meta[key] = {
+            "agent_kernel": eff_kernel,
+            "cwd": eff_cwd,
+            "profile_id": profile_id or "",
+            "employee_id": employee_id,
+        }
+
+        if eff_kernel == "coreagent":
+            return self._run_coreagent(
+                key,
+                prompt,
+                cwd=eff_cwd,
+                bootstrap=bootstrap,
+                timeout_s=timeout_s,
+                on_ready=on_ready,
+                env=env,
+                profile_id=profile_id,
+            )
+
         if bootstrap and not self._pool.has(key):
-            self._inject_bootstrap(key, session_key, bootstrap)
+            self._inject_bootstrap(
+                key,
+                session_key,
+                bootstrap,
+                agent_type=eff_kernel,
+                cwd=eff_cwd,
+                env=env,
+                model=model,
+            )
 
-        # bootstrap 注入完毕（或会话已活、无需 bootstrap）、真实 prompt 提交之前，
-        # 回调一次：调用方在此把 transcript 持续转发器的 last_delivered_marker 锚到
-        # 当前 tail，使 bootstrap 那一轮的回复落在 baseline 之内、绝不被转发，而真实
-        # prompt 这一轮及其后台续干产出的每条终答都在 baseline 之后、由转发器投递。
         if on_ready is not None:
             on_ready(key)
 
-        return self._pool.run(
+        return self._call_pool_run(
             prompt,
-            agent_type=self._agent_type,
+            agent_type=eff_kernel,
             session_id=key,
-            cwd=self._cwd,
+            cwd=eff_cwd,
             conv_key=session_key,
             timeout_s=timeout_s,
+            env=env,
+            model=model,
         )
 
     def warm(
@@ -141,40 +277,89 @@ class PaTmuxRunner:
         *,
         bootstrap: str | None = None,
         on_ready: Callable[[str], None] | None = None,
+        agent_type: str | None = None,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        model: str | None = None,
+        profile_id: str | None = None,
+        employee_id: str | None = None,
+        binding_fingerprint: str | None = None,
     ) -> bool:
-        """预热该 key 的常驻会话（重启后预热用）。已活则直接复用、不重建，返回 ``False``。
-
-        ``bootstrap`` 缺省时只 ``acquire``（``--resume`` 把上下文拉进活着的 TUI），不发轮。
-        给了 ``bootstrap`` 时，把它作为**第一轮真实提交**注入并**等这一轮答完**——这正是
-        冷路径首条消息派发时 ``run`` 做的事。这一轮有两个不可省的作用：①把 PA prompt 真正
-        注进会话；②用一轮完整的「提交→答完」证明 claude 已可接收提交。少了它，刚 ``--resume``
-        的会话会出现「空输入框已现、看似就绪，实则尚未可交互」的窗口，紧接着到来的首条真实
-        消息成为该会话第一次提交、回车被吞、文本卡死在输入框（输入框从此非空→永远判不空闲→
-        喂料门空等 600s→后续消息全堆死）。``on_ready`` 在 bootstrap 答完后回调，供调用方锚定
-        转发器 baseline（使 bootstrap 那轮回复落在 baseline 内、绝不被转发）。
-        """
+        """预热该 key 的常驻会话（重启后预热用）。已活则直接复用、不重建，返回 ``False``。"""
         key = self._key(session_key)
+        eff_kernel = (agent_type or self._agent_type or "claude").strip()
+        eff_cwd = cwd or self._cwd
+
+        if binding_fingerprint is not None:
+            prev_fp = self._session_fingerprints.get(key)
+            if prev_fp is not None and prev_fp != binding_fingerprint:
+                self.evict(session_key)
+            self._session_fingerprints[key] = binding_fingerprint
+
+        self._session_meta[key] = {
+            "agent_kernel": eff_kernel,
+            "cwd": eff_cwd,
+            "profile_id": profile_id or "",
+            "employee_id": employee_id,
+        }
+
+        if eff_kernel == "coreagent":
+            from frago.server.services import coreagent_runner
+            from frago.server.services.routing.channel_route_resolver import (
+                core_session_id_for_conv,
+            )
+
+            core_sid = core_session_id_for_conv(key)
+            self._session_meta[key]["core_sid"] = core_sid
+            if coreagent_runner.running(core_sid):
+                self._coreagent_keys.add(key)
+                return False
+            if bootstrap is not None:
+                coreagent_runner.send(
+                    core_sid,
+                    bootstrap,
+                    cwd=eff_cwd,
+                    profile_id=profile_id or None,
+                    extra_env=env,
+                )
+            self._coreagent_keys.add(key)
+            if on_ready is not None:
+                on_ready(key)
+            return True
+
         if self._pool.has(key):
             session = self._pool.peek(key)
             if session is not None and session.is_alive():
                 return False
         if bootstrap is not None:
-            self._inject_bootstrap(key, session_key, bootstrap)
+            self._inject_bootstrap(
+                key,
+                session_key,
+                bootstrap,
+                agent_type=eff_kernel,
+                cwd=eff_cwd,
+                env=env,
+                model=model,
+            )
             if on_ready is not None:
                 on_ready(key)
         else:
-            self._pool.acquire(self._agent_type, key, self._cwd, conv_key=session_key)
+            self._call_pool_acquire(
+                eff_kernel,
+                key,
+                eff_cwd,
+                conv_key=session_key,
+                env=env,
+                model=model,
+            )
         return True
 
     def compact(self, session_key: str | None) -> bool:
-        """向该 key 的常驻会话就地发 ``/compact`` slash 命令并提交（token-rotation 用）。
-
-        Phase 7（spec 20260627）：rotation 不再 evict+resume（白杀+全量重载、不压缩），
-        改为驱动常驻 claude 会话执行原生 ``/compact`` 真压上下文、会话保活不 kill。
-        本方法只投命令 + 提交（结构信号，NEVER 语义）；等真空闲 / 重锚 baseline /
-        重置计数由调用方负责。无活会话返回 ``False``（无可压缩）。
-        """
-        session = self._pool.peek(self._key(session_key))
+        """向该 key 的常驻会话就地发 ``/compact`` slash 命令并提交（仅 tmux 会话适用）。"""
+        key = self._key(session_key)
+        if key in self._coreagent_keys:
+            return False
+        session = self._pool.peek(key)
         if session is None:
             return False
         session.send_text("/compact")
@@ -182,9 +367,37 @@ class PaTmuxRunner:
         return True
 
     def evict(self, session_key: str | None) -> bool:
-        """驱逐该 key 的常驻会话（rotation 用）。返回是否命中。"""
-        return self._pool.evict(self._key(session_key))
+        """驱逐该 key 的常驻会话（rotation 或绑定变更用）。返回是否命中。"""
+        key = self._key(session_key)
+        hit = self._pool.evict(key)
+        meta = self._session_meta.pop(key, None)
+        self._session_fingerprints.pop(key, None)
+        was_core = key in self._coreagent_keys or (meta or {}).get("agent_kernel") == "coreagent"
+        self._coreagent_keys.discard(key)
+        if was_core:
+            from frago.server.services import coreagent_runner
+            from frago.server.services.routing.channel_route_resolver import (
+                core_session_id_for_conv,
+            )
+
+            core_sid = (meta or {}).get("core_sid") or core_session_id_for_conv(key)
+            if coreagent_runner.evict_session(core_sid):
+                hit = True
+        return hit
 
     def shutdown(self) -> None:
         """关闭全部常驻会话（server 停机用）。"""
+        for key in list(self._coreagent_keys):
+            from frago.server.services import coreagent_runner
+            from frago.server.services.routing.channel_route_resolver import (
+                core_session_id_for_conv,
+            )
+
+            core_sid = (self._session_meta.get(key) or {}).get(
+                "core_sid"
+            ) or core_session_id_for_conv(key)
+            coreagent_runner.evict_session(core_sid)
+        self._coreagent_keys.clear()
+        self._session_meta.clear()
+        self._session_fingerprints.clear()
         self._pool.shutdown()

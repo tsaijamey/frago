@@ -33,6 +33,9 @@ function reset() {
     recipes: [],
     communityRecipes: [],
     skills: [],
+    employees: [],
+    employeesLoaded: false,
+    employeesVersion: 0,
     systemStatus: null,
     dataVersion: 0,
     dataInitialized: false,
@@ -60,6 +63,34 @@ describe('dataStore — direct setters', () => {
     useDataStore.getState().setUpdateStatus({ status: 'idle' } as never);
     expect(useDataStore.getState().versionInfo).toEqual({ tag: '1' });
     expect(useDataStore.getState().updateStatus).toEqual({ status: 'idle' });
+  });
+
+  it('upsertEmployee / removeEmployee / invalidateEmployees maintain C2 write-through consistency', () => {
+    useDataStore.getState().setEmployees([
+      { member_post_id: 'stock', title: 'Stock' },
+      { member_post_id: 'dev', title: 'Dev' },
+    ]);
+    const v1 = useDataStore.getState().employeesVersion;
+    expect(useDataStore.getState().employeesLoaded).toBe(true);
+
+    // Update existing employee in place
+    useDataStore.getState().upsertEmployee({ member_post_id: 'dev', title: 'Dev v2' });
+    expect(useDataStore.getState().employees.find((e) => e.member_post_id === 'dev')?.title).toBe(
+      'Dev v2'
+    );
+    expect(useDataStore.getState().employeesVersion).toBe(v1 + 1);
+
+    // Insert new employee at head
+    useDataStore.getState().upsertEmployee({ member_post_id: 'pm', title: 'PM' });
+    expect(useDataStore.getState().employees[0].member_post_id).toBe('pm');
+
+    // Remove employee
+    useDataStore.getState().removeEmployee('dev');
+    expect(useDataStore.getState().employees.map((e) => e.member_post_id)).toEqual(['pm', 'stock']);
+
+    // Invalidate marks cache stale without throwing
+    useDataStore.getState().invalidateEmployees();
+    expect(useDataStore.getState().employeesLoaded).toBe(false);
   });
 });
 

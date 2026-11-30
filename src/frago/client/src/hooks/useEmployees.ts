@@ -13,9 +13,16 @@
  * 前者整页说取不到，后者只让那一张卡片说。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import i18n from '@/i18n';
 import { useDataStore } from '@/stores/dataStore';
+import type {
+  EmployeeAvatarResolved,
+  EmployeeAvatarSpec,
+} from '@/utils/employeeAvatar';
+import type { EmployeeItem } from '@/types/api';
+
+export type { EmployeeAvatarResolved, EmployeeAvatarSpec };
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
@@ -35,6 +42,8 @@ export interface EmployeePost {
   allowed_commands: string[];
   skills?: string[];
   color?: string;
+  avatar?: EmployeeAvatarSpec;
+  avatar_resolved?: EmployeeAvatarResolved;
   created_at: string;
   updated_at: string;
   last_used_at?: string | null;
@@ -43,8 +52,8 @@ export interface EmployeePost {
     active: number;
     total: number;
   };
-  /** 清单接口顺带给的一行总览：几个槽位、每个槽位几项、合计几项。 */
-  data_summary: {
+  /** 清单接口顺带给的一行总览：几个槽位、每个槽位几项、合计几项。轻视图 `?view=picker` 省略此字段。 */
+  data_summary?: {
     slot_count: number;
     entry_count: number;
     slots: { slot_path: string; exists: boolean; entry_count: number }[];
@@ -175,8 +184,15 @@ async function readError(res: Response, fallback: string): Promise<string> {
   }
 }
 
-export async function fetchEmployees(): Promise<EmployeePost[]> {
-  const res = await fetch(`${API_BASE_URL}/api/employees`);
+export interface FetchEmployeesOptions {
+  view?: 'full' | 'picker';
+  signal?: AbortSignal;
+}
+
+export async function fetchEmployees(options?: FetchEmployeesOptions): Promise<EmployeePost[]> {
+  const qs = options?.view === 'picker' ? '?view=picker' : '';
+  const url = `${API_BASE_URL}/api/employees${qs}`;
+  const res = options?.signal ? await fetch(url, { signal: options.signal }) : await fetch(url);
   if (!res.ok) {
     throw new Error(
       await readError(res, i18n.t('employees.errors.listFailed', { status: res.status }))
@@ -186,10 +202,18 @@ export async function fetchEmployees(): Promise<EmployeePost[]> {
   return body.employees ?? [];
 }
 
-export async function fetchEmployee(memberPostId: string): Promise<EmployeeDetail> {
-  const res = await fetch(
-    `${API_BASE_URL}/api/employees/${encodeURIComponent(memberPostId)}`
-  );
+export interface FetchEmployeeOptions {
+  includeAvailable?: boolean;
+  signal?: AbortSignal;
+}
+
+export async function fetchEmployee(
+  memberPostId: string,
+  options?: FetchEmployeeOptions
+): Promise<EmployeeDetail> {
+  const qs = options?.includeAvailable === false ? '?include_available=false' : '';
+  const url = `${API_BASE_URL}/api/employees/${encodeURIComponent(memberPostId)}${qs}`;
+  const res = options?.signal ? await fetch(url, { signal: options.signal }) : await fetch(url);
   if (!res.ok) {
     throw new Error(
       await readError(res, i18n.t('employees.errors.detailFailed', { status: res.status }))
@@ -221,7 +245,10 @@ export async function saveEmployee(
       await readError(res, i18n.t('employees.errors.saveFailed', { status: res.status }))
     );
   }
-  return (await res.json()) as EmployeePost;
+  const saved = (await res.json()) as EmployeePost;
+  // C2 写后强一致：新建/修改成功立即写穿全局内存缓存，避免切回「新建会话」仍读旧快照。
+  useDataStore.getState().upsertEmployee(saved);
+  return saved;
 }
 
 /**
@@ -248,7 +275,9 @@ export async function syncEmployeeLedger(
       await readError(res, i18n.t('employees.errors.syncFailed', { status: res.status }))
     );
   }
-  return res.json();
+  const result = await res.json();
+  useDataStore.getState().invalidateEmployees();
+  return result;
 }
 
 /** 在员工领地里登记一个归档目录。越界由服务端的契约当场拒绝，这一侧不另判一遍。 */
@@ -269,13 +298,154 @@ export async function registerEmployeeData(
       await readError(res, i18n.t('employees.errors.dataFailed', { status: res.status }))
     );
   }
-  return res.json();
+  const result = await res.json();
+  useDataStore.getState().invalidateEmployees();
+  return result;
+}
+
+function normalizeEmployeePost(item: EmployeeItem): EmployeePost {
+  const post = item as Partial<EmployeePost>;
+  return {
+    member_post_id: item.member_post_id,
+    title: item.title ?? item.member_post_id,
+    agent_kernel: item.agent_kernel ?? 'claude',
+    description: item.description ?? '',
+    work_scope: item.work_scope ?? '',
+    cwd: item.cwd ?? '',
+    knowledge_domains: item.knowledge_domains ?? [],
+    recipes: item.recipes ?? [],
+    data_slots: post.data_slots ?? [],
+    schedule_ids: post.schedule_ids ?? [],
+    active_session_ids: post.active_session_ids ?? [],
+    allowed_commands: post.allowed_commands ?? [],
+    skills: item.skills,
+    color: item.color ?? undefined,
+    created_at: post.created_at ?? '',
+    updated_at: post.updated_at ?? '',
+    last_used_at: item.last_used_at ?? null,
+    session_counts: post.session_counts,
+    data_summary: post.data_summary,
+  };
+}
+
+let _pickerPrefetchInflight: Promise<void> | null = null;
+
+/**
+ * 工作台首屏空闲期静默预热员工轻视图（Singleflight 去重，失败静默不打扰用户）。
+ */
+export function prefetchEmployeePicker(): Promise<void> {
+  if (_pickerPrefetchInflight) return _pickerPrefetchInflight;
+  _pickerPrefetchInflight = fetchEmployees({ view: 'picker' })
+    .then((list) => {
+      useDataStore.getState().setEmployees(list);
+    })
+    .catch(() => {
+      // 预热失败保持静默，由用户真正打开新建会话页时按正式状态机拉取与兜底。
+    })
+    .finally(() => {
+      _pickerPrefetchInflight = null;
+    });
+  return _pickerPrefetchInflight;
+}
+
+/** 测试辅助：重置预热单飞句柄。 */
+export function resetEmployeePickerPrefetch(): void {
+  _pickerPrefetchInflight = null;
+}
+
+export interface UseEmployeeListOptions {
+  /** `picker` 走轻视图 + 全局内存 SWR 0ms 直出；`full` 走完整员工页视图。 */
+  view?: 'full' | 'picker';
+  /** 请求硬超时毫秒数（`picker` 默认 8000ms；0 表示不启用前端硬超时）。 */
+  timeoutMs?: number;
+}
+
+/**
+ * 将后端返回的最新员工本体（含 `avatar` 与 `avatar_resolved`）立即写入全局 store，
+ * 让左栏会话列表、会话顶栏、员工卡片三处无需整页刷新即可实时同步。
+ */
+export function syncEmployeeInStore(updated: EmployeePost): void {
+  const store = useDataStore.getState();
+  const current = store.employees ?? [];
+  const exists = current.some((e) => e.member_post_id === updated.member_post_id);
+  const next = exists
+    ? current.map((e) =>
+        e.member_post_id === updated.member_post_id ? { ...e, ...updated } : e
+      )
+    : [...current, updated];
+  store.setEmployees(next);
+}
+
+/** 保存内置 DiceBear Micah 头像选定配置。 */
+export async function updateEmployeeAvatarMicah(
+  memberPostId: string,
+  input: { seed: string; bg_color?: string; palette_id?: string }
+): Promise<EmployeePost> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/employees/${encodeURIComponent(memberPostId)}/avatar`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(
+      await readError(res, i18n.t('employees.avatar.errors.saveFailed', { status: res.status }))
+    );
+  }
+  const updated = (await res.json()) as EmployeePost;
+  syncEmployeeInStore(updated);
+  return updated;
+}
+
+/** 上传本地安全栅格图片（PNG / JPEG / WebP）作为数字员工头像。 */
+export async function uploadEmployeeAvatarFile(
+  memberPostId: string,
+  input: { data_url: string; filename?: string; content_type?: string }
+): Promise<EmployeePost> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/employees/${encodeURIComponent(memberPostId)}/avatar/upload`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(
+      await readError(res, i18n.t('employees.avatar.errors.uploadFailed', { status: res.status }))
+    );
+  }
+  const updated = (await res.json()) as EmployeePost;
+  syncEmployeeInStore(updated);
+  return updated;
+}
+
+/** 一键恢复为确定性默认 Micah 头像（服务端自动清理旧上传文件）。 */
+export async function resetEmployeeAvatar(memberPostId: string): Promise<EmployeePost> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/employees/${encodeURIComponent(memberPostId)}/avatar`,
+    {
+      method: 'DELETE',
+    }
+  );
+  if (!res.ok) {
+    throw new Error(
+      await readError(res, i18n.t('employees.avatar.errors.resetFailed', { status: res.status }))
+    );
+  }
+  const updated = (await res.json()) as EmployeePost;
+  syncEmployeeInStore(updated);
+  return updated;
 }
 
 export interface EmployeeListState {
   employees: EmployeePost[];
   loading: boolean;
+  loaded: boolean;
   error: string | null;
+  timedOut: boolean;
   /** 立刻重取一次，给刷新按钮与存完之后的收尾用。 */
   reload: () => void;
 }
@@ -285,39 +455,128 @@ export interface EmployeeListState {
  *
  * `enabled` 关掉时不发请求——页面被宿主藏起来时没人看，占着服务端没有意义（与
  * `useAutoRefresh` 的判据同一条）。
+ *
+ * `view: 'picker'` 模式直接消费 `useDataStore` 全局内存缓存：
+ * - 命中热缓存时 0ms 同步直出，后台静默 SWR 复核（失败/超时不回退、不覆盖缓存）；
+ * - 冷启动无缓存时进入 pending，支持硬超时（默认 8000ms）、AbortController 与单调请求序号防竞态。
  */
-export function useEmployeeList(enabled = true): EmployeeListState {
-  const [employees, setEmployees] = useState<EmployeePost[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [nonce, setNonce] = useState(0);
+export function useEmployeeList(
+  enabled = true,
+  options?: UseEmployeeListOptions
+): EmployeeListState {
+  const view = options?.view ?? 'full';
+  const timeoutMs = options?.timeoutMs ?? (view === 'picker' ? 8000 : 0);
 
-  const reload = useCallback(() => setNonce((n) => n + 1), []);
+  const storeEmployees = useDataStore((s) => s.employees);
+  const storeLoaded = useDataStore((s) => Boolean(s.employeesLoaded));
+
+  const normalizedStoreEmployees = useMemo<EmployeePost[]>(
+    () => (view === 'picker' && storeLoaded ? storeEmployees.map(normalizeEmployeePost) : []),
+    [view, storeLoaded, storeEmployees]
+  );
+
+  const [fullEmployees, setFullEmployees] = useState<EmployeePost[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+  const [nonce, setNonce] = useState(0);
+  const reqSeqRef = useRef(0);
+
+  const reload = useCallback(() => {
+    setError(null);
+    setTimedOut(false);
+    setLoading(true);
+    setNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
-    let alive = true;
-    setLoading(true);
-    fetchEmployees()
+
+    const seq = ++reqSeqRef.current;
+    const controller = new AbortController();
+    let settled = false;
+    let timerId: number | null = null;
+
+    const isWarmPicker = view === 'picker' && Boolean(useDataStore.getState().employeesLoaded);
+    if (!isWarmPicker) {
+      setLoading(true);
+      setError(null);
+      setTimedOut(false);
+    }
+
+    if (timeoutMs > 0) {
+      timerId = window.setTimeout(() => {
+        if (settled || seq !== reqSeqRef.current) return;
+        settled = true;
+        controller.abort();
+        // 热缓存后台 SWR 超时不回退、不报错；仅冷启动无缓存时进入 error-timeout。
+        if (!(view === 'picker' && Boolean(useDataStore.getState().employeesLoaded))) {
+          setError(i18n.t('workbench.newSession.employeeLoadTimeoutTitle'));
+          setTimedOut(true);
+          setLoading(false);
+        }
+      }, timeoutMs);
+    }
+
+    fetchEmployees({ view, signal: controller.signal })
       .then((list) => {
-        if (!alive) return;
-        setEmployees(list);
+        if (settled || seq !== reqSeqRef.current) return;
+        settled = true;
+        if (timerId !== null) window.clearTimeout(timerId);
         useDataStore.getState().setEmployees(list);
+        if (view === 'full') {
+          setFullEmployees(list);
+        }
+        setLoaded(true);
         setError(null);
+        setTimedOut(false);
+        setLoading(false);
       })
       .catch((e: unknown) => {
-        if (!alive) return;
+        if (settled || seq !== reqSeqRef.current) return;
+        settled = true;
+        if (timerId !== null) window.clearTimeout(timerId);
+        // 热缓存后台 SWR 失败静默忽略，严禁覆盖已有员工列表或退回错误卡。
+        if (view === 'picker' && Boolean(useDataStore.getState().employeesLoaded)) {
+          return;
+        }
         // 取不到就明说取不到，NEVER 退回一份空清单——空清单在页面上是「本机没有员工」，
         // 而真相是这一趟没问着，两句话人分不出来。
         setError(e instanceof Error ? e.message : i18n.t('employees.errors.listFailedPlain'));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
+        setTimedOut(false);
+        setLoading(false);
       });
-    return () => {
-      alive = false;
-    };
-  }, [enabled, nonce]);
 
-  return { employees, loading, error, reload };
+    return () => {
+      settled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [enabled, nonce, view, timeoutMs]);
+
+  if (view === 'picker') {
+    if (storeLoaded) {
+      return {
+        employees: normalizedStoreEmployees,
+        loading: false,
+        loaded: true,
+        error: null,
+        timedOut: false,
+        reload,
+      };
+    }
+    // 冷启动首帧（enabled 且尚未拿到结果/错误）即视为 pending，防止首帧误判成空态。
+    const effectiveLoading = enabled ? loading || (!error && !timedOut) : false;
+    return {
+      employees: [],
+      loading: effectiveLoading,
+      loaded: false,
+      error,
+      timedOut,
+      reload,
+    };
+  }
+
+  return { employees: fullEmployees, loading, loaded, error, timedOut, reload };
 }

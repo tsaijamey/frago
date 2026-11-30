@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -66,6 +66,7 @@ class TurnCompletion:
     is_error: bool = False           # True when isApiErrorMessage / error field / empty-answer anomaly
     error_message: str | None = None # human-readable error message (never leaked into final_text)
     empty_answer: bool = False       # True when a done turn produced no assistant text
+    tool_decision_cards: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _parse_ts(raw: Any) -> datetime | None:
@@ -213,6 +214,70 @@ def _extract_group_error(group: list[dict[str, Any]]) -> str | None:
     return "Claude API error"
 
 
+def _coerce_tool_result_text(content: Any) -> str:
+    """Flatten a ``tool_result`` block's ``content`` into plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if "frago_ui_component" in content:
+            return json.dumps(content, ensure_ascii=False)
+        return str(content.get("text") or content.get("content") or "")
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                chunks.append(item)
+            elif isinstance(item, dict):
+                if "frago_ui_component" in item:
+                    chunks.append(json.dumps(item, ensure_ascii=False))
+                elif isinstance(item.get("text"), str):
+                    chunks.append(item["text"])
+        return "\n".join(chunks)
+    return ""
+
+
+def _extract_tool_decision_cards(
+    records: list[dict[str, Any]],
+    last_assistant_idx: int,
+) -> list[dict[str, Any]]:
+    """Extract structured decision cards emitted via ``frago app ask`` in the latest turn."""
+    if last_assistant_idx < 0:
+        return []
+    turn_start = 0
+    for idx in range(last_assistant_idx - 1, -1, -1):
+        rec = records[idx]
+        if rec.get("type") == "user" and _is_trailing_new_turn_signal(rec):
+            turn_start = idx + 1
+            break
+
+    cards: list[dict[str, Any]] = []
+    for rec in records[turn_start:last_assistant_idx]:
+        if rec.get("isSidechain", False) or rec.get("type") != "user":
+            continue
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            if block.get("is_error") is True:
+                continue
+            raw_text = _coerce_tool_result_text(block.get("content"))
+            if not raw_text:
+                continue
+            if '"frago_ui_component"' not in raw_text and "answer-needed-by-human" not in raw_text:
+                continue
+            from frago.decision_inbox.card_parser import extract_decision_card_detail
+
+            detail = extract_decision_card_detail(raw_text)
+            if detail is not None:
+                cards.append(detail)
+    return cards
+
+
 def _has_substantive_non_text_blocks(group: list[dict[str, Any]]) -> bool:
     """Return True when the turn group carries thinking or tool_use blocks (not an empty envelope)."""
     for rec in group:
@@ -327,8 +392,9 @@ def evaluate_records(
             parts.append(text)
     final_text = "".join(parts)
     done = stop_reason in _DONE_REASONS
+    tool_cards = _extract_tool_decision_cards(records, last_assistant_idx) if done else []
     empty_answer = bool(done and not final_text.strip())
-    empty_is_error = bool(empty_answer and not _has_substantive_non_text_blocks(group))
+    empty_is_error = bool(empty_answer and not _has_substantive_non_text_blocks(group) and not tool_cards)
 
     return TurnCompletion(
         done=done,
@@ -343,6 +409,7 @@ def evaluate_records(
         is_error=empty_is_error,
         error_message="Claude turn ended with empty response" if empty_is_error else None,
         empty_answer=empty_answer,
+        tool_decision_cards=tool_cards,
     )
 
 

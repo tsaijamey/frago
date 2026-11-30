@@ -33,6 +33,7 @@ export interface DataSlice {
   skillsLoaded?: boolean;
   employees: EmployeeItem[];
   employeesLoaded?: boolean;
+  employeesVersion: number;
   systemStatus: SystemStatus | null;
 
   // Data sync state (for WebSocket updates)
@@ -67,6 +68,9 @@ export interface DataSlice {
   setCommunityRecipes: (recipes: CommunityRecipeItem[]) => void;
   setSkills: (skills: SkillItem[]) => void;
   setEmployees: (employees: EmployeeItem[]) => void;
+  upsertEmployee: (employee: EmployeeItem) => void;
+  removeEmployee: (memberPostId: string) => void;
+  invalidateEmployees: () => void;
   loadCommunityRecipes: () => Promise<void>;
   setVersionInfo: (info: VersionInfo) => void;
   setUpdateStatus: (status: UpdateStatus | null) => void;
@@ -105,6 +109,7 @@ export const useDataStore = create<DataSlice>((set, get) => ({
   communityRecipes: [],
   skills: [],
   employees: [],
+  employeesVersion: 0,
   systemStatus: null,
   dataVersion: 0,
   dataInitialized: false,
@@ -272,7 +277,11 @@ export const useDataStore = create<DataSlice>((set, get) => ({
       if (!getEmployees) return;
       const res = await getEmployees();
       const employees = Array.isArray(res) ? res : res?.employees ?? [];
-      set({ employees, employeesLoaded: true });
+      set((state) => ({
+        employees,
+        employeesLoaded: true,
+        employeesVersion: state.employeesVersion + 1,
+      }));
     } catch (error) {
       console.error('Failed to load employees:', error);
     }
@@ -322,7 +331,42 @@ export const useDataStore = create<DataSlice>((set, get) => ({
   },
 
   setEmployees: (employees) => {
-    set({ employees });
+    set((state) => ({
+      employees,
+      employeesLoaded: true,
+      employeesVersion: state.employeesVersion + 1,
+    }));
+  },
+
+  upsertEmployee: (employee) => {
+    set((state) => {
+      const idx = state.employees.findIndex(
+        (item) => item.member_post_id === employee.member_post_id
+      );
+      const next =
+        idx >= 0
+          ? state.employees.map((item, i) => (i === idx ? { ...item, ...employee } : item))
+          : [employee, ...state.employees];
+      return {
+        employees: next,
+        employeesLoaded: true,
+        employeesVersion: state.employeesVersion + 1,
+      };
+    });
+  },
+
+  removeEmployee: (memberPostId) => {
+    set((state) => ({
+      employees: state.employees.filter((item) => item.member_post_id !== memberPostId),
+      employeesVersion: state.employeesVersion + 1,
+    }));
+  },
+
+  invalidateEmployees: () => {
+    set((state) => ({
+      employeesLoaded: false,
+      employeesVersion: state.employeesVersion + 1,
+    }));
   },
 
   setVersionInfo: (versionInfo) => {

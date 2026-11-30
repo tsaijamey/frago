@@ -118,6 +118,10 @@ class TestSessionList:
             "agent_paths",
             "status",
             "lifecycle_state",
+            # 只读派生字段：末帧事件类型、工具中途异常中止标志及中止原因（不新增本体终态）。
+            "last_kind",
+            "tool_aborted",
+            "abort_reason",
             "digest_done",
             "digest_stuck",
             # 这场是人开的还是 frago 派出去的 worker、以及谁派的。左栏据此把清单摆成
@@ -141,9 +145,13 @@ class TestSessionList:
             # 编号是机器认的，名字才是人认的；只给编号，界面上就只剩一串字母。
             "employee_title",
             "employee_color",
+            # 岗位的头像解析态（默认确定性 Micah / 内置选定 / 受控上传图及降级标记），
+            # 左栏据此渲染员工头像并与员工页保持一致。
+            "employee_avatar",
             # 异步派发聚合态：是否有运行中子 Worker、是否有排队/投递中回调、是否真有待拍板事项。
             "has_running_worker",
             "callback_queued",
+            "callback_inbox",
             "need_decision",
         }
 
@@ -843,3 +851,277 @@ class TestExistingRoutesUntouched:
     def test_claude_sessions_prefix_still_answers(self, client):
         """``/api/claude-sessions`` 背后有正在跑的 React 页面，新接口不许挡它的路。"""
         assert client.get("/api/claude-sessions?days=1").status_code == 200
+
+
+class TestWorkbenchPruningAndPerfEquivalence:
+    """C6 状态等价性、探针去重与事件循环非阻塞护栏。"""
+
+    def test_dead_session_with_unresolved_observer_decision_is_never_pruned(
+        self, client, monkeypatch, tmp_path
+    ):
+        """主进程已停、历史久远的会话只要落盘了未决 observer-slots.json，剪枝绝不能误漏 need_decision。"""
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import coreagent_runner, session_observer
+        from frago.server.services import tmux_sessions_service as tsvc
+
+        monkeypatch.setenv("FRAGO_HOME", str(tmp_path / "frago_home"))
+        wb_route._OBSERVER_DECISION_CACHE.clear()
+        wb_route._TRAILING_CARD_CACHE.clear()
+
+        sid_dead_decision = "11111111-1111-4111-8111-111111111111"
+        sid_dead_no_dir = "22222222-2222-4222-8222-222222222222"
+        sid_dead_worker = "33333333-3333-4333-8333-333333333333"
+        sid_dead_schedule = "44444444-4444-4444-8444-444444444444"
+        sid_dead_error = "55555555-5555-4555-8555-555555555555"
+
+        # 写入真实落盘的未决 observer-slots.json（仅 sid_dead_decision 有文件）
+        dec_dir = session_observer.session_dir(sid_dead_decision, "claude-code")
+        dec_slots = session_observer.empty_slots(sid_dead_decision, "claude-code")
+        dec_slots["decision"] = "请确认是否执行方案 A"
+        dec_slots["tasks"] = [
+            {
+                "id": "T1",
+                "title": "待确认方案",
+                "status": "waiting",
+                "actor": "人类",
+                "conclusion": "",
+            }
+        ]
+        session_observer.save_slots(dec_dir, dec_slots)
+
+        ancient_ms = 1_700_000_000_000  # 远超 24h 窗口的已停历史会话
+        cards = [
+            SessionCard(
+                session_id=sid_dead_decision,
+                family="claude-code",
+                title="历史未决决策会话",
+                directory=str(tmp_path),
+                created_at=ancient_ms - 1000,
+                last_active_at=ancient_ms,
+                status="done",
+                origin="human",
+            ),
+            SessionCard(
+                session_id=sid_dead_no_dir,
+                family="claude-code",
+                title="无槽位目录历史会话",
+                directory=str(tmp_path),
+                created_at=ancient_ms - 2000,
+                last_active_at=ancient_ms - 1000,
+                status="done",
+                origin="human",
+            ),
+            SessionCard(
+                session_id=sid_dead_worker,
+                family="claude-code",
+                title="已结束子工",
+                directory=str(tmp_path),
+                created_at=ancient_ms - 3000,
+                last_active_at=ancient_ms - 2000,
+                status="done",
+                origin="worker",
+            ),
+            SessionCard(
+                session_id=sid_dead_schedule,
+                family="claude-code",
+                title="已结束定时任务",
+                directory=str(tmp_path),
+                created_at=ancient_ms - 4000,
+                last_active_at=ancient_ms - 3000,
+                status="done",
+                origin="schedule",
+            ),
+            SessionCard(
+                session_id=sid_dead_error,
+                family="claude-code",
+                title="已报错历史会话",
+                directory=str(tmp_path),
+                created_at=ancient_ms - 5000,
+                last_active_at=ancient_ms - 4000,
+                status="error",
+                origin="human",
+            ),
+        ]
+
+        monkeypatch.setattr(tsvc, "open_session_names", lambda: set())
+        monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+        monkeypatch.setattr(record_reader, "list_sessions", lambda **_kw: cards)
+
+        rows = {r["session_id"]: r for r in client.get("/api/workbench/sessions").json()}
+        assert rows[sid_dead_decision]["need_decision"] is True
+        assert rows[sid_dead_no_dir]["need_decision"] is False
+        assert rows[sid_dead_worker]["need_decision"] is False
+        assert rows[sid_dead_schedule]["need_decision"] is False
+        assert rows[sid_dead_error]["need_decision"] is False
+
+        # 验证 worker / schedule / error 在未挂回调时不触发 _observer_slots_state 调用
+        observed_sids: list[str] = []
+        real_obs = wb_route._DEFAULT_OBSERVER_SLOTS_STATE
+
+        def _spy_obs(sid: str, fam: str) -> tuple[bool, bool]:
+            observed_sids.append(sid)
+            return real_obs(sid, fam)
+
+        monkeypatch.setattr(wb_route, "_observer_slots_state", _spy_obs)
+        rows2 = {r["session_id"]: r for r in client.get("/api/workbench/sessions").json()}
+        assert rows2[sid_dead_decision]["need_decision"] is True
+        assert sid_dead_worker not in observed_sids
+        assert sid_dead_schedule not in observed_sids
+        assert sid_dead_error not in observed_sids
+
+    def test_dead_session_with_active_callback_preserves_exact_observer_semantics(
+        self, client, monkeypatch, tmp_path
+    ):
+        """主进程已停但挂有活跃回调的会话必须保留读盘校验：未办结保持 callback_queued=True，全办结清零。"""
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import coreagent_runner, session_observer
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.session.async_dispatch import AsyncDispatchJob, save_dispatch_job
+
+        monkeypatch.setenv("FRAGO_HOME", str(tmp_path / "frago_home"))
+        wb_route._OBSERVER_DECISION_CACHE.clear()
+        wb_route._TRAILING_CARD_CACHE.clear()
+
+        sid_cb_pending = "66666666-6666-4666-8666-666666666666"
+        sid_cb_done = "77777777-7777-4777-8777-777777777777"
+
+        for jid, caller_sid, target_sid in (
+            ("disp-cb-pending", sid_cb_pending, "core_11111111111111111111111111111111"),
+            ("disp-cb-done", sid_cb_done, "core_22222222222222222222222222222222"),
+        ):
+            save_dispatch_job(
+                AsyncDispatchJob(
+                    job_id=jid,
+                    kind="worker",
+                    mode="new",
+                    caller_session_id=caller_sid,
+                    caller_employee_id=None,
+                    caller_cwd=str(tmp_path),
+                    target_session_id=target_sid,
+                    target_name=target_sid,
+                    employee_id=None,
+                    agent="coreagent",
+                    cwd=str(tmp_path),
+                    prompt="task",
+                    task_summary="task",
+                    resume=None,
+                    model=None,
+                    timeout=None,
+                    status="completed",
+                    delivery_state="queued",
+                )
+            )
+
+        # sid_cb_pending 仍有 doing 事项；sid_cb_done 全部 done
+        p_dir = session_observer.session_dir(sid_cb_pending, "agy")
+        p_slots = session_observer.empty_slots(sid_cb_pending, "agy")
+        p_slots["tasks"] = [
+            {"id": "T1", "title": "处理中", "status": "doing", "actor": "主会话", "conclusion": ""}
+        ]
+        session_observer.save_slots(p_dir, p_slots)
+
+        d_dir = session_observer.session_dir(sid_cb_done, "agy")
+        d_slots = session_observer.empty_slots(sid_cb_done, "agy")
+        d_slots["tasks"] = [
+            {"id": "T1", "title": "已办结", "status": "done", "actor": "主会话", "conclusion": "ok"}
+        ]
+        session_observer.save_slots(d_dir, d_slots)
+
+        monkeypatch.setattr(tsvc, "open_session_names", lambda: set())
+        monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+        monkeypatch.setattr(
+            record_reader,
+            "list_sessions",
+            lambda **_kw: [
+                SessionCard(
+                    session_id=sid_cb_pending,
+                    family="agy",
+                    title="活跃回调未办结",
+                    directory=str(tmp_path),
+                    created_at=1000,
+                    last_active_at=2000,
+                    status="done",
+                    origin="human",
+                ),
+                SessionCard(
+                    session_id=sid_cb_done,
+                    family="agy",
+                    title="活跃回调全办结",
+                    directory=str(tmp_path),
+                    created_at=1000,
+                    last_active_at=2000,
+                    status="done",
+                    origin="human",
+                ),
+            ],
+        )
+
+        rows = {r["session_id"]: r for r in client.get("/api/workbench/sessions").json()}
+        assert rows[sid_cb_pending]["callback_queued"] is True
+        assert rows[sid_cb_done]["callback_queued"] is False
+
+    def test_workbench_passes_probes_to_record_reader_eliminating_duplicate_probe_scan(
+        self, client, monkeypatch
+    ):
+        """`collect_workbench_session_rows` 透传 probes 给 `record_reader.list_sessions`，全链路仅探活一次。"""
+        from frago.server.services import coreagent_runner
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.session import service as session_service_mod
+
+        probe_calls = 0
+        real_collect = session_service_mod.collect_live_runtime_probes
+
+        def _counting_probes(*args, **kwargs):
+            nonlocal probe_calls
+            probe_calls += 1
+            return real_collect(*args, **kwargs)
+
+        monkeypatch.setattr(session_service_mod, "collect_live_runtime_probes", _counting_probes)
+        monkeypatch.setattr(tsvc, "open_session_names", lambda: set())
+        monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+        monkeypatch.setattr(record_reader, "_claude_cards", lambda *_a, **_kw: [])
+        monkeypatch.setattr(record_reader, "_opencode_cards", lambda *_a, **_kw: [])
+        monkeypatch.setattr(record_reader, "_codex_cards", lambda *_a, **_kw: [])
+        monkeypatch.setattr(record_reader, "_coreagent_cards", lambda *_a, **_kw: [])
+        monkeypatch.setattr(record_reader, "_agy_cards", lambda *_a, **_kw: [])
+
+        resp = client.get("/api/workbench/sessions")
+        assert resp.status_code == 200
+        assert probe_calls == 1
+
+    def test_workbench_card_evaluation_loop_runs_off_main_event_loop(self, monkeypatch):
+        """重状态评估循环在 `asyncio.to_thread` 工作线程执行，绝不阻塞主事件循环。"""
+        import asyncio
+        import threading
+
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import coreagent_runner
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.session import service as session_service_mod
+
+        eval_thread_ids: list[int] = []
+        real_eval = session_service_mod.evaluate_session_liveness_and_state
+
+        def _spy_eval(*args, **kwargs):
+            eval_thread_ids.append(threading.get_ident())
+            return real_eval(*args, **kwargs)
+
+        monkeypatch.setattr(session_service_mod, "evaluate_session_liveness_and_state", _spy_eval)
+        monkeypatch.setattr(tsvc, "open_session_names", lambda: set())
+        monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+        monkeypatch.setattr(
+            record_reader,
+            "list_sessions",
+            lambda **_kw: [_card(CC_SID, "claude-code", 2000)],
+        )
+
+        async def _run() -> int:
+            loop_tid = threading.get_ident()
+            rows = await wb_route.collect_workbench_session_rows()
+            assert len(rows) == 1
+            return loop_tid
+
+        main_loop_tid = asyncio.run(_run())
+        assert eval_thread_ids, "evaluate_session_liveness_and_state should have been invoked"
+        assert all(tid != main_loop_tid for tid in eval_thread_ids)
+

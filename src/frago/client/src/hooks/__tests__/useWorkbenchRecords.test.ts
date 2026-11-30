@@ -12,6 +12,7 @@ import {
   PAGE_SIZE,
   POLL_INTERVAL_MS,
   advanceTrails,
+  clearWorkbenchRecordsCache,
   queueOutcomes,
   useWorkbenchRecords,
   type SendTrail,
@@ -54,6 +55,7 @@ function stubSession(total: () => number) {
 }
 
 afterEach(() => {
+  clearWorkbenchRecordsCache();
   vi.unstubAllGlobals();
 });
 
@@ -205,7 +207,7 @@ describe('useWorkbenchRecords', () => {
 
     const { result } = renderHook(() => useWorkbenchRecords(SID));
     await waitFor(() => expect(result.current.loading).toBe(false));
-    expect(result.current.records).toHaveLength(358);
+    await waitFor(() => expect(result.current.records).toHaveLength(358));
     expect(result.current.records[0].seq).toBe(0);
     expect(result.current.hasOlder).toBe(false);
     expect(fetchMock).toHaveBeenCalledTimes(2);

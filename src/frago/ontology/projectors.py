@@ -656,19 +656,49 @@ def project_session_process_dict(
 # ============================================================================
 
 CALLBACK_DELIVERY_STATES: tuple[str, ...] = ("queued", "delivering", "delivered", "failed")
+CALLBACK_DELIVERY_CHANNELS: tuple[str, ...] = ("idle_batch", "hook_piggyback")
+CALLBACK_INBOX_PENDING_STATES: frozenset[str] = frozenset({"queued", "delivering"})
+CALLBACK_DELIVERY_FAILURE_KINDS: frozenset[str] = frozenset({"transient", "permanent"})
+CALLBACK_WAIT_DISPOSITIONS: tuple[str, ...] = (
+    "eligible",
+    "blocked_by_card",
+    "human_queue_pending",
+    "session_busy",
+    "not_stopped",
+    "caller_unreachable",
+)
+CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS: frozenset[str] = frozenset(
+    {
+        "eligible",
+        "blocked_by_card",
+        "human_queue_pending",
+        "session_busy",
+        "not_stopped",
+    }
+)
+CALLBACK_ORPHAN_REAP_REASONS: frozenset[str] = frozenset(
+    {"orphan_watcher_dead", "orphan_caller_unreachable"}
+)
+CALLBACK_ORPHAN_REAP_TRIGGERS: frozenset[str] = frozenset(
+    {"startup_reconcile", "periodic_reconcile", "manual"}
+)
+CALLBACK_ORPHAN_RUNNING_GRACE_S: float = 300.0
+CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S: float = 1800.0
+CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS: int = 2
 CALLBACK_DELIVERY_TRANSITIONS: Mapping[str, frozenset[str]] = {
     "queued": frozenset({"delivering", "failed"}),
     "delivering": frozenset({"delivered", "queued", "failed"}),
     "delivered": frozenset(),
-    "failed": frozenset(),
+    "failed": frozenset({"queued"}),
 }
 """Legal callback-delivery transitions.
 
-``queued → delivering → delivered`` is the only road to ``delivered``; a failed injection
-goes ``delivering → queued`` (put back at the head of the queue); ``failed`` is reachable
-from ``queued`` or ``delivering`` once retries are exhausted or the target is unreachable.
-``delivered`` and ``failed`` are terminal. The registry's generic state table is a full
-mesh, so the narrower contract is pinned here.
+``queued → delivering → delivered`` is the only road to ``delivered``; a transient delivery
+failure goes ``delivering → queued`` (re-queued with backoff); ``failed`` is reachable from
+``queued`` or ``delivering`` once retries are exhausted or the target is unreachable;
+``failed → queued`` is a controlled recovery edge (enforced by Gate 3 contract: requires
+non-empty ``reason`` and ``failure_kind != 'permanent'``). ``delivered`` is strictly terminal.
+The registry's generic state table is a full mesh, so the narrower contract is pinned here.
 """
 
 
@@ -715,6 +745,17 @@ class CallbackDeliveryProjection:
     state: QualityState
     worker_succeeded: bool | None
     graph: OntologyGraph
+    delivery_channel: str | None = None
+    delivery_failure_kind: str | None = None
+    next_retry_at: str | None = None
+    wait_disposition: str | None = None
+    wait_disposition_state: QualityState | None = None
+    first_eligible_at: str | None = None
+    failure_kind: str | None = None
+    reaped_at: str | None = None
+    reap_reason: str | None = None
+    reap_trigger: str | None = None
+    prior_wait_disposition: str | None = None
 
 
 def project_callback_delivery_dict(
@@ -795,6 +836,76 @@ def project_callback_delivery_dict(
             assert isinstance(worker_proc, Process)
         g.link(process, "dispatched_from_worker", worker_proc)
 
+    raw_channel = raw_job.get("delivery_channel")
+    delivery_channel: str | None = None
+    if raw_channel is not None and str(raw_channel).strip():
+        ch = str(raw_channel).strip()
+        if ch not in CALLBACK_DELIVERY_CHANNELS:
+            raise ProjectionValidationError(
+                f"Unknown callback delivery_channel '{ch}'. Allowed: {list(CALLBACK_DELIVERY_CHANNELS)}."
+            )
+        delivery_channel = ch
+    raw_failure_kind = raw_job.get("delivery_failure_kind")
+    delivery_failure_kind = str(raw_failure_kind).strip().lower() if raw_failure_kind else None
+    raw_job_failure_kind = raw_job.get("failure_kind")
+    failure_kind = (
+        str(raw_job_failure_kind).strip().lower()
+        if raw_job_failure_kind is not None and str(raw_job_failure_kind).strip()
+        else delivery_failure_kind
+    )
+    if failure_kind and failure_kind not in CALLBACK_DELIVERY_FAILURE_KINDS:
+        raise ProjectionValidationError(
+            f"Unknown callback failure_kind '{failure_kind}'. Allowed: {sorted(CALLBACK_DELIVERY_FAILURE_KINDS)}."
+        )
+    raw_next_retry = raw_job.get("next_retry_at")
+    next_retry_at = str(raw_next_retry).strip() if raw_next_retry else None
+
+    raw_wait_disp = raw_job.get("wait_disposition")
+    wait_disposition: str | None = None
+    wait_disposition_state: QualityState | None = None
+    if raw_wait_disp is not None and str(raw_wait_disp).strip():
+        wd = str(raw_wait_disp).strip().lower()
+        if wd not in CALLBACK_WAIT_DISPOSITIONS:
+            raise ProjectionValidationError(
+                f"Unknown callback wait_disposition '{wd}'. Allowed: {list(CALLBACK_WAIT_DISPOSITIONS)}."
+            )
+        wait_disposition = wd
+        ws = registry.create(
+            "CallbackWaitDisposition",
+            bearer_id=process.ontological_id(),
+            context_id=f"caller:{caller}",
+            value=wd,
+        )
+        assert isinstance(ws, QualityState)
+        g.link(process, "exhibits_state", ws, replace_functional=True)
+        wait_disposition_state = ws
+
+    raw_prior_wd = raw_job.get("prior_wait_disposition")
+    prior_wait_disposition: str | None = None
+    if raw_prior_wd is not None and str(raw_prior_wd).strip():
+        pwd = str(raw_prior_wd).strip().lower()
+        if pwd not in CALLBACK_WAIT_DISPOSITIONS:
+            raise ProjectionValidationError(
+                f"Unknown callback prior_wait_disposition '{pwd}'. Allowed: {list(CALLBACK_WAIT_DISPOSITIONS)}."
+            )
+        prior_wait_disposition = pwd
+
+    raw_first_eligible = raw_job.get("first_eligible_at")
+    first_eligible_at = str(raw_first_eligible).strip() if raw_first_eligible else None
+    raw_reaped_at = raw_job.get("reaped_at")
+    reaped_at = str(raw_reaped_at).strip() if raw_reaped_at else None
+    raw_reap_reason = raw_job.get("reap_reason")
+    reap_reason: str | None = None
+    if raw_reap_reason is not None and str(raw_reap_reason).strip():
+        rr = str(raw_reap_reason).strip()
+        if rr not in CALLBACK_ORPHAN_REAP_REASONS:
+            raise ProjectionValidationError(
+                f"Unknown callback reap_reason '{rr}'. Allowed: {sorted(CALLBACK_ORPHAN_REAP_REASONS)}."
+            )
+        reap_reason = rr
+    raw_reap_trigger = raw_job.get("reap_trigger")
+    reap_trigger = str(raw_reap_trigger).strip() if raw_reap_trigger else None
+
     return CallbackDeliveryProjection(
         job_id=job_id,
         caller_session_id=caller,
@@ -803,6 +914,17 @@ def project_callback_delivery_dict(
         state=state,
         worker_succeeded=worker_succeeded,
         graph=g,
+        delivery_channel=delivery_channel,
+        delivery_failure_kind=delivery_failure_kind,
+        next_retry_at=next_retry_at,
+        wait_disposition=wait_disposition,
+        wait_disposition_state=wait_disposition_state,
+        first_eligible_at=first_eligible_at,
+        failure_kind=failure_kind,
+        reaped_at=reaped_at,
+        reap_reason=reap_reason,
+        reap_trigger=reap_trigger,
+        prior_wait_disposition=prior_wait_disposition,
     )
 
 
@@ -1532,6 +1654,59 @@ def project_employee_post_dict(
             sched_spec = created_sched
         g.link(emp_role, "governed_by", sched_spec)
         schedules.append(sched_spec)
+
+    # Optional anti-rigid (~R) visual avatar configuration on EmployeePostResource
+    raw_avatar = raw_post.get("avatar")
+    if raw_avatar is not None:
+        if not isinstance(raw_avatar, Mapping):
+            raise ProjectionValidationError(
+                "EmployeePost 'avatar' must be a mapping when provided."
+            )
+        avatar_kind = str(raw_avatar.get("kind", "default") or "default").strip().lower()
+        if avatar_kind not in ("default", "micah", "upload"):
+            raise ProjectionValidationError(
+                f"EmployeePost 'avatar.kind' must be one of ('default', 'micah', 'upload'), got '{avatar_kind}'."
+            )
+        raw_bg = raw_avatar.get("bg_color")
+        if raw_bg not in (None, ""):
+            bg_str = str(raw_bg).strip()
+            if (
+                len(bg_str) != 7
+                or not bg_str.startswith("#")
+                or any(ch not in "0123456789abcdefABCDEF" for ch in bg_str[1:])
+            ):
+                raise ProjectionValidationError(
+                    f"EmployeePost 'avatar.bg_color' must be a #RRGGBB hex color, got '{bg_str}'."
+                )
+        if avatar_kind == "micah":
+            seed_str = str(raw_avatar.get("seed", "") or "").strip()
+            if not seed_str:
+                raise ProjectionValidationError(
+                    "EmployeePost 'avatar.seed' must be non-empty when avatar.kind is 'micah'."
+                )
+        elif avatar_kind == "upload":
+            fname = raw_avatar.get("file_name")
+            if (
+                not isinstance(fname, str)
+                or not fname
+                or "/" in fname
+                or "\\" in fname
+                or ".." in fname
+                or "\x00" in fname
+                or not fname.lower().endswith((".png", ".jpg", ".webp"))
+            ):
+                raise ProjectionValidationError(
+                    "EmployeePost 'avatar.file_name' must be a safe single raster filename (.png/.jpg/.webp) when avatar.kind is 'upload'."
+                )
+            mime_val = raw_avatar.get("mime_type")
+            if mime_val not in (None, "") and str(mime_val).strip().lower() not in (
+                "image/png",
+                "image/jpeg",
+                "image/webp",
+            ):
+                raise ProjectionValidationError(
+                    f"EmployeePost 'avatar.mime_type' must be PNG/JPEG/WebP, got '{mime_val}'."
+                )
 
     return EmployeePostProjection(
         post=post_res,

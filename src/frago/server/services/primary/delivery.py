@@ -67,11 +67,21 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
     task_id / msg_id for board fallback). Empty text is skipped — no empty
     reply is pushed (Edge Cases: agent 最终输出为空 → 跳过、记日志、不重试).
     """
+    from frago.decision_inbox.card_parser import split_text_and_decision_card
+    from frago.decision_inbox.service import (
+        build_outbound_decision_card,
+        get_decision_inbox_service,
+    )
     from frago.telemetry.trace import trace_entry
 
-    text = (text or "").strip()
+    raw_text = (text or "").strip()
     channel = route.get("channel", "") or route.get("type", "")
-    if not text:
+    clean_text, parsed_card = split_text_and_decision_card(raw_text)
+    tool_cards = [c for c in (route.get("tool_decision_cards") or []) if isinstance(c, dict)]
+    explicit_card = route.get("decision_card") if isinstance(route.get("decision_card"), dict) else None
+    card_detail = explicit_card or parsed_card or (tool_cards[-1] if tool_cards else None)
+
+    if not clean_text and card_detail is None:
         logger.info("deliver skipped: empty agent output (channel=%s)", channel)
         return
     if not channel:
@@ -102,34 +112,59 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
         from frago.server.services import pa_outbox
 
         attachments = await asyncio.to_thread(pa_outbox.drain, conv_key)
-        svc._warn_bareword_paths(text, attachments, conv_key)
+        svc._warn_bareword_paths(clean_text, attachments, conv_key)
+
+    outbound_card: dict[str, Any] | None = None
+    if card_detail is not None:
+        if card_detail.get("proposal_id") or card_detail.get("correlation_id"):
+            outbound_card = dict(card_detail)
+        else:
+            effective_conv_key = str(conv_key or f"channel:{channel}")
+            inbox_svc = get_decision_inbox_service()
+            inbox_item = await asyncio.to_thread(
+                inbox_svc.register_channel_card,
+                card=card_detail,
+                conv_key=effective_conv_key,
+                channel=channel,
+                turn_marker=route.get("turn_marker"),
+                reply_context=reply_context if isinstance(reply_context, dict) else None,
+                session_id=route.get("session_id"),
+                employee_id=route.get("employee_id"),
+            )
+            outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
+
+    reply_params: dict[str, Any] = {"text": clean_text}
+    if outbound_card is not None:
+        reply_params["decision_card"] = outbound_card
 
     result = await asyncio.to_thread(
         svc._lifecycle.deliver,
         channel,
-        {"text": text},
+        reply_params,
         reply_context=reply_context,
         attachments=attachments,
         task_id=task_id,
         msg_id=msg_id,
     )
 
+    reply_text_summary = clean_text or (str((outbound_card or {}).get("question") or "").strip())
+
     if result.get("status") == "ok":
         _reply_data = {
             "task_id": task_id or "",
             "msg_id": msg_id or "",
             "channel": channel or "",
-            "reply_text": text,
+            "reply_text": reply_text_summary,
         }
         await svc._broadcast_pa_event("pa_reply", _reply_data)
         from frago.telemetry.trace import trace as _trace
-        _trace(msg_id, task_id, "pa", f"回复 {channel}: {text[:80]}",
+        _trace(msg_id, task_id, "pa", f"回复 {channel}: {reply_text_summary[:80]}",
                data={"event_type": "pa_reply", **_reply_data})
         trace_entry(
             origin="internal", subkind="pa", data_type="action_result",
             thread_id=None, task_id=task_id or None,
             data={"action": "reply", "status": "ok",
-                  "channel": channel, "text_len": len(text)},
+                  "channel": channel, "text_len": len(reply_text_summary)},
             msg_id=msg_id or None,
             event=f"reply 成功: {channel}",
         )
@@ -149,5 +184,5 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             "task_id": task_id,
             "channel": channel,
             "error": error_detail,
-            "original_text": text,
+            "original_text": reply_text_summary,
         })

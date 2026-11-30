@@ -304,31 +304,51 @@ export function rememberLastAgent(agentType: string): void {
   }
 }
 
+let _cachedAgentClients: { agents: AgentClient[]; fallbackDefault: string | null } | null = null;
+
+/** 重置模块级客户端缓存（仅供单测隔离使用）。 */
+export function resetAgentClientsCache(): void {
+  _cachedAgentClients = null;
+}
+
 /**
- * 清单只在对话框打开时取一次。
+ * 清单只在对话框打开时取一次，并复用进程内内存缓存 + 后台 SWR 静默刷新。
  *
  * 装没装是台面下的事实，不会在对话框开着的这十几秒里变；定时重取只会让一个静止的
  * 列表反复闪。`enabled` 关掉时不发请求——对话框没开就去问一遍，纯属白花。
  */
 export function useAgentClients(enabled: boolean): AgentClientsState {
-  const [agents, setAgents] = useState<AgentClient[]>([]);
-  const [fallbackDefault, setFallbackDefault] = useState<string | null>(null);
+  const [agents, setAgents] = useState<AgentClient[]>(() => _cachedAgentClients?.agents ?? []);
+  const [fallbackDefault, setFallbackDefault] = useState<string | null>(
+    () => _cachedAgentClients?.fallbackDefault ?? null
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
-    setLoading(true);
+    const hasWarmCache = _cachedAgentClients !== null && _cachedAgentClients.agents.length > 0;
+    if (hasWarmCache && _cachedAgentClients) {
+      setAgents(_cachedAgentClients.agents);
+      setFallbackDefault(_cachedAgentClients.fallbackDefault);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     setError(null);
     fetchAgents()
       .then((body) => {
         if (!alive) return;
-        setAgents(body.agents ?? []);
-        setFallbackDefault(body.default ?? null);
+        const nextAgents = body.agents ?? [];
+        const nextDefault = body.default ?? null;
+        _cachedAgentClients = { agents: nextAgents, fallbackDefault: nextDefault };
+        setAgents(nextAgents);
+        setFallbackDefault(nextDefault);
       })
       .catch((e: unknown) => {
         if (!alive) return;
+        if (hasWarmCache) return;
         // 取不到就明说取不到。悄悄退回"只有 claude"会让人以为本机只装了这一家。
         setError(e instanceof Error ? e.message : i18n.t('workbench.errors.agentsFetchFailedPlain'));
         setAgents([]);

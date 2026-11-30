@@ -55,6 +55,8 @@ _PLATFORM_KEYS: dict[tuple[str, str], str] = {
     ("Linux", "aarch64"): "linux-arm64",
     ("Linux", "arm64"): "linux-arm64",
     ("Windows", "AMD64"): "win64",
+    ("Windows", "ARM64"): "win64",
+    ("Windows", "arm64"): "win64",
     ("Windows", "x86"): "win32",
 }
 
@@ -214,10 +216,10 @@ def verify(binary: Path, *, system: str | None = None) -> str:
     """跑一次 --version，返回它报的版本串。起不来就抛带原因的错。"""
     system = system or _platform.system()
     if system == "Windows":
-        # Windows 版 chrome.exe 不往控制台打版本号，只能确认文件在。
-        if not binary.exists():
+        # Windows 版 chrome.exe 不往控制台打版本号，校验为非空常规文件并读取同目录版本清单。
+        if not binary.is_file() or binary.stat().st_size <= 0:
             raise CftFetchError("verify", f"解压后没找到 {binary}")
-        return binary.name
+        return _windows_manifest_version(binary) or binary.name
     try:
         proc = subprocess.run(
             [str(binary), "--version"], capture_output=True, text=True, timeout=60
@@ -511,6 +513,27 @@ def _app_bundle_info(binary: Path) -> tuple[str | None, str | None]:
     return (bundle_id, version)
 
 
+def _windows_manifest_version(binary: Path) -> str | None:
+    """Read version from Chromium's side-by-side ``<version>.manifest`` file."""
+    parent = binary.parent
+    if not parent.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            (
+                entry.stem
+                for entry in parent.iterdir()
+                if entry.is_file()
+                and entry.suffix.lower() == ".manifest"
+                and _VERSION_RE.fullmatch(entry.stem)
+            ),
+            reverse=True,
+        )
+    except OSError:
+        return None
+    return candidates[0] if candidates else None
+
+
 def installed_cft_version(binary: Path | None) -> str | None:
     """Best-effort version string of an existing CfT installation."""
     if binary is None or not binary.exists():
@@ -518,20 +541,21 @@ def installed_cft_version(binary: Path | None) -> str | None:
     _bundle_id, plist_ver = _app_bundle_info(binary)
     if plist_ver:
         return plist_ver
-    if _platform.system() != "Windows":
-        try:
-            proc = subprocess.run(
-                [str(binary), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            out = (proc.stdout or "").strip()
-            if proc.returncode == 0 and out and (match := _VERSION_RE.search(out)):
-                return match.group(1)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+    if _platform.system() == "Windows" or binary.suffix.lower() == ".exe":
+        return _windows_manifest_version(binary)
+    try:
+        proc = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0 and out and (match := _VERSION_RE.search(out)):
+            return match.group(1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     return None
 
 
@@ -556,35 +580,15 @@ def _iter_cft_profile_dirs(profiles_root: Path) -> list[Path]:
 
 
 def _read_profile_lock_pid(profile_dir: Path) -> int | None:
-    lock = profile_dir / "SingletonLock"
-    if not lock.is_symlink() and not lock.exists():
-        return None
-    try:
-        target = os.readlink(lock) if lock.is_symlink() else lock.resolve(strict=False).name
-        target_name = Path(target).name
-        return int(target_name.rsplit("-", 1)[-1])
-    except (OSError, ValueError):
-        return None
+    from .extension.transport import read_profile_lock_pid
+
+    return read_profile_lock_pid(profile_dir)
 
 
 def _is_profile_locked(profile_dir: Path) -> tuple[bool, int | None]:
-    lock = profile_dir / "SingletonLock"
-    if not lock.exists() and not lock.is_symlink():
-        return (False, None)
-    pid = _read_profile_lock_pid(profile_dir)
-    if pid is None:
-        return (True, None)
-    if os.name == "nt":
-        return (True, pid)
-    try:
-        os.kill(pid, 0)
-        return (True, pid)
-    except ProcessLookupError:
-        return (False, pid)
-    except PermissionError:
-        return (True, pid)
-    except OSError:
-        return (False, pid)
+    from .extension.transport import probe_profile_lock
+
+    return probe_profile_lock(profile_dir)
 
 
 def inspect_cft_profiles(profiles_root: Path | None = None) -> tuple[CftProfileGuardReport, ...]:

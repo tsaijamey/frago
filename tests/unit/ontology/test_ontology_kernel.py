@@ -507,7 +507,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 74
+        assert len(base_reg.classes) == 75
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -720,7 +720,8 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 74
+        assert len(reg.classes) == 75
+        assert "CallbackWaitDisposition" in reg.classes
         assert "DecisionInboxItem" in reg.classes
         assert "PendingDecisionProcess" in reg.classes
         assert "DecisionInboxState" in reg.classes
@@ -4500,7 +4501,161 @@ class TestCallbackDeliveryOntologyGate1AndGate2:
                 assert (repo_root / loc.split("#", 1)[0]).exists(), loc
 
         action_ids = {a["action_id"] for a in introspector.schema["kinetic_action_contracts"]}
-        assert {"record_callback_delivery_outcome", "finalize_dispatch_job"} <= action_ids
+        assert {
+            "record_callback_delivery_outcome",
+            "finalize_dispatch_job",
+            "claim_callback_inbox",
+        } <= action_ids
+        assert set(proc.get("delivery_channels", [])) == {"idle_batch", "hook_piggyback"}
+        assert proc.get("physically_separated_from") == "workbench-queue.json"
+        assert proc.get("priority_tiers") == [
+            "human_input_or_next_task",
+            "interactive_decision_card_lock",
+            "callback_inbox",
+        ]
+
+    def test_gate_2_delivery_channel_projection_and_validation(self) -> None:
+        from frago.ontology import (
+            CALLBACK_DELIVERY_CHANNELS,
+            ProjectionValidationError,
+            project_callback_delivery_dict,
+        )
+
+        assert set(CALLBACK_DELIVERY_CHANNELS) == {"idle_batch", "hook_piggyback"}
+        proj = project_callback_delivery_dict(
+            {
+                "job_id": "disp-ch-1",
+                "caller_session_id": "caller-1",
+                "delivery_state": "delivered",
+                "status": "completed",
+                "exit_code": 0,
+                "delivery_channel": "hook_piggyback",
+            }
+        )
+        assert proj.delivery_channel == "hook_piggyback"
+        with pytest.raises(ProjectionValidationError):
+            project_callback_delivery_dict(
+                {
+                    "job_id": "disp-ch-bad",
+                    "caller_session_id": "caller-1",
+                    "delivery_state": "queued",
+                    "delivery_channel": "post_tool_use",
+                }
+            )
+
+    def test_gate_3_claim_callback_inbox_contract_enforces_priority_and_separation(self) -> None:
+        from frago.ontology import (
+            InvariantViolationError,
+            PreconditionViolationError,
+            build_claim_callback_inbox_contract,
+            ontological_action,
+        )
+
+        contract = build_claim_callback_inbox_contract()
+
+        @ontological_action(contract)
+        def _fake_claim(
+            *,
+            caller_session_id: str,
+            delivery_channel: str,
+            job_ids: list[str],
+            has_human_next_task: bool,
+            blocked_by_card: bool,
+            is_session_busy: bool,
+            prior_states: dict[str, str],
+            enqueue_to_next_task: bool = False,
+        ) -> list[str]:
+            return list(job_ids)
+
+        # idle_batch succeeds only when all three gates are clear and all jobs are queued
+        assert (
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="idle_batch",
+                job_ids=["j1", "j2"],
+                has_human_next_task=False,
+                blocked_by_card=False,
+                is_session_busy=False,
+                prior_states={"j1": "queued", "j2": "queued"},
+                enqueue_to_next_task=False,
+            )
+            == ["j1", "j2"]
+        )
+
+        # Tier 1: human Next Task blocks idle_batch
+        with pytest.raises(PreconditionViolationError):
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="idle_batch",
+                job_ids=["j1"],
+                has_human_next_task=True,
+                blocked_by_card=False,
+                is_session_busy=False,
+                prior_states={"j1": "queued"},
+            )
+
+        # Tier 2: interactive decision card lock blocks idle_batch
+        with pytest.raises(PreconditionViolationError):
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="idle_batch",
+                job_ids=["j1"],
+                has_human_next_task=False,
+                blocked_by_card=True,
+                is_session_busy=False,
+                prior_states={"j1": "queued"},
+            )
+
+        # Session busy blocks idle_batch
+        with pytest.raises(PreconditionViolationError):
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="idle_batch",
+                job_ids=["j1"],
+                has_human_next_task=False,
+                blocked_by_card=False,
+                is_session_busy=True,
+                prior_states={"j1": "queued"},
+            )
+
+        # Physical separation invariant: NEVER enqueue into Next Task
+        with pytest.raises(InvariantViolationError):
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="idle_batch",
+                job_ids=["j1"],
+                has_human_next_task=False,
+                blocked_by_card=False,
+                is_session_busy=False,
+                prior_states={"j1": "queued"},
+                enqueue_to_next_task=True,
+            )
+
+        # hook_piggyback requires queued prior state & valid channel, allows hitchhiking on TurnSubmit
+        assert (
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="hook_piggyback",
+                job_ids=["j1"],
+                has_human_next_task=False,
+                blocked_by_card=True,
+                is_session_busy=False,
+                prior_states={"j1": "queued"},
+            )
+            == ["j1"]
+        )
+
+        # Non-queued (already delivering/delivered) rejected
+        with pytest.raises(PreconditionViolationError):
+            _fake_claim(
+                caller_session_id="caller-1",
+                delivery_channel="hook_piggyback",
+                job_ids=["j1"],
+                has_human_next_task=False,
+                blocked_by_card=False,
+                is_session_busy=False,
+                prior_states={"j1": "delivering"},
+            )
 
     def test_gate_2_transition_table_is_narrower_than_registry_mesh(self) -> None:
         from frago.ontology.projectors import (
@@ -4514,14 +4669,18 @@ class TestCallbackDeliveryOntologyGate1AndGate2:
             ("delivering", "queued"),
             ("delivering", "failed"),
             ("queued", "failed"),
+            ("failed", "queued"),
         }
         states = ("queued", "delivering", "delivered", "failed")
         for a in states:
             for b in states:
                 assert is_legal_callback_delivery_transition(a, b) is ((a, b) in legal), (a, b)
         assert CALLBACK_DELIVERY_TRANSITIONS["delivered"] == frozenset()
+        assert CALLBACK_DELIVERY_TRANSITIONS["failed"] == frozenset({"queued"})
         assert is_legal_callback_delivery_transition("queued", "delivered") is False
         assert is_legal_callback_delivery_transition("delivered", "queued") is False
+        assert is_legal_callback_delivery_transition("failed", "delivered") is False
+        assert is_legal_callback_delivery_transition("failed", "delivering") is False
 
     def test_gate_2_projects_dispatch_ledger_into_process_and_state(self) -> None:
         from frago.ontology import project_callback_delivery_dict
@@ -4736,6 +4895,74 @@ class TestCallbackDeliveryOntologyGate3:
             == "delivered"
         )
 
+        # 7. 受控恢复边 failed -> queued：
+        #    (a) 缺少非空 reason 必须拒绝
+        #    (b) failure_kind="permanent" 必须拒绝
+        #    (c) 非法 failure_kind 必须拒绝
+        #    (d) 提供非空 reason 且 failure_kind="transient"（或省略）允许恢复回 queued，再经 delivering -> delivered
+        job3 = _make_job("test-job-gate3-controlled-recovery", "failed")
+        save_dispatch_job(job3)
+
+        with pytest.raises(ActionContractError):
+            record_callback_delivery_outcome(
+                job_id=job3.job_id,
+                from_state="failed",
+                to_state="queued",
+                reason="   ",
+                prior_delivery_state="failed",
+                failure_kind="transient",
+            )
+
+        with pytest.raises(ActionContractError):
+            record_callback_delivery_outcome(
+                job_id=job3.job_id,
+                from_state="failed",
+                to_state="queued",
+                reason="attempt permanent recovery",
+                prior_delivery_state="failed",
+                failure_kind="permanent",
+            )
+
+        with pytest.raises(ActionContractError):
+            record_callback_delivery_outcome(
+                job_id=job3.job_id,
+                from_state="failed",
+                to_state="queued",
+                reason="bad kind",
+                prior_delivery_state="failed",
+                failure_kind="unknown",
+            )
+
+        assert (
+            record_callback_delivery_outcome(
+                job_id=job3.job_id,
+                from_state="failed",
+                to_state="queued",
+                reason="recover transient ImportError delivery failure",
+                prior_delivery_state="failed",
+                failure_kind="transient",
+            )
+            == "queued"
+        )
+        assert (
+            record_callback_delivery_outcome(
+                job_id=job3.job_id,
+                from_state="queued",
+                to_state="delivering",
+                prior_delivery_state="queued",
+            )
+            == "delivering"
+        )
+        assert (
+            record_callback_delivery_outcome(
+                job_id=job3.job_id,
+                from_state="delivering",
+                to_state="delivered",
+                prior_delivery_state="delivering",
+            )
+            == "delivered"
+        )
+
     def test_gate_3_finalize_dispatch_job_subordination_guardrail(
         self, tmp_path, monkeypatch
     ) -> None:
@@ -4927,6 +5154,256 @@ class TestDecisionInboxOntologyGate:
                     if node.level == 0 and mod.startswith(("frago.server", "frago.cli")):
                         forbidden.append(f"{py_file.name}: from {mod} import ...")
         assert forbidden == []
+
+
+class TestCallbackWaitDispositionAndOrphanReapGate:
+    """Gates 1-3 verification for CallbackWaitDisposition, metrics & reap_orphan_dispatch_job."""
+
+    def test_gate_1_2_callback_wait_disposition_and_projection(self) -> None:
+        from frago.ontology import (
+            CALLBACK_WAIT_DISPOSITIONS,
+            OntologyIntrospector,
+            project_callback_delivery_dict,
+        )
+
+        introspector = OntologyIntrospector()
+        assert introspector.validate_schema_integrity() == []
+
+        wd_spec = introspector.get_domain_class("CallbackWaitDisposition")
+        assert wd_spec is not None
+        assert wd_spec["rigidity"] == "~R"
+        assert wd_spec["bearer_type"] == "CallbackDeliveryProcess"
+        assert set(wd_spec["allowed_values"]) == set(CALLBACK_WAIT_DISPOSITIONS)
+        assert len(CALLBACK_WAIT_DISPOSITIONS) == 6
+
+        # Both CallbackDeliveryState and CallbackWaitDisposition coexist on the same process
+        proj = project_callback_delivery_dict(
+            {
+                "job_id": "job-wd-1",
+                "target_session_key": "claude:sess-w",
+                "caller_session_id": "claude:sess-c",
+                "delivery_state": "queued",
+                "wait_disposition": "blocked_by_card",
+                "first_eligible_at": None,
+                "worker_finished_at": "2026-11-28T10:00:00Z",
+            }
+        )
+        assert proj.state.value == "queued"
+        assert proj.wait_disposition == "blocked_by_card"
+        assert proj.process is not None
+        assert proj.state is not None
+        assert proj.wait_disposition_state is not None
+
+        # Coexistence on OntologyGraph (replace_functional scoped by dependent_type)
+        exhibited = proj.graph.query_targets(proj.process.ontological_id(), "exhibits_state")
+        exhibited_ids = {e.ontological_id() for e in exhibited}
+        assert proj.state.ontological_id() in exhibited_ids
+        assert proj.wait_disposition_state.ontological_id() in exhibited_ids
+        assert len(exhibited) == 2
+
+    def test_compute_callback_wait_disposition_and_metrics(self) -> None:
+        from frago.ontology import (
+            compute_callback_delivery_metrics,
+            compute_callback_wait_disposition,
+        )
+
+        assert compute_callback_wait_disposition(None) == "eligible"
+        assert compute_callback_wait_disposition("") == "eligible"
+        assert compute_callback_wait_disposition("blocked_by_card") == "blocked_by_card"
+        assert compute_callback_wait_disposition("human_queue_pending") == "human_queue_pending"
+        assert compute_callback_wait_disposition("session_busy") == "session_busy"
+        assert compute_callback_wait_disposition("injecting") == "session_busy"
+        assert compute_callback_wait_disposition("not_stopped") == "not_stopped"
+        assert compute_callback_wait_disposition("invalid_session") == "caller_unreachable"
+        assert compute_callback_wait_disposition("blocked_by_card", caller_reachable=False) == "caller_unreachable"
+
+        # Case 1: blocked 600s before first_eligible_at, delivered 3s later
+        m1 = compute_callback_delivery_metrics(
+            worker_finished_at="2026-11-28T10:00:00Z",
+            first_eligible_at="2026-11-28T10:10:00Z",
+            delivered_at="2026-11-28T10:10:03Z",
+            delivery_channel="idle_batch",
+            prior_wait_disposition="blocked_by_card",
+        )
+        assert m1["legitimate_wait_s"] == 600.0
+        assert m1["true_dispatch_latency_s"] == 3.0
+        assert m1["end_to_end_s"] == 603.0
+        assert m1["wait_bucket"] == "blocked_by_card"
+
+        # Case 2: early hook_piggyback before ever becoming eligible
+        m2 = compute_callback_delivery_metrics(
+            worker_finished_at="2026-11-28T10:00:00Z",
+            first_eligible_at=None,
+            delivered_at="2026-11-28T10:00:45Z",
+            delivery_channel="hook_piggyback",
+            prior_wait_disposition="not_stopped",
+        )
+        assert m2["legitimate_wait_s"] == 45.0
+        assert m2["true_dispatch_latency_s"] == 0.0
+        assert m2["end_to_end_s"] == 45.0
+
+        # Case 3: still in-flight before first_eligible_at
+        from datetime import UTC, datetime
+
+        m3 = compute_callback_delivery_metrics(
+            worker_finished_at="2026-11-28T10:00:00Z",
+            first_eligible_at=None,
+            delivered_at=None,
+            wait_disposition="human_queue_pending",
+            now_ts=datetime(2026, 11, 28, 10, 2, 0, tzinfo=UTC).timestamp(),
+        )
+        assert m3["legitimate_wait_s"] == 120.0
+        assert m3["true_dispatch_latency_s"] is None
+        assert m3["end_to_end_s"] == 120.0
+
+    def test_gate_3_reap_orphan_dispatch_job_contract_guardrails(self) -> None:
+        from frago.ontology import (
+            InvariantViolationError,
+            PreconditionViolationError,
+            build_reap_orphan_dispatch_job_contract,
+            ontological_action,
+        )
+
+        contract = build_reap_orphan_dispatch_job_contract()
+
+        @ontological_action(contract)
+        def _fake_reap(
+            job_id: str,
+            reap_reason: str,
+            reap_trigger: str,
+            prior_job_status: str,
+            prior_delivery_state: str,
+            prior_wait_disposition: str | None = None,
+            watcher_alive: bool = False,
+            target_session_alive: bool = False,
+            caller_alive: bool = False,
+            caller_permanently_gone: bool = False,
+            elapsed_since_update_s: float = 0.0,
+            elapsed_since_create_s: float = 0.0,
+            elapsed_unreachable_s: float = 0.0,
+            consecutive_unreachable_scans: int = 0,
+            grace_s: float = 300.0,
+        ) -> dict[str, Any]:
+            return {
+                "status": "failed",
+                "delivery_state": "failed",
+                "reaped_at": "2026-11-28T11:00:00Z",
+                "reap_reason": reap_reason,
+                "reap_trigger": reap_trigger,
+                "prior_job_status": prior_job_status,
+                "prior_delivery_state": prior_delivery_state,
+                "prior_wait_disposition": prior_wait_disposition,
+                "elapsed_since_update_s": elapsed_since_update_s,
+                "grace_s": grace_s,
+                "failure_kind": "permanent",
+            }
+
+        # Guardrail: never reap delivered
+        with pytest.raises(InvariantViolationError):
+            _fake_reap(
+                job_id="j1",
+                reap_reason="orphan_watcher_dead",
+                reap_trigger="periodic_reconcile",
+                prior_job_status="running",
+                prior_delivery_state="delivered",
+                prior_wait_disposition=None,
+                elapsed_since_update_s=400.0,
+                elapsed_since_create_s=400.0,
+                grace_s=300.0,
+                watcher_alive=False,
+                target_session_alive=False,
+            )
+
+        # Guardrail: never reap blocked_by_card (or any legitimate waiting state)
+        for wd in (
+            "blocked_by_card",
+            "human_queue_pending",
+            "session_busy",
+            "not_stopped",
+            "eligible",
+        ):
+            with pytest.raises(InvariantViolationError):
+                _fake_reap(
+                    job_id="j2",
+                    reap_reason="orphan_caller_unreachable",
+                    reap_trigger="periodic_reconcile",
+                    prior_job_status="delivering",
+                    prior_delivery_state="queued",
+                    prior_wait_disposition=wd,
+                    elapsed_since_update_s=2000.0,
+                    elapsed_unreachable_s=2000.0,
+                    grace_s=1800.0,
+                    caller_alive=False,
+                    caller_permanently_gone=True,
+                    consecutive_unreachable_scans=3,
+                )
+
+        # Guardrail: Type A requires watcher_alive=False, target_session_alive=False, elapsed >= 300
+        with pytest.raises(PreconditionViolationError):
+            _fake_reap(
+                job_id="j3",
+                reap_reason="orphan_watcher_dead",
+                reap_trigger="startup_reconcile",
+                prior_job_status="running",
+                prior_delivery_state="queued",
+                prior_wait_disposition=None,
+                elapsed_since_update_s=250.0,
+                elapsed_since_create_s=400.0,
+                grace_s=300.0,
+                watcher_alive=False,
+                target_session_alive=False,
+            )
+
+        # Guardrail: Type B requires consecutive_unreachable_scans >= 2 and elapsed_unreachable_s >= 1800
+        with pytest.raises(PreconditionViolationError):
+            _fake_reap(
+                job_id="j4",
+                reap_reason="orphan_caller_unreachable",
+                reap_trigger="periodic_reconcile",
+                prior_job_status="delivering",
+                prior_delivery_state="queued",
+                prior_wait_disposition="caller_unreachable",
+                elapsed_since_update_s=1900.0,
+                elapsed_unreachable_s=1900.0,
+                grace_s=1800.0,
+                caller_alive=False,
+                caller_permanently_gone=True,
+                consecutive_unreachable_scans=1,
+            )
+
+        # Valid Type A reap succeeds
+        res_a = _fake_reap(
+            job_id="j5",
+            reap_reason="orphan_watcher_dead",
+            reap_trigger="startup_reconcile",
+            prior_job_status="running",
+            prior_delivery_state="queued",
+            prior_wait_disposition=None,
+            elapsed_since_update_s=350.0,
+            elapsed_since_create_s=350.0,
+            grace_s=300.0,
+            watcher_alive=False,
+            target_session_alive=False,
+        )
+        assert res_a["failure_kind"] == "permanent"
+
+        # Valid Type B reap succeeds
+        res_b = _fake_reap(
+            job_id="j6",
+            reap_reason="orphan_caller_unreachable",
+            reap_trigger="periodic_reconcile",
+            prior_job_status="delivering",
+            prior_delivery_state="queued",
+            prior_wait_disposition="caller_unreachable",
+            elapsed_since_update_s=1900.0,
+            elapsed_unreachable_s=1850.0,
+            grace_s=1800.0,
+            caller_alive=False,
+            caller_permanently_gone=True,
+            consecutive_unreachable_scans=2,
+        )
+        assert res_b["failure_kind"] == "permanent"
+
 
 
 

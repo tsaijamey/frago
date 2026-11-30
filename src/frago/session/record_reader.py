@@ -17,9 +17,11 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from frago.session import (
@@ -47,6 +49,7 @@ __all__ = [
     "SessionDeleteUnsupported",
     "SessionFilesMissing",
     "UnknownSessionFamily",
+    "clear_family_cache",
     "delete_session",
     "detect_family",
     "get_session_directory",
@@ -137,6 +140,46 @@ class SessionCard:
     """本体五态生命周期（queued | running | awaiting_input | completed | error | cancelled）。"""
 
 
+_FAMILY_CACHE_CAPACITY = 512
+# 键：(session_id, codex_root, coreagent_root, agy_root) -> family
+# 仅缓存明确探盘命中的 codex / coreagent / agy，不对未命中的 claude-code 退路做负缓存，
+# 避免新会话刚落盘前被先查一次后误判；带上三家根目录（纯内存路径计算，零 I/O）以隔离单测环境。
+_family_cache: OrderedDict[tuple[str, str, str, str], RecordFamily] = OrderedDict()
+_family_cache_lock = Lock()
+
+
+def clear_family_cache() -> None:
+    """清空 UUID 家族查找缓存。"""
+    with _family_cache_lock:
+        _family_cache.clear()
+
+
+def _family_cache_key(sid: str) -> tuple[str, str, str, str]:
+    return (
+        sid,
+        str(codex_store.sessions_root()),
+        str(coreagent_store.sessions_root()),
+        str(agy_store.brain_root()),
+    )
+
+
+def _family_cache_get(key: tuple[str, str, str, str]) -> RecordFamily | None:
+    with _family_cache_lock:
+        family = _family_cache.get(key)
+        if family is None:
+            return None
+        _family_cache.move_to_end(key)
+        return family
+
+
+def _family_cache_put(key: tuple[str, str, str, str], family: RecordFamily) -> None:
+    with _family_cache_lock:
+        _family_cache[key] = family
+        _family_cache.move_to_end(key)
+        while len(_family_cache) > _FAMILY_CACHE_CAPACITY:
+            _family_cache.popitem(last=False)
+
+
 def detect_family(session_id: str) -> RecordFamily:
     """判出这个会话编号属于哪一家。
 
@@ -153,7 +196,9 @@ def detect_family(session_id: str) -> RecordFamily:
 
     次序是"先查 codex、再查 CoreAgent、再查 agy、都查不到才退回 Claude Code"，不是反过来：
     Claude Code 是历史默认，把它放在退路上，另外三家没装 / 没有这场会话时行为与从前
-    一模一样。这一眼的代价是三次探盘，各家的根目录不存在时各自立刻返回。
+    一模一样。这一眼的代价是三次探盘，各家的根目录不存在时各自立刻返回；明确命中的
+    ``codex`` / ``coreagent`` / ``agy`` UUID 会进入有界 LRU 家族缓存，未命中的
+    ``claude-code`` 退路不做负缓存，避免新会话刚落盘被误判。
 
     形状都不像时抛 :class:`UnknownSessionFamily`，NEVER 默认当成 Claude Code——
     默认一家会让别家的编号被拿去翻 JSONL，翻出空的，看起来像会话没记录。
@@ -166,11 +211,18 @@ def detect_family(session_id: str) -> RecordFamily:
     if sid.startswith(coreagent_store.SESSION_ID_PREFIX):
         return "coreagent"
     if _UUID_SHAPE.match(sid):
+        cache_key = _family_cache_key(sid)
+        cached = _family_cache_get(cache_key)
+        if cached is not None:
+            return cached
         if _is_codex_session(sid):
+            _family_cache_put(cache_key, "codex")
             return "codex"
         if _is_coreagent_session(sid):
+            _family_cache_put(cache_key, "coreagent")
             return "coreagent"
         if _is_agy_session(sid):
+            _family_cache_put(cache_key, "agy")
             return "agy"
         return "claude-code"
     if _is_coreagent_session(sid):
@@ -666,7 +718,11 @@ def sort_key(card: SessionCard) -> int:
     return card.created_at
 
 
-def list_sessions(liveness: Mapping[str, bool] | None = None) -> list[SessionCard]:
+def list_sessions(
+    liveness: Mapping[str, bool] | None = None,
+    *,
+    probes: Any | None = None,
+) -> list[SessionCard]:
     """五家的会话合并成一份清单，按创建时刻倒序（见 :func:`sort_key`）。
 
     一家读不出来（库不存在、目录不存在）不影响其余几家——各家的读取层各自把失败收敛成
@@ -712,11 +768,12 @@ def list_sessions(liveness: Mapping[str, bool] | None = None) -> list[SessionCar
         core_alive = getattr(liveness, "_core_alive", None) if liveness is not None else None
         if liveness is not None:
             live_tmux_ids = set(liveness)
-        probes = collect_live_runtime_probes(
-            live_tmux_ids=live_tmux_ids,
-            core_alive=core_alive,
-            now_s=now_s,
-        )
+        if probes is None:
+            probes = collect_live_runtime_probes(
+                live_tmux_ids=live_tmux_ids,
+                core_alive=core_alive,
+                now_s=now_s,
+            )
         pending_heals: list[tuple[Any, ...]] = []
         for card in cards:
             rec = onto_by_sid.get(card.session_id)
@@ -749,6 +806,8 @@ def list_sessions(liveness: Mapping[str, bool] | None = None) -> list[SessionCar
             card.lifecycle_state = ev.lifecycle_state
             if ev.ui_status == "running":
                 card.digest_stuck = None
+            elif ev.tool_aborted and not card.digest_stuck:
+                card.digest_stuck = ev.heal_summary or "process_terminated_mid_turn"
             if ev.heal_target is not None:
                 if ev.heal_target == "completed":
                     card.digest_stuck = None

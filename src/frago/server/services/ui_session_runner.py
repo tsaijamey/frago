@@ -103,6 +103,8 @@ class UiSessionRunner:
         cwd: str | None = None,
         timeout_s: float = 180.0,
         native_session_id: bool = True,
+        profile_env: dict[str, str] | None = None,
+        model: str | None = None,
     ) -> SessionActivation:
         """向该 session_id 的常驻会话投喂一轮，返回激活态。
 
@@ -130,7 +132,12 @@ class UiSessionRunner:
             "origin": "human",
         }
         if _accepts_kw(self._pool.run, "env"):
-            run_kwargs["env"] = {"FRAGO_SURFACE": "webui"}
+            merged_env = {"FRAGO_SURFACE": "webui"}
+            if profile_env:
+                merged_env.update(profile_env)
+            run_kwargs["env"] = merged_env
+        if model and _accepts_kw(self._pool.run, "model"):
+            run_kwargs["model"] = model
         try:
             result = self._pool.run(text, **run_kwargs)
         except TmuxSendError as exc:
@@ -166,6 +173,12 @@ class UiSessionRunner:
                     )
             raise RuntimeError(detail)
         if timeout_s > 0 and result.status == "timeout":
+            logger.warning(
+                "ui session send timed out (session=%s, agent=%s, timeout_s=%s)",
+                session_id,
+                agent_type or self._agent_type,
+                timeout_s,
+            )
             raise TimeoutError(f"等待会话响应超时（{int(timeout_s)}s），请确认终端状态后重试")
         # 「接管」也是零冷启动：tmux 里那场本来就活着，池只是重新拿到了它的把手。
         # 报成 activating 等于凭空宣称付了十几秒重建的代价，而实际上一秒都没付。

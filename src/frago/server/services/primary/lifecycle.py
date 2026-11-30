@@ -219,14 +219,11 @@ async def send_heartbeat(svc: Any) -> None:
 
 
 async def evict_idle_sessions(svc: Any) -> None:
-    """heartbeat 周期回收真空闲超阈值的常驻会话。
-
-    idle_age_fn：仅当会话真空闲（四信号成立）且能取到 transcript 终结时间戳时，
-    才以「自该时间戳起的静默秒数」计；仍在干活 / 无锚点返回 None → NEVER 回收。
-    """
+    """heartbeat 周期回收真空闲超阈值的常驻会话（覆盖 tmux 多内核与 coreagent）。"""
     runner = svc._pa_tmux_runner
     if runner is None:
         return
+    import time as _time
     from datetime import UTC
 
     from frago.agent_driver.drivers.claude import is_truly_idle
@@ -236,23 +233,66 @@ async def evict_idle_sessions(svc: Any) -> None:
     now = datetime.now(UTC)
 
     def idle_age(session: Any) -> float | None:
-        if not is_truly_idle(session, silence_s=silence):
-            return None
-        # idle 时长用「会话在本池里自己的最后活动时间」(open/send 刷新)，NEVER 用
-        # transcript 时间戳——预热是 --resume 一个旧 transcript，其最后记录可能几小时前，
-        # 那样会让刚预热的会话被秒判「闲了几小时」当场回收（预热与回收咬死）。
+        driver_type = getattr(getattr(session, "driver", None), "agent_type", None)
+        if driver_type is None or driver_type == "claude":
+            if not is_truly_idle(session, silence_s=silence):
+                return None
+        else:
+            is_alive_fn = getattr(session, "is_alive", None)
+            if callable(is_alive_fn) and not is_alive_fn():
+                pass
+            else:
+                from frago.server.services.routing.channel_route_resolver import (
+                    session_id_for_conv_kernel,
+                )
+                from frago.session.adapters.kernel_adapters import (
+                    get_kernel_session_adapter,
+                )
+
+                sid_key = getattr(session, "session_id", "") or ""
+                native_sid = session_id_for_conv_kernel(sid_key, driver_type)
+                pane_text = session.capture_pane() if hasattr(session, "capture_pane") else ""
+                verdict = get_kernel_session_adapter(driver_type).probe_harness_idle(
+                    native_sid, pane_text=pane_text
+                )
+                if not verdict.is_terminal_idle:
+                    return None
         last = getattr(session, "last_active_at", None)
         if last is None:
             return None
         return (now - last).total_seconds()
 
     try:
-        evicted = await asyncio.to_thread(
-            runner._pool.evict_idle, idle_age, timeout_s
+        evicted = list(
+            await asyncio.to_thread(runner._pool.evict_idle, idle_age, timeout_s)
         )
     except Exception:
         logger.debug("PA idle eviction error", exc_info=True)
         return
+
+    core_keys = list(getattr(runner, "_coreagent_keys", ()))
+    if core_keys:
+        from frago.server.services import coreagent_runner
+        from frago.server.services.routing.channel_route_resolver import (
+            core_session_id_for_conv,
+        )
+
+        now_ts = _time.time()
+        for ck in core_keys:
+            meta = runner.session_meta(ck) if hasattr(runner, "session_meta") else None
+            core_sid = (meta or {}).get("core_sid") or core_session_id_for_conv(ck)
+            if not coreagent_runner.running(core_sid):
+                await asyncio.to_thread(runner.evict, ck)
+                evicted.append(ck)
+                continue
+            if coreagent_runner.busy(core_sid):
+                continue
+            touched = coreagent_runner.last_touched_at(core_sid)
+            if touched is not None and (now_ts - touched) >= timeout_s:
+                await asyncio.to_thread(runner.evict, ck)
+                evicted.append(ck)
+
+    meta_map = getattr(svc, "_conv_session_meta", None)
     for sid in evicted:
         logger.info("PA idle eviction: closed resident session conv=%s", sid)
         # 重置该 key 的轮换计数（与 rotation 一致），下条消息触发干净重建 + resume。
@@ -260,3 +300,5 @@ async def evict_idle_sessions(svc: Any) -> None:
         svc._accumulated_tokens.pop(sid, None)
         svc._last_delivered_marker.pop(sid, None)
         svc._watch_mtime.pop(sid, None)
+        if isinstance(meta_map, dict):
+            meta_map.pop(sid, None)

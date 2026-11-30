@@ -200,3 +200,63 @@ describe('排序与筛选用的时刻', () => {
     expect(hook.result.current.visible.map((s) => s.session_id)).toEqual(['really-talked']);
   });
 });
+
+describe('预取在途复用与按需全量历史', () => {
+  afterEach(() => {
+    delete (window as unknown as { __frago_prefetched__?: unknown }).__frago_prefetched__;
+  });
+
+  it('HTML 预取请求仍在途中时直接复用同一个 Promise，不发出第二次重复 fetch', async () => {
+    const now = Date.now();
+    const recent = [session({ session_id: 'today-only', last_reply_at: now - 30_000 })];
+    let resolvePrefetch!: (val: { sessions: WorkbenchSession[]; totalCount: number }) => void;
+    const inflight = new Promise<{ sessions: WorkbenchSession[]; totalCount: number }>((res) => {
+      resolvePrefetch = res;
+    });
+    (window as unknown as { __frago_prefetched__: unknown }).__frago_prefetched__ = {
+      sessions: null,
+      totalCount: null,
+      fetchedAt: null,
+      windowHours: 24,
+      promise: inflight,
+    };
+    const fetchSpy = vi.fn(async () => ({ ok: true, json: async () => fixture() }));
+    vi.stubGlobal('fetch', fetchSpy as unknown as typeof fetch);
+
+    const hook = renderHook(() => useWorkbenchSessions());
+    await act(async () => {
+      resolvePrefetch({ sessions: recent, totalCount: 5495 });
+      await inflight;
+    });
+    await waitFor(() => expect(hook.result.current.sessions).toHaveLength(1));
+    expect(hook.result.current.totalCount).toBe(5495);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('调用 loadFullHistory 时请求全量接口并更新 hasFullHistory', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        urls.push(String(input));
+        return {
+          ok: true,
+          headers: new Headers({ 'X-Frago-Total-Sessions': '5495' }),
+          json: async () => fixture(),
+        };
+      }) as unknown as typeof fetch
+    );
+
+    const hook = renderHook(() => useWorkbenchSessions());
+    await waitFor(() => expect(hook.result.current.sessions).toHaveLength(3));
+    expect(urls[0]).toContain('window_hours=24');
+    expect(hook.result.current.totalCount).toBe(5495);
+    expect(hook.result.current.hasFullHistory).toBe(false);
+
+    await act(async () => {
+      await hook.result.current.loadFullHistory?.();
+    });
+    expect(urls[1]).toBe('/api/workbench/sessions');
+    expect(hook.result.current.hasFullHistory).toBe(true);
+  });
+});

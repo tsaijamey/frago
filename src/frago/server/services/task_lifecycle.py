@@ -30,15 +30,61 @@ class TaskLifecycle:
     def _merge_reply_context(
         reply_params: dict[str, Any], reply_context: dict[str, Any],
     ) -> dict[str, Any]:
-        """Build full notify-recipe params: text + reply_context + preserved attachments."""
-        full = {
+        """Build full notify-recipe params: text + reply_context + preserved attachments/cards."""
+        full: dict[str, Any] = {
             "text": reply_params.get("text", ""),
             "reply_context": reply_context,
         }
-        for k in ("html_body", "file_path", "image_path"):
+        for k in ("html_body", "file_path", "image_path", "decision_card"):
             if reply_params.get(k):
                 full[k] = reply_params[k]
         return full
+
+    @staticmethod
+    def _recipe_supports_decision_card(runner: Any, notify_recipe: str) -> bool:
+        """探测渠道通知配方是否声明了 ``decision_card`` 入参；未声明则降级纯文本。"""
+        registry = getattr(runner, "registry", None)
+        if registry is None:
+            return True
+        try:
+            recipe = registry.find(notify_recipe)
+        except Exception:
+            return True
+        inputs = getattr(getattr(recipe, "metadata", None), "inputs", None)
+        if isinstance(inputs, dict):
+            return "decision_card" in inputs
+        return True
+
+    @staticmethod
+    def _degrade_decision_card_to_text(params: dict[str, Any]) -> dict[str, Any]:
+        """将不支持卡片的配方调用降级为 ``fallback_text`` 纯文本。"""
+        from frago.decision_inbox.card_parser import render_decision_card_fallback_text
+
+        degraded = dict(params)
+        card = degraded.pop("decision_card", None)
+        if isinstance(card, dict):
+            fallback = str(card.get("fallback_text") or "").strip()
+            if not fallback:
+                fallback = render_decision_card_fallback_text(card)
+            base_text = str(degraded.get("text") or "").strip()
+            if base_text and fallback:
+                degraded["text"] = f"{base_text}\n\n{fallback}"
+            elif fallback:
+                degraded["text"] = fallback
+        return degraded
+
+    @staticmethod
+    def _extract_external_message_id(run_res: Any) -> str | None:
+        if not isinstance(run_res, dict):
+            return None
+        data_payload = run_res.get("data") if isinstance(run_res.get("data"), dict) else {}
+        raw_ext = (
+            data_payload.get("external_message_id")
+            or data_payload.get("message_id")
+            or run_res.get("external_message_id")
+            or run_res.get("message_id")
+        )
+        return str(raw_ext).strip() if raw_ext else None
 
     @staticmethod
     def _resolve_notify_recipe(channel: str) -> str | None:
@@ -115,18 +161,67 @@ class TaskLifecycle:
                 logger.warning("No notify_recipe configured for channel %s", channel)
                 return {"status": "error", "error": f"no notify_recipe for {channel}"}
 
+            from frago.recipes.exceptions import RecipeValidationError
             from frago.recipes.runner import RecipeRunner
             runner = RecipeRunner()
 
-            # 先发文本正文（非空时）。
-            if (reply_params.get("text") or "").strip():
+            external_message_id: str | None = None
+            decision_card = reply_params.get("decision_card")
+            has_card = isinstance(decision_card, dict) and bool(decision_card)
+            has_text = bool((reply_params.get("text") or "").strip())
+
+            # 先发文本正文和/或结构化决策卡（允许 text 为空但 decision_card 非空）。
+            if has_text or has_card:
+                send_params = dict(reply_params)
+                if has_card and not self._recipe_supports_decision_card(runner, notify_recipe):
+                    logger.info(
+                        "Recipe %s does not declare decision_card input; degrading to fallback_text",
+                        notify_recipe,
+                    )
+                    send_params = self._degrade_decision_card_to_text(send_params)
+
                 logger.info(
                     "Reply params for %s: %s",
                     notify_recipe,
-                    json.dumps(reply_params, ensure_ascii=False, default=str),
+                    json.dumps(send_params, ensure_ascii=False, default=str),
                 )
-                runner.run(notify_recipe, params=reply_params)
+                try:
+                    run_res = runner.run(notify_recipe, params=send_params)
+                except RecipeValidationError as ve:
+                    if "decision_card" in send_params and "decision_card" in str(ve):
+                        logger.info(
+                            "Recipe %s rejected decision_card at validation; retrying with fallback_text",
+                            notify_recipe,
+                        )
+                        send_params = self._degrade_decision_card_to_text(send_params)
+                        run_res = runner.run(notify_recipe, params=send_params)
+                    else:
+                        raise
                 logger.info("Reply sent via %s for channel %s", notify_recipe, channel)
+                external_message_id = self._extract_external_message_id(run_res)
+
+                if has_card and external_message_id:
+                    proposal_id = str(
+                        decision_card.get("proposal_id")
+                        or decision_card.get("correlation_id")
+                        or ""
+                    ).strip()
+                    if proposal_id:
+                        try:
+                            from frago.decision_inbox.service import get_decision_inbox_service
+
+                            get_decision_inbox_service().bind_delivery_result(
+                                proposal_id,
+                                external_message_id=external_message_id,
+                                channel=channel,
+                                reply_context=reply_context if isinstance(reply_context, dict) else None,
+                            )
+                        except Exception:
+                            logger.debug(
+                                "bind_delivery_result skipped/failed for %s",
+                                proposal_id,
+                                exc_info=True,
+                            )
 
             # 再逐条发制品附件。
             sent_attachments = 0
@@ -149,7 +244,10 @@ class TaskLifecycle:
                     "deliver: drained %d attachment(s), sent %d for channel %s",
                     len(attachments), sent_attachments, channel,
                 )
-            return {"status": "ok"}
+            out: dict[str, Any] = {"status": "ok"}
+            if external_message_id:
+                out["external_message_id"] = external_message_id
+            return out
 
         except Exception as e:
             logger.exception("Failed to send reply for channel %s", channel)

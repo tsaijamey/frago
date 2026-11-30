@@ -39,26 +39,72 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from frago.session import record_reader
+from frago.session.hot_cache import register_hot_cache
 from frago.session.record_reader import MAX_LIMIT
 
-__all__ = ["MAX_CACHE_ENTRIES", "SessionFile", "clear_cache", "is_scratch_path", "session_files"]
+__all__ = [
+    "CACHE_TTL_SECONDS",
+    "MAX_CACHE_ENTRIES",
+    "SessionFile",
+    "cache_stats",
+    "clear_cache",
+    "evict_expired",
+    "is_scratch_path",
+    "session_files",
+]
 
-#: 进程内按单场会话缓存文件清单的最大容量（LRU 淘汰最久未命中条目）。
+#: 进程内按单场会话缓存文件清单的最大容量（LRU 淘汰最久未命中条目）与单条 TTL（秒）。
 MAX_CACHE_ENTRIES = 128
+CACHE_TTL_SECONDS = 1800.0
 _CACHE_LOCK = threading.Lock()
-_CACHE: OrderedDict[str, tuple[Any, list[SessionFile]]] = OrderedDict()
+_CACHE: OrderedDict[str, tuple[Any, list[SessionFile], float]] = OrderedDict()
+_cache_hits = 0
+_cache_misses = 0
+_cache_evictions = 0
 
 
 def clear_cache() -> None:
     """清空会话文件清单的进程内 LRU 缓存。"""
     with _CACHE_LOCK:
         _CACHE.clear()
+
+
+def evict_expired(*, now: float | None = None) -> int:
+    """回收 ``_CACHE`` 中超过 ``CACHE_TTL_SECONDS`` 未访问的条目，返回清理条数。"""
+    global _cache_evictions
+    ttl = CACHE_TTL_SECONDS
+    if ttl <= 0:
+        return 0
+    cur_now = time.monotonic() if now is None else now
+    removed = 0
+    with _CACHE_LOCK:
+        expired_keys = [
+            key for key, entry in _CACHE.items() if (cur_now - entry[2]) > ttl
+        ]
+        for key in expired_keys:
+            if _CACHE.pop(key, None) is not None:
+                removed += 1
+        _cache_evictions += removed
+    return removed
+
+
+def cache_stats() -> dict[str, int]:
+    """返回会话文件清单缓存的可观测统计信息。"""
+    with _CACHE_LOCK:
+        return {
+            "entries": len(_CACHE),
+            "max_entries": int(MAX_CACHE_ENTRIES),
+            "hits": _cache_hits,
+            "misses": _cache_misses,
+            "evictions": _cache_evictions,
+        }
 
 # 工具名 → 这一下算「新建」「改」还是「删」。键一律小写，比对时也把工具名转小写。
 # 同一个文件先写后改，按第一次动它那一下定档（先 Write 就是新建，先 Edit 就是改）。
@@ -332,23 +378,44 @@ def session_files(session_id: str) -> list[SessionFile]:
     一场没动过任何文件的会话返回空表；认不出这场会话由 :mod:`record_reader` 那侧抛，
     本模块不吞它的异常——「认不出」与「没动过文件」是两件事，合并了界面就没法区分。
     """
+    global _cache_hits, _cache_misses, _cache_evictions
     fp = record_reader.transcript_fingerprint(session_id)
     if fp is not None:
+        now = time.monotonic()
+        ttl = CACHE_TTL_SECONDS
         with _CACHE_LOCK:
             hit = _CACHE.get(session_id)
-            if hit is not None and hit[0] == fp:
-                _CACHE.move_to_end(session_id)
-                return list(hit[1])
+            if hit is not None:
+                if ttl > 0 and (now - hit[2]) > ttl:
+                    _CACHE.pop(session_id, None)
+                    _cache_evictions += 1
+                    _cache_misses += 1
+                elif hit[0] == fp:
+                    _CACHE[session_id] = (hit[0], hit[1], now)
+                    _CACHE.move_to_end(session_id)
+                    _cache_hits += 1
+                    return list(hit[1])
+                else:
+                    _cache_misses += 1
+            else:
+                _cache_misses += 1
 
     result = _compute_session_files(session_id)
 
     if fp is not None:
         fp_after = record_reader.transcript_fingerprint(session_id)
         if fp_after == fp:
+            now_after = time.monotonic()
+            limit = MAX_CACHE_ENTRIES
             with _CACHE_LOCK:
-                _CACHE[session_id] = (fp, list(result))
-                _CACHE.move_to_end(session_id)
-                while len(_CACHE) > MAX_CACHE_ENTRIES:
-                    _CACHE.popitem(last=False)
+                if limit > 0:
+                    _CACHE[session_id] = (fp, list(result), now_after)
+                    _CACHE.move_to_end(session_id)
+                    while len(_CACHE) > limit:
+                        _CACHE.popitem(last=False)
+                        _cache_evictions += 1
 
     return list(result)
+
+
+register_hot_cache("session_files", evict_expired, cache_stats)

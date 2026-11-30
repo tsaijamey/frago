@@ -10,11 +10,13 @@
  * 与 `/api/claude-sessions` 那条路井水不犯河水——那条背后有正在跑的会话页。
  */
 
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useTranslation } from 'react-i18next';
 
 import i18n from '@/i18n';
+import type { CallbackInboxSummary } from '@/types/api';
+import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
 import { pageCache } from './pageCache';
 import { useAutoRefresh } from './useAutoRefresh';
 
@@ -139,13 +141,19 @@ export interface WorkbenchSession {
    * 员工岗位配置的双色系颜色名（如 `amber` / `ocean`）。服务端联表补齐；缺省时按 `employee_id` 确定性回退。
    */
   employee_color?: string | null;
+  /**
+   * 员工当前解析后的头像状态（确定性默认 Micah / 内置 Micah / 安全上传栅格图 + 损坏回退）。
+   */
+  employee_avatar?: EmployeeAvatarResolved | null;
   /** 该会话存在尚未送达或投递中的异步回调（服务端下发）。 */
   callback_queued?: boolean;
+  /** 该会话待消化的异步回执收件箱摘要（服务端下发，只读聚合）。 */
+  callback_inbox?: CallbackInboxSummary | null;
   /** 该会话派发了后台 Worker 且仍有子任务处于 pending / running。 */
   has_running_worker?: boolean;
   /** 该会话此刻是否真正存在需要人类拍板的未决事项（服务端收敛判定）。 */
   need_decision?: boolean;
-  /** 本体五态生命周期（queued | running | awaiting_input | completed | error | cancelled）。 */
+  /** 本体六态生命周期（queued | running | awaiting_input | completed | error | cancelled）。 */
   lifecycle_state?:
     | 'queued'
     | 'running'
@@ -155,6 +163,12 @@ export interface WorkbenchSession {
     | 'cancelled'
     | string
     | null;
+  /** 末条归一化记录类型（tool.call / agent.think / user.say / agent.say 等，只读派生）。 */
+  last_kind?: string | null;
+  /** 工具调用中途异常中止未返回结果（只读派生信号，本体 lifecycle_state 仍为 error）。 */
+  tool_aborted?: boolean;
+  /** 异常中断说明（如 process_terminated_mid_turn 或阻塞摘要）。 */
+  abort_reason?: string | null;
 }
 
 /**
@@ -406,6 +420,13 @@ export function dedupeSessions(sessions: WorkbenchSession[]): WorkbenchSession[]
  * 机器扫忙"之间。页面被藏起来时这个定时器不发请求（见 `useAutoRefresh`）。
  */
 export const SESSION_REFRESH_MS = 15_000;
+/** 默认首屏与定时轮询只拉过去 24 小时窗口，历史全量仅在打开时间轴时按需加载。 */
+export const DEFAULT_WINDOW_HOURS = 24;
+
+export interface WorkbenchSessionsOptions {
+  /** 当前选中的会话编号（如直接从 URL 打开历史会话时，确保服务端轻量窗口也带上它）。 */
+  selectedId?: string | null;
+}
 
 export interface WorkbenchSessionsState {
   sessions: WorkbenchSession[];
@@ -419,6 +440,14 @@ export interface WorkbenchSessionsState {
   todaySessions: WorkbenchSession[];
   /** 过滤后的清单，左栏实际渲染的就是它。 */
   visible: WorkbenchSession[];
+  /** 本机累计会话总数（服务端通过 `X-Frago-Total-Sessions` 下发，旧服务端回退到 `sessions.length`）。 */
+  totalCount?: number;
+  /** 是否已按需拉取过全量历史（供时间轴使用）。 */
+  hasFullHistory?: boolean;
+  /** 是否正在按需拉取全量历史。 */
+  loadingHistory?: boolean;
+  /** 按需拉取全量历史会话（打开时间轴时调用）。 */
+  loadFullHistory?: () => Promise<void>;
   loading: boolean;
   error: string | null;
   filter: ListFilter;
@@ -434,12 +463,100 @@ export interface WorkbenchSessionsState {
   setSessionTitle?: (sessionId: string, title: string) => void;
 }
 
-export async function fetchWorkbenchSessions(): Promise<WorkbenchSession[]> {
-  const res = await fetch(`${API_BASE_URL}/api/workbench/sessions`);
-  if (!res.ok) {
-    throw new Error(i18n.t('workbench.errors.sessionsFetchFailed', { status: res.status }));
+export interface FetchWorkbenchSessionsOptions {
+  /** 传入正数时走服务端时间窗口轻列表；传 `null` 或不传时拉全量历史。 */
+  windowHours?: number | null;
+  /** 窗口模式下必须一并带回的会话编号（如今天捡回的旧会话、URL 直达的选中会话）。 */
+  includeIds?: Iterable<string>;
+}
+
+interface WorkbenchSessionsPayload {
+  sessions: WorkbenchSession[];
+  totalCount: number | null;
+}
+
+function buildWorkbenchSessionsUrl(options: FetchWorkbenchSessionsOptions = {}): string {
+  const params = new URLSearchParams();
+  if (typeof options.windowHours === 'number' && options.windowHours > 0) {
+    params.set('window_hours', String(options.windowHours));
   }
-  return (await res.json()) as WorkbenchSession[];
+  if (options.includeIds) {
+    const ids = Array.from(new Set(Array.from(options.includeIds).filter(Boolean))).sort();
+    if (ids.length > 0) {
+      params.set('include_ids', ids.join(','));
+    }
+  }
+  const qs = params.toString();
+  return qs ? `${API_BASE_URL}/api/workbench/sessions?${qs}` : `${API_BASE_URL}/api/workbench/sessions`;
+}
+
+/** 同 URL 在途请求单飞合并，避免页面刷新或多组件同时触发重复扫描。 */
+const inFlightSessionRequests = new Map<string, Promise<WorkbenchSessionsPayload>>();
+
+async function fetchWorkbenchSessionsWithMeta(
+  options: FetchWorkbenchSessionsOptions = {}
+): Promise<WorkbenchSessionsPayload> {
+  const url = buildWorkbenchSessionsUrl(options);
+  const existing = inFlightSessionRequests.get(url);
+  if (existing) return existing;
+
+  const req = (async () => {
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(i18n.t('workbench.errors.sessionsFetchFailed', { status: res.status }));
+    }
+    const totalHeader = res.headers?.get?.('X-Frago-Total-Sessions');
+    const parsedTotal = totalHeader ? Number.parseInt(totalHeader, 10) : Number.NaN;
+    const data = (await res.json()) as WorkbenchSession[];
+    return {
+      sessions: data,
+      totalCount: Number.isFinite(parsedTotal) ? parsedTotal : null,
+    };
+  })().finally(() => {
+    if (inFlightSessionRequests.get(url) === req) {
+      inFlightSessionRequests.delete(url);
+    }
+  });
+
+  inFlightSessionRequests.set(url, req);
+  return req;
+}
+
+export async function fetchWorkbenchSessions(
+  options: FetchWorkbenchSessionsOptions = {}
+): Promise<WorkbenchSession[]> {
+  const payload = await fetchWorkbenchSessionsWithMeta(options);
+  return payload.sessions;
+}
+
+/** 把最新窗口数据合并进已加载的全量历史，保持最新状态且不丢失已拉取的历史会话。 */
+function mergeWindowIntoFull(
+  prev: WorkbenchSession[],
+  recent: WorkbenchSession[]
+): WorkbenchSession[] {
+  const byId = new Map<string, WorkbenchSession>();
+  for (const s of recent) {
+    if (!byId.has(s.session_id)) byId.set(s.session_id, s);
+  }
+  const merged: WorkbenchSession[] = [...byId.values()];
+  for (const s of prev) {
+    if (!byId.has(s.session_id)) {
+      byId.set(s.session_id, s);
+      merged.push(s);
+    }
+  }
+  merged.sort((a, b) => activityTs(b) - activityTs(a));
+  return merged;
+}
+
+interface PrefetchedSessionsWindow {
+  __frago_prefetched__?: {
+    sessions: WorkbenchSession[] | null;
+    totalCount?: number | null;
+    fetchedAt: number | null;
+    windowHours?: number | null;
+    promise?: Promise<{ sessions: WorkbenchSession[]; totalCount?: number | null } | null> | null;
+  };
 }
 
 /**
@@ -449,20 +566,43 @@ export async function fetchWorkbenchSessions(): Promise<WorkbenchSession[]> {
  * 那之后新开的会话一场都不在。所以回来时摆上次那份，同时立刻安静地重取一趟。
  */
 const lastSessions = pageCache<WorkbenchSession[]>();
+const lastTotalCount = pageCache<number>();
+const lastFullHistoryLoaded = pageCache<boolean>();
 
 export function useWorkbenchSessions(
   isForYou: (sessionId: string) => boolean = () => false,
-  pickedToday: ReadonlySet<string> = EMPTY_PICKED
+  pickedToday: ReadonlySet<string> = EMPTY_PICKED,
+  options: WorkbenchSessionsOptions = {}
 ): WorkbenchSessionsState {
+  const selectedId = options.selectedId ?? null;
   const [sessions, setSessionsState] = useState<WorkbenchSession[]>(() =>
     dedupeSessions(lastSessions.get() ?? [])
   );
-  const setSessions = useCallback((next: WorkbenchSession[]) => {
-    // 服务端会把 opencode 的同一场回两行；按编号收一道，左栏与时间轴都只认一场。
-    const unique = dedupeSessions(next);
-    lastSessions.set(unique);
-    setSessionsState(unique);
-  }, []);
+  const [totalCount, setTotalCountState] = useState<number | null>(() => lastTotalCount.get());
+  const [hasFullHistory, setHasFullHistory] = useState<boolean>(
+    () => lastFullHistoryLoaded.get() === true
+  );
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const hasFullHistoryRef = useRef(hasFullHistory);
+  hasFullHistoryRef.current = hasFullHistory;
+
+  const setSessions = useCallback(
+    (next: WorkbenchSession[], nextTotal?: number | null, mergeWithExisting = false) => {
+      // 服务端会把 opencode 的同一场回两行；按编号收一道，左栏与时间轴都只认一场。
+      const unique = dedupeSessions(next);
+      setSessionsState((prev) => {
+        const finalList =
+          mergeWithExisting && prev.length > 0 ? mergeWindowIntoFull(prev, unique) : unique;
+        lastSessions.set(finalList);
+        return finalList;
+      });
+      if (typeof nextTotal === 'number' && Number.isFinite(nextTotal)) {
+        lastTotalCount.set(nextTotal);
+        setTotalCountState(nextTotal);
+      }
+    },
+    []
+  );
   const setSessionTitle = useCallback((sessionId: string, title: string) => {
     setSessionsState((prev) => {
       const next = prev.map((s) =>
@@ -478,17 +618,42 @@ export function useWorkbenchSessions(
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<ListFilter>('all');
 
+  const extraIncludeIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const id of pickedToday) {
+      if (id) ids.add(id);
+    }
+    if (selectedId) ids.add(selectedId);
+    return ids;
+  }, [pickedToday, selectedId]);
+  const extraIncludeIdsRef = useRef(extraIncludeIds);
+  extraIncludeIdsRef.current = extraIncludeIds;
+
   /**
-   * HTML 加载阶段已经并行发过一次会话清单请求（见 `index.html` 的内联预取）。挂载时
-   * 若那一份已经到了，直接拿来用，省掉一次串在程序包之后的往返；没到就走原路。
+   * 消费 HTML 阶段内联发起的预取请求：
+   * - 若结果已到达，直接采用；
+   * - 若预取请求仍在路上，直接复用同一条在途 Promise，绝不重发第二次请求。
    */
-  const tryReadPrefetch = useCallback(() => {
-    const w = window as unknown as {
-      __frago_prefetched__?: { sessions: WorkbenchSession[] | null; fetchedAt: number | null };
-    };
-    if (w.__frago_prefetched__?.sessions?.length) {
-      setSessions(w.__frago_prefetched__.sessions);
+  const consumePrefetch = useCallback(async (): Promise<boolean> => {
+    const w = window as unknown as PrefetchedSessionsWindow;
+    const prefetched = w.__frago_prefetched__;
+    if (!prefetched) return false;
+    if (prefetched.sessions?.length) {
+      setSessions(prefetched.sessions, prefetched.totalCount ?? null, false);
       return true;
+    }
+    if (prefetched.promise) {
+      setLoading(true);
+      try {
+        const resolved = await prefetched.promise;
+        if (resolved?.sessions?.length) {
+          setSessions(resolved.sessions, resolved.totalCount ?? null, false);
+          setError(null);
+          return true;
+        }
+      } finally {
+        setLoading(false);
+      }
     }
     return false;
   }, [setSessions]);
@@ -499,17 +664,39 @@ export function useWorkbenchSessions(
    * 定时那几趟必须是安静的：`loading` 一举起来，左栏整片会换成骨架屏，每 15 秒闪一
    * 次白，比清单旧还难用。人自己按刷新、或者开局第一趟才该看得见在装。
    */
-  const load = useCallback(async (silent: boolean) => {
-    if (!silent) setLoading(true);
+  const load = useCallback(
+    async (silent: boolean) => {
+      if (!silent) setLoading(true);
+      try {
+        const payload = await fetchWorkbenchSessionsWithMeta({
+          windowHours: DEFAULT_WINDOW_HOURS,
+          includeIds: extraIncludeIdsRef.current,
+        });
+        setSessions(payload.sessions, payload.totalCount, hasFullHistoryRef.current);
+        setError(null);
+      } catch (e) {
+        // 取不到就说取不到，但**手上那份清单留着**——定时重取偶尔失手时把整片清单
+        // 换成一句错误，代价远大于让人多看一句提示。
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [setSessions]
+  );
+
+  const loadFullHistory = useCallback(async () => {
+    setLoadingHistory(true);
     try {
-      setSessions(await fetchWorkbenchSessions());
+      const payload = await fetchWorkbenchSessionsWithMeta({ windowHours: null });
+      lastFullHistoryLoaded.set(true);
+      setHasFullHistory(true);
+      setSessions(payload.sessions, payload.totalCount ?? payload.sessions.length, false);
       setError(null);
     } catch (e) {
-      // 取不到就说取不到，但**手上那份清单留着**——定时重取偶尔失手时把整片清单
-      // 换成一句错误，代价远大于让人多看一句提示。
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (!silent) setLoading(false);
+      setLoadingHistory(false);
     }
   }, [setSessions]);
 
@@ -536,8 +723,8 @@ export function useWorkbenchSessions(
           await load(true);
           return;
         }
-        // 预取那一份已经到了就直接用，省掉一次串在程序包之后的往返。
-        if (tryReadPrefetch()) return;
+        // 复用 HTML 预取（已到或仍在途中），避免刷新瞬间发出两次相同请求。
+        if (await consumePrefetch()) return;
         // 开局手上什么都没有，这一趟该看得见在装。
         await load(false);
         return;
@@ -546,6 +733,23 @@ export function useWorkbenchSessions(
     },
     { intervalMs: SESSION_REFRESH_MS }
   );
+
+  // 当用户通过 URL 直达历史会话或从时间轴捡回旧会话、而当前轻量列表中尚无该会话时，静默补拉一次。
+  const missingIncludeKey = useMemo(() => {
+    if (hasFullHistory || sessions.length === 0 || extraIncludeIds.size === 0) return '';
+    const present = new Set(sessions.map((s) => s.session_id));
+    const missing = Array.from(extraIncludeIds)
+      .filter((id) => !present.has(id))
+      .sort();
+    return missing.join(',');
+  }, [hasFullHistory, sessions, extraIncludeIds]);
+
+  const lastRequestedMissingRef = useRef<string>('');
+  useEffect(() => {
+    if (!missingIncludeKey || missingIncludeKey === lastRequestedMissingRef.current) return;
+    lastRequestedMissingRef.current = missingIncludeKey;
+    void load(true);
+  }, [missingIncludeKey, load]);
 
   /**
    * 今天这一道，判据全在 `withinToday` 里（见它的注释）。
@@ -575,6 +779,10 @@ export function useWorkbenchSessions(
     sessions,
     todaySessions: inToday,
     visible,
+    totalCount: totalCount ?? sessions.length,
+    hasFullHistory,
+    loadingHistory,
+    loadFullHistory,
     loading,
     error,
     filter,

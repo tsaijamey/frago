@@ -1579,6 +1579,72 @@ def test_stage_browser_uses_only_cft(monkeypatch):
     assert calls == ["cft"]
 
 
+def test_broker_process_probes_cross_platform_via_psutil(monkeypatch):
+    """_human_cft_running, _running_headful, and _actor_processes work via psutil on POSIX & Windows."""
+    import psutil
+
+    win_bin = r"C:\Users\Test\.frago\tools\chrome-for-testing\chrome-win64\chrome.exe"
+    fake_procs = [
+        # Human CfT on Windows (mixed slashes/case, no --type=, no --headless, no CDP port)
+        types.SimpleNamespace(info={
+            "cmdline": [
+                "c:/users/test/.frago/tools/chrome-for-testing/chrome-win64/chrome.exe",
+                "--user-data-dir=C:\\profile\\extension",
+            ]
+        }),
+        # Headless actor on port 9222
+        types.SimpleNamespace(info={
+            "cmdline": [
+                win_bin,
+                "--remote-debugging-port=9222",
+                "--headless=new",
+            ]
+        }),
+        # Renderer child on port 9222 (must not be counted)
+        types.SimpleNamespace(info={
+            "cmdline": [
+                win_bin,
+                "--type=renderer",
+                "--remote-debugging-port=9222",
+            ]
+        }),
+        # Headful camera on port 9223
+        types.SimpleNamespace(info={
+            "cmdline": [
+                win_bin,
+                "--remote-debugging-port=9223",
+            ]
+        }),
+    ]
+
+    monkeypatch.setattr(broker.sys, "platform", "win32")
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(fake_procs))
+
+    assert broker._human_cft_running(win_bin) is True
+    assert broker._actor_processes(9222) == 1
+    assert broker._running_headful(9222) is False
+    assert broker._running_headful(9223) is True
+
+    # POSIX wrapper (.bin) match when only headless/CDP processes exist vs human .bin process
+    posix_bin = "/Users/test/.frago/tools/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+    posix_procs = [
+        types.SimpleNamespace(info={
+            "cmdline": [
+                f"{posix_bin}.bin",
+                "--remote-debugging-port=9222",
+                "--headless=new",
+            ]
+        }),
+    ]
+    monkeypatch.setattr(broker.sys, "platform", "darwin")
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(posix_procs))
+    assert broker._human_cft_running(posix_bin) is False
+
+    posix_procs.append(types.SimpleNamespace(info={"cmdline": [f"{posix_bin}.bin", "--user-data-dir=/p"]}))
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(posix_procs))
+    assert broker._human_cft_running(posix_bin) is True
+
+
 def test_stage_browser_never_falls_back_to_daily_browsers(monkeypatch):
     calls = _stub_cdp_start(monkeypatch, {"edge", "chrome"})
     with pytest.raises(RuntimeError) as exc:
@@ -1617,17 +1683,27 @@ CFT = "/x/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing
 
 
 def _stub_human_cft(monkeypatch, tmp_path, ps_lines):
-    """ps 报出 ps_lines；记下 broker 发出的每条 frago 命令。"""
+    """Mock psutil 进程表为 ps_lines；记下 broker 发出的每条 frago 命令。"""
+    import psutil
+
     import frago.browser.backends.extension as ext_mod
 
     monkeypatch.setattr(ext_mod, "cft_binary", lambda: Path(CFT))
     monkeypatch.setattr(broker, "_frago_bin", lambda: "frago")
     started = []
 
+    fake_procs = []
+    for line in ps_lines:
+        if line.startswith(CFT):
+            tail = line[len(CFT):].strip().split()
+            args = [CFT, *tail]
+        else:
+            args = line.split()
+        fake_procs.append(types.SimpleNamespace(info={"cmdline": args}))
+
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs=None: iter(fake_procs))
+
     def _run(cmd, **_kw):
-        if cmd[0] == "ps":
-            return types.SimpleNamespace(
-                returncode=0, stdout="ARGS\n" + "\n".join(ps_lines), stderr="")
         started.append(cmd)
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 

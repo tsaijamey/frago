@@ -713,3 +713,32 @@ async def bus_open(req: OpenRequest, request: Request):
     except Exception as err:
         logger.warning("bus: open failed: %s", err)
         return {"ok": False}
+
+
+@router.post("/card-action")
+async def bus_card_action(request: Request):
+    """受监管流式渠道配方通过 Bus 投递交互卡片动作回调。
+
+    ``Bus._call`` 对非 2xx 响应会直接抛出 ``RecipeFailed``，因此此处在鉴权通过后
+    透传协调器的结构化返回体（HTTP 200 + ``{ok, error_code, status, toast, resolved_summary}``），
+    便于流式配方区分正常落盘、幂等重放与已解决/失效/无权回执并同步刷新旧卡状态。
+    """
+    from frago.server.routes.channels import _require_channel_auth
+    from frago.server.services.channel_card_coordinator import handle_card_action
+
+    _require_channel_auth(request)
+    caller = request.headers.get("X-Frago-Recipe", "") or "(unknown)"
+    try:
+        payload = await request.json()
+    except Exception as err:
+        _record_edge(caller, "channel_card", "card_action", False, f"invalid-json: {err}")
+        raise HTTPException(status_code=400, detail="invalid JSON payload") from err
+    if not isinstance(payload, dict):
+        _record_edge(caller, "channel_card", "card_action", False, "payload-not-object")
+        raise HTTPException(status_code=400, detail="payload must be a JSON object")
+
+    status_code, result = await handle_card_action(payload)
+    why = "" if status_code == 200 else f"http-{status_code}:{result.get('error_code') or ''}"
+    _record_edge(caller, "channel_card", "card_action", True, why)
+    return result
+

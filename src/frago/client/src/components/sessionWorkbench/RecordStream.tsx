@@ -82,6 +82,14 @@ import FileViewer, {
 import { revealPath } from '@/api';
 import type { SessionChildrenResponse, SessionFileRow } from '@/types/api';
 import { FileLinkContext, type FileLinkTarget } from '@/components/ui/MarkdownContent';
+import {
+  CitationInteractionContext,
+  type CiteDefinition,
+  type CitationInteractionContextValue,
+} from '@/components/ui/citations';
+import CiteDrawer, { type CiteDrawerTarget } from './CiteDrawer';
+import CiteExternalModal from './CiteExternalModal';
+import CitePopover from './CitePopover';
 import EmptyState from '@/components/ui/EmptyState';
 import type { LocateState } from './StackPanel';
 import type { ComposerUsage } from './Composer';
@@ -385,10 +393,40 @@ function summarizeReplyConclusion(rawText: string): string {
   return firstLine.length > 180 ? `${firstLine.slice(0, 177)}...` : firstLine;
 }
 
-export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchRecord[] {
+/** 暂存隐藏态的决策卡有界兜底时长：防止断连漏 `SESSION_TURN_DONE` 或后端 90s 活跃窗口滞后导致末尾无尾文卡片永久卡死。 */
+export const STAGED_DECISION_CARD_FALLBACK_MS = 15_000;
+
+/** 决策卡释放渐显动画（var(--transition-normal) = 0.2s）播完后的消费清理时长，避免切镜头或折叠展开重播淡入。 */
+const REVEAL_ANIMATION_SETTLE_MS = 400;
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+export interface TurnDecisionCardOptions {
+  /**
+   * 为 true 时表示当前会话的末尾回合仍在运行中：
+   * 若该回合中 `frago app ask` 工具结果之后尚未出现主会话 Stop 消息（`agent.say`），
+   * 且之后尚未出现生命周期停止、中断或错误记录，则将该卡片暂存隐藏（不提前闪现，也不挂到更早的过程 `agent.say`）；
+   * 一旦 Stop 到达、出现终态信号或 `deferUnfinishedTurn` 转为 false，立即释放显现。
+   */
+  deferUnfinishedTurn?: boolean;
+  /**
+   * 已触发有界兜底超时的暂存卡片来源记录 ID 集合：命中时强制解除该轮暂存，避免无限期隐藏。
+   */
+  forceReleaseRecordIds?: ReadonlySet<string>;
+}
+
+export function withTurnDecisionCards(
+  records: WorkbenchRecord[],
+  options?: TurnDecisionCardOptions
+): WorkbenchRecord[] {
+  const deferUnfinishedTurn = options?.deferUnfinishedTurn === true;
+  const forceReleaseRecordIds = options?.forceReleaseRecordIds;
   const delegateToolIndices = new Set<number>();
+  const stagedToolIndices = new Set<number>();
   const markBrokenToolIndices = new Set<number>();
   const attachToAgentSay = new Map<number, string>();
+  const attachSourceIdToAgentSay = new Map<number, string>();
+  const attachAfterToolToAgentSay = new Set<number>();
   const attachImagesToAgentSay = new Map<number, string[]>();
   const attachContextToAgentSay = new Map<number, number>();
   const attachTriadToAgentSay = new Map<number, DeliveryTriadData>();
@@ -402,6 +440,7 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
   let turnImageBodies: string[] = [];
   let turnInlineCardAgentIndices: number[] = [];
   let lastAgentSayIdx = -1;
+  let lastTurnStopSignalIdx = -1;
   let turnContextTokens: number | null = null;
   let sessionCwd: string | null = null;
   let turnPendingFileCalls = new Map<string, Array<{ path: string; add: number; del: number }>>();
@@ -409,12 +448,33 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
   let turnPendingVerifyCalls = new Map<string, string>();
   let turnLastVerifyCmd = '';
 
-  const flushTurn = () => {
+  const flushTurn = (isFinalTurn: boolean) => {
+    const deferFinal = isFinalTurn && deferUnfinishedTurn;
     if (turnToolIndices.length) {
+      const lastToolIdx = turnToolIndices[turnToolIndices.length - 1];
+      const sourceId = records[lastToolIdx].id;
+      const forceReleased = Boolean(forceReleaseRecordIds?.has(sourceId));
+      const shouldStage =
+        deferFinal &&
+        !forceReleased &&
+        lastAgentSayIdx < lastToolIdx &&
+        lastTurnStopSignalIdx < lastToolIdx;
       for (const idx of turnBrokenToolIndices) delegateToolIndices.add(idx);
-      if (lastAgentSayIdx >= 0) {
+      if (shouldStage) {
+        for (const idx of turnToolIndices) {
+          delegateToolIndices.add(idx);
+          stagedToolIndices.add(idx);
+        }
+        for (const idx of turnBrokenToolIndices) {
+          stagedToolIndices.add(idx);
+        }
+      } else if (lastAgentSayIdx >= 0) {
         for (const idx of turnToolIndices) delegateToolIndices.add(idx);
         attachToAgentSay.set(lastAgentSayIdx, turnToolBody);
+        attachSourceIdToAgentSay.set(lastAgentSayIdx, sourceId);
+        if (lastAgentSayIdx > lastToolIdx) {
+          attachAfterToolToAgentSay.add(lastAgentSayIdx);
+        }
         for (const idx of turnInlineCardAgentIndices) {
           if (idx !== lastAgentSayIdx) delegateToolIndices.add(idx);
         }
@@ -424,9 +484,26 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
         }
       }
     } else if (turnBrokenToolIndices.length) {
-      if (lastAgentSayIdx >= 0) {
+      const lastBrokenIdx = turnBrokenToolIndices[turnBrokenToolIndices.length - 1];
+      const sourceId = records[lastBrokenIdx].id;
+      const forceReleased = Boolean(forceReleaseRecordIds?.has(sourceId));
+      const shouldStage =
+        deferFinal &&
+        !forceReleased &&
+        lastAgentSayIdx < lastBrokenIdx &&
+        lastTurnStopSignalIdx < lastBrokenIdx;
+      if (shouldStage) {
+        for (const idx of turnBrokenToolIndices) {
+          delegateToolIndices.add(idx);
+          stagedToolIndices.add(idx);
+        }
+      } else if (lastAgentSayIdx >= 0) {
         for (const idx of turnBrokenToolIndices) delegateToolIndices.add(idx);
         attachToAgentSay.set(lastAgentSayIdx, turnBrokenToolBody);
+        attachSourceIdToAgentSay.set(lastAgentSayIdx, sourceId);
+        if (lastAgentSayIdx > lastBrokenIdx) {
+          attachAfterToolToAgentSay.add(lastAgentSayIdx);
+        }
         for (const idx of turnInlineCardAgentIndices) {
           if (idx !== lastAgentSayIdx) delegateToolIndices.add(idx);
         }
@@ -434,7 +511,7 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
         for (let k = 0; k < turnBrokenToolIndices.length - 1; k += 1) {
           delegateToolIndices.add(turnBrokenToolIndices[k]);
         }
-        markBrokenToolIndices.add(turnBrokenToolIndices[turnBrokenToolIndices.length - 1]);
+        markBrokenToolIndices.add(lastBrokenIdx);
       }
     } else if (turnInlineCardAgentIndices.length > 1) {
       for (let k = 0; k < turnInlineCardAgentIndices.length - 1; k += 1) {
@@ -478,6 +555,7 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
     turnImageBodies = [];
     turnInlineCardAgentIndices = [];
     lastAgentSayIdx = -1;
+    lastTurnStopSignalIdx = -1;
     turnContextTokens = null;
     turnPendingFileCalls = new Map();
     turnFileEdits = new Map();
@@ -500,7 +578,11 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
         r.kind === 'user.say' ||
         (r.kind === 'context.inject' && r.payload.channel === 'queued_command');
       if (isHumanTurnBoundary) {
-        flushTurn();
+        flushTurn(false);
+        continue;
+      }
+      if (isLifecycleStopRecord(r) || r.kind === 'interrupt' || r.kind === 'error') {
+        lastTurnStopSignalIdx = i;
         continue;
       }
       if (r.kind === 'usage.tick') {
@@ -586,17 +668,24 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
           }
         }
         if (body) {
-          const isFailedAskCall = Boolean(
-            callId && turnAskCallIds.has(callId) && status === 'error'
-          );
-          const uiCard = parseUiComponentOutput(body, isFailedAskCall);
-          if (uiCard) {
-            if (uiCard.ok && status !== 'error') {
-              turnToolIndices.push(i);
-              turnToolBody = body;
-            } else {
-              turnBrokenToolIndices.push(i);
-              turnBrokenToolBody = body;
+          if (r.payload.ui_component_staged === true) {
+            delegateToolIndices.add(i);
+            stagedToolIndices.add(i);
+          } else if (r.payload.ui_component_delegated === true) {
+            delegateToolIndices.add(i);
+          } else {
+            const isFailedAskCall = Boolean(
+              callId && turnAskCallIds.has(callId) && status === 'error'
+            );
+            const uiCard = parseUiComponentOutput(body, isFailedAskCall);
+            if (uiCard) {
+              if (uiCard.ok && status !== 'error') {
+                turnToolIndices.push(i);
+                turnToolBody = body;
+              } else {
+                turnBrokenToolIndices.push(i);
+                turnBrokenToolBody = body;
+              }
             }
           }
           if (status !== 'error') {
@@ -610,10 +699,11 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
       }
     }
   }
-  flushTurn();
+  flushTurn(true);
 
   if (
     !delegateToolIndices.size &&
+    !stagedToolIndices.size &&
     !markBrokenToolIndices.size &&
     !attachToAgentSay.size &&
     !attachImagesToAgentSay.size &&
@@ -624,6 +714,18 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
   }
 
   return records.map((r, idx) => {
+    if (stagedToolIndices.has(idx)) {
+      return r.payload.ui_component_delegated === true && r.payload.ui_component_staged === true
+        ? r
+        : {
+            ...r,
+            payload: {
+              ...r.payload,
+              ui_component_delegated: true,
+              ui_component_staged: true,
+            },
+          };
+    }
     if (delegateToolIndices.has(idx)) {
       return r.payload.ui_component_delegated === true
         ? r
@@ -635,6 +737,7 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
         : { ...r, payload: { ...r.payload, ui_component_broken: true } };
     }
     const attached = attachToAgentSay.get(idx);
+    const attachedSourceId = attachSourceIdToAgentSay.get(idx);
     const attachedImages = attachImagesToAgentSay.get(idx);
     const attachedContext = attachContextToAgentSay.get(idx);
     const attachedTriad = attachTriadToAgentSay.get(idx);
@@ -647,6 +750,12 @@ export function withTurnDecisionCards(records: WorkbenchRecord[]): WorkbenchReco
       const nextPayload: Record<string, unknown> = { ...r.payload };
       if (attached !== undefined) {
         nextPayload.ui_component = attached;
+        if (attachedSourceId) {
+          nextPayload.ui_component_source_id = attachedSourceId;
+        }
+        if (attachAfterToolToAgentSay.has(idx)) {
+          nextPayload.ui_component_after_tool = true;
+        }
       }
       if (attachedImages !== undefined) {
         nextPayload.ui_image_grids = attachedImages;
@@ -746,7 +855,10 @@ function withAsyncCallbackMetadata(records: WorkbenchRecord[]): WorkbenchRecord[
  *
  * 镜头归属与卡上那枚下场标签都照这个值走，所以必须在分档之前做。
  */
-export function withQueueOutcomes(records: WorkbenchRecord[]): WorkbenchRecord[] {
+export function withQueueOutcomes(
+  records: WorkbenchRecord[],
+  options?: TurnDecisionCardOptions
+): WorkbenchRecord[] {
   const outcomes = queueOutcomes(records);
   const queued = !outcomes.size
     ? records
@@ -756,7 +868,7 @@ export function withQueueOutcomes(records: WorkbenchRecord[]): WorkbenchRecord[]
           ? { ...r, payload: { ...r.payload, queue_state: state } }
           : r;
       });
-  return withAsyncCallbackMetadata(withTurnDecisionCards(queued));
+  return withAsyncCallbackMetadata(withTurnDecisionCards(queued, options));
 }
 
 /**
@@ -765,8 +877,11 @@ export function withQueueOutcomes(records: WorkbenchRecord[]): WorkbenchRecord[]
  * 当轮 `frago ask` 产出的交互卡已由 `withTurnDecisionCards` 挂载到当轮最后一条 `agent.say`
  * （收尾消息）的正文下方；仅当某轮完全没有 `agent.say` 时，才捎带未移交的 `tool.result` 兜底显示。
  */
-export function talkView(records: WorkbenchRecord[]): WorkbenchRecord[] {
-  const normalized = withTurnDecisionCards(records);
+export function talkView(
+  records: WorkbenchRecord[],
+  options?: TurnDecisionCardOptions
+): WorkbenchRecord[] {
+  const normalized = withTurnDecisionCards(records, options);
   const out: WorkbenchRecord[] = [];
   for (let i = 0; i < normalized.length; i += 1) {
     const record = normalized[i];
@@ -844,8 +959,11 @@ export type StreamSegment =
  * 在每一条 `agent.say` 回复出现前自动叠加为单行 `{num}次工具调用 · {num}次thinking`，
  * 数字原位自增，不出现刷新式多行递增。
  */
-export function buildTalkSegments(records: WorkbenchRecord[]): StreamSegment[] {
-  const normalized = withTurnDecisionCards(records);
+export function buildTalkSegments(
+  records: WorkbenchRecord[],
+  options?: TurnDecisionCardOptions
+): StreamSegment[] {
+  const normalized = withTurnDecisionCards(records, options);
   const out: StreamSegment[] = [];
   let pendingTools = 0;
   let pendingThinking = 0;
@@ -919,24 +1037,26 @@ export function buildTalkSegments(records: WorkbenchRecord[]): StreamSegment[] {
 
 /** 提取某段记录切片中挂载了有效决策卡的条目，供 Watcher 在 Talk 折叠时原封不动展示并直接交互。 */
 export function extractSliceDecisionCards(
-  records: WorkbenchRecord[]
-): { recordId: string; block: DecisionBlock }[] {
-  const normalized = withTurnDecisionCards(records);
-  const cards: { recordId: string; block: DecisionBlock }[] = [];
+  records: WorkbenchRecord[],
+  options?: TurnDecisionCardOptions
+): { recordId: string; block: DecisionBlock; reveal?: boolean }[] {
+  const normalized = withTurnDecisionCards(records, options);
+  const cards: { recordId: string; block: DecisionBlock; reveal?: boolean }[] = [];
   for (const r of normalized) {
     if (r.agent_path.length > 0) continue;
+    const reveal = r.payload.ui_component_reveal === true ? true : undefined;
     if (r.kind === 'agent.say') {
       const text = typeof r.payload.text === 'string' ? r.payload.text : '';
       const trailing = text ? trailingDecision(text) : null;
       if (trailing && trailing.result.ok) {
-        cards.push({ recordId: r.id, block: trailing.result.block });
+        cards.push({ recordId: r.id, block: trailing.result.block, reveal });
         continue;
       }
       const delegatedUi =
         typeof r.payload.ui_component === 'string' ? r.payload.ui_component : '';
       const uiCard = parseUiComponentOutput(delegatedUi || text);
       if (uiCard && uiCard.ok) {
-        cards.push({ recordId: r.id, block: uiCard.block });
+        cards.push({ recordId: r.id, block: uiCard.block, reveal });
       }
     } else if (
       r.kind === 'tool.result' &&
@@ -946,7 +1066,7 @@ export function extractSliceDecisionCards(
       const body = typeof r.payload.body === 'string' ? r.payload.body : '';
       const uiCard = body ? parseUiComponentOutput(body) : null;
       if (uiCard && uiCard.ok) {
-        cards.push({ recordId: r.id, block: uiCard.block });
+        cards.push({ recordId: r.id, block: uiCard.block, reveal });
       }
     }
   }
@@ -1366,10 +1486,16 @@ export interface RecordStreamProps {
   onLoadOlder: () => void;
   /** 刚投了一句话进去、还没见 agent 有任何动静。为真时跟到底，让那句话下面的「Agent on it」露出来。 */
   awaitingAgent?: boolean;
+  /** 当前会话是否仍在运行中（用于暂存未等到 Stop 消息的交互决策卡，以及仅对末尾 `agent.say` 开启未定义 `[^N]` 流式占位）。 */
+  sessionRunning?: boolean;
   /** 本页本次发出的每一句话的进度。按 `recordId` 挂到对应气泡下面。 */
   trails?: SendTrail[];
-  /** 滚到这条记录（输入区「Show」）。`at` 让同一条连点两次也各算一次。 */
+  /** 滚到这条记录（输入区「Show」或异常中断「定位中断点」）。`at` 让同一条连点两次也各算一次。 */
   scrollTarget?: { recordId: string; at: number } | null;
+  /** 当前会话工具异常中断点的 `tool.call` 记录 ID（存在时自动展开对应工具框并标红）。 */
+  abortedToolCallId?: string | null;
+  /** 点击「定位中断点」的递增序号，用于强制展开对应工具框并触发短暂红框高亮。 */
+  abortLocateSeq?: number;
   /**
    * 人在流里圈了一段文字、按了「引用」。交出去的是去掉首尾空白的原文，
    * 接住它的是输入区——这一侧不碰输入框的内容。
@@ -1467,8 +1593,20 @@ export interface RecordStreamProps {
   stackPopover?: StackPopoverState | null;
   /** 点击右轨标签/簇/顶部胶囊时打开 Stack 浮层。 */
   onOpenStackPopover?: (state: StackPopoverState) => void;
-  /** 视图处于非轨模式（Watcher/Files/Terminal/Hook/Tool/System 或无轨）时通知上层展示 Composer 兜底胶囊。 */
-  onStreamViewChange?: (view: { nonRail: boolean }) => void;
+  /** 视图处于非轨模式（Watcher/Files/Terminal/Hook/Tool/System 或无轨）时通知上层展示 Composer 兜底胶囊，并同步缩略轨与 Stack 留白态。 */
+  onStreamViewChange?: (view: {
+    nonRail: boolean;
+    showMinimap: boolean;
+    hasStackGutter: boolean;
+  }) => void;
+  /** 实测 `#record-stream-scroll` 垂直滚动条占用宽度（offsetWidth - clientWidth），供 Composer 外壳同步右留白。 */
+  onStreamScrollbarWidthChange?: (sbw: number) => void;
+  /** 上层全屏 FileViewer 是否处于打开态（互斥关闭引用抽屉/浮层）。 */
+  fileViewerOpen?: boolean;
+  /** 通知上层收起 Stack 浮层。 */
+  onCloseStackPopover?: () => void;
+  /** 通知上层收起全屏 FileViewer。 */
+  onCloseFileViewer?: () => void;
 }
 
 interface WatcherSlice {
@@ -1485,7 +1623,7 @@ interface WatcherSlice {
   decision: string | null;
   summary: string;
   records: WorkbenchRecord[];
-  decisionCards: { recordId: string; block: DecisionBlock }[];
+  decisionCards: { recordId: string; block: DecisionBlock; reveal?: boolean }[];
 }
 
 function formatHm(ms: number | null | undefined): string {
@@ -1717,8 +1855,11 @@ export default function RecordStream({
   error,
   onLoadOlder,
   awaitingAgent = false,
+  sessionRunning = false,
   trails = [],
   scrollTarget = null,
+  abortedToolCallId = null,
+  abortLocateSeq = 0,
   onQuote,
   onStack,
   onBranch,
@@ -1752,6 +1893,10 @@ export default function RecordStream({
   stackPopover = null,
   onOpenStackPopover,
   onStreamViewChange,
+  onStreamScrollbarWidthChange,
+  fileViewerOpen = false,
+  onCloseStackPopover,
+  onCloseFileViewer,
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
@@ -1762,6 +1907,7 @@ export default function RecordStream({
   const [lens, setLens] = useState<StreamLens>(initialLensState.lens);
   const [watcherOpen, setWatcherOpen] = useState(initialLensState.progressOpen);
   const [inspectOpen, setInspectOpen] = useState(false);
+  const [highlightedAbortId, setHighlightedAbortId] = useState<string | null>(null);
   const [expandedWatcherIds, setExpandedWatcherIds] = useState<Record<string, boolean>>({});
   const [anchorExpanded, setAnchorExpanded] = useState(false);
   const [stateExpanded, setStateExpanded] = useState(false);
@@ -1789,12 +1935,143 @@ export default function RecordStream({
     size: number | null;
     line?: string;
     mode?: 'preview' | 'file' | 'changes' | 'edit';
+    scope?: 'touched' | 'cited';
   } | null>(null);
+  const [citePopover, setCitePopover] = useState<{
+    def: CiteDefinition;
+    anchorRect: DOMRect;
+  } | null>(null);
+  const [citeDrawer, setCiteDrawer] = useState<CiteDrawerTarget | null>(null);
+  const [citeExtModal, setCiteExtModal] = useState<CiteDefinition | null>(null);
+  const citeHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearCiteHoverTimer = useCallback(() => {
+    if (citeHoverTimerRef.current !== null) {
+      clearTimeout(citeHoverTimerRef.current);
+      citeHoverTimerRef.current = null;
+    }
+  }, []);
+
+  const closeCitations = useCallback(() => {
+    clearCiteHoverTimer();
+    setCitePopover(null);
+    setCiteDrawer(null);
+    setCiteExtModal(null);
+  }, [clearCiteHoverTimer]);
+
+  useEffect(() => {
+    closeCitations();
+  }, [sessionId, closeCitations]);
+
+  useEffect(() => {
+    if (stackPopover || fileViewerOpen || filesOpen || terminalOpen || watcherOpen || peek) {
+      closeCitations();
+    }
+  }, [stackPopover, fileViewerOpen, filesOpen, terminalOpen, watcherOpen, peek, closeCitations]);
+
+  useEffect(() => {
+    return () => clearCiteHoverTimer();
+  }, [clearCiteHoverTimer]);
+
+  useEffect(() => {
+    if (!citeExtModal && !citeDrawer && !citePopover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (citeExtModal) {
+        setCiteExtModal(null);
+      } else if (citeDrawer) {
+        setCiteDrawer(null);
+      } else if (citePopover) {
+        setCitePopover(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [citeExtModal, citeDrawer, citePopover]);
+
+  const handleCiteHover = useCallback(
+    (def: CiteDefinition, anchorEl: HTMLElement) => {
+      clearCiteHoverTimer();
+      const rect = anchorEl.getBoundingClientRect();
+      setCitePopover({ def, anchorRect: rect });
+    },
+    [clearCiteHoverTimer]
+  );
+
+  const handleCiteLeave = useCallback(() => {
+    clearCiteHoverTimer();
+    citeHoverTimerRef.current = setTimeout(() => {
+      setCitePopover(null);
+      citeHoverTimerRef.current = null;
+    }, 160);
+  }, [clearCiteHoverTimer]);
+
+  const handleCiteClick = useCallback(
+    (def: CiteDefinition) => {
+      if (def.kind === 'invalid') return;
+      clearCiteHoverTimer();
+      setCitePopover(null);
+      if (def.kind === 'web') {
+        setCiteExtModal(def);
+        return;
+      }
+      if (!preview) return;
+      setPeek(null);
+      setCiteExtModal(null);
+      setWatcherOpen(false);
+      onFilesOpenChange?.(false);
+      onTerminalOpenChange?.(false);
+      onCloseStackPopover?.();
+      onCloseFileViewer?.();
+      setCiteDrawer({ mode: 'cite', def });
+    },
+    [clearCiteHoverTimer, preview, onFilesOpenChange, onTerminalOpenChange, onCloseStackPopover, onCloseFileViewer]
+  );
+
+  const activeCiteId =
+    citeDrawer?.mode === 'cite'
+      ? citeDrawer.def.id
+      : citePopover?.def.id ?? citeExtModal?.id ?? null;
+
+  const citationInteraction = useMemo<CitationInteractionContextValue>(
+    () => ({
+      activeCiteId,
+      onCiteHover: handleCiteHover,
+      onCiteLeave: handleCiteLeave,
+      onCiteClick: (def) => handleCiteClick(def),
+    }),
+    [activeCiteId, handleCiteHover, handleCiteLeave, handleCiteClick]
+  );
+
   const handleFileLink = useCallback(
     (target: FileLinkTarget) => {
-      if (preview) setPeek({ path: target.path, size: null, line: target.line });
+      if (!preview) return;
+      const isDir = target.path.endsWith('/') || target.path.endsWith('\\');
+      if (isDir) {
+        closeCitations();
+        setPeek({ path: target.path, size: null, line: target.line });
+        return;
+      }
+      clearCiteHoverTimer();
+      setCitePopover(null);
+      setCiteExtModal(null);
+      setPeek(null);
+      setWatcherOpen(false);
+      onFilesOpenChange?.(false);
+      onTerminalOpenChange?.(false);
+      onCloseStackPopover?.();
+      onCloseFileViewer?.();
+      setCiteDrawer({ mode: 'file', path: target.path, line: target.line });
     },
-    [preview]
+    [
+      preview,
+      closeCitations,
+      clearCiteHoverTimer,
+      onFilesOpenChange,
+      onTerminalOpenChange,
+      onCloseStackPopover,
+      onCloseFileViewer,
+    ]
   );
 
   const streamActions = useMemo<RecordStreamActions>(
@@ -1809,8 +2086,170 @@ export default function RecordStream({
     [onOpenFileDiff, onSelectSession]
   );
 
+  /** 眼下这一轮在跑的那一句：最后一份已落地、还没答完的进度。「Agent on it」只挂它下面。 */
+  const activeTrail = useMemo(() => {
+    for (let i = trails.length - 1; i >= 0; i -= 1) {
+      const tr = trails[i];
+      if (tr.expired || trailSettled(tr)) continue;
+      if (!tr.recordId) continue;
+      const since = (tr.steps.in_the_session ?? tr.steps.queued ?? tr.steps.on_its_way ?? 0) - 1_000;
+      const stoppedAfter = records.some(
+        (r) => r.ts >= since && (isLifecycleStopRecord(r) || r.kind === 'interrupt')
+      );
+      if (stoppedAfter) continue;
+      return tr;
+    }
+    return null;
+  }, [trails, records]);
+
+  // 按会话隔离记录已触发有界兜底释放的暂存卡片 ID，防止断连丢 `SESSION_TURN_DONE`
+  // 或后端 90 秒文件活跃窗口滞后导致末尾无尾文卡片永久隐藏。
+  const [forcedReleaseState, setForcedReleaseState] = useState<{
+    sessionId: string | null;
+    ids: ReadonlySet<string>;
+  }>(() => ({ sessionId, ids: EMPTY_STRING_SET }));
+  const forceReleaseRecordIds =
+    forcedReleaseState.sessionId === sessionId ? forcedReleaseState.ids : EMPTY_STRING_SET;
+
+  // 若外层已明确传入 `sessionRunning === false` 且非 `awaitingAgent`，不再让残留的孤儿 `activeTrail` 永久锁死卡片暂存。
+  const hasLiveTrail = activeTrail !== null && sessionRunning !== false;
+  /** 当前末尾回合是否仍在运行中：用于判断 `frago app ask` 卡片是否需暂存等待 Stop 消息到达。 */
+  const turnRunning = Boolean(sessionRunning || awaitingAgent || hasLiveTrail);
+  const turnCardOptions = useMemo<TurnDecisionCardOptions>(
+    () => ({
+      deferUnfinishedTurn: turnRunning,
+      forceReleaseRecordIds: forceReleaseRecordIds.size > 0 ? forceReleaseRecordIds : undefined,
+    }),
+    [turnRunning, forceReleaseRecordIds]
+  );
+
+  // 按会话记录曾经处于暂存隐藏态的 `tool.result` 卡片 ID：当该卡片随后随 Stop 消息或回合终态释放时，
+  // 精准附加渐显过渡类；一旦切镜头/开关 Watcher 或动画播完即记为已消费，避免重挂载反复重播淡入动画。
+  const stagedCardSessionRef = useRef<string | null>(sessionId);
+  const stagedCardIdsRef = useRef<Set<string>>(new Set());
+  const revealedInViewRef = useRef<Map<string, { lens: StreamLens; watcherOpen: boolean }>>(
+    new Map()
+  );
+  const [consumedRevealState, setConsumedRevealState] = useState<{
+    sessionId: string | null;
+    ids: ReadonlySet<string>;
+  }>(() => ({ sessionId, ids: EMPTY_STRING_SET }));
+  const consumedRevealIds =
+    consumedRevealState.sessionId === sessionId ? consumedRevealState.ids : EMPTY_STRING_SET;
+
+  const normalizedBase = useMemo(
+    () => withQueueOutcomes(records, turnCardOptions),
+    [records, turnCardOptions]
+  );
+
+  const stagedIdsKey = useMemo(() => {
+    const ids: string[] = [];
+    for (const r of normalizedBase) {
+      if (r.payload.ui_component_staged === true) ids.push(r.id);
+    }
+    return ids.join('\0');
+  }, [normalizedBase]);
+
+  useEffect(() => {
+    if (!stagedIdsKey) return;
+    const ids = stagedIdsKey.split('\0');
+    const timer = setTimeout(() => {
+      setForcedReleaseState((prev) => {
+        const next = prev.sessionId === sessionId ? new Set(prev.ids) : new Set<string>();
+        for (const id of ids) next.add(id);
+        return { sessionId, ids: next };
+      });
+    }, STAGED_DECISION_CARD_FALLBACK_MS);
+    return () => clearTimeout(timer);
+  }, [stagedIdsKey, sessionId]);
+
   /** 每一档各有几条。筛掉的也要报出真实条数，否则筛完像是那些事没发生过。 */
-  const resolved = useMemo(() => withQueueOutcomes(records), [records]);
+  const resolved = useMemo(() => {
+    if (stagedCardSessionRef.current !== sessionId) {
+      stagedCardSessionRef.current = sessionId;
+      stagedCardIdsRef.current = new Set();
+      revealedInViewRef.current = new Map();
+    }
+    const stagedIds = stagedCardIdsRef.current;
+    const revealedInView = revealedInViewRef.current;
+    const revealIndices = new Set<number>();
+
+    const shouldRevealCard = (srcId: string): boolean => {
+      if (!srcId || !stagedIds.has(srcId) || consumedRevealIds.has(srcId)) return false;
+      const firstView = revealedInView.get(srcId);
+      if (!firstView) {
+        revealedInView.set(srcId, { lens, watcherOpen });
+        return true;
+      }
+      if (firstView.lens === lens && firstView.watcherOpen === watcherOpen) {
+        return true;
+      }
+      // 卡片释放后用户已切镜头或开关 Progress 面板：立即消费，避免重新挂载时重播淡入动画。
+      stagedIds.delete(srcId);
+      revealedInView.delete(srcId);
+      return false;
+    };
+
+    for (let i = 0; i < normalizedBase.length; i += 1) {
+      const r = normalizedBase[i];
+      if (r.payload.ui_component_staged === true) {
+        stagedIds.add(r.id);
+        continue;
+      }
+      if (r.kind === 'agent.say' && !r.agent_path.length) {
+        const srcId =
+          typeof r.payload.ui_component_source_id === 'string'
+            ? r.payload.ui_component_source_id
+            : '';
+        if (shouldRevealCard(srcId)) {
+          revealIndices.add(i);
+        }
+      } else if (
+        r.kind === 'tool.result' &&
+        !r.agent_path.length &&
+        r.payload.ui_component_delegated !== true &&
+        shouldRevealCard(r.id)
+      ) {
+        revealIndices.add(i);
+      }
+    }
+    if (!revealIndices.size) return normalizedBase;
+    return normalizedBase.map((r, i) =>
+      revealIndices.has(i) ? { ...r, payload: { ...r.payload, ui_component_reveal: true } } : r
+    );
+  }, [normalizedBase, sessionId, lens, watcherOpen, consumedRevealIds]);
+
+  const revealingIdsKey = useMemo(() => {
+    const ids: string[] = [];
+    for (const r of resolved) {
+      if (r.payload.ui_component_reveal !== true) continue;
+      const srcId =
+        r.kind === 'agent.say' && typeof r.payload.ui_component_source_id === 'string'
+          ? r.payload.ui_component_source_id
+          : r.id;
+      if (srcId) ids.push(srcId);
+    }
+    return ids.join('\0');
+  }, [resolved]);
+
+  useEffect(() => {
+    if (!revealingIdsKey) return;
+    const ids = revealingIdsKey.split('\0');
+    const timer = setTimeout(() => {
+      const stagedIds = stagedCardIdsRef.current;
+      const revealedInView = revealedInViewRef.current;
+      for (const id of ids) {
+        stagedIds.delete(id);
+        revealedInView.delete(id);
+      }
+      setConsumedRevealState((prev) => {
+        const next = prev.sessionId === sessionId ? new Set(prev.ids) : new Set<string>();
+        for (const id of ids) next.add(id);
+        return { sessionId, ids: next };
+      });
+    }, REVEAL_ANIMATION_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [revealingIdsKey, sessionId]);
   /** 基于未聚合的原始记录判定最终回复 ID，供缩略滚动条过滤过程旁白。 */
   const finalAgentSayIds = useMemo(() => computeFinalAgentSayIds(resolved), [resolved]);
 
@@ -1839,18 +2278,18 @@ export default function RecordStream({
       lens === 'all'
         ? resolved
         : lens === 'talk'
-          ? talkView(resolved)
+          ? talkView(resolved, turnCardOptions)
           : resolved.filter((r) => lensOf(r) === lens),
-    [resolved, lens]
+    [resolved, lens, turnCardOptions]
   );
 
   // 连续同类合并：「对话」档把响应前的工具调用与思考压成单行计数自增，其余对话原样摆；「系统」档不压系统记录。
   const segments = useMemo(
     () =>
       lens === 'talk'
-        ? buildTalkSegments(resolved)
+        ? buildTalkSegments(resolved, turnCardOptions)
         : collapseRuns(visible, { tools: lens === 'all' || lens === 'tool', system: lens === 'all' }),
-    [resolved, visible, lens]
+    [resolved, visible, lens, turnCardOptions]
   );
   const groups = useMemo(() => groupSegments(segments), [segments]);
   const lastSegment = segments[segments.length - 1];
@@ -1908,7 +2347,12 @@ export default function RecordStream({
         // 严格只包裹本次总结真实读过的已发生闭区间 [cursor_from, cursor_to)，
         // 绝不把 cursor_to 之后才发生的记录塞进旧总结槽位里。
         const sliceRecords = resolved.filter((r) => r.seq >= fromSeq && r.seq < toSeq);
-        const sliceCards = extractSliceDecisionCards(sliceRecords);
+        const includesSessionTail =
+          resolved.length > 0 && toSeq > resolved[resolved.length - 1].seq;
+        const sliceCards = extractSliceDecisionCards(
+          sliceRecords,
+          includesSessionTail ? turnCardOptions : undefined
+        );
         const lastSliceCard = sliceCards.length > 0 ? sliceCards[sliceCards.length - 1].block : null;
         const cardFallbackDecision = lastSliceCard
           ? lastSliceCard.why
@@ -1998,7 +2442,7 @@ export default function RecordStream({
             decision: fallbackThree.decision,
             summary: fallbackParts.join('\n'),
             records: resolved,
-            decisionCards: extractSliceDecisionCards(resolved),
+            decisionCards: extractSliceDecisionCards(resolved, turnCardOptions),
           },
         ],
         unsummarizedTailRecords: [],
@@ -2010,7 +2454,7 @@ export default function RecordStream({
       unsummarizedTailRecords: resolved,
       firstHumanGoal: humanGoal,
     };
-  }, [watcherOpen, resolved, observer?.state, t]);
+  }, [watcherOpen, resolved, observer?.state, turnCardOptions, t]);
 
   /**
    * Progress 视图下自动向前补齐覆盖全部里程碑（`runs`）所需的早期历史记录。
@@ -2138,21 +2582,6 @@ export default function RecordStream({
     for (const tr of trails) if (tr.recordId && !tr.expired) map.set(tr.recordId, tr);
     return map;
   }, [trails]);
-  /** 眼下这一轮在跑的那一句：最后一份已落地、还没答完的进度。「Agent on it」只挂它下面。 */
-  const activeTrail = useMemo(() => {
-    for (let i = trails.length - 1; i >= 0; i -= 1) {
-      const tr = trails[i];
-      if (tr.expired || trailSettled(tr)) continue;
-      if (!tr.recordId) continue;
-      const since = (tr.steps.in_the_session ?? tr.steps.queued ?? tr.steps.on_its_way ?? 0) - 1_000;
-      const stoppedAfter = records.some(
-        (r) => r.ts >= since && (isLifecycleStopRecord(r) || r.kind === 'interrupt')
-      );
-      if (stoppedAfter) continue;
-      return tr;
-    }
-    return null;
-  }, [trails, records]);
   const now = useTicking(activeTrail !== null);
   const activeShown = activeTrail?.recordId
     ? visible.some((r) => r.id === activeTrail.recordId)
@@ -2174,10 +2603,28 @@ export default function RecordStream({
     </p>
   ) : null;
 
+  const lastAgentSayId = useMemo(() => {
+    for (let i = resolved.length - 1; i >= 0; i -= 1) {
+      if (resolved[i].kind === 'agent.say') return resolved[i].id;
+    }
+    return null;
+  }, [resolved]);
+
   /** 一条记录连同挂在它下面的进度。只有对得上某份进度的记录才多包一层。 */
   const renderRecord = (record: WorkbenchRecord) => {
     const trail = trailOf.get(record.id);
-    const bare = <RecordCard key={record.id} record={record} sessionId={sessionId ?? ''} />;
+    const bare = (
+      <RecordCard
+        key={record.id}
+        record={record}
+        sessionId={sessionId ?? ''}
+        streaming={Boolean(sessionRunning && record.id === lastAgentSayId)}
+      />
+    );
+    const decisionReveal =
+      record.kind === 'agent.say' &&
+      record.payload.ui_component_reveal === true &&
+      record.payload.ui_component_after_tool === true;
     // 正文类记录外面多一层只装这张卡的壳：标注的锚点、着色、跳回原处都认这一层，
     // 缩略滚动条也按它量高度、分颜色。挂着进度的那几条外层另有一个 data-record-id
     // （输入区「Show」认它），这一层套在里面，只包卡、不包进度。
@@ -2186,11 +2633,12 @@ export default function RecordStream({
         key={record.id}
         data-record-id={record.id}
         data-record-kind={isPureAsyncCallbackRecord(record) ? 'async.callback' : record.kind}
+        data-decision-reveal={decisionReveal ? 'true' : undefined}
         data-minimap-exclude={
           record.kind === 'agent.say' && !finalAgentSayIds.has(record.id) ? 'true' : undefined
         }
         {...{ [RECORD_BODY_ATTR]: '' }}
-        className="wb-record"
+        className={decisionReveal ? 'wb-record is-decision-reveal' : 'wb-record'}
       >
         {bare}
       </div>
@@ -2259,7 +2707,10 @@ export default function RecordStream({
           rows={seg.rows}
           extras={seg.extras}
           sessionId={sessionId ?? ''}
-          live={seg === lastSegment}
+          live={seg === lastSegment && !abortedToolCallId}
+          abortedCallId={abortedToolCallId}
+          forceOpenSeq={abortLocateSeq}
+          highlightedCallId={highlightedAbortId}
         />
       );
     }
@@ -2656,7 +3107,7 @@ export default function RecordStream({
     }
   }, [awaitingAgent, scrollToBottom]);
 
-  // 输入区「Show」：滚到那句话。它可能在当前镜头里看不见，那就先回到「对话」档。
+  // 输入区「Show」或异常中断「定位中断点」：滚到目标记录。若当前镜头看不到该记录，自动切至能看见它的镜头。
   const scrollAt = scrollTarget?.at ?? 0;
   const scrollId = scrollTarget?.recordId ?? '';
   useEffect(() => {
@@ -2674,9 +3125,14 @@ export default function RecordStream({
       setWatcherOpen(false);
       return;
     }
-    if (!visible.some((r) => r.id === scrollId) && lens !== 'talk') {
-      setLens('talk');
-      return;
+    if (!visible.some((r) => r.id === scrollId)) {
+      const rawTarget = resolved.find((r) => r.id === scrollId);
+      const needsAll = rawTarget ? !isTalkBubbleRecord(rawTarget) : false;
+      const desiredLens: StreamLens = needsAll ? 'all' : 'talk';
+      if (lens !== desiredLens) {
+        setLens(desiredLens);
+        return;
+      }
     }
     const el = scrollRef.current?.querySelector<HTMLElement>(
       `[data-record-id="${CSS.escape(scrollId)}"]`
@@ -2687,9 +3143,16 @@ export default function RecordStream({
     programmaticUntil.current = Date.now() + PROGRAMMATIC_MS.smooth;
     followArmed.current = false;
     el.scrollIntoView?.({ block: 'center', behavior: scrollBehavior() });
+    if (abortedToolCallId && scrollId === abortedToolCallId) {
+      setHighlightedAbortId(scrollId);
+      const timer = window.setTimeout(() => {
+        setHighlightedAbortId((cur) => (cur === scrollId ? null : cur));
+      }, 2200);
+      return () => window.clearTimeout(timer);
+    }
     // 只在点下去那一刻滚一次；镜头换完再来一趟由 lens 变化带起
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scrollAt, scrollId, lens, filesOpen, terminalOpen, watcherOpen]);
+  }, [scrollAt, scrollId, lens, filesOpen, terminalOpen, watcherOpen, abortedToolCallId]);
 
   /**
    * 标注着色。记录、镜头、标注任何一样变了都重涂一遍：记录流是 React 画的，一换镜头
@@ -2960,7 +3423,11 @@ export default function RecordStream({
 
   // 缩略滚动条只在「全部」「对话」两档出现（spec 20260928-webui-session-stack 已定）。
   const showMinimap =
-    minimap && !watcherOpen && (lens === 'all' || lens === 'talk') && visible.length > 0;
+    Boolean(sessionId) &&
+    minimap &&
+    !watcherOpen &&
+    (lens === 'all' || lens === 'talk') &&
+    visible.length > 0;
   const hasStackGutter =
     showMinimap &&
     !filesOpen &&
@@ -2970,8 +3437,57 @@ export default function RecordStream({
     !sessionId || !showMinimap || filesOpen || terminalOpen;
 
   useEffect(() => {
-    onStreamViewChange?.({ nonRail: streamNonRail });
-  }, [onStreamViewChange, streamNonRail]);
+    onStreamViewChange?.({
+      nonRail: streamNonRail,
+      showMinimap: showMinimap && !filesOpen && !terminalOpen,
+      hasStackGutter,
+    });
+  }, [onStreamViewChange, streamNonRail, showMinimap, filesOpen, terminalOpen, hasStackGutter]);
+
+  const lastSbwRef = useRef(-1);
+  useLayoutEffect(() => {
+    const emitSbw = (next: number) => {
+      if (lastSbwRef.current === next) return;
+      lastSbwRef.current = next;
+      onStreamScrollbarWidthChange?.(next);
+    };
+
+    if (!sessionId || filesOpen || terminalOpen) {
+      emitSbw(0);
+      return undefined;
+    }
+
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) {
+      emitSbw(0);
+      return undefined;
+    }
+
+    const measure = () => {
+      const sbw = Math.max(0, scrollEl.offsetWidth - scrollEl.clientWidth);
+      emitSbw(sbw);
+    };
+    measure();
+
+    const ro =
+      typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    ro?.observe(scrollEl);
+    if (contentRef.current) ro?.observe(contentRef.current);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [
+    sessionId,
+    lens,
+    watcherOpen,
+    filesOpen,
+    terminalOpen,
+    showMinimap,
+    records.length,
+    onStreamScrollbarWidthChange,
+  ]);
 
   if (!sessionId) {
     return (
@@ -3036,6 +3552,7 @@ export default function RecordStream({
               type="button"
               data-testid="lens-watcher"
               onClick={() => {
+                closeCitations();
                 setWatcherOpen(true);
                 onFilesOpenChange?.(false);
                 onTerminalOpenChange?.(false);
@@ -3064,6 +3581,7 @@ export default function RecordStream({
                 key={id}
                 type="button"
                 onClick={() => {
+                  closeCitations();
                   setWatcherOpen(false);
                   setLens(id);
                   onFilesOpenChange?.(false);
@@ -3087,6 +3605,7 @@ export default function RecordStream({
                 type="button"
                 data-testid="lens-files"
                 onClick={() => {
+                  closeCitations();
                   setWatcherOpen(false);
                   onTerminalOpenChange?.(false);
                   onFilesOpenChange?.(!filesOpen);
@@ -3110,6 +3629,7 @@ export default function RecordStream({
                 type="button"
                 data-testid="lens-terminal"
                 onClick={() => {
+                  closeCitations();
                   setWatcherOpen(false);
                   onFilesOpenChange?.(false);
                   onTerminalOpenChange?.(!terminalOpen);
@@ -3134,6 +3654,7 @@ export default function RecordStream({
                     key={id}
                     type="button"
                     onClick={() => {
+                      closeCitations();
                       setWatcherOpen(false);
                       setLens(id);
                       onFilesOpenChange?.(false);
@@ -3215,7 +3736,8 @@ export default function RecordStream({
 
       {/* 缩略滚动条压在滚动区右侧那条空白里，所以两者包在同一个定位框里；它只在「全部」
           「对话」两档出现，其余几档本来就没有人发言和代理回复可画。 */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 flex-row overflow-hidden">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       <div
         ref={scrollRef}
         id="record-stream-scroll"
@@ -3225,21 +3747,18 @@ export default function RecordStream({
         onKeyDown={handleKeyDown}
         onMouseDown={handleMouseDown}
         onClick={handleStreamClick}
-        /* 滚动容器的内距契约：左右各 20（上 16 下 40）。底下比上面厚，是因为滚到底那一刻
-           最后一条不该被硬切在容器边框上，而输入框就压在下面。挂着缩略滚动条时右边
-           多让出到 40px（12px 宽的滚动条压在离右边 12px 处，占右侧 24px 以内），保留
-           16px 安全间距，防止用户消息卡外圆角及 ring-1 描边与滚动条区域重叠。 */
-        className={`min-h-0 flex-1 overflow-y-auto ${
-          watcherOpen
-            ? ''
-            : `pb-10 pl-5 pt-4 ${
-                showMinimap
-                  ? `record-stream-no-bar ${hasStackGutter ? 'has-stack-gutter' : 'pr-10'}`
-                  : 'pr-5'
-              }`
+        /* 滚动容器的水平轨道由 `.wb-stream-scroll` 承载 `--detail-gutter-l` / `--detail-gutter-r`
+           （常规流与 Watcher 视图同源对齐，不再由 `.wwrap` 单独内缩 20px）。 */
+        className={`wb-stream-scroll min-h-0 flex-1 overflow-y-auto ${
+          watcherOpen ? '' : 'pb-10 pt-4'
+        } ${
+          showMinimap
+            ? `record-stream-no-bar has-minimap ${hasStackGutter ? 'has-stack-gutter' : ''}`
+            : ''
         }`}
         data-testid="record-stream-scroll"
       >
+        <CitationInteractionContext.Provider value={citationInteraction}>
         <FileLinkContext.Provider value={preview ? handleFileLink : null}>
         <RecordStreamActionsContext.Provider value={streamActions}>
         <div
@@ -3385,7 +3904,7 @@ export default function RecordStream({
               if (pendingCard) break;
             }
             if (!pendingCard && unsummarizedTailRecords.length > 0) {
-              const tailCards = extractSliceDecisionCards(unsummarizedTailRecords);
+              const tailCards = extractSliceDecisionCards(unsummarizedTailRecords, turnCardOptions);
               for (const dc of tailCards) {
                 if (!decisionCardHost?.answerOf(dc.recordId)) {
                   pendingCard = {
@@ -4084,6 +4603,7 @@ export default function RecordStream({
                                                 key={dc.recordId}
                                                 block={dc.block}
                                                 recordId={dc.recordId}
+                                                reveal={dc.reveal}
                                               />
                                             ))}
                                           </div>
@@ -4149,6 +4669,7 @@ export default function RecordStream({
         </div>
         </RecordStreamActionsContext.Provider>
         </FileLinkContext.Provider>
+        </CitationInteractionContext.Provider>
       </div>
       {showMinimap ? (
         <StreamMinimap
@@ -4176,7 +4697,7 @@ export default function RecordStream({
           title={t('workbench.stream.jumpToLatest')}
           aria-label={t('workbench.stream.jumpToLatest')}
           className={`stream-jump absolute bottom-12 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-border-color bg-bg-elevated text-text-secondary shadow-md backdrop-blur-sm transition-colors hover:text-text-primary ${
-            hasStackGutter ? 'has-stack-gutter' : showMinimap ? 'right-10' : 'right-4'
+            hasStackGutter ? 'has-stack-gutter' : showMinimap ? 'has-minimap right-10' : 'right-4'
           }`}
         >
           <ArrowDown size={15} strokeWidth={2} />
@@ -4214,6 +4735,39 @@ export default function RecordStream({
         </div>
       ) : null}
       </div>
+      {citeDrawer && sessionId ? (
+        <CiteDrawer
+          sessionId={sessionId}
+          target={citeDrawer}
+          onClose={() => setCiteDrawer(null)}
+          onReveal={(p) => {
+            if (onRevealFile) onRevealFile(p);
+            else void revealPath(p).catch(() => {});
+          }}
+          onOpenFullViewer={(p, line) => {
+            setCiteDrawer(null);
+            setPeek({ path: p, size: null, line, scope: 'cited' });
+          }}
+        />
+      ) : null}
+      </div>
+
+      {citePopover ? (
+        <CitePopover
+          def={citePopover.def}
+          anchorRect={citePopover.anchorRect}
+          onMouseEnter={clearCiteHoverTimer}
+          onMouseLeave={handleCiteLeave}
+          onOpen={(def) => handleCiteClick(def)}
+        />
+      ) : null}
+
+      {citeExtModal ? (
+        <CiteExternalModal
+          def={citeExtModal}
+          onClose={() => setCiteExtModal(null)}
+        />
+      ) : null}
 
       {/* 圈中一段文字之后冒出来的「引用」按钮，以及短选区的同字标绿。
           它挂在滚动容器外面：摆在里面会被 `overflow-y-auto` 裁掉一半。 */}
@@ -4245,6 +4799,7 @@ export default function RecordStream({
               index={viewerIdx}
               line={peek.line}
               initialMode={peek.mode}
+              scope={peek.scope}
               onClose={() => setPeek(null)}
               onStep={(delta) => {
                 const total = viewerFiles.length;

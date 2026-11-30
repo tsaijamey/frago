@@ -56,4 +56,5 @@ def test_windows_subprocess_kwargs():
         assert "startupinfo" in kwargs
 
         detach_kwargs = get_windows_subprocess_kwargs(detach=True)
-        assert detach_kwargs["creationflags"] == (0x08000000 | 0x00000008)
+        assert detach_kwargs["creationflags"] == (0x08000000 | 0x00000200)
+        assert not (detach_kwargs["creationflags"] & 0x00000008)  # CREATE_NO_WINDOW excludes DETACHED_PROCESS

@@ -152,6 +152,8 @@ class _Session:
     surface: str | None = None
     #: 模型或角色绑定已切换：若当前正忙，在本轮交卷回到 idle 时立即回收旧进程，让下一轮按新模型重起。
     reload_on_idle: bool = False
+    #: 额外注入子进程的环境变量（如 FRAGO_CONV_KEY / FRAGO_EMPLOYEE_ID / FRAGO_AGENT_ROLE / profile env）。
+    extra_env: dict[str, str] = field(default_factory=dict)
 
 
 _sessions: dict[str, _Session] = {}
@@ -193,9 +195,11 @@ def _session_for(
     unattended: bool = False,
     desktop_operator: bool = False,
     surface: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> _Session:
     """取这一场的常驻条目，没有就建一个（此时还没起进程）。"""
     clean_surface = surface.strip() if isinstance(surface, str) and surface.strip() else None
+    clean_env = {str(k): str(v) for k, v in (extra_env or {}).items() if v is not None}
     with _sessions_lock:
         got = _sessions.get(session_id)
         if got is None:
@@ -207,20 +211,23 @@ def _session_for(
                 unattended=unattended or desktop_operator,
                 desktop_operator=desktop_operator,
                 surface=clean_surface,
+                extra_env=clean_env,
             )
             _sessions[session_id] = got
         else:
             got.cwd = cwd
             if title:
                 got.title = title
-            if profile_id:
-                got.profile_id = profile_id
+            if profile_id is not None:
+                got.profile_id = profile_id or None
             if unattended or desktop_operator:
                 got.unattended = True
             if desktop_operator:
                 got.desktop_operator = True
             if clean_surface:
                 got.surface = clean_surface
+            if extra_env is not None:
+                got.extra_env = clean_env
         return got
 
 
@@ -493,6 +500,9 @@ def _spawn(sess: _Session) -> None:
             profile_id=sess.profile_id,
         )
     env = get_utf8_env()
+    if sess.extra_env:
+        env.update(sess.extra_env)
+    env["FRAGO_SESSION_ID"] = sess.session_id
     if sess.surface:
         env["FRAGO_SURFACE"] = sess.surface
     if sess.unattended:
@@ -991,7 +1001,7 @@ def _enqueue(sess: _Session, prompt: str) -> None:
             started_rec = onto_svc.start_turn(
                 sess.session_id,
                 agent_kernel_id="coreagent",
-                origin="web",
+                origin=sess.extra_env.get("FRAGO_SESSION_ORIGIN", "web"),
             )
             with sess.lock:
                 sess.onto_turn_seqs[enqueued_turn_seq] = int(started_rec.turn_seq)
@@ -1023,6 +1033,7 @@ def send(
     title: str | None = None,
     profile_id: str | None = None,
     surface: str | None = None,
+    extra_env: dict[str, str] | None = None,
     wait_s: float = WAIT_S,
 ) -> SessionActivation:
     """把这句话排给这一场，最多等 ``wait_s``，到点先回「在跑」。
@@ -1048,6 +1059,7 @@ def send(
         unattended=_is_director_prompt(prompt) or is_op,
         desktop_operator=is_op,
         surface=surface,
+        extra_env=extra_env,
     )
     _enqueue(sess, prompt)
     got = _wait_for_turn(sess, wait_s)
@@ -1081,6 +1093,7 @@ def send_queued(
     title: str | None = None,
     profile_id: str | None = None,
     surface: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> str:
     """同 :func:`send`，但一步都不等：排上就返回，投喂在后台做。
 
@@ -1103,6 +1116,7 @@ def send_queued(
         unattended=_is_director_prompt(prompt) or is_op,
         desktop_operator=is_op,
         surface=surface,
+        extra_env=extra_env,
     )
     _enqueue(sess, prompt)
     return sess.feeder.name if sess.feeder else f"coreagent-queue-{session_id[:16]}"
@@ -1203,6 +1217,26 @@ def stop(session_id: str, *, by: str = "页面上的人") -> dict[str, object]:
         _note_stopped(session_id, cwd, by, busy, queued)
     logger.info("coreagent 叫停（session=%s busy=%s pid=%s）", session_id, busy, getattr(proc, "pid", None))
     return {"running": proc is not None, "stopped": proc is not None, "busy": busy, "dropped": queued}
+
+
+def evict_session(session_id: str) -> bool:
+    """平滑驱逐指定 coreagent 常驻会话（供渠道改绑或空闲回收调用）。"""
+    with _sessions_lock:
+        sess = _sessions.pop(session_id, None)
+    if sess is None:
+        return False
+    with sess.lock:
+        proc = sess.proc
+        sess.proc = None
+        sess.state = "absent"
+        sess.closed = True
+        sess.in_flight = 0
+        if proc is not None:
+            _terminate(proc)
+        _drain_pending(sess)
+        _wake_feeder(sess)
+        sess.turn_done.set()
+    return True
 
 
 def recycle_for_model_change(reason: str = "model_switch") -> dict[str, int]:
