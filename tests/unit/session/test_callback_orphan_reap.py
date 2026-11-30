@@ -966,3 +966,451 @@ class TestCallbackWaitDispositionAndOrphanReap:
         assert after_eligible is not None
         assert after_eligible.wait_disposition == "eligible"
         assert after_eligible.first_eligible_at is not None
+
+    def test_ut08_delivering_queued_dead_watcher_intact_agy_caller_dual_scenarios(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """UT-08: delivering/queued + dead watcher_pid + 完好 agy caller 双场景（eligible 自愈投递 vs human_queue_pending 保活）。"""
+        t0 = datetime(2026, 11, 30, 9, 0, 0, tzinfo=UTC).timestamp()
+        agy_caller = "92d6e359-49c5-4b9b-9a5f-ac5b36fe1996"
+        agy_transcript = tmp_path / f"{agy_caller}.jsonl"
+        agy_transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+
+        monkeypatch.setattr(record_reader, "detect_family", lambda sid: "agy" if sid == agy_caller else "claude-code")
+        monkeypatch.setattr(record_reader, "locate_session_file", lambda sid: agy_transcript if sid == agy_caller else None)
+        monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: _ready_turn(sid=agy_caller))
+
+        sent_prompts: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            workbench_queue,
+            "_sender_override",
+            lambda sid, prompt, _cwd=None: sent_prompts.append((sid, prompt)) or True,
+        )
+
+        # 场景 A (eligible): .active-callback-callers.json 缺失，watcher_pid 已死，但 agy caller 完好
+        job_a = async_dispatch.AsyncDispatchJob(
+            job_id="disp-ut08-eligible",
+            kind="worker",
+            mode="new",
+            caller_session_id=agy_caller,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name=TARGET_SID,
+            employee_id=None,
+            agent="claude",
+            cwd=str(tmp_path),
+            prompt="work a",
+            task_summary="work a",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_997,
+            output="Scenario A result",
+            worker_finished_at=_iso(t0 - 120),
+            created_at=_iso(t0 - 2000),
+        )
+        p_a = async_dispatch.save_dispatch_job(job_a)
+        raw_a = json.loads(p_a.read_text(encoding="utf-8"))
+        raw_a["updated_at"] = _iso(t0 - 1800)
+        p_a.write_text(json.dumps(raw_a), encoding="utf-8")
+        # 确保 .active-callback-callers.json 缺失
+        active_index = async_dispatch.dispatch_store_dir() / ".active-callback-callers.json"
+        if active_index.exists():
+            active_index.unlink()
+
+        summary_a = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=t0,
+        )
+        assert summary_a["reaped_type_a"] == []
+        assert summary_a["reaped_type_b"] == []
+        assert agy_caller in async_dispatch.list_active_callback_callers()
+        cur_a = async_dispatch.load_dispatch_job("disp-ut08-eligible")
+        assert cur_a is not None
+        assert cur_a.status == "delivering"
+        assert cur_a.delivery_state == "queued"
+        assert cur_a.wait_disposition == "eligible"
+
+        delivered_sids = callback_inbox_dispatcher.patrol_callback_inboxes(debounce_ms=0)
+        assert delivered_sids == [agy_caller]
+        assert len(sent_prompts) == 1
+        assert "disp-ut08-eligible" in sent_prompts[0][1]
+        done_a = async_dispatch.load_dispatch_job("disp-ut08-eligible")
+        assert done_a is not None
+        assert done_a.status == "completed"
+        assert done_a.delivery_state == "delivered"
+        assert agy_caller not in async_dispatch.list_active_callback_callers()
+
+        # 场景 B (human_queue_pending): 真实人类 Next Task 存在，持续超 1800s 保持 Tier 1 阻断且绝不被 Type B 误回收
+        job_b = async_dispatch.AsyncDispatchJob(
+            job_id="disp-ut08-human-block",
+            kind="worker",
+            mode="new",
+            caller_session_id=agy_caller,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name=TARGET_SID,
+            employee_id=None,
+            agent="claude",
+            cwd=str(tmp_path),
+            prompt="work b",
+            task_summary="work b",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_996,
+            output="Scenario B result",
+            worker_finished_at=_iso(t0 - 120),
+            created_at=_iso(t0 - 2000),
+        )
+        async_dispatch.save_dispatch_job(job_b)
+        workbench_queue.enqueue(
+            agy_caller,
+            text="主人真实 Next Task",
+            prompt="主人真实 Next Task",
+            auto_schedule=False,
+        )
+
+        for step in (0, 1200, 2500):
+            s_b = async_dispatch.reconcile_callback_ledger_and_orphans(
+                trigger="periodic_reconcile",
+                now_ts=t0 + step,
+            )
+            assert s_b["reaped_type_a"] == []
+            assert s_b["reaped_type_b"] == []
+
+        cur_b = async_dispatch.load_dispatch_job("disp-ut08-human-block")
+        assert cur_b is not None
+        assert cur_b.status == "delivering"
+        assert cur_b.delivery_state == "queued"
+        assert cur_b.wait_disposition == "human_queue_pending"
+        assert cur_b.first_eligible_at is None
+        assert cur_b.reaped_at is None
+
+        # Tier 1 > Tier 3: 巡检不得越过人类 Next Task 抢跑投递
+        assert callback_inbox_dispatcher.patrol_callback_inboxes(debounce_ms=0) == []
+        assert len(sent_prompts) == 1
+
+    def test_ut09_same_job_id_legacy_queue_self_blocking_stripped_preserving_human_fifo(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """UT-09: 剥离 workbench-queue.json 中同 job_id 旧格式自阻塞回执项，严格保留真实人类 Next Task 与 FIFO 顺序。"""
+        t0 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=UTC).timestamp()
+        transcript = tmp_path / f"{CALLER_SID}.jsonl"
+        transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+        monkeypatch.setattr(record_reader, "locate_session_file", lambda sid: transcript if sid == CALLER_SID else None)
+        monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: _ready_turn())
+
+        sent_prompts: list[str] = []
+        monkeypatch.setattr(
+            workbench_queue,
+            "_sender_override",
+            lambda _sid, prompt, _cwd=None: sent_prompts.append(prompt) or True,
+        )
+
+        self_job = async_dispatch.AsyncDispatchJob(
+            job_id="disp-ut09-self",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name=TARGET_SID,
+            employee_id=None,
+            agent="claude",
+            cwd=str(tmp_path),
+            prompt="work",
+            task_summary="self job",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_995,
+            output="self job result",
+            worker_finished_at=_iso(t0 - 120),
+            created_at=_iso(t0 - 300),
+        )
+        async_dispatch.save_dispatch_job(self_job)
+        async_dispatch.register_active_callback_caller(CALLER_SID)
+
+        # 1) 混合队列：含无顶层 job_id 的旧格式同 job_id 回调项 + 2 条真实人类任务 + 1 条未由 CallbackInbox 接管的旧项
+        q_dir = workbench_queue.queue_dir(CALLER_SID)
+        q_dir.mkdir(parents=True, exist_ok=True)
+        q_file = q_dir / "workbench-queue.json"
+        legacy_self_prompt = '<frago-async-callback kind="worker" mode="new" job_id="disp-ut09-self">old</frago-async-callback>'
+        legacy_unmanaged_prompt = '<frago-async-callback kind="worker" mode="new" job_id="disp-ut09-unmanaged">other</frago-async-callback>'
+        q_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "items": [
+                        {
+                            "id": "q-legacy-self",
+                            "text": legacy_self_prompt,
+                            "prompt": legacy_self_prompt,
+                            "created_at": 1000,
+                        },
+                        {
+                            "id": "q-human-1",
+                            "text": "人类优先任务 1",
+                            "prompt": "人类优先任务 1",
+                            "created_at": 1001,
+                        },
+                        {
+                            "id": "q-unmanaged",
+                            "text": legacy_unmanaged_prompt,
+                            "prompt": legacy_unmanaged_prompt,
+                            "created_at": 1002,
+                        },
+                        {
+                            "id": "q-human-2",
+                            "text": "人类优先任务 2",
+                            "prompt": "人类优先任务 2",
+                            "created_at": 1003,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        # 阻塞原因仍为 human_queue_pending（Tier 1 优先），同时仅剥离 q-legacy-self，保留其余 3 条且 FIFO 顺序不变
+        assert callback_inbox_dispatcher.callback_inbox_blocked_reason(CALLER_SID) == "human_queue_pending"
+        remaining_ids = [it["id"] for it in workbench_queue.list_queue(CALLER_SID)]
+        assert remaining_ids == ["q-human-1", "q-unmanaged", "q-human-2"]
+
+        # 2) 重新注入队首同 job_id 自阻塞项 + 人类任务，验证 workbench_queue.try_auto_inject 先剥离自阻塞项并按 FIFO 注入 q-human-1
+        q_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "items": [
+                        {
+                            "id": "q-legacy-self-2",
+                            "text": legacy_self_prompt,
+                            "prompt": legacy_self_prompt,
+                            "created_at": 2000,
+                        },
+                        {
+                            "id": "q-human-only",
+                            "text": "人类 Next Task FIFO",
+                            "prompt": "人类 Next Task FIFO",
+                            "created_at": 2001,
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        inject_res = workbench_queue.try_auto_inject(CALLER_SID, records=_ready_turn(), sync=True)
+        assert inject_res["injected"] is True
+        assert inject_res["item"]["id"] == "q-human-only"
+        assert sent_prompts == ["人类 Next Task FIFO"]
+        assert workbench_queue.list_queue(CALLER_SID) == []
+
+        # 3) 当 workbench-queue.json 只剩同 job_id 旧格式自阻塞项时，彻底解开自阻塞并完成 CallbackInbox 投递
+        q_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "items": [
+                        {
+                            "id": "q-legacy-self-only",
+                            "text": legacy_self_prompt,
+                            "prompt": legacy_self_prompt,
+                            "created_at": 3000,
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        assert callback_inbox_dispatcher.callback_inbox_blocked_reason(CALLER_SID) is None
+        assert workbench_queue.list_queue(CALLER_SID) == []
+        disp, _alive, _gone = async_dispatch.compute_caller_wait_disposition(CALLER_SID)
+        assert disp == "eligible"
+
+        deliver_res = callback_inbox_dispatcher.try_deliver_callback_inbox(
+            CALLER_SID,
+            records=_ready_turn(),
+            debounce_ms=0,
+        )
+        assert deliver_res["delivered"] is True
+        assert deliver_res["delivered_job_ids"] == ["disp-ut09-self"]
+        final_self = async_dispatch.load_dispatch_job("disp-ut09-self")
+        assert final_self is not None
+        assert final_self.status == "completed"
+        assert final_self.delivery_state == "delivered"
+
+    def test_ut10_reconcile_non_terminal_priority_and_volatile_memory_snapshot_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """UT-10: max_jobs_per_pass=200 下 260 笔历史终态单绝不饿死非终态单；纯内存 (mtime_ns, size) 索引无磁盘旁路文件且外部改盘即失效。"""
+        t0 = datetime(2026, 11, 30, 12, 0, 0, tzinfo=UTC).timestamp()
+        transcript = tmp_path / f"{CALLER_SID}.jsonl"
+        transcript.write_text('{"type":"user"}\n', encoding="utf-8")
+        monkeypatch.setattr(record_reader, "locate_session_file", lambda sid: transcript if sid == CALLER_SID else None)
+        monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: _ready_turn())
+
+        # 1) 写入 260 笔字母序排在前面 (disp-000..disp-259) 的历史终态单
+        for i in range(260):
+            term_job = async_dispatch.AsyncDispatchJob(
+                job_id=f"disp-{i:03d}-term",
+                kind="worker",
+                mode="new",
+                caller_session_id=CALLER_SID,
+                caller_employee_id=None,
+                caller_cwd=str(tmp_path),
+                target_session_id=f"worker-term-{i:03d}",
+                target_name=f"worker-term-{i:03d}",
+                employee_id=None,
+                agent="claude",
+                cwd=str(tmp_path),
+                prompt="done",
+                task_summary="done",
+                status="completed",
+                delivery_state="delivered",
+                created_at=_iso(t0 - 10_000),
+            )
+            async_dispatch.save_dispatch_job(term_job)
+
+        # 2) 写入 2 笔字母序在 260 之后的非终态卡死单
+        stuck_deliv = async_dispatch.AsyncDispatchJob(
+            job_id="disp-zzz-stuck-deliv",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name=TARGET_SID,
+            employee_id=None,
+            agent="claude",
+            cwd=str(tmp_path),
+            prompt="work",
+            task_summary="stuck deliv",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_994,
+            created_at=_iso(t0 - 500),
+        )
+        async_dispatch.save_dispatch_job(stuck_deliv)
+
+        stuck_run = async_dispatch.AsyncDispatchJob(
+            job_id="disp-zzz-stuck-run",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id="worker-zzz-dead",
+            target_name="worker-zzz-dead",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="work",
+            task_summary="stuck run",
+            status="running",
+            delivery_state="queued",
+            watcher_pid=999_999_993,
+            created_at=_iso(t0 - 500),
+        )
+        p_run = async_dispatch.save_dispatch_job(stuck_run)
+        raw_run = json.loads(p_run.read_text(encoding="utf-8"))
+        raw_run["updated_at"] = _iso(t0 - 500)
+        p_run.write_text(json.dumps(raw_run), encoding="utf-8")
+
+        # 首次扫描刷新快照后，统计第二次 list_dispatch_jobs 的磁盘 JSON 解析次数（应为 0）
+        _ = async_dispatch.list_dispatch_jobs(active_only=False)
+        orig_load = async_dispatch.load_dispatch_job
+        disk_load_calls: list[str] = []
+
+        def _spy_load(job_id_or_path: str | Path) -> async_dispatch.AsyncDispatchJob | None:
+            disk_load_calls.append(str(job_id_or_path))
+            return orig_load(job_id_or_path)
+
+        monkeypatch.setattr(async_dispatch, "load_dispatch_job", _spy_load)
+
+        # 未变更文件命中纯内存 (mtime_ns, size, ino) 索引：0 次磁盘 JSON 解析
+        cached_list = async_dispatch.list_dispatch_jobs(active_only=False)
+        assert len(cached_list) == 262
+        assert disk_load_calls == []
+
+        # 执行 60s 巡检（max_jobs_per_pass=200）：终态单不占配额、不饿死 disp-zzz-* 非终态单
+        summary = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=t0,
+            max_jobs_per_pass=200,
+        )
+        assert "disp-zzz-stuck-run" in summary["reaped_type_a"]
+        assert "disp-zzz-stuck-deliv" in summary["updated_dispositions"]
+        assert CALLER_SID in async_dispatch.list_active_callback_callers()
+
+        # 验证 dispatch_store_dir 无任何新建磁盘旁路索引文件
+        store_files = {p.name for p in async_dispatch.dispatch_store_dir().iterdir()}
+        unexpected_files = [
+            name
+            for name in store_files
+            if not name.endswith(".json")
+            and not name.endswith(".lock")
+        ]
+        assert unexpected_files == []
+        assert not any("snapshot" in name or "dispatch-index" in name for name in store_files)
+
+        # 验证外部直接修改磁盘 JSON（未走 save_dispatch_job）使 (mtime_ns, size, ino) 失效并立即读出新值
+        disk_load_calls.clear()
+        p_deliv = async_dispatch.dispatch_store_dir() / "disp-zzz-stuck-deliv.json"
+        raw_deliv = json.loads(p_deliv.read_text(encoding="utf-8"))
+        raw_deliv["task_summary"] = "externally-edited-summary"
+        p_deliv.write_text(json.dumps(raw_deliv), encoding="utf-8")
+
+        refreshed = async_dispatch.list_dispatch_jobs(caller_session_id=CALLER_SID, active_only=True)
+        matched = [j for j in refreshed if j.job_id == "disp-zzz-stuck-deliv"]
+        assert len(matched) == 1
+        assert matched[0].task_summary == "externally-edited-summary"
+        assert len(disk_load_calls) == 1
+
+        # 3) 验证 max_jobs_per_pass=1 时，在活跃 caller 下的 delivering 单据优先于更早的 pending/running 单据被巡检覆盖
+        older_pending = async_dispatch.AsyncDispatchJob(
+            job_id="disp-aaa-older-pending",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id="worker-aaa-pending",
+            target_name="worker-aaa-pending",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="pending",
+            task_summary="older pending",
+            status="pending",
+            delivery_state="queued",
+            watcher_pid=999_999_992,
+            created_at=_iso(t0 - 5000),
+        )
+        p_pend = async_dispatch.save_dispatch_job(older_pending)
+        raw_pend = json.loads(p_pend.read_text(encoding="utf-8"))
+        raw_pend["updated_at"] = _iso(t0 - 5000)
+        p_pend.write_text(json.dumps(raw_pend), encoding="utf-8")
+
+        _ = async_dispatch.list_dispatch_jobs(active_only=False)
+        disk_load_calls.clear()
+        cap1_summary = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=t0 + 10,
+            max_jobs_per_pass=1,
+        )
+        assert cap1_summary["reaped_type_a"] == []
+        assert disk_load_calls == [str(p_deliv)]
+        still_pending = orig_load("disp-aaa-older-pending")
+        assert still_pending is not None
+        assert still_pending.status == "pending"
+
+

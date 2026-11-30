@@ -485,6 +485,11 @@ _DISPATCH_INDEX_MAX_BUCKETS = 16
 _DISPATCH_INDEX_LOCK = threading.RLock()
 
 
+def _scan_dispatch_snapshot(root: Path) -> list[tuple[Path, AsyncDispatchJob]]:
+    """兼容 top3 调用方的快照扫描适配，底层复用增量派发桶。"""
+    return [(root / f"{j.job_id}.json", _clone_dispatch_job(j)) for j in _refresh_dispatch_bucket(root)]
+
+
 def _parse_dispatch_ts(raw_ts: Any, fallback_mtime: float = 0.0) -> int:
     """将派发单的 ISO-8601 时间字符串或数值解析为 epoch 秒。"""
     if isinstance(raw_ts, int | float) and raw_ts > 0:
@@ -2382,8 +2387,11 @@ def deliver_callback_to_session(
             return True
         port = _lightweight_local_server_port()
         if port is not None:
-            outcome = _poke_server_queue_drain(port, caller_session_id)
+            outcome = _poke_server_callback_drain(port, caller_session_id)
             if isinstance(outcome, dict) and outcome.get("delivered"):
+                delivered_ids = outcome.get("delivered_job_ids") or []
+                if jid and jid in delivered_ids:
+                    return True
                 delivered_item = outcome.get("item")
                 if isinstance(delivered_item, dict) and (
                     (_item_id and delivered_item.get("id") == _item_id)
@@ -3509,9 +3517,15 @@ def reconcile_recoverable_callback_deliveries(
     }
     root = dispatch_store_dir()
     processed = 0
-    for job_path in sorted(root.glob("*.json")):
+    for job_path, pre_job in _scan_dispatch_snapshot(root):
         if processed >= max_jobs_per_pass:
             break
+        if (
+            pre_job.status == "superseded"
+            or not pre_job.caller_session_id
+            or pre_job.delivery_state == "delivered"
+        ):
+            continue
         try:
             with locked_file(job_path, timeout_s=1.0):
                 job = load_dispatch_job(job_path)
@@ -3758,6 +3772,130 @@ def _probe_caller_reachability(
     return False, False, True
 
 
+_LEGACY_CALLBACK_TAG_JOB_ID_RE = re.compile(
+    r'<frago-async-callback\b[^>]*\bjob_id=(?:"([^"]+)"|\'([^\']+)\')'
+)
+
+
+def _extract_callback_job_id_from_queue_item(item: Mapping[str, Any]) -> str | None:
+    """从 ``workbench-queue.json`` 条目提取结构化或旧格式 ``<frago-async-callback job_id="...">``。"""
+    raw_jid = item.get("job_id")
+    if isinstance(raw_jid, str) and raw_jid.strip():
+        return raw_jid.strip()
+    for field in ("prompt", "text"):
+        val = item.get(field)
+        if isinstance(val, str) and "<frago-async-callback" in val:
+            m = _LEGACY_CALLBACK_TAG_JOB_ID_RE.search(val)
+            if m:
+                jid = (m.group(1) or m.group(2) or "").strip()
+                if jid:
+                    return jid
+    return None
+
+
+def callback_inbox_owned_job_ids(caller_session_id: str) -> set[str]:
+    """返回发起方当前由 ``CallbackInbox`` 接管（``delivering`` 且 ``queued/delivering``）的 ``job_id`` 集合。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return set()
+    return {
+        j.job_id
+        for j in list_callback_inbox_jobs(sid, states=("queued", "delivering"))
+        if j.job_id
+    }
+
+
+def strip_callback_inbox_owned_queue_items(
+    caller_session_id: str,
+    *,
+    inbox_job_ids: set[str] | None = None,
+) -> list[str]:
+    """从 ``workbench-queue.json`` 剥离已由 ``CallbackInbox`` 接管的同 ``job_id`` 旧格式自阻塞回执项。
+
+    严格保留真实人类 ``Next Task``（无匹配 ``job_id``）及未接管队列项与原有 FIFO 顺序。
+    """
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return []
+    owned_ids = (
+        inbox_job_ids if inbox_job_ids is not None else callback_inbox_owned_job_ids(sid)
+    )
+    if not owned_ids:
+        return []
+
+    removed_ids: list[str] = []
+    try:
+        from frago.server.services import workbench_queue
+
+        raw_items = workbench_queue.list_raw_queue(sid)
+        for it in raw_items:
+            jid = _extract_callback_job_id_from_queue_item(it)
+            if jid and jid in owned_ids and it.get("id"):
+                removed_ids.append(str(it["id"]))
+        for item_id in removed_ids:
+            workbench_queue.remove_item(sid, item_id)
+        return removed_ids
+    except Exception:
+        pass
+
+    with contextlib.suppress(Exception):
+        directory = _lightweight_queue_dir(sid)
+        q_path = directory / "workbench-queue.json"
+        if not q_path.is_file():
+            return []
+        with _lightweight_flock(directory / "workbench-queue.lock"):
+            raw = json.loads(q_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+                return []
+            kept: list[Any] = []
+            for it in raw["items"]:
+                if isinstance(it, dict):
+                    jid = _extract_callback_job_id_from_queue_item(it)
+                    if jid and jid in owned_ids:
+                        removed_ids.append(str(it.get("id") or jid))
+                        continue
+                kept.append(it)
+            if removed_ids:
+                tmp = q_path.with_name(
+                    f"workbench-queue.json.tmp{os.getpid()}.{uuid.uuid4().hex[:6]}"
+                )
+                tmp.write_text(
+                    json.dumps(
+                        {"version": raw.get("version", 1), "items": kept},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, q_path)
+    return removed_ids
+
+
+def filter_human_next_task_items(
+    caller_session_id: str,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    strip_disk: bool = True,
+) -> list[dict[str, Any]]:
+    """过滤掉 ``workbench-queue.json`` 中同 ``job_id`` 的 ``CallbackInbox`` 自阻塞项，仅保留真实人类 Next Task。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return [dict(it) for it in items]
+    owned_ids = callback_inbox_owned_job_ids(sid)
+    if not owned_ids:
+        return [dict(it) for it in items]
+    if strip_disk:
+        with contextlib.suppress(Exception):
+            strip_callback_inbox_owned_queue_items(sid, inbox_job_ids=owned_ids)
+    filtered: list[dict[str, Any]] = []
+    for it in items:
+        jid = _extract_callback_job_id_from_queue_item(it)
+        if jid and jid in owned_ids:
+            continue
+        filtered.append(dict(it))
+    return filtered
+
+
 def compute_caller_wait_disposition(
     caller_session_id: str,
     *,
@@ -3813,7 +3951,12 @@ def compute_caller_wait_disposition(
         blocked_by_card = workbench_queue.has_interactive_card_in_tail_turns(
             recs, window=workbench_queue.TAIL_TURN_WINDOW
         )
-        has_human_next_task = len(workbench_queue.list_queue(caller_session_id)) > 0
+        human_items = filter_human_next_task_items(
+            caller_session_id,
+            workbench_queue.list_queue(caller_session_id),
+            strip_disk=True,
+        )
+        has_human_next_task = len(human_items) > 0
         directory = workbench_queue.queue_dir(caller_session_id)
         persisted_state = workbench_queue._read_queue_state(directory)
         is_busy = workbench_queue._is_cross_process_injecting(
@@ -3821,13 +3964,20 @@ def compute_caller_wait_disposition(
         ) or workbench_queue.is_session_busy(caller_session_id)
         not_stopped = bool(recs) and workbench_queue.detect_stop_turn_id(recs) is None
     except Exception:
-        # 轻量钩子上下文兜底：直接检查磁盘上的 Next Task 队列
+        # 轻量钩子上下文兜底：直接检查磁盘上的 Next Task 队列并剥离同 job_id 遗留自阻塞项
         with contextlib.suppress(Exception):
             q_path = _lightweight_queue_dir(caller_session_id) / "workbench-queue.json"
             if q_path.is_file():
                 raw = json.loads(q_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("items"):
-                    has_human_next_task = True
+                raw_items = raw.get("items") if isinstance(raw, dict) else None
+                if isinstance(raw_items, list) and raw_items:
+                    human_items = filter_human_next_task_items(
+                        caller_session_id,
+                        [it for it in raw_items if isinstance(it, dict)],
+                        strip_disk=True,
+                    )
+                    if human_items:
+                        has_human_next_task = True
 
     blocked_reason: str | None = None
     if blocked_by_card:
@@ -4143,24 +4293,42 @@ def reconcile_callback_ledger_and_orphans(
 
     root = dispatch_store_dir()
     caller_probe_cache: dict[str, tuple[str, bool, bool]] = {}
-    processed = 0
 
-    for job_path in sorted(root.glob("*.json")):
-        if processed >= max_jobs_per_pass:
-            break
+    snapshot_jobs = _scan_dispatch_snapshot(root)
+    non_terminal_candidates: list[tuple[Path, AsyncDispatchJob]] = []
+    for job_path, pre_job in snapshot_jobs:
+        pre_status = (pre_job.status or "").strip().lower()
+        pre_ds = (getattr(pre_job, "delivery_state", "queued") or "queued").strip().lower()
+        if pre_ds == "delivered" or pre_status in (
+            "completed",
+            "failed",
+            "superseded",
+            "cancelled",
+        ):
+            continue
+        non_terminal_candidates.append((job_path, pre_job))
+
+    def _reconcile_priority_key(entry: tuple[Path, AsyncDispatchJob]) -> tuple[int, str, str]:
+        _path, j = entry
+        st = (j.status or "").strip().lower()
+        cid = (j.caller_session_id or "").strip()
+        if st == "delivering":
+            tier = 0 if cid in active_callers else 1
+        elif st in ("pending", "running"):
+            tier = 2
+        else:
+            tier = 3
+        ts_key = j.updated_at or j.created_at or ""
+        return (tier, ts_key, j.job_id)
+
+    non_terminal_candidates.sort(key=_reconcile_priority_key)
+    if max_jobs_per_pass >= 0:
+        non_terminal_candidates = non_terminal_candidates[:max_jobs_per_pass]
+
+    for job_path, pre_job in non_terminal_candidates:
         try:
-            pre_job = load_dispatch_job(job_path)
-            if pre_job is None:
-                continue
             pre_status = (pre_job.status or "").strip().lower()
             pre_ds = (getattr(pre_job, "delivery_state", "queued") or "queued").strip().lower()
-            if pre_ds == "delivered" or pre_status in (
-                "completed",
-                "failed",
-                "superseded",
-                "cancelled",
-            ):
-                continue
 
             # 在锁外先做可能较慢的进程/会话探针，随后进锁二次读盘确认
             watcher_alive = False
@@ -4224,7 +4392,6 @@ def reconcile_callback_ledger_and_orphans(
                                 ):
                                     save_dispatch_job(job)
                                     summary["updated_dispositions"].append(job.job_id)
-                            processed += 1
                             continue
 
                         reap_orphan_dispatch_job(
@@ -4241,7 +4408,6 @@ def reconcile_callback_ledger_and_orphans(
                             grace_s=CALLBACK_ORPHAN_RUNNING_GRACE_S,
                         )
                         summary["reaped_type_a"].append(job.job_id)
-                        processed += 1
                     continue
 
                 if cur_status == "delivering" and cur_ds == "queued":
@@ -4293,7 +4459,6 @@ def reconcile_callback_ledger_and_orphans(
                                 grace_s=CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
                             )
                             summary["reaped_type_b"].append(job.job_id)
-                            processed += 1
         except ActionContractError as exc:
             logger.warning(
                 "Orphan/ledger reconciliation skipped %s due to ontology contract error: %s",

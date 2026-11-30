@@ -1774,6 +1774,16 @@ def try_auto_inject(
     inject_fd: int | None = None
     with _lock_for(session_id):
         raw_items = list_raw_queue(session_id)
+        if any(
+            it.get("job_id")
+            or (isinstance(it.get("prompt"), str) and "<frago-async-callback" in it["prompt"])
+            for it in raw_items
+        ):
+            with contextlib.suppress(Exception):
+                from frago.session.async_dispatch import strip_callback_inbox_owned_queue_items
+
+                if strip_callback_inbox_owned_queue_items(session_id):
+                    raw_items = list_raw_queue(session_id)
         if not raw_items:
             return {"injected": False, "reason": "empty", "item": None}
 
@@ -2135,6 +2145,16 @@ def patrol_active_queues(*, sync: bool = False) -> list[str]:
     for sid in candidates:
         try:
             raw_items = list_raw_queue(sid)
+            if any(
+                it.get("job_id")
+                or (isinstance(it.get("prompt"), str) and "<frago-async-callback" in it["prompt"])
+                for it in raw_items
+            ):
+                with contextlib.suppress(Exception):
+                    from frago.session.async_dispatch import strip_callback_inbox_owned_queue_items
+
+                    if strip_callback_inbox_owned_queue_items(sid):
+                        raw_items = list_raw_queue(sid)
             directory = queue_dir(sid)
             st = _read_queue_state(directory)
             inflight_id = st.get("inflight_item_id")
