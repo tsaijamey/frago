@@ -25,7 +25,12 @@ vi.mock('@/api/websocket', async (importOriginal) => {
   };
 });
 
-import { PAGE_SIZE, useWorkbenchRecords, type WorkbenchRecord } from '../useWorkbenchRecords';
+import {
+  clearWorkbenchRecordsCache,
+  PAGE_SIZE,
+  useWorkbenchRecords,
+  type WorkbenchRecord,
+} from '../useWorkbenchRecords';
 
 const SID = 'core_18dbe0cfd02cb8a00000865f0000';
 
@@ -73,6 +78,7 @@ async function opened() {
 describe('排队投进去的那一单', () => {
   beforeEach(() => {
     handlers.clear();
+    clearWorkbenchRecordsCache();
     vi.unstubAllGlobals();
   });
 

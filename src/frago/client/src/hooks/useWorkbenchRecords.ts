@@ -44,6 +44,59 @@ const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 /** 一页拉多少条。服务端上限 500，这里取默认的 200。 */
 export const PAGE_SIZE = 200;
 
+/** 前端会话记录 LRU 缓存上限（最多保留多少个会话的记录快照）。 */
+export const RECORDS_CACHE_MAX_SESSIONS = 16;
+
+export interface WorkbenchRecordsCacheEntry {
+  records: WorkbenchRecord[];
+  hasOlder: boolean;
+  updatedAt: number;
+}
+
+const recordsCache = new Map<string, WorkbenchRecordsCacheEntry>();
+
+function peekCachedRecords(sessionId: string): WorkbenchRecordsCacheEntry | undefined {
+  return recordsCache.get(sessionId);
+}
+
+function getCachedRecords(sessionId: string): WorkbenchRecordsCacheEntry | undefined {
+  const entry = recordsCache.get(sessionId);
+  if (!entry) return undefined;
+  recordsCache.delete(sessionId);
+  recordsCache.set(sessionId, entry);
+  return entry;
+}
+
+function setCachedRecords(
+  sessionId: string,
+  records: WorkbenchRecord[],
+  hasOlder: boolean
+): void {
+  if (recordsCache.has(sessionId)) {
+    recordsCache.delete(sessionId);
+  }
+  recordsCache.set(sessionId, {
+    records,
+    hasOlder,
+    updatedAt: Date.now(),
+  });
+  while (recordsCache.size > RECORDS_CACHE_MAX_SESSIONS) {
+    const oldestKey = recordsCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    recordsCache.delete(oldestKey);
+  }
+}
+
+/** 清空前端会话记录模块级 LRU 缓存（供测试隔离使用）。 */
+export function clearWorkbenchRecordsCache(): void {
+  recordsCache.clear();
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  return (err as { name?: unknown }).name === 'AbortError';
+}
+
 /**
  * 首屏自动向前补页的目标最小可见对话条数与最大自动补取页数。
  *
@@ -633,14 +686,15 @@ export function mergePushed(
 
 export async function fetchWorkbenchRecords(
   sessionId: string,
-  opts: { after?: number; limit?: number; tail?: boolean } = {}
+  opts: { after?: number; limit?: number; tail?: boolean; signal?: AbortSignal } = {}
 ): Promise<WorkbenchRecord[]> {
-  const { after = 0, limit = PAGE_SIZE, tail = false } = opts;
+  const { after = 0, limit = PAGE_SIZE, tail = false, signal } = opts;
   const query = tail
     ? `tail=true&limit=${limit}`
     : `after=${after}&limit=${limit}`;
   const res = await fetch(
-    `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/records?${query}`
+    `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/records?${query}`,
+    signal ? { signal } : undefined
   );
   if (!res.ok) {
     throw new Error(i18n.t('workbench.errors.recordsFetchFailed', { status: res.status }));
@@ -673,22 +727,29 @@ export function useWorkbenchRecords(
   opts: { live?: boolean } = {}
 ): WorkbenchRecordsState {
   const { live = false } = opts;
-  const [records, setRecords] = useState<WorkbenchRecord[]>([]);
-  const [recordsSessionId, setRecordsSessionId] = useState<string | null>(null);
+  const initialCache = sessionId ? peekCachedRecords(sessionId) : undefined;
+  const [prevSessionId, setPrevSessionId] = useState<string | null>(sessionId);
+  const [records, setRecords] = useState<WorkbenchRecord[]>(() => initialCache?.records ?? []);
+  const [recordsSessionId, setRecordsSessionId] = useState<string | null>(() =>
+    initialCache && initialCache.records.length ? sessionId : null
+  );
   const [loading, setLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [hasOlder, setHasOlder] = useState(false);
+  const [hasOlder, setHasOlder] = useState(() => initialCache?.hasOlder ?? false);
   const [error, setError] = useState<string | null>(null);
 
   // 同一方向的两次加载不许叠在一起：滚动与轮询触发得都很密，不闸住会重复插入。
   // 取新内容这道闸记的是**替哪一场在取**：上一场的慢请求还没回来时，新这一场照样要取，
   // 只记真假的话，换过去的那一取会被上一场挡回去，中栏一片空白。
   const inflightNewer = useRef<string | null>(null);
-  const inflightOlder = useRef(false);
+  const inflightOlder = useRef<string | null>(null);
   // 换会话时把旧请求的返回丢掉，否则慢的那个后到，会把新会话的流覆盖掉。
   const activeSession = useRef<string | null>(sessionId);
+  // 切会话或组件卸载时中止旧会话在飞请求，释放浏览器并发连接与服务端线程。
+  const abortControllerRef = useRef<AbortController | null>(null);
   // 记录流的实时镜像，给轮询与前插读——在 setState 的回调里反读 state 是绕路，不如直接照镜子。
-  const recordsRef = useRef<WorkbenchRecord[]>([]);
+  const recordsRef = useRef<WorkbenchRecord[]>(initialCache?.records ?? []);
+  const hasOlderRef = useRef<boolean>(initialCache?.hasOlder ?? false);
   // 还活不活：最后一次真的取到新条目、或刚刚重拉过的时刻。轮询据此自己熄火。
   const hotUntil = useRef(0);
   // live 是外部给的（这一场还活不活，见 `useWorkbenchSessions.isSessionAlive`），hotUntil
@@ -709,51 +770,150 @@ export function useWorkbenchRecords(
   const [deliveredAt, setDeliveredAt] = useState<number | null>(null);
   const [trails, setTrails] = useState<SendTrail[]>([]);
   // 哪一场的首取已经落定。与当前这一场对不上，就还在装载。
-  const [settledFor, setSettledFor] = useState<string | null>(null);
+  const [settledFor, setSettledFor] = useState<string | null>(() =>
+    initialCache ? sessionId : null
+  );
 
-  const loadTail = useCallback(async (sid: string) => {
-    if (inflightNewer.current === sid) return;
-    inflightNewer.current = sid;
-    setLoading(true);
+  // 切换 sessionId 时在当帧同步对齐缓存（或清空），避免渲染出一帧旧会话内容或 loading 闪烁。
+  if (sessionId !== prevSessionId) {
+    setPrevSessionId(sessionId);
+    const cached = sessionId ? peekCachedRecords(sessionId) : undefined;
+    if (cached) {
+      setRecords(cached.records);
+      setRecordsSessionId(cached.records.length ? sessionId : null);
+      setHasOlder(cached.hasOlder);
+      setLoading(false);
+      setLoadingOlder(false);
+      setSettledFor(sessionId);
+    } else {
+      setRecords([]);
+      setRecordsSessionId(null);
+      setHasOlder(false);
+      setLoading(false);
+      setLoadingOlder(false);
+    }
     setError(null);
+    setAwaitingSince(null);
+    setDeliveredAt(null);
+    setOutbound([]);
+    setTrails([]);
+  }
+
+  const backfillOlderPages = useCallback(async (sid: string, signal?: AbortSignal) => {
+    if (inflightOlder.current === sid) return;
+    inflightOlder.current = sid;
+    if (activeSession.current === sid) setLoadingOlder(true);
     try {
-      let combined = await fetchWorkbenchRecords(sid, { tail: true, limit: PAGE_SIZE });
-      if (activeSession.current !== sid) return;
       let backfillPages = 0;
-      while (
-        combined.length > 0 &&
-        combined[0].seq > 0 &&
-        countTalkRecords(combined) < MIN_TALK_RECORDS &&
-        backfillPages < MAX_BACKFILL_PAGES
-      ) {
-        const firstSeq = combined[0].seq;
+      while (backfillPages < MAX_BACKFILL_PAGES) {
+        if (activeSession.current !== sid || signal?.aborted) return;
+        const current = recordsRef.current;
+        if (
+          !current.length ||
+          current[0].seq <= 0 ||
+          countTalkRecords(current) >= MIN_TALK_RECORDS
+        ) {
+          break;
+        }
+        const firstSeq = current[0].seq;
         const start = Math.max(0, firstSeq - PAGE_SIZE);
         const count = firstSeq - start;
         if (count <= 0) break;
-        const olderBatch = await fetchWorkbenchRecords(sid, { after: start, limit: count });
-        if (activeSession.current !== sid) return;
-        const older = olderBatch.filter((r) => r.seq < firstSeq);
-        if (!older.length) break;
-        combined = [...older, ...combined];
+
+        const olderBatch = await fetchWorkbenchRecords(sid, {
+          after: start,
+          limit: count,
+          signal,
+        });
+        if (activeSession.current !== sid || signal?.aborted) return;
+
+        const latest = recordsRef.current;
+        const ceiling = latest.length ? latest[0].seq : Number.POSITIVE_INFINITY;
+        const older = olderBatch.filter((r) => r.seq < ceiling);
+        if (!older.length) {
+          hasOlderRef.current = false;
+          setHasOlder(false);
+          setCachedRecords(sid, latest, false);
+          break;
+        }
+
+        const nextSnapshot = [...older, ...latest];
+        const nextHasOlder = nextSnapshot[0].seq > 0;
+        recordsRef.current = nextSnapshot;
+        hasOlderRef.current = nextHasOlder;
+        setCachedRecords(sid, nextSnapshot, nextHasOlder);
+        setRecords((prev) => {
+          const prevCeiling = prev.length ? prev[0].seq : Number.POSITIVE_INFINITY;
+          const prevOlder = olderBatch.filter((r) => r.seq < prevCeiling);
+          if (!prevOlder.length) return prev;
+          const merged = [...prevOlder, ...prev];
+          recordsRef.current = merged;
+          setCachedRecords(sid, merged, nextHasOlder);
+          return merged;
+        });
+        setHasOlder(nextHasOlder);
         backfillPages += 1;
       }
-      recordsRef.current = combined;
-      setRecords(combined);
-      setRecordsSessionId(combined.length ? sid : null);
-      setHasOlder(combined.length > 0 && combined[0].seq > 0);
-      if (!combined.length) hotUntil.current = Math.max(hotUntil.current, Date.now() + EMPTY_WAIT_MS);
     } catch (e) {
-      if (activeSession.current !== sid) return;
-      setError(e instanceof Error ? e.message : String(e));
-      setHasOlder(false);
+      if (isAbortError(e) || signal?.aborted || activeSession.current !== sid) return;
     } finally {
-      if (inflightNewer.current === sid) inflightNewer.current = null;
-      if (activeSession.current === sid) {
-        setLoading(false);
-        setSettledFor(sid);
-      }
+      if (inflightOlder.current === sid) inflightOlder.current = null;
+      if (activeSession.current === sid) setLoadingOlder(false);
     }
   }, []);
+
+  const loadTail = useCallback(
+    async (sid: string, options: { silent?: boolean; signal?: AbortSignal } = {}) => {
+      if (inflightNewer.current === sid) return;
+      const { silent = false, signal = abortControllerRef.current?.signal } = options;
+      inflightNewer.current = sid;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      let shouldBackfill = false;
+      try {
+        const firstBatch = await fetchWorkbenchRecords(sid, {
+          tail: true,
+          limit: PAGE_SIZE,
+          signal,
+        });
+        if (activeSession.current !== sid || signal?.aborted) return;
+        const nextHasOlder = firstBatch.length > 0 && firstBatch[0].seq > 0;
+        recordsRef.current = firstBatch;
+        hasOlderRef.current = nextHasOlder;
+        setRecords(firstBatch);
+        setRecordsSessionId(firstBatch.length ? sid : null);
+        setHasOlder(nextHasOlder);
+        setCachedRecords(sid, firstBatch, nextHasOlder);
+        if (!firstBatch.length) {
+          hotUntil.current = Math.max(hotUntil.current, Date.now() + EMPTY_WAIT_MS);
+        }
+        shouldBackfill =
+          firstBatch.length > 0 &&
+          nextHasOlder &&
+          countTalkRecords(firstBatch) < MIN_TALK_RECORDS;
+      } catch (e) {
+        if (isAbortError(e) || signal?.aborted || activeSession.current !== sid) return;
+        if (!silent) {
+          setError(e instanceof Error ? e.message : String(e));
+          setHasOlder(false);
+          hasOlderRef.current = false;
+        }
+      } finally {
+        if (inflightNewer.current === sid) inflightNewer.current = null;
+        if (activeSession.current === sid && !signal?.aborted) {
+          setLoading(false);
+          setSettledFor(sid);
+        }
+      }
+
+      if (shouldBackfill && activeSession.current === sid && !signal?.aborted) {
+        void backfillOlderPages(sid, signal);
+      }
+    },
+    [backfillOlderPages]
+  );
 
   /**
    * 手上一条记录都没有时，改成重取尾部。
@@ -771,14 +931,18 @@ export function useWorkbenchRecords(
    */
   const pickUpTail = useCallback(async (sid: string): Promise<number> => {
     if (inflightNewer.current === sid) return 0;
+    const signal = abortControllerRef.current?.signal;
     inflightNewer.current = sid;
     try {
-      const batch = await fetchWorkbenchRecords(sid, { tail: true, limit: PAGE_SIZE });
-      if (activeSession.current !== sid || !batch.length) return 0;
+      const batch = await fetchWorkbenchRecords(sid, { tail: true, limit: PAGE_SIZE, signal });
+      if (activeSession.current !== sid || signal?.aborted || !batch.length) return 0;
+      const nextHasOlder = batch[0].seq > 0;
       recordsRef.current = batch;
+      hasOlderRef.current = nextHasOlder;
       setRecords(batch);
       setRecordsSessionId(sid);
-      setHasOlder(batch[0].seq > 0);
+      setHasOlder(nextHasOlder);
+      setCachedRecords(sid, batch, nextHasOlder);
       hotUntil.current = Date.now() + HOT_WINDOW_MS;
       return batch.length;
     } catch {
@@ -806,12 +970,17 @@ export function useWorkbenchRecords(
     const last = recordsRef.current[recordsRef.current.length - 1];
     if (!last) return pickUpTail(sid);
 
+    const signal = abortControllerRef.current?.signal;
     let renumbered = false;
     let taken = 0;
     inflightNewer.current = sid;
     try {
-      const batch = await fetchWorkbenchRecords(sid, { after: last.seq, limit: PAGE_SIZE });
-      if (activeSession.current !== sid) return 0;
+      const batch = await fetchWorkbenchRecords(sid, {
+        after: last.seq,
+        limit: PAGE_SIZE,
+        signal,
+      });
+      if (activeSession.current !== sid || signal?.aborted) return 0;
       if (!batch.length || batch[0].id !== last.id) {
         renumbered = true;
       } else {
@@ -820,6 +989,7 @@ export function useWorkbenchRecords(
           const next = mergePushed(prev, batch);
           if (next === prev) return prev;
           recordsRef.current = next;
+          setCachedRecords(sid, next, hasOlderRef.current);
           return next;
         });
         taken = batch.length - 1;
@@ -1031,23 +1201,80 @@ export function useWorkbenchRecords(
   }, [records, awaitingSince]);
 
   useEffect(() => {
+    abortControllerRef.current?.abort();
+    const controller = sessionId ? new AbortController() : null;
+    abortControllerRef.current = controller;
+
     activeSession.current = sessionId;
-    recordsRef.current = [];
-    setRecords([]);
-    setRecordsSessionId(null);
-    setHasOlder(false);
-    setError(null);
-    setAwaitingSince(null);
-    setDeliveredAt(null);
-    setOutbound([]);
-    setTrails([]);
     fastUntil.current = 0;
     // 上一场的动静不带过来：不清的话，刚跟 A 说过话再切去一场不开在 tmux 里的 B，B 会被
     // 当成活的接着轮询十五分钟。
     hotUntil.current = 0;
-    if (!sessionId) return;
-    void loadTail(sessionId);
-  }, [sessionId, loadTail]);
+    queuedIds.current.clear();
+
+    if (!sessionId) {
+      recordsRef.current = [];
+      hasOlderRef.current = false;
+      setRecords([]);
+      setRecordsSessionId(null);
+      setHasOlder(false);
+      setLoading(false);
+      setLoadingOlder(false);
+      setError(null);
+      setAwaitingSince(null);
+      setDeliveredAt(null);
+      setOutbound([]);
+      setTrails([]);
+      return () => {
+        controller?.abort();
+        if (abortControllerRef.current === controller) {
+          abortControllerRef.current = null;
+        }
+      };
+    }
+
+    const cached = getCachedRecords(sessionId);
+    if (cached) {
+      recordsRef.current = cached.records;
+      hasOlderRef.current = cached.hasOlder;
+      setRecords(cached.records);
+      setRecordsSessionId(cached.records.length ? sessionId : null);
+      setHasOlder(cached.hasOlder);
+      setLoading(false);
+      setLoadingOlder(false);
+      setSettledFor(sessionId);
+      setError(null);
+      setAwaitingSince(null);
+      setDeliveredAt(null);
+      setOutbound([]);
+      setTrails([]);
+      if (cached.records.length > 0) {
+        void appendNewer(sessionId);
+      } else {
+        void loadTail(sessionId, { silent: true, signal: controller?.signal });
+      }
+    } else {
+      recordsRef.current = [];
+      hasOlderRef.current = false;
+      setRecords([]);
+      setRecordsSessionId(null);
+      setHasOlder(false);
+      setLoadingOlder(false);
+      setError(null);
+      setAwaitingSince(null);
+      setDeliveredAt(null);
+      setOutbound([]);
+      setTrails([]);
+      void loadTail(sessionId, { signal: controller?.signal });
+    }
+
+    return () => {
+      controller?.abort();
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+    };
+  }, [sessionId, loadTail, appendNewer]);
 
   /**
    * 会话开始在跑、手上却一条记录都没有：当场补取一次，不必等下一趟轮询。
@@ -1063,8 +1290,9 @@ export function useWorkbenchRecords(
   }, [sessionId, live, pickUpTail]);
 
   const loadOlder = useCallback(async () => {
-    if (!sessionId || !hasOlder || loadingOlder || inflightOlder.current) return;
-    inflightOlder.current = true;
+    if (!sessionId || !hasOlder || loadingOlder || inflightOlder.current === sessionId) return;
+    const signal = abortControllerRef.current?.signal;
+    inflightOlder.current = sessionId;
     setLoadingOlder(true);
     try {
       const first = recordsRef.current[0];
@@ -1072,24 +1300,29 @@ export function useWorkbenchRecords(
       const start = Math.max(0, first.seq - PAGE_SIZE);
       const count = first.seq - start;
       if (count <= 0) {
+        hasOlderRef.current = false;
         setHasOlder(false);
+        setCachedRecords(sessionId, recordsRef.current, false);
         return;
       }
-      const batch = await fetchWorkbenchRecords(sessionId, { after: start, limit: count });
-      if (activeSession.current !== sessionId) return;
+      const batch = await fetchWorkbenchRecords(sessionId, { after: start, limit: count, signal });
+      if (activeSession.current !== sessionId || signal?.aborted) return;
+      const nextHasOlder = start > 0;
+      hasOlderRef.current = nextHasOlder;
       setRecords((prev) => {
         const ceiling = prev.length ? prev[0].seq : Number.POSITIVE_INFINITY;
         const older = batch.filter((r) => r.seq < ceiling);
         const next = older.length ? [...older, ...prev] : prev;
         recordsRef.current = next;
+        setCachedRecords(sessionId, next, nextHasOlder);
         return next;
       });
-      setHasOlder(start > 0);
+      setHasOlder(nextHasOlder);
     } catch (e) {
-      if (activeSession.current !== sessionId) return;
+      if (isAbortError(e) || signal?.aborted || activeSession.current !== sessionId) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      inflightOlder.current = false;
+      if (inflightOlder.current === sessionId) inflightOlder.current = null;
       if (activeSession.current === sessionId) setLoadingOlder(false);
     }
   }, [sessionId, hasOlder, loadingOlder]);
@@ -1149,6 +1382,7 @@ export function useWorkbenchRecords(
         const next = mergePushed(prev, batch);
         if (next === prev) return prev;
         recordsRef.current = next;
+        setCachedRecords(sidRef.current, next, hasOlderRef.current);
         return next;
       });
       setRecordsSessionId(sidRef.current);

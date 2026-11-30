@@ -28,7 +28,12 @@ vi.mock('@/api/websocket', async (importOriginal) => {
   };
 });
 
-import { PAGE_SIZE, useWorkbenchRecords, type WorkbenchRecord } from '../useWorkbenchRecords';
+import {
+  clearWorkbenchRecordsCache,
+  PAGE_SIZE,
+  useWorkbenchRecords,
+  type WorkbenchRecord,
+} from '../useWorkbenchRecords';
 
 const SID = '00a02979-7eb4-5c70-94ae-867c8281e3f6';
 
@@ -67,6 +72,7 @@ function push(records: WorkbenchRecord[], sessionId = SID) {
 describe('中栏收实时推送', () => {
   beforeEach(() => {
     handlers.clear();
+    clearWorkbenchRecordsCache();
     vi.unstubAllGlobals();
   });
 
