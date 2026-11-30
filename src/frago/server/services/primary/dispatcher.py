@@ -99,18 +99,53 @@ async def conv_worker_loop(svc: Any, tid: str | None) -> None:
 
 
 def is_truly_idle(svc: Any, session_key: str) -> bool:
-    """该 key 的常驻会话当前是否真空闲（四信号缺一不可）。无活会话视为空闲。"""
+    """该 key 的常驻会话当前是否真空闲（按实际绑定内核驱动探测）。无活会话视为空闲。"""
     runner = svc._pa_tmux_runner
     if runner is None:
         return True
+
+    meta = getattr(svc, "_conv_session_meta", {}).get(session_key)
+    if meta is None and hasattr(runner, "session_meta"):
+        meta = runner.session_meta(session_key)
+
+    if (meta or {}).get("agent_kernel") == "coreagent":
+        from frago.server.services import coreagent_runner
+        from frago.server.services.routing.channel_route_resolver import (
+            core_session_id_for_conv,
+        )
+
+        core_sid = (meta or {}).get("core_sid") or core_session_id_for_conv(session_key)
+        return not coreagent_runner.busy(core_sid)
+
     session = runner.session(session_key)
     if session is None:
         return True
-    from frago.agent_driver.drivers.claude import is_truly_idle as _is_idle
 
-    return _is_idle(
-        session, silence_s=float(svc._watch_config["idle_silence_seconds"])
+    driver_type = (
+        getattr(getattr(session, "driver", None), "agent_type", None)
+        or (meta or {}).get("agent_kernel")
+        or "claude"
     )
+    if driver_type == "claude":
+        from frago.agent_driver.drivers.claude import is_truly_idle as _is_idle
+
+        return _is_idle(
+            session, silence_s=float(svc._watch_config["idle_silence_seconds"])
+        )
+
+    if hasattr(session, "is_alive") and not session.is_alive():
+        return True
+
+    from frago.server.services.routing.channel_route_resolver import (
+        session_id_for_conv_kernel,
+    )
+    from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+    native_sid = session_id_for_conv_kernel(session_key, driver_type)
+    adapter = get_kernel_session_adapter(driver_type)
+    pane_text = session.capture_pane() if hasattr(session, "capture_pane") else None
+    verdict = adapter.probe_harness_idle(native_sid, pane_text=pane_text)
+    return bool(verdict.is_terminal_idle)
 
 
 async def wait_until_truly_idle(svc: Any, session_key: str) -> None:
@@ -119,7 +154,13 @@ async def wait_until_truly_idle(svc: Any, session_key: str) -> None:
     给足够大的上限 + 超时日志，别死等一个永远不空闲的会话。无活会话立即返回。
     """
     runner = svc._pa_tmux_runner
-    if runner is None or runner.session(session_key) is None:
+    if runner is None:
+        return
+    meta = getattr(svc, "_conv_session_meta", {}).get(session_key)
+    if meta is None and hasattr(runner, "session_meta"):
+        meta = runner.session_meta(session_key)
+    is_coreagent = (meta or {}).get("agent_kernel") == "coreagent"
+    if not is_coreagent and runner.session(session_key) is None:
         return
     max_wait = float(svc._watch_config["feeding_gate_max_seconds"])
     poll = float(svc._watch_config["idle_poll_seconds"])
@@ -173,7 +214,6 @@ async def dispatch_group_tmux(
     bootstrap, _ = svc._build_bootstrap_prompt(
         thread_id=tid, create_reason="message_dispatch"
     )
-    full_bootstrap = system_prompt + "\n\n" + bootstrap
     session_key = tid or fallback_key
 
     # 真实 conv_key（非 None / 非 __fallback__）这条路径：把它提到 warm_convs 最前、
@@ -182,10 +222,71 @@ async def dispatch_group_tmux(
         svc._record_warm_conv(tid)
 
     runner = svc._get_pa_tmux_runner()
+
+    from frago.server.services.pa_tmux_runner import _accepts_kwarg
+    from frago.server.services.routing.channel_route_resolver import (
+        core_session_id_for_conv,
+        get_channel_route_resolver,
+    )
+
+    route_info = svc._route_for_group(group)
+    channel = str(route_info.get("channel") or "")
+    reply_ctx = route_info.get("reply_context") or {}
+    resolved = get_channel_route_resolver().resolve(
+        channel, tid or "", reply_ctx if isinstance(reply_ctx, dict) else {}
+    )
+
+    session_meta_map = getattr(svc, "_conv_session_meta", None)
+    if isinstance(session_meta_map, dict):
+        prev_meta = session_meta_map.get(session_key)
+        if prev_meta is not None and prev_meta.get("fingerprint") != resolved.fingerprint:
+            logger.info(
+                "Binding fingerprint changed for conv=%s (%s -> %s); evicting old session",
+                session_key,
+                prev_meta.get("fingerprint"),
+                resolved.fingerprint,
+            )
+            await svc._wait_until_truly_idle(session_key)
+            if hasattr(runner, "evict"):
+                await asyncio.to_thread(runner.evict, session_key)
+            if tid:
+                svc._last_delivered_marker.pop(tid, None)
+                svc._watch_mtime.pop(tid, None)
+                svc._total_turns.pop(tid, None)
+                svc._accumulated_tokens.pop(tid, None)
+        meta_entry: dict[str, Any] = {
+            "agent_kernel": resolved.agent_kernel,
+            "cwd": resolved.cwd,
+            "employee_id": resolved.employee_id,
+            "profile_id": resolved.profile_id,
+            "fingerprint": resolved.fingerprint,
+            "skills": list(resolved.skills),
+        }
+        if resolved.agent_kernel == "coreagent":
+            meta_entry["core_sid"] = core_session_id_for_conv(session_key)
+        session_meta_map[session_key] = meta_entry
+
+    parts = [system_prompt]
+    if resolved.business_context_block:
+        parts.append(resolved.business_context_block)
+    parts.append(bootstrap)
+    full_bootstrap = "\n\n".join(parts)
+    if resolved.skills:
+        try:
+            from frago.skills.skill_prompt import embed_skills, load_skills
+
+            loaded_skills = load_skills(resolved.skills)
+            if loaded_skills:
+                full_bootstrap = embed_skills(
+                    full_bootstrap, loaded_skills, user_text=bootstrap
+                )
+        except Exception:
+            logger.debug("Dispatch embed_skills failed for conv=%s", session_key, exc_info=True)
+
     input_len = len(merged)
     logger.info(
-        "Queue consumer [tmux]: sending %d merged messages to PA (thread=%s, %d chars)",
-        len(group), tid, len(merged),
+        "Queue consumer [tmux]: sending %d merged messages to PA (thread=%s, kernel=%s, employee=%s, %d chars)",
+        len(group), tid, resolved.agent_kernel, resolved.employee_id or "-", len(merged),
     )
 
     from frago.agent_driver.tmux_session import TmuxStartupError
@@ -201,10 +302,24 @@ async def dispatch_group_tmux(
         if tid:
             svc._bootstrapping_convs.discard(tid)
 
+    run_kwargs: dict[str, Any] = {
+        "bootstrap": full_bootstrap,
+        "on_ready": _on_ready,
+    }
+    if _accepts_kwarg(runner.run, "agent_type"):
+        run_kwargs.update(
+            agent_type=resolved.agent_kernel,
+            cwd=resolved.cwd,
+            env=resolved.env,
+            model=resolved.model,
+            profile_id=resolved.kernel_profile_id or resolved.profile_id,
+            employee_id=resolved.employee_id,
+            binding_fingerprint=resolved.fingerprint,
+        )
+
     try:
         result = await asyncio.to_thread(
-            runner.run, session_key, merged,
-            bootstrap=full_bootstrap, on_ready=_on_ready,
+            runner.run, session_key, merged, **run_kwargs,
         )
     except TmuxStartupError:
         logger.exception(

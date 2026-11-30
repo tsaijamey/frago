@@ -1799,6 +1799,67 @@ def _intent_from_prompt(prompt: str) -> str:
     return ""
 
 
+def _is_synthetic_empty_native_shell(
+    session_dir: Path | None,
+    raw_meta: dict[str, Any] | None = None,
+) -> bool:
+    """识别原生转录驱动被外层误写出的空白 tmux:// 外壳（step_count <= 1 且无任何助手回复）。"""
+    if session_dir is None or not session_dir.is_dir():
+        return False
+    agent_name = session_dir.parent.name.strip().lower()
+    if not agent_name:
+        return False
+    from frago.agent_driver.driver import has_native_transcript
+
+    if not has_native_transcript(agent_name):
+        return False
+
+    meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    if not meta:
+        meta_path = session_dir / "metadata.json"
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except (json.JSONDecodeError, OSError):
+                meta = {}
+    source_file = str(meta.get("source_file", "") or "").strip()
+    if not source_file.startswith("tmux://"):
+        return False
+    try:
+        meta_steps = int(meta.get("step_count", 0) or 0)
+    except (TypeError, ValueError):
+        meta_steps = 0
+    if meta_steps > 1:
+        return False
+
+    actual_steps = 0
+    for fname in ("steps.jsonl", "raw.jsonl"):
+        fpath = session_dir / fname
+        if not fpath.is_file():
+            continue
+        try:
+            with fpath.open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    if fname == "steps.jsonl":
+                        actual_steps += 1
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    role, text, _ = _extract_record_role_and_text(rec)
+                    if role == "assistant" and str(text or "").strip():
+                        return False
+        except OSError:
+            continue
+    return actual_steps <= 1
+
+
 def resolve_employee_recent_sessions(
     record: EmployeePostRecord,
     ledger: EmployeeLedger | None = None,
@@ -1821,6 +1882,9 @@ def resolve_employee_recent_sessions(
             sid = str(item.get("session_id") or "").strip()
             if not sid:
                 continue
+            item_dir = _locate_session_dir_by_id(sessions_root, sid) if sessions_root.is_dir() else None
+            if _is_synthetic_empty_native_shell(item_dir):
+                continue
             by_id[sid] = dict(item)
 
     # 本岗自己的 active_session_ids 按逆序（最近启动的排最前）实时读取最新结论
@@ -1828,8 +1892,10 @@ def resolve_employee_recent_sessions(
         clean_sid = str(sid or "").strip()
         if not clean_sid or clean_sid in ordered_ids:
             continue
-        ordered_ids.append(clean_sid)
         session_dir = _locate_session_dir_by_id(sessions_root, clean_sid)
+        if _is_synthetic_empty_native_shell(session_dir):
+            continue
+        ordered_ids.append(clean_sid)
         if session_dir is not None:
             inspected = _inspect_session_dir(session_dir, clean_sid)
             inspected["bound_to_post"] = True
@@ -2250,6 +2316,8 @@ def _scan_sessions(
                 continue
             if not isinstance(raw, dict):
                 continue
+            if _is_synthetic_empty_native_shell(metadata_path.parent, raw):
+                continue
             session_id = str(raw.get("session_id", "") or "").strip()
             if not session_id or session_id in bloodline_ids:
                 continue
@@ -2286,10 +2354,29 @@ def _scan_sessions(
             continue
         seen_in_batch.add(sid)
 
-        session_dir = _locate_session_dir_by_id(sessions_root, sid) if sessions_root.is_dir() else None
+        scan_session_dir = _locate_session_dir_by_id(sessions_root, sid) if sessions_root.is_dir() else None
+        if _is_synthetic_empty_native_shell(scan_session_dir):
+            if sid in record.active_session_ids:
+                terminal_to_prune.add(sid)
+            onto_rec = onto_map.get(sid)
+            if onto_rec is not None and str(getattr(onto_rec, "lifecycle_state", "") or "").lower() in {
+                "running",
+                "queued",
+                "awaiting_input",
+            }:
+                with contextlib.suppress(Exception):
+                    onto_svc.reconcile_session_lifecycle(
+                        sid,
+                        agent_kernel_id=onto_rec.agent_kernel,
+                        is_alive=False,
+                        observed_error="synthetic_empty_native_shell",
+                        persist=True,
+                    )
+            seen_in_batch.discard(sid)
+            continue
         lifecycle_state = _resolve_bloodline_lifecycle(
             sid,
-            session_dir=session_dir,
+            session_dir=scan_session_dir,
             onto_svc=onto_svc,
             onto_map=onto_map,
             live_tmux_ids=live_tmux_ids,
@@ -2299,8 +2386,8 @@ def _scan_sessions(
         if lifecycle_state in {"completed", "error", "cancelled"} and sid in record.active_session_ids:
             terminal_to_prune.add(sid)
 
-        if session_dir is not None:
-            info = _inspect_session_dir(session_dir, sid)
+        if scan_session_dir is not None:
+            info = _inspect_session_dir(scan_session_dir, sid)
             stamp = str(info.get("last_activity") or info.get("started_at") or "")
             if stamp and stamp > watermark:
                 watermark = stamp
@@ -2309,7 +2396,7 @@ def _scan_sessions(
             last_activity = info["last_activity"]
             first_prompt_summary = info["first_prompt_summary"]
             latest_conclusion = info["latest_conclusion"]
-            artifacts = [str(session_dir)]
+            artifacts = [str(scan_session_dir)]
         elif cards_by_sid is not None and sid in cards_by_sid:
             card = cards_by_sid[sid]
             title = str(getattr(card, "title", "") or f"本岗会话 {sid[:8]}")

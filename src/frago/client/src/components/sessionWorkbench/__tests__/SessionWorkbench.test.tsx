@@ -2760,7 +2760,7 @@ describe('RecordStream 自动跟随的滑法', () => {
     ]);
   });
 
-  it('挂着右侧缩略滚动条时滚动容器保留 pr-10 右侧安全间距，避免用户消息卡片外圆角与滚动条区域重叠', () => {
+  it('挂着右侧缩略滚动条时滚动容器挂载 wb-stream-scroll 与 has-minimap 安全间距，避免用户消息卡片外圆角与滚动条区域重叠', () => {
     render(
       <RecordStream
         {...props({
@@ -2770,7 +2770,8 @@ describe('RecordStream 自动跟随的滑法', () => {
       />
     );
     const scroller = screen.getByTestId('record-stream-scroll');
-    expect(scroller.className).toContain('pr-10');
+    expect(scroller.className).toContain('wb-stream-scroll');
+    expect(scroller.className).toContain('has-minimap');
     expect(scroller.className).not.toContain('pr-6');
   });
 

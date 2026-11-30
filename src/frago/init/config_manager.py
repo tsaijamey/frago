@@ -4,6 +4,7 @@ Provides read and write operations for ~/.frago/config.json with support for par
 Includes one-time migration from api_endpoint in config.json to ~/.claude/settings.json.
 """
 
+import contextlib
 import json
 import logging
 import shutil
@@ -21,7 +22,12 @@ from frago.file_guard import (
     lkg_path_for,
     locked_file,
 )
-from frago.init.models import Config
+from frago.init.models import (
+    DESKTOP_NARRATION_MODES,
+    Config,
+    DesktopConfig,
+    NarrationMode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +181,43 @@ def get_agent_core() -> str:
         return load_config().agent_core
     except Exception:
         return Config().agent_core
+
+
+def get_desktop_narration_mode() -> NarrationMode:
+    """读取虚拟桌面旁路播报模式（broadcast / mute_audio / silent）。
+
+    服务端 config.json 为唯一事实源；读失败时落回 DesktopConfig 默认值 `'broadcast'`。
+    """
+    try:
+        mode = load_config().desktop.narration_mode
+        if mode in DESKTOP_NARRATION_MODES:
+            return mode
+    except Exception:
+        pass
+    return DesktopConfig().narration_mode
+
+
+def set_desktop_narration_mode(mode: str) -> NarrationMode:
+    """校验并持久化虚拟桌面旁路播报模式，在模式切换时通知活跃的守护线程同步游标。"""
+    if not isinstance(mode, str) or mode not in DESKTOP_NARRATION_MODES:
+        raise ValueError(
+            f"Invalid narration_mode {mode!r}; expected one of {DESKTOP_NARRATION_MODES}"
+        )
+
+    typed_mode: NarrationMode = mode  # type: ignore[assignment]
+    with locked_file(CONFIG_PATH, exclusive=True):
+        config = load_config(raise_on_error=True)
+        prev_mode = config.desktop.narration_mode
+        config.desktop = config.desktop.model_copy(update={"narration_mode": typed_mode})
+        save_config(config)
+
+    if prev_mode != typed_mode:
+        with contextlib.suppress(Exception):
+            from frago.server.services import stage_orchestrator
+
+            stage_orchestrator.on_narration_mode_changed(prev_mode, typed_mode)
+
+    return typed_mode
 
 
 def save_config(config: Config) -> None:

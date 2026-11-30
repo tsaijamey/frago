@@ -46,7 +46,9 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
@@ -67,6 +69,7 @@ from frago.session.claude_sessions import (
     CLAUDE_PROJECTS_DIR,
     _extract_text,
 )
+from frago.session.hot_cache import register_hot_cache
 from frago.session.opencode_store import OpencodeSessionRow
 from frago.session.unified_record import UnifiedRecord
 from frago.skills.skill_prompt import split_skill_blocks
@@ -78,8 +81,10 @@ __all__ = [
     "COREAGENT_CACHE_FILE",
     "FRAGO_WAKE_MARKERS",
     "IN_PROGRESS_KINDS",
+    "MAX_SUMMARY_OBJ_CACHE",
     "OPENCODE_CACHE_FILE",
     "RUNNING_WINDOW_SECONDS",
+    "SUMMARY_OBJ_CACHE_TTL_SECONDS",
     "AgyIndexEntry",
     "CodexIndexEntry",
     "SessionStatus",
@@ -89,9 +94,11 @@ __all__ = [
     "clear_cache",
     "codex_tail_signals",
     "derive_status",
+    "evict_expired_summary_cache",
     "list_session_summaries",
     "opencode_tail_signals",
     "split_employee_block",
+    "summary_cache_stats",
     "tail_signals_of",
 ]
 
@@ -907,8 +914,122 @@ def _from_entry(entry: dict[str, Any]) -> SessionSummary | None:
 #: 内存态索引缓存：cache_file 路径 → (mtime_ns, size, entries)，省掉每轮重复读盘反序列化。
 _MEM_INDEX_CACHE: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
 
-#: 内存态 SessionSummary 对象缓存：jsonl 路径 → (size, mtime_ns, SessionSummary)。
-_SUMMARY_OBJ_CACHE: dict[str, tuple[int, int, SessionSummary]] = {}
+#: 内存态 SessionSummary 对象缓存的最大容量（有界 LRU）与单条 TTL（秒）。
+MAX_SUMMARY_OBJ_CACHE = 2048
+SUMMARY_OBJ_CACHE_TTL_SECONDS = 3600.0
+_SUMMARY_OBJ_CACHE_LOCK = threading.Lock()
+#: 内存态 SessionSummary 对象缓存：jsonl 路径 → (size, mtime_ns, SessionSummary, last_access_mono)。
+_SUMMARY_OBJ_CACHE: OrderedDict[str, tuple[int, int, SessionSummary, float]] = OrderedDict()
+_summary_cache_hits = 0
+_summary_cache_misses = 0
+_summary_cache_evictions = 0
+
+
+def _get_summary_obj_cache(
+    key: str,
+    size: int,
+    mtime_ns: int,
+    *,
+    now: float | None = None,
+) -> SessionSummary | None:
+    """读取有界 TTL + LRU 对象缓存；命中时刷新访问时刻并移至队尾，超期视作 miss 并移除。"""
+    global _summary_cache_hits, _summary_cache_misses, _summary_cache_evictions
+    cur_now = time.monotonic() if now is None else now
+    ttl = SUMMARY_OBJ_CACHE_TTL_SECONDS
+    with _SUMMARY_OBJ_CACHE_LOCK:
+        hit = _SUMMARY_OBJ_CACHE.get(key)
+        if hit is None:
+            _summary_cache_misses += 1
+            return None
+        if ttl > 0 and (cur_now - hit[3]) > ttl:
+            _SUMMARY_OBJ_CACHE.pop(key, None)
+            _summary_cache_evictions += 1
+            _summary_cache_misses += 1
+            return None
+        if hit[0] != size or hit[1] != mtime_ns:
+            _summary_cache_misses += 1
+            return None
+        _SUMMARY_OBJ_CACHE[key] = (hit[0], hit[1], hit[2], cur_now)
+        _SUMMARY_OBJ_CACHE.move_to_end(key)
+        _summary_cache_hits += 1
+        return hit[2]
+
+
+def _put_summary_obj_cache(
+    key: str,
+    size: int,
+    mtime_ns: int,
+    summary: SessionSummary,
+    *,
+    now: float | None = None,
+) -> None:
+    """写入有界 LRU 对象缓存，超出 ``MAX_SUMMARY_OBJ_CACHE`` 时淘汰最久未访问条目。"""
+    global _summary_cache_evictions
+    cur_now = time.monotonic() if now is None else now
+    limit = MAX_SUMMARY_OBJ_CACHE
+    with _SUMMARY_OBJ_CACHE_LOCK:
+        if limit <= 0:
+            _SUMMARY_OBJ_CACHE.pop(key, None)
+            return
+        _SUMMARY_OBJ_CACHE[key] = (size, mtime_ns, summary, cur_now)
+        _SUMMARY_OBJ_CACHE.move_to_end(key)
+        while len(_SUMMARY_OBJ_CACHE) > limit:
+            _SUMMARY_OBJ_CACHE.popitem(last=False)
+            _summary_cache_evictions += 1
+
+
+def _prune_summary_obj_cache(
+    root: Path,
+    live_keys: dict[str, dict[str, Any]],
+    prev_cached: dict[str, dict[str, Any]],
+) -> int:
+    """清理本次目录扫描中已从磁盘消失的旧对象缓存 key，避免已删会话残留。"""
+    global _summary_cache_evictions
+    root_prefix = os.path.normpath(str(root)) + os.sep
+    removed = 0
+    with _SUMMARY_OBJ_CACHE_LOCK:
+        stale_keys = [
+            key
+            for key in _SUMMARY_OBJ_CACHE
+            if key not in live_keys
+            and (key in prev_cached or os.path.normpath(key).startswith(root_prefix))
+        ]
+        for key in stale_keys:
+            if _SUMMARY_OBJ_CACHE.pop(key, None) is not None:
+                removed += 1
+        _summary_cache_evictions += removed
+    return removed
+
+
+def evict_expired_summary_cache(*, now: float | None = None) -> int:
+    """回收 ``_SUMMARY_OBJ_CACHE`` 中超过 ``SUMMARY_OBJ_CACHE_TTL_SECONDS`` 未访问的条目。"""
+    global _summary_cache_evictions
+    ttl = SUMMARY_OBJ_CACHE_TTL_SECONDS
+    if ttl <= 0:
+        return 0
+    cur_now = time.monotonic() if now is None else now
+    removed = 0
+    with _SUMMARY_OBJ_CACHE_LOCK:
+        expired_keys = [
+            key for key, entry in _SUMMARY_OBJ_CACHE.items() if (cur_now - entry[3]) > ttl
+        ]
+        for key in expired_keys:
+            if _SUMMARY_OBJ_CACHE.pop(key, None) is not None:
+                removed += 1
+        _summary_cache_evictions += removed
+    return removed
+
+
+def summary_cache_stats() -> dict[str, int]:
+    """返回 ``_SUMMARY_OBJ_CACHE`` 的可观测统计信息。"""
+    with _SUMMARY_OBJ_CACHE_LOCK:
+        return {
+            "entries": len(_SUMMARY_OBJ_CACHE),
+            "max_entries": int(MAX_SUMMARY_OBJ_CACHE),
+            "hits": _summary_cache_hits,
+            "misses": _summary_cache_misses,
+            "evictions": _summary_cache_evictions,
+        }
 
 
 def _load_cache(cache_file: Path) -> dict[str, dict[str, Any]]:
@@ -966,7 +1087,8 @@ def clear_cache(cache_file: Path | None = None) -> None:
         targets = [cache_file]
     else:
         _MEM_INDEX_CACHE.clear()
-        _SUMMARY_OBJ_CACHE.clear()
+        with _SUMMARY_OBJ_CACHE_LOCK:
+            _SUMMARY_OBJ_CACHE.clear()
         targets = [
             CACHE_FILE,
             OPENCODE_CACHE_FILE,
@@ -1038,6 +1160,7 @@ def list_session_summaries(
     root = projects_root or CLAUDE_PROJECTS_DIR
     target_cache = cache_file or CACHE_FILE
     if not root.exists():
+        _prune_summary_obj_cache(root, {}, {})
         return []
 
     cached = _load_cache(target_cache)
@@ -1074,18 +1197,14 @@ def list_session_summaries(
                 and entry.get("size") == st.st_size
                 and entry.get("mtime_ns") == st.st_mtime_ns
             ):
-                obj_hit = _SUMMARY_OBJ_CACHE.get(key)
-                if (
-                    obj_hit is not None
-                    and obj_hit[0] == st.st_size
-                    and obj_hit[1] == st.st_mtime_ns
-                ):
-                    summaries.append(obj_hit[2])
+                obj_hit = _get_summary_obj_cache(key, st.st_size, st.st_mtime_ns)
+                if obj_hit is not None:
+                    summaries.append(obj_hit)
                     fresh[key] = entry
                     continue
                 hit = _from_entry(entry)
                 if hit is not None:
-                    _SUMMARY_OBJ_CACHE[key] = (st.st_size, st.st_mtime_ns, hit)
+                    _put_summary_obj_cache(key, st.st_size, st.st_mtime_ns, hit)
                     summaries.append(hit)
                     fresh[key] = entry
                     continue
@@ -1104,11 +1223,12 @@ def list_session_summaries(
             and isinstance(prev.get("last_active_ts"), (int, float))
         ):
             summary = replace(summary, last_active_ts=float(prev["last_active_ts"]))
-        _SUMMARY_OBJ_CACHE[key] = (st.st_size, st.st_mtime_ns, summary)
+        _put_summary_obj_cache(key, st.st_size, st.st_mtime_ns, summary)
         summaries.append(summary)
         fresh[key] = _as_entry(summary, st.st_size, st.st_mtime_ns)
 
-    # 删掉的会话文件不该继续留在索引里，所以整份覆盖而不是增量合并。
+    # 删掉的会话文件不该继续留在索引与对象缓存里，所以整份覆盖并清理残留对象 key。
+    _prune_summary_obj_cache(root, fresh, cached)
     if dirty or len(fresh) != len(cached):
         _save_cache(target_cache, fresh)
     return summaries
@@ -1348,4 +1468,11 @@ def agy_tail_signals(
     if dirty or len(fresh) != len(cached):
         _save_cache(target_cache, fresh)
     return entries
+
+
+register_hot_cache(
+    "session_index.summary_obj",
+    evict_expired_summary_cache,
+    summary_cache_stats,
+)
 

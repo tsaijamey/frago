@@ -26,7 +26,7 @@ from frago.decision_inbox import (
     get_decision_inbox_service,
 )
 
-PROPOSE_TYPES = ("single-choice", "multi-choice", "binary", "text-answer")
+PROPOSE_TYPES = ("single-choice", "multi-choice", "binary", "text-answer", "choice-and-text")
 RISK_LEVELS = ("low", "medium", "high")
 
 PROPOSE_SUMMARY: dict[str, str] = {
@@ -34,6 +34,7 @@ PROPOSE_SUMMARY: dict[str, str] = {
     "multi-choice": "上浮多选提案至统一决策收件箱（非阻塞）",
     "binary": "上浮二选一批准/驳回提案至统一决策收件箱（非阻塞）",
     "text-answer": "上浮需主理人批注文字的提案至统一决策收件箱（非阻塞）",
+    "choice-and-text": "上浮选项加自由文本组合提案至统一决策收件箱（非阻塞）",
 }
 
 PROPOSE_EXAMPLES: dict[str, list[str]] = {
@@ -57,6 +58,12 @@ PROPOSE_EXAMPLES: dict[str, list[str]] = {
         'frago app propose text-answer -q "请确认新客户档案的归档分类标签" '
         '--dedup-key "crm:tag:new" --risk low --draft "重点潜客"',
     ],
+    "choice-and-text": [
+        'frago app propose choice-and-text -q "请选择发布窗口并可附特殊说明" '
+        '--dedup-key "release:window" --risk medium '
+        '-o "A|今晚 22:00|低峰期自动发布" -o "B|延后到明早|等待进一步确认" '
+        '--recommended A --draft "按标准灰度流程执行"',
+    ],
 }
 
 
@@ -74,6 +81,7 @@ def _overview_fixes() -> list[tuple[str, str]]:
         ("二选一批准示例", PROPOSE_EXAMPLES["binary"][0]),
         ("多选提案示例", PROPOSE_EXAMPLES["multi-choice"][0]),
         ("文本批注示例", PROPOSE_EXAMPLES["text-answer"][0]),
+        ("选加写提案示例", PROPOSE_EXAMPLES["choice-and-text"][0]),
     ]
 
 
@@ -226,6 +234,8 @@ def submit_proposal(
     schedule_name: str | None,
     employee_id: str | None,
     source: str | None,
+    conv_key: str | None = None,
+    channel: str | None = None,
 ) -> dict[str, Any]:
     """校验参数并调用 :class:`DecisionInboxService` 提交（或去重合并）提案。"""
     if propose_type not in PROPOSE_TYPES:
@@ -257,7 +267,7 @@ def submit_proposal(
                 propose_type,
                 "text-answer 提案不支持 --option（如需选项请改用 single-choice / multi-choice / binary）。",
             )
-    elif propose_type in ("single-choice", "multi-choice") and not options_raw:
+    elif propose_type in ("single-choice", "multi-choice", "choice-and-text") and not options_raw:
         _raise_for_type(
             propose_type,
             f'{propose_type} 提案必须至少提供一个 --option（格式："KEY|LABEL|EFFECT"）。',
@@ -297,9 +307,17 @@ def submit_proposal(
     resolved_employee_id = (
         employee_id or os.environ.get("FRAGO_EMPLOYEE_ID") or ""
     ).strip() or None
+    resolved_conv_key = (
+        conv_key or os.environ.get("FRAGO_CONV_KEY") or ""
+    ).strip() or None
+    resolved_channel = (
+        channel or os.environ.get("FRAGO_CHANNEL") or ""
+    ).strip() or None
+    if not resolved_channel and resolved_conv_key and ":" in resolved_conv_key:
+        resolved_channel = resolved_conv_key.split(":", 1)[0].strip() or None
 
     resolved_source = (source or "").strip().lower()
-    if resolved_source not in ("schedule", "session"):
+    if resolved_source not in ("schedule", "session", "channel_card"):
         if (
             resolved_schedule_id
             or os.environ.get("FRAGO_SESSION_ORIGIN", "").strip() == "schedule"
@@ -314,6 +332,16 @@ def submit_proposal(
 
     clean_suggestions = [s.strip() for s in suggestions if s and s.strip()]
     joined_suggestion = " / ".join(clean_suggestions) if clean_suggestions else None
+
+    reply_context: dict[str, Any] | None = None
+    raw_reply_ctx = os.environ.get("FRAGO_REPLY_CONTEXT_JSON", "").strip()
+    if raw_reply_ctx:
+        try:
+            parsed_rc = json.loads(raw_reply_ctx)
+            if isinstance(parsed_rc, dict):
+                reply_context = parsed_rc
+        except json.JSONDecodeError:
+            reply_context = None
 
     try:
         svc = get_decision_inbox_service()
@@ -337,11 +365,14 @@ def submit_proposal(
             employee_id=resolved_employee_id,
             draft=draft.rstrip("\n") if isinstance(draft, str) else None,
             suggestion=joined_suggestion,
+            conv_key=resolved_conv_key,
+            channel=resolved_channel,
+            reply_context=reply_context,
         )
     except DecisionInboxError as exc:
         _raise_for_type(propose_type, str(exc))
 
-    return {
+    result_payload: dict[str, Any] = {
         "frago_proposal": True,
         "proposal_id": item["proposal_id"],
         "dedup_key": item["dedup_key"],
@@ -360,6 +391,13 @@ def submit_proposal(
             "请安全跳过该待决动作，并在本轮回复中简要说明已上浮待主理人确认后正常结束，无需等待。"
         ),
     }
+    if item.get("conv_key"):
+        result_payload["conv_key"] = item["conv_key"]
+    if item.get("channel"):
+        result_payload["channel"] = item["channel"]
+    if item.get("external_message_id"):
+        result_payload["external_message_id"] = item["external_message_id"]
+    return result_payload
 
 
 def _common_propose_options(func: Any) -> Any:
@@ -414,9 +452,11 @@ def _common_propose_options(func: Any) -> Any:
         click.option("--schedule-id", default=None, help="关联定时任务 ID（默认读取 FRAGO_SCHEDULE_ID）。"),
         click.option("--schedule-name", default=None, help="关联定时任务名称（默认读取 FRAGO_SCHEDULE_NAME）。"),
         click.option("--employee-id", default=None, help="关联员工 ID（默认读取 FRAGO_EMPLOYEE_ID）。"),
+        click.option("--conv-key", default=None, help="关联渠道会话键（默认读取 FRAGO_CONV_KEY）。"),
+        click.option("--channel", default=None, help="关联渠道名称（默认读取 FRAGO_CHANNEL）。"),
         click.option(
             "--source",
-            type=click.Choice(["schedule", "session"], case_sensitive=False),
+            type=click.Choice(["schedule", "session", "channel_card"], case_sensitive=False),
             default=None,
             help="提案来源（默认按环境变量自动识别为 schedule 或 session）。",
         ),
@@ -453,6 +493,8 @@ def _make_subcommand(propose_type: str, short_help: str) -> click.Command:
         schedule_id: str | None,
         schedule_name: str | None,
         employee_id: str | None,
+        conv_key: str | None,
+        channel: str | None,
         source: str | None,
     ) -> None:
         payload = submit_proposal(
@@ -474,6 +516,8 @@ def _make_subcommand(propose_type: str, short_help: str) -> click.Command:
             schedule_id=schedule_id,
             schedule_name=schedule_name,
             employee_id=employee_id,
+            conv_key=conv_key,
+            channel=channel,
             source=source,
         )
         click.echo(json.dumps(payload, ensure_ascii=False))
@@ -492,7 +536,7 @@ def propose_group(ctx: Context) -> None:
     """将待拍板提案非阻塞上浮到统一决策收件箱（无人值守 / 定时任务 / 子任务放行）。"""
     if ctx.invoked_subcommand is None:
         click.echo(
-            "Error: 请指定提案类型（single-choice / multi-choice / binary / text-answer）。",
+            "Error: 请指定提案类型（single-choice / multi-choice / binary / text-answer / choice-and-text）。",
             err=True,
         )
         for line in render_fix_lines(_overview_fixes()):

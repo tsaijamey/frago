@@ -19,7 +19,15 @@
  * 一条长命令就能把整个版面顶宽。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import { AlertTriangle, ChevronLeft, Crosshair, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
@@ -70,6 +78,7 @@ import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
+import { prefetchEmployeePicker } from '@/hooks/useEmployees';
 import { fetchPending, handoffSession, waitForSession } from '@/hooks/useAgentClients';
 import {
   closeBranch,
@@ -81,6 +90,59 @@ import {
 import { useSessionFiles } from '@/hooks/useSessionFiles';
 import { stripTextQuoteBlocks, type ComposerQuoteItem } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
+
+export interface DetailTrackLayout {
+  tier: 'wide' | 'medium-wide' | 'narrow';
+  gutterL: number;
+  gutterR: number;
+}
+
+/**
+ * 方案 5A 三断点水平对齐轨道计算：
+ * - 宽屏（视口 >= 1280 且主栏可用宽度 W >= 1312）：主栏居中不动，右侧外留白 >= 176px 足够外置标签轨；
+ * - 中宽屏（1025–1279 或 >= 1280 但 W < 1312）：消息流与 Composer 同步右让位（144 / 176 / 40 / 20）；
+ * - 窄屏（<= 1024）：收起文字标签轨，流与 Composer 同步取值（无轨对称 20/14，有缩略轨 40）。
+ */
+export function computeDetailTrack(params: {
+  viewportWidth: number;
+  paneWidth: number;
+  showMinimap: boolean;
+  hasStackGutter: boolean;
+}): DetailTrackLayout {
+  const { viewportWidth: vw, paneWidth, showMinimap, hasStackGutter } = params;
+  if (vw <= 1024) {
+    const baseX = vw <= 640 ? 14 : 20;
+    return {
+      tier: 'narrow',
+      gutterL: baseX,
+      gutterR: showMinimap ? 40 : baseX,
+    };
+  }
+
+  // 未完成首帧测量（例如 jsdom 无布局默认 clientWidth=0）时，按视口扣除双侧栏估计主栏宽。
+  const effectiveW = paneWidth > 0 ? paneWidth : Math.max(0, vw - 528);
+
+  if (vw >= 1280 && effectiveW >= 1312) {
+    return {
+      tier: 'wide',
+      gutterL: 20,
+      gutterR: 20,
+    };
+  }
+
+  let gutterR = 20;
+  if (hasStackGutter) {
+    gutterR = vw <= 1279 ? 144 : 176;
+  } else if (showMinimap && effectiveW < 1040) {
+    gutterR = 40;
+  }
+
+  return {
+    tier: 'medium-wide',
+    gutterL: 20,
+    gutterR,
+  };
+}
 
 /**
  * 起分支之后输入框上方那一行说到哪一步了。只属于起分支的那场会话（`parent`），切走就撤。
@@ -150,7 +212,7 @@ export default function SessionWorkbenchPage() {
     () => new Set([...rawToday.picked, ...promotedTodayIds]),
     [rawToday.picked, promotedTodayIds]
   );
-  const sessions = useWorkbenchSessions(isForYou, rawPickedToday);
+  const sessions = useWorkbenchSessions(isForYou, rawPickedToday, { selectedId });
   const pickedToday = useMemo(
     () => expandSessionGroupIds(sessions.sessions, rawToday.picked),
     [sessions.sessions, rawToday.picked]
@@ -177,6 +239,12 @@ export default function SessionWorkbenchPage() {
   const views = useSessionViews();
   const pins = useSessionPins();
   const [timelineOpen, setTimelineOpen] = useState(false);
+  // 首屏只拉轻量 24h 窗口；用户真正打开时间轴时再按需加载全量历史。
+  useEffect(() => {
+    if (timelineOpen && !sessions.hasFullHistory && !sessions.loadingHistory) {
+      void sessions.loadFullHistory?.();
+    }
+  }, [timelineOpen, sessions.hasFullHistory, sessions.loadingHistory, sessions.loadFullHistory]);
   /** 顶栏点击数字员工头像或岗位芯片时打开自定义头像弹窗。 */
   const [avatarTarget, setAvatarTarget] = useState<EmployeeAvatarTarget | null>(null);
   /** 中栏是否正在展示内联「新建会话」起始页（替代原模态弹窗）。 */
@@ -184,6 +252,32 @@ export default function SessionWorkbenchPage() {
   useEffect(() => {
     if (routeSessionId) setCreatingNew(false);
   }, [routeSessionId]);
+  // 工作台首屏挂载空闲期静默预热员工轻视图（GET /api/employees?view=picker），
+  // 让首次点击「新建会话」直接命中全局内存缓存 0ms 出员工页。
+  useEffect(() => {
+    if (useDataStore.getState().employeesLoaded) return;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled || useDataStore.getState().employeesLoaded) return;
+      void prefetchEmployeePicker();
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(run, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timerId = window.setTimeout(run, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, []);
   /** 刚复制了哪一场的续接命令：页头「…」菜单里那一项换成勾选，1.5 秒后复原。 */
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const handleCopy = useCallback(
@@ -503,20 +597,83 @@ export default function SessionWorkbenchPage() {
   const removeQuoteSeq = useRef(0);
 
   const [stackPopover, setStackPopover] = useState<StackPopoverState | null>(null);
-  const [streamNonRail, setStreamNonRail] = useState(true);
+  const [streamView, setStreamView] = useState<{
+    nonRail: boolean;
+    showMinimap: boolean;
+    hasStackGutter: boolean;
+  }>({
+    nonRail: true,
+    showMinimap: false,
+    hasStackGutter: false,
+  });
+  const streamNonRail = streamView.nonRail;
+  const [streamSbw, setStreamSbw] = useState(0);
+  const mainPaneRef = useRef<HTMLDivElement>(null);
+  const [paneWidth, setPaneWidth] = useState(0);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280
+  );
   const [isNarrowViewport, setIsNarrowViewport] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(max-width: 1024px)').matches
       : false
   );
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined;
-    const mq = window.matchMedia('(max-width: 1024px)');
-    const sync = () => setIsNarrowViewport(mq.matches);
+    if (typeof window === 'undefined') return undefined;
+    const hasMq = typeof window.matchMedia === 'function';
+    const mqNarrow = hasMq ? window.matchMedia('(max-width: 1024px)') : null;
+    const mqMid = hasMq ? window.matchMedia('(max-width: 1279px)') : null;
+    const mqPhone = hasMq ? window.matchMedia('(max-width: 640px)') : null;
+    const sync = () => {
+      setViewportWidth(window.innerWidth);
+      if (mqNarrow) setIsNarrowViewport(mqNarrow.matches);
+    };
     sync();
-    mq.addEventListener?.('change', sync);
-    return () => mq.removeEventListener?.('change', sync);
+    window.addEventListener('resize', sync);
+    mqNarrow?.addEventListener?.('change', sync);
+    mqMid?.addEventListener?.('change', sync);
+    mqPhone?.addEventListener?.('change', sync);
+    return () => {
+      window.removeEventListener('resize', sync);
+      mqNarrow?.removeEventListener?.('change', sync);
+      mqMid?.removeEventListener?.('change', sync);
+      mqPhone?.removeEventListener?.('change', sync);
+    };
   }, []);
+  useLayoutEffect(() => {
+    const el = mainPaneRef.current;
+    if (!el) return undefined;
+    const syncWidth = () => {
+      const next = el.clientWidth;
+      setPaneWidth((prev) => (prev === next ? prev : next));
+    };
+    syncWidth();
+    if (typeof ResizeObserver !== 'function') return undefined;
+    const ro = new ResizeObserver(syncWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const detailTrack = useMemo(
+    () =>
+      computeDetailTrack({
+        viewportWidth,
+        paneWidth,
+        showMinimap: streamView.showMinimap,
+        hasStackGutter: streamView.hasStackGutter,
+      }),
+    [viewportWidth, paneWidth, streamView.showMinimap, streamView.hasStackGutter]
+  );
+
+  const mainPaneTrackStyle = useMemo(
+    () =>
+      ({
+        '--detail-gutter-l': `${detailTrack.gutterL}px`,
+        '--detail-gutter-r': `${detailTrack.gutterR}px`,
+        '--stream-sbw': `${streamSbw}px`,
+      }) as CSSProperties,
+    [detailTrack.gutterL, detailTrack.gutterR, streamSbw]
+  );
 
   const [undoDeleteToast, setUndoDeleteToast] = useState<{
     mark: WorkbenchMark;
@@ -756,9 +913,18 @@ export default function SessionWorkbenchPage() {
     });
   }, []);
 
-  const handleStreamViewChange = useCallback((view: { nonRail: boolean }) => {
-    setStreamNonRail(view.nonRail);
-  }, []);
+  const handleStreamViewChange = useCallback(
+    (view: { nonRail: boolean; showMinimap: boolean; hasStackGutter: boolean }) => {
+      setStreamView((prev) =>
+        prev.nonRail === view.nonRail &&
+        prev.showMinimap === view.showMinimap &&
+        prev.hasStackGutter === view.hasStackGutter
+          ? prev
+          : view
+      );
+    },
+    []
+  );
 
   const handleOpenStackSummaryFromComposer = useCallback((triggerEl: HTMLElement) => {
     const r = triggerEl.getBoundingClientRect();
@@ -1372,6 +1538,10 @@ export default function SessionWorkbenchPage() {
       </div>
 
       <div
+        ref={mainPaneRef}
+        style={mainPaneTrackStyle}
+        data-testid="detail-main-pane"
+        data-detail-tier={detailTrack.tier}
         className={`flex min-h-0 min-w-0 flex-col bg-bg-primary ${
           hasMainPane ? '' : 'phone:hidden'
         }`}
@@ -1785,6 +1955,7 @@ export default function SessionWorkbenchPage() {
               stackPopover={stackPopover}
               onOpenStackPopover={setStackPopover}
               onStreamViewChange={handleStreamViewChange}
+              onStreamScrollbarWidthChange={setStreamSbw}
               onSelectSession={openSession}
               locateTarget={locateTarget}
               onLocateResult={onLocateResult}

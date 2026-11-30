@@ -94,6 +94,8 @@ class PendingLaunch:
     finished: bool = False
     #: 这一场属于哪个员工岗位。认领型内核在首轮跑起来后才拿到真编号，靠这一栏在认到那一刻补写回员工编制。
     employee_id: str = ""
+    #: 这一场指定的模型档案 ID（空串表示沿用默认配置）。
+    profile_id: str = ""
     created_at: float = field(default_factory=time.time)
 
 
@@ -130,7 +132,7 @@ def _resolve_claimed(agent_type: str, handle: str) -> str | None:
     return None
 
 
-def start(agent_type: str, cwd: str, prompt: str) -> PendingLaunch:
+def start(agent_type: str, cwd: str, prompt: str, *, profile: str = "") -> PendingLaunch:
     """起一场新会话并投进第一句话，立刻返回（首轮在后台跑）。
 
     **不等首轮跑完。** 一轮少则十几秒、多则几分钟，让创建对话框挂在那儿等，人会以为
@@ -140,11 +142,16 @@ def start(agent_type: str, cwd: str, prompt: str) -> PendingLaunch:
     挑不了的那一家在这里就拦下（:class:`AgentUnavailable`）：拦不住的话人要等上一分钟
     才看得出这一场根本起不来。
     """
-    return start_with_id(agent_type, cwd, prompt, session_id=None)
+    return start_with_id(agent_type, cwd, prompt, session_id=None, profile=profile)
 
 
 def start_with_id(
-    agent_type: str, cwd: str, prompt: str, *, session_id: str | None
+    agent_type: str,
+    cwd: str,
+    prompt: str,
+    *,
+    session_id: str | None,
+    profile: str = "",
 ) -> PendingLaunch:
     """同 :func:`start`，但编号由调用方给（只对编号由页面定的那一家有意义）。
 
@@ -152,13 +159,22 @@ def start_with_id(
     以会话编号命名的目录下，而第一句话是起会话那一刻投进去的，编号必须在那之前就定。
     编号由 agent 自己分配的那两家（codex / opencode）给了也用不上，照旧走认领。
     """
+    from frago.server.services.profile_launch import resolve_kernel_profile_launch
+
     agent = workbench_agents.require_selectable(agent_type)
+    launch_spec = resolve_kernel_profile_launch(agent.agent_type, profile)
     directory = str(Path(cwd).expanduser()) if cwd.strip() else str(Path.home())
 
     if agent.family == workbench_agents.COREAGENT_FAMILY:
         # 判的是家族而不是名字：「这一场的记录属于哪一家」本来就是整个工作台的轴，而
         # CoreAgent 与另外三家的差别正在这条轴上——它没有可挂的 TUI。
-        return _start_coreagent(agent, directory, prompt, session_id=session_id)
+        return _start_coreagent(
+            agent,
+            directory,
+            prompt,
+            session_id=session_id,
+            profile_id=launch_spec.kernel_profile_id,
+        )
 
     if agent.id_origin == "caller":
         # 编号页面这边定：claude 拿 ``--session-id`` 用它新建，记录自己落到该去的地方，
@@ -178,6 +194,7 @@ def start_with_id(
         display_name=agent.display_name,
         cwd=directory,
         session_id=session_id,
+        profile_id=launch_spec.profile_id,
     )
     with _lock:
         _prune_locked()
@@ -196,6 +213,7 @@ def start_with_id(
     thread = threading.Thread(
         target=_run_first_turn,
         args=(launch, prompt, native),
+        kwargs={"profile_env": launch_spec.env, "model": launch_spec.model},
         name=f"webui-new-session-{launch_id[:12]}",
         daemon=True,
     )
@@ -223,7 +241,12 @@ def _coreagent_session_id(given: str | None) -> str:
 
 
 def _start_coreagent(
-    agent: workbench_agents.WorkbenchAgent, cwd: str, prompt: str, *, session_id: str | None
+    agent: workbench_agents.WorkbenchAgent,
+    cwd: str,
+    prompt: str,
+    *,
+    session_id: str | None,
+    profile_id: str | None = None,
 ) -> PendingLaunch:
     """起一场 CoreAgent 会话并把第一句话交给内核。见模块头："CoreAgent 是第三条路"。
 
@@ -239,6 +262,7 @@ def _start_coreagent(
         agent_type=agent.agent_type,
         display_name=agent.display_name,
         cwd=cwd,
+        profile_id=profile_id or "",
     )
     launch.session_id = launch.handle
     with _lock:
@@ -248,6 +272,7 @@ def _start_coreagent(
     thread = threading.Thread(
         target=_run_coreagent_first_turn,
         args=(launch, prompt),
+        kwargs={"profile_id": profile_id},
         name=f"webui-new-coreagent-{launch.handle[:16]}",
         daemon=True,
     )
@@ -255,7 +280,12 @@ def _start_coreagent(
     return launch
 
 
-def _run_coreagent_first_turn(launch: PendingLaunch, prompt: str) -> None:
+def _run_coreagent_first_turn(
+    launch: PendingLaunch,
+    prompt: str,
+    *,
+    profile_id: str | None = None,
+) -> None:
     """后台跑 CoreAgent 的首轮。
 
     走 ``send`` 而不是 ``send_queued``：起不来的那几种（内核不在、连接调不动）在写下任何
@@ -269,6 +299,8 @@ def _run_coreagent_first_turn(launch: PendingLaunch, prompt: str) -> None:
         kwargs: dict[str, object] = {"cwd": launch.cwd}
         if _accepts_kw(coreagent_runner.send, "surface"):
             kwargs["surface"] = "webui"
+        if profile_id and _accepts_kw(coreagent_runner.send, "profile_id"):
+            kwargs["profile_id"] = profile_id
         coreagent_runner.send(launch.handle, prompt, **kwargs)
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
         launch.error = f"{launch.display_name} 没起来：{e}"
@@ -277,13 +309,20 @@ def _run_coreagent_first_turn(launch: PendingLaunch, prompt: str) -> None:
         launch.finished = True
 
 
-def _run_first_turn(launch: PendingLaunch, prompt: str, native: bool) -> None:
+def _run_first_turn(
+    launch: PendingLaunch,
+    prompt: str,
+    native: bool,
+    *,
+    profile_env: dict[str, str] | None = None,
+    model: str | None = None,
+) -> None:
     """后台跑首轮：起 tmux、投第一句话，中途把认领到的编号接上。
 
     认领在**首轮进行当中**就会发生，所以这里一边跑一边有一条并行的看守线程去问
     （``_watch_claim``）——等首轮结束再问，页面就要干等一整轮才知道自己开的是哪一场。
     """
-    from frago.server.services.ui_session_runner import get_runner
+    from frago.server.services.ui_session_runner import _accepts_kw, get_runner
 
     watcher: threading.Thread | None = None
     if not native:
@@ -296,14 +335,18 @@ def _run_first_turn(launch: PendingLaunch, prompt: str, native: bool) -> None:
         watcher.start()
 
     try:
-        get_runner().send(
-            launch.handle,
-            prompt,
-            agent_type=launch.agent_type,
-            cwd=launch.cwd,
-            timeout_s=_FIRST_TURN_TIMEOUT_S,
-            native_session_id=native,
-        )
+        runner = get_runner()
+        send_kwargs: dict[str, object] = {
+            "agent_type": launch.agent_type,
+            "cwd": launch.cwd,
+            "timeout_s": _FIRST_TURN_TIMEOUT_S,
+            "native_session_id": native,
+        }
+        if profile_env and _accepts_kw(runner.send, "profile_env"):
+            send_kwargs["profile_env"] = profile_env
+        if model and _accepts_kw(runner.send, "model"):
+            send_kwargs["model"] = model
+        runner.send(launch.handle, prompt, **send_kwargs)
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
         launch.error = f"{launch.display_name} 没起来：{e}"
         logger.warning("新建会话失败（handle=%s）", launch.handle, exc_info=True)

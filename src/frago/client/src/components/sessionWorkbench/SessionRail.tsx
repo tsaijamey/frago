@@ -1933,7 +1933,7 @@ export default function SessionRail({
       <div
         data-testid="rail-foot"
         title={t('workbench.rail.summary', {
-          total: sessions.length,
+          total: state.totalCount ?? sessions.length,
           cc: familyCounts.cc,
           oc: familyCounts.oc,
           cx: familyCounts.cx,
@@ -1941,7 +1941,7 @@ export default function SessionRail({
         })}
         className="rail-foot shrink-0 truncate border-t border-border-color px-3 py-1.5 text-[11px] leading-[1.4] text-text-muted"
       >
-        {t('workbench.rail.summaryCompact', { total: sessions.length })}
+        {t('workbench.rail.summaryCompact', { total: state.totalCount ?? sessions.length })}
       </div>
 
       {/* 页面传入 `onToggleNew` 时由中栏直接渲染内联新建会话起始页；仅在单独挂载左栏时兜底渲染。 */}

@@ -200,9 +200,9 @@ export default function LaunchEmployeeDialog({
 
   const ctx = detail?.business_context_block ?? '';
   const slots = detail?.managed_data.data_slots ?? [];
-  const folderCount = slots.length || post?.data_summary.slot_count || 0;
+  const folderCount = slots.length || post?.data_summary?.slot_count || 0;
   const entryCount =
-    slots.reduce((n, s) => n + s.total_count, 0) || post?.data_summary.entry_count || 0;
+    slots.reduce((n, s) => n + s.total_count, 0) || post?.data_summary?.entry_count || 0;
 
   const defaultSkillCount = post?.skills?.length ?? 0;
   const canSubmit =

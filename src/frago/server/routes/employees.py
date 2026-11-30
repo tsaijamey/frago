@@ -42,25 +42,11 @@ from frago.employee import (
 from frago.ontology import ContractViolationError, ProjectionValidationError
 from frago.server.services.employee_usage import (
     epoch_ms_to_iso,
+    get_employee_last_used_ms_snapshot,
     get_employee_usage_summary,
 )
 
 router = APIRouter()
-
-
-def _ledger_payload(member_post_id: str) -> dict[str, Any] | None:
-    """该员工账本的一页摘要；从未巡检过时为 None。
-
-    给的是摘要而不是整本账：账本里的活跃事项会随工作推进长到几百条，页面需要的只是
-    「有没有账本、同步到哪了、四栏各有几条」，条目正文由 ``frago employee ledger`` 看。
-    """
-    try:
-        ledger = load_ledger(member_post_id)
-    except ValueError:
-        return None
-    if ledger is None:
-        return None
-    return ledger_summary(ledger)
 
 
 class EmployeeUpsertRequest(BaseModel):
@@ -124,6 +110,32 @@ def _data_summary(data_slots: list[str]) -> dict[str, Any]:
     return {"slot_count": len(data_slots), "entry_count": total, "slots": slots}
 
 
+def _data_summary_from_managed(managed_slots: list[dict[str, Any]]) -> dict[str, Any]:
+    """由 `inspect_managed_data` 已扫结果直接推导 `data_summary`，避免重复扫盘。"""
+    slots: list[dict[str, Any]] = []
+    total = 0
+    for scan in managed_slots:
+        count = int(scan.get("total_count", 0) or 0)
+        slots.append(
+            {
+                "slot_path": scan["slot_path"],
+                "exists": bool(scan.get("exists", False)),
+                "entry_count": count,
+            }
+        )
+        total += count
+    return {"slot_count": len(slots), "entry_count": total, "slots": slots}
+
+
+def _load_posts_with_stock_fallback() -> list[EmployeePostRecord]:
+    """读取全部员工编制，仅在目录为空时原子补落内置 `stock` 岗位（消除重复 `list_posts()`）。"""
+    records = list_posts()
+    if not records:
+        ensure_builtin_stock_employee()
+        records = list_posts()
+    return records
+
+
 def _post_payload(
     record: EmployeePostRecord,
     *,
@@ -146,32 +158,61 @@ def _post_payload(
 
 
 @router.get("/employees")
-async def list_employees() -> dict[str, Any]:
-    """所有员工，各带一份领地数据总览与最近会话使用时间，按最近选用降序排列。
+async def list_employees(
+    view: Literal["full", "picker"] | None = Query(None),
+) -> dict[str, Any]:
+    """所有员工，默认全量视图（带领地数据总览、会话计数与最近使用时间）；`view=picker` 返回轻视图。
 
-    一个都没有时先落一个内置的 `stock` 岗位再回。这一步写在读接口里是刻意的：员工页
-    是这台机器上「点卡片就起会话」的入口，空清单等于页面没法用，而修它不需要问人
-    ——内置岗位就是那个起点。
+    - `view=picker`：仅读员工编制元数据并合并进程内内存用量快照，绝不同步扫描会话与领地目录，
+      保持 `O(员工数)` 常数耗时，专供「新建会话」选择器毫秒级拉取；空目录仍原子补落 `stock`。
+    - 默认 / `view=full`：保持 100% 向后兼容；全量计算与 `_data_summary` 全部在线程池内完成。
     """
-    if not await run_in_threadpool(list_posts):
-        await run_in_threadpool(ensure_builtin_stock_employee)
-    records = await run_in_threadpool(list_posts)
-    last_used_ms, session_counts = await run_in_threadpool(get_employee_usage_summary, records)
-    ordered = sorted(
-        records,
-        key=lambda r: (-(last_used_ms.get(r.member_post_id) or -1), r.member_post_id),
-    )
-    return {
-        "employees": [
-            _post_payload(
-                r,
-                last_used_at=epoch_ms_to_iso(last_used_ms.get(r.member_post_id)),
-                session_counts=session_counts.get(r.member_post_id, {"active": 0, "total": 0}),
+    if view == "picker":
+
+        def _build_picker() -> dict[str, Any]:
+            records = _load_posts_with_stock_fallback()
+            last_used_ms = get_employee_last_used_ms_snapshot(records)
+            ordered = sorted(
+                records,
+                key=lambda r: (-(last_used_ms.get(r.member_post_id) or -1), r.member_post_id),
             )
-            for r in ordered
-        ],
-        "total": len(ordered),
-    }
+            return {
+                "employees": [
+                    _post_payload(
+                        r,
+                        with_data_summary=False,
+                        last_used_at=epoch_ms_to_iso(last_used_ms.get(r.member_post_id)),
+                    )
+                    for r in ordered
+                ],
+                "total": len(ordered),
+            }
+
+        return await run_in_threadpool(_build_picker)
+
+    def _build_full() -> dict[str, Any]:
+        records = _load_posts_with_stock_fallback()
+        last_used_ms, session_counts = get_employee_usage_summary(records)
+        ordered = sorted(
+            records,
+            key=lambda r: (-(last_used_ms.get(r.member_post_id) or -1), r.member_post_id),
+        )
+        return {
+            "employees": [
+                _post_payload(
+                    r,
+                    with_data_summary=True,
+                    last_used_at=epoch_ms_to_iso(last_used_ms.get(r.member_post_id)),
+                    session_counts=session_counts.get(
+                        r.member_post_id, {"active": 0, "total": 0}
+                    ),
+                )
+                for r in ordered
+            ],
+            "total": len(ordered),
+        }
+
+    return await run_in_threadpool(_build_full)
 
 
 def _is_session_active(row: dict[str, Any]) -> bool:
@@ -250,7 +291,10 @@ async def list_employee_sessions(
 
 
 @router.get("/employees/{member_post_id}")
-async def get_employee(member_post_id: str) -> dict[str, Any]:
+async def get_employee(
+    member_post_id: str,
+    include_available: bool = Query(True),
+) -> dict[str, Any]:
     """一个员工的详情：编制本身 + 领地数据索引 + 账本摘要 + 新对话会自动带入的那段语境。
 
     ``business_context_block`` 就是点卡片起会话时拼在第一句话最前面的原文，原样给出来，
@@ -261,24 +305,41 @@ async def get_employee(member_post_id: str) -> dict[str, Any]:
 
     ``available_resources`` 是本机此刻能绑给员工的全部资源，**不做职责词筛选**。巡检认领
     的那份给不出「还有哪些没绑上」，而详情弹窗要的正是「他认领到的」与「本机还有的」并排
-    摆出来，人才能补绑、改判、撤销上次剔除。它跟着详情一次给完，页面不必再发一次请求。
+    摆出来，人才能补绑、改判、撤销上次剔除。传入 ``include_available=false`` 时可按需跳过，
+    默认 ``true`` 保持 100% 向后兼容。
     """
     service = EmployeeOntologyService()
+    clean_id = member_post_id.strip()
 
     def _load() -> dict[str, Any]:
         record = next(
-            (r for r in list_posts() if r.member_post_id == member_post_id.strip()),
+            (r for r in list_posts() if r.member_post_id == clean_id),
             None,
         )
         if record is None:
             raise KeyError(f"Employee post '{member_post_id}' does not exist.")
-        return {
-            "employee": _post_payload(record),
-            "managed_data": service.inspect_managed_data(member_post_id),
-            "ledger": _ledger_payload(member_post_id),
-            "available_resources": list_available_resources(),
-            "business_context_block": service.build_business_context_block(member_post_id),
+        managed_data = service.inspect_managed_data(clean_id)
+        try:
+            loaded_ledger = load_ledger(clean_id)
+        except ValueError:
+            loaded_ledger = None
+        ledger_payload = ledger_summary(loaded_ledger) if loaded_ledger is not None else None
+        context_block = service.build_business_context_block(
+            clean_id,
+            record=record,
+            ledger=loaded_ledger,
+        )
+        emp_payload = _post_payload(record, with_data_summary=False)
+        emp_payload["data_summary"] = _data_summary_from_managed(managed_data["data_slots"])
+        result: dict[str, Any] = {
+            "employee": emp_payload,
+            "managed_data": managed_data,
+            "ledger": ledger_payload,
+            "business_context_block": context_block,
         }
+        if include_available:
+            result["available_resources"] = list_available_resources()
+        return result
 
     try:
         return await run_in_threadpool(_load)

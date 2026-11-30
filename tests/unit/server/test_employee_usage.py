@@ -376,3 +376,366 @@ def test_list_employees_counts_match_sessions_route_for_schedule_and_done_tasks(
     }
     assert ops_emp["session_counts"] == {"active": 0, "total": 2}
 
+
+def test_picker_view_does_not_scan_sessions_or_data_slots_and_uses_memory_snapshot(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GET /api/employees?view=picker` 不扫描会话与领地目录，冷启动返回 null 且热快照即时生效。"""
+    from frago.server.routes import employees as employees_routes
+
+    save_post(
+        EmployeePostRecord(
+            member_post_id="alpha-bot",
+            title="Alpha",
+            agent_kernel="claude",
+            description="Alpha desc",
+            cwd=str(tmp_path),
+            data_slots=["data/alpha"],
+        )
+    )
+    save_post(
+        EmployeePostRecord(
+            member_post_id="beta-bot",
+            title="Beta",
+            agent_kernel="codex",
+            description="Beta desc",
+            cwd=str(tmp_path),
+            data_slots=["data/beta"],
+        )
+    )
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("picker view MUST NOT scan sessions or data slots")
+
+    monkeypatch.setattr(record_reader, "list_sessions", _forbid)
+    monkeypatch.setattr(employees_routes, "scan_data_slot_entries", _forbid)
+
+    cold_res = client.get("/api/employees?view=picker")
+    assert cold_res.status_code == 200
+    cold_body = cold_res.json()
+    assert cold_body["total"] == 2
+    assert [e["member_post_id"] for e in cold_body["employees"]] == ["alpha-bot", "beta-bot"]
+    for item in cold_body["employees"]:
+        assert item["last_used_at"] is None
+        assert "data_summary" not in item
+        assert "session_counts" not in item
+        for field in (
+            "member_post_id",
+            "title",
+            "agent_kernel",
+            "description",
+            "work_scope",
+            "cwd",
+            "knowledge_domains",
+            "recipes",
+            "data_slots",
+            "active_session_ids",
+            "allowed_commands",
+        ):
+            assert field in item
+
+    # 记录一次近期启用事件：picker 视图立刻按最新内存快照置顶，仍不触碰 list_sessions
+    employee_usage.invalidate_employee_usage_cache("beta-bot")
+    warm_res = client.get("/api/employees?view=picker")
+    assert warm_res.status_code == 200
+    warm_items = warm_res.json()["employees"]
+    assert [e["member_post_id"] for e in warm_items] == ["beta-bot", "alpha-bot"]
+    assert warm_items[0]["last_used_at"] is not None
+    assert warm_items[1]["last_used_at"] is None
+
+
+def test_picker_view_empty_directory_creates_builtin_stock_employee(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """零员工目录访问 `?view=picker` 仍原子补落内置 `stock` 岗位，且不扫描会话。"""
+    monkeypatch.setattr(
+        record_reader,
+        "list_sessions",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not scan sessions")),
+    )
+    res = client.get("/api/employees?view=picker")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] >= 1
+    ids = [e["member_post_id"] for e in body["employees"]]
+    assert "stock" in ids
+
+
+def test_full_view_eliminates_duplicate_list_posts_and_prunes_observer_slots(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """全量列表在非空目录仅调用一次 `list_posts`，且无活跃子工时不读 `_observer_slots_state`。"""
+    from frago.server.routes import employees as employees_routes
+
+    save_post(EmployeePostRecord(member_post_id="alpha-bot", title="Alpha"))
+    real_list_posts = employees_routes.list_posts
+    list_posts_calls = 0
+
+    def _counting_list_posts():
+        nonlocal list_posts_calls
+        list_posts_calls += 1
+        return real_list_posts()
+
+    observer_calls = 0
+
+    def _counting_observer(_sid: str, _fam: str) -> tuple[bool, bool]:
+        nonlocal observer_calls
+        observer_calls += 1
+        return (False, False)
+
+    cards = [
+        SessionCard(
+            session_id="s-done-1",
+            family="claude-code",
+            title="Done 1",
+            directory="/tmp",
+            created_at=1_700_000_100_000,
+            last_active_at=1_700_000_200_000,
+            status="done",
+            lifecycle_state="completed",
+            employee_id="alpha-bot",
+        ),
+        SessionCard(
+            session_id="s-run-1",
+            family="claude-code",
+            title="Run 1",
+            directory="/tmp",
+            created_at=1_700_000_300_000,
+            last_active_at=1_700_000_400_000,
+            status="running",
+            lifecycle_state="running",
+            employee_id="alpha-bot",
+        ),
+    ]
+    monkeypatch.setattr(employees_routes, "list_posts", _counting_list_posts)
+    monkeypatch.setattr(workbench_routes, "_observer_slots_state", _counting_observer)
+    monkeypatch.setattr(workbench_routes, "_dispatch_states_by_caller", lambda **_kw: (set(), set()))
+    monkeypatch.setattr(tmux_sessions_service, "open_session_names", lambda: {tmux_name_for("s-run-1")})
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+    monkeypatch.setattr(record_reader, "list_sessions", lambda **_kw: cards)
+
+    res = client.get("/api/employees")
+    assert res.status_code == 200
+    assert list_posts_calls == 1
+    assert observer_calls == 0
+    alpha = res.json()["employees"][0]
+    assert alpha["session_counts"] == {"active": 1, "total": 2}
+
+
+def test_full_view_swr_returns_stale_immediately_and_refreshes_in_background(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """缓存过期时立即返回旧内存快照（SWR），并在后台单飞线程异步刷新。"""
+    import threading
+
+    save_post(EmployeePostRecord(member_post_id="alpha-bot", title="Alpha"))
+    save_post(EmployeePostRecord(member_post_id="beta-bot", title="Beta"))
+
+    phase1_cards = [
+        SessionCard(
+            session_id="s-alpha",
+            family="claude-code",
+            title="Alpha",
+            directory="/tmp",
+            created_at=1_700_000_100_000,
+            last_active_at=1_700_000_200_000,
+            status="done",
+            lifecycle_state="completed",
+            employee_id="alpha-bot",
+        )
+    ]
+    phase2_cards = [
+        SessionCard(
+            session_id="s-beta",
+            family="claude-code",
+            title="Beta",
+            directory="/tmp",
+            created_at=1_700_000_500_000,
+            last_active_at=1_700_000_900_000,
+            status="done",
+            lifecycle_state="completed",
+            employee_id="beta-bot",
+        )
+    ]
+
+    refreshed = threading.Event()
+    gate = threading.Event()
+    call_count = 0
+
+    def _fake_list_sessions(**_kw):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return phase1_cards
+        gate.wait(timeout=3.0)
+        refreshed.set()
+        return phase2_cards
+
+    monkeypatch.setattr(tmux_sessions_service, "open_session_names", lambda: set())
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+    monkeypatch.setattr(record_reader, "list_sessions", _fake_list_sessions)
+
+    # 1. 冷启动首拉 -> alpha-bot 置顶
+    first = client.get("/api/employees")
+    assert first.status_code == 200
+    assert [e["member_post_id"] for e in first.json()["employees"]] == ["alpha-bot", "beta-bot"]
+    assert call_count == 1
+
+    # 2. 人为过期 TTL -> 立刻返回旧快照（不阻塞在 gate 上）
+    employee_usage._cached_at -= employee_usage._CACHE_TTL_S + 5.0
+    stale = client.get("/api/employees")
+    assert stale.status_code == 200
+    assert [e["member_post_id"] for e in stale.json()["employees"]] == ["alpha-bot", "beta-bot"]
+
+    # 3. 放行后台刷新线程并等待完成 -> 下次请求拿到新快照 beta-bot 置顶
+    gate.set()
+    assert refreshed.wait(timeout=3.0)
+    # 留出极短时间让 worker 获取 _lock 落回内存快照
+    import time
+
+    deadline = time.monotonic() + 2.0
+    latest_ids: list[str] = []
+    while time.monotonic() < deadline:
+        latest = client.get("/api/employees")
+        latest_ids = [e["member_post_id"] for e in latest.json()["employees"]]
+        if latest_ids == ["beta-bot", "alpha-bot"]:
+            break
+        time.sleep(0.02)
+    assert latest_ids == ["beta-bot", "alpha-bot"]
+    assert call_count == 2
+
+
+def test_full_view_singleflight_coalesces_concurrent_cold_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """并发冷请求由 Singleflight 合并，仅执行一次全量扫描。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    emp_dir = tmp_path / "employees"
+    emp_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(emp_dir))
+    employee_usage.invalidate_employee_usage_cache()
+
+    rec = EmployeePostRecord(member_post_id="alpha-bot", title="Alpha")
+    save_post(rec)
+
+    scan_count = 0
+
+    def _slow_list_sessions(**_kw):
+        nonlocal scan_count
+        scan_count += 1
+        time.sleep(0.12)
+        return [
+            SessionCard(
+                session_id="s-1",
+                family="claude-code",
+                title="One",
+                directory="/tmp",
+                created_at=1_700_000_100_000,
+                last_active_at=1_700_000_500_000,
+                status="done",
+                lifecycle_state="completed",
+                employee_id="alpha-bot",
+            )
+        ]
+
+    monkeypatch.setattr(tmux_sessions_service, "open_session_names", lambda: set())
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+    monkeypatch.setattr(record_reader, "list_sessions", _slow_list_sessions)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(employee_usage.get_employee_usage_summary, [rec]) for _ in range(5)]
+        results = [f.result(timeout=5.0) for f in futures]
+
+    assert scan_count == 1
+    for ms_map, cnt_map in results:
+        assert ms_map["alpha-bot"] == 1_700_000_500_000
+        assert cnt_map["alpha-bot"] == {"active": 0, "total": 1}
+
+
+def test_usage_cache_writes_zero_sidecar_disk_files(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """用量 SWR 缓存严格驻留进程内存，绝不在磁盘新建任何旁路缓存文件。"""
+    frago_home = tmp_path / "frago_home"
+    frago_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("FRAGO_HOME", str(frago_home))
+    save_post(EmployeePostRecord(member_post_id="alpha-bot", title="Alpha"))
+    monkeypatch.setattr(record_reader, "list_sessions", lambda **_kw: [])
+    monkeypatch.setattr(tmux_sessions_service, "open_session_names", lambda: set())
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+
+    before_files = {p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_file()}
+    assert client.get("/api/employees?view=picker").status_code == 200
+    assert client.get("/api/employees").status_code == 200
+    employee_usage.invalidate_employee_usage_cache("alpha-bot")
+    assert client.get("/api/employees?view=picker").status_code == 200
+    after_files = {p.relative_to(tmp_path) for p in tmp_path.rglob("*") if p.is_file()}
+
+    assert after_files == before_files
+
+
+def test_get_employee_detail_reuses_loaded_ledger_and_supports_include_available_false(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GET /api/employees/{id}` 仅解析一次 ledger YAML，并支持 `include_available=false`。"""
+    from frago.employee import service as employee_service_mod
+    from frago.employee.store import EmployeeLedger, save_ledger
+    from frago.server.routes import employees as employees_routes
+
+    save_post(EmployeePostRecord(member_post_id="alpha-bot", title="Alpha", description="Desc"))
+    save_ledger(EmployeeLedger(member_post_id="alpha-bot"))
+
+    real_load_ledger = employees_routes.load_ledger
+    ledger_calls = 0
+
+    def _counting_load_ledger(*args, **kwargs):
+        nonlocal ledger_calls
+        ledger_calls += 1
+        return real_load_ledger(*args, **kwargs)
+
+    avail_calls = 0
+    real_avail = employees_routes.list_available_resources
+
+    def _counting_avail():
+        nonlocal avail_calls
+        avail_calls += 1
+        return real_avail()
+
+    monkeypatch.setattr(employees_routes, "load_ledger", _counting_load_ledger)
+    monkeypatch.setattr(employee_service_mod, "load_ledger", _counting_load_ledger)
+    monkeypatch.setattr(employees_routes, "list_available_resources", _counting_avail)
+
+    # 1. 默认无参（100% 向后兼容）：含 available_resources，且 ledger 仅解析一次
+    res_full = client.get("/api/employees/alpha-bot")
+    assert res_full.status_code == 200
+    body_full = res_full.json()
+    assert ledger_calls == 1
+    assert avail_calls == 1
+    assert "available_resources" in body_full
+    assert body_full["ledger"] is not None
+    assert "<frago-employee" in body_full["business_context_block"]
+
+    # 2. 按需裁剪 include_available=false：跳过 list_available_resources，ledger 仍仅解析一次
+    ledger_calls = 0
+    avail_calls = 0
+    res_lite = client.get("/api/employees/alpha-bot?include_available=false")
+    assert res_lite.status_code == 200
+    body_lite = res_lite.json()
+    assert ledger_calls == 1
+    assert avail_calls == 0
+    assert "available_resources" not in body_lite
+    assert body_lite["ledger"] is not None
+    assert "<frago-employee" in body_lite["business_context_block"]
+
+

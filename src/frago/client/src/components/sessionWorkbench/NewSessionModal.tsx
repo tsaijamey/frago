@@ -71,14 +71,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  AlertCircle,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Clock,
   CornerLeftUp,
   Folder,
   FolderSearch,
   Home,
   Info,
+  RefreshCw,
   Search,
   Sparkles,
   SquareTerminal,
@@ -122,6 +125,24 @@ const DEFAULT_EMPLOYEE_CWD = '~/.frago';
 const MAX_QUICK_EMPLOYEES = 6;
 /** 目录卡片内联展示的最近目录上限，更多目录走「翻目录挑」。 */
 const MAX_INLINE_DIR_CHOICES = 6;
+/** 0 <= t < 150ms 静默等高占位，避免快响应下闪现灰色骨架。 */
+const SKELETON_ENTER_DELAY_MS = 150;
+/** 骨架一旦露出最少展示 200ms 再切出，避免临界响应频闪。 */
+const SKELETON_MIN_DISPLAY_MS = 200;
+/** 骨架持续超过 4s 在顶行右侧附轻提示，告知仍在读取。 */
+const SLOW_LOADING_HINT_MS = 4000;
+/** 员工轻视图硬超时 8s，超时后降级为非阻断内联状态卡。 */
+const EMPLOYEE_LOAD_TIMEOUT_MS = 8000;
+/** 骨架 6 枚胶囊文本条宽度错落分布，与视觉规格一致。 */
+const SKELETON_CAPSULE_WIDTHS = ['62%', '74%', '56%', '68%', '78%', '60%'] as const;
+
+type RawEmployeePhase = 'pending' | 'ready-employees' | 'ready-empty' | 'error-timeout';
+type EmployeePhase =
+  | 'loading-silent'
+  | 'loading-skeleton'
+  | 'ready-employees'
+  | 'ready-empty'
+  | 'error-timeout';
 
 function readLastEmployee(): string | null {
   try {
@@ -178,14 +199,27 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
    */
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string | null>(null);
   const [empDetail, setEmpDetail] = useState<EmployeeDetail | null>(null);
+  const [empDetailLoading, setEmpDetailLoading] = useState(false);
   const [empDetailError, setEmpDetailError] = useState<string | null>(null);
   const [ctxOpen, setCtxOpen] = useState(false);
   const [empPickerOpen, setEmpPickerOpen] = useState(false);
   const [empQuery, setEmpQuery] = useState('');
   const [mruMap, setMruMap] = useState<Record<string, number>>(() => readEmployeeMru());
   const [slotSnapshotIds, setSlotSnapshotIds] = useState<string[] | null>(null);
+  const [skeletonShownAt, setSkeletonShownAt] = useState<number | null>(null);
+  const [slowHintVisible, setSlowHintVisible] = useState(false);
+  const [enterFromSkeleton, setEnterFromSkeleton] = useState(false);
+  const [plainFallback, setPlainFallback] = useState(false);
+  const [expectSkeletonC3, setExpectSkeletonC3] = useState<boolean>(
+    () => readLastEmployee() !== ''
+  );
   const empPickerRef = useRef<HTMLDivElement | null>(null);
   const empSearchRef = useRef<HTMLInputElement | null>(null);
+  const detailCacheRef = useRef<Map<string, EmployeeDetail>>(new Map());
+  const detailSeqRef = useRef(0);
+  const userTouchedEmployeeRef = useRef(false);
+  const userTouchedAgentRef = useRef(false);
+  const userTouchedDirRef = useRef(false);
   const { images, documents, addFiles, removeImage, removeDocument, clear, count } =
     useAttachments();
   /** 连点几层，回来的顺序未必是点下去的顺序。只认最后一次点的那一层。 */
@@ -198,7 +232,90 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     setSkills((prev) => prev.filter((s) => s.name !== name));
   }, []);
 
-  const empState = useEmployeeList(isOpen);
+  const empState = useEmployeeList(isOpen, {
+    view: 'picker',
+    timeoutMs: EMPLOYEE_LOAD_TIMEOUT_MS,
+  });
+
+  const rawPhase = useMemo<RawEmployeePhase>(() => {
+    if (empState.loaded && empState.error === null) {
+      return empState.employees.length > 0 ? 'ready-employees' : 'ready-empty';
+    }
+    if (!empState.loading && (empState.error !== null || empState.timedOut)) {
+      return 'error-timeout';
+    }
+    return 'pending';
+  }, [
+    empState.loaded,
+    empState.error,
+    empState.employees.length,
+    empState.loading,
+    empState.timedOut,
+  ]);
+
+  // 五态防闪现定时机：150ms 进入骨架 + 4000ms 慢提示 + 200ms 骨架最短展示退出防抖，卸载/关闭全量清理。
+  useEffect(() => {
+    if (!isOpen) return;
+
+    if (rawPhase === 'pending') {
+      if (skeletonShownAt === null) {
+        const enterTimer = window.setTimeout(() => {
+          setSkeletonShownAt(Date.now());
+        }, SKELETON_ENTER_DELAY_MS);
+        return () => window.clearTimeout(enterTimer);
+      }
+      const slowDelay = Math.max(0, SLOW_LOADING_HINT_MS - SKELETON_ENTER_DELAY_MS);
+      const slowTimer = window.setTimeout(() => {
+        setSlowHintVisible(true);
+      }, slowDelay);
+      return () => window.clearTimeout(slowTimer);
+    }
+
+    if (skeletonShownAt !== null) {
+      const elapsed = Date.now() - skeletonShownAt;
+      const remaining = Math.max(0, SKELETON_MIN_DISPLAY_MS - elapsed);
+      if (remaining === 0) {
+        setSkeletonShownAt(null);
+        setSlowHintVisible(false);
+        setEnterFromSkeleton(true);
+        return;
+      }
+      const exitTimer = window.setTimeout(() => {
+        setSkeletonShownAt(null);
+        setSlowHintVisible(false);
+        setEnterFromSkeleton(true);
+      }, remaining);
+      return () => window.clearTimeout(exitTimer);
+    }
+  }, [isOpen, rawPhase, skeletonShownAt]);
+
+  const employeePhase: EmployeePhase =
+    skeletonShownAt !== null
+      ? 'loading-skeleton'
+      : rawPhase === 'pending'
+        ? 'loading-silent'
+        : rawPhase;
+
+  const employeePlaceholderMinHeightClass = expectSkeletonC3
+    ? 'min-h-[616px] sm:min-h-[396px] md:min-h-[356px]'
+    : 'min-h-[536px] sm:min-h-[316px] md:min-h-[276px]';
+
+  const handleRetryEmployees = useCallback(() => {
+    setPlainFallback(false);
+    setSkeletonShownAt(null);
+    setSlowHintVisible(false);
+    setEnterFromSkeleton(false);
+    empState.reload();
+  }, [empState]);
+
+  const handleFallbackPlain = useCallback(() => {
+    setPlainFallback(true);
+    userTouchedEmployeeRef.current = true;
+    setSelectedEmployeeId('');
+    window.setTimeout(() => {
+      document.getElementById('new-session-input-box')?.focus();
+    }, 0);
+  }, []);
   const orderedEmployees = useMemo<EmployeePost[]>(
     () => sortEmployeesByMru(empState.employees, mruMap),
     [empState.employees, mruMap]
@@ -277,8 +394,12 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
 
   const applyEmployee = useCallback(
     (post: EmployeeItem | null, persist = false) => {
+      if (persist) {
+        userTouchedEmployeeRef.current = true;
+      }
       setCtxOpen(false);
       setEmpDetail(null);
+      setEmpDetailLoading(false);
       setEmpDetailError(null);
       setEmpPickerOpen(false);
       setEmpQuery('');
@@ -286,10 +407,10 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         setSelectedEmployeeId('');
         if (persist) rememberLastEmployee('');
         setSkills([]);
-        if (choices.length > 0) {
+        if ((persist || !userTouchedDirRef.current) && choices.length > 0) {
           setDir(choices[0].path);
         }
-        if (clients.agents.length > 0) {
+        if ((persist || !userTouchedAgentRef.current) && clients.agents.length > 0) {
           setAgent(pickDefaultAgent(clients.agents, clients.fallbackDefault));
         }
         return;
@@ -307,18 +428,22 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         setMruMap(nextMru);
       }
       setSelectedEmployeeId(post.member_post_id);
-      setDir(post.cwd || DEFAULT_EMPLOYEE_CWD);
+      if (persist || !userTouchedDirRef.current) {
+        setDir(post.cwd || DEFAULT_EMPLOYEE_CWD);
+      }
       setSkills(
         (post.skills ?? []).map((name) => {
           const matched = allSkills.find((s) => s.name === name);
           return matched ?? { name, description: '', file_path: '' };
         })
       );
-      if (clients.agents.length > 0) {
-        const own = clients.agents.find((a) => a.agent_type === post.agent_kernel && a.selectable);
-        setAgent(own?.agent_type ?? pickDefaultAgent(clients.agents, clients.fallbackDefault));
-      } else {
-        setAgent(null);
+      if (persist || !userTouchedAgentRef.current) {
+        if (clients.agents.length > 0) {
+          const own = clients.agents.find((a) => a.agent_type === post.agent_kernel && a.selectable);
+          setAgent(own?.agent_type ?? pickDefaultAgent(clients.agents, clients.fallbackDefault));
+        } else {
+          setAgent(null);
+        }
       }
     },
     [allSkills, choices, clients.agents, clients.fallbackDefault, quickEmployees]
@@ -357,7 +482,13 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
   }, [empPickerOpen]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setSkeletonShownAt(null);
+      setSlowHintVisible(false);
+      setEnterFromSkeleton(false);
+      setPlainFallback(false);
+      return;
+    }
     setText('');
     setSkills([]);
     setError(null);
@@ -368,12 +499,24 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     setFilter('');
     setSelectedEmployeeId(null);
     setEmpDetail(null);
+    setEmpDetailLoading(false);
     setEmpDetailError(null);
     setCtxOpen(false);
     setEmpPickerOpen(false);
     setEmpQuery('');
     setMruMap(readEmployeeMru());
     setSlotSnapshotIds(null);
+    setSkeletonShownAt(null);
+    setSlowHintVisible(false);
+    setEnterFromSkeleton(false);
+    setPlainFallback(false);
+    setExpectSkeletonC3(readLastEmployee() !== '');
+    detailCacheRef.current.clear();
+    detailSeqRef.current += 1;
+    userTouchedEmployeeRef.current = false;
+    userTouchedAgentRef.current = false;
+    userTouchedDirRef.current = false;
+    setAgent(null);
     clear();
 
     let cancelled = false;
@@ -408,47 +551,99 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
 
   /**
    * 员工列表加载完成后，默认选中上次挑过的员工（或第一位员工）。
-   * 若用户上次明确选了「普通会话」（`saved === ''`），则保持普通会话模式。
+   * - 若用户上次明确选了「普通会话」（`saved === ''`），则保持普通会话模式；
+   * - C3 保护：若用户在列表加载/SWR 期间已经手选员工或模式，绝不覆盖；
+   * - C2 安全回退：若当前选中的记忆员工已被删除，自动安全回退首位可用员工（0 员工回退普通会话），且不覆盖用户手改的目录/内核/草稿。
    */
   useEffect(() => {
-    if (!isOpen || selectedEmployeeId !== null || !orderedEmployees.length) return;
-    const saved = readLastEmployee();
-    if (saved === '') {
-      setSelectedEmployeeId('');
+    if (!isOpen || !empState.loaded || empState.error !== null) return;
+
+    if (selectedEmployeeId === null) {
+      if (userTouchedEmployeeRef.current || !orderedEmployees.length) return;
+      const saved = readLastEmployee();
+      if (saved === '') {
+        setSelectedEmployeeId('');
+        return;
+      }
+      const target =
+        (saved ? orderedEmployees.find((e) => e.member_post_id === saved) : null) ??
+        orderedEmployees[0];
+      if (target) {
+        applyEmployee(target, false);
+      }
       return;
     }
-    const target =
-      (saved ? orderedEmployees.find((e) => e.member_post_id === saved) : null) ??
-      orderedEmployees[0];
-    if (target) {
-      applyEmployee(target);
+
+    // C2 后台 SWR 同步后检测已删员工：仅当当前选中的员工不在最新列表中时做安全回退。
+    if (selectedEmployeeId !== '') {
+      const stillExists = orderedEmployees.some((e) => e.member_post_id === selectedEmployeeId);
+      if (!stillExists) {
+        const fallback = orderedEmployees[0] ?? null;
+        if (fallback) {
+          rememberLastEmployee(fallback.member_post_id);
+          applyEmployee(fallback, false);
+        } else {
+          rememberLastEmployee('');
+          setSelectedEmployeeId('');
+          setSkills([]);
+          setCtxOpen(false);
+          setEmpDetail(null);
+          setEmpDetailLoading(false);
+          setEmpDetailError(null);
+        }
+      }
     }
-  }, [isOpen, selectedEmployeeId, orderedEmployees, applyEmployee]);
+  }, [isOpen, empState.loaded, empState.error, selectedEmployeeId, orderedEmployees, applyEmployee]);
 
   /**
-   * 选中员工后拉取详情（拿到自动注入的业务语境原文与领地统计）。
+   * C5 按需详情加载：
+   * - 默认折叠态（`ctxOpen === false`）发 0 次 `GET /api/employees/{id}` 请求；
+   * - 仅在用户主动展开业务语境预览时按需拉取 `?include_available=false`（复用弹窗内缓存 + AbortController + 单调序号防竞态）。
    */
   useEffect(() => {
     if (!isOpen || !selectedEmployee) {
       setEmpDetail(null);
+      setEmpDetailLoading(false);
       setEmpDetailError(null);
       return;
     }
-    let alive = true;
-    fetchEmployee(selectedEmployee.member_post_id)
+    const memberPostId = selectedEmployee.member_post_id;
+    const cached = detailCacheRef.current.get(memberPostId) ?? null;
+    if (!ctxOpen) {
+      setEmpDetail(cached);
+      setEmpDetailLoading(false);
+      setEmpDetailError(null);
+      return;
+    }
+    if (cached) {
+      setEmpDetail(cached);
+      setEmpDetailLoading(false);
+      setEmpDetailError(null);
+      return;
+    }
+    const seq = ++detailSeqRef.current;
+    const controller = new AbortController();
+    setEmpDetailLoading(true);
+    setEmpDetailError(null);
+    fetchEmployee(memberPostId, { includeAvailable: false, signal: controller.signal })
       .then((d) => {
-        if (alive) setEmpDetail(d);
+        if (seq !== detailSeqRef.current) return;
+        detailCacheRef.current.set(memberPostId, d);
+        setEmpDetail(d);
+        setEmpDetailError(null);
+        setEmpDetailLoading(false);
       })
       .catch((e: unknown) => {
-        if (!alive) return;
+        if (seq !== detailSeqRef.current || controller.signal.aborted) return;
         setEmpDetailError(
           e instanceof Error ? e.message : t('employees.errors.detailFailedPlain')
         );
+        setEmpDetailLoading(false);
       });
     return () => {
-      alive = false;
+      controller.abort();
     };
-  }, [isOpen, selectedEmployee, t]);
+  }, [isOpen, ctxOpen, selectedEmployee, t]);
 
   /**
    * 清单一到就把默认那一家选上这件事，已经并进上面那个 `effectiveAgent` 的渲染期计算里，
@@ -502,10 +697,11 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
 
   const ctx = empDetail?.business_context_block ?? '';
   const slots = empDetail?.managed_data.data_slots ?? [];
-  const folderCount = slots.length || selectedEmployee?.data_summary.slot_count || 0;
+  const hasRealContextCounts = empDetail !== null;
+  const folderCount = slots.length || selectedEmployee?.data_summary?.slot_count || 0;
   const entryCount =
     slots.reduce((n, s) => n + s.total_count, 0) ||
-    selectedEmployee?.data_summary.entry_count ||
+    selectedEmployee?.data_summary?.entry_count ||
     0;
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -593,7 +789,7 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
               ? t('workbench.newSession.titleWithEmployee', { name: selectedEmployee.title })
               : t('workbench.newSession.title')}
           </h1>
-          <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-[1.4] text-text-muted">
+          <div className="flex min-h-[15px] min-w-0 items-center gap-1.5 text-[11px] leading-[1.4] text-text-muted">
             {selectedEmployee ? (
               <>
                 <span
@@ -643,9 +839,169 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
           必须能滚到、点得到——原先写死 pb-12，矮窗口里最后一行贴着底边被切。 */}
       <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-8 pb-[clamp(24px,5vh,48px)] pt-[clamp(24px,5vh,64px)]">
         <div className="flex w-full max-w-[720px] flex-col gap-6">
-          {/* 1. 会话模式引导（「员工会话（推荐）」 vs 「普通会话」分明对比 + 专职员工选择区） */}
-          {empState.employees.length > 0 ? (
-            <div className="flex flex-col gap-3.5 px-0.5" data-testid="new-session-employee-section">
+          {/* 1. 会话模式引导（五态状态机：loading-silent / loading-skeleton / ready-employees / ready-empty / error-timeout） */}
+          {employeePhase === 'loading-silent' ? (
+            <div
+              data-testid="new-session-employee-silent"
+              aria-busy="true"
+              className={`flex flex-col gap-3.5 px-0.5 ${employeePlaceholderMinHeightClass}`}
+            />
+          ) : employeePhase === 'loading-skeleton' ? (
+            <div
+              data-testid="new-session-employee-skeleton"
+              role="status"
+              aria-live="polite"
+              aria-busy="true"
+              className={`ns-emp-skeleton-fade flex flex-col gap-3.5 px-0.5 ${employeePlaceholderMinHeightClass}`}
+            >
+              <span className="sr-only">{t('workbench.newSession.employeeLoadingSr')}</span>
+
+              {/* 层 A · 标题行 */}
+              <div className="flex h-[20px] items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span className="ns-emp-skeleton-block h-[14px] w-[96px] rounded-[var(--radius-sm)] bg-bg-tertiary" />
+                  <span className="ns-emp-skeleton-block hidden h-[11px] w-[210px] rounded-[var(--radius-sm)] bg-bg-hover sm:inline-block" />
+                </div>
+                {slowHintVisible ? (
+                  <span
+                    data-testid="new-session-employee-slow-hint"
+                    className="shrink-0 text-[11px] text-text-muted"
+                  >
+                    {t('workbench.newSession.employeeLoadingSlowHint')}
+                  </span>
+                ) : (
+                  <span className="ns-emp-skeleton-block h-[12px] w-[78px] rounded-[var(--radius-sm)] bg-bg-tertiary" />
+                )}
+              </div>
+
+              {/* 层 B · 模式二选一双卡 */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {[0, 1].map((idx) => (
+                  <div
+                    key={idx}
+                    className="flex min-h-[88px] items-start gap-3 rounded-[var(--radius-lg)] border border-border-color bg-bg-secondary p-3.5"
+                  >
+                    <span className="ns-emp-skeleton-block mt-0.5 h-8 w-8 shrink-0 rounded-[var(--radius-md)] bg-bg-tertiary" />
+                    <div className="flex min-w-0 flex-1 flex-col gap-2 pt-0.5">
+                      <span className="ns-emp-skeleton-block h-[13px] w-[88px] rounded-[var(--radius-sm)] bg-bg-tertiary" />
+                      <span className="ns-emp-skeleton-block h-[11px] w-[92%] rounded-[var(--radius-sm)] bg-bg-hover" />
+                      <span className="ns-emp-skeleton-block h-[11px] w-[68%] rounded-[var(--radius-sm)] bg-bg-hover" />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* 层 C · 专职员工容器 */}
+              <div className="flex flex-col gap-3 rounded-[var(--radius-lg)] border border-border-color bg-bg-secondary p-3.5">
+                {/* C1 · 子标题与全部按钮行 */}
+                <div className="flex h-[28px] items-center justify-between gap-2">
+                  <span className="ns-emp-skeleton-block h-[12px] w-[84px] rounded-[var(--radius-sm)] bg-bg-tertiary" />
+                  <span className="ns-emp-skeleton-block h-[28px] w-[82px] rounded-[7px] bg-bg-tertiary" />
+                </div>
+
+                {/* C2 · 6 位员工胶囊网格 */}
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 md:grid-cols-3">
+                  {SKELETON_CAPSULE_WIDTHS.map((width, idx) => (
+                    <div
+                      key={idx}
+                      className="flex h-8 items-center gap-2 rounded-[var(--radius-md)] border border-[var(--border-card,var(--border-subtle))] bg-bg-primary px-2.5"
+                    >
+                      <span className="ns-emp-skeleton-block h-[18px] w-[18px] shrink-0 rounded-[4px] bg-bg-tertiary" />
+                      <span
+                        className="ns-emp-skeleton-block h-[11px] rounded-[var(--radius-sm)] bg-bg-hover"
+                        style={{ width }}
+                      />
+                    </div>
+                  ))}
+                </div>
+
+                {/* C3 · 语境摘要折叠条（条件同步预判：仅当记忆不为普通会话 '' 时占位） */}
+                {expectSkeletonC3 ? (
+                  <div
+                    data-testid="new-session-employee-skeleton-c3"
+                    className="flex flex-col gap-2 border-t border-border-color pt-2.5"
+                  >
+                    <div className="flex h-[20px] items-center justify-between gap-2">
+                      <span className="ns-emp-skeleton-block h-[14px] w-[72%] rounded-[var(--radius-sm)] bg-bg-hover" />
+                      <span className="ns-emp-skeleton-block h-[18px] w-[48px] shrink-0 rounded-[4px] bg-bg-tertiary" />
+                    </div>
+                    <span className="ns-emp-skeleton-block h-[28px] w-full rounded-[7px] border border-[var(--border-card,var(--border-subtle))] bg-bg-primary" />
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : employeePhase === 'error-timeout' ? (
+            plainFallback ? (
+              <div
+                data-testid="new-session-employee-fallback-bar"
+                className="flex items-center justify-between gap-2 rounded-[var(--radius-md)] border border-border-color bg-bg-secondary px-3 py-2 text-[12px] text-text-muted"
+              >
+                <span>{t('workbench.newSession.employeeFallbackBarHint')}</span>
+                <button
+                  type="button"
+                  data-testid="new-session-employee-retry"
+                  onClick={handleRetryEmployees}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[6px] border border-border-strong bg-bg-primary px-2 text-[12px] font-medium text-text-primary transition-colors hover:bg-bg-hover"
+                >
+                  <RefreshCw size={12} className="shrink-0" />
+                  <span>{t('workbench.newSession.employeeLoadRetry')}</span>
+                </button>
+              </div>
+            ) : (
+              <div
+                data-testid="new-session-employee-error"
+                role="alert"
+                className={`flex flex-wrap items-start justify-between gap-3 rounded-[var(--radius-lg)] border p-3.5 ${
+                  empState.timedOut
+                    ? 'border-accent-warning-border bg-accent-warning-10'
+                    : 'border-accent-error-border bg-accent-error-10'
+                }`}
+              >
+                <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                  {empState.timedOut ? (
+                    <Clock size={16} className="mt-0.5 shrink-0 text-accent-warning" />
+                  ) : (
+                    <AlertCircle size={16} className="mt-0.5 shrink-0 text-accent-error" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[13px] font-medium leading-[1.4] text-text-primary">
+                      {empState.timedOut
+                        ? t('workbench.newSession.employeeLoadTimeoutTitle')
+                        : t('workbench.newSession.employeeLoadErrorTitle')}
+                    </p>
+                    <p className="mt-0.5 text-[12px] leading-[1.45] text-text-secondary">
+                      {empState.timedOut
+                        ? t('workbench.newSession.employeeLoadTimeoutDesc')
+                        : t('workbench.newSession.employeeLoadErrorDesc')}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="new-session-employee-retry"
+                    onClick={handleRetryEmployees}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-[7px] border border-border-strong bg-bg-primary px-3 text-[12px] font-medium text-text-primary transition-colors hover:bg-bg-hover"
+                  >
+                    <RefreshCw size={13} className="shrink-0" />
+                    <span>{t('workbench.newSession.employeeLoadRetry')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="new-session-employee-fallback-plain"
+                    onClick={handleFallbackPlain}
+                    className="inline-flex h-7 items-center rounded-[7px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+                  >
+                    {t('workbench.newSession.employeeFallbackPlain')}
+                  </button>
+                </div>
+              </div>
+            )
+          ) : employeePhase === 'ready-employees' ? (
+            <div
+              className={`flex flex-col gap-3.5 px-0.5 ${enterFromSkeleton ? 'ns-emp-content-fade' : ''}`}
+              data-testid="new-session-employee-section"
+            >
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
                   <h2
@@ -971,12 +1327,16 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                       <span className="min-w-0 flex-1 truncate text-[12px] text-text-muted">
                         {empDetailError
                           ? t('employees.launch.contextFailed')
-                          : t('employees.launch.contextSummary', {
-                              folders: folderCount,
-                              entries: entryCount,
-                              domains: empDetail?.managed_data.knowledge_domains.length ?? 0,
-                              recipes: empDetail?.managed_data.recipes.length ?? 0,
-                            })}
+                          : hasRealContextCounts
+                            ? t('employees.launch.contextSummary', {
+                                folders: folderCount,
+                                entries: entryCount,
+                                domains: empDetail?.managed_data.knowledge_domains.length ?? 0,
+                                recipes: empDetail?.managed_data.recipes.length ?? 0,
+                              })
+                            : empDetailLoading
+                              ? t('employees.launch.contextLoading')
+                              : null}
                       </span>
                       <span className="shrink-0 text-[12px] text-text-secondary">
                         {ctxOpen
@@ -991,6 +1351,19 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                           <pre className="max-h-56 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] font-mono text-[11px] leading-[1.55] text-text-secondary">
                             {ctx}
                           </pre>
+                        ) : empDetailLoading ? (
+                          <div
+                            data-testid="employee-context-skeleton"
+                            role="status"
+                            aria-live="polite"
+                            aria-busy="true"
+                            className="flex flex-col gap-2 py-0.5"
+                          >
+                            <span className="sr-only">{t('employees.launch.contextLoading')}</span>
+                            <span className="ns-emp-skeleton-block h-[11px] w-[88%] rounded-[var(--radius-sm)] bg-bg-hover" />
+                            <span className="ns-emp-skeleton-block h-[11px] w-[74%] rounded-[var(--radius-sm)] bg-bg-hover" />
+                            <span className="ns-emp-skeleton-block h-[11px] w-[62%] rounded-[var(--radius-sm)] bg-bg-hover" />
+                          </div>
                         ) : (
                           <p className="text-[12px] text-text-muted">
                             {empDetailError ?? t('employees.launch.contextLoading')}
@@ -1047,7 +1420,10 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                       role="radio"
                       aria-checked={selected}
                       data-testid={`agent-${c.agent_type}`}
-                      onClick={() => setAgent(c.agent_type)}
+                      onClick={() => {
+                        userTouchedAgentRef.current = true;
+                        setAgent(c.agent_type);
+                      }}
                       title={c.path ?? undefined}
                       className={`inline-flex h-8 items-center gap-1.5 rounded-[8px] border px-3 text-[13px] transition-colors ${
                         selected
@@ -1182,7 +1558,10 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                 id="new-session-cwd-path"
                 type="text"
                 value={dir}
-                onChange={(e) => setDir(e.target.value)}
+                onChange={(e) => {
+                  userTouchedDirRef.current = true;
+                  setDir(e.target.value);
+                }}
                 placeholder="/absolute/path"
                 aria-label={t('workbench.newSession.cwdPathLabel')}
                 className="h-7 min-w-[160px] flex-1 rounded-[7px] border border-border-color bg-bg-primary px-2.5 font-mono text-[12px] text-text-primary outline-none focus:border-[var(--sel-border)]"
@@ -1244,7 +1623,10 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                       <button
                         key={e.path}
                         type="button"
-                        onClick={() => void openFolder(e.path)}
+                        onClick={() => {
+                          userTouchedDirRef.current = true;
+                          void openFolder(e.path);
+                        }}
                         title={e.path}
                         className="flex h-8 w-full shrink-0 items-center gap-2.5 px-3 text-left font-mono text-[13px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
                       >
@@ -1268,7 +1650,10 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                     <button
                       key={c.path}
                       type="button"
-                      onClick={() => setDir(c.path)}
+                      onClick={() => {
+                        userTouchedDirRef.current = true;
+                        setDir(c.path);
+                      }}
                       title={c.path}
                       className={`inline-flex h-[25px] max-w-full items-center gap-1.5 rounded-[7px] border px-2.5 font-mono text-[12px] transition-colors ${
                         active

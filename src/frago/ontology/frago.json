@@ -605,6 +605,27 @@
         "description": "异步回传报文的送达状态（queued 已入队 CallbackInbox、delivering 送达中、delivered 已落进发起方会话记录、failed 最终送不到），通过 exhibits_state 挂载于 CallbackDeliveryProcess。合法跃迁：queued→delivering→delivered；delivering→queued（忙态/挂卡/抢占/瞬态投递失败退回排队并携带退避）；delivering→failed、queued→failed；failed→queued（受控恢复边：仅限非永久性故障 failure_kind != 'permanent' 且提供非空 reason 时由恢复巡检重新入队）。delivered 为严格不可逆终态，且不得绕过 delivering 直接到 delivered。"
       },
       {
+        "class_id": "CallbackWaitDisposition",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CallbackDeliveryProcess",
+        "allowed_values": [
+          "eligible",
+          "blocked_by_card",
+          "human_queue_pending",
+          "session_busy",
+          "not_stopped",
+          "caller_unreachable"
+        ],
+        "current_code_locations": [
+          "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/server/services/callback_inbox_dispatcher.py",
+          "src/frago/server/services/workbench_queue_patrol_service.py",
+          "src/frago/ontology/projectors.py#CALLBACK_WAIT_DISPOSITIONS"
+        ],
+        "description": "异步回传等待处置切面（~R，通过 exhibits_state 挂载于 CallbackDeliveryProcess）：eligible 就绪待投、blocked_by_card 等待人类决策卡（严禁回收）、human_queue_pending 让路人类任务、session_busy 发起方忙碌（含 injecting 归并）、not_stopped 回合未收口、caller_unreachable 发起方物理不可达（普通关闭页面或离线休眠严禁判为此态）。进入 delivered 终态时清空为 null；进入 failed / 孤儿回收终态时保留末态至 prior_wait_disposition 留痕。同步维护单调首次就绪时刻 first_eligible_at（只写一次，不被二次阻塞擦除）以严格切分合法等待时间与真实调度延迟。"
+      },
+      {
         "class_id": "HarnessLifecycleState",
         "pillar": "5. 边界",
         "rigidity": "~R",
@@ -648,6 +669,26 @@
         "rigidity": "+R",
         "temporality": "interval",
         "states": ["queued", "delivering", "delivered", "failed"],
+        "wait_dispositions": [
+          "eligible",
+          "blocked_by_card",
+          "human_queue_pending",
+          "session_busy",
+          "not_stopped",
+          "caller_unreachable"
+        ],
+        "orphan_reap_reasons": ["orphan_watcher_dead", "orphan_caller_unreachable"],
+        "reap_audit_fields": [
+          "reaped_at",
+          "reap_reason",
+          "reap_trigger",
+          "prior_job_status",
+          "prior_delivery_state",
+          "prior_wait_disposition",
+          "elapsed_since_update_s",
+          "grace_s",
+          "failure_kind"
+        ],
         "delivery_channels": ["idle_batch", "hook_piggyback"],
         "inbox_projection_states": ["queued", "delivering"],
         "priority_tiers": [
@@ -660,9 +701,10 @@
           "src/frago/session/async_dispatch.py",
           "src/frago/cli/session_commands.py",
           "src/frago/server/services/workbench_queue.py",
-          "src/frago/server/services/workbench_queue_patrol_service.py"
+          "src/frago/server/services/workbench_queue_patrol_service.py",
+          "src/frago/server/services/callback_inbox_dispatcher.py"
         ],
-        "description": "一次异步派发结束后，把回传报文送回发起方会话的过程。以派发单号 job_id 为全局稳定身份，引用发起方会话（caller_session_id）与执行方会话（worker_session_id）。CallbackInbox 是本过程处于 queued/delivering 状态的投影视图与独立信道，物理上彻底脱离人类 Next Task（workbench-queue.json），并严格服从「人类主动输入 / Next Task > 未决交互决策卡锁 > CallbackInbox」三层优先级契约。仅可通过空闲批量合并（idle_batch）或 TurnSubmit Hook 搭便车（hook_piggyback）两条等价通道按 job_id 原子认领消费；worker 执行结果（exit_code）与本过程送达状态正交，派发单记为 completed 的前提是本过程处于 delivered。"
+        "description": "一次异步派发结束后，把回传报文送回发起方会话的过程。以派发单号 job_id 为全局稳定身份，引用发起方会话（caller_session_id）与执行方会话（worker_session_id）。CallbackInbox 是本过程处于 queued/delivering 状态的投影视图与独立信道，物理上彻底脱离人类 Next Task（workbench-queue.json），并严格服从「人类主动输入 / Next Task > 未决交互决策卡锁 > CallbackInbox」三层优先级契约。仅可通过空闲批量合并（idle_batch）或 TurnSubmit Hook 搭便车（hook_piggyback）两条等价通道按 job_id 原子认领消费；worker 执行结果（exit_code）与本过程送达状态正交，派发单记为 completed 的前提是本过程处于 delivered。支持六态等待处置切面 CallbackWaitDisposition、单调首次就绪时刻 first_eligible_at 与受控孤儿回收动作 reap_orphan_dispatch_job。"
       },
       {
         "class_id": "AgentSessionProcess",
@@ -1696,6 +1738,71 @@
       }
     },
     {
+      "action_id": "reap_orphan_dispatch_job",
+      "parameters": [
+        "job_id",
+        "reap_reason",
+        "reap_trigger",
+        "prior_job_status",
+        "prior_delivery_state",
+        "prior_wait_disposition",
+        "watcher_alive",
+        "target_session_alive",
+        "caller_alive",
+        "caller_permanently_gone",
+        "elapsed_since_update_s",
+        "elapsed_since_create_s",
+        "elapsed_unreachable_s",
+        "consecutive_unreachable_scans",
+        "grace_s"
+      ],
+      "signature": {
+        "initiator_domain": "PrimarySchedulerRole | AgentKernel",
+        "target_range": "CallbackDeliveryProcess",
+        "input_types": {
+          "job_id": "str",
+          "reap_reason": "str",
+          "reap_trigger": "str",
+          "prior_job_status": "str",
+          "prior_delivery_state": "str",
+          "prior_wait_disposition": "str | None",
+          "watcher_alive": "bool",
+          "target_session_alive": "bool",
+          "caller_alive": "bool",
+          "caller_permanently_gone": "bool",
+          "elapsed_since_update_s": "float",
+          "elapsed_since_create_s": "float",
+          "elapsed_unreachable_s": "float",
+          "consecutive_unreachable_scans": "int",
+          "grace_s": "float"
+        },
+        "return_type": "dict[str, Any]",
+        "error_types": ["ActionContractError"]
+      },
+      "contract": {
+        "preconditions": [
+          "job_id MUST be a non-empty string.",
+          "reap_reason MUST be one of {'orphan_watcher_dead', 'orphan_caller_unreachable'}.",
+          "reap_trigger MUST be a non-empty string (e.g., 'startup_reconcile', 'periodic_reconcile', 'manual').",
+          "prior_delivery_state MUST NOT be 'delivered' and prior_job_status MUST NOT be in {'completed', 'failed', 'superseded', 'cancelled'}.",
+          "prior_wait_disposition MUST NOT be any legitimate waiting state in {'eligible', 'blocked_by_card', 'human_queue_pending', 'session_busy', 'not_stopped'}.",
+          "When reap_reason == 'orphan_watcher_dead': prior_job_status MUST be in {'pending', 'running'}, watcher_alive is False, target_session_alive is False, elapsed_since_update_s >= grace_s, elapsed_since_create_s >= grace_s, and grace_s >= 300.",
+          "When reap_reason == 'orphan_caller_unreachable': prior_job_status == 'delivering', prior_delivery_state == 'queued', prior_wait_disposition == 'caller_unreachable', caller_alive is False, caller_permanently_gone is True, elapsed_unreachable_s >= grace_s, grace_s >= 1800, and consecutive_unreachable_scans >= 2."
+        ],
+        "postconditions": [
+          "Job transitions to status='failed', delivery_state='failed', failure_kind='permanent', delivery_failure_kind='permanent', and persists all 9 audit fields (reaped_at, reap_reason, reap_trigger, prior_job_status, prior_delivery_state, prior_wait_disposition, elapsed_since_update_s, grace_s, failure_kind)."
+        ],
+        "invariants": [
+          "Once delivered, a CallbackDeliveryProcess NEVER transitions out and is NEVER overwritten by orphan reaping.",
+          "A callback in blocked_by_card or any other legitimate waiting disposition is NEVER reaped regardless of wait duration.",
+          "Reaped jobs carry failure_kind='permanent' so controlled failed->queued recovery NEVER resurrects them."
+        ],
+        "side_effects": {
+          "mutates": ["CallbackDeliveryProcess"]
+        }
+      }
+    },
+    {
       "action_id": "probe_harness_lifecycle",
       "parameters": ["harness_id", "session_id", "now_ts"],
       "signature": {
@@ -1778,7 +1885,7 @@
       "contract": {
         "preconditions": [
           "dedup_key and title MUST be non-empty strings.",
-          "action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer'}.",
+          "action_type MUST be one of {'single-choice', 'multi-choice', 'binary', 'text-answer', 'choice-and-text'}.",
           "risk MUST be one of {'low', 'medium', 'high'}.",
           "ttl_hours MUST be > 0."
         ],

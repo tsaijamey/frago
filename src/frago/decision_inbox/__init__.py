@@ -13,16 +13,23 @@ from frago.decision_inbox.card_parser import (
     _first_line,
     card_in,
     extract_decision_card_detail,
+    format_decision_answer,
+    render_decision_card_fallback_text,
+    split_text_and_decision_card,
 )
 from frago.decision_inbox.service import (
     DEFAULT_TTL_HOURS,
+    DecisionConflictError,
     DecisionInboxError,
     DecisionInboxService,
     DecisionNotFoundError,
     InvalidDecisionTransitionError,
     UndoNotAllowedError,
     build_dedup_key,
+    build_outbound_decision_card,
+    get_channel_delivery_hook,
     get_decision_inbox_service,
+    register_channel_delivery_hook,
 )
 from frago.decision_inbox.store import (
     DecisionInboxStore,
@@ -31,6 +38,7 @@ from frago.decision_inbox.store import (
 
 __all__ = [
     "DEFAULT_TTL_HOURS",
+    "DecisionConflictError",
     "DecisionInboxError",
     "DecisionInboxService",
     "DecisionInboxStore",
@@ -41,8 +49,14 @@ __all__ = [
     "_extract_ui_component_dict",
     "_first_line",
     "build_dedup_key",
+    "build_outbound_decision_card",
     "card_in",
     "extract_decision_card_detail",
+    "format_decision_answer",
+    "get_channel_delivery_hook",
     "get_decision_inbox_service",
+    "register_channel_delivery_hook",
+    "render_decision_card_fallback_text",
     "resolve_decision_inbox_dir",
+    "split_text_and_decision_card",
 ]

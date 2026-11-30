@@ -419,6 +419,9 @@ class AgyTurn:
     error: str | None
     """若本轮末尾停在 SYSTEM ERROR_MESSAGE 且无后续推进与后台任务，记录该错误文本；否则为 None。"""
 
+    pending_bg_tasks: bool = False
+    """本轮当前是否仍有尚未收到终态通知的后台任务或一次性 Timer。"""
+
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
@@ -703,6 +706,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             done=False,
             text="",
             error=None if pending_bg_tasks else terminal_error,
+            pending_bg_tasks=bool(pending_bg_tasks),
         )
     return AgyTurn(turn_id=marker, done=True, text=final_text, error=None)
 

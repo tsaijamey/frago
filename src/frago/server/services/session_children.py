@@ -39,7 +39,6 @@ from frago.session.session_index import IN_PROGRESS_KINDS
 logger = logging.getLogger(__name__)
 
 _DISPATCH_STARTUP_GRACE_MS = 60_000
-_DISPATCH_STALE_DELIVERING_MS = 1_800_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
 _MAX_DESCENDANT_DEPTH = 8
 
@@ -766,13 +765,6 @@ def probe_session_children(sid: str) -> dict[str, Any]:
             elif job_status == "delivering" or (
                 job_status == "completed" and job_delivery in ("queued", "delivering")
             ):
-                stale_delivering = (
-                    job_status == "delivering"
-                    and job_completed_ms is None
-                    and job_updated_ms is not None
-                    and (now_ms - job_updated_ms) > _DISPATCH_STALE_DELIVERING_MS
-                    and not alive
-                )
                 parent_reply = cards_by_sid.get(parent_sid)
                 parent_reply_ms = getattr(parent_reply, "last_reply_at", None)
                 job_ts_ms = job_completed_ms or job_updated_ms
@@ -781,7 +773,7 @@ def probe_session_children(sid: str) -> dict[str, Any]:
                     and isinstance(parent_reply_ms, int)
                     and parent_reply_ms > job_ts_ms + _DISPATCH_REPLY_OVERTAKEN_GRACE_MS
                 )
-                if not stale_delivering and not overtaken:
+                if not overtaken:
                     job_delivering = True
 
         rel_kind = relation_of.get(child_sid) or (

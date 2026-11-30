@@ -16,8 +16,10 @@ import base64
 import io
 import json
 import mimetypes
+import ntpath
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -168,6 +170,79 @@ def _dom_has_content(sample: dict) -> bool:
     return bool(sample.get("len")) or bool(sample.get("painted"))
 
 
+def _iter_process_cmdlines() -> list[list[str]]:
+    """Cross-platform snapshot of live process command-line argument lists via ``psutil``."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+
+    is_win = sys.platform == "win32"
+    cmdlines: list[list[str]] = []
+    try:
+        proc_iter = psutil.process_iter(["cmdline"])
+    except Exception:
+        return []
+
+    for proc in proc_iter:
+        try:
+            info = getattr(proc, "info", None)
+            raw = info.get("cmdline") if isinstance(info, dict) else proc.cmdline()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue
+        if not raw:
+            continue
+        if isinstance(raw, str):
+            try:
+                args = shlex.split(raw, posix=not is_win)
+            except ValueError:
+                args = raw.split()
+        else:
+            args = [str(a) for a in raw]
+        if args:
+            cmdlines.append(args)
+    return cmdlines
+
+
+def _is_main_browser_cmdline(args: list[str]) -> bool:
+    return not any(a == "--type" or a.startswith("--type=") for a in args)
+
+
+def _has_cdp_port(args: list[str], port: int) -> bool:
+    needle = f"remote-debugging-port={port}"
+    port_str = str(port)
+    for idx, arg in enumerate(args):
+        if needle in arg:
+            return True
+        if arg == "--remote-debugging-port" and idx + 1 < len(args) and args[idx + 1] == port_str:
+            return True
+    return False
+
+
+def _is_headless_cmdline(args: list[str]) -> bool:
+    return any(a == "--headless" or a.startswith("--headless=") for a in args)
+
+
+def _has_any_cdp_port(args: list[str]) -> bool:
+    return any("--remote-debugging-port" in a for a in args)
+
+
+def _cmdline_matches_binary(args: list[str], binary: str) -> bool:
+    if not args or not binary:
+        return False
+    exe = args[0]
+    if sys.platform == "win32":
+        norm_exe = ntpath.normcase(ntpath.normpath(exe.replace("/", "\\").strip('"')))
+        norm_bin = ntpath.normcase(ntpath.normpath(binary.replace("/", "\\").strip('"')))
+        return norm_exe == norm_bin
+    if exe.startswith(binary):
+        return True
+    try:
+        return os.path.normpath(os.path.realpath(exe)) == os.path.normpath(os.path.realpath(binary))
+    except OSError:
+        return False
+
+
 def _running_headful(port: int) -> bool:
     """本端口上是否跑着一个带界面的实例。
 
@@ -179,16 +254,10 @@ def _running_headful(port: int) -> bool:
     那台是不是无头。撞上一台有头实例时，若不先停掉再起，人的屏幕上就会多出一扇真窗口，
     而"必须无头"这条约束静默失效，日志里一句异常都没有。
     """
-    try:
-        out = subprocess.run(
-            ["ps", "-Ao", "args"], capture_output=True, text=True, timeout=10
-        ).stdout
-    except Exception:
-        return False
-    for line in out.splitlines():
-        if f"remote-debugging-port={port}" not in line or "--type=" in line:
+    for args in _iter_process_cmdlines():
+        if not _has_cdp_port(args, port) or not _is_main_browser_cmdline(args):
             continue
-        return "--headless" not in line
+        return not _is_headless_cmdline(args)
     return False
 
 
@@ -245,16 +314,12 @@ def _human_cft_running(binary: str) -> bool:
     只认主进程（没有 `--type=`），且既不是无头、也不是挂着 CDP 端口的那台——
     后者是演员或机位自己，起演员时会被停掉重起，不能拿它当人那一台。
     """
-    try:
-        out = subprocess.run(
-            ["ps", "-Ao", "args"], capture_output=True, text=True, timeout=10
-        ).stdout
-    except Exception:
-        return False
     return any(
-        line.startswith(binary) and "--type=" not in line
-        and "--headless" not in line and "--remote-debugging-port" not in line
-        for line in out.splitlines()
+        _cmdline_matches_binary(args, binary)
+        and _is_main_browser_cmdline(args)
+        and not _is_headless_cmdline(args)
+        and not _has_any_cdp_port(args)
+        for args in _iter_process_cmdlines()
     )
 
 
@@ -370,14 +435,11 @@ async def _ensure_cdp_instance(port: int, who: str, headless: bool = True) -> No
 
 def _actor_processes(port: int) -> int:
     """这个端口上还剩几个浏览器主进程。子进程（--type=）不算。"""
-    try:
-        out = subprocess.run(
-            ["ps", "-Ao", "args"], capture_output=True, text=True, timeout=10
-        ).stdout
-    except Exception:
-        return 0
-    return sum(1 for line in out.splitlines()
-               if f"remote-debugging-port={port}" in line and "--type=" not in line)
+    return sum(
+        1
+        for args in _iter_process_cmdlines()
+        if _has_cdp_port(args, port) and _is_main_browser_cmdline(args)
+    )
 
 
 async def _wait_browser_gone(port: int, timeout: float) -> bool:

@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import logging
 import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from frago.server.websocket import create_message, manager
@@ -33,6 +34,9 @@ WS_SESSION_TURN_DONE = "session_turn_done"
 
 #: 这几类记录落盘，说明 agent 正在干活，右栏的「此刻」该跟一跟。
 _AGENT_AT_WORK = frozenset({"agent.say", "tool.call", "subagent.dispatch"})
+
+#: 服务进程内记住「已投递过旁路观察 open」的会话历史上限（LRU 淘汰）。
+_MAX_OPENED_HISTORY = 2048
 
 
 def locate_stream_file(session_id: str) -> Path | None:
@@ -67,8 +71,8 @@ class WorkbenchStreamBridge:
         # 文件读 cwd，全是白做的。
         self._registered: set[str] = set()
         # 这次服务运行里被打开过的会话。旁路观察的「打开」只投一次，与监听的登记分开记：
-        # 监听会随 tmux 开关撤了又登记，「打开」不该跟着重投。
-        self._opened: set[str] = set()
+        # 监听会随 tmux 开关撤了又登记，「打开」不该跟着重投。使用有界 OrderedDict 做 LRU 淘汰。
+        self._opened: OrderedDict[str, None] = OrderedDict()
         # 游标后已发生、尚未触发成组总结的对话块计数（session_id → count）。
         self._pending_blocks: dict[str, int] = {}
         # 凑不够成组数量但会话已停下时的时间维度兜底定时器（session_id → Timer）。
@@ -177,10 +181,14 @@ class WorkbenchStreamBridge:
         打开一场早就答完的会话不会有「一轮结束」，不在这里补，右栏就一直是旧的。不开在
         tmux 里的会话不登记监听，但打开它时照样要补这一次。
         """
+        limit = max(1, _MAX_OPENED_HISTORY)
         with self._lock:
             if session_id in self._opened:
+                self._opened.move_to_end(session_id)
                 return
-            self._opened.add(session_id)
+            self._opened[session_id] = None
+            while len(self._opened) > limit:
+                self._opened.popitem(last=False)
         self._observe(session_id, "open")
 
     def release(self, session_id: str) -> None:
@@ -236,6 +244,7 @@ class WorkbenchStreamBridge:
                     logger.exception("WorkbenchStreamBridge: error stopping stream %s", path)
             self._streams.clear()
             self._registered.clear()
+            self._opened.clear()
             if self._opencode_stream is not None:
                 try:
                     self._opencode_stream.stop()

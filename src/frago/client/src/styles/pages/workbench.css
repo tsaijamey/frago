@@ -2712,7 +2712,7 @@
   width: 100%;
   max-width: min(960px, 100%);
   margin-inline: auto;
-  padding: 18px 20px 34px;
+  padding: 18px 0 34px;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -4125,7 +4125,7 @@
   }
 
   .wwrap {
-    padding: 14px 14px 28px;
+    padding: 14px 0 28px;
     gap: 14px;
   }
 
@@ -4624,9 +4624,29 @@
   opacity: 0.72;
 }
 
-/* 记录流右侧与 Jump-to-latest 让出 152px 标签带留白 */
-#record-stream-scroll.has-stack-gutter {
-  padding-right: 176px;
+/* 方案 5A：消息流滚动容器、Watcher 视图与底部输入区共享同一水平轨道真源 */
+#record-stream-scroll.wb-stream-scroll {
+  padding-left: var(--detail-gutter-l, 20px);
+  padding-right: var(--detail-gutter-r, 20px);
+}
+
+#record-stream-scroll.wb-stream-scroll.has-minimap {
+  padding-right: var(--detail-gutter-r, 40px);
+}
+
+#record-stream-scroll.wb-stream-scroll.has-stack-gutter {
+  padding-right: var(--detail-gutter-r, 176px);
+}
+
+.wb-composer-floating {
+  padding-left: var(--detail-gutter-l, 20px);
+  padding-right: calc(var(--detail-gutter-r, 20px) + var(--stream-sbw, 0px));
+}
+
+.wb-composer-inner {
+  width: 100%;
+  max-width: min(960px, 100%);
+  margin-inline: auto;
 }
 
 .stream-jump.has-stack-gutter {
@@ -6857,8 +6877,8 @@
 
 /* 紧凑桌面（1025px–1279px）与窄屏退化（<=1024px） */
 @media (min-width: 1025px) and (max-width: 1279px) {
-  #record-stream-scroll.has-stack-gutter {
-    padding-right: 144px;
+  #record-stream-scroll.wb-stream-scroll.has-stack-gutter {
+    padding-right: var(--detail-gutter-r, 144px);
   }
 
   .mm-labels-layer {
@@ -6877,8 +6897,8 @@
 }
 
 @media (max-width: 1024px) {
-  #record-stream-scroll.has-stack-gutter {
-    padding-right: 40px;
+  #record-stream-scroll.wb-stream-scroll.has-stack-gutter {
+    padding-right: var(--detail-gutter-r, 40px);
   }
 
   .mm-labels-layer {
@@ -6894,10 +6914,70 @@
     pointer-events: auto;
   }
 
-  .stream-jump.has-stack-gutter {
+  .stream-jump.has-stack-gutter,
+  .stream-jump.has-minimap {
     right: 28px;
   }
 }
+
+/* ============================================================================
+ * New Session Employee Skeleton (W7-1)
+ * 严禁 shimmer/扫光/渐变/品牌绿光晕/彩色占位，仅中性灰低振幅同频 opacity 呼吸
+ * ============================================================================ */
+@keyframes ns-emp-skeleton-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.52;
+  }
+}
+
+@keyframes ns-emp-skeleton-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ns-emp-content-fade-in {
+  from {
+    opacity: 0.75;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.ns-emp-skeleton-block {
+  animation: ns-emp-skeleton-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.ns-emp-skeleton-fade {
+  animation: ns-emp-skeleton-fade-in 140ms ease-out both;
+  transition: opacity 140ms ease-out;
+}
+
+.ns-emp-content-fade {
+  animation: ns-emp-content-fade-in 120ms ease-out both;
+  transition: opacity 120ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ns-emp-skeleton-block {
+    animation: none !important;
+    opacity: 0.78;
+  }
+
+  .ns-emp-skeleton-fade,
+  .ns-emp-content-fade {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
 
 
 

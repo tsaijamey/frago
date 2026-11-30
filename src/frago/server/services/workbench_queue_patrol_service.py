@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_QUEUE_PATROL_INTERVAL_S: float = 2.0
 DEFAULT_CALLBACK_RECOVERY_INTERVAL_S: float = 15.0
+DEFAULT_CALLBACK_FULL_RECONCILE_INTERVAL_S: float = 60.0
 
 
 class WorkbenchQueuePatrolService:
@@ -50,7 +51,17 @@ class WorkbenchQueuePatrolService:
         else:
             self.recovery_interval_seconds = DEFAULT_CALLBACK_RECOVERY_INTERVAL_S
 
+        env_full_reconcile = os.environ.get("FRAGO_CALLBACK_FULL_RECONCILE_INTERVAL_S")
+        if env_full_reconcile:
+            try:
+                self.full_reconcile_interval_seconds = max(0.05, float(env_full_reconcile))
+            except ValueError:
+                self.full_reconcile_interval_seconds = DEFAULT_CALLBACK_FULL_RECONCILE_INTERVAL_S
+        else:
+            self.full_reconcile_interval_seconds = DEFAULT_CALLBACK_FULL_RECONCILE_INTERVAL_S
+
         self._last_recovery_at: float = 0.0
+        self._last_full_reconcile_at: float = 0.0
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
@@ -109,6 +120,23 @@ class WorkbenchQueuePatrolService:
                 except Exception:
                     logger.debug(
                         "Error during recoverable callback reconciliation tick",
+                        exc_info=True,
+                    )
+
+            if now - self._last_full_reconcile_at >= self.full_reconcile_interval_seconds:
+                self._last_full_reconcile_at = now
+                try:
+                    from frago.session.async_dispatch import (
+                        reconcile_callback_ledger_and_orphans,
+                    )
+
+                    await asyncio.to_thread(
+                        reconcile_callback_ledger_and_orphans,
+                        trigger="periodic_reconcile",
+                    )
+                except Exception:
+                    logger.debug(
+                        "Error during full callback ledger/orphan reconciliation tick",
                         exc_info=True,
                     )
 

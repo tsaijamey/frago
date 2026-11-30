@@ -1037,7 +1037,7 @@ def should_use_ccr(config: dict | None, force_ccr: bool = False) -> tuple[bool, 
 # =============================================================================
 
 # 动词名 → frago agent 的常驻会话子命令（实现在 drive_command）及身份自查子命令。
-_AGENT_SUBCOMMANDS = frozenset({"start", "send", "peek", "ls", "stop", "attach", "self", "whoami"})
+_AGENT_SUBCOMMANDS = frozenset({"start", "send", "peek", "ls", "stop", "attach", "self", "whoami", "list-types"})
 # 隐藏的默认命令名：承载原 `frago agent <prompt> [options]` 全部逻辑。
 _DEFAULT_RUN_CMD = "__run__"
 
@@ -1782,6 +1782,35 @@ def agent_self(signature: bool, display_name: bool, json_output: bool) -> None:
       frago agent self --json       # full JSON (agent_type, display_name, url, generated_with, source, session_id)
     """
     _run_agent_self(signature=signature, display_name=display_name, json_output=json_output)
+
+
+@agent.command("list-types", cls=AgentFriendlyCommand)
+@click.option("--json", "json_output", is_flag=True, help="Output available agent kernel types in JSON format")
+def agent_list_types(json_output: bool) -> None:
+    """List agent kernel types available on this machine."""
+    from dataclasses import asdict
+
+    from frago.server.services import workbench_agents
+
+    agents = workbench_agents.list_agents()
+    default = workbench_agents.default_agent(agents)
+    if json_output:
+        click.echo(
+            json.dumps(
+                {
+                    "agents": [asdict(item) for item in agents],
+                    "default": default,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    for item in agents:
+        marker = "*" if item.agent_type == default else " "
+        status = "selectable" if item.selectable else f"unavailable ({item.reason or 'unknown'})"
+        click.echo(f"{marker} {item.agent_type:10s} {item.display_name} [{status}]")
 
 
 @agent.command("whoami", cls=AgentFriendlyCommand, hidden=True)

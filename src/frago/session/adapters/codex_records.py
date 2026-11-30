@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from frago.session import codex_store
+from frago.session.adapters.record_cache import RecordListCache
 from frago.session.unified_record import RecordKind, ToolFamily, UnifiedRecord
 from frago.session.usage_tick import breakdown_from_codex_usage, build_tick
 
@@ -554,8 +555,36 @@ def _raw_lines(session_id: str) -> list[str]:
         return []
 
 
+_record_cache: RecordListCache[UnifiedRecord] = RecordListCache(name="codex_records")
+
+
+def clear_cache() -> None:
+    """清空 codex 会话记录热缓存。"""
+    _record_cache.clear()
+
+
+def _session_fingerprint(session_id: str) -> tuple[str, int, int] | None:
+    """取 codex rollout 文件的 ``(path, st_size, st_mtime_ns)`` 指纹；找不到时返回 ``None``。"""
+    try:
+        path = codex_store.find_rollout(session_id)
+    except Exception:
+        return None
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_size, st.st_mtime_ns)
+
+
 def translate_session(session_id: str) -> list[UnifiedRecord]:
     """整场会话翻成统一记录，``seq`` 按物理行序从 0 递增。"""
+    fp = _session_fingerprint(session_id)
+    if fp is not None:
+        cached = _record_cache.get(session_id, fp)
+        if cached is not None:
+            return cached
     drafts: list[_Draft] = []
     turn: str | None = None
     last_total: Any = None
@@ -582,7 +611,7 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
                     continue
                 last_total = total
             drafts.append(produced_draft)
-    return [
+    records = [
         UnifiedRecord(
             id=draft.id,
             session_id=session_id,
@@ -596,6 +625,9 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
         )
         for index, draft in enumerate(drafts)
     ]
+    if fp is not None:
+        _record_cache.put(session_id, fp, records)
+    return records
 
 
 class CodexRecordAdapter:

@@ -151,21 +151,35 @@
         checkServerReady();
       });
 
-      // Prefetch session data in parallel with bundle download
+      // Prefetch recent-window session data in parallel with bundle download
+      // and expose the in-flight promise so React reuses it instead of firing a duplicate request.
       (function () {
-        var prefetched = {sessions: null, fetchedAt: null};
+        var prefetched = {
+          sessions: null,
+          totalCount: null,
+          fetchedAt: null,
+          windowHours: 24,
+          promise: null,
+        };
         try {
-          fetch('/api/workbench/sessions')
+          prefetched.promise = fetch('/api/workbench/sessions?window_hours=24')
             .then(function (res) {
-              if (res.ok) return res.json();
-              throw new Error('Prefetch failed');
-            })
-            .then(function (data) {
-              prefetched.sessions = data;
-              prefetched.fetchedAt = Date.now();
+              if (!res.ok) throw new Error('Prefetch failed');
+              var totalHeader = res.headers && res.headers.get('X-Frago-Total-Sessions');
+              var totalCount = totalHeader ? parseInt(totalHeader, 10) : null;
+              return res.json().then(function (data) {
+                prefetched.sessions = data;
+                prefetched.totalCount = Number.isFinite(totalCount) ? totalCount : null;
+                prefetched.fetchedAt = Date.now();
+                return { sessions: data, totalCount: prefetched.totalCount };
+              });
             })
             .catch(function () {
               // Silently fail — React will retry on mount
+              return null;
+            })
+            .finally(function () {
+              prefetched.promise = null;
             });
         } catch (_) {
           // Silently fail
@@ -184,6 +198,6 @@
         }
       };
     </script>
-    <script src="./assets/index-DxbezTTR.js"></script>
+    <script src="./assets/index-lB02Ushd.js"></script>
   </body>
 </html>

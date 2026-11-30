@@ -18,6 +18,7 @@ import os
 import re
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +48,10 @@ _presenters: dict[str, PresenterDaemon] = {}
 _presenters_lock = threading.Lock()
 
 
-def is_stage_session(skills: list[str] | None = None, prompt: str = "") -> bool:
+def is_stage_session(
+    skills: list[str] | None = None,  # noqa: ARG001
+    prompt: str = "",  # noqa: ARG001
+) -> bool:
     """旧三角色舞台自动劫持判定已退役，始终返回 False（虚拟桌面统一走 desktop-operator + SpeechSummarizerDaemon）。"""
     return False
 
@@ -676,7 +680,7 @@ def reset_stage_sessions(session_id: str | None = None) -> dict[str, Any]:
     with _presenters_lock:
         active_stage_sids = list(_presenters.keys())
     with _speech_summarizers_lock:
-        for s_sid in _speech_summarizers.keys():
+        for s_sid in _speech_summarizers:
             if s_sid not in active_stage_sids:
                 active_stage_sids.append(s_sid)
 
@@ -726,12 +730,20 @@ def reset_stage_sessions(session_id: str | None = None) -> dict[str, Any]:
     }
 
 
-def inject_stage_directive(prompt: str, session_id: str, ledger_path: Path) -> str:
+def inject_stage_directive(
+    prompt: str,
+    session_id: str,  # noqa: ARG001
+    ledger_path: Path,  # noqa: ARG001
+) -> str:
     """已退役：不再向会话提示词尾部强行注入旧三角色 DIRECTIVE_HEADER，原样返回 prompt。"""
     return prompt
 
 
-def orchestrate_stage_session(session_id: str, prompt: str, user_text: str = "") -> str:
+def orchestrate_stage_session(
+    session_id: str,  # noqa: ARG001
+    prompt: str,
+    user_text: str = "",  # noqa: ARG001
+) -> str:
     """已退役：不再自动生成 ledger.md、不再启动 PresenterDaemon、不再注入旧三角色指令，原样返回 prompt。"""
     return prompt
 
@@ -873,10 +885,7 @@ def is_whisper_hallucination(
     non_empty_clauses = [c for c in clauses if c]
     if not non_empty_clauses:
         return True
-    if all(c in WHISPER_HALLUCINATION_PHRASES for c in non_empty_clauses):
-        return True
-
-    return False
+    return all(c in WHISPER_HALLUCINATION_PHRASES for c in non_empty_clauses)
 
 
 def clean_whisper_transcription(
@@ -985,9 +994,9 @@ def transcribe_audio_with_groq(
     parts: list[bytes] = []
 
     def _add_field(name: str, value: str) -> None:
-        parts.append(f"--{boundary}\r\n".encode("utf-8"))
+        parts.append(f"--{boundary}\r\n".encode())
         parts.append(
-            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode("utf-8")
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
         )
 
     _add_field("model", whisper_model)
@@ -1000,15 +1009,15 @@ def transcribe_audio_with_groq(
 
     safe_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', filename or "speech.webm")
     safe_mime = (mime_type or "audio/webm").split(";")[0].strip() or "audio/webm"
-    parts.append(f"--{boundary}\r\n".encode("utf-8"))
+    parts.append(f"--{boundary}\r\n".encode())
     parts.append(
         (
             f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
             f"Content-Type: {safe_mime}\r\n\r\n"
-        ).encode("utf-8")
+        ).encode()
     )
     parts.append(audio_bytes)
-    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    parts.append(f"\r\n--{boundary}--\r\n".encode())
     body = b"".join(parts)
 
     req = urllib.request.Request(
@@ -1326,9 +1335,12 @@ def build_speech_summarizer_prompt(
 
     # 判定当前最新一轮是否尚未产生桌面操作/响应（即处于「第一时间暖场响应」阶段）
     latest_turn_has_events = bool(recent_turns[-1].get("events")) if recent_turns else False
-    if human_asr and human_asr.strip():
-        if not recent_turns or str(recent_turns[-1].get("user_text") or "").strip() != human_asr.strip():
-            latest_turn_has_events = False
+    if (
+        human_asr
+        and human_asr.strip()
+        and (not recent_turns or str(recent_turns[-1].get("user_text") or "").strip() != human_asr.strip())
+    ):
+        latest_turn_has_events = False
 
     response_stage = "INCREMENTAL_UPDATE" if latest_turn_has_events else "FIRST_RESPONSE_WARMUP"
     asr_body = latest_asr if latest_asr else "（暂无最新用户输入）"
@@ -1541,6 +1553,8 @@ class SpeechSummarizerDaemon:
         max_turns: int = 3,
         cwd: str | None = None,
     ) -> None:
+        from frago.init.config_manager import get_desktop_narration_mode
+
         self.session_id = session_id
         self.max_turns = max_turns
         self.cwd = cwd or str(Path.home())
@@ -1553,7 +1567,12 @@ class SpeechSummarizerDaemon:
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        initial_mode = get_desktop_narration_mode()
+        self._last_narration_mode: str = initial_mode
+        self._saw_silent_window: bool = initial_mode == "silent"
         self._seed_initial_seq()
+        with _speech_summarizers_lock:
+            _live_speech_summarizers.add(self)
 
     def _seed_initial_seq(self) -> None:
         from frago.session import record_reader
@@ -1562,6 +1581,47 @@ class SpeechSummarizerDaemon:
             recs = record_reader.read_records(self.session_id, limit=1, tail=True)
             if recs:
                 self.last_summarized_seq = getattr(recs[-1], "seq", 0) or 0
+
+    def sync_cursor_on_resume(self, next_mode: str | None = None) -> int:
+        """从完全静默切回播报/闭声时推进游标至当前最新 seq 并丢弃静默期积压，防止倒灌补报。"""
+        from frago.session import record_reader
+
+        max_seq = self.last_summarized_seq
+        latest_asr = ""
+        with contextlib.suppress(Exception):
+            tail_recs = record_reader.read_records(self.session_id, limit=1, tail=True)
+            for rec in tail_recs or []:
+                seq = getattr(rec, "seq", 0) or 0
+                if seq > max_seq:
+                    max_seq = seq
+        with contextlib.suppress(Exception):
+            backlog = record_reader.read_records(
+                self.session_id,
+                after=self.last_summarized_seq + 1,
+                limit=1000,
+            )
+            for rec in backlog or []:
+                seq = getattr(rec, "seq", 0) or 0
+                if seq > max_seq:
+                    max_seq = seq
+                payload = getattr(rec, "payload", None) or {}
+                if getattr(rec, "kind", None) == "user.say" and not payload.get("is_tool_result"):
+                    u_text = _strip_operator_directive(str(payload.get("text") or ""))
+                    if u_text:
+                        latest_asr = u_text
+
+        with self._lock:
+            if self.pending_human_asr:
+                latest_asr = self.pending_human_asr
+            self.pending_human_asr = ""
+
+        self.last_summarized_seq = max_seq
+        if latest_asr:
+            self.last_warmed_asr = latest_asr
+        self._saw_silent_window = False
+        if next_mode is not None:
+            self._last_narration_mode = next_mode
+        return max_seq
 
     def notify_human_asr(self, human_asr: str) -> None:
         """在语音转写完成的瞬间通知播音守护线程，触发第一时间暖场响应。"""
@@ -1590,7 +1650,12 @@ class SpeechSummarizerDaemon:
     def step_once(self) -> str:
         """检查是否有新的用户语音 ASR（第一时间暖场）或新的操作员操作/响应（增量播报）。"""
         from frago.desktop import voice
+        from frago.init.config_manager import get_desktop_narration_mode
         from frago.session import record_reader
+
+        mode = get_desktop_narration_mode()
+        prev_mode = self._last_narration_mode
+        self._last_narration_mode = mode
 
         with self._lock:
             immediate_asr = self.pending_human_asr
@@ -1622,6 +1687,14 @@ class SpeechSummarizerDaemon:
         self.last_summarized_seq = max_seq
 
         effective_asr = immediate_asr or latest_record_asr
+        # 完全静默模式源头三零调用短路：仅推进游标并清空待暖场 ASR，严禁触发大模型总结、语音合成与 ambient 投递。
+        # 若刚从 silent 切回播报/闭声（兜底覆盖未经过 set_desktop_narration_mode 的路径），同步丢弃静默窗积压，防止倒灌补报。
+        if mode == "silent" or prev_mode == "silent" or self._saw_silent_window:
+            if effective_asr:
+                self.last_warmed_asr = effective_asr
+            self._saw_silent_window = False
+            return ""
+
         # 录制期间彻底静默 ambient 旁路伴随播音：推进游标后直接跳过总结与合成，
         # 不生成「现在开始录制」「我已经把录制停下来了」等旁路主持语音。
         if is_stage_recording():
@@ -1672,9 +1745,10 @@ class SpeechSummarizerDaemon:
         interject: bool = False,
     ) -> bool:
         from frago.desktop import aos, registry
+        from frago.init.config_manager import get_desktop_narration_mode
 
         try:
-            if is_stage_recording():
+            if is_stage_recording() or get_desktop_narration_mode() == "silent":
                 return False
             rec = registry.read_instance("default")
             if not rec or rec.get("status") != "running":
@@ -1711,10 +1785,31 @@ class SpeechSummarizerDaemon:
             self._wake_event.clear()
 
 
-_speech_summarizers_lock = threading.Lock()
+_speech_summarizers_lock = threading.RLock()
 _speech_summarizers: dict[str, SpeechSummarizerDaemon] = {}
+_live_speech_summarizers: weakref.WeakSet[SpeechSummarizerDaemon] = weakref.WeakSet()
 _reset_excluded_sids: set[str] = set()
 _stage_reset_active: bool = False
+
+
+def on_narration_mode_changed(prev_mode: str, next_mode: str) -> None:
+    """在播报模式切换时通知所有存活的 SpeechSummarizerDaemon 同步游标与静默窗标记。"""
+    with _speech_summarizers_lock:
+        daemons = list(_live_speech_summarizers)
+
+    if next_mode == "silent":
+        for daemon in daemons:
+            with daemon._lock:
+                daemon.pending_human_asr = ""
+            daemon._saw_silent_window = True
+            daemon._last_narration_mode = "silent"
+    elif prev_mode == "silent" and next_mode != "silent":
+        for daemon in daemons:
+            with contextlib.suppress(Exception):
+                daemon.sync_cursor_on_resume(next_mode)
+    else:
+        for daemon in daemons:
+            daemon._last_narration_mode = next_mode
 
 
 def ensure_speech_summarizer(

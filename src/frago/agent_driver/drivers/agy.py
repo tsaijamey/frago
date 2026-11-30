@@ -161,19 +161,64 @@ _DONE = _AgyDone()
 # 需要真人介入的门。只认带明确失败语义的组合——裸 ``login`` / ``sign in`` 会出现在
 # 启动横幅与答案正文里，claude 与 codex 两侧都为此误判过。
 #
-# 信任菜单也在这一道：预写没生效时它就是"该由人接手"的那一屏，本次以 needs_input
-# 收场，几百毫秒就返回，而不是空等到启动超时。
-_NEEDS_INPUT = PaneMatcher(
-    name="agy-needs-input",
-    pattern=(
-        r"(?i:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-        r"|invalid\s+api\s+key|api\s+key.*(?:invalid|expired)"
-        r"|not\s+logged\s+in|unauthorized|authentication\s+failed"
-        r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
-        r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
-        r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
-    ),
+# 同时必须收敛到底部控制/弹窗区域并隔离正文散文/思考块/表格：
+# - 在非就绪屏（如启动期 TRUST_PANE 或全屏认证墙）允许匹配底部 12 行控制区；
+# - 当底栏已回到就绪态（? for shortcuts）时，仅接受行首带结构化错误/提示前缀
+#   （如 ``Error:``、``401``、``Please run /login``、``Invalid api key``）的真实阻断行，
+#   防止回复正文里的示例句（如 ``The tool returned unauthorized``）在上一轮收尾或
+#   下一轮误触发 ``needs_input``。
+_NEEDS_INPUT_TAIL_LINES = 12
+_NEEDS_INPUT_PATTERN = re.compile(
+    r"(?i:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
+    r"|invalid\s+api\s+key|api\s+key.*(?:invalid|expired)"
+    r"|not\s+logged\s+in|unauthorized|unauthenticated|authentication\s+failed"
+    r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
+    r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
+    r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
 )
+_NEEDS_INPUT_NON_DIALOG_LINE = re.compile(r"^\s*(?:○\s+Thought\b|\||[├└│┌┐╯╰─])")
+_NEEDS_INPUT_STRUCTURED_LINE = re.compile(
+    r"^\s*(?:"
+    r"(?:error|api\s+error|authentication|warning|fatal)(?:\s*\([^)]*\))?\s*[:：\-]"
+    r"|(?:http\s*)?(?:401|403|429)\b"
+    r"|(?:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
+    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|unauthorized|authentication\s+failed"
+    r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
+    r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
+    r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+class _AgyNeedsInput:
+    """受控人工阻塞信号：收敛到底部控制/弹窗区域，阻断正文散文与折叠思考块误触发。"""
+
+    name = "agy-needs-input"
+
+    def matches(self, text: str) -> bool:
+        if not text:
+            return False
+        if is_terminal_busy(text):
+            return False
+        tail = _control_tail(text, lines=_NEEDS_INPUT_TAIL_LINES)
+        if not tail:
+            return False
+        candidate_lines = [
+            ln for ln in tail.splitlines() if not _NEEDS_INPUT_NON_DIALOG_LINE.match(ln)
+        ]
+        if not candidate_lines:
+            return False
+        filtered = "\n".join(candidate_lines)
+        if not _READY.matches(text):
+            return bool(_NEEDS_INPUT_PATTERN.search(filtered))
+        return any(
+            _NEEDS_INPUT_PATTERN.search(ln) and _NEEDS_INPUT_STRUCTURED_LINE.match(ln)
+            for ln in candidate_lines
+        )
+
+
+_NEEDS_INPUT = _AgyNeedsInput()
 
 # 视觉装饰行：边框、横线、状态栏、按键提示。只在退回读屏取答案时用到。
 _CHROME_LINE = re.compile(
@@ -663,36 +708,163 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
 
 # ── 完成探针 ────────────────────────────────────────────────────────
 _EMPTY_ANSWER_NOTE = "agy 本轮结束但未产出有效文本输出，可能是上游异常或空答中断。"
+_STARTUP_EMPTY_EXIT_NOTE = (
+    "agy 启动期/早期无声退出且未产出任何有效文本回复（可能登录态失效、模型不可用或进程异常退出）。"
+)
+_STARTUP_NEEDS_INPUT_NOTE = "agy 在进入就绪前等待人工确认或认证输入。"
+_IDLE_UNFINISHED_POLL_THRESHOLD = 3
+_IDLE_UNFINISHED_POLLS: MutableMapping[TmuxAgentSession, tuple[str | None, int]] = WeakKeyDictionary()
+
+
+def _capture_pane_safe(session: Any) -> str:
+    capture = getattr(session, "capture_pane", None)
+    if not callable(capture):
+        return ""
+    try:
+        return str(capture() or "")
+    except Exception:
+        return ""
+
+
+def _has_live_agent_safe(session: Any) -> bool | None:
+    fn = getattr(session, "has_live_agent", None)
+    if not callable(fn):
+        return None
+    try:
+        res = fn()
+        return res if isinstance(res, bool) else None
+    except Exception:
+        return None
+
+
+def _reset_idle_streak(session: Any) -> None:
+    with contextlib.suppress(TypeError):
+        _IDLE_UNFINISHED_POLLS.pop(session, None)
+
+
+def _bump_idle_streak(session: Any, marker: str | None) -> int:
+    try:
+        prev_marker, prev_count = _IDLE_UNFINISHED_POLLS.get(session, (None, 0))
+        next_count = (prev_count + 1) if prev_marker == marker else 1
+        _IDLE_UNFINISHED_POLLS[session] = (marker, next_count)
+        return next_count
+    except TypeError:
+        return _IDLE_UNFINISHED_POLL_THRESHOLD
 
 
 def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
     """权威完成探针：读 transcript 判本轮是否答完 + 取终答；顺手认领。
 
     尚无绑定时先做一次廉价认领再判。探针在整轮里被反复调用，认领因此获得"整轮"
-    这么长的机会窗口，不必赌任何固定时长。认不到就返回 None，由主路径当帧退回读屏
-    信号，本轮照常跑完。
+    这么长的机会窗口，不必赌任何固定时长。若进程已退回裸 shell 或连续空等在
+    就绪态无回复且无挂起后台任务，及时收口为 ``error``/``needs_input``，避免空转超时。
     """
     sid = _claim_once(session) or _bound_session_id(session)
     if sid is None:
+        if _has_live_agent_safe(session) is False:
+            pane_now = _capture_pane_safe(session)
+            if pane_now and _NEEDS_INPUT.matches(pane_now):
+                return CompletionVerdict(
+                    done=True,
+                    text=_STARTUP_NEEDS_INPUT_NOTE,
+                    marker="shell-exited-needs-input",
+                    status="needs_input",
+                )
+            logger.warning(
+                "agy foreground exited back to shell before session claim (session=%s)",
+                getattr(session, "session_id", ""),
+            )
+            return CompletionVerdict(
+                done=True,
+                text=_STARTUP_EMPTY_EXIT_NOTE,
+                marker="shell-exited-unclaimed",
+                status="error",
+            )
         return None
     turn = agy_store.latest_turn(sid)
     if turn is None:
-        return None
-    if not turn.done:
-        if turn.error:
-            pane_now = ""
-            capture = getattr(session, "capture_pane", None)
-            if callable(capture):
-                with contextlib.suppress(Exception):
-                    pane_now = capture() or ""
-            if pane_now and _READY.matches(pane_now):
+        if _has_live_agent_safe(session) is False:
+            pane_now = _capture_pane_safe(session)
+            if pane_now and _NEEDS_INPUT.matches(pane_now):
                 return CompletionVerdict(
                     done=True,
-                    text=turn.error,
-                    marker=turn.turn_id,
+                    text=_STARTUP_NEEDS_INPUT_NOTE,
+                    marker=f"{sid}:shell-exited-needs-input",
+                    status="needs_input",
+                )
+            logger.warning(
+                "agy foreground exited back to shell with no transcript turn (session=%s)",
+                sid,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=_STARTUP_EMPTY_EXIT_NOTE,
+                marker=f"{sid}:shell-exited-no-turn",
+                status="error",
+            )
+        return None
+    if not turn.done:
+        pane_now = _capture_pane_safe(session)
+        if _has_live_agent_safe(session) is False:
+            _reset_idle_streak(session)
+            if pane_now and _NEEDS_INPUT.matches(pane_now):
+                return CompletionVerdict(
+                    done=True,
+                    text=turn.error or _STARTUP_NEEDS_INPUT_NOTE,
+                    marker=f"{turn.turn_id or '0'}:shell-exited-needs-input",
+                    status="needs_input",
+                )
+            logger.warning(
+                "agy foreground exited back to shell mid-turn without reply (session=%s, turn=%s)",
+                sid,
+                turn.turn_id,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=turn.error or _STARTUP_EMPTY_EXIT_NOTE,
+                marker=f"{turn.turn_id or '0'}:shell-exited",
+                status="error",
+            )
+        if turn.error and pane_now and _READY.matches(pane_now):
+            _reset_idle_streak(session)
+            return CompletionVerdict(
+                done=True,
+                text=turn.error,
+                marker=turn.turn_id,
+                status="error",
+            )
+        if pane_now and _NEEDS_INPUT.matches(pane_now):
+            _reset_idle_streak(session)
+            return CompletionVerdict(done=False, text=None, marker=turn.turn_id)
+        if (
+            not turn.pending_bg_tasks
+            and pane_now
+            and _READY.matches(pane_now)
+            and not is_terminal_busy(pane_now)
+        ):
+            threshold = (
+                _IDLE_UNFINISHED_POLL_THRESHOLD
+                if hasattr(session, "_poll_interval_s")
+                else 1
+            )
+            if _bump_idle_streak(session, turn.turn_id) >= threshold:
+                _reset_idle_streak(session)
+                logger.warning(
+                    "agy turn returned to ready idle pane without assistant reply "
+                    "(session=%s, turn=%s)",
+                    sid,
+                    turn.turn_id,
+                )
+                return CompletionVerdict(
+                    done=True,
+                    text=turn.error or _STARTUP_EMPTY_EXIT_NOTE,
+                    marker=f"{turn.turn_id or '0'}:idle-empty-exit",
                     status="error",
                 )
+        else:
+            _reset_idle_streak(session)
         return CompletionVerdict(done=False, text=None, marker=turn.turn_id)
+    _reset_idle_streak(session)
     if turn.error:
         logger.warning(
             "agy turn finished with hidden error (session=%s, turn=%s): %s",
@@ -707,11 +879,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             status="error",
         )
     if not turn.text.strip():
-        pane_now = ""
-        capture = getattr(session, "capture_pane", None)
-        if callable(capture):
-            with contextlib.suppress(Exception):
-                pane_now = capture() or ""
+        pane_now = _capture_pane_safe(session)
         if pane_now and _NEEDS_INPUT.matches(pane_now):
             return CompletionVerdict(
                 done=True,
@@ -1003,7 +1171,7 @@ register_driver(
         submit=_submit,
         done_signal=_DONE,  # type: ignore[arg-type]
         extract=_extract,
-        needs_input_signal=_NEEDS_INPUT,
+        needs_input_signal=_NEEDS_INPUT,  # type: ignore[arg-type]
         completion_probe=_completion_probe,
         transcript_source=_transcript_source,
         # 会话级注入：只影响 frago 起的这一个 tmux 会话，用户的 agy 配置一个字不改

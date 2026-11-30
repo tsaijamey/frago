@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 import threading
@@ -149,10 +150,22 @@ def try_deliver_callback_inbox(
             check_inject_lock=False,
         )
         if reason is not None:
+            mapped_disp = "session_busy" if reason == "injecting" else reason
+            if mapped_disp in async_dispatch.CALLBACK_WAIT_DISPOSITIONS:
+                with contextlib.suppress(Exception):
+                    async_dispatch.refresh_caller_jobs_wait_disposition(
+                        sid,
+                        disposition=mapped_disp,
+                    )
             return {"delivered": False, "reason": reason, "delivered_job_ids": [], "count": 0}
 
-        # 先尝试自愈超时卡在 delivering 的遗留项，再按防抖窗口原子认领 queued 批次
+        # 先尝试自愈超时卡在 delivering 的遗留项，并打上首次 eligible 观察时间戳
         async_dispatch.recover_stale_delivering_callbacks(sid)
+        with contextlib.suppress(Exception):
+            async_dispatch.refresh_caller_jobs_wait_disposition(
+                sid,
+                disposition="eligible",
+            )
         claimed = async_dispatch.claim_ready_callbacks_for_session(
             sid,
             delivery_channel="idle_batch",
@@ -214,6 +227,11 @@ def try_deliver_callback_inbox(
             async_dispatch.finalize_claimed_callbacks(
                 sid, to_send, success=False, reason="Deferred: human Next Task arrived before send"
             )
+            with contextlib.suppress(Exception):
+                async_dispatch.refresh_caller_jobs_wait_disposition(
+                    sid,
+                    disposition="human_queue_pending",
+                )
             return {
                 "delivered": False,
                 "reason": "human_queue_pending",

@@ -1057,6 +1057,40 @@ def test_a_truncated_windows_path_reports_none_not_true() -> None:
     把"只剩 shell 壳"误判成"agent 还活着"。斜杠与盘符两种形态都要拦。
     """
     assert _session_with_pane_command(r"C:\Program").has_live_agent() is None
+
+
+def test_ut04_send_turn_empty_ok_fallback_downgrades_to_error_or_needs_input() -> None:
+    """UT-04：原生转录驱动未拿到 probe verdict 且读屏退路提取正文为空时，严禁以 status='ok' 放行空答案。"""
+    from frago.agent_driver.driver import AgentDriver, PaneMatcher
+
+    native_driver = AgentDriver(
+        agent_type="agy",
+        launch_command=lambda _ctx: "agy",
+        ready_signal=PaneMatcher(name="ready", pattern=r"\? for shortcuts"),
+        submit=lambda _s, _p: None,
+        done_signal=PaneMatcher(name="done", pattern=r"\? for shortcuts"),
+        needs_input_signal=PaneMatcher(name="needs_input", pattern=r"Do you trust|invalid api key"),
+        extract=lambda _s: "",
+        native_transcript=True,
+    )
+
+    # 1) 空闲屏提取正文为空且非阻塞弹窗 -> 强制降级为 error
+    fake_idle = FakeTmux(["> \n? for shortcuts", "> \n? for shortcuts", "> \n? for shortcuts"])
+    sess_err = TmuxAgentSession("s-empty-err", native_driver, cwd="/tmp", runner=fake_idle, sleep=_no_sleep)
+    res_err = sess_err.send("hi", timeout_s=5)
+    assert res_err.status == "error"
+    assert "未产出任何有效文本回复" in res_err.text
+
+    # 2) 屏上存在真实 needs_input 阻塞提示且提取正文为空 -> 降级为 needs_input
+    fake_ni = FakeTmux([
+        "> \n? for shortcuts",
+        "Do you trust the contents of this project?\n? for shortcuts",
+        "Do you trust the contents of this project?\n? for shortcuts",
+    ])
+    sess_ni = TmuxAgentSession("s-empty-ni", native_driver, cwd="/tmp", runner=fake_ni, sleep=_no_sleep)
+    res_ni = sess_ni.send("hi", timeout_s=5)
+    assert res_ni.status == "needs_input"
+
     assert _session_with_pane_command("C:/Users/x/AppData").has_live_agent() is None
     assert _session_with_pane_command("/usr/bin/bash").has_live_agent() is None
 

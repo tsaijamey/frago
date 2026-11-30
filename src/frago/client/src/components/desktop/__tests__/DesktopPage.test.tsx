@@ -18,6 +18,9 @@ vi.mock('@/hooks/useAgentClients', async (importOriginal) => {
   };
 });
 
+const mockGetDesktopNarrationMode = vi.fn();
+const mockSetDesktopNarrationMode = vi.fn();
+
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>();
   return {
@@ -27,6 +30,8 @@ vi.mock('@/api/client', async (importOriginal) => {
       employee: 'desktop-operator',
       restored: false,
     }),
+    getDesktopNarrationMode: (...args: unknown[]) => mockGetDesktopNarrationMode(...args),
+    setDesktopNarrationMode: (...args: unknown[]) => mockSetDesktopNarrationMode(...args),
   };
 });
 
@@ -88,6 +93,12 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  mockGetDesktopNarrationMode.mockReset();
+  mockGetDesktopNarrationMode.mockResolvedValue({ narration_mode: 'broadcast' });
+  mockSetDesktopNarrationMode.mockReset();
+  mockSetDesktopNarrationMode.mockImplementation((mode: string) =>
+    Promise.resolve({ narration_mode: mode }),
+  );
   mockUseAgentClients.mockReturnValue({
     agents: SAMPLE_AGENTS,
     fallbackDefault: 'claude',
@@ -148,10 +159,60 @@ describe('DesktopPage (P1-5)', () => {
     fireEvent.change(fpsSelect, { target: { value: '60 fps' } });
     expect(fpsSelect.value).toBe('60 fps');
 
-    const narratorBtn = screen.getByTestId('desktop-narrator-toggle');
-    expect(narratorBtn.textContent).toContain('Voice: Xiaoxiao');
-    fireEvent.click(narratorBtn);
-    expect(narratorBtn.textContent).toContain('Voice: Muted');
+    const narrationGroup = screen.getByTestId('desktop-narration-mode');
+    expect(narrationGroup.getAttribute('role')).toBe('radiogroup');
+    const broadcastPill = narrationGroup.querySelector('[data-mode="broadcast"]') as HTMLButtonElement;
+    const mutePill = narrationGroup.querySelector('[data-mode="mute_audio"]') as HTMLButtonElement;
+    const silentPill = narrationGroup.querySelector('[data-mode="silent"]') as HTMLButtonElement;
+    const costMeter = screen.getByTestId('desktop-cost-meter');
+
+    expect(broadcastPill.getAttribute('aria-checked')).toBe('true');
+    expect(costMeter.getAttribute('data-mode')).toBe('broadcast');
+
+    // Switch to mute_audio -> warns that speaker is muted while LLM captioning cost continues
+    fireEvent.click(mutePill);
+    expect(mutePill.getAttribute('aria-checked')).toBe('true');
+    expect(costMeter.getAttribute('data-mode')).toBe('mute_audio');
+    expect(costMeter.textContent).toContain('仍消耗旁白生成额度');
+    await waitFor(() => expect(mockSetDesktopNarrationMode).toHaveBeenCalledWith('mute_audio'));
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: 'frago:desktop-config',
+        narrationMode: 'mute_audio',
+        narrator: false,
+      }),
+    );
+
+    // Open settings drawer, verify cards + 3-way capability matrix, switch to silent & restore
+    const drawerToggle = screen.getByTestId('desktop-drawer-toggle');
+    expect(drawerToggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(drawerToggle);
+    expect(drawerToggle.getAttribute('aria-expanded')).toBe('true');
+    const drawer = screen.getByTestId('desktop-settings-drawer');
+    expect(drawer.textContent).toContain('大模型旁白');
+    expect(drawer.textContent).toContain('语音合成 TTS');
+    expect(drawer.textContent).toContain('画面字幕条');
+
+    const drawerSilentCard = screen.getByTestId('drawer-mode-silent');
+    fireEvent.click(drawerSilentCard);
+    expect(silentPill.getAttribute('aria-checked')).toBe('true');
+    expect(costMeter.getAttribute('data-mode')).toBe('silent');
+    expect(costMeter.textContent).toContain('零消耗 · 旁白已暂停');
+    expect(drawer.textContent).toContain('零 Token 消耗');
+    await waitFor(() => expect(mockSetDesktopNarrationMode).toHaveBeenCalledWith('silent'));
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: 'frago:desktop-config',
+        narrationMode: 'silent',
+        narrator: false,
+      }),
+    );
+
+    const drawerRestoreBtn = screen.getByTestId('drawer-restore-broadcast') as HTMLButtonElement;
+    expect(drawerRestoreBtn.disabled).toBe(false);
+    fireEvent.click(drawerRestoreBtn);
+    expect(broadcastPill.getAttribute('aria-checked')).toBe('true');
+    await waitFor(() => expect(mockSetDesktopNarrationMode).toHaveBeenCalledWith('broadcast'));
 
     const observeBtn = screen.getByRole('button', { name: 'Observe' });
     const takeoverBtn = screen.getByRole('button', { name: 'Takeover' });
@@ -176,14 +237,15 @@ describe('DesktopPage (P1-5)', () => {
     fireEvent.load(iframe);
     expect(screen.getByTestId('desktop-status-pill').textContent).toContain('Connected');
 
-    // Reverse sync from stage iframe via frago:desktop-state
+    // Reverse sync from stage iframe via frago:desktop-state (narrationMode + legacy narrator fallback)
     act(() => {
       window.dispatchEvent(
         new MessageEvent('message', {
           data: {
             type: 'frago:desktop-state',
             mode: 'observe',
-            narrator: true,
+            narrationMode: 'silent',
+            narrator: false,
             soundUnlocked: true,
             app: 'term',
           },
@@ -191,10 +253,24 @@ describe('DesktopPage (P1-5)', () => {
       );
     });
     expect(observeBtn.getAttribute('aria-pressed')).toBe('true');
-    expect(narratorBtn.textContent).toContain('Voice: Xiaoxiao');
+    expect(silentPill.getAttribute('aria-checked')).toBe('true');
+    expect(costMeter.getAttribute('data-mode')).toBe('silent');
     expect(unlockBtn.textContent).toContain('Audio Ready');
     expect(appSelect.value).toBe('term');
     expect(screen.getByRole('button', { name: 'Terminal' }).getAttribute('aria-pressed')).toBe('true');
+
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: {
+            type: 'frago:desktop-state',
+            narrator: true,
+          },
+        }),
+      );
+    });
+    expect(broadcastPill.getAttribute('aria-checked')).toBe('true');
+    expect(costMeter.getAttribute('data-mode')).toBe('broadcast');
   });
 
   it('defaults to CoreAgent when CoreAgent is selectable', async () => {
@@ -240,5 +316,53 @@ describe('DesktopPage (P1-5)', () => {
     const { container } = render(<DesktopPage />);
     const iframe = container.querySelector('iframe.dt-frame') as HTMLIFrameElement;
     expect(iframe.getAttribute('src')).toContain('session=core_recipe_explicit_123');
+  });
+
+  it('hydrates silent narration mode from server SSOT on mount without bouncing back to broadcast', async () => {
+    mockGetDesktopNarrationMode.mockResolvedValueOnce({ narration_mode: 'silent' });
+    const { container } = render(<DesktopPage />);
+    const iframe = container.querySelector('iframe.dt-frame') as HTMLIFrameElement;
+    const posted: Record<string, unknown>[] = [];
+    Object.defineProperty(iframe, 'contentWindow', {
+      configurable: true,
+      value: {
+        postMessage: (msg: Record<string, unknown>) => posted.push(msg),
+      },
+    });
+
+    const narrationGroup = screen.getByTestId('desktop-narration-mode');
+    const silentPill = narrationGroup.querySelector('[data-mode="silent"]') as HTMLButtonElement;
+    await waitFor(() => expect(silentPill.getAttribute('aria-checked')).toBe('true'));
+    expect(screen.getByTestId('desktop-cost-meter').getAttribute('data-mode')).toBe('silent');
+    expect(mockSetDesktopNarrationMode).not.toHaveBeenCalled();
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        type: 'frago:desktop-config',
+        narrationMode: 'silent',
+        narrator: false,
+      }),
+    );
+  });
+
+  it('prevents stale mount getDesktopNarrationMode response from overwriting user selection', async () => {
+    let resolveMount!: (value: { narration_mode: 'silent' }) => void;
+    mockGetDesktopNarrationMode.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveMount = resolve;
+      }),
+    );
+    render(<DesktopPage />);
+
+    const narrationGroup = screen.getByTestId('desktop-narration-mode');
+    const mutePill = narrationGroup.querySelector('[data-mode="mute_audio"]') as HTMLButtonElement;
+    fireEvent.click(mutePill);
+    expect(mutePill.getAttribute('aria-checked')).toBe('true');
+
+    await act(async () => {
+      resolveMount({ narration_mode: 'silent' });
+    });
+
+    expect(mutePill.getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('desktop-cost-meter').getAttribute('data-mode')).toBe('mute_audio');
   });
 });

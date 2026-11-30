@@ -237,3 +237,88 @@ def test_static_no_outer_write_turn_calls_outside_transcript_module() -> None:
             offenders.append(rel)
     assert offenders == [], f"发现绕过统一出口直接调用 write_turn 的外层模块: {offenders}"
 
+
+def test_ut05_ut06_employee_sync_turn_maps_error_honestly_and_retracts_unclaimed_agy_handle(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UT-05 / UT-06：同步员工调用将 error/timeout 显式映射为 status='error'（绝不折叠为 ok），
+    且 EmployeeOntologyService.invoke 在 agy 未认领会话启动失败时撤回临时占位句柄。
+    """
+    from frago.employee import EmployeeOntologyService, get_post
+
+    emp_dir = tmp_path / "employees"
+    monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(emp_dir))
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy_app"))
+
+    svc = EmployeeOntologyService()
+    svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+    rec = get_post("frago-developer")
+    assert rec is not None
+
+    # 1) _execute_employee_sync_turn 对 error / timeout / needs_input / ok 的映射诚实性
+    unclaimed_sid = "296d9339-231d-4349-8457-c7f4b94c0521"
+    for turn_st, expected_st in (
+        ("error", "error"),
+        ("timeout", "error"),
+        ("needs_input", "needs_input"),
+        ("ok", "ok"),
+    ):
+        monkeypatch.setattr(
+            employee_commands,
+            "_run_agent_turn_for_employee",
+            lambda *_a, _st=turn_st, **_kw: (unclaimed_sid, _st, "" if _st != "ok" else "done"),
+        )
+        out = employee_commands._execute_employee_sync_turn(rec, "执行检查")
+        assert out["status"] == expected_st
+        if expected_st == "error":
+            assert out["error"] is not None and turn_st in out["error"]
+            assert out["is_completed"] is False
+            assert out["notice"] == out["error"]
+        elif expected_st == "needs_input":
+            assert out["error"] is None
+            assert out["is_completed"] is False
+        else:
+            assert out["error"] is None
+            assert out["is_completed"] is True
+
+    # 2) EmployeeOntologyService.invoke: 未认领的 agy 启动空退不写入 active_session_ids（并撤回旧占位）
+    svc.register_session("frago-developer", unclaimed_sid)
+    monkeypatch.setattr(
+        employee_commands,
+        "_run_agent_turn_for_employee",
+        lambda *_a, **_kw: (unclaimed_sid, "error", ""),
+    )
+    res_err = svc.invoke(
+        "frago-developer",
+        "执行检查",
+        session_launcher=lambda r, q: employee_commands._execute_employee_sync_turn(r, q),
+    )
+    assert res_err["status"] == "error"
+    post_after_err = get_post("frago-developer")
+    assert post_after_err is not None
+    assert unclaimed_sid not in post_after_err.active_session_ids
+
+    # 3) 若已经认领原生转录（agy_store 存在对话记录），即使本轮失败也保留真实会话关联
+    claimed_sid = "be7b91b2-bdf5-48c4-8681-262de3d3812c"
+    t_dir = tmp_path / "agy_app" / "brain" / claimed_sid / ".system_generated" / "logs"
+    t_dir.mkdir(parents=True, exist_ok=True)
+    (t_dir / "transcript.jsonl").write_text(
+        '{"step_index": 0, "type": "USER_INPUT", "content": "hi"}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        employee_commands,
+        "_run_agent_turn_for_employee",
+        lambda *_a, **_kw: (claimed_sid, "error", "step 12 interrupted"),
+    )
+    svc.invoke(
+        "frago-developer",
+        "继续检查",
+        session_launcher=lambda r, q: employee_commands._execute_employee_sync_turn(r, q),
+    )
+    post_after_claimed = get_post("frago-developer")
+    assert post_after_claimed is not None
+    assert claimed_sid in post_after_claimed.active_session_ids
+
+

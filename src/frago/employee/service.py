@@ -63,6 +63,8 @@ from frago.ontology import (
     project_employee_post_dict,
 )
 
+_UNSET: Any = object()
+
 
 class EmployeeOntologyService:
     """End-to-end ontology service for `EmployeePostResource` and `DomainEmployeeRole`."""
@@ -702,6 +704,8 @@ class EmployeeOntologyService:
         *,
         limit_per_slot: int = 10,
         auto_sync: bool = True,
+        record: EmployeePostRecord | None = None,
+        ledger: EmployeeLedger | None | Any = _UNSET,
     ) -> str:
         """Render the block prepended to the first message of a new conversation for this post.
 
@@ -719,11 +723,13 @@ class EmployeeOntologyService:
         every conversation. An unbound post still gets its identity block.
         """
         post_id = validate_post_id(member_post_id)
-        record = get_post(post_id, base_dir=self._base_dir)
+        if record is None:
+            record = get_post(post_id, base_dir=self._base_dir)
         if record is None:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
 
-        ledger = load_ledger(post_id, base_dir=self._base_dir)
+        if ledger is _UNSET:
+            ledger = load_ledger(post_id, base_dir=self._base_dir)
         if ledger is None and auto_sync:
             self._sync_ledger_quietly(post_id)
             ledger = load_ledger(post_id, base_dir=self._base_dir)
@@ -1073,8 +1079,31 @@ class EmployeeOntologyService:
                     )
                 real_sid = str(launch_info.get("session_id") or "").strip()
                 if real_sid:
-                    self.register_session(member_post_id, real_sid)
+                    turn_st = str(
+                        launch_info.get("turn_status") or launch_info.get("status") or ""
+                    ).strip().lower()
+                    if (
+                        record.agent_kernel == "agy"
+                        and turn_st in ("error", "timeout")
+                        and not self._has_claimed_session_artifact("agy", real_sid)
+                    ):
+                        self.unregister_session(member_post_id, real_sid)
+                    else:
+                        self.register_session(member_post_id, real_sid)
         return result
+
+    @staticmethod
+    def _has_claimed_session_artifact(agent_kernel: str, session_id: str) -> bool:
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            return False
+        if (frago_home() / "sessions" / agent_kernel / clean_sid).is_dir():
+            return True
+        if agent_kernel == "agy":
+            from frago.session import agy_store
+
+            return agy_store.has_conversation(clean_sid)
+        return False
 
     def register_session(
         self,

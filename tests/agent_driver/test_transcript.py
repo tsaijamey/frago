@@ -271,3 +271,12 @@ def test_coerce_source_preserves_canonical_origins(
     assert _coerce_source(raw_source).value == expected
 
 
+def test_ut07_write_turn_blocks_agy_synthetic_directory(storage_base) -> None:
+    """UT-07：直接调用 write_turn('...', 'agy', ...) 亦绝不允许生成 sessions/agy/<id> 合成外壳目录。"""
+    sid = "296d9339-231d-4349-8457-c7f4b94c0521"
+    written = write_turn(sid, "agy", "/w", "hi", _result(""))
+    assert written is False
+    assert not (storage_base / "agy" / sid).exists()
+
+
+

@@ -148,6 +148,8 @@ import type {
   FileListing,
   ViewerPrep,
   PathProbe,
+  DesktopNarrationMode,
+  DesktopNarrationModeResponse,
 } from '@/types/api';
 
 export type {
@@ -281,6 +283,8 @@ export type {
   FileListing,
   ViewerPrep,
   PathProbe,
+  DesktopNarrationMode,
+  DesktopNarrationModeResponse,
 };
 
 // API base URL - defaults to same origin in production, configurable for dev
@@ -2269,6 +2273,22 @@ export async function drainSessionCallbackInbox(
     { method: 'POST', body: JSON.stringify({ immediate }) }
   );
 }
+
+/** 读取虚拟桌面旁白播报模式（broadcast / mute_audio / silent）。 */
+export async function getDesktopNarrationMode(): Promise<DesktopNarrationModeResponse> {
+  return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode');
+}
+
+/** 更新虚拟桌面旁白播报模式并持久化至服务端配置。 */
+export async function setDesktopNarrationMode(
+  narration_mode: DesktopNarrationMode
+): Promise<DesktopNarrationModeResponse> {
+  return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode', {
+    method: 'PUT',
+    body: JSON.stringify({ narration_mode }),
+  });
+}
+
 
 
 

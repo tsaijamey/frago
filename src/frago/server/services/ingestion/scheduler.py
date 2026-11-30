@@ -18,7 +18,7 @@ board.timeline.jsonl is the only persistence layer.
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -42,6 +42,10 @@ class ChannelConfig:
     # documented in config.json without spamming the log when its secrets /
     # recipe aren't configured (e.g. email needing email/password).
     enabled: bool = True
+    default_employee_id: str | None = None
+    default_agent_kernel: str | None = None
+    default_profile_id: str | None = None
+    bindings: list[Any] = field(default_factory=list)
 
 
 class IngestionScheduler:
@@ -223,6 +227,34 @@ class IngestionScheduler:
                 )
             except Exception:
                 logger.exception("Failed to enqueue message %s to PA", msg_id)
+
+        # 同会话收到普通文本消息时，将挂起旧卡置为 superseded 并异步冻结渠道旧卡
+        if classify_result.conv_key:
+            try:
+                from frago.decision_inbox import get_decision_inbox_service
+                from frago.server.services.channel_card_coordinator import (
+                    trigger_patch_card_for_items,
+                )
+
+                svc = get_decision_inbox_service()
+                superseded_cards = svc.supersede_pending_for_conv(
+                    conv_key=classify_result.conv_key,
+                    reason="同会话收到新文本消息，旧决策卡自动失效",
+                    actor="system",
+                )
+                if superseded_cards:
+                    trigger_patch_card_for_items(
+                        superseded_cards,
+                        status="superseded",
+                        summary_text="同会话收到新文本消息，旧卡已失效",
+                    )
+            except Exception:
+                logger.warning(
+                    "Failed to supersede pending cards for conv_key=%s",
+                    classify_result.conv_key,
+                    exc_info=True,
+                )
+
         return True
 
     # -- stream mode (long-connection recipes) --
@@ -287,10 +319,27 @@ class _ChannelIngestSink:
                 ch.name, line[:200],
             )
             return
-        if msg.get("type") != "message":
+        evt_type = msg.get("type")
+        if evt_type == "card_action":
+            try:
+                from frago.server.services.channel_card_coordinator import (
+                    handle_card_action,
+                )
+
+                payload = dict(msg)
+                payload.setdefault("channel", ch.name)
+                await handle_card_action(payload)
+            except Exception:
+                logger.exception(
+                    "Stream %s: handle_card_action failed for %s",
+                    ch.name,
+                    msg.get("correlation_id") or msg.get("proposal_id"),
+                )
+            return
+        if evt_type != "message":
             logger.debug(
                 "Stream %s: ignoring non-message event type=%s",
-                ch.name, msg.get("type"),
+                ch.name, evt_type,
             )
             return
         try:
