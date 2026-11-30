@@ -1366,6 +1366,68 @@ def detect_stop_turn_id(
 # ── 会话运行态判定与自动注入 ────────────────────────────────────────
 
 
+def _get_ontology_error_settled_ts(
+    session_id: str,
+    *,
+    records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
+) -> float | None:
+    """若本体层已将该会话收口为 ``error`` 且其后无新轮次写入，返回收口时间戳（秒）。"""
+    sid = (session_id or "").strip()
+    if not sid:
+        return None
+    try:
+        from frago.session.service import get_default_session_service
+
+        rec = get_default_session_service().get_session(sid)
+    except Exception:  # noqa: BLE001
+        return None
+    if rec is None or str(getattr(rec, "lifecycle_state", "") or "").lower() != "error":
+        return None
+    updated_at = float(getattr(rec, "updated_at", 0.0) or 0.0)
+
+    if records is None:
+        try:
+            from frago.session import record_reader
+
+            records = record_reader.read_records(sid, tail=True, limit=20)
+        except Exception:  # noqa: BLE001
+            records = []
+
+    for r in reversed(records):
+        if _record_field(r, "agent_path") or []:
+            continue
+        kind = str(_record_field(r, "kind") or "")
+        if kind in _BOOKKEEPING_KINDS:
+            continue
+        ts_ms = _record_ts_ms(r)
+        if ts_ms is not None and (ts_ms / 1000.0) > updated_at + 1.0:
+            return None
+        break
+    return updated_at
+
+
+def clear_wedged_inject_state(session_id: str) -> None:
+    """清理死锁会话遗留的跨进程注入锁与未完成 inflight 标记，绝不把卡死指令放回队首重放。"""
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    with _lock_for(sid):
+        _injecting_sessions.discard(sid)
+        _last_injected_turn.pop(sid, None)
+        directory = queue_dir(sid)
+        st = _read_queue_state(directory)
+        changed = False
+        for k in ("injecting_pid", "injecting_started_at_ms", "inflight_item_id", "inflight_job_id"):
+            if k in st:
+                st.pop(k, None)
+                changed = True
+        if changed:
+            _write_queue_state(directory, st)
+        data = read_queue(directory)
+        if not data["items"]:
+            unregister_active_queue_session(sid)
+
+
 def is_session_busy(session_id: str) -> bool:
     """判断这场会话此刻是否正在运行（未 stop）。
 
@@ -1392,6 +1454,8 @@ def is_session_busy(session_id: str) -> bool:
     if family == "coreagent":
         if coreagent_runner.busy(session_id):
             return True
+        if _get_ontology_error_settled_ts(session_id) is not None:
+            return False
         try:
             path = coreagent_store.find_session_file(session_id)
             if path is not None and path.is_file():
@@ -1412,6 +1476,10 @@ def is_session_busy(session_id: str) -> bool:
             return True
     except Exception:  # noqa: BLE001
         pass
+
+    # 若协调器已将卡死会话收口为本体 error 且之后无新轮次，不再被旧死锁屏或未闭合转录锁死。
+    if _get_ontology_error_settled_ts(session_id) is not None:
+        return False
 
     # 检查 tmux 窗格是否仍在忙碌（包括正在跑 stop hook）
     try:
@@ -1482,6 +1550,10 @@ def evaluate_queue_state(
             records = []
 
     stop_turn_id = detect_stop_turn_id(records)
+    if stop_turn_id is None and not busy:
+        error_ts = _get_ontology_error_settled_ts(session_id, records=records)
+        if error_ts is not None:
+            stop_turn_id = f"error-settled:{int(error_ts * 1000)}"
     directory = queue_dir(session_id)
     persisted_state = _read_queue_state(directory)
     persisted_turn = persisted_state.get("last_injected_turn")

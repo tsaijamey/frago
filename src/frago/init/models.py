@@ -207,6 +207,10 @@ class WebuiSessionsConfig(BaseModel):
     worker_idle_timeout_secs: int = 300
     # 是否启用全域承载自动回收（覆盖池外及重启遗留会话），默认 True（开箱即用）
     global_reclaim_enabled: bool = True
+    # Class B 真死锁（无活跃子进程、终端窗格冻结）兜底告警与收口的静默宽限期（秒），默认 1800 秒
+    wedged_grace_secs: int = 1800
+    # 确认真死锁前连续观测到终端窗格文本哈希不变的最少巡检次数，默认 3 次
+    wedged_min_unchanged_scans: int = 3
 
 
 class HookReviewConfig(BaseModel):

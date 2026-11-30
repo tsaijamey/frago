@@ -319,3 +319,550 @@ def test_guard3_ignores_terminal_superseded_jobs_and_patrol_reconciles_disk(
     assert reconciled.delivery_state == "failed"
     assert coordinator._is_async_dispatch_active("target-sup") is False
 
+
+def test_wedged_backstop_four_guards_protect_attached_and_early_scans(
+    coordinator: AgentHarnessLifecycleCoordinator,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """四重守卫验证：人类附着豁免、未满 3 轮或未满 grace 不误判、窗格文本变化重置计数。"""
+    from frago.session import service as session_service_mod
+    from frago.session.adapters.kernel_adapters import HarnessIdleVerdict
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    store = SessionOntologyStore(
+        tmp_path / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+
+    cfg_mock = MagicMock()
+    cfg_mock.idle_timeout_secs = 1800
+    cfg_mock.worker_idle_timeout_secs = 300
+    cfg_mock.observed_cooling_grace_secs = 120
+    cfg_mock.wedged_grace_secs = 1800
+    cfg_mock.wedged_min_unchanged_scans = 3
+    cfg_mock.global_reclaim_enabled = True
+
+    mock_adapter = MagicMock()
+    mock_adapter.probe_turn_completion.return_value = TurnCompletionVerdict(done=False)
+    mock_adapter.probe_harness_idle.return_value = HarnessIdleVerdict(
+        is_terminal_idle=False,
+        is_busy=True,
+        has_running_subshells=False,
+    )
+
+    now_box = {"t": 10000.0}
+    monkeypatch.setattr(
+        "frago.server.services.harness_lifecycle_coordinator.time.time",
+        lambda: now_box["t"],
+    )
+
+    # 1) 人类终端附着 (attached_clients > 0)：即使静默超过 1800s 也 100% 豁免
+    attached_harness = TmuxHarnessMeta(
+        name="frago-agent-attached_wedged",
+        session_id="attached_wedged",
+        kernel="claude",
+        created_epoch_secs=1000.0,
+        attached_clients=1,
+        pane_command="claude",
+        pane_text="frozen screen",
+    )
+    svc.launch_agent_session(
+        session_id="attached_wedged",
+        agent_kernel_id="claude",
+        origin="terminal",
+        initial_prompt="task",
+        cwd=str(tmp_path),
+    )
+
+    # 2) 未满 3 轮扫描或窗格变化重置计数：绝不误判为死锁
+    unattached_harness = TmuxHarnessMeta(
+        name="frago-agent-early_wedged",
+        session_id="early_wedged",
+        kernel="claude",
+        created_epoch_secs=1000.0,
+        attached_clients=0,
+        pane_command="claude",
+        pane_text="frozen screen v1",
+    )
+    svc.launch_agent_session(
+        session_id="early_wedged",
+        agent_kernel_id="claude",
+        origin="terminal",
+        initial_prompt="task",
+        cwd=str(tmp_path),
+    )
+
+    with patch(
+        "frago.server.services.harness_lifecycle_coordinator.get_kernel_session_adapter",
+        return_value=mock_adapter,
+    ), patch.object(
+        coordinator, "discover_harnesses", return_value=[attached_harness, unattached_harness]
+    ), patch.object(
+        coordinator, "_get_transcript_mtime", return_value=1000.0
+    ), patch(
+        "frago.server.services.session_watchdog._notify"
+    ) as mock_notify:
+        # 第 1 轮（unchanged_scans=1，first_hash_ts=10000）
+        res1 = coordinator._scan_and_reclaim_sync(cfg_mock)
+        assert res1 == []
+        # 第 2 轮，推进 2000s，但 unchanged_scans=2 < 3
+        now_box["t"] = 12000.0
+        res2 = coordinator._scan_and_reclaim_sync(cfg_mock)
+        assert res2 == []
+
+        # 窗格输出发生新变化：必须重置计数回 1，并刷新 first_hash_ts！
+        changed_harness = TmuxHarnessMeta(
+            name="frago-agent-early_wedged",
+            session_id="early_wedged",
+            kernel="claude",
+            created_epoch_secs=1000.0,
+            attached_clients=0,
+            pane_command="claude",
+            pane_text="new output v2",
+        )
+        with patch.object(
+            coordinator, "discover_harnesses", return_value=[attached_harness, changed_harness]
+        ):
+            now_box["t"] = 12060.0
+            res3 = coordinator._scan_and_reclaim_sync(cfg_mock)
+            assert res3 == []
+            assert coordinator._pane_hash_tracker[changed_harness.name][1] == 1
+            assert coordinator._pane_hash_tracker[changed_harness.name][2] == 12060.0
+
+        assert mock_notify.call_count == 0
+        assert svc.get_session("attached_wedged").lifecycle_state == "running"
+        assert svc.get_session("early_wedged").lifecycle_state == "running"
+
+
+def test_type1_completed_zombie_running_converges_to_completed_and_salvages_dispatch(
+    coordinator: AgentHarnessLifecycleCoordinator,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """类型 1：已交付僵尸 running 自动收敛为 completed，并打捞卡滞派发单与触发回调。"""
+    from frago.session import async_dispatch
+    from frago.session import service as session_service_mod
+    from frago.session.adapters.kernel_adapters import HarnessIdleVerdict
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    store = SessionOntologyStore(
+        tmp_path / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+
+    target_sid = "zombie_target_001"
+    caller_sid = "zombie_caller_001"
+    svc.launch_agent_session(
+        session_id=target_sid,
+        agent_kernel_id="claude",
+        origin="worker",
+        initial_prompt="do work",
+        cwd=str(tmp_path),
+    )
+
+    stuck_job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-zombie-salvage",
+        kind="worker",
+        mode="new",
+        caller_session_id=caller_sid,
+        caller_employee_id=None,
+        caller_cwd=str(tmp_path),
+        target_session_id=target_sid,
+        target_name=target_sid,
+        employee_id=None,
+        agent="claude",
+        cwd=str(tmp_path),
+        prompt="do work",
+        task_summary="do work",
+        status="running",
+        delivery_state="queued",
+        output="final result ok",
+        execution_completed_at="2026-11-30T10:00:00Z",
+    )
+    async_dispatch.save_dispatch_job(stuck_job)
+
+    harness = TmuxHarnessMeta(
+        name=f"frago-agent-{target_sid}",
+        session_id=target_sid,
+        kernel="claude",
+        created_epoch_secs=9000.0,
+        attached_clients=0,
+        pane_command="claude",
+        pane_text="Done\n❯ ",
+    )
+
+    cfg_mock = MagicMock()
+    cfg_mock.idle_timeout_secs = 1800
+    cfg_mock.worker_idle_timeout_secs = 300
+    cfg_mock.observed_cooling_grace_secs = 120
+    cfg_mock.wedged_grace_secs = 1800
+    cfg_mock.wedged_min_unchanged_scans = 3
+    cfg_mock.global_reclaim_enabled = True
+
+    mock_adapter = MagicMock()
+    mock_adapter.probe_turn_completion.return_value = TurnCompletionVerdict(
+        done=True, stop_reason="end_turn"
+    )
+    mock_adapter.probe_harness_idle.return_value = HarnessIdleVerdict(
+        is_terminal_idle=True,
+        is_busy=False,
+        has_running_subshells=False,
+    )
+
+    with patch(
+        "frago.server.services.harness_lifecycle_coordinator.get_kernel_session_adapter",
+        return_value=mock_adapter,
+    ), patch.object(
+        coordinator, "discover_harnesses", return_value=[harness]
+    ), patch.object(
+        coordinator, "evaluate_guards", return_value=MagicMock(is_protected=False)
+    ), patch.object(
+        coordinator, "compute_harness_idle_age", return_value=10.0
+    ), patch(
+        "frago.session.async_dispatch._is_watcher_alive", return_value=False
+    ), patch(
+        "frago.server.services.callback_inbox_dispatcher.try_deliver_callback_inbox"
+    ) as mock_deliver:
+        results = coordinator._scan_and_reclaim_sync(cfg_mock)
+
+    assert any(r.get("status") == "completed_zombie_reconciled" for r in results)
+    rec = svc.get_session(target_sid)
+    assert rec is not None
+    assert rec.lifecycle_state == "completed"
+    reloaded = async_dispatch.load_dispatch_job("disp-zombie-salvage")
+    assert reloaded is not None
+    assert reloaded.status == "delivering"
+    assert reloaded.delivery_state == "queued"
+    mock_deliver.assert_called_with(caller_sid)
+
+
+def test_type2_active_os_child_process_tree_100pct_exempt(
+    coordinator: AgentHarnessLifecycleCoordinator,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """类型 2：存在真实/嵌套活跃 OS 子进程树时，Guard 5 与死锁兜底 100% 豁免绝不误判误杀。"""
+    import os
+    import subprocess
+
+    from frago.server.services.harness_lifecycle_coordinator import _detect_active_child_pids
+    from frago.session import service as session_service_mod
+    from frago.session.adapters.kernel_adapters import HarnessIdleVerdict
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    # 1) 真实 OS 子进程实测（python3 -> sleep），验证 _detect_active_child_pids 识别真实子进程
+    sleep_proc = subprocess.Popen(["sleep", "30"])
+    try:
+        active_pids = _detect_active_child_pids(os.getpid())
+        assert sleep_proc.pid in active_pids
+    finally:
+        sleep_proc.terminate()
+        sleep_proc.wait(timeout=5)
+
+    # 2) 模拟 tmux login shell (zsh -> claude -> pytest) 嵌套树与 lone wedged (zsh -> claude) 区分
+    nested_table = {
+        100: (1, "zsh", False),
+        200: (100, "claude", False),
+        300: (200, "pytest", False),
+    }
+    with patch(
+        "frago.server.services.harness_lifecycle_coordinator._collect_process_table",
+        return_value=nested_table,
+    ):
+        assert _detect_active_child_pids(100, pane_command="claude") == [300]
+
+    wedged_table = {
+        100: (1, "zsh", False),
+        200: (100, "claude", False),
+    }
+    with patch(
+        "frago.server.services.harness_lifecycle_coordinator._collect_process_table",
+        return_value=wedged_table,
+    ):
+        assert _detect_active_child_pids(100, pane_command="claude") == []
+
+    # 3) 即使窗格输出连续 4 轮超过 1800s 静止，只要有活跃 OS 子进程，100% 豁免不标 error、不告警、不 kill
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    store = SessionOntologyStore(
+        tmp_path / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+
+    sid = "long_running_subproc_001"
+    svc.launch_agent_session(
+        session_id=sid,
+        agent_kernel_id="claude",
+        origin="terminal",
+        initial_prompt="run long build",
+        cwd=str(tmp_path),
+    )
+
+    harness = TmuxHarnessMeta(
+        name=f"frago-agent-{sid}",
+        session_id=sid,
+        kernel="claude",
+        created_epoch_secs=1000.0,
+        attached_clients=0,
+        pane_command="claude",
+        pane_pid=100,
+        pane_text="Compiling silently...",
+    )
+
+    cfg_mock = MagicMock()
+    cfg_mock.idle_timeout_secs = 1800
+    cfg_mock.worker_idle_timeout_secs = 300
+    cfg_mock.observed_cooling_grace_secs = 120
+    cfg_mock.wedged_grace_secs = 1800
+    cfg_mock.wedged_min_unchanged_scans = 3
+    cfg_mock.global_reclaim_enabled = True
+
+    mock_adapter = MagicMock()
+    mock_adapter.probe_turn_completion.return_value = TurnCompletionVerdict(done=False)
+    mock_adapter.probe_harness_idle.return_value = HarnessIdleVerdict(
+        is_terminal_idle=False,
+        is_busy=True,
+        has_running_subshells=False,
+    )
+
+    now_box = {"t": 10000.0}
+    monkeypatch.setattr(
+        "frago.server.services.harness_lifecycle_coordinator.time.time",
+        lambda: now_box["t"],
+    )
+
+    with patch(
+        "frago.server.services.harness_lifecycle_coordinator._collect_process_table",
+        return_value=nested_table,
+    ), patch(
+        "frago.server.services.harness_lifecycle_coordinator.get_kernel_session_adapter",
+        return_value=mock_adapter,
+    ), patch.object(
+        coordinator, "discover_harnesses", return_value=[harness]
+    ), patch.object(
+        coordinator, "_get_transcript_mtime", return_value=1000.0
+    ), patch.object(
+        coordinator, "reclaim_harness"
+    ) as mock_reclaim, patch(
+        "frago.server.services.session_watchdog._notify"
+    ) as mock_notify:
+        for delta in (0.0, 1000.0, 2000.0, 3000.0):
+            now_box["t"] = 10000.0 + delta
+            res = coordinator._scan_and_reclaim_sync(cfg_mock)
+            assert res == []
+
+        guard = coordinator.evaluate_guards(harness)
+        assert guard.is_protected is True
+        assert "OS Child Processes" in guard.guard_name
+        mock_reclaim.assert_not_called()
+        mock_notify.assert_not_called()
+        assert svc.get_session(sid).lifecycle_state == "running"
+
+
+def test_type3_wedged_backstop_option_a_preserves_tmux_alerts_deduped_and_unlocks_without_replay(
+    coordinator: AgentHarnessLifecycleCoordinator,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """类型 3（选项 A）：真死锁保全 tmux 现场 + 写本体 error + 3600s 去重告警 + 清理旧锁解锁队列不重放。"""
+    import os
+    from types import SimpleNamespace
+
+    from frago.server.services import workbench_queue
+    from frago.session import async_dispatch
+    from frago.session import service as session_service_mod
+    from frago.session.adapters.kernel_adapters import HarnessIdleVerdict
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(tmp_path / "sessions"))
+    workbench_queue.reset_runtime_state()
+
+    store = SessionOntologyStore(
+        tmp_path / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+
+    sid = "wedged_sid_option_a"
+    caller_sid = "caller_wait_option_a"
+    svc.launch_agent_session(
+        session_id=sid,
+        agent_kernel_id="claude",
+        origin="terminal",
+        initial_prompt="wedged prompt",
+        cwd=str(tmp_path),
+    )
+
+    # 准备队列现场：陈旧注入锁 + 一条在队中的后续消息（必须仅解锁后续消息，绝不重放卡死指令）
+    qdir = tmp_path / "qdir"
+    qdir.mkdir(parents=True)
+    monkeypatch.setattr(workbench_queue, "queue_dir", lambda _s: qdir)
+    workbench_queue.enqueue(
+        sid,
+        text="next follow-up prompt",
+        prompt="next follow-up prompt",
+        auto_schedule=False,
+    )
+    st = workbench_queue._read_queue_state(qdir)
+    st.update(
+        {
+            "injecting_pid": os.getpid(),
+            "injecting_started_at_ms": 9_000_000,
+            "inflight_item_id": "item-wedged-old",
+            "inflight_job_id": "disp-wedged-old",
+        }
+    )
+    workbench_queue._write_queue_state(qdir, st)
+
+    # 准备一条超时卡滞的孤儿 async_dispatch 单（无存活 watcher）
+    old_iso = "2026-11-30T00:00:00Z"
+    wedged_job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-wedged-orphan",
+        kind="worker",
+        mode="new",
+        caller_session_id=caller_sid,
+        caller_employee_id=None,
+        caller_cwd=str(tmp_path),
+        target_session_id=sid,
+        target_name=sid,
+        employee_id=None,
+        agent="claude",
+        cwd=str(tmp_path),
+        prompt="wedged prompt",
+        task_summary="wedged prompt",
+        status="running",
+        delivery_state="queued",
+        created_at=old_iso,
+        updated_at=old_iso,
+    )
+    async_dispatch.save_dispatch_job(wedged_job)
+
+    pooled_stub = SimpleNamespace(status="busy", last_active_at=None)
+    harness = TmuxHarnessMeta(
+        name=f"frago-agent-{sid}",
+        session_id=sid,
+        kernel="claude",
+        created_epoch_secs=1000.0,
+        attached_clients=0,
+        pane_command="claude",
+        pane_pid=100,
+        pane_text="Claude wedged mid-stream...",
+    )
+
+    cfg_mock = MagicMock()
+    cfg_mock.idle_timeout_secs = 1800
+    cfg_mock.worker_idle_timeout_secs = 300
+    cfg_mock.observed_cooling_grace_secs = 120
+    cfg_mock.wedged_grace_secs = 1800
+    cfg_mock.wedged_min_unchanged_scans = 3
+    cfg_mock.global_reclaim_enabled = True
+
+    mock_adapter = MagicMock()
+    mock_adapter.probe_turn_completion.return_value = TurnCompletionVerdict(done=False)
+    mock_adapter.probe_harness_idle.return_value = HarnessIdleVerdict(
+        is_terminal_idle=False,
+        is_busy=True,
+        has_running_subshells=False,
+    )
+
+    now_box = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(
+        "frago.server.services.harness_lifecycle_coordinator.time.time",
+        lambda: now_box["t"],
+    )
+
+    wedged_proc_table = {100: (1, "zsh", False), 200: (100, "claude", False)}
+    with patch(
+        "frago.server.services.harness_lifecycle_coordinator._collect_process_table",
+        return_value=wedged_proc_table,
+    ), patch(
+        "frago.server.services.harness_lifecycle_coordinator.get_kernel_session_adapter",
+        return_value=mock_adapter,
+    ), patch.object(
+        coordinator, "discover_harnesses", return_value=[harness]
+    ), patch.object(
+        coordinator, "_find_pooled_session", return_value=pooled_stub
+    ), patch.object(
+        coordinator, "_get_transcript_mtime", return_value=1000.0
+    ), patch(
+        "frago.session.async_dispatch._is_watcher_alive", return_value=False
+    ), patch.object(
+        coordinator, "reclaim_harness"
+    ) as mock_reclaim, patch(
+        "frago.server.services.session_watchdog._notify"
+    ) as mock_notify, patch(
+        "frago.server.services.workbench_queue.try_auto_inject"
+    ) as mock_auto_inject, patch(
+        "frago.server.services.callback_inbox_dispatcher.try_deliver_callback_inbox"
+    ) as mock_cb_deliver:
+        # 第 1 轮 (t0)
+        assert coordinator._scan_and_reclaim_sync(cfg_mock) == []
+        # 第 2 轮 (t0 + 900s)
+        now_box["t"] += 900.0
+        assert coordinator._scan_and_reclaim_sync(cfg_mock) == []
+        # 第 3 轮 (t0 + 1900s >= 1800s 且 unchanged_scans == 3) -> 触发选项 A！
+        now_box["t"] += 1000.0
+        res3 = coordinator._scan_and_reclaim_sync(cfg_mock)
+        assert len(res3) == 1
+        assert res3[0]["status"] == "wedged_backstop_option_a"
+
+        # 验证保全现场：绝不调用 reclaim_harness / kill-session
+        mock_reclaim.assert_not_called()
+        # 热池锁已释放
+        assert pooled_stub.status == "idle"
+        # 本体已写 error 且附带诊断摘要（复用既定错误通道）
+        rec = svc.get_session(sid)
+        assert rec is not None
+        assert rec.lifecycle_state == "error"
+        assert "已保全 tmux 现场" in rec.summary
+        # 注入锁已清理且不把卡死指令放回队首重放
+        after_st = workbench_queue._read_queue_state(qdir)
+        assert "injecting_pid" not in after_st
+        assert "inflight_item_id" not in after_st
+        items = workbench_queue.list_queue(sid)
+        assert [it["text"] for it in items] == ["next follow-up prompt"]
+        mock_auto_inject.assert_called_once_with(sid)
+        # 孤儿派发单收口为 permanent failed，且触发回调投递
+        reaped = async_dispatch.load_dispatch_job("disp-wedged-orphan")
+        assert reaped is not None
+        assert reaped.status == "failed"
+        assert reaped.failure_kind == "permanent"
+        assert reaped.reap_reason == "orphan_watcher_dead"
+        assert reaped.reap_trigger == "periodic_reconcile"
+        mock_cb_deliver.assert_any_call(sid)
+        mock_cb_deliver.assert_any_call(caller_sid)
+        # 首次告警发送
+        assert mock_notify.call_count == 1
+
+        # 第 4 轮（+600s < 3600s）：去重抑制告警，也不重复写本体/重入队
+        now_box["t"] += 600.0
+        res4 = coordinator._scan_and_reclaim_sync(cfg_mock)
+        assert res4[0]["status"] == "wedged_preserved_already_reconciled"
+        assert mock_notify.call_count == 1
+        assert mock_auto_inject.call_count == 1
+        mock_reclaim.assert_not_called()
+
+        # 第 5 轮（+3100s，累计 > 3600s）：超过 REPEAT_AFTER_S 复响一次告警
+        now_box["t"] += 3100.0
+        coordinator._scan_and_reclaim_sync(cfg_mock)
+        assert mock_notify.call_count == 2
+        assert mock_auto_inject.call_count == 1
+        mock_reclaim.assert_not_called()
+
+    workbench_queue.reset_runtime_state()
+
+

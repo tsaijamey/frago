@@ -229,7 +229,7 @@ class UiSessionRunner:
             cwd or self._cwd,
             **acquire_kwargs,
         )
-        if getattr(session, "status", None) == "busy" or not _turn_finished(session):
+        if getattr(session, "status", None) in ("busy", "timed_out") or not _turn_finished(session):
             return "not_now"
         try:
             with session._submit_lock:
@@ -314,8 +314,8 @@ def _idle_age(session: TmuxAgentSession, now: float) -> float | None:
 
     全程吞异常：判不出空闲只是这一轮不回收它，NEVER 让一次读盘失败把整趟巡检打死。
     """
-    # 本进程正驱动着这一轮 → 不是空闲，一个字都不用再问。
-    if getattr(session, "status", None) == "busy":
+    # 本进程正驱动着这一轮（或刚超时尚未核验停妥）→ 不是空闲，一个字都不用再问。
+    if getattr(session, "status", None) in ("busy", "timed_out"):
         return None
     # 没有锚点就算不出静默多久——算不出就不回收（与"档案里没有终结时刻"同一档）。
     last_active = getattr(session, "last_active_at", None)

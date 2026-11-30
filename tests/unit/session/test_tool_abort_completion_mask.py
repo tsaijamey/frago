@@ -576,11 +576,126 @@ class TestReconcileAndWorkbenchApi:
         assert by_id["sess-api-abort"]["tool_aborted"] is True
         assert by_id["sess-api-abort"]["abort_reason"] == "process_terminated_mid_turn"
         assert by_id["sess-api-abort"]["last_kind"] == "tool.call"
-
         assert by_id["sess-api-wait"]["lifecycle_state"] == "awaiting_input"
         assert by_id["sess-api-wait"]["tool_aborted"] is False
         assert by_id["sess-api-wait"]["abort_reason"] is None
         assert by_id["sess-api-wait"]["last_kind"] == "agent.say"
+
+    def test_wedged_preserved_tmux_error_stays_error_and_reuses_workbench_error_channel(
+        self, tmp_path: Path
+    ) -> None:
+        """Phase 2 选项 A：保全 tmux 现场（in_tmux=True）且旧未闭合工具调用时，error 不得被自愈回 running，
+        且 workbench_collect_rows 按既有排序与错误通道字段透出 abort_reason=onto_rec.summary。"""
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.session import service as sess_service
+
+        now = time.time()
+        now_ms = int(now * 1000)
+
+        # 1) 单元级：in_tmux=True + 未闭合 tool.call + onto_state='error'（无新转录）→ 稳态保持 error
+        onto = _make_onto_rec(
+            "sess-wedged-alive",
+            lifecycle_state="error",
+            updated_at=now - 10.0,
+            summary="检测到会话卡死：已保全 tmux 现场",
+        )
+        ev_preserved = evaluate_session_liveness_and_state(
+            session_id="sess-wedged-alive",
+            onto_rec=onto,
+            card_status="running",
+            last_kind="tool.call",
+            last_active_s=now - 1800.0,
+            in_tmux=True,
+            liveness_flag=True,
+            now_s=now,
+        )
+        assert ev_preserved.lifecycle_state == "error"
+        assert ev_preserved.ui_status == "error"
+        assert ev_preserved.heal_target is None
+
+        # 若随后人工唤醒写入了晚于 onto.updated_at 的新转录，仍允许正常恢复为 running
+        ev_resumed = evaluate_session_liveness_and_state(
+            session_id="sess-wedged-alive",
+            onto_rec=onto,
+            card_status="running",
+            last_kind="tool.call",
+            last_active_s=now - 2.0,
+            in_tmux=True,
+            liveness_flag=True,
+            now_s=now,
+        )
+        assert ev_resumed.lifecycle_state == "running"
+        assert ev_resumed.ui_status == "running"
+        assert ev_resumed.heal_target == "running"
+
+        # 2) 路由级快照：验证复用既有错误通道且不改变会话列表排序
+        store_path = tmp_path / "session-ontology-store.json"
+        store = SessionOntologyStore(
+            store_path,
+            legacy_ledger_path=tmp_path / "agent-launches.json",
+        )
+        svc = SessionOntologyService(store=store)
+        store.save(onto)
+        store.save(
+            _make_onto_rec(
+                "sess-normal-done",
+                lifecycle_state="completed",
+                updated_at=now - 300.0,
+            )
+        )
+
+        card_wedged = SessionCard(
+            session_id="sess-wedged-alive",
+            family="claude",
+            title="Wedged Session",
+            directory="/tmp/demo",
+            created_at=now_ms - 2_000_000,
+            last_active_at=now_ms - 1_800_000,
+            last_reply_at=now_ms - 1_800_000,
+            agent_paths=[],
+            status="running",
+            digest_done=None,
+            digest_stuck=None,
+            last_kind="tool.call",
+            lifecycle_state="error",
+        )
+        card_done = SessionCard(
+            session_id="sess-normal-done",
+            family="claude",
+            title="Normal Done Session",
+            directory="/tmp/demo",
+            created_at=now_ms - 500_000,
+            last_active_at=now_ms - 300_000,
+            last_reply_at=now_ms - 300_000,
+            agent_paths=[],
+            status="done",
+            digest_done="All good",
+            digest_stuck=None,
+            last_kind="agent.say",
+            lifecycle_state="completed",
+        )
+
+        with (
+            patch.object(tsvc, "open_session_names", return_value={"sess-wedged-alive"}),
+            patch.object(wb_route.coreagent_runner, "live_states", return_value={}),
+            patch.object(wb_route.record_reader, "list_sessions", return_value=[card_wedged, card_done]),
+            patch.object(sess_service, "get_default_session_service", return_value=svc),
+            patch.object(wb_route.workbench_titles, "load", return_value={}),
+            patch.object(wb_route.workbench_groups, "local_ops_session_ids", return_value=set()),
+            patch.object(wb_route, "list_posts", return_value=[]),
+            patch.object(wb_route, "_observer_slots_state", return_value=(False, False)),
+            patch.object(wb_route, "_dispatch_states_by_caller", return_value=(set(), set())),
+            patch.object(wb_route, "_keep_watching_only"),
+        ):
+            rows = asyncio.run(wb_route.collect_workbench_session_rows())
+
+        # 排序严格保持数据层返回顺序，绝无重排
+        assert [r["session_id"] for r in rows] == ["sess-wedged-alive", "sess-normal-done"]
+        assert rows[0]["lifecycle_state"] == "error"
+        assert rows[0]["status"] == "error"
+        assert rows[0]["abort_reason"] == "检测到会话卡死：已保全 tmux 现场"
+        assert rows[1]["status"] == "done"
 
 
 class TestCliSessionShowLifecycleMapping:

@@ -462,3 +462,22 @@ def test_send_and_submit_when_idle_propagate_tmux_send_error(monkeypatch):
     with pytest.raises(TmuxSendError, match="未落地"):
         idle_runner.submit_when_idle("codex-1", "补发一句", landed=lambda: False)
     assert cleared == [True], "submit 抛 TmuxSendError 时也必须清掉输入框残留文本"
+
+
+def test_timed_out_session_is_treated_as_busy_by_submit_when_idle_and_idle_age(monkeypatch):
+    """Phase 2: status='timed_out' 的会话绝不被盲投新消息或被当作空闲驱逐。"""
+    import threading
+    from datetime import UTC, datetime
+
+    from frago.server.services import ui_session_runner as usr
+
+    session = SimpleNamespace(
+        status="timed_out",
+        driver=SimpleNamespace(agent_type="claude"),
+        _submit_lock=threading.Lock(),
+        last_active_at=datetime.fromtimestamp(1000.0, tz=UTC),
+    )
+    runner = UiSessionRunner(pool=_AcquirePool(session), cwd="/tmp")
+    assert runner.submit_when_idle("s-timed-out", "别误投", landed=lambda: False) == "not_now"
+    assert usr._idle_age(session, now=5000.0) is None
+

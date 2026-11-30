@@ -117,7 +117,11 @@ def callback_inbox_blocked_reason(
     if workbench_queue.is_session_busy(sid):
         return "session_busy"
 
-    if records and workbench_queue.detect_stop_turn_id(records) is None:
+    if (
+        records
+        and workbench_queue.detect_stop_turn_id(records) is None
+        and workbench_queue._get_ontology_error_settled_ts(sid, records=records) is None
+    ):
         return "not_stopped"
 
     return None
