@@ -66,6 +66,8 @@ class TransitionDecisionBody(BaseModel):
 
 def _is_session_waiting(row: dict[str, Any]) -> bool:
     """与前端 ``sessionLifecycleOf`` 保持 1:1 等价的在线等待判定。"""
+    if bool(row.get("local_ops")) or str(row.get("origin") or "") in {"worker", "schedule"}:
+        return False
     status = str(row.get("status") or "")
     onto_state = str(row.get("lifecycle_state") or "").lower()
     if (
@@ -181,18 +183,28 @@ def _in_today_window(
 
 
 def _extract_session_card_sync(session_id: str) -> dict[str, Any] | None:
-    """同步读取最近记录中最后一条助手决策卡明细。"""
+    """同步读取最近记录中末尾未作答的助手交互决策卡明细；若已被回答或推进则返回 None。"""
     try:
-        recs = record_reader.read_records(session_id, limit=25)
+        from frago.server.services import session_observer, workbench_queue
+
+        recs = record_reader.read_records(session_id, limit=50, tail=True)
     except Exception:  # noqa: BLE001
         return None
     for rec in reversed(recs):
         if rec.agent_path:
             continue
+        if workbench_queue.is_card_answer_record(rec):
+            return None
         payload = rec.payload if isinstance(rec.payload, dict) else {}
+        if rec.kind == "user.say" and session_observer.spoken_text(payload) is not None:
+            return None
+        if not workbench_queue.record_has_interactive_card(rec, recs):
+            continue
         text_candidates: list[str] = []
         if isinstance(payload.get("text"), str):
             text_candidates.append(payload["text"])
+        if isinstance(payload.get("body"), str):
+            text_candidates.append(payload["body"])
         content = payload.get("content")
         if isinstance(content, list):
             for block in content:
@@ -204,6 +216,7 @@ def _extract_session_card_sync(session_id: str) -> dict[str, Any] | None:
             detail = extract_decision_card_detail(txt)
             if detail is not None:
                 return detail
+        return None
     return None
 
 
@@ -361,6 +374,8 @@ async def _collect_all_items() -> list[dict[str, Any]]:
             ]
         )
         for row, detail in zip(waiting_rows, card_details, strict=True):
+            if detail is None:
+                continue
             sid = str(row["session_id"])
             items.append(
                 _synthesize_session_item(
