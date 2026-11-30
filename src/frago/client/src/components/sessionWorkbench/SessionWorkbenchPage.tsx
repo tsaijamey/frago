@@ -78,7 +78,6 @@ import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
-import { useDataStore } from '@/stores/dataStore';
 import { prefetchEmployeePicker } from '@/hooks/useEmployees';
 import { fetchPending, handoffSession, waitForSession } from '@/hooks/useAgentClients';
 import {
