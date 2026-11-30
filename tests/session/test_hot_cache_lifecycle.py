@@ -313,7 +313,10 @@ class TestUiSessionLifecycleHotCacheSweep:
             return {"record_cache": 3}
 
         fake_mod.evict_all_expired = _fake_evict  # type: ignore[attr-defined]
+        import frago.session.adapters as adapters_pkg
+
         monkeypatch.setitem(sys.modules, "frago.session.adapters.record_cache", fake_mod)
+        monkeypatch.setattr(adapters_pkg, "record_cache", fake_mod, raising=False)
 
         evicted = UiSessionLifecycleService._evict_expired_hot_caches()
         assert called["count"] == 1
