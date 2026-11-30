@@ -1182,4 +1182,76 @@ class TestWorkbenchPruningAndPerfEquivalence:
         assert ids == [CC_SID, OC_SID]
         assert resp.headers.get("X-Frago-Total-Sessions") == "3"
 
+    def test_window_hours_skips_liveness_eval_for_dropped_old_cards_and_swr_cache_hits(
+        self, client, monkeypatch
+    ):
+        """24h 窗口裁剪前移后不评估被裁旧会话，且短时 SWR 缓存命中时复用快照不重扫。"""
+        import time
+
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import workbench_pins, workbench_today
+        from frago.session import service as session_service_mod
+
+        now_ms = int(time.time() * 1000)
+        old_ms = now_ms - 5 * 24 * 3600 * 1000
+        recent = SessionCard(
+            session_id=CC_SID,
+            family="claude-code",
+            title="近 24 小时会话",
+            directory="/tmp/somewhere",
+            created_at=now_ms - 10_000,
+            last_active_at=now_ms - 5_000,
+            last_reply_at=now_ms - 5_000,
+        )
+        dropped_old = SessionCard(
+            session_id=CORE_SID,
+            family="coreagent",
+            title="5 天前未置顶会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms,
+            last_active_at=old_ms,
+            last_reply_at=old_ms,
+        )
+
+        evaluated_sids: list[str] = []
+        real_eval = session_service_mod.evaluate_session_liveness_and_state
+
+        def _spy_eval(*args, **kwargs):
+            evaluated_sids.append(kwargs.get("session_id") or "")
+            return real_eval(*args, **kwargs)
+
+        list_calls = 0
+
+        def _fake_list(**_kw):
+            nonlocal list_calls
+            list_calls += 1
+            return [recent, dropped_old]
+
+        monkeypatch.setattr(session_service_mod, "evaluate_session_liveness_and_state", _spy_eval)
+        monkeypatch.setattr(record_reader, "list_sessions", _fake_list)
+        monkeypatch.setattr(workbench_pins, "list_pins", lambda: [])
+        monkeypatch.setattr(
+            workbench_today,
+            "snapshot",
+            lambda: {"today": "2026-12-01", "picked": []},
+        )
+        monkeypatch.setattr(wb_route, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+        wb_route._invalidate_session_rows_cache()
+
+        r1 = client.get("/api/workbench/sessions?window_hours=24")
+        assert r1.status_code == 200
+        assert [row["session_id"] for row in r1.json()] == [CC_SID]
+        assert r1.headers.get("X-Frago-Total-Sessions") == "2"
+        assert evaluated_sids == [CC_SID]
+        assert list_calls == 1
+
+        # 第二次在新鲜期内直接命中 SWR 缓存，不再调用 list_sessions
+        r2 = client.get("/api/workbench/sessions?window_hours=24")
+        assert r2.status_code == 200
+        assert [row["session_id"] for row in r2.json()] == [CC_SID]
+        assert list_calls == 1
+
+        wb_route._invalidate_session_rows_cache()
+
+
 
