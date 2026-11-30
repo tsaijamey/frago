@@ -701,7 +701,7 @@ export default function Composer({
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
       className={`relative shrink-0 bg-bg-primary ${
-        isFloating ? 'z-20 px-5 pb-3 pt-1' : 'px-3.5 py-2.5'
+        isFloating ? 'wb-composer-floating z-20 pb-3 pt-1' : 'px-3.5 py-2.5'
       } ${dragging ? 'bg-bg-hover' : ''}`}
     >
       {isFloating ? (
@@ -711,8 +711,8 @@ export default function Composer({
         />
       ) : null}
 
-      {/* 输入框跟上面的记录流同宽、同边距：两者在常规屏左边界对齐，宽屏统一收口在 960px 居中阅读列内。 */}
-      <div className="mx-auto flex w-full max-w-[960px] min-w-0 flex-col gap-2">
+      {/* 输入框跟上面的记录流同宽、同边距：两者共享 --detail-gutter-l/r 与 --stream-sbw，在 960px 居中阅读列内齐平。 */}
+      <div className="wb-composer-inner mx-auto flex w-full max-w-[960px] min-w-0 flex-col gap-2">
         {blocked ? (
           <p
             data-testid="composer-blocked"

@@ -1593,8 +1593,14 @@ export interface RecordStreamProps {
   stackPopover?: StackPopoverState | null;
   /** 点击右轨标签/簇/顶部胶囊时打开 Stack 浮层。 */
   onOpenStackPopover?: (state: StackPopoverState) => void;
-  /** 视图处于非轨模式（Watcher/Files/Terminal/Hook/Tool/System 或无轨）时通知上层展示 Composer 兜底胶囊。 */
-  onStreamViewChange?: (view: { nonRail: boolean }) => void;
+  /** 视图处于非轨模式（Watcher/Files/Terminal/Hook/Tool/System 或无轨）时通知上层展示 Composer 兜底胶囊，并同步缩略轨与 Stack 留白态。 */
+  onStreamViewChange?: (view: {
+    nonRail: boolean;
+    showMinimap: boolean;
+    hasStackGutter: boolean;
+  }) => void;
+  /** 实测 `#record-stream-scroll` 垂直滚动条占用宽度（offsetWidth - clientWidth），供 Composer 外壳同步右留白。 */
+  onStreamScrollbarWidthChange?: (sbw: number) => void;
   /** 上层全屏 FileViewer 是否处于打开态（互斥关闭引用抽屉/浮层）。 */
   fileViewerOpen?: boolean;
   /** 通知上层收起 Stack 浮层。 */
@@ -1887,6 +1893,7 @@ export default function RecordStream({
   stackPopover = null,
   onOpenStackPopover,
   onStreamViewChange,
+  onStreamScrollbarWidthChange,
   fileViewerOpen = false,
   onCloseStackPopover,
   onCloseFileViewer,
@@ -3416,7 +3423,11 @@ export default function RecordStream({
 
   // 缩略滚动条只在「全部」「对话」两档出现（spec 20260928-webui-session-stack 已定）。
   const showMinimap =
-    minimap && !watcherOpen && (lens === 'all' || lens === 'talk') && visible.length > 0;
+    Boolean(sessionId) &&
+    minimap &&
+    !watcherOpen &&
+    (lens === 'all' || lens === 'talk') &&
+    visible.length > 0;
   const hasStackGutter =
     showMinimap &&
     !filesOpen &&
@@ -3426,8 +3437,57 @@ export default function RecordStream({
     !sessionId || !showMinimap || filesOpen || terminalOpen;
 
   useEffect(() => {
-    onStreamViewChange?.({ nonRail: streamNonRail });
-  }, [onStreamViewChange, streamNonRail]);
+    onStreamViewChange?.({
+      nonRail: streamNonRail,
+      showMinimap: showMinimap && !filesOpen && !terminalOpen,
+      hasStackGutter,
+    });
+  }, [onStreamViewChange, streamNonRail, showMinimap, filesOpen, terminalOpen, hasStackGutter]);
+
+  const lastSbwRef = useRef(-1);
+  useLayoutEffect(() => {
+    const emitSbw = (next: number) => {
+      if (lastSbwRef.current === next) return;
+      lastSbwRef.current = next;
+      onStreamScrollbarWidthChange?.(next);
+    };
+
+    if (!sessionId || filesOpen || terminalOpen) {
+      emitSbw(0);
+      return undefined;
+    }
+
+    const scrollEl = scrollRef.current;
+    if (!scrollEl) {
+      emitSbw(0);
+      return undefined;
+    }
+
+    const measure = () => {
+      const sbw = Math.max(0, scrollEl.offsetWidth - scrollEl.clientWidth);
+      emitSbw(sbw);
+    };
+    measure();
+
+    const ro =
+      typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+    ro?.observe(scrollEl);
+    if (contentRef.current) ro?.observe(contentRef.current);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [
+    sessionId,
+    lens,
+    watcherOpen,
+    filesOpen,
+    terminalOpen,
+    showMinimap,
+    records.length,
+    onStreamScrollbarWidthChange,
+  ]);
 
   if (!sessionId) {
     return (
@@ -3687,18 +3747,14 @@ export default function RecordStream({
         onKeyDown={handleKeyDown}
         onMouseDown={handleMouseDown}
         onClick={handleStreamClick}
-        /* 滚动容器的内距契约：左右各 20（上 16 下 40）。底下比上面厚，是因为滚到底那一刻
-           最后一条不该被硬切在容器边框上，而输入框就压在下面。挂着缩略滚动条时右边
-           多让出到 40px（12px 宽的滚动条压在离右边 12px 处，占右侧 24px 以内），保留
-           16px 安全间距，防止用户消息卡外圆角及 ring-1 描边与滚动条区域重叠。 */
-        className={`min-h-0 flex-1 overflow-y-auto ${
-          watcherOpen
-            ? ''
-            : `pb-10 pl-5 pt-4 ${
-                showMinimap
-                  ? `record-stream-no-bar ${hasStackGutter ? 'has-stack-gutter' : 'pr-10'}`
-                  : 'pr-5'
-              }`
+        /* 滚动容器的水平轨道由 `.wb-stream-scroll` 承载 `--detail-gutter-l` / `--detail-gutter-r`
+           （常规流与 Watcher 视图同源对齐，不再由 `.wwrap` 单独内缩 20px）。 */
+        className={`wb-stream-scroll min-h-0 flex-1 overflow-y-auto ${
+          watcherOpen ? '' : 'pb-10 pt-4'
+        } ${
+          showMinimap
+            ? `record-stream-no-bar has-minimap ${hasStackGutter ? 'has-stack-gutter' : ''}`
+            : ''
         }`}
         data-testid="record-stream-scroll"
       >
@@ -4641,7 +4697,7 @@ export default function RecordStream({
           title={t('workbench.stream.jumpToLatest')}
           aria-label={t('workbench.stream.jumpToLatest')}
           className={`stream-jump absolute bottom-12 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-border-color bg-bg-elevated text-text-secondary shadow-md backdrop-blur-sm transition-colors hover:text-text-primary ${
-            hasStackGutter ? 'has-stack-gutter' : showMinimap ? 'right-10' : 'right-4'
+            hasStackGutter ? 'has-stack-gutter' : showMinimap ? 'has-minimap right-10' : 'right-4'
           }`}
         >
           <ArrowDown size={15} strokeWidth={2} />
