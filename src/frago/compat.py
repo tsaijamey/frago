@@ -292,11 +292,14 @@ def get_windows_subprocess_kwargs(detach: bool = False) -> dict:
     import subprocess
 
     CREATE_NO_WINDOW = 0x08000000
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
     kwargs: dict = {}
 
     if detach:
-        DETACHED_PROCESS = 0x00000008
-        kwargs["creationflags"] = CREATE_NO_WINDOW | DETACHED_PROCESS
+        # CREATE_NO_WINDOW and DETACHED_PROCESS are mutually exclusive in Win32
+        # CreateProcess; combine CREATE_NO_WINDOW with CREATE_NEW_PROCESS_GROUP
+        # for background windowless daemons.
+        kwargs["creationflags"] = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     else:
         kwargs["creationflags"] = CREATE_NO_WINDOW
 

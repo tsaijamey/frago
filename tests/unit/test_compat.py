@@ -123,6 +123,10 @@ class TestGetWindowsSubprocessKwargs:
             assert "creationflags" in result
             assert result["creationflags"] == 0x08000000  # CREATE_NO_WINDOW
 
+            detach_result = frago.compat.get_windows_subprocess_kwargs(detach=True)
+            assert detach_result["creationflags"] == (0x08000000 | 0x00000200)
+            assert not (detach_result["creationflags"] & 0x00000008)
+
             # Restore original module
             with patch("platform.system", return_value="Linux"):
                 importlib.reload(frago.compat)
