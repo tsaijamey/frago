@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 from frago.session import agy_store
+from frago.session.adapters.record_cache import RecordListCache
 from frago.session.unified_record import RecordKind, ToolFamily, UnifiedRecord
 from frago.session.usage_tick import breakdown_from_agy_record, build_tick
 
@@ -700,12 +701,50 @@ def _walk(session_id: str) -> Iterator[tuple[int, dict[str, Any], list[_Draft]]]
         yield line, record, produced
 
 
+_record_cache: RecordListCache[UnifiedRecord] = RecordListCache(name="agy_records")
+
+
+def clear_cache() -> None:
+    """清空 agy 会话记录热缓存。"""
+    _record_cache.clear()
+
+
+def _file_sig(path: Path | None) -> tuple[str, int, int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (str(path), st.st_size, st.st_mtime_ns)
+
+
+def _session_fingerprint(session_id: str) -> tuple[Any, Any] | None:
+    """取 ``transcript.jsonl`` 与 ``transcript_full.jsonl`` 两份文件的实时指纹。
+
+    两份文件都不存在（或单测打桩底层数据源、无落盘文件）时返回 ``None``，跳过缓存。
+    """
+    try:
+        main_sig = _file_sig(agy_store.transcript_path(session_id))
+        full_sig = _file_sig(agy_store.full_transcript_path(session_id))
+    except Exception:
+        return None
+    if main_sig is None and full_sig is None:
+        return None
+    return (main_sig, full_sig)
+
+
 def translate_session(session_id: str) -> list[UnifiedRecord]:
     """整场会话翻成统一记录，``seq`` 按物理行序从 0 递增。"""
+    fp = _session_fingerprint(session_id)
+    if fp is not None:
+        cached = _record_cache.get(session_id, fp)
+        if cached is not None:
+            return cached
     drafts: list[_Draft] = []
     for _line, _record, produced in _walk(session_id):
         drafts.extend(produced)
-    return [
+    records = [
         UnifiedRecord(
             id=draft.id,
             session_id=session_id,
@@ -719,6 +758,9 @@ def translate_session(session_id: str) -> list[UnifiedRecord]:
         )
         for index, draft in enumerate(drafts)
     ]
+    if fp is not None:
+        _record_cache.put(session_id, fp, records)
+    return records
 
 
 #: 递给引擎那一趟复核的最多几行、每行最多几个字符。与 opencode 的桥同一档取值：

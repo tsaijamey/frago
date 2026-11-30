@@ -39,6 +39,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
+from frago.session.adapters.record_cache import RecordListCache
 from frago.session.unified_record import RecordKind, ToolFamily, UnifiedRecord
 from frago.session.usage_tick import breakdown_from_claude_usage, build_tick
 
@@ -593,15 +594,40 @@ def _attachment_body(attachment: dict[str, Any], atype: str) -> str:
     return _text_of(body)
 
 
+_PATH_CACHE_CAPACITY = 512
+_path_cache: OrderedDict[tuple[str, str], Path] = OrderedDict()
+_path_cache_lock = Lock()
+
+
 def find_session_file(session_id: str, root: Path | None = None) -> Path | None:
     """按会话编号找到那个 JSONL。找不到返回 None，NEVER 抛。
 
     ``~/.claude/projects/`` 下每个项目一个目录，会话文件名就是会话编号加 ``.jsonl``。
+    命中路径缓存前会校验 ``is_file()``，文件被删时自动失效重扫；找不到（None）不缓存，
+    避免新建会话刚落盘时被负缓存挡住。
     """
     base = root if root is not None else Path.home() / ".claude" / "projects"
+    cache_key = (str(base), session_id)
+    with _path_cache_lock:
+        cached = _path_cache.get(cache_key)
+    if cached is not None:
+        if cached.is_file():
+            with _path_cache_lock:
+                if _path_cache.get(cache_key) == cached:
+                    _path_cache.move_to_end(cache_key)
+            return cached
+        with _path_cache_lock:
+            if _path_cache.get(cache_key) == cached:
+                del _path_cache[cache_key]
+
     if not base.is_dir():
         return None
     for candidate in base.glob(f"*/{session_id}.jsonl"):
+        with _path_cache_lock:
+            _path_cache[cache_key] = candidate
+            _path_cache.move_to_end(cache_key)
+            while len(_path_cache) > _PATH_CACHE_CAPACITY:
+                _path_cache.popitem(last=False)
         return candidate
     return None
 
@@ -1857,41 +1883,35 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
 #
 # 留最近 32 场：后台有多场会话并行跑、巡检与列表轮询交错时，容量太小（如 4）会反复互踢缓存。
 _CACHE_CAPACITY = 32
-_cache: OrderedDict[str, tuple[int, int, list[UnifiedRecord]]] = OrderedDict()
-_cache_lock = Lock()
+_cache: RecordListCache[UnifiedRecord] = RecordListCache(
+    max_entries=_CACHE_CAPACITY,
+    name="claude_code_records",
+)
 
 
-def _cache_get(path: Path) -> list[UnifiedRecord] | None:
-    """缓存里那份还算不算数。文件读不到属性时当没缓存，NEVER 因此抛。"""
+def _file_fingerprint(path: Path) -> tuple[int, int] | None:
+    """返回文件大小与纳秒修改时刻；文件读不到属性时返回 None，NEVER 抛。"""
     try:
         stat = path.stat()
     except OSError:
         return None
-    key = str(path)
-    with _cache_lock:
-        entry = _cache.get(key)
-        if entry is None or entry[0] != stat.st_size or entry[1] != stat.st_mtime_ns:
-            return None
-        _cache.move_to_end(key)
-        return entry[2]
+    return (stat.st_size, stat.st_mtime_ns)
+
+
+def _cache_get(path: Path) -> list[UnifiedRecord] | None:
+    """缓存里那份还算不算数。文件读不到属性时当没缓存，NEVER 因此抛。"""
+    return _cache.get(str(path), _file_fingerprint(path))
 
 
 def _cache_put(path: Path, records: list[UnifiedRecord]) -> None:
-    try:
-        stat = path.stat()
-    except OSError:
-        return
-    with _cache_lock:
-        _cache[str(path)] = (stat.st_size, stat.st_mtime_ns, records)
-        _cache.move_to_end(str(path))
-        while len(_cache) > _CACHE_CAPACITY:
-            _cache.popitem(last=False)
+    _cache.put(str(path), _file_fingerprint(path), records)
 
 
 def clear_cache() -> None:
-    """把缓存清空。给测试用，也给"判据改了要重算"那一刻用。"""
-    with _cache_lock:
-        _cache.clear()
+    """把记录缓存与路径缓存一并清空。给测试用，也给"判据改了要重算"那一刻用。"""
+    _cache.clear()
+    with _path_cache_lock:
+        _path_cache.clear()
 
 
 def to_unified(source: Path | str | Iterable[dict[str, Any]]) -> list[UnifiedRecord]:
