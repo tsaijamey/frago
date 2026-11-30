@@ -504,7 +504,7 @@ def _expand_window_family_sids(
 
 @router.get("/workbench/sessions")
 async def list_workbench_sessions(
-    response: Response,
+    response: Response = None,  # type: ignore[assignment]
     window_hours: float | None = Query(default=None, gt=0, le=24 * 3650),
     include_ids: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
@@ -515,12 +515,14 @@ async def list_workbench_sessions(
     执行昂贵的逐场观察者槽位检查与序列化，并在 ``X-Frago-Total-Sessions`` 响应头返回
     本机累计会话总数；不传参数时保持全量返回，兼容时间轴与既有调用方。
     """
-    parsed_include_ids = _parse_include_ids(include_ids)
+    effective_window = window_hours if isinstance(window_hours, (int, float)) else None
+    parsed_include_ids = _parse_include_ids(include_ids if isinstance(include_ids, str) else None)
     rows, total_count = await _collect_workbench_session_rows_coalesced(
-        window_hours=window_hours,
+        window_hours=effective_window,
         include_ids=parsed_include_ids or None,
     )
-    response.headers["X-Frago-Total-Sessions"] = str(total_count)
+    if response is not None:
+        response.headers["X-Frago-Total-Sessions"] = str(total_count)
     return rows
 
 
