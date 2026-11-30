@@ -1785,7 +1785,7 @@ class SpeechSummarizerDaemon:
             self._wake_event.clear()
 
 
-_speech_summarizers_lock = threading.Lock()
+_speech_summarizers_lock = threading.RLock()
 _speech_summarizers: dict[str, SpeechSummarizerDaemon] = {}
 _live_speech_summarizers: weakref.WeakSet[SpeechSummarizerDaemon] = weakref.WeakSet()
 _reset_excluded_sids: set[str] = set()
