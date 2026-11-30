@@ -22,8 +22,10 @@ import logging
 import os
 import stat
 import subprocess
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, replace
 from datetime import datetime
@@ -77,11 +79,32 @@ from frago.skills.skill_prompt import UnknownSkill, embed_skills, load_skills
 
 router = APIRouter()
 
-_OBSERVER_DECISION_CACHE: dict[str, tuple[tuple[int, int], tuple[bool, bool]]] = {}
-_TRAILING_CARD_CACHE: dict[str, tuple[int, bool]] = {}
+MAX_ROUTE_CACHE_ENTRIES = 1024
+_ROUTE_CACHE_LOCK = threading.Lock()
+_OBSERVER_DECISION_CACHE: OrderedDict[str, tuple[tuple[int, int], tuple[bool, bool]]] = OrderedDict()
+_TRAILING_CARD_CACHE: OrderedDict[str, tuple[int, bool]] = OrderedDict()
+_ENSURE_WATCHING_INFLIGHT: set[str] = set()
+_ENSURE_WATCHING_TASKS: set[asyncio.Task[None]] = set()
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
 _DISPATCH_STARTUP_GRACE_MS = 60_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
+
+
+def _lru_cache_get(cache: OrderedDict[str, Any], key: str) -> Any:
+    with _ROUTE_CACHE_LOCK:
+        value = cache.get(key)
+        if value is not None:
+            cache.move_to_end(key)
+        return value
+
+
+def _lru_cache_set(cache: OrderedDict[str, Any], key: str, value: Any) -> None:
+    limit = max(1, MAX_ROUTE_CACHE_ENTRIES)
+    with _ROUTE_CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
 
 
 def _iso_to_epoch_ms(raw: str | None) -> int | None:
@@ -277,7 +300,8 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
         if not stat.S_ISREG(st.st_mode):
             return False, False
         key = (st.st_mtime_ns, st.st_size)
-        cached = _OBSERVER_DECISION_CACHE.get(str(slots_path))
+        cache_key = str(slots_path)
+        cached = _lru_cache_get(_OBSERVER_DECISION_CACHE, cache_key)
         if cached is not None and cached[0] == key:
             return cached[1]
         slots = session_observer.load_slots(slots_path.parent, session_id, family)
@@ -322,7 +346,7 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
         need_dec = bool(reconciled) or waiting_cnt > 0
         all_done = bool(tasks) and doing_cnt == 0 and waiting_cnt == 0 and done_cnt > 0
         result = (need_dec, all_done)
-        _OBSERVER_DECISION_CACHE[str(slots_path)] = (key, result)
+        _lru_cache_set(_OBSERVER_DECISION_CACHE, cache_key, (key, result))
         return result
     except Exception:  # noqa: BLE001
         return False, False
@@ -333,7 +357,7 @@ _DEFAULT_OBSERVER_SLOTS_STATE = _observer_slots_state
 
 def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
     """检查会话末轮是否存在尚未被人类回答的交互决策卡（带 last_active_at 缓存）。"""
-    cached = _TRAILING_CARD_CACHE.get(session_id)
+    cached = _lru_cache_get(_TRAILING_CARD_CACHE, session_id)
     if cached is not None and cached[0] == last_active_at:
         return cached[1]
     verdict = False
@@ -351,7 +375,7 @@ def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
                 break
     except Exception:  # noqa: BLE001
         verdict = False
-    _TRAILING_CARD_CACHE[session_id] = (last_active_at, verdict)
+    _lru_cache_set(_TRAILING_CARD_CACHE, session_id, (last_active_at, verdict))
     return verdict
 
 
@@ -1385,8 +1409,8 @@ async def read_workbench_records(
         raise HTTPException(status_code=404, detail=str(e)) from e
 
     # 开在 tmux 里的才登记监听，此后文件一动就经 WebSocket 推增量；不开在 tmux 里的只有
-    # 这一次取回的内容，不盯它的文件（主人 09-30 定）。
-    await asyncio.to_thread(_ensure_watching, sid)
+    # 这一次取回的内容，不盯它的文件（主人 09-30 定）。后台异步调度以免探活拖慢接口响应。
+    _schedule_ensure_watching(sid)
 
     return [asdict(record) for record in records]
 
@@ -2835,6 +2859,36 @@ def _still_alive(
             "Failed to check coreagent liveness for %s", session_id, exc_info=True
         )
         return False
+
+
+def _schedule_ensure_watching(session_id: str) -> asyncio.Task[None] | None:
+    """后台非阻塞调度 ``_ensure_watching``，同一会话在途时去重。"""
+    if session_id in _ENSURE_WATCHING_INFLIGHT:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _ensure_watching(session_id)
+        return None
+
+    _ENSURE_WATCHING_INFLIGHT.add(session_id)
+
+    async def _runner() -> None:
+        try:
+            await asyncio.to_thread(_ensure_watching, session_id)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Background _ensure_watching failed for %s",
+                session_id,
+                exc_info=True,
+            )
+        finally:
+            _ENSURE_WATCHING_INFLIGHT.discard(session_id)
+
+    task = loop.create_task(_runner())
+    _ENSURE_WATCHING_TASKS.add(task)
+    task.add_done_callback(_ENSURE_WATCHING_TASKS.discard)
+    return task
 
 
 def _ensure_watching(session_id: str) -> None:
