@@ -275,6 +275,12 @@ async def serve_app_config(name: str, request: Request):
             config["uiVersion"] = _desktop_stage.ui_version()
         except Exception:
             pass
+        try:
+            from frago.init.config_manager import get_desktop_narration_mode
+
+            config["narrationMode"] = get_desktop_narration_mode()
+        except Exception:
+            config["narrationMode"] = "broadcast"
     config["apiBase"] = "/api" if owner else None
     config["readOnly"] = not owner
     config["recipeName"] = name

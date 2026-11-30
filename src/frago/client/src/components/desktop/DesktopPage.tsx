@@ -11,8 +11,14 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Monitor, RefreshCw, Volume2, VolumeX } from 'lucide-react';
-import { desktopAppUrl, getActiveDesktopSession } from '@/api/client';
+import { Monitor, Moon, RefreshCw, SlidersHorizontal, Volume2, VolumeX, X } from 'lucide-react';
+import {
+  desktopAppUrl,
+  getActiveDesktopSession,
+  getDesktopNarrationMode,
+  setDesktopNarrationMode,
+  type DesktopNarrationMode,
+} from '@/api/client';
 import { agentReasonText, useAgentClients, type AgentClient } from '@/hooks/useAgentClients';
 import { usePageStore } from '@/stores/pageStore';
 import { useWebSocket } from '@/hooks/useWebSocket';
@@ -23,6 +29,59 @@ import './desktop.css';
 type FrameState = 'loading' | 'ready' | 'error';
 type ControlMode = 'observe' | 'takeover';
 type VirtualAppKey = 'all' | 'term' | 'browser' | 'image' | 'video' | 'slide' | 'overlay';
+
+interface NarrationModeMeta {
+  shortLabel: string;
+  costLabel: string;
+  titleHint: string;
+  matLlm: { text: string; cls: string };
+  matTts: { text: string; cls: string };
+  matCap: { text: string; cls: string };
+  restoreDisabled: boolean;
+  restoreLabel: string;
+}
+
+const NARRATION_MODE_META: Record<DesktopNarrationMode, NarrationModeMeta> = {
+  broadcast: {
+    shortLabel: '播报中',
+    costLabel: '旁白 + 语音合成运行中（正常消耗）',
+    titleHint: '播报中：正常生成旁白并播放语音',
+    matLlm: { text: '运行中', cls: 'mc-val mc-val--on' },
+    matTts: { text: '播放中', cls: 'mc-val mc-val--on' },
+    matCap: { text: '显示中', cls: 'mc-val mc-val--on' },
+    restoreDisabled: true,
+    restoreLabel: '当前已处于默认「播报中」模式',
+  },
+  mute_audio: {
+    shortLabel: '仅闭声',
+    costLabel: '仅闭扬声器 · 仍消耗旁白生成额度',
+    titleHint: '仅闭声：关闭扬声器但保留字幕（仍消耗旁白额度）',
+    matLlm: { text: '运行中（耗额）', cls: 'mc-val mc-val--warn' },
+    matTts: { text: '已静音', cls: 'mc-val mc-val--off' },
+    matCap: { text: '静音字幕', cls: 'mc-val mc-val--warn' },
+    restoreDisabled: false,
+    restoreLabel: '一键恢复播报（开启声音 + 旁白）',
+  },
+  silent: {
+    shortLabel: '完全静默',
+    costLabel: '零消耗 · 旁白已暂停',
+    titleHint: '完全静默：暂停后台旁白总结与语音合成，零 Token 消耗',
+    matLlm: { text: '已暂停（零耗）', cls: 'mc-val mc-val--off' },
+    matTts: { text: '已暂停', cls: 'mc-val mc-val--off' },
+    matCap: { text: '已收起', cls: 'mc-val mc-val--off' },
+    restoreDisabled: false,
+    restoreLabel: '一键恢复播报（开启声音 + 旁白）',
+  },
+};
+
+const VALID_NARRATION_MODES = new Set<DesktopNarrationMode>(['broadcast', 'mute_audio', 'silent']);
+
+function parseNarrationMode(raw: unknown): DesktopNarrationMode | null {
+  if (typeof raw === 'string' && VALID_NARRATION_MODES.has(raw as DesktopNarrationMode)) {
+    return raw as DesktopNarrationMode;
+  }
+  return null;
+}
 
 const RESOLUTIONS = ['1920×1080', '1440×900', '1280×720'] as const;
 const FPS_OPTIONS = ['30 fps', '60 fps', '15 fps'] as const;
@@ -56,12 +115,15 @@ export default function DesktopPage() {
   const isActive = currentPage === 'desktop';
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const userPickedAgentRef = useRef(false);
+  const userPickedNarrationRef = useRef(false);
+  const narrationReqSeqRef = useRef(0);
   const [frameState, setFrameState] = useState<FrameState>('loading');
   // 重新挂载 iframe 的钥匙：装载失败时人点「重新载入」，换掉 key 强制它重来一次。
   const [reloadKey, setReloadKey] = useState(0);
   const [resolution, setResolution] = useState<string>(RESOLUTIONS[0]);
   const [fps, setFps] = useState<string>(FPS_OPTIONS[0]);
-  const [narratorOn, setNarratorOn] = useState<boolean>(true);
+  const [narrationMode, setNarrationMode] = useState<DesktopNarrationMode>('broadcast');
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [controlMode, setControlMode] = useState<ControlMode>('observe');
   const [soundUnlocked, setSoundUnlocked] = useState<boolean>(false);
   const [activeApp, setActiveApp] = useState<VirtualAppKey>('all');
@@ -69,7 +131,7 @@ export default function DesktopPage() {
   const configRef = useRef({
     resolution: RESOLUTIONS[0] as string,
     fps: FPS_OPTIONS[0] as string,
-    narratorOn: true,
+    narrationMode: 'broadcast' as DesktopNarrationMode,
     controlMode: 'observe' as ControlMode,
   });
 
@@ -113,7 +175,7 @@ export default function DesktopPage() {
     }
   }, [defaultPriorityAgent, selectedAgent, frameState, postToStage]);
 
-  // 双向同步：接收画布内会话变更与全部顶部工具条状态（mode / narrator / soundUnlocked / app / agent）。
+  // 双向同步：接收画布内会话变更与全部顶部工具条状态（mode / narrationMode / narrator / soundUnlocked / app / agent）。
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
       const data = e.data;
@@ -131,9 +193,26 @@ export default function DesktopPage() {
           configRef.current.controlMode = data.mode;
           setControlMode(data.mode);
         }
-        if (typeof data.narrator === 'boolean') {
-          configRef.current.narratorOn = data.narrator;
-          setNarratorOn(data.narrator);
+        const incomingMode =
+          parseNarrationMode(data.narrationMode) ??
+          (typeof data.narrator === 'boolean' ? (data.narrator ? 'broadcast' : 'mute_audio') : null);
+        if (incomingMode && incomingMode !== configRef.current.narrationMode) {
+          userPickedNarrationRef.current = true;
+          configRef.current.narrationMode = incomingMode;
+          setNarrationMode(incomingMode);
+          const reqSeq = ++narrationReqSeqRef.current;
+          setDesktopNarrationMode(incomingMode)
+            .then((res) => {
+              if (reqSeq !== narrationReqSeqRef.current) return;
+              const saved = parseNarrationMode(res?.narration_mode);
+              if (saved) {
+                configRef.current.narrationMode = saved;
+                setNarrationMode(saved);
+              }
+            })
+            .catch(() => {
+              // 保留前端态，由后续交互或刷新再同步
+            });
         }
         if (typeof data.soundUnlocked === 'boolean') {
           setSoundUnlocked(data.soundUnlocked);
@@ -157,6 +236,32 @@ export default function DesktopPage() {
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, [setDesktopSessionId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    getDesktopNarrationMode()
+      .then((res) => {
+        if (cancelled || userPickedNarrationRef.current) return;
+        const next = parseNarrationMode(res?.narration_mode);
+        if (!next) return;
+        configRef.current.narrationMode = next;
+        setNarrationMode(next);
+        postToStage({
+          type: 'frago:desktop-config',
+          resolution: configRef.current.resolution,
+          fps: configRef.current.fps,
+          narrationMode: next,
+          narrator: next === 'broadcast',
+          mode: configRef.current.controlMode,
+        });
+      })
+      .catch(() => {
+        // 挂载期瞬时错误保持默认 broadcast，不阻塞舞台
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [postToStage]);
 
   useEffect(() => {
     if (explicitSessionId || sessionId) return;
@@ -234,7 +339,8 @@ export default function DesktopPage() {
       type: 'frago:desktop-config',
       resolution: next,
       fps: configRef.current.fps,
-      narrator: configRef.current.narratorOn,
+      narrationMode: configRef.current.narrationMode,
+      narrator: configRef.current.narrationMode === 'broadcast',
       mode: configRef.current.controlMode,
     });
   };
@@ -246,22 +352,45 @@ export default function DesktopPage() {
       type: 'frago:desktop-config',
       resolution: configRef.current.resolution,
       fps: next,
-      narrator: configRef.current.narratorOn,
+      narrationMode: configRef.current.narrationMode,
+      narrator: configRef.current.narrationMode === 'broadcast',
       mode: configRef.current.controlMode,
     });
   };
 
-  const toggleNarrator = () => {
-    const next = !configRef.current.narratorOn;
-    configRef.current.narratorOn = next;
-    setNarratorOn(next);
+  const selectNarrationMode = (next: DesktopNarrationMode) => {
+    userPickedNarrationRef.current = true;
+    configRef.current.narrationMode = next;
+    setNarrationMode(next);
     postToStage({
       type: 'frago:desktop-config',
       resolution: configRef.current.resolution,
       fps: configRef.current.fps,
-      narrator: next,
+      narrationMode: next,
+      narrator: next === 'broadcast',
       mode: configRef.current.controlMode,
     });
+    const reqSeq = ++narrationReqSeqRef.current;
+    setDesktopNarrationMode(next)
+      .then((res) => {
+        if (reqSeq !== narrationReqSeqRef.current) return;
+        const saved = parseNarrationMode(res?.narration_mode);
+        if (saved && saved !== configRef.current.narrationMode) {
+          configRef.current.narrationMode = saved;
+          setNarrationMode(saved);
+          postToStage({
+            type: 'frago:desktop-config',
+            resolution: configRef.current.resolution,
+            fps: configRef.current.fps,
+            narrationMode: saved,
+            narrator: saved === 'broadcast',
+            mode: configRef.current.controlMode,
+          });
+        }
+      })
+      .catch(() => {
+        // 保持当前选中态，不强行回弹
+      });
   };
 
   const updateControlMode = (next: ControlMode) => {
@@ -271,7 +400,8 @@ export default function DesktopPage() {
       type: 'frago:desktop-config',
       resolution: configRef.current.resolution,
       fps: configRef.current.fps,
-      narrator: configRef.current.narratorOn,
+      narrationMode: configRef.current.narrationMode,
+      narrator: configRef.current.narrationMode === 'broadcast',
       mode: next,
     });
   };
@@ -294,6 +424,8 @@ export default function DesktopPage() {
   };
 
   const selectedAgentObj = orderedAgents.find((a) => a.agent_type === selectedAgent);
+
+  const narrationMeta = NARRATION_MODE_META[narrationMode];
 
   // 状态栏文案：服务没连上时先说服务，再说桌面本身。
   const status = !isConnected
@@ -363,20 +495,67 @@ export default function DesktopPage() {
               </option>
             ))}
           </select>
+          <div
+            className="mode-seg-group"
+            role="radiogroup"
+            aria-label="虚拟桌面播报模式"
+            data-testid="desktop-narration-mode"
+          >
+            <button
+              type="button"
+              className={`mode-seg-pill ${narrationMode === 'broadcast' ? 'is-active' : ''}`}
+              role="radio"
+              aria-checked={narrationMode === 'broadcast'}
+              data-mode="broadcast"
+              onClick={() => selectNarrationMode('broadcast')}
+              title={NARRATION_MODE_META.broadcast.titleHint}
+            >
+              <Volume2 size={12} />
+              <span>播报中</span>
+            </button>
+            <button
+              type="button"
+              className={`mode-seg-pill ${narrationMode === 'mute_audio' ? 'is-active' : ''}`}
+              role="radio"
+              aria-checked={narrationMode === 'mute_audio'}
+              data-mode="mute_audio"
+              onClick={() => selectNarrationMode('mute_audio')}
+              title={NARRATION_MODE_META.mute_audio.titleHint}
+            >
+              <VolumeX size={12} />
+              <span>仅闭声</span>
+            </button>
+            <button
+              type="button"
+              className={`mode-seg-pill ${narrationMode === 'silent' ? 'is-active' : ''}`}
+              role="radio"
+              aria-checked={narrationMode === 'silent'}
+              data-mode="silent"
+              onClick={() => selectNarrationMode('silent')}
+              title={NARRATION_MODE_META.silent.titleHint}
+            >
+              <Moon size={12} />
+              <span>完全静默</span>
+            </button>
+          </div>
+          <div
+            className="cost-meter-pill"
+            data-mode={narrationMode}
+            data-testid="desktop-cost-meter"
+            role="status"
+          >
+            <span className="pulse-dot" />
+            <span>{narrationMeta.costLabel}</span>
+          </div>
           <button
             type="button"
-            className={`dt-pill ${narratorOn ? 'ok' : ''} inline-flex h-[24px] cursor-pointer items-center gap-1.5 rounded-full border px-[9px] text-[12px] transition-colors ${
-              narratorOn
-                ? 'border-accent-primary-border bg-accent-primary-10 text-accent-primary'
-                : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover'
-            }`}
-            onClick={toggleNarrator}
-            aria-pressed={narratorOn}
-            title={t('desktop.narratorHint', { defaultValue: 'Toggle SpeechSummarizerDaemon narrator' })}
-            data-testid="desktop-narrator-toggle"
+            className={`dt-compact-btn ${drawerOpen ? 'dt-compact-btn--on' : ''}`}
+            aria-expanded={drawerOpen}
+            data-testid="desktop-drawer-toggle"
+            onClick={() => setDrawerOpen((prev) => !prev)}
           >
-            {narratorOn ? <Volume2 size={12} /> : <VolumeX size={12} />}
-            <span>{narratorOn ? 'Voice: Xiaoxiao' : 'Voice: Muted'}</span>
+            <SlidersHorizontal size={12} />
+            <span>桌面设置</span>
           </button>
           <div className="ui-seg-group" role="group" aria-label={t('desktop.controlMode', { defaultValue: 'Control mode' })}>
             <button
@@ -496,82 +675,216 @@ export default function DesktopPage() {
         </div>
       </div>
 
-      <div className="dt-stage">
-        {/* iframe 一直在 DOM 里（切走不卸载是这一页的既有约定），但没就绪时
-            藏起来，让下面的占位容器说话。 */}
-        <iframe
-          key={reloadKey}
-          ref={iframeRef}
-          className="desktop-page-frame dt-frame"
-          style={{ visibility: showCanvas ? 'visible' : 'hidden' }}
-          src={src}
-          title={t('sidebar.nav.desktop')}
-          allow="microphone; autoplay"
-          onLoad={() => {
-            setFrameState('ready');
-            postToStage({
-              type: 'frago:desktop-visibility',
-              visible: usePageStore.getState().currentPage === 'desktop',
-            });
-            postToStage({
-              type: 'frago:desktop-config',
-              resolution,
-              fps,
-              narrator: narratorOn,
-              mode: controlMode,
-            });
-            postToStage({
-              type: 'frago:desktop-app',
-              app: activeApp,
-            });
-            if (selectedAgent) {
+      <div className="aos-workspace-split">
+        <div className="dt-stage">
+          {/* iframe 一直在 DOM 里（切走不卸载是这一页的既有约定），但没就绪时
+              藏起来，让下面的占位容器说话。 */}
+          <iframe
+            key={reloadKey}
+            ref={iframeRef}
+            className="desktop-page-frame dt-frame"
+            style={{ visibility: showCanvas ? 'visible' : 'hidden' }}
+            src={src}
+            title={t('sidebar.nav.desktop')}
+            allow="microphone; autoplay"
+            onLoad={() => {
+              setFrameState('ready');
               postToStage({
-                type: 'frago:desktop-agent',
-                agent: selectedAgent,
+                type: 'frago:desktop-visibility',
+                visible: usePageStore.getState().currentPage === 'desktop',
               });
-            }
-            if (soundUnlocked) {
               postToStage({
-                type: 'frago:desktop-unlock-audio',
-                unlocked: true,
+                type: 'frago:desktop-config',
+                resolution: configRef.current.resolution,
+                fps: configRef.current.fps,
+                narrationMode: configRef.current.narrationMode,
+                narrator: configRef.current.narrationMode === 'broadcast',
+                mode: configRef.current.controlMode,
               });
-            }
-          }}
-          onError={() => setFrameState('error')}
-        />
+              postToStage({
+                type: 'frago:desktop-app',
+                app: activeApp,
+              });
+              if (selectedAgent) {
+                postToStage({
+                  type: 'frago:desktop-agent',
+                  agent: selectedAgent,
+                });
+              }
+              if (soundUnlocked) {
+                postToStage({
+                  type: 'frago:desktop-unlock-audio',
+                  unlocked: true,
+                });
+              }
+            }}
+            onError={() => setFrameState('error')}
+          />
 
-        {!showCanvas && (
-          <div className="dt-placeholder">
-            <EmptyState
-              Icon={Monitor}
-              title={
-                !isConnected
-                  ? t('desktop.offlineTitle', 'Desktop is not connected')
-                  : frameState === 'error'
-                    ? t('desktop.errorTitle', 'The desktop did not load')
-                    : t('desktop.loadingTitle', 'Starting the desktop…')
-              }
-              description={
-                !isConnected
-                  ? t(
-                      'desktop.offlineDesc',
-                      'Waiting for the local frago service. It will come back on its own once the service is running.'
-                    )
-                  : frameState === 'error'
-                    ? t('desktop.errorDesc', 'Try reloading; if it keeps failing, check that the local service is running.')
-                    : t('desktop.loadingDesc', 'The canvas appears here as soon as it is ready.')
-              }
-              action={
-                frameState === 'error' || !isConnected ? (
-                  <button type="button" className="page-header-btn" onClick={reload}>
-                    <RefreshCw size={14} strokeWidth={1.75} />
-                    {t('desktop.reload', 'Reload desktop')}
-                  </button>
-                ) : undefined
-              }
-            />
+          {!showCanvas && (
+            <div className="dt-placeholder">
+              <EmptyState
+                Icon={Monitor}
+                title={
+                  !isConnected
+                    ? t('desktop.offlineTitle', 'Desktop is not connected')
+                    : frameState === 'error'
+                      ? t('desktop.errorTitle', 'The desktop did not load')
+                      : t('desktop.loadingTitle', 'Starting the desktop…')
+                }
+                description={
+                  !isConnected
+                    ? t(
+                        'desktop.offlineDesc',
+                        'Waiting for the local frago service. It will come back on its own once the service is running.'
+                      )
+                    : frameState === 'error'
+                      ? t('desktop.errorDesc', 'Try reloading; if it keeps failing, check that the local service is running.')
+                      : t('desktop.loadingDesc', 'The canvas appears here as soon as it is ready.')
+                }
+                action={
+                  frameState === 'error' || !isConnected ? (
+                    <button type="button" className="page-header-btn" onClick={reload}>
+                      <RefreshCw size={14} strokeWidth={1.75} />
+                      {t('desktop.reload', 'Reload desktop')}
+                    </button>
+                  ) : undefined
+                }
+              />
+            </div>
+          )}
+        </div>
+
+        <aside
+          className={`aos-settings-drawer ${drawerOpen ? '' : 'is-closed'}`}
+          data-testid="desktop-settings-drawer"
+          aria-label="桌面设置面板"
+        >
+          <div className="aos-drawer-head">
+            <span className="aos-drawer-title">桌面旁白与消耗设置</span>
+            <button
+              type="button"
+              className="aos-drawer-close"
+              title="收起设置面板"
+              aria-label="收起设置面板"
+              onClick={() => setDrawerOpen(false)}
+            >
+              <X size={14} />
+            </button>
           </div>
-        )}
+          <div className="aos-drawer-body">
+            <div>
+              <div className="aos-sec-head">
+                <span className="aos-sec-title">主持人播报模式</span>
+                <span className="aos-sec-sub">与顶部控制栏实时同步</span>
+              </div>
+              <div className="mode-radio-list" role="radiogroup" aria-label="主持人播报模式详细选择">
+                <button
+                  type="button"
+                  className={`mode-radio-card ${narrationMode === 'broadcast' ? 'is-selected' : ''}`}
+                  role="radio"
+                  aria-checked={narrationMode === 'broadcast'}
+                  data-mode="broadcast"
+                  data-testid="drawer-mode-broadcast"
+                  onClick={() => selectNarrationMode('broadcast')}
+                >
+                  <span className="radio-dot" />
+                  <div className="mrc-body">
+                    <div className="mrc-top">
+                      <span className="mrc-title">
+                        <Volume2 size={12} />
+                        播报中（声音+旁白）
+                      </span>
+                      <span className="mrc-badge mrc-badge--green">正常消耗</span>
+                    </div>
+                    <div className="mrc-desc">实时生成操作旁白、滚动字幕并播放语音，适合演示录屏与语音陪伴。</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className={`mode-radio-card ${narrationMode === 'mute_audio' ? 'is-selected' : ''}`}
+                  role="radio"
+                  aria-checked={narrationMode === 'mute_audio'}
+                  data-mode="mute_audio"
+                  data-testid="drawer-mode-mute_audio"
+                  onClick={() => selectNarrationMode('mute_audio')}
+                >
+                  <span className="radio-dot" />
+                  <div className="mrc-body">
+                    <div className="mrc-top">
+                      <span className="mrc-title">
+                        <VolumeX size={12} />
+                        仅闭声（看字幕，不发声）
+                      </span>
+                      <span className="mrc-badge mrc-badge--amber">仍消耗旁白额度</span>
+                    </div>
+                    <div className="mrc-desc">只关闭扬声器，后台仍持续总结画面并显示实时字幕，适合开会或深夜看字幕。</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className={`mode-radio-card ${narrationMode === 'silent' ? 'is-selected' : ''}`}
+                  role="radio"
+                  aria-checked={narrationMode === 'silent'}
+                  data-mode="silent"
+                  data-testid="drawer-mode-silent"
+                  onClick={() => selectNarrationMode('silent')}
+                >
+                  <span className="radio-dot" />
+                  <div className="mrc-body">
+                    <div className="mrc-top">
+                      <span className="mrc-title">
+                        <Moon size={12} />
+                        完全静默（零消耗，暂停旁白）
+                      </span>
+                      <span className="mrc-badge mrc-badge--info">零 Token 消耗</span>
+                    </div>
+                    <div className="mrc-desc">彻底暂停后台旁白总结与语音合成，舞台安静执行任务，不产生任何模型费用。</div>
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <div className="aos-sec-head">
+                <span className="aos-sec-title">后台链路与能力状态</span>
+                <span className="aos-sec-sub">随模式即时切换</span>
+              </div>
+              <div className="matrix-card">
+                <div className="matrix-grid">
+                  <div className="matrix-cell">
+                    <span className="mc-label">大模型旁白</span>
+                    <span className={narrationMeta.matLlm.cls}>{narrationMeta.matLlm.text}</span>
+                  </div>
+                  <div className="matrix-cell">
+                    <span className="mc-label">语音合成 TTS</span>
+                    <span className={narrationMeta.matTts.cls}>{narrationMeta.matTts.text}</span>
+                  </div>
+                  <div className="matrix-cell">
+                    <span className="mc-label">画面字幕条</span>
+                    <span className={narrationMeta.matCap.cls}>{narrationMeta.matCap.text}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                className="btn-primary-full"
+                data-testid="drawer-restore-broadcast"
+                disabled={narrationMeta.restoreDisabled}
+                onClick={() => selectNarrationMode('broadcast')}
+              >
+                <Volume2 size={13} />
+                <span>{narrationMeta.restoreLabel}</span>
+              </button>
+              <div className="aos-drawer-footnote">
+                切换后立即同步至桌面舞台并持久化至服务端配置，刷新或重连后保持生效；不影响右下角导演对话与视频录制显式配音。
+              </div>
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   );

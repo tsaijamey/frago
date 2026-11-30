@@ -2908,6 +2908,18 @@ class DesktopVoiceSummarizeRequest(BaseModel):
     speak: bool = True
 
 
+class DesktopNarrationModeRequest(BaseModel):
+    """设置虚拟桌面（Agent OS）旁路播报三态模式（broadcast / mute_audio / silent）。"""
+
+    narration_mode: Literal["broadcast", "mute_audio", "silent"]
+
+
+class DesktopNarrationModeResponse(BaseModel):
+    """虚拟桌面（Agent OS）旁路播报三态模式响应。"""
+
+    narration_mode: Literal["broadcast", "mute_audio", "silent"]
+
+
 @router.post("/workbench/desktop-voice/transcribe")
 async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> dict[str, Any]:
     """接收花瓣监听器录制的音频，经 Groq Whisper 转写后自动投喂给 desktop-operator 员工。"""
@@ -3064,4 +3076,36 @@ async def summarize_desktop_operator_speech(request: DesktopVoiceSummarizeReques
         "voice": chosen_voice,
         "spoke_on_desktop": spoke_on_desktop,
     }
+
+
+@router.get(
+    "/workbench/desktop-voice/narration-mode",
+    response_model=DesktopNarrationModeResponse,
+)
+async def get_desktop_voice_narration_mode() -> DesktopNarrationModeResponse:
+    """读取服务端单一事实源中的虚拟桌面旁路播报模式。"""
+    from frago.init.config_manager import get_desktop_narration_mode
+
+    return DesktopNarrationModeResponse(narration_mode=get_desktop_narration_mode())
+
+
+@router.put(
+    "/workbench/desktop-voice/narration-mode",
+    response_model=DesktopNarrationModeResponse,
+)
+async def update_desktop_voice_narration_mode(
+    request: DesktopNarrationModeRequest,
+) -> DesktopNarrationModeResponse:
+    """更新并持久化虚拟桌面旁路播报模式，广播配置刷新并同步守护线程游标。"""
+    from frago.init.config_manager import set_desktop_narration_mode
+    from frago.server.state import StateManager
+
+    try:
+        updated = set_desktop_narration_mode(request.narration_mode)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+    with contextlib.suppress(Exception):
+        await StateManager.get_instance().refresh_config(broadcast=True)
+    return DesktopNarrationModeResponse(narration_mode=updated)
 

@@ -14,6 +14,11 @@
          画布内部尺寸写死，显示尺寸交给 CSS 百分比，改桌面分辨率不用重建。 -->
     <canvas id="wp-mesh" width="96" height="54"></canvas>
 
+    <div id="stage-narration-badge" class="stage-status-badge" data-testid="stage-narration-badge" data-mode="broadcast" hidden>
+      <span class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+      <span id="stage-narration-badge-text">播报中 · 旁白与语音正常</span>
+    </div>
+
     <div id="menubar">
       <div class="mb-left">
         <span id="apple-logo" aria-hidden="true"></span>
@@ -194,7 +199,16 @@
               referrerpolicy="no-referrer"></iframe>
     </div>
 
-    <div id="caption"></div>
+    <div id="caption" data-mode="broadcast" data-testid="stage-caption-dock">
+      <div id="stage-caption-mode-meta" class="aos-caption-meta" hidden>
+        <span id="stage-caption-tag" class="aos-caption-tag"></span>
+        <span id="stage-caption-hint" class="aos-caption-hint"></span>
+      </div>
+      <div id="stage-caption-silent-bar" class="caption-silent-bar" data-testid="stage-caption-silent-bar" hidden>
+        <div class="caption-silent-msg"><strong>完全静默模式</strong> · 旁白与语音已暂停，零 Token 消耗</div>
+        <button type="button" id="stage-restore-broadcast" class="restore-btn-inline" data-testid="stage-restore-broadcast">一键恢复播报</button>
+      </div>
+    </div>
 
     <!-- 右下角「透明区域输入框 + 小花朵」（#human-input）。
          始终位于虚拟桌面右下角（录制机位 ROLE==="camera" 除外）：

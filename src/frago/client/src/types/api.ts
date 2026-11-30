@@ -1724,4 +1724,11 @@ export interface DrainCallbackInboxResponse extends CallbackInboxResponse {
   delivered_job_ids?: string[];
 }
 
+export type DesktopNarrationMode = 'broadcast' | 'mute_audio' | 'silent';
+
+export interface DesktopNarrationModeResponse {
+  narration_mode: DesktopNarrationMode;
+}
+
+
 

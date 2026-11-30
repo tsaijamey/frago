@@ -471,7 +471,12 @@ def test_desktop_operator_employee_and_speech_summarizer(tmp_path, monkeypatch):
 
 def test_asr_profile_resolution_and_desktop_operator_tool_boundary(tmp_path, monkeypatch):
     """验证 ASR 鉴权从 Profile (profiles.json) 读取，且 desktop-operator 会话强制限定仅允许调用 frago desktop 工具。"""
-    from frago.init.profile_manager import APIProfile, ProfileStore, resolve_asr_profile, save_profiles
+    from frago.init.profile_manager import (
+        APIProfile,
+        ProfileStore,
+        resolve_asr_profile,
+        save_profiles,
+    )
     from frago.server.services import coreagent_runner
 
     profiles_file = tmp_path / "profiles.json"
@@ -574,7 +579,9 @@ def test_desktop_operator_single_employee_tag_without_duplicate_directive_tail(t
 def test_anti_premature_completion_speech_guard_and_spawn_incomplete_signal(tmp_path, monkeypatch):
     """验证语音文本大模型包含防过早断言完成（Anti-Premature-Completion）戒备规则，且 employee invoke --spawn 返回显式未完成信号。"""
     import json
+
     from click.testing import CliRunner
+
     from frago.cli import employee_commands as emp_cli
     from frago.server.services import workbench_new_session
 
@@ -661,7 +668,11 @@ def test_resolve_active_desktop_operator_session_restores_and_mounts_summarizer(
     tmp_path, monkeypatch
 ):
     """验证 resolve_active_desktop_operator_session 能找回 core_860f773c96193460 并自动挂载 SpeechSummarizerDaemon，且舞台重置后不会恢复已重置的旧会话。"""
-    from frago.employee import EmployeeOntologyService, ensure_builtin_desktop_operator_employee, get_post
+    from frago.employee import (
+        EmployeeOntologyService,
+        ensure_builtin_desktop_operator_employee,
+        get_post,
+    )
 
     emp_dir = tmp_path / "employees"
     monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(emp_dir))
@@ -819,8 +830,8 @@ def test_whisper_hallucination_filter_and_transcribe_route_guard(monkeypatch):
     """验证持续监听下 Whisper 经典静音/尾音幻觉（`Thank you.`、`...` 等）被拦截，且正常短指令不受影响。"""
     import asyncio
     import base64
-    import io
     import json
+
     from frago.server.routes.workbench import (
         DesktopVoiceTranscribeRequest,
         transcribe_desktop_voice,
@@ -1060,6 +1071,7 @@ def test_desktop_operator_agent_priority_and_fallback(monkeypatch):
 def test_dispatch_desktop_voice_command_multi_agent_and_non_core_session(tmp_path, monkeypatch):
     """验证在非 coreagent 内核下创建与恢复 desktop-operator 会话：不捏造 core_ 前缀，且 is_desktop_operator_session 支持多家族。"""
     from types import SimpleNamespace
+
     from frago.employee import get_post
     from frago.server.services import workbench_agents, workbench_new_session
     from frago.session.unified_record import UnifiedRecord
@@ -1175,6 +1187,325 @@ def test_dispatch_desktop_voice_command_multi_agent_and_non_core_session(tmp_pat
     )
     assert so.is_desktop_operator_session(opencode_sid) is True
     so.cleanup_all_speech_summarizers()
+
+
+def test_silent_mode_source_short_circuit_zero_calls_and_cursor_advance(tmp_path, monkeypatch):
+    """UT-02：silent 模式下 step_once() 与 _speak_on_desktop() 源头三零调用短路（0 LLM / 0 TTS / 0 ambient），且游标推进不累积待播报状态。"""
+    from frago.desktop import voice
+    from frago.init import config_manager
+    from frago.session.unified_record import UnifiedRecord
+
+    monkeypatch.setattr(config_manager, "CONFIG_PATH", tmp_path / "config.json")
+    so.cleanup_all_speech_summarizers()
+    config_manager.set_desktop_narration_mode("silent")
+    monkeypatch.setattr(so, "is_stage_recording", lambda port=None, timeout=1.5: False)
+
+    records = [
+        UnifiedRecord(
+            id="s1",
+            session_id="core_silent_test",
+            group_id=None,
+            seq=1,
+            ts=1000,
+            kind="user.say",
+            payload={"text": "帮我打开设置"},
+        ),
+        UnifiedRecord(
+            id="s2",
+            session_id="core_silent_test",
+            group_id=None,
+            seq=2,
+            ts=1001,
+            kind="tool.call",
+            payload={"name": "bash"},
+        ),
+        UnifiedRecord(
+            id="s3",
+            session_id="core_silent_test",
+            group_id=None,
+            seq=3,
+            ts=1002,
+            kind="agent.say",
+            payload={"text": "已经打开设置页面。"},
+        ),
+    ]
+    monkeypatch.setattr(
+        "frago.session.record_reader.read_records",
+        lambda sid, limit=100, tail=False, after=None: (
+            [] if tail else [r for r in records if after is None or r.seq >= after]
+        ),
+    )
+
+    llm_calls: list[str] = []
+    voice_calls: list[str] = []
+    synth_calls: list[str] = []
+    ambient_posts: list[dict] = []
+
+    monkeypatch.setattr(
+        so,
+        "summarize_operator_for_speech",
+        lambda *a, **kw: llm_calls.append("called") or "不应该被调用",
+    )
+    monkeypatch.setattr(
+        voice,
+        "resolve_emotional_voice",
+        lambda text: voice_calls.append(text) or "zh-CN-XiaoxiaoNeural",
+    )
+
+    async def _fake_synth(*a, **kw):
+        synth_calls.append("called")
+        return b""
+
+    monkeypatch.setattr(voice, "synthesize", _fake_synth)
+    monkeypatch.setattr(
+        "frago.desktop.registry.read_instance",
+        lambda _id: {"status": "running", "port": 8770},
+    )
+    monkeypatch.setattr(
+        "frago.desktop.aos.post",
+        lambda rec, steps, timeout=8.0: ambient_posts.extend(steps) or {"ok": True},
+    )
+
+    daemon = so.SpeechSummarizerDaemon("core_silent_test", cwd=str(tmp_path))
+    daemon.last_summarized_seq = 0
+    daemon.notify_human_asr("帮我打开设置")
+
+    out = daemon.step_once()
+    assert out == ""
+    assert llm_calls == []
+    assert voice_calls == []
+    assert synth_calls == []
+    assert ambient_posts == []
+    assert daemon.last_summarized_seq == 3
+    assert daemon.pending_human_asr == ""
+    assert daemon.last_warmed_asr == "帮我打开设置"
+
+    # 直接调用 _speak_on_desktop 也必须被 silent 守卫阻断
+    assert daemon._speak_on_desktop("不应发出", "zh-CN-XiaoxiaoNeural") is False
+    assert ambient_posts == []
+    so.cleanup_all_speech_summarizers()
+
+
+def test_mute_audio_and_silent_to_broadcast_anti_burst_cursor(tmp_path, monkeypatch):
+    """UT-03：mute_audio 仍正常生成旁白字幕；silent 切回 broadcast/mute_audio 时跳过静默窗积压 5 条记录，仅总结恢复后的第 6 条。"""
+    from frago.desktop import voice
+    from frago.init import config_manager
+    from frago.session.unified_record import UnifiedRecord
+
+    monkeypatch.setattr(config_manager, "CONFIG_PATH", tmp_path / "config.json")
+    so.cleanup_all_speech_summarizers()
+    monkeypatch.setattr(so, "is_stage_recording", lambda port=None, timeout=1.5: False)
+    monkeypatch.setattr(
+        "frago.desktop.registry.read_instance",
+        lambda _id: {"status": "running", "port": 8770},
+    )
+
+    stream: list[UnifiedRecord] = [
+        UnifiedRecord(
+            id="r1",
+            session_id="core_anti_burst",
+            group_id=None,
+            seq=1,
+            ts=1000,
+            kind="agent.say",
+            payload={"text": "第1步完成"},
+        ),
+    ]
+
+    def _read_records(sid, limit=100, tail=False, after=None):
+        if sid != "core_anti_burst":
+            return []
+        if tail:
+            return stream[-limit:]
+        if after is not None:
+            return [r for r in stream if r.seq >= after][:limit]
+        return stream[:limit]
+
+    monkeypatch.setattr("frago.session.record_reader.read_records", _read_records)
+
+    summarized_batches: list[int] = []
+    posted_steps: list[dict] = []
+
+    def _fake_summarize(sid, previous_summary="", **kw):
+        max_seq = max(r.seq for r in stream)
+        summarized_batches.append(max_seq)
+        return f"已同步到第 {max_seq} 条动作。"
+
+    monkeypatch.setattr(so, "summarize_operator_for_speech", _fake_summarize)
+    monkeypatch.setattr(voice, "resolve_emotional_voice", lambda _t: "zh-CN-XiaoxiaoNeural")
+    monkeypatch.setattr(
+        "frago.desktop.aos.post",
+        lambda rec, steps, timeout=8.0: posted_steps.extend(steps) or {"ok": True},
+    )
+
+    # 1. mute_audio 下仍正常生成 ambient 旁白（浏览器闭声由舞台 iframe 控制）
+    config_manager.set_desktop_narration_mode("mute_audio")
+    daemon = so.SpeechSummarizerDaemon("core_anti_burst", cwd=str(tmp_path))
+    daemon.last_summarized_seq = 0
+    assert daemon.step_once() == "已同步到第 1 条动作。"
+    assert summarized_batches == [1]
+    assert len(posted_steps) == 1
+    assert posted_steps[0]["channel"] == "ambient"
+
+    # 2. 切入 silent，静默窗口积累 5 条动作记录（seq=2..6）
+    config_manager.set_desktop_narration_mode("silent")
+    for s in range(2, 7):
+        stream.append(
+            UnifiedRecord(
+                id=f"r{s}",
+                session_id="core_anti_burst",
+                group_id=None,
+                seq=s,
+                ts=1000 + s,
+                kind="agent.say",
+                payload={"text": f"静默期动作 {s}"},
+            )
+        )
+    # 即使不经过 step_once，切换回 broadcast 也会同步推进游标跳过 seq 2..6
+    config_manager.set_desktop_narration_mode("broadcast")
+    assert daemon.last_summarized_seq == 6
+    assert daemon.step_once() == ""
+    assert summarized_batches == [1]
+
+    # 3. 恢复后新增第 6 条增量动作（seq=7），应正常总结并播报
+    stream.append(
+        UnifiedRecord(
+            id="r7",
+            session_id="core_anti_burst",
+            group_id=None,
+            seq=7,
+            ts=1007,
+            kind="agent.say",
+            payload={"text": "恢复后的增量动作"},
+        )
+    )
+    assert daemon.step_once() == "已同步到第 7 条动作。"
+    assert summarized_batches == [1, 7]
+    assert len(posted_steps) == 2
+
+    # 4. 兜底路径：即便绕过 set_desktop_narration_mode 直接改盘从 silent 切回 broadcast，step_once 仍丢弃静默窗积压
+    config_manager.set_desktop_narration_mode("silent")
+    stream.append(
+        UnifiedRecord(
+            id="r8",
+            session_id="core_anti_burst",
+            group_id=None,
+            seq=8,
+            ts=1008,
+            kind="agent.say",
+            payload={"text": "直接改盘路径的静默积压"},
+        )
+    )
+    cfg = config_manager.load_config()
+    cfg.desktop = cfg.desktop.model_copy(update={"narration_mode": "broadcast"})
+    config_manager.save_config(cfg)
+    assert daemon.step_once() == ""
+    assert daemon.last_summarized_seq == 8
+    assert summarized_batches == [1, 7]
+
+    # 5. silent 切回 mute_audio 同样推进游标跳过静默期积压，不补报
+    config_manager.set_desktop_narration_mode("silent")
+    stream.append(
+        UnifiedRecord(
+            id="r9",
+            session_id="core_anti_burst",
+            group_id=None,
+            seq=9,
+            ts=1009,
+            kind="agent.say",
+            payload={"text": "静默期切回 mute_audio 的积压"},
+        )
+    )
+    config_manager.set_desktop_narration_mode("mute_audio")
+    assert daemon.last_summarized_seq == 9
+    assert daemon.step_once() == ""
+    assert summarized_batches == [1, 7]
+    so.cleanup_all_speech_summarizers()
+
+
+def test_dual_channel_isolation_recording_and_dispatch_under_silent_mode(tmp_path, monkeypatch):
+    """UT-04：silent 下显式 channel='narration' 与 /workbench/desktop-voice/dispatch 不受阻断；录制期 broadcast 仍抑制 ambient。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from frago.desktop import aos, broker, voice
+    from frago.init import config_manager
+    from frago.server.routes import workbench as workbench_routes
+    from frago.session.unified_record import UnifiedRecord
+
+    monkeypatch.setattr(config_manager, "CONFIG_PATH", tmp_path / "config.json")
+    so.cleanup_all_speech_summarizers()
+
+    # 1. 双通道隔离校验：SPEECH_CHANNELS 闭集保持 ("narration", "ambient")，narration 不受 silent 影响
+    assert aos.SPEECH_CHANNELS == ("narration", "ambient")
+    assert broker.SPEECH_CHANNELS == ("narration", "ambient")
+    config_manager.set_desktop_narration_mode("silent")
+
+    narration_posts: list[dict] = []
+    monkeypatch.setattr(aos, "post", lambda rec, steps, timeout=8.0: narration_posts.extend(steps) or {"ok": True})
+    aos.post({"port": 8770}, [{"op": "say", "text": "录制显式解说", "speak": True, "channel": "narration"}])
+    assert len(narration_posts) == 1
+    assert narration_posts[0]["channel"] == "narration"
+
+    # 2. 录制优先不变量：即便是 broadcast 模式，is_stage_recording() == True 仍抑制 ambient
+    config_manager.set_desktop_narration_mode("broadcast")
+    monkeypatch.setattr(so, "is_stage_recording", lambda port=None, timeout=1.5: True)
+    monkeypatch.setattr(
+        "frago.session.record_reader.read_records",
+        lambda sid, limit=100, tail=False, after=None: [
+            UnifiedRecord(
+                id="rec1",
+                session_id="core_rec_guard",
+                group_id=None,
+                seq=1,
+                ts=1000,
+                kind="agent.say",
+                payload={"text": "录制中输出"},
+            )
+        ]
+        if not tail and (after is None or after <= 1)
+        else [],
+    )
+    llm_rec_calls: list[str] = []
+    monkeypatch.setattr(so, "summarize_operator_for_speech", lambda *a, **kw: llm_rec_calls.append("x") or "不应触发")
+    monkeypatch.setattr(voice, "resolve_emotional_voice", lambda _t: "zh-CN-XiaoxiaoNeural")
+
+    daemon = so.SpeechSummarizerDaemon("core_rec_guard", cwd=str(tmp_path))
+    daemon.last_summarized_seq = 0
+    assert daemon.step_once() == ""
+    assert llm_rec_calls == []
+    assert daemon._speak_on_desktop("录制中不应发 ambient", "zh-CN-XiaoxiaoNeural") is False
+
+    # 3. silent 模式下 /workbench/desktop-voice/dispatch（右下角主动指令派发）保持 100% 正常可用
+    config_manager.set_desktop_narration_mode("silent")
+    dispatched: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        so,
+        "dispatch_desktop_voice_command",
+        lambda text, session_id=None, agent=None, cwd=None: (
+            dispatched.append((text, session_id))
+            or {
+                "session_id": session_id or "core_active_1",
+                "agent": agent or "claude",
+                "handle": "h1",
+                "text": text,
+                "dispatched": True,
+            }
+        ),
+    )
+
+    app = FastAPI()
+    app.include_router(workbench_routes.router, prefix="/api")
+    client = TestClient(app)
+    resp = client.post(
+        "/api/workbench/desktop-voice/dispatch",
+        json={"text": "静默模式下继续执行桌面任务", "session_id": "core_active_1"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["dispatched"] is True
+    assert dispatched == [("静默模式下继续执行桌面任务", "core_active_1")]
+    so.cleanup_all_speech_summarizers()
+
 
 
 

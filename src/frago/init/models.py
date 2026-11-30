@@ -203,6 +203,18 @@ class DaemonsConfig(BaseModel):
     items: list[DaemonItem] = Field(default_factory=list)
 
 
+NarrationMode = Literal["broadcast", "mute_audio", "silent"]
+DESKTOP_NARRATION_MODES: tuple[str, ...] = ("broadcast", "mute_audio", "silent")
+
+
+class DesktopConfig(BaseModel):
+    """虚拟桌面（Agent OS）设备级运行配置（~/.frago/config.json -> desktop）。"""
+
+    model_config = ConfigDict(extra="allow")
+
+    narration_mode: NarrationMode = "broadcast"
+
+
 class Config(BaseModel):
     """Frago configuration entity (persisted to ~/.frago/config.json)
 
@@ -289,6 +301,9 @@ class Config(BaseModel):
     # 维护；此处建模使 save_config round-trip 类型化保留该段。缺省 None = 段
     # 不存在，与"空声明"（enabled=false, items=[]）区分。
     daemons: DaemonsConfig | None = None
+
+    # 虚拟桌面（Agent OS）设备级运行配置（含三态播报模式 broadcast / mute_audio / silent）
+    desktop: DesktopConfig = Field(default_factory=DesktopConfig)
 
     # Metadata
     created_at: datetime = Field(default_factory=datetime.now)
