@@ -1208,6 +1208,158 @@ def test_completion_probe_done_turn_separates_error_empty_and_needs_input(app_di
     assert v_ok is not None and v_ok.done is True and v_ok.status == "ok" and v_ok.text == "完成答复"
 
 
+# ── UT-02 / UT-03 / UT-04：范围化 _NEEDS_INPUT 与启动/空闲空回探针 ────────
+def test_ut02_needs_input_accepts_real_blocking_prompts():
+    """UT-02：真实人工阻塞提示（信任菜单、密钥失效、未登录、401/403/429、配额耗尽）准确命中 needs_input。"""
+    assert agy_driver._NEEDS_INPUT.matches(TRUST_PANE) is True
+    for prompt_line in (
+        "Error: invalid api key provided",
+        "API error (attempt 1): UNAUTHENTICATED (code 401)",
+        "401 Unauthorized: check credentials",
+        "Please run /login to continue",
+        "Quota exceeded for current plan",
+        "not logged in — run login first",
+    ):
+        pane = f"{prompt_line}\n\n>\n\n? for shortcuts\n"
+        assert agy_driver._NEEDS_INPUT.matches(pane) is True, prompt_line
+
+
+def test_ut03_needs_input_blocks_upper_pane_prose_and_thought_false_positives():
+    """UT-03：历史正文、折叠思考块、Markdown 表格、工具框线内出现 unauthorized/please sign in/quota exceeded
+    等散文词，而底部控制区为就绪或忙碌态时，绝不误触发 _NEEDS_INPUT。
+    """
+    prose_above_ready = (
+        "○ Thought for 9s · Earlier the server returned unauthorized so user may please sign in later.\n"
+        "| Case | Message |\n"
+        "| --- | --- |\n"
+        "| 401 | quota exceeded when token expires |\n"
+        "│ API returned unauthorized during dry-run test │\n"
+        "\n"
+        "● The tool returned unauthorized during the check; everything else is ready.\n"
+        "\n"
+        ">\n\n"
+        "? for shortcuts                                                                 Gemini 4 Argon · high\n"
+    )
+    assert agy_driver._NEEDS_INPUT.matches(prose_above_ready) is False
+
+    # 忙碌生成态即使尾部出现上述词也不触发 needs_input
+    busy_with_prose = (
+        "The tool returned unauthorized on step 1.\n"
+        "⣻  Generating...\n"
+        "esc to cancel                                                                  Gemini 4 Argon · high\n"
+    )
+    assert agy_driver._NEEDS_INPUT.matches(busy_with_prose) is False
+
+
+def test_ut04_completion_probe_detects_startup_silent_exit_and_idle_unfinished_turn(
+    app_dir, monkeypatch
+):
+    """UT-04：agy 启动期无声退出（未认领或已认领但无转录且 shell 已死）与未完结转录退回空闲态。"""
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: None)
+
+    # 1) 尚未认领时前台已退回登录 shell -> 立即判定为启动空退 error（非阻塞弹窗）
+    class _DeadBeforeClaim:
+        session_id = "pre-handle-dead"
+        cwd = "/tmp/proj"
+        native_session_id = False
+
+        def capture_pane(self) -> str:
+            return SHELL_ECHO_PANE
+
+        def has_live_agent(self):
+            return False
+
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: None)
+    v_dead_pre = agy_driver._completion_probe(_DeadBeforeClaim())
+    assert v_dead_pre is not None and v_dead_pre.done is True and v_dead_pre.status == "error"
+
+    # 若退回前屏幕是信任菜单，仍准确归为 needs_input
+    class _DeadOnTrust:
+        session_id = "pre-handle-trust"
+        cwd = "/tmp/proj"
+        native_session_id = False
+
+        def capture_pane(self) -> str:
+            return TRUST_PANE
+
+        def has_live_agent(self):
+            return False
+
+    v_trust_pre = agy_driver._completion_probe(_DeadOnTrust())
+    assert v_trust_pre is not None and v_trust_pre.done is True and v_trust_pre.status == "needs_input"
+
+    # 2) 已认领会话，但无转录文件且进程已退出 -> error
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: CONVERSATION_ID)
+
+    class _DeadAfterClaim:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+
+        def capture_pane(self) -> str:
+            return SHELL_ECHO_PANE
+
+        def has_live_agent(self):
+            return False
+
+    v_dead_post = agy_driver._completion_probe(_DeadAfterClaim())
+    assert v_dead_post is not None and v_dead_post.done is True and v_dead_post.status == "error"
+
+    # 3) 转录停在 USER_INPUT/tool.result（done=False, pending_bg_tasks=False），底部已回到 READY_PANE ->
+    #    连续空闲 3 拍（带 _poll_interval_s 的真实会话模型）后收口为 error，而非永久空等
+    _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>do work</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]},
+        ],
+    )
+
+    class _IdleUnfinishedSession:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+        _poll_interval_s = 0.0
+
+        def __init__(self, pane: str) -> None:
+            self.pane = pane
+
+        def capture_pane(self) -> str:
+            return self.pane
+
+        def has_live_agent(self):
+            return True
+
+    idle_sess = _IdleUnfinishedSession(READY_PANE)
+    v1 = agy_driver._completion_probe(idle_sess)
+    v2 = agy_driver._completion_probe(idle_sess)
+    v3 = agy_driver._completion_probe(idle_sess)
+    assert v1 is not None and v1.done is False
+    assert v2 is not None and v2.done is False
+    assert v3 is not None and v3.done is True and v3.status == "error"
+    assert v3.marker == "0:idle-empty-exit"
+
+    # 4) 若 pending_bg_tasks=True（后台任务运行中），即使底部在 READY_PANE 也绝不误判失败
+    _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>bg</USER_REQUEST>"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {CONVERSATION_ID}/task-9\n",
+            },
+        ],
+    )
+    bg_sess = _IdleUnfinishedSession(READY_PANE)
+    for _ in range(4):
+        vb = agy_driver._completion_probe(bg_sess)
+        assert vb is not None and vb.done is False
+
+
+
 
 
 

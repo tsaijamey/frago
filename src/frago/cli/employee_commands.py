@@ -710,27 +710,43 @@ def _execute_employee_sync_turn(
         prompt,
         **turn_kwargs,
     )
-    mapped_status = "needs_input" if turn_status == "needs_input" else "ok"
-    err = (
-        None
-        if turn_status in ("ok", "needs_input")
-        else f"Employee turn ended with status '{turn_status}'"
-    )
-    return {
+    norm_status = str(turn_status or "error").strip().lower()
+    clean_ans = str(answer_text or "").strip()
+    if norm_status == "ok":
+        mapped_status = "ok"
+        err = None
+        notice: str | None = None
+    elif norm_status == "needs_input":
+        mapped_status = "needs_input"
+        err = None
+        notice = "【等待人工输入】子会话命中人工阻塞提示，需确认或介入处理后继续。"
+    else:
+        mapped_status = "error"
+        err = (
+            f"Employee turn ended with status '{norm_status}': {clean_ans}"
+            if clean_ans
+            else f"Employee turn ended with status '{norm_status}'"
+        )
+        notice = err
+    payload: dict[str, Any] = {
         "status": mapped_status,
         "session_id": real_sid,
         "cwd": session_cwd,
         "agent": record.agent_kernel,
-        "turn_status": turn_status,
-        "completion_state": "completed" if turn_status == "ok" else turn_status,
-        "is_completed": turn_status == "ok",
+        "turn_status": norm_status,
+        "completion_state": "completed" if mapped_status == "ok" else norm_status,
+        "is_completed": mapped_status == "ok",
         "text": answer_text,
         "answer_summary": (
-            answer_text
+            clean_ans
+            or err
             or f"DomainEmployeeRole(post:{record.member_post_id}) executed '{query_or_task}'"
         ),
         "error": err,
     }
+    if notice is not None:
+        payload["notice"] = notice
+    return payload
 
 
 def _dispatch_employee_async_turn(

@@ -434,3 +434,145 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
         assert ">=500k" in emp_line
 
 
+def test_ut07_employee_ledger_prunes_synthetic_empty_agy_shell_and_preserves_normal_sessions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-07：员工账本聚合自动跳过并清理历史遗留的合成 tmux://agy 空白外壳（如 296d9339 样本：
+    step_count <= 1、零助手回复、处于 awaiting_input），同时保留正常多步会话不被误伤。
+    """
+    import json
+
+    from frago.employee import EmployeeOntologyService, get_post
+    from frago.employee.ledger import (
+        load_ledger,
+        resolve_employee_recent_sessions,
+        sync_employee_ledger,
+    )
+    from frago.session import service as session_service_mod
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(tmp_path / "employees"))
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(tmp_path / "agy_app"))
+
+    store = SessionOntologyStore(
+        tmp_path / "sessions" / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    onto_svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: onto_svc)
+
+    emp_svc = EmployeeOntologyService()
+    emp_svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+
+    dirty_sid = "296d9339-231d-4349-8457-c7f4b94c0521"
+    normal_sid = "be7b91b2-bdf5-48c4-8681-262de3d3812c"
+
+    # 1) 造一个 296d9339 形态的合成 tmux://agy 空白外壳（step_count=1, 仅 user_message, 无助手回复）
+    dirty_dir = tmp_path / "sessions" / "agy" / dirty_sid
+    dirty_dir.mkdir(parents=True, exist_ok=True)
+    (dirty_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "id": dirty_sid,
+                "driver": "agy",
+                "agent_type": "agy",
+                "employee_id": "frago-developer",
+                "source_file": f"tmux://agy/{dirty_sid}",
+                "step_count": 1,
+                "status": "awaiting_input",
+                "started_at": "2026-11-28T14:19:56",
+                "last_activity": "2026-11-28T14:19:56",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (dirty_dir / "steps.jsonl").write_text(
+        json.dumps({"type": "user_message", "role": "user", "content": "排查问题"}) + "\n",
+        encoding="utf-8",
+    )
+    onto_svc.launch_agent_session(
+        session_id=dirty_sid,
+        agent_kernel="agy",
+        origin="schedule",
+        employee_id="frago-developer",
+    )
+    onto_svc.transition_state(dirty_sid, "awaiting_input", reason="needs_input")
+    emp_svc.register_session("frago-developer", dirty_sid)
+
+    # 2) 造一个正常多步会话（非空助手回复，step_count=2）
+    normal_dir = tmp_path / "sessions" / "claude" / normal_sid
+    normal_dir.mkdir(parents=True, exist_ok=True)
+    (normal_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "id": normal_sid,
+                "driver": "claude",
+                "agent_type": "claude",
+                "employee_id": "frago-developer",
+                "source_file": f"tmux://claude/{normal_sid}",
+                "step_count": 2,
+                "status": "awaiting_input",
+                "started_at": "2026-11-28T14:25:00",
+                "last_activity": "2026-11-28T14:26:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (normal_dir / "steps.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "user_message", "role": "user", "content": "正常任务"}),
+                json.dumps({"type": "assistant_message", "role": "assistant", "content": "请确认是否继续"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    onto_svc.launch_agent_session(
+        session_id=normal_sid,
+        agent_kernel="claude",
+        origin="schedule",
+        employee_id="frago-developer",
+    )
+    onto_svc.transition_state(normal_sid, "awaiting_input", reason="needs_input")
+    emp_svc.register_session("frago-developer", normal_sid)
+
+    # 验证 resolve_employee_recent_sessions 跳过脏外壳、保留正常会话
+    rec = get_post("frago-developer")
+    assert rec is not None
+    recent = resolve_employee_recent_sessions(rec, limit=10)
+    recent_ids = [item["session_id"] for item in recent]
+    assert dirty_sid not in recent_ids
+    assert normal_sid in recent_ids
+
+    # 验证 sync_employee_ledger 排除脏外壳、从 active_session_ids 淘汰并收敛其本体状态为 error，且保留正常会话
+    sync_employee_ledger("frago-developer", full_rescan=True)
+    post_after = get_post("frago-developer")
+    assert post_after is not None
+    assert dirty_sid not in post_after.active_session_ids
+    assert normal_sid in post_after.active_session_ids
+
+    ledger = load_ledger("frago-developer")
+    assert ledger is not None
+    matched_ids = [
+        str(m.get("session_id") or "")
+        for m in (ledger.claimed_resources.get("matched_sessions") or [])
+    ]
+    topic_keys = [str(t.get("topic_key") or "") for t in (ledger.active_topics or [])]
+    assert dirty_sid not in matched_ids
+    assert normal_sid in matched_ids
+    assert f"session:{dirty_sid}" not in topic_keys
+    assert f"session:{normal_sid}" in topic_keys
+
+    dirty_onto = onto_svc.get_session(dirty_sid)
+    assert dirty_onto is not None
+    assert dirty_onto.lifecycle_state == "error"
+    normal_onto = onto_svc.get_session(normal_sid)
+    assert normal_onto is not None
+    assert normal_onto.lifecycle_state == "awaiting_input"
+
+
+

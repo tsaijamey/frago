@@ -1433,23 +1433,6 @@ def _closeout_dispatch_target(
         if not _can_write_ontology(svc):
             return
 
-        if old_target and old_target.strip() and old_target.strip() != clean_sid:
-            old_rec = svc.get_session(old_target.strip())
-            if old_rec is not None and old_rec.lifecycle_state in ("running", "queued"):
-                svc.complete_turn_if_current(
-                    old_target.strip(),
-                    turn_seq=int(getattr(job, "turn_seq", 0) or old_rec.turn_seq or 1),
-                    target_state="completed",
-                )
-
-        default_origin = "worker" if job.kind == "worker" else "terminal"
-        svc.ensure_managed_session(
-            clean_sid,
-            agent_kernel_id=job.agent or "claude",
-            origin=default_origin,
-            initial_state="running",
-        )
-
         norm_status = str(turn_status or "ok").strip().lower()
         target_state: str
         waiting_reason: str | None = None
@@ -1470,6 +1453,25 @@ def _closeout_dispatch_target(
             waiting_reason = "end_turn"
         else:
             target_state = "completed"
+
+        if old_target and old_target.strip() and old_target.strip() != clean_sid:
+            old_rec = svc.get_session(old_target.strip())
+            if old_rec is not None and old_rec.lifecycle_state in ("running", "queued"):
+                old_target_state = "error" if target_state == "error" else "completed"
+                svc.complete_turn_if_current(
+                    old_target.strip(),
+                    turn_seq=int(getattr(job, "turn_seq", 0) or old_rec.turn_seq or 1),
+                    target_state=old_target_state,
+                    summary=summary if old_target_state == "error" else None,
+                )
+
+        default_origin = "worker" if job.kind == "worker" else "terminal"
+        svc.ensure_managed_session(
+            clean_sid,
+            agent_kernel_id=job.agent or "claude",
+            origin=default_origin,
+            initial_state="running",
+        )
 
         svc.complete_turn_if_current(
             clean_sid,
@@ -2415,6 +2417,98 @@ def dispatch_drive_send_async(
     return job
 
 
+_DRIVER_EMPTY_ERROR_PREFIXES: tuple[str, ...] = (
+    "agy 本轮结束但未产出有效文本输出",
+    "agy 启动期/早期无声退出",
+    "agy 在进入就绪前等待人工确认",
+    "agy 未产出任何有效文本回复",
+    "AGY system error (ERROR_MESSAGE)",
+)
+
+
+def _is_driver_empty_error_text(text: str) -> bool:
+    clean = str(text or "").strip()
+    if not clean:
+        return True
+    if any(clean.startswith(prefix) for prefix in _DRIVER_EMPTY_ERROR_PREFIXES):
+        return True
+    return clean.startswith("tmux session ") and "disappeared mid-turn" in clean
+
+
+def _has_substantive_turn_reply(
+    agent: str,
+    resolved_sid: str,
+    *,
+    baseline_seq: int | None,
+    answer_text: str,
+) -> bool:
+    clean_ans = str(answer_text or "").strip()
+    if clean_ans and not _is_driver_empty_error_text(clean_ans):
+        return True
+    clean_sid = str(resolved_sid or "").strip()
+    if not clean_sid:
+        return False
+    if str(agent or "").strip().lower() == "agy":
+        with contextlib.suppress(Exception):
+            from frago.session import agy_store
+
+            turn = agy_store.latest_turn(clean_sid)
+            if turn is not None and turn.done and str(turn.text or "").strip():
+                return True
+    with contextlib.suppress(Exception):
+        report = extract_task_interval_report(
+            clean_sid,
+            baseline_seq=baseline_seq,
+            offload=False,
+        )
+        if str(report.full_text or "").strip():
+            return True
+    return False
+
+
+def _is_unclaimed_agy_placeholder(
+    agent: str,
+    resolved_sid: str,
+    old_target: str,
+    *,
+    active_target: str = "",
+) -> bool:
+    if str(agent or "").strip().lower() != "agy":
+        return False
+    clean_sid = str(resolved_sid or "").strip()
+    if not clean_sid:
+        return True
+    placeholder_handles = {
+        h for h in (str(old_target or "").strip(), str(active_target or "").strip()) if h
+    }
+    if placeholder_handles and clean_sid not in placeholder_handles:
+        return False
+    if (frago_home() / "sessions" / "agy" / clean_sid).is_dir():
+        return False
+    with contextlib.suppress(Exception):
+        from frago.session import agy_store
+
+        if agy_store.get_binding(clean_sid):
+            return False
+        if agy_store.has_conversation(clean_sid):
+            return False
+    return True
+
+
+def _format_agy_empty_exit_error(*, retries_done: int, detail: str, turn_status: str) -> str:
+    suffix = f"：{detail}" if detail else ""
+    if retries_done > 0:
+        return (
+            f"agy 启动期/早期无声退出且未产出有效回复"
+            f"（已自动重试 {retries_done} 次仍失败，status={turn_status}）{suffix}。"
+            "请检查 agy 登录态、模型配置或重新派发。"
+        )
+    return (
+        f"agy 启动期/早期无声退出且未产出有效回复（status={turn_status}）{suffix}。"
+        "请检查 agy 登录态、模型配置或重新派发。"
+    )
+
+
 def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     """在后台 watcher 中执行同侪员工回合。"""
     import inspect
@@ -2425,22 +2519,93 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
 
     fn = emp_cli._run_agent_turn_for_employee
     sig = inspect.signature(fn)
-    kwargs: dict[str, Any] = {
-        "cwd": job.cwd,
-        "timeout_s": float(job.timeout or 0.0),
-    }
-    if "session_id" in sig.parameters:
-        kwargs["session_id"] = job.target_session_id
-    if "employee_id" in sig.parameters:
-        kwargs["employee_id"] = job.employee_id
-
     old_target = job.target_session_id
-    real_sid, turn_status, answer_text = fn(job.agent, job.prompt, **kwargs)
+    is_agy = str(job.agent or "").strip().lower() == "agy"
+    pre_baseline_seq = 0 if job.mode == "new" else current_next_seq(old_target)
+
+    active_target = old_target
+    real_sid: str | None = old_target
+    turn_status = "error"
+    answer_text = ""
+    retries_done = 0
+    last_exc: Exception | None = None
+    exc_detail = ""
+
+    for attempt in range(2):
+        if attempt > 0 and is_job_superseded(job)[0]:
+            break
+        kwargs: dict[str, Any] = {
+            "cwd": job.cwd,
+            "timeout_s": float(job.timeout or 0.0),
+        }
+        if "session_id" in sig.parameters:
+            kwargs["session_id"] = active_target
+        if "employee_id" in sig.parameters:
+            kwargs["employee_id"] = job.employee_id
+
+        last_exc = None
+        exc_detail = ""
+        try:
+            real_sid, turn_status, answer_text = fn(job.agent, job.prompt, **kwargs)
+        except Exception as exc:
+            if not is_agy or (attempt > 0 and retries_done == 0):
+                raise
+            last_exc = exc
+            exc_detail = str(exc).strip()
+            real_sid = active_target
+            turn_status = "error"
+            answer_text = ""
+
+        norm_attempt_status = str(turn_status or "error").strip().lower()
+        resolved_attempt_sid = (
+            (_resolve_bound_session_id(real_sid)[0] if real_sid else None)
+            or _resolve_bound_session_id(active_target)[0]
+            or _resolve_bound_session_id(old_target)[0]
+            or real_sid
+            or active_target
+        )
+        if norm_attempt_status == "ok":
+            turn_status = "ok"
+            break
+        if norm_attempt_status == "needs_input":
+            turn_status = "needs_input"
+            break
+
+        has_substantive = _has_substantive_turn_reply(
+            job.agent,
+            resolved_attempt_sid,
+            baseline_seq=pre_baseline_seq,
+            answer_text=answer_text,
+        )
+        if (
+            attempt == 0
+            and is_agy
+            and not has_substantive
+            and not is_job_superseded(job)[0]
+        ):
+            retries_done = 1
+            if job.mode != "resume":
+                active_target = str(uuid.uuid4())
+            logger.warning(
+                "agy employee startup/early empty exit on attempt 1; retrying once "
+                "(job=%s, old_target=%s, next_target=%s, status=%s)",
+                job.job_id,
+                old_target,
+                active_target,
+                norm_attempt_status,
+            )
+            continue
+        if last_exc is not None and retries_done == 0:
+            raise last_exc
+        turn_status = norm_attempt_status
+        break
+
     resolved_sid = (
         (_resolve_bound_session_id(real_sid)[0] if real_sid else None)
+        or _resolve_bound_session_id(active_target)[0]
         or _resolve_bound_session_id(old_target)[0]
         or real_sid
-        or old_target
+        or active_target
     )
     if resolved_sid and resolved_sid != old_target:
         job.target_session_id = resolved_sid
@@ -2450,47 +2615,83 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     elif resolved_sid:
         job.target_session_id = resolved_sid
 
-    with contextlib.suppress(Exception):
-        record_relation(
-            kind="dispatch",
-            child_session_id=job.target_session_id,
-            parent_session_id=job.caller_session_id,
-            agent_type=job.agent,
-            cwd=job.cwd,
-            prompt_head=job.task_summary,
-        )
+    norm_status = str(turn_status or "error").strip().lower()
+    ok = norm_status == "ok"
+    clean_ans = str(answer_text or "").strip()
+    unclaimed_agy = (not ok) and _is_unclaimed_agy_placeholder(
+        job.agent,
+        job.target_session_id,
+        old_target,
+        active_target=active_target,
+    )
 
-    if job.employee_id and job.target_session_id:
+    if not unclaimed_agy:
+        with contextlib.suppress(Exception):
+            record_relation(
+                kind="dispatch",
+                child_session_id=job.target_session_id,
+                parent_session_id=job.caller_session_id,
+                agent_type=job.agent,
+                cwd=job.cwd,
+                prompt_head=job.task_summary,
+            )
+
+    if job.employee_id:
         with contextlib.suppress(Exception):
             rec = get_post(job.employee_id)
             if rec is not None:
+                drop_ids = {old_target}
+                if unclaimed_agy and job.target_session_id:
+                    drop_ids.add(job.target_session_id)
                 cleaned_ids = [
-                    s for s in rec.active_session_ids if s and s != old_target
+                    s for s in rec.active_session_ids if s and s not in drop_ids
                 ]
-                if job.target_session_id not in cleaned_ids:
+                if (
+                    not unclaimed_agy
+                    and job.target_session_id
+                    and job.target_session_id not in cleaned_ids
+                ):
                     cleaned_ids.append(job.target_session_id)
                 if cleaned_ids != rec.active_session_ids:
                     rec.active_session_ids = cleaned_ids
                     save_post(rec)
 
-    ok = turn_status == "ok"
-    clean_ans = str(answer_text or "").strip()
     if ok:
         err = ""
+    elif (
+        is_agy
+        and norm_status != "needs_input"
+        and (retries_done > 0 or _is_driver_empty_error_text(clean_ans))
+        and not _has_substantive_turn_reply(
+            job.agent,
+            job.target_session_id,
+            baseline_seq=pre_baseline_seq,
+            answer_text=clean_ans,
+        )
+    ):
+        detail = exc_detail or (
+            clean_ans if clean_ans and not _is_driver_empty_error_text(clean_ans) else ""
+        )
+        err = _format_agy_empty_exit_error(
+            retries_done=retries_done,
+            detail=detail,
+            turn_status=norm_status,
+        )
+        clean_ans = ""
     else:
         err = (
-            f"Employee turn ended with status '{turn_status}': {clean_ans}"
+            f"Employee turn ended with status '{norm_status}': {clean_ans}"
             if clean_ans
-            else f"Employee turn ended with status '{turn_status}'"
+            else f"Employee turn ended with status '{norm_status}'"
         )
     _closeout_dispatch_target(
         job,
-        turn_status=turn_status,
+        turn_status=norm_status,
         answer_text=clean_ans,
         error_text=err,
         old_target=old_target,
     )
-    rc = 0 if ok else (2 if turn_status == "needs_input" else 1)
+    rc = 0 if ok else (2 if norm_status == "needs_input" else 1)
     return rc, clean_ans, err
 
 
@@ -2504,26 +2705,95 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     old_target = job.target_session_id
     fn = agent_cli._run_worker_turn_sync
     sig = inspect.signature(fn)
-    worker_kwargs: dict[str, Any] = {
-        "agent_type": job.agent,
-        "session_id": job.target_session_id,
-        "native_session_id": bool(job.resume),
-        "cwd": job.cwd,
-        "timeout": int(job.timeout or 0),
-        "model": job.model,
-        "env_list": job.env_list,
-    }
-    if "profile_id" in sig.parameters:
-        worker_kwargs["profile_id"] = job.profile_id
-    real_sid, turn_status, answer_text = fn(
-        job.prompt,
-        **worker_kwargs,
-    )
+    is_agy = str(job.agent or "").strip().lower() == "agy"
+    pre_baseline_seq = 0 if job.mode == "new" else current_next_seq(old_target)
+
+    active_target = old_target
+    real_sid: str | None = old_target
+    turn_status = "error"
+    answer_text = ""
+    retries_done = 0
+    last_exc: Exception | None = None
+    exc_detail = ""
+
+    for attempt in range(2):
+        if attempt > 0 and is_job_superseded(job)[0]:
+            break
+        worker_kwargs: dict[str, Any] = {
+            "agent_type": job.agent,
+            "session_id": active_target,
+            "native_session_id": bool(job.resume),
+            "cwd": job.cwd,
+            "timeout": int(job.timeout or 0),
+            "model": job.model,
+            "env_list": job.env_list,
+        }
+        if "profile_id" in sig.parameters:
+            worker_kwargs["profile_id"] = job.profile_id
+
+        last_exc = None
+        exc_detail = ""
+        try:
+            real_sid, turn_status, answer_text = fn(job.prompt, **worker_kwargs)
+        except Exception as exc:
+            if not is_agy or (attempt > 0 and retries_done == 0):
+                raise
+            last_exc = exc
+            exc_detail = str(exc).strip()
+            real_sid = active_target
+            turn_status = "error"
+            answer_text = ""
+
+        norm_attempt_status = str(turn_status or "error").strip().lower()
+        resolved_attempt_sid = (
+            (_resolve_bound_session_id(real_sid)[0] if real_sid else None)
+            or _resolve_bound_session_id(active_target)[0]
+            or _resolve_bound_session_id(old_target)[0]
+            or real_sid
+            or active_target
+        )
+        if norm_attempt_status == "ok":
+            turn_status = "ok"
+            break
+        if norm_attempt_status == "needs_input":
+            turn_status = "needs_input"
+            break
+
+        has_substantive = _has_substantive_turn_reply(
+            job.agent,
+            resolved_attempt_sid,
+            baseline_seq=pre_baseline_seq,
+            answer_text=answer_text,
+        )
+        if (
+            attempt == 0
+            and is_agy
+            and not has_substantive
+            and not is_job_superseded(job)[0]
+        ):
+            retries_done = 1
+            if job.mode != "resume":
+                active_target = str(uuid.uuid4())
+            logger.warning(
+                "agy worker startup/early empty exit on attempt 1; retrying once "
+                "(job=%s, old_target=%s, next_target=%s, status=%s)",
+                job.job_id,
+                old_target,
+                active_target,
+                norm_attempt_status,
+            )
+            continue
+        if last_exc is not None and retries_done == 0:
+            raise last_exc
+        turn_status = norm_attempt_status
+        break
+
     resolved_sid = (
         (_resolve_bound_session_id(real_sid)[0] if real_sid else None)
+        or _resolve_bound_session_id(active_target)[0]
         or _resolve_bound_session_id(old_target)[0]
         or real_sid
-        or old_target
+        or active_target
     )
     if resolved_sid and resolved_sid != old_target:
         job.target_session_id = resolved_sid
@@ -2533,34 +2803,63 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     elif resolved_sid:
         job.target_session_id = resolved_sid
 
-    with contextlib.suppress(Exception):
-        record_relation(
-            kind="dispatch",
-            child_session_id=job.target_session_id,
-            parent_session_id=job.caller_session_id,
-            agent_type=job.agent,
-            cwd=job.cwd,
-            prompt_head=job.task_summary,
-        )
-
-    ok = turn_status == "ok"
+    norm_status = str(turn_status or "error").strip().lower()
+    ok = norm_status == "ok"
     clean_ans = str(answer_text or "").strip()
+    unclaimed_agy = (not ok) and _is_unclaimed_agy_placeholder(
+        job.agent,
+        job.target_session_id,
+        old_target,
+        active_target=active_target,
+    )
+
+    if not unclaimed_agy:
+        with contextlib.suppress(Exception):
+            record_relation(
+                kind="dispatch",
+                child_session_id=job.target_session_id,
+                parent_session_id=job.caller_session_id,
+                agent_type=job.agent,
+                cwd=job.cwd,
+                prompt_head=job.task_summary,
+            )
+
     if ok:
         err = ""
+    elif (
+        is_agy
+        and norm_status != "needs_input"
+        and (retries_done > 0 or _is_driver_empty_error_text(clean_ans))
+        and not _has_substantive_turn_reply(
+            job.agent,
+            job.target_session_id,
+            baseline_seq=pre_baseline_seq,
+            answer_text=clean_ans,
+        )
+    ):
+        detail = exc_detail or (
+            clean_ans if clean_ans and not _is_driver_empty_error_text(clean_ans) else ""
+        )
+        err = _format_agy_empty_exit_error(
+            retries_done=retries_done,
+            detail=detail,
+            turn_status=norm_status,
+        )
+        clean_ans = ""
     else:
         err = (
-            f"Worker turn ended with status '{turn_status}': {clean_ans}"
+            f"Worker turn ended with status '{norm_status}': {clean_ans}"
             if clean_ans
-            else f"Worker turn ended with status '{turn_status}'"
+            else f"Worker turn ended with status '{norm_status}'"
         )
     _closeout_dispatch_target(
         job,
-        turn_status=turn_status,
+        turn_status=norm_status,
         answer_text=clean_ans,
         error_text=err,
         old_target=old_target,
     )
-    rc = 0 if ok else (2 if turn_status == "needs_input" else 1)
+    rc = 0 if ok else (2 if norm_status == "needs_input" else 1)
     return rc, clean_ans, err
 
 

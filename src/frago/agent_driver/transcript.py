@@ -91,6 +91,10 @@ def write_turn(
     from frago.session.storage import append_step, read_metadata, write_metadata
 
     at = _coerce_agent_type(agent_type)
+    if at is AgentType.AGY:
+        # agy 拥有独立原生转录（brain/<id>/.system_generated/logs/transcript.jsonl），
+        # 严禁在 ~/.frago/sessions/agy/ 写出合成 tmux:// 外壳目录。
+        return False
     adapter = get_adapter(at)
     if adapter is None:
         return False

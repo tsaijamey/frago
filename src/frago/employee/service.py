@@ -1073,8 +1073,31 @@ class EmployeeOntologyService:
                     )
                 real_sid = str(launch_info.get("session_id") or "").strip()
                 if real_sid:
-                    self.register_session(member_post_id, real_sid)
+                    turn_st = str(
+                        launch_info.get("turn_status") or launch_info.get("status") or ""
+                    ).strip().lower()
+                    if (
+                        record.agent_kernel == "agy"
+                        and turn_st in ("error", "timeout")
+                        and not self._has_claimed_session_artifact("agy", real_sid)
+                    ):
+                        self.unregister_session(member_post_id, real_sid)
+                    else:
+                        self.register_session(member_post_id, real_sid)
         return result
+
+    @staticmethod
+    def _has_claimed_session_artifact(agent_kernel: str, session_id: str) -> bool:
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            return False
+        if (frago_home() / "sessions" / agent_kernel / clean_sid).is_dir():
+            return True
+        if agent_kernel == "agy":
+            from frago.session import agy_store
+
+            return agy_store.has_conversation(clean_sid)
+        return False
 
     def register_session(
         self,

@@ -1120,6 +1120,22 @@ class TmuxAgentSession:
         # 静默返回空答案会让调用方以为一切正常，而实际上什么都没发生。
         if outcome == "ok" and verdict is not None and verdict.status != "ok":
             status = verdict.status
+        elif outcome == "ok" and verdict is None and not text.strip():
+            # 探针不可用或未认领而退回通用 done_signal 读屏退路时，若提取正文为空：
+            # 命中真实 needs_input 阻塞屏则降级为 needs_input；否则对原生转录驱动或带探针的
+            # 驱动严禁以 status="ok" 放行空答案，强制降级为 error 并附诊断说明。
+            pane_now = self._last_pane or raw_delta or ""
+            if not pane_now:
+                with contextlib.suppress(Exception):
+                    pane_now = self._capture_resilient()
+            if needs_input is not None and pane_now and needs_input.matches(pane_now):
+                status = "needs_input"
+            elif self.driver.has_native_transcript or probe is not None:
+                status = "error"
+                text = (
+                    f"{self.driver.agent_type} 未产出任何有效文本回复"
+                    "（可能启动异常、未认领会话或空答退回就绪屏）。"
+                )
         return TurnResult(
             text=text,
             raw_delta=raw_delta,

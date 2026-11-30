@@ -1920,6 +1920,393 @@ def test_wave_b1_abort_epoch_stop_supersedes_inflight_and_post_output_protection
     assert store.get(sid).abort_epoch == 2  # type: ignore[union-attr]
 
 
+# ── UT-01 / UT-02 / UT-04 / UT-05 / UT-06：agy 启动空退治理闭环 ────────
+def _setup_isolated_ontology(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from frago.session import service as session_service_mod
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    store = SessionOntologyStore(
+        tmp_path / "sessions" / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+    return svc
+
+
+def test_ut01_agy_normal_dispatch_claims_native_id_without_tmux_shell(
+    isolated_frago_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-01：agy 正常启动、认领原生 ID 并完成问答，active_session_ids 仅含原生 ID 且无 tmux://agy 目录。"""
+    from frago.agent_driver.tmux_session import TurnResult
+    from frago.agent_driver.transcript import persist_turn_result
+    from frago.session import agy_store
+
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(isolated_frago_env / "agy_app"))
+    svc = _setup_isolated_ontology(isolated_frago_env, monkeypatch)
+    emp_svc = EmployeeOntologyService()
+    emp_svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+
+    pre_handle = "11111111-1111-4111-8111-111111111111"
+    native_cid = "be7b91b2-bdf5-48c4-8681-262de3d3812c"
+    svc.start_turn(pre_handle, agent_kernel_id="agy", origin="schedule")
+    emp_svc.register_session("frago-developer", pre_handle)
+
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut01-normal",
+        kind="employee",
+        mode="invoke",
+        caller_session_id="caller-ut01",
+        caller_employee_id="personal-assistant",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=pre_handle,
+        target_name="frago-developer",
+        employee_id="frago-developer",
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="检查状态",
+        task_summary="检查状态",
+        status="running",
+        turn_seq=1,
+    )
+    job_path = async_dispatch.save_dispatch_job(job)
+
+    def fake_turn(
+        agent_kernel: str,
+        prompt: str,
+        *,
+        cwd: str,
+        timeout_s: float = 0.0,
+        session_id: str | None = None,
+        employee_id: str | None = None,
+    ) -> tuple[str, str, str]:
+        assert agent_kernel == "agy"
+        agy_store.put_binding(pre_handle, native_cid, cwd)
+        # 同时验证统一落盘出口不会写出 sessions/agy 合成目录
+        persist_turn_result(
+            session_id=native_cid,
+            agent_type="agy",
+            project_path=cwd,
+            user_prompt=prompt,
+            result=TurnResult(text="已完成全部检查。", raw_delta="", status="ok", duration_ms=50),
+            native_session_id=True,
+            source="schedule-employee",
+        )
+        return native_cid, "ok", "已完成全部检查。"
+
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", fake_turn)
+    callbacks: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        async_dispatch,
+        "_callback_sender_override",
+        lambda sid, body, _cwd: (callbacks.append((sid, body)) or True),
+    )
+
+    finished = async_dispatch.execute_dispatch_job(job_path)
+    assert finished is not None
+    assert finished.status == "completed"
+    assert finished.exit_code == 0
+    assert finished.target_session_id == native_cid
+    assert not (isolated_frago_env / "sessions" / "agy").exists()
+
+    post = get_post("frago-developer")
+    assert post is not None
+    assert native_cid in post.active_session_ids
+    assert pre_handle not in post.active_session_ids
+    assert len(callbacks) == 1 and 'status="completed"' in callbacks[0][1]
+
+
+def test_ut02_agy_real_needs_input_converges_without_retry(
+    isolated_frago_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-02：真实 needs_input（如信任目录/鉴权提示）收口为 awaiting_input(waiting_reason='needs_input') 且不触发重试。"""
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(isolated_frago_env / "agy_app"))
+    svc = _setup_isolated_ontology(isolated_frago_env, monkeypatch)
+    emp_svc = EmployeeOntologyService()
+    emp_svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+
+    sid = "22222222-2222-4222-8222-222222222222"
+    svc.start_turn(sid, agent_kernel_id="agy", origin="schedule")
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut02-needs-input",
+        kind="employee",
+        mode="invoke",
+        caller_session_id="caller-ut02",
+        caller_employee_id="personal-assistant",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=sid,
+        target_name="frago-developer",
+        employee_id="frago-developer",
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="执行",
+        task_summary="执行",
+        status="running",
+        turn_seq=1,
+    )
+    job_path = async_dispatch.save_dispatch_job(job)
+
+    calls = 0
+
+    def fake_needs_input(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        return sid, "needs_input", "Do you trust the contents of this project?"
+
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", fake_needs_input)
+    monkeypatch.setattr(async_dispatch, "_callback_sender_override", lambda *_a: True)
+
+    finished = async_dispatch.execute_dispatch_job(job_path)
+    assert calls == 1  # 严禁触发重试
+    assert finished is not None
+    assert finished.exit_code == 2
+    assert finished.status == "failed"
+    rec = svc.get_session(sid)
+    assert rec is not None
+    assert rec.lifecycle_state == "awaiting_input"
+    assert rec.waiting_reason == "needs_input"
+
+
+def test_ut04_agy_startup_empty_exit_retries_once_then_succeeds(
+    isolated_frago_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-04：agy 启动期空退（非 needs_input、零助手文本）触发恰好 1 次受控重试；第 2 次成功则正常完成。"""
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(isolated_frago_env / "agy_app"))
+    svc = _setup_isolated_ontology(isolated_frago_env, monkeypatch)
+    emp_svc = EmployeeOntologyService()
+    emp_svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+
+    # A) Employee dispatch 单次重试成功
+    pre_handle = "33333333-3333-4333-8333-333333333333"
+    svc.start_turn(pre_handle, agent_kernel_id="agy", origin="schedule")
+    emp_job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut04-emp-retry",
+        kind="employee",
+        mode="invoke",
+        caller_session_id="caller-ut04",
+        caller_employee_id="personal-assistant",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=pre_handle,
+        target_name="frago-developer",
+        employee_id="frago-developer",
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="梳理进度",
+        task_summary="梳理进度",
+        status="running",
+        turn_seq=1,
+    )
+    emp_job_path = async_dispatch.save_dispatch_job(emp_job)
+
+    attempt_sids: list[str] = []
+
+    def fake_emp_retry(*_a, session_id: str | None = None, **_kw):
+        attempt_sids.append(str(session_id))
+        if len(attempt_sids) == 1:
+            return str(session_id), "error", "agy 未产出任何有效文本回复（可能启动异常、未认领会话或空答退回就绪屏）。"
+        return "44444444-4444-4444-8444-444444444444", "ok", "重试后成功产出答复。"
+
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", fake_emp_retry)
+    monkeypatch.setattr(async_dispatch, "_callback_sender_override", lambda *_a: True)
+
+    finished_emp = async_dispatch.execute_dispatch_job(emp_job_path)
+    assert len(attempt_sids) == 2
+    assert attempt_sids[0] == pre_handle
+    assert attempt_sids[1] != pre_handle  # invoke 重试分配新临时句柄避免脏绑定串联
+    assert finished_emp is not None
+    assert finished_emp.status == "completed"
+    assert finished_emp.exit_code == 0
+    assert "重试后成功产出答复" in finished_emp.output
+
+    # B) Worker dispatch 启动空退异常亦恰好重试 1 次后成功
+    w_sid = "55555555-5555-4555-8555-555555555555"
+    svc.start_turn(w_sid, agent_kernel_id="agy", origin="worker")
+    w_job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut04-worker-retry",
+        kind="worker",
+        mode="new",
+        caller_session_id="caller-ut04-w",
+        caller_employee_id="frago-developer",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=w_sid,
+        target_name=w_sid,
+        employee_id=None,
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="执行检查",
+        task_summary="执行检查",
+        status="running",
+        turn_seq=1,
+    )
+    w_calls = 0
+
+    def fake_worker_retry(_prompt: str, **_kw):
+        nonlocal w_calls
+        w_calls += 1
+        if w_calls == 1:
+            raise RuntimeError("startup exited silently")
+        return w_sid, "ok", "worker retry ok"
+
+    monkeypatch.setattr(agent_cli, "_run_worker_turn_sync", fake_worker_retry)
+    rc_w, out_w, err_w = async_dispatch._execute_worker_job(w_job)
+    assert w_calls == 2
+    assert rc_w == 0 and out_w == "worker retry ok" and err_w == ""
+
+
+def test_ut05_ut06_agy_startup_empty_exit_exhausts_retry_retracts_handle_and_errors(
+    isolated_frago_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-05 / UT-06：受控重试 1 次后仍为空回时终止为 error，返回清晰中文失败回执（无 needs_input 误报），
+    且未认领原生编号的临时占位句柄必须从员工 active_session_ids 撤回、本体状态收敛为 error。
+    """
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(isolated_frago_env / "agy_app"))
+    svc = _setup_isolated_ontology(isolated_frago_env, monkeypatch)
+    emp_svc = EmployeeOntologyService()
+    emp_svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+
+    pre_handle = "66666666-6666-4666-8666-666666666666"
+    svc.start_turn(pre_handle, agent_kernel_id="agy", origin="schedule")
+    emp_svc.register_session("frago-developer", pre_handle)
+
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut05-exhausted",
+        kind="employee",
+        mode="invoke",
+        caller_session_id="caller-ut05",
+        caller_employee_id="personal-assistant",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=pre_handle,
+        target_name="frago-developer",
+        employee_id="frago-developer",
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="排查故障",
+        task_summary="排查故障",
+        status="running",
+        turn_seq=1,
+    )
+    job_path = async_dispatch.save_dispatch_job(job)
+
+    calls = 0
+
+    def fake_always_empty(*_a, session_id: str | None = None, **_kw):
+        nonlocal calls
+        calls += 1
+        return str(session_id), "error", ""
+
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", fake_always_empty)
+    callbacks: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        async_dispatch,
+        "_callback_sender_override",
+        lambda sid, body, _cwd: (callbacks.append((sid, body)) or True),
+    )
+
+    finished = async_dispatch.execute_dispatch_job(job_path)
+    assert calls == 2  # 最多重试 1 次（共 2 次调用）
+    assert finished is not None
+    assert finished.status == "failed"
+    assert finished.exit_code == 1
+    assert "无声退出" in finished.error
+    assert "needs_input" not in finished.error
+
+    # 临时占位句柄已从员工 active_session_ids 撤回，本体状态收敛为 error（绝不留 awaiting_input 空壳）
+    post = get_post("frago-developer")
+    assert post is not None
+    assert pre_handle not in post.active_session_ids
+    assert finished.target_session_id not in post.active_session_ids
+
+    rec = svc.get_session(pre_handle)
+    assert rec is not None
+    assert rec.lifecycle_state == "error"
+    assert rec.lifecycle_state != "awaiting_input"
+    assert len(callbacks) == 1
+    assert 'status="failed"' in callbacks[0][1]
+    assert "needs_input" not in callbacks[0][1]
+
+
+def test_ut06_agy_retry_hard_guards_block_retry_on_abort_and_substantive_error(
+    isolated_frago_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-06 / 重试硬约束：显式取消（abort_epoch 递增）与已有实质文本后半途失败均严禁触发自动重试。"""
+    monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(isolated_frago_env / "agy_app"))
+    svc = _setup_isolated_ontology(isolated_frago_env, monkeypatch)
+    emp_svc = EmployeeOntologyService()
+    emp_svc.hire("frago-developer", title="Frago 研发", agent_kernel="agy")
+
+    # 1) abort_epoch 递增后 -> 绝不重试
+    sid_abort = "77777777-7777-4777-8777-777777777777"
+    svc.start_turn(sid_abort, agent_kernel_id="agy", origin="schedule")
+    job_abort = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut06-abort",
+        kind="employee",
+        mode="invoke",
+        caller_session_id="caller-ut06",
+        caller_employee_id="personal-assistant",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=sid_abort,
+        target_name="frago-developer",
+        employee_id="frago-developer",
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="取消任务",
+        task_summary="取消任务",
+        status="running",
+        turn_seq=1,
+        abort_epoch=0,
+    )
+    abort_calls = 0
+
+    def fake_abort_midturn(*_a, session_id: str | None = None, **_kw):
+        nonlocal abort_calls
+        abort_calls += 1
+        svc.bump_abort_epoch(sid_abort)
+        return str(session_id), "error", ""
+
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", fake_abort_midturn)
+    rc_a, _out_a, _err_a = async_dispatch._execute_employee_job(job_abort)
+    assert abort_calls == 1 and rc_a == 1
+
+    # 2) 已有实质文本/非空错误诊断 -> 绝不重试
+    sid_sub = "88888888-8888-4888-8888-888888888888"
+    svc.start_turn(sid_sub, agent_kernel_id="agy", origin="schedule")
+    job_sub = async_dispatch.AsyncDispatchJob(
+        job_id="disp-ut06-substantive",
+        kind="employee",
+        mode="invoke",
+        caller_session_id="caller-ut06",
+        caller_employee_id="personal-assistant",
+        caller_cwd=str(isolated_frago_env),
+        target_session_id=sid_sub,
+        target_name="frago-developer",
+        employee_id="frago-developer",
+        agent="agy",
+        cwd=str(isolated_frago_env),
+        prompt="半途报错",
+        task_summary="半途报错",
+        status="running",
+        turn_seq=1,
+    )
+    sub_calls = 0
+
+    def fake_substantive_err(*_a, session_id: str | None = None, **_kw):
+        nonlocal sub_calls
+        sub_calls += 1
+        return str(session_id), "error", "step 12 failed: permission denied on /etc/shadow"
+
+    monkeypatch.setattr(emp_cli, "_run_agent_turn_for_employee", fake_substantive_err)
+    rc_s, _out_s, err_s = async_dispatch._execute_employee_job(job_sub)
+    assert sub_calls == 1 and rc_s == 1
+    assert "permission denied" in err_s
+
+
+
 
 
 
