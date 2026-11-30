@@ -772,6 +772,13 @@ async def _collect_workbench_session_rows_impl(
         keep_sids: set[str] | None = None
         if cutoff_ms is not None:
             seed_sids: set[str] = set(include_ids or ())
+            with contextlib.suppress(Exception):
+                seed_sids.update(workbench_pins.list_pins())
+            with contextlib.suppress(Exception):
+                today_snap = workbench_today.snapshot()
+                today_picked = today_snap.get("picked") if isinstance(today_snap, dict) else None
+                if isinstance(today_picked, list):
+                    seed_sids.update(s for s in today_picked if isinstance(s, str) and s)
             for (
                 card,
                 _name,

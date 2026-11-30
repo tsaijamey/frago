@@ -1125,3 +1125,61 @@ class TestWorkbenchPruningAndPerfEquivalence:
         assert eval_thread_ids, "evaluate_session_liveness_and_state should have been invoked"
         assert all(tid != main_loop_tid for tid in eval_thread_ids)
 
+    def test_window_hours_keeps_pinned_and_today_picked_old_sessions(
+        self, client, monkeypatch
+    ):
+        """24h 窗口裁剪时，超过 24 小时未活跃的置顶会话与今日捡回会话必须保留，不被过滤。"""
+        import time
+
+        from frago.server.services import workbench_pins, workbench_today
+
+        now_ms = int(time.time() * 1000)
+        old_ms = now_ms - 5 * 24 * 3600 * 1000
+
+        pinned_old = SessionCard(
+            session_id=CC_SID,
+            family="claude-code",
+            title="超过 24 小时的置顶会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms,
+            last_active_at=old_ms,
+            last_reply_at=old_ms,
+        )
+        picked_old = SessionCard(
+            session_id=OC_SID,
+            family="opencode",
+            title="超过 24 小时的今日捡回会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms - 1000,
+            last_active_at=old_ms - 1000,
+            last_reply_at=old_ms - 1000,
+        )
+        dropped_old = SessionCard(
+            session_id=CORE_SID,
+            family="coreagent",
+            title="超过 24 小时的普通旧会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms - 2000,
+            last_active_at=old_ms - 2000,
+            last_reply_at=old_ms - 2000,
+        )
+
+        monkeypatch.setattr(
+            record_reader,
+            "list_sessions",
+            lambda **_kw: [pinned_old, picked_old, dropped_old],
+        )
+        monkeypatch.setattr(workbench_pins, "list_pins", lambda: [CC_SID])
+        monkeypatch.setattr(
+            workbench_today,
+            "snapshot",
+            lambda: {"today": "2026-11-30", "picked": [OC_SID]},
+        )
+
+        resp = client.get("/api/workbench/sessions?window_hours=24")
+        assert resp.status_code == 200
+        ids = [row["session_id"] for row in resp.json()]
+        assert ids == [CC_SID, OC_SID]
+        assert resp.headers.get("X-Frago-Total-Sessions") == "3"
+
+

@@ -529,7 +529,12 @@ export async function fetchWorkbenchSessions(
   return payload.sessions;
 }
 
-/** 把最新窗口数据合并进已加载的全量历史，保持最新状态且不丢失已拉取的历史会话。 */
+/**
+ * 把最新窗口数据合并进已加载的全量历史，保持最新状态且不丢失已拉取的历史会话。
+ *
+ * 排序口径必须与服务端核心层（`record_reader.sort_key`）一致：按 `created_at` 倒序，
+ * 同刻按 `session_id` 倒序，避免全量加载后被定时轮询重排成按最后活动时间跳动。
+ */
 function mergeWindowIntoFull(
   prev: WorkbenchSession[],
   recent: WorkbenchSession[]
@@ -545,7 +550,11 @@ function mergeWindowIntoFull(
       merged.push(s);
     }
   }
-  merged.sort((a, b) => activityTs(b) - activityTs(a));
+  merged.sort((a, b) => {
+    if (b.created_at !== a.created_at) return b.created_at - a.created_at;
+    if (b.session_id === a.session_id) return 0;
+    return b.session_id > a.session_id ? 1 : -1;
+  });
   return merged;
 }
 
