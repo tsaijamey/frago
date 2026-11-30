@@ -14,17 +14,20 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import fcntl
 import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +54,7 @@ from frago.ontology import (
     compute_callback_wait_disposition,
     ontological_action,
 )
+from frago.session.hot_cache import register_hot_cache
 from frago.session.report_offload import (
     current_next_seq,
     extract_latest_substantive_assistant_output,
@@ -477,27 +481,55 @@ class AsyncDispatchJob:
         return cls(**filtered)
 
 
-def save_dispatch_job(job: AsyncDispatchJob) -> Path:
-    """持久化异步派发任务单（fsync 原子写盘）。"""
-    job.updated_at = _utc_now()
-    path = dispatch_store_dir() / f"{job.job_id}.json"
-    atomic_write_text(
-        path,
-        json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
-        save_lkg=False,
-    )
-    return path
+_DISPATCH_INDEX_MAX_BUCKETS = 16
+_DISPATCH_INDEX_LOCK = threading.RLock()
 
 
-def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
-    """读取异步派发任务单。"""
-    path = (
-        Path(job_id_or_path)
-        if isinstance(job_id_or_path, Path) or str(job_id_or_path).endswith(".json")
-        else dispatch_store_dir() / f"{job_id_or_path}.json"
-    )
-    if not path.is_file():
+@dataclasses.dataclass(slots=True)
+class _DispatchSnapshotEntry:
+    sig: tuple[int, int, int]  # (st_mtime_ns, st_size, st_ino)
+    job: AsyncDispatchJob
+
+
+@dataclasses.dataclass(slots=True)
+class _DispatchDirBucket:
+    initialized: bool = False
+    entries: dict[str, _DispatchSnapshotEntry] = dataclasses.field(default_factory=dict)
+
+
+_DISPATCH_INDEX_BUCKETS: OrderedDict[str, _DispatchDirBucket] = OrderedDict()
+_DISPATCH_CACHE_STATS: dict[str, int] = {
+    "hits": 0,
+    "misses": 0,
+    "reloads": 0,
+    "evictions": 0,
+    "write_throughs": 0,
+}
+
+
+def _clone_dispatch_job(job: AsyncDispatchJob) -> AsyncDispatchJob:
+    cloned = copy.copy(job)
+    cloned.env_list = list(job.env_list)
+    return cloned
+
+
+def _get_dispatch_bucket(root: Path, *, create: bool = True) -> _DispatchDirBucket | None:
+    key = os.path.abspath(root)
+    bucket = _DISPATCH_INDEX_BUCKETS.get(key)
+    if bucket is not None:
+        _DISPATCH_INDEX_BUCKETS.move_to_end(key)
+        return bucket
+    if not create:
         return None
+    while len(_DISPATCH_INDEX_BUCKETS) >= _DISPATCH_INDEX_MAX_BUCKETS:
+        _DISPATCH_INDEX_BUCKETS.popitem(last=False)
+        _DISPATCH_CACHE_STATS["evictions"] += 1
+    bucket = _DispatchDirBucket()
+    _DISPATCH_INDEX_BUCKETS[key] = bucket
+    return bucket
+
+
+def _read_dispatch_job_file(path: Path) -> AsyncDispatchJob | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -505,6 +537,161 @@ def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
     except Exception:
         return None
     return None
+
+
+def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
+    """进程内纯内存增量快照刷新：仅重读 ``(mtime_ns, size, ino)`` 变更的文件，零磁盘旁路。"""
+    if not root.is_dir():
+        with _DISPATCH_INDEX_LOCK:
+            _DISPATCH_INDEX_BUCKETS.pop(os.path.abspath(root), None)
+        return []
+
+    with _DISPATCH_INDEX_LOCK:
+        bucket = _get_dispatch_bucket(root, create=True)
+        assert bucket is not None
+        prev_entries = bucket.entries
+        new_entries: dict[str, _DispatchSnapshotEntry] = {}
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                    cached = prev_entries.get(name)
+                    if cached is not None and cached.sig == sig:
+                        new_entries[name] = cached
+                        _DISPATCH_CACHE_STATS["hits"] += 1
+                        continue
+                    job = _read_dispatch_job_file(Path(entry.path))
+                    if job is None:
+                        continue
+                    new_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job)
+                    if cached is not None:
+                        _DISPATCH_CACHE_STATS["reloads"] += 1
+                    else:
+                        _DISPATCH_CACHE_STATS["misses"] += 1
+        except OSError:
+            return []
+
+        bucket.entries = new_entries
+        bucket.initialized = True
+        return [new_entries[name].job for name in sorted(new_entries)]
+
+
+def clear_dispatch_cache() -> int:
+    """清空进程内派发任务快照缓存并返回被清理的条目总数。"""
+    with _DISPATCH_INDEX_LOCK:
+        cleared = sum(len(b.entries) for b in _DISPATCH_INDEX_BUCKETS.values())
+        _DISPATCH_INDEX_BUCKETS.clear()
+        return cleared
+
+
+def dispatch_cache_stats() -> dict[str, int]:
+    """返回派发任务内存快照缓存的只读统计信息。"""
+    with _DISPATCH_INDEX_LOCK:
+        entries = sum(len(b.entries) for b in _DISPATCH_INDEX_BUCKETS.values())
+        return {
+            "buckets": len(_DISPATCH_INDEX_BUCKETS),
+            "entries": entries,
+            "hits": _DISPATCH_CACHE_STATS["hits"],
+            "misses": _DISPATCH_CACHE_STATS["misses"],
+            "reloads": _DISPATCH_CACHE_STATS["reloads"],
+            "evictions": _DISPATCH_CACHE_STATS["evictions"],
+            "write_throughs": _DISPATCH_CACHE_STATS["write_throughs"],
+        }
+
+
+def _evict_stale_dispatch_buckets() -> int:
+    """清理目录已不存在的缓存桶（供 hot_cache 周期巡检调用）。"""
+    with _DISPATCH_INDEX_LOCK:
+        stale_keys = [k for k in _DISPATCH_INDEX_BUCKETS if not Path(k).is_dir()]
+        evicted = 0
+        for key in stale_keys:
+            bucket = _DISPATCH_INDEX_BUCKETS.pop(key, None)
+            if bucket is not None:
+                evicted += len(bucket.entries)
+        _DISPATCH_CACHE_STATS["evictions"] += evicted
+        return evicted
+
+
+def save_dispatch_job(job: AsyncDispatchJob) -> Path:
+    """持久化异步派发任务单（fsync 原子写盘并写通内存快照）。"""
+    job.updated_at = _utc_now()
+    path = dispatch_store_dir() / f"{job.job_id}.json"
+    atomic_write_text(
+        path,
+        json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        save_lkg=False,
+    )
+    try:
+        st = os.stat(path)
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISREG(st.st_mode):
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _get_dispatch_bucket(path.parent, create=True)
+            assert bucket is not None
+            bucket.entries[path.name] = _DispatchSnapshotEntry(
+                sig=sig,
+                job=_clone_dispatch_job(job),
+            )
+            _DISPATCH_CACHE_STATS["write_throughs"] += 1
+    return path
+
+
+def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
+    """读取异步派发任务单（命中内存快照且 ``(mtime_ns, size, ino)`` 一致时免读盘）。"""
+    path = (
+        Path(job_id_or_path)
+        if isinstance(job_id_or_path, Path) or str(job_id_or_path).endswith(".json")
+        else dispatch_store_dir() / f"{job_id_or_path}.json"
+    )
+    try:
+        st = os.stat(path)
+    except OSError:
+        if not path.name.startswith(".") and path.name.endswith(".json"):
+            with _DISPATCH_INDEX_LOCK:
+                bucket = _get_dispatch_bucket(path.parent, create=False)
+                if bucket is not None:
+                    bucket.entries.pop(path.name, None)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+
+    cacheable = not path.name.startswith(".") and path.name.endswith(".json")
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if cacheable:
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _get_dispatch_bucket(path.parent, create=False)
+            if bucket is not None:
+                cached = bucket.entries.get(path.name)
+                if cached is not None and cached.sig == sig:
+                    _DISPATCH_CACHE_STATS["hits"] += 1
+                    return _clone_dispatch_job(cached.job)
+
+    job = _read_dispatch_job_file(path)
+    if job is None:
+        return None
+    if cacheable:
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _get_dispatch_bucket(path.parent, create=True)
+            assert bucket is not None
+            existed = path.name in bucket.entries
+            bucket.entries[path.name] = _DispatchSnapshotEntry(sig=sig, job=job)
+            if existed:
+                _DISPATCH_CACHE_STATS["reloads"] += 1
+            else:
+                _DISPATCH_CACHE_STATS["misses"] += 1
+        return _clone_dispatch_job(job)
+    return job
 
 
 _RECORD_DELIVERY_OUTCOME_CONTRACT = build_record_callback_delivery_outcome_contract()
@@ -1186,12 +1373,10 @@ def reconcile_superseded_dispatch_jobs() -> list[str]:
     """幂等扫描并自愈存量 ``superseded + queued/delivering`` 派发单与已完结旧 ``agy`` 会话。"""
     reconciled: list[str] = []
     root = dispatch_store_dir()
-    for p in sorted(root.glob("*.json")):
-        if p.name.startswith("."):
+    for raw_job in _refresh_dispatch_bucket(root):
+        if raw_job.status != "superseded":
             continue
-        job = load_dispatch_job(p)
-        if job is None or job.status != "superseded":
-            continue
+        job = _clone_dispatch_job(raw_job)
         cur_delivery = getattr(job, "delivery_state", "queued") or "queued"
         if cur_delivery in ("queued", "delivering"):
             _mark_job_superseded(
@@ -1216,30 +1401,27 @@ def list_dispatch_jobs(
     """按条件检索异步派发任务单。"""
     root = dispatch_store_dir()
     jobs: list[AsyncDispatchJob] = []
-    for p in sorted(root.glob("*.json")):
-        if p.name.startswith("."):
-            continue
-        job = load_dispatch_job(p)
-        if job is None:
-            continue
+    for raw_job in _refresh_dispatch_bucket(root):
         if (
             _reconcile
-            and job.status == "superseded"
-            and (getattr(job, "delivery_state", "queued") or "queued") in ("queued", "delivering")
+            and raw_job.status == "superseded"
+            and (getattr(raw_job, "delivery_state", "queued") or "queued") in ("queued", "delivering")
         ):
             job = _mark_job_superseded(
-                job,
-                superseded_by=job.superseded_by,
-                reason=job.error or None,
+                _clone_dispatch_job(raw_job),
+                superseded_by=raw_job.superseded_by,
+                reason=raw_job.error or None,
                 close_stale_agy=True,
             )
+        else:
+            job = raw_job
         if caller_session_id and job.caller_session_id != caller_session_id:
             continue
         if target_session_id and job.target_session_id != target_session_id:
             continue
         if active_only and job.status not in ("pending", "running", "delivering"):
             continue
-        jobs.append(job)
+        jobs.append(_clone_dispatch_job(job) if job is raw_job else job)
     return jobs
 
 
@@ -1267,12 +1449,10 @@ def sync_claimed_target_session_id(
         return []
     updated_job_ids: list[str] = []
     root = dispatch_store_dir()
-    for p in sorted(root.glob("*.json")):
-        if p.name.startswith("."):
+    for raw_job in _refresh_dispatch_bucket(root):
+        if raw_job.target_session_id != old_sid:
             continue
-        job = load_dispatch_job(p)
-        if job is None or job.target_session_id != old_sid:
-            continue
+        job = _clone_dispatch_job(raw_job)
         job.target_session_id = new_sid
         if job.target_name == old_sid:
             job.target_name = new_sid
@@ -4016,6 +4196,13 @@ def reconcile_callback_ledger_and_orphans(
         summary["active_callers_pruned"] = len(initial_callers - rebuilt)
 
     return summary
+
+
+register_hot_cache(
+    "async_dispatch_jobs",
+    _evict_stale_dispatch_buckets,
+    dispatch_cache_stats,
+)
 
 
 def main(argv: list[str] | None = None) -> int:

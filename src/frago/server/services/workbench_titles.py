@@ -46,6 +46,14 @@ TITLE_INSTRUCTIONS = "session-title.md"
 
 #: 备份根下可能放会话的家族目录名。
 _FAMILY_DIRS = ("claude", "claude-misc", "opencode", "codex", "coreagent", "agy")
+_FAMILY_FOLDER_HINT = {
+    "claude-code": "claude",
+    "claude-misc": "claude-misc",
+    "opencode": "opencode",
+    "codex": "codex",
+    "coreagent": "coreagent",
+    "agy": "agy",
+}
 
 #: 名字最长多少字。清单标题本来就只露头一行，再长只是占盘。
 MAX_TITLE_LEN = 120
@@ -127,10 +135,27 @@ def title_file_for(session_id: str, family: str | None = None) -> Path:
     return _resolve_session_dir(session_id.strip(), family) / TITLE_FILENAME
 
 
-def _read_legacy_file() -> dict[str, str]:
-    """读旧版集中式 ``workbench_titles.json``（若存在）。"""
-    if not TITLES_FILE.exists():
+_LEGACY_FILE_CACHE: tuple[str, int, int, dict[str, str]] | None = None
+
+
+def _read_legacy_file_cached() -> dict[str, str]:
+    """读旧版集中式 ``workbench_titles.json``（按 mtime_ns + size 内存缓存只读）。"""
+    global _LEGACY_FILE_CACHE
+    path_key = str(TITLES_FILE)
+    try:
+        st = TITLES_FILE.stat()
+    except OSError:
+        if _LEGACY_FILE_CACHE is not None and _LEGACY_FILE_CACHE[0] == path_key:
+            _LEGACY_FILE_CACHE = None
         return {}
+    cached = _LEGACY_FILE_CACHE
+    if (
+        cached is not None
+        and cached[0] == path_key
+        and cached[1] == st.st_mtime_ns
+        and cached[2] == st.st_size
+    ):
+        return cached[3]
     try:
         data = json.loads(TITLES_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
@@ -138,8 +163,18 @@ def _read_legacy_file() -> dict[str, str]:
         return {}
     titles = data.get("titles") if isinstance(data, dict) else None
     if not isinstance(titles, dict):
-        return {}
-    return {k: v for k, v in titles.items() if isinstance(k, str) and isinstance(v, str) and v}
+        result: dict[str, str] = {}
+    else:
+        result = {
+            k: v for k, v in titles.items() if isinstance(k, str) and isinstance(v, str) and v
+        }
+    _LEGACY_FILE_CACHE = (path_key, st.st_mtime_ns, st.st_size, result)
+    return result
+
+
+def _read_legacy_file() -> dict[str, str]:
+    """读旧版集中式 ``workbench_titles.json``（若存在）。"""
+    return dict(_read_legacy_file_cached())
 
 
 def _read_session_title_file(path: Path, *, mtime_ns: int | None = None) -> str | None:
@@ -252,17 +287,28 @@ def get_title(session_id: str, *, family: str | None = None) -> str | None:
     if not sid:
         return None
     base = _sessions_base_dir()
-    for folder in _FAMILY_DIRS:
-        candidate = base / folder / sid / TITLE_FILENAME
-        if candidate.is_file():
-            name = _read_session_title_file(candidate)
+    preferred = _FAMILY_FOLDER_HINT.get(family) if family else None
+    if preferred:
+        candidate = base / preferred / sid / TITLE_FILENAME
+        try:
+            st = candidate.stat()
+            name = _read_session_title_file(candidate, mtime_ns=st.st_mtime_ns)
             if name:
                 return name
-    if family:
-        name = _read_session_title_file(title_file_for(sid, family))
+        except OSError:
+            pass
+    for folder in _FAMILY_DIRS:
+        if folder == preferred:
+            continue
+        candidate = base / folder / sid / TITLE_FILENAME
+        try:
+            st = candidate.stat()
+        except OSError:
+            continue
+        name = _read_session_title_file(candidate, mtime_ns=st.st_mtime_ns)
         if name:
             return name
-    return _read_legacy_file().get(sid)
+    return _read_legacy_file_cached().get(sid)
 
 
 def set_title(session_id: str, title: str, *, family: str | None = None) -> str:

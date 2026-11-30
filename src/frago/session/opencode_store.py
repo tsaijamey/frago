@@ -44,7 +44,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -1270,6 +1270,52 @@ def list_sessions() -> list[OpencodeSessionRow]:
             )
     except sqlite3.Error as exc:
         logger.debug("opencode list_sessions failed: %s", exc)
+        return []
+    finally:
+        conn.close()
+
+    sessions: list[OpencodeSessionRow] = []
+    for sid, title, directory, created, updated in rows:
+        created_int = created if isinstance(created, int) else 0
+        sessions.append(
+            OpencodeSessionRow(
+                session_id=str(sid),
+                title=title if isinstance(title, str) else "",
+                directory=directory if isinstance(directory, str) else "",
+                time_created=created_int,
+                time_updated=updated if isinstance(updated, int) else created_int,
+            )
+        )
+    sessions.sort(key=lambda row: (row.time_updated, row.session_id), reverse=True)
+    return sessions
+
+
+def list_sessions_by_ids(session_ids: Collection[str]) -> list[OpencodeSessionRow]:
+    """按给定 session_id 集合精准查询 opencode 会话（只读，等价于 list_sessions 的子集）。"""
+    ids = [sid for sid in dict.fromkeys(session_ids) if isinstance(sid, str) and sid]
+    if not ids:
+        return []
+    conn = _connect()
+    if conn is None:
+        return []
+    names = _table_names(conn) or frozenset()
+    rows: list[Any] = []
+    try:
+        for table in (_V2_SESSION_TABLE, _LEGACY_SESSION_TABLE):
+            if table not in names:
+                continue
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"SELECT id, title, directory, time_created, time_updated"  # noqa: S608 - 表名是常量
+                        f" FROM {table} WHERE id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+    except sqlite3.Error as exc:
+        logger.debug("opencode list_sessions_by_ids failed: %s", exc)
         return []
     finally:
         conn.close()

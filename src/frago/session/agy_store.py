@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -914,6 +915,72 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
         seen_ids.add(cid)
     out.sort(key=lambda c: c.last_modified, reverse=True)
     return out[:limit] if limit is not None else out
+
+
+def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConversation]:
+    """按给定 conversation_id 集合精准查询 agy 会话（只读，等价于 list_conversations 的子集）。"""
+    ids = [cid for cid in dict.fromkeys(conversation_ids) if isinstance(cid, str) and cid]
+    if not ids:
+        return []
+    ids_set = set(ids)
+    conn = _open_summaries()
+    rows: list[Any] = []
+    if conn is not None:
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"SELECT conversation_id, title, preview, workspace_uris, last_modified_time,"  # noqa: S608
+                        f" last_user_input_time, step_count"
+                        f" FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+        except sqlite3.Error as exc:
+            logger.debug("agy summaries query by ids failed: %s", exc)
+            rows = []
+        finally:
+            conn.close()
+    out = [
+        AgyConversation(
+            conversation_id=str(row[0]),
+            title=str(row[1] or ""),
+            preview=str(row[2] or ""),
+            workspace=_workspace_of(row[3]) or (bound_directory(str(row[0])) or ""),
+            last_modified=_parse_modified(row[4]),
+            last_user_input=_parse_modified(row[5]),
+            step_count=int(row[6] or 0),
+        )
+        for row in rows
+        if row and row[0]
+    ]
+    seen_ids = {conv.conversation_id for conv in out}
+    for entry in _load_bindings().values():
+        cid = entry.get("agy_conversation_id")
+        if not isinstance(cid, str) or not cid or cid not in ids_set or cid in seen_ids:
+            continue
+        t_path = transcript_path(cid)
+        try:
+            st_mtime = t_path.stat().st_mtime
+        except OSError:
+            continue
+        directory = entry.get("directory")
+        out.append(
+            AgyConversation(
+                conversation_id=cid,
+                title="",
+                preview="",
+                workspace=directory.strip() if isinstance(directory, str) else "",
+                last_modified=st_mtime,
+                last_user_input=st_mtime,
+                step_count=0,
+            )
+        )
+        seen_ids.add(cid)
+    out.sort(key=lambda c: c.last_modified, reverse=True)
+    return out
 
 
 def _last_conversation_for(directory: str) -> str | None:

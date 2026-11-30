@@ -965,6 +965,7 @@ def collect_live_runtime_probes(
     live_tmux_ids: set[str] | None = None,
     core_alive: Mapping[str, bool] | None = None,
     now_s: float | None = None,
+    dispatch_jobs: Sequence[Any] | None = None,
 ) -> LiveRuntimeProbes:
     """Collect cross-process runtime probes across drive registry, coreagent markers, and async_dispatch."""
     probes = LiveRuntimeProbes()
@@ -1046,7 +1047,10 @@ def collect_live_runtime_probes(
         from frago.session.async_dispatch import list_dispatch_jobs
 
         best_key: dict[str, tuple[int, float, float]] = {}
-        for job in list_dispatch_jobs(active_only=False):
+        jobs_iter = (
+            dispatch_jobs if dispatch_jobs is not None else list_dispatch_jobs(active_only=False)
+        )
+        for job in jobs_iter:
             tid = str(getattr(job, "target_session_id", "") or "").strip()
             if not tid:
                 continue

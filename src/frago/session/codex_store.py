@@ -28,6 +28,7 @@ import os
 import shutil
 import tempfile
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -198,6 +199,104 @@ def session_meta(session_id: str) -> RolloutMeta | None:
     if path is None:
         return None
     return _read_meta(path)
+
+
+def list_sessions_by_ids(
+    session_ids: Collection[str],
+    *,
+    allow_full_fallback: bool = False,
+) -> list[RolloutMeta]:
+    """按给定 session_id 集合精准读取 codex rollout 元数据（不触发全目录树慢遍历，除非显式允许）。"""
+    ids = [sid for sid in dict.fromkeys(session_ids) if isinstance(sid, str) and sid]
+    if not ids:
+        return []
+    root = sessions_root()
+    if not root.is_dir():
+        return []
+    metas_by_sid: dict[str, RolloutMeta] = {}
+    missing: set[str] = set()
+    if len(ids) == 1:
+        sid = ids[0]
+        try:
+            direct = sorted(root.glob(f"*/*/*/rollout-*-{sid}.jsonl"))
+        except OSError:
+            direct = []
+        if direct:
+            meta = _read_meta(direct[-1])
+            if meta is not None and meta.session_id == sid:
+                metas_by_sid[sid] = meta
+            else:
+                missing.add(sid)
+        else:
+            missing.add(sid)
+    else:
+        suffix_to_sid = {f"-{sid}.jsonl": sid for sid in ids}
+        tail_len = min(len(k) for k in suffix_to_sid)
+        by_tail: dict[str, list[tuple[str, str]]] = {}
+        for suffix, sid in suffix_to_sid.items():
+            by_tail.setdefault(suffix[-tail_len:], []).append((suffix, sid))
+        matched_paths: dict[str, list[Path]] = {}
+        try:
+            with os.scandir(root) as y_it:
+                for y_ent in y_it:
+                    if not y_ent.is_dir():
+                        continue
+                    try:
+                        with os.scandir(y_ent.path) as m_it:
+                            for m_ent in m_it:
+                                if not m_ent.is_dir():
+                                    continue
+                                try:
+                                    with os.scandir(m_ent.path) as d_it:
+                                        for d_ent in d_it:
+                                            if not d_ent.is_dir():
+                                                continue
+                                            try:
+                                                with os.scandir(d_ent.path) as f_it:
+                                                    for f_ent in f_it:
+                                                        fname = f_ent.name
+                                                        if not (
+                                                            fname.startswith("rollout-")
+                                                            and fname.endswith(".jsonl")
+                                                            and len(fname) >= tail_len
+                                                        ):
+                                                            continue
+                                                        cands = by_tail.get(fname[-tail_len:])
+                                                        if not cands:
+                                                            continue
+                                                        for suffix, sid in cands:
+                                                            if fname.endswith(suffix):
+                                                                matched_paths.setdefault(
+                                                                    sid, []
+                                                                ).append(Path(f_ent.path))
+                                                                break
+                                            except OSError:
+                                                continue
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        for sid in ids:
+            paths = sorted(matched_paths.get(sid, ()))
+            if paths:
+                meta = _read_meta(paths[-1])
+                if meta is not None and meta.session_id == sid:
+                    metas_by_sid[sid] = meta
+                    continue
+            missing.add(sid)
+    if missing and allow_full_fallback:
+        for path in _iter_rollout_paths():
+            meta = _read_meta(path)
+            if meta is None or meta.session_id not in missing:
+                continue
+            prev = metas_by_sid.get(meta.session_id)
+            if prev is None or meta.mtime > prev.mtime:
+                metas_by_sid[meta.session_id] = meta
+    metas = list(metas_by_sid.values())
+    metas.sort(key=lambda m: (m.mtime, m.session_id), reverse=True)
+    return metas
 
 
 def session_exists(session_id: str) -> bool:
