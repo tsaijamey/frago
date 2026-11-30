@@ -13,10 +13,12 @@
  */
 
 import { describe, expect, it, vi, beforeAll, beforeEach, afterEach } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import NewSessionModal from '../NewSessionModal';
 import { useDataStore } from '@/stores/dataStore';
+import { resetAgentClientsCache } from '@/hooks/useAgentClients';
+import { resetEmployeePickerPrefetch } from '@/hooks/useEmployees';
 import i18n from '@/i18n';
 
 /**
@@ -92,20 +94,33 @@ function jsonResponse(body: unknown, ok = true, status = 200): Response {
   } as Response;
 }
 
+function isEmployeesListUrl(u: string): boolean {
+  return u.endsWith('/api/employees') || u.endsWith('/api/employees?view=picker');
+}
+
+function parseEmployeeDetailId(u: string): string {
+  const after = u.split('/api/employees/')[1] ?? '';
+  return decodeURIComponent(after.split('?')[0]);
+}
+
 let fetchMock: ReturnType<typeof vi.fn>;
 let posted: Array<Record<string, unknown>>;
 
 beforeEach(() => {
   localStorage.clear();
+  useDataStore.setState({ employees: [], employeesLoaded: false, employeesVersion: 0 });
+  resetAgentClientsCache();
+  resetEmployeePickerPrefetch();
   posted = [];
   fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
-    if (String(url).endsWith('/api/employees')) {
+    const u = String(url);
+    if (isEmployeesListUrl(u)) {
       return jsonResponse({ employees: [] });
     }
-    if (String(url).endsWith('/api/workbench/agents')) {
+    if (u.endsWith('/api/workbench/agents')) {
       return jsonResponse({ agents: AGENTS, default: 'claude' });
     }
-    if (String(url).endsWith('/api/workbench/sessions')) {
+    if (u.endsWith('/api/workbench/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}'));
       posted.push(body);
       return jsonResponse({
@@ -124,6 +139,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -258,7 +274,11 @@ describe('NewSessionModal — 挑客户端', () => {
 
   it('建不起来时留在对话框里，人打的那段话还在', async () => {
     fetchMock.mockImplementation(async (url: string) => {
-      if (String(url).endsWith('/api/workbench/agents')) {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return jsonResponse({ employees: [] });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
         return jsonResponse({ agents: AGENTS, default: 'claude' });
       }
       return jsonResponse({ detail: 'Codex CLI 现在挑不了：本机没找到这个命令' }, false, 400);
@@ -277,9 +297,12 @@ describe('NewSessionModal — 挑客户端', () => {
   });
 
   it('一家可用的都没有时明说，而不是摆一个点了必错的默认值', async () => {
-    fetchMock.mockImplementation(async () =>
-      jsonResponse({ agents: [AGENTS[2]], default: null })
-    );
+    fetchMock.mockImplementation(async (url: string) => {
+      if (isEmployeesListUrl(String(url))) {
+        return jsonResponse({ employees: [] });
+      }
+      return jsonResponse({ agents: [AGENTS[2]], default: null });
+    });
     open();
     expect(await screen.findByText(/本机一家可用的 CLI 都没找到/)).toBeTruthy();
   });
@@ -421,11 +444,11 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
   beforeEach(() => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       const u = String(url);
-      if (u.endsWith('/api/employees')) {
+      if (isEmployeesListUrl(u)) {
         return jsonResponse({ employees: EMPLOYEES });
       }
       if (u.includes('/api/employees/')) {
-        const id = decodeURIComponent(u.split('/api/employees/')[1]);
+        const id = parseEmployeeDetailId(u);
         const emp = EMPLOYEES.find((e) => e.member_post_id === id) ?? EMPLOYEES[0];
         return jsonResponse({
           employee: emp,
@@ -538,11 +561,11 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
     });
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       const u = String(url);
-      if (u.endsWith('/api/employees')) {
+      if (isEmployeesListUrl(u)) {
         return jsonResponse({ employees: hundredEmployees });
       }
       if (u.includes('/api/employees/')) {
-        const id = decodeURIComponent(u.split('/api/employees/')[1]);
+        const id = parseEmployeeDetailId(u);
         const emp = hundredEmployees.find((e) => e.member_post_id === id) ?? hundredEmployees[0];
         return jsonResponse({
           employee: emp,
@@ -642,7 +665,7 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
     ];
     fetchMock.mockImplementation(async (url: string) => {
       const u = String(url);
-      if (u.endsWith('/api/employees')) {
+      if (isEmployeesListUrl(u)) {
         return jsonResponse({ employees: unordered });
       }
       if (u.includes('/api/employees/')) {
@@ -705,5 +728,499 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
     expect(screen.getByTestId('new-session-employee-stock').getAttribute('aria-checked')).toBe(
       'true'
     );
+  });
+});
+
+describe('NewSessionModal — W7-1 五态防闪现、全局缓存 SWR、C2/C3/C5 与错误降级', () => {
+  const PICKER_EMPLOYEES = EMPLOYEES.map(({ data_summary: _omit, ...rest }) => rest);
+
+  it('M1-1 / M3-1: <150ms 快响应停在 loading-silent 等高透明占位，绝不挂载骨架屏且不隐藏员工占位', async () => {
+    vi.useFakeTimers();
+    let resolveEmp!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return new Promise<Response>((resolve) => {
+          resolveEmp = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+
+    // t = 0ms：处于 loading-silent，占位存在，骨架屏未挂载，绝不误显为无员工旧页
+    const silent = screen.getByTestId('new-session-employee-silent');
+    expect(silent.getAttribute('aria-busy')).toBe('true');
+    expect(silent.className).toContain('md:min-h-[356px]');
+    expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+    expect(screen.queryByTestId('new-session-employee-section')).toBeNull();
+
+    // t = 80ms（<150ms）：接口返回，直接进入 ready-employees，全程零骨架挂载
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(80);
+      resolveEmp(jsonResponse({ employees: PICKER_EMPLOYEES }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+    expect(screen.queryByTestId('new-session-employee-silent')).toBeNull();
+    expect(screen.getByTestId('new-session-employee-section')).toBeTruthy();
+    // 确认请求的是轻视图 ?view=picker
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).endsWith('/api/employees?view=picker'))
+    ).toBe(true);
+  });
+
+  it('M3-2: 170ms 临界响应在 150ms 淡入骨架屏，并遵守 200ms 最短展示退出防抖（t=350ms 切出）', async () => {
+    vi.useFakeTimers();
+    let resolveEmp!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return new Promise<Response>((resolve) => {
+          resolveEmp = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+
+    // t = 149ms：仍在 loading-silent
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(149);
+    });
+    expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+
+    // t = 150ms：淡入骨架屏，含 role/aria/sr-only/C3 占位
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    const skeleton = screen.getByTestId('new-session-employee-skeleton');
+    expect(skeleton.getAttribute('role')).toBe('status');
+    expect(skeleton.getAttribute('aria-live')).toBe('polite');
+    expect(skeleton.getAttribute('aria-busy')).toBe('true');
+    expect(skeleton.textContent).toContain('正在读取员工列表');
+    expect(screen.getByTestId('new-session-employee-skeleton-c3')).toBeTruthy();
+
+    // t = 170ms：接口返回（骨架刚展示 20ms < 200ms），必须继续保持骨架直至补足 200ms
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+      resolveEmp(jsonResponse({ employees: PICKER_EMPLOYEES }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('new-session-employee-skeleton')).toBeTruthy();
+    expect(screen.queryByTestId('new-session-employee-section')).toBeNull();
+
+    // t = 340ms（展示 190ms）：仍在防抖期
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(170);
+    });
+    expect(screen.getByTestId('new-session-employee-skeleton')).toBeTruthy();
+
+    // t = 350ms（展示满 200ms）：原地切换为真实员工区并带轻柔切入类
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+    const section = screen.getByTestId('new-session-employee-section');
+    expect(section.className).toContain('ns-emp-content-fade');
+  });
+
+  it('M3-3 + 条件 C3 预判: localStorage 为空串时省略 C3 占位；4000ms 出现慢加载轻提示，返回后立即切出', async () => {
+    vi.useFakeTimers();
+    localStorage.setItem('frago-workbench-last-employee', '');
+    let resolveEmp!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return new Promise<Response>((resolve) => {
+          resolveEmp = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+    // 占位高度为不含 C3 的 276/316/536px 档位
+    expect(screen.getByTestId('new-session-employee-silent').className).toContain('md:min-h-[276px]');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+    expect(screen.getByTestId('new-session-employee-skeleton')).toBeTruthy();
+    expect(screen.queryByTestId('new-session-employee-skeleton-c3')).toBeNull();
+    expect(screen.queryByTestId('new-session-employee-slow-hint')).toBeNull();
+
+    // t = 4000ms：顶行右侧出现轻提示
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3850);
+    });
+    expect(screen.getByTestId('new-session-employee-slow-hint').textContent).toContain(
+      '读取略慢，仍在获取员工列表…'
+    );
+
+    // 返回后（展示远超 200ms）立即切出，无多余等待
+    await act(async () => {
+      resolveEmp(jsonResponse({ employees: PICKER_EMPLOYEES }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+    expect(screen.getByTestId('new-session-employee-section')).toBeTruthy();
+  });
+
+  it('M3-4: t=50ms 快速关闭/卸载时彻底清理所有定时器，无 React 状态告警', async () => {
+    vi.useFakeTimers();
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return new Promise<Response>(() => {});
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    const view = render(<NewSessionModal isOpen onClose={vi.fn()} onCreated={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    view.unmount();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('M1-2 / AC-1 / AC-8: 命中 useDataStore 热缓存时 0ms 同步直出员工页，后台 SWR 失败不回退', async () => {
+    useDataStore.getState().setEmployees(PICKER_EMPLOYEES);
+    fetchMock.mockImplementation(async (url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return jsonResponse({ detail: 'temporary 503' }, false, 503);
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return jsonResponse({ agents: AGENTS, default: 'claude' });
+      }
+      throw new Error(`unexpected: ${u}`);
+    });
+
+    open();
+
+    // 首帧同步直出，无 silent、无 skeleton
+    expect(screen.getByTestId('new-session-employee-section')).toBeTruthy();
+    expect(screen.queryByTestId('new-session-employee-silent')).toBeNull();
+    expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+
+    // 后台 SWR 报错后依然稳态保留员工区，不退回 error-timeout
+    await waitFor(() =>
+      expect(
+        fetchMock.mock.calls.some(([u]) => String(u).endsWith('/api/employees?view=picker'))
+      ).toBe(true)
+    );
+    expect(screen.getByTestId('new-session-employee-section')).toBeTruthy();
+    expect(screen.queryByTestId('new-session-employee-error')).toBeNull();
+  });
+
+  it('C2: 记忆员工被删除后，后台 SWR 返回最新清单自动安全回退首位可用员工且不丢用户输入', async () => {
+    localStorage.setItem('frago-workbench-last-employee', 'deleted-emp');
+    useDataStore.getState().setEmployees([
+      { ...PICKER_EMPLOYEES[0], member_post_id: 'deleted-emp', title: '已删员工' },
+      PICKER_EMPLOYEES[1],
+    ]);
+
+    let resolveSwr!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return new Promise<Response>((resolve) => {
+          resolveSwr = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('new-session-employee-deleted-emp').getAttribute('aria-checked')
+      ).toBe('true')
+    );
+
+    // 用户输入草稿与自定义目录
+    await fillFirstMessage('不要丢掉我的草稿');
+    const dirInput = screen.getByPlaceholderText('/absolute/path') as HTMLInputElement;
+    fireEvent.change(dirInput, { target: { value: '/custom/work/dir' } });
+
+    // 后台 SWR 返回 deleted-emp 已不存在，仅剩 stock
+    await act(async () => {
+      resolveSwr(jsonResponse({ employees: [PICKER_EMPLOYEES[1]] }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(screen.getByTestId('new-session-employee-stock').getAttribute('aria-checked')).toBe(
+        'true'
+      )
+    );
+    expect((screen.getByPlaceholderText('要它做什么…') as HTMLTextAreaElement).value).toBe(
+      '不要丢掉我的草稿'
+    );
+    expect(dirInput.value).toBe('/custom/work/dir');
+  });
+
+  it('C3: 后台 SWR 延迟到达时，绝不覆盖用户当次手选员工、引擎、目录或首句草稿', async () => {
+    useDataStore.getState().setEmployees(PICKER_EMPLOYEES);
+    let resolveSwr!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return new Promise<Response>((resolve) => {
+          resolveSwr = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+    await screen.findByTestId('agent-claude');
+
+    // 用户手动切选 stock、手选 codex、手改目录、输入草稿
+    fireEvent.click(screen.getByTestId('new-session-employee-stock'));
+    fireEvent.click(screen.getByTestId('agent-codex'));
+    const dirInput = screen.getByPlaceholderText('/absolute/path') as HTMLInputElement;
+    fireEvent.change(dirInput, { target: { value: '/my/manual/path' } });
+    await fillFirstMessage('手动输入的任务');
+
+    // 后台 SWR 返回更新后的列表（含 updated last_used_at）
+    await act(async () => {
+      resolveSwr(
+        jsonResponse({
+          employees: PICKER_EMPLOYEES.map((e) => ({
+            ...e,
+            last_used_at: '2026-11-28T10:00:00Z',
+          })),
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('new-session-employee-stock').getAttribute('aria-checked')).toBe(
+      'true'
+    );
+    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('true');
+    expect(dirInput.value).toBe('/my/manual/path');
+    expect((screen.getByPlaceholderText('要它做什么…') as HTMLTextAreaElement).value).toBe(
+      '手动输入的任务'
+    );
+  });
+
+  it('C5 / AC-5: 默认折叠态发 0 次详情请求且无假 0 计数；仅展开时按需请求 ?include_available=false 并显示局部骨架', async () => {
+    let resolveDetail!: (res: Response) => void;
+    const detailCalls: string[] = [];
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return Promise.resolve(jsonResponse({ employees: PICKER_EMPLOYEES }));
+      }
+      if (u.includes('/api/employees/')) {
+        detailCalls.push(u);
+        return new Promise<Response>((resolve) => {
+          resolveDetail = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+    const toggle = await screen.findByTestId('employee-context-toggle');
+
+    // 折叠态：0 次详情请求，且绝不显示虚假 0 计数
+    expect(detailCalls).toHaveLength(0);
+    expect(toggle.textContent).not.toMatch(/0\s*(个|folder|entr|domain|recipe)/i);
+
+    // 点击展开：发起 1 次带 ?include_available=false 的按需请求并展示局部骨架
+    fireEvent.click(toggle);
+    expect(detailCalls).toEqual(['/api/employees/frago-developer?include_available=false']);
+    expect(screen.getByTestId('employee-context-skeleton')).toBeTruthy();
+
+    // 详情返回：替换局部骨架并显示真实语境与计数
+    await act(async () => {
+      resolveDetail(
+        jsonResponse({
+          employee: PICKER_EMPLOYEES[0],
+          managed_data: {
+            member_post_id: 'frago-developer',
+            data_slots: [
+              {
+                slot_path: '~/.frago/data/frago-dev',
+                resolved_path: '/Users/frago/.frago/data/frago-dev',
+                exists: true,
+                total_count: 4,
+                entries: [],
+              },
+            ],
+            knowledge_domains: ['frago-dev'],
+            recipes: [],
+          },
+          business_context_block: '<frago-employee id="frago-developer">真实业务语境</frago-employee>',
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByTestId('employee-context-skeleton')).toBeNull();
+    expect(screen.getByText(/真实业务语境/)).toBeTruthy();
+  });
+
+  it('M5-1: HTTP 200 空员工数组进入 ready-empty，干净隐藏员工区无报错无骨架，五引擎可直接建会话', async () => {
+    open();
+    await screen.findByTestId('agent-claude');
+    await waitFor(() => {
+      expect(screen.queryByTestId('new-session-employee-silent')).toBeNull();
+      expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();
+      expect(screen.queryByTestId('new-session-employee-error')).toBeNull();
+      expect(screen.queryByTestId('new-session-employee-section')).toBeNull();
+    });
+
+    await fillFirstMessage('无员工普通任务');
+    fireEvent.click(screen.getByText('创建'));
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0].employee).toBeUndefined();
+  });
+
+  it('M5-2 / M5-4: HTTP 500 呈现非阻断错误降级卡（无堆栈裸露、重试按钮中性描边），且不点兜底也可直接建普通会话', async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return jsonResponse(
+          { detail: 'Traceback (most recent call last): File "employees.py" line 99' },
+          false,
+          500
+        );
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return jsonResponse({ agents: AGENTS, default: 'claude' });
+      }
+      if (u.endsWith('/api/workbench/sessions')) {
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        posted.push(body);
+        return jsonResponse({
+          handle: 'plain-after-500',
+          agent: body.agent,
+          display_name: body.agent,
+          cwd: body.cwd,
+          session_id: 'plain-after-500',
+          error: null,
+          finished: false,
+        });
+      }
+      throw new Error(`unexpected: ${u}`);
+    });
+
+    open();
+    const errCard = await screen.findByTestId('new-session-employee-error');
+    expect(errCard.className).toContain('bg-accent-error-10');
+    expect(errCard.className).toContain('border-accent-error-border');
+    expect(errCard.textContent).toContain('暂时未能获取员工列表');
+    // 严禁裸露原始堆栈
+    expect(errCard.textContent).not.toContain('Traceback');
+    expect(errCard.textContent).not.toContain('employees.py');
+
+    // M5-4: 重试按钮遵守单屏单一品牌绿纪律（中性描边，非 bg-accent-primary）
+    const retryBtn = screen.getByTestId('new-session-employee-retry');
+    expect(retryBtn.className).toContain('border-border-strong');
+    expect(retryBtn.className).not.toContain('bg-accent-primary');
+
+    // 点击「直接使用基础引擎新建会话」收起为单行轻提示条
+    fireEvent.click(screen.getByTestId('new-session-employee-fallback-plain'));
+    expect(screen.queryByTestId('new-session-employee-error')).toBeNull();
+    expect(screen.getByTestId('new-session-employee-fallback-bar').textContent).toContain(
+      '员工列表暂未加载'
+    );
+
+    // 五引擎全程可用并能成功提交普通会话
+    await fillFirstMessage('报错兜底普通任务');
+    fireEvent.click(screen.getByText('创建'));
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(posted[0].employee).toBeUndefined();
+    expect(posted[0].agent).toBe('claude');
+  });
+
+  it('M5-3: 请求挂起超过 8000ms 硬超时切换告警橙降级卡；恢复后点重试经 loading-silent 回到 ready-employees', async () => {
+    vi.useFakeTimers();
+    let shouldFailHang = true;
+    let resolveRetry!: (res: Response) => void;
+    fetchMock.mockImplementation((url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        if (shouldFailHang) {
+          return new Promise<Response>(() => {});
+        }
+        return new Promise<Response>((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return Promise.resolve(jsonResponse({ agents: AGENTS, default: 'claude' }));
+      }
+      return Promise.reject(new Error(`unexpected: ${u}`));
+    });
+
+    open();
+
+    // 推进至 8000ms 硬超时
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+      await Promise.resolve();
+    });
+
+    const timeoutCard = screen.getByTestId('new-session-employee-error');
+    expect(timeoutCard.className).toContain('bg-accent-warning-10');
+    expect(timeoutCard.className).toContain('border-accent-warning-border');
+    expect(timeoutCard.textContent).toContain('获取员工列表超时');
+
+    // 恢复接口并点击「重新加载」：先回到 loading-silent，再快速成功进入 ready-employees
+    shouldFailHang = false;
+    fireEvent.click(screen.getByTestId('new-session-employee-retry'));
+    expect(screen.getByTestId('new-session-employee-silent')).toBeTruthy();
+
+    await act(async () => {
+      resolveRetry(jsonResponse({ employees: PICKER_EMPLOYEES }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('new-session-employee-section')).toBeTruthy();
+    expect(screen.queryByTestId('new-session-employee-error')).toBeNull();
   });
 });

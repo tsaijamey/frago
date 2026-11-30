@@ -6899,6 +6899,65 @@
   }
 }
 
+/* ============================================================================
+ * New Session Employee Skeleton (W7-1)
+ * 严禁 shimmer/扫光/渐变/品牌绿光晕/彩色占位，仅中性灰低振幅同频 opacity 呼吸
+ * ============================================================================ */
+@keyframes ns-emp-skeleton-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.52;
+  }
+}
+
+@keyframes ns-emp-skeleton-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes ns-emp-content-fade-in {
+  from {
+    opacity: 0.75;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.ns-emp-skeleton-block {
+  animation: ns-emp-skeleton-pulse 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.ns-emp-skeleton-fade {
+  animation: ns-emp-skeleton-fade-in 140ms ease-out both;
+  transition: opacity 140ms ease-out;
+}
+
+.ns-emp-content-fade {
+  animation: ns-emp-content-fade-in 120ms ease-out both;
+  transition: opacity 120ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ns-emp-skeleton-block {
+    animation: none !important;
+    opacity: 0.78;
+  }
+
+  .ns-emp-skeleton-fade,
+  .ns-emp-content-fade {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+
 
 
 

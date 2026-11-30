@@ -70,6 +70,8 @@ import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
+import { useDataStore } from '@/stores/dataStore';
+import { prefetchEmployeePicker } from '@/hooks/useEmployees';
 import { fetchPending, handoffSession, waitForSession } from '@/hooks/useAgentClients';
 import {
   closeBranch,
@@ -184,6 +186,32 @@ export default function SessionWorkbenchPage() {
   useEffect(() => {
     if (routeSessionId) setCreatingNew(false);
   }, [routeSessionId]);
+  // 工作台首屏挂载空闲期静默预热员工轻视图（GET /api/employees?view=picker），
+  // 让首次点击「新建会话」直接命中全局内存缓存 0ms 出员工页。
+  useEffect(() => {
+    if (useDataStore.getState().employeesLoaded) return;
+    let cancelled = false;
+    const run = () => {
+      if (cancelled || useDataStore.getState().employeesLoaded) return;
+      void prefetchEmployeePicker();
+    };
+    const w = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof w.requestIdleCallback === 'function') {
+      const idleId = w.requestIdleCallback(run, { timeout: 1200 });
+      return () => {
+        cancelled = true;
+        w.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timerId = window.setTimeout(run, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, []);
   /** 刚复制了哪一场的续接命令：页头「…」菜单里那一项换成勾选，1.5 秒后复原。 */
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const handleCopy = useCallback(
