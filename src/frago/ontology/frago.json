@@ -349,9 +349,11 @@
         "identity": "machine_fingerprint",
         "current_code_locations": [
           "src/frago/config/",
-          "src/frago/init/"
+          "src/frago/init/",
+          "src/frago/init/config_manager.py",
+          "src/frago/server/routes/settings.py"
         ],
-        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言等设备本地状态）。"
+        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言等设备本地状态）。角色默认内核（main_agent_kernel / worker_agent_kernel）不内嵌为本实体的嵌套字段，而是作为反刚性子本体 RoleKernelDefaultState 随本机而生灭；本实体只承载「哪台机器」这一刚性身份。"
       },
       {
         "class_id": "KnowledgeDomain",
@@ -420,12 +422,33 @@
         "rigidity": "~R",
         "bearer_type": "AgentKernel",
         "context_type": "EmployeePostResource",
+        "role_binding_modes": [
+          "follow_main",
+          "pinned"
+        ],
         "current_code_locations": [
           "src/frago/employee/store.py",
           "src/frago/employee/service.py",
           "src/frago/cli/employee_commands.py"
         ],
-        "description": "拟人（主动型固定员工角色）：由任意 AgentKernel（claude/codex/agy 等）通过 plays_role 关系在持久岗位编制（EmployeePostResource）上扮演的领域自治角色，履行五大职责——管理知识 Domain、管理相关 Recipe、接收会话、可被调用、more（自调 schedule / 操控 Desktop / 发起 ask 拍板）。"
+        "description": "拟人（主动型固定员工角色）：由任意 AgentKernel（claude/codex/agy 等）通过 plays_role 关系在持久岗位编制（EmployeePostResource）上扮演的领域自治角色，履行五大职责——管理知识 Domain、管理相关 Recipe、接收会话、可被调用、more（自调 schedule / 操控 Desktop / 发起 ask 拍板）。绑定方式由本角色自身的 kernel_mode 承载：'follow_main'（本岗位随本机 MachineKernelDefaultRole 的 main 槽位联动，历史文件缺该字段时一律按此解）或 'pinned'（本岗位长期固定用 agent_kernel 指名的那一家）。kernel_mode 是角色绑定自身的属性，NEVER 下沉为 EmployeePostResource 的嵌套字段。"
+      },
+      {
+        "class_id": "MachineKernelDefaultRole",
+        "pillar": "人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "AgentKernel",
+        "context_type": "MachineRuntimeConfig",
+        "subroles": [
+          "MainAgentDefaultRole",
+          "WorkerAgentDefaultRole"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_role_kernel_decision",
+          "src/frago/init/config_manager.py",
+          "src/frago/server/routes/settings.py"
+        ],
+        "description": "本机机器级「默认内核」角色（~R）：某一家 AgentKernel 通过 plays_role 在 MachineRuntimeConfig 上扮演的默认启动角色，随本机配置而生灭。两个子角色各自独立——MainAgentDefaultRole 回答「人类主控的新建会话默认启动哪一家」，WorkerAgentDefaultRole 回答「后台派活默认启动哪一家」。worker 槽位没单设时**不建这个角色节点**：那表达的就是「本机没有第二份偏好、直接跟随 main」，凭空建一个等于把「跟随」写成一份会各自漂移的副本。此角色 NEVER 反过来覆盖 kernel_mode='pinned' 的员工岗位专配。"
       },
       {
         "class_id": "PrimarySchedulerRole",
@@ -1936,6 +1959,49 @@
         "side_effects": {
           "mutates": ["PendingDecisionProcess", "DecisionInboxItem"],
           "produces": ["HumanDecisionReceipt"]
+        }
+      }
+    },
+    {
+      "action_id": "set_role_agent_kernel",
+      "parameters": [
+        "role_id",
+        "agent_kernel_id",
+        "available_kernels"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal",
+        "target_range": "MachineKernelDefaultRole",
+        "input_types": {
+          "role_id": "str",
+          "agent_kernel_id": "str",
+          "available_kernels": "dict[str, str]"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "InvalidRoleIdError",
+          "UnknownAgentKernelError",
+          "AgentKernelUnavailableError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "role_id MUST be one of {'main', 'worker'}.",
+          "agent_kernel_id MUST be a member of the AgentKernel closed set, or the literal 'follow_main' — and 'follow_main' is ONLY legal on the worker role (the main role is the thing being followed; it cannot follow itself).",
+          "The target kernel MUST be installed AND connection-ready on this machine, per the availability map the caller injects; a default that cannot start is refused at write time, NEVER silently swapped for another kernel at launch time."
+        ],
+        "postconditions": [
+          "MachineKernelDefaultRole for role_id is persisted; the worker role accepts 'follow_main' to delegate to the main role instead of storing a second copy of the main kernel.",
+          "The legacy alias 'agent_core' stays in sync with the main role kernel so readers written before this role existed observe no drift."
+        ],
+        "invariants": [
+          "Setting a role default NEVER mutates any AgentSessionProcess already running under a different kernel.",
+          "A machine-level role default NEVER overrides an employee post whose kernel_mode is 'pinned'.",
+          "Unavailability is reported as a structured block, NEVER resolved by quietly picking a different kernel."
+        ],
+        "side_effects": {
+          "mutates": ["MachineKernelDefaultRole", "MachineRuntimeConfig"],
+          "emits": ["SessionStepEvent"]
         }
       }
     }
