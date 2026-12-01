@@ -3166,10 +3166,11 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
     expect(findVisualLastStopRecord(buildTalkSegments([u1, stopSay]), true)).toBeNull();
   });
 
-  it('切换会话后，视觉末条为长 stop 消息时滚动到该消息顶部并紧贴镜头栏下方顶边', () => {
+  it('切换会话后，滚动到最后一条 user.say 消息顶部并紧贴镜头栏下方顶边', () => {
     const scrollHeightRef = { value: 2400 };
     const { cleanup } = installRealLayoutGeometry(scrollHeightRef, 800, {
       'b-u1': { top: 100, height: 120 },
+      'b-u2': { top: 760, height: 100 },
       'b-stop': { top: 900, height: 1460 },
     });
     try {
@@ -3177,8 +3178,9 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
         record({ id: 'a-u1', session_id: 'ses-A', seq: 0, kind: 'user.say', payload: { text: '会话A问题' } }),
       ];
       const sesBRecords = [
-        record({ id: 'b-u1', session_id: 'ses-B', seq: 0, kind: 'user.say', payload: { text: '会话B问题' } }),
-        record({ id: 'b-stop', session_id: 'ses-B', seq: 1, kind: 'agent.say', payload: { text: '长回复\n'.repeat(60) } }),
+        record({ id: 'b-u1', session_id: 'ses-B', seq: 0, kind: 'user.say', payload: { text: '会话B问题1' } }),
+        record({ id: 'b-u2', session_id: 'ses-B', seq: 1, kind: 'user.say', payload: { text: '会话B最后一条用户消息' } }),
+        record({ id: 'b-stop', session_id: 'ses-B', seq: 2, kind: 'agent.say', payload: { text: '长回复\n'.repeat(60) } }),
       ];
 
       const { rerender } = render(
@@ -3192,20 +3194,22 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
         <RecordStream {...baseProps({ sessionId: 'ses-B', records: sesBRecords, loading: false })} />
       );
 
-      // b-stop 顶部在 900，减去容器 pt-4(16px) 呼吸距，精确停在 884（而不是滑到底部 1600）
-      expect(scroller.scrollTop).toBe(884);
-      // 距离底部 2400 - 884 - 800 = 716 > 240，右下角亮「跳到最新」按钮方便直达底部
+      // b-u2 顶部在 760，减去容器 pt-4(16px) 呼吸距，精确停在 744（而不是滚到 b-stop 或底部 1600）
+      expect(scroller.scrollTop).toBe(744);
+      // 距离底部 2400 - 744 - 800 = 856 > 240，右下角亮「跳到最新」按钮方便直达底部
       expect(screen.getByTestId('jump-to-latest')).toBeTruthy();
     } finally {
       cleanup();
     }
   });
 
-  it('切换会话后，视觉末条非 stop 消息（如用户提问或进行中工具调用）保持贴底不反向滚动', () => {
+  it('切换会话后，末尾为 user.say（贴近底部）或整场无 user.say 时均正确落位', () => {
     const scrollHeightRef = { value: 2200 };
     const { cleanup } = installRealLayoutGeometry(scrollHeightRef, 800, {
       'b-u1': { top: 1700, height: 120 },
+      'c-u1': { top: 820, height: 100 },
       'c-mid': { top: 1200, height: 100 },
+      'd-say': { top: 1200, height: 900 },
     });
     try {
       const sesARecords = [
@@ -3225,24 +3229,36 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
           payload: { call_id: 'c1', tool_name: 'Bash', args: {} },
         }),
       ];
+      const sesDNoUser = [
+        record({ id: 'd-say', session_id: 'ses-D', seq: 0, kind: 'agent.say', payload: { text: '无用户消息的系统任务' } }),
+      ];
 
       const { rerender } = render(
         <RecordStream {...baseProps({ sessionId: 'ses-A', records: sesARecords })} />
       );
       const scroller = screen.getByTestId('record-stream-scroll');
 
-      // 切换到视觉末条为 user.say 的会话 B -> 贴底（钳位 maxTop = 2200 - 800 = 1400）
+      // 切换到末条为 user.say 且靠近底部的会话 B -> 钳位到 maxTop = 2200 - 800 = 1400
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-B', records: [], loading: true })} />);
       rerender(
         <RecordStream {...baseProps({ sessionId: 'ses-B', records: sesBUserEnd, loading: false })} />
       );
       expect(scroller.scrollTop).toBe(1400);
 
-      // 切换到存在过中间 agent.say、但末尾是折叠态工具调用的会话 C -> 不反向滚动到 c-mid，保持贴底
+      // 切换到进行中工具调用的会话 C -> 滚到最后一条用户消息 c-u1 顶部 (820 - 16 = 804)
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-C', records: [], loading: true })} />);
       rerender(
         <RecordStream
           {...baseProps({ sessionId: 'ses-C', records: sesCToolProgress, loading: false })}
+        />
+      );
+      expect(scroller.scrollTop).toBe(804);
+
+      // 切换到整场无 user.say 的会话 D -> 回落贴底 (2200 - 800 = 1400)
+      rerender(<RecordStream {...baseProps({ sessionId: 'ses-D', records: [], loading: true })} />);
+      rerender(
+        <RecordStream
+          {...baseProps({ sessionId: 'ses-D', records: sesDNoUser, loading: false })}
         />
       );
       expect(scroller.scrollTop).toBe(1400);
@@ -3251,17 +3267,18 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
     }
   });
 
-  it('当前镜头过滤/折叠掉尾部非可见事件后，仍严格以最终渲染出的视觉末条为准判定', () => {
+  it('无论 Talk 还是 All 镜头，切换会话均稳定滚到最后一条可见 user.say 顶部', () => {
     const scrollHeightRef = { value: 2500 };
     const { cleanup } = installRealLayoutGeometry(scrollHeightRef, 800, {
-      'f-u1': { top: 100, height: 100 },
+      'f-u1': { top: 640, height: 100 },
       'f-stop': { top: 960, height: 1500 },
+      'g-u1': { top: 720, height: 100 },
+      'g-stop': { top: 960, height: 1500 },
     });
     try {
       const sesFilteredRecords = [
         record({ id: 'f-u1', session_id: 'ses-F', seq: 0, kind: 'user.say', payload: { text: '问题' } }),
         record({ id: 'f-stop', session_id: 'ses-F', seq: 1, kind: 'agent.say', payload: { text: '完整终答' } }),
-        // 原始数组末尾挂了三种在 Talk 镜头中不可见的尾部记账事件
         record({ id: 'f-env', session_id: 'ses-F', seq: 2, kind: 'call.envelope', payload: { duration_ms: 800 } }),
         record({ id: 'f-usage', session_id: 'ses-F', seq: 3, kind: 'usage.tick', payload: { context_tokens: 9000 } }),
         record({
@@ -3283,28 +3300,28 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
           {...baseProps({ sessionId: 'ses-F', records: sesFilteredRecords, loading: false })}
         />
       );
-      // 原始数组末项是 silent hook，但 Talk 镜头视觉末条是 f-stop，应滚到 f-stop 顶部 (960 - 16 = 944)
-      expect(scroller.scrollTop).toBe(944);
+      // Talk 镜头落到 f-u1 顶部 (640 - 16 = 624)
+      expect(scroller.scrollTop).toBe(624);
 
-      // 若切到 All 镜头后再切去同样结构的另一个会话 ses-G：All 镜头会把 call.envelope/usage.tick
-      // 渲染成末位可见 SystemRun 胶囊，因此视觉末条不是 stop，应保持贴底（2500 - 800 = 1700）
+      // 切到 All 镜头后再切到 ses-G：同样落到最后一条用户消息 g-u1 顶部 (720 - 16 = 704)
       fireEvent.click(screen.getByTestId('lens-all'));
       const sesGRecords = sesFilteredRecords.map((r) => ({ ...r, id: r.id.replace('f-', 'g-'), session_id: 'ses-G' }));
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-G', records: [], loading: true })} />);
       rerender(
         <RecordStream {...baseProps({ sessionId: 'ses-G', records: sesGRecords, loading: false })} />
       );
-      expect(scroller.scrollTop).toBe(1700);
+      expect(scroller.scrollTop).toBe(704);
     } finally {
       cleanup();
     }
   });
 
-  it('切换后用户手动滚轮浏览不会被反向抢回，停在 stop 顶部时追加非可见/新事件也不跳动', () => {
+  it('切换后用户手动滚轮浏览不会被反向抢回，停在最后一条 user.say 顶部时追加非可见事件也不跳动', () => {
     const scrollHeightRef = { value: 2400 };
     const { cleanup } = installRealLayoutGeometry(scrollHeightRef, 800, {
-      'm-u1': { top: 100, height: 100 },
-      'm-stop': { top: 800, height: 1560 },
+      'm-u1': { top: 800, height: 100 },
+      'm-stop': { top: 920, height: 1440 },
+      'n-u1': { top: 800, height: 100 },
     });
     try {
       const sesMRecords = [
@@ -3315,7 +3332,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
         <RecordStream {...baseProps({ sessionId: 'ses-M', records: sesMRecords })} />
       );
       const scroller = screen.getByTestId('record-stream-scroll');
-      // 初始已顶对齐到 800 - 16 = 784
+      // 初始已顶对齐到 m-u1 顶部 800 - 16 = 784
       expect(scroller.scrollTop).toBe(784);
 
       // 1. 用户手动滚轮往上翻看上文到 320
@@ -3333,8 +3350,8 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-M', records: withUsage })} />);
       expect(scroller.scrollTop).toBe(320);
 
-      // 3. 重新切到另一个带长 stop 的会话 ses-N，若未手动滚动则停在 stop 顶部；
-      //    此时即使追加流式事件（followArmed 为 false），视口仍稳定停在 stop 顶部不被拉到底
+      // 3. 重新切到另一个带长回复的会话 ses-N，若未手动滚动则停在 n-u1 顶部；
+      //    此时即使追加非实质记账事件，视口仍稳定停在 n-u1 顶部不被拉到底
       const sesNRecords = [
         record({ id: 'n-u1', session_id: 'ses-N', seq: 0, kind: 'user.say', payload: { text: 'N问' } }),
         record({ id: 'm-stop', session_id: 'ses-N', seq: 1, kind: 'agent.say', payload: { text: 'N长答' } }),
@@ -3368,7 +3385,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       's-say1': { top: 1200, height: 200 },
     });
     try {
-      // 会话刚切入时末条是 user.say（非 stop）-> 贴底并武装跟随（钳位 2000 - 800 = 1200）
+      // 会话刚切入时末条是 user.say（位于底部附近）-> 钳位到 2000 - 800 = 1200 且武装跟随
       const initial = [
         record({ id: 's-u1', session_id: 'ses-S', seq: 0, kind: 'user.say', payload: { text: '开工' } }),
       ];
@@ -3378,7 +3395,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       const scroller = screen.getByTestId('record-stream-scroll');
       expect(scroller.scrollTop).toBe(1200);
 
-      // 同会话流式追加 tool.call（非 stop）-> 平滑跟底，不反向跳动（钳位 2250 - 800 = 1450）
+      // 同会话流式追加 tool.call -> 平滑跟底，不反向跳动（钳位 2250 - 800 = 1450）
       scrollHeightRef.value = 2250;
       const step1 = [
         ...initial,
@@ -3393,7 +3410,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-S', records: step1 })} />);
       expect(scroller.scrollTop).toBe(1450);
 
-      // 同会话内流式输出一段中间 agent.say 后再增量变长 -> 因非切换会话触发，继续正常贴底而不反向跳到 s-say1 顶部
+      // 同会话内流式输出一段中间 agent.say 后再增量变长 -> 继续正常贴底而不反向跳动
       scrollHeightRef.value = 2900;
       const midSay = record({
         id: 's-say1',
@@ -3416,12 +3433,14 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
     }
   });
 
-  it('连续切换不同会话时各自独立正确触发判定（stop 顶对齐 <-> 非 stop 贴底）', () => {
+  it('连续切换不同会话时各自独立正确触发判定（最后一条 user.say 顶对齐 <-> 无 user.say 回落贴底）', () => {
     const scrollHeightRef = { value: 2400 };
     const { cleanup } = installRealLayoutGeometry(scrollHeightRef, 800, {
-      'a-stop': { top: 700, height: 1660 },
-      'b-u1': { top: 1900, height: 120 },
-      'c-stop': { top: 1050, height: 1310 },
+      'a-u1': { top: 700, height: 120 },
+      'a-stop': { top: 840, height: 1520 },
+      'b-say': { top: 1900, height: 120 },
+      'c-u1': { top: 1050, height: 120 },
+      'c-stop': { top: 1200, height: 1160 },
     });
     try {
       const sesA = [
@@ -3429,7 +3448,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
         record({ id: 'a-stop', session_id: 'ses-1', seq: 1, kind: 'agent.say', payload: { text: 'A长答' } }),
       ];
       const sesB = [
-        record({ id: 'b-u1', session_id: 'ses-2', seq: 0, kind: 'user.say', payload: { text: 'B问（等待回复）' } }),
+        record({ id: 'b-say', session_id: 'ses-2', seq: 0, kind: 'agent.say', payload: { text: 'B无用户消息' } }),
       ];
       const sesC = [
         record({ id: 'c-u1', session_id: 'ses-3', seq: 0, kind: 'user.say', payload: { text: 'C问' } }),
@@ -3442,16 +3461,16 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       const scroller = screen.getByTestId('record-stream-scroll');
       expect(scroller.scrollTop).toBe(684); // 700 - 16
 
-      // 切到 B（非 stop）：先经过空白 loading，再落定记录 -> 贴底（2400 - 800 = 1600）
+      // 切到 B（无 user.say）：先经过空白 loading，再落定记录 -> 回落贴底（2400 - 800 = 1600）
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-2', records: [], loading: true })} />);
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-2', records: sesB, loading: false })} />);
       expect(scroller.scrollTop).toBe(1600);
 
-      // 直接切到 C（长 stop，不经过空白帧）-> 独立触发并顶对齐到 c-stop 顶部 (1050 - 16 = 1034)
+      // 直接切到 C（不经过空白帧）-> 独立触发并顶对齐到 c-u1 顶部 (1050 - 16 = 1034)
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-3', records: sesC, loading: false })} />);
       expect(scroller.scrollTop).toBe(1034);
 
-      // 切回 A（长 stop）-> 再次独立触发并顶对齐到 a-stop 顶部 (700 - 16 = 684)
+      // 切回 A -> 再次独立触发并顶对齐到 a-u1 顶部 (700 - 16 = 684)
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-1', records: sesA, loading: false })} />);
       expect(scroller.scrollTop).toBe(684);
     } finally {
@@ -3459,12 +3478,12 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
     }
   });
 
-  it('切换会话落地到 stop 且距底落在 (0, 100px] 区间时，触发 ResizeObserver 与延迟 scroll 事件不被拽回底部', () => {
+  it('切换会话落地到最后一条 user.say 且距底落在 (0, 100px] 区间时，触发 ResizeObserver 与延迟 scroll 事件不被拽回底部', () => {
     const scrollHeightRef = { value: 1600 };
     const { cleanup, triggerResize } = installRealLayoutGeometry(scrollHeightRef, 800, {
-      'gap-u1': { top: 100, height: 120 },
       // targetTop = 766 - 16 = 750；maxTop = 1600 - 800 = 800；gap = 50px ∈ (0, 100.5px]
-      'gap-stop': { top: 766, height: 794 },
+      'gap-u1': { top: 766, height: 120 },
+      'gap-stop': { top: 900, height: 660 },
     });
     try {
       const sesA = [
@@ -3487,7 +3506,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       fireEvent.scroll(scroller);
       expect(scroller.scrollTop).toBe(750);
 
-      // 2. 紧接着内部元素微调触发 ResizeObserver：应重守 stop 顶部 750，绝不被拽回底部 800
+      // 2. 紧接着内部元素微调触发 ResizeObserver：应重守 gap-u1 顶部 750，绝不被拽回底部 800
       scrollHeightRef.value = 1630;
       triggerResize();
       expect(scroller.scrollTop).toBe(750);
@@ -3496,12 +3515,12 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
     }
   });
 
-  it('切换会话落地到短 stop（首帧贴底）后，内部图片/Mermaid 异步撑高触发 ResizeObserver 仍保持在 stop 顶部并亮出回底按钮', () => {
+  it('切换会话落地到最后一条 user.say（首帧贴底）后，下方回复异步撑高触发 ResizeObserver 仍保持在 user.say 顶部并亮出回底按钮', () => {
     const scrollHeightRef = { value: 1400 };
     const positions: Record<string, { top: number; height: number }> = {
-      'async-u1': { top: 100, height: 120 },
-      // 首帧 stop 高度仅 310px：maxTop = 1400 - 800 = 600，targetTop = 1050 - 16 = 1034，因此首帧钳位到 600（gap = 0）
-      'async-stop': { top: 1050, height: 310 },
+      // 首帧总高 1400：maxTop = 600，targetTop = 1050 - 16 = 1034，因此首帧钳位到 600（gap = 0）
+      'async-u1': { top: 1050, height: 100 },
+      'async-stop': { top: 1160, height: 200 },
     };
     const { cleanup, triggerResize } = installRealLayoutGeometry(scrollHeightRef, 800, positions);
     try {
@@ -3521,12 +3540,12 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       rerender(<RecordStream {...baseProps({ sessionId: 'ses-async', records: sesAsync, loading: false })} />);
       expect(scroller.scrollTop).toBe(600);
 
-      // 异步图片/Mermaid 渲染完成把 async-stop 撑高到 1210px（总高 2300，maxTop 1500）并触发 ResizeObserver
-      positions['async-stop'] = { top: 1050, height: 1210 };
+      // 异步图片/Mermaid 渲染完成把 async-stop 撑高到 1100px（总高 2300，maxTop 1500）并触发 ResizeObserver
+      positions['async-stop'] = { top: 1160, height: 1100 };
       scrollHeightRef.value = 2300;
       triggerResize();
 
-      // 视口必须保持对齐 async-stop 顶部 (1050 - 16 = 1034)，而不是被拽到新底部 1500
+      // 视口必须保持对齐 async-u1 顶部 (1050 - 16 = 1034)，而不是被拽到新底部 1500
       expect(scroller.scrollTop).toBe(1034);
       expect(screen.getByTestId('jump-to-latest')).toBeTruthy();
 
@@ -3554,11 +3573,11 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
     }
   });
 
-  it('在 filesOpen 或 terminalOpen 遮罩打开期间切换会话并收到首批 records，关闭遮罩返回流视图时补执行视觉末条判定', () => {
+  it('在 filesOpen 或 terminalOpen 遮罩打开期间切换会话并收到首批 records，关闭遮罩返回流视图时补执行最后一条 user.say 定位', () => {
     const scrollHeightRef = { value: 2400 };
     const { cleanup } = installRealLayoutGeometry(scrollHeightRef, 800, {
-      'ov-u1': { top: 100, height: 120 },
-      'ov-stop': { top: 920, height: 1440 },
+      'ov-u1': { top: 920, height: 120 },
+      'ov-stop': { top: 1060, height: 1300 },
       'ov2-u1': { top: 1900, height: 120 },
     });
     try {
@@ -3587,7 +3606,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
           {...baseProps({ sessionId: 'ses-ov1', records: sesOverlayStop, loading: false, filesOpen: true })}
         />
       );
-      // 遮罩打开期间不误滚；关闭遮罩回到对话流时立刻补执行 stop 顶对齐 (920 - 16 = 904)
+      // 遮罩打开期间不误滚；关闭遮罩回到对话流时立刻补执行 ov-u1 顶对齐 (920 - 16 = 904)
       expect(scroller.scrollTop).toBe(0);
       rerender(
         <RecordStream
@@ -3596,7 +3615,7 @@ describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
       );
       expect(scroller.scrollTop).toBe(904);
 
-      // 场景2：terminalOpen 遮罩态下直接切到末条为 user.say 的 ses-ov2，再关闭终端返回流视图 -> 贴底 1600
+      // 场景2：terminalOpen 遮罩态下直接切到末条为 user.say（贴近底部）的 ses-ov2，再关闭终端返回流视图 -> 钳位 1600
       rerender(
         <RecordStream
           {...baseProps({ sessionId: 'ses-ov2', records: sesOverlayUser, loading: false, terminalOpen: true })}
