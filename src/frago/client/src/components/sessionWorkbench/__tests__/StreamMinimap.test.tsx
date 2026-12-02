@@ -226,7 +226,7 @@ describe('StreamMinimap', () => {
     }
   });
 
-  it('刻度颜色按标注状态出：没用过的暂存橙，没收口的分支正文色，其余中性', () => {
+  it('刻度颜色按标注状态出：没用过的暂存橙，没收口的分支正文色，引用独立蓝', () => {
     mount([
       mark('s1', reply.id, '第三点待定'),
       mark('s2', reply.id, '第一点选甲', { used: true, used_at: 2 }),
@@ -241,9 +241,9 @@ describe('StreamMinimap', () => {
       ticks.filter((el) => el.getAttribute('data-minimap-tick') === tone).map((el) => el.className);
     expect(cls('stack').every((c) => c.includes('bg-accent-warning'))).toBe(true);
     expect(cls('branch').every((c) => c.includes('bg-text-primary'))).toBe(true);
-    expect(cls('quote').every((c) => c.includes('bg-text-muted'))).toBe(true);
-    // 原型配色里没有蓝：刻度一道都不许是蓝的。
-    expect(ticks.some((el) => el.className.includes('accent-info'))).toBe(false);
+    expect(cls('quote').every((c) => c.includes('bg-accent-info'))).toBe(true);
+    const quoteTick = ticks.find((el) => el.getAttribute('data-mark-id') === 'q1');
+    expect(quoteTick?.className).toContain('is-quote');
     // 正文的分组与刻度同一套
     expect(painted.get('workbench-mark-stack')?.ranges.map((r) => r.toString())).toEqual(['第三点待定']);
     expect(painted.get('workbench-mark-branch')?.ranges.map((r) => r.toString())).toEqual(['第二点选乙']);
@@ -567,6 +567,77 @@ describe('方案 4A：过程旁白过滤、滚动条暂存轨、180ms 悬停提�
       const pathD = svg!.querySelector('path')?.getAttribute('d') || '';
       const startY = Number.parseFloat(pathD.split(' ')[2]);
       expect(Math.abs(startY - labelMidY)).toBeLessThan(0.2);
+    } finally {
+      scrollBox.remove();
+    }
+  });
+
+  it('引用标注在滚动条左侧渲染独立蓝色标签与蓝色引线，悬停提示「已引用」，点击触发跳回原文', () => {
+    vi.useFakeTimers();
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, get: () => 480 });
+
+    const quoteMark = mark('q-rail-1', reply.id, '第二点选乙', { kind: 'quote' });
+    const stackMark = mark('s-rail-1', user.id, '第一个决策点', { note: '待确认' });
+    const onLocateMark = vi.fn();
+    const onOpenPopover = vi.fn();
+
+    const scrollBox = document.createElement('div');
+    Object.defineProperty(scrollBox, 'scrollHeight', { configurable: true, value: 1200 });
+    Object.defineProperty(scrollBox, 'clientHeight', { configurable: true, value: 480 });
+    scrollBox.scrollTop = 0;
+
+    const userEl = document.createElement('div');
+    userEl.setAttribute('data-record-id', user.id);
+    userEl.getBoundingClientRect = () => ({ top: 120, left: 0, right: 200, bottom: 180 } as DOMRect);
+    scrollBox.appendChild(userEl);
+
+    const replyEl = document.createElement('div');
+    replyEl.setAttribute('data-record-id', reply.id);
+    replyEl.getBoundingClientRect = () => ({ top: 520, left: 0, right: 200, bottom: 600 } as DOMRect);
+    scrollBox.appendChild(replyEl);
+
+    document.body.appendChild(scrollBox);
+
+    try {
+      render(
+        <StreamMinimap
+          scrollRef={{ current: scrollBox }}
+          ticks={[]}
+          version={1}
+          onUserScroll={vi.fn()}
+          marks={[stackMark, quoteMark]}
+          onOpenPopover={onOpenPopover}
+          onLocateMark={onLocateMark}
+        />
+      );
+
+      // Stack 与 Quote 标签并存且样式区分
+      const stackLabel = screen.getByTestId('stack-rail-label');
+      const quoteLabel = screen.getByTestId('quote-rail-label');
+      expect(stackLabel.className).toContain('is-pending');
+      expect(quoteLabel.className).toContain('is-quote');
+      expect(quoteLabel.getAttribute('data-mark-id')).toBe('q-rail-1');
+      expect(quoteLabel.textContent).toContain('第二点选乙');
+
+      // 折线引线按类型分色
+      const layer = screen.getByTestId('stack-labels-layer');
+      expect(layer.querySelector('path.mm-leader-line.is-quote')).not.toBeNull();
+      expect(layer.querySelector('path.mm-leader-line.is-pending')).not.toBeNull();
+
+      // 悬停 180ms 展示引用内容与「已引用」状态
+      fireEvent.mouseEnter(quoteLabel);
+      act(() => {
+        vi.advanceTimersByTime(185);
+      });
+      const tip = screen.getByTestId('stack-hover-tip');
+      expect(tip.textContent).toContain('第二点选乙');
+      expect(tip.textContent).toContain('已引用');
+
+      // 点击引用标签触发 onLocateMark 而不触发 Stack 浮层
+      fireEvent.click(quoteLabel);
+      expect(onLocateMark).toHaveBeenCalledTimes(1);
+      expect(onLocateMark).toHaveBeenCalledWith(quoteMark);
+      expect(onOpenPopover).not.toHaveBeenCalled();
     } finally {
       scrollBox.remove();
     }

@@ -1551,6 +1551,8 @@ export interface RecordStreamProps {
   locateTarget?: { mark: WorkbenchMark; at: number } | null;
   /** 跳回原处的下场：找到了、正在往前翻页找、翻到开头也没找到。 */
   onLocateResult?: (id: string, result: LocateState | 'found') => void;
+  /** 点击滚动条轨侧的引用标签/刻度时跳回并闪亮对应原文。 */
+  onLocateMark?: (mark: WorkbenchMark) => void;
   /**
    * 挂不挂缩略滚动条。会话页挂；Teams 页也用这条记录流，但那一页守着「一屏只有一处实心
    * 绿」，人发言的绿条放过去就破了它，所以默认不挂。
@@ -1899,6 +1901,7 @@ export default function RecordStream({
   marks = NO_MARKS,
   locateTarget = null,
   onLocateResult,
+  onLocateMark,
   minimap = false,
   onSelectSession,
   onOpenFileDiff,
@@ -3459,7 +3462,7 @@ export default function RecordStream({
     showMinimap &&
     !filesOpen &&
     !terminalOpen &&
-    marks.some((m) => m.kind === 'stack' && !m.used);
+    marks.some((m) => (m.kind === 'stack' && !m.used) || m.kind === 'quote');
   const streamNonRail =
     !sessionId || !showMinimap || filesOpen || terminalOpen;
 
@@ -4709,6 +4712,7 @@ export default function RecordStream({
           popoverOpen={Boolean(stackPopover)}
           activePopover={stackPopover}
           onOpenPopover={onOpenStackPopover}
+          onLocateMark={onLocateMark}
           showStackRail={!filesOpen && !terminalOpen}
         />
       ) : null}

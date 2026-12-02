@@ -1246,11 +1246,11 @@
    先被挖掉，所以这里只管各自的样子。深浅主题各自沿用已有的变量。字色不动：正文原来
    什么颜色就还是什么颜色，读起来不打断。 */
 ::highlight(workbench-mark-quote) {
-  background-color: var(--border-strong);
+  background-color: color-mix(in srgb, var(--accent-info) 22%, transparent);
   text-decoration-line: underline;
   text-decoration-style: solid;
-  text-decoration-color: var(--text-muted);
-  text-decoration-thickness: 1px;
+  text-decoration-color: var(--accent-info);
+  text-decoration-thickness: 1.5px;
   text-underline-offset: 3px;
 }
 
@@ -4630,6 +4630,11 @@
   opacity: 0.72;
 }
 
+.mm-tick.is-quote {
+  height: 3px;
+  background: var(--accent-info);
+}
+
 /* 方案 5A：消息流滚动容器、Watcher 视图与底部输入区共享同一水平轨道真源 */
 #record-stream-scroll.wb-stream-scroll {
   padding-left: var(--detail-gutter-l, 20px);
@@ -4697,6 +4702,10 @@
 
 .mm-leader-line.is-used {
   stroke: var(--border-strong);
+}
+
+.mm-leader-line.is-quote {
+  stroke: var(--accent-info-border);
 }
 
 .mm-leader-line.is-cluster {
@@ -4800,6 +4809,30 @@
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
 }
 
+.mm-label.is-quote {
+  border-color: var(--accent-info-border);
+  background: var(--bg-card);
+}
+
+.mm-label.is-quote .lbl-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-info);
+  flex-shrink: 0;
+}
+
+.mm-label.is-quote .lbl-dot {
+  background: var(--accent-info);
+}
+
+.mm-label.is-quote:hover,
+.mm-label.is-quote.is-active {
+  border-color: var(--accent-info);
+  background: color-mix(in srgb, var(--accent-info) 12%, var(--bg-card));
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.22);
+}
+
 /* 聚合胶囊 ×N */
 .mm-cluster {
   height: 24px;
@@ -4840,6 +4873,25 @@
 .mm-cluster.is-all-draft:hover,
 .mm-cluster.is-all-draft.is-active {
   border-color: var(--accent-primary);
+}
+
+.mm-cluster.is-all-quote {
+  border-color: var(--accent-info-border);
+  background: var(--bg-card);
+}
+
+.mm-cluster.is-all-quote .lbl-dot {
+  background: var(--accent-info);
+}
+
+.mm-cluster.is-all-quote .lbl-cnt {
+  color: var(--accent-info);
+}
+
+.mm-cluster.is-all-quote:hover,
+.mm-cluster.is-all-quote.is-active {
+  border-color: var(--accent-info);
+  background: color-mix(in srgb, var(--accent-info) 10%, var(--bg-card));
 }
 
 /* 轨道顶端汇总入口（更早未加载 / 已处理回看） */
@@ -7157,7 +7209,8 @@
   }
 
   .mm-tick.is-pending,
-  .mm-tick.is-draft {
+  .mm-tick.is-draft,
+  .mm-tick.is-quote {
     height: 4px;
     width: 14px;
     left: -1px;

@@ -2030,6 +2030,11 @@ export default function SessionWorkbenchPage() {
               onSelectSession={openSession}
               locateTarget={locateTarget}
               onLocateResult={onLocateResult}
+              onLocateMark={(mark) => {
+                onLocateResult(mark.id, 'found');
+                setLocateTarget({ mark, at: Date.now() });
+                setStackPopover(null);
+              }}
               /* 「文件」那一档：与镜头同一排的兄弟按钮，清单由这一页备好交过来——它要调
                  这一页的浮窗、要在换会话时跟着收掉，状态留在这一页才不用两头同步。 */
               filesView={

@@ -18,9 +18,11 @@ export const STACK_MAX_OFFSET = 36;
 
 export type StackStatus = 'pending' | 'draft' | 'used';
 
+export type RailItemStatus = 'pending' | 'draft' | 'quote';
+
 export interface StackRailItem {
   mark: WorkbenchMark;
-  status: 'pending' | 'draft';
+  status: RailItemStatus;
   rawY: number;
 }
 
@@ -41,6 +43,7 @@ export type StackRailEntity =
       h: number;
       prefItem: StackRailItem;
       allDraft: boolean;
+      allQuote: boolean;
     };
 
 export function stackStatusOf(
@@ -74,8 +77,12 @@ function makeClusterEntity(
 ): Extract<StackRailEntity, { kind: 'cluster' }> {
   const cy = items.reduce((sum, it) => sum + it.rawY, 0) / items.length;
   const maxC = Math.max(topReserve, railH - 8 - STACK_CLUSTER_H);
-  const prefItem = items.find((it) => it.status === 'pending') ?? items[0];
+  const prefItem =
+    items.find((it) => it.status === 'pending') ??
+    items.find((it) => it.status === 'draft') ??
+    items[0];
   const allDraft = items.every((it) => it.status === 'draft');
+  const allQuote = items.every((it) => it.status === 'quote');
   return {
     kind: 'cluster',
     id: items.map((it) => it.mark.id).join('+'),
@@ -85,6 +92,7 @@ function makeClusterEntity(
     h: STACK_CLUSTER_H,
     prefItem,
     allDraft,
+    allQuote,
   };
 }
 

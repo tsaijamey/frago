@@ -2689,6 +2689,7 @@
       "statusDraft": "In draft",
       "statusPending": "Pending",
       "statusUsed": "Used",
+      "statusQuoted": "Quoted",
       "unloadedHint": "Earlier message (not loaded)",
       "removeFromDraftShort": "Unfill",
       "removeFromDraft": "Remove from draft",

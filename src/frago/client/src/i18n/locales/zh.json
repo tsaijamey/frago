@@ -2689,6 +2689,7 @@
       "statusDraft": "已入草稿",
       "statusPending": "待处理",
       "statusUsed": "用过了",
+      "statusQuoted": "已引用",
       "unloadedHint": "更早消息（尚未加载）",
       "removeFromDraftShort": "移出草稿",
       "removeFromDraft": "从草稿移除",
