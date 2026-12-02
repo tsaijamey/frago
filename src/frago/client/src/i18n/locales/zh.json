@@ -2015,9 +2015,14 @@
       "newSession": "新建会话",
       "reload": "重新拉清单",
       "filterAll": "全部",
+      "filterDecision": "等待拍板",
+      "filterForYou": "待你处理",
       "filterNeedsDecision": "待拍板",
       "filterCallbackBacklog": "待回传",
       "filterRunning": "运行中",
+      "branchShort": "分支",
+      "empFilterClear": "清除员工过滤",
+      "empFilterPrefix": "只看 {{name}}",
       "timeline": "日历 · 时间轴",
       "timelineHint": "按月查看每天 token 用量，点击日期展开当日时间轴，或按标签词跨日期查找会话",
       "todayOnly": "只看今天",
@@ -2192,7 +2197,12 @@
       "feedbackUnsnoozed": "已撤销搁置：「{{title}}」",
       "feedbackUndone": "已撤销操作：「{{title}}」",
       "unassigned": "未绑定",
-      "noneValue": "—"
+      "noneValue": "—",
+      "truthBarDecision": "等待拍板",
+      "truthBarDecisionDetail": "{{total}} 项（{{schedule}} 定时 · {{session}} 会话）",
+      "truthBarForYou": "待你处理",
+      "truthBarForYouNote": "正常陈述回复不进入此收件箱，留在左栏「待你处理」",
+      "truthBarViewRail": "去左栏看全部"
     },
     "stream": {
       "lens": {
@@ -3057,7 +3067,7 @@
       "doingNotice": "收到系统提示"
     },
     "forYou": {
-      "label": "For you",
+      "label": "待你处理",
       "sending": "发送中",
       "stoppedAt": "{{time}} 停下，一直在等你",
       "agentOnIt": "Agent 在干活"

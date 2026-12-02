@@ -186,7 +186,6 @@ def _extract_session_card_sync(session_id: str) -> dict[str, Any] | None:
     """同步读取最近记录中末尾未作答的助手交互决策卡明细；若已被回答或推进则返回 None。"""
     try:
         from frago.server.services import session_observer, workbench_queue
-
         recs = record_reader.read_records(session_id, limit=50, tail=True)
     except Exception:  # noqa: BLE001
         return None
@@ -201,6 +200,8 @@ def _extract_session_card_sync(session_id: str) -> dict[str, Any] | None:
         if not workbench_queue.record_has_interactive_card(rec, recs):
             continue
         text_candidates: list[str] = []
+        if isinstance(payload.get("body"), str):
+            text_candidates.append(payload["body"])
         if isinstance(payload.get("text"), str):
             text_candidates.append(payload["text"])
         if isinstance(payload.get("body"), str):

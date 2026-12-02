@@ -147,7 +147,7 @@ describe('卡片「…」菜单里的「从今天移出」', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
-  it('捡回的 worker 以顶层卡摆在「今天捡回」里，不落进折起的 worker 区', () => {
+  it('捡回的 worker 直接浮出在平铺清单里，不渲染旧版 picked-header / workers-header', () => {
     render(
       <TestRail
         state={railState([
@@ -159,19 +159,16 @@ describe('卡片「…」菜单里的「从今天移出」', () => {
         today={fakeToday([SID])}
       />
     );
-    const header = screen.getByTestId('picked-header');
-    expect(header.textContent).toContain('今天捡回');
-    expect(header.textContent).toContain('1');
+    expect(screen.queryByTestId('picked-header')).toBeNull();
+    expect(screen.queryByTestId('workers-header')).toBeNull();
     expect(
       screen
         .getAllByTestId('session-item')
         .some((el) => (el.textContent ?? '').includes(SID))
     ).toBe(true);
-    // 捡回之后不再归「不知道谁派的 worker」——那块默认折起，归进去等于没捡。
-    expect(screen.queryByTestId('workers-header')).toBeNull();
   });
 
-  it('「今天捡回」区摆在 Pinned 下方', () => {
+  it('置顶会话排在捡回会话上方，各自只出现一次且不渲染旧分组标题', () => {
     pinsState.pinned = [OTHER];
     render(
       <TestRail
@@ -181,13 +178,12 @@ describe('卡片「…」菜单里的「从今天移出」', () => {
         today={fakeToday([SID])}
       />
     );
-    const pinned = screen.getByTestId('pinned-header');
-    const picked = screen.getByTestId('picked-header');
-    expect(
-      pinned.compareDocumentPosition(picked) & Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    // 置顶的那场只在 Pinned 里有一张，不在「今天捡回」里重复。
-    expect(picked.textContent).toContain('1');
+    expect(screen.queryByTestId('pinned-header')).toBeNull();
+    expect(screen.queryByTestId('picked-header')).toBeNull();
+    const titles = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
+    expect(titles).toHaveLength(2);
+    expect(titles[0]).toContain(OTHER);
+    expect(titles[1]).toContain(SID);
   });
 
   it('不传今天的名单（只读场景）就没有这一项', () => {
@@ -202,7 +198,7 @@ describe('卡片「…」菜单里的「从今天移出」', () => {
     expect(screen.queryByTestId('session-menu-remove-today')).toBeNull();
   });
 
-  it('主会话或 branched 会话任意一方加入 Today，整个上下文组在「今天捡回」里合为一整个 group 显示', () => {
+  it('branched 会话加入 Today 后，主会话与分支会话（.is-branch）一同显示，主会话点「从今天放下」联动移除', () => {
     const MAIN = 'main-sess-01';
     const WORKER = 'worker-sess-01';
     const BRANCH = 'branch-sess-01';
@@ -220,7 +216,6 @@ describe('卡片「…」菜单里的「从今天移出」', () => {
       }),
     ];
 
-    // 仅将 branched 会话加入 Today，主会话与 worker 也应作为一个整体 group 出现在「今天捡回」区
     render(
       <TestRail
         state={railState(rows)}
@@ -230,29 +225,18 @@ describe('卡片「…」菜单里的「从今天移出」', () => {
       />
     );
 
-    const header = screen.getByTestId('picked-header');
-    expect(header.textContent).toContain('今天捡回');
-    expect(header.textContent).toContain('1');
+    expect(screen.queryByTestId('picked-header')).toBeNull();
+    expect(screen.queryByTestId('toggle-workers')).toBeNull();
 
     const items = screen.getAllByTestId('session-item');
     expect(items).toHaveLength(2);
     expect(items[0].textContent).toContain('主线会话：日历迭代');
+    expect(items[0].getAttribute('data-branch')).toBeNull();
     expect(items[1].textContent).toContain('分支会话：时间轴样式');
+    expect(items[1].getAttribute('data-branch')).toBe('true');
+    expect(items[1].className).toContain('is-branch');
 
-    // 主会话与分支会话包在同一个 branchPos 容器（group）内
-    const branchPosOf = (el: HTMLElement) =>
-      el.closest('[data-branch-pos]')?.getAttribute('data-branch-pos') ?? null;
-    expect(branchPosOf(items[0])).toBe('head');
-    expect(branchPosOf(items[1])).toBe('tail');
-
-    // 主会话带着折叠的 worker（点击可展开进同一 group）
-    expect(screen.getByTestId('toggle-workers').textContent).toBe('1');
-    fireEvent.click(screen.getByTestId('toggle-workers'));
-    const expandedItems = screen.getAllByTestId('session-item');
-    expect(expandedItems).toHaveLength(3);
-    expect(expandedItems.map(branchPosOf)).toEqual(['head', 'mid', 'tail']);
-
-    // 在主会话的「…」菜单点「从今天放下」也能把整组一起放下
+    // 在主会话的「…」菜单点「从今天放下」也能把分支编号一起放下
     const menuButtons = screen.getAllByTestId('session-menu-button');
     fireEvent.click(menuButtons[0]);
     fireEvent.click(screen.getByTestId('session-menu-remove-today'));

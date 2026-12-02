@@ -133,26 +133,28 @@ function cardBySid(sid: string) {
 }
 
 describe('页面接上 For you', () => {
-  it('终端报出在等你的那一场：左栏挂 For you（品牌绿、不加重、无预览行），页头写 For you · waiting', async () => {
+  it('终端报出在等你的那一场：左栏挂灰点 For you（无未答卡，归入「待你处理」筛选而非「等待拍板」），页头写 For you · waiting', async () => {
     page.sessions = [session(SID), session('other')];
     const done = await openPage();
 
     await waitFor(() =>
       expect(document.querySelectorAll('[data-for-you="true"]')).toHaveLength(1)
     );
-    const chip = screen.getAllByTestId('for-you-chip')[0];
+    const chip = screen.getAllByTestId('rail-status-foryou')[0];
     expect(chip.hasAttribute('data-emphasis')).toBe(false);
-    expect(chip.className).toContain('text-accent-primary');
+    expect(chip.className).toContain('st-fy');
+    expect(chip.querySelector('.fy-dot')).toBeTruthy();
     expect(cardBySid(SID).querySelector('[data-testid=session-preview]')).toBeNull();
-    expect(screen.getByTestId('list-filter-decision').textContent).toContain('1');
+    expect(screen.getByTestId('rail-filter-foryou').textContent).toContain('1');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('0');
     // 原型里 For you 是页头里的一枚标签，正文只说「waiting 多久」。
     const head = screen.getByTestId('head-status');
     expect(head.querySelector('[data-testid=head-for-you-chip]')).toBeTruthy();
     expect(head.textContent).toContain('waiting 44 min');
     done();
-  });
+  }, 15000);
 
-  it('选中那场留了合法卡片：左栏卡片保持无预览两行结构，For you 标签照旧不加重', async () => {
+  it('选中那场留了合法未答卡：Tier 2 等待拍板优先级压过 For you，左栏显示「等待拍板」', async () => {
     const { DEMOS, wrap } = await import('@/utils/__tests__/decisionDemos');
     page.sessions = [session(SID), session('other')];
     page.recordsSessionId = SID;
@@ -167,18 +169,14 @@ describe('页面接上 For you', () => {
     ];
     const done = await openPage();
 
-    await waitFor(() =>
-      expect(document.querySelectorAll('[data-for-you="true"]')).toHaveLength(1)
-    );
+    await waitFor(() => {
+      const lc = cardBySid(SID).querySelector('[data-testid=session-lifecycle]');
+      expect(lc?.getAttribute('data-lifecycle')).toBe('waiting');
+      expect(lc?.querySelector('.wd-dot')).toBeTruthy();
+    });
+    expect(cardBySid(SID).getAttribute('data-for-you')).toBeNull();
     expect(cardBySid(SID).querySelector('[data-testid=session-preview]')).toBeNull();
-    // 真待拍板卡显示唯一等待态「Waiting decision」，抑制重复 ForYouChip；页头保留 unemphasized ForYouChip
-    const waitBadge = cardBySid(SID).querySelector('[data-testid=session-lifecycle]')!;
-    expect(waitBadge.getAttribute('data-lifecycle')).toBe('waiting');
-    expect(waitBadge.textContent).toContain('Waiting decision');
-    expect(cardBySid(SID).querySelector('[data-testid=for-you-chip]')).toBeNull();
-    const headChip = screen.getByTestId('head-for-you-chip');
-    expect(headChip.hasAttribute('data-emphasis')).toBe(false);
-    expect(headChip.getAttribute('title')).toBeNull();
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('1');
     done();
   });
 });

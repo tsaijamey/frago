@@ -11,7 +11,7 @@
 import { describe, expect, it, vi, beforeAll, beforeEach } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 
-import { TestRail } from './railTestKit';
+import { TestRail, fakeForYou } from './railTestKit';
 import SessionItem from '../SessionItem';
 import type { WorkbenchSession, WorkbenchSessionsState } from '@/hooks/useWorkbenchSessions';
 import i18n from '@/i18n';
@@ -46,6 +46,16 @@ vi.mock('@/hooks/useSessionPins', () => ({
     collapsed: pins.collapsed,
     setCollapsed: pins.setCollapsed,
   }),
+}));
+
+vi.mock('react-virtuoso', () => ({
+  Virtuoso: ({
+    data,
+    itemContent,
+  }: {
+    data: unknown[];
+    itemContent: (index: number, row: unknown) => React.ReactNode;
+  }) => <div>{(data ?? []).map((row, i) => <div key={i}>{itemContent(i, row)}</div>)}</div>,
 }));
 
 const NOOP = () => {};
@@ -109,7 +119,7 @@ describe('SessionRail 置顶区', () => {
     expect(screen.getAllByTestId('session-item')).toHaveLength(3);
   });
 
-  it('每张卡状态行最右都有「…」，悬停带字的置顶按钮已退场', () => {
+  it('标题行最右是「…」，悬停带字的置顶按钮已退场', () => {
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
     expect(screen.getAllByTestId('session-menu-button')).toHaveLength(3);
     expect(screen.queryByTestId('toggle-pin')).toBeNull();
@@ -130,11 +140,11 @@ describe('SessionRail 置顶区', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
-  it('Pinned 组里的卡不画图钉；组外的置顶卡照旧画', () => {
+  it('平铺清单取消独立 Pinned 分组后，置顶卡在行尾画图钉标记（inPinnedGroup=true 时仍隐藏）', () => {
     pins.pinned = [OC_SID];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
     const pinnedCard = screen.getAllByTestId('session-item').find((el) => el.getAttribute('data-pinned'))!;
-    expect(pinnedCard.querySelector('[data-testid=session-pinned]')).toBeNull();
+    expect(pinnedCard.querySelector('[data-testid=session-pinned]')).toBeTruthy();
 
     render(
       <SessionItem
@@ -142,19 +152,19 @@ describe('SessionRail 置顶区', () => {
         selected={false}
         copied={false}
         pinned
-        inPinnedGroup={false}
+        inPinnedGroup
         onSelect={NOOP}
         onCopy={NOOP}
       />
     );
     const solo = screen.getAllByTestId('session-item').find((el) => el.textContent?.includes('会话 solo'))!;
-    expect(solo.querySelector('[data-testid=session-pinned]')).toBeTruthy();
+    expect(solo.querySelector('[data-testid=session-pinned]')).toBeNull();
   });
 
-  it('置顶的那几场单独成区，排在最前', () => {
+  it('置顶的那几场平铺排在最前，不渲染旧版 pinned-header', () => {
     pins.pinned = [OC_SID];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    expect(screen.getByTestId('pinned-header').textContent).toContain('置顶');
+    expect(screen.queryByTestId('pinned-header')).toBeNull();
     expect(titles()[0]).toContain(OC_SID);
   });
 
@@ -162,7 +172,7 @@ describe('SessionRail 置顶区', () => {
     pins.pinned = [OC_SID];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
     expect(titles().filter((t) => t.includes(OC_SID))).toHaveLength(1);
-    expect(screen.getByTestId('rest-header').textContent).toContain('2');
+    expect(screen.queryByTestId('rest-header')).toBeNull();
   });
 
   it('置顶区的次序照置顶的次序，不按活动时刻重排', () => {
@@ -179,52 +189,43 @@ describe('SessionRail 置顶区', () => {
     expect(shown[1]).toContain(OC_SID);
   });
 
-  it('折起来之后置顶那几场不再摆出来', () => {
+  it('平铺模式下置顶会话始终可见，不设折叠组与 current-below 横幅', () => {
     pins.pinned = [OC_SID];
     pins.collapsed = true;
-    render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    expect(titles().some((t) => t.includes(OC_SID))).toBe(false);
+    render(<TestRail state={railState(rows)} selectedId={OC_SID} onSelect={NOOP} />);
+    expect(titles().some((t) => t.includes(OC_SID))).toBe(true);
+    expect(screen.queryByTestId('pinned-header')).toBeNull();
+    expect(screen.queryByTestId('current-below')).toBeNull();
   });
 
-  it('折起来之后仍报得出折掉了几场', () => {
-    pins.pinned = [OC_SID, CX_SID];
-    pins.collapsed = true;
-    render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    // 不报的话，人看不出自己折掉了什么。
-    expect(screen.getByTestId('pinned-header').textContent).toContain('2');
-  });
-
-  it('点分区标题就把整片折起来 / 摊开', () => {
-    pins.pinned = [OC_SID];
-    render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    const header = screen.getByTestId('pinned-header');
-    expect(header.getAttribute('aria-expanded')).toBe('true');
-    fireEvent.click(header);
-    expect(pins.setCollapsed).toHaveBeenCalledWith(true);
-  });
-
-  it('置顶数量不设上限', () => {
+  it('置顶数量不设上限（全量摆出或受外层列表承接，不被截断）', () => {
     const many = Array.from({ length: 120 }, (_, i) => session({ session_id: `ses_${i}` }));
     pins.pinned = many.map((s) => s.session_id);
     render(<TestRail state={railState(many)} selectedId={null} onSelect={NOOP} />);
-    // 上限是替人做决定。名单报的是真数，不是截断后的数。
-    expect(screen.getByTestId('pinned-header').textContent).toContain('120');
+    expect(screen.getAllByTestId('session-item')).toHaveLength(120);
   });
 
-  it('置顶区不跟状态筛选走', () => {
-    // 人点了「在跑」，清单只剩一场；置顶的那场是「已完成」，它仍该留在置顶区。
+  it('置顶区不受 visible 过滤缩减，命中筛选条件的置顶项仍留在最前', () => {
     pins.pinned = [OC_SID];
     const state = railState(rows, {
       visible: [rows[0]],
+      todaySessions: [rows[0]],
       filter: 'for-you',
     });
-    render(<TestRail state={state} selectedId={null} onSelect={NOOP} />);
+    render(
+      <TestRail
+        state={state}
+        selectedId={null}
+        onSelect={NOOP}
+        forYou={fakeForYou({
+          [OC_SID]: { waitingSince: 1_753_800_000_000, words: '需要确认', unseen: false },
+        })}
+      />
+    );
     expect(titles().some((t) => t.includes(OC_SID))).toBe(true);
   });
 
   it('置顶不跟今天走：今天没动过的置顶会话照样摆出来', () => {
-    // 2026-10-19 主人定：置顶是「我点名要一直摆在上面」，不受今天过滤影响；
-    // 今天那一道只管 Pinned 下面的清单。
     pins.pinned = [OC_SID];
     const todayRows = rows.filter((s) => s.session_id !== OC_SID);
     const state = railState(rows, {
@@ -232,11 +233,11 @@ describe('SessionRail 置顶区', () => {
       todaySessions: todayRows,
     });
     render(<TestRail state={state} selectedId={null} onSelect={NOOP} />);
-    expect(screen.getByTestId('pinned-header').textContent).toContain('1');
     expect(titles().filter((t) => t.includes(OC_SID))).toHaveLength(1);
+    expect(titles()[0]).toContain(OC_SID);
   });
 
-  it('原会话在置顶区（即便自身最后回复在昨天、不在 visible 中）时，从它分出的新分支仍与原会话组合在置顶区，不掉进其余会话', () => {
+  it('原会话被置顶（即便自身最后回复在昨天、不在 visible 中）时，其分支仍紧跟在原会话下方以 .is-branch 轻缩进展示', () => {
     const pinnedParent = session({
       session_id: '7f928ea5-5b31-4f73-8e3a-9a13beec2e61',
       title: 'Data Agent - Use Case',
@@ -256,31 +257,26 @@ describe('SessionRail 置顶区', () => {
     });
     pins.pinned = [pinnedParent.session_id];
     const allRows = [branchChild, otherToday, pinnedParent];
-    // 原会话是昨天的，不在 visible / todaySessions 里；分支会话与独立今日会话在今天可见列表中。
     const todayRows = [branchChild, otherToday];
     const state = railState(allRows, {
       visible: todayRows,
       todaySessions: todayRows,
     });
-    const { container } = render(<TestRail state={state} selectedId={branchChild.session_id} onSelect={NOOP} />);
+    render(<TestRail state={state} selectedId={branchChild.session_id} onSelect={NOOP} />);
 
     const shown = titles();
-    // 顺序应当是：置顶区里「原会话 → 分支会话」，随后才是其余会话里的「独立今日会话」
     expect(shown[0]).toContain('Data Agent - Use Case');
     expect(shown[1]).toContain('Clarification与Semantic同步');
     expect(shown[2]).toContain('独立今日会话');
 
-    // 其余会话（Everything else）计数只算那 1 条独立今日会话，不包含已经挂进置顶组的分支会话
-    expect(screen.getByTestId('rest-header').textContent).toContain('1');
-
-    // 原会话与分支会话在置顶区里构成完整的 branchPos head -> tail 容器
-    const branchWrappers = container.querySelectorAll('[data-branch-pos]');
-    expect(branchWrappers).toHaveLength(2);
-    expect(branchWrappers[0]?.getAttribute('data-branch-pos')).toBe('head');
-    expect(branchWrappers[1]?.getAttribute('data-branch-pos')).toBe('tail');
+    expect(screen.queryByTestId('rest-header')).toBeNull();
+    const items = screen.getAllByTestId('session-item');
+    expect(items[0].getAttribute('data-branch')).toBeNull();
+    expect(items[1].getAttribute('data-branch')).toBe('true');
+    expect(items[1].className).toContain('is-branch');
   });
 
-  it('Hand to new session 产生的交接会话与原会话归入同一 group，并在组内按最新序号向上排列（#3 → #2 → #1）', () => {
+  it('Hand to new session 产生的交接会话按最新序号向上排列（#3 → #2 → #1），不渲染旧版 branchPos / branch-of', () => {
     const s1 = session({
       session_id: '11111111-1111-4111-8111-111111111111',
       title: '重构会话工作台 #1',
@@ -309,33 +305,25 @@ describe('SessionRail 置顶区', () => {
       created_at: 1_753_850_000_000,
       last_reply_at: 1_753_850_000_000,
     });
-    // 按服务端最新回复倒序传入：s3 最新，其次是 other，再是 s2、s1
     const allRows = [s3, other, s2, s1];
     const { container } = render(
       <TestRail state={railState(allRows)} selectedId={s3.session_id} onSelect={NOOP} />
     );
 
     const shown = titles();
-    // 整组排在最新交接会话 s3 所在的首位，组内自上而下依次为 #3 → #2 → #1，随后是独立会话
     expect(shown[0]).toContain('重构会话工作台 #3');
     expect(shown[1]).toContain('重构会话工作台 #2');
     expect(shown[2]).toContain('重构会话工作台 #1');
     expect(shown[3]).toContain('另一场普通会话');
 
-    // 三场交接链会话装在同一个 branchPos 容器（head -> mid -> tail）中，且不渲染分支专属的 branched 标签
-    const groupWrappers = container.querySelectorAll('[data-branch-pos]');
-    expect(groupWrappers).toHaveLength(3);
-    expect(groupWrappers[0]?.getAttribute('data-branch-pos')).toBe('head');
-    expect(groupWrappers[1]?.getAttribute('data-branch-pos')).toBe('mid');
-    expect(groupWrappers[2]?.getAttribute('data-branch-pos')).toBe('tail');
+    expect(container.querySelectorAll('[data-branch-pos]')).toHaveLength(0);
     expect(screen.queryByTestId('branch-of')).toBeNull();
   });
 
   it('名单里有编号、清单里没那场时就是不显示，也不报错', () => {
-    // 会话档案被滚删了。NEVER 因此把编号从名单里踢掉——一次滚删不该清空人的置顶。
     pins.pinned = ['ses_已经被滚删的那场'];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    expect(screen.getByTestId('pinned-header').textContent).toContain('0');
+    expect(screen.queryByTestId('pinned-header')).toBeNull();
     expect(screen.getAllByTestId('session-item')).toHaveLength(3);
   });
 
@@ -354,37 +342,14 @@ describe('SessionRail 置顶区', () => {
     expect(screen.getByTestId('session-menu-pin').textContent).toBe('置顶');
   });
 
-  it('四个分区标题同一套长相：11px 大写小字、中性灰、右端写「一直在最上面」、不用绿，分区之间有分割线', () => {
+  it('极简平铺列表不再渲染任何 .rsec 分区标题或 current-below 提示', () => {
     pins.pinned = [OC_SID];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    const header = screen.getByTestId('pinned-header');
-    const rest = screen.getByTestId('rest-header');
-    for (const h of [header, rest]) {
-      expect(h.className).toContain('text-[11px]');
-      expect(h.className).toContain('font-semibold');
-      expect(h.className).toContain('uppercase');
-      expect(h.className).toContain('text-text-muted');
-    }
-    expect(header.textContent).toContain('置顶');
-    expect(header.textContent).not.toContain('一直在最上面');
-    expect(header.outerHTML).not.toContain('text-accent-primary');
-    // 分区标题行前面的那道水平分割线：第一个标题行不带，后面的标题行带
-    expect(header.parentElement?.className ?? '').not.toContain('border-t');
-    expect(rest.parentElement?.className ?? '').toContain('border-t');
-  });
-
-  it('选中那条在折起的置顶组里：出现「当前会话在下面」，点一下先把置顶组摊开', () => {
-    pins.pinned = [OC_SID];
-    pins.collapsed = true;
-    render(<TestRail state={railState(rows)} selectedId={OC_SID} onSelect={NOOP} />);
-    const hint = screen.getByTestId('current-below');
-    expect(hint.textContent).toContain('当前会话在下面');
-    fireEvent.click(hint);
-    expect(pins.setCollapsed).toHaveBeenCalledWith(false);
-  });
-
-  it('选中那条就在眼前时不出现提示行', () => {
-    render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
+    expect(screen.queryByTestId('pinned-header')).toBeNull();
+    expect(screen.queryByTestId('rest-header')).toBeNull();
+    expect(screen.queryByTestId('picked-header')).toBeNull();
+    expect(screen.queryByTestId('schedules-header')).toBeNull();
+    expect(screen.queryByTestId('workers-header')).toBeNull();
     expect(screen.queryByTestId('current-below')).toBeNull();
   });
 });

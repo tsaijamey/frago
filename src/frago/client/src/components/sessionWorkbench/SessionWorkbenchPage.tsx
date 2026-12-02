@@ -1994,6 +1994,7 @@ export default function SessionWorkbenchPage() {
             <DecisionCardContext.Provider value={cards.host}>
             <RecordStream
               sessionId={selectedId}
+              forYou={Boolean(selectedId && forYou.infoOf(selectedId))}
               // 换会话那一拍手上还是上一场的记录，不摆出来：摆了人会以为新这一场就长这样。
               records={recordsSessionId === selectedId ? records : []}
               loading={loading}

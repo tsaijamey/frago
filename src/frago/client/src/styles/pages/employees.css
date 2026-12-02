@@ -85,43 +85,7 @@
   --emp-border: rgba(71, 95, 122, 0.22);
 }
 
-/* SessionRail 员工会话顶栏色带。高 28px（5+4 内距 + 1px 底线 + 18.2 行高），位置与高度未动。
-   整条铺满 --emp-bg 实心色，文字取 --emp-fg、底线取 --emp-border——满幅色带就是员工归属本身，
-   名字前那枚圆点只是同一语义的重复标记。
-   2026-11-13 曾改成中性 wash 降噪，同日按人类指令还原：色带改回实心色（详见下方 emp-dot）。 */
-.si-emp-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 22px;
-  min-height: 22px;
-  padding: 0 12px;
-  background: color-mix(in srgb, var(--emp-bg) 68%, var(--bg-secondary));
-  color: var(--emp-fg);
-  border-bottom: 1px solid var(--emp-border);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.25;
-  letter-spacing: 0;
-}
-.si-emp-bar .emp-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 999px;
-  background: currentColor;
-  opacity: 1;
-  flex-shrink: 0;
-}
-.si-emp-bar .emp-name {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* 父容器 .si 的 inset box-shadow 位于子元素 .si-emp-bar 实心背景之下；
-   通过顶层无交互伪元素 ::after 把整圈 1px 描边同步画到最上层，确保员工顶栏上沿与四角不被遮挡。 */
+/* 父容器 .si 的选中外圈由 ::after 绘制，确保 1px 描边不被子元素遮挡。 */
 .si::after {
   content: '';
   position: absolute;
@@ -132,15 +96,6 @@
 }
 .si[aria-current='true']::after {
   box-shadow: inset 0 0 0 1px var(--sel-border);
-}
-.si:not([aria-current='true'])[data-branch-root='true']::after {
-  box-shadow: inset 0 0 0 1px var(--grp-card-border);
-}
-.si:not([aria-current='true']):not([data-branch-root='true'])[data-stacked='true']::after {
-  box-shadow: inset 0 0 0 1px var(--grp-border);
-}
-.si:not([aria-current='true']):not([data-branch-root='true']):not([data-stacked='true']):not([data-branch-card='true']):not([data-nested='true'])[data-employee]::after {
-  box-shadow: inset 0 0 0 1px var(--emp-border, var(--border-color));
 }
 
 /* === 员工卡片（员工页网格里那一种） ===
@@ -1620,6 +1575,85 @@ button.emp-av:focus-visible {
 
 .emp-av-st.st-completed {
   background: var(--av-done-dot);
+}
+
+.emp-av-st.st-foryou {
+  background: var(--text-muted);
+  opacity: 0.72;
+}
+
+.emp-av-spacer {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+}
+
+.emp-name-link {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 16px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  cursor: pointer;
+}
+
+.emp-name-link:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.emp-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 10px 6px;
+  padding: 4px 6px 4px 8px;
+  border-radius: 7px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text-secondary);
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.emp-filter-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.emp-filter-cnt {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.emp-filter-clear {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.emp-filter-clear:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }
 
 /* 2. 会话顶栏：28px 头像 + 悬停编辑微标 + 可点岗位芯片 */
