@@ -235,9 +235,6 @@ export default function ProfileForm({ pm }: { pm: ProfilesController }) {
       <div>
         <label htmlFor="profile-api-key" className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
           {t('settings.profiles.apiKey')}
-          {viewMode === 'edit' && (
-            <span className="ml-2 text-[var(--text-muted)]">({t('settings.general.leaveEmptyToKeep')})</span>
-          )}
         </label>
         <div className="flex gap-2">
           <input

@@ -449,9 +449,11 @@ export function DecisionCard({
           : t('workbench.decision.answer');
       actions = (
         <div className="flex items-center justify-end gap-1.5">
-          <span className="mr-auto text-[11px] text-text-muted">
-            {t(block.draft != null ? 'workbench.decision.draftHint' : 'workbench.decision.hint')}
-          </span>
+          {block.draft != null ? (
+            <span className="mr-auto text-[11px] text-text-muted">
+              {t('workbench.decision.draftHint')}
+            </span>
+          ) : null}
           <button type="button" data-testid="decision-answer" disabled={!live || !canSubmit} onClick={() => submit()} className={answerBtnClass}>
             {label}
           </button>
@@ -588,15 +590,7 @@ export function DecisionCard({
       {!done ? (
         <div className="dc-pending-bar" data-testid="decision-pending-bar">
           <Clock size={12} className="shrink-0" />
-          <span>
-            {block.fromTeammate
-              ? isZh
-                ? '队友请求 · 等待你拍板'
-                : 'Teammate request · Waiting for your decision'
-              : isZh
-                ? '等待你拍板'
-                : 'Waiting for your decision'}
-          </span>
+          <span>{isZh ? '等待你拍板' : 'Waiting for your decision'}</span>
         </div>
       ) : null}
       <div className="flex min-w-0 items-center gap-1.5">

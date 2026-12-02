@@ -1698,9 +1698,6 @@ export default function SessionRail({
                     <span className="font-mono font-medium tabular-nums tracking-normal text-text-dim">
                       {pinnedRows.length}
                     </span>
-                    <span className="ml-auto text-[11px] font-normal normal-case tracking-normal text-text-muted">
-                      {t('workbench.rail.alwaysOnTop')}
-                    </span>
                   </button>,
                   'pinned-header'
                 );

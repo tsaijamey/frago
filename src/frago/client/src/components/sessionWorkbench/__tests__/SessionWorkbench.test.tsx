@@ -2195,14 +2195,14 @@ describe('SessionRail 左栏', () => {
 
     const items = screen.getAllByTestId('session-item');
     const parentItem = items.find((el) => el.textContent?.includes('主会话派发中'))!;
-    expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Running');
+    expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('在跑');
     expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).not.toContain(
-      'Waiting decision'
+      '等待拍板'
     );
     expect(parentItem.getAttribute('data-for-you')).toBeNull();
 
     const cbItem = items.find((el) => el.textContent?.includes('等待回调回传会话'))!;
-    expect(cbItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Callback queued');
+    expect(cbItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('回执排队中');
 
     const plainItem = items.find((el) => el.textContent?.includes('普通已完结会话'))!;
     expect(plainItem.querySelector('[data-testid="session-lifecycle"]')).toBeNull();
@@ -2265,13 +2265,13 @@ describe('SessionRail 左栏', () => {
     expect(oneItem.querySelector('[data-testid=session-preview]')).toBeNull();
     // human 默认来源静默，但 Error 属于非常态生命周期正常渲染
     expect(oneItem.querySelector('[data-testid=session-origin]')).toBeNull();
-    expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('Error');
+    expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('出错');
     expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.className).toContain('text-accent-error');
     // Pair + Running 双显
-    expect(pairItem.querySelector('[data-testid=session-origin]')?.textContent).toBe('Pair');
-    expect(pairItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('Running');
+    expect(pairItem.querySelector('[data-testid=session-origin]')?.textContent).toBe('结对');
+    expect(pairItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('在跑');
     // Cron 非常态来源渲染，但 Completed 静默
-    expect(cronItem.querySelector('[data-testid=session-origin]')?.textContent).toBe('Cron');
+    expect(cronItem.querySelector('[data-testid=session-origin]')?.textContent).toBe('定时');
     expect(cronItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
     // Normal Direct + Completed 整行 .si-badges 容器不渲染
     expect(quietItem.querySelector('[data-testid=session-badges]')).toBeNull();

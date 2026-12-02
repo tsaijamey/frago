@@ -199,6 +199,15 @@ export const ORIGIN_LABEL: Record<SessionOriginKey, string> = {
   hook: 'Hook',
 };
 
+const ORIGIN_I18N_KEY: Record<SessionOriginKey, string> = {
+  human: 'workbench.origin.human',
+  employee: 'workbench.origin.employee',
+  worker: 'workbench.origin.worker',
+  schedule: 'workbench.origin.schedule',
+  pair: 'workbench.origin.pair',
+  hook: 'workbench.origin.hook',
+};
+
 type SessionMetaExtra = WorkbenchSession & {
   callback_queued?: boolean;
   has_running_worker?: boolean;
@@ -522,6 +531,8 @@ export default function SessionItem({
    */
   const originKey = sessionOriginOf(session);
   const effectiveCallbackCount = callbackCount > 0 ? callbackCount : (session.callback_inbox?.count ?? 0);
+  const meta = session as SessionMetaExtra;
+  const isTrueDecision = Boolean(card) || Boolean(meta.need) || meta.need_decision === true;
   const life = sessionLifecycleOf(session, {
     forYou,
     sending,
@@ -530,6 +541,10 @@ export default function SessionItem({
     callbackQueued: callbackQueued || effectiveCallbackCount > 0,
     hasRunningWorker,
   });
+  const isWaitingCard = life.key === 'waiting';
+  const showDecisionWaiting = isWaitingCard && isTrueDecision;
+  const showAwaitingInputOnly = isWaitingCard && !isTrueDecision && !forYou;
+  const showForYouChip = !isTrueDecision && Boolean(forYou);
   const signal: 'pending' | 'running' | 'done' =
     life.key === 'waiting' || life.key === 'callback'
       ? 'pending'
@@ -554,8 +569,10 @@ export default function SessionItem({
             ? 'callback'
             : 'completed';
   const lifeColorCls =
-    life.key === 'waiting'
-      ? 'text-accent-warning font-semibold'
+    isWaitingCard
+      ? showDecisionWaiting
+        ? 'text-accent-warning font-semibold'
+        : 'text-text-muted font-medium'
       : life.key === 'callback'
         ? 'text-text-muted font-normal rounded-[4px] border border-[var(--border-subtle)] bg-bg-hover px-[5px] py-[0.5px]'
         : life.key === 'error'
@@ -564,8 +581,10 @@ export default function SessionItem({
             ? 'text-accent-primary'
             : 'text-text-muted';
   const lifeDotCls =
-    life.key === 'waiting'
-      ? 'bg-accent-warning'
+    isWaitingCard
+      ? showDecisionWaiting
+        ? 'bg-accent-warning'
+        : 'bg-text-muted'
       : life.key === 'callback'
         ? 'bg-text-muted'
         : life.key === 'error'
@@ -680,7 +699,8 @@ export default function SessionItem({
                 (!hasEmpBar && originKey === 'employee'));
             const showLifeChip =
               !nested &&
-              (life.key === 'waiting' ||
+              (showDecisionWaiting ||
+                showAwaitingInputOnly ||
                 life.key === 'callback' ||
                 life.key === 'running' ||
                 life.key === 'error');
@@ -698,7 +718,7 @@ export default function SessionItem({
                     data-origin-key={originKey}
                     className="si-origin inline-flex h-[16px] items-center whitespace-nowrap rounded-[4px] border border-[var(--border-subtle)] bg-bg-hover px-[5px] font-mono text-[11px] leading-[16px] text-text-muted"
                   >
-                    {ORIGIN_LABEL[originKey]}
+                    {t(ORIGIN_I18N_KEY[originKey])}
                   </span>
                 ) : null}
                 {showLifeChip ? (
@@ -712,7 +732,7 @@ export default function SessionItem({
                         : undefined
                     }
                     className={`si-life ${life.key}${life.aborted ? ' aborted' : ''} inline-flex items-center gap-1 whitespace-nowrap text-[11px] ${
-                      life.key === 'callback' ? '' : 'font-medium '
+                      life.key === 'callback' || isWaitingCard ? '' : 'font-medium '
                     }${lifeColorCls}`}
                   >
                     <i
@@ -722,11 +742,19 @@ export default function SessionItem({
                     <span>
                       {life.aborted
                         ? t('workbench.status.toolAborted')
-                        : life.key === 'waiting' && life.label === 'Awaiting input'
-                          ? t('workbench.status.awaitingInput')
-                          : life.key === 'callback' && effectiveCallbackCount > 0
-                            ? t('workbench.rail.callbackBadge', { n: effectiveCallbackCount })
-                            : life.label}
+                        : isWaitingCard
+                          ? showDecisionWaiting
+                            ? t('workbench.status.waitingDecision')
+                            : t('workbench.status.awaitingInput')
+                          : life.key === 'callback'
+                            ? effectiveCallbackCount > 0
+                              ? t('workbench.rail.callbackBadge', { n: effectiveCallbackCount })
+                              : t('workbench.status.callbackQueued')
+                            : life.key === 'running'
+                              ? t('workbench.status.running')
+                              : life.key === 'error'
+                                ? t('workbench.status.error')
+                                : life.label}
                     </span>
                   </span>
                 ) : null}
@@ -783,7 +811,7 @@ export default function SessionItem({
                 <SendingChip />
               ) : progress === 'agent' ? (
                 <AgentOnItChip />
-              ) : forYou ? (
+              ) : showForYouChip ? (
                 <ForYouChip />
               ) : null}
               {progress ? null : (

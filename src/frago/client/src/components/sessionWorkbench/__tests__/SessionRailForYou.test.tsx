@@ -114,7 +114,7 @@ describe('For you 在清单上', () => {
     expect(titles[0]).toContain('title c');
     expect(titles[1]).toContain('title a');
     expect(titles[2]).toContain('title b');
-    expect(screen.getByTestId('pinned-header').textContent).toContain('Always on top');
+    expect(screen.getByTestId('pinned-header').textContent).toContain('Pinned');
     expect(screen.getByTestId('rest-header').textContent).toContain('Everything else');
     expect(screen.queryByTestId('for-you-header')).toBeNull();
   });

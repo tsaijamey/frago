@@ -308,7 +308,6 @@ export default function NewTaskPage() {
       <div className="nt-welcome-head">
         <img src="/icons/logo-128.png" alt="frago" className="nt-welcome-logo" />
         <h2 className="nt-welcome-headline">{t('console.welcomeHeadline')}</h2>
-        <p className="nt-welcome-sub">{t('console.welcomeSubheadline')}</p>
       </div>
 
       <div className="nt-welcome-input">
@@ -346,9 +345,9 @@ export default function NewTaskPage() {
       <header className="ui-page-header">
         <div className="ui-page-header-titles">
           <h1 className="ui-page-header-title">{t('console.newSession')}</h1>
-          <span className="ui-page-header-meta">
-            {consoleMessages.length > 0 ? t('console.continueConversation') : t('console.startConversation')}
-          </span>
+          {consoleMessages.length > 0 ? (
+            <span className="ui-page-header-meta">{t('console.continueConversation')}</span>
+          ) : null}
         </div>
         <div className="ui-page-header-actions">
           <NewTaskControls

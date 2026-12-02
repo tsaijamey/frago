@@ -167,7 +167,7 @@ describe('Wave A Top5 5A · sessionLifecycleOf & SessionItem 三态区隔', () =
     const waitChip = screen.getByTestId('session-lifecycle');
     expect(waitChip.getAttribute('data-lifecycle')).toBe('waiting');
     expect(waitChip.getAttribute('data-tool-aborted')).toBeNull();
-    expect(waitChip.textContent).toContain('等待输入');
+    expect(waitChip.textContent).toContain('待你处理');
 
     rerender(
       <SessionItem

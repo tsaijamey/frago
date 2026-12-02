@@ -823,14 +823,6 @@ export default function Composer({
                   <span className="shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
                     #{idx + 1}
                   </span>
-                  {idx === 0 ? (
-                    <span
-                      data-testid="session-queue-earliest-badge"
-                      className="shrink-0 rounded-[4px] bg-bg-subtle px-1.5 py-[1px] text-[10px] font-medium text-text-secondary"
-                    >
-                      {t('workbench.queue.nextBadge')}
-                    </span>
-                  ) : null}
                   {item.skills?.map((name) => (
                     <span
                       key={name}

@@ -53,8 +53,8 @@ describe('清单摆出来是什么样', () => {
     );
 
     expect(screen.getByText('2 个文件')).toBeTruthy();
-    // 下界那句话必须说出来：不说，人会拿它当全集用。
-    expect(screen.getByTestId('session-files').textContent).toContain('下界');
+    // 经 Shell 修改的不计入，清单不是全集。
+    expect(screen.getByTestId('session-files').textContent).toContain('经 Shell 修改的不计入');
     expect(screen.getAllByTestId('session-files-group')).toHaveLength(1);
     expect(screen.getByTestId('session-files-group-head').textContent).toContain('1 个改的 · 1 个新建');
   });
