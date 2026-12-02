@@ -329,6 +329,87 @@ class TestEvaluateSessionLivenessAndState:
         assert ev.lifecycle_state == "completed"
         assert ev.ui_status == "done"
         assert ev.tool_aborted is False
+
+    def test_settled_agent_say_heals_stale_mid_turn_abort_even_when_onto_updated_later(self) -> None:
+        """末帧已明确为 agent.say 正式回复，但事后被误写成 process_terminated_mid_turn 时须自愈回 completed。"""
+        now = time.time()
+        onto = _make_onto_rec(
+            "sess-settled-stale-abort",
+            lifecycle_state="error",
+            updated_at=now - 600.0,
+            summary="process_terminated_mid_turn",
+        )
+        ev = evaluate_session_liveness_and_state(
+            session_id="sess-settled-stale-abort",
+            onto_rec=onto,
+            card_status="done",
+            last_kind="agent.say",
+            last_active_s=now - 43200.0,
+            last_reply_s=now - 43200.0,
+            in_tmux=False,
+            liveness_flag=False,
+            now_s=now,
+        )
+        assert ev.lifecycle_state == "completed"
+        assert ev.ui_status == "done"
+        assert ev.tool_aborted is False
+        assert ev.heal_target == "completed"
+        assert ev.heal_summary == ""
+
+    def test_real_non_mid_turn_error_is_not_washed_by_older_agent_say(self) -> None:
+        """真实非中途退场错误（如 429 限流）晚于旧回复时，绝不被旧 agent.say 误洗白为 completed。"""
+        now = time.time()
+        onto = _make_onto_rec(
+            "sess-real-429-err",
+            lifecycle_state="error",
+            updated_at=now - 60.0,
+            summary="HTTP 429 rate_limit_error",
+        )
+        ev = evaluate_session_liveness_and_state(
+            session_id="sess-real-429-err",
+            onto_rec=onto,
+            card_status="done",
+            last_kind="agent.say",
+            last_active_s=now - 600.0,
+            last_reply_s=now - 600.0,
+            in_tmux=False,
+            liveness_flag=False,
+            now_s=now,
+        )
+        assert ev.lifecycle_state == "error"
+        assert ev.ui_status == "error"
+        assert ev.tool_aborted is False
+
+    def test_live_tmux_under_launch_handle_keeps_claimed_session_alive(self, monkeypatch) -> None:
+        """认领型内核 tmux 窗口仍叫临时启动把手时，通过绑定表识别真实会话存活，长命令超 5 分钟不误报中断。"""
+        from frago.session import session_origin
+        from frago.session.service import collect_live_runtime_probes
+
+        handle = "handle-abc-123"
+        real_sid = "25efd6c8-8461-4a72-89dc-1c25d640575d"
+        monkeypatch.setattr(session_origin, "_load_handle_bindings", lambda: {handle: real_sid})
+
+        now = time.time()
+        probes = collect_live_runtime_probes(live_tmux_ids={handle}, now_s=now)
+        assert real_sid in probes.live_drive_tmux
+
+        onto = _make_onto_rec(real_sid, lifecycle_state="running", updated_at=now - 600.0)
+        ev = evaluate_session_liveness_and_state(
+            session_id=real_sid,
+            onto_rec=onto,
+            card_status="running",
+            last_kind="tool.call",
+            last_active_s=now - 600.0,
+            in_tmux=False,
+            liveness_flag=False,
+            probes=probes,
+            now_s=now,
+        )
+        assert ev.physically_alive is True
+        assert ev.actively_running is True
+        assert ev.lifecycle_state == "running"
+        assert ev.ui_status == "running"
+        assert ev.tool_aborted is False
         assert ev.heal_target is None
 
     def test_cancelled_session_is_never_overwritten(self) -> None:

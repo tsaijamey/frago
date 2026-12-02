@@ -637,9 +637,9 @@ export const updateRecipeSecrets = withMode(
 // ============================================================
 
 export const checkGhCli = withMode(
-  async (): Promise<GhCliStatus> => {
+  async (force: boolean = false): Promise<GhCliStatus> => {
     // HTTP API
-    const status = await httpApi.checkGhCli();
+    const status = await httpApi.checkGhCli(force);
     return {
       installed: status.installed,
       authenticated: status.authenticated,
@@ -654,66 +654,16 @@ export const checkGhCli = withMode(
       rate_limit: status.rate_limit ?? undefined,
     };
   },
-  (): Promise<GhCliStatus> => pywebviewApi.checkGhCli(),
-);
-
-// ---- Installing and logging in to gh, driven from the web UI ----
-// These exist only against the HTTP server: the desktop shell has its own
-// terminal-based path and never reaches them.
-
-export type {
-  GhInstallPlan,
-  GhInstallStartResult,
-  GhInstallStatus,
-  GhDeviceLogin,
-  GhDeviceLoginStatus,
-} from './client';
-
-export const getGhInstallPlan = withMode(
-  (): Promise<httpApi.GhInstallPlan> => httpApi.getGhInstallPlan(),
-  (): Promise<httpApi.GhInstallPlan> =>
-    Promise.resolve({
-      method: 'binary',
-      command: '',
-      needs_path_hint: true,
-      manual_url: 'https://cli.github.com/',
-    }),
-);
-
-export const startGhInstall = withMode(
-  (): Promise<httpApi.GhInstallStartResult> => httpApi.startGhInstall(),
-  (): Promise<httpApi.GhInstallStartResult> =>
-    Promise.resolve({ status: 'error', already_running: false, method: null }),
-);
-
-export const getGhInstallStatus = withMode(
-  (): Promise<httpApi.GhInstallStatus> => httpApi.getGhInstallStatus(),
-  (): Promise<httpApi.GhInstallStatus> =>
-    Promise.resolve({ status: 'idle', message: '', log: [] }),
-);
-
-export const startGhDeviceLogin = withMode(
-  (): Promise<httpApi.GhDeviceLogin> => httpApi.startGhDeviceLogin(),
-  (): Promise<httpApi.GhDeviceLogin> =>
-    Promise.resolve({ status: 'error', error: 'Not supported in pywebview mode' }),
-);
-
-export const getGhDeviceLoginStatus = withMode(
-  (): Promise<httpApi.GhDeviceLoginStatus> => httpApi.getGhDeviceLoginStatus(),
-  (): Promise<httpApi.GhDeviceLoginStatus> =>
-    Promise.resolve({ status: 'ok', completed: true, authenticated: false }),
-);
-
-export const cancelGhDeviceLogin = withMode(
-  (): Promise<ApiResponse> => httpApi.cancelGhDeviceLogin(),
-  (): Promise<ApiResponse> => Promise.resolve({ status: 'ok' }),
+  (_force: boolean = false): Promise<GhCliStatus> => pywebviewApi.checkGhCli(),
 );
 
 // ---- 数据仓库 ----
-// HTTP only, like the gh endpoints above: backing up the working directory is
-// a server-side operation on the owner's own machine.
+// HTTP only: backing up the working directory is a server-side operation on the
+// owner's own machine.
 
 export type {
+  AutoInitState,
+  AutoInitStatus,
   DataRepoStatus,
   DataRepoPolicy,
   PendingFile,
@@ -728,6 +678,17 @@ export const getDataRepoStatus = withMode(
   (limit?: number): Promise<httpApi.DataRepoStatus> => httpApi.getDataRepoStatus(limit),
   (_limit?: number): Promise<httpApi.DataRepoStatus> =>
     Promise.reject(new Error('Not supported in pywebview mode')),
+);
+
+export const getDataRepoAutoInit = withMode(
+  (): Promise<httpApi.AutoInitStatus> => httpApi.getDataRepoAutoInit(),
+  (): Promise<httpApi.AutoInitStatus> => Promise.resolve({ state: 'idle' }),
+);
+
+export const triggerDataRepoAutoInit = withMode(
+  (force: boolean = false): Promise<httpApi.AutoInitStatus> => httpApi.triggerDataRepoAutoInit(force),
+  (_force: boolean = false): Promise<httpApi.AutoInitStatus> =>
+    Promise.resolve({ state: 'error', error: 'Not supported in pywebview mode' }),
 );
 
 export const getDataRepoPolicy = withMode(
@@ -753,18 +714,6 @@ export const startDataRepoSync = withMode(
 export const getDataRepoSyncStatus = withMode(
   (): Promise<httpApi.SyncRunStatus> => httpApi.getDataRepoSyncStatus(),
   (): Promise<httpApi.SyncRunStatus> => Promise.resolve({ running: false }),
-);
-
-export const ghAuthLogin = withMode(
-  async (): Promise<ApiResponse> => {
-    // HTTP API
-    const result = await httpApi.ghAuthLogin();
-    return {
-      status: (result.status === 'ok' ? 'ok' : 'error') as 'ok' | 'error',
-      error: result.error ?? undefined,
-    };
-  },
-  (): Promise<ApiResponse> => pywebviewApi.ghAuthLogin(),
 );
 
 // ============================================================

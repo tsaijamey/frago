@@ -208,16 +208,15 @@ class UpdateStatusResponse(BaseModel):
 
 
 @router.get("/settings/gh-cli", response_model=GhCliStatusResponse)
-async def check_gh_cli() -> GhCliStatusResponse:
+async def check_gh_cli(force: bool = False) -> GhCliStatusResponse:
     """Check GitHub CLI installation and authentication status.
 
-    Always refreshes the status to ensure accuracy.
+    Refreshes status (with short TTL cache unless ``force=true``).
     """
     import asyncio
 
     state_manager = StateManager.get_instance()
-    # Always refresh to get current status (user may have logged in/out externally)
-    await state_manager.refresh_gh_status(broadcast=False)
+    await state_manager.refresh_gh_status(broadcast=False, force=force)
     status = state_manager.get_gh_status()
 
     # Nobody logged in means every GitHub call frago makes runs on the

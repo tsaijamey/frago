@@ -299,3 +299,48 @@ class TestLegacyLedgerProjection:
         assert [e["child"] for e in legacy] == ["worker-1"]
         assert legacy[0]["origin"] == "worker"
         assert legacy[0]["parent"] is None
+
+    def test_upsert_relation_updates_dispatch_parent_on_resume_and_guards_cycles(self, tmp_path):
+        store = SessionOntologyStore(
+            store_path=tmp_path / "session-ontology-store.json",
+            legacy_ledger_path=tmp_path / "agent-launches.json",
+        )
+        store.upsert_relation(
+            SessionOntologyRecord(
+                session_id="w-1",
+                agent_kernel="coreagent",
+                origin="worker",
+                is_worker=True,
+                parent_session_id="old-caller",
+                relation_kind="dispatch",
+            )
+        )
+        store.upsert_relation(
+            SessionOntologyRecord(
+                session_id="w-1",
+                agent_kernel="coreagent",
+                origin="worker",
+                is_worker=True,
+                parent_session_id="new-caller",
+                relation_kind="dispatch",
+            )
+        )
+        rec = store.get("w-1")
+        assert rec is not None
+        assert rec.parent_session_id == "new-caller"
+        assert rec.extra.get("dispatch_parent_history") == ["old-caller"]
+
+        # 不允许成环
+        store.upsert_relation(
+            SessionOntologyRecord(
+                session_id="new-caller",
+                agent_kernel="coreagent",
+                origin="worker",
+                is_worker=True,
+                parent_session_id="w-1",
+                relation_kind="dispatch",
+            )
+        )
+        caller_rec = store.get("new-caller")
+        assert caller_rec is not None
+        assert caller_rec.parent_session_id is None

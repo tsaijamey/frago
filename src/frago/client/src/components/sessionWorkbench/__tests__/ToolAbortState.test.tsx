@@ -180,6 +180,38 @@ describe('Wave A Top5 5A · sessionLifecycleOf & SessionItem 三态区隔', () =
     );
     expect(screen.queryByTestId('session-lifecycle')).toBeNull();
   });
+
+  it('主会话停在 awaiting_input 但名下有后台 worker 在跑时，右栏页头与左栏一致显示 running 而非等待输入', async () => {
+    const { resolveHeadLifecyclePill } = await import('../SessionWorkbenchPage');
+    const s = makeSession({
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      has_running_worker: true,
+    });
+    expect(sessionLifecycleOf(s).key).toBe('running');
+    expect(
+      resolveHeadLifecyclePill({
+        selected: s,
+        sessionRunning: false,
+        isToolAborted: false,
+        hasForYou: false,
+      })
+    ).toBe('running');
+
+    const settled = makeSession({
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      has_running_worker: false,
+    });
+    expect(
+      resolveHeadLifecyclePill({
+        selected: settled,
+        sessionRunning: false,
+        isToolAborted: false,
+        hasForYou: false,
+      })
+    ).toBe('wait');
+  });
 });
 
 describe('Wave A Top5 5A · RecordStream 中断工具行自动展开与跨镜头定位', () => {

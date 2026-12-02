@@ -376,6 +376,7 @@ def _reconcile_monitored_status(
         collapse_unmanaged_dead=bool(
             is_tmux_hosted and live_tmux_ids is not None and not in_tmux and idle > TMUX_DISCONNECT_GRACE_SECONDS
         ),
+        has_unanswered_card=None,
     )
 
     if persist_reconciliation and ev.heal_target is not None:

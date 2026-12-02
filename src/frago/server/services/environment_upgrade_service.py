@@ -47,7 +47,7 @@ PURPOSE: dict[str, str] = {
         "放在 ~/.frago/tools/chrome-for-testing/，不是用户日常那个浏览器。"
     ),
     "ffmpeg": "录标签页、虚拟桌面录制（frago desktop）。缺了只有录制会失败。",
-    "gh": "创建私有仓库备份、GitHub 相关操作。",
+    "gh": "提升社区配方 GitHub 接口额度，并供数据仓库进行私有仓状态核验与初始化。",
     "bwrap": "Linux 上跑配方的沙箱。缺了配方会被直接拒绝运行。",
     "claude": "agent 命令行。frago 的会话注入与派活都可以落在它上面。",
     "codex": "agent 命令行。frago 的会话注入与派活都可以落在它上面。",

@@ -231,6 +231,46 @@ def _session_for(
         return got
 
 
+def _resolve_coreagent_origin(sess: _Session, onto_svc: Any) -> str:
+    """解析 CoreAgent 会话来源，严禁把已有 worker/schedule/terminal 出身覆写为 web。"""
+    with contextlib.suppress(Exception):
+        existing = onto_svc.get_session(sess.session_id)
+        if existing is not None:
+            if getattr(existing, "is_worker", False) is True:
+                return "worker"
+            ex_origin = getattr(existing, "origin", None)
+            if isinstance(ex_origin, str) and ex_origin.strip():
+                return ex_origin.strip()
+    env_origin = str(sess.extra_env.get("FRAGO_SESSION_ORIGIN") or "").strip()
+    if env_origin:
+        return env_origin
+    if str(sess.extra_env.get("FRAGO_AGENT_ROLE") or "").strip().lower() == "worker":
+        return "worker"
+    if (
+        str(sess.extra_env.get("FRAGO_SCHEDULE_ID") or "").strip()
+        or str(sess.extra_env.get("FRAGO_UNATTENDED") or "").strip() == "1"
+    ):
+        return "schedule"
+    with contextlib.suppress(Exception):
+        from frago.session.session_origin import load_origin_index
+
+        obs = load_origin_index().origin_of(sess.session_id)
+        if obs in {"worker", "schedule"}:
+            return obs
+    return "web"
+
+
+def _coreagent_has_unanswered_card(session_id: str) -> bool:
+    with contextlib.suppress(Exception):
+        from frago.server.services import workbench_queue
+        from frago.session import record_reader
+
+        recs = record_reader.read_records(session_id)
+        if recs:
+            return workbench_queue.has_interactive_card_in_tail_turns(recs)
+    return False
+
+
 def running(session_id: str) -> bool:
     """这一场现在有没有活进程（含正在起、正在跑）。
 
@@ -702,11 +742,14 @@ def _read_loop(sess: _Session) -> None:
                                 else None
                             )
                         if can_close_onto:
+                            from frago.session.service import is_background_session
+
+                            resolved_origin = _resolve_coreagent_origin(sess, onto_svc)
                             if found.get("is_error") or found.get("error"):
                                 onto_svc.reconcile_session_lifecycle(
                                     sess.session_id,
                                     agent_kernel_id="coreagent",
-                                    origin="web",
+                                    origin=resolved_origin,
                                     is_alive=False,
                                     observed_error=str(found.get("error") or "session_error"),
                                     turn_seq=onto_turn_seq,
@@ -715,10 +758,32 @@ def _read_loop(sess: _Session) -> None:
                                 cur_rec = onto_svc.ensure_managed_session(
                                     sess.session_id,
                                     agent_kernel_id="coreagent",
-                                    origin="web",
+                                    origin=resolved_origin,
                                 )
-                                if cur_rec.lifecycle_state == "running":
-                                    if onto_turn_seq is not None:
+                                if getattr(cur_rec, "lifecycle_state", None) == "running":
+                                    is_bg = is_background_session(
+                                        cur_rec,
+                                        origin=resolved_origin,
+                                        extra_env=sess.extra_env,
+                                    )
+                                    has_card = (
+                                        _coreagent_has_unanswered_card(sess.session_id)
+                                        if is_bg
+                                        else False
+                                    )
+                                    if is_bg and not has_card:
+                                        if onto_turn_seq is not None:
+                                            onto_svc.complete_turn_if_current(
+                                                sess.session_id,
+                                                turn_seq=onto_turn_seq,
+                                                target_state="completed",
+                                            )
+                                        else:
+                                            onto_svc.terminate_agent_session(
+                                                session_id=sess.session_id,
+                                                terminal_status="completed",
+                                            )
+                                    elif onto_turn_seq is not None:
                                         onto_svc.complete_turn_if_current(
                                             sess.session_id,
                                             turn_seq=onto_turn_seq,
@@ -1001,7 +1066,7 @@ def _enqueue(sess: _Session, prompt: str) -> None:
             started_rec = onto_svc.start_turn(
                 sess.session_id,
                 agent_kernel_id="coreagent",
-                origin=sess.extra_env.get("FRAGO_SESSION_ORIGIN", "web"),
+                origin=_resolve_coreagent_origin(sess, onto_svc),
             )
             with sess.lock:
                 sess.onto_turn_seqs[enqueued_turn_seq] = int(started_rec.turn_seq)

@@ -36,6 +36,7 @@ import EmployeeAvatarModal, {
 } from '@/components/employees/EmployeeAvatarModal';
 import { useDataStore } from '@/stores/dataStore';
 import SessionRail from './SessionRail';
+import { sessionLifecycleOf } from './SessionItem';
 import RecordStream from './RecordStream';
 import SessionFiles from './SessionFiles';
 import { SessionTerminal } from './SessionTerminal';
@@ -95,6 +96,53 @@ export interface DetailTrackLayout {
   tier: 'wide' | 'medium-wide' | 'narrow';
   gutterL: number;
   gutterR: number;
+}
+
+export type HeadLifecyclePill = 'running' | 'abort' | 'wait' | 'done' | null;
+
+/**
+ * 复用左栏 `sessionLifecycleOf` 单一状态机计算右栏页头生命周期胶囊：
+ * 当主会话自己已收口停在 `awaiting_input`、但名下仍有后台 worker 在跑（`has_running_worker=true`）时，
+ * 与左栏卡片保持一致返回 `running`，绝不误标「等待输入 · 需人工介入」。
+ */
+export function resolveHeadLifecyclePill(params: {
+  selected: WorkbenchSession | null;
+  sessionRunning: boolean;
+  isToolAborted: boolean;
+  hasForYou: boolean;
+  sending?: boolean;
+  agentOnIt?: boolean;
+  hasDecisionCard?: boolean;
+}): HeadLifecyclePill {
+  const {
+    selected,
+    sessionRunning,
+    isToolAborted,
+    hasForYou,
+    sending = false,
+    agentOnIt = false,
+    hasDecisionCard = false,
+  } = params;
+  if (!selected) return null;
+  if (sessionRunning) return null;
+  const life = sessionLifecycleOf(selected, {
+    sending,
+    agentOnIt,
+    hasDecisionCard,
+  });
+  if (life.key === 'running') return 'running';
+  if (isToolAborted) return 'abort';
+  const onto = (selected.lifecycle_state ?? '').toLowerCase();
+  if (onto === 'awaiting_input' && !hasForYou) return 'wait';
+  if (
+    (selected.status === 'done' || onto === 'completed') &&
+    onto !== 'error' &&
+    onto !== 'awaiting_input' &&
+    !hasForYou
+  ) {
+    return 'done';
+  }
+  return null;
 }
 
 /**
@@ -468,8 +516,8 @@ export default function SessionWorkbenchPage() {
       const r = records[i];
       if (r.agent_path.length > 0) continue;
       if (r.kind === 'agent.say' && typeof r.payload.text === 'string' && r.payload.text.trim()) {
-        // 工具调用之后已有正式回答且服务端未标 tool_aborted 时，不误判为工具中断
-        if (selected?.tool_aborted !== true) return null;
+        // 已有最新正式回答时即停止倒查，绝不越过正式回答把更早轮次未配对的历史工具名错填到红条里
+        return null;
       }
       if (r.kind === 'tool.call') {
         const cid = typeof r.payload.call_id === 'string' ? r.payload.call_id : '';
@@ -482,31 +530,30 @@ export default function SessionWorkbenchPage() {
     return null;
   }, [records, recordsSessionId, selectedId, selected?.tool_aborted]);
 
+  const hasRunningWorker = Boolean(selected?.has_running_worker);
   const isToolAborted = Boolean(
     selected &&
       !sessionRunning &&
+      !hasRunningWorker &&
       (selected.tool_aborted === true ||
         (selected.lifecycle_state === 'error' &&
           selected.status !== 'done' &&
           abortedToolInfo !== null))
   );
 
-  const headLifecyclePill = useMemo<'abort' | 'wait' | 'done' | null>(() => {
-    if (!selected) return null;
-    if (sessionRunning) return null;
-    if (isToolAborted) return 'abort';
-    const onto = (selected.lifecycle_state ?? '').toLowerCase();
-    if (onto === 'awaiting_input' && !selectedForYou) return 'wait';
-    if (
-      (selected.status === 'done' || onto === 'completed') &&
-      onto !== 'error' &&
-      onto !== 'awaiting_input' &&
-      !selectedForYou
-    ) {
-      return 'done';
-    }
-    return null;
-  }, [selected, sessionRunning, isToolAborted, selectedForYou]);
+  const headLifecyclePill = useMemo<'running' | 'abort' | 'wait' | 'done' | null>(
+    () =>
+      resolveHeadLifecyclePill({
+        selected,
+        sessionRunning,
+        isToolAborted,
+        hasForYou: Boolean(selectedForYou),
+        sending: Boolean(sendingId && selected && sendingId === selected.session_id),
+        agentOnIt: Boolean(busyId && selected && busyId === selected.session_id),
+        hasDecisionCard: Boolean(cardQuestion && selected && cardQuestion.sid === selected.session_id),
+      }),
+    [selected, sessionRunning, isToolAborted, selectedForYou, sendingId, busyId, cardQuestion]
+  );
 
   const [draftPrefill, setDraftPrefill] = useState<{ text: string; at: number } | null>(null);
   const draftPrefillSeq = useRef(0);
@@ -1717,7 +1764,18 @@ export default function SessionWorkbenchPage() {
                     </>
                   );
                 })() : null}
-                {headLifecyclePill === 'abort' ? (
+                {headLifecyclePill === 'running' ? (
+                  <>
+                    <span
+                      data-testid="hdr-status-running"
+                      className="wb-status-pill running"
+                    >
+                      <span aria-hidden className="pill-dot" />
+                      <span>Running</span>
+                    </span>
+                    <span aria-hidden className="wb-meta-sep">·</span>
+                  </>
+                ) : headLifecyclePill === 'abort' ? (
                   <>
                     <span
                       data-testid="hdr-status-abort"

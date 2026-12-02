@@ -193,9 +193,11 @@ def get_status(limit: int = DEFAULT_FILE_LIMIT) -> dict[str, Any]:
     """
     limit = max(0, min(limit, MAX_FILE_LIMIT))
     path = repo_path()
+    from frago.server.services.data_repo_init_service import DataRepoInitService
 
     result: dict[str, Any] = {
         "configured": False,
+        "has_origin": False,
         "repo_path": str(path),
         "remote_url": None,
         "branch": None,
@@ -208,6 +210,7 @@ def get_status(limit: int = DEFAULT_FILE_LIMIT) -> dict[str, Any]:
         "truncated": False,
         "last_commit": None,
         "error": None,
+        "auto_init": DataRepoInitService.get_status(),
     }
 
     if not (path / ".git").exists():
@@ -217,7 +220,12 @@ def get_status(limit: int = DEFAULT_FILE_LIMIT) -> dict[str, Any]:
         remote = _git("remote", "get-url", "origin")
         branch = _git("rev-parse", "--abbrev-ref", "HEAD")
         result["configured"] = True
-        result["remote_url"] = remote.stdout.strip() or None
+        remote_url = remote.stdout.strip() or None
+        result["remote_url"] = remote_url
+        result["has_origin"] = bool(remote_url)
+        if remote_url:
+            DataRepoInitService.mark_ready_if_configured(remote_url)
+            result["auto_init"] = DataRepoInitService.get_status()
         result["branch"] = branch.stdout.strip() or None
 
         # Ahead/behind against the tracking branch. A repository that has never

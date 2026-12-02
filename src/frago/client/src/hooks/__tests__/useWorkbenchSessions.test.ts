@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activityTs,
   useWorkbenchSessions,
+  withinToday,
   type WorkbenchSession,
 } from '../useWorkbenchSessions';
 
@@ -258,5 +259,119 @@ describe('预取在途复用与按需全量历史', () => {
     });
     expect(urls[1]).toBe('/api/workbench/sessions');
     expect(hook.result.current.hasFullHistory).toBe(true);
+  });
+
+  it('全量历史加载后再合并 24h 窗口数据时，保持按 created_at 倒序，不按最后活动时间跳动', async () => {
+    const now = Date.now();
+    const newerCreated = session({
+      session_id: 'newer-created',
+      created_at: now - 10_000,
+      last_active_at: now - 10_000,
+      last_reply_at: now - 10_000,
+    });
+    const olderCreated = session({
+      session_id: 'older-created',
+      created_at: now - 100_000,
+      last_active_at: now - 90_000,
+      last_reply_at: now - 90_000,
+    });
+    const olderWithNewReply = session({
+      session_id: 'older-created',
+      created_at: now - 100_000,
+      last_active_at: now - 1_000,
+      last_reply_at: now - 1_000,
+    });
+    const ancientHistory = session({
+      session_id: 'ancient-history',
+      created_at: now - 5 * 24 * 3600_000,
+      last_active_at: now - 5 * 24 * 3600_000,
+      last_reply_at: now - 5 * 24 * 3600_000,
+    });
+
+    let call = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        call += 1;
+        const url = String(input);
+        const body =
+          call === 1
+            ? [newerCreated, olderCreated]
+            : url === '/api/workbench/sessions'
+              ? [newerCreated, olderCreated, ancientHistory]
+              : [newerCreated, olderWithNewReply];
+        return {
+          ok: true,
+          headers: new Headers({ 'X-Frago-Total-Sessions': '3' }),
+          json: async () => body,
+        };
+      }) as unknown as typeof fetch
+    );
+
+    const hook = renderHook(() => useWorkbenchSessions());
+    await waitFor(() => expect(hook.result.current.sessions).toHaveLength(2));
+    expect(hook.result.current.sessions.map((s) => s.session_id)).toEqual([
+      'newer-created',
+      'older-created',
+    ]);
+
+    await act(async () => {
+      await hook.result.current.loadFullHistory?.();
+    });
+    expect(hook.result.current.sessions.map((s) => s.session_id)).toEqual([
+      'newer-created',
+      'older-created',
+      'ancient-history',
+    ]);
+
+    // 模拟全量加载后的增量窗口轮询：older-created 有了最新回复，但按 created_at 仍须排在 newer-created 之后
+    await act(async () => {
+      await hook.result.current.reload();
+    });
+    expect(hook.result.current.sessions.map((s) => s.session_id)).toEqual([
+      'newer-created',
+      'older-created',
+      'ancient-history',
+    ]);
+  });
+
+  it('withinToday 为 24h 内被延迟回调唤醒的旧 worker 保留最小非平铺宿主锚点，不连带陈年兄弟', () => {
+    const now = Date.now();
+    const oldRoot = session({
+      session_id: 'old-human-root',
+      origin: 'human',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 5 * DAY,
+      last_reply_at: now - 5 * DAY,
+    });
+    const oldMiddleWorker = session({
+      session_id: 'old-middle-worker',
+      origin: 'worker',
+      parent_session_id: 'old-human-root',
+      host_session_id: 'old-human-root',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 5 * DAY,
+      last_reply_at: now - 5 * DAY,
+    });
+    const staleSibling = session({
+      session_id: 'stale-sibling-worker',
+      origin: 'worker',
+      parent_session_id: 'old-human-root',
+      host_session_id: 'old-human-root',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 5 * DAY,
+      last_reply_at: now - 5 * DAY,
+    });
+    const wokenWorker = session({
+      session_id: 'woken-by-callback',
+      origin: 'worker',
+      parent_session_id: 'old-middle-worker',
+      host_session_id: 'old-human-root',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 60_000,
+      last_reply_at: now - 60_000,
+    });
+    const kept = withinToday([oldRoot, oldMiddleWorker, staleSibling, wokenWorker], new Set(), now);
+    expect(kept.map((s) => s.session_id)).toEqual(['old-human-root', 'woken-by-callback']);
   });
 });

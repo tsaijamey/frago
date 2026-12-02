@@ -1,30 +1,30 @@
 # ~/.frago gitignore template
-# 此文件是 ~/.frago/.gitignore 的权威模板，由 frago init 写入。
+# 此文件是 ~/.frago/.gitignore 的权威模板，由 frago 数据仓库初始化与同步流程写入/补全。
 #
 # 往 ~/.frago/ 新增文件时，MUST 判断是否加到这里：
 #   设备本地运行时产物（cache、state、log、pid）→ 加
 #   跨设备共享资源（recipes/、定义文件）→ 不加
 
-# Runtime data (not synced)
-sessions/
-sessions.json
-executions/
-ingested_tasks.json
-message_cache.json
-traces/
-threads/
+# Runtime data (not synced; top-level entries are root-anchored)
+/sessions/
+/sessions.json
+/executions/
+/ingested_tasks.json
+/message_cache.json
+/traces/
+/threads/
 # CDP browser profiles: new nested layout (profiles/<browser>/<port>)
-profiles/
+/profiles/
 # Legacy flat names kept during transition (existing profiles still at top level)
-chrome_profile/
-chrome_profile_*/
-edge_profile/
-edge_profile_*/
-chromium_profile/
-chromium_profile_*/
-chrome/extension-profile/
-current_run
-projects/.tmp/
+/chrome_profile/
+/chrome_profile_*/
+/edge_profile/
+/edge_profile_*/
+/chromium_profile/
+/chromium_profile_*/
+/chrome/extension-profile/
+/current_run
+/projects/.tmp/
 projects/**/screenshots/
 projects/**/logs/
 # Run instance binary/cache artifacts under both legacy projects/{session}/...
@@ -38,30 +38,35 @@ projects/**/temp/
 projects/**/outputs/
 projects/**/.cache/
 projects/**/.git/
-runtime.json
-runtime.json.bak.*
+/runtime.json
+/runtime.json.bak.*
 # frago 会话标识 → opencode 原生会话 id 的映射。指向本机 opencode.db 里的行，
 # 换台设备毫无意义，故不同步。
-opencode-sessions.json
+/opencode-sessions.json
 
-# Cache directories (device-local, not synced)
-cache/
+# Cache & tools & temp directories (device-local, not synced)
+/cache/
+/tools/
+/tmp/
 
 # Commands directory (managed by frago itself, not synced)
-.claude/commands/
+/.claude/commands/
 
 # Local metadata (device-specific, not synced)
-.claude/settings.local.json
-.device_id
-.workspace_migrated
-.api_endpoint_migrated
-.cache/
+/.claude/settings.local.json
+/.device_id
+/.workspace_migrated
+/.api_endpoint_migrated
+/.cache/
 
-# Config files (contain sensitive information or device-specific)
-config.json
-gui_config.json
-profiles.json
-recipes.local.json
+# Config & local state files (device-specific)
+/config.json
+/gui_config.json
+/profiles.json
+/recipes.local.json
+/schedules.json
+/feishu_poll_state.json
+/client_version
 
 # Credentials. These are the same files frago.server.security chmods to 0600 at
 # startup because possessing one is possessing the thing it names — keep the two
@@ -72,26 +77,30 @@ recipes.local.json
 #   config.yaml    frago cloud 的 access / refresh token
 #   users.json     账号口令散列
 #   login-sessions 会话文件，持有即等于持有它指向的账号
-server-token
-remotes.json
-config.yaml
-users.json
-users.json.lock
-login-sessions/
+#   certs          TLS 证书与私钥目录
+/server-token
+/remotes.json
+/config.yaml
+/users.json
+/users.json.lock
+/login-sessions/
+/certs/
 
 # Which pages this server has exposed, and to whom. Device-local: another
 # machine publishes its own set.
-published.json
+/published.json
 
 # frago 会话标识 → codex 原生会话 id 的映射。同 opencode-sessions.json 的道理：
 # 指向本机的 codex 状态，换台设备毫无意义。
-codex-sessions.json
+/codex-sessions.json
 
-# Environment variable files (sensitive information)
+# Environment variable & key files (sensitive information)
 .env
 .env.*
 .env.local
 .env.*.local
+*.pem
+*.key
 
 # System files
 .DS_Store
@@ -102,11 +111,11 @@ __pycache__/
 # 升级时随包资源覆盖本机前留下的备份：<文件名>.bak-<旧版本>-<时间戳>。
 *.bak-*
 # 随包资源的播种清单：这台机器上次放资源时的版本号与各文件哈希，纯本机状态。
-.seed-manifest.json
-.seed-manifest.json.tmp
-server.pid
-server.log*
-gui_history.jsonl
+/.seed-manifest.json
+/.seed-manifest.json.tmp
+/server.pid
+/server.log*
+/gui_history.jsonl
 
 # Conflict backup files (temporary)
 *.LOCAL
@@ -114,6 +123,16 @@ gui_history.jsonl
 *.sync-backup
 *.sync-backup.local
 *.sync-backup.remote
+
+# Image files (binary assets; previously tracked images remain tracked)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.ico
+*.bmp
+*.tiff
 
 # Video files
 *.mp4
@@ -133,7 +152,7 @@ gui_history.jsonl
 *.m4a
 
 # Log files
-logs/
+/logs/
 *.log
 # Rotated logs. `*.log` does not match `hook-rules-hits.log.1`, so without this
 # every rotation leaves another multi-megabyte file offered up for commit.

@@ -634,23 +634,40 @@ export default function SessionRail({
     const placedRoots = new Set<string>();
 
     /**
-     * 找出一场子会话在当前可见列表里能够挂载的最近非平铺 worker 祖先（主会话、分支会话或交接会话）。
-     * 若直接父会话是一条平铺 worker，则继续向上追溯到派它的主会话或分支/交接会话，保证多级子会话
-     * 也能完整收进同一个 group 里而不丢失。
+     * 找出一场子会话在当前可见列表里能够挂载的最近非平铺 worker 祖先（主会话、分支会话、交接会话，
+     * 或已被用户置顶的祖先会话）。若直接父会话是一条平铺 worker（无论是否在当前 24h 可见窗口内），
+     * 则继续向上追溯到可见的真实宿主，保证多级子会话完整收进同一个 group 而不误落孤儿区。
      */
     const resolveHostParent = (session: WorkbenchSession): string | null => {
       let cur = session.parent_session_id;
       const seen = new Set<string>([session.session_id]);
       while (cur && !seen.has(cur)) {
         seen.add(cur);
-        if (!present.has(cur)) return null;
-        const pSession = byId.get(cur);
-        const isFlatWorker =
-          pSession?.origin === 'worker' &&
-          pSession?.relation?.kind !== 'branch' &&
-          pSession?.relation?.kind !== 'handoff';
-        if (!isFlatWorker) return cur;
-        cur = pSession?.parent_session_id ?? null;
+        if (present.has(cur)) {
+          if (pins.isPinned(cur)) return cur;
+          const pSession = byId.get(cur);
+          const isFlatWorker =
+            pSession?.origin === 'worker' &&
+            pSession?.relation?.kind !== 'branch' &&
+            pSession?.relation?.kind !== 'handoff';
+          if (!isFlatWorker) return cur;
+          cur = pSession?.parent_session_id ?? null;
+          continue;
+        }
+        const offscreenParent = allById.get(cur);
+        const isOffscreenFlatWorker =
+          offscreenParent?.origin === 'worker' &&
+          offscreenParent?.relation?.kind !== 'branch' &&
+          offscreenParent?.relation?.kind !== 'handoff';
+        if (isOffscreenFlatWorker) {
+          cur = offscreenParent.parent_session_id ?? null;
+          continue;
+        }
+        break;
+      }
+      const hostId = session.host_session_id ?? null;
+      if (hostId && hostId !== session.session_id && present.has(hostId)) {
+        return hostId;
       }
       return null;
     };

@@ -24,12 +24,36 @@ logger = logging.getLogger(__name__)
 GH_MANAGED_BIN_DIR = Path.home() / ".frago" / "tools" / "gh" / "bin"
 
 
+def get_extra_bin_dirs() -> list[str]:
+    """Common user and package-manager bin dirs omitted from minimal service PATHs."""
+    dirs = [str(Path.home() / ".local" / "bin")]
+    system = platform.system()
+    if system == "Darwin":
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"])
+    elif system == "Linux":
+        dirs.extend(["/usr/local/bin", "/usr/bin"])
+    elif system == "Windows":
+        program_files = os.environ.get("ProgramFiles")
+        local_app = os.environ.get("LOCALAPPDATA")
+        if program_files:
+            dirs.append(str(Path(program_files) / "GitHub CLI"))
+        if local_app:
+            dirs.append(str(Path(local_app) / "Programs" / "GitHub CLI"))
+    dirs.append(str(GH_MANAGED_BIN_DIR))
+    return dirs
+
+
 def find_gh_binary() -> str | None:
-    """Locate the gh executable: PATH first, then frago's own install.
+    """Locate the gh executable across PATH, standard install dirs, and frago's managed dir.
 
     Returns the full path, or None when gh is genuinely absent.
     """
     found = shutil.which("gh")
+    if found:
+        return found
+
+    extra_path = os.pathsep.join(get_extra_bin_dirs())
+    found = shutil.which("gh", path=extra_path)
     if found:
         return found
 
@@ -104,8 +128,11 @@ def get_gh_command() -> list[str]:
 
     if platform.system() != "Windows":
         # Bare "gh" keeps error messages readable when it is on PATH anyway;
-        # the managed copy has to be named in full or nothing would find it.
-        return [gh_path] if gh_path and gh_path.startswith(str(GH_MANAGED_BIN_DIR)) else ["gh"]
+        # when discovered only in fallback/managed dirs (minimal daemon PATH),
+        # return the resolved full path so subprocesses can execute it.
+        if gh_path and not shutil.which("gh"):
+            return [gh_path]
+        return ["gh"]
 
     if not gh_path:
         return ["gh"]
@@ -142,6 +169,11 @@ def resolve_command_path(cmd: list[str]) -> list[str]:
     executable = shutil.which(cmd[0])
     if executable:
         return [executable] + cmd[1:]
+
+    if cmd[0] == "gh":
+        gh_path = find_gh_binary()
+        if gh_path:
+            return [gh_path] + cmd[1:]
 
     return cmd
 

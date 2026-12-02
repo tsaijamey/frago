@@ -147,10 +147,26 @@ class OpencodeStream:
         try:
             from frago.session.session_origin import load_origin_index
 
-            if load_origin_index().is_worker(session_id):
+            idx = load_origin_index()
+            if hasattr(idx, "origin_of"):
+                obs = idx.origin_of(session_id)
+                if obs in {"worker", "schedule"}:
+                    return obs
+            elif idx.is_worker(session_id):
                 return "worker"
         except Exception:  # noqa: BLE001
             logger.debug("could not read origin index for %s", session_id, exc_info=True)
+        if self._ontology_service is not None:
+            try:
+                existing = self._ontology_service.get_session(session_id)
+                if existing is not None:
+                    if getattr(existing, "is_worker", False) is True:
+                        return "worker"
+                    ex_origin = getattr(existing, "origin", None)
+                    if isinstance(ex_origin, str) and ex_origin in {"worker", "schedule"}:
+                        return ex_origin
+            except Exception:  # noqa: BLE001
+                pass
         return self._origin
 
     @staticmethod
@@ -279,7 +295,11 @@ class OpencodeStream:
             self._session_done[session_id] = True
             if self._ontology_service is not None:
                 try:
-                    from frago.session.service import TERMINAL_STATES
+                    from frago.session.service import (
+                        TERMINAL_STATES,
+                        is_background_session,
+                        session_has_unanswered_interactive_card,
+                    )
 
                     cur_rec = self._ontology_service.ensure_managed_session(
                         session_id=session_id,
@@ -287,13 +307,23 @@ class OpencodeStream:
                         origin=self._observed_origin(session_id),
                     )
                     if getattr(cur_rec, "lifecycle_state", None) not in TERMINAL_STATES:
-                        self._ontology_service.yield_awaiting_input(
-                            session_id=session_id,
-                            waiting_reason="end_turn",
-                        )
+                        if is_background_session(
+                            cur_rec
+                        ) and not session_has_unanswered_interactive_card(
+                            session_id, records=records
+                        ):
+                            self._ontology_service.terminate_agent_session(
+                                session_id=session_id,
+                                terminal_status="completed",
+                            )
+                        else:
+                            self._ontology_service.yield_awaiting_input(
+                                session_id=session_id,
+                                waiting_reason="end_turn",
+                            )
                 except Exception:
                     logger.exception(
-                        "OpencodeStream failed to transition ontology awaiting_input for session %s",
+                        "OpencodeStream failed to transition ontology end-turn state for session %s",
                         session_id,
                     )
             if self._on_turn_complete is not None:

@@ -113,6 +113,12 @@ class SessionOntologyRecord:
 
     def to_legacy_entry(self) -> dict[str, Any]:
         """Convert into the legacy dictionary format expected by `session_origin.py`."""
+        raw_parent_at = self.extra.get("parent_updated_at")
+        parent_at = (
+            int(raw_parent_at)
+            if isinstance(raw_parent_at, int | float) and raw_parent_at > 0
+            else int(self.created_at)
+        )
         legacy: dict[str, Any] = {
             "child": self.session_id,
             "parent": self.parent_session_id or None,
@@ -121,6 +127,7 @@ class SessionOntologyRecord:
             "cwd": self.cwd,
             "prompt_head": (self.prompt_head or "").strip()[:120],
             "at": int(self.created_at),
+            "parent_updated_at": parent_at,
         }
         if self.relation_kind == "dispatch":
             # 出身判定看这一项：dispatch 一律 worker，哪怕没有父会话。
@@ -218,6 +225,53 @@ def _keep_closed_branch(legacy_rec: SessionOntologyRecord | None, store_rec: Ses
     for key in ("anchor", "note"):
         if key not in store_rec.extra and key in legacy_rec.extra:
             store_rec.extra[key] = legacy_rec.extra[key]
+
+
+DISPATCH_PARENT_HISTORY_LIMIT = 20
+
+
+def _would_create_parent_cycle(
+    records: Mapping[str, SessionOntologyRecord],
+    child_id: str,
+    candidate_parent_id: str,
+) -> bool:
+    """检查将 ``child_id`` 挂到 ``candidate_parent_id`` 下是否会形成父子环。"""
+    if not child_id or not candidate_parent_id:
+        return False
+    if candidate_parent_id == child_id:
+        return True
+    cur: str | None = candidate_parent_id
+    visited: set[str] = {child_id}
+    for _ in range(64):
+        if not cur:
+            return False
+        if cur in visited:
+            return True
+        visited.add(cur)
+        parent_rec = records.get(cur)
+        cur = parent_rec.parent_session_id if parent_rec is not None else None
+    return False
+
+
+def _record_dispatch_parent_history(
+    extra: dict[str, Any],
+    previous_parent_id: str,
+) -> None:
+    """在 ``extra`` 中保序留存历史派发调用方，保留完整续接谱系。"""
+    clean_prev = str(previous_parent_id or "").strip()
+    if not clean_prev:
+        return
+    raw_history = extra.get("dispatch_parent_history")
+    history: list[str] = [
+        str(item).strip()
+        for item in (raw_history if isinstance(raw_history, list) else [])
+        if str(item).strip()
+    ]
+    if clean_prev not in history:
+        history.append(clean_prev)
+    if len(history) > DISPATCH_PARENT_HISTORY_LIMIT:
+        history = history[-DISPATCH_PARENT_HISTORY_LIMIT:]
+    extra["dispatch_parent_history"] = history
 
 
 class SessionOntologyStore:
@@ -441,18 +495,44 @@ class SessionOntologyStore:
             records = self._read_disk_unlocked(raise_on_error=True)
             existing = records.get(record.session_id)
             if existing is None:
+                if (
+                    record.parent_session_id
+                    and (
+                        record.parent_session_id == record.session_id
+                        or _would_create_parent_cycle(
+                            records, record.session_id, record.parent_session_id
+                        )
+                    )
+                ):
+                    record.parent_session_id = None
                 record.updated_at = int(time.time())
                 records[record.session_id] = record
                 return self._write_disk_unlocked(records)
 
             changed = False
+            candidate_parent = str(record.parent_session_id or "").strip() or None
             if (
-                record.parent_session_id
-                and record.parent_session_id != existing.session_id
-                and not existing.parent_session_id
+                candidate_parent
+                and candidate_parent != existing.session_id
+                and not _would_create_parent_cycle(records, existing.session_id, candidate_parent)
             ):
-                existing.parent_session_id = record.parent_session_id
-                changed = True
+                if not existing.parent_session_id:
+                    existing.parent_session_id = candidate_parent
+                    existing.extra["parent_updated_at"] = int(time.time())
+                    changed = True
+                elif (
+                    record.relation_kind == "dispatch"
+                    and existing.relation_kind in (None, "dispatch")
+                    and candidate_parent != existing.parent_session_id
+                ):
+                    # 派发归属是随每次续接（--resume）变化的 ~R 关系，而不是永久冻结的静态属性：
+                    # 更新当前有效调用方的同时，将历史调用方保序留存于 dispatch_parent_history。
+                    now_ts = int(time.time())
+                    _record_dispatch_parent_history(existing.extra, existing.parent_session_id)
+                    existing.parent_session_id = candidate_parent
+                    existing.extra["parent_updated_at"] = now_ts
+                    existing.updated_at = now_ts
+                    changed = True
             if record.relation_kind and not existing.relation_kind:
                 existing.relation_kind = record.relation_kind
                 changed = True
@@ -512,6 +592,8 @@ class SessionOntologyStore:
             )
             if not changed and in_primary_store:
                 return True
+            if changed:
+                existing.updated_at = max(int(existing.updated_at or 0), int(time.time()))
             return self._write_disk_unlocked(records)
 
     def list_all(self) -> list[SessionOntologyRecord]:
@@ -663,6 +745,45 @@ class SessionOntologyStore:
                 changed += 1
             if changed and not self._write_disk_unlocked(records):
                 raise FileGuardError("Failed to persist batch lifecycle state reconciliations")
+            return changed
+
+    def reconcile_dispatch_parents(
+        self,
+        parent_updates: Mapping[str, str],
+    ) -> int:
+        """批量自愈派发型 worker 的最新调用方归属（保留历史谱系、禁止成环、绝不改写 branch/handoff）。"""
+        if not parent_updates:
+            return 0
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            now_ts = int(time.time())
+            changed = 0
+            for raw_child, raw_parent in parent_updates.items():
+                child_id = str(raw_child or "").strip()
+                new_parent = str(raw_parent or "").strip()
+                if not child_id or not new_parent or child_id == new_parent:
+                    continue
+                rec = records.get(child_id)
+                if rec is None:
+                    continue
+                if rec.relation_kind in ("branch", "handoff"):
+                    continue
+                if not rec.is_worker and rec.relation_kind != "dispatch":
+                    continue
+                if rec.parent_session_id == new_parent:
+                    continue
+                if _would_create_parent_cycle(records, child_id, new_parent):
+                    continue
+                if rec.parent_session_id:
+                    _record_dispatch_parent_history(rec.extra, rec.parent_session_id)
+                rec.parent_session_id = new_parent
+                rec.extra["parent_updated_at"] = now_ts
+                if not rec.relation_kind:
+                    rec.relation_kind = "dispatch"
+                rec.updated_at = max(int(rec.updated_at or 0), now_ts)
+                changed += 1
+            if changed and not self._write_disk_unlocked(records):
+                raise FileGuardError("Failed to persist dispatch parent reconciliations")
             return changed
 
     def increment_step(self, session_id: str) -> int:

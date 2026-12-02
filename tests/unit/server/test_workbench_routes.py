@@ -128,6 +128,7 @@ class TestSessionList:
             # 两层，缺了就只能靠编号形状在界面上再猜一遍。
             "origin",
             "parent_session_id",
+            "host_session_id",
             # 作为子会话的种类（派活 / 分支 / 交接）与收口没有。分支算人开的，却也折在原会话下。
             "relation",
             # 此刻开在 tmux 里没有，左栏据此挂流光。
@@ -1124,4 +1125,146 @@ class TestWorkbenchPruningAndPerfEquivalence:
         main_loop_tid = asyncio.run(_run())
         assert eval_thread_ids, "evaluate_session_liveness_and_state should have been invoked"
         assert all(tid != main_loop_tid for tid in eval_thread_ids)
+
+    def test_window_hours_keeps_pinned_and_today_picked_old_sessions(
+        self, client, monkeypatch
+    ):
+        """24h 窗口裁剪时，超过 24 小时未活跃的置顶会话与今日捡回会话必须保留，不被过滤。"""
+        import time
+
+        from frago.server.services import workbench_pins, workbench_today
+
+        now_ms = int(time.time() * 1000)
+        old_ms = now_ms - 5 * 24 * 3600 * 1000
+
+        pinned_old = SessionCard(
+            session_id=CC_SID,
+            family="claude-code",
+            title="超过 24 小时的置顶会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms,
+            last_active_at=old_ms,
+            last_reply_at=old_ms,
+        )
+        picked_old = SessionCard(
+            session_id=OC_SID,
+            family="opencode",
+            title="超过 24 小时的今日捡回会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms - 1000,
+            last_active_at=old_ms - 1000,
+            last_reply_at=old_ms - 1000,
+        )
+        dropped_old = SessionCard(
+            session_id=CORE_SID,
+            family="coreagent",
+            title="超过 24 小时的普通旧会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms - 2000,
+            last_active_at=old_ms - 2000,
+            last_reply_at=old_ms - 2000,
+        )
+
+        monkeypatch.setattr(
+            record_reader,
+            "list_sessions",
+            lambda **_kw: [pinned_old, picked_old, dropped_old],
+        )
+        monkeypatch.setattr(workbench_pins, "list_pins", lambda: [CC_SID])
+        monkeypatch.setattr(
+            workbench_today,
+            "snapshot",
+            lambda: {"today": "2026-11-30", "picked": [OC_SID]},
+        )
+
+        resp = client.get("/api/workbench/sessions?window_hours=24")
+        assert resp.status_code == 200
+        ids = [row["session_id"] for row in resp.json()]
+        assert ids == [CC_SID, OC_SID]
+        assert resp.headers.get("X-Frago-Total-Sessions") == "3"
+
+    def test_window_hours_skips_liveness_eval_for_dropped_old_cards_and_swr_cache_hits(
+        self, client, monkeypatch
+    ):
+        """24h 窗口裁剪前移后不评估被裁旧会话，且短时 SWR 缓存命中时复用快照不重扫。"""
+        import time
+
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import workbench_pins, workbench_today
+        from frago.session import service as session_service_mod
+
+        now_ms = int(time.time() * 1000)
+        old_ms = now_ms - 5 * 24 * 3600 * 1000
+        recent = SessionCard(
+            session_id=CC_SID,
+            family="claude-code",
+            title="近 24 小时会话",
+            directory="/tmp/somewhere",
+            created_at=now_ms - 10_000,
+            last_active_at=now_ms - 5_000,
+            last_reply_at=now_ms - 5_000,
+        )
+        dropped_old = SessionCard(
+            session_id=CORE_SID,
+            family="coreagent",
+            title="5 天前未置顶会话",
+            directory="/tmp/somewhere",
+            created_at=old_ms,
+            last_active_at=old_ms,
+            last_reply_at=old_ms,
+        )
+
+        evaluated_sids: list[str] = []
+        real_eval = session_service_mod.evaluate_session_liveness_and_state
+
+        def _spy_eval(*args, **kwargs):
+            evaluated_sids.append(kwargs.get("session_id") or "")
+            return real_eval(*args, **kwargs)
+
+        list_calls = 0
+
+        def _fake_list(**_kw):
+            nonlocal list_calls
+            list_calls += 1
+            return [recent, dropped_old]
+
+        monkeypatch.setattr(session_service_mod, "evaluate_session_liveness_and_state", _spy_eval)
+        monkeypatch.setattr(record_reader, "list_sessions", _fake_list)
+        monkeypatch.setattr(workbench_pins, "list_pins", lambda: [])
+        monkeypatch.setattr(
+            workbench_today,
+            "snapshot",
+            lambda: {"today": "2026-12-01", "picked": []},
+        )
+        monkeypatch.setattr(wb_route, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+        wb_route._SESSION_ROWS_CACHE.clear()
+
+        r1 = client.get("/api/workbench/sessions?window_hours=24")
+        assert r1.status_code == 200
+        assert [row["session_id"] for row in r1.json()] == [CC_SID]
+        assert r1.headers.get("X-Frago-Total-Sessions") == "2"
+        assert evaluated_sids == [CC_SID]
+        assert list_calls == 1
+
+        # 第二次在新鲜期内直接命中 SWR 缓存，不再调用 list_sessions
+        r2 = client.get("/api/workbench/sessions?window_hours=24")
+        assert r2.status_code == 200
+        assert [row["session_id"] for row in r2.json()] == [CC_SID]
+        assert list_calls == 1
+
+        # 带上已在 24h 快照内的 include_ids 时直接复用基础快照，不穿透缓存重扫
+        r3 = client.get(f"/api/workbench/sessions?window_hours=24&include_ids={CC_SID}")
+        assert r3.status_code == 200
+        assert [row["session_id"] for row in r3.json()] == [CC_SID]
+        assert list_calls == 1
+
+        # _invalidate_session_rows_cache 将快照标旧（ts=0.0）而非粗暴清空，保证下次刷新先秒返旧快照
+        wb_route._invalidate_session_rows_cache()
+        base_entry = wb_route._session_rows_cache_get((None, 24.0, frozenset()))
+        assert base_entry is not None
+        assert base_entry[0] == 0.0
+
+        wb_route._SESSION_ROWS_CACHE.clear()
+
+
 

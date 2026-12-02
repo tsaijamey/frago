@@ -1241,6 +1241,36 @@ function isVisuallyRenderedSegment(seg: StreamSegment): boolean {
 }
 
 /**
+ * 判断一条统一记录是否为主会话的真实用户消息（非子代理、非工具回执、非纯异步回调注入）。
+ */
+export function isUserMessageRecord(record: WorkbenchRecord): boolean {
+  return (
+    record.kind === 'user.say' &&
+    record.agent_path.length === 0 &&
+    !record.payload.is_tool_result &&
+    !isPureAsyncCallbackRecord(record)
+  );
+}
+
+/**
+ * 严格基于当前镜头过滤、折叠、合并后最终渲染出来的可见列表（`segments`），
+ * 从末尾倒序寻找最后一条实际渲染出来的主会话用户消息（`user.say`）。
+ * 若整段记录中不存在可见的用户消息，返回 `null`（由调用方回退贴底）。
+ */
+export function findVisualLastUserRecord(
+  segments: StreamSegment[]
+): WorkbenchRecord | null {
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (!isVisuallyRenderedSegment(seg)) continue;
+    if (seg.kind === 'record' && isUserMessageRecord(seg.record)) {
+      return seg.record;
+    }
+  }
+  return null;
+}
+
+/**
  * 严格基于当前镜头过滤、折叠、合并后最终渲染出来的可见列表（`segments`），
  * 判定「视觉上最后一条显示出来的消息」是否为 stop 消息：
  * - 若列表末尾挂有兜底的活跃进展指示器（`agentOnIt`），说明当前轮尚在进行中，视觉末条非 stop；
@@ -2879,18 +2909,15 @@ export default function RecordStream({
       }
     } else if (prev.first === null) {
       // 2. 初次装载会话最新页（或关闭文件/终端遮罩后补执行首次落地）：
-      //    仅在待执行会话切换落地且用户未手动滚动时，以当前镜头最终渲染出的视觉末条判定：
-      //    - 视觉末条为 stop 消息 -> 顶对齐该条消息头部并上落地锁（stopPinnedRecordId），
-      //      仅当完全无底部溢出（gap <= 0.5px）时才允许武装 followArmed，彻底杜绝 (0, 100.5px]
-      //      区间或异步撑高场景被 ResizeObserver 拽回底部；
-      //    - 视觉末条非 stop 消息 -> 保持默认贴底并武装自动跟随。
-      const shouldCheckStop = pendingSessionLanding.current && !userInteractedInSession.current;
+      //    仅在待执行会话切换落地且用户未手动滚动时，定位到当前镜头最后一条可见用户消息（user.say）：
+      //    - 存在可见 user.say -> 顶对齐该条用户消息头部并上落地锁（stopPinnedRecordId），
+      //      仅当完全无底部溢出（gap <= 0.5px）时才允许武装 followArmed，防止异步撑高被拽回底部；
+      //    - 无可见 user.say -> 回退贴底并武装自动跟随。
+      const shouldLandOnUser = pendingSessionLanding.current && !userInteractedInSession.current;
       pendingSessionLanding.current = false;
-      const visualStop = shouldCheckStop
-        ? findVisualLastStopRecord(segmentsRef.current, trailingProgressRef.current)
-        : null;
-      if (visualStop && scrollToRecordTop(visualStop.id)) {
-        stopPinnedRecordId.current = visualStop.id;
+      const lastUser = shouldLandOnUser ? findVisualLastUserRecord(segmentsRef.current) : null;
+      if (lastUser && scrollToRecordTop(lastUser.id)) {
+        stopPinnedRecordId.current = lastUser.id;
         const gap = el ? el.scrollHeight - el.scrollTop - el.clientHeight : 0;
         followArmed.current = gap <= 0.5;
         if (el) {

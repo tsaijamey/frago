@@ -3963,6 +3963,12 @@
   flex-shrink: 0;
 }
 
+.wb-status-pill.running {
+  border-color: var(--accent-success);
+  background: var(--bg-secondary);
+  color: var(--accent-success);
+}
+
 .wb-status-pill.abort {
   border-color: var(--accent-error-border);
   background: var(--accent-error-10);

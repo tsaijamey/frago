@@ -33,11 +33,8 @@ import type {
   SkillItem,
   EmployeeItem,
   GhCliStatus,
-  GhInstallPlan,
-  GhInstallStartResult,
-  GhInstallStatus,
-  GhDeviceLogin,
-  GhDeviceLoginStatus,
+  AutoInitState,
+  AutoInitStatus,
   PendingFile,
   AreaCount,
   LastCommit,
@@ -178,11 +175,8 @@ export type {
   SkillItem,
   EmployeeItem,
   GhCliStatus,
-  GhInstallPlan,
-  GhInstallStartResult,
-  GhInstallStatus,
-  GhDeviceLogin,
-  GhDeviceLoginStatus,
+  AutoInitState,
+  AutoInitStatus,
   PendingFile,
   AreaCount,
   LastCommit,
@@ -955,12 +949,9 @@ export async function composeSchedule(description: string): Promise<ScheduleComp
 // Settings API
 // ============================================================
 
-export async function checkGhCli(): Promise<GhCliStatus> {
-  return fetchApi<GhCliStatus>('/settings/gh-cli');
-}
-
-export async function ghAuthLogin(): Promise<ApiResponse> {
-  return fetchApi<ApiResponse>('/settings/gh-cli/login', { method: 'POST' });
+export async function checkGhCli(force: boolean = false): Promise<GhCliStatus> {
+  const query = force ? '?force=true' : '';
+  return fetchApi<GhCliStatus>(`/settings/gh-cli${query}`);
 }
 
 // ---- 数据仓库 ----
@@ -968,6 +959,17 @@ export async function ghAuthLogin(): Promise<ApiResponse> {
 export async function getDataRepoStatus(limit?: number): Promise<DataRepoStatus> {
   const query = limit === undefined ? '' : `?limit=${limit}`;
   return fetchApi<DataRepoStatus>(`/data-repo/status${query}`);
+}
+
+export async function getDataRepoAutoInit(): Promise<AutoInitStatus> {
+  return fetchApi<AutoInitStatus>('/data-repo/auto-init');
+}
+
+export async function triggerDataRepoAutoInit(force: boolean = false): Promise<AutoInitStatus> {
+  return fetchApi<AutoInitStatus>('/data-repo/auto-init', {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+  });
 }
 
 export async function getDataRepoPolicy(): Promise<DataRepoPolicy> {
@@ -995,30 +997,6 @@ export async function startDataRepoSync(
 
 export async function getDataRepoSyncStatus(): Promise<SyncRunStatus> {
   return fetchApi<SyncRunStatus>('/data-repo/sync/status');
-}
-
-export async function getGhInstallPlan(): Promise<GhInstallPlan> {
-  return fetchApi<GhInstallPlan>('/settings/gh-cli/install-plan');
-}
-
-export async function startGhInstall(): Promise<GhInstallStartResult> {
-  return fetchApi<GhInstallStartResult>('/settings/gh-cli/install', { method: 'POST' });
-}
-
-export async function getGhInstallStatus(): Promise<GhInstallStatus> {
-  return fetchApi<GhInstallStatus>('/settings/gh-cli/install/status');
-}
-
-export async function startGhDeviceLogin(): Promise<GhDeviceLogin> {
-  return fetchApi<GhDeviceLogin>('/settings/gh-cli/login/web', { method: 'POST' });
-}
-
-export async function getGhDeviceLoginStatus(): Promise<GhDeviceLoginStatus> {
-  return fetchApi<GhDeviceLoginStatus>('/settings/gh-cli/login/web/status');
-}
-
-export async function cancelGhDeviceLogin(): Promise<ApiResponse> {
-  return fetchApi<ApiResponse>('/settings/gh-cli/login/web/cancel', { method: 'POST' });
 }
 
 export async function getMainConfig(): Promise<MainConfig> {
