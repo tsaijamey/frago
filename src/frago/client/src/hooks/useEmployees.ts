@@ -31,6 +31,12 @@ export interface EmployeePost {
   member_post_id: string;
   title: string;
   agent_kernel: string;
+  /**
+   * 岗位绑定方式：`follow_main`（随设置页的「默认主 Agent」联动）或 `pinned`
+   * （长期固定用 `agent_kernel`）。历史员工文件没有这个字段，服务端读出来是
+   * `follow_main`——界面照它显示成跟随档。
+   */
+  kernel_mode?: 'follow_main' | 'pinned';
   description: string;
   work_scope: string;
   cwd: string;
@@ -163,6 +169,8 @@ export interface EmployeeUpsert {
   member_post_id: string;
   title: string;
   agent_kernel: string;
+  /** 岗位绑定方式。给 null 表示这一栏不动，沿用磁盘上已有的值。 */
+  kernel_mode?: 'follow_main' | 'pinned' | null;
   description: string;
   work_scope: string | null;
   cwd: string | null;

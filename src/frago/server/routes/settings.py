@@ -1747,9 +1747,14 @@ async def put_agent_core_setting(payload: AgentCoreUpdateRequest) -> AgentCoreRe
     Rejects unknown values, and rejects picking a core that is not installed
     on this machine — silently accepting it would leave every later
     `frago agent` run failing at launch with no clue why.
+
+    这是「默认主 Agent」的旧入口。写入不再直改字段，而是走
+    :func:`frago.init.config_manager.set_role_agent_kernel` 的受控契约——
+    合法性与可用性的判据只该有一份，两个入口各写一遍迟早各拒各的。
     """
-    from frago.init.config_manager import load_config, save_config
+    from frago.init.config_manager import get_main_agent_kernel, set_role_agent_kernel
     from frago.init.models import known_agent_cores
+    from frago.ontology import ActionContractError
 
     # 取值合法性走与 AgentType 对齐的那一份白名单（唯一判定处）。
     allowed = known_agent_cores()
@@ -1772,11 +1777,120 @@ async def put_agent_core_setting(payload: AgentCoreUpdateRequest) -> AgentCoreRe
             ),
         )
 
-    config = load_config()
-    config.agent_core = payload.agent_core
-    save_config(config)
+    try:
+        set_role_agent_kernel("main", payload.agent_core)
+    except ActionContractError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
-    return AgentCoreResponse(agent_core=config.agent_core, available=available)
+    return AgentCoreResponse(agent_core=get_main_agent_kernel(), available=available)
+
+
+# ============================================================
+# Role default kernels (main Agent / background Worker)
+# ============================================================
+
+
+class RoleKernelDefaultView(BaseModel):
+    """设置页一个槽位的实况：配的是谁、这一档是不是「跟随」、现在能不能用。"""
+
+    role: str
+    #: 这个槽位**自己存**的那一家；跟随默认主 Agent 时为 None（不是主槽位值的副本）。
+    agent_kernel: str | None
+    #: 跟随档时为 True。界面的下拉首项据此选中。
+    follows_main: bool
+    #: 这一档实际会落到哪一家（跟随已解析）。
+    effective_kernel: str
+    #: ``ready`` / ``not_installed`` / ``no_connection`` / ``unknown``。
+    availability: str
+    #: 命中历史失效默认。True 时界面回显该失效值并亮警示条，而不是把它藏起来。
+    blocked: bool
+    #: 失效原因代号（``agent.defaultNotInstalled`` / ``agent.defaultNoConnection``）。
+    block_reason: str | None
+
+
+class AgentDefaultsResponse(BaseModel):
+    """「默认主 Agent」与「默认 Worker」两个槽位的完整实况。"""
+
+    main: RoleKernelDefaultView
+    worker: RoleKernelDefaultView
+    #: 每一家活跃内核的可用性，供下拉把用不了的项置灰。
+    availability: dict[str, str]
+    #: worker 下拉的首项取值（「跟随默认主 Agent」）。
+    follow_main_value: str
+
+
+class AgentDefaultsUpdateRequest(BaseModel):
+    """改一个槽位。``agent_kernel`` 传 ``follow_main`` 只对 worker 合法。"""
+
+    role: Literal["main", "worker"]
+    agent_kernel: str
+
+
+def _role_kernel_view(role: str) -> RoleKernelDefaultView:
+    """按角色算出槽位实况。判据全部来自本体那份投影，这里不另写次序。"""
+    from frago.init import agent_core as agent_core_mod
+    from frago.init.config_manager import get_main_agent_kernel, get_worker_agent_kernel
+
+    decision = agent_core_mod.role_kernel_decision(role)
+    stored = (
+        get_worker_agent_kernel() if role == "worker" else get_main_agent_kernel()
+    )
+    return RoleKernelDefaultView(
+        role=role,
+        agent_kernel=stored,
+        follows_main=stored is None,
+        effective_kernel=decision.resolved_kernel,
+        availability=decision.availability,
+        blocked=decision.blocked,
+        block_reason=decision.block_reason,
+    )
+
+
+@router.get("/settings/agent-defaults", response_model=AgentDefaultsResponse)
+async def get_agent_defaults() -> AgentDefaultsResponse:
+    """读两个默认槽位：主 Agent 与后台 Worker 各自默认启动哪一家。
+
+    界面据此渲染下拉的选中项，以及「本机装了哪几家」（用不了的置灰不可选）。
+    """
+    from frago.init.agent_core import kernel_availability_map
+    from frago.ontology.runtime import FOLLOW_MAIN_SENTINEL
+
+    return AgentDefaultsResponse(
+        main=_role_kernel_view("main"),
+        worker=_role_kernel_view("worker"),
+        availability=kernel_availability_map(),
+        follow_main_value=FOLLOW_MAIN_SENTINEL,
+    )
+
+
+@router.put("/settings/agent-defaults", response_model=AgentDefaultsResponse)
+async def put_agent_defaults(
+    payload: AgentDefaultsUpdateRequest,
+) -> AgentDefaultsResponse:
+    """改一个默认槽位，经本体受控契约写入。
+
+    拒绝三种情况，且都当场拒：角色不认识、内核不属于 AgentKernel 闭集、
+    目标内核本机跑不起来。**绝不静默换一家**——写进去一个跑不起来的默认，
+    故障会推迟到下一次开会话时才以驱动层的面目出现，人看不出根因。
+    """
+    from frago.init.agent_core import kernel_availability_map
+    from frago.init.config_manager import set_role_agent_kernel
+    from frago.ontology import ActionContractError
+    from frago.ontology.runtime import FOLLOW_MAIN_SENTINEL
+
+    try:
+        set_role_agent_kernel(
+            payload.role, payload.agent_kernel, available=kernel_availability_map()
+        )
+    except ActionContractError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+    return AgentDefaultsResponse(
+        main=_role_kernel_view("main"),
+        worker=_role_kernel_view("worker"),
+        availability=kernel_availability_map(),
+        follow_main_value=FOLLOW_MAIN_SENTINEL,
+    )
 
 
 # ============================================================

@@ -94,6 +94,7 @@ import type {
   RoleBinding,
   VendorCore,
   HarnessBinding,
+  AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
   CreateProfileRequest,
@@ -235,6 +236,7 @@ export type {
   RoleBinding,
   VendorCore,
   HarnessBinding,
+  AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
   CreateProfileRequest,
@@ -1574,6 +1576,33 @@ export async function deactivateProfile(): Promise<ApiResponse> {
  */
 export async function getConnections(): Promise<ConnectionsResponse> {
   return fetchApi<ConnectionsResponse>('/settings/connections');
+}
+
+/**
+ * 两个默认内核槽位：主 Agent（日常会话）与 Worker（后台派活）。
+ *
+ * 与上面那张连接表**是两件正交的事**：连接表答「跑在某一家上时去连哪个模型」，
+ * 这里答「不点名时默认启动哪一家」。合成一个接口的话，读的人会以为改了一处两处都变。
+ */
+export async function getAgentDefaults(): Promise<AgentDefaultsResponse> {
+  return fetchApi<AgentDefaultsResponse>('/settings/agent-defaults');
+}
+
+/**
+ * 改一个默认槽位。
+ *
+ * `agentKernel` 传 `follow_main` 只对 worker 合法——主槽位就是被跟随的那一个，
+ * 它不能跟随自己。服务端会当场拒绝跑不起来的默认（没装 / 没配连接），
+ * 并把拒绝原因写在 detail 里原样可读。
+ */
+export async function setAgentDefault(
+  role: 'main' | 'worker',
+  agentKernel: string,
+): Promise<AgentDefaultsResponse> {
+  return fetchApi<AgentDefaultsResponse>('/settings/agent-defaults', {
+    method: 'PUT',
+    body: JSON.stringify({ role, agent_kernel: agentKernel }),
+  });
 }
 
 /**

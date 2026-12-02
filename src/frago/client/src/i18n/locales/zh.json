@@ -1153,6 +1153,24 @@
         "sortAscTitle": "按名称正序排列 (A→Z)",
         "sortDesc": "Z→A",
         "sortDescTitle": "按名称逆序排列 (Z→A)"
+      },
+      "agentDefaults": {
+        "title": "默认 Harness 工具（日常会话与后台 Worker 独立指定）",
+        "subtitle": "新开会话默认使用下方所选工具，会话内临时切换不影响下次默认。",
+        "mainLabel": "默认主 Agent",
+        "mainHint": "日常会话",
+        "workerLabel": "默认 Worker",
+        "workerHint": "后台派活",
+        "followMain": "跟随默认主 Agent",
+        "notInstalledSuffix": "（未安装）",
+        "noConnectionSuffix": "（未配置连接）",
+        "fixInstall": "检查安装环境",
+        "fixConnection": "前往 AI 服务商",
+        "saveFailed": "没存下：{{reason}}",
+        "staleSuffixNotInstalled": "（已失效 · 未安装）",
+        "staleSuffixNoConnection": "（已失效 · 未配置连接）",
+        "staleBannerNotInstalled": "上次设为默认的 {{name}} 当前未在本机安装，新会话将无法自动启动，请安装或更换默认。",
+        "staleBannerNoConnection": "上次设为默认的 {{name}} 当前缺少可用模型连接，后台派活将无法自动启动，请前往 AI 服务商完成配置或更换默认。"
       }
     },
     "profiles": {
@@ -2818,7 +2836,14 @@
       "attach": "加图片或文件",
       "createFailed": "创建失败：{{reason}}",
       "cancel": "取消",
-      "create": "创建"
+      "create": "创建",
+      "employeeFollowsMain": "跟随默认 · {{name}}",
+      "employeePinnedKernel": "岗位专配 · {{name}}",
+      "defaultUnavailable": "当前默认主 Agent（{{name}}）不可用：{{reason}}。请先更换默认，或本次改选其他工具。",
+      "gotoSettings": "前往设置",
+      "tempSwitch": "本次临时改用 {{current}}（下次仍默认 {{next}}）",
+      "revertDefault": "切回默认",
+      "tempSwitchBadge": "本次临时切换"
     },
     "timeline": {
       "title": "日历 · 每日完成事务与时间轴",
@@ -3294,7 +3319,10 @@
     "notReadable": "frago 驱动得动它，但它的会话记录读不进工作台，起了也不会出现在左栏",
     "unknownInstall": "这一家没提供探测方式，判不出装没装",
     "noKernel": "frago 的内核还没装好（~/.frago/bin 下找不到），跑一次 frago init 补上",
-    "noConnection": "还没给 CoreAgent 配连接，去设置页的连接里给它挑一个，它才调得动模型"
+    "noConnection": "还没给 CoreAgent 配连接，去设置页的连接里给它挑一个，它才调得动模型",
+    "defaultNotInstalled": "本机没装它了。装回来，或在设置页换一家默认。",
+    "defaultNoConnection": "本机没给它配连接。去设置页的连接里给它挑一个，或在设置页换一家默认。",
+    "noSelectable": "本机一家都用不了。跑一次 frago init 补齐内核，或装一家 CLI。"
   },
   "employees": {
     "page": {
@@ -3496,7 +3524,13 @@
       "register": "登记",
       "registerHint": "目录名写成 YYYYMMDD-语义-slug 的样子，与服务端归档的写法一致。",
       "dataRegistered": "已登记 {{name}}。",
-      "dataFailed": "没登记下：{{reason}}"
+      "dataFailed": "没登记下：{{reason}}",
+      "kernelModeFollow": "跟随默认主 Agent（推荐）",
+      "kernelModePinned": "岗位专配固定",
+      "kernelFollowNote": "自动使用「设置 ▸ 常规 ▸ Harness 工具」中的默认主 Agent（当前：{{name}}）。",
+      "kernelPinnedNote": "这个岗位长期固定用下面选定的那一家人，不随默认主 Agent 变动。",
+      "kernelPinnedStaleNote": "岗位专配的 {{name}} 当前不可用（{{reason}}），这个岗位的会话起不来。请改选其他工具，或切回「跟随默认主 Agent」。",
+      "kernelLegacyNote": "历史记录为 {{old}}；如需长期固定请切为「岗位专配固定」。"
     },
     "colors": {
       "ocean": "深海蓝",
@@ -3523,5 +3557,10 @@
       "sessionsFailedPlain": "取名下会话失败"
     }
   },
-  "desktop": {}
+  "desktop": {
+    "agentStale": "默认 {{name}} 不可用",
+    "agentGotoSettings": "前往设置",
+    "agentTemp": "本次临时切换 · 下次回到 {{name}}",
+    "agentRevert": "切回"
+  }
 }

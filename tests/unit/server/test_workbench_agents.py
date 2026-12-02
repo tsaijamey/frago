@@ -206,15 +206,15 @@ class TestList:
 
 
 class TestDefault:
-    def test_配好的内核优先(self, registry, monkeypatch):
+    def test_配好的默认主Agent优先(self, registry, monkeypatch):
         monkeypatch.setattr(
-            "frago.init.config_manager.get_agent_core", lambda: "opencode", raising=False
+            "frago.init.config_manager.get_main_agent_kernel", lambda: "opencode", raising=False
         )
         assert workbench_agents.default_agent() == "opencode"
 
     def test_配好的内核挑不了就退到第一个能挑的(self, registry, monkeypatch):
         monkeypatch.setattr(
-            "frago.init.config_manager.get_agent_core", lambda: "codex", raising=False
+            "frago.init.config_manager.get_main_agent_kernel", lambda: "codex", raising=False
         )
         # codex 没装，退到清单里第一个能挑的（claude）。
         assert workbench_agents.default_agent() == "claude"
@@ -229,6 +229,28 @@ class TestDefault:
         # 内核也没装，CoreAgent 那一行同样挑不了——不然这台机器上默认值就是它。
         monkeypatch.setattr(workbench_agents, "_kernel_binary", lambda: (False, None))
         assert workbench_agents.default_agent() is None
+
+    def test_界面用的那份判定不把失效的默认换掉(self, registry, monkeypatch):
+        """``default`` 保证能挑，但 ``main_default_decision`` 如实报出配的是哪一家。
+
+        这两件事必须分开：界面要靠后者区分「配的就是这一家」（保持清爽）与
+        「配的那家后来没了」（回显失效值、亮警示条）。压成一个字段，界面只能猜。
+        """
+        from frago.init import agent_core
+
+        monkeypatch.setattr(
+            "frago.init.config_manager.get_main_agent_kernel", lambda: "codex", raising=False
+        )
+        monkeypatch.setattr(agent_core, "core_installed", lambda t: t == "claude")
+        monkeypatch.setattr(agent_core, "coreagent_connection_missing", lambda: False)
+
+        decision = workbench_agents.main_default_decision()
+
+        assert decision.agent_kernel == "codex"
+        assert decision.blocked is True
+        assert decision.block_reason == "agent.defaultNotInstalled"
+        # 安全兜底那份仍然给一个跑得起来的答案。
+        assert workbench_agents.default_agent() == "claude"
 
 
 class TestRequireSelectable:

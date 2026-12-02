@@ -32,6 +32,17 @@ def known_agent_cores() -> set[str]:
     return {t.value for t in ACTIVE_AGENT_TYPES}
 
 
+def follow_main_sentinel() -> str:
+    """worker 槽位里表示「跟随默认主 Agent」的那个取值。
+
+    取自本体层那一份常量（`frago.ontology.runtime.FOLLOW_MAIN_SENTINEL`），
+    NEVER 在这里另写一个字面量：本体与配置各写一遍，改名的人只会改到其中一处。
+    """
+    from frago.ontology.runtime import FOLLOW_MAIN_SENTINEL
+
+    return FOLLOW_MAIN_SENTINEL
+
+
 class APIEndpoint(BaseModel):
     """API endpoint configuration (nested in Config)"""
 
@@ -332,6 +343,24 @@ class Config(BaseModel):
     # （2026-10-09，按产品取向改）。
     agent_core: str = "coreagent"
 
+    # 默认主 Agent：人类主控的新建会话（WebUI 新建会话、员工启动、结对、虚拟桌面
+    # 导演 Agent、CLI 交互会话）默认启动哪一家内核。
+    #
+    # 与 `agent_core` 是同一件事的两个名字。`agent_core` 是旧名；2026-12-01 起主会话
+    # 与 Worker 拆成两个独立槽位，主槽位正名为 `main_agent_kernel`。读写策略写死在
+    # 下面那个 model_validator 里：读时 `main_agent_kernel` 缺失就取 `agent_core`
+    # （老 config.json 只有后者），写时两个字段一起落盘并保持一致——让还没升级的
+    # 读者看到的值不发生漂移，是「向后兼容」这句话的全部内容。
+    main_agent_kernel: str | None = None
+
+    # 默认 Worker：后台派活（`frago agent` 派发、服务端 API 派发、命令类定时任务中
+    # 未显式指定内核的派发）默认启动哪一家。
+    #
+    # None / "" / "follow_main" 三者同义，都是「跟随默认主 Agent」。**跟随不落第二份
+    # 值**：把主槽位的值复制一份存这里，会造出两个会各自漂移的真源——用户在设置里换
+    # 了主 Agent，Worker 槽位还留着他上次看到的那一家。
+    worker_agent_kernel: str | None = None
+
     # Optional features
     ccr_enabled: bool = False
     ccr_config_path: str | None = None
@@ -399,6 +428,70 @@ class Config(BaseModel):
                 f"Unknown agent core {v!r}; expected one of {sorted(allowed)}"
             )
         return v
+
+    @field_validator("main_agent_kernel")
+    @classmethod
+    def _known_main_agent_kernel(cls, v: str | None) -> str | None:
+        """主槽位的合法取值与 `agent_core` 同一张白名单。"""
+        if v is None:
+            return None
+        cleaned = str(v).strip()
+        if not cleaned:
+            return None
+        allowed = known_agent_cores()
+        if cleaned not in allowed:
+            raise ValueError(
+                f"Unknown main_agent_kernel {cleaned!r}; expected one of {sorted(allowed)}"
+            )
+        return cleaned
+
+    @field_validator("worker_agent_kernel")
+    @classmethod
+    def _known_worker_agent_kernel(cls, v: str | None) -> str | None:
+        """Worker 槽位要么是「跟随」（归一成 None），要么是白名单里的一家。"""
+        if v is None:
+            return None
+        cleaned = str(v).strip().lower()
+        if not cleaned or cleaned == follow_main_sentinel():
+            return None
+        allowed = known_agent_cores()
+        if cleaned not in allowed:
+            raise ValueError(
+                f"Unknown worker_agent_kernel {cleaned!r}; expected one of "
+                f"{sorted(allowed)}, or {follow_main_sentinel()!r} to follow the main Agent"
+            )
+        return cleaned
+
+    @model_validator(mode="after")
+    def _sync_role_kernel_defaults(self) -> "Config":
+        """让 `agent_core` 与 `main_agent_kernel` 始终说同一件事。
+
+        两个方向都要管：
+        - 只有旧字段（老 config.json、或还没升级的写入方）：主槽位取旧字段的值；
+        - 只有新字段：旧字段跟着新字段走。
+
+        谁优先是明确的——**新字段是正名**，旧字段是它的别名。反过来会让一个
+        显式设过 `main_agent_kernel` 的配置被历史遗留的 `agent_core` 顶掉。
+        """
+        if not self.main_agent_kernel:
+            self.main_agent_kernel = self.agent_core
+        else:
+            self.agent_core = self.main_agent_kernel
+        return self
+
+    def __setattr__(self, name: str, value: object) -> None:
+        """构造之后的赋值也保持两个名字一致。
+
+        构造期走 model_validator（上面那个），**赋值期走这里**。少一半的话，
+        一次 `config.agent_core = x; save_config(config)` 会落下一个自相矛盾的
+        文件（旧名改了、新名还是老值），而重载按「新名优先」解——人看到的是
+        自己的修改被悄悄吃掉了，且没有任何一处报错。
+        """
+        super().__setattr__(name, value)
+        if name == "agent_core":
+            super().__setattr__("main_agent_kernel", value)
+        elif name == "main_agent_kernel":
+            super().__setattr__("agent_core", value or self.agent_core)
 
     @model_validator(mode="after")
     def validate_auth_consistency(self) -> "Config":

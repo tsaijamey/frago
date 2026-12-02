@@ -128,6 +128,54 @@ def _redirect_real_home(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pin_agent_kernel_availability(monkeypatch):
+    """默认槽位解析时看到的「本机内核可用性表」一律钉成可用。
+
+    这张表读的是这台机器的真实状况：``~/.frago/bin`` 下那个内核二进制在不在、
+    ``profiles.json`` 里有没有给 CoreAgent 绑一条连接。而上面那个 autouse fixture
+    已经把 ``HOME`` 挪到了临时目录——真实状况在这套件里本来就不成立，探测结果一律是
+    「没装、没连接」。
+
+    2026-12-01 起，「解析命中的默认内核不可用」是一条**会拦住启动**的判据（见
+    ``frago.ontology.projectors.project_role_kernel_decision``）：默认内核失效时不再
+    静默换一家，而是当场报错。不钉住的话，任何一条不点名内核的启动路径都会撞上
+    「默认内核不可用」而失败，挂在与被测行为无关的一步上——测排程的用例因为这台机器
+    没装内核而红，读的人查不出真因。
+
+    **钉的是那张表（``kernel_availability_map``），不是底下的 ``core_installed``。**
+    ``core_installed`` 自己有独立用例（``tests/unit/init/test_agent_core.py`` 验空 HOME
+    与 PATH 里找不到可执行文件时判为没装、``tests/unit/server/test_cli_agents_settings.py``
+    验按探测结果排序）。把判据本身换成常量，等于把那些用例要验的事实先抹掉，它们会以
+    「断言没装却得到装了」的形式红掉——而被测逻辑一点没错。
+
+    要验「默认内核失效」那条路的用例，只需 monkeypatch ``agent_core.core_installed`` 或
+    ``agent_core.coreagent_connection_missing`` 任一底层判据；一旦检测到任一判据被改写，
+    这里自动委派回原始 ``kernel_availability_map`` 真实计算可用性表，避免屏蔽用例打桩。
+    """
+    from frago.init import agent_core
+    from frago.init.models import known_agent_cores
+    from frago.ontology.runtime import KERNEL_READY
+
+    _orig_map = agent_core.kernel_availability_map
+    _orig_installed = agent_core.core_installed
+    _orig_missing = agent_core.coreagent_connection_missing
+
+    def _pinned_missing() -> bool:
+        return False
+
+    def _pinned_map() -> dict[str, str]:
+        if (
+            agent_core.core_installed is _orig_installed
+            and agent_core.coreagent_connection_missing in (_orig_missing, _pinned_missing)
+        ):
+            return {kernel: KERNEL_READY for kernel in sorted(known_agent_cores())}
+        return _orig_map()
+
+    monkeypatch.setattr(agent_core, "coreagent_connection_missing", _pinned_missing)
+    monkeypatch.setattr(agent_core, "kernel_availability_map", _pinned_map)
+
+
+@pytest.fixture(autouse=True)
 def _redirect_protected_paths(tmp_path, monkeypatch):
     """把 frago 各模块里指向真人数据位置的 Path 常量改指到 tmp_path 镜像。
 

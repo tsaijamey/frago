@@ -31,6 +31,7 @@ from frago.employee.avatar import (
     save_uploaded_avatar_file,
 )
 from frago.employee.store import (
+    KERNEL_MODE_FOLLOW_MAIN,
     VALID_AGENT_KERNELS,
     EmployeeLedger,
     EmployeePostRecord,
@@ -108,6 +109,7 @@ class EmployeeOntologyService:
         *,
         title: str,
         agent_kernel: str = "claude",
+        kernel_mode: str | None = None,
         description: str = "",
         work_scope: str | None = None,
         cwd: str | None = None,
@@ -130,6 +132,13 @@ class EmployeeOntologyService:
             member_post_id=member_post_id,
             title=title,
             agent_kernel=agent_kernel,
+            # None = 这一栏不动，沿用磁盘上已有的值。历史文件没有这个字段，
+            # 读出来就是 follow_main——所以「不动」在旧文件上等于「跟随」。
+            kernel_mode=(
+                kernel_mode
+                if kernel_mode is not None
+                else (existing.kernel_mode if existing else KERNEL_MODE_FOLLOW_MAIN)
+            ),
             description=description,
             work_scope=(
                 work_scope

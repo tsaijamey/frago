@@ -49,8 +49,9 @@ import { fetchEmployee, type EmployeeDetail, type EmployeePost } from '@/hooks/u
 import {
   agentReasonText,
   createSession,
+  employeeFollowsMain,
   pickDefaultAgent,
-  rememberLastAgent,
+  resolveEmployeeKernel,
   useAgentClients,
   type PendingLaunch,
 } from '@/hooks/useAgentClients';
@@ -117,6 +118,13 @@ export default function LaunchEmployeeDialog({
     [selectable, agent]
   );
 
+  /** 这一趟的「默认那一家」——不采信人点过的那个，好判出「这次是不是临时切走了」。 */
+  const defaultAgentType = useMemo(() => {
+    const own = resolveEmployeeKernel(post, clients.mainDefault, clients.fallbackDefault);
+    if (own && clients.agents.some((a) => a.agent_type === own)) return own;
+    return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
+  }, [post, clients.agents, clients.fallbackDefault, clients.mainDefault]);
+
   // 换一张卡片就把整块重置。
   useEffect(() => {
     if (!post) return;
@@ -159,16 +167,22 @@ export default function LaunchEmployeeDialog({
   }, [post, t]);
 
   /**
-   * 默认选哪家：员工自己那一栏优先，它在清单里挑不了就退回 `pickDefaultAgent`。
+   * 默认选哪家：岗位专配固定（`pinned`）的用它的内核，其余跟随设置页的
+   * 「默认主 Agent」。
+   *
+   * **未专配的员工（含全部历史员工）不再拿自己那一栏的 `agent_kernel` 顶掉默认**：
+   * 从前这里是「员工自己那一栏优先」，于是人设好的主力 Agent 一打开这个弹窗就被
+   * 该员工的历史字段带跑。
    */
   useEffect(() => {
     if (!post || !clients.agents.length) return;
     setAgent((prev) => {
       if (prev) return prev;
-      const own = clients.agents.find((a) => a.agent_type === post.agent_kernel && a.selectable);
-      return own?.agent_type ?? pickDefaultAgent(clients.agents, clients.fallbackDefault);
+      const own = resolveEmployeeKernel(post, clients.mainDefault, clients.fallbackDefault);
+      if (own && clients.agents.some((a) => a.agent_type === own)) return own;
+      return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
     });
-  }, [post, clients.agents, clients.fallbackDefault]);
+  }, [post, clients.agents, clients.fallbackDefault, clients.mainDefault]);
 
   const openFolder = async (path: string) => {
     const seq = ++browseSeq.current;
@@ -246,7 +260,7 @@ export default function LaunchEmployeeDialog({
         skills: skills.map((s) => s.name),
         employee: post.member_post_id,
       });
-      rememberLastAgent(chosen.agent_type);
+      // 临时切换只管这一场，不写进浏览器记忆（下次仍默认设置页里的「默认主 Agent」）。
       touchEmployeeMru(post.member_post_id);
       if (cwd.trim()) addRecentDirectory(cwd.trim());
 
@@ -355,6 +369,41 @@ export default function LaunchEmployeeDialog({
         {/* 交给哪个内核跑 */}
         <div className="fgrp">
           <label>{t('employees.launch.kernelLabel')}</label>
+
+          {/* 这一档的内核归属，一句轻标说清。默认态只此一句：不堆微标、无锁图标。 */}
+          {post && defaultAgentType ? (
+            <p className="hint" data-testid="launch-emp-kernel-note">
+              {employeeFollowsMain(post)
+                ? t('workbench.newSession.employeeFollowsMain', {
+                    name: kernelLabel(defaultAgentType),
+                  })
+                : t('workbench.newSession.employeePinnedKernel', {
+                    name: kernelLabel(defaultAgentType),
+                  })}
+            </p>
+          ) : null}
+
+          {/* 默认那一家本机跑不起来了：说清楚，给出口，绝不悄悄换一家顶上。 */}
+          {clients.mainDefault?.blocked && post && employeeFollowsMain(post) ? (
+            <div
+              data-testid="launch-emp-default-unavailable"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[8px] border border-accent-warning-border bg-accent-warning-10 px-2.5 py-1.5 text-[12px] text-text-secondary"
+            >
+              <span>
+                {t('workbench.newSession.defaultUnavailable', {
+                  name: kernelLabel(clients.mainDefault.agent_kernel),
+                  reason: agentReasonText(clients.mainDefault.block_reason),
+                })}
+              </span>
+              <a
+                href="#/settings?tab=general"
+                className="font-medium text-accent-primary hover:underline"
+              >
+                {t('workbench.newSession.gotoSettings')}
+              </a>
+            </div>
+          ) : null}
+
           {clients.loading && !clients.agents.length ? (
             <p className="text-[12px] text-text-muted">{t('employees.launch.kernelProbing')}</p>
           ) : clients.error ? (
@@ -414,16 +463,21 @@ export default function LaunchEmployeeDialog({
             </div>
           )}
 
-          {chosen && post.agent_kernel && chosen.agent_type !== post.agent_kernel ? (
-            <p className="hint">
-              {t('employees.launch.kernelSwitched', {
-                wanted: kernelLabel(post.agent_kernel),
-                using: chosen.display_name,
-                reason:
-                  agentReasonText(
-                    clients.agents.find((a) => a.agent_type === post.agent_kernel)?.reason
-                  ) ?? '',
-              })}
+          {/* 临时切走：一行轻提示 + 一键复原。默认态下这一段整个不出现。 */}
+          {chosen && defaultAgentType && chosen.agent_type !== defaultAgentType ? (
+            <p className="hint" data-testid="launch-emp-temp-switch-hint">
+              {t('workbench.newSession.tempSwitch', {
+                current: chosen.display_name,
+                next: kernelLabel(defaultAgentType),
+              })}{' '}
+              <button
+                type="button"
+                data-testid="launch-emp-revert-default"
+                onClick={() => setAgent(defaultAgentType)}
+                className="font-medium text-accent-primary hover:underline"
+              >
+                {t('workbench.newSession.revertDefault')}
+              </button>
             </p>
           ) : null}
 

@@ -1325,6 +1325,7 @@ export type {
   RoleBinding,
   VendorCore,
   HarnessBinding,
+  AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
   CreateProfileRequest,
@@ -1352,6 +1353,42 @@ export const getConnections = withMode(
     bindings: [],
     vendor_cores: [],
   }),
+);
+
+/* 桌面壳里没有这条服务。两个槽位的实况读不到时回一份「都在跟随/缺省」的诚实答案，
+   让页面照常画得出来——比让整块卡片空着强。 */
+export const getAgentDefaults = withMode(
+  (): Promise<httpApi.AgentDefaultsResponse> => httpApi.getAgentDefaults(),
+  (): Promise<httpApi.AgentDefaultsResponse> =>
+    Promise.resolve({
+      main: {
+        role: 'main',
+        agent_kernel: null,
+        follows_main: false,
+        effective_kernel: 'coreagent',
+        availability: 'unknown',
+        blocked: false,
+        block_reason: null,
+      },
+      worker: {
+        role: 'worker',
+        agent_kernel: null,
+        follows_main: true,
+        effective_kernel: 'coreagent',
+        availability: 'unknown',
+        blocked: false,
+        block_reason: null,
+      },
+      availability: {},
+      follow_main_value: 'follow_main',
+    }),
+);
+
+export const setAgentDefault = withMode(
+  (role: 'main' | 'worker', agentKernel: string): Promise<httpApi.AgentDefaultsResponse> =>
+    httpApi.setAgentDefault(role, agentKernel),
+  (_role: 'main' | 'worker', _agentKernel: string): Promise<httpApi.AgentDefaultsResponse> =>
+    Promise.reject(new Error('Not supported in pywebview mode')),
 );
 
 export const bindRole = withMode(

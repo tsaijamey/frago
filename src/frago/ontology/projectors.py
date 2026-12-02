@@ -60,6 +60,7 @@ from frago.ontology.metamodel import (
 from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY, DomainClassRegistry
 from frago.ontology.relations import OntologyGraph
 from frago.ontology.runtime import (
+    EMPLOYEE_KERNEL_MODES,
     FOLLOW_MAIN_SENTINEL,
     KERNEL_MODE_FOLLOW_MAIN,
     KERNEL_MODE_PINNED,
@@ -1737,6 +1738,8 @@ class EmployeePostProjection:
     post: Resource
     employee_role: Role
     kernel: Actor
+    #: 这个岗位的绑定方式（`follow_main` / `pinned`），见 `DomainEmployeeRole.kernel_mode`。
+    kernel_mode: str
     domains: tuple[Resource, ...]
     recipes: tuple[Resource, ...]
     data_slots: tuple[Resource, ...]
@@ -1767,6 +1770,18 @@ def project_employee_post_dict(
         raise ProjectionValidationError(
             "EmployeePost JSON requires a non-empty 'member_post_id'."
         )
+
+    raw_kernel_mode = raw_post.get("kernel_mode")
+    if raw_kernel_mode is not None and str(raw_kernel_mode).strip():
+        cleaned_mode = str(raw_kernel_mode).strip().lower()
+        if cleaned_mode not in EMPLOYEE_KERNEL_MODES:
+            raise ProjectionValidationError(
+                f"EmployeePost 'kernel_mode' must be one of {list(EMPLOYEE_KERNEL_MODES)}, "
+                f"got '{raw_kernel_mode}'."
+            )
+    kernel_mode = normalize_kernel_mode(
+        None if raw_kernel_mode is None else str(raw_kernel_mode)
+    )
 
     kernel_spec = registry.get_spec("AgentKernel")
     allowed_kernels = set(kernel_spec.get("allowed_values") or ())
@@ -1987,6 +2002,7 @@ def project_employee_post_dict(
         post=post_res,
         employee_role=emp_role,
         kernel=kernel,
+        kernel_mode=kernel_mode,
         domains=tuple(domains),
         recipes=tuple(recipes),
         data_slots=tuple(data_slots),

@@ -10,6 +10,7 @@ Thin CLI wrapper over ``frago.employee`` (`store.py` + `ledger.py` + `service.py
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 from typing import Any
@@ -131,6 +132,15 @@ def employee_show(member_post_id: str, as_json: bool) -> None:
     show_default=True,
     help="AgentKernel playing DomainEmployeeRole on this post",
 )
+@click.option(
+    "--kernel-mode",
+    "kernel_mode",
+    type=click.Choice(["follow_main", "pinned"]),
+    default="follow_main",
+    show_default=True,
+    help="follow_main = ride the default main Agent from settings; "
+         "pinned = keep --kernel fixed regardless of that default",
+)
 @click.option("--description", default="", help="Post charter and responsibilities")
 @click.option(
     "--scope",
@@ -190,6 +200,7 @@ def employee_hire(
     member_post_id: str,
     title: str,
     agent_kernel: str,
+    kernel_mode: str,
     description: str,
     work_scope: str | None,
     cwd: str | None,
@@ -209,6 +220,7 @@ def employee_hire(
             member_post_id,
             title=title,
             agent_kernel=agent_kernel,
+            kernel_mode=kernel_mode,
             description=description,
             work_scope=work_scope,
             cwd=cwd,
@@ -825,6 +837,44 @@ def _dispatch_employee_async_turn(
     }
 
 
+def _employee_record_with_resolved_kernel(record: Any, explicit_agent_type: str | None) -> Any:
+    """把这次调用实际要跑的内核解析出来，挂回一份岗位记录上交给下游。
+
+    员工入口的次序（P1 > P2 > P3）出自本体层那一份投影，这里不另写一套：
+
+    - ``P1`` 本次显式 ``--agent-type``（只这一轮有效，绝不改写岗位配置）；
+    - ``P2`` 岗位显式专配固定（``kernel_mode == 'pinned'``）；
+    - ``P3`` 设置页的「默认主 Agent」。
+
+    历史员工文件没有 ``kernel_mode``，读出来就是跟随档——所以用户在设置里换一次
+    默认主 Agent，未专配的员工立刻跟着换，不被当年随手填的值顶掉。
+
+    命中失效默认时**报错中断**（员工调用是非交互式的）：换一家等于让人以为在用
+    ``agy`` 派活、实际跑在别家，且只在某一行日志里留个痕迹。
+    """
+    from frago.init.agent_core import (
+        AgentKernelUnavailable,
+        enforce_role_kernel,
+        role_kernel_decision,
+    )
+
+    try:
+        resolved = enforce_role_kernel(
+            role_kernel_decision(
+                "main",
+                explicit_kernel=explicit_agent_type,
+                employee_kernel=str(getattr(record, "agent_kernel", "") or ""),
+                employee_kernel_mode=str(getattr(record, "kernel_mode", "") or ""),
+            )
+        )
+    except AgentKernelUnavailable as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    if resolved == getattr(record, "agent_kernel", None):
+        return record
+    return dataclasses.replace(record, agent_kernel=resolved)
+
+
 @employee_group.command(name="invoke", cls=AgentFriendlyCommand)
 @click.argument("member_post_id")
 @click.argument("query_or_task")
@@ -877,6 +927,13 @@ def _dispatch_employee_async_turn(
     default=0.0,
     help="Timeout in seconds when waiting synchronously (0 = no wall-clock limit)",
 )
+@click.option(
+    "--agent-type",
+    "agent_type",
+    default=None,
+    help="Run this one invocation on a specific AgentKernel (claude/codex/opencode/agy/coreagent). "
+         "Affects only this call; never rewrites the post's own kernel setting.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def employee_invoke(
     member_post_id: str,
@@ -889,6 +946,7 @@ def employee_invoke(
     force_async: bool,
     callback_session_id: str | None,
     timeout_s: float,
+    agent_type: str | None,
     as_json: bool,
 ) -> None:
     """Invoke a domain employee guarded by the `invoke_domain_employee` kinetic contract."""
@@ -917,7 +975,7 @@ def employee_invoke(
                 else f"session:{caller_sid}"
             )
             launcher = lambda rec, q: _dispatch_employee_async_turn(  # noqa: E731
-                rec,
+                _employee_record_with_resolved_kernel(rec, agent_type),
                 q,
                 mode="invoke",
                 caller_session_id=caller_sid,
@@ -926,10 +984,15 @@ def employee_invoke(
             )
         elif wait_for_answer or (not in_pytest and not force_spawn):
             launcher = lambda rec, q: _execute_employee_sync_turn(  # noqa: E731
-                rec, q, caller_context_id=caller_context_id, timeout_s=timeout_s
+                _employee_record_with_resolved_kernel(rec, agent_type),
+                q,
+                caller_context_id=caller_context_id,
+                timeout_s=timeout_s,
             )
         elif force_spawn:
-            launcher = _launch_employee_session
+            launcher = lambda rec, q: _launch_employee_session(  # noqa: E731
+                _employee_record_with_resolved_kernel(rec, agent_type), q
+            )
     try:
         receipt = svc.invoke(
             member_post_id,
@@ -1004,6 +1067,13 @@ def employee_invoke(
     default=0.0,
     help="Timeout in seconds (0 = no wall-clock limit)",
 )
+@click.option(
+    "--agent-type",
+    "agent_type",
+    default=None,
+    help="Run this one question on a specific AgentKernel. Affects only this call; "
+         "never rewrites the post's own kernel setting.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def employee_ask(
     member_post_id: str,
@@ -1014,6 +1084,7 @@ def employee_ask(
     force_async: bool,
     callback_session_id: str | None,
     timeout_s: float,
+    agent_type: str | None,
     as_json: bool,
 ) -> None:
     """向同侪领域员工发起协查提问（在会话内默认非阻塞派发并自动回投结果至当前会话流，加 `--wait` 转为同步等待）。"""
@@ -1039,7 +1110,7 @@ def employee_ask(
             else f"session:{caller_sid}"
         )
         launcher = lambda rec, q: _dispatch_employee_async_turn(  # noqa: E731
-            rec,
+            _employee_record_with_resolved_kernel(rec, agent_type),
             q,
             mode="ask",
             caller_session_id=caller_sid,
@@ -1048,7 +1119,10 @@ def employee_ask(
         )
     else:
         launcher = lambda rec, q: _execute_employee_sync_turn(  # noqa: E731
-            rec, q, caller_context_id=caller_context_id, timeout_s=timeout_s
+            _employee_record_with_resolved_kernel(rec, agent_type),
+            q,
+            caller_context_id=caller_context_id,
+            timeout_s=timeout_s,
         )
     try:
         receipt = svc.invoke(

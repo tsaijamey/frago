@@ -31,7 +31,7 @@
  * 自己纳管的槽位）。这一侧 NEVER 自己拼路径去写——那正是契约要拦的那件事。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, ChevronRight, FolderPlus, Image, Loader2, RefreshCw, X } from 'lucide-react';
 import DialogShell from './DialogShell';
@@ -51,7 +51,7 @@ import {
   type EmployeeDetail,
   type EmployeePost,
 } from '@/hooks/useEmployees';
-import { useAgentClients } from '@/hooks/useAgentClients';
+import { agentReasonText, useAgentClients } from '@/hooks/useAgentClients';
 import { useDataStore } from '@/stores/dataStore';
 
 interface EmployeeDetailDialogProps {
@@ -140,6 +140,8 @@ export default function EmployeeDetailDialog({
   const [memberPostId, setMemberPostId] = useState('');
   const [title, setTitle] = useState('');
   const [kernel, setKernel] = useState('claude');
+  /** 岗位绑定方式：`follow_main` 随设置页的「默认主 Agent」联动，`pinned` 长期固定。 */
+  const [kernelMode, setKernelMode] = useState<'follow_main' | 'pinned'>('follow_main');
   const [color, setColor] = useState<EmployeeColorId>('ocean');
   const [colorTouched, setColorTouched] = useState(false);
   const [description, setDescription] = useState('');
@@ -194,6 +196,19 @@ export default function EmployeeDetailDialog({
     return known.length ? known : [kernel || 'claude'];
   }, [clients.agents, activePost, kernel]);
 
+  /** 把内核代号说成人看得懂的名字。清单里没有它时原样显示代号——总比留空强。 */
+  const displayNameOf = useCallback(
+    (agentType: string) =>
+      clients.agents.find((a) => a.agent_type === agentType)?.display_name ?? agentType,
+    [clients.agents]
+  );
+
+  /** 岗位专配选中的那一家此刻能不能跑。判不出（unknown）时按能跑算——见 agentReasonText 的取舍。 */
+  const pinnedUsable = useMemo(() => {
+    const status = clients.availability[kernel] ?? 'unknown';
+    return status === 'ready' || status === 'unknown';
+  }, [clients.availability, kernel]);
+
   // 换一个员工就把整块重建：上一个人的领地路径留在框里，人一按保存就把它写到新的那个
   // 员工名下了。
   useEffect(() => {
@@ -244,6 +259,8 @@ export default function EmployeeDetailDialog({
     setMemberPostId(activePost.member_post_id);
     setTitle(activePost.title);
     setKernel(activePost.agent_kernel);
+    // 缺字段的历史员工一律按跟随档解——那正是服务端读出来的值，界面照它显示。
+    setKernelMode(activePost.kernel_mode === 'pinned' ? 'pinned' : 'follow_main');
     setColor(resolveEmployeeColor(activePost.color, activePost.member_post_id));
     setColorTouched(true);
     setDescription(activePost.description);
@@ -290,6 +307,7 @@ export default function EmployeeDetailDialog({
           member_post_id: memberPostId.trim(),
           title: title.trim(),
           agent_kernel: kernel,
+          kernel_mode: kernelMode,
           description: description.trim(),
           // 这两栏给空串就是「清空」；给 null 才是「这一栏不动」。编辑时人看见的就是当前值，
           // 所以这里照他框里的写。
@@ -488,20 +506,110 @@ export default function EmployeeDetailDialog({
             {isCreate ? t('employees.detail.idHint') : t('employees.detail.idLocked')}
           </p>
         </div>
-        <div className="fgrp">
-          <label htmlFor="employee-kernel">{t('employees.detail.kernelLabel')}</label>
-          <select
-            id="employee-kernel"
-            className="sselect"
-            value={kernel}
-            onChange={(e) => setKernel(e.target.value)}
+        <div className="fgrp" data-testid="emp-kernel-policy-group">
+          <label>{t('employees.detail.kernelLabel')}</label>
+          {/* 两段式归属：跟随默认主 Agent（推荐，新建员工缺省就是它）vs 岗位专配固定。
+              默认档下不显示内核下拉——跟随档选哪一家由设置页说了算，这里再摆一个下拉
+              等于给了两个会打架的入口。 */}
+          <div
+            className="flex flex-wrap items-center gap-1.5"
+            role="radiogroup"
+            aria-label={t('employees.detail.kernelLabel')}
           >
-            {kernelOptions.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={kernelMode === 'follow_main'}
+              data-testid="emp-kernel-mode-follow"
+              onClick={() => setKernelMode('follow_main')}
+              className={`inline-flex h-7 items-center rounded-[8px] border px-[11px] text-[13px] transition-colors ${
+                kernelMode === 'follow_main'
+                  ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] font-medium text-text-primary'
+                  : 'border-border-color bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+              }`}
+            >
+              {t('employees.detail.kernelModeFollow')}
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={kernelMode === 'pinned'}
+              data-testid="emp-kernel-mode-pinned"
+              onClick={() => setKernelMode('pinned')}
+              className={`inline-flex h-7 items-center rounded-[8px] border px-[11px] text-[13px] transition-colors ${
+                kernelMode === 'pinned'
+                  ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] font-medium text-text-primary'
+                  : 'border-border-color bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+              }`}
+            >
+              {t('employees.detail.kernelModePinned')}
+            </button>
+          </div>
+
+          {kernelMode === 'pinned' ? (
+            <>
+              <select
+                id="employee-kernel"
+                className="sselect"
+                data-testid="employee-kernel"
+                value={kernel}
+                onChange={(e) => setKernel(e.target.value)}
+              >
+                {kernelOptions.map((k) => {
+                  const client = clients.agents.find((a) => a.agent_type === k);
+                  const status = clients.availability[k] ?? 'unknown';
+                  const usable = status === 'ready' || status === 'unknown';
+                  const isCurrent = k === kernel;
+                  // 与设置页同一条规矩：用不了的项置灰不可选，但**当前已选的那个照样回显**——
+                  // 岗位专配的那家被卸载了，人得先在下拉里看见它，才知道自己该改什么。
+                  return (
+                    <option key={k} value={k} disabled={!usable && !isCurrent}>
+                      {client?.display_name ?? k}
+                      {usable
+                        ? ''
+                        : t(
+                            isCurrent
+                              ? status === 'no_connection'
+                                ? 'settings.general.agentDefaults.staleSuffixNoConnection'
+                                : 'settings.general.agentDefaults.staleSuffixNotInstalled'
+                              : status === 'no_connection'
+                                ? 'settings.general.agentDefaults.noConnectionSuffix'
+                                : 'settings.general.agentDefaults.notInstalledSuffix'
+                          )}
+                    </option>
+                  );
+                })}
+              </select>
+              {/* 岗位专配的那家没了：当场说清，别等人点了保存、起了会话才发现。 */}
+              {!pinnedUsable ? (
+                <p className="hint" data-testid="emp-kernel-pinned-stale">
+                  {t('employees.detail.kernelPinnedStaleNote', {
+                    name: displayNameOf(kernel),
+                    reason:
+                      agentReasonText(
+                        clients.agents.find((a) => a.agent_type === kernel)?.reason
+                      ) ?? '',
+                  })}
+                </p>
+              ) : null}
+            </>
+          ) : null}
+
+          {/* 跟随档的说明：当前跟的是哪一家，以及（历史员工）它原来记的是哪一家。 */}
+          <p className="hint" data-testid="emp-kernel-mode-note">
+            {kernelMode === 'follow_main'
+              ? t('employees.detail.kernelFollowNote', {
+                  name: displayNameOf(clients.mainDefault?.agent_kernel ?? ''),
+                })
+              : t('employees.detail.kernelPinnedNote')}
+          </p>
+          {kernelMode === 'follow_main' &&
+          activePost?.agent_kernel &&
+          activePost.agent_kernel !== clients.mainDefault?.agent_kernel ? (
+            <p className="hint" data-testid="emp-kernel-legacy-note">
+              {t('employees.detail.kernelLegacyNote', { old: activePost.agent_kernel })}
+            </p>
+          ) : null}
         </div>
       </div>
 

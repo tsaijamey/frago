@@ -13,6 +13,8 @@ import {
   getMainConfig,
   getProfiles,
   getConnections,
+  getAgentDefaults,
+  setAgentDefault,
   bindHarness,
   bindRole,
   deleteProfile,
@@ -24,6 +26,7 @@ import {
   openConfigInVSCode,
 } from '@/api';
 import type {
+  AgentDefaultsResponse,
   ConnectionRole,
   DecisionModelSettings,
   DecisionWireMode,
@@ -64,6 +67,7 @@ import {
   type ProfileSortOrder,
 } from '@/components/settings/profileSort';
 import Modal from '@/components/ui/Modal';
+import { resetAgentClientsCache } from '@/hooks/useAgentClients';
 
 export type GeneralSubTab = 'harnesses' | 'sidecar' | 'profiles';
 
@@ -192,6 +196,207 @@ function getProfileProtocolTags(profile: ProfileItem): Array<{ label: string; ur
   return tags;
 }
 
+interface AgentDefaultsCardProps {
+  defaults: AgentDefaultsResponse | null;
+  harnesses: HarnessBinding[];
+  busyRole: 'main' | 'worker' | null;
+  error: string | null;
+  onError: (message: string | null) => void;
+  onBusy: (role: 'main' | 'worker' | null) => void;
+  onSaved: (next: AgentDefaultsResponse) => void;
+}
+
+/**
+ * 「默认 Harness 工具」卡片：主 Agent 与后台 Worker 两个槽位。
+ *
+ * 与下方那张连接表**是两件正交的事**，所以各自一张卡：连接表答「跑在某一家上时去连
+ * 哪个模型」，这张卡答「不点名时默认启动哪一家」。合成一张，读的人会以为改了一处两处都变。
+ *
+ * 三条界面规矩（对齐产品口径）：
+ * 1. **用不了的项常态置灰不可选**（没装 / 没配连接），文案后缀写明是哪一种。
+ *    从源头杜绝「选完再弹拒绝」的无效交互。
+ * 2. **历史失效回显**：之前设成默认、后来本机卸载了的那一家，下拉里**回显**它并标失效，
+ *    正下方亮一条琥珀色警示，给「检查安装环境 / 前往 AI 服务商」两个出口。
+ *    改选任意可用项保存后，原失效项立刻退回置灰、警示消失。
+ * 3. **默认态就是默认态**：不加锁形图标、不加任何「锁定」字样的微标，选中即生效。
+ */
+function AgentDefaultsCard({
+  defaults,
+  harnesses,
+  busyRole,
+  error,
+  onError,
+  onBusy,
+  onSaved,
+}: AgentDefaultsCardProps) {
+  const { t } = useTranslation();
+
+  if (!defaults) return null;
+
+  const options = harnesses.length
+    ? harnesses
+    : DEFAULT_HARNESSES.map((h) => ({ ...h, installed: true }));
+
+  const statusOf = (agentType: string): string =>
+    defaults.availability[agentType] ?? 'unknown';
+
+  /**
+   * 用不了的项怎么称呼。判不出（unknown）时不加后缀——把「判不出」说成「没装」会骗人。
+   *
+   * `stale` 为真时说的是**回显的那个失效默认**：它多一层「已失效」的说法，与那些
+   * 一直就没装、从来不是默认的项区分开。两种情况的处置不同——前者要人去换默认，
+   * 后者只是「这家现在不能选」。
+   */
+  const suffixFor = (agentType: string, stale: boolean): string => {
+    const status = statusOf(agentType);
+    if (status === 'not_installed') {
+      return t(
+        stale
+          ? 'settings.general.agentDefaults.staleSuffixNotInstalled'
+          : 'settings.general.agentDefaults.notInstalledSuffix'
+      );
+    }
+    if (status === 'no_connection') {
+      return t(
+        stale
+          ? 'settings.general.agentDefaults.staleSuffixNoConnection'
+          : 'settings.general.agentDefaults.noConnectionSuffix'
+      );
+    }
+    return '';
+  };
+
+  const renderOptions = (current: string | null, withFollow: boolean) => (
+    <>
+      {withFollow ? (
+        <option value={defaults.follow_main_value}>
+          {t('settings.general.agentDefaults.followMain')}
+        </option>
+      ) : null}
+      {options.map((h) => {
+        const status = statusOf(h.agent_type);
+        const usable = status === 'ready' || status === 'unknown';
+        const isCurrent = h.agent_type === current;
+        // 失效的当前值照样能选中（要回显它），其余用不了的一律置灰。
+        const disabled = !usable && !isCurrent;
+        return (
+          <option
+            key={h.agent_type}
+            value={h.agent_type}
+            disabled={disabled}
+            data-testid={`agent-default-option-${h.agent_type}`}
+          >
+            {`${h.display_name}${suffixFor(h.agent_type, isCurrent && !usable)}`}
+          </option>
+        );
+      })}
+    </>
+  );
+
+  const commit = async (role: 'main' | 'worker', value: string) => {
+    onError(null);
+    onBusy(role);
+    try {
+      const next = await setAgentDefault(role, value);
+      resetAgentClientsCache();
+      onSaved(next);
+    } catch (e) {
+      onError(
+        t('settings.general.agentDefaults.saveFailed', {
+          reason: e instanceof Error ? e.message : String(e),
+        })
+      );
+    } finally {
+      onBusy(null);
+    }
+  };
+
+  const renderSlot = (role: 'main' | 'worker') => {
+    const view = defaults[role];
+    const current = role === 'worker' ? (view.follows_main ? defaults.follow_main_value : view.agent_kernel) : view.agent_kernel;
+    // worker 在跟随档时，它的失效就是主槽位的失效——那一条警示已经挂在主槽位上了，
+    // 这里再挂一条只是把同一个问题说两遍。要挂的是「本槽位自己单设了、而它没了」。
+    const showStale =
+      view.blocked && Boolean(view.block_reason) && !(role === 'worker' && view.follows_main);
+    const staleReason = showStale
+      ? t(`agent.${String(view.block_reason).replace(/^agent\./, '')}`)
+      : null;
+    return (
+      <div className="flex flex-col gap-2" data-testid={`agent-default-slot-${role}`}>
+        <label className="flex items-baseline gap-2 text-[13px] font-medium text-text-primary">
+          <span>
+            {role === 'main'
+              ? t('settings.general.agentDefaults.mainLabel')
+              : t('settings.general.agentDefaults.workerLabel')}
+          </span>
+          <span className="text-[12px] font-normal text-text-muted">
+            {role === 'main'
+              ? t('settings.general.agentDefaults.mainHint')
+              : t('settings.general.agentDefaults.workerHint')}
+          </span>
+        </label>
+        <select
+          className="sselect w-full"
+          data-testid={`agent-default-select-${role}`}
+          value={current ?? ''}
+          disabled={busyRole !== null}
+          onChange={(e) => void commit(role, e.target.value)}
+        >
+          {renderOptions(view.agent_kernel, role === 'worker')}
+        </select>
+        {staleReason ? (
+          <div
+            data-testid={`agent-default-stale-${role}`}
+            className="flex flex-col gap-1.5 rounded-[8px] border border-accent-warning-border bg-accent-warning-10 px-2.5 py-2 text-[12px] leading-relaxed text-text-secondary"
+          >
+            <span>
+              {t(
+                statusOf(view.effective_kernel) === 'no_connection'
+                  ? 'settings.general.agentDefaults.staleBannerNoConnection'
+                  : 'settings.general.agentDefaults.staleBannerNotInstalled',
+                { name: view.effective_kernel, reason: staleReason }
+              )}
+            </span>
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <a
+                className="font-medium text-accent-primary hover:underline"
+                href="#/settings?tab=general"
+                data-testid={`agent-default-fix-${role}`}
+              >
+                {statusOf(view.effective_kernel) === 'no_connection'
+                  ? t('settings.general.agentDefaults.fixConnection')
+                  : t('settings.general.agentDefaults.fixInstall')}
+              </a>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  return (
+    <div className="s-card" data-testid="zone-agent-defaults">
+      <div className="ssec">
+        <div className="ssec-h">
+          <div>
+            <h3>{t('settings.general.agentDefaults.title')}</h3>
+            <div className="ssec-sub">{t('settings.general.agentDefaults.subtitle')}</div>
+          </div>
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2">
+          {renderSlot('main')}
+          {renderSlot('worker')}
+        </div>
+        {error ? (
+          <p className="mt-2 break-words text-[12px] text-accent-error" data-testid="agent-default-error">
+            {error}
+          </p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSettingsProps = {}) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
@@ -200,6 +405,11 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
   const [bindings, setBindings] = useState<RoleBinding[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessBinding[]>(DEFAULT_HARNESSES);
+  /* 两个默认内核槽位。与上面那张连接表是两件正交的事：连接表答「跑在某一家上时去连
+     哪个模型」，这里答「不点名时默认启动哪一家」。 */
+  const [agentDefaults, setAgentDefaults] = useState<AgentDefaultsResponse | null>(null);
+  const [agentDefaultsError, setAgentDefaultsError] = useState<string | null>(null);
+  const [agentDefaultsBusy, setAgentDefaultsBusy] = useState<'main' | 'worker' | null>(null);
   const [hookReview, setHookReview] = useState<HookReviewStatus | null>(null);
   const [decisionSettings, setDecisionSettings] = useState<DecisionModelSettings | null>(null);
 
@@ -276,22 +486,26 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
   const loadData = async () => {
     try {
       setLoading(true);
-      const [configData, profileData, connectionData, hookData, decisionData] = await Promise.all([
-        getMainConfig(),
-        getProfiles(),
-        getConnections().catch(() => ({
-          connections: [],
-          bindings: [],
-          vendor_cores: [],
-          harnesses: [],
-        })),
-        getHookReviewStatus().catch(() => null),
-        getDecisionModelSettings().catch(() => null),
-      ]);
+      const [configData, profileData, connectionData, hookData, decisionData, defaultsData] =
+        await Promise.all([
+          getMainConfig(),
+          getProfiles(),
+          getConnections().catch(() => ({
+            connections: [],
+            bindings: [],
+            vendor_cores: [],
+            harnesses: [],
+          })),
+          getHookReviewStatus().catch(() => null),
+          getDecisionModelSettings().catch(() => null),
+          // 取不到就整块不画：默认槽位读不出来时摆一个空下拉，人改完不知道存哪去了。
+          getAgentDefaults().catch(() => null),
+        ]);
 
       setConfig(configData);
       setProfiles(profileData.profiles);
       setBindings(connectionData.bindings);
+      setAgentDefaults(defaultsData);
       if (connectionData.harnesses && connectionData.harnesses.length > 0) {
         setHarnesses(connectionData.harnesses);
       } else {
@@ -750,6 +964,16 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
       {/* 子视图 1：Harness 工具 */}
       {subTab === 'harnesses' && (
         <>
+          <AgentDefaultsCard
+            defaults={agentDefaults}
+            harnesses={harnesses}
+            busyRole={agentDefaultsBusy}
+            error={agentDefaultsError}
+            onError={setAgentDefaultsError}
+            onBusy={setAgentDefaultsBusy}
+            onSaved={setAgentDefaults}
+          />
+
           <div className="s-card" data-testid="zone-harnesses">
             <div className="ssec">
               <div className="ssec-h">

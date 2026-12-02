@@ -42,6 +42,11 @@ from frago.file_guard import (
     lkg_path_for,
     locked_file,
 )
+from frago.ontology.runtime import (
+    EMPLOYEE_KERNEL_MODES,
+    KERNEL_MODE_FOLLOW_MAIN,
+    KERNEL_MODE_PINNED,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -54,6 +59,12 @@ VALID_AGENT_KERNELS: tuple[str, ...] = (
     "agy",
     "coreagent",
 )
+
+#: 岗位绑定的两档。取值取自本体层那一份，NEVER 在这里另写两个字面量。
+#: 缺字段的历史员工一律按 ``follow_main`` 解——本机 26 份文件全部如此。
+VALID_KERNEL_MODES: tuple[str, ...] = EMPLOYEE_KERNEL_MODES
+KERNEL_MODE_FOLLOW_MAIN: str = KERNEL_MODE_FOLLOW_MAIN
+KERNEL_MODE_PINNED: str = KERNEL_MODE_PINNED
 
 VALID_EMPLOYEE_COLORS: tuple[str, ...] = (
     "ocean",
@@ -119,6 +130,20 @@ EMPLOYEE_POST_SCHEMA: dict[str, Any] = {
             "default": "claude",
             "rigidity": "~R",
             "description": "AgentKernel currently playing DomainEmployeeRole on this post.",
+        },
+        {
+            "name": "kernel_mode",
+            "type": "enum",
+            "enum": list(VALID_KERNEL_MODES),
+            "default": KERNEL_MODE_FOLLOW_MAIN,
+            "rigidity": "~R",
+            "description": (
+                "How this post's DomainEmployeeRole binds its AgentKernel: "
+                "'follow_main' rides the machine-level default main Agent, "
+                "'pinned' keeps agent_kernel fixed regardless of that default. "
+                "A post file without this field (every file written before "
+                "2026-12-01) reads as 'follow_main'."
+            ),
         },
         {
             "name": "description",
@@ -284,6 +309,13 @@ class EmployeePostRecord:
     member_post_id: str
     title: str
     agent_kernel: str = "claude"
+    #: 岗位绑定方式。缺省 ``follow_main``：本岗位随设置页的「默认主 Agent」联动。
+    #: 显式设 ``pinned`` 才长期固定用 ``agent_kernel`` 指名的那一家。
+    #:
+    #: **缺字段的历史文件按 ``follow_main`` 解**，且本模块 NEVER 批量回写它们——
+    #: 本机 26 份文件全部没有这个字段，按 ``pinned`` 解会让当年随手填的值暗中顶掉
+    #: 用户在设置里的显式选择。文件只在人真的编辑这个岗位时才被重写。
+    kernel_mode: str = KERNEL_MODE_FOLLOW_MAIN
     description: str = ""
     work_scope: str = ""
     cwd: str = ""
@@ -308,6 +340,11 @@ class EmployeePostRecord:
         if self.agent_kernel not in VALID_AGENT_KERNELS:
             raise ValueError(
                 f"Invalid agent_kernel '{self.agent_kernel}'; must be one of {VALID_AGENT_KERNELS}."
+            )
+        self.kernel_mode = str(self.kernel_mode or "").strip().lower() or KERNEL_MODE_FOLLOW_MAIN
+        if self.kernel_mode not in VALID_KERNEL_MODES:
+            raise ValueError(
+                f"Invalid kernel_mode '{self.kernel_mode}'; must be one of {VALID_KERNEL_MODES}."
             )
         raw_color = str(self.color or "").strip().lower()
         if not raw_color:
@@ -335,6 +372,7 @@ class EmployeePostRecord:
         return {
             "member_post_id": self.member_post_id,
             "agent_kernel": self.agent_kernel,
+            "kernel_mode": self.kernel_mode,
             "knowledge_domains": list(self.knowledge_domains),
             "recipes": list(self.recipes),
             "data_slots": list(self.data_slots),
@@ -351,6 +389,8 @@ class EmployeePostRecord:
             member_post_id=str(raw.get("member_post_id", "")),
             title=str(raw.get("title", "") or raw.get("member_post_id", "")),
             agent_kernel=str(raw.get("agent_kernel", "claude")),
+            # 缺字段 = 历史文件 = 跟随默认主 Agent（见字段注释）。
+            kernel_mode=str(raw.get("kernel_mode") or KERNEL_MODE_FOLLOW_MAIN),
             description=str(raw.get("description", "")),
             work_scope=str(raw.get("work_scope", "")),
             cwd=str(raw.get("cwd", "")),

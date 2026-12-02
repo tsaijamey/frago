@@ -1153,6 +1153,24 @@
         "sortAscTitle": "Sort by name ascending (A→Z)",
         "sortDesc": "Z→A",
         "sortDescTitle": "Sort by name descending (Z→A)"
+      },
+      "agentDefaults": {
+        "title": "Default harness tools (daily sessions and background workers, set independently)",
+        "subtitle": "New sessions start on the tool selected below; switching inside a session never changes the default.",
+        "mainLabel": "Default main Agent",
+        "mainHint": "daily sessions",
+        "workerLabel": "Default Worker",
+        "workerHint": "background dispatch",
+        "followMain": "Follow the default main Agent",
+        "notInstalledSuffix": " (not installed)",
+        "noConnectionSuffix": " (no connection)",
+        "fixInstall": "Check installation",
+        "fixConnection": "Open AI providers",
+        "saveFailed": "Not saved: {{reason}}",
+        "staleSuffixNotInstalled": " (stale · not installed)",
+        "staleSuffixNoConnection": " (stale · no connection)",
+        "staleBannerNotInstalled": "The {{name}} you set as default is not installed on this machine, so new sessions cannot start automatically. Install it or change the default.",
+        "staleBannerNoConnection": "The {{name}} you set as default has no usable model connection, so background dispatch cannot start automatically. Configure one under AI providers or change the default."
       }
     },
     "profiles": {
@@ -2818,7 +2836,14 @@
       "attach": "Add image or file",
       "createFailed": "Couldn't create it: {{reason}}",
       "cancel": "Cancel",
-      "create": "Create"
+      "create": "Create",
+      "employeeFollowsMain": "Follows default · {{name}}",
+      "employeePinnedKernel": "Pinned to post · {{name}}",
+      "defaultUnavailable": "Your default main Agent ({{name}}) is unavailable: {{reason}}. Change the default, or pick another tool for this session.",
+      "gotoSettings": "Open settings",
+      "tempSwitch": "Using {{current}} for this session (next time defaults to {{next}})",
+      "revertDefault": "Back to default",
+      "tempSwitchBadge": "Temporary switch"
     },
     "timeline": {
       "title": "Calendar · Completed Affairs & Timeline",
@@ -3294,7 +3319,10 @@
     "notReadable": "frago can drive it, but its session records don't reach the workbench, so it would never appear in the left rail",
     "unknownInstall": "This one offers no way to probe for it, so whether it's installed can't be told",
     "noKernel": "frago's kernel isn't installed yet (nothing under ~/.frago/bin) — run frago init once",
-    "noConnection": "CoreAgent has no connection yet — pick one for it under connections in settings, or it can't reach a model"
+    "noConnection": "CoreAgent has no connection yet — pick one for it under connections in settings, or it can't reach a model",
+    "defaultNotInstalled": "It is no longer installed on this machine. Reinstall it, or pick another default in settings.",
+    "defaultNoConnection": "No connection is configured for it. Pick one under settings ▸ connections, or choose another default.",
+    "noSelectable": "Nothing on this machine can run. Run frago init to restore the built-in kernel, or install a CLI."
   },
   "employees": {
     "page": {
@@ -3496,7 +3524,13 @@
       "register": "Register",
       "registerHint": "Name it YYYYMMDD-semantic-slug, matching how the server archives.",
       "dataRegistered": "Registered {{name}}.",
-      "dataFailed": "Not registered: {{reason}}"
+      "dataFailed": "Not registered: {{reason}}",
+      "kernelModeFollow": "Follow the default main Agent (recommended)",
+      "kernelModePinned": "Pinned to this post",
+      "kernelFollowNote": "Uses the default main Agent from Settings ▸ General ▸ Harness tools (currently: {{name}}).",
+      "kernelPinnedNote": "This post always runs on the kernel selected below, regardless of the default main Agent.",
+      "kernelPinnedStaleNote": "The pinned {{name}} is unavailable ({{reason}}), so sessions for this post cannot start. Pick another tool, or switch back to following the default main Agent.",
+      "kernelLegacyNote": "Historically recorded as {{old}}; switch to \"Pinned to this post\" to keep it fixed."
     },
     "colors": {
       "ocean": "Ocean Blue",
@@ -3523,5 +3557,10 @@
       "sessionsFailedPlain": "Failed to load employee sessions"
     }
   },
-  "desktop": {}
+  "desktop": {
+    "agentStale": "Default {{name}} unavailable",
+    "agentGotoSettings": "Open settings",
+    "agentTemp": "Switched for this session · back to {{name}} next time",
+    "agentRevert": "Back to default"
+  }
 }

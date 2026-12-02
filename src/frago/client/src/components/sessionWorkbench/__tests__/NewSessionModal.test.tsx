@@ -230,15 +230,16 @@ describe('NewSessionModal — 挑客户端', () => {
     expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('false');
   });
 
-  it('上次挑过的那一家优先于服务端建议的默认值', async () => {
+  it('浏览器里存着上次挑的那一家时，默认仍取设置页里的那一家', async () => {
+    // 临时切换只管那一场。从前这里会优先读 localStorage['frago-workbench-last-agent']，
+    // 于是人只要切过一次，之后每一场新会话都忘了切回主力——那条记忆不再参与默认决策。
     localStorage.setItem('frago-workbench-last-agent', 'codex');
     open();
-    expect((await screen.findByTestId('agent-codex')).getAttribute('aria-checked')).toBe('true');
-    expect(screen.getByTestId('agent-claude').getAttribute('aria-checked')).toBe('false');
+    expect((await screen.findByTestId('agent-claude')).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('false');
   });
 
-  it('上次挑的那一家现在挑不了时，不声张地退回默认', async () => {
-    localStorage.setItem('frago-workbench-last-agent', 'ghost');
+  it('设置页配好的默认主 Agent 优先于服务端建议的兜底值', async () => {
     open();
     expect((await screen.findByTestId('agent-claude')).getAttribute('aria-checked')).toBe('true');
   });
@@ -253,7 +254,7 @@ describe('NewSessionModal — 挑客户端', () => {
     expect(screen.queryByText(/会话编号由它自己分配/)).toBeNull();
   });
 
-  it('挑了谁就把谁送出去，并记住这次的选择', async () => {
+  it('挑了谁就把谁送出去，且不把这次的选择写进浏览器记忆', async () => {
     const onCreated = open();
     fireEvent.click(await screen.findByTestId('agent-codex'));
     await fillFirstMessage();
@@ -262,7 +263,10 @@ describe('NewSessionModal — 挑客户端', () => {
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0].agent).toBe('codex');
     expect(posted[0].text).toBe('干活');
-    expect(localStorage.getItem('frago-workbench-last-agent')).toBe('codex');
+    // 临时切换**不写**浏览器记忆：下次打开仍稳定默认设置页里的那一家。
+    expect(localStorage.getItem('frago-workbench-last-agent')).toBeNull();
+    // 界面上给一句轻提示与一键复原，手误切错了当场能改回来。
+    expect(screen.getByTestId('new-session-temp-switch-hint')).toBeTruthy();
 
     // 编号还没有的那条路，把手照原样交出去，NEVER 在这里编一个编号。
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
@@ -494,9 +498,21 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
     const devCard = await screen.findByTestId('new-session-employee-frago-developer');
     await waitFor(() => expect(devCard.getAttribute('aria-checked')).toBe('true'));
 
-    // 内核自动对齐到 frago-developer 的 codex，工作目录对齐到 /Users/frago/repos/frago
+    // 内核跟随设置页的「默认主 Agent」（claude），**不**被该员工历史记的 codex 顶掉：
+    // 未专配的岗位（含全部历史员工）随默认联动，那正是这次要消灭的那件事。
     await waitFor(() =>
-      expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('true')
+      expect(screen.getByTestId('agent-claude').getAttribute('aria-checked')).toBe('true')
+    );
+    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('false');
+    // 归属说在明处，不堆微标。
+    expect(screen.getByTestId('new-session-employee-kernel-note').textContent).toContain(
+      '跟随默认'
+    );
+    // 工作目录仍对齐到该员工那一栏。
+    await waitFor(() =>
+      expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
+        '/Users/frago/repos/frago'
+      )
     );
     expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
       '/Users/frago/repos/frago'
@@ -513,7 +529,8 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
 
     await waitFor(() => expect(posted).toHaveLength(1));
     expect(posted[0]).toMatchObject({
-      agent: 'codex',
+      // 未专配的岗位跟随默认主 Agent，送出去的就是它，不是该员工历史记的 codex。
+      agent: 'claude',
       cwd: '/Users/frago/repos/frago',
       text: '检查当前状态',
       skills: ['frago-local-deploy'],

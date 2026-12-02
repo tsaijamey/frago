@@ -11,7 +11,7 @@ import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -30,6 +30,9 @@ from frago.init.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 # Migration flag file to track if migration has been performed
 _MIGRATION_PERFORMED_FLAG = Path.home() / ".frago" / ".api_endpoint_migrated"
@@ -176,11 +179,119 @@ def get_agent_core() -> str:
     所以界面上选的东西对两条入口同时生效。配置读不出来时落回 schema 缺省 ——
     内核偏好读失败 NEVER 阻断一次会话启动。**落回值只从 `Config()` 取一份**，
     NEVER 在这里另写一个字面量：两处各写一遍，改缺省的人只会改到其中一处。
+
+    这是 :func:`get_main_agent_kernel` 的旧名。两个名字指向同一件事：主会话的
+    默认内核。保留它是为了不让既有调用方改名——改名要动的调用点有几十处，而
+    这件事本身没有分歧。
+    """
+    return get_main_agent_kernel()
+
+
+def get_main_agent_kernel() -> str:
+    """默认主 Agent：人类主控的新建会话默认启动哪一家内核。
+
+    读不出来时落回 schema 缺省，与 `get_agent_core` 同一条取舍：偏好读失败
+    NEVER 阻断一次会话启动。
     """
     try:
-        return load_config().agent_core
+        config = load_config()
+        return config.main_agent_kernel or config.agent_core
     except Exception:
         return Config().agent_core
+
+
+def get_worker_agent_kernel() -> str | None:
+    """默认 Worker 槽位单设的那一家；**跟随默认主 Agent 时回 `None`**。
+
+    回 `None` 而不是「主槽位的值」是刻意的：调用方拿到一个具体内核名，就再也
+    分不清「Worker 单设了它」与「Worker 在跟随、而主槽位此刻正好是它」，而这两件
+    事在报错文案、界面提示与「改主槽位要不要连带改 Worker」上处置完全不同。
+    要「跟随已解析」的那个值用 :func:`resolve_worker_agent_kernel`。
+    """
+    try:
+        return load_config().worker_agent_kernel
+    except Exception:
+        return None
+
+
+def resolve_worker_agent_kernel() -> str:
+    """Worker 派活这一轮实际落到哪一家：单设了就用它，没单设就跟随默认主 Agent。"""
+    return get_worker_agent_kernel() or get_main_agent_kernel()
+
+
+def set_role_agent_kernel(
+    role: str,
+    kernel: str,
+    *,
+    available: "Mapping[str, str] | None" = None,
+) -> str:
+    """改本机某个角色的默认内核，经本体受控契约写入并落盘。
+
+    **这是唯一的写入入口。** 从前这件事是调用方各自
+    ``config.agent_core = x; save_config(config)`` 直改字段，没有任何一处拦得住
+    「把一家本机没装的内核设成默认」——故障推迟到下一次开会话时才以驱动层的面目
+    出现，人看不出根因是"你设了一个不存在的东西"。现在把闸挂在这里：角色必须属于
+    {main, worker}、内核必须属于 AgentKernel 闭集、且本机装得上、连得通，
+    否则抛 `ActionContractError`，调用方原样转述。
+
+    ``available`` 不传时现探本机（见 `agent_core.kernel_availability_map`）。
+    `kernel` 传 ``follow_main`` 只对 worker 合法，且会落成「槽位为空」——
+    不复制主槽位的值。
+
+    返回归一化之后真正落盘的那个值。
+    """
+    from frago.ontology import (
+        DEFAULT_DOMAIN_REGISTRY,
+        OntologyGraph,
+        RoleKernelDefaultRuntime,
+        build_set_role_agent_kernel_contract,
+    )
+    from frago.ontology.metamodel import Actor
+
+    if available is None:
+        from frago.init.agent_core import kernel_availability_map
+
+        available = kernel_availability_map()
+
+    runtime = RoleKernelDefaultRuntime(
+        graph=OntologyGraph(),
+        registry=DEFAULT_DOMAIN_REGISTRY,
+        contract=build_set_role_agent_kernel_contract(),
+    )
+    initiator = Actor(uid="human:local", actor_kind="HumanPrincipal")
+
+    def _apply(role_id: str, kernel_id: str) -> None:
+        _persist_role_kernel(role_id, kernel_id)
+
+    result = runtime.set_role_kernel(
+        initiator,
+        role_id=role,
+        agent_kernel_id=kernel,
+        available_kernels=available,
+        apply=_apply,
+    )
+    return str(result["agent_kernel_id"])
+
+
+def _persist_role_kernel(role_id: str, kernel_id: str) -> None:
+    """把契约放行过的角色默认内核落盘（含旧字段 `agent_core` 的同步）。
+
+    只在这一处写。两个名字都显式写一遍，是因为读这份配置的人可能还没升级：
+    `Config.__setattr__` 会让它们自动保持一致，这里写出来是为了让这段代码本身
+    读得出「旧名也要跟着走」这件事，而不是把它藏在模型层的一个副作用里。
+    """
+    from frago.init.models import follow_main_sentinel
+
+    with locked_file(CONFIG_PATH, exclusive=True):
+        config = load_config(raise_on_error=True)
+        if role_id == "worker":
+            config.worker_agent_kernel = (
+                None if kernel_id == follow_main_sentinel() else kernel_id
+            )
+        else:
+            config.main_agent_kernel = kernel_id
+            config.agent_core = kernel_id
+        save_config(config)
 
 
 def get_desktop_narration_mode() -> NarrationMode:

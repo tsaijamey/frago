@@ -937,11 +937,24 @@ async def list_workbench_agents() -> dict[str, Any]:
     前端再写一张 agent 名单，接新家的人改完 driver 会发现界面上它根本不出现。
 
     ``default`` 是这台机器上该默认挑哪一家；一家都挑不了时为 null。
+
+    ``main_default`` / ``worker_default`` 是设置里两个默认槽位此刻的实况，
+    另附 ``availability``（每一家的可用性，供界面把用不了的项置灰）。
+    界面要靠它们分得清两件不同的事：**配的就是这一家**（保持清爽），与
+    **配的那家后来没了**（回显失效值、亮警示条、给修复出口）。
+    把这两件事压成一个 ``default`` 字段，界面就只能猜。
     """
+    from frago.init.agent_core import kernel_availability_map
+
     agents = await asyncio.to_thread(workbench_agents.list_agents)
+    main_default = await asyncio.to_thread(workbench_agents.main_default_decision)
+    worker_default = await asyncio.to_thread(workbench_agents.worker_default_decision)
     return {
         "agents": [asdict(agent) for agent in agents],
         "default": workbench_agents.default_agent(agents),
+        "main_default": asdict(main_default),
+        "worker_default": asdict(worker_default),
+        "availability": await asyncio.to_thread(kernel_availability_map),
     }
 
 
@@ -1406,10 +1419,19 @@ async def branch_workbench_session(sid: str, request: BranchRequest) -> dict[str
             raise HTTPException(
                 status_code=400, detail=f"员工编号 '{explicit_employee}' 不存在"
             )
-        from frago.ontology.projectors import list_agent_kernels
+        # 员工入口的 P2 > P3：岗位显式专配固定（pinned）时用它的内核，跟随档
+        # （follow_main，含历史无 kernel_mode 的文件）落到全局默认主 Agent。
+        # 判据出自本体那一份投影，本模块不另写次序。
+        from frago.init.agent_core import role_kernel_decision
 
-        if employee_record.agent_kernel in list_agent_kernels():
-            branch = replace(branch, agent_type=employee_record.agent_kernel)
+        employee_decision = await asyncio.to_thread(
+            role_kernel_decision,
+            "main",
+            employee_kernel=employee_record.agent_kernel,
+            employee_kernel_mode=employee_record.kernel_mode,
+        )
+        if employee_decision.resolved_kernel != branch.agent_type:
+            branch = replace(branch, agent_type=employee_decision.resolved_kernel)
     else:
         employee_record = await asyncio.to_thread(_resolve_parent_employee_record, sid)
 

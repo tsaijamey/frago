@@ -190,6 +190,12 @@ export interface EmployeeItem {
   member_post_id: string;
   title?: string;
   agent_kernel?: string;
+  /**
+   * 岗位绑定方式：`follow_main`（随设置页的「默认主 Agent」联动）或 `pinned`
+   * （长期固定用 `agent_kernel`）。历史员工文件没有这个字段，服务端读出来是
+   * `follow_main`——所以它跟随默认主 Agent，不被当年随手填的 `agent_kernel` 顶掉。
+   */
+  kernel_mode?: 'follow_main' | 'pinned';
   description?: string | null;
   work_scope?: string | null;
   cwd?: string | null;
@@ -798,6 +804,35 @@ export interface ConnectionsResponse {
   bindings: RoleBinding[];
   vendor_cores: VendorCore[];
   harnesses?: HarnessBinding[];
+}
+
+/**
+ * 一个默认内核槽位此刻的实况。
+ *
+ * `agent_kernel` 是这个槽位**自己存**的那一家；跟随默认主 Agent 时为 `null`
+ * （不是主槽位值的副本——存副本会造出两个会各自漂移的真源）。
+ */
+export interface RoleKernelDefaultView {
+  role: 'main' | 'worker';
+  agent_kernel: string | null;
+  follows_main: boolean;
+  /** 这一档实际会落到哪一家（跟随已解析）。 */
+  effective_kernel: string;
+  /** ready / not_installed / no_connection / unknown。 */
+  availability: string;
+  /** 命中历史失效默认。true 时界面回显该失效值并亮警示条，而不是把它藏起来。 */
+  blocked: boolean;
+  /** 失效原因代号，见 `agent.defaultNotInstalled` / `agent.defaultNoConnection`。 */
+  block_reason: string | null;
+}
+
+export interface AgentDefaultsResponse {
+  main: RoleKernelDefaultView;
+  worker: RoleKernelDefaultView;
+  /** 每一家活跃内核的可用性，供下拉把用不了的项置灰。 */
+  availability: Record<string, string>;
+  /** worker 下拉首项的取值（「跟随默认主 Agent」）。 */
+  follow_main_value: string;
 }
 
 /**

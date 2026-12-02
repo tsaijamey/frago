@@ -43,7 +43,6 @@ import {
   createSession,
   waitForSession,
   pickDefaultAgent,
-  rememberLastAgent,
   agentReasonText,
   type AgentClient,
 } from '@/hooks/useAgentClients';
@@ -285,8 +284,13 @@ function whenShort(ms: number): string {
 
 function FreshSource({ onDone, onCancel, commit, confirmLabel, lastStepLabel }: SourceProps) {
   const { t } = useTranslation();
-  const { agents, fallbackDefault, loading: agentsLoading, error: agentsError } =
-    useAgentClients(true);
+  const {
+    agents,
+    fallbackDefault,
+    mainDefault,
+    loading: agentsLoading,
+    error: agentsError,
+  } = useAgentClients(true);
   const { sessions } = useWorkbenchSessions();
 
   const [agent, setAgent] = useState<string>('');
@@ -298,11 +302,12 @@ function FreshSource({ onDone, onCancel, commit, confirmLabel, lastStepLabel }: 
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const abort = useRef<AbortController | null>(null);
 
-  // 默认挑哪一家走已有的那条判断：上次用的优先，它现在挑不了就退到服务端建议的。
+  // 默认挑哪一家：设置页里的「默认主 Agent」。**不再读浏览器上次的记忆**——
+  // 临时切一次就把下次的默认顶掉，正是这次要消灭的那件事。
   useEffect(() => {
     if (agent || agentsLoading || agents.length === 0) return;
-    setAgent(pickDefaultAgent(agents, fallbackDefault) ?? '');
-  }, [agent, agents, agentsLoading, fallbackDefault]);
+    setAgent(pickDefaultAgent(agents, fallbackDefault, mainDefault) ?? '');
+  }, [agent, agents, agentsLoading, fallbackDefault, mainDefault]);
 
   // 默认目录取最近一场会话的目录：人最近在哪儿干活是这台机器上现成的事实，比写死一个
   // 路径强——写死的那个在别人机器上根本不存在。
@@ -340,7 +345,7 @@ function FreshSource({ onDone, onCancel, commit, confirmLabel, lastStepLabel }: 
     try {
       setPhase('creating');
       const pending = await createSession({ agent, cwd: cwd.trim(), text: opening.trim() });
-      rememberLastAgent(agent);
+      // 临时切换只管这一场，不写进浏览器记忆。
 
       // 编号当场就有的那一家直接过；要认领的那一家在这里等，等的全过程摆在人眼前。
       let sessionId = pending.session_id;
