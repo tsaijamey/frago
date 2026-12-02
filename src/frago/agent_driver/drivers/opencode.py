@@ -1124,7 +1124,6 @@ register_driver(
         extract=_extract,
         is_busy=is_terminal_busy,
         needs_input_signal=_NEEDS_INPUT,
-        is_busy=is_terminal_busy,
         completion_probe=_completion_probe,
         # attached 流式据此读会话库的片段增量（spec 20260725 Phase 2）。
         transcript_source=_transcript_source,
