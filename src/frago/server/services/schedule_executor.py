@@ -1084,6 +1084,8 @@ def execute_employee(
         "FRAGO_AGENT_ROLE": "employee",
         "FRAGO_EMPLOYEE_ID": record.member_post_id,
     }
+    if record.role_type:
+        base_env["FRAGO_EMPLOYEE_ROLE_TYPE"] = record.role_type
     if schedule_id:
         base_env["FRAGO_SCHEDULE_ID"] = schedule_id
     if schedule_name:

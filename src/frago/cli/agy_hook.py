@@ -326,6 +326,16 @@ def _call_engine(engine_payload: dict[str, Any]) -> dict[str, Any]:
         env["FRAGO_EMPLOYEE_ID"] = clean_emp
         env["FRAGO_AGENT_ROLE"] = "employee"
         engine_payload.setdefault("employee_id", clean_emp)
+        try:
+            from frago.employee.service import resolve_employee_role_type
+
+            emp_role_type = resolve_employee_role_type(clean_emp)
+        except Exception:
+            emp_role_type = None
+        if emp_role_type:
+            env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
+        else:
+            env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
 
     try:
         result = subprocess.run(

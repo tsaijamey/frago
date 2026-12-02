@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -490,6 +491,12 @@ class ChannelRouteResolver:
         if employee_id:
             env["FRAGO_EMPLOYEE_ID"] = employee_id
             env["FRAGO_AGENT_ROLE"] = "employee"
+            with contextlib.suppress(Exception):
+                from frago.employee.service import resolve_employee_role_type
+
+                emp_role_type = resolve_employee_role_type(employee_id)
+                if emp_role_type:
+                    env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
         else:
             env["FRAGO_AGENT_ROLE"] = "primary"
 

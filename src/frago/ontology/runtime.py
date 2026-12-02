@@ -134,6 +134,12 @@ KERNEL_MODE_FOLLOW_MAIN: str = "follow_main"
 KERNEL_MODE_PINNED: str = "pinned"
 EMPLOYEE_KERNEL_MODES: tuple[str, ...] = (KERNEL_MODE_FOLLOW_MAIN, KERNEL_MODE_PINNED)
 
+#: 员工岗位的刚性职能类型受控闭集（`EmployeePostResource.role_type`）。
+#: 缺字段的历史员工严禁静默赋默认值，严格保持 ``None`` 以触发迁移 Hook。
+ROLE_TYPE_MANAGEMENT: str = "management"
+ROLE_TYPE_EXECUTION: str = "execution"
+EMPLOYEE_ROLE_TYPES: tuple[str, ...] = (ROLE_TYPE_MANAGEMENT, ROLE_TYPE_EXECUTION)
+
 #: 一家内核在本机的可用性四态。``unknown`` = 判不出，按放行处理。
 KERNEL_READY: str = "ready"
 KERNEL_NOT_INSTALLED: str = "not_installed"

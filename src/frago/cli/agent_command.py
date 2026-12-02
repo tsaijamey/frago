@@ -868,6 +868,10 @@ def _run_worker_turn_sync(
     env_list: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """供后台异步派发 watcher 调用的同步单轮 Worker 执行器，返回 `(real_session_id, status, text)`。"""
+    from frago.employee.service import check_execution_role_worker_dispatch_guard
+
+    check_execution_role_worker_dispatch_guard()
+
     from frago.agent_driver.driver import resolve_canonical_session_id, runs_on_kernel
 
     run_env: dict[str, str] = {}
@@ -1292,6 +1296,22 @@ def agent_run(
     if not prompt_text:
         click.echo("Error: prompt cannot be empty", err=True)
         sys.exit(1)
+
+    # 执行职能技术性否决（PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1）：
+    # 置于 --resume 解析之前，全量覆盖新开、--resume、--wait/--async、--prompt-file 与 CoreAgent/tmux 模式。
+    from frago.employee.service import (
+        ExecutionRoleDispatchForbiddenError,
+        check_execution_role_worker_dispatch_guard,
+    )
+
+    try:
+        check_execution_role_worker_dispatch_guard(callback_session_id)
+    except ExecutionRoleDispatchForbiddenError as exc:
+        if json_out:
+            click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+        else:
+            click.echo(exc.message, err=True)
+        sys.exit(_EXIT_CODES["error"])
 
     # --session-id / --resume 互斥：一个是让 driver 派生的 frago 侧标识，一个是原样
     # 续接的 agent 真实会话 id，同时给出无法判定该走哪条。

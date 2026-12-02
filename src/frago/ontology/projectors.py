@@ -61,6 +61,7 @@ from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY, DomainClassRegistry
 from frago.ontology.relations import OntologyGraph
 from frago.ontology.runtime import (
     EMPLOYEE_KERNEL_MODES,
+    EMPLOYEE_ROLE_TYPES,
     FOLLOW_MAIN_SENTINEL,
     KERNEL_MODE_FOLLOW_MAIN,
     KERNEL_MODE_PINNED,
@@ -1911,6 +1912,8 @@ class EmployeePostProjection:
     kernel: Actor
     #: 这个岗位的绑定方式（`follow_main` / `pinned`），见 `DomainEmployeeRole.kernel_mode`。
     kernel_mode: str
+    #: 刚性岗位职能类型（`management` / `execution` / `None`），见 `EmployeePostResource.role_type`。
+    role_type: str | None = None
     domains: tuple[Resource, ...]
     recipes: tuple[Resource, ...]
     data_slots: tuple[Resource, ...]
@@ -1953,6 +1956,24 @@ def project_employee_post_dict(
     kernel_mode = normalize_kernel_mode(
         None if raw_kernel_mode is None else str(raw_kernel_mode)
     )
+
+    post_spec = registry.get_spec("EmployeePostResource")
+    allowed_role_types = set(post_spec.get("allowed_role_types") or EMPLOYEE_ROLE_TYPES)
+    raw_role_type = raw_post.get("role_type")
+    projected_role_type: str | None = None
+    if raw_role_type is not None:
+        if not isinstance(raw_role_type, str):
+            raise ProjectionValidationError(
+                f"EmployeePost 'role_type' must be a string in {sorted(allowed_role_types)}, "
+                f"got {type(raw_role_type).__name__}."
+            )
+        cleaned_role_type = raw_role_type.strip().lower()
+        if cleaned_role_type not in allowed_role_types:
+            raise ProjectionValidationError(
+                f"EmployeePost 'role_type' must be one of {sorted(allowed_role_types)}, "
+                f"got '{raw_role_type}'."
+            )
+        projected_role_type = cleaned_role_type
 
     kernel_spec = registry.get_spec("AgentKernel")
     allowed_kernels = set(kernel_spec.get("allowed_values") or ())
@@ -2174,6 +2195,7 @@ def project_employee_post_dict(
         employee_role=emp_role,
         kernel=kernel,
         kernel_mode=kernel_mode,
+        role_type=projected_role_type,
         domains=tuple(domains),
         recipes=tuple(recipes),
         data_slots=tuple(data_slots),

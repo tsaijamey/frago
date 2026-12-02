@@ -120,12 +120,13 @@ def _overview_fixes() -> list[str]:
 
 
 def _check_unattended_ask_guard() -> None:
-    """无人值守 / 定时排程 / worker 模式下物理阻断 `frago app ask` 出卡。
+    """无人值守 / 定时排程 / worker / 异步跨岗协查模式下物理阻断 `frago app ask` 出卡。
 
     除非调用方显式设置了 ``FRAGO_ALLOW_INTERACTIVE_ASK=1``，否则当检测到：
     - ``FRAGO_SESSION_ORIGIN == "schedule"``
     - ``FRAGO_UNATTENDED == "1"``
     - ``FRAGO_AGENT_ROLE == "worker"``
+    - ``FRAGO_ASYNC_DISPATCH_CHILD == "1"``
     任意一项时立即拒绝生成 ``decision-card`` 并抛出带非阻塞指引的 ``BusinessError``。
     """
     if os.environ.get("FRAGO_ALLOW_INTERACTIVE_ASK", "").strip() == "1":
@@ -138,6 +139,8 @@ def _check_unattended_ask_guard() -> None:
         reasons.append("FRAGO_UNATTENDED=1")
     if os.environ.get("FRAGO_AGENT_ROLE", "").strip() == "worker":
         reasons.append("FRAGO_AGENT_ROLE=worker")
+    if os.environ.get("FRAGO_ASYNC_DISPATCH_CHILD", "").strip() == "1":
+        reasons.append("FRAGO_ASYNC_DISPATCH_CHILD=1")
 
     if not reasons:
         return

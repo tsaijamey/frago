@@ -44,8 +44,11 @@ from frago.file_guard import (
 )
 from frago.ontology.runtime import (
     EMPLOYEE_KERNEL_MODES,
+    EMPLOYEE_ROLE_TYPES,
     KERNEL_MODE_FOLLOW_MAIN,
     KERNEL_MODE_PINNED,
+    ROLE_TYPE_EXECUTION,
+    ROLE_TYPE_MANAGEMENT,
 )
 
 _logger = logging.getLogger(__name__)
@@ -65,6 +68,11 @@ VALID_AGENT_KERNELS: tuple[str, ...] = (
 VALID_KERNEL_MODES: tuple[str, ...] = EMPLOYEE_KERNEL_MODES
 KERNEL_MODE_FOLLOW_MAIN: str = KERNEL_MODE_FOLLOW_MAIN
 KERNEL_MODE_PINNED: str = KERNEL_MODE_PINNED
+
+#: 岗位刚性职能类型闭集。取值取自本体层；缺字段的历史员工严禁静默赋默认值，严格保持 None。
+VALID_EMPLOYEE_ROLE_TYPES: tuple[str, ...] = EMPLOYEE_ROLE_TYPES
+ROLE_TYPE_MANAGEMENT: str = ROLE_TYPE_MANAGEMENT
+ROLE_TYPE_EXECUTION: str = ROLE_TYPE_EXECUTION
 
 VALID_EMPLOYEE_COLORS: tuple[str, ...] = (
     "ocean",
@@ -143,6 +151,21 @@ EMPLOYEE_POST_SCHEMA: dict[str, Any] = {
                 "'pinned' keeps agent_kernel fixed regardless of that default. "
                 "A post file without this field (every file written before "
                 "2026-12-01) reads as 'follow_main'."
+            ),
+        },
+        {
+            "name": "role_type",
+            "type": "enum",
+            "enum": list(VALID_EMPLOYEE_ROLE_TYPES),
+            "default": None,
+            "nullable": True,
+            "rigidity": "+R",
+            "description": (
+                "Rigid functional role type of this post: 'management' (coordinates intent, "
+                "routes to peer execution posts, verifies deliverables) or 'execution' (completes "
+                "specialized domain work directly in the current session; dispatching background "
+                "workers via `frago agent` is technically rejected). Legacy post files missing "
+                "this field MUST stay None (unset) without silently backfilling a default."
             ),
         },
         {
@@ -316,6 +339,9 @@ class EmployeePostRecord:
     #: 本机 26 份文件全部没有这个字段，按 ``pinned`` 解会让当年随手填的值暗中顶掉
     #: 用户在设置里的显式选择。文件只在人真的编辑这个岗位时才被重写。
     kernel_mode: str = KERNEL_MODE_FOLLOW_MAIN
+    #: 岗位刚性职能类型（``management`` | ``execution`` | ``None``）。
+    #: 缺字段的历史文件严格保持 ``None``，严禁静默赋默认值，供迁移 Hook 精准识别。
+    role_type: str | None = None
     description: str = ""
     work_scope: str = ""
     cwd: str = ""
@@ -346,6 +372,23 @@ class EmployeePostRecord:
             raise ValueError(
                 f"Invalid kernel_mode '{self.kernel_mode}'; must be one of {VALID_KERNEL_MODES}."
             )
+        if self.role_type is None:
+            self.role_type = None
+        elif isinstance(self.role_type, str):
+            cleaned_role_type = self.role_type.strip().lower()
+            if not cleaned_role_type:
+                self.role_type = None
+            elif cleaned_role_type in VALID_EMPLOYEE_ROLE_TYPES:
+                self.role_type = cleaned_role_type
+            else:
+                raise ValueError(
+                    f"Invalid role_type '{self.role_type}'; must be one of {VALID_EMPLOYEE_ROLE_TYPES} or None."
+                )
+        else:
+            raise ValueError(
+                f"Invalid role_type '{self.role_type}' ({type(self.role_type).__name__}); "
+                f"must be one of {VALID_EMPLOYEE_ROLE_TYPES} or None."
+            )
         raw_color = str(self.color or "").strip().lower()
         if not raw_color:
             self.color = default_employee_color(self.member_post_id)
@@ -373,6 +416,7 @@ class EmployeePostRecord:
             "member_post_id": self.member_post_id,
             "agent_kernel": self.agent_kernel,
             "kernel_mode": self.kernel_mode,
+            "role_type": self.role_type,
             "knowledge_domains": list(self.knowledge_domains),
             "recipes": list(self.recipes),
             "data_slots": list(self.data_slots),
@@ -385,12 +429,20 @@ class EmployeePostRecord:
     def from_dict(cls, raw: dict[str, Any]) -> EmployeePostRecord:
         raw_color = str(raw.get("color", "") or "").strip().lower()
         raw_avatar = raw.get("avatar")
+        raw_rt = raw.get("role_type")
+        parsed_role_type: Any = (
+            raw_rt.strip().lower()
+            if isinstance(raw_rt, str) and raw_rt.strip()
+            else (raw_rt if raw_rt is not None and not isinstance(raw_rt, str) else None)
+        )
         return cls(
             member_post_id=str(raw.get("member_post_id", "")),
             title=str(raw.get("title", "") or raw.get("member_post_id", "")),
             agent_kernel=str(raw.get("agent_kernel", "claude")),
             # 缺字段 = 历史文件 = 跟随默认主 Agent（见字段注释）。
             kernel_mode=str(raw.get("kernel_mode") or KERNEL_MODE_FOLLOW_MAIN),
+            # 缺字段 = 未配置（None），严禁静默赋默认值。
+            role_type=parsed_role_type,
             description=str(raw.get("description", "")),
             work_scope=str(raw.get("work_scope", "")),
             cwd=str(raw.get("cwd", "")),

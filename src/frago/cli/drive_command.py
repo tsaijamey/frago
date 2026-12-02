@@ -363,6 +363,17 @@ def _stop_kernel_worker(entry: DriveEntry) -> None:
 )
 def drive_start(agent_type: str, name: str | None, use_profile: str | None) -> None:
     """Start a resident session and wait until the driver's ready_signal fires."""
+    from frago.employee.service import (
+        ExecutionRoleDispatchForbiddenError,
+        check_execution_role_worker_dispatch_guard,
+    )
+
+    try:
+        check_execution_role_worker_dispatch_guard()
+    except ExecutionRoleDispatchForbiddenError as exc:
+        click.echo(exc.message, err=True)
+        sys.exit(3)
+
     # agent_type 无 driver → 列出已注册 agent_type（负反馈）。
     try:
         load_driver(agent_type)
@@ -524,6 +535,17 @@ def drive_send(
     else:
         click.echo("Error: Please provide prompt (argument or --prompt-file).", err=True)
         sys.exit(1)
+
+    from frago.employee.service import (
+        ExecutionRoleDispatchForbiddenError,
+        check_execution_role_worker_dispatch_guard,
+    )
+
+    try:
+        check_execution_role_worker_dispatch_guard(callback_session_id)
+    except ExecutionRoleDispatchForbiddenError as exc:
+        click.echo(exc.message, err=True)
+        sys.exit(3)
 
     entry = _resolve_or_die(name)
     runner = make_runner()

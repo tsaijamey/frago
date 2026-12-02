@@ -674,8 +674,28 @@ class TmuxAgentSession:
             merged_env["FRAGO_EMPLOYEE_ID"] = _emp_id
             if self.env.get("FRAGO_AGENT_ROLE") != "worker":
                 merged_env["FRAGO_AGENT_ROLE"] = "employee"
+                if not merged_env.get("FRAGO_EMPLOYEE_ROLE_TYPE"):
+                    _rt = (
+                        self.env.get("FRAGO_EMPLOYEE_ROLE_TYPE")
+                        or (
+                            os.environ.get("FRAGO_EMPLOYEE_ROLE_TYPE", "")
+                            if os.environ.get("FRAGO_EMPLOYEE_ID", "").strip() == _emp_id
+                            else ""
+                        )
+                    ).strip()
+                    if not _rt:
+                        with contextlib.suppress(Exception):
+                            from frago.employee.service import resolve_employee_role_type
+
+                            _rt = resolve_employee_role_type(_emp_id) or ""
+                    if _rt:
+                        merged_env["FRAGO_EMPLOYEE_ROLE_TYPE"] = _rt
+            else:
+                merged_env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
         elif self.env.get("FRAGO_AGENT_ROLE"):
             merged_env["FRAGO_AGENT_ROLE"] = self.env["FRAGO_AGENT_ROLE"]
+            if self.env.get("FRAGO_AGENT_ROLE") == "worker":
+                merged_env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
         # 代理设置随会话走，不靠 tmux server 的继承环境。tmux server 是独立守护进程，
         # 它的环境在**第一次被谁拉起**时就定死；之后新建的 pane 继承的是那一份，而不是
         # 本进程当下的环境。于是在必须走代理才能出网的机器上，服务带着代理重启也没用

@@ -14,25 +14,31 @@ import contextlib
 import dataclasses
 import json
 import os
+import sys
 from typing import Any
 
 import click
 
 from frago.employee import (
     EMPLOYEE_POST_SCHEMA,
+    ROLE_TYPE_EXECUTION,
+    ROLE_TYPE_MANAGEMENT,
     VALID_AGENT_KERNELS,
+    VALID_EMPLOYEE_ROLE_TYPES,
     EmployeeOntologyService,
     delete_post,
     get_post,
     ledger_summary,
     list_posts,
     load_ledger,
+    resolve_session_employee_id,
 )
 from frago.ontology import ContractViolationError
 
 from .agent_friendly import AgentFriendlyCommand, AgentFriendlyGroup
 
 _KERNEL_CHOICE = click.Choice(list(VALID_AGENT_KERNELS))
+_ROLE_TYPE_CHOICE = click.Choice(list(VALID_EMPLOYEE_ROLE_TYPES), case_sensitive=False)
 _ASSET_KIND_CHOICE = click.Choice(
     ["knowledge_domain", "recipe", "data_slot", "schedule"]
 )
@@ -142,6 +148,13 @@ def employee_show(member_post_id: str, as_json: bool) -> None:
     help="follow_main = ride the default main Agent from settings; "
          "pinned = keep --kernel fixed regardless of that default",
 )
+@click.option(
+    "--role-type",
+    "role_type",
+    type=_ROLE_TYPE_CHOICE,
+    default=None,
+    help="Rigid functional role type: management or execution (leave unset for legacy/migration)",
+)
 @click.option("--description", default="", help="Post charter and responsibilities")
 @click.option(
     "--scope",
@@ -202,6 +215,7 @@ def employee_hire(
     title: str,
     agent_kernel: str,
     kernel_mode: str,
+    role_type: str | None,
     description: str,
     work_scope: str | None,
     cwd: str | None,
@@ -222,6 +236,7 @@ def employee_hire(
             title=title,
             agent_kernel=agent_kernel,
             kernel_mode=kernel_mode,
+            role_type=role_type.lower() if role_type else None,
             description=description,
             work_scope=work_scope,
             cwd=cwd,
@@ -269,6 +284,13 @@ def employee_hire(
     type=_KERNEL_CHOICE,
     default=None,
     help="Switch the AgentKernel (~R) playing DomainEmployeeRole on this post",
+)
+@click.option(
+    "--role-type",
+    "role_type",
+    type=_ROLE_TYPE_CHOICE,
+    default=None,
+    help="Update the rigid functional role type (+R): management or execution",
 )
 @click.option(
     "--scope",
@@ -321,6 +343,7 @@ def employee_hire(
 def employee_bind(
     member_post_id: str,
     agent_kernel: str | None,
+    role_type: str | None,
     work_scope: str | None,
     cwd: str | None,
     knowledge_domains: tuple[str, ...],
@@ -333,10 +356,12 @@ def employee_bind(
 ) -> None:
     """Bind territory assets or reassign the AgentKernel (~R) without changing post identity (+R)."""
     svc = EmployeeOntologyService()
+    normalized_role_type = role_type.lower() if role_type else None
     try:
         record, proj = svc.bind_territory(
             member_post_id,
             agent_kernel=agent_kernel,
+            role_type=normalized_role_type,
             work_scope=work_scope,
             cwd=cwd,
             knowledge_domains=knowledge_domains,
@@ -358,6 +383,17 @@ def employee_bind(
     click.echo(
         f"Updated {proj.post.ontological_id()} -> {proj.employee_role.ontological_id()}"
     )
+    if normalized_role_type == ROLE_TYPE_EXECUTION:
+        click.echo(
+            f"已生效职能准则：岗位「{record.title}（{record.member_post_id}）」已持久化为「执行职能（execution）」——"
+            "本会话余下轮次及后续新会话均直接在当前会话亲自完成本岗位查询、分析、修改与验证任务，"
+            "禁止派发 Worker（`frago agent` 已即刻生效技术拦截），非本岗问题仍可正常使用 `frago employee ask/invoke` 协查。"
+        )
+    elif normalized_role_type == ROLE_TYPE_MANAGEMENT:
+        click.echo(
+            f"已生效职能准则：岗位「{record.title}（{record.member_post_id}）」已持久化为「管理职能（management）」——"
+            "遵守三条红线：原样透传不改写专业细节、尊重专业分工不绕开同侪、只验货打回不下手改成品。"
+        )
 
 
 @employee_group.command(name="discover", cls=AgentFriendlyCommand)
@@ -592,6 +628,11 @@ def _run_agent_turn_for_employee(
 
     effective_timeout = float(timeout_s) if timeout_s > 0 else None
     emp_id = (employee_id or os.environ.get("FRAGO_EMPLOYEE_ID") or "").strip()
+    emp_role_type = None
+    if emp_id:
+        from frago.employee.service import resolve_employee_role_type
+
+        emp_role_type = resolve_employee_role_type(emp_id)
 
     if runs_on_kernel(agent_kernel):
         from frago.agent_driver import kernel_backend
@@ -600,6 +641,8 @@ def _run_agent_turn_for_employee(
         env = {"FRAGO_AGENT_ROLE": "employee", "FRAGO_SESSION_ID": sid}
         if emp_id:
             env["FRAGO_EMPLOYEE_ID"] = emp_id
+            if emp_role_type:
+                env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
         _inherit_unattended_env(env)
         _register_schedule_origin_if_needed(sid, agent_kernel)
         turn = kernel_backend.run_turn(
@@ -618,6 +661,8 @@ def _run_agent_turn_for_employee(
     env = {"FRAGO_AGENT_ROLE": "employee"}
     if emp_id:
         env["FRAGO_EMPLOYEE_ID"] = emp_id
+        if emp_role_type:
+            env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
     _inherit_unattended_env(env)
     pre_canonical_sid = resolve_canonical_session_id(
         agent_kernel, sid, native_session_id=native_flag
@@ -1510,3 +1555,158 @@ def employee_ledger(member_post_id: str, full_body: bool, as_json: bool) -> None
             click.echo(f"【{label}】")
             for entry in entries:
                 click.echo(f"  {json.dumps(entry, ensure_ascii=False)}")
+
+
+def _read_hook_stdin_json() -> dict[str, Any]:
+    """容错读取 Hook stdin JSON 载荷（非 JSON、空 stdin 或 TTY 均静默返回空字典）。"""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+    except Exception:  # noqa: BLE001
+        return {}
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_prompt_from_payload(payload: dict[str, Any]) -> str:
+    for key in ("prompt", "user_prompt", "userPrompt", "text"):
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return ""
+
+
+def _extract_session_id_from_payload(payload: dict[str, Any]) -> str:
+    for key in ("session_id", "sessionId", "conversationId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _format_role_type_migration_guidance(member_post_id: str, title: str) -> str:
+    """放行单 PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1 锁定的缺字段一次性迁移指引。"""
+    display = f"{title}（{member_post_id}）" if title and title != member_post_id else member_post_id
+    return (
+        "【岗位初始化提醒：缺少职能类型】\n"
+        f"当前岗位「{display}」尚未配置「职能类型（role_type）」。在继续处理用户当前请求前，请先完成一次性确认：\n"
+        "1. 简要向用户说明两类职能的区别：\n"
+        "   - 执行职能（execution）：本岗位在当前会话亲自完成本岗位查询、分析、修改与验证任务，系统将技术拦截派发后台 Worker（`frago agent`），保留必要的同侪协查（`frago employee ask/invoke`）；\n"
+        "   - 管理职能（management）：本岗位负责对齐目标、原样透传人类原话给专业执行岗与验货打回，允许按需派发通用 Worker，严禁亲自下手改专业成品。\n"
+        "2. 立即调用以下命令弹出二选一交互卡片，随后结束本轮等待用户点选（严禁裸写纯文本选项）：\n"
+        "   frago app ask single-choice \\\n"
+        f'     -q "「{display}」尚未设置职能类型，请为该岗位指定职能：" \\\n'
+        '     --why "新版员工体系区分「执行职能」与「管理职能」，设定后立即写入该岗位配置并决定是否允许派发 Worker。" \\\n'
+        "     --recommended A \\\n"
+        '     -o "A|执行职能|本岗位在当前会话亲自完成专业工作，系统技术拦截派发 Worker（frago agent），保留必要的同侪协查" \\\n'
+        '     -o "B|管理职能|本岗位负责对齐目标、按花名册转交专业岗与验货打回，允许按需派发通用 Worker，不亲自下手改专业成品"\n'
+        "3. 防呆与闭环衔接：若用户（含纯终端用户）本轮已明确回复选择了 A/执行职能 或 B/管理职能，**不要再弹卡片**，"
+        f"直接执行 `frago employee bind {member_post_id} --role-type <execution|management>` 将职能类型持久化落盘；"
+        "收到卡片回传（`【answer】`）后同样立即执行上述 `bind` 命令落盘，确认写入成功后顺畅继续处理用户原本的业务请求，勿让用户重复诉求。"
+    )
+
+
+@employee_group.command(name="check-role-type", cls=AgentFriendlyCommand)
+@click.option(
+    "--for-hook",
+    is_flag=True,
+    help="UserPromptSubmit hook mode: silent exit 0 when skipped or role_type is already configured",
+)
+@click.option(
+    "--employee-id",
+    default=None,
+    help="Explicit employee post id (defaults to FRAGO_EMPLOYEE_ID / hook payload / session lookup)",
+)
+@click.option(
+    "--session-id",
+    default=None,
+    help="Explicit caller session id for dual-track lookup",
+)
+@click.option(
+    "--prompt",
+    "prompt_override",
+    default=None,
+    help="Explicit current user prompt text (defaults to hook stdin JSON or FRAGO_HOOK_PROMPT)",
+)
+def employee_check_role_type(
+    for_hook: bool,
+    employee_id: str | None,
+    session_id: str | None,
+    prompt_override: str | None,
+) -> None:
+    """极轻实时读盘探测当前员工会话是否缺少 `role_type`，缺失时输出迁移指引，否则静默返回空串。"""
+    # 跳过条件 9：pytest 测试环境下默认静默，防止污染无关测试（显式放行开关可打开）
+    if (
+        for_hook
+        and os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("FRAGO_TEST_ALLOW_ROLE_TYPE_HOOK", "").strip() != "1"
+    ):
+        return
+
+    allow_interactive_ask = os.environ.get("FRAGO_ALLOW_INTERACTIVE_ASK", "").strip() == "1"
+
+    # 跳过条件 3：定时任务（除非显式 FRAGO_ALLOW_INTERACTIVE_ASK=1）
+    if os.environ.get("FRAGO_SESSION_ORIGIN", "").strip() == "schedule" and not allow_interactive_ask:
+        return
+    # 跳过条件 4：无人值守模式（除非显式 FRAGO_ALLOW_INTERACTIVE_ASK=1）
+    if os.environ.get("FRAGO_UNATTENDED", "").strip() == "1" and not allow_interactive_ask:
+        return
+    # 跳过条件 5：后台 Worker
+    if os.environ.get("FRAGO_AGENT_ROLE", "").strip() == "worker":
+        return
+    # 跳过条件 6：异步同侪协查子会话
+    if os.environ.get("FRAGO_ASYNC_DISPATCH_CHILD", "").strip() == "1":
+        return
+
+    stdin_payload = _read_hook_stdin_json()
+    effective_prompt = (
+        prompt_override
+        if prompt_override is not None
+        else (_extract_prompt_from_payload(stdin_payload) or os.environ.get("FRAGO_HOOK_PROMPT", ""))
+    )
+
+    # 跳过条件 7：同步同侪协查请求
+    if "【跨域同侪协查请求" in effective_prompt:
+        return
+    # 跳过条件 8：交互卡点选回传轮次（防重弹卡）
+    if effective_prompt.lstrip().startswith("【answer】"):
+        return
+
+    # 跳过条件 1：双轨解析员工身份（极轻快路径优先 FRAGO_EMPLOYEE_ID，仅按需读单文件）
+    emp_id = (
+        (employee_id or "").strip()
+        or str(stdin_payload.get("employee_id") or "").strip()
+        or os.environ.get("FRAGO_EMPLOYEE_ID", "").strip()
+    )
+    if not emp_id:
+        sid = (
+            (session_id or "").strip()
+            or _extract_session_id_from_payload(stdin_payload)
+            or os.environ.get("FRAGO_SESSION_ID", "").strip()
+        )
+        if not sid:
+            with contextlib.suppress(Exception):
+                from frago.session.async_dispatch import resolve_caller_session_id
+
+                sid = resolve_caller_session_id() or ""
+        if sid:
+            with contextlib.suppress(Exception):
+                emp_id = resolve_session_employee_id(sid) or ""
+    if not emp_id:
+        return
+
+    # 跳过条件 2：仅按需读单个员工 JSON；不存在或已配置 role_type 则立即静默返回
+    try:
+        record = get_post(emp_id)
+    except Exception:  # noqa: BLE001
+        return
+    if record is None or record.role_type in VALID_EMPLOYEE_ROLE_TYPES:
+        return
+
+    click.echo(_format_role_type_migration_guidance(record.member_post_id, record.title))

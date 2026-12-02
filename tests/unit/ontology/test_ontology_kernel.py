@@ -1960,13 +1960,15 @@ class TestEmployeeDomainOntologyEndToEnd:
         assert record.member_post_id == "stock"
         assert record.title == DEFAULT_STOCK_EMPLOYEE_SPEC["title"]
         assert record.agent_kernel == "claude"
+        assert record.role_type == "execution"
         assert (emp_dir / "stock.json").is_file()
         assert "证券投研" in record.work_scope
         assert "泛化" in record.work_scope
 
-        # 内置规格不预填任何资源：四类列表都是空的，岗位只带职责与工作范畴。
+        # 内置规格不预填任何资源：四类列表都是空的，岗位只带职责、工作范畴与刚性职能类型。
         # 预填一份清单等于把「这台机器上此刻有什么」冻进代码，清空之后 stock 与
         # 任何新建岗位走同一条路——建岗位即巡检，认领结果反哺回编制。
+        assert DEFAULT_STOCK_EMPLOYEE_SPEC["role_type"] == "execution"
         assert DEFAULT_STOCK_EMPLOYEE_SPEC["knowledge_domains"] == []
         assert DEFAULT_STOCK_EMPLOYEE_SPEC["recipes"] == []
         assert DEFAULT_STOCK_EMPLOYEE_SPEC["data_slots"] == []
@@ -1975,6 +1977,7 @@ class TestEmployeeDomainOntologyEndToEnd:
             "member_post_id",
             "title",
             "agent_kernel",
+            "role_type",
             "description",
             "work_scope",
             "knowledge_domains",
@@ -2046,9 +2049,11 @@ class TestEmployeeDomainOntologyEndToEnd:
         assert scanned_slots[str(slot)]["total_count"] == 3
         assert scanned_slots[str(empty_slot)]["exists"] is False
 
-        # 5. 业务语境块：三段齐全，且带上真实目录清单
+        # 5. 业务语境块：三段齐全，且带上真实目录清单（内置 stock 职能类型为 execution）
         block = svc.build_business_context_block("stock")
-        assert block.startswith('<frago-employee id="stock" title="Stock 投研与策略专员" kernel="claude">')
+        assert block.startswith(
+            '<frago-employee id="stock" title="Stock 投研与策略专员" kernel="claude" role_type="execution">'
+        )
         assert block.rstrip().endswith("</frago-employee>")
         assert "【员工身份与工作范畴】" in block
         assert "【自动挂载的 ~/.frago/data 业务数据底账】" in block
@@ -3216,6 +3221,7 @@ class TestEmployeeLedgerProactiveSweep:
             "stock",
             title="Stock 投研与策略专员",
             agent_kernel="claude",
+            role_type="execution",
             description="专门负责股票与 ETF 全场景投研工作：标的调研、策略验证与归因分析。",
             work_scope="负责股票与 ETF 的证券投研全场景，含 DMA 类信号与波动率因子。",
         )
@@ -3223,6 +3229,7 @@ class TestEmployeeLedgerProactiveSweep:
             "personal-assistant",
             title="个人助理",
             agent_kernel="agy",
+            role_type="management",
             description="解决个人生活、健康管理、家庭财务与社保等私人事务。",
             work_scope="个人事务包括工作、公积金、社保、体检健康、商业保险、债务、存款与家庭事务。",
         )
@@ -3243,17 +3250,20 @@ class TestEmployeeLedgerProactiveSweep:
         assert "帮我分析一下体检报告数据" in own_sess["first_prompt_summary"]
         assert "中心性肥胖与颈动脉斑块" in own_sess["latest_conclusion"]
 
-        # 新开会话注入块：三支柱齐全
+        # 新开会话注入块：三支柱齐全（管理职能新版三条红线 + 同侪 [执行] 标注 + 生命延续）
         pa_block = svc.build_business_context_block("personal-assistant")
-        # 支柱 1：岗位角色定位（领域主理人与统筹指挥者、权衡直接处理与派 Worker、向 Human 汇报）
-        assert "【岗位角色定位：领域主理人与统筹指挥者】" in pa_block
-        assert "向 Human" in pa_block
+        # 支柱 1：管理职能三条红线与调度回投要点
+        assert 'role_type="management"' in pa_block
+        assert "【职能定位：管理职能】" in pa_block
+        assert "原样透传，不改写专业细节" in pa_block
+        assert "尊重专业分工，不绕开同侪" in pa_block
+        assert "只验货打回，不下手改成品" in pa_block
+        assert "向人类交付" in pa_block
         assert "只允许做" not in pa_block
         assert "frago agent --prompt-file" in pa_block
-        assert "--params '<JSON>'" in pa_block
-        # 支柱 2：本机同侪员工花名册与跨域协查协议
+        # 支柱 2：本机同侪员工花名册与跨域协查协议（含 [执行] 职能标注）
         assert "【本机同侪员工花名册与跨域协查协议】" in pa_block
-        assert "`stock`（Stock 投研与策略专员）" in pa_block
+        assert "`stock`（Stock 投研与策略专员） [执行]" in pa_block
         assert "frago employee ask" in pa_block
         # 支柱 3：本岗位生命延续（带真实 session_id、脱壳后的议题、阶段结论与 frago session ask 指引）
         assert "【本岗位生命延续：近期会话脉络与按需续接" in pa_block
@@ -3345,6 +3355,7 @@ class TestEmployeeLedgerProactiveSweep:
             "frago-developer",
             title="frago开发专家",
             agent_kernel="agy",
+            role_type="execution",
             description="专门负责维护和开发 frago 本体与内核架构。",
             work_scope="管理 frago 核心源码、开发规范与测试验收。",
         )
@@ -3352,6 +3363,7 @@ class TestEmployeeLedgerProactiveSweep:
             "risk-observer",
             title="风险观察员",
             agent_kernel="agy",
+            role_type="management",
             description="守护代理风险与身份痕迹脱敏审查。",
             work_scope="审查本机代理出口与开源仓库身份痕迹。",
         )
@@ -3496,14 +3508,15 @@ class TestEmployeeLedgerProactiveSweep:
         assert w_by_id[worker_full_sid]["context_state"] == "high"
 
         block = svc.build_business_context_block("risk-observer")
-        # 1. 非我职责绝对不由我来处理 + 移交同侪
+        # 1. 非我职责绝对不由我来处理 + 移交同侪（含 [执行] 标注）
         assert "非我职责绝对不由我来处理" in block
         assert "frago employee invoke <同侪员工id>" in block
-        assert "`frago-developer`（frago开发专家）" in block
-        # 2. 绝不自己去理解问题细节，只把参考信息的「方向」交给 Worker 做事与代审
-        assert "Employee **绝对不要自己去理解问题细节**" in block
-        assert "把**可能与问题相关的所有参考信息的「方向」**" in block
-        assert "让 Worker 帮 Employee 自身进行审核" in block
+        assert "`frago-developer`（frago开发专家） [执行]" in block
+        # 2. 管理职能三条红线（原样透传、尊重专业分工、只验货打回不下手改成品）
+        assert "【职能定位：管理职能】" in block
+        assert "原样透传，不改写专业细节" in block
+        assert "尊重专业分工，不绕开同侪" in block
+        assert "只验货打回，不下手改成品" in block
         # 3. 本岗在管 Worker 会话池与 Context 水位路由（< 500k 充裕可续接 vs >= 500k 不充裕严禁继续硬塞）
         assert "【本岗在管 Worker 会话池与在办任务台账" in block
         assert f"worker_session_id=`{worker_sid}`" in block
@@ -3514,8 +3527,8 @@ class TestEmployeeLedgerProactiveSweep:
         assert f"frago session ask {worker_full_sid}" in block
         assert f"frago agent --resume {worker_full_sid}" not in block
         # 4. 在自身会话里向人类交付完整结果与决策建议
-        assert "人类可能根本不知道任务发生在哪个 Worker 会话或同侪会话里" in block
-        assert "在**当前你自己的会话里**直接向 Human（人类）给出完整结果与下一步决策建议" in block
+        assert "<frago-async-callback>" in block
+        assert "在当前你自己的会话里向人类交付完整结果与建议" in block
 
         # 5. resolve_session_employee_id：主会话与分支会话均解析为 risk-observer，而 Worker 会话返回 None
         assert resolve_session_employee_id(emp_root_sid) == "risk-observer"

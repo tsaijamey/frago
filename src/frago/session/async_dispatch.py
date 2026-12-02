@@ -1932,6 +1932,7 @@ def sanitize_child_env(
     for extra_k in (
         "FRAGO_CALLBACK_SESSION_ID",
         "FRAGO_EMPLOYEE_ID",
+        "FRAGO_EMPLOYEE_ROLE_TYPE",
         "FRAGO_LAUNCH_HANDLE",
     ):
         env.pop(extra_k, None)
@@ -1940,6 +1941,12 @@ def sanitize_child_env(
     if target_employee_id:
         env["FRAGO_EMPLOYEE_ID"] = target_employee_id
         env["FRAGO_AGENT_ROLE"] = "employee"
+        with contextlib.suppress(Exception):
+            from frago.employee.service import resolve_employee_role_type
+
+            target_rt = resolve_employee_role_type(target_employee_id)
+            if target_rt:
+                env["FRAGO_EMPLOYEE_ROLE_TYPE"] = target_rt
     elif env.get("FRAGO_AGENT_ROLE") == "employee":
         env.pop("FRAGO_AGENT_ROLE", None)
     env["FRAGO_ASYNC_DISPATCH_CHILD"] = "1"
@@ -2615,6 +2622,9 @@ def dispatch_worker_turn_async(
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
     """登记下属 Worker 异步派发任务并拉起后台 watcher。"""
+    from frago.employee.service import check_execution_role_worker_dispatch_guard
+
+    check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     job = AsyncDispatchJob(
@@ -2683,6 +2693,9 @@ def dispatch_drive_send_async(
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
     """登记 ``frago agent send`` 异步派发任务并拉起后台 watcher。"""
+    from frago.employee.service import check_execution_role_worker_dispatch_guard
+
+    check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     job = AsyncDispatchJob(
@@ -3263,7 +3276,12 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             target_employee_id=job.employee_id,
         )
         for k in list(os.environ.keys()):
-            if k in SESSION_IDENTITY_ENV or k in ("FRAGO_CALLBACK_SESSION_ID", "FRAGO_EMPLOYEE_ID", "FRAGO_LAUNCH_HANDLE"):
+            if k in SESSION_IDENTITY_ENV or k in (
+                "FRAGO_CALLBACK_SESSION_ID",
+                "FRAGO_EMPLOYEE_ID",
+                "FRAGO_EMPLOYEE_ROLE_TYPE",
+                "FRAGO_LAUNCH_HANDLE",
+            ):
                 os.environ.pop(k, None)
         for k, v in cleaned.items():
             os.environ[k] = v

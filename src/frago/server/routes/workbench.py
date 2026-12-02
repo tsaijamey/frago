@@ -1731,6 +1731,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         start_kwargs: dict[str, Any] = {"session_id": launch_id}
         if _accepts_kw(workbench_new_session.start_with_id, "profile"):
             start_kwargs["profile"] = request.profile
+        if employee_record is not None and _accepts_kw(
+            workbench_new_session.start_with_id, "employee_id"
+        ):
+            start_kwargs["employee_id"] = employee_record.member_post_id
         launch = await asyncio.to_thread(
             workbench_new_session.start_with_id,
             request.agent,
