@@ -790,12 +790,32 @@ export interface HarnessBinding {
   installed: boolean;
   main_profile_id: string;
   worker_profile_id: string;
+  supports_native_login?: boolean;
+  main_native_model?: string | null;
+  worker_native_model?: string | null;
+  detected_native_model?: string | null;
   /**
    * The window the kernel reads for this harness's daily sessions, taken off the
    * connection the row names. `null` means that connection declares none — for
    * the built-in kernel that means it falls back to the model name.
    */
   context_window?: number | null;
+}
+
+export interface HarnessNativeModelOption {
+  id: string;
+  label: string;
+}
+
+export interface HarnessModelsResponse {
+  agent_type: string;
+  models: HarnessNativeModelOption[];
+  source: 'live' | 'cache' | 'fallback';
+}
+
+export interface BindHarnessOptions {
+  nativeModel?: string | null;
+  updateNativeModel?: boolean;
 }
 
 export interface ConnectionsResponse {

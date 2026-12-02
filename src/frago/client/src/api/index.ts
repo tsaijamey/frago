@@ -1324,7 +1324,10 @@ export type {
   ConnectionsResponse,
   RoleBinding,
   VendorCore,
+  BindHarnessOptions,
   HarnessBinding,
+  HarnessModelsResponse,
+  HarnessNativeModelOption,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -1399,10 +1402,26 @@ export const bindRole = withMode(
 );
 
 export const bindHarness = withMode(
-  (agentType: string, role: 'main' | 'worker', profileId: string): Promise<ApiResponse> =>
-    httpApi.bindHarness(agentType, role, profileId),
-  (_agentType: string, _role: 'main' | 'worker', _profileId: string): Promise<ApiResponse> =>
+  (
+    agentType: string,
+    role: 'main' | 'worker',
+    profileId: string,
+    options?: httpApi.BindHarnessOptions,
+  ): Promise<ApiResponse> => httpApi.bindHarness(agentType, role, profileId, options),
+  (
+    _agentType: string,
+    _role: 'main' | 'worker',
+    _profileId: string,
+    _options?: httpApi.BindHarnessOptions,
+  ): Promise<ApiResponse> =>
     Promise.resolve({ status: 'error', error: 'Not supported in pywebview mode' }),
+);
+
+export const getHarnessModels = withMode(
+  (agentType: string, refresh: boolean = false): Promise<httpApi.HarnessModelsResponse> =>
+    httpApi.getHarnessModels(agentType, refresh),
+  (agentType: string, _refresh: boolean = false): Promise<httpApi.HarnessModelsResponse> =>
+    Promise.resolve({ agent_type: agentType, models: [], source: 'fallback' }),
 );
 
 export const getActivationTargets = withMode(

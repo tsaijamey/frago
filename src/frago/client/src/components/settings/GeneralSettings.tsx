@@ -16,6 +16,7 @@ import {
   getAgentDefaults,
   setAgentDefault,
   bindHarness,
+  getHarnessModels,
   bindRole,
   deleteProfile,
   getHookReviewStatus,
@@ -31,6 +32,7 @@ import type {
   DecisionModelSettings,
   DecisionWireMode,
   HarnessBinding,
+  HarnessNativeModelOption,
   HookReviewStatus,
   ProfileItem,
   RoleBinding,
@@ -52,6 +54,7 @@ import {
   Mic,
   Pencil,
   Plus,
+  RefreshCw,
   Sparkles,
   Terminal,
   Trash2,
@@ -90,6 +93,7 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
+    supports_native_login: false,
   },
   {
     agent_type: 'claude',
@@ -100,6 +104,7 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
+    supports_native_login: true,
   },
   {
     agent_type: 'codex',
@@ -110,6 +115,7 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
+    supports_native_login: true,
   },
   {
     agent_type: 'opencode',
@@ -120,6 +126,7 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
+    supports_native_login: true,
   },
   {
     agent_type: 'agy',
@@ -130,6 +137,7 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
+    supports_native_login: true,
   },
 ];
 
@@ -418,6 +426,15 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
   const [vscodeNotice, setVscodeNotice] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
+  // Native login model selector state
+  const [nativeModelsByAgent, setNativeModelsByAgent] = useState<
+    Record<string, HarnessNativeModelOption[]>
+  >({});
+  const [loadingModelsAgent, setLoadingModelsAgent] = useState<string | null>(null);
+  const [customModelMode, setCustomModelMode] = useState<Record<string, boolean>>({});
+  const [customModelDraft, setCustomModelDraft] = useState<Record<string, string>>({});
+  const [nativeModelNotice, setNativeModelNotice] = useState<Record<string, string>>({});
+
   // Danger Zone state
   const [selectedDangerAgent, setSelectedDangerAgent] = useState<string>('claude');
 
@@ -566,6 +583,206 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
     } finally {
       setBusyKey(null);
     }
+  };
+
+  const fetchNativeModels = async (agentType: string, refresh: boolean = false) => {
+    setLoadingModelsAgent(agentType);
+    try {
+      const res = await getHarnessModels(agentType, refresh);
+      if (res && Array.isArray(res.models)) {
+        setNativeModelsByAgent((prev) => ({ ...prev, [agentType]: res.models }));
+      }
+    } catch {
+      // Graceful degradation: keep existing list or empty fallback; custom input still works
+    } finally {
+      setLoadingModelsAgent((cur) => (cur === agentType ? null : cur));
+    }
+  };
+
+  useEffect(() => {
+    if (loading) return;
+    for (const h of harnesses) {
+      const supportsNative = h.supports_native_login ?? h.agent_type !== 'coreagent';
+      if (!supportsNative) continue;
+      const usesOfficial =
+        (h.main_profile_id || 'official') === 'official' ||
+        (h.worker_profile_id || 'follow') === 'official';
+      if (!usesOfficial) continue;
+      if (nativeModelsByAgent[h.agent_type] !== undefined) continue;
+      void fetchNativeModels(h.agent_type, false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [harnesses, loading]);
+
+  const handleSetNativeModel = async (
+    h: HarnessBinding,
+    role: 'main' | 'worker',
+    nextModel: string | null,
+  ) => {
+    const slotKey = `${h.agent_type}:${role}`;
+    setBusyKey(`${slotKey}:model`);
+    setError(null);
+    const cleaned = (nextModel || '').trim() || null;
+    try {
+      const result = await bindHarness(h.agent_type, role, 'official', {
+        nativeModel: cleaned,
+        updateNativeModel: true,
+      });
+      if (result.status === 'ok') {
+        setCustomModelMode((prev) => ({ ...prev, [slotKey]: false }));
+        const noticeText =
+          role === 'main'
+            ? cleaned
+              ? t('settings.general.harnesses.nativeModelSavedMain', {
+                  file: shortConfigFilename(h.config_path),
+                })
+              : t('settings.general.harnesses.nativeModelClearedMain')
+            : t('settings.general.harnesses.nativeModelSavedWorker');
+        setNativeModelNotice((prev) => ({ ...prev, [slotKey]: noticeText }));
+        await loadData();
+      } else {
+        setError(result.error || t('settings.connections.bindFailed'));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : t('settings.connections.bindFailed'));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const renderNativeModelPicker = (h: HarnessBinding, role: 'main' | 'worker') => {
+    const slotKey = `${h.agent_type}:${role}`;
+    const currentModel =
+      (role === 'main' ? h.main_native_model : h.worker_native_model) || '';
+    const options = nativeModelsByAgent[h.agent_type] || [];
+    const hasCurrentInOptions =
+      !currentModel || options.some((opt) => opt.id === currentModel);
+    const isCustom = Boolean(customModelMode[slotKey]);
+    const isRefreshing = loadingModelsAgent === h.agent_type;
+    const defaultOptionLabel =
+      role === 'main' && h.detected_native_model && !currentModel
+        ? t('settings.general.harnesses.nativeModelFollowDefaultWithDetected', {
+            model: h.detected_native_model,
+          })
+        : t('settings.general.harnesses.nativeModelFollowDefault');
+    const roleLabel =
+      role === 'main'
+        ? t('settings.general.harnesses.colDaily')
+        : t('settings.general.harnesses.colWorker');
+    const notice = nativeModelNotice[slotKey];
+
+    return (
+      <div data-testid={`native-model-picker-${h.agent_type}-${role}`}>
+        <div className="h-native-model-row">
+          <span className="h-nm-label">
+            {t('settings.general.harnesses.nativeModelLabel')}
+          </span>
+          {isCustom ? (
+            <>
+              <input
+                type="text"
+                className="sinput h-nm-input"
+                data-testid={`native-model-input-${h.agent_type}-${role}`}
+                aria-label={t('settings.general.harnesses.nativeModelSelectAria', {
+                  name: h.display_name,
+                  role: roleLabel,
+                })}
+                placeholder={t('settings.general.harnesses.nativeModelCustomPlaceholder')}
+                value={customModelDraft[slotKey] ?? currentModel}
+                disabled={busyKey !== null}
+                onChange={(e) =>
+                  setCustomModelDraft((prev) => ({ ...prev, [slotKey]: e.target.value }))
+                }
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void handleSetNativeModel(
+                      h,
+                      role,
+                      customModelDraft[slotKey] ?? currentModel,
+                    );
+                  } else if (e.key === 'Escape') {
+                    setCustomModelMode((prev) => ({ ...prev, [slotKey]: false }));
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="h-nm-icon-btn"
+                data-testid={`native-model-confirm-${h.agent_type}-${role}`}
+                disabled={busyKey !== null}
+                title={t('common.save', { defaultValue: 'Save' })}
+                onClick={() =>
+                  void handleSetNativeModel(
+                    h,
+                    role,
+                    customModelDraft[slotKey] ?? currentModel,
+                  )
+                }
+              >
+                <Check size={12} />
+              </button>
+              <button
+                type="button"
+                className="h-nm-icon-btn"
+                disabled={busyKey !== null}
+                title={t('common.cancel', { defaultValue: 'Cancel' })}
+                onClick={() =>
+                  setCustomModelMode((prev) => ({ ...prev, [slotKey]: false }))
+                }
+              >
+                <X size={12} />
+              </button>
+            </>
+          ) : (
+            <select
+              className="sselect h-nm-select"
+              data-testid={`native-model-select-${h.agent_type}-${role}`}
+              aria-label={t('settings.general.harnesses.nativeModelSelectAria', {
+                name: h.display_name,
+                role: roleLabel,
+              })}
+              value={currentModel}
+              disabled={busyKey !== null}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (val === '__custom__') {
+                  setCustomModelDraft((prev) => ({ ...prev, [slotKey]: currentModel }));
+                  setCustomModelMode((prev) => ({ ...prev, [slotKey]: true }));
+                  return;
+                }
+                void handleSetNativeModel(h, role, val || null);
+              }}
+            >
+              <option value="">{defaultOptionLabel}</option>
+              {!hasCurrentInOptions && (
+                <option value={currentModel}>{currentModel}</option>
+              )}
+              {options.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label && opt.label !== opt.id ? `${opt.label} (${opt.id})` : opt.id}
+                </option>
+              ))}
+              <option value="__custom__">
+                {t('settings.general.harnesses.nativeModelCustomOption')}
+              </option>
+            </select>
+          )}
+          <button
+            type="button"
+            className="h-nm-icon-btn"
+            data-testid={`native-model-refresh-${h.agent_type}-${role}`}
+            title={t('settings.general.harnesses.nativeModelRefreshTitle')}
+            aria-label={t('settings.general.harnesses.nativeModelRefreshTitle')}
+            disabled={busyKey !== null || isRefreshing}
+            onClick={() => void fetchNativeModels(h.agent_type, true)}
+          >
+            <RefreshCw size={11} className={isRefreshing ? 'animate-spin' : undefined} />
+          </button>
+        </div>
+        {notice && <div className="h-nm-hint">{notice}</div>}
+      </div>
+    );
   };
 
   const handleRevertAllHarnesses = async () => {
@@ -1019,12 +1236,25 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
                     {harnesses.map((h) => {
                       const isBuiltin = h.agent_type === 'coreagent';
                       const isAgy = h.agent_type === 'agy';
+                      const supportsNativeLogin = h.supports_native_login ?? !isBuiltin;
                       const curMain = h.main_profile_id || 'official';
                       const curWorker = h.worker_profile_id || 'follow';
                       const mainP = findProfile(curMain);
                       const workerP = findProfile(curWorker);
                       const mainModel = modelForHarness(mainP, h.agent_type);
                       const workerModel = modelForHarness(workerP, h.agent_type);
+                      const showMainNativePicker =
+                        !isBuiltin && supportsNativeLogin && curMain === 'official';
+                      const showWorkerNativePicker =
+                        !isBuiltin && supportsNativeLogin && curWorker === 'official';
+                      const followNativeLabel =
+                        curMain === 'official' && !isBuiltin
+                          ? t('settings.general.harnesses.nativeModelFollowsDaily', {
+                              model:
+                                h.main_native_model ||
+                                t('settings.general.harnesses.nativeModelCliDefaultShort'),
+                            })
+                          : null;
 
                       return (
                         <tr key={h.agent_type} data-testid={`harness-row-${h.agent_type}`}>
@@ -1166,57 +1396,61 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
                                 );
                               })}
                             </select>
-                            <div className="cell-sub">
-                              <span
-                                className="cell-sub-main"
-                                title={
-                                  curMain !== 'official' && mainP
-                                    ? `${t('settings.general.harnesses.subWrittenTo')} ${h.config_path} · ${mainModel || mainP.name}`
-                                    : isBuiltin
-                                      ? t('settings.general.harnesses.subCoreAutoFallback')
-                                      : t('settings.general.harnesses.subKeepNative')
-                                }
-                              >
+                            {showMainNativePicker ? (
+                              renderNativeModelPicker(h, 'main')
+                            ) : (
+                              <div className="cell-sub">
                                 <span
-                                  className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                                  style={{
-                                    background:
-                                      curMain !== 'official' && mainP
-                                        ? 'var(--accent-primary)'
-                                        : 'var(--text-dim)',
-                                  }}
-                                />
-                                <span className="truncate font-mono">
-                                  {curMain !== 'official' && mainP
-                                    ? mainModel || mainP.name
-                                    : isBuiltin
-                                      ? t('settings.general.harnesses.subTargetAutoFallback')
-                                      : t('settings.general.harnesses.subTargetNative')}
+                                  className="cell-sub-main"
+                                  title={
+                                    curMain !== 'official' && mainP
+                                      ? `${t('settings.general.harnesses.subWrittenTo')} ${h.config_path} · ${mainModel || mainP.name}`
+                                      : isBuiltin
+                                        ? t('settings.general.harnesses.subCoreAutoFallback')
+                                        : t('settings.general.harnesses.subKeepNative')
+                                  }
+                                >
+                                  <span
+                                    className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{
+                                      background:
+                                        curMain !== 'official' && mainP
+                                          ? 'var(--accent-primary)'
+                                          : 'var(--text-dim)',
+                                    }}
+                                  />
+                                  <span className="truncate font-mono">
+                                    {curMain !== 'official' && mainP
+                                      ? mainModel || mainP.name
+                                      : isBuiltin
+                                        ? t('settings.general.harnesses.subTargetAutoFallback')
+                                        : t('settings.general.harnesses.subTargetNative')}
+                                  </span>
                                 </span>
-                              </span>
-                              <span
-                                className="cell-sub-meta"
-                                data-testid={`harness-window-${h.agent_type}`}
-                                title={
-                                  h.context_window
-                                    ? t('settings.general.harnesses.contextWindowOnConnection', {
-                                        window: h.context_window.toLocaleString(),
-                                      })
+                                <span
+                                  className="cell-sub-meta"
+                                  data-testid={`harness-window-${h.agent_type}`}
+                                  title={
+                                    h.context_window
+                                      ? t('settings.general.harnesses.contextWindowOnConnection', {
+                                          window: h.context_window.toLocaleString(),
+                                        })
+                                      : isAgy
+                                        ? t('settings.general.harnesses.agyWindowHint')
+                                        : t('settings.general.harnesses.contextWindowUnknown')
+                                  }
+                                >
+                                  {h.context_window
+                                    ? `${Math.round(h.context_window / 1000)}k ctx`
                                     : isAgy
-                                      ? t('settings.general.harnesses.agyWindowHint')
-                                      : t('settings.general.harnesses.contextWindowUnknown')
-                                }
-                              >
-                                {h.context_window
-                                  ? `${Math.round(h.context_window / 1000)}k ctx`
-                                  : isAgy
-                                    ? mainP?.agy_context_window
-                                      ? `agy ${mainP.agy_context_window}`
-                                      : t('settings.general.harnesses.agyWindowManaged')
-                                    : t('settings.general.harnesses.contextWindowShortUnknown')}
-                                <Info size={11} className="shrink-0 opacity-70" />
-                              </span>
-                            </div>
+                                      ? mainP?.agy_context_window
+                                        ? `agy ${mainP.agy_context_window}`
+                                        : t('settings.general.harnesses.agyWindowManaged')
+                                      : t('settings.general.harnesses.contextWindowShortUnknown')}
+                                  <Info size={11} className="shrink-0 opacity-70" />
+                                </span>
+                              </div>
+                            )}
                           </td>
                           <td>
                             <select
@@ -1321,50 +1555,56 @@ export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSetti
                                 );
                               })}
                             </select>
-                            <div className="cell-sub">
-                              <span
-                                className="cell-sub-main"
-                                title={
-                                  curWorker === 'follow'
-                                    ? t('settings.general.harnesses.subFollowsDaily', {
-                                        target: mainP
-                                          ? `${mainP.name}${mainModel ? ` (${mainModel})` : ''}`
-                                          : isBuiltin
-                                            ? t('settings.general.harnesses.subTargetAutoFallback')
-                                            : t('settings.general.harnesses.subTargetNative'),
-                                      })
-                                    : curWorker === 'official'
-                                      ? t('settings.general.harnesses.subWorkerNative')
-                                      : t('settings.general.harnesses.subWorkerInjected', {
-                                          target: workerModel || workerP?.name || curWorker,
-                                        })
-                                }
-                              >
+                            {showWorkerNativePicker ? (
+                              renderNativeModelPicker(h, 'worker')
+                            ) : (
+                              <div className="cell-sub">
                                 <span
-                                  className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                                  style={{
-                                    background:
-                                      curWorker !== 'follow' && curWorker !== 'official' && workerP
-                                        ? 'var(--accent-primary)'
-                                        : 'var(--text-dim)',
-                                  }}
-                                />
-                                <span className="truncate font-mono">
-                                  {curWorker === 'follow'
-                                    ? t('settings.general.harnesses.subFollowsShort', {
-                                        target:
-                                          mainModel ||
-                                          mainP?.name ||
-                                          (isBuiltin
-                                            ? t('settings.general.harnesses.subTargetAutoFallback')
-                                            : t('settings.general.harnesses.subTargetNative')),
-                                      })
-                                    : curWorker === 'official'
-                                      ? t('settings.general.harnesses.subTargetNative')
-                                      : workerModel || workerP?.name || curWorker}
+                                  className="cell-sub-main"
+                                  title={
+                                    curWorker === 'follow'
+                                      ? followNativeLabel ||
+                                        t('settings.general.harnesses.subFollowsDaily', {
+                                          target: mainP
+                                            ? `${mainP.name}${mainModel ? ` (${mainModel})` : ''}`
+                                            : isBuiltin
+                                              ? t('settings.general.harnesses.subTargetAutoFallback')
+                                              : t('settings.general.harnesses.subTargetNative'),
+                                        })
+                                      : curWorker === 'official'
+                                        ? t('settings.general.harnesses.subWorkerNative')
+                                        : t('settings.general.harnesses.subWorkerInjected', {
+                                            target: workerModel || workerP?.name || curWorker,
+                                          })
+                                  }
+                                >
+                                  <span
+                                    className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                                    style={{
+                                      background:
+                                        curWorker !== 'follow' && curWorker !== 'official' && workerP
+                                          ? 'var(--accent-primary)'
+                                          : 'var(--text-dim)',
+                                    }}
+                                  />
+                                  <span className="truncate font-mono">
+                                    {curWorker === 'follow'
+                                      ? followNativeLabel ||
+                                        t('settings.general.harnesses.subFollowsShort', {
+                                          target:
+                                            mainModel ||
+                                            mainP?.name ||
+                                            (isBuiltin
+                                              ? t('settings.general.harnesses.subTargetAutoFallback')
+                                              : t('settings.general.harnesses.subTargetNative')),
+                                        })
+                                      : curWorker === 'official'
+                                        ? t('settings.general.harnesses.subTargetNative')
+                                        : workerModel || workerP?.name || curWorker}
+                                  </span>
                                 </span>
-                              </span>
-                            </div>
+                              </div>
+                            )}
                           </td>
                         </tr>
                       );

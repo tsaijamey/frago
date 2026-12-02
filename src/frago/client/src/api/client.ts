@@ -93,7 +93,10 @@ import type {
   ConnectionRole,
   RoleBinding,
   VendorCore,
+  BindHarnessOptions,
   HarnessBinding,
+  HarnessModelsResponse,
+  HarnessNativeModelOption,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -235,7 +238,10 @@ export type {
   ConnectionRole,
   RoleBinding,
   VendorCore,
+  BindHarnessOptions,
   HarnessBinding,
+  HarnessModelsResponse,
+  HarnessNativeModelOption,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -1627,11 +1633,27 @@ export async function bindHarness(
   agentType: string,
   role: 'main' | 'worker',
   profileId: string,
+  options?: BindHarnessOptions,
 ): Promise<ApiResponse> {
+  const payload: Record<string, unknown> = { role, profile_id: profileId };
+  if (options?.updateNativeModel) {
+    payload.update_native_model = true;
+    payload.native_model = options.nativeModel ?? null;
+  }
   return fetchApi<ApiResponse>(`/settings/connections/harnesses/${encodeURIComponent(agentType)}`, {
     method: 'PUT',
-    body: JSON.stringify({ role, profile_id: profileId }),
+    body: JSON.stringify(payload),
   });
+}
+
+export async function getHarnessModels(
+  agentType: string,
+  refresh: boolean = false,
+): Promise<HarnessModelsResponse> {
+  const suffix = refresh ? '?refresh=true' : '?refresh=false';
+  return fetchApi<HarnessModelsResponse>(
+    `/settings/connections/harnesses/${encodeURIComponent(agentType)}/models${suffix}`,
+  );
 }
 
 export async function saveCurrentAsProfile(name: string): Promise<ApiResponse> {

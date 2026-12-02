@@ -1046,7 +1046,19 @@
         "contextWindowUnknown": "No window declared · the kernel falls back to the model name, which can put the compact line far past what a session reaches",
         "contextWindowShortUnknown": "No window",
         "agyWindowManaged": "Managed by agy",
-        "agyWindowHint": "Antigravity CLI (agy) manages its own model context window tiers (256K / 512K / 900K)."
+        "agyWindowHint": "Antigravity CLI (agy) manages its own model context window tiers (256K / 512K / 900K).",
+        "nativeModelLabel": "Model",
+        "nativeModelSelectAria": "{{name}} {{role}} native login model",
+        "nativeModelFollowDefault": "Follow CLI default",
+        "nativeModelFollowDefaultWithDetected": "Follow CLI default ({{model}})",
+        "nativeModelCustomOption": "Custom input…",
+        "nativeModelCustomPlaceholder": "Enter model ID and press Enter",
+        "nativeModelRefreshTitle": "Refresh available models",
+        "nativeModelSavedMain": "Written to {{file}}",
+        "nativeModelSavedWorker": "Injected per worker run only; daily config untouched",
+        "nativeModelClearedMain": "Restored to CLI default",
+        "nativeModelFollowsDaily": "Follows Daily · Native login ({{model}})",
+        "nativeModelCliDefaultShort": "CLI default"
       },
       "danger": {
         "title": "Danger Zone",

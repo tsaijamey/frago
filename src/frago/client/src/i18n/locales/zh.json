@@ -1046,7 +1046,19 @@
         "contextWindowUnknown": "未声明窗口 · 内核按模型名兜底，压缩线可能远超实际会话",
         "contextWindowShortUnknown": "未声明窗口",
         "agyWindowManaged": "agy 自管窗口",
-        "agyWindowHint": "Antigravity CLI (agy) 由自身管理固定上下文窗口档位（256K / 512K / 900K）。"
+        "agyWindowHint": "Antigravity CLI (agy) 由自身管理固定上下文窗口档位（256K / 512K / 900K）。",
+        "nativeModelLabel": "模型",
+        "nativeModelSelectAria": "{{name}} {{role}} 原生登录模型",
+        "nativeModelFollowDefault": "跟随 CLI 默认",
+        "nativeModelFollowDefaultWithDetected": "跟随 CLI 默认 ({{model}})",
+        "nativeModelCustomOption": "自定义输入…",
+        "nativeModelCustomPlaceholder": "输入模型 ID 后回车",
+        "nativeModelRefreshTitle": "刷新可用模型列表",
+        "nativeModelSavedMain": "已写入 {{file}}",
+        "nativeModelSavedWorker": "仅派活时临时注入，不改日常配置",
+        "nativeModelClearedMain": "已恢复跟随 CLI 默认",
+        "nativeModelFollowsDaily": "跟随日常 · 原生登录 ({{model}})",
+        "nativeModelCliDefaultShort": "CLI 默认"
       },
       "danger": {
         "title": "Danger Zone",
