@@ -1059,6 +1059,35 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
   filter: brightness(1.08);
 }
 
+.page-header-primary:disabled {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--border-color);
+  color: rgba(255, 255, 255, 0.46);
+  opacity: 1;
+  cursor: not-allowed;
+}
+
+[data-theme='light'] .page-header-primary {
+  background: #087f2d;
+  border-color: transparent;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+[data-theme='light'] .page-header-primary:hover:not(:disabled) {
+  background: #066e26;
+  color: #ffffff;
+  filter: none;
+}
+
+[data-theme='light'] .page-header-primary:disabled {
+  background: #e5e7eb;
+  border-color: rgba(0, 0, 0, 0.1);
+  color: #52525b;
+  opacity: 1;
+  cursor: not-allowed;
+}
+
 .recipe-app-bar {
   display: flex;
   align-items: center;

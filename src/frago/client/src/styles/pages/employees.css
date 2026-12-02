@@ -4086,4 +4086,58 @@ mark.emp-hl {
   background: var(--bg-primary);
 }
 
+/* 「默认内核」分段按钮：深浅双主题独立令牌，避免主题切换或白底上出现暗色块 */
+.emp-kernel-seg {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.emp-kernel-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.emp-kernel-seg-btn:hover:not(.is-active) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.emp-kernel-seg-btn.is-active {
+  background: var(--sel-bg);
+  border-color: var(--sel-border);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+[data-theme='light'] .emp-kernel-seg-btn {
+  background: #ffffff;
+  border-color: rgba(0, 0, 0, 0.14);
+  color: rgba(0, 0, 0, 0.68);
+}
+
+[data-theme='light'] .emp-kernel-seg-btn:hover:not(.is-active) {
+  background: #f3f4f6;
+  border-color: rgba(0, 0, 0, 0.2);
+  color: rgba(0, 0, 0, 0.9);
+}
+
+[data-theme='light'] .emp-kernel-seg-btn.is-active {
+  background: color-mix(in srgb, #0a8f33 10%, #ffffff);
+  border-color: rgba(10, 143, 51, 0.45);
+  color: #086b26;
+  font-weight: 600;
+}
+
 

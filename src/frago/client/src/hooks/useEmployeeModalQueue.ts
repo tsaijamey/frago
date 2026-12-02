@@ -44,8 +44,9 @@ async function fetchTailRecords(
   const url = `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/records?tail=true&limit=40`;
   const res = await fetch(url, { signal });
   if (!res.ok) return [];
-  const body = (await res.json()) as { records?: WorkbenchRecord[] };
-  return Array.isArray(body.records) ? body.records : [];
+  const body = (await res.json()) as WorkbenchRecord[] | { records?: WorkbenchRecord[] };
+  if (Array.isArray(body)) return body;
+  return Array.isArray(body?.records) ? body.records : [];
 }
 
 export interface UseEmployeeModalQueueOptions {

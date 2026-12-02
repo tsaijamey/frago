@@ -721,7 +721,7 @@ export default function EmployeeDetailDialog({
             <div className="fgrp" data-testid="emp-kernel-policy-group">
               <label>{t('employees.detail.kernelLabel')}</label>
               <div
-                className="flex flex-wrap items-center gap-1.5"
+                className="emp-kernel-seg"
                 role="radiogroup"
                 aria-label={t('employees.detail.kernelLabel')}
               >
@@ -731,11 +731,7 @@ export default function EmployeeDetailDialog({
                   aria-checked={kernelMode === 'follow_main'}
                   data-testid="emp-kernel-mode-follow"
                   onClick={() => setKernelMode('follow_main')}
-                  className={`inline-flex h-7 items-center rounded-[8px] border px-[11px] text-[13px] transition-colors ${
-                    kernelMode === 'follow_main'
-                      ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] font-medium text-text-primary'
-                      : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                  }`}
+                  className={`emp-kernel-seg-btn${kernelMode === 'follow_main' ? ' is-active' : ''}`}
                 >
                   {t('employees.detail.kernelModeFollow')}
                 </button>
@@ -745,11 +741,7 @@ export default function EmployeeDetailDialog({
                   aria-checked={kernelMode === 'pinned'}
                   data-testid="emp-kernel-mode-pinned"
                   onClick={() => setKernelMode('pinned')}
-                  className={`inline-flex h-7 items-center rounded-[8px] border px-[11px] text-[13px] transition-colors ${
-                    kernelMode === 'pinned'
-                      ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] font-medium text-text-primary'
-                      : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                  }`}
+                  className={`emp-kernel-seg-btn${kernelMode === 'pinned' ? ' is-active' : ''}`}
                 >
                   {t('employees.detail.kernelModePinned')}
                 </button>
