@@ -280,7 +280,10 @@ describe('SessionRail 孤儿后台 worker 默认隐藏与选中直出 (#2)', () 
       />
     );
     expect(screen.queryByTestId('workers-header')).toBeNull();
-    expect(screen.getByTestId('toggle-workers').textContent).toBe('2');
+    expect(screen.queryByTestId('toggle-workers')).toBeNull();
+    const items = screen.getAllByTestId('session-item');
+    expect(items.some((el) => el.textContent?.includes('置顶的 HR Worker'))).toBe(true);
+    expect(items.some((el) => el.textContent?.includes('HR 派出的开发 Worker'))).toBe(false);
     pins.pinned = [];
   });
 });

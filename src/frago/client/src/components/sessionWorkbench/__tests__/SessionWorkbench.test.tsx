@@ -2277,14 +2277,14 @@ describe('SessionRail 左栏', () => {
     expect(items.find((el) => el.textContent?.includes('子 Worker 执行中'))).toBeUndefined();
 
     const parentItem = items.find((el) => el.textContent?.includes('主会话派发中'))!;
-    expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('在跑');
+    expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Running');
     expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).not.toContain(
-      '等待拍板'
+      'Waiting decision'
     );
     expect(parentItem.getAttribute('data-for-you')).toBeNull();
 
     const cbItem = items.find((el) => el.textContent?.includes('等待回调回传会话'))!;
-    expect(cbItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('回执排队中');
+    expect(cbItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Callback queued');
 
     const plainItem = items.find((el) => el.textContent?.includes('普通已完结会话'))!;
     expect(plainItem.querySelector('[data-testid="session-lifecycle"]')).toBeNull();
