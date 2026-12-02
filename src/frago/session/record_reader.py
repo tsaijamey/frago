@@ -18,7 +18,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -54,6 +54,7 @@ __all__ = [
     "detect_family",
     "get_session_directory",
     "list_sessions",
+    "list_sessions_for_ids",
     "locate_session_file",
     "read_raw",
     "read_records",
@@ -426,24 +427,16 @@ def _digests(status: SessionStatus, tail: TailSignals) -> tuple[str | None, str 
     return tail.digest_done, (tail.error_message if status == "error" else None)
 
 
-def _claude_cards(
-    origins: OriginIndex, liveness: Mapping[str, bool] | None = None
+def _cards_from_claude_rows(
+    rows: Collection[session_index.SessionSummary],
+    origins: OriginIndex,
+    liveness: Mapping[str, bool] | None = None,
 ) -> list[SessionCard]:
-    """Claude Code 那一侧的会话卡片。
-
-    标题按「人定的 > 模型起的 > CLI 分配的 > 开口第一句 > 会话编号」依次退让，取到
-    第一个非空的就停。全空时用会话编号，NEVER 留空串——左栏一行没有字，人点不动它。
-
-    字段来自 :mod:`frago.session.session_index`，不走 ``scan_sessions()``。后者为了凑齐
-    清单要的这几样会把 2.7 GB 里每一行 JSON 都解析一遍，7 秒出头；而它同时还在服务
-    ``/api/claude-sessions`` 背后那个 React 页面，那条路上的行为一个字都不能动。所以这里
-    另起一条路径，两边各读各的。
-    """
     cards: list[SessionCard] = []
     # "还在跑吗"取决于现在几点，所以这一步在每次列会话时算，NEVER 连同索引一起缓存。
     # 全清单共用同一个 ``now``，免得同一份数据里前后两张卡按不同的当下判定。
     now = time.time()
-    for row in session_index.list_session_summaries():
+    for row in rows:
         sid = row.sid
         if not sid:
             continue
@@ -485,25 +478,34 @@ def _claude_cards(
     return cards
 
 
-def _coreagent_cards(
+def _claude_cards(
     origins: OriginIndex, liveness: Mapping[str, bool] | None = None
 ) -> list[SessionCard]:
-    """CoreAgent 那一侧的会话卡片。
+    """Claude Code 那一侧的会话卡片。
 
-    字段全部走 Claude Code 那条路径——记录的形状就是那一套，只是根目录换成 CoreAgent
-    自己的，索引也另存一份（两侧的文件混在同一份缓存里，删掉一侧会连带另一侧重算）。
+    标题按「人定的 > 模型起的 > CLI 分配的 > 开口第一句 > 会话编号」依次退让，取到
+    第一个非空的就停。全空时用会话编号，NEVER 留空串——左栏一行没有字，人点不动它。
 
-    **标题先认发起方给的名字，再退回开口第一句。** 起 CoreAgent 的人可以在启动时命名
-    （``frago-core --title``），名字写在记录里，与 Claude Code 给会话命名用的是同一种行。
-    定时任务、待办拟稿这些由程序发起的会话都有名字——它们的开口第一句是一整段说明书，
-    二十场摆在左栏长得一模一样。没有名字时才用开口第一句：那正是人交给它的那句任务。
-    两样都没有时用会话编号，NEVER 留空串——左栏一行没有字，人点不动它。
+    字段来自 :mod:`frago.session.session_index`，不走 ``scan_sessions()``。后者为了凑齐
+    清单要的这几样会把 2.7 GB 里每一行 JSON 都解析一遍，7 秒出头；而它同时还在服务
+    ``/api/claude-sessions`` 背后那个 React 页面，那条路上的行为一个字都不能动。所以这里
+    另起一条路径，两边各读各的。
     """
+    return _cards_from_claude_rows(
+        session_index.list_session_summaries(),
+        origins,
+        liveness=liveness,
+    )
+
+
+def _cards_from_coreagent_rows(
+    rows: Collection[session_index.SessionSummary],
+    origins: OriginIndex,
+    liveness: Mapping[str, bool] | None = None,
+) -> list[SessionCard]:
     now = time.time()
     cards: list[SessionCard] = []
-    for row in session_index.list_session_summaries(
-        coreagent_store.sessions_root(), session_index.COREAGENT_CACHE_FILE
-    ):
+    for row in rows:
         sid = row.sid
         if not sid:
             continue
@@ -535,16 +537,35 @@ def _coreagent_cards(
     return cards
 
 
-def _opencode_cards(
+def _coreagent_cards(
     origins: OriginIndex, liveness: Mapping[str, bool] | None = None
 ) -> list[SessionCard]:
-    """opencode 那一侧的会话卡片。时刻本来就是毫秒，直接照抄。
+    """CoreAgent 那一侧的会话卡片。
 
-    状态与摘要跟 Claude Code 那侧共用同一套判据（``session_index``），只是这一家的失效
-    判据是会话行的 ``time_updated`` 而不是文件大小加修改时刻。
+    字段全部走 Claude Code 那条路径——记录的形状就是那一套，只是根目录换成 CoreAgent
+    自己的，索引也另存一份（两侧的文件混在同一份缓存里，删掉一侧会连带另一侧重算）。
+
+    **标题先认发起方给的名字，再退回开口第一句。** 起 CoreAgent 的人可以在启动时命名
+    （``frago-core --title``），名字写在记录里，与 Claude Code 给会话命名用的是同一种行。
+    定时任务、待办拟稿这些由程序发起的会话都有名字——它们的开口第一句是一整段说明书，
+    二十场摆在左栏长得一模一样。没有名字时才用开口第一句：那正是人交给它的那句任务。
+    两样都没有时用会话编号，NEVER 留空串——左栏一行没有字，人点不动它。
     """
-    rows = opencode_store.list_sessions()
-    tails = session_index.opencode_tail_signals(rows)
+    return _cards_from_coreagent_rows(
+        session_index.list_session_summaries(
+            coreagent_store.sessions_root(), session_index.COREAGENT_CACHE_FILE
+        ),
+        origins,
+        liveness=liveness,
+    )
+
+
+def _cards_from_opencode_rows(
+    rows: list[opencode_store.OpencodeSessionRow],
+    tails: Mapping[str, TailSignals],
+    origins: OriginIndex,
+    liveness: Mapping[str, bool] | None = None,
+) -> list[SessionCard]:
     now = time.time()
     cards: list[SessionCard] = []
     for row in rows:
@@ -578,21 +599,25 @@ def _opencode_cards(
     return cards
 
 
-def _codex_cards(
+def _opencode_cards(
     origins: OriginIndex, liveness: Mapping[str, bool] | None = None
 ) -> list[SessionCard]:
-    """codex 那一侧的会话卡片。
+    """opencode 那一侧的会话卡片。时刻本来就是毫秒，直接照抄。
 
-    时刻的来源与另外两家不同：codex 不给会话存"最后更新时刻"这种字段，rollout 文件的
-    修改时刻就是它。起始时刻取 ``session_meta`` 里的那个，取不到时退回修改时刻，
-    NEVER 留 0——那会让这场会话在按时间排的清单里沉到最底下，等于宣布它不存在。
-
-    标题只能取开口第一句：codex 既不让人给会话起名（``codex archive`` 的会话名是另一
-    回事，绝大多数会话没有），也不让模型生成标题。第一句都取不到时用会话编号，NEVER
-    留空串——左栏一行没有字，人点不动它。
+    状态与摘要跟 Claude Code 那侧共用同一套判据（``session_index``），只是这一家的失效
+    判据是会话行的 ``time_updated`` 而不是文件大小加修改时刻。
     """
-    metas = codex_store.list_sessions()
-    entries = session_index.codex_tail_signals(metas)
+    rows = opencode_store.list_sessions()
+    tails = session_index.opencode_tail_signals(rows)
+    return _cards_from_opencode_rows(rows, tails, origins, liveness=liveness)
+
+
+def _cards_from_codex_rows(
+    metas: list[codex_store.RolloutMeta],
+    entries: Mapping[str, session_index.CodexIndexEntry],
+    origins: OriginIndex,
+    liveness: Mapping[str, bool] | None = None,
+) -> list[SessionCard]:
     now = time.time()
     cards: list[SessionCard] = []
     for meta in metas:
@@ -628,6 +653,24 @@ def _codex_cards(
     return cards
 
 
+def _codex_cards(
+    origins: OriginIndex, liveness: Mapping[str, bool] | None = None
+) -> list[SessionCard]:
+    """codex 那一侧的会话卡片。
+
+    时刻的来源与另外两家不同：codex 不给会话存"最后更新时刻"这种字段，rollout 文件的
+    修改时刻就是它。起始时刻取 ``session_meta`` 里的那个，取不到时退回修改时刻，
+    NEVER 留 0——那会让这场会话在按时间排的清单里沉到最底下，等于宣布它不存在。
+
+    标题只能取开口第一句：codex 既不让人给会话起名（``codex archive`` 的会话名是另一
+    回事，绝大多数会话没有），也不让模型生成标题。第一句都取不到时用会话编号，NEVER
+    留空串——左栏一行没有字，人点不动它。
+    """
+    metas = codex_store.list_sessions()
+    entries = session_index.codex_tail_signals(metas)
+    return _cards_from_codex_rows(metas, entries, origins, liveness=liveness)
+
+
 def _agy_moment(conv: agy_store.AgyConversation) -> float | None:
     """这场 agy 会话"最后动过"是哪一刻（epoch 秒）。三处都取不到时 None。
 
@@ -644,25 +687,12 @@ def _agy_moment(conv: agy_store.AgyConversation) -> float | None:
         return None
 
 
-def _agy_cards(
-    origins: OriginIndex, liveness: Mapping[str, bool] | None = None
+def _cards_from_agy_convs(
+    convs: list[agy_store.AgyConversation],
+    entries: Mapping[str, session_index.AgyIndexEntry],
+    origins: OriginIndex,
+    liveness: Mapping[str, bool] | None = None,
 ) -> list[SessionCard]:
-    """agy 那一侧的会话卡片。
-
-    门面那几样（标题、工作目录、时刻）取自 agy 自己的摘要库，**不为了凑清单去翻转录**；
-    而状态与摘要要判「末条记录是谁」，这一步非翻转录不可，于是走
-    :func:`~frago.session.session_index.agy_tail_signals`（内部按摘要库时刻与转录文件
-    大小、修改时刻缓存 :func:`~frago.session.session_index.tail_signals_of` 的结果），
-    NEVER 自己再定一套——各家各定一套，同一批会话在左栏与中栏就会各说各话。
-
-    标题按「模型起的 > 摘要库里那句提要 > 会话编号」退让。提要多半就是开口那句，两样都
-    没有时用会话编号，NEVER 留空串——左栏一行没有字，人点不动它。
-
-    时刻三处依次退让（见 :func:`_agy_moment`）；三者全为零、转录又不存在时这张卡不摆：
-    那是一条空壳会话（agy 连一次输入都没记下），摆出来就是一张时刻为 0 的卡。
-    """
-    convs = agy_store.list_conversations()
-    entries = session_index.agy_tail_signals(convs, translate_fn=translate_agy_session)
     now = time.time()
     cards: list[SessionCard] = []
     for conv in convs:
@@ -708,6 +738,28 @@ def _agy_cards(
     return cards
 
 
+def _agy_cards(
+    origins: OriginIndex, liveness: Mapping[str, bool] | None = None
+) -> list[SessionCard]:
+    """agy 那一侧的会话卡片。
+
+    门面那几样（标题、工作目录、时刻）取自 agy 自己的摘要库，**不为了凑清单去翻转录**；
+    而状态与摘要要判「末条记录是谁」，这一步非翻转录不可，于是走
+    :func:`~frago.session.session_index.agy_tail_signals`（内部按摘要库时刻与转录文件
+    大小、修改时刻缓存 :func:`~frago.session.session_index.tail_signals_of` 的结果），
+    NEVER 自己再定一套——各家各定一套，同一批会话在左栏与中栏就会各说各话。
+
+    标题按「模型起的 > 摘要库里那句提要 > 会话编号」退让。提要多半就是开口那句，两样都
+    没有时用会话编号，NEVER 留空串——左栏一行没有字，人点不动它。
+
+    时刻三处依次退让（见 :func:`_agy_moment`）；三者全为零、转录又不存在时这张卡不摆：
+    那是一条空壳会话（agy 连一次输入都没记下），摆出来就是一张时刻为 0 的卡。
+    """
+    convs = agy_store.list_conversations()
+    entries = session_index.agy_tail_signals(convs, translate_fn=translate_agy_session)
+    return _cards_from_agy_convs(convs, entries, origins, liveness=liveness)
+
+
 def sort_key(card: SessionCard) -> int:
     """清单按哪个时刻排：**会话创建时刻**，写入后不再变。
 
@@ -718,41 +770,16 @@ def sort_key(card: SessionCard) -> int:
     return card.created_at
 
 
-def list_sessions(
-    liveness: Mapping[str, bool] | None = None,
+def _apply_ontology_alignment(
+    cards: list[SessionCard],
     *,
+    liveness: Mapping[str, bool] | None = None,
     probes: Any | None = None,
+    onto_by_sid: Mapping[str, Any] | None = None,
 ) -> list[SessionCard]:
-    """五家的会话合并成一份清单，按创建时刻倒序（见 :func:`sort_key`）。
-
-    一家读不出来（库不存在、目录不存在）不影响其余几家——各家的读取层各自把失败收敛成
-    空列表，这里不做二次兜底，也 NEVER 因为一家没数据就整份返回空。
-
-    出身索引（人开的 / frago 派的 worker、以及谁派的）取**一份**给各家共用：各取各的，
-    同一批卡片会按两份数据判，界面上就会出现一场会话在这一刻是主干、下一刻是子项。
-    """
-    origins = session_origin.load_origin_index()
-    if liveness is None:
-        cards = (
-            _claude_cards(origins)
-            + _opencode_cards(origins)
-            + _codex_cards(origins)
-            + _coreagent_cards(origins)
-            + _agy_cards(origins)
-        )
-    else:
-        cards = (
-            _claude_cards(origins, liveness=liveness)
-            + _opencode_cards(origins, liveness=liveness)
-            + _codex_cards(origins, liveness=liveness)
-            + _coreagent_cards(origins, liveness=liveness)
-            + _agy_cards(origins, liveness=liveness)
-        )
-    # 同刻时按会话编号定序，让同一份数据两次调用的结果一致。
-    cards.sort(key=lambda card: (sort_key(card), card.session_id), reverse=True)
-
-    # 本体五态消费端对齐：读取 SessionOntologyService 状态并收敛错误/僵尸态，防止读回误折叠。
-    onto_by_sid: dict[str, Any] = {}
+    """本体五态消费端对齐：读取 SessionOntologyService 状态并收敛错误/僵尸态，防止读回误折叠。"""
+    if not cards:
+        return cards
     with contextlib.suppress(Exception):
         from frago.session.service import (
             can_write_ontology_store,
@@ -762,7 +789,11 @@ def list_sessions(
         )
 
         onto_svc = get_default_session_service()
-        onto_by_sid = {rec.session_id: rec for rec in onto_svc.list_sessions() if rec.session_id}
+        resolved_onto = (
+            onto_by_sid
+            if onto_by_sid is not None
+            else {rec.session_id: rec for rec in onto_svc.list_sessions() if rec.session_id}
+        )
         now_s = time.time()
         live_tmux_ids: set[str] | None = None
         core_alive = getattr(liveness, "_core_alive", None) if liveness is not None else None
@@ -776,7 +807,7 @@ def list_sessions(
             )
         pending_heals: list[tuple[Any, ...]] = []
         for card in cards:
-            rec = onto_by_sid.get(card.session_id)
+            rec = resolved_onto.get(card.session_id)
             alive = liveness.get(card.session_id) if liveness is not None else None
             if rec is not None and rec.origin == "schedule" and card.origin != "worker":
                 card.origin = "schedule"
@@ -819,6 +850,146 @@ def list_sessions(
             with contextlib.suppress(Exception):
                 onto_svc.store.batch_reconcile_states(pending_heals)
     return cards
+
+
+def list_sessions(
+    liveness: Mapping[str, bool] | None = None,
+    *,
+    probes: Any | None = None,
+) -> list[SessionCard]:
+    """五家的会话合并成一份清单，按创建时刻倒序（见 :func:`sort_key`）。
+
+    一家读不出来（库不存在、目录不存在）不影响其余几家——各家的读取层各自把失败收敛成
+    空列表，这里不做二次兜底，也 NEVER 因为一家没数据就整份返回空。
+
+    出身索引（人开的 / frago 派的 worker、以及谁派的）取**一份**给各家共用：各取各的，
+    同一批卡片会按两份数据判，界面上就会出现一场会话在这一刻是主干、下一刻是子项。
+    """
+    origins = session_origin.load_origin_index()
+    if liveness is None:
+        cards = (
+            _claude_cards(origins)
+            + _opencode_cards(origins)
+            + _codex_cards(origins)
+            + _coreagent_cards(origins)
+            + _agy_cards(origins)
+        )
+    else:
+        cards = (
+            _claude_cards(origins, liveness=liveness)
+            + _opencode_cards(origins, liveness=liveness)
+            + _codex_cards(origins, liveness=liveness)
+            + _coreagent_cards(origins, liveness=liveness)
+            + _agy_cards(origins, liveness=liveness)
+        )
+    # 同刻时按会话编号定序，让同一份数据两次调用的结果一致。
+    cards.sort(key=lambda card: (sort_key(card), card.session_id), reverse=True)
+    return _apply_ontology_alignment(cards, liveness=liveness, probes=probes)
+
+
+def list_sessions_for_ids(
+    session_ids: Collection[str],
+    liveness: Mapping[str, bool] | None = None,
+    *,
+    probes: Any | None = None,
+    hints: session_index.CachedEmployeeHints | None = None,
+    origins: OriginIndex | None = None,
+    onto_by_sid: Mapping[str, Any] | None = None,
+) -> list[SessionCard]:
+    """按给定 session_id 集合精准构建五家卡片（读只读缓存，不扫全量文件、不覆盖全量索引）。"""
+    ids = [sid for sid in dict.fromkeys(session_ids) if isinstance(sid, str) and sid]
+    if not ids:
+        return []
+    resolved_origins = origins if origins is not None else session_origin.load_origin_index()
+    family_hints = hints.family_by_sid if hints is not None else {}
+
+    claude_ids: list[str] = []
+    coreagent_ids: list[str] = []
+    opencode_ids: list[str] = []
+    codex_ids: list[str] = []
+    agy_ids: list[str] = []
+    unknown_ids: list[str] = []
+
+    for sid in ids:
+        fam = family_hints.get(sid)
+        if fam is None and onto_by_sid is not None:
+            rec = onto_by_sid.get(sid)
+            rec_fam = getattr(rec, "family", None) if rec is not None else None
+            if isinstance(rec_fam, str) and rec_fam:
+                fam = rec_fam
+        if fam == "claude-code":
+            claude_ids.append(sid)
+        elif fam == "coreagent":
+            coreagent_ids.append(sid)
+        elif fam == "opencode" or sid.startswith(_OPENCODE_SESSION_PREFIX):
+            opencode_ids.append(sid)
+        elif fam == "codex":
+            codex_ids.append(sid)
+        elif fam == "agy":
+            agy_ids.append(sid)
+        else:
+            unknown_ids.append(sid)
+
+    if unknown_ids:
+        claude_ids.extend(unknown_ids)
+        opencode_ids.extend(unknown_ids)
+        coreagent_ids.extend(unknown_ids)
+        codex_ids.extend(unknown_ids)
+        agy_ids.extend(unknown_ids)
+
+    cards: list[SessionCard] = []
+    if claude_ids:
+        c_rows = session_index.list_session_summaries_for_ids(
+            claude_ids,
+            path_hints=hints.claude_paths if hints is not None else None,
+        )
+        cards.extend(_cards_from_claude_rows(c_rows, resolved_origins, liveness=liveness))
+    if opencode_ids:
+        oc_rows = opencode_store.list_sessions_by_ids(opencode_ids)
+        oc_tails = session_index.opencode_tail_signals_for_ids(oc_rows)
+        cards.extend(
+            _cards_from_opencode_rows(oc_rows, oc_tails, resolved_origins, liveness=liveness)
+        )
+    if codex_ids:
+        cx_metas = codex_store.list_sessions_by_ids(codex_ids)
+        cx_entries = session_index.codex_tail_signals_for_ids(cx_metas)
+        cards.extend(
+            _cards_from_codex_rows(cx_metas, cx_entries, resolved_origins, liveness=liveness)
+        )
+    if coreagent_ids:
+        ca_rows = session_index.list_session_summaries_for_ids(
+            coreagent_ids,
+            coreagent_store.sessions_root(),
+            session_index.COREAGENT_CACHE_FILE,
+            path_hints=hints.coreagent_paths if hints is not None else None,
+        )
+        cards.extend(_cards_from_coreagent_rows(ca_rows, resolved_origins, liveness=liveness))
+    if agy_ids:
+        ag_convs = agy_store.list_conversations_by_ids(agy_ids)
+        ag_entries = session_index.agy_tail_signals_for_ids(
+            ag_convs, translate_fn=translate_agy_session
+        )
+        cards.extend(
+            _cards_from_agy_convs(ag_convs, ag_entries, resolved_origins, liveness=liveness)
+        )
+
+    if len(cards) > 1 and unknown_ids:
+        deduped: list[SessionCard] = []
+        seen: set[str] = set()
+        for card in cards:
+            if card.session_id in seen:
+                continue
+            seen.add(card.session_id)
+            deduped.append(card)
+        cards = deduped
+
+    cards.sort(key=lambda card: (sort_key(card), card.session_id), reverse=True)
+    return _apply_ontology_alignment(
+        cards,
+        liveness=liveness,
+        probes=probes,
+        onto_by_sid=onto_by_sid,
+    )
 
 
 def read_records(

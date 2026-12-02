@@ -49,7 +49,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -86,17 +86,23 @@ __all__ = [
     "RUNNING_WINDOW_SECONDS",
     "SUMMARY_OBJ_CACHE_TTL_SECONDS",
     "AgyIndexEntry",
+    "CachedEmployeeHints",
     "CodexIndexEntry",
     "SessionStatus",
     "SessionSummary",
     "TailSignals",
     "agy_tail_signals",
+    "agy_tail_signals_for_ids",
+    "cached_employee_hints",
     "clear_cache",
     "codex_tail_signals",
+    "codex_tail_signals_for_ids",
     "derive_status",
     "evict_expired_summary_cache",
     "list_session_summaries",
+    "list_session_summaries_for_ids",
     "opencode_tail_signals",
+    "opencode_tail_signals_for_ids",
     "split_employee_block",
     "summary_cache_stats",
     "tail_signals_of",
@@ -912,6 +918,7 @@ def _from_entry(entry: dict[str, Any]) -> SessionSummary | None:
 
 
 #: 内存态索引缓存：cache_file 路径 → (mtime_ns, size, entries)，省掉每轮重复读盘反序列化。
+_MEM_INDEX_LOCK = threading.RLock()
 _MEM_INDEX_CACHE: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
 
 #: 内存态 SessionSummary 对象缓存的最大容量（有界 LRU）与单条 TTL（秒）。
@@ -1038,24 +1045,30 @@ def _load_cache(cache_file: Path) -> dict[str, dict[str, Any]]:
     try:
         st = cache_file.stat()
     except OSError:
-        _MEM_INDEX_CACHE.pop(cache_key, None)
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE.pop(cache_key, None)
         return {}
-    mem_hit = _MEM_INDEX_CACHE.get(cache_key)
-    if mem_hit is not None and mem_hit[0] == st.st_mtime_ns and mem_hit[1] == st.st_size:
-        return mem_hit[2]
+    with _MEM_INDEX_LOCK:
+        mem_hit = _MEM_INDEX_CACHE.get(cache_key)
+        if mem_hit is not None and mem_hit[0] == st.st_mtime_ns and mem_hit[1] == st.st_size:
+            return mem_hit[2]
     try:
         raw = json.loads(cache_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError, ValueError):
-        _MEM_INDEX_CACHE.pop(cache_key, None)
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE.pop(cache_key, None)
         return {}
     if not isinstance(raw, dict) or raw.get("version") != _CACHE_VERSION:
-        _MEM_INDEX_CACHE.pop(cache_key, None)
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE.pop(cache_key, None)
         return {}
     entries = raw.get("entries")
     if not isinstance(entries, dict):
-        _MEM_INDEX_CACHE.pop(cache_key, None)
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE.pop(cache_key, None)
         return {}
-    _MEM_INDEX_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, entries)
+    with _MEM_INDEX_LOCK:
+        _MEM_INDEX_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, entries)
     return entries
 
 
@@ -1074,7 +1087,8 @@ def _save_cache(cache_file: Path, entries: dict[str, dict[str, Any]]) -> None:
         )
         tmp.replace(cache_file)
         st = cache_file.stat()
-        _MEM_INDEX_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, entries)
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, entries)
     except OSError:
         with contextlib.suppress(OSError):
             tmp.unlink()
@@ -1083,10 +1097,12 @@ def _save_cache(cache_file: Path, entries: dict[str, dict[str, Any]]) -> None:
 def clear_cache(cache_file: Path | None = None) -> None:
     """删掉索引并清空内存态缓存。下一次列会话会全量重算。"""
     if cache_file is not None:
-        _MEM_INDEX_CACHE.pop(str(cache_file), None)
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE.pop(str(cache_file), None)
         targets = [cache_file]
     else:
-        _MEM_INDEX_CACHE.clear()
+        with _MEM_INDEX_LOCK:
+            _MEM_INDEX_CACHE.clear()
         with _SUMMARY_OBJ_CACHE_LOCK:
             _SUMMARY_OBJ_CACHE.clear()
         targets = [
@@ -1467,6 +1483,339 @@ def agy_tail_signals(
 
     if dirty or len(fresh) != len(cached):
         _save_cache(target_cache, fresh)
+    return entries
+
+
+@dataclass(frozen=True)
+class CachedEmployeeHints:
+    """只读读取五家进程内/盘上摘要缓存得到的员工归属与路径线索（不写盘）。"""
+
+    emp_by_sid: dict[str, str]
+    family_by_sid: dict[str, str]
+    claude_paths: dict[str, Path]
+    coreagent_paths: dict[str, Path]
+    last_active_s_by_sid: dict[str, float]
+    caches_populated: bool
+
+
+def cached_employee_hints() -> CachedEmployeeHints:
+    """汇总五家现有摘要缓存里的 ``employee_id``、家族、路径与最近活动时刻（纯只读）。"""
+    emp_by_sid: dict[str, str] = {}
+    family_by_sid: dict[str, str] = {}
+    claude_paths: dict[str, Path] = {}
+    coreagent_paths: dict[str, Path] = {}
+    last_active_s_by_sid: dict[str, float] = {}
+
+    claude_entries = _load_cache(CACHE_FILE)
+    coreagent_entries = _load_cache(COREAGENT_CACHE_FILE)
+    opencode_entries = _load_cache(OPENCODE_CACHE_FILE)
+    codex_entries = _load_cache(CODEX_CACHE_FILE)
+    agy_entries = _load_cache(AGY_CACHE_FILE)
+
+    for key, entry in claude_entries.items():
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("sid")
+        if not isinstance(sid, str) or not sid:
+            continue
+        family_by_sid[sid] = "claude-code"
+        claude_paths[sid] = Path(key)
+        emp = entry.get("employee_id")
+        if isinstance(emp, str) and emp:
+            emp_by_sid[sid] = emp
+        ts = entry.get("last_active_ts")
+        if isinstance(ts, int | float) and ts > 0:
+            last_active_s_by_sid[sid] = float(ts)
+
+    for key, entry in coreagent_entries.items():
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("sid")
+        if not isinstance(sid, str) or not sid:
+            continue
+        family_by_sid[sid] = "coreagent"
+        coreagent_paths[sid] = Path(key)
+        emp = entry.get("employee_id")
+        if isinstance(emp, str) and emp:
+            emp_by_sid[sid] = emp
+        ts = entry.get("last_active_ts")
+        if isinstance(ts, int | float) and ts > 0:
+            last_active_s_by_sid[sid] = float(ts)
+
+    for sid, entry in opencode_entries.items():
+        if not isinstance(sid, str) or not sid or not isinstance(entry, dict):
+            continue
+        family_by_sid[sid] = "opencode"
+        emp = entry.get("employee_id")
+        if isinstance(emp, str) and emp:
+            emp_by_sid[sid] = emp
+        ts = entry.get("time_updated")
+        if isinstance(ts, int | float) and ts > 0:
+            last_active_s_by_sid[sid] = float(ts) / 1000.0
+
+    for sid, entry in codex_entries.items():
+        if not isinstance(sid, str) or not sid or not isinstance(entry, dict):
+            continue
+        family_by_sid[sid] = "codex"
+        emp = entry.get("employee_id")
+        if isinstance(emp, str) and emp:
+            emp_by_sid[sid] = emp
+        ts = entry.get("mtime")
+        if isinstance(ts, int | float) and ts > 0:
+            last_active_s_by_sid[sid] = float(ts)
+
+    for sid, entry in agy_entries.items():
+        if not isinstance(sid, str) or not sid or not isinstance(entry, dict):
+            continue
+        family_by_sid[sid] = "agy"
+        emp = entry.get("employee_id")
+        if isinstance(emp, str) and emp:
+            emp_by_sid[sid] = emp
+        ts = entry.get("last_modified") or entry.get("last_user_input")
+        if isinstance(ts, int | float) and ts > 0:
+            last_active_s_by_sid[sid] = float(ts)
+
+    claude_ready = bool(claude_entries) or CACHE_FILE.is_file() or not CLAUDE_PROJECTS_DIR.is_dir()
+    any_ready = any(
+        (claude_entries, coreagent_entries, opencode_entries, codex_entries, agy_entries)
+    ) or any(
+        p.is_file()
+        for p in (
+            CACHE_FILE,
+            COREAGENT_CACHE_FILE,
+            OPENCODE_CACHE_FILE,
+            CODEX_CACHE_FILE,
+            AGY_CACHE_FILE,
+        )
+    )
+    return CachedEmployeeHints(
+        emp_by_sid=emp_by_sid,
+        family_by_sid=family_by_sid,
+        claude_paths=claude_paths,
+        coreagent_paths=coreagent_paths,
+        last_active_s_by_sid=last_active_s_by_sid,
+        caches_populated=bool(claude_ready and any_ready),
+    )
+
+
+def list_session_summaries_for_ids(
+    target_ids: Collection[str],
+    projects_root: Path | None = None,
+    cache_file: Path | None = None,
+    *,
+    path_hints: Mapping[str, Path] | None = None,
+) -> list[SessionSummary]:
+    """按给定 session_id 集合精准读取 Claude/CoreAgent 摘要（只读索引，不覆盖全量盘上缓存）。"""
+    ids = [sid for sid in dict.fromkeys(target_ids) if isinstance(sid, str) and sid]
+    if not ids:
+        return []
+    root = projects_root or CLAUDE_PROJECTS_DIR
+    target_cache = cache_file or CACHE_FILE
+    if not root.exists():
+        return []
+
+    cached = _load_cache(target_cache)
+    summaries: list[SessionSummary] = []
+    stale: list[tuple[str, Path, str, os.stat_result]] = []
+    resolved: dict[str, tuple[Path, os.stat_result]] = {}
+    missing: list[str] = []
+
+    for sid in ids:
+        hint = path_hints.get(sid) if path_hints is not None else None
+        if hint is not None:
+            try:
+                resolved[sid] = (hint, hint.stat())
+                continue
+            except OSError:
+                pass
+        missing.append(sid)
+
+    if missing:
+        missing_filenames = {f"{sid}.jsonl": sid for sid in missing}
+        needed = len(missing_filenames)
+        try:
+            proj_entries = sorted(
+                (e for e in os.scandir(root) if e.is_dir()),
+                key=lambda e: e.name,
+            )
+        except OSError:
+            proj_entries = []
+        for proj_entry in proj_entries:
+            if needed <= 0:
+                break
+            try:
+                with os.scandir(proj_entry.path) as it:
+                    for entry in it:
+                        sid = missing_filenames.get(entry.name)
+                        if sid is not None and sid not in resolved:
+                            try:
+                                resolved[sid] = (Path(entry.path), entry.stat())
+                            except OSError:
+                                continue
+                            needed -= 1
+                            if needed <= 0:
+                                break
+            except OSError:
+                continue
+
+    for sid in ids:
+        pair = resolved.get(sid)
+        if pair is None:
+            continue
+        path, st = pair
+        key = str(path)
+        entry = cached.get(key)
+        if (
+            isinstance(entry, dict)
+            and entry.get("size") == st.st_size
+            and entry.get("mtime_ns") == st.st_mtime_ns
+        ):
+            obj_hit = _get_summary_obj_cache(key, st.st_size, st.st_mtime_ns)
+            if obj_hit is not None:
+                summaries.append(obj_hit)
+                continue
+            hit = _from_entry(entry)
+            if hit is not None:
+                _put_summary_obj_cache(key, st.st_size, st.st_mtime_ns, hit)
+                summaries.append(hit)
+                continue
+        stale.append((key, path, sid, st))
+
+    for key, st, summary in _extract_many(stale, cached):
+        if summary is None:
+            continue
+        prev = cached.get(key)
+        if (
+            isinstance(prev, dict)
+            and prev.get("size") == st.st_size
+            and prev.get("digest")
+            and prev.get("digest") == summary.content_digest
+            and isinstance(prev.get("last_active_ts"), (int, float))
+        ):
+            summary = replace(summary, last_active_ts=float(prev["last_active_ts"]))
+        _put_summary_obj_cache(key, st.st_size, st.st_mtime_ns, summary)
+        summaries.append(summary)
+
+    return summaries
+
+
+def opencode_tail_signals_for_ids(
+    rows: Iterable[OpencodeSessionRow],
+    cache_file: Path | None = None,
+) -> dict[str, TailSignals]:
+    """opencode 精准子集的尾信号读取（只读索引，不覆盖全量盘上缓存）。"""
+    target_cache = cache_file or OPENCODE_CACHE_FILE
+    cached = _load_cache(target_cache)
+    signals: dict[str, TailSignals] = {}
+    for row in rows:
+        sid = row.session_id
+        entry = cached.get(sid)
+        if isinstance(entry, dict) and entry.get("time_updated") == row.time_updated:
+            signals[sid] = TailSignals(
+                last_kind=entry.get("last_kind"),
+                error_message=entry.get("error_message"),
+                digest_done=entry.get("digest_done"),
+                last_reply_ts=entry.get("last_reply_ts"),
+                employee_id=entry.get("employee_id"),
+            )
+            continue
+        signals[sid] = tail_signals_of(translate_session(sid))
+    return signals
+
+
+def codex_tail_signals_for_ids(
+    metas: Iterable[Any],
+    cache_file: Path | None = None,
+) -> dict[str, CodexIndexEntry]:
+    """codex 精准子集的尾信号读取（只读索引，不覆盖全量盘上缓存）。"""
+    target_cache = cache_file or CODEX_CACHE_FILE
+    cached = _load_cache(target_cache)
+    entries: dict[str, CodexIndexEntry] = {}
+    for meta in metas:
+        sid = meta.session_id
+        entry = cached.get(sid)
+        if isinstance(entry, dict) and entry.get("mtime") == meta.mtime:
+            entries[sid] = CodexIndexEntry(
+                tail=TailSignals(
+                    last_kind=entry.get("last_kind"),
+                    error_message=entry.get("error_message"),
+                    digest_done=entry.get("digest_done"),
+                    last_reply_ts=entry.get("last_reply_ts"),
+                    employee_id=entry.get("employee_id"),
+                ),
+                title=entry.get("title"),
+            )
+            continue
+        try:
+            records = translate_codex_session(sid)
+        except Exception:  # noqa: BLE001 — 一场翻不动 NEVER 拖垮整份清单
+            entries[sid] = CodexIndexEntry(tail=TailSignals(), title=None)
+            continue
+        tail = tail_signals_of(records)
+        entries[sid] = CodexIndexEntry(tail=tail, title=_codex_first_user_line(records))
+    return entries
+
+
+def agy_tail_signals_for_ids(
+    convs: Iterable[Any],
+    cache_file: Path | None = None,
+    *,
+    translate_fn: Callable[[str], Sequence[UnifiedRecord]] | None = None,
+) -> dict[str, AgyIndexEntry]:
+    """agy 精准子集的尾信号读取（只读索引，不覆盖全量盘上缓存）。"""
+    from frago.session import agy_store
+
+    target_cache = cache_file or AGY_CACHE_FILE
+    cached = _load_cache(target_cache)
+    entries: dict[str, AgyIndexEntry] = {}
+    translator = translate_fn or translate_agy_session
+    for conv in convs:
+        cid = conv.conversation_id
+        last_mod = getattr(conv, "last_modified", 0.0)
+        last_input = getattr(conv, "last_user_input", 0.0)
+        t_size = 0
+        t_mtime_ns = 0
+        try:
+            t_path = getattr(conv, "transcript_path", None) or agy_store.transcript_path(cid)
+            st = t_path.stat()
+            t_size = st.st_size
+            t_mtime_ns = st.st_mtime_ns
+        except OSError:
+            pass
+        entry = cached.get(cid)
+        if (
+            isinstance(entry, dict)
+            and entry.get("last_modified") == last_mod
+            and entry.get("last_user_input") == last_input
+            and entry.get("t_size") == t_size
+            and entry.get("t_mtime_ns") == t_mtime_ns
+            and "title" in entry
+        ):
+            created_raw = entry.get("created_at")
+            title_raw = entry.get("title")
+            entries[cid] = AgyIndexEntry(
+                tail=TailSignals(
+                    last_kind=entry.get("last_kind"),
+                    error_message=entry.get("error_message"),
+                    digest_done=entry.get("digest_done"),
+                    last_reply_ts=entry.get("last_reply_ts"),
+                    employee_id=entry.get("employee_id"),
+                ),
+                created_at=int(created_raw) if isinstance(created_raw, int) else None,
+                title=title_raw if isinstance(title_raw, str) else None,
+            )
+            continue
+        try:
+            records = translator(cid)
+        except Exception:  # noqa: BLE001 — 一场翻不动 NEVER 拖垮整份清单
+            records = []
+        tail = tail_signals_of(records)
+        created_at = next((r.ts for r in records if r.ts > 0), None)
+        entries[cid] = AgyIndexEntry(
+            tail=tail,
+            created_at=created_at,
+            title=_codex_first_user_line(records),
+        )
     return entries
 
 

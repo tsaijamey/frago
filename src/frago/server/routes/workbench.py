@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -78,6 +78,9 @@ from frago.session.record_reader import DEFAULT_LIMIT, UnknownSessionFamily
 from frago.skills.skill_prompt import UnknownSkill, embed_skills, load_skills
 
 router = APIRouter()
+
+_DEFAULT_RECORD_READER_LIST_SESSIONS = record_reader.list_sessions
+_DEFAULT_WORKBENCH_TITLES_LOAD = workbench_titles.load
 
 MAX_ROUTE_CACHE_ENTRIES = 1024
 _ROUTE_CACHE_LOCK = threading.Lock()
@@ -234,7 +237,8 @@ logger = logging.getLogger(__name__)
 
 
 def _callback_inbox_summaries_by_caller(
-    jobs: list[Any] | None = None,
+    *,
+    jobs: Sequence[Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """构建每个存在待消化异步回执的发起方会话 ``CallbackInbox`` 只读摘要映射。"""
     try:
@@ -295,7 +299,8 @@ def _dispatch_states_by_caller(
     active_target_ids: set[str] | None = None,
     caller_last_reply_ms: dict[str, int] | None = None,
     now_ms: int | None = None,
-    jobs: list[Any] | None = None,
+    *,
+    jobs: Sequence[Any] | None = None,
 ) -> tuple[set[str], set[str]]:
     """一次扫描异步派发单并校验真实活性与时序，返回 (有运行中子任务的主会话集合, 有排队/送达中回调的主会话集合)。"""
     try:
@@ -753,73 +758,40 @@ async def _collect_workbench_session_rows_coalesced(
     return await asyncio.shield(task)
 
 
-async def _collect_workbench_session_rows_impl(
+async def _finalize_workbench_rows(
     *,
-    filter_employee_id: str | None = None,
-    window_hours: float | None = None,
-    include_ids: frozenset[str] | None = None,
+    cards: list[Any],
+    open_names: set[str],
+    core_alive: Mapping[str, bool],
+    liveness: _WorkbenchLiveness,
+    probes: Any,
+    onto_svc: Any,
+    onto_by_sid: Mapping[str, Any],
+    local_ops_ids: set[str],
+    employee_posts: list[Any],
+    filter_employee_id: str | None,
+    window_hours: float | None,
+    include_ids: frozenset[str] | None,
+    dispatch_jobs: Sequence[Any] | None = None,
+    custom_titles: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """复用工作台同源状态机与四级血缘判定，构建会话行并返回 `(rows, total_count)`。"""
+    """与工作台共用的会话状态收敛、四级血缘归属与行序列化主流程。"""
     from frago.agent_driver.tmux_session import tmux_name_for
-    from frago.server.services import tmux_sessions_service as tsvc
     from frago.session.service import (
         can_write_ontology_store,
-        collect_live_runtime_probes,
         evaluate_session_liveness_and_state,
-        get_default_session_service,
     )
 
-    # 一次问清哪些 tmux 会话与 CoreAgent 场次还活着，并作为真实存活映射传入 record_reader，
-    # 防止无 liveness 调用把刚 start_turn() 的新轮次反手覆写回 error 或被 90 秒窗口吞掉 error。
-    open_names, core_alive = await asyncio.gather(
-        asyncio.to_thread(tsvc.open_session_names),
-        asyncio.to_thread(coreagent_runner.live_states),
-    )
-    now_s = time.time()
-    live_tmux_ids = {
-        n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
-    }
-    probes = await asyncio.to_thread(
-        collect_live_runtime_probes,
-        live_tmux_ids=live_tmux_ids,
-        core_alive=core_alive,
-        now_s=now_s,
-    )
-    liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
-    sig = inspect.signature(record_reader.list_sessions)
-    has_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    list_kwargs: dict[str, Any] = {}
-    if "liveness" in sig.parameters or has_var_kw:
-        list_kwargs["liveness"] = liveness
-    if "probes" in sig.parameters or has_var_kw:
-        list_kwargs["probes"] = probes
-    onto_svc = get_default_session_service()
-    (
-        cards,
-        onto_records,
-        titles,
-        local_ops_ids,
-        employee_posts,
-        dispatch_jobs,
-    ) = await asyncio.gather(
-        asyncio.to_thread(record_reader.list_sessions, **list_kwargs),
-        asyncio.to_thread(onto_svc.list_sessions),
-        asyncio.to_thread(workbench_titles.load),
-        asyncio.to_thread(workbench_groups.local_ops_session_ids),
-        asyncio.to_thread(list_posts),
-        asyncio.to_thread(_list_dispatch_jobs_cached),
-    )
-    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     now_s = time.time()
     now_ms = int(now_s * 1000)
     cutoff_ms = (
         int(now_ms - window_hours * 3600.0 * 1000.0) if window_hours is not None else None
     )
-    # ``tmux_name``：开着时那个 tmux 会话的名字，页面「关闭 tmux 会话」的弹窗原样摆出来，
-    # 命名规则不在前端再抄一份。没开着为 null。
-    # 会话页上起过的名字盖在各家自己的标题上（见 ``workbench_titles``）。
+    titles = (
+        custom_titles
+        if custom_titles is not None
+        else await asyncio.to_thread(workbench_titles.load)
+    )
     posts_by_id = {post.member_post_id: post for post in employee_posts}
     active_employee_by_sid: dict[str, str] = {
         sid: post.member_post_id
@@ -1107,22 +1079,32 @@ async def _collect_workbench_session_rows_impl(
         return None
 
     def _build_rows() -> list[dict[str, Any]]:
+        shared_jobs = dispatch_jobs
+        if shared_jobs is None:
+            try:
+                from frago.session.async_dispatch import list_dispatch_jobs
+
+                shared_jobs = list_dispatch_jobs(active_only=False)
+            except Exception:  # noqa: BLE001
+                shared_jobs = ()
         running_callers, callback_callers = _dispatch_states_by_caller(
             active_target_ids=active_target_ids,
             caller_last_reply_ms=caller_last_reply_ms,
             now_ms=now_ms,
-            jobs=dispatch_jobs,
+            jobs=shared_jobs,
         )
-        callback_inbox_map = _callback_inbox_summaries_by_caller(jobs=dispatch_jobs)
+        callback_inbox_map = _callback_inbox_summaries_by_caller(jobs=shared_jobs)
         effective_running_parents = running_worker_parents | running_callers
         existing_observer_dirs = (
             _scan_existing_observer_dirs()
-            if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE
+            if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE and len(computed_states) > 20
             else None
         )
 
         keep_sids = early_keep_sids
 
+        avatar_cache: dict[str, Any] = {}
+        emp_base_dir = employees_dir()
         built: list[dict[str, Any]] = []
         for (
             card,
@@ -1197,14 +1179,20 @@ async def _collect_workbench_session_rows_impl(
                 if matched_post is not None
                 else (default_employee_color(employee_id) if employee_id else None)
             )
-            employee_avatar = (
-                resolve_avatar_state(
-                    employee_id,
-                    matched_post.avatar if matched_post is not None else None,
-                    employees_base_dir=employees_dir(),
-                )
-                if employee_id
-                else None
+            if employee_id:
+                if employee_id not in avatar_cache:
+                    avatar_cache[employee_id] = resolve_avatar_state(
+                        employee_id,
+                        matched_post.avatar if matched_post is not None else None,
+                        employees_base_dir=emp_base_dir,
+                    )
+                employee_avatar = avatar_cache[employee_id]
+            else:
+                employee_avatar = None
+            custom_title = (
+                custom_titles.get(card.session_id)
+                if custom_titles is not None
+                else workbench_titles.get_title(card.session_id, family=card.family)
             )
             row = {
                 **card_data,
@@ -1225,7 +1213,7 @@ async def _collect_workbench_session_rows_impl(
                 "employee_color": employee_color,
                 "employee_avatar": employee_avatar,
                 "raw_title": card.title,
-                "custom_title": titles.get(card.session_id),
+                "custom_title": custom_title,
                 "in_tmux": alive,
                 "tmux_name": name if alive else None,
                 "alive": is_alive,
@@ -1236,8 +1224,8 @@ async def _collect_workbench_session_rows_impl(
                 or {"count": 0, "blocked_reason": None, "items": []},
                 "need_decision": need_decision,
             }
-            if card.session_id in titles:
-                row["title"] = titles[card.session_id]
+            if custom_title is not None:
+                row["title"] = custom_title
             built.append(row)
         return built
 
@@ -1248,6 +1236,259 @@ async def _collect_workbench_session_rows_impl(
         still_alive = {row["session_id"] for row in rows if row["alive"]}
         await asyncio.to_thread(_keep_watching_only, still_alive)
     return rows, total_count
+
+
+async def _collect_employee_session_rows_fast(
+    filter_employee_id: str,
+) -> tuple[list[dict[str, Any]], int] | None:
+    """按员工归属 + 8 跳血缘候选集下推并异步加载；缓存未预热时返回 None 回退全量。"""
+    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.server.services import tmux_sessions_service as tsvc
+    from frago.session import session_index, session_origin
+    from frago.session.async_dispatch import list_dispatch_jobs
+    from frago.session.service import (
+        collect_live_runtime_probes,
+        get_default_session_service,
+    )
+
+    onto_svc = get_default_session_service()
+    (
+        open_names,
+        core_alive,
+        onto_records,
+        local_ops_ids,
+        employee_posts,
+        hints,
+        origins,
+        dispatch_jobs,
+    ) = await asyncio.gather(
+        asyncio.to_thread(tsvc.open_session_names),
+        asyncio.to_thread(coreagent_runner.live_states),
+        asyncio.to_thread(onto_svc.list_sessions),
+        asyncio.to_thread(workbench_groups.local_ops_session_ids),
+        asyncio.to_thread(list_posts),
+        asyncio.to_thread(session_index.cached_employee_hints),
+        asyncio.to_thread(session_origin.load_origin_index),
+        asyncio.to_thread(list_dispatch_jobs, active_only=False),
+    )
+    if not hints.caches_populated:
+        return None
+
+    now_s = time.time()
+    live_tmux_ids = {
+        n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
+    }
+    probes = await asyncio.to_thread(
+        collect_live_runtime_probes,
+        live_tmux_ids=live_tmux_ids,
+        core_alive=core_alive,
+        now_s=now_s,
+        dispatch_jobs=dispatch_jobs,
+    )
+    liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
+
+    def _prepare_cards() -> list[Any]:
+        active_employee_by_sid: dict[str, str] = {
+            sid: post.member_post_id
+            for post in employee_posts
+            for sid in post.active_session_ids
+            if sid
+        }
+        direct_emp_prelim: dict[str, str] = {}
+        for sid in (
+            hints.emp_by_sid.keys() | onto_by_sid.keys() | active_employee_by_sid.keys()
+        ):
+            onto_rec = onto_by_sid.get(sid)
+            emp = (
+                hints.emp_by_sid.get(sid)
+                or (onto_rec.employee_id if onto_rec is not None else None)
+                or active_employee_by_sid.get(sid)
+            )
+            if emp:
+                direct_emp_prelim[sid] = emp
+
+        children_by_parent: dict[str, list[str]] = {}
+        for child_sid, parent_sid in origins.parents.items():
+            if parent_sid and child_sid and child_sid != parent_sid:
+                children_by_parent.setdefault(parent_sid, []).append(child_sid)
+
+        roots = {
+            sid for sid, emp in direct_emp_prelim.items() if emp == filter_employee_id
+        }
+        visited: set[str] = set(roots)
+        lineage_all: set[str] = set(roots)
+        eval_sids: set[str] = set(roots)
+        bfs_parent: dict[str, str] = {}
+        frontier: set[str] = set(roots)
+
+        for _ in range(8):
+            if not frontier:
+                break
+            next_frontier: set[str] = set()
+            for parent_sid in frontier:
+                for child_sid in children_by_parent.get(parent_sid, ()):
+                    if child_sid in visited:
+                        continue
+                    child_emp = direct_emp_prelim.get(child_sid)
+                    if child_emp and child_emp != filter_employee_id:
+                        continue
+                    visited.add(child_sid)
+                    bfs_parent[child_sid] = parent_sid
+                    lineage_all.add(child_sid)
+                    if (
+                        origins.origin_of(child_sid) != "worker"
+                        or child_emp == filter_employee_id
+                    ):
+                        eval_sids.add(child_sid)
+                    next_frontier.add(child_sid)
+            frontier = next_frontier
+
+        # Ensure intermediate worker ancestors on paths to included non-worker descendants
+        # are present in parent_by_sid so _resolve_employee_id can traverse the full chain.
+        for sid in list(eval_sids):
+            cur = bfs_parent.get(sid)
+            while cur and cur not in eval_sids:
+                eval_sids.add(cur)
+                cur = bfs_parent.get(cur)
+
+        live_probe_ids = (
+            live_tmux_ids
+            | {sid for sid, busy in core_alive.items() if busy}
+            | set(probes.live_drive_pids)
+            | set(probes.live_drive_tmux)
+            | set(probes.live_core_markers)
+            | set(probes.live_dispatch_targets)
+        )
+        eval_sids.update(live_probe_ids)
+
+        for sid in lineage_all:
+            if sid in eval_sids:
+                continue
+            onto_rec = onto_by_sid.get(sid)
+            lc_state = getattr(onto_rec, "lifecycle_state", None) if onto_rec is not None else None
+            last_active_s = hints.last_active_s_by_sid.get(sid, 0.0)
+            if lc_state in ("running", "queued") or last_active_s >= (now_s - 300.0):
+                eval_sids.add(sid)
+
+        dispatch_frontier = set(eval_sids)
+        while dispatch_frontier:
+            next_dispatch: set[str] = set()
+            for job in dispatch_jobs:
+                st = (getattr(job, "status", None) or "").strip().lower()
+                if st not in ("pending", "running"):
+                    continue
+                cid = (getattr(job, "caller_session_id", None) or "").strip()
+                tid = (getattr(job, "target_session_id", None) or "").strip()
+                if cid in dispatch_frontier and tid and tid not in eval_sids:
+                    eval_sids.add(tid)
+                    next_dispatch.add(tid)
+            dispatch_frontier = next_dispatch
+
+        return record_reader.list_sessions_for_ids(
+            eval_sids,
+            liveness=liveness,
+            probes=probes,
+            hints=hints,
+            origins=origins,
+            onto_by_sid=onto_by_sid,
+        )
+
+    cards = await asyncio.to_thread(_prepare_cards)
+    return await _finalize_workbench_rows(
+        cards=cards,
+        open_names=open_names,
+        core_alive=core_alive,
+        liveness=liveness,
+        probes=probes,
+        onto_svc=onto_svc,
+        onto_by_sid=onto_by_sid,
+        local_ops_ids=local_ops_ids,
+        employee_posts=employee_posts,
+        filter_employee_id=filter_employee_id,
+        window_hours=None,
+        include_ids=None,
+        dispatch_jobs=dispatch_jobs,
+        custom_titles=None,
+    )
+
+
+async def _collect_workbench_session_rows_impl(
+    *,
+    filter_employee_id: str | None = None,
+    window_hours: float | None = None,
+    include_ids: frozenset[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """复用工作台同源状态机与四级血缘判定，构建会话行并返回 `(rows, total_count)`。"""
+    if (
+        filter_employee_id is not None
+        and window_hours is None
+        and include_ids is None
+        and record_reader.list_sessions is _DEFAULT_RECORD_READER_LIST_SESSIONS
+        and workbench_titles.load is _DEFAULT_WORKBENCH_TITLES_LOAD
+    ):
+        fast_result = await _collect_employee_session_rows_fast(filter_employee_id)
+        if fast_result is not None:
+            return fast_result
+
+    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.server.services import tmux_sessions_service as tsvc
+    from frago.session.service import (
+        collect_live_runtime_probes,
+        get_default_session_service,
+    )
+
+    # 一次问清哪些 tmux 会话与 CoreAgent 场次还活着，并作为真实存活映射传入 record_reader，
+    # 防止无 liveness 调用把刚 start_turn() 的新轮次反手覆写回 error 或被 90 秒窗口吞掉 error。
+    open_names, core_alive = await asyncio.gather(
+        asyncio.to_thread(tsvc.open_session_names),
+        asyncio.to_thread(coreagent_runner.live_states),
+    )
+    now_s = time.time()
+    live_tmux_ids = {
+        n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
+    }
+    probes = await asyncio.to_thread(
+        collect_live_runtime_probes,
+        live_tmux_ids=live_tmux_ids,
+        core_alive=core_alive,
+        now_s=now_s,
+    )
+    liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
+    sig = inspect.signature(record_reader.list_sessions)
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    list_kwargs: dict[str, Any] = {}
+    if "liveness" in sig.parameters or has_var_kw:
+        list_kwargs["liveness"] = liveness
+    if "probes" in sig.parameters or has_var_kw:
+        list_kwargs["probes"] = probes
+    cards = await asyncio.to_thread(record_reader.list_sessions, **list_kwargs)
+    onto_svc = get_default_session_service()
+    onto_records, titles, local_ops_ids, employee_posts = await asyncio.gather(
+        asyncio.to_thread(onto_svc.list_sessions),
+        asyncio.to_thread(workbench_titles.load),
+        asyncio.to_thread(workbench_groups.local_ops_session_ids),
+        asyncio.to_thread(list_posts),
+    )
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
+    return await _finalize_workbench_rows(
+        cards=cards,
+        open_names=open_names,
+        core_alive=core_alive,
+        liveness=liveness,
+        probes=probes,
+        onto_svc=onto_svc,
+        onto_by_sid=onto_by_sid,
+        local_ops_ids=local_ops_ids,
+        employee_posts=employee_posts,
+        filter_employee_id=filter_employee_id,
+        window_hours=window_hours,
+        include_ids=include_ids,
+        dispatch_jobs=None,
+        custom_titles=titles,
+    )
 
 
 @router.get("/workbench/agents")
