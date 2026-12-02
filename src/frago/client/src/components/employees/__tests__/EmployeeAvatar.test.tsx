@@ -219,7 +219,7 @@ describe('EmployeeAvatar & DiceBear Micah system', () => {
     });
   });
 
-  it('renders compliance attribution in both Settings bottom bar and About card', async () => {
+  it('renders compliance attribution in About card and omits sidebar attribution block', async () => {
     mockFetch.mockResolvedValue({
       ok: true,
       json: async () => ({
@@ -235,8 +235,8 @@ describe('EmployeeAvatar & DiceBear Micah system', () => {
     unmount();
 
     render(<SettingsPage />);
-    const snavAttr = screen.getByTestId('settings-snav-attribution');
-    expect(snavAttr.textContent).toContain('Avatar Illustration System by Micah Lanier (CC BY 4.0)');
-    expect(snavAttr.textContent).toContain('DiceBear (MIT)');
+    expect(screen.queryByTestId('settings-snav-attribution')).toBeNull();
+    expect(screen.queryByTestId('settings-snav-about-link')).toBeNull();
+    expect(screen.getByTestId('settings-nav-about')).toBeTruthy();
   });
 });

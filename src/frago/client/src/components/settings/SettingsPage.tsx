@@ -180,24 +180,6 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
               </button>
             );
           })}
-
-          <div className="snav-attr" data-testid="settings-snav-attribution">
-            <div className="snav-attr-t">{t('settings.about.avatarCreditsShortTitle')}</div>
-            <div>
-              <strong>Avatar Illustration System</strong> by Micah Lanier (CC BY 4.0)
-            </div>
-            <div>
-              Engine: DiceBear (MIT) ·{' '}
-              <button
-                type="button"
-                className="snav-attr-link"
-                data-testid="settings-snav-about-link"
-                onClick={() => setActive('about')}
-              >
-                {t('settings.tabs.about')}
-              </button>
-            </div>
-          </div>
         </nav>
 
         <section className="settings-panel">
