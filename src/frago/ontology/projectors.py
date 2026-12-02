@@ -133,7 +133,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "lifecycle_action": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_ADAPTED,
         "awaiting_input_probe": CAPABILITY_FALLBACK,
-        "busy_probe": CAPABILITY_FALLBACK,
+        "busy_probe": CAPABILITY_ADAPTED,
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
     },

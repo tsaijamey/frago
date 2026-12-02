@@ -3699,7 +3699,7 @@ class TestAgentKernelOntologyAndProjector:
         assert get_agent_capability_level("claude", "busy_probe") == CAPABILITY_NATIVE
         assert get_agent_capability_level("agy", "busy_probe") == CAPABILITY_ADAPTED
         assert get_agent_capability_level("codex", "busy_probe") == CAPABILITY_ADAPTED
-        assert get_agent_capability_level("opencode", "busy_probe") == CAPABILITY_FALLBACK
+        assert get_agent_capability_level("opencode", "busy_probe") == CAPABILITY_ADAPTED
         assert get_agent_capability_level("coreagent", "busy_probe") == CAPABILITY_NATIVE
 
         # Unknown agent or facet returns unsupported

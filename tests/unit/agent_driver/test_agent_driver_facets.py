@@ -139,4 +139,8 @@ def test_registered_drivers_have_facets_and_probes() -> None:
 
     opencode_driver = load_driver("opencode")
     assert opencode_driver.facets.hook_injection.profile_mode == "file_and_env"
+    assert callable(opencode_driver.facets.busy_probe.is_busy)
+    assert opencode_driver.facets.busy_probe.capability_level == "adapted"
+    assert opencode_driver.facets.busy_probe.is_busy("Press esc to interrupt") is True
+    assert opencode_driver.facets.busy_probe.is_busy("┃\n┃  Build · Model\n╹▀▀▀▀") is False
     assert opencode_driver.supports_profile_apply is True

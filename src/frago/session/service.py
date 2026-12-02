@@ -1295,11 +1295,11 @@ def evaluate_session_liveness_and_state(
         actively_running
         and norm_kind != "error"
         and (
-            (onto_state not in {"completed", "cancelled"} or can_reopen_terminal_onto)
+            (onto_state not in {"completed", "cancelled", "error"} or can_reopen_terminal_onto)
             and (
                 norm_kind in IN_PROGRESS_TRANSCRIPT_KINDS
                 or (
-                    onto_state not in {"completed", "cancelled", "awaiting_input"}
+                    onto_state not in {"completed", "cancelled", "error", "awaiting_input"}
                     and norm_kind != "agent.say"
                     and norm_card_status == "running"
                 )

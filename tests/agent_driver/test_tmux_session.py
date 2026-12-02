@@ -1333,3 +1333,65 @@ def test_open_injects_launch_handle_instead_of_session_id_for_unclaimed_kernels(
     pairs = [new_session[i + 1] for i, a in enumerate(new_session) if a == "-e"]
     assert f"FRAGO_LAUNCH_HANDLE={handle}" in pairs
     assert not any(one.startswith("FRAGO_SESSION_ID=") for one in pairs)
+
+
+def test_send_timeout_never_blindly_marks_session_idle() -> None:
+    """Phase 1 (3A)：send() 超时后绝不盲置 status='idle'：
+    - 若驱动 is_busy 返回 True，保持 status='busy'；
+    - 否则标记 status='timed_out'。
+    """
+    import dataclasses
+
+    busy_driver = dataclasses.replace(_echo_driver(), is_busy=lambda p: "WORKING" in p)
+    fake_busy = FakeTmux(["READY", "WORKING ..."])
+    sess_busy = TmuxAgentSession(
+        "to-busy", busy_driver, cwd="/tmp", runner=fake_busy, sleep=_no_sleep
+    )
+    res_busy = sess_busy.send("hi", timeout_s=1)
+    assert res_busy.status == "timeout"
+    assert sess_busy.status == "busy"
+
+    fake_quiet = FakeTmux(["READY", "STILL_WAITING"])
+    sess_quiet = TmuxAgentSession(
+        "to-quiet", busy_driver, cwd="/tmp", runner=fake_quiet, sleep=_no_sleep
+    )
+    res_quiet = sess_quiet.send("hi", timeout_s=1)
+    assert res_quiet.status == "timeout"
+    assert sess_quiet.status == "timed_out"
+
+
+def test_claude_submit_with_baseline_retries_with_backoff_clears_and_raises(
+    tmp_path, monkeypatch
+) -> None:
+    """Phase 1 (3A)：claude 已有 transcript 基线且吞回车耗尽 2 次退避重试时，
+    必须先清残留输入框再显性抛出 TmuxSendError（防静默假死或串联下一轮）。
+    """
+    from frago.agent_driver.drivers import claude as claude_driver
+    from frago.agent_driver.tmux_session import TmuxSendError
+
+    tfile = tmp_path / "sess.jsonl"
+    tfile.write_text('{"type":"assistant"}\n', encoding="utf-8")
+    monkeypatch.setattr(claude_driver, "transcript_path_for", lambda _s: tfile)
+
+    sleeps: list[float] = []
+    cleared: list[bool] = []
+    monkeypatch.setattr(claude_driver, "_clear_input", lambda _s: cleared.append(True) or True)
+
+    fake = FakeTmux(["  ❯ stuck input"])
+    sess = TmuxAgentSession(
+        "c-stuck",
+        load_driver("claude"),
+        cwd="/tmp",
+        runner=fake,
+        poll_interval_s=0.0,
+        sleep=sleeps.append,
+    )
+    with pytest.raises(TmuxSendError) as exc_info:
+        claude_driver._submit(sess, "stuck input")
+
+    enter_count = sum(1 for k in fake.sent_keys() if k[-1] == "Enter")
+    assert enter_count == 1 + claude_driver._ENTER_RETRIES == 3
+    assert exc_info.value.attempts == 3
+    assert cleared == [True]
+    assert [s for s in sleeps if s > 0] == [2.0, 0.5, 1.0]
+

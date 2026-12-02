@@ -421,3 +421,20 @@ def test_evict_drops_aliases_pointing_at_it() -> None:
     # 别名清干净了：同名再 acquire 是一场全新的会话，而不是复用一个已被 kill 的把手。
     fresh = pool.acquire("opencode", "ses_real", "/tmp")
     assert fresh.session_id == "ses_real"
+
+
+def test_detach_removes_handle_and_aliases_without_killing_other_sessions() -> None:
+    """P0-1：detach 从热池槽位摘除旧句柄及别名但绝不 kill-session，且不干扰其他活跃会话。"""
+    runner = _tracking_runner()
+    pool = WarmSessionPool(runner=runner)
+    wedged = pool.acquire("opencode", "webui-wedged", "/tmp")
+    pool.alias("ses_wedged", "webui-wedged")
+    other = pool.acquire("opencode", "webui-other", "/tmp")
+
+    detached = pool.detach("ses_wedged")
+    assert detached is wedged
+    assert runner.fake.killed == [], "detach 绝不允许触发 kill-session，旧现场必须完整保留"
+    assert pool.peek("ses_wedged") is None
+    assert pool.peek("webui-wedged") is None
+    assert pool.peek("webui-other") is other
+    assert pool.detach("missing-sid") is None

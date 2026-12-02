@@ -29,7 +29,7 @@ from frago.agent_driver.driver import (
     PaneMatcher,
     register_driver,
 )
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.agent_driver.transcript_source import JsonlTranscriptSource
 from frago.compat import find_claude_cli
 from frago.session import transcript_completion as tc_mod
@@ -881,7 +881,8 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     # transcript 才退回 pane 启发式——理由见 _SUBMIT_VERIFY_POLLS 注释。
     path = transcript_path_for(session)
     baseline_size = _transcript_size(path)
-    for _ in range(1 + _ENTER_RETRIES):
+    confirmed = False
+    for attempt in range(1 + _ENTER_RETRIES):
         if _tui_is_gone(session):
             logger.warning(
                 "claude 在提交前就已经起不来了，不按 Enter（session=%s）——"
@@ -902,6 +903,28 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             session._sleep(session._poll_interval_s)
         if confirmed:
             break
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
+    if not confirmed and baseline_size is not None:
+        tail = ""
+        with contextlib.suppress(Exception):
+            tail = session.capture_pane()[-400:]
+        with contextlib.suppress(Exception):
+            _clear_input(session)
+        attempts = 1 + _ENTER_RETRIES
+        logger.warning(
+            "claude submit unconfirmed after %d enters (session=%s, baseline_size=%s)",
+            attempts,
+            session.session_id,
+            baseline_size,
+        )
+        raise TmuxSendError(
+            session.session_id,
+            f"claude 消息投喂未落地：已尝试 {attempts} 次回车，会话记录仍未增长（baseline={baseline_size}），已清理输入框",
+            tmux_name=getattr(session, "tmux_name", ""),
+            attempts=attempts,
+            tail=tail,
+        )
     # 确认已进入忙碌态再交还 driver 轮询完成，否则首帧落在提交后空窗里会误判完成。
     # 命中即返回；始终未命中（瞬时回复 / fake runner）则跨过 N 轮后放行。
     for _ in range(_BUSY_CONFIRM_POLLS):

@@ -702,6 +702,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
 
     _claim_once(session)
     baseline = _transcript_size(session)
+    had_baseline = baseline is not None and baseline > 0
     prepared = _prepare_agy_prompt(prompt, session_id=session.session_id)
     squeezed_tail = "".join(prepared.split())[-_TAIL_CHARS:]
     if squeezed_tail:
@@ -735,11 +736,32 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             attempt + 1,
             session.session_id,
         )
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
     if not landed:
+        attempts = 1 + _ENTER_RETRIES
+        if had_baseline:
+            tail = _capture_pane_safe(session)[-400:]
+            with contextlib.suppress(Exception):
+                session.send_keys("C-u")
+            sid = str(getattr(session, "session_id", None) or "")
+            logger.warning(
+                "agy submit unconfirmed after %d enters with baseline=%s (session=%s)",
+                attempts,
+                baseline,
+                sid,
+            )
+            raise TmuxSendError(
+                sid,
+                f"agy 消息投喂未落地：已尝试 {attempts} 次回车，会话记录仍未增长（baseline={baseline}），已清理输入框",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                attempts=attempts,
+                tail=tail,
+            )
         logger.debug(
-            "agy submit unconfirmed after %d enters; falling through to "
+            "agy cold-start submit unconfirmed after %d enters; falling through to "
             "completion polling (session=%s)",
-            1 + _ENTER_RETRIES,
+            attempts,
             session.session_id,
         )
 

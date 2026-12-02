@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
+import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -41,6 +43,109 @@ logger = logging.getLogger(__name__)
 
 _PREFIX = "frago-agent-"
 _SCAN_INTERVAL_S = 60.0
+_SHELL_NAMES = frozenset({"zsh", "bash", "sh", "fish", "dash"})
+_AGENT_PROCESS_NAMES = frozenset({"claude", "codex", "opencode", "agy", "frago-core", "node"})
+
+
+def _collect_process_table() -> dict[int, tuple[int, str, bool]]:
+    """采集本机进程表，返回 ``pid -> (ppid, comm_lower, is_zombie)``。"""
+    table: dict[int, tuple[int, str, bool]] = {}
+    try:
+        import psutil
+
+        for proc in psutil.process_iter(["pid", "ppid", "status", "name"]):
+            try:
+                info = proc.info
+                pid = int(info["pid"])
+                ppid = int(info.get("ppid") or 0)
+                raw_name = str(info.get("name") or "")
+                comm = os.path.basename(raw_name).lstrip("-").lower()
+                status = str(info.get("status") or "").lower()
+                is_zombie = status == getattr(psutil, "STATUS_ZOMBIE", "zombie") or status.startswith("z")
+                table[pid] = (ppid, comm, is_zombie)
+            except (psutil.Error, KeyError, TypeError, ValueError):
+                continue
+        if table:
+            return table
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,stat=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        for line in proc.stdout.splitlines():
+            parts = line.strip().split(None, 3)
+            if len(parts) < 4:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+            except ValueError:
+                continue
+            stat = parts[2].upper()
+            comm = os.path.basename(parts[3].strip()).lstrip("-").lower()
+            is_zombie = "Z" in stat
+            table[pid] = (ppid, comm, is_zombie)
+    except (OSError, subprocess.SubprocessError) as err:
+        logger.debug("ps process scan failed: %s", err)
+    return table
+
+
+def _detect_active_child_pids(root_pid: int, *, pane_command: str = "") -> list[int]:
+    """探测给定 ``root_pid`` 下活跃的非僵尸后代进程 PID 列表。
+
+    tmux 创建会话时通常先起 login shell（zsh/bash），再在 shell 内拉起 CLI 智能体。
+    若 ``root_pid`` 本身是 shell 且仅有一个匹配智能体的直接子进程，则先下钻一层到该
+    智能体根进程，再枚举其后代子进程；这样既能防止卡死的智能体本身被误判为「shell 的
+    活跃子进程」，又能对真实运行中的长耗时工具子进程（pytest/sleep/make 等）保持
+    100% 识别与豁免。
+    """
+    if root_pid <= 0:
+        return []
+    table = _collect_process_table()
+    if root_pid not in table:
+        return []
+
+    children_map: dict[int, list[tuple[int, str]]] = {}
+    for pid, (ppid, comm, is_zombie) in table.items():
+        if is_zombie or pid == root_pid:
+            continue
+        children_map.setdefault(ppid, []).append((pid, comm))
+
+    _, root_comm, _ = table[root_pid]
+    direct = children_map.get(root_pid, [])
+    if not direct:
+        return []
+
+    target_root = root_pid
+    pane_cmd_lower = os.path.basename((pane_command or "").strip()).lstrip("-").lower()
+    if root_comm in _SHELL_NAMES and len(direct) == 1:
+        only_pid, only_comm = direct[0]
+        if (
+            only_comm in _AGENT_PROCESS_NAMES
+            or (pane_cmd_lower and pane_cmd_lower == only_comm)
+            or (pane_cmd_lower in _AGENT_PROCESS_NAMES)
+        ):
+            target_root = only_pid
+
+    descendants: list[int] = []
+    stack = [pid for pid, _ in children_map.get(target_root, [])]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        descendants.append(cur)
+        for child_pid, _ in children_map.get(cur, []):
+            if child_pid not in seen:
+                stack.append(child_pid)
+    return sorted(descendants)
 
 # 测试隔离钩子：允许单测拦截底层 tmux 执行与进程命令获取
 _tmux_executor_override: Callable[..., str] | None = None
@@ -62,6 +167,28 @@ def _run_tmux(*args: str) -> str:
     except (OSError, subprocess.SubprocessError) as err:
         logger.debug("tmux command %s failed: %s", args, err)
         return ""
+
+
+def _run_tmux_checked(*args: str) -> tuple[bool, str]:
+    """执行 tmux 命令并返回 ``(是否成功, stdout)``。"""
+    if _tmux_executor_override is not None:
+        try:
+            return True, _tmux_executor_override(*args)
+        except (OSError, subprocess.SubprocessError) as err:
+            logger.debug("tmux override command %s failed: %s", args, err)
+            return False, ""
+    try:
+        proc = subprocess.run(
+            ["tmux", *args],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0, proc.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as err:
+        logger.debug("tmux command %s failed: %s", args, err)
+        return False, ""
 
 
 @dataclass(frozen=True)
@@ -98,6 +225,12 @@ class AgentHarnessLifecycleCoordinator:
         self._task: asyncio.Task[None] | None = None
         # 首次观测时间基线字典：harness_name -> float (epoch seconds)
         self._observed_tracker: dict[str, float] = {}
+        # 窗格文本连续无变化追踪：harness_name -> (sha256_hex, unchanged_scans, first_seen_hash_epoch)
+        self._pane_hash_tracker: dict[str, tuple[str, int, float]] = {}
+        # 死锁告警去重时间账本：session_id -> last_alert_epoch
+        self._wedged_alerted_at: dict[str, float] = {}
+        # 已按选项 A 完成死锁收口的承载集合（避免每分钟重复刷写本体/重复入队）
+        self._wedged_reconciled: set[str] = set()
 
     @classmethod
     def get_instance(cls) -> AgentHarnessLifecycleCoordinator:
@@ -158,12 +291,55 @@ class AgentHarnessLifecycleCoordinator:
         grace_secs = float(getattr(cfg, "observed_cooling_grace_secs", 120))
 
         active_names = {h.name for h in discovered}
+        active_sids = {h.session_id for h in discovered}
         # 同步修剪已自然消亡的会话追踪记录，防止内存泄漏
-        stale_keys = [k for k in self._observed_tracker if k not in active_names]
-        for k in stale_keys:
+        for k in [k for k in self._observed_tracker if k not in active_names]:
             self._observed_tracker.pop(k, None)
+        for k in [k for k in self._pane_hash_tracker if k not in active_names]:
+            self._pane_hash_tracker.pop(k, None)
+        self._wedged_reconciled.intersection_update(active_names)
+        for sid in [s for s in self._wedged_alerted_at if s not in active_sids]:
+            self._wedged_alerted_at.pop(sid, None)
 
         for harness in discovered:
+            _, unchanged_scans, first_hash_ts = self._update_pane_hash_tracker(harness, now)
+
+            completion_done = False
+            idle_verdict: HarnessIdleVerdict | None = None
+            if harness.attached_clients == 0 and harness.name.startswith(_PREFIX):
+                try:
+                    adapter = get_kernel_session_adapter(harness.kernel)
+                    completion_done = bool(adapter.probe_turn_completion(harness.session_id).done)
+                except Exception:  # noqa: BLE001
+                    completion_done = False
+                with contextlib.suppress(Exception):
+                    adapter = get_kernel_session_adapter(harness.kernel)
+                    idle_verdict = adapter.probe_harness_idle(harness.session_id, harness.pane_text)
+
+                # 类型 1：已交付僵尸 running 自动收敛为 completed（优先于空闲回收）
+                if completion_done:
+                    zombie_res = self._try_settle_completed_zombie(
+                        harness,
+                        now=now,
+                        idle_verdict=idle_verdict,
+                    )
+                    if zombie_res is not None:
+                        results.append(zombie_res)
+
+                # 类型 3（选项 A）：四重守卫成立的真死锁保守告警保全现场 + 解锁后续队列
+                wedged_res = self._evaluate_and_handle_wedged_backstop(
+                    harness,
+                    now=now,
+                    cfg=cfg,
+                    completion_done=completion_done,
+                    idle_verdict=idle_verdict,
+                    unchanged_scans=unchanged_scans,
+                    first_hash_ts=first_hash_ts,
+                )
+                if wedged_res is not None:
+                    results.append(wedged_res)
+                    continue
+
             # 1. 执行六大刚性安全守卫过滤
             guard = self.evaluate_guards(harness)
             if guard.is_protected:
@@ -194,6 +370,9 @@ class AgentHarnessLifecycleCoordinator:
                 results.append(reclaimed)
                 if reclaimed.get("ok"):
                     self._observed_tracker.pop(harness.name, None)
+                    self._pane_hash_tracker.pop(harness.name, None)
+                    self._wedged_reconciled.discard(harness.name)
+                    self._wedged_alerted_at.pop(harness.session_id, None)
                     logger.info(
                         "Reclaimed idle harness %s (sid=%s, idle=%.1fs >= %.1fs, via=%s)",
                         harness.name,
@@ -325,6 +504,13 @@ class AgentHarnessLifecycleCoordinator:
                 is_protected=True,
                 guard_name="Guard 5 (CoreAgent Runner Busy)",
                 reason="Resident coreagent_runner reports busy or queued turns",
+            )
+
+        if self._has_active_child_processes(harness):
+            return GuardVerdict(
+                is_protected=True,
+                guard_name="Guard 5 (OS Child Processes)",
+                reason="Active OS descendant processes detected under harness pane",
             )
 
         # 调内核适配器探针
@@ -497,6 +683,331 @@ class AgentHarnessLifecycleCoordinator:
 
     # ── 内部辅助判据方法 ──────────────────────────────────────────────
 
+    def _has_active_child_processes(self, harness: TmuxHarnessMeta) -> bool:
+        """基于真实 OS 进程树判断承载窗格下是否存在活跃的非僵尸子进程。"""
+        if harness.pane_pid is None or harness.pane_pid <= 0:
+            return False
+        return bool(_detect_active_child_pids(harness.pane_pid, pane_command=harness.pane_command))
+
+    def _update_pane_hash_tracker(
+        self, harness: TmuxHarnessMeta, now: float
+    ) -> tuple[str, int, float]:
+        """更新窗格渲染文本 SHA-256 连续无变化次数与首次观测到该哈希的时刻。"""
+        digest = hashlib.sha256((harness.pane_text or "").encode("utf-8", errors="replace")).hexdigest()
+        prev = self._pane_hash_tracker.get(harness.name)
+        if prev is not None and prev[0] == digest:
+            entry = (digest, prev[1] + 1, prev[2])
+        else:
+            entry = (digest, 1, now)
+            self._wedged_reconciled.discard(harness.name)
+        self._pane_hash_tracker[harness.name] = entry
+        return entry
+
+    def _has_alive_dispatch_watcher(self, session_id: str) -> bool:
+        """检查该会话作为 target 或 caller 是否仍有存活进程中的异步派发 watcher。"""
+        if not session_id:
+            return False
+        _terminal_statuses = ("completed", "failed", "cancelled", "superseded")
+        try:
+            from frago.session.async_dispatch import _is_watcher_alive, list_dispatch_jobs
+
+            for jobs in (
+                list_dispatch_jobs(target_session_id=session_id),
+                list_dispatch_jobs(caller_session_id=session_id),
+            ):
+                for j in jobs:
+                    if j.status in _terminal_statuses:
+                        continue
+                    if (
+                        j.status in ("pending", "running", "delivering")
+                        or getattr(j, "delivery_state", None) in ("queued", "delivering")
+                    ) and _is_watcher_alive(j):
+                        return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("检查派发 watcher 存活失败 session_id=%s: %s", session_id, exc)
+        return False
+
+    def _compute_latest_activity_anchor(self, harness: TmuxHarnessMeta) -> float:
+        """采集热池、coreagent、转录修改与承载创建等可用最近活跃时间戳最大值。"""
+        session_id = harness.session_id
+        candidates: list[float] = [harness.created_epoch_secs]
+        pooled = self._find_pooled_session(session_id)
+        if pooled is not None:
+            last_active = getattr(pooled, "last_active_at", None)
+            if last_active is not None:
+                with contextlib.suppress(Exception):
+                    candidates.append(float(last_active.timestamp()))
+        runner_ts = self._get_coreagent_runner_touched_at(session_id)
+        if runner_ts is not None:
+            candidates.append(float(runner_ts))
+        transcript_ts = self._get_transcript_mtime(session_id, harness.kernel)
+        if transcript_ts is not None:
+            candidates.append(float(transcript_ts))
+        return max(candidates)
+
+    def _try_settle_completed_zombie(
+        self,
+        harness: TmuxHarnessMeta,
+        *,
+        now: float,
+        idle_verdict: HarnessIdleVerdict | None,
+    ) -> dict[str, Any] | None:
+        """类型 1：已交付僵尸 ``running`` 自动收敛为 ``completed``（含派发单打捞）。"""
+        sid = harness.session_id
+        if not sid:
+            return None
+        pooled = self._find_pooled_session(sid)
+        if pooled is not None and getattr(pooled, "status", None) == "busy":
+            return None
+        if self._is_coreagent_runner_busy(sid):
+            return None
+        if self._has_active_child_processes(harness):
+            return None
+        if idle_verdict is not None and (idle_verdict.is_busy or idle_verdict.has_running_subshells):
+            return None
+
+        changed = False
+        # 1) 优先打捞已完成但卡滞的异步派发单
+        with contextlib.suppress(Exception):
+            from frago.file_guard import locked_file
+            from frago.server.services import callback_inbox_dispatcher
+            from frago.session.async_dispatch import (
+                _is_watcher_alive,
+                _try_salvage_completed_orphan_target,
+                dispatch_store_dir,
+                list_dispatch_jobs,
+                load_dispatch_job,
+            )
+
+            for job in list_dispatch_jobs(target_session_id=sid):
+                if job.status not in ("pending", "running"):
+                    continue
+                if _is_watcher_alive(job):
+                    continue
+                job_path = dispatch_store_dir() / f"{job.job_id}.json"
+                with locked_file(job_path, timeout_s=1.0):
+                    disk_job = load_dispatch_job(job_path)
+                    if disk_job is None or disk_job.status not in ("pending", "running"):
+                        continue
+                    if _try_salvage_completed_orphan_target(disk_job, now_ts=now):
+                        changed = True
+                        if disk_job.caller_session_id:
+                            with contextlib.suppress(Exception):
+                                callback_inbox_dispatcher.try_deliver_callback_inbox(
+                                    disk_job.caller_session_id
+                                )
+
+        # 2) 若本体仍停留在 running/queued，则收敛至 completed
+        with contextlib.suppress(Exception):
+            from frago.session.service import get_default_session_service
+
+            svc = get_default_session_service()
+            rec = svc.get_session(sid)
+            if rec is not None and (getattr(rec, "lifecycle_state", "") or "").lower() in (
+                "running",
+                "queued",
+            ):
+                svc.reconcile_session_lifecycle(
+                    sid,
+                    agent_kernel_id=harness.kernel,
+                    is_alive=False,
+                    observed_terminal_state="completed",
+                    now_ts=now,
+                    persist=True,
+                )
+                changed = True
+
+        if changed:
+            return {
+                "harness": harness.name,
+                "session_id": sid,
+                "status": "completed_zombie_reconciled",
+            }
+        return None
+
+    def _evaluate_and_handle_wedged_backstop(
+        self,
+        harness: TmuxHarnessMeta,
+        *,
+        now: float,
+        cfg: Any,
+        completion_done: bool,
+        idle_verdict: HarnessIdleVerdict | None,
+        unchanged_scans: int,
+        first_hash_ts: float,
+    ) -> dict[str, Any] | None:
+        """类型 3（选项 A）：四重守卫成立时，保全 tmux 现场 + 写本体 error + 去重告警 + 解锁队列不重放。"""
+        if harness.attached_clients > 0 or not harness.name.startswith(_PREFIX):
+            return None
+        if completion_done or harness.pane_command.lower() in _SHELL_NAMES:
+            return None
+
+        wedged_grace_secs = float(getattr(cfg, "wedged_grace_secs", 1800))
+        min_unchanged_scans = int(getattr(cfg, "wedged_min_unchanged_scans", 3))
+        last_active_ts = self._compute_latest_activity_anchor(harness)
+        silent_age = max(0.0, now - last_active_ts)
+        hash_stable_age = max(0.0, now - first_hash_ts)
+        if (
+            silent_age < wedged_grace_secs
+            or unchanged_scans < min_unchanged_scans
+            or hash_stable_age < wedged_grace_secs
+        ):
+            return None
+
+        # 类型 2（100% 豁免）：存在任何活跃 OS 子进程、子 shell 或存活派发 watcher
+        if self._has_active_child_processes(harness):
+            return None
+        if idle_verdict is not None and idle_verdict.has_running_subshells:
+            return None
+        if self._has_alive_dispatch_watcher(harness.session_id):
+            return None
+
+        sid = harness.session_id
+        from frago.server.services import session_watchdog
+
+        repeat_after_s = float(getattr(session_watchdog, "REPEAT_AFTER_S", 3600.0))
+        already_reconciled = harness.name in self._wedged_reconciled
+        due_for_alert = (now - self._wedged_alerted_at.get(sid, 0.0)) >= repeat_after_s
+        if already_reconciled and not due_for_alert:
+            return {
+                "harness": harness.name,
+                "session_id": sid,
+                "status": "wedged_preserved_already_reconciled",
+            }
+
+        preserved_tmux_name = harness.name
+        if not already_reconciled:
+            # 1) 严禁 kill-session / reclaim_harness：
+            #    先将卡死 tmux 会话重命名为取证名（frago-wedged-<sid>-<ts>）完整保全现场供人工排查，
+            #    并从热池槽位摘除旧句柄，使下游 acquire() 沿 --resume 拉起全新的继承会话。
+            pooled = self._find_pooled_session(sid)
+            if pooled is not None and getattr(pooled, "status", None) in ("busy", "timed_out"):
+                with contextlib.suppress(Exception):
+                    pooled.status = "idle"
+            preserved_tmux_name = self._preserve_wedged_tmux_scene(harness, now=now)
+            self._detach_pooled_session(sid)
+
+            # 2) 通过本体受控写路径落盘 error，复用 workbench 既有会话错误提示通道
+            diag = (
+                f"检测到会话卡死（静默 {int(silent_age)}s、窗格连续 {unchanged_scans} 轮无变化"
+                f"且无活跃子进程）；已保全 tmux 现场 {preserved_tmux_name}（原 {harness.name}）并解锁后续队列（不重放卡死指令）"
+            )
+            with contextlib.suppress(Exception):
+                from frago.session.service import get_default_session_service
+
+                get_default_session_service().reconcile_session_lifecycle(
+                    sid,
+                    agent_kernel_id=harness.kernel,
+                    is_alive=False,
+                    observed_error=diag,
+                    now_ts=now,
+                    persist=True,
+                )
+
+            # 3) 清理死锁遗留的注入锁，绝不把卡死指令放回队列重放
+            with contextlib.suppress(Exception):
+                from frago.server.services import workbench_queue
+
+                workbench_queue.clear_wedged_inject_state(sid)
+
+            # 4) 将已无存活 watcher 的卡滞异步派发单按周期回收契约收口为 failed
+            reaped_callers: set[str] = set()
+            with contextlib.suppress(Exception):
+                from frago.file_guard import locked_file
+                from frago.session.async_dispatch import (
+                    CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
+                    CALLBACK_ORPHAN_RUNNING_GRACE_S,
+                    _is_watcher_alive,
+                    _parse_utc_ts,
+                    dispatch_store_dir,
+                    list_dispatch_jobs,
+                    load_dispatch_job,
+                    reap_orphan_dispatch_job,
+                )
+
+                for job in list_dispatch_jobs(target_session_id=sid):
+                    if job.status not in ("pending", "running"):
+                        continue
+                    if _is_watcher_alive(job):
+                        continue
+                    job_path = dispatch_store_dir() / f"{job.job_id}.json"
+                    with locked_file(job_path, timeout_s=1.0):
+                        disk_job = load_dispatch_job(job_path)
+                        if disk_job is None:
+                            continue
+                        cur_status = (disk_job.status or "").strip().lower()
+                        cur_ds = (getattr(disk_job, "delivery_state", "queued") or "queued").strip().lower()
+                        cur_wd = getattr(disk_job, "wait_disposition", None)
+                        if cur_status not in ("pending", "running"):
+                            continue
+                        if cur_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS:
+                            continue
+                        updated_ts = (
+                            _parse_utc_ts(disk_job.updated_at)
+                            or _parse_utc_ts(disk_job.created_at)
+                            or now
+                        )
+                        created_ts = _parse_utc_ts(disk_job.created_at) or updated_ts
+                        elapsed_update = max(0.0, now - updated_ts)
+                        elapsed_create = max(0.0, now - created_ts)
+                        if (
+                            elapsed_update >= CALLBACK_ORPHAN_RUNNING_GRACE_S
+                            and elapsed_create >= CALLBACK_ORPHAN_RUNNING_GRACE_S
+                        ):
+                            reap_orphan_dispatch_job(
+                                disk_job.job_id,
+                                reap_reason="orphan_watcher_dead",
+                                reap_trigger="periodic_reconcile",
+                                prior_job_status=cur_status,
+                                prior_delivery_state=cur_ds,
+                                prior_wait_disposition=cur_wd,
+                                watcher_alive=False,
+                                target_session_alive=False,
+                                elapsed_since_update_s=elapsed_update,
+                                elapsed_since_create_s=elapsed_create,
+                                grace_s=CALLBACK_ORPHAN_RUNNING_GRACE_S,
+                            )
+                            caller_sid = (disk_job.caller_session_id or "").strip()
+                            if caller_sid:
+                                reaped_callers.add(caller_sid)
+
+            # 5) 触发后续排队消息与待投 CallbackInbox 投递
+            with contextlib.suppress(Exception):
+                from frago.server.services import workbench_queue
+
+                if workbench_queue.list_queue(sid):
+                    workbench_queue.try_auto_inject(sid)
+
+            with contextlib.suppress(Exception):
+                from frago.server.services import callback_inbox_dispatcher
+
+                callback_inbox_dispatcher.try_deliver_callback_inbox(sid)
+                for caller_sid in reaped_callers:
+                    if caller_sid != sid:
+                        callback_inbox_dispatcher.try_deliver_callback_inbox(caller_sid)
+
+            if preserved_tmux_name == harness.name:
+                self._wedged_reconciled.add(harness.name)
+            else:
+                self._pane_hash_tracker.pop(harness.name, None)
+
+        if due_for_alert:
+            with contextlib.suppress(Exception):
+                session_watchdog._notify(
+                    f"会话卡死告警（已保全现场）\n"
+                    f"会话：{sid}\n"
+                    f"Tmux：{preserved_tmux_name}\n"
+                    f"静默：{int(silent_age)}s（连续 {unchanged_scans} 轮无输出且无活跃子进程）"
+                )
+            self._wedged_alerted_at[sid] = now
+
+        return {
+            "harness": harness.name,
+            "forensic_tmux": preserved_tmux_name,
+            "session_id": sid,
+            "status": "wedged_backstop_option_a",
+        }
+
     def _is_coreagent_runner_busy(self, session_id: str) -> bool:
         """检查常驻 coreagent_runner 是否正忙或仍有排队待跑轮次。"""
         if not session_id or not session_id.startswith("core_"):
@@ -533,6 +1044,47 @@ class AgentHarnessLifecycleCoordinator:
         except (ImportError, AttributeError) as exc:
             logger.debug("查找常驻会话失败 session_id=%s: %s", session_id, exc)
             return None
+
+    def _detach_pooled_session(self, session_id: str) -> bool:
+        """从 UI 常驻池摘除会话句柄及别名，不 kill tmux 进程。"""
+        try:
+            from frago.server.services.ui_session_runner import get_runner
+
+            runner = get_runner()
+            detach_fn = getattr(runner, "detach", None)
+            if callable(detach_fn):
+                return bool(detach_fn(session_id))
+            pool = getattr(runner, "_pool", None)
+            pool_detach = getattr(pool, "detach", None)
+            if callable(pool_detach):
+                return pool_detach(session_id) is not None
+        except (ImportError, AttributeError) as exc:
+            logger.debug("摘除常驻会话句柄失败 session_id=%s: %s", session_id, exc)
+        return False
+
+    def _preserve_wedged_tmux_scene(self, harness: TmuxHarnessMeta, *, now: float) -> str:
+        """将卡死 tmux 会话重命名为取证名 ``frago-wedged-<sid>-<ts>``，绝不 ``kill-session``。"""
+        if harness.is_borrowed or not harness.name.startswith(_PREFIX):
+            return harness.name
+        exists, _ = _run_tmux_checked("has-session", "-t", harness.name)
+        if not exists:
+            return harness.name
+        base = f"frago-wedged-{harness.session_id}-{int(now)}"
+        candidates = [base, *(f"{base}-{idx}" for idx in range(1, 10))]
+        for candidate in candidates:
+            occupied, _ = _run_tmux_checked("has-session", "-t", candidate)
+            if occupied:
+                continue
+            renamed, _ = _run_tmux_checked("rename-session", "-t", harness.name, candidate)
+            if renamed:
+                logger.info(
+                    "选项 A 已将卡死 tmux 会话重命名为取证现场：%s -> %s（session_id=%s）",
+                    harness.name,
+                    candidate,
+                    harness.session_id,
+                )
+                return candidate
+        return harness.name
 
     def _is_async_dispatch_active(self, session_id: str) -> bool:
         """检查会话作为 caller 或 target 是否有未决未送达的异步派发任务。"""
