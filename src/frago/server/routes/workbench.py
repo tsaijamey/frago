@@ -885,7 +885,7 @@ async def _finalize_workbench_rows(
             seed_sids.update(prelim_worker_parents)
             seed_sids.update(prelim_running_callers)
             seed_sids.update(prelim_cb_callers)
-            for job in dispatch_jobs:
+            for job in dispatch_jobs or ():
                 if (job.status or "").strip().lower() == "delivering":
                     cid = (job.caller_session_id or "").strip()
                     if cid:

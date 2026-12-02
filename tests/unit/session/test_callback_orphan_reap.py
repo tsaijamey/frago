@@ -1327,14 +1327,14 @@ class TestCallbackWaitDispositionAndOrphanReap:
 
         # 首次扫描刷新快照后，统计第二次 list_dispatch_jobs 的磁盘 JSON 解析次数（应为 0）
         _ = async_dispatch.list_dispatch_jobs(active_only=False)
-        orig_load = async_dispatch.load_dispatch_job
+        orig_load = async_dispatch._read_dispatch_job_file
         disk_load_calls: list[str] = []
 
-        def _spy_load(job_id_or_path: str | Path) -> async_dispatch.AsyncDispatchJob | None:
-            disk_load_calls.append(str(job_id_or_path))
-            return orig_load(job_id_or_path)
+        def _spy_load(path: Path) -> async_dispatch.AsyncDispatchJob | None:
+            disk_load_calls.append(str(path))
+            return orig_load(path)
 
-        monkeypatch.setattr(async_dispatch, "load_dispatch_job", _spy_load)
+        monkeypatch.setattr(async_dispatch, "_read_dispatch_job_file", _spy_load)
 
         # 未变更文件命中纯内存 (mtime_ns, size, ino) 索引：0 次磁盘 JSON 解析
         cached_list = async_dispatch.list_dispatch_jobs(active_only=False)
@@ -1401,15 +1401,22 @@ class TestCallbackWaitDispositionAndOrphanReap:
         p_pend.write_text(json.dumps(raw_pend), encoding="utf-8")
 
         _ = async_dispatch.list_dispatch_jobs(active_only=False)
-        disk_load_calls.clear()
+        orig_load_job = async_dispatch.load_dispatch_job
+        reconcile_load_calls: list[str] = []
+
+        def _spy_load_job(job_id_or_path: str | Path) -> async_dispatch.AsyncDispatchJob | None:
+            reconcile_load_calls.append(str(job_id_or_path))
+            return orig_load_job(job_id_or_path)
+
+        monkeypatch.setattr(async_dispatch, "load_dispatch_job", _spy_load_job)
         cap1_summary = async_dispatch.reconcile_callback_ledger_and_orphans(
             trigger="periodic_reconcile",
             now_ts=t0 + 10,
             max_jobs_per_pass=1,
         )
         assert cap1_summary["reaped_type_a"] == []
-        assert disk_load_calls == [str(p_deliv)]
-        still_pending = orig_load("disp-aaa-older-pending")
+        assert reconcile_load_calls == [str(p_deliv)]
+        still_pending = orig_load_job("disp-aaa-older-pending")
         assert still_pending is not None
         assert still_pending.status == "pending"
 

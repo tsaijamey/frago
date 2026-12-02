@@ -326,13 +326,6 @@ export function resetAgentClientsCache(): void {
   _cachedAgentClients = null;
 }
 
-let _cachedAgentClients: { agents: AgentClient[]; fallbackDefault: string | null } | null = null;
-
-/** 重置模块级客户端缓存（仅供单测隔离使用）。 */
-export function resetAgentClientsCache(): void {
-  _cachedAgentClients = null;
-}
-
 /**
  * 清单只在对话框打开时取一次，并复用进程内内存缓存 + 后台 SWR 静默刷新。
  *
