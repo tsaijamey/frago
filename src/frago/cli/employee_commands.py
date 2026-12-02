@@ -581,11 +581,13 @@ def _run_agent_turn_for_employee(
     timeout_s: float = 0.0,
     session_id: str | None = None,
     employee_id: str | None = None,
+    model: str | None = None,
 ) -> tuple[str, str, str]:
     """驱动目标员工内核执行单轮同步问答，返回 `(real_session_id, turn_status, answer_text)`。"""
     import uuid
 
     from frago.agent_driver.driver import resolve_canonical_session_id, runs_on_kernel
+    from frago.init.profile_manager import MAIN_ROLE, resolve_harness_effective_model
 
     effective_timeout = float(timeout_s) if timeout_s > 0 else None
     emp_id = (employee_id or os.environ.get("FRAGO_EMPLOYEE_ID") or "").strip()
@@ -621,6 +623,9 @@ def _run_agent_turn_for_employee(
         if env.get("FRAGO_SESSION_ORIGIN", "").strip().lower() == "schedule"
         else "employee-invoke"
     )
+    effective_model = resolve_harness_effective_model(
+        agent_kernel, role=MAIN_ROLE, explicit_model=model
+    )
     res = SessionLauncher().run(
         prompt,
         agent_type=agent_kernel,
@@ -628,6 +633,7 @@ def _run_agent_turn_for_employee(
         native_session_id=native_flag,
         cwd=cwd,
         env=env,
+        model=effective_model,
         timeout_s=effective_timeout,
         persist_turn=True,
         source=persist_source,
@@ -807,6 +813,9 @@ def _dispatch_employee_async_turn(
             prompt_head=query_or_task,
         )
 
+    from frago.init.profile_manager import MAIN_ROLE, resolve_harness_effective_model
+
+    resolved_model = resolve_harness_effective_model(record.agent_kernel, role=MAIN_ROLE)
     job = dispatch_employee_turn_async(
         mode=mode,
         caller_session_id=caller_session_id,
@@ -818,7 +827,7 @@ def _dispatch_employee_async_turn(
         prompt=prompt,
         task_summary=query_or_task,
         resume=None,
-        model=None,
+        model=resolved_model,
     )
     receipt_text = format_dispatched_receipt(job, output_format="text")
     return {

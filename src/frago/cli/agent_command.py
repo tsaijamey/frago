@@ -1423,13 +1423,24 @@ def agent_run(
 
     # 只认启动开关、不认 ANTHROPIC_MODEL 的内核从这里拿模型；认环境变量
     # 的内核忽略它，模型仍从下面的 ANTHROPIC_MODEL 走，两条路不会打架。
-    launch_model = model or (worker_connection.default_model if worker_connection else None)
+    if model:
+        launch_model: str | None = model
+    elif use_profile:
+        launch_model = None
+    elif worker_connection is not None:
+        launch_model = worker_connection.default_model
+    else:
+        from frago.init.profile_manager import WORKER_ROLE, resolve_harness_effective_model
+
+        launch_model = resolve_harness_effective_model(agent_type, role=WORKER_ROLE)
 
     if worker_connection is not None and not quiet:
         where = f"{worker_connection.name} on {agent_type}"
         if launch_model:
             where += f" ({launch_model})"
         click.echo(f"[OK] worker connection: {where}", err=json_out)
+    elif not use_profile and launch_model and not quiet:
+        click.echo(f"[OK] worker connection: official on {agent_type} ({launch_model})", err=json_out)
 
     # CLI 覆盖（最高优先级）。--model 走 ANTHROPIC_MODEL——profile 本就用该变量表达
     # 模型覆盖，同源同义；内核后端（CoreAgent）同时同步 FRAGO_KERNEL_*，支持无 profiles.json 直连。

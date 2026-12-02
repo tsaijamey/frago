@@ -2542,6 +2542,8 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             kwargs["session_id"] = active_target
         if "employee_id" in sig.parameters:
             kwargs["employee_id"] = job.employee_id
+        if "model" in sig.parameters and job.model:
+            kwargs["model"] = job.model
 
         last_exc = None
         exc_detail = ""

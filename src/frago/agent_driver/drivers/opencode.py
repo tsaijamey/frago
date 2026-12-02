@@ -715,13 +715,17 @@ def _base_config() -> dict[str, Any]:
     return {"permission": dict(_PERMISSION_ALLOW)}
 
 
-def _session_env(_ctx: LaunchCtx) -> dict[str, str]:
-    """opencode 起会话的基线环境变量：权限放行（与 profile 无关）。
+def _session_env(ctx: LaunchCtx) -> dict[str, str]:
+    """opencode 起会话的基线环境变量：权限放行 + 原生模型覆盖（若 ctx.model 非空）。
 
     ``profile_env`` 产出同一个变量，由调用方注入后天然覆盖这份基线，故那边 MUST
     自己也带上权限放行，NEVER 依赖合并。
     """
-    return {"OPENCODE_CONFIG_CONTENT": json.dumps(_base_config())}
+    config = _base_config()
+    model = (ctx.model or "").strip()
+    if model and "OPENCODE_CONFIG_CONTENT" not in (ctx.env or {}):
+        config["model"] = model
+    return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
 
 
 def _standalone_flag() -> str:
@@ -962,6 +966,75 @@ def _profile_revert() -> None:
     _write_config(config)
 
 
+def _native_model_apply(model: str | None) -> None:
+    """原生登录态下仅更新 ``~/.config/opencode/opencode.json`` 顶层 ``model`` 键。
+
+    严禁触碰 ``provider`` 等其余键。
+    """
+    config = _read_config()
+    cleaned = (model or "").strip()
+    if cleaned:
+        config["model"] = cleaned
+    else:
+        config.pop("model", None)
+    _write_config(config)
+
+
+def _read_native_model() -> str | None:
+    """只读探测 ``~/.config/opencode/opencode.json`` 顶层原生 ``model`` 值。"""
+    config = _read_config()
+    raw = _user_owned(config.get("model"))
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _list_native_models() -> list[dict[str, str]]:
+    """执行 ``opencode models``（超时 5s），空/失败时降级读取本地 ``opencode.json`` 已定义模型。"""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    executable = find_agent_cli("opencode") or "opencode"
+    try:
+        proc = subprocess.run(
+            [executable, "models"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                candidate = line.strip().split()[0] if line.strip() else ""
+                if "/" in candidate and not candidate.startswith(f"{_FRAGO_PROVIDER}/"):
+                    if candidate not in seen:
+                        seen.add(candidate)
+                        items.append({"id": candidate, "label": candidate})
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("opencode models failed, falling back to local config: %s", exc)
+
+    if items:
+        return items
+
+    config = _read_config()
+    providers = config.get("provider")
+    if isinstance(providers, dict):
+        for prov_name, prov_cfg in providers.items():
+            if prov_name == _FRAGO_PROVIDER or not isinstance(prov_cfg, dict):
+                continue
+            models = prov_cfg.get("models")
+            if isinstance(models, dict):
+                for model_key, model_meta in models.items():
+                    mid = f"{prov_name}/{model_key}"
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    label = mid
+                    if isinstance(model_meta, dict) and isinstance(model_meta.get("name"), str):
+                        label = f"{model_meta['name'].strip()} ({mid})"
+                    items.append({"id": mid, "label": label})
+    return items
+
+
 def _extract(delta: str) -> str:
     lines = [ln for ln in delta.splitlines() if not _CHROME_LINE.match(ln)]
     return "\n".join(ln.strip() for ln in lines).strip()
@@ -991,6 +1064,9 @@ register_driver(
         # 激活 → 写进 ~/.config/opencode/opencode.json，人自己起的 opencode 也跟着走。
         profile_apply=_profile_apply,
         profile_revert=_profile_revert,
+        native_model_apply=_native_model_apply,
+        list_native_models=_list_native_models,
+        read_native_model=_read_native_model,
         profile_mode="file_and_env",
         exception_handlers=[
             ExceptionHandler(

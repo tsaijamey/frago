@@ -39,6 +39,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -358,3 +359,104 @@ def revert_targets(targets: Sequence[str]) -> None:
             first_error = first_error or e
     if first_error is not None:
         raise first_error
+
+
+_NATIVE_MODELS_TTL_S: float = 60.0
+_NATIVE_MODELS_CACHE: dict[str, tuple[float, list[dict[str, str]]]] = {}
+
+
+def clear_native_models_cache(agent_type: str | None = None) -> None:
+    """Clear in-process native models cache (all or one harness)."""
+    if agent_type is None:
+        _NATIVE_MODELS_CACHE.clear()
+    else:
+        _NATIVE_MODELS_CACHE.pop(agent_type, None)
+
+
+def apply_native_model(agent_type: str, model: str | None) -> None:
+    """Write or clear the top-level native ``model`` key in ``agent_type``'s CLI config.
+
+    Never writes third-party provider / API Key / BASE_URL. No-op for native kernels
+    (e.g. ``coreagent``) or drivers without ``native_model_apply``.
+    """
+    if is_native_kernel(agent_type):
+        return
+    try:
+        driver = _driver(agent_type)
+    except KeyError:
+        return
+    if driver.native_model_apply is None:
+        return
+    driver.native_model_apply(model)
+
+
+def read_native_model(agent_type: str) -> str | None:
+    """Read-only probe of ``agent_type``'s persistent CLI config top-level ``model``."""
+    if is_native_kernel(agent_type):
+        return None
+    try:
+        driver = _driver(agent_type)
+    except KeyError:
+        return None
+    if driver.read_native_model is None:
+        return None
+    try:
+        raw = driver.read_native_model()
+        return raw.strip() if isinstance(raw, str) and raw.strip() else None
+    except Exception:  # noqa: BLE001 — read-only probe must not break settings load
+        return None
+
+
+def list_native_models_with_source(
+    agent_type: str,
+    *,
+    force_refresh: bool = False,
+) -> tuple[list[dict[str, str]], str]:
+    """Return ``(models, source)`` where ``source`` is ``'live' | 'cache' | 'fallback'``.
+
+    Caches live results per ``agent_type`` for 60s so switching tabs in Settings
+    does not repeatedly spawn CLI subprocesses.
+    """
+    if is_native_kernel(agent_type):
+        return [], "fallback"
+    try:
+        driver = _driver(agent_type)
+    except KeyError:
+        return [], "fallback"
+
+    now = time.monotonic()
+    if not force_refresh:
+        cached = _NATIVE_MODELS_CACHE.get(agent_type)
+        if cached is not None and (now - cached[0]) < _NATIVE_MODELS_TTL_S:
+            return [dict(item) for item in cached[1]], "cache"
+
+    if driver.list_native_models is not None:
+        try:
+            items = driver.list_native_models()
+            if items:
+                normalized = [
+                    {
+                        "id": str(it.get("id", "")).strip(),
+                        "label": str(it.get("label") or it.get("id") or "").strip(),
+                    }
+                    for it in items
+                    if isinstance(it, dict) and str(it.get("id", "")).strip()
+                ]
+                if normalized:
+                    _NATIVE_MODELS_CACHE[agent_type] = (now, normalized)
+                    return [dict(item) for item in normalized], "live"
+        except Exception:  # noqa: BLE001 — degrade gracefully to known_models
+            pass
+
+    fallback = [{"id": m, "label": m} for m in driver.known_models]
+    return fallback, "fallback"
+
+
+def list_native_models(
+    agent_type: str,
+    *,
+    force_refresh: bool = False,
+) -> list[dict[str, str]]:
+    """Return available native models for ``agent_type`` (with 60s TTL cache)."""
+    items, _ = list_native_models_with_source(agent_type, force_refresh=force_refresh)
+    return items

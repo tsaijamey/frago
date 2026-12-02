@@ -1370,6 +1370,10 @@ class HarnessBindingResponse(BaseModel):
     installed: bool
     main_profile_id: str = "official"
     worker_profile_id: str = "follow"
+    supports_native_login: bool = False
+    main_native_model: str | None = None
+    worker_native_model: str | None = None
+    detected_native_model: str | None = None
     # The window the kernel will actually read for this harness's daily sessions,
     # resolved the same way the kernel resolves its connection — bound, else the
     # fallback the row's label names. None means that connection declares no
@@ -1377,6 +1381,19 @@ class HarnessBindingResponse(BaseModel):
     # and compacts at a line a real session may never reach. That is the fact the
     # person needs on this page, and it was not visible anywhere before.
     context_window: int | None = None
+
+
+class HarnessNativeModelOption(BaseModel):
+    """Single model candidate available under a harness's native login."""
+    id: str
+    label: str
+
+
+class HarnessModelsResponse(BaseModel):
+    """Available native-login models for one harness CLI."""
+    agent_type: str
+    models: list[HarnessNativeModelOption] = []
+    source: Literal["live", "cache", "fallback"] = "fallback"
 
 
 class ConnectionsResponse(BaseModel):
@@ -1399,6 +1416,8 @@ class BindHarnessRequest(BaseModel):
     """Point one harness CLI's ``main`` or ``worker`` slot at a connection."""
     role: Literal["main", "worker"]
     profile_id: str
+    native_model: str | None = None
+    update_native_model: bool = False
 
 
 def _vendor_cores() -> list[VendorCoreResponse]:
@@ -1437,7 +1456,10 @@ async def get_connections() -> ConnectionsResponse:
     ``profile_manager.official_connection`` for why it is built each time.
     """
     from frago.init.profile_manager import (
+        MAIN_ROLE,
+        WORKER_ROLE,
         get_harness_main_binding,
+        get_harness_native_model,
         get_harness_worker_binding,
         get_role_bindings,
         list_connections,
@@ -1448,8 +1470,10 @@ async def get_connections() -> ConnectionsResponse:
         HARNESS_CONFIG_PATHS,
         HARNESS_PROTOCOLS,
         HARNESS_TARGETS,
+        read_native_model,
         target_status,
     )
+    from frago.ontology.projectors import supports_native_login
 
     store = load_profiles()
     connections = [
@@ -1484,6 +1508,7 @@ async def get_connections() -> ConnectionsResponse:
         except Exception:
             installed = False
         main_binding = get_harness_main_binding(store, agent_type)
+        native_supported = supports_native_login(agent_type)
         harnesses.append(
             HarnessBindingResponse(
                 agent_type=agent_type,
@@ -1494,6 +1519,20 @@ async def get_connections() -> ConnectionsResponse:
                 installed=installed,
                 main_profile_id=main_binding,
                 worker_profile_id=get_harness_worker_binding(store, agent_type),
+                supports_native_login=native_supported,
+                main_native_model=(
+                    get_harness_native_model(store, agent_type, MAIN_ROLE)
+                    if native_supported
+                    else None
+                ),
+                worker_native_model=(
+                    get_harness_native_model(store, agent_type, WORKER_ROLE)
+                    if native_supported
+                    else None
+                ),
+                detected_native_model=(
+                    read_native_model(agent_type) if native_supported else None
+                ),
                 # Read straight off the connection the row already names, so the
                 # page cannot say one thing while the kernel reads another.
                 context_window=(
@@ -1510,6 +1549,37 @@ async def get_connections() -> ConnectionsResponse:
     )
 
 
+@router.get(
+    "/settings/connections/harnesses/{agent_type}/models",
+    response_model=HarnessModelsResponse,
+)
+async def get_harness_models_endpoint(
+    agent_type: str, refresh: bool = False
+) -> HarnessModelsResponse:
+    """List available native-login models for a harness CLI (offloaded via to_thread)."""
+    import asyncio
+
+    from frago.init.profile_targets import HARNESS_TARGETS, list_native_models_with_source
+
+    if agent_type not in HARNESS_TARGETS:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown harness '{agent_type}' (expected one of: {', '.join(HARNESS_TARGETS)})",
+        )
+    items, source = await asyncio.to_thread(
+        list_native_models_with_source, agent_type, force_refresh=refresh
+    )
+    return HarnessModelsResponse(
+        agent_type=agent_type,
+        models=[
+            HarnessNativeModelOption(id=it["id"], label=it["label"])
+            for it in items
+            if it.get("id")
+        ],
+        source=source if source in ("live", "cache", "fallback") else "fallback",
+    )
+
+
 @router.put("/settings/connections/harnesses/{agent_type}", response_model=ApiResponse)
 async def bind_harness_endpoint(
     agent_type: str, request: BindHarnessRequest
@@ -1518,7 +1588,15 @@ async def bind_harness_endpoint(
     from frago.init.profile_manager import MAIN_ROLE, bind_harness
 
     try:
-        bound = bind_harness(agent_type, request.role, request.profile_id)
+        if request.update_native_model:
+            bound = bind_harness(
+                agent_type,
+                request.role,
+                request.profile_id,
+                native_model=request.native_model,
+            )
+        else:
+            bound = bind_harness(agent_type, request.role, request.profile_id)
     except ValueError as e:
         if "not found" in str(e).lower():
             raise HTTPException(status_code=404, detail=str(e)) from e
@@ -1531,6 +1609,8 @@ async def bind_harness_endpoint(
         await state_manager.refresh_config(broadcast=True)
 
     target_label = bound.name if bound is not None else request.profile_id
+    if request.update_native_model and request.native_model:
+        target_label = f"{target_label} ({request.native_model.strip()})"
     return ApiResponse(
         status="ok",
         message=f"{agent_type}.{request.role} → {target_label}",

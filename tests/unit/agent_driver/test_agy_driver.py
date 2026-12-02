@@ -537,7 +537,7 @@ def test_driver_is_registered():
     driver = load_driver("agy")
     assert driver.display_name == "Antigravity CLI"
     assert driver.accepts_session_id is False
-    assert "Gemini 4 Argon (High)" in driver.known_models
+    assert "gemini-4-neon-medium" in driver.known_models
 
 
 # ── 上下文窗口三档（256K / 512K / 900K）与 Argon 白名单 ────────────
