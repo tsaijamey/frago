@@ -42,7 +42,7 @@ from frago.agent_driver.driver import (
     PaneMatcher,
     register_driver,
 )
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.compat import find_agent_cli
 from frago.session import opencode_store
 
@@ -69,8 +69,24 @@ _READY = PaneMatcher(
 # ``Build · <model> <provider>`` 状态栏没有耗时，不会误命中（而 ``220ms`` 这类以
 # ``ms`` 结尾的也不会——``[\d.]+s`` 要求 s 紧跟数字，``220m`` 不满足）。
 _DONE = PaneMatcher(name="opencode-done", pattern=r"Build\b.*·\s*[\d.]+s\b")
-# 忙碌：页脚的中断提示 ``esc interrupt``（伴随进度块）。当前 driver 契约没有忙碌
-# 槽位——完成判定走会话库探针，不需要靠"忙碌消失"反推——故只记录不接线。
+# 忙碌：页脚的中断提示 ``esc interrupt``（伴随进度块）或兼容 ``esc to interrupt/cancel`` 与实时转轮。
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_BUSY_CONTROL_RE = re.compile(r"(?i:\besc\s+(?:to\s+)?(?:interrupt|cancel)\b)")
+_BUSY_SPINNER_RE = re.compile(r"(?m)^\s*[✻✽✶✢✳✺✷✸✹✦·*∗•◦⠋⠙⠹⠸⠼⠴⠦⠧][^\n]*…")
+
+
+def is_terminal_busy(pane: str) -> bool:
+    """opencode 专属终端忙碌探针契约：仅检查底部控制区（末 8 行非空），识别 ``esc interrupt`` 与实时转轮。"""
+    if not pane:
+        return False
+    plain = _ANSI_ESCAPE_RE.sub("", pane)
+    lines = [ln for ln in plain.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    tail = "\n".join(lines[-8:])
+    return bool(_BUSY_CONTROL_RE.search(tail) or _BUSY_SPINNER_RE.search(tail))
+
+
 # 启动期 Update 模态。
 _UPDATE_MODAL = PaneMatcher(name="opencode-update", pattern=r"(?i)\bUpdate\b.*available")
 
@@ -385,6 +401,24 @@ def _prompt_stuck_in_box(session: TmuxAgentSession, tail: str) -> bool:
 
 
 def _submit(session: TmuxAgentSession, prompt: str) -> None:
+    pane_now = ""
+    capture = getattr(session, "capture_pane", None)
+    if callable(capture):
+        with contextlib.suppress(Exception):
+            pane_now = capture() or ""
+    if is_terminal_busy(pane_now):
+        sid = str(getattr(session, "session_id", None) or "")
+        logger.warning(
+            "opencode pane is busy (esc interrupt / spinner); refusing to type into input box (session=%s)",
+            sid,
+        )
+        raise TmuxSendError(
+            sid,
+            f"opencode 会话终端正在执行前台生成，暂不可输入（session={sid}）",
+            tmux_name=str(getattr(session, "tmux_name", "") or ""),
+            tail=pane_now[-400:],
+        )
+
     # 认领的起算点 MUST 锚在提交动作之前：会话行是提交那一刻才建的，锚晚了会错过它。
     # 与起算点一起记下这份提示词的尾段——它是**唯一的认人依据**（会话行上没有任何
     # 东西能把"这一条就是我"连起来，见 opencode_store.claim_session）。存进
@@ -980,6 +1014,7 @@ register_driver(
         submit=_submit,
         done_signal=_DONE,
         extract=_extract,
+        is_busy=is_terminal_busy,
         needs_input_signal=_NEEDS_INPUT,
         completion_probe=_completion_probe,
         # attached 流式据此读会话库的片段增量（spec 20260725 Phase 2）。

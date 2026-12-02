@@ -55,10 +55,22 @@ def runner(monkeypatch):
 def three_families(monkeypatch, tmp_path):
     """把三家的档案换成可控的替身，家族判定仍走真实的 ``detect_family``。"""
     # codex：只有 CODEX_SID 那一场在 rollout 目录里，家族判定据此把它与 claude 分开。
+    from frago.server.services import workbench_queue
+
+    monkeypatch.setattr(workbench_queue, "queue_dir", lambda sid: tmp_path / "queues" / sid)
     sessions_root = tmp_path / "codex-sessions"
     sessions_root.mkdir()
     rollout = tmp_path / f"rollout-2026-{CODEX_SID}.jsonl"
-    rollout.write_text("{}", encoding="utf-8")
+    rollout.write_text(
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "last_agent_message": "ok"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(codex_store, "sessions_root", lambda: sessions_root)
     monkeypatch.setattr(
         codex_store, "find_rollout", lambda sid: rollout if sid == CODEX_SID else None
@@ -129,6 +141,15 @@ def coreagent_record(monkeypatch, tmp_path):
             "type": "user",
             "cwd": "/repos/core-repo",
             "message": {"role": "user", "content": [{"type": "text", "text": "给事务分类"}]},
+        },
+        {
+            "type": "assistant",
+            "cwd": "/repos/core-repo",
+            "message": {
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "已整理好分类"}],
+            },
         },
     ]
     path.write_text(
@@ -363,27 +384,20 @@ class TestSendRoute:
         assert runner.calls == [], "CoreAgent 的话 NEVER 落到 tmux 会话池上"
 
     def test_那一场正忙时只排队不等_并把排队这个状态如实回给页面(
-        self, client, runner, three_families, coreagent_record, monkeypatch
+        self, client, runner, three_families, coreagent_record, tmp_path, monkeypatch
     ):
         """话要等当前这一步结束才被读到，页面上就得如实说排队中。
 
-        这一趟不等它：等的话这条请求要挂整轮（核心场里见过几十分钟），人这期间看到的
-        是「已发送」，以为话已经被接住了。
+        Gate 4 统一由 SessionOntologyService.enqueue_or_dispatch_next_task 转入
+        workbench_queue 持久化排队，不再直调 coreagent_runner.send_queued 走分叉通道。
         """
-        from frago.server.services import coreagent_runner
+        from frago.server.services import coreagent_runner, workbench_queue
 
-        queued: list[dict] = []
         monkeypatch.setattr(coreagent_runner, "busy", lambda sid: sid == CORE_SID)
-        monkeypatch.setattr(
-            coreagent_runner,
-            "send_queued",
-            lambda sid, prompt, *, cwd, title=None: queued.append(
-                {"sid": sid, "text": prompt, "cwd": cwd}
-            )
-            or "thread",
-        )
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda sid: sid == CORE_SID)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda sid: tmp_path / sid)
 
-        def never(*_a, **_k):  # 不等的那条路不该走到这里
+        def never(*_a, **_k):  # 忙时绝不走阻塞直发
             raise AssertionError("正忙时不该走等整轮那条路")
 
         monkeypatch.setattr(coreagent_runner, "send", never)
@@ -391,9 +405,13 @@ class TestSendRoute:
         res = self._send(client, CORE_SID)
 
         assert res.status_code == 200
-        assert res.json()["status"] == "queued", "页面据此把这句话标成排队中"
-        assert queued and queued[0]["text"] == "接着干"
-        assert queued[0]["cwd"] == "/repos/core-repo", "落点判据不变"
+        body = res.json()
+        assert body["status"] == "queued", "页面据此把这句话标成排队中"
+        assert body["queue_position"] == 1
+        assert body["block_reason"] == "running"
+        assert body["queue_suspended"] is False
+        assert len(body["items"]) == 1
+        assert body["items"][0]["text"] == "接着干"
         assert runner.calls == [], "CoreAgent 的话 NEVER 落到 tmux 会话池上"
 
     def test_闲着的时候照旧等它这一轮跑完(
@@ -410,14 +428,14 @@ class TestSendRoute:
         self, client, runner, three_families, coreagent_record, monkeypatch
     ):
         """排队那一路照样有下限：收不下就得当场说，NEVER 收下再在后台丢掉。"""
-        from frago.server.services import coreagent_runner
+        from frago.server.services import workbench_queue
 
-        monkeypatch.setattr(coreagent_runner, "busy", lambda sid: True)
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: True)
 
         def full(*_a, **_k):
-            raise coreagent_runner.CoreAgentBusy("这一场排了 32 句，收不下了")
+            raise workbench_queue.QueueError("这一场排了 32 条，收不下了")
 
-        monkeypatch.setattr(coreagent_runner, "send_queued", full)
+        monkeypatch.setattr(workbench_queue, "enqueue", full)
 
         res = self._send(client, CORE_SID)
 

@@ -124,7 +124,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "lifecycle_action": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_ADAPTED,
         "awaiting_input_probe": CAPABILITY_FALLBACK,
-        "busy_probe": CAPABILITY_FALLBACK,
+        "busy_probe": CAPABILITY_ADAPTED,
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
     },
@@ -260,6 +260,102 @@ def get_agent_capability_level(agent_kernel: str, facet: str) -> str:
     if kernel_caps is None:
         return CAPABILITY_UNSUPPORTED
     return kernel_caps.get(facet, CAPABILITY_UNSUPPORTED)
+
+
+AGENT_SEND_ACTION_MATRIX: dict[str, dict[str, dict[str, Any]]] = {
+    "claude": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_NATIVE,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_NATIVE,
+            "interrupt_strategy": "soft_escape_then_safe_close",
+            "resume_strategy": "claude_resume_uuid",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": False,
+        },
+    },
+    "codex": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_ADAPTED,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_ADAPTED,
+            "interrupt_strategy": "soft_interrupt_wait_single_writer_lock_release",
+            "resume_strategy": "codex_resume_binding",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": True,
+            "no_binding_policy": "reject_no_binding_to_resume",
+        },
+    },
+    "opencode": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_ADAPTED,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_ADAPTED,
+            "interrupt_strategy": "soft_escape_ctrl_c_then_safe_close",
+            "resume_strategy": "opencode_s_binding",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": True,
+            "no_binding_policy": "reject_no_binding_to_resume",
+        },
+    },
+    "agy": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_ADAPTED,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_ADAPTED,
+            "interrupt_strategy": "soft_escape_ctrl_c_then_safe_close",
+            "resume_strategy": "agy_conversation_binding",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": True,
+            "no_binding_policy": "reject_no_binding_to_resume",
+        },
+    },
+    "coreagent": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_NATIVE,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_NATIVE,
+            "interrupt_strategy": "cancel_active_turn_preserve_queue_suspend",
+            "resume_strategy": "coreagent_same_jsonl_restart",
+            "borrowed_terminal_policy": "in_process_kernel_stop_no_tmux_kill",
+            "requires_binding": False,
+        },
+    },
+}
+
+
+def get_agent_send_action_capability(agent_kernel: str, action: str) -> dict[str, Any]:
+    """Return the send/interrupt-send capability declaration for an agent kernel."""
+    normalized = agent_kernel.strip().lower()
+    if normalized == "claude-code":
+        normalized = "claude"
+    kernel_actions = AGENT_SEND_ACTION_MATRIX.get(normalized)
+    if kernel_actions is None:
+        return {"level": CAPABILITY_UNSUPPORTED, "requires_binding": False}
+    decl = kernel_actions.get(action)
+    if decl is None:
+        return {"level": CAPABILITY_UNSUPPORTED, "requires_binding": False}
+    return dict(decl)
 
 
 @dataclass(frozen=True, kw_only=True)

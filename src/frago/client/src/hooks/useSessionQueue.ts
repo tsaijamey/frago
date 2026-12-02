@@ -65,6 +65,9 @@ export interface SessionQueueResponse {
   stop_turn_id?: string | null;
   blocked_by_card?: boolean;
   can_inject?: boolean;
+  queue_suspended?: boolean;
+  block_reason?: string | null;
+  abort_epoch?: number;
 }
 
 export interface DrainQueueResponse {
@@ -73,6 +76,9 @@ export interface DrainQueueResponse {
   reason: string;
   item: QueuedMessageItem | null;
   items: QueuedMessageItem[];
+  queue_suspended?: boolean;
+  block_reason?: string | null;
+  abort_epoch?: number;
 }
 
 function hasUiDecisionCard(text: string): boolean {
@@ -628,7 +634,14 @@ export async function enqueueSessionMessage(
   documents: { name: string; data: string }[] = [],
   skills: string[] = [],
   employees: string[] = []
-): Promise<{ sid: string; item: QueuedMessageItem; items: QueuedMessageItem[] }> {
+): Promise<{
+  sid: string;
+  item: QueuedMessageItem;
+  items: QueuedMessageItem[];
+  queue_suspended?: boolean;
+  block_reason?: string | null;
+  abort_epoch?: number;
+}> {
   const res = await fetch(
     `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue`,
     {
@@ -653,7 +666,14 @@ export async function enqueueSessionMessage(
     }
     throw new Error(detail);
   }
-  return (await res.json()) as { sid: string; item: QueuedMessageItem; items: QueuedMessageItem[] };
+  return (await res.json()) as {
+    sid: string;
+    item: QueuedMessageItem;
+    items: QueuedMessageItem[];
+    queue_suspended?: boolean;
+    block_reason?: string | null;
+    abort_epoch?: number;
+  };
 }
 
 export async function deleteSessionQueueItem(
@@ -707,32 +727,68 @@ export function useSessionQueue(
   { records, recordsSessionId, running, onInjected }: UseSessionQueueOptions
 ) {
   const [items, setItems] = useState<QueuedMessageItem[]>([]);
+  const [queueSuspended, setQueueSuspended] = useState(false);
+  const [blockReason, setBlockReason] = useState<string | null>(null);
+  const [abortEpoch, setAbortEpoch] = useState(0);
   const activeSessionRef = useRef<string | null>(sessionId);
   activeSessionRef.current = sessionId;
+  const abortEpochRef = useRef(0);
+  abortEpochRef.current = abortEpoch;
   const onInjectedRef = useRef(onInjected);
   onInjectedRef.current = onInjected;
   const drainingRef = useRef(false);
   const lastDrainedTurnRef = useRef<string | null>(null);
 
-  const reload = useCallback(async (sid: string | null = activeSessionRef.current) => {
-    if (!sid) {
-      setItems([]);
-      return;
-    }
-    try {
-      const data = await fetchSessionQueue(sid);
-      if (activeSessionRef.current === sid) {
-        setItems(data.items ?? []);
+  const applyServerQueueMeta = useCallback(
+    (data: {
+      queue_suspended?: boolean;
+      block_reason?: string | null;
+      abort_epoch?: number;
+    }) => {
+      if (typeof data.queue_suspended === 'boolean') {
+        setQueueSuspended(data.queue_suspended);
       }
-    } catch {
-      if (activeSessionRef.current === sid) {
+      if (data.block_reason !== undefined) {
+        setBlockReason(data.block_reason ?? null);
+      }
+      if (typeof data.abort_epoch === 'number') {
+        setAbortEpoch(data.abort_epoch);
+      }
+    },
+    []
+  );
+
+  const reload = useCallback(
+    async (sid: string | null = activeSessionRef.current) => {
+      if (!sid) {
         setItems([]);
+        setQueueSuspended(false);
+        setBlockReason(null);
+        setAbortEpoch(0);
+        return;
       }
-    }
-  }, []);
+      try {
+        const data = await fetchSessionQueue(sid);
+        if (activeSessionRef.current === sid) {
+          setItems(data.items ?? []);
+          applyServerQueueMeta(data);
+        }
+      } catch {
+        if (activeSessionRef.current === sid) {
+          setItems([]);
+          setQueueSuspended(false);
+          setBlockReason(null);
+        }
+      }
+    },
+    [applyServerQueueMeta]
+  );
 
   useEffect(() => {
     setItems([]);
+    setQueueSuspended(false);
+    setBlockReason(null);
+    setAbortEpoch(0);
     drainingRef.current = false;
     lastDrainedTurnRef.current = null;
     if (!sessionId) return;
@@ -746,11 +802,20 @@ export function useSessionQueue(
     const client = getWebSocketClient();
 
     const onQueueUpdate = (msg: WebSocketMessage) => {
-      const data = msg.data as { session_id?: string; items?: QueuedMessageItem[] } | undefined;
+      const data = msg.data as
+        | {
+            session_id?: string;
+            items?: QueuedMessageItem[];
+            queue_suspended?: boolean;
+            block_reason?: string | null;
+            abort_epoch?: number;
+          }
+        | undefined;
       if (!data || data.session_id !== sid) return;
       if (Array.isArray(data.items)) {
         setItems(data.items);
       }
+      applyServerQueueMeta(data);
     };
 
     const onTurnDone = (msg: WebSocketMessage) => {
@@ -765,7 +830,7 @@ export function useSessionQueue(
       unsubQueue();
       unsubTurn();
     };
-  }, [sessionId, reload]);
+  }, [sessionId, reload, applyServerQueueMeta]);
 
   const recordsMatchSession = Boolean(sessionId && recordsSessionId === sessionId);
   const blockedByCard = useMemo(
@@ -796,10 +861,11 @@ export function useSessionQueue(
       );
       if (activeSessionRef.current === sessionId) {
         setItems(res.items ?? []);
+        applyServerQueueMeta(res);
       }
       return res.item;
     },
-    [sessionId]
+    [sessionId, applyServerQueueMeta]
   );
 
   const remove = useCallback(
@@ -844,23 +910,29 @@ export function useSessionQueue(
     [sessionId, items, reload]
   );
 
-  // 当且仅当会话已 stop、检测到 stop 轮次出现，且 [end, end-5] 轮无交互卡时，触发自动注入最早一条消息
+  // 当且仅当会话已收尾、检测到可注入轮次、非挂起态、且末尾 5 轮无交互卡时，触发自动注入最早一条消息
   useEffect(() => {
     if (!sessionId || !recordsMatchSession) return;
     if (items.length === 0) return;
     if (running) return;
     if (!stopTurnId) return;
     if (blockedByCard) return;
+    if (queueSuspended || blockReason === 'queue_suspended') return;
 
-    const turnKey = `${sessionId}:${stopTurnId}`;
+    const expectedEpoch = abortEpoch;
+    const turnKey = `${sessionId}:${stopTurnId}:${expectedEpoch}`;
     if (drainingRef.current || lastDrainedTurnRef.current === turnKey) return;
 
     drainingRef.current = true;
     const timer = setTimeout(async () => {
       try {
+        if (activeSessionRef.current !== sessionId || abortEpochRef.current !== expectedEpoch) {
+          return;
+        }
         const res = await drainSessionQueue(sessionId);
         if (activeSessionRef.current !== sessionId) return;
         setItems(res.items ?? []);
+        applyServerQueueMeta(res);
         if (res.injected && res.item) {
           lastDrainedTurnRef.current = turnKey;
           onInjectedRef.current?.(res.item);
@@ -876,12 +948,26 @@ export function useSessionQueue(
       clearTimeout(timer);
       drainingRef.current = false;
     };
-  }, [sessionId, recordsMatchSession, items.length, running, stopTurnId, blockedByCard]);
+  }, [
+    sessionId,
+    recordsMatchSession,
+    items.length,
+    running,
+    stopTurnId,
+    blockedByCard,
+    queueSuspended,
+    blockReason,
+    abortEpoch,
+    applyServerQueueMeta,
+  ]);
 
   return {
     items,
     blockedByCard,
     stopTurnId,
+    queueSuspended,
+    blockReason,
+    abortEpoch,
     enqueue,
     remove,
     move,

@@ -228,6 +228,7 @@ describe('Composer 焦点保留与 Next Task 队列纯净性', () => {
       <Composer
         sessionId={SID}
         family="claude-code"
+        running
         onSent={NOOP}
         queueItems={[
           {

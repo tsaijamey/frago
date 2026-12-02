@@ -378,10 +378,6 @@ def _launch(ctx: LaunchCtx) -> str:
     # 认领的起算点锚在启动之前：rollout 文件是 TUI 起来那一刻建的，锚晚了会错过它。
     _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
 
-    if ctx.native_session_id:
-        if codex_store.session_exists(ctx.session_id):
-            return f"codex {_BASE_FLAGS} resume {ctx.session_id}"
-        return f"codex {_BASE_FLAGS}"
     flags = f"{_BASE_FLAGS}{_provider_flags(ctx)}"
     if ctx.native_session_id:
         if codex_store.session_exists(ctx.session_id):

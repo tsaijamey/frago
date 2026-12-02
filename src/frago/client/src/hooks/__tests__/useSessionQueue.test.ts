@@ -425,4 +425,53 @@ describe('useSessionQueue 自动注入联动', () => {
     expect(onInjected.mock.calls[0][0].id).toBe('q-1');
     expect(result.current.items.map((it) => it.id)).toEqual(['q-2']);
   });
+
+  it('queue_suspended=true 时即使会话停下也严格阻断自动 drain，防止旧排队抢跑', async () => {
+    const queueItems = [
+      { id: 'q-1', text: '被挂起的排队任务', skills: [], attachments: 0, created_at: 1000 },
+    ];
+    let drainCalls = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/queue') && (!init || !init.method || init.method === 'GET')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sid: SID,
+            items: queueItems,
+            queue_suspended: true,
+            block_reason: 'queue_suspended',
+            abort_epoch: 3,
+          }),
+        } as unknown as Response;
+      }
+      if (url.endsWith('/queue/drain') && init?.method === 'POST') {
+        drainCalls += 1;
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onInjected = vi.fn();
+    const records = normalTurn(1, 10);
+    const { result } = renderHook(() =>
+      useSessionQueue(SID, {
+        records,
+        recordsSessionId: SID,
+        running: false,
+        onInjected,
+      })
+    );
+
+    await waitFor(() => expect(result.current.items).toHaveLength(1));
+    expect(result.current.queueSuspended).toBe(true);
+    expect(result.current.blockReason).toBe('queue_suspended');
+    expect(result.current.abortEpoch).toBe(3);
+
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(drainCalls).toBe(0);
+    expect(onInjected).not.toHaveBeenCalled();
+  });
 });

@@ -1581,6 +1581,19 @@ export default function SessionWorkbenchPage() {
                     <span aria-hidden className="wb-meta-sep">·</span>
                   </>
                 ) : null}
+                <span
+                  data-testid="head-dual-state"
+                  data-state={sessionRunning ? 'busy' : 'idle'}
+                  className={`cbox-state-chip ${sessionRunning ? 'is-busy' : 'is-idle'}`}
+                >
+                  <span aria-hidden className="csc-dot" />
+                  <span>
+                    {sessionRunning
+                      ? t('workbench.composer.dualState.headBusy')
+                      : t('workbench.composer.dualState.headIdle')}
+                  </span>
+                </span>
+                <span aria-hidden className="wb-meta-sep">·</span>
                 {headStatus ? (
                   // 状态字放得下就全写，放不下自己截断——它原先是不收缩的，长了就把右边
                   // 目录整段挤没；目录截断还看得出是哪一层，状态截断靠 title 补全。
@@ -1893,6 +1906,13 @@ export default function SessionWorkbenchPage() {
           onBringBack={canBringBack ? bringBack : undefined}
           queueItems={sessionQueue.items}
           queueBlockedByCard={sessionQueue.blockedByCard}
+          queueSuspended={sessionQueue.queueSuspended}
+          queueBlockReason={sessionQueue.blockReason}
+          onInterruptSent={() => {
+            void sessionQueue.reload();
+            void reload();
+            void sessions.reload();
+          }}
           onEnqueue={sessionQueue.enqueue}
           onRemoveQueueItem={sessionQueue.remove}
           onMoveQueueItem={sessionQueue.move}

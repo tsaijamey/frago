@@ -111,6 +111,16 @@ export interface PromptComposerBoxProps {
   attachButtonLabel?: string;
   /** 底部操作栏右侧（提交按钮左侧）的附加操作插槽。 */
   rightActionsSlot?: ReactNode;
+  /** 状态徽标插槽（位于输入盒顶部、独立于 hasTopSlot，不影响 compact 胶囊折叠判定）。 */
+  statusChipSlot?: ReactNode;
+  /** 快捷键提示插槽（位于输入盒底部，不影响 compact 胶囊折叠判定）。 */
+  kbdHintSlot?: ReactNode;
+  /** 单按 Enter（非 Shift/组合键且非 IME 组字中）直接触发提交；Shift+Enter 换行。 */
+  submitOnEnter?: boolean;
+  /** 主提交按钮的英文/辅助副标（如 "Next Task"），在按钮内部随主标签展示。 */
+  submitSubLabel?: string;
+  /** 在 compact 胶囊态下也显示文字主按钮（用于双态「排队下一任务」/「发送」及 Next Task 副标）。 */
+  showSubmitTextInPill?: boolean;
   submitLabel: string;
   submittingLabel?: string;
   submitAriaLabel?: string;
@@ -168,6 +178,11 @@ export default function PromptComposerBox({
   attachmentSlot,
   attachButtonLabel,
   rightActionsSlot,
+  statusChipSlot,
+  kbdHintSlot,
+  submitOnEnter = false,
+  submitSubLabel,
+  showSubmitTextInPill = false,
   submitLabel,
   submittingLabel,
   submitAriaLabel,
@@ -405,6 +420,19 @@ export default function PromptComposerBox({
         onCancel();
         return;
       }
+      if (
+        submitOnEnter &&
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.nativeEvent.isComposing
+      ) {
+        e.preventDefault();
+        if (canSubmit) void onSubmit();
+        return;
+      }
       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault();
         if (canSubmit) void onSubmit();
@@ -414,6 +442,7 @@ export default function PromptComposerBox({
       canSubmit,
       onSubmit,
       onCancel,
+      submitOnEnter,
       menuOpen,
       menuEntries,
       menuActive,
@@ -493,6 +522,7 @@ export default function PromptComposerBox({
       >
         {topEdgeOverlay}
         {menuOverlay}
+        {statusChipSlot ? <div className="px-3.5 pt-2">{statusChipSlot}</div> : null}
 
         <div
           data-compact={isPill ? 'true' : 'false'}
@@ -590,10 +620,14 @@ export default function PromptComposerBox({
             )}
           </div>
 
+          {!isPill && kbdHintSlot ? (
+            <div className="mt-1.5 min-w-0 px-1.5 [grid-area:spacer]">{kbdHintSlot}</div>
+          ) : null}
+
           <div
             className={
               isPill
-                ? 'flex shrink-0 items-center gap-1 [grid-area:actions]'
+                ? 'flex shrink-0 items-center gap-1.5 [grid-area:actions]'
                 : 'mt-1.5 flex shrink-0 items-center gap-2 justify-self-end [grid-area:actions]'
             }
           >
@@ -607,7 +641,7 @@ export default function PromptComposerBox({
               disabled={!canSubmit}
               onClick={() => void onSubmit()}
               className={
-                isPill
+                isPill && !showSubmitTextInPill
                   ? `flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed ${
                       submitting
                         ? 'bg-bg-active text-text-secondary'
@@ -615,34 +649,48 @@ export default function PromptComposerBox({
                           ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
                           : 'bg-bg-active text-text-dim'
                     }`
-                  : `flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed ${
-                      submitting
-                        ? 'bg-bg-active text-text-secondary'
-                        : canSubmit
-                          ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
-                          : 'bg-bg-active text-text-dim'
-                    }`
+                  : isPill
+                    ? `flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed ${
+                        submitting
+                          ? 'bg-bg-active text-text-secondary'
+                          : canSubmit
+                            ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
+                            : 'bg-bg-active text-text-dim'
+                      }`
+                    : `flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed ${
+                        submitting
+                          ? 'bg-bg-active text-text-secondary'
+                          : canSubmit
+                            ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
+                            : 'bg-bg-active text-text-dim'
+                      }`
               }
             >
               {submitting ? (
-                <Loader2 size={isPill ? 15 : 13} className="animate-spin" />
-              ) : isPill ? (
+                <Loader2 size={isPill && !showSubmitTextInPill ? 15 : 13} className="animate-spin" />
+              ) : isPill && !showSubmitTextInPill ? (
                 <ArrowUp size={16} strokeWidth={2} />
               ) : (
                 <SendHorizontal size={13} />
               )}
-              {isPill ? (
+              {isPill && !showSubmitTextInPill ? (
                 <span className="sr-only">
                   {submitting ? (submittingLabel ?? submitLabel) : submitLabel}
                 </span>
-              ) : submitting ? (
-                (submittingLabel ?? submitLabel)
               ) : (
-                submitLabel
+                <>
+                  <span>{submitting ? (submittingLabel ?? submitLabel) : submitLabel}</span>
+                  {!submitting && submitSubLabel ? (
+                    <span className="wb-submit-sub btn-sub">{submitSubLabel}</span>
+                  ) : null}
+                </>
               )}
             </button>
           </div>
         </div>
+        {isPill && kbdHintSlot ? (
+          <div className="flex items-center px-3.5 pb-1.5 pt-0.5">{kbdHintSlot}</div>
+        ) : null}
       </div>
     );
   }
