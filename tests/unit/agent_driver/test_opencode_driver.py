@@ -1024,3 +1024,29 @@ def test_opencode_is_terminal_busy_and_retry_backoff() -> None:
     assert [s for s in sleeps if s >= 0.5] == [0.5, 1.0]
 
 
+def test_opencode_is_terminal_busy_and_submit_busy_guard() -> None:
+    """Gate 2: opencode.is_terminal_busy 识别 esc interrupt 且仅看底部控制区，_submit 忙态快速拦截。"""
+    from frago.agent_driver.tmux_session import TmuxSendError
+
+    driver = load_driver("opencode")
+    assert callable(driver.facets.busy_probe.is_busy)
+    assert driver.facets.busy_probe.capability_level == "adapted"
+
+    assert opencode_driver.is_terminal_busy("┃  esc interrupt\n┃  Build · claude-opus") is True
+    assert opencode_driver.is_terminal_busy("Press esc to interrupt") is True
+    assert opencode_driver.is_terminal_busy("⠋ Generating response…") is True
+    assert opencode_driver.is_terminal_busy("┃  Ask anything\n┃  Build · m p") is False
+
+    scrollback_noise = (
+        "Earlier line mentioned esc interrupt.\n"
+        + "\n".join(f"line {i}" for i in range(15))
+        + "\n┃  Ask anything\n┃  Build · m p\n"
+    )
+    assert opencode_driver.is_terminal_busy(scrollback_noise) is False
+
+    busy_pane = "┃  Thinking...\n┃  esc interrupt\n┃  Build · m p"
+    fake = FakeTmux([busy_pane])
+    with pytest.raises(TmuxSendError):
+        driver.submit(_session(fake, "busy-o1"), "next prompt")
+    assert _enters(fake) == 0
+

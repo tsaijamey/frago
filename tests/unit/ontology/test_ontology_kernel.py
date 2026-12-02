@@ -3785,6 +3785,45 @@ class TestAgentKernelOntologyAndProjector:
         assert supports_for_you("opencode") is True
         assert supports_for_you("coreagent") is True
 
+    def test_send_action_matrix_and_schema_contracts(self) -> None:
+        from frago.ontology import (
+            AGENT_SEND_ACTION_MATRIX,
+            CAPABILITY_ADAPTED,
+            CAPABILITY_NATIVE,
+            CAPABILITY_UNSUPPORTED,
+            OntologyIntrospector,
+            get_agent_send_action_capability,
+        )
+
+        introspector = OntologyIntrospector()
+        assert introspector.validate_schema_integrity() == []
+        lifecycle_spec = introspector.get_domain_class("SessionLifecycleState")
+        assert lifecycle_spec is not None
+        assert "cancelled" in lifecycle_spec["allowed_values"]
+        assert "suspended" in lifecycle_spec["queue_suspend_states"]
+        assert "queue_suspended" in lifecycle_spec["block_reason_codes"]
+
+        proc_spec = introspector.get_domain_class("AgentSessionProcess")
+        assert proc_spec is not None
+        for field in ("turn_seq", "abort_epoch", "queue_suspended", "block_reason"):
+            assert field in proc_spec["audit_fields"]
+
+        contracts = introspector.schema["kinetic_action_contracts"]
+        action_ids = {c["action_id"] for c in contracts}
+        assert "enqueue_or_dispatch_next_task" in action_ids
+        assert "interrupt_and_restart_send" in action_ids
+        assert "interrupt_and_send_session" not in action_ids
+
+        assert set(AGENT_SEND_ACTION_MATRIX.keys()) == {"claude", "codex", "opencode", "agy", "coreagent"}
+        assert get_agent_send_action_capability("claude", "interrupt_and_restart_send")["level"] == CAPABILITY_NATIVE
+        assert get_agent_send_action_capability("coreagent", "interrupt_and_restart_send")["level"] == CAPABILITY_NATIVE
+        for kernel in ("codex", "opencode", "agy"):
+            decl = get_agent_send_action_capability(kernel, "interrupt_and_restart_send")
+            assert decl["level"] == CAPABILITY_ADAPTED
+            assert decl["requires_binding"] is True
+            assert decl["no_binding_policy"] == "reject_no_binding_to_resume"
+        assert get_agent_send_action_capability("unknown", "enqueue_or_dispatch_next_task")["level"] == CAPABILITY_UNSUPPORTED
+
     def test_codex_promoted_to_tier1_and_zero_fallback_facets(self) -> None:
         from frago.ontology import (
             AGENT_CAPABILITY_MATRIX,

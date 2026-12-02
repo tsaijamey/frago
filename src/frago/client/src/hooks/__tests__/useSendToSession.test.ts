@@ -103,4 +103,67 @@ describe('递话之后的排队口', () => {
     expect(result.current.error).toBeNull();
     expect(result.current.text).toBe('');
   });
+
+  it('收到 status=queued 时立即停止发送中状态并透出 serverBlockReason', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          sid: SID,
+          status: 'queued',
+          text: '',
+          block_reason: 'running',
+        }),
+      }) as Response)
+    );
+    let resolveOnSent: () => void = () => {};
+    const onSent = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveOnSent = resolve;
+        })
+    );
+    const { result } = renderHook(() => useSendToSession(SID, { onSent }));
+
+    act(() => result.current.setText('后台排队消息'));
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.send();
+    });
+    expect(result.current.sending).toBe(true);
+
+    // fetch 返回 queued 后，即便 onSent 尚未 resolve，sending 也已归位
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.sending).toBe(false);
+    expect(result.current.serverBlockReason).toBe('running');
+
+    await act(async () => {
+      resolveOnSent();
+      await sendPromise;
+    });
+  });
+
+  it('interruptSend 调用 /interrupt-send 并在失败时完整退回草稿与错误', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 409,
+        json: async () => ({ detail: '该终端由外部窗口托管，无法从此界面直接中止' }),
+      }) as Response)
+    );
+    const { result } = renderHook(() => useSendToSession(SID));
+    act(() => result.current.setText('打断并重发'));
+    let ok = true;
+    await act(async () => {
+      ok = await result.current.interruptSend();
+    });
+    expect(ok).toBe(false);
+    expect(result.current.text).toBe('打断并重发');
+    expect(result.current.error).toContain('外部窗口托管');
+  });
 });

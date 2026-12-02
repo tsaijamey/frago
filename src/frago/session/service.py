@@ -50,6 +50,8 @@ from frago.ontology.runtime import (
     SESSION_VALID_KERNELS,
     SESSION_VALID_ORIGINS,
     build_adopt_existing_session_contract,
+    build_enqueue_or_dispatch_next_task_contract,
+    build_interrupt_and_restart_send_contract,
     build_launch_agent_session_contract,
     build_record_session_step_contract,
     build_terminate_agent_session_contract,
@@ -61,6 +63,7 @@ from frago.session.store import (
     LEGACY_RELATION_KINDS,
     SessionOntologyRecord,
     SessionOntologyStore,
+    StaleAbortEpochError,
     StaleTurnSeqError,
     get_default_session_store,
 )
@@ -74,17 +77,32 @@ ZOMBIE_IDLE_TIMEOUT_SECONDS: int = 6 * 60 * 60  # 6 hours
 class StaleTurnEventError(ActionContractError):
     """Raised when a late turn completion/cancellation event carries an outdated turn_seq."""
 
+
+class HarnessReclaimForbiddenError(ActionContractError):
+    """Raised when Guard 2 forbids killing a borrowed terminal harness."""
+
+
+class SessionNotFoundError(ActionContractError):
+    """Raised when the target session does not exist."""
+
+
 _ALLOWED_STEP_TYPES: frozenset[str] = frozenset(
     {"user", "assistant", "tool_call", "tool_result", "system"}
 )
 
-#: 五个动作的同心圆契约在 import 期一次建好（契约内容来自 frago.json 这个唯一真源）。
+#: 动作的同心圆契约在 import 期一次建好（契约内容来自 frago.json 这个唯一真源）。
 _SESSION_ACTION_CONTRACTS = OntologyIntrospector()
 _LAUNCH_AGENT_SESSION_CONTRACT = build_launch_agent_session_contract(_SESSION_ACTION_CONTRACTS)
 _RECORD_SESSION_STEP_CONTRACT = build_record_session_step_contract(_SESSION_ACTION_CONTRACTS)
 _YIELD_AWAITING_INPUT_CONTRACT = build_yield_awaiting_input_contract(_SESSION_ACTION_CONTRACTS)
 _TERMINATE_AGENT_SESSION_CONTRACT = build_terminate_agent_session_contract(_SESSION_ACTION_CONTRACTS)
 _ADOPT_EXISTING_SESSION_CONTRACT = build_adopt_existing_session_contract(_SESSION_ACTION_CONTRACTS)
+_ENQUEUE_OR_DISPATCH_NEXT_TASK_CONTRACT = build_enqueue_or_dispatch_next_task_contract(
+    _SESSION_ACTION_CONTRACTS
+)
+_INTERRUPT_AND_RESTART_SEND_CONTRACT = build_interrupt_and_restart_send_contract(
+    _SESSION_ACTION_CONTRACTS
+)
 
 
 class SessionOntologyService:
@@ -95,13 +113,21 @@ class SessionOntologyService:
         store: SessionOntologyStore | None = None,
         *,
         registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+        runtime_ops: Mapping[str, Any] | None = None,
     ) -> None:
         self._store = store if store is not None else get_default_session_store()
         self._registry = registry
+        self._runtime_ops: dict[str, Any] = dict(runtime_ops) if runtime_ops else {}
 
     @property
     def store(self) -> SessionOntologyStore:
         return self._store
+
+    def _resolve_ops(self, runtime_ops: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        merged = dict(self._runtime_ops)
+        if runtime_ops:
+            merged.update(runtime_ops)
+        return merged
 
     # ──────────────────────────────────────────────────────────────────────────
     # Ring 3 Action 1: launch_agent_session
@@ -391,6 +417,415 @@ class SessionOntologyService:
         )
         self._store.save(new_rec)
         return new_rec
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Ring 3 Action 6: enqueue_or_dispatch_next_task
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @ontological_action(_ENQUEUE_OR_DISPATCH_NEXT_TASK_CONTRACT)
+    def enqueue_or_dispatch_next_task(
+        self,
+        *,
+        session_id: str,
+        message: str = "",
+        source: str = "web",
+        is_session_busy: bool = False,
+        lifecycle_state: str = "running",
+        block_reason: str | None = None,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        skills: Sequence[str] | None = None,
+        employees: Sequence[str] | None = None,
+        caller_role: str | None = None,
+        caller_is_worker: bool = False,
+        agent_kernel_id: str | None = None,
+        origin: str | None = None,
+        is_async_callback: bool = False,
+        runtime_ops: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch immediately when idle and unblocked; otherwise enqueue into Next Task FIFO."""
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            raise ActionContractError("session_id MUST be a non-empty string.")
+        if caller_is_worker or caller_role in {"worker", "SubtaskWorkerRole"}:
+            raise ActionContractError(
+                "Caller bearing SubtaskWorkerRole is strictly prohibited from dispatching cross-session sends."
+            )
+        if is_async_callback:
+            raise ActionContractError(
+                "CallbackDeliveryProcess MUST NOT be enqueued into human Next Task queue."
+            )
+
+        ops = self._resolve_ops(runtime_ops)
+        lock_fn = ops.get("session_lock")
+        lock_cm = lock_fn(clean_sid) if callable(lock_fn) else contextlib.nullcontext()
+
+        with lock_cm:
+            rec = self._store.get(clean_sid)
+            probe_fn = ops.get("probe_dispatch_state")
+            probed: Mapping[str, Any] = {}
+            if callable(probe_fn):
+                raw_probe = probe_fn(clean_sid)
+                if isinstance(raw_probe, Mapping):
+                    probed = raw_probe
+
+            effective_suspended = bool(
+                probed.get("queue_suspended")
+                or (rec is not None and rec.queue_suspended)
+            )
+            effective_block = (
+                probed.get("block_reason")
+                or block_reason
+                or ("queue_suspended" if effective_suspended else None)
+            )
+            effective_busy = bool(
+                probed.get("is_busy")
+                or is_session_busy
+                or effective_suspended
+            )
+            if effective_busy and not effective_block:
+                effective_block = "running"
+
+            resolved_kernel = str(
+                probed.get("kernel")
+                or agent_kernel_id
+                or (rec.agent_kernel if rec is not None else "claude")
+            ).strip().lower()
+            resolved_origin = str(
+                origin
+                or (rec.origin if rec is not None else None)
+                or ("web" if source == "web" else "terminal")
+            ).strip().lower()
+
+            if effective_busy or effective_block:
+                enqueue_fn = ops.get("enqueue")
+                if callable(enqueue_fn):
+                    enq_res = enqueue_fn(
+                        session_id=clean_sid,
+                        message=message,
+                        attachments=list(attachments or ()),
+                        skills=list(skills or ()),
+                        employees=list(employees or ()),
+                        source=source,
+                        block_reason=effective_block,
+                        queue_suspended=effective_suspended,
+                    )
+                    res_dict = dict(enq_res) if isinstance(enq_res, Mapping) else {}
+                else:
+                    res_dict = {
+                        "status": "queued",
+                        "queue_position": int(probed.get("queue_count", 0)) + 1,
+                        "items": [],
+                    }
+                res_dict.setdefault("status", "queued")
+                res_dict["mode"] = "queued"
+                res_dict["session_id"] = clean_sid
+                res_dict.setdefault("block_reason", effective_block)
+                res_dict.setdefault("queue_suspended", effective_suspended)
+                return res_dict
+
+            dispatch_fn = ops.get("dispatch")
+            if callable(dispatch_fn):
+                disp_res = dispatch_fn(
+                    session_id=clean_sid,
+                    message=message,
+                    attachments=list(attachments or ()),
+                    skills=list(skills or ()),
+                    employees=list(employees or ()),
+                    source=source,
+                    agent_kernel_id=resolved_kernel,
+                    origin=resolved_origin,
+                )
+                res_dict = dict(disp_res) if isinstance(disp_res, Mapping) else {"status": "ok"}
+                if res_dict.get("status") == "queued":
+                    res_dict["mode"] = "queued"
+                    res_dict.setdefault("block_reason", res_dict.get("block_reason") or "running")
+                    res_dict.setdefault("queue_suspended", bool(res_dict.get("queue_suspended", False)))
+                else:
+                    res_dict["mode"] = "dispatched"
+                    res_dict.setdefault("block_reason", None)
+                    res_dict.setdefault("queue_suspended", False)
+                res_dict.setdefault("session_id", clean_sid)
+                return res_dict
+
+            if can_write_ontology_store(self):
+                started = self.start_turn(
+                    clean_sid,
+                    agent_kernel_id=resolved_kernel,
+                    origin=resolved_origin,
+                )
+                turn_seq = started.turn_seq
+            else:
+                turn_seq = (rec.turn_seq + 1) if rec is not None else 1
+
+            return {
+                "status": "ok",
+                "mode": "dispatched",
+                "session_id": clean_sid,
+                "turn_seq": turn_seq,
+                "block_reason": None,
+                "queue_suspended": False,
+            }
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Ring 3 Action 7: interrupt_and_restart_send
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @ontological_action(_INTERRUPT_AND_RESTART_SEND_CONTRACT)
+    def interrupt_and_restart_send(
+        self,
+        *,
+        session_id: str,
+        message: str = "",
+        source: str = "web",
+        prior_abort_epoch: int = 0,
+        is_borrowed_harness: bool = False,
+        can_resume_same_session: bool = True,
+        preserved_queue_count: int = 0,
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        skills: Sequence[str] | None = None,
+        employees: Sequence[str] | None = None,
+        caller_role: str | None = None,
+        caller_is_worker: bool = False,
+        agent_kernel_id: str | None = None,
+        origin: str | None = None,
+        reason: str = "interrupt_and_restart_send",
+        runtime_ops: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Interrupt active turn with 4 guards, preserve all N queued tasks, and inject in-place."""
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            raise ActionContractError("session_id MUST be a non-empty string.")
+        if caller_is_worker or caller_role in {"worker", "SubtaskWorkerRole"}:
+            raise ActionContractError(
+                "Caller bearing SubtaskWorkerRole is strictly prohibited from interrupting sessions."
+            )
+
+        ops = self._resolve_ops(runtime_ops)
+        lock_fn = ops.get("session_lock")
+        lock_cm = lock_fn(clean_sid) if callable(lock_fn) else contextlib.nullcontext()
+
+        with lock_cm:
+            rec = self._store.get(clean_sid)
+            probe_fn = ops.get("probe_interrupt_state")
+            probed: Mapping[str, Any] = {}
+            if callable(probe_fn):
+                raw_probe = probe_fn(clean_sid)
+                if isinstance(raw_probe, Mapping):
+                    probed = raw_probe
+
+            effective_queue_count = max(
+                int(preserved_queue_count),
+                int(probed.get("queue_count", preserved_queue_count) or 0),
+            )
+            effective_borrowed = bool(
+                is_borrowed_harness or probed.get("is_borrowed", False)
+            )
+            effective_can_resume = bool(
+                can_resume_same_session and probed.get("can_resume", True)
+            )
+            is_busy = bool(probed.get("is_busy", True))
+            resolved_kernel = str(
+                probed.get("kernel")
+                or agent_kernel_id
+                or (rec.agent_kernel if rec is not None else "claude")
+            ).strip().lower()
+            resolved_origin = str(
+                origin
+                or (rec.origin if rec is not None else None)
+                or ("web" if source == "web" else "terminal")
+            ).strip().lower()
+            current_epoch = max(
+                int(prior_abort_epoch),
+                int(rec.abort_epoch if rec is not None else 0),
+                int(probed.get("current_abort_epoch", 0) or 0),
+            )
+
+            prior_lifecycle_state = rec.lifecycle_state if rec is not None else None
+            prior_block_reason = rec.block_reason if rec is not None else None
+            prior_waiting_reason = rec.waiting_reason if rec is not None else None
+            prior_summary = rec.summary if rec is not None else None
+            resume_q_fn = ops.get("resume_queue")
+
+            # Target is idle: dispatch directly without useless restart
+            if not is_busy:
+                dispatch_fn = ops.get("dispatch_idle") or ops.get("dispatch")
+                if callable(dispatch_fn):
+                    disp_res = dispatch_fn(
+                        session_id=clean_sid,
+                        message=message,
+                        attachments=list(attachments or ()),
+                        skills=list(skills or ()),
+                        employees=list(employees or ()),
+                        source=source,
+                        agent_kernel_id=resolved_kernel,
+                        origin=resolved_origin,
+                    )
+                    res_dict = dict(disp_res) if isinstance(disp_res, Mapping) else {"status": "ok"}
+                else:
+                    if can_write_ontology_store(self):
+                        self.start_turn(
+                            clean_sid,
+                            agent_kernel_id=resolved_kernel,
+                            origin=resolved_origin,
+                        )
+                    res_dict = {"status": "ok"}
+                if can_write_ontology_store(self) and rec is not None and rec.queue_suspended:
+                    self._store.commit_interrupt_resumed(
+                        clean_sid,
+                        expected_abort_epoch=rec.abort_epoch,
+                    )
+                if callable(resume_q_fn) and rec is not None and rec.queue_suspended:
+                    with contextlib.suppress(Exception):
+                        resume_q_fn(
+                            clean_sid,
+                            abort_epoch=current_epoch,
+                            block_reason=None,
+                        )
+                res_dict.setdefault("status", "ok")
+                res_dict["mode"] = "dispatched"
+                res_dict["interrupted"] = False
+                res_dict["session_id"] = clean_sid
+                res_dict["abort_epoch"] = current_epoch
+                res_dict["prior_abort_epoch"] = prior_abort_epoch
+                res_dict["preserved_queue_count"] = effective_queue_count
+                res_dict["queue_suspended"] = False
+                res_dict["block_reason"] = None
+                res_dict["used_tmux_kill_session"] = False
+                return res_dict
+
+            # Guard 4: Same-session continuity check before disturbing active turn
+            if not effective_can_resume:
+                raise ActionContractError(
+                    str(probed.get("no_binding_reason") or "")
+                    or "当前会话尚未建立历史记录，无法中断后原地续接；请等待当前轮完成或新建会话。"
+                )
+
+            # Guard 2: Suspend queue & bump abort_epoch BEFORE interrupt
+            if rec is None and can_write_ontology_store(self):
+                rec = self.ensure_managed_session(
+                    clean_sid,
+                    agent_kernel_id=resolved_kernel,
+                    origin=resolved_origin,
+                    initial_state="running",
+                )
+                prior_lifecycle_state = prior_lifecycle_state or rec.lifecycle_state
+
+            if can_write_ontology_store(self):
+                try:
+                    suspended_rec = self._store.begin_interrupt_and_suspend(
+                        clean_sid,
+                        reason=reason,
+                    )
+                except StaleAbortEpochError as exc:
+                    raise ActionContractError(str(exc)) from exc
+                new_epoch = (
+                    suspended_rec.abort_epoch
+                    if suspended_rec is not None
+                    else current_epoch + 1
+                )
+            else:
+                new_epoch = current_epoch + 1
+
+            suspend_q_fn = ops.get("suspend_queue")
+            if callable(suspend_q_fn):
+                suspend_q_fn(
+                    clean_sid,
+                    abort_epoch=new_epoch,
+                    block_reason="queue_suspended",
+                )
+
+            process_disturbed = False
+            try:
+                reinject_fn = ops.get("interrupt_and_reinject")
+                reinject_extra: dict[str, Any] = {}
+                if callable(reinject_fn):
+                    raw_reinject = reinject_fn(
+                        session_id=clean_sid,
+                        message=message,
+                        attachments=list(attachments or ()),
+                        skills=list(skills or ()),
+                        employees=list(employees or ()),
+                        source=source,
+                        abort_epoch=new_epoch,
+                        is_borrowed_harness=effective_borrowed,
+                        preserved_queue_count=effective_queue_count,
+                    )
+                    if not isinstance(raw_reinject, Mapping):
+                        raise ActionContractError("Interrupt reinject hook returned invalid result.")
+                    reinject_extra = dict(raw_reinject)
+                    if effective_borrowed and bool(reinject_extra.get("used_tmux_kill_session")):
+                        process_disturbed = bool(reinject_extra.get("process_disturbed", True))
+                        raise HarnessReclaimForbiddenError(
+                            "Guard 2 violation: borrowed terminal MUST NOT execute tmux kill-session."
+                        )
+                    if reinject_extra.get("landed") is False:
+                        # 仅当明确标注尚未触动旧进程（process_disturbed=False）时才归入 A 类回滚；
+                        # 已停/已重建旧进程但新消息未落地（B 类）必须维持 queue_suspended=True 防抢跑。
+                        process_disturbed = bool(reinject_extra.get("process_disturbed", True))
+                        raise ActionContractError(
+                            str(reinject_extra.get("error") or "Interrupt reinjection failed to land.")
+                        )
+                    process_disturbed = True
+
+                audit_fn = ops.get("write_audit_record")
+                if callable(audit_fn):
+                    audit_fn(
+                        session_id=clean_sid,
+                        source=source,
+                        preserved_queue_count=effective_queue_count,
+                        abort_epoch=new_epoch,
+                        kernel=resolved_kernel,
+                    )
+
+                if can_write_ontology_store(self):
+                    self._store.commit_interrupt_resumed(
+                        clean_sid,
+                        expected_abort_epoch=new_epoch,
+                    )
+                if callable(resume_q_fn):
+                    resume_q_fn(
+                        clean_sid,
+                        abort_epoch=new_epoch,
+                        block_reason=None,
+                    )
+            except Exception as exc:
+                disturbed = process_disturbed or bool(getattr(exc, "process_disturbed", False))
+                if not disturbed:
+                    # A 类失败（尚未触动旧进程即被前置拦截）：安全回滚挂起标记并恢复原 lifecycle_state。
+                    if can_write_ontology_store(self):
+                        with contextlib.suppress(Exception):
+                            self._store.rollback_interrupt_suspend(
+                                clean_sid,
+                                block_reason=prior_block_reason,
+                                restore_lifecycle_state=prior_lifecycle_state or "running",
+                                waiting_reason=prior_waiting_reason,
+                                summary=prior_summary if prior_summary is not None else "",
+                            )
+                    if callable(resume_q_fn):
+                        with contextlib.suppress(Exception):
+                            resume_q_fn(
+                                clean_sid,
+                                abort_epoch=new_epoch,
+                                block_reason=None,
+                            )
+                # B 类失败（已向旧进程发过停止/重建动作但新消息未 landed）：严禁解除 queue_suspended，
+                # 保持 queue_suspended=True、递增后的 abort_epoch 与 block_reason="queue_suspended"。
+                raise
+
+            result: dict[str, Any] = {
+                **reinject_extra,
+                "status": "ok",
+                "mode": "interrupted_and_dispatched",
+                "interrupted": True,
+                "session_id": clean_sid,
+                "abort_epoch": new_epoch,
+                "prior_abort_epoch": prior_abort_epoch,
+                "preserved_queue_count": effective_queue_count,
+                "queue_suspended": False,
+                "block_reason": None,
+                "used_tmux_kill_session": bool(reinject_extra.get("used_tmux_kill_session", False)),
+            }
+            return result
 
     # ──────────────────────────────────────────────────────────────────────────
     # State Machine Transition Guard & Monotonic Turn Seq

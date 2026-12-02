@@ -606,13 +606,26 @@
         "rigidity": "~R",
         "bearer_type": "AgentSessionProcess | AgentHarness",
         "allowed_values": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
+        "queue_suspend_states": ["active", "suspended"],
+        "block_reason_codes": [
+          "running",
+          "pending_decision_card",
+          "session_missing",
+          "session_cancelled",
+          "no_binding_to_resume",
+          "borrowed_terminal_protected",
+          "inject_locked",
+          "queue_suspended",
+          "single_writer_locked"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
           "src/frago/session/models.py#MonitoredSession",
-          "src/frago/session/transcript_completion.py"
+          "src/frago/session/transcript_completion.py",
+          "src/frago/server/services/workbench_queue.py"
         ],
-        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。"
+        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（打断临界期防抢注挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。"
       },
       {
         "class_id": "DesktopInstanceRuntimeState",
@@ -749,14 +762,17 @@
         "rigidity": "+R",
         "temporality": "interval",
         "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
+        "audit_fields": ["turn_seq", "abort_epoch", "queue_suspended", "block_reason"],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
           "src/frago/session/models.py#MonitoredSession",
           "src/frago/session/storage.py",
-          "src/frago/cli/session_commands.py"
+          "src/frago/cli/session_commands.py",
+          "src/frago/server/services/workbench_queue.py",
+          "src/frago/server/services/session_send.py"
         ],
-        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件。"
+        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件；内部维护单调递增 turn_seq / abort_epoch、queue_suspended 队列暂挂状态与结构化 block_reason。"
       },
       {
         "class_id": "HarnessTurnProcess",
@@ -2018,6 +2034,107 @@
         "side_effects": {
           "mutates": ["MachineKernelDefaultRole", "MachineRuntimeConfig"],
           "emits": ["SessionStepEvent"]
+        }
+      }
+    },
+    {
+      "action_id": "enqueue_or_dispatch_next_task",
+      "parameters": [
+        "session_id",
+        "message",
+        "source",
+        "is_session_busy",
+        "lifecycle_state",
+        "block_reason"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "session_id": "str",
+          "message": "str",
+          "source": "str",
+          "is_session_busy": "bool",
+          "lifecycle_state": "str",
+          "block_reason": "str | None"
+        },
+        "return_type": "dict",
+        "error_types": ["ActionContractError", "SessionNotFoundError"]
+      },
+      "contract": {
+        "preconditions": [
+          "session_id MUST be a non-empty string.",
+          "message MUST be a non-empty string (or carry non-empty attachments).",
+          "source MUST be one of {'web', 'cli', 'api'}.",
+          "Target AgentSessionProcess MUST NOT be in protected terminal state 'cancelled' when dispatching a live turn without explicit re-adoption.",
+          "Execution MUST hold the session-level queue lock before deciding dispatch vs enqueue."
+        ],
+        "postconditions": [
+          "If target session is idle and unblocked, dispatches directly to the active or resumed kernel harness (mode='dispatched').",
+          "If target session is busy or blocked from immediate injection, appends the task in FIFO order to workbench-queue.json without interrupting the active turn (mode='queued') and returns structured block_reason."
+        ],
+        "invariants": [
+          "All five kernels (claude, codex, opencode, agy, coreagent) converge on this single contract; coreagent NEVER silently bypasses workbench-queue.json into an isolated in-memory drop queue.",
+          "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox."
+        ],
+        "side_effects": {
+          "mutates": ["AgentSessionProcess"],
+          "emits": ["SessionStepEvent"]
+        }
+      }
+    },
+    {
+      "action_id": "interrupt_and_restart_send",
+      "parameters": [
+        "session_id",
+        "message",
+        "source",
+        "prior_abort_epoch",
+        "is_borrowed_harness",
+        "can_resume_same_session",
+        "preserved_queue_count"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "session_id": "str",
+          "message": "str",
+          "source": "str",
+          "prior_abort_epoch": "int",
+          "is_borrowed_harness": "bool",
+          "can_resume_same_session": "bool",
+          "preserved_queue_count": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SessionNotFoundError",
+          "HarnessReclaimForbiddenError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "Caller MUST NOT bear SubtaskWorkerRole.",
+          "session_id and message MUST be non-empty strings, and source MUST be one of {'web', 'cli'}.",
+          "prior_abort_epoch MUST be >= 0 and preserved_queue_count MUST be >= 0.",
+          "If target session is busy, it MUST have verifiable same-session continuity (can_resume_same_session is True; codex/opencode/agy without binding MUST fail explicitly without creating a fresh historyless session).",
+          "Critical section MUST hold session queue lock and cross-process workbench-inject.lock, suspend queue auto-inject (queue_suspended=True), and atomically increment abort_epoch before issuing interrupt."
+        ],
+        "postconditions": [
+          "All N existing queued tasks in workbench-queue.json are preserved intact in original order (zero silent discard), while the interrupting message is injected first.",
+          "abort_epoch is strictly greater than prior_abort_epoch when an active turn was interrupted, terminal state 'cancelled' and a system audit record are persisted, and queue_suspended is lifted ONLY after the interrupting message is confirmed landed.",
+          "On any failure, draft message and all N queued tasks remain completely intact (atomic fail-safe rollback)."
+        ],
+        "invariants": [
+          "Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+          "Same-session continuity: rebuilt kernel process MUST resume canonical session_id / transcript / binding and NEVER silently fork a new historyless session.",
+          "Epoch fence: stale auto-inject or settle retries carrying prior abort_epoch NEVER jump ahead of the interrupting message."
+        ],
+        "side_effects": {
+          "mutates": ["AgentSessionProcess", "AgentHarness"],
+          "emits": ["SessionStepEvent"],
+          "produces": ["SessionTranscriptArtifact"]
         }
       }
     }

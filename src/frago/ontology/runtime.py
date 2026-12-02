@@ -146,6 +146,18 @@ SESSION_VALID_ORIGINS: tuple[str, ...] = tuple(s.value for s in SessionOriginSta
 SESSION_VALID_DELIVERY_SURFACES: tuple[str, ...] = tuple(s.value for s in DeliverySurfaceState)
 GOVERNANCE_PROFILE_INSTANCES: tuple[str, ...] = tuple(g.value for g in GovernanceProfile)
 
+SESSION_BLOCK_REASONS: tuple[str, ...] = (
+    "running",
+    "pending_decision_card",
+    "session_missing",
+    "session_cancelled",
+    "no_binding_to_resume",
+    "borrowed_terminal_protected",
+    "inject_locked",
+    "queue_suspended",
+    "single_writer_locked",
+)
+
 #: ``AgentSessionProcess`` 在代码里的落点。``frago.json`` 把它登记为 ``Occurrent.Process``
 #: 下的独立领域类，但**类实体只有 ``Process`` 一个**：注册表按 ``class_id`` 建档、按
 #: ``process_kind`` 记住它具体是哪一类（``registry.create("AgentSessionProcess", ...)``
@@ -661,6 +673,138 @@ def build_adopt_existing_session_contract(
     )
 
 
+def _has_send_payload(args: Mapping[str, Any]) -> bool:
+    if bool(str(args.get("message", "")).strip()):
+        return True
+    for key in ("attachments", "skills", "employees"):
+        val = args.get(key)
+        if isinstance(val, (list, tuple)) and len(val) > 0:
+            return True
+    return False
+
+
+def build_enqueue_or_dispatch_next_task_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `enqueue_or_dispatch_next_task` contract enforcing unified Next Task vs idle dispatch."""
+    return _session_action_contract(
+        "enqueue_or_dispatch_next_task",
+        introspector=introspector,
+        preconditions=(
+            ConditionCheck(
+                description="session_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("session_id", "")).strip()),
+            ),
+            ConditionCheck(
+                description="message MUST be a non-empty string (or carry non-empty attachments).",
+                predicate=_has_send_payload,
+            ),
+            ConditionCheck(
+                description="source MUST be one of {'web', 'cli', 'api'}.",
+                predicate=lambda args: str(args.get("source", "")).strip().lower() in {"web", "cli", "api"},
+            ),
+            ConditionCheck(
+                description="Caller MUST NOT bear SubtaskWorkerRole.",
+                predicate=lambda args: not (
+                    args.get("caller_is_worker") is True
+                    or str(args.get("caller_role") or "") in {"worker", "SubtaskWorkerRole"}
+                ),
+            ),
+            ConditionCheck(
+                description="block_reason (when supplied) MUST be a recognized structured block code.",
+                predicate=lambda args: (
+                    args.get("block_reason") is None
+                    or str(args.get("block_reason") or "").strip() in SESSION_BLOCK_REASONS
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox.",
+                predicate=lambda args: not bool(args.get("is_async_callback")),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST report mode in {'dispatched', 'queued'} and expose structured status.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("mode") in {"dispatched", "queued"}
+                    and "block_reason" in ctx["result"]
+                ),
+            ),
+        ),
+    )
+
+
+def build_interrupt_and_restart_send_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `interrupt_and_restart_send` contract enforcing 4-guard interrupt & same-session rebuild."""
+    return _session_action_contract(
+        "interrupt_and_restart_send",
+        introspector=introspector,
+        preconditions=(
+            ConditionCheck(
+                description="Caller MUST NOT bear SubtaskWorkerRole.",
+                predicate=lambda args: not (
+                    args.get("caller_is_worker") is True
+                    or str(args.get("caller_role") or "") in {"worker", "SubtaskWorkerRole"}
+                ),
+            ),
+            ConditionCheck(
+                description="session_id and message MUST be non-empty strings, and source MUST be one of {'web', 'cli'}.",
+                predicate=lambda args: (
+                    bool(str(args.get("session_id", "")).strip())
+                    and _has_send_payload(args)
+                    and str(args.get("source", "")).strip().lower() in {"web", "cli"}
+                ),
+            ),
+            ConditionCheck(
+                description="prior_abort_epoch MUST be >= 0 and preserved_queue_count MUST be >= 0.",
+                predicate=lambda args: (
+                    isinstance(args.get("prior_abort_epoch"), int)
+                    and not isinstance(args.get("prior_abort_epoch"), bool)
+                    and int(args["prior_abort_epoch"]) >= 0
+                    and isinstance(args.get("preserved_queue_count"), int)
+                    and not isinstance(args.get("preserved_queue_count"), bool)
+                    and int(args["preserved_queue_count"]) >= 0
+                ),
+            ),
+            ConditionCheck(
+                description="If target session is busy, it MUST have verifiable same-session continuity (can_resume_same_session is True).",
+                predicate=lambda args: args.get("can_resume_same_session") is True,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+                predicate=lambda args: not (
+                    isinstance(args.get("result"), Mapping)
+                    and bool(args.get("is_borrowed_harness"))
+                    and bool(args["result"].get("used_tmux_kill_session"))
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="All N existing queued tasks are preserved intact, queue_suspended is lifted on landing, and abort_epoch advances on interrupt.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("queue_suspended") is False
+                    and int(ctx["result"].get("preserved_queue_count", -1))
+                    >= int(ctx.get("preserved_queue_count", 0))
+                    and (
+                        not bool(ctx["result"].get("interrupted"))
+                        or int(ctx["result"].get("abort_epoch", 0))
+                        > int(ctx.get("prior_abort_epoch", 0))
+                    )
+                ),
+            ),
+        ),
+    )
+
+
 def build_drive_agent_turn_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
@@ -1145,6 +1289,15 @@ STANDARD_CLI_COMMANDS: dict[str, CliCommandSpec] = {
         target_range="SessionTranscriptArtifact",
         initiates_process_class=None,
         description="过程层只读召回查询，不改变任何独立资源状态。",
+    ),
+    "frago.session.send": CliCommandSpec(
+        command_path="frago.session.send",
+        mutates_state=True,
+        underlying_action_id="enqueue_or_dispatch_next_task",
+        initiator_domain="HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
+        target_range="AgentSessionProcess",
+        initiates_process_class="AgentSessionProcess",
+        description="向指定会话发送指令：空闲直发、忙碌入列 Next Task，显式 --interrupt 时执行打断并同会话重建注入（系统调用契约 enqueue_or_dispatch_next_task / interrupt_and_restart_send）。",
     ),
     "frago.def.find": CliCommandSpec(
         command_path="frago.def.find",

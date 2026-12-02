@@ -3040,6 +3040,8 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     CoreAgent 那一场此刻正在干活——后者要等当前这一步结束才被读到，页面据此把这句话
     标成排队中。
     """
+    if not sid or not sid.strip():
+        raise HTTPException(status_code=404, detail=f"会话编号 {sid!r} 不属于已知的任何一家")
     if (
         not request.text.strip()
         and not request.images
@@ -3054,44 +3056,62 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
         raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
-    prompt, _ = _apply_employees_and_skills(
+    prompt, effective_skills = _apply_employees_and_skills(
         build_prompt_with_attachments(request.text, image_paths, doc_paths),
         request.text,
         request.skills,
         request.employees,
     )
+    attachments_payload = [
+        {"kind": "image", "path": p} for p in image_paths
+    ] + [
+        {"kind": "doc", "path": p} for p in doc_paths
+    ]
+
+    from frago.ontology import ActionContractError
+    from frago.session.service import get_default_session_service
 
     try:
-        if not request.wait:
-            if (
-                "how-frago-agent-runs-an-agent-os" in (request.skills or [])
-                or coreagent_runner._is_desktop_operator_session(sid, "")
-            ):
-                from frago.server.services import stage_orchestrator
+        if not request.wait and (
+            "how-frago-agent-runs-an-agent-os" in (request.skills or [])
+            or coreagent_runner._is_desktop_operator_session(sid, "")
+        ):
+            from frago.server.services import stage_orchestrator
 
-                dispatch_res = await asyncio.to_thread(
-                    stage_orchestrator.dispatch_desktop_voice_command,
-                    request.text,
-                    session_id=sid,
-                    cwd=request.cwd,
-                )
-                _ensure_watching(dispatch_res["session_id"])
-                return {"sid": dispatch_res["session_id"], "status": "queued", "text": ""}
-            # 只排队：判落点仍会读盘，照样进工作线程；投喂本身由它自己开的线程做。
-            await asyncio.to_thread(session_send.send_queued, sid, prompt, cwd_hint=request.cwd)
-            return {"sid": sid, "status": "queued", "text": ""}
-        # CoreAgent 那一场正在干活：这一句会写进它的 stdin，内核在这一轮的下一个回合边界
-        # 接上（见 coreagent_runner._feed_loop 与内核的「中途插话」），不必等整件事做完。
-        # 仍然当场回「排队中」：它确实要等到那个边界才被读到，这一刻还没进模型的历史。
-        # 这一趟不等它，页面据此把这句话标成排队，而不是一路显示「已发送」。
-        #
-        # 忙的时候不等，丢不掉失败信号：同步能出的错只剩「队列满」（send_queued 照样
-        # 当场抛），而「内核不在」「没配连接」那几种——它正跑着，不可能碰得上。
-        if coreagent_runner.busy(sid):
-            await asyncio.to_thread(session_send.send_queued, sid, prompt, cwd_hint=request.cwd)
-            return {"sid": sid, "status": "queued", "text": ""}
-        # tmux + 轮询是阻塞的，丢进工作线程，免得一轮投喂把整个事件循环停住。
-        activation = await asyncio.to_thread(session_send.send, sid, prompt, cwd_hint=request.cwd)
+            dispatch_res = await asyncio.to_thread(
+                stage_orchestrator.dispatch_desktop_voice_command,
+                request.text,
+                session_id=sid,
+                cwd=request.cwd,
+            )
+            _ensure_watching(dispatch_res["session_id"])
+            return {
+                "sid": dispatch_res["session_id"],
+                "status": "queued",
+                "text": "",
+                "block_reason": "running",
+                "queue_suspended": False,
+            }
+
+        onto_svc = get_default_session_service()
+        hooks = session_send.build_session_send_runtime_hooks(
+            prompt_override=prompt,
+            raw_text=request.text,
+            cwd_hint=request.cwd,
+            wait=request.wait,
+        )
+        res = await asyncio.to_thread(
+            onto_svc.enqueue_or_dispatch_next_task,
+            session_id=sid,
+            message=request.text,
+            source="web",
+            is_session_busy=(not request.wait),
+            block_reason=("running" if not request.wait else None),
+            attachments=attachments_payload,
+            skills=effective_skills,
+            employees=request.employees,
+            runtime_ops=hooks,
+        )
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except (
@@ -3101,8 +3121,13 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         session_send.SessionNotResumable,
         # CoreAgent 那一场还在跑：等它答完就能发，跟"发失败"不是一回事。
         coreagent_runner.CoreAgentBusy,
+        workbench_queue.QueueError,
+        ActionContractError,
     ) as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        raise HTTPException(
+            status_code=409,
+            detail=session_send.sanitize_user_facing_error(str(e)),
+        ) from e
     except coreagent_runner.CoreAgentUnavailable as e:
         # 内核不在、或者 CoreAgent 还没配连接：这一轮在会话记录里一行都没留下，
         # 页面上除了这句话没有别的线索，所以理由必须原样带出去。
@@ -3116,10 +3141,113 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
 
+    if res.get("mode") == "queued" or res.get("status") == "queued":
+        return {
+            "sid": sid,
+            "status": "queued",
+            "text": "",
+            "queue_position": res.get("queue_position", 0),
+            "items": res.get("items", []),
+            "block_reason": res.get("block_reason"),
+            "queue_suspended": bool(res.get("queue_suspended", False)),
+        }
     return {
-        "sid": activation.session_id,
-        "status": activation.status,
-        "text": activation.text,
+        "sid": res.get("session_id", sid),
+        "status": res.get("status", "activating"),
+        "text": res.get("text", ""),
+        "items": res.get("items", []),
+        "block_reason": res.get("block_reason"),
+        "queue_suspended": bool(res.get("queue_suspended", False)),
+    }
+
+
+@router.post("/workbench/sessions/{sid}/interrupt-send")
+async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[str, Any]:
+    """显式「打断并发送」：保留并挂起旧队列、安全打断当前轮、同会话原地续接注入并写审计。"""
+    if not sid or not sid.strip():
+        raise HTTPException(status_code=404, detail=f"会话编号 {sid!r} 不属于已知的任何一家")
+    if (
+        not request.text.strip()
+        and not request.images
+        and not request.documents
+        and not request.skills
+        and not request.employees
+    ):
+        raise HTTPException(status_code=400, detail="要发的话和附件不能都是空的")
+
+    try:
+        image_paths = save_uploaded_images(request.images, sid)
+        doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
+    except ImageUploadError as e:
+        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+
+    prompt, effective_skills = _apply_employees_and_skills(
+        build_prompt_with_attachments(request.text, image_paths, doc_paths),
+        request.text,
+        request.skills,
+        request.employees,
+    )
+    attachments_payload = [
+        {"kind": "image", "path": p} for p in image_paths
+    ] + [
+        {"kind": "doc", "path": p} for p in doc_paths
+    ]
+
+    from frago.ontology import ActionContractError
+    from frago.session.service import get_default_session_service
+
+    try:
+        onto_svc = get_default_session_service()
+        hooks = session_send.build_session_send_runtime_hooks(
+            prompt_override=prompt,
+            raw_text=request.text,
+            cwd_hint=request.cwd,
+            wait=True,
+        )
+        res = await asyncio.to_thread(
+            onto_svc.interrupt_and_restart_send,
+            session_id=sid,
+            message=request.text,
+            source="web",
+            attachments=attachments_payload,
+            skills=effective_skills,
+            employees=request.employees,
+            runtime_ops=hooks,
+        )
+        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+    except UnknownSessionFamily as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except (
+        session_send.SessionGone,
+        session_send.SessionNotResumable,
+        session_send.HarnessReclaimForbiddenError,
+        coreagent_runner.CoreAgentBusy,
+        workbench_queue.QueueError,
+        ActionContractError,
+    ) as e:
+        raise HTTPException(
+            status_code=409,
+            detail=session_send.sanitize_user_facing_error(str(e)),
+        ) from e
+    except coreagent_runner.CoreAgentUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except TmuxSendError as e:
+        logger.warning("workbench interrupt-send TmuxSendError (sid=%s): %s", sid, e)
+        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+    except Exception as e:  # noqa: BLE001
+        logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+
+    return {
+        "sid": sid,
+        "status": "ok",
+        "mode": res.get("mode", "interrupted_and_dispatched"),
+        "interrupted": bool(res.get("interrupted", False)),
+        "abort_epoch": int(res.get("abort_epoch", 0) or 0),
+        "preserved_queue_count": int(res.get("preserved_queue_count", 0) or 0),
+        "queue_suspended": bool(res.get("queue_suspended", False)),
+        "block_reason": res.get("block_reason"),
+        "items": items,
     }
 
 
@@ -3191,6 +3319,7 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
             cwd=request.cwd,
         )
         items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except workbench_queue.QueueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -3198,6 +3327,8 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         "sid": sid,
         "item": item,
         "items": items,
+        "queue_suspended": ctrl["queue_suspended"],
+        "block_reason": ctrl["block_reason"],
     }
 
 
@@ -3427,6 +3558,7 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
         result = svc.close_sessions([link.name])[0]
         if result["ok"]:
             _bump_abort_epoch_safe(sid)
+        ctrl = workbench_queue.get_queue_control_state(sid)
         return {
             "sid": sid,
             "alive": True,
@@ -3436,6 +3568,8 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
             "name": link.name,
             "via": result["via"],
             "error": result["error"],
+            "queue_suspended": ctrl["queue_suspended"],
+            "block_reason": ctrl["block_reason"],
         }
 
     # 找会话要跑 tmux、读屏，关闭要跑 ps 与 kill，整趟都是阻塞 IO。

@@ -637,7 +637,7 @@ class OpencodeSessionAdapter:
         tail = "\n".join(lines[-8:]) if lines else ""
         is_busy = False
         if tail and (
-            bool(re.search(r"(?i:\besc\s+to\s+(?:interrupt|cancel)\b)", tail))
+            bool(re.search(r"(?i:\besc\s+(?:to\s+)?(?:interrupt|cancel)\b)", tail))
             or bool(re.search(r"(?m)^\s*[✻✽✶✢✳✺✷✸✹✦·*∗•◦⠋⠙⠹⠸⠼⠴⠦⠧][^\n]*…", tail))
         ):
             is_busy = True

@@ -31,12 +31,15 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import re
+import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from frago.agent_driver.tmux_session import TmuxSendError
 from frago.session import agy_store, codex_store, opencode_store, record_reader
@@ -79,6 +82,10 @@ class SessionGone(LookupError):
     这一档 MUST 单独存在：驱动层遇到"续接目标不存在"会自愈成裸起一个新会话，那正是
     页面上最不该发生的事——人以为在跟原来那场说话，实际开了新的一场。
     """
+
+
+class HarnessReclaimForbiddenError(RuntimeError):
+    """Guard 2：借住终端禁止执行整窗销毁或强制回收，必须拒绝并保留草稿与旧队列。"""
 
 
 @dataclass(frozen=True)
@@ -260,7 +267,14 @@ def _mark_ontology_turn_started(session_id: str, family: RecordFamily, *, origin
             )
 
 
-def send(session_id: str, prompt: str, *, cwd_hint: str | None = None, timeout_s: float = 180.0):
+def send(
+    session_id: str,
+    prompt: str,
+    *,
+    cwd_hint: str | None = None,
+    timeout_s: float = 180.0,
+    origin: str = "web",
+):
     """把一段提示词投进这场会话，返回激活态（阻塞：tmux + 轮询，调用方丢线程里跑）。
 
     新的 claude 会话顺手登记一次 ``register_webui_session``：会话编号是页面自己 mint
@@ -290,9 +304,9 @@ def send(session_id: str, prompt: str, *, cwd_hint: str | None = None, timeout_s
 
         core_kwargs: dict[str, object] = {"cwd": target.cwd or str(Path.home())}
         if _accepts_kw(coreagent_runner.send, "surface"):
-            core_kwargs["surface"] = "webui"
+            core_kwargs["surface"] = "webui" if origin == "web" else origin
         return coreagent_runner.send(session_id, prompt, **core_kwargs)
-    _mark_ontology_turn_started(session_id, target.family)
+    _mark_ontology_turn_started(session_id, target.family, origin=origin)
     return get_runner().send(
         session_id,
         prompt,
@@ -414,12 +428,20 @@ def send_when_idle(
                 return "not_now"
             sleep(poll_s)
     try:
-        outcome = get_runner().submit_when_idle(
+        from frago.server.services.ui_session_runner import _accepts_kw
+
+        runner = get_runner()
+        submit_kwargs: dict[str, Any] = {
+            "landed": landed,
+            "agent_type": target.agent_type,
+            "cwd": target.cwd,
+        }
+        if _accepts_kw(runner.submit_when_idle, "confirm_s"):
+            submit_kwargs["confirm_s"] = confirm_s
+        outcome = runner.submit_when_idle(
             session_id,
             prompt,
-            landed=landed,
-            agent_type=target.agent_type,
-            cwd=target.cwd,
+            **submit_kwargs,
         )
     except TmuxSendError as exc:
         logger.warning(
@@ -432,3 +454,642 @@ def send_when_idle(
     if outcome == "landed":
         _mark_ontology_turn_started(session_id, target.family)
     return outcome
+
+
+# ── Gate 3/4：五内核统一发送、中断并原地续接的 runtime_ops 构建器 ─────────────
+
+
+_USER_ERROR_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"Guard\s*2\s+violation|borrowed\s+terminal\s+MUST\s+NOT", re.IGNORECASE),
+        "当前终端由外部窗口托管，不支持自动强行重启；请等待当前轮结束或在原终端手动停下后再发送。",
+    ),
+    (
+        re.compile(r"Interrupt\s+reinjection\s+failed\s+to\s+land", re.IGNORECASE),
+        "打断并原地重启后未能确认新消息送达会话，原排队任务与草稿已完整保留，请稍后重试。",
+    ),
+    (
+        re.compile(r"same-session\s+continuity|can_resume_same_session", re.IGNORECASE),
+        "当前会话尚未建立可恢复的上下文记录，无法中断后原地续接；请等待当前轮完成或新建会话。",
+    ),
+    (
+        re.compile(r"\bSubtaskWorkerRole\b", re.IGNORECASE),
+        "子任务执行角色无权跨会话发送或中断当前会话。",
+    ),
+    (
+        re.compile(r"\bCallbackDeliveryProcess\b|\bCallbackInbox\b", re.IGNORECASE),
+        "后台异步回执不能混入人工下一任务队列。",
+    ),
+)
+
+_USER_ERROR_WORD_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bGuard\s*2\b", re.IGNORECASE), "安全保护规则"),
+    (re.compile(r"\btmux\s+kill-session\b", re.IGNORECASE), "强制关闭外部终端"),
+    (re.compile(r"\btmux\b", re.IGNORECASE), "终端窗口"),
+    (re.compile(r"\babort_epoch\b", re.IGNORECASE), "中断序号"),
+    (re.compile(r"\bblock_reason\b", re.IGNORECASE), "阻塞原因"),
+    (re.compile(r"\bqueue_suspended\b", re.IGNORECASE), "队列已挂起"),
+    (re.compile(r"\binject_locked\b", re.IGNORECASE), "会话切换锁定"),
+    (re.compile(r"\bsingle_writer_locked\b", re.IGNORECASE), "会话写入锁定"),
+    (re.compile(r"\btranscript\b", re.IGNORECASE), "会话记录"),
+    (re.compile(r"\bjsonl\b", re.IGNORECASE), "记录文件"),
+    (re.compile(r"\bbinding\b", re.IGNORECASE), "会话关联"),
+    (re.compile(r"\bSubtaskWorkerRole\b", re.IGNORECASE), "子任务执行角色"),
+    (re.compile(r"\bworker\b", re.IGNORECASE), "子任务"),
+    (re.compile(r"\bend_turn\b", re.IGNORECASE), "本轮结束"),
+    (re.compile(r"\bclaim\b", re.IGNORECASE), "领取"),
+    (re.compile(r"\bstop\b", re.IGNORECASE), "停下"),
+)
+
+
+def sanitize_user_facing_error(msg: str) -> str:
+    """清理面向用户（WebUI / CLI）的报错文案，消除底层工程黑话且避免子串误伤正常词汇。"""
+    text = str(msg or "").strip()
+    if not text:
+        return "发送失败，请稍后重试。"
+    for pattern, friendly in _USER_ERROR_CANONICAL_PATTERNS:
+        if pattern.search(text):
+            return friendly
+    for pattern, replacement in _USER_ERROR_WORD_REPLACEMENTS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _has_borrowed_tmux_target(pooled: Any) -> bool:
+    """判断热池会话是否绑定了合法非空的宿主机借住终端目标（排除空串或 Mock 占位对象）。"""
+    if pooled is None:
+        return False
+    target = getattr(pooled, "tmux_target", None)
+    return isinstance(target, str) and bool(target.strip())
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _extract_attachment_paths(
+    attachments: Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[str], list[str]]:
+    image_paths: list[str] = []
+    doc_paths: list[str] = []
+    for item in attachments or ():
+        if not isinstance(item, Mapping):
+            continue
+        path_val = str(item.get("path") or "").strip()
+        if not path_val:
+            continue
+        kind = str(item.get("kind") or item.get("type") or "").strip().lower()
+        if kind in {"doc", "file", "document"}:
+            doc_paths.append(path_val)
+        else:
+            image_paths.append(path_val)
+    return image_paths, doc_paths
+
+
+def _can_resume_same_session(session_id: str, family: RecordFamily) -> tuple[bool, str | None]:
+    """Guard 4：校验历史记录/认领映射是否已建立，避免首次无历史时假装续接另起新会话。"""
+    if family == "coreagent":
+        return True, None
+    if family == "codex":
+        if codex_store.session_meta(session_id) is not None or codex_store.get_binding(session_id) is not None:
+            return True, None
+        return (
+            False,
+            "当前会话尚未建立历史记录，无法打断并原地继续；请等待当前轮完成或新建会话。",
+        )
+    if family == "opencode":
+        if opencode_store.session_exists(session_id) or opencode_store.get_binding(session_id) is not None:
+            return True, None
+        return (
+            False,
+            "当前会话尚未建立历史记录，无法打断并原地继续；请等待当前轮完成或新建会话。",
+        )
+    if family == "agy":
+        if agy_store.conversation_exists(session_id) or agy_store.get_binding(session_id) is not None:
+            return True, None
+        return (
+            False,
+            "当前会话尚未建立历史记录，无法打断并原地继续；请等待当前轮完成或新建会话。",
+        )
+    # claude-code
+    if tc.locate_transcript(session_id) is not None or _coreagent_cwd(session_id) is not None:
+        return True, None
+    return (
+        False,
+        "当前会话尚未建立历史记录，无法打断并原地继续；请等待当前轮完成或新建会话。",
+    )
+
+
+def _make_landed_probe(session_id: str, prompt_text: str) -> Callable[[], bool]:
+    """构建落地探测闭包：检查最新会话记录里是否已经落入本次注入的 ``user.say``。"""
+    from frago.session import record_reader as _rr
+
+    baseline_ids: set[str] = set()
+    baseline_count = 0
+    with contextlib.suppress(Exception):
+        existing = _rr.read_records(session_id, tail=True, limit=40)
+        baseline_count = len(existing)
+        baseline_ids = {str(getattr(r, "id", "") or "") for r in existing if getattr(r, "id", None)}
+
+    needle = " ".join(prompt_text.strip().split())[:64]
+
+    def _landed() -> bool:
+        try:
+            recent = _rr.read_records(session_id, tail=True, limit=30)
+        except Exception:  # noqa: BLE001
+            return False
+        if not recent:
+            return False
+        for idx, rec in enumerate(recent):
+            if getattr(rec, "kind", "") != "user.say":
+                continue
+            rid = str(getattr(rec, "id", "") or "")
+            is_new = (rid and rid not in baseline_ids) or (
+                not baseline_ids and len(recent) > baseline_count and idx >= max(0, len(recent) - 3)
+            )
+            if not is_new and baseline_ids:
+                continue
+            payload = getattr(rec, "payload", None)
+            txt = payload.get("text", "") if isinstance(payload, Mapping) else str(payload or "")
+            norm = " ".join(str(txt).split())
+            if not needle or needle in norm or norm in needle:
+                return True
+        return False
+
+    return _landed
+
+
+def _write_interrupt_audit_record(
+    *,
+    session_id: str,
+    source: str,
+    preserved_queue_count: int,
+    abort_epoch: int,
+    kernel: str,
+) -> None:
+    """在会话历史及边车审计文件中写入可读的打断发送记录。"""
+    from frago.server.services import workbench_queue
+    from frago.session import coreagent_store
+
+    who = "命令行" if source == "cli" else "网页工作台"
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if preserved_queue_count > 0:
+        content = (
+            f"已由{who}在 {when} 打断当前任务并原地发送新消息；"
+            f"队列中原有 {preserved_queue_count} 条待发任务已完整保留，当前轮完成后会自动继续。"
+        )
+    else:
+        content = f"已由{who}在 {when} 打断当前任务并原地发送新消息。"
+
+    audit_row = {
+        "type": "system",
+        "subtype": "informational",
+        "level": "warning",
+        "isMeta": True,
+        "content": content,
+        "sessionId": session_id,
+        "timestamp": when,
+        "source": source,
+        "preserved_queue_count": preserved_queue_count,
+        "abort_epoch": abort_epoch,
+        "kernel": kernel,
+    }
+
+    with contextlib.suppress(OSError):
+        qdir = workbench_queue.queue_dir(session_id)
+        qdir.mkdir(parents=True, exist_ok=True)
+        with (qdir / "workbench-audit.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(audit_row, ensure_ascii=False) + "\n")
+
+    native_path: Path | None = None
+    if kernel == "coreagent":
+        native_path = coreagent_store.find_session_file(session_id)
+    elif kernel == "claude-code":
+        native_path = tc.locate_transcript(session_id)
+    if native_path is not None and native_path.is_file():
+        with contextlib.suppress(OSError), native_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(audit_row, ensure_ascii=False) + "\n")
+
+
+def _send_soft_interrupt_keys(
+    tmux_target: str,
+    pooled: Any | None,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Tier 1 软中断：优先通过池对象或 tmux send-keys 发送 Escape / 单次 C-c。"""
+    if pooled is not None and callable(getattr(pooled, "send_keys", None)):
+        with contextlib.suppress(Exception):
+            pooled.send_keys("Escape")
+        sleep_fn(0.35)
+        with contextlib.suppress(Exception):
+            pooled.send_keys("C-c")
+        return
+
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["tmux", "send-keys", "-t", tmux_target, "Escape"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    sleep_fn(0.35)
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["tmux", "send-keys", "-t", tmux_target, "C-c"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+
+
+def _interrupt_and_reinject_impl(
+    *,
+    session_id: str,
+    prompt_text: str,
+    cwd_hint: str | None,
+    source: str,
+    abort_epoch: int,
+    is_borrowed_harness: bool,
+    preserved_queue_count: int,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """执行四守卫下的中断与同会话原地续接注入（Tier 1 软中断 → Tier 2 同会话重建）。"""
+    from frago.server.services import (
+        coreagent_runner,
+        tmux_sessions_service,
+        ui_session_runner,
+        workbench_queue,
+    )
+
+    target = resolve_target(session_id, cwd_hint=cwd_hint)
+    landed = _make_landed_probe(session_id, prompt_text)
+
+    if target.family == "coreagent":
+        who = "命令行用户" if source == "cli" else "页面上的人"
+        coreagent_runner.stop(session_id, by=who)
+        try:
+            wait_deadline = clock_fn() + 3.0
+            while clock_fn() < wait_deadline:
+                if not coreagent_runner.running(session_id) and not coreagent_runner.has_external_live_session(
+                    session_id
+                ):
+                    break
+                sleep_fn(0.1)
+            status = send_when_idle(session_id, prompt_text, landed=landed, confirm_s=15.0)
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                setattr(exc, "process_disturbed", True)
+            raise
+        if status != "landed":
+            return {
+                "landed": False,
+                "process_disturbed": True,
+                "tier": "coreagent_stop_reinject",
+                "used_tmux_kill_session": False,
+                "error": "未能确认新消息送达会话，原排队任务与草稿已完整保留。",
+            }
+        return {
+            "landed": True,
+            "tier": "coreagent_stop_reinject",
+            "used_tmux_kill_session": False,
+            "abort_epoch": abort_epoch,
+            "preserved_queue_count": preserved_queue_count,
+        }
+
+    runner = ui_session_runner.get_runner()
+    pooled = runner._pool.peek(session_id)
+    link = tmux_sessions_service.find_for_session(session_id)
+    tmux_name = (
+        getattr(pooled, "tmux_name", None)
+        or (link.name if link is not None else None)
+    )
+    borrowed = bool(
+        is_borrowed_harness
+        or _has_borrowed_tmux_target(pooled)
+        or (link is not None and not link.name.startswith("frago-agent-"))
+    )
+
+    # Tier 1: Soft interrupt on live tmux harness
+    if tmux_name:
+        _send_soft_interrupt_keys(tmux_name, pooled, sleep_fn=sleep_fn)
+        soft_deadline = clock_fn() + 2.5
+        while clock_fn() < soft_deadline:
+            if not workbench_queue.is_session_busy(session_id):
+                status = send_when_idle(session_id, prompt_text, landed=landed, confirm_s=12.0)
+                if status == "landed":
+                    return {
+                        "landed": True,
+                        "tier": "soft_interrupt",
+                        "used_tmux_kill_session": False,
+                        "abort_epoch": abort_epoch,
+                        "preserved_queue_count": preserved_queue_count,
+                    }
+                break
+            sleep_fn(0.25)
+
+    # Tier 2: Safe exit / rebuild
+    if borrowed:
+        borrowed_quit_sent = False
+        # Guard 2: NEVER execute tmux kill-session on borrowed terminal!
+        if _has_borrowed_tmux_target(pooled):
+            with contextlib.suppress(Exception):
+                runner.evict(session_id)
+        elif tmux_name:
+            from frago.agent_driver.drivers import get_driver
+            from frago.agent_driver.tmux_session import TmuxAgentSession
+
+            borrowed_sess = TmuxAgentSession(
+                session_id=session_id,
+                driver=get_driver(target.agent_type),
+                cwd=target.cwd or ".",
+                tmux_target=tmux_name,
+            )
+            if borrowed_sess.has_live_agent() is True:
+                borrowed_sess._quit_agent_in_target()
+                borrowed_quit_sent = True
+        try:
+            if not workbench_queue.is_session_busy(session_id):
+                status = send_when_idle(session_id, prompt_text, landed=landed, confirm_s=12.0)
+                if status == "landed":
+                    return {
+                        "landed": True,
+                        "tier": "borrowed_graceful_reinject",
+                        "used_tmux_kill_session": False,
+                        "abort_epoch": abort_epoch,
+                        "preserved_queue_count": preserved_queue_count,
+                    }
+            raise HarnessReclaimForbiddenError(
+                "当前终端为宿主机共享终端，不支持自动强行重启；请等待当前轮结束或在原终端手动停止后再发送。"
+            )
+        except Exception as exc:
+            if borrowed_quit_sent:
+                with contextlib.suppress(Exception):
+                    setattr(exc, "process_disturbed", True)
+            raise
+
+    old_pids: tuple[int, ...] = ()
+    if tmux_name:
+        with contextlib.suppress(Exception):
+            old_pids = tuple(tmux_sessions_service._pane_pids().get(tmux_name, ()))
+
+    disturbed = False
+    used_kill = False
+    try:
+        runner.evict(session_id)
+        disturbed = True
+        if tmux_name:
+            close_res = tmux_sessions_service.close_sessions([tmux_name])
+            used_kill = any(bool(r.get("ok")) and r.get("via") == "tmux" for r in close_res)
+
+        # Codex single-writer lock safety: wait until old pane PIDs exit before resume
+        if target.family == "codex" and old_pids:
+            pid_deadline = clock_fn() + 5.0
+            while clock_fn() < pid_deadline:
+                if not any(_pid_is_alive(p) for p in old_pids):
+                    break
+                sleep_fn(0.15)
+
+        status = send_when_idle(session_id, prompt_text, landed=landed, confirm_s=25.0)
+    except Exception as exc:
+        if disturbed:
+            with contextlib.suppress(Exception):
+                setattr(exc, "process_disturbed", True)
+        raise
+
+    if status != "landed":
+        return {
+            "landed": False,
+            "process_disturbed": True,
+            "tier": "same_session_rebuild",
+            "used_tmux_kill_session": used_kill,
+            "error": "打断并原地重启后未能确认新消息送达会话，原排队任务与草稿已完整保留。",
+        }
+    return {
+        "landed": True,
+        "tier": "same_session_rebuild",
+        "used_tmux_kill_session": used_kill,
+        "abort_epoch": abort_epoch,
+        "preserved_queue_count": preserved_queue_count,
+    }
+
+
+def build_session_send_runtime_hooks(
+    *,
+    prompt_override: str | None = None,
+    raw_text: str | None = None,
+    cwd_hint: str | None = None,
+    wait: bool = True,
+) -> dict[str, Any]:
+    """构建给 ``SessionOntologyService`` 的五内核统一运行态回调表（Gate 3/4 单源）。"""
+    from frago.server.services import (
+        tmux_sessions_service,
+        ui_session_runner,
+        workbench_queue,
+    )
+
+    def _probe_dispatch_state(sid: str) -> dict[str, Any]:
+        target = resolve_target(sid, cwd_hint=cwd_hint)
+        if target.is_new:
+            from frago.server.services import coreagent_runner
+
+            busy = bool(coreagent_runner.busy(sid)) if target.family == "coreagent" else False
+            return {
+                "is_busy": busy,
+                "block_reason": "running" if busy else None,
+                "queue_suspended": False,
+                "queue_count": 0,
+                "kernel": target.family,
+                "abort_epoch": 0,
+                "cwd": target.cwd,
+            }
+        q_state = workbench_queue.evaluate_queue_state(sid)
+        busy = workbench_queue.is_session_busy(sid)
+        queue_count = len(workbench_queue.list_raw_queue(sid))
+        queue_suspended = bool(q_state.get("queue_suspended"))
+        cross_injecting = bool(q_state.get("injecting"))
+        if queue_suspended:
+            block_reason: str | None = q_state.get("block_reason") or "queue_suspended"
+        elif cross_injecting:
+            block_reason = "inject_locked"
+        elif busy:
+            block_reason = "running"
+        elif queue_count > 0 and q_state.get("blocked_by_card"):
+            block_reason = "pending_decision_card"
+        else:
+            block_reason = None
+        return {
+            "is_busy": bool(busy),
+            "block_reason": block_reason,
+            "queue_suspended": queue_suspended,
+            "queue_count": queue_count,
+            "kernel": target.family,
+            "abort_epoch": int(q_state.get("abort_epoch") or 0),
+            "cwd": target.cwd,
+        }
+
+    def _enqueue(
+        *,
+        session_id: str,
+        message: str = "",
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        skills: Sequence[str] | None = None,
+        employees: Sequence[str] | None = None,
+        source: str = "web",
+        block_reason: str | None = None,
+        queue_suspended: bool = False,
+    ) -> dict[str, Any]:
+        target = resolve_target(session_id, cwd_hint=cwd_hint)
+        final_prompt = prompt_override if prompt_override is not None else message
+        display_text = raw_text if raw_text is not None else message
+        img_paths, doc_paths = _extract_attachment_paths(attachments)
+        workbench_queue.enqueue(
+            session_id,
+            text=display_text,
+            prompt=final_prompt,
+            skills=list(skills or ()),
+            image_paths=img_paths,
+            doc_paths=doc_paths,
+            cwd=target.cwd or cwd_hint,
+            auto_schedule=not queue_suspended,
+        )
+        items = workbench_queue.list_queue(session_id)
+        return {
+            "status": "queued",
+            "queue_position": len(items),
+            "items": items,
+            "block_reason": block_reason,
+            "queue_suspended": queue_suspended,
+        }
+
+    def _dispatch(
+        *,
+        session_id: str,
+        message: str = "",
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        skills: Sequence[str] | None = None,
+        employees: Sequence[str] | None = None,
+        source: str = "web",
+        agent_kernel_id: str | None = None,
+        origin: str | None = None,
+    ) -> dict[str, Any]:
+        final_prompt = prompt_override if prompt_override is not None else message
+        eff_origin = origin or ("web" if source == "web" else "terminal")
+        activation = send(
+            session_id,
+            final_prompt,
+            cwd_hint=cwd_hint,
+            origin=eff_origin,
+        )
+        items: list[dict[str, Any]] = []
+        with contextlib.suppress(record_reader.UnknownSessionFamily):
+            if workbench_queue.get_queue_control_state(session_id).get("queue_suspended"):
+                workbench_queue.resume_queue(session_id)
+            items = workbench_queue.list_queue(session_id)
+        return {
+            "status": activation.status,
+            "text": activation.text,
+            "session_id": session_id,
+            "items": items,
+        }
+
+    def _probe_interrupt_state(sid: str) -> dict[str, Any]:
+        target = resolve_target(sid, cwd_hint=cwd_hint)
+        if target.is_new:
+            from frago.server.services import coreagent_runner
+
+            busy = bool(coreagent_runner.busy(sid)) if target.family == "coreagent" else False
+            return {
+                "is_busy": busy,
+                "is_borrowed": False,
+                "can_resume": False,
+                "no_binding_reason": "当前会话尚未建立历史记录，无法中断后原地续接；请等待当前轮完成或新建会话。",
+                "queue_count": 0,
+                "kernel": target.family,
+                "current_abort_epoch": 0,
+            }
+        is_busy = workbench_queue.is_session_busy(sid)
+        queue_count = len(workbench_queue.list_raw_queue(sid))
+        ctrl = workbench_queue.get_queue_control_state(sid)
+        runner = ui_session_runner.get_runner()
+        pooled = runner._pool.peek(sid)
+        link = tmux_sessions_service.find_for_session(sid)
+        is_borrowed = bool(
+            _has_borrowed_tmux_target(pooled)
+            or (link is not None and not link.name.startswith("frago-agent-"))
+        )
+        can_resume, no_binding_reason = _can_resume_same_session(sid, target.family)
+        return {
+            "is_busy": bool(is_busy),
+            "is_borrowed": is_borrowed,
+            "can_resume": can_resume,
+            "no_binding_reason": no_binding_reason,
+            "queue_count": queue_count,
+            "kernel": target.family,
+            "current_abort_epoch": int(ctrl.get("abort_epoch") or 0),
+        }
+
+    def _interrupt_and_reinject(
+        *,
+        session_id: str,
+        message: str = "",
+        attachments: Sequence[Mapping[str, Any]] | None = None,
+        skills: Sequence[str] | None = None,
+        employees: Sequence[str] | None = None,
+        source: str = "web",
+        abort_epoch: int = 1,
+        is_borrowed_harness: bool = False,
+        preserved_queue_count: int = 0,
+    ) -> dict[str, Any]:
+        final_prompt = prompt_override if prompt_override is not None else message
+        return _interrupt_and_reinject_impl(
+            session_id=session_id,
+            prompt_text=final_prompt,
+            cwd_hint=cwd_hint,
+            source=source,
+            abort_epoch=abort_epoch,
+            is_borrowed_harness=is_borrowed_harness,
+            preserved_queue_count=preserved_queue_count,
+        )
+
+    def _write_audit_record(
+        *,
+        session_id: str,
+        source: str,
+        preserved_queue_count: int,
+        abort_epoch: int,
+        kernel: str,
+    ) -> None:
+        _write_interrupt_audit_record(
+            session_id=session_id,
+            source=source,
+            preserved_queue_count=preserved_queue_count,
+            abort_epoch=abort_epoch,
+            kernel=kernel,
+        )
+
+    return {
+        "session_lock": workbench_queue.session_inject_lock,
+        "probe_dispatch_state": _probe_dispatch_state,
+        "enqueue": _enqueue,
+        "dispatch": _dispatch,
+        "dispatch_idle": _dispatch,
+        "probe_interrupt_state": _probe_interrupt_state,
+        "suspend_queue": workbench_queue.suspend_queue,
+        "resume_queue": workbench_queue.resume_queue,
+        "interrupt_and_reinject": _interrupt_and_reinject,
+        "write_audit_record": _write_audit_record,
+    }

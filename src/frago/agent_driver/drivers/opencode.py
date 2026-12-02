@@ -77,14 +77,14 @@ _BUSY_SPINNER = re.compile(r"(?m)^\s*[✻✽✶✢✳✺✷✸✹✦·*∗•◦
 
 
 def is_terminal_busy(pane: str) -> bool:
-    """判断 opencode 终端窗格末屏是否正处于忙碌生成态。"""
+    """判断 opencode 终端窗格末屏是否正处于忙碌生成态（仅检查底部控制区末 8 行非空）。"""
     if not pane:
         return False
     plain = _ANSI_ESCAPE_RE.sub("", pane)
     lines = [ln for ln in plain.splitlines() if ln.strip()]
-    tail = "\n".join(lines[-8:]) if lines else ""
-    if not tail:
+    if not lines:
         return False
+    tail = "\n".join(lines[-8:])
     return bool(_BUSY_INTERRUPT.search(tail) or _BUSY_SPINNER.search(tail))
 
 
@@ -410,6 +410,24 @@ def _clear_input(session: TmuxAgentSession) -> bool:
 
 
 def _submit(session: TmuxAgentSession, prompt: str) -> None:
+    pane_now = ""
+    capture = getattr(session, "capture_pane", None)
+    if callable(capture):
+        with contextlib.suppress(Exception):
+            pane_now = capture() or ""
+    if is_terminal_busy(pane_now):
+        sid = str(getattr(session, "session_id", None) or "")
+        logger.warning(
+            "opencode pane is busy (esc interrupt / spinner); refusing to type into input box (session=%s)",
+            sid,
+        )
+        raise TmuxSendError(
+            sid,
+            f"opencode 会话终端正在执行前台生成，暂不可输入（session={sid}）",
+            tmux_name=str(getattr(session, "tmux_name", "") or ""),
+            tail=pane_now[-400:],
+        )
+
     bound_sid = _bound_session_id(session)
     had_baseline = bool(bound_sid and opencode_store.latest_turn(bound_sid) is not None)
     # 认领的起算点 MUST 锚在提交动作之前：会话行是提交那一刻才建的，锚晚了会错过它。
@@ -1104,6 +1122,7 @@ register_driver(
         clear_input=_clear_input,
         done_signal=_DONE,
         extract=_extract,
+        is_busy=is_terminal_busy,
         needs_input_signal=_NEEDS_INPUT,
         is_busy=is_terminal_busy,
         completion_probe=_completion_probe,

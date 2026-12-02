@@ -54,6 +54,10 @@ class StaleTurnSeqError(ValueError):
     """Raised when a late completion/transition event carries an outdated turn_seq."""
 
 
+class StaleAbortEpochError(ValueError):
+    """Raised when an interrupt/resume commit carries a mismatched abort_epoch."""
+
+
 @dataclass
 class SessionOntologyRecord:
     """Persistent domain record for an `AgentSessionProcess` and its state bindings."""
@@ -72,6 +76,8 @@ class SessionOntologyRecord:
     step_count: int = 0
     turn_seq: int = 0
     abort_epoch: int = 0
+    queue_suspended: bool = False
+    block_reason: str | None = None
     employee_id: str | None = None
     prompt_head: str = ""
     summary: str | None = None
@@ -85,6 +91,8 @@ class SessionOntologyRecord:
         self.lifecycle_state = normalize_session_lifecycle_state(self.lifecycle_state)
         self.turn_seq = max(0, int(self.turn_seq or 0))
         self.abort_epoch = max(0, int(self.abort_epoch or 0))
+        self.queue_suspended = bool(self.queue_suspended)
+        self.block_reason = str(self.block_reason).strip() or None if self.block_reason else None
         self.employee_id = str(self.employee_id).strip() or None if self.employee_id else None
         # 先认 worker 身份：worker 就是 worker，出身一律写 worker。
         if self.is_worker or self.origin == "worker":
@@ -191,6 +199,8 @@ class SessionOntologyRecord:
             step_count=int(d.get("step_count", 0)),
             turn_seq=max(0, int(d.get("turn_seq") or 0)),
             abort_epoch=max(0, int(d.get("abort_epoch") or 0)),
+            queue_suspended=bool(d.get("queue_suspended", False)),
+            block_reason=(str(d.get("block_reason")).strip() or None) if d.get("block_reason") else None,
             employee_id=clean_employee,
             prompt_head=str(d.get("prompt_head") or ""),
             summary=d.get("summary"),
@@ -647,6 +657,139 @@ class SessionOntologyStore:
             if not self._write_disk_unlocked(records):
                 raise FileGuardError(
                     f"Failed to persist bump_abort_epoch for session '{clean_id}'"
+                )
+            return rec
+
+    def set_queue_suspended(
+        self,
+        session_id: str,
+        suspended: bool,
+        *,
+        block_reason: str | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically update ``queue_suspended`` and ``block_reason`` on a session record."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            rec.queue_suspended = bool(suspended)
+            rec.block_reason = str(block_reason).strip() or None if block_reason else None
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist set_queue_suspended for session '{clean_id}'"
+                )
+            return rec
+
+    def begin_interrupt_and_suspend(
+        self,
+        session_id: str,
+        *,
+        reason: str = "interrupt_and_restart_send",
+        expected_prior_epoch: int | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically fence queue injection, bump ``abort_epoch``, and mark ``cancelled`` before interrupt."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            if (
+                expected_prior_epoch is not None
+                and int(rec.abort_epoch) != int(expected_prior_epoch)
+            ):
+                raise StaleAbortEpochError(
+                    f"Abort epoch mismatch for '{clean_id}': expected {expected_prior_epoch}, actual {rec.abort_epoch}"
+                )
+            rec.abort_epoch = max(0, int(rec.abort_epoch)) + 1
+            rec.lifecycle_state = "cancelled"
+            rec.queue_suspended = True
+            rec.block_reason = "queue_suspended"
+            rec.waiting_reason = None
+            rec.summary = str(reason or "interrupt_and_restart_send")
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist begin_interrupt_and_suspend for session '{clean_id}'"
+                )
+            return rec
+
+    def commit_interrupt_resumed(
+        self,
+        session_id: str,
+        *,
+        expected_abort_epoch: int | None = None,
+        summary: str | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically transition an interrupted session back to ``running``, lift suspension, and bump ``turn_seq``."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            if (
+                expected_abort_epoch is not None
+                and int(rec.abort_epoch) != int(expected_abort_epoch)
+            ):
+                raise StaleAbortEpochError(
+                    f"Abort epoch mismatch on resume for '{clean_id}': expected {expected_abort_epoch}, actual {rec.abort_epoch}"
+                )
+            rec.turn_seq = max(0, int(rec.turn_seq)) + 1
+            rec.lifecycle_state = "running"
+            rec.queue_suspended = False
+            rec.block_reason = None
+            rec.waiting_reason = None
+            if summary is not None:
+                rec.summary = str(summary)
+            else:
+                rec.summary = ""
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist commit_interrupt_resumed for session '{clean_id}'"
+                )
+            return rec
+
+    def rollback_interrupt_suspend(
+        self,
+        session_id: str,
+        *,
+        block_reason: str | None = None,
+        restore_lifecycle_state: str | None = None,
+        waiting_reason: str | None = None,
+        summary: str | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Lift ``queue_suspended`` after a pre-disturbance failure while preserving monotonic ``abort_epoch``."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            rec.queue_suspended = False
+            rec.block_reason = str(block_reason).strip() or None if block_reason else None
+            if restore_lifecycle_state is not None:
+                rec.lifecycle_state = normalize_session_lifecycle_state(restore_lifecycle_state)
+            if waiting_reason is not None or restore_lifecycle_state is not None:
+                rec.waiting_reason = waiting_reason
+            if summary is not None:
+                rec.summary = str(summary)
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist rollback_interrupt_suspend for session '{clean_id}'"
                 )
             return rec
 
