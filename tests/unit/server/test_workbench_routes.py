@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
 
 import pytest
@@ -292,6 +293,44 @@ class TestSessionList:
 
         monkeypatch.setattr(tsvc, "open_session_names", lambda: set())
         monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+        now_ms = int(time.time() * 1000)
+        card_json = (
+            '{"frago_ui_component":"decision-card","data":'
+            '{"type":"single-choice","question":"选方案 A 还是 B？",'
+            '"options":[{"key":"A","label":"方案 A"},{"key":"B","label":"方案 B"}]}}'
+        )
+
+        def _fake_read_records(session_id: str, **_kwargs):
+            from frago.session.adapters import UnifiedRecord
+
+            if session_id == parent_decision:
+                return [
+                    UnifiedRecord(
+                        id="u1",
+                        session_id=session_id,
+                        group_id="g1",
+                        seq=0,
+                        ts=now_ms - 6_000,
+                        kind="user.say",
+                        agent_path=[],
+                        payload={"text": "请给出方案"},
+                        raw_available=False,
+                    ),
+                    UnifiedRecord(
+                        id="t1",
+                        session_id=session_id,
+                        group_id="g1",
+                        seq=1,
+                        ts=now_ms - 5_000,
+                        kind="tool.result",
+                        agent_path=[],
+                        payload={"status": "ok", "body": card_json},
+                        raw_available=False,
+                    ),
+                ]
+            return []
+
+        monkeypatch.setattr(record_reader, "read_records", _fake_read_records)
         monkeypatch.setattr(
             record_reader,
             "list_sessions",
@@ -332,8 +371,8 @@ class TestSessionList:
                     family="agy",
                     title="真待拍板会话",
                     directory=str(tmp_path),
-                    created_at=1000,
-                    last_active_at=2000,
+                    created_at=now_ms - 10_000,
+                    last_active_at=now_ms - 5_000,
                     status="done",
                     origin="human",
                 ),
@@ -683,6 +722,73 @@ class TestSessionList:
         assert rows[0]["origin"] == "schedule"
         assert rows[0]["need_decision"] is False
 
+    def test_observer_slots_waiting_without_trailing_card_never_sets_need_decision(
+        self, client, monkeypatch, tmp_path
+    ):
+        """#9 真相收敛：observer-slots.json 残留 waiting/decision 但主会话末轮无未答交互卡时，need_decision 必须为 False，且读取末轮必须传 tail=True。"""
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import coreagent_runner, session_observer
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.session import storage as session_storage
+        from frago.session.adapters import UnifiedRecord
+
+        wb_route._OBSERVER_DECISION_CACHE.clear()
+        wb_route._TRAILING_CARD_CACHE.clear()
+        monkeypatch.setattr(session_storage, "get_session_base_dir", lambda: tmp_path)
+        monkeypatch.setattr(tsvc, "open_session_names", lambda: set())
+        monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+
+        now_ms = int(time.time() * 1000)
+        stale_sid = "agy-20261130-000001-stale-slots"
+        stale_dir = session_observer.session_dir(stale_sid, "agy")
+        stale_slots = session_observer.empty_slots(stale_sid, "agy")
+        stale_slots["decision"] = "是否需要确认？"
+        stale_slots["tasks"] = [
+            {"id": "T1", "title": "旧待办", "status": "waiting", "actor": "主会话", "conclusion": ""}
+        ]
+        session_observer.save_slots(stale_dir, stale_slots)
+
+        seen_kwargs: list[dict] = []
+
+        def _fake_read_records(session_id: str, **kwargs):
+            seen_kwargs.append(kwargs)
+            return [
+                UnifiedRecord(
+                    id="a1",
+                    session_id=session_id,
+                    group_id="g1",
+                    seq=10,
+                    ts=now_ms - 10_000,
+                    kind="user.say",
+                    agent_path=[],
+                    payload={"text": "继续整理完"},
+                    raw_available=False,
+                ),
+                UnifiedRecord(
+                    id="a2",
+                    session_id=session_id,
+                    group_id="g1",
+                    seq=11,
+                    ts=now_ms - 5_000,
+                    kind="agent.say",
+                    agent_path=[],
+                    payload={"text": "已完成全部整理，请查收。"},
+                    raw_available=False,
+                ),
+            ]
+
+        monkeypatch.setattr(record_reader, "read_records", _fake_read_records)
+        monkeypatch.setattr(
+            record_reader,
+            "list_sessions",
+            lambda: [_card(stale_sid, "agy", now_ms - 5_000)],
+        )
+
+        rows = client.get("/api/workbench/sessions").json()
+        assert len(rows) == 1
+        assert rows[0]["need_decision"] is False
+        assert seen_kwargs and seen_kwargs[0].get("tail") is True
+
 
 class TestRecords:
     def test_first_page_starts_at_zero(self, client, adapter):
@@ -860,7 +966,7 @@ class TestWorkbenchPruningAndPerfEquivalence:
     def test_dead_session_with_unresolved_observer_decision_is_never_pruned(
         self, client, monkeypatch, tmp_path
     ):
-        """主进程已停、历史久远的会话只要落盘了未决 observer-slots.json，剪枝绝不能误漏 need_decision。"""
+        """历史会话即使落盘了陈旧未决 observer-slots.json，只要主会话末轮无真实未答卡，need_decision 必须为 False，且 worker/schedule/error 剪枝不触发读盘。"""
         from frago.server.routes import workbench as wb_route
         from frago.server.services import coreagent_runner, session_observer
         from frago.server.services import tmux_sessions_service as tsvc
@@ -949,7 +1055,7 @@ class TestWorkbenchPruningAndPerfEquivalence:
         monkeypatch.setattr(record_reader, "list_sessions", lambda **_kw: cards)
 
         rows = {r["session_id"]: r for r in client.get("/api/workbench/sessions").json()}
-        assert rows[sid_dead_decision]["need_decision"] is True
+        assert rows[sid_dead_decision]["need_decision"] is False
         assert rows[sid_dead_no_dir]["need_decision"] is False
         assert rows[sid_dead_worker]["need_decision"] is False
         assert rows[sid_dead_schedule]["need_decision"] is False
@@ -965,7 +1071,8 @@ class TestWorkbenchPruningAndPerfEquivalence:
 
         monkeypatch.setattr(wb_route, "_observer_slots_state", _spy_obs)
         rows2 = {r["session_id"]: r for r in client.get("/api/workbench/sessions").json()}
-        assert rows2[sid_dead_decision]["need_decision"] is True
+        assert rows2[sid_dead_decision]["need_decision"] is False
+        assert sid_dead_decision in observed_sids
         assert sid_dead_worker not in observed_sids
         assert sid_dead_schedule not in observed_sids
         assert sid_dead_error not in observed_sids
