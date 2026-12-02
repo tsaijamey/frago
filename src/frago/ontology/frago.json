@@ -216,6 +216,20 @@
           "context_watermark",
           "hook_injection"
         ],
+        "supports_native_login": {
+          "claude": true,
+          "codex": true,
+          "opencode": true,
+          "agy": true,
+          "coreagent": false
+        },
+        "native_model_injection": {
+          "claude": "cli_flag",
+          "codex": "cli_flag",
+          "opencode": "session_env",
+          "agy": "cli_flag",
+          "coreagent": "none"
+        },
         "current_code_locations": [
           "src/frago/session/models.py#AgentType",
           "src/frago/agent_driver/driver.py",
@@ -1485,7 +1499,7 @@
     },
     {
       "action_id": "launch_agent_session",
-      "parameters": ["session_id", "agent_kernel_id", "origin", "initial_prompt"],
+      "parameters": ["session_id", "agent_kernel_id", "origin", "initial_prompt", "model_override"],
       "signature": {
         "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
         "target_range": "AgentSessionProcess",
@@ -1493,7 +1507,8 @@
           "session_id": "str",
           "agent_kernel_id": "str",
           "origin": "str",
-          "initial_prompt": "str"
+          "initial_prompt": "str",
+          "model_override": "str | None"
         },
         "return_type": "dict",
         "error_types": ["InvalidSessionOriginError", "DuplicateSessionIdError", "NestedWorkerLaunchError"]
@@ -1508,7 +1523,8 @@
           "AgentSessionProcess is instantiated and enters 'running' state with associated SessionOriginState."
         ],
         "invariants": [
-          "A session process MUST be bound to exactly one AgentKernel and one AgentHarness."
+          "A session process MUST be bound to exactly one AgentKernel and one AgentHarness.",
+          "Under official native login, model_override MUST only change the target model and MUST NOT inject third-party BASE_URL or API_KEY; worker-slot model_override applies only to the current session and MUST NOT rewrite persistent CLI config files."
         ],
         "side_effects": {
           "initiates": "AgentSessionProcess",

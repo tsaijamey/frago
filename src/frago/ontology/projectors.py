@@ -166,6 +166,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "cli_flag",
         "capability_tier": "tier1",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["claude"],
@@ -178,6 +180,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "cli_flag",
         "capability_tier": "tier2",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["agy"],
@@ -190,6 +194,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "session_env",
         "capability_tier": "tier2",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["opencode"],
@@ -202,6 +208,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "cli_flag",
         "capability_tier": "tier1",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["codex"],
@@ -214,6 +222,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": False,
+        "native_model_injection": "none",
         "capability_tier": "tier1",
         "profile_mode": "native_kernel",
         "capabilities": AGENT_CAPABILITY_MATRIX["coreagent"],
@@ -240,6 +250,8 @@ def get_agent_kernel_metadata(kernel: str) -> dict[str, Any]:
         "supports_resume": False,
         "supports_branch": False,
         "supports_for_you": False,
+        "supports_native_login": False,
+        "native_model_injection": "none",
         "capability_tier": "unsupported",
         "profile_mode": "unsupported",
         "capabilities": dict.fromkeys(AGENT_ORTHOGONAL_FACETS, CAPABILITY_UNSUPPORTED),
@@ -260,6 +272,69 @@ def supports_profile_binding(kernel: str) -> bool:
 def supports_for_you(kernel: str) -> bool:
     """Return True if the kernel can expose awaiting-input status to For you view."""
     return bool(get_agent_kernel_metadata(kernel).get("supports_for_you", False))
+
+
+def supports_native_login(kernel: str) -> bool:
+    """Return True if the kernel supports official CLI-managed native login."""
+    return bool(get_agent_kernel_metadata(kernel).get("supports_native_login", False))
+
+
+def get_native_model_injection(kernel: str) -> str:
+    """Return the native model injection mechanism ('cli_flag' | 'session_env' | 'none')."""
+    return str(get_agent_kernel_metadata(kernel).get("native_model_injection", "none"))
+
+
+def _clean_optional_model(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+def project_effective_harness_model(
+    agent_type: str,
+    role: str = ROLE_MAIN,
+    *,
+    explicit_model: str | None = None,
+    main_binding: str = "official",
+    worker_binding: str = "follow",
+    main_native_model: str | None = None,
+    worker_native_model: str | None = None,
+    profile_model: str | None = None,
+) -> str | None:
+    """Single authoritative projection for the effective model of a harness launch.
+
+    Orthogonally separates connection/auth source (`official` | `profile:<id>` | `follow`)
+    from native model selection. Precedence (highest to lowest):
+      1. `explicit_model` (explicit `--model` override on this invocation)
+      2. When `role == "worker"`:
+         - `worker_binding == "follow"` -> fall through to `role == "main"`
+         - `worker_binding == "official"` -> `worker_native_model` (only if kernel supports native login)
+         - otherwise (custom profile) -> `profile_model`
+      3. When `role == "main"`:
+         - `main_binding == "official"` -> `main_native_model` (only if kernel supports native login)
+         - otherwise (custom profile) -> `profile_model`
+      4. None (defer to CLI default model).
+    """
+    override = _clean_optional_model(explicit_model)
+    if override is not None:
+        return override
+
+    normalized_role = normalize_role_id(role)
+    native_supported = supports_native_login(agent_type)
+    norm_main = str(main_binding or "official").strip() or "official"
+    norm_worker = str(worker_binding or "follow").strip() or "follow"
+
+    if normalized_role == ROLE_WORKER:
+        if norm_worker != "follow":
+            if norm_worker == "official":
+                return _clean_optional_model(worker_native_model) if native_supported else None
+            return _clean_optional_model(profile_model)
+        # worker_binding == "follow" -> inherit main binding & main native model
+
+    if norm_main == "official":
+        return _clean_optional_model(main_native_model) if native_supported else None
+    return _clean_optional_model(profile_model)
 
 
 def get_agent_capability_level(agent_kernel: str, facet: str) -> str:

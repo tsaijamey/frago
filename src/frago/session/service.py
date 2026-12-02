@@ -116,6 +116,7 @@ class SessionOntologyService:
         agent_kernel: str | None = None,
         origin: str = "terminal",
         initial_prompt: str = "",
+        model_override: str | None = None,
         is_worker: bool = False,
         parent_session_id: str | None = None,
         caller_role: str | None = None,
