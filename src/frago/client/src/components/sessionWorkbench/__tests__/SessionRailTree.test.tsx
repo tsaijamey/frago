@@ -379,4 +379,48 @@ describe('SessionRail 认不出谁派的那些 worker', () => {
     fireEvent.click(screen.getByTestId('workers-header'));
     expect(screen.getAllByTestId('session-item')).toHaveLength(2);
   });
+
+  it('置顶的 flat-worker 充当挂载宿主：其名下历史子孙停驻在置顶节点下，不再穿透追出窗祖父', () => {
+    const GRANDPA = 'grandpa-offscreen';
+    const PINNED_WORKER = 'pinned-hr-worker';
+    const CHILD_WORKER = 'child-under-pinned';
+    const GRANDCHILD_WORKER = 'grandchild-under-pinned';
+    const all = [
+      session({ session_id: GRANDPA, title: '五天前的祖父会话' }),
+      session({
+        session_id: PINNED_WORKER,
+        title: '置顶的 HR Worker',
+        origin: 'worker',
+        parent_session_id: GRANDPA,
+        host_session_id: GRANDPA,
+      }),
+      session({
+        session_id: CHILD_WORKER,
+        title: 'HR 派出的开发 Worker',
+        origin: 'worker',
+        parent_session_id: PINNED_WORKER,
+        host_session_id: GRANDPA,
+      }),
+      session({
+        session_id: GRANDCHILD_WORKER,
+        title: '开发再派出的二级 Worker',
+        origin: 'worker',
+        parent_session_id: CHILD_WORKER,
+        host_session_id: GRANDPA,
+      }),
+    ];
+    // GRANDPA 已滑出 24h 窗不在 visible 中；PINNED_WORKER 已置顶。
+    pins.pinned = [PINNED_WORKER];
+    const state = railState(all, { visible: [] });
+    render(
+      <TestRail
+        state={state}
+        selectedId={null}
+        onSelect={NOOP}
+      />
+    );
+    expect(screen.queryByTestId('workers-header')).toBeNull();
+    expect(screen.getByTestId('toggle-workers').textContent).toBe('2');
+    pins.pinned = [];
+  });
 });

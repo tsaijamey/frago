@@ -10,6 +10,7 @@ Thin CLI wrapper over ``frago.employee`` (`store.py` + `ledger.py` + `service.py
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from typing import Any
@@ -604,6 +605,12 @@ def _run_agent_turn_for_employee(
     if emp_id:
         env["FRAGO_EMPLOYEE_ID"] = emp_id
     _inherit_unattended_env(env)
+    pre_canonical_sid = resolve_canonical_session_id(
+        agent_kernel, sid, native_session_id=native_flag
+    )
+    # 与 coreagent 分支对齐：在启动子进程前即预登记 schedule 出身，防止网关 429 或外部超时强杀
+    # 时来不及落盘，导致后端只能凭 UUIDv5 形状判为无父 worker。
+    _register_schedule_origin_if_needed(pre_canonical_sid, agent_kernel)
     persist_source = (
         "schedule-employee"
         if env.get("FRAGO_SESSION_ORIGIN", "").strip().lower() == "schedule"
@@ -623,11 +630,10 @@ def _run_agent_turn_for_employee(
 
     real_sid = (
         getattr(res, "canonical_session_id", None)
-        or resolve_canonical_session_id(
-            agent_kernel, sid, native_session_id=native_flag
-        )
+        or pre_canonical_sid
     )
-    _register_schedule_origin_if_needed(real_sid, agent_kernel)
+    if real_sid and real_sid != pre_canonical_sid:
+        _register_schedule_origin_if_needed(real_sid, agent_kernel)
     return real_sid, str(res.status or "ok"), str(res.text or "").strip()
 
 
@@ -710,6 +716,26 @@ def _execute_employee_sync_turn(
         prompt,
         **turn_kwargs,
     )
+    if real_sid:
+        with contextlib.suppress(Exception):
+            from frago.session.async_dispatch import _can_write_relation_ledger
+            from frago.session.session_origin import parent_from_env, record_relation
+
+            caller_sid: str | None = None
+            raw_ctx = str(caller_context_id or "").strip()
+            if raw_ctx.startswith("session:"):
+                caller_sid = raw_ctx[len("session:") :].strip() or None
+            if not caller_sid:
+                caller_sid = parent_from_env()
+            if caller_sid and caller_sid != real_sid and _can_write_relation_ledger():
+                record_relation(
+                    kind="dispatch",
+                    child_session_id=real_sid,
+                    parent_session_id=caller_sid,
+                    agent_type=record.agent_kernel,
+                    cwd=session_cwd,
+                    prompt_head=query_or_task,
+                )
     norm_status = str(turn_status or "error").strip().lower()
     clean_ans = str(answer_text or "").strip()
     if norm_status == "ok":

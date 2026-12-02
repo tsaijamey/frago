@@ -92,8 +92,10 @@ _SESSION_ROWS_CACHE: OrderedDict[tuple[Any, ...], tuple[float, list[dict[str, An
     OrderedDict()
 )
 _SESSION_ROWS_CACHE_MAX = 16
-_SESSION_ROWS_FRESH_TTL_S = 5.0
-_SESSION_ROWS_STALE_TTL_S = 30.0
+_SESSION_ROWS_FRESH_TTL_S = 10.0
+_SESSION_ROWS_STALE_TTL_S = 3600.0
+_SESSION_ROWS_WARM_INTERVAL_S = 20.0
+_SESSION_ROWS_WARMER_TASK: asyncio.Task[None] | None = None
 _ALLOW_SESSION_ROWS_CACHE_IN_TESTS = False
 _DISPATCH_JOBS_CACHE: tuple[float, int, int, list[Any]] | None = None
 _DISPATCH_JOBS_CACHE_TTL_S = 5.0
@@ -103,9 +105,66 @@ _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
 
 
 def _invalidate_session_rows_cache() -> None:
-    """在置顶、今日捡回等工作台状态变更后立即清掉会话列表短时快照缓存。"""
+    """在置顶、今日捡回等工作台状态变更后将快照标旧并异步触发后台重算，避免下次刷新被迫同步冷算。"""
     with _ROUTE_CACHE_LOCK:
-        _SESSION_ROWS_CACHE.clear()
+        for key, (_ts, rows, total_count) in list(_SESSION_ROWS_CACHE.items()):
+            _SESSION_ROWS_CACHE[key] = (0.0, rows, total_count)
+    if not _session_rows_cache_enabled():
+        return
+    with contextlib.suppress(RuntimeError):
+        asyncio.get_running_loop()
+        base_key = (None, 24.0, frozenset())
+        bg_task = _start_session_rows_task(
+            base_key,
+            filter_employee_id=None,
+            window_hours=24.0,
+            include_ids=None,
+        )
+        bg_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+
+def start_session_rows_warmer() -> None:
+    """启动 24 小时会话清单快照的后台预热与定时保鲜循环。"""
+    global _SESSION_ROWS_WARMER_TASK
+    if not _session_rows_cache_enabled():
+        return
+    if _SESSION_ROWS_WARMER_TASK is not None and not _SESSION_ROWS_WARMER_TASK.done():
+        return
+
+    async def _warmer_loop() -> None:
+        base_key = (None, 24.0, frozenset())
+        # 启动后让出事件循环片刻，立刻预热第一份 24h 快照
+        await asyncio.sleep(0.5)
+        while True:
+            try:
+                cached = _session_rows_cache_get(base_key)
+                age_s = (time.monotonic() - cached[0]) if cached is not None else float("inf")
+                if age_s >= _SESSION_ROWS_FRESH_TTL_S:
+                    task = _start_session_rows_task(
+                        base_key,
+                        filter_employee_id=None,
+                        window_hours=24.0,
+                        include_ids=None,
+                    )
+                    await asyncio.shield(task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Session rows warmer refresh failed", exc_info=True)
+            await asyncio.sleep(_SESSION_ROWS_WARM_INTERVAL_S)
+
+    _SESSION_ROWS_WARMER_TASK = asyncio.create_task(_warmer_loop(), name="workbench-session-warmer")
+
+
+async def stop_session_rows_warmer() -> None:
+    """优雅停止后台保鲜循环。"""
+    global _SESSION_ROWS_WARMER_TASK
+    task = _SESSION_ROWS_WARMER_TASK
+    _SESSION_ROWS_WARMER_TASK = None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 def _list_dispatch_jobs_cached() -> list[Any]:
@@ -654,20 +713,42 @@ async def _collect_workbench_session_rows_coalesced(
     window_hours: float | None = None,
     include_ids: frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """短时 SWR 快照缓存 + 并发单飞合并：新鲜期内秒返，宽限期内先返旧快照并后台刷新。"""
-    key = (filter_employee_id, window_hours, include_ids or frozenset())
+    """永不阻塞 SWR 快照缓存 + 基础快照复用 + 并发单飞合并。
+
+    - 带 ``include_ids`` 的窗口请求若目标编号已全部包含在基础窗口快照中，直接复用基础快照，
+      避免每次打开不同会话 URL 刷新时穿透缓存触发全量冷扫；
+    - 新鲜期（10s）内直接秒返；超过新鲜期但已有旧快照时，先毫秒级返回旧快照并后台异步刷新，
+      不再让浏览器同步干等冷计算。
+    """
+    norm_include = include_ids or frozenset()
+    key = (filter_employee_id, window_hours, norm_include)
     if _session_rows_cache_enabled():
         cached = _session_rows_cache_get(key)
+        refresh_key = key
+        refresh_include: frozenset[str] | None = norm_include or None
+        if cached is None and window_hours is not None and norm_include:
+            base_key = (filter_employee_id, window_hours, frozenset())
+            base_cached = _session_rows_cache_get(base_key)
+            if base_cached is not None:
+                base_sids = {
+                    row.get("session_id")
+                    for row in base_cached[1]
+                    if isinstance(row, dict)
+                }
+                if norm_include.issubset(base_sids):
+                    cached = base_cached
+                    refresh_key = base_key
+                    refresh_include = None
         if cached is not None:
             age_s = time.monotonic() - cached[0]
             if age_s <= _SESSION_ROWS_FRESH_TTL_S:
                 return cached[1], cached[2]
-            if age_s <= _SESSION_ROWS_STALE_TTL_S:
+            if age_s <= _SESSION_ROWS_STALE_TTL_S or cached[0] == 0.0:
                 bg_task = _start_session_rows_task(
-                    key,
+                    refresh_key,
                     filter_employee_id=filter_employee_id,
                     window_hours=window_hours,
-                    include_ids=include_ids,
+                    include_ids=refresh_include,
                 )
                 # 防止后台刷新任务未消费异常触发 asyncio 警告
                 bg_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
@@ -761,15 +842,21 @@ async def _collect_workbench_session_rows_impl(
         int,
         dict[str, str],
         dict[str, str | None],
+        dict[str, str],
+        dict[str, str | None],
         list[tuple[Any, str, bool, str, bool, str, bool, str | None]],
         set[str],
         set[str],
         dict[str, int],
         list[tuple[Any, ...]],
+        dict[str, str],
         set[str] | None,
     ]:
         direct_emp: dict[str, str] = {}
         parent_map: dict[str, str | None] = {}
+        origin_map: dict[str, str] = {}
+        rel_kind_map: dict[str, str | None] = {}
+        dispatch_parent_heals: dict[str, str] = {}
         reply_ms: dict[str, int] = {}
         unique_cards: list[Any] = []
         seen_card_sids: set[str] = set()
@@ -783,7 +870,25 @@ async def _collect_workbench_session_rows_impl(
             seen_card_sids.add(sid)
             unique_cards.append(card)
             parent_map[sid] = card.parent_session_id
+            card_origin = str(getattr(card, "origin", "human") or "human")
+            card_rel = getattr(card, "relation", None)
+            card_rel_kind = (
+                card_rel.get("kind")
+                if isinstance(card_rel, dict)
+                else getattr(card_rel, "kind", None)
+            )
+            origin_map[sid] = card_origin
+            rel_kind_map[sid] = str(card_rel_kind) if card_rel_kind else None
             onto_rec = onto_by_sid.get(sid)
+            if (
+                card_origin == "worker"
+                and card.parent_session_id
+                and card_rel_kind in (None, "dispatch")
+                and onto_rec is not None
+                and onto_rec.relation_kind in (None, "dispatch")
+                and onto_rec.parent_session_id != card.parent_session_id
+            ):
+                dispatch_parent_heals[sid] = card.parent_session_id
             emp_id = (
                 card.employee_id
                 or (onto_rec.employee_id if onto_rec is not None else None)
@@ -855,6 +960,27 @@ async def _collect_workbench_session_rows_impl(
             last_reply_s = (
                 (reply_ts / 1000.0) if isinstance(reply_ts, int | float) and reply_ts > 0 else None
             )
+            has_unanswered_card: bool | None = None
+            if onto_rec is not None and (
+                str(getattr(onto_rec, "lifecycle_state", "") or "").strip().lower()
+                == "awaiting_input"
+            ):
+                onto_wr = str(getattr(onto_rec, "waiting_reason", "") or "").strip().lower()
+                if onto_wr in ("", "end_turn"):
+                    with contextlib.suppress(Exception):
+                        from frago.server.services import workbench_queue
+
+                        try:
+                            recs = record_reader.read_records(
+                                card.session_id, tail=True, limit=200
+                            )
+                        except TypeError:
+                            recs = record_reader.read_records(card.session_id)
+                        has_unanswered_card = (
+                            workbench_queue.has_interactive_card_in_tail_turns(recs)
+                            if recs
+                            else False
+                        )
             ev = evaluate_session_liveness_and_state(
                 session_id=sid,
                 onto_rec=onto_rec,
@@ -869,6 +995,7 @@ async def _collect_workbench_session_rows_impl(
                 probes=probes,
                 now_s=now_s,
                 collapse_unmanaged_dead=True,
+                has_unanswered_card=has_unanswered_card,
             )
             status = ev.ui_status
             lifecycle_state = ev.lifecycle_state
@@ -908,11 +1035,14 @@ async def _collect_workbench_session_rows_impl(
             len(unique_cards),
             direct_emp,
             parent_map,
+            origin_map,
+            rel_kind_map,
             states,
             worker_parents,
             target_ids,
             reply_ms,
             heals,
+            dispatch_parent_heals,
             early_keep_sids,
         )
 
@@ -920,16 +1050,53 @@ async def _collect_workbench_session_rows_impl(
         total_count,
         direct_employee_by_sid,
         parent_by_sid,
+        card_origin_by_sid,
+        card_rel_kind_by_sid,
         computed_states,
         running_worker_parents,
         active_target_ids,
         caller_last_reply_ms,
         pending_onto_heals,
+        pending_dispatch_parent_heals,
         early_keep_sids,
     ) = await asyncio.to_thread(_evaluate_cards)
     if pending_onto_heals and can_write_ontology_store(onto_svc):
         with contextlib.suppress(Exception):
             await asyncio.to_thread(onto_svc.store.batch_reconcile_states, pending_onto_heals)
+    if pending_dispatch_parent_heals and can_write_ontology_store(onto_svc):
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                onto_svc.store.reconcile_dispatch_parents, pending_dispatch_parent_heals
+            )
+
+    def _resolve_host_session_id(card: Any) -> str | None:
+        """沿父子链向上穿透平铺 worker，返回该会话的权威非平铺宿主会话 ID。
+
+        供前端在中间平铺 worker 滑出 24h 时间窗或尚未入列时，仍能把多跳子 worker 挂回
+        真实主干/分支/交接/定时宿主，避免误落孤儿分组。
+        """
+        cur = getattr(card, "parent_session_id", None)
+        visited: set[str] = {card.session_id}
+        for _ in range(32):
+            if not cur or cur in visited:
+                return None
+            visited.add(cur)
+            if cur in card_origin_by_sid:
+                origin = card_origin_by_sid.get(cur, "human")
+                rel_kind = card_rel_kind_by_sid.get(cur)
+                next_parent = parent_by_sid.get(cur)
+            else:
+                onto_parent = onto_by_sid.get(cur)
+                if onto_parent is None:
+                    return None
+                origin = "worker" if onto_parent.is_worker else str(onto_parent.origin or "human")
+                rel_kind = onto_parent.relation_kind
+                next_parent = onto_parent.parent_session_id
+            is_flat_worker = origin == "worker" and rel_kind not in ("branch", "handoff")
+            if not is_flat_worker:
+                return cur
+            cur = next_parent
+        return None
 
     def _resolve_employee_id(card: Any) -> str | None:
         direct = direct_employee_by_sid.get(card.session_id)
@@ -1052,6 +1219,7 @@ async def _collect_workbench_session_rows_impl(
             row = {
                 **card_data,
                 "origin": effective_origin,
+                "host_session_id": _resolve_host_session_id(card),
                 "status": status,
                 "digest_stuck": card.digest_stuck if status == "error" else None,
                 "lifecycle_state": lifecycle_state or (

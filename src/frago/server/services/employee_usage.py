@@ -126,6 +126,7 @@ def _resolve_card_state_for_usage(
     now_s: float,
     core_alive: Mapping[str, bool] | None = None,
     probes: Any | None = None,
+    has_unanswered_card: bool | None = None,
 ) -> tuple[str, str]:
     """复刻工作台同源状态机收敛，产出 ``(status, lifecycle_state)``。"""
     from frago.session.service import evaluate_session_liveness_and_state
@@ -155,6 +156,7 @@ def _resolve_card_state_for_usage(
         probes=probes,
         now_s=now_s,
         collapse_unmanaged_dead=True,
+        has_unanswered_card=has_unanswered_card,
     )
     return ev.ui_status, ev.lifecycle_state
 

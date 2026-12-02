@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import yaml
@@ -211,10 +212,7 @@ def split_text_and_decision_card(text: str) -> tuple[str, dict[str, Any] | None]
         detail = extract_decision_card_detail(m.group(0))
         before = raw_text[: m.start()].rstrip()
         after = raw_text[m.end() :].lstrip()
-        if before and after:
-            cleaned = f"{before}\n\n{after}".strip()
-        else:
-            cleaned = (before or after).strip()
+        cleaned = f"{before}\n\n{after}".strip() if before and after else (before or after).strip()
         return cleaned, detail
 
     span = _extract_ui_component_span(raw_text)
@@ -230,10 +228,7 @@ def split_text_and_decision_card(text: str) -> tuple[str, dict[str, Any] | None]
             after_raw = after_raw[fence_close.end() :]
         before = before_raw.rstrip()
         after = after_raw.lstrip()
-        if before and after:
-            cleaned = f"{before}\n\n{after}".strip()
-        else:
-            cleaned = (before or after).strip()
+        cleaned = f"{before}\n\n{after}".strip() if before and after else (before or after).strip()
         detail = _normalize_card_detail(data, fallback_question=_first_line(raw_text))
         return cleaned, detail
 
@@ -361,4 +356,151 @@ def format_decision_answer(
 
     title = str(item.get("title") or item.get("question") or "").strip()
     return f"【answer】确认批准：{title}" if title else "【answer】确认批准"
+
+
+_BOOKKEEPING_CARD_KINDS: frozenset[str] = frozenset(
+    {"session.meta", "turn.done", "usage.tick", "error"}
+)
+
+
+def _strip_markdown_fences_for_card(text: str) -> str:
+    if "```" not in text:
+        return text
+    out: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _rec_field(rec: Any, name: str) -> Any:
+    if isinstance(rec, dict):
+        return rec.get(name)
+    return getattr(rec, name, None)
+
+
+def _is_answer_record(rec: Any) -> bool:
+    if _rec_field(rec, "agent_path") or []:
+        return False
+    kind = _rec_field(rec, "kind")
+    payload = _rec_field(rec, "payload") or {}
+    if not isinstance(payload, dict):
+        return False
+    text: Any = None
+    if kind == "user.say":
+        if payload.get("command"):
+            return False
+        text = payload.get("text")
+    elif kind == "context.inject" and payload.get("channel") == "queued_command":
+        text = payload.get("body")
+    return isinstance(text, str) and text.lstrip().startswith("【answer】")
+
+
+def _record_has_live_card(rec: Any, *, prev_tool_call: Any = None) -> bool:
+    if _rec_field(rec, "agent_path") or []:
+        return False
+    kind = _rec_field(rec, "kind")
+    payload = _rec_field(rec, "payload") or {}
+    if not isinstance(payload, dict):
+        return False
+    if kind == "agent.say":
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False
+        if FENCE.search(text):
+            return True
+        stripped = _strip_markdown_fences_for_card(text)
+        return _extract_ui_component_dict(stripped) is not None
+    if kind == "tool.result":
+        if (
+            payload.get("is_error")
+            or payload.get("isError")
+            or str(payload.get("status") or "").strip().lower() == "error"
+        ):
+            return False
+        body = (
+            payload.get("body")
+            or payload.get("output")
+            or payload.get("content")
+            or payload.get("result")
+        )
+        if not isinstance(body, str) or '"frago_ui_component"' not in body:
+            return False
+        if _extract_ui_component_dict(body) is None:
+            return False
+        if prev_tool_call is not None:
+            call_payload = _rec_field(prev_tool_call, "payload") or {}
+            if isinstance(call_payload, dict):
+                tool_name = str(
+                    call_payload.get("tool_name")
+                    or call_payload.get("tool")
+                    or call_payload.get("name")
+                    or ""
+                ).lower()
+                raw_args = call_payload.get("args") or call_payload.get("input") or {}
+                cmd = (
+                    raw_args.get("command") or raw_args.get("cmd") or ""
+                    if isinstance(raw_args, dict)
+                    else str(raw_args)
+                )
+                cmd_low = str(cmd).lower()
+                if tool_name in {"bash", "run_command", "terminal", "shell", "command"}:
+                    if not re.search(r"\bfrago\s+(?:app\s+)?ask\b", cmd_low):
+                        return False
+                elif "ask" not in tool_name and "ask" not in cmd_low:
+                    return False
+        return True
+    return False
+
+
+def records_have_unanswered_interactive_card(records: Sequence[Any]) -> bool:
+    """纯内存判断主会话尾轮是否挂有尚未作答的人类交互卡（供 ``session/`` 层免依赖 ``server/`` 调用）。"""
+    if not records:
+        return False
+    has_unanswered = False
+    saw_say_in_turn = False
+    last_tool_calls: dict[str, Any] = {}
+    last_tool_call: Any = None
+    for rec in records:
+        if _rec_field(rec, "agent_path") or []:
+            continue
+        kind = str(_rec_field(rec, "kind") or "")
+        if kind in _BOOKKEEPING_CARD_KINDS:
+            continue
+        payload = _rec_field(rec, "payload") or {}
+        if kind == "tool.call" and isinstance(payload, dict):
+            cid = str(payload.get("call_id") or payload.get("id") or "")
+            if cid:
+                last_tool_calls[cid] = rec
+            last_tool_call = rec
+            continue
+        if _is_answer_record(rec):
+            has_unanswered = False
+            saw_say_in_turn = False
+            continue
+        is_turn_start = kind == "user.say" or (
+            kind == "context.inject"
+            and isinstance(payload, dict)
+            and payload.get("source") == "hook"
+        )
+        if is_turn_start and saw_say_in_turn:
+            has_unanswered = False
+            saw_say_in_turn = False
+            last_tool_calls.clear()
+            last_tool_call = None
+        paired_call: Any = None
+        if kind == "tool.result" and isinstance(payload, dict):
+            cid = str(payload.get("call_id") or payload.get("id") or "")
+            paired_call = last_tool_calls.get(cid) if cid else last_tool_call
+        if _record_has_live_card(rec, prev_tool_call=paired_call):
+            has_unanswered = True
+            saw_say_in_turn = True
+        elif kind == "agent.say" and isinstance(payload, dict) and str(payload.get("text") or "").strip():
+            saw_say_in_turn = True
+    return has_unanswered
+
 

@@ -801,6 +801,7 @@ def list_sessions(
                 probes=probes,
                 now_s=now_s,
                 collapse_unmanaged_dead=bool(alive is False),
+                has_unanswered_card=None,
             )
             card.status = ev.ui_status  # type: ignore[assignment]
             card.lifecycle_state = ev.lifecycle_state

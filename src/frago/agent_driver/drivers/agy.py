@@ -391,7 +391,32 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
             return None
         if session in _FINALIZED_CLAIMS:
             return None
+        exclude_ids: set[str] = set()
+        with contextlib.suppress(Exception):
+            from frago.session.session_origin import find_relation, parent_from_env
+
+            env_parent = parent_from_env()
+            if env_parent:
+                exclude_ids.add(env_parent)
+            pre_rel = find_relation(session.session_id)
+            if pre_rel is not None and pre_rel.get("parent"):
+                exclude_ids.add(str(pre_rel["parent"]))
+        with contextlib.suppress(Exception):
+            from frago.session.async_dispatch import list_dispatch_jobs
+
+            for job in list_dispatch_jobs(target_session_id=session.session_id):
+                if job.caller_session_id:
+                    exclude_ids.add(job.caller_session_id)
+
         existing = agy_store.get_binding(session.session_id)
+        if existing is not None and existing in exclude_ids:
+            logger.warning(
+                "Dropping self-referential agy binding %s -> %s (matches caller)",
+                session.session_id,
+                existing,
+            )
+            agy_store.drop_binding(session.session_id)
+            existing = None
         if existing is not None:
             # 若本会话以未绑定状态裸起（锚点在），说明 agy-hook 已在 SessionStart 抢先写好了
             # 绑定；此处仍需完成一次驱动侧收尾（记派活账、改 tmux 窗口名）。
@@ -408,10 +433,12 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
                 since_ms,
                 prompt_tail=_CLAIM_PROMPT_TAILS.get(session),
                 handle=session.session_id,
+                exclude_ids=exclude_ids or None,
             )
             if not claimed:
                 return None
-            agy_store.put_binding(session.session_id, claimed, session.cwd)
+            if not agy_store.put_binding(session.session_id, claimed, session.cwd):
+                return None
         _FINALIZED_CLAIMS[session] = claimed
         # 认到真编号，顺手把「这场是 frago 派出去的」记进会话关系账——父会话编号从起会话
         # 那一刻的环境里认。记账 MUST 在这里做：绑定表在会话收场时就清了，跑完之后再想拿

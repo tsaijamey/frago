@@ -1,15 +1,9 @@
 /**
  * 这条横幅的意义全在「关不掉」上。
- *
- * 它警告的事情是：工作目录此刻没有任何备份。这件事不会因为用户点过一次叉就
- * 不成立，而代价要等到硬盘坏掉那天才显形——所以这里锁死四条：装好之前一直在、
- * 登录之前一直在、两样齐了自己消失、任何时候都不给「忽略／下次别提醒」的出口。
- *
- * 另加一条边界：桌面壳（pywebview）走自己的原生路径，不碰这些接口，横幅不该出现。
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { GhCliStatus } from '@/types/api';
 
 vi.mock('react-i18next', () => ({
@@ -17,17 +11,12 @@ vi.mock('react-i18next', () => ({
 }));
 
 const checkGhCli = vi.fn();
-const getGhInstallStatus = vi.fn();
 const getApiMode = vi.fn();
 
 vi.mock('@/api', () => ({
   checkGhCli: (...args: unknown[]) => checkGhCli(...args),
-  getGhInstallStatus: (...args: unknown[]) => getGhInstallStatus(...args),
-  getGhInstallPlan: vi.fn(),
-  startGhInstall: vi.fn(),
-  startGhDeviceLogin: vi.fn(),
-  getGhDeviceLoginStatus: vi.fn(),
-  cancelGhDeviceLogin: vi.fn(),
+  getDataRepoAutoInit: vi.fn(),
+  triggerDataRepoAutoInit: vi.fn(),
   getApiMode: () => getApiMode(),
 }));
 
@@ -46,24 +35,23 @@ describe('GitHubGuardBanner', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getApiMode.mockReturnValue('http');
-    getGhInstallStatus.mockResolvedValue({ status: 'idle', message: '', log: [] });
   });
 
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('没装 gh 时催装', async () => {
+  it('没装 gh 时引导打开安装教程', async () => {
     checkGhCli.mockResolvedValue(NOT_INSTALLED);
     render(<GitHubGuardBanner />);
 
     await waitFor(() =>
       expect(screen.getByText('githubGuard.bannerNotInstalledTitle')).toBeTruthy()
     );
-    expect(screen.getByText('githubGuard.installNow')).toBeTruthy();
+    expect(screen.getByText('githubGuard.openInstallGuide')).toBeTruthy();
   });
 
-  it('装了没登录时催登录', async () => {
+  it('装了没登录时引导打开登录教程', async () => {
     checkGhCli.mockResolvedValue(NOT_LOGGED_IN);
     render(<GitHubGuardBanner />);
 
@@ -89,18 +77,28 @@ describe('GitHubGuardBanner', () => {
       expect(screen.getByText('githubGuard.bannerNotInstalledTitle')).toBeTruthy()
     );
 
-    // 横幅上只该有三个按钮：主行动、看说明、重新检测。多出来的一定是退出口。
     const labels = Array.from(container.querySelectorAll('button')).map(
       (button) => button.getAttribute('aria-label') || button.textContent || ''
     );
     expect(labels).toHaveLength(3);
     expect(labels).toEqual(
       expect.arrayContaining([
-        'githubGuard.installNow',
+        'githubGuard.openInstallGuide',
         'githubGuard.learnMore',
         'githubGuard.recheck',
       ])
     );
+  });
+
+  it('点重新检测强制绕过缓存刷新状态', async () => {
+    checkGhCli.mockResolvedValue(NOT_LOGGED_IN);
+    render(<GitHubGuardBanner />);
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('githubGuard.recheck')).toBeTruthy()
+    );
+    fireEvent.click(screen.getByLabelText('githubGuard.recheck'));
+    await waitFor(() => expect(checkGhCli).toHaveBeenLastCalledWith(true));
   });
 
   it('桌面壳里不出现', async () => {

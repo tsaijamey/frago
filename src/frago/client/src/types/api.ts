@@ -223,50 +223,25 @@ export interface GhCliStatus {
   rate_limit?: GhRateLimit | null;
 }
 
-/** How this machine would install gh, decided before anything runs. */
-export interface GhInstallPlan {
-  /** "brew" | "winget" | "binary" — the last means frago downloads the release itself. */
-  method: string;
-  /** The equivalent command, for users who would rather run it themselves. Empty for "binary". */
-  command: string;
-  /** True when the result lands outside the shell PATH and the user needs a hint to fix that. */
-  needs_path_hint: boolean;
-  manual_url: string;
-}
-
-export interface GhInstallStartResult {
-  status: string;
-  already_running: boolean;
-  method?: string | null;
-}
-
-export interface GhInstallStatus {
-  status: 'idle' | 'running' | 'success' | 'error';
-  method?: string | null;
-  message: string;
-  error?: string | null;
-  log: string[];
-  /** Shell line that puts frago's own gh install on the user's PATH. */
-  path_hint?: string | null;
-}
-
-/** The one-time code GitHub wants typed into github.com/login/device. */
-export interface GhDeviceLogin {
-  status: string;
-  code?: string | null;
-  url?: string | null;
-  error?: string | null;
-}
-
-export interface GhDeviceLoginStatus {
-  status: string;
-  completed: boolean;
-  authenticated: boolean;
-  username?: string | null;
-  error?: string | null;
-}
-
 // ---- 数据仓库 (~/.frago backed up to the user's own private repo) ----
+
+export type AutoInitState =
+  | 'idle'
+  | 'initializing'
+  | 'ready'
+  | 'conflict'
+  | 'needs_scope'
+  | 'error';
+
+export interface AutoInitStatus {
+  state: AutoInitState;
+  message?: string | null;
+  error?: string | null;
+  remote_url?: string | null;
+  conflict_reason?: 'public_repo' | 'non_empty_remote' | string | null;
+  recommended_command?: string | null;
+  updated_at?: string | null;
+}
 
 export interface PendingFile {
   path: string;
@@ -292,6 +267,7 @@ export interface LastCommit {
 export interface DataRepoStatus {
   /** False when ~/.frago is not a git repository yet — a setup state, not an error. */
   configured: boolean;
+  has_origin?: boolean;
   repo_path: string;
   remote_url?: string | null;
   branch?: string | null;
@@ -306,6 +282,7 @@ export interface DataRepoStatus {
   truncated: boolean;
   last_commit?: LastCommit | null;
   error?: string | null;
+  auto_init?: AutoInitStatus | null;
 }
 
 export interface ExcludedCategory {

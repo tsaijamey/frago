@@ -96,6 +96,11 @@ export interface WorkbenchSession {
    */
   parent_session_id: string | null;
   /**
+   * 服务端沿父子链向上穿透平铺 worker 后解析出的权威非平铺宿主会话编号（主干/分支/交接/定时）。
+   * 当中间层 worker 滑出 24h 时间窗时，前端凭此把多跳子 worker 挂回真实宿主，避免误落孤儿区。
+   */
+  host_session_id?: string | null;
+  /**
    * 作为子会话的种类与收口没有；不是谁的子会话时为 null。分支会话也有 `parent_session_id`，
    * 所以同样折在原会话下面，但它算人开的，等你时照样挂 For you。旧服务端不给，没给就当 null。
    */
@@ -378,21 +383,69 @@ export function withinToday(
 ): WorkbenchSession[] {
   const floor = startOfToday(now);
   const pickedGroupIds = expandSessionGroupIds(sessions, pickedToday);
+  const byId = new Map(sessions.map((s) => [s.session_id, s]));
   const localOpsIds = new Set(
     sessions.filter((s) => s.local_ops).map((s) => s.session_id)
   );
-  return sessions.filter((s) => {
-    if (pickedGroupIds.has(s.session_id)) return true;
-    if (s.local_ops) return false;
-    if (s.parent_session_id && localOpsIds.has(s.parent_session_id)) return false;
+  const isFlatWorker = (node: WorkbenchSession | undefined): boolean =>
+    node?.origin === 'worker' &&
+    node?.relation?.kind !== 'branch' &&
+    node?.relation?.kind !== 'handoff';
+
+  const baseKeepIds = new Set<string>();
+  for (const s of sessions) {
+    if (pickedGroupIds.has(s.session_id)) {
+      baseKeepIds.add(s.session_id);
+      continue;
+    }
+    if (s.local_ops) continue;
+    if (s.parent_session_id && localOpsIds.has(s.parent_session_id)) continue;
     const repliedToday = s.last_reply_at !== null && s.last_reply_at >= floor;
     const bornToday = s.last_reply_at === null && s.created_at >= floor;
     // 终端正停在输入提示符等人（isForYou 为真）时，这场会话不可能同时"正在跑新一轮"。
     // 挡掉被后台保活或外部触碰短暂标成 running 的隔日旧会话，避免幽灵闪现 90 秒又消失。
     const runningToday =
       s.status === 'running' && s.last_active_at >= floor && !isForYou(s.session_id);
-    return repliedToday || bornToday || runningToday;
-  });
+    if (repliedToday || bornToday || runningToday) {
+      baseKeepIds.add(s.session_id);
+    }
+  }
+
+  // 对齐后端 24h 窗口家族扩展：当某条平铺 worker 在 24h 内活跃（例如 5 天前派出的任务延迟回调
+  // 今日唤醒旧子会话），若其真实非平铺宿主（主干/分支/交接/定时）已滑出 24h 窗口但仍在 sessions 中，
+  // 只保留该最小宿主锚点（不连带拉入宿主的其它陈年子孙），避免该 worker 失去宿主落入孤儿分组。
+  const hostAnchorIds = new Set<string>();
+  for (const sid of baseKeepIds) {
+    const s = byId.get(sid);
+    if (!s || !isFlatWorker(s)) continue;
+    let cur = s.parent_session_id;
+    const seen = new Set<string>([s.session_id]);
+    let anchorId: string | null = null;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const node = byId.get(cur);
+      if (!node) break;
+      if (!isFlatWorker(node)) {
+        anchorId = cur;
+        break;
+      }
+      cur = node.parent_session_id;
+    }
+    if (!anchorId && s.host_session_id && s.host_session_id !== s.session_id) {
+      const hostNode = byId.get(s.host_session_id);
+      if (hostNode && !isFlatWorker(hostNode)) {
+        anchorId = s.host_session_id;
+      }
+    }
+    if (anchorId && !baseKeepIds.has(anchorId)) {
+      const anchor = byId.get(anchorId);
+      if (anchor && !anchor.local_ops) {
+        hostAnchorIds.add(anchorId);
+      }
+    }
+  }
+
+  return sessions.filter((s) => baseKeepIds.has(s.session_id) || hostAnchorIds.has(s.session_id));
 }
 
 /**

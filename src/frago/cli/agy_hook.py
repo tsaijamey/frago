@@ -381,7 +381,8 @@ def _bind_launch_handle(payload: dict[str, Any]) -> None:
         if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str)
         else os.getcwd()
     )
-    agy_store.put_binding(handle, cid, cwd)
+    if not agy_store.put_binding(handle, cid, cwd):
+        return
     if not handle.startswith("webui-"):
         with contextlib.suppress(Exception):
             from frago.session.session_origin import record_attributed_dispatch

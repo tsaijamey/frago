@@ -148,8 +148,10 @@ class StateManager:
         """Load main config from storage (delegates to StateLoader)."""
         return StateLoader.load_config()
 
-    def _load_gh_status(self) -> Dict[str, Any]:
+    def _load_gh_status(self, force: bool = False) -> Dict[str, Any]:
         """Load GitHub CLI status (delegates to StateLoader)."""
+        if force:
+            return StateLoader.load_gh_status(force=True)
         return StateLoader.load_gh_status()
 
     # ============================================================
@@ -250,11 +252,19 @@ class StateManager:
 
         logger.debug("Config refreshed")
 
-    async def refresh_gh_status(self, broadcast: bool = True) -> None:
+    async def refresh_gh_status(self, broadcast: bool = True, force: bool = False) -> None:
         """Refresh GitHub CLI status."""
         loop = asyncio.get_event_loop()
-        self._state.gh_status = await loop.run_in_executor(None, self._load_gh_status)
+        loader = (lambda: self._load_gh_status(force=True)) if force else self._load_gh_status
+        self._state.gh_status = await loop.run_in_executor(None, loader)
         self._state.version += 1
+
+        try:
+            from frago.server.services.data_repo_init_service import DataRepoInitService
+
+            DataRepoInitService.maybe_start_async(self._state.gh_status)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("DataRepoInitService.maybe_start_async skipped: %s", exc)
 
         if broadcast:
             await self._broadcast_raw("data_gh_status", self._state.gh_status)

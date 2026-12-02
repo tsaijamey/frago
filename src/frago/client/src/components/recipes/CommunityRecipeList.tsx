@@ -4,15 +4,16 @@
  * Displays a searchable grid of community recipes with install/update functionality.
  */
 
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Globe, AlertCircle, ExternalLink, Loader2 } from 'lucide-react';
+import { Globe, AlertCircle } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { useAsync } from '@/hooks/useAsync';
 import * as api from '@/api';
 import CommunityRecipeCard from './CommunityRecipeCard';
+import GitHubSetupModal from '@/components/github/GitHubSetupModal';
 import EmptyState from '@/components/ui/EmptyState';
-import type { GhCliStatus } from '@/types/pywebview';
+import type { GhCliStatus } from '@/types/api';
 
 interface CommunityRecipeListProps {
   /** 搜索框在配方页共用的工具栏里，这里只拿搜索词来筛。 */
@@ -23,40 +24,22 @@ export default function CommunityRecipeList({ search }: CommunityRecipeListProps
   const { t } = useTranslation();
   const { communityRecipes, loadCommunityRecipes, showToast } = useAppStore();
   const [installingRecipe, setInstallingRecipe] = useState<string | null>(null);
-  const [loginLoading, setLoginLoading] = useState(false);
+  const [ghModalOpen, setGhModalOpen] = useState(false);
 
   // Check GitHub CLI status (loading/error handled by useAsync)
-  const { data: ghStatus, loading: ghLoading, run: checkGhStatus } = useAsync<GhCliStatus>(
-    api.checkGhCli
-  );
+  const { data: ghStatus, loading: ghLoading, run: checkGhStatus } = useAsync<
+    GhCliStatus,
+    [boolean?]
+  >(api.checkGhCli);
 
-  // Handle GitHub login
-  const handleLogin = async () => {
-    try {
-      setLoginLoading(true);
-      const result = await api.ghAuthLogin();
-      if (result.status === 'ok') {
-        showToast(t('recipes.ghLoginStarted'), 'info');
-        // Poll for auth status after a delay
-        setTimeout(async () => {
-          await checkGhStatus();
-          await loadCommunityRecipes();
-          setLoginLoading(false);
-        }, 5000);
-      } else {
-        showToast(result.error || t('recipes.ghLoginFailed'), 'error');
-        setLoginLoading(false);
-      }
-    } catch (err) {
-      console.error('Failed to start gh login:', err);
-      showToast(t('recipes.ghLoginFailed'), 'error');
-      setLoginLoading(false);
-    }
-  };
+  const handleStatusChange = useCallback(async () => {
+    await checkGhStatus(true);
+    await loadCommunityRecipes();
+  }, [checkGhStatus, loadCommunityRecipes]);
 
   // Load community recipes and check gh status on mount
   useEffect(() => {
-    checkGhStatus();
+    void checkGhStatus(false);
     if (communityRecipes.length === 0) {
       loadCommunityRecipes();
     }
@@ -82,7 +65,6 @@ export default function CommunityRecipeList({ search }: CommunityRecipeListProps
       const result = await api.installCommunityRecipe(name, force);
       if (result.status === 'ok') {
         showToast(t('recipes.installSuccess', { name }), 'success');
-        // Refresh the list to update install status
         await loadCommunityRecipes();
       } else {
         showToast(result.error || t('recipes.installFailed'), 'error');
@@ -102,7 +84,6 @@ export default function CommunityRecipeList({ search }: CommunityRecipeListProps
       const result = await api.updateCommunityRecipe(name);
       if (result.status === 'ok') {
         showToast(t('recipes.updateSuccess', { name }), 'success');
-        // Refresh the list to update status
         await loadCommunityRecipes();
       } else {
         showToast(result.error || t('recipes.updateFailed'), 'error');
@@ -122,7 +103,6 @@ export default function CommunityRecipeList({ search }: CommunityRecipeListProps
       const result = await api.uninstallCommunityRecipe(name);
       if (result.status === 'ok') {
         showToast(t('recipes.uninstallSuccess', { name }), 'success');
-        // Refresh the list to update status
         await loadCommunityRecipes();
       } else {
         showToast(result.error || t('recipes.uninstallFailed'), 'error');
@@ -168,30 +148,16 @@ export default function CommunityRecipeList({ search }: CommunityRecipeListProps
               </p>
             )}
             <div className="rl-notice-actions">
-              {!ghStatus.installed ? (
-                <a
-                  href="https://cli.github.com/"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="rl-notice-link"
-                >
-                  {t('recipes.installGhCli')}
-                  <ExternalLink size={13} />
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleLogin}
-                  disabled={loginLoading}
-                  className="rl-btn rl-btn--warning"
-                >
-                  {loginLoading && <Loader2 size={14} className="animate-spin" />}
-                  {t('recipes.loginToGitHub')}
-                </button>
-              )}
               <button
                 type="button"
-                onClick={checkGhStatus}
+                onClick={() => setGhModalOpen(true)}
+                className="rl-btn rl-btn--warning"
+              >
+                {!ghStatus.installed ? t('recipes.installGhCli') : t('recipes.loginToGitHub')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void checkGhStatus(true)}
                 disabled={ghLoading}
                 className="rl-notice-link"
               >
@@ -235,6 +201,13 @@ export default function CommunityRecipeList({ search }: CommunityRecipeListProps
           </div>
         </>
       )}
+
+      <GitHubSetupModal
+        isOpen={ghModalOpen}
+        onClose={() => setGhModalOpen(false)}
+        ghStatus={ghStatus}
+        onStatusChange={handleStatusChange}
+      />
     </div>
   );
 }

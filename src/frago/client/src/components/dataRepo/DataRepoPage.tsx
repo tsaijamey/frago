@@ -12,8 +12,8 @@
  *   someone what is going on; the file list is a sample underneath it.
  * - **The GitHub prerequisite.** Without gh installed and signed in there is
  *   no repository to push to, so the page does not pretend otherwise: it shows
- *   the setup path and nothing else, handing off to the same flow the banner
- *   uses rather than inventing a second one.
+ *   the setup path and nothing else, handing off to the same tutorial flow the
+ *   banner uses rather than inventing a second one.
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -26,33 +26,33 @@ import {
   ShieldAlert,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   GitBranch,
   ExternalLink,
   ChevronDown,
   ChevronRight,
   Search,
+  Copy,
+  Check,
   X,
 } from 'lucide-react';
 import * as api from '@/api';
 import { useAppStore } from '@/stores/appStore';
-import type { AreaCount, DataRepoStatus, GhCliStatus, PendingFile, SyncTask } from '@/types/api';
+import type {
+  AreaCount,
+  AutoInitStatus,
+  DataRepoStatus,
+  GhCliStatus,
+  PendingFile,
+  SyncTask,
+} from '@/types/api';
 import GitHubSetupModal from '@/components/github/GitHubSetupModal';
 import SyncDialog from './SyncDialog';
 
-/** While a sync runs, pending counts change under us; follow along. */
+/** While a sync or auto-init runs, status changes under us; follow along. */
 const POLL_RUNNING_MS = 5_000;
 const POLL_IDLE_MS = 60_000;
 
-/**
- * Kind of change is a neutral fact, so it is told apart by text weight alone.
- * Orange reads as a warning and green as "act" or "running"; either would make
- * a routine edit look like something to deal with. The real risk — a mass
- * deletion — has its own red notice further up.
- *
- * It is drawn as a small pill rather than a bare word: on a line that already
- * carries a file name, a prefix and a path, a pill is what makes "what kind of
- * change is this" readable at a glance.
- */
 const STATUS_STYLES: Record<string, string> = {
   modified: 'text-[var(--text-secondary)]',
   deleted: 'text-[var(--text-secondary)]',
@@ -68,11 +68,6 @@ const GROUP_ROWS = 8;
 /** The two biggest directories open by default; the rest start folded. */
 const GROUPS_OPEN_BY_DEFAULT = 2;
 
-/**
- * The area a path belongs to. Must match `_top_level` in
- * services/data_repo_service.py exactly — the rollup is keyed by it, and a
- * path that maps to a different key silently falls out of every group.
- */
 function areaOf(path: string): string {
   const slash = path.indexOf('/');
   if (slash < 0) return path;
@@ -82,20 +77,11 @@ function areaOf(path: string): string {
 
 interface FileGroup {
   area: string;
-  /** From the rollup, which counts everything — never from the sample. */
   total: number;
   rows: PendingFile[];
-  /** Per-kind counts, only when they are known to cover the whole area. */
   counts: Record<string, number> | null;
 }
 
-/**
- * Group heads take their number from the rollup (the full count); rows come
- * from a sample. Newer servers send each area its own sample and breakdown.
- * Older ones only send the flat `files` sample, capped at 500 in git's order,
- * so a large repository leaves some areas short: those keep the true total on
- * the head but show no breakdown rather than a number that is too small.
- */
 function buildGroups(rollup: AreaCount[], files: PendingFile[]): FileGroup[] {
   const fromFlat = new Map<string, PendingFile[]>();
   for (const file of files) {
@@ -124,28 +110,165 @@ function buildGroups(rollup: AreaCount[], files: PendingFile[]): FileGroup[] {
   });
 }
 
+function CopyableCommand({ value }: { value: string }) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard?.writeText(value);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard may be unavailable on plain HTTP; command stays visible to select manually.
+    }
+  };
+
+  return (
+    <div className="flex items-center gap-2 rounded-md bg-[var(--bg-tertiary)] px-3 py-1.5">
+      <code className="flex-1 min-w-0 overflow-x-auto whitespace-pre text-xs font-mono text-[var(--text-primary)]">
+        {value}
+      </code>
+      <button
+        type="button"
+        onClick={() => void handleCopy()}
+        className="shrink-0 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        aria-label={t('githubGuard.copyCode')}
+      >
+        {copied ? <Check size={13} /> : <Copy size={13} />}
+      </button>
+    </div>
+  );
+}
+
+function AutoInitBanner({
+  autoInit,
+  retrying,
+  onRetry,
+}: {
+  autoInit: AutoInitStatus;
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  const { t } = useTranslation();
+
+  if (autoInit.state === 'initializing') {
+    return (
+      <div className="flex items-center gap-2 rounded-md border border-[var(--accent-primary-20)] bg-[var(--accent-primary-10)] p-3 text-sm">
+        <Loader2 size={16} className="shrink-0 animate-spin text-[var(--accent-primary)]" />
+        <span className="text-[var(--text-primary)]">{t('dataRepo.autoInit.initializing')}</span>
+      </div>
+    );
+  }
+
+  if (autoInit.state === 'conflict') {
+    const isPublic = autoInit.conflict_reason === 'public_repo';
+    return (
+      <div className="flex items-start gap-2 rounded-md border border-accent-error-border bg-accent-error-10 p-3 text-sm">
+        <AlertCircle size={16} className="mt-0.5 shrink-0 text-accent-error" />
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="font-medium text-[var(--text-primary)]">
+            {isPublic
+              ? t('dataRepo.autoInit.conflictPublicTitle')
+              : t('dataRepo.autoInit.conflictNonEmptyTitle')}
+          </p>
+          <p className="text-[var(--text-secondary)]">
+            {isPublic
+              ? t('dataRepo.autoInit.conflictPublicBody')
+              : t('dataRepo.autoInit.conflictNonEmptyBody')}
+          </p>
+          {autoInit.remote_url && (
+            <a
+              href={autoInit.remote_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline"
+            >
+              {autoInit.remote_url}
+              <ExternalLink size={12} />
+            </a>
+          )}
+          {autoInit.recommended_command && <CopyableCommand value={autoInit.recommended_command} />}
+        </div>
+      </div>
+    );
+  }
+
+  if (autoInit.state === 'needs_scope') {
+    return (
+      <div className="flex items-start gap-2 rounded-md border border-accent-warning-border bg-accent-warning-10 p-3 text-sm">
+        <AlertTriangle size={16} className="mt-0.5 shrink-0 text-accent-warning" />
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="font-medium text-[var(--text-primary)]">
+            {t('dataRepo.autoInit.needsScopeTitle')}
+          </p>
+          <p className="text-[var(--text-secondary)]">
+            {t('dataRepo.autoInit.needsScopeBody')}
+          </p>
+          <CopyableCommand value={autoInit.recommended_command || 'gh auth refresh -s repo'} />
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={retrying}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-base)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+          >
+            <RefreshCw size={12} className={retrying ? 'animate-spin' : undefined} />
+            {t('dataRepo.autoInit.retry')}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (autoInit.state === 'error') {
+    return (
+      <div className="flex items-start gap-2 rounded-md border border-accent-error-border bg-accent-error-10 p-3 text-sm">
+        <AlertCircle size={16} className="mt-0.5 shrink-0 text-accent-error" />
+        <div className="min-w-0 flex-1 space-y-2">
+          <p className="font-medium text-[var(--text-primary)]">
+            {t('dataRepo.autoInit.errorTitle')}
+          </p>
+          <p className="break-words text-[var(--text-secondary)]">
+            {autoInit.error || autoInit.message}
+          </p>
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={retrying}
+            className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-base)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+          >
+            <RefreshCw size={12} className={retrying ? 'animate-spin' : undefined} />
+            {t('dataRepo.autoInit.retry')}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
+
 export default function DataRepoPage() {
   const { t, i18n } = useTranslation();
   const switchPage = useAppStore((state) => state.switchPage);
 
   const [gh, setGh] = useState<GhCliStatus | null>(null);
-  // Whether the gh check has come back at all. Distinct from `gh` being null:
-  // "not asked yet" and "asked, nothing there" lead to opposite screens, and
-  // conflating them is what made the login prompt flash past on every visit.
   const [ghChecked, setGhChecked] = useState(false);
   const [status, setStatus] = useState<DataRepoStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [running, setRunning] = useState(false);
+  const [retryingInit, setRetryingInit] = useState(false);
   const [task, setTask] = useState<SyncTask | null>(null);
   const [ghModalOpen, setGhModalOpen] = useState(false);
   const [syncDialogOpen, setSyncDialogOpen] = useState(false);
 
   const ghReady = !!gh?.installed && !!gh?.authenticated;
+  const autoInitializing = status?.auto_init?.state === 'initializing';
 
-  const loadGh = useCallback(async () => {
+  const loadGh = useCallback(async (force = false) => {
     try {
-      setGh(await api.checkGhCli());
+      setGh(await api.checkGhCli(force));
     } catch (err) {
       console.error('Failed to check gh status:', err);
     } finally {
@@ -171,29 +294,39 @@ export default function DataRepoPage() {
     }
   }, []);
 
+  const handleRetryAutoInit = useCallback(async () => {
+    setRetryingInit(true);
+    try {
+      const next = await api.triggerDataRepoAutoInit(true);
+      setStatus((prev) => (prev ? { ...prev, auto_init: next } : prev));
+      await loadStatus();
+    } catch (err) {
+      console.error('Failed to trigger data repo auto-init:', err);
+    } finally {
+      setRetryingInit(false);
+    }
+  }, [loadStatus]);
+
   useEffect(() => {
-    loadGh();
+    void loadGh(false);
   }, [loadGh]);
 
-  // Nothing here is meaningful until GitHub is connected, and asking git about
-  // 26,000 paths on a loop while the page shows a setup prompt is pure waste.
   useEffect(() => {
     if (!ghReady) {
       setLoading(false);
       return;
     }
-    loadStatus();
-    const timer = setInterval(loadStatus, running ? POLL_RUNNING_MS : POLL_IDLE_MS);
+    void loadStatus();
+    const interval = running || autoInitializing ? POLL_RUNNING_MS : POLL_IDLE_MS;
+    const timer = setInterval(() => void loadStatus(), interval);
     return () => clearInterval(timer);
-  }, [ghReady, running, loadStatus]);
+  }, [ghReady, running, autoInitializing, loadStatus]);
 
   const handleStarted = useCallback((started: SyncTask | null) => {
     setTask(started);
     setRunning(true);
   }, []);
 
-  // Keyed by area. Survives every re-count (60 s idle, 5 s while syncing);
-  // not persisted — a reload goes back to the two biggest open.
   const [openAreas, setOpenAreas] = useState<Record<string, boolean>>({});
 
   const counts = useMemo(() => status?.counts ?? {}, [status?.counts]);
@@ -211,10 +344,6 @@ export default function DataRepoPage() {
     [status]
   );
 
-  // A few hundred pending files is the normal state of this repository, so the
-  // file list needs a way to be searched, not just folded. Filtering happens
-  // here, on the sample already in hand — no extra round trip, and it narrows
-  // the rows inside their groups rather than reshuffling the groups themselves.
   const [fileQuery, setFileQuery] = useState('');
   const visibleGroups = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -244,9 +373,6 @@ export default function DataRepoPage() {
     }).format(date);
   }, [status?.last_commit?.committed_at, i18n?.language]);
 
-  // Until the gh check comes back, this page has nothing true to say. Guessing
-  // "not connected" and correcting a moment later flashes a login prompt at
-  // people who are already logged in — every single visit.
   if (!ghChecked) {
     return (
       <div className="flex flex-1 items-center justify-center p-8">
@@ -286,16 +412,16 @@ export default function DataRepoPage() {
           isOpen={ghModalOpen}
           onClose={() => setGhModalOpen(false)}
           ghStatus={gh}
-          onStatusChange={loadGh}
+          onStatusChange={() => loadGh(true)}
         />
       </div>
     );
   }
 
+  const missingOrigin = !!status?.configured && status.has_origin === false;
+
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
-      {/* 标题前的绿色数据库图标去掉了：绿只给主动作，这一屏的绿留给「同步」。
-          仓库链接占页头短计数的位置，中性弱色。 */}
       <PageHeader
         title={t('dataRepo.title')}
         meta={
@@ -314,7 +440,7 @@ export default function DataRepoPage() {
         secondary={
           <button
             type="button"
-            onClick={loadStatus}
+            onClick={() => void loadStatus()}
             disabled={refreshing}
             className="page-header-btn page-header-btn--icon page-header-btn--ghost"
             aria-label={t('dataRepo.refresh')}
@@ -327,7 +453,7 @@ export default function DataRepoPage() {
           label: running ? t('dataRepo.syncing') : t('dataRepo.syncButton'),
           icon: running ? <Loader2 size={14} className="animate-spin" /> : <UploadCloud size={14} />,
           onClick: () => setSyncDialogOpen(true),
-          disabled: running || !status?.configured,
+          disabled: running || !status?.configured || status?.has_origin === false,
         }}
       />
 
@@ -339,19 +465,76 @@ export default function DataRepoPage() {
             {t('dataRepo.loading')}
           </div>
         ) : !status?.configured ? (
-          <div className="flex items-start gap-2 rounded-md border border-accent-warning-border bg-accent-warning-10 p-4 text-sm">
-            <AlertCircle size={16} className="mt-0.5 shrink-0 text-accent-warning" />
-            <div>
-              <p className="font-medium text-[var(--text-primary)]">
-                {t('dataRepo.notConfiguredTitle')}
-              </p>
-              <p className="mt-1 text-[var(--text-secondary)]">
-                {t('dataRepo.notConfiguredBody', { path: status?.repo_path })}
-              </p>
+          <div className="space-y-3">
+            <div className="flex items-start gap-2 rounded-md border border-accent-warning-border bg-accent-warning-10 p-4 text-sm">
+              <AlertCircle size={16} className="mt-0.5 shrink-0 text-accent-warning" />
+              <div className="min-w-0 flex-1 space-y-2">
+                <p className="font-medium text-[var(--text-primary)]">
+                  {t('dataRepo.notConfiguredTitle')}
+                </p>
+                <p className="text-[var(--text-secondary)]">
+                  {t('dataRepo.notConfiguredBody', { path: status?.repo_path })}
+                </p>
+                {(!status?.auto_init || status.auto_init.state === 'idle') && gh?.verified !== false && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRetryAutoInit()}
+                    disabled={retryingInit}
+                    className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] px-3 py-1.5 text-xs font-medium text-[var(--text-on-accent)] hover:opacity-90 disabled:opacity-50"
+                  >
+                    {retryingInit ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <RefreshCw size={12} />
+                    )}
+                    {t('dataRepo.autoInit.triggerNow')}
+                  </button>
+                )}
+              </div>
             </div>
+            {status?.auto_init && (
+              <AutoInitBanner
+                autoInit={status.auto_init}
+                retrying={retryingInit}
+                onRetry={() => void handleRetryAutoInit()}
+              />
+            )}
           </div>
         ) : (
           <>
+            {status.auto_init && status.auto_init.state !== 'ready' && status.auto_init.state !== 'idle' && (
+              <AutoInitBanner
+                autoInit={status.auto_init}
+                retrying={retryingInit}
+                onRetry={() => void handleRetryAutoInit()}
+              />
+            )}
+
+            {missingOrigin && (
+              <div className="flex items-start gap-2 rounded-md border border-accent-warning-border bg-accent-warning-10 p-3 text-sm">
+                <AlertTriangle size={16} className="mt-0.5 shrink-0 text-accent-warning" />
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <p className="font-medium text-[var(--text-primary)]">
+                    {t('dataRepo.noOriginTitle')}
+                  </p>
+                  <p className="text-[var(--text-secondary)]">
+                    {t('dataRepo.noOriginBody')}
+                  </p>
+                  {(!status.auto_init || status.auto_init.state === 'idle') && gh?.verified !== false && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryAutoInit()}
+                      disabled={retryingInit}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-color)] bg-[var(--bg-base)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-tertiary)] disabled:opacity-50"
+                    >
+                      <RefreshCw size={12} className={retryingInit ? 'animate-spin' : undefined} />
+                      {t('dataRepo.autoInit.triggerNow')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {running && (
               <div className="flex items-start gap-2 rounded-md border border-[var(--accent-primary-20)] bg-[var(--accent-primary-10)] p-3 text-sm">
                 <Loader2 size={16} className="mt-0.5 shrink-0 animate-spin text-[var(--accent-primary)]" />
@@ -378,10 +561,6 @@ export default function DataRepoPage() {
               </div>
             )}
 
-            {/* A stored credential we could not confirm. Said quietly here
-                rather than as a login prompt: the user is not logged out, and
-                treating a network blip as one would send them re-authenticating
-                for no reason. */}
             {gh && gh.verified === false && (
               <div className="flex items-start gap-2 rounded-md border border-accent-warning-border bg-accent-warning-10 p-3 text-sm">
                 <AlertCircle size={16} className="mt-0.5 shrink-0 text-accent-warning" />
@@ -398,10 +577,6 @@ export default function DataRepoPage() {
               </div>
             )}
 
-            {/* Headline numbers: four separate cards rather than one flat strip.
-                Laid out edge to edge they read as one grey block in light mode;
-                as four double-bezel cards each figure has its own surface and
-                the row can be scanned left to right. */}
             <div className="grid grid-cols-2 gap-2.5 md:grid-cols-[1.2fr_0.8fr_0.8fr_1.6fr]">
               <div className="ui-bezel-card !p-3.5">
                 <p className="text-[11px] text-[var(--text-muted)]">{t('dataRepo.pending')}</p>
@@ -428,12 +603,10 @@ export default function DataRepoPage() {
                       type="button"
                       className="fix-btn warn"
                       onClick={() => setSyncDialogOpen(true)}
-                      disabled={running}
+                      disabled={running || status.has_origin === false}
                       data-testid="data-push-now"
                     >
-                      {t('dataRepo.pushNow', {
-                        defaultValue: i18n?.language?.startsWith('zh') ? '立即推送' : 'Push now',
-                      })}
+                      {t('dataRepo.pushNow')}
                     </button>
                   )}
                 </div>
@@ -469,7 +642,6 @@ export default function DataRepoPage() {
             </div>
 
             {status.pending_total === 0 && status.ahead === 0 ? (
-              /* Success is a fact, not an action: neutral, with the check doing the talking. */
               <div className="flex items-center gap-2 rounded-md border border-[var(--border-color)] bg-[var(--bg-hover)] p-4 text-sm text-[var(--text-primary)]">
                 <CheckCircle2 size={16} className="shrink-0 text-[var(--text-secondary)]" />
                 {t('dataRepo.allBackedUp')}
@@ -490,9 +662,6 @@ export default function DataRepoPage() {
                   </div>
                 )}
 
-                {/* The rollup: the only view that makes five figures legible.
-                    Two columns, bars scaled to the largest area so the longest
-                    one fills its track. */}
                 {status.rollup.length > 0 && (
                   <section>
                     <h3 className="mb-2 flex items-baseline gap-2 text-sm font-semibold text-[var(--text-primary)]">
@@ -534,11 +703,6 @@ export default function DataRepoPage() {
                   </section>
                 )}
 
-                {/* Files, grouped by the same areas as the bars. Group heads carry
-                    the full count; rows are a sample of at most GROUP_ROWS.
-                    With hundreds of pending files the list needs a way in, so the
-                    heading row also carries a filter box — it narrows the rows
-                    inside each group and drops groups that end up empty. */}
                 {groups.length > 0 && (
                   <section>
                     <div className="mb-2 flex flex-wrap items-baseline gap-x-2 gap-y-2">
@@ -554,12 +718,8 @@ export default function DataRepoPage() {
                           type="text"
                           value={fileQuery}
                           onChange={(e) => setFileQuery(e.target.value)}
-                          placeholder={t('dataRepo.searchFiles', {
-                            defaultValue: 'Search files...',
-                          })}
-                          aria-label={t('dataRepo.searchFiles', {
-                            defaultValue: 'Search files...',
-                          })}
+                          placeholder={t('dataRepo.searchFiles')}
+                          aria-label={t('dataRepo.searchFiles')}
                         />
                         {fileQuery && (
                           <button
@@ -575,8 +735,6 @@ export default function DataRepoPage() {
                     </div>
                     <div className="space-y-2">
                       {visibleGroups.map((group, i) => {
-                        // While a filter is on, groups are open: the point of
-                        // typing a name is to see the match, not to fold again.
                         const open = fileQuery ? true : openAreas[group.area] ?? i < GROUPS_OPEN_BY_DEFAULT;
                         const shown = open ? group.rows.slice(0, GROUP_ROWS) : [];
                         const more = group.total - shown.length;
@@ -618,9 +776,6 @@ export default function DataRepoPage() {
                                 data-file-row
                                 className="flex min-w-0 items-center gap-2.5 border-t border-[var(--border-color)] px-3 py-1"
                               >
-                                {/* The kind of change as a small pill, so it lines
-                                    up column-wise and reads as a label rather than
-                                    a word glued to the front of the path. */}
                                 <span
                                   className={`inline-flex h-[18px] w-[58px] shrink-0 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[11px] ${
                                     STATUS_STYLES[file.status] ?? STATUS_MUTED
@@ -646,7 +801,7 @@ export default function DataRepoPage() {
                       })}
                       {visibleGroups.length === 0 && (
                         <p className="rounded-[10px] border border-[var(--border-color)] px-3 py-6 text-center text-xs text-[var(--text-muted)]">
-                          {t('dataRepo.searchEmpty', { defaultValue: 'No file matches.' })}
+                          {t('dataRepo.searchEmpty')}
                         </p>
                       )}
                     </div>

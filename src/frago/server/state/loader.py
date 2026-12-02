@@ -113,11 +113,13 @@ class StateLoader:
             return {}
 
     @staticmethod
-    def load_gh_status() -> Dict[str, Any]:
+    def load_gh_status(force: bool = False) -> Dict[str, Any]:
         """Load GitHub CLI status."""
         try:
             from frago.server.services.github_service import GitHubService
 
+            if force:
+                return GitHubService.check_gh_cli(force=True)
             return GitHubService.check_gh_cli()
         except Exception as e:
             logger.error(f"Failed to load gh status: {e}")

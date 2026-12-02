@@ -337,7 +337,17 @@ class UiSessionLifecycleService:
                 if has_real_transcript_error:
                     onto_updates.append((sid, "error", "startup_orphan_error"))
                 elif stats.last_event_kind in ("assistant_text", "turn_end"):
-                    onto_updates.append((sid, "awaiting_input", None, "end_turn"))
+                    from frago.session.service import (
+                        is_background_session,
+                        session_has_unanswered_interactive_card,
+                    )
+
+                    if is_background_session(
+                        onto_rec
+                    ) and not session_has_unanswered_interactive_card(sid):
+                        onto_updates.append((sid, "completed", ""))
+                    else:
+                        onto_updates.append((sid, "awaiting_input", None, "end_turn"))
 
         # 3. Reconcile stale coreagent ontology records with zero live runtime processes
         pane_sids = {p.session_id for p in panes}

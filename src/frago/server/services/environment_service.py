@@ -118,19 +118,16 @@ _VERSION_COMMANDS: dict[str, list[str]] = {
 _VERSION_PATTERN = re.compile(r"(\d+\.[0-9A-Za-z.]*[0-9A-Za-z])")
 
 def _search_path() -> str:
-    """找命令用的 PATH：当前进程的，再补上几个用户级目录。
+    """找命令用的 PATH：当前进程的，再补上几个用户级与托管目录。
 
     服务可能是开机自启拉起来的。那种情况下进程拿到的 PATH 是系统给的最小集，用户自己
-    装在 ``~/.local/bin`` 和 Homebrew 里的东西全都不在上面——照那份 PATH 探测，这张表
-    会把机器上明明装着的东西一律报成没装。
+    装在 ``~/.local/bin``、Homebrew 与 ``~/.frago/tools/gh/bin`` 里的东西全都不在上面——
+    照那份 PATH 探测，这张表会把机器上明明装着的东西一律报成没装。
     """
+    from frago.server.services.subprocess_utils import get_extra_bin_dirs
+
     parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    extra = [str(Path.home() / ".local" / "bin")]
-    if platform.system() == "Darwin":
-        extra += ["/opt/homebrew/bin", "/usr/local/bin"]
-    elif platform.system() == "Linux":
-        extra += ["/usr/local/bin", "/usr/bin"]
-    for p in extra:
+    for p in get_extra_bin_dirs():
         if p not in parts:
             parts.append(p)
     return os.pathsep.join(parts)

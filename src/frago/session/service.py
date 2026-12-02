@@ -622,11 +622,20 @@ class SessionOntologyService:
                 target = "awaiting_input"
                 if waiting_reason is not None:
                     new_waiting_reason = waiting_reason
-        elif current in zombie_states and is_alive is False and age >= float(stale_after_seconds):
-            target = "completed"
-            new_waiting_reason = None
-        elif current in zombie_states and is_alive is None and age >= float(stale_after_seconds):
-            # When caller has no live signal and inactivity exceeded stale threshold, converge zombie sessions
+        elif (
+            (
+                current == "awaiting_input"
+                and str(rec.waiting_reason or "").strip().lower() == "end_turn"
+                and (is_background_session(rec) or is_alive is False)
+                and not session_has_unanswered_interactive_card(clean_sid)
+                and not session_has_in_flight_dispatch(clean_sid)
+            )
+            or (
+                current in zombie_states
+                and is_alive in {False, None}
+                and age >= float(stale_after_seconds)
+            )
+        ):
             target = "completed"
             new_waiting_reason = None
 
@@ -764,6 +773,84 @@ DISCONNECT_CRASH_GRACE_SECONDS = 300.0
 IN_PROGRESS_TRANSCRIPT_KINDS: frozenset[str] = frozenset(
     {"tool.call", "tool.result", "subagent.dispatch", "user.say", "agent.think"}
 )
+BACKGROUND_SESSION_ORIGINS: frozenset[str] = frozenset({"worker", "schedule", "dispatch"})
+
+
+def is_background_session(
+    onto_rec: Any = None,
+    *,
+    origin: str | None = None,
+    is_worker: bool = False,
+    extra_env: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True iff the session is a background/autonomous origin (worker/schedule/dispatch).
+
+    Uses strict ``is True`` checks on ``is_worker`` so ``MagicMock`` objects in unit tests
+    never falsely evaluate as background sessions.
+    """
+    if is_worker is True:
+        return True
+    if onto_rec is not None:
+        if getattr(onto_rec, "is_worker", False) is True:
+            return True
+        rec_origin = getattr(onto_rec, "origin", None)
+        if isinstance(rec_origin, str) and rec_origin.strip().lower() in BACKGROUND_SESSION_ORIGINS:
+            return True
+        rec_rel = getattr(onto_rec, "relation_kind", None)
+        if isinstance(rec_rel, str) and rec_rel.strip().lower() == "dispatch":
+            return True
+    if isinstance(origin, str) and origin.strip().lower() in BACKGROUND_SESSION_ORIGINS:
+        return True
+    if extra_env:
+        if str(extra_env.get("FRAGO_AGENT_ROLE") or "").strip().lower() == "worker":
+            return True
+        env_origin = str(extra_env.get("FRAGO_SESSION_ORIGIN") or "").strip().lower()
+        if env_origin in BACKGROUND_SESSION_ORIGINS:
+            return True
+        if str(extra_env.get("FRAGO_SCHEDULE_ID") or "").strip():
+            return True
+        if str(extra_env.get("FRAGO_UNATTENDED") or "").strip() == "1":
+            return True
+    return False
+
+
+def session_has_unanswered_interactive_card(
+    session_id: str,
+    *,
+    records: Sequence[Any] | None = None,
+) -> bool:
+    """Pure/domain-layer check whether *session_id* currently holds an unanswered human decision card."""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid and records is None:
+        return False
+    with contextlib.suppress(Exception):
+        from frago.decision_inbox.card_parser import records_have_unanswered_interactive_card
+
+        if records is None:
+            from frago.session import record_reader
+
+            try:
+                records = record_reader.read_records(clean_sid, tail=True, limit=200)
+            except TypeError:
+                records = record_reader.read_records(clean_sid)
+        return records_have_unanswered_interactive_card(records)
+    return False
+
+
+def session_has_in_flight_dispatch(session_id: str) -> bool:
+    """Return True if *session_id* is the target or caller of an active async dispatch job."""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid:
+        return False
+    with contextlib.suppress(Exception):
+        from frago.session.async_dispatch import list_dispatch_jobs
+
+        for job in list_dispatch_jobs(active_only=True):
+            tid = str(getattr(job, "target_session_id", "") or "").strip()
+            cid = str(getattr(job, "caller_session_id", "") or "").strip()
+            if clean_sid in (tid, cid):
+                return True
+    return False
 
 
 def can_write_ontology_store(svc: SessionOntologyService | None = None) -> bool:
@@ -817,6 +904,7 @@ class LiveRuntimeProbes:
     live_drive_tmux: dict[str, str] = field(default_factory=dict)
     live_core_markers: set[str] = field(default_factory=set)
     live_dispatch_targets: set[str] = field(default_factory=set)
+    live_dispatch_callers: set[str] = field(default_factory=set)
     latest_dispatch_by_target: dict[str, Any] = field(default_factory=dict)
 
 
@@ -1061,7 +1149,7 @@ def collect_live_runtime_probes(
                 probes.latest_dispatch_by_target[tid] = job
 
             st = str(getattr(job, "status", "") or "").strip().lower()
-            if st in ("pending", "running"):
+            if st in ("pending", "running", "delivering"):
                 wpid = getattr(job, "watcher_pid", None)
                 created_s = _parse_iso_epoch(getattr(job, "created_at", None))
                 watcher_alive = isinstance(wpid, int) and wpid > 0 and _pid_is_alive(wpid)
@@ -1075,8 +1163,24 @@ def collect_live_runtime_probes(
                     or (tid in probes.live_drive_pids)
                     or (tid in probes.live_core_markers)
                 )
-                if watcher_alive or within_grace or target_alive:
+                if st in ("pending", "running") and (watcher_alive or within_grace or target_alive):
                     probes.live_dispatch_targets.add(tid)
+                cid = str(getattr(job, "caller_session_id", "") or "").strip()
+                if cid and (
+                    st == "delivering" or watcher_alive or within_grace or target_alive
+                ):
+                    probes.live_dispatch_callers.add(cid)
+
+    # 4. 认领型内核（agy / codex / opencode）的「启动把手 → 真实会话编号」映射回溯：
+    # 若 tmux 窗口仍保留临时把手名（如 rename_tmux 失败或尚未重命名），把对应真实会话编号也
+    # 标为物理存活，防止终端里正在运行的会话在静默满 5 分钟后被误判为离线中断。
+    if live_tmux_ids:
+        with contextlib.suppress(Exception):
+            from frago.session.session_origin import _load_handle_bindings
+
+            for handle, bound_sid in _load_handle_bindings().items():
+                if handle in live_tmux_ids and bound_sid and bound_sid not in probes.live_drive_tmux:
+                    probes.live_drive_tmux[bound_sid] = f"frago-agent-{handle}"
 
     return probes
 
@@ -1110,6 +1214,8 @@ def evaluate_session_liveness_and_state(
     probes: LiveRuntimeProbes | None = None,
     now_s: float | None = None,
     collapse_unmanaged_dead: bool = True,
+    has_unanswered_card: bool | None = None,
+    has_in_flight_dispatch: bool | None = None,
 ) -> EvaluatedSessionState:
     """Shared 6-precondition read-side evaluator (60s settled / 300s mid-turn crash / 21600s zombie).
 
@@ -1219,13 +1325,20 @@ def evaluate_session_liveness_and_state(
             heal_summary="" if onto_state == "error" else None,
         )
 
+    onto_summary = (
+        str(getattr(onto_rec, "summary", "") or "").strip()
+        if onto_rec is not None
+        else ""
+    )
     if (
         onto_rec is not None
         and onto_state == "error"
         and norm_card_status != "error"
         and norm_kind == "agent.say"
-        and last_reply_s is not None
-        and last_reply_s > onto_updated_s + 5.0
+        and (
+            (last_reply_s is not None and last_reply_s > onto_updated_s + 5.0)
+            or onto_summary == "process_terminated_mid_turn"
+        )
     ):
         return EvaluatedSessionState(
             ui_status="done" if norm_card_status == "running" else norm_card_status,
@@ -1486,13 +1599,60 @@ def evaluate_session_liveness_and_state(
             actively_running=actively_running,
         )
 
-    # Case B: onto in awaiting_input (NEVER self-heal or wash out to completed regardless of age)
+    # Case B: onto in awaiting_input
+    # - 显式暂停原因（needs_input / awaiting approval 等非 end_turn）、未作答交互卡、在途派发均严禁收敛；
+    # - 历史无 waiting_reason 的普通人类会话严禁靠时间/6h 僵尸洗白（保持 awaiting_input）；
+    # - 后台来源（worker/schedule/dispatch）在 end_turn 或转录已收口且无未答卡/在途派发时直落 completed；
+    # - 人类会话物理进程已退出 + waiting_reason == "end_turn" + 转录已收口且无未答卡/在途派发时收敛为 completed；
+    # - 人类会话物理进程仍存活 + waiting_reason == "end_turn" 保留 awaiting_input（选项 A）。
     if onto_state == "awaiting_input":
         ui = (
             ("done" if norm_kind == "agent.say" else "idle")
             if norm_card_status == "running"
             else norm_card_status
         )
+        onto_waiting = str(getattr(onto_rec, "waiting_reason", "") or "").strip().lower()
+        explicit_hold = onto_waiting == "needs_input" or (
+            bool(onto_waiting) and onto_waiting != "end_turn"
+        )
+        in_flight_dispatch = (
+            bool(has_in_flight_dispatch)
+            if has_in_flight_dispatch is not None
+            else (
+                probes is not None
+                and (
+                    session_id in probes.live_dispatch_targets
+                    or session_id in probes.live_dispatch_callers
+                )
+            )
+        )
+        is_bg = is_background_session(onto_rec)
+        dead_process = (not physically_alive) and (
+            liveness_flag is False or activity_age_s >= DISCONNECT_CRASH_GRACE_SECONDS
+        )
+        would_converge = False
+        if not explicit_hold and not in_flight_dispatch:
+            if is_bg:
+                would_converge = onto_waiting == "end_turn" or transcript_settled
+            elif dead_process and onto_waiting == "end_turn" and transcript_settled:
+                would_converge = True
+        resolved_unanswered_card = False
+        if would_converge:
+            resolved_unanswered_card = (
+                bool(has_unanswered_card)
+                if has_unanswered_card is not None
+                else session_has_unanswered_interactive_card(session_id)
+            )
+        can_converge_to_completed = would_converge and not resolved_unanswered_card
+        if can_converge_to_completed:
+            return EvaluatedSessionState(
+                ui_status=ui,
+                lifecycle_state="completed",
+                physically_alive=physically_alive,
+                actively_running=False,
+                heal_target="completed",
+                heal_summary="",
+            )
         return EvaluatedSessionState(
             ui_status=ui,
             lifecycle_state="awaiting_input",

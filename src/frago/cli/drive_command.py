@@ -644,12 +644,28 @@ def drive_send(
                     waiting_reason="needs_input",
                 )
             else:
-                onto_svc.complete_turn_if_current(
-                    target_sid,
-                    turn_seq=turn_seq,
-                    target_state="awaiting_input",
-                    waiting_reason="end_turn",
+                from frago.session.service import (
+                    is_background_session,
+                    session_has_unanswered_interactive_card,
                 )
+
+                cur_rec = onto_svc.get_session(target_sid)
+                is_bg = is_background_session(cur_rec) or (
+                    os.environ.get("FRAGO_AGENT_ROLE", "").strip().lower() == "worker"
+                )
+                if is_bg and not session_has_unanswered_interactive_card(target_sid):
+                    onto_svc.complete_turn_if_current(
+                        target_sid,
+                        turn_seq=turn_seq,
+                        target_state="completed",
+                    )
+                else:
+                    onto_svc.complete_turn_if_current(
+                        target_sid,
+                        turn_seq=turn_seq,
+                        target_state="awaiting_input",
+                        waiting_reason="end_turn",
+                    )
 
     # 等不到 done_signal 超时 → 报 timeout + 末屏 + 提示接管（负反馈）。
     if result.status == "timeout":

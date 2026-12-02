@@ -128,6 +128,7 @@ class TestSessionList:
             # 两层，缺了就只能靠编号形状在界面上再猜一遍。
             "origin",
             "parent_session_id",
+            "host_session_id",
             # 作为子会话的种类（派活 / 分支 / 交接）与收口没有。分支算人开的，却也折在原会话下。
             "relation",
             # 此刻开在 tmux 里没有，左栏据此挂流光。
@@ -1236,7 +1237,7 @@ class TestWorkbenchPruningAndPerfEquivalence:
             lambda: {"today": "2026-12-01", "picked": []},
         )
         monkeypatch.setattr(wb_route, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
-        wb_route._invalidate_session_rows_cache()
+        wb_route._SESSION_ROWS_CACHE.clear()
 
         r1 = client.get("/api/workbench/sessions?window_hours=24")
         assert r1.status_code == 200
@@ -1251,7 +1252,19 @@ class TestWorkbenchPruningAndPerfEquivalence:
         assert [row["session_id"] for row in r2.json()] == [CC_SID]
         assert list_calls == 1
 
+        # 带上已在 24h 快照内的 include_ids 时直接复用基础快照，不穿透缓存重扫
+        r3 = client.get(f"/api/workbench/sessions?window_hours=24&include_ids={CC_SID}")
+        assert r3.status_code == 200
+        assert [row["session_id"] for row in r3.json()] == [CC_SID]
+        assert list_calls == 1
+
+        # _invalidate_session_rows_cache 将快照标旧（ts=0.0）而非粗暴清空，保证下次刷新先秒返旧快照
         wb_route._invalidate_session_rows_cache()
+        base_entry = wb_route._session_rows_cache_get((None, 24.0, frozenset()))
+        assert base_entry is not None
+        assert base_entry[0] == 0.0
+
+        wb_route._SESSION_ROWS_CACHE.clear()
 
 
 

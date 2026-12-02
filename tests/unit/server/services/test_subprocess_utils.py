@@ -105,6 +105,42 @@ class TestFindGhBinary:
         ):
             assert get_gh_command() == [str(managed)]
 
+    def test_finds_gh_in_homebrew_dir_when_minimal_path_omits_it(self, tmp_path):
+        brew_bin = tmp_path / "homebrew" / "bin"
+        brew_bin.mkdir(parents=True)
+        gh_bin = brew_bin / "gh"
+        gh_bin.write_text("#!/bin/sh\n")
+        gh_bin.chmod(0o755)
+
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch.dict("os.environ", {"PATH": "/usr/bin:/bin"}),
+            patch.object(
+                subprocess_utils,
+                "get_extra_bin_dirs",
+                return_value=[str(brew_bin)],
+            ),
+            patch.object(subprocess_utils, "GH_MANAGED_BIN_DIR", tmp_path / "managed"),
+        ):
+            assert find_gh_binary() == str(gh_bin)
+            assert get_gh_command() == [str(gh_bin)]
+            assert resolve_command_path(["gh", "--version"]) == [str(gh_bin), "--version"]
+
+    def test_environment_service_search_path_includes_managed_and_standard_dirs(self, tmp_path):
+        from frago.server.services import environment_service
+
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch.dict("os.environ", {"PATH": "/usr/bin"}),
+            patch.object(subprocess_utils, "GH_MANAGED_BIN_DIR", tmp_path / "managed"),
+        ):
+            search_path = environment_service._search_path().split(":")
+
+        assert "/opt/homebrew/bin" in search_path
+        assert "/usr/local/bin" in search_path
+        assert str(tmp_path / "managed") in search_path
+        assert any(p.endswith("/.local/bin") for p in search_path)
+
 
 class TestGetUtf8Env:
     """Test get_utf8_env() function."""

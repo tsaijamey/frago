@@ -1750,3 +1750,81 @@ def test_周期Cron后台任务剥离不致首次触发前假忙且不影响一�
     assert turn.text == "一次性审计已完成，巡检定时任务保持生效。"
 
 
+def test_孤儿轮询Timer随后台任务终结唤醒而作废且保留普通后台命令保护(
+    app_dir,
+) -> None:
+    """回归测试：
+    1) 模型在等待后台任务时挂出的轮询 ``Timer:`` 若在到期前被真实后台任务
+       ``TERMINAL_RESULT`` 抢先唤醒，该孤儿 Timer 必须随唤醒作废，不得拖死终答；
+    2) 多段交替挂出后台任务与轮询 Timer 时，先完成的任务清掉早先孤儿 Timer，但尚未完成的
+       另一条普通一次性后台命令必须继续留在 ``pending_bg_tasks`` 中保护轮次（done=False），
+       直到其自身也拿到 ``TERMINAL_RESULT`` 后再收尾才返回 done=True。
+    """
+    t15 = f"{CONVERSATION_ID}/task-15"
+    t16 = f"{CONVERSATION_ID}/task-16"
+    t26 = f"{CONVERSATION_ID}/task-26"
+    t33 = f"{CONVERSATION_ID}/task-33"
+    t41 = f"{CONVERSATION_ID}/task-41"
+
+    records = [
+        _user(10, "<USER_REQUEST>并行执行两项后台任务</USER_REQUEST>"),
+        _bg_task_running(15, "task-15", "uv run worker-a"),
+        _bg_task_running(16, "task-16", "uv run worker-b"),
+        _bg_task_running(26, "task-26", "Timer: 3m, Prompt: 检查 task-15 与 task-16"),
+        _planner(27, content="两个后台任务运行中，已设 3 分钟轮询定时器。"),
+    ]
+    _write(app_dir, records)
+    turn = agy_store.latest_turn(CONVERSATION_ID)
+    assert turn is not None
+    assert turn.done is False
+    assert turn.pending_bg_tasks is True
+
+    # task-16 提前于 task-26 Timer 完成并唤醒模型：task-26 应随唤醒作废，但 task-15 仍在跑！
+    records.extend(
+        [
+            _wrapped_system_message(
+                28,
+                f"[Message] timestamp=2026-11-30T10:01:00Z sender={t16} "
+                f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{t16}" finished with result:\n'
+                "Command exited with code 0.",
+            ),
+            _planner(29, content="task-16 已完成，但 task-15 仍在运行。"),
+        ]
+    )
+    _write(app_dir, records)
+    turn = agy_store.latest_turn(CONVERSATION_ID)
+    assert turn is not None
+    assert turn.done is False
+    assert turn.pending_bg_tasks is True
+
+    # 模型随后再设一个 task-33 Timer 并到期；再设 task-41 Timer，结果 task-15 抢在 task-41 到期前完成
+    records.extend(
+        [
+            _bg_task_running(33, "task-33", "Timer: 3m, Prompt: 再查 task-15"),
+            _wrapped_system_message(
+                35,
+                f"[Message] timestamp=2026-11-30T10:04:00Z sender={t33} "
+                "priority=MESSAGE_PRIORITY_HIGH content=再查 task-15",
+            ),
+            _bg_task_running(41, "task-41", "Timer: 3m, Prompt: 最后轮询 task-15"),
+            _planner(42, content="继续等待 task-15 收尾。"),
+            _wrapped_system_message(
+                43,
+                f"[Message] timestamp=2026-11-30T10:05:00Z sender={t15} "
+                f'priority=MESSAGE_PRIORITY_HIGH content=Task id "{t15}" finished with result:\n'
+                "Command exited with code 0.",
+            ),
+            _planner(59, content="task-15 与 task-16 全部完成，最终交付报告已生成。"),
+        ]
+    )
+    _write(app_dir, records)
+    turn = agy_store.latest_turn(CONVERSATION_ID)
+    assert turn is not None
+    assert turn.done is True
+    assert turn.pending_bg_tasks is False
+    assert turn.text == "task-15 与 task-16 全部完成，最终交付报告已生成。"
+    # task-26 和 task-41 均未收到独立 SYSTEM_MESSAGE，不得拖死终态
+    assert t26 and t41
+
+
+

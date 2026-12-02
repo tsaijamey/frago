@@ -489,6 +489,104 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
     return path
 
 
+def _parse_dispatch_ts(raw_ts: Any, fallback_mtime: float = 0.0) -> int:
+    """将派发单的 ISO-8601 时间字符串或数值解析为 epoch 秒。"""
+    if isinstance(raw_ts, int | float) and raw_ts > 0:
+        return int(raw_ts)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        text = raw_ts.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        with contextlib.suppress(ValueError):
+            return int(datetime.fromisoformat(text).timestamp())
+    return int(fallback_mtime) if fallback_mtime > 0 else 0
+
+
+def latest_dispatch_parents_by_target(
+    dispatch_dir: Path | None = None,
+) -> dict[str, tuple[str, int]]:
+    """从权威异步派发账本反查每条 worker 的最新调用方归属。
+
+    返回 ``{target_session_id: (latest_caller_session_id, created_at_epoch)}``。
+    按派发创建时刻 ``created_at``（同秒时按 ``turn_seq``、``job_id`` 递增）取最新一条，
+    绝不创建目录，也不修改任何磁盘文件。
+    """
+    target_dir = (
+        dispatch_dir
+        if dispatch_dir is not None
+        else (frago_home() / "sessions" / "async_dispatches")
+    )
+    if not target_dir.is_dir():
+        return {}
+    best: dict[str, tuple[int, int, str, str]] = {}
+    for path in target_dir.glob("*.json"):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind not in ("worker", "employee"):
+            continue
+        caller = str(raw.get("caller_session_id") or "").strip()
+        if not caller:
+            continue
+        fallback_mtime = 0.0
+        with contextlib.suppress(OSError):
+            fallback_mtime = path.stat().st_mtime
+        ts = _parse_dispatch_ts(raw.get("created_at"), fallback_mtime=fallback_mtime)
+        turn_seq = int(raw.get("turn_seq") or 0)
+        job_id = str(raw.get("job_id") or path.stem).strip()
+        rank = (ts, turn_seq, job_id)
+        for key in ("target_session_id", "resume"):
+            child = str(raw.get(key) or "").strip()
+            if not child or child == caller:
+                continue
+            prev = best.get(child)
+            if prev is None or rank >= (prev[0], prev[1], prev[2]):
+                best[child] = (ts, turn_seq, job_id, caller)
+    return {child: (item[3], item[0]) for child, item in best.items()}
+
+
+def _can_write_relation_ledger() -> bool:
+    """避免 pytest 在未重定向默认账本路径时误写本机 ~/.frago/workbench/agent-launches.json。"""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    try:
+        from frago.session import session_origin
+
+        default_ledger = Path.home() / ".frago" / "workbench" / "agent-launches.json"
+        return Path(session_origin.LAUNCH_LEDGER) != default_ledger
+    except Exception:
+        return False
+
+
+def _record_dispatch_relation_best_effort(
+    *,
+    child_session_id: str,
+    parent_session_id: str,
+    agent_type: str,
+    cwd: str,
+    prompt_head: str,
+) -> None:
+    if not child_session_id or not parent_session_id or child_session_id == parent_session_id:
+        return
+    if not _can_write_relation_ledger():
+        return
+    with contextlib.suppress(Exception):
+        from frago.session.session_origin import record_relation
+
+        record_relation(
+            kind="dispatch",
+            child_session_id=child_session_id,
+            parent_session_id=parent_session_id,
+            agent_type=agent_type,
+            cwd=cwd,
+            prompt_head=prompt_head,
+        )
+
+
 def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
     """读取异步派发任务单。"""
     path = (
@@ -1272,6 +1370,14 @@ def sync_claimed_target_session_id(
             continue
         job = load_dispatch_job(p)
         if job is None or job.target_session_id != old_sid:
+            continue
+        if new_sid == (job.caller_session_id or "").strip():
+            logger.warning(
+                "Refusing to bind claimed target_session_id=%s equal to caller_session_id for job %s (handle=%s)",
+                new_sid,
+                job.job_id,
+                old_sid,
+            )
             continue
         job.target_session_id = new_sid
         if job.target_name == old_sid:
@@ -2280,6 +2386,13 @@ def dispatch_employee_turn_async(
         supersede_key=clean_key,
     )
     job_path = save_dispatch_job(job)
+    _record_dispatch_relation_best_effort(
+        child_session_id=target_session_id,
+        parent_session_id=caller_session_id,
+        agent_type=agent,
+        cwd=cwd,
+        prompt_head=task_summary,
+    )
     if replace_active or clean_key is not None:
         supersede_active_jobs_for_target(
             target_session_id,
@@ -2345,6 +2458,13 @@ def dispatch_worker_turn_async(
         supersede_key=clean_key,
     )
     job_path = save_dispatch_job(job)
+    _record_dispatch_relation_best_effort(
+        child_session_id=target_session_id,
+        parent_session_id=caller_session_id,
+        agent_type=agent,
+        cwd=cwd,
+        prompt_head=task_summary,
+    )
     is_explicit_resume = mode == "resume" and bool(resume)
     if is_explicit_resume or replace_active or clean_key is not None:
         supersede_active_jobs_for_target(

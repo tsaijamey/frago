@@ -893,3 +893,106 @@ class TestCloseRelation:
             session_origin.close_relation(
                 child_session_id="b4", parent_session_id=HUMAN_SID, closed_by="manual"
             )
+
+
+class TestSelfBindingGuard:
+    """防止认领型内核把调用方自身误绑为子会话而污染人类主会话。"""
+
+    def test_record_relation_refuses_self_parent(self, ledger, empty_projects):
+        assert (
+            session_origin.record_relation(
+                kind="dispatch",
+                child_session_id=HUMAN_SID,
+                parent_session_id=HUMAN_SID,
+                agent_type="agy",
+                cwd="/tmp",
+            )
+            is False
+        )
+        index = _index(empty_projects)
+        assert index.origin_of(HUMAN_SID) == "human"
+        assert index.parent_of(HUMAN_SID) is None
+
+    def test_sync_claimed_target_refuses_caller_id(self, tmp_path, monkeypatch):
+        from frago.session import async_dispatch
+
+        monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+        job = async_dispatch.AsyncDispatchJob(
+            job_id="disp-selfguard01",
+            kind="employee",
+            mode="invoke",
+            caller_session_id=HUMAN_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id="handle-971af99a",
+            target_name="frago-developer",
+            employee_id="frago-developer",
+            agent="agy",
+            cwd=str(tmp_path),
+            prompt="test",
+            task_summary="test",
+        )
+        async_dispatch.save_dispatch_job(job)
+        updated = async_dispatch.sync_claimed_target_session_id(
+            "handle-971af99a",
+            HUMAN_SID,
+            agent_type="agy",
+            cwd=str(tmp_path),
+        )
+        assert updated == []
+        reloaded = async_dispatch.load_dispatch_job("disp-selfguard01")
+        assert reloaded is not None
+        assert reloaded.target_session_id == "handle-971af99a"
+
+    def test_record_attributed_dispatch_refuses_when_claimed_child_equals_prerecorded_parent(
+        self, ledger, empty_projects
+    ):
+        """认领误把启动把手的调用方（人类主会话）当成新子会话时，绝不把调用方污染成无父 worker。"""
+        handle = "971af99a-0b3b-42c1-9e24-0a94cc6d8815"
+        child_worker = "b646a7fe-2efa-4efb-b4f9-9aef8a1bd507"
+        assert session_origin.record_relation(
+            kind="dispatch",
+            child_session_id=handle,
+            parent_session_id=HUMAN_SID,
+            agent_type="agy",
+            cwd="/tmp",
+            prompt_head="dispatched task",
+        )
+        assert session_origin.record_relation(
+            kind="dispatch",
+            child_session_id=child_worker,
+            parent_session_id=HUMAN_SID,
+            agent_type="agy",
+            cwd="/tmp",
+            prompt_head="normal child worker",
+        )
+        assert (
+            session_origin.record_attributed_dispatch(
+                HUMAN_SID,
+                agent_type="agy",
+                cwd="/tmp",
+                handle=handle,
+            )
+            is False
+        )
+        index = _index(empty_projects)
+        assert index.origin_of(HUMAN_SID) == "human"
+        assert index.parent_of(HUMAN_SID) is None
+        assert index.parent_of(child_worker) == HUMAN_SID
+
+    def test_agy_put_binding_refuses_binding_handle_to_its_caller(
+        self, ledger, tmp_path, monkeypatch
+    ):
+        from frago.session import agy_store
+
+        monkeypatch.setattr(agy_store, "BINDINGS_PATH", tmp_path / "agy-sessions.json")
+        handle = "971af99a-0b3b-42c1-9e24-0a94cc6d8815"
+        assert session_origin.record_relation(
+            kind="dispatch",
+            child_session_id=handle,
+            parent_session_id=HUMAN_SID,
+            agent_type="agy",
+            cwd="/tmp",
+        )
+        assert agy_store.put_binding(handle, HUMAN_SID, "/tmp") is False
+        assert agy_store.get_binding(handle) is None

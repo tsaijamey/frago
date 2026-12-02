@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   activityTs,
   useWorkbenchSessions,
+  withinToday,
   type WorkbenchSession,
 } from '../useWorkbenchSessions';
 
@@ -332,5 +333,45 @@ describe('预取在途复用与按需全量历史', () => {
       'older-created',
       'ancient-history',
     ]);
+  });
+
+  it('withinToday 为 24h 内被延迟回调唤醒的旧 worker 保留最小非平铺宿主锚点，不连带陈年兄弟', () => {
+    const now = Date.now();
+    const oldRoot = session({
+      session_id: 'old-human-root',
+      origin: 'human',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 5 * DAY,
+      last_reply_at: now - 5 * DAY,
+    });
+    const oldMiddleWorker = session({
+      session_id: 'old-middle-worker',
+      origin: 'worker',
+      parent_session_id: 'old-human-root',
+      host_session_id: 'old-human-root',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 5 * DAY,
+      last_reply_at: now - 5 * DAY,
+    });
+    const staleSibling = session({
+      session_id: 'stale-sibling-worker',
+      origin: 'worker',
+      parent_session_id: 'old-human-root',
+      host_session_id: 'old-human-root',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 5 * DAY,
+      last_reply_at: now - 5 * DAY,
+    });
+    const wokenWorker = session({
+      session_id: 'woken-by-callback',
+      origin: 'worker',
+      parent_session_id: 'old-middle-worker',
+      host_session_id: 'old-human-root',
+      created_at: now - 5 * DAY,
+      last_active_at: now - 60_000,
+      last_reply_at: now - 60_000,
+    });
+    const kept = withinToday([oldRoot, oldMiddleWorker, staleSibling, wokenWorker], new Set(), now);
+    expect(kept.map((s) => s.session_id)).toEqual(['old-human-root', 'woken-by-callback']);
   });
 });
