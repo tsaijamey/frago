@@ -1474,6 +1474,12 @@ def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> 
             conversation_id,
             exc_info=True,
         )
+    try:
+        from frago.server.routes import workbench as workbench_routes
+
+        workbench_routes._invalidate_session_rows_cache()
+    except Exception:
+        pass
     return True
 
 

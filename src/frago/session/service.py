@@ -1569,6 +1569,16 @@ def evaluate_session_liveness_and_state(
             # Unmanaged dead running cards in workbench/usage (when collapse_unmanaged_dead is True)
             if onto_rec is None and collapse_unmanaged_dead and norm_card_status == "running":
                 if norm_kind in IN_PROGRESS_TRANSCRIPT_KINDS:
+                    # 刚启动的认领型内核（agy / codex / opencode）在把手过户完成前的空窗期内，
+                    # 本体尚未登记且 tmux 窗口仍叫临时把手名；60 秒启动宽限期内绝不秒判异常中断。
+                    if activity_age_s < SHORT_SETTLED_GRACE_SECONDS:
+                        return EvaluatedSessionState(
+                            ui_status="running",
+                            lifecycle_state="running",
+                            physically_alive=False,
+                            actively_running=False,
+                            tool_aborted=False,
+                        )
                     return EvaluatedSessionState(
                         ui_status="error",
                         lifecycle_state="error",
@@ -1668,6 +1678,14 @@ def evaluate_session_liveness_and_state(
     # Case C: unmanaged non-running card
     if not physically_alive and norm_card_status == "running" and collapse_unmanaged_dead:
         if norm_kind in IN_PROGRESS_TRANSCRIPT_KINDS:
+            if activity_age_s < SHORT_SETTLED_GRACE_SECONDS:
+                return EvaluatedSessionState(
+                    ui_status="running",
+                    lifecycle_state="running",
+                    physically_alive=False,
+                    actively_running=False,
+                    tool_aborted=False,
+                )
             return EvaluatedSessionState(
                 ui_status="error",
                 lifecycle_state="error",
@@ -1683,13 +1701,17 @@ def evaluate_session_liveness_and_state(
         )
 
     # Unmanaged dead mid-turn abort (e.g., card_status=idle with last_kind=tool.call) MUST NOT
-    # fall back to lifecycle_state="completed".
+    # fall back to lifecycle_state="completed", but fresh sessions within the 60s launch/claim
+    # grace window must not be prematurely flagged as aborted.
     if (
         onto_rec is None
         and not physically_alive
         and norm_kind in IN_PROGRESS_TRANSCRIPT_KINDS
         and not (job_settled and job_status == "completed")
-        and (liveness_flag is False or activity_age_s >= DISCONNECT_CRASH_GRACE_SECONDS)
+        and (
+            (liveness_flag is False and activity_age_s >= SHORT_SETTLED_GRACE_SECONDS)
+            or activity_age_s >= DISCONNECT_CRASH_GRACE_SECONDS
+        )
     ):
         return EvaluatedSessionState(
             ui_status="error",

@@ -292,6 +292,39 @@ class TestEvaluateSessionLivenessAndState:
         assert ev.tool_aborted is False
         assert ev.heal_target is None
 
+    def test_fresh_unmanaged_session_within_launch_grace_not_flagged_tool_aborted(self) -> None:
+        """刚启动 60 秒内的未纳管新会话（认领空窗期）绝不秒判异常中断，超时仍离线才标中断。"""
+        now = time.time()
+        fresh = evaluate_session_liveness_and_state(
+            session_id="fresh-unclaimed-agy-1",
+            onto_rec=None,
+            card_status="running",
+            last_kind="user.say",
+            last_active_s=now - 5.0,
+            in_tmux=False,
+            liveness_flag=False,
+            now_s=now,
+            collapse_unmanaged_dead=True,
+        )
+        assert fresh.ui_status == "running"
+        assert fresh.lifecycle_state == "running"
+        assert fresh.tool_aborted is False
+
+        stale = evaluate_session_liveness_and_state(
+            session_id="stale-unclaimed-agy-1",
+            onto_rec=None,
+            card_status="running",
+            last_kind="user.say",
+            last_active_s=now - 90.0,
+            in_tmux=False,
+            liveness_flag=False,
+            now_s=now,
+            collapse_unmanaged_dead=True,
+        )
+        assert stale.ui_status == "error"
+        assert stale.lifecycle_state == "error"
+        assert stale.tool_aborted is True
+
     def test_legacy_false_completed_with_dangling_tool_call_self_heals_to_error(self) -> None:
         now = time.time()
         onto = _make_onto_rec("sess-legacy-masked", lifecycle_state="completed", updated_at=now - 400.0)

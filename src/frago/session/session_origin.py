@@ -1133,6 +1133,26 @@ def _dispatch_pairs(
     return {}
 
 
+def _bindings_stamp() -> tuple[tuple[int, int] | None, ...]:
+    """三家认领型内核启动把手绑定表的文件指纹，认领落盘即刻使进程内出身缓存失效。"""
+    stamps: list[tuple[int, int] | None] = []
+    with contextlib.suppress(Exception):
+        from frago.session import agy_store, codex_store, opencode_store
+
+        for path_fn in (
+            getattr(agy_store, "_bindings_path", None),
+            getattr(codex_store, "_bindings_path", None),
+            getattr(opencode_store, "_bindings_path", None),
+        ):
+            sig: tuple[int, int] | None = None
+            if callable(path_fn):
+                with contextlib.suppress(OSError):
+                    st = Path(path_fn()).stat()
+                    sig = (st.st_mtime_ns, st.st_size)
+            stamps.append(sig)
+    return tuple(stamps)
+
+
 def _index_stamp(
     dispatch_dir: Path | None = None,
     dispatch_stamp: tuple[int, int] | None = None,
@@ -1140,15 +1160,16 @@ def _index_stamp(
     tuple[float, int] | None,
     tuple[int, int, int] | None,
     tuple[int, int] | None,
+    tuple[tuple[int, int] | None, ...],
 ]:
-    """合并关系账本、会话本体存储与异步派发账本的文件指纹，任一改动均立即刷新内存缓存。"""
+    """合并关系账本、会话本体存储、异步派发账本与认领绑定表的文件指纹，任一改动均立即刷新内存缓存。"""
     store_sig = None
     with contextlib.suppress(Exception):
         store = get_default_session_store()
         store_sig = store._file_sig(store.store_path)
     if dispatch_stamp is None and dispatch_dir is not None:
         dispatch_stamp = _async_dispatch_stamp(dispatch_dir)
-    return (_ledger_stamp(), store_sig, dispatch_stamp)
+    return (_ledger_stamp(), store_sig, dispatch_stamp, _bindings_stamp())
 
 
 _memo: tuple[
@@ -1158,6 +1179,7 @@ _memo: tuple[
         tuple[float, int] | None,
         tuple[int, int, int] | None,
         tuple[int, int] | None,
+        tuple[tuple[int, int] | None, ...],
     ],
 ] | None = None
 

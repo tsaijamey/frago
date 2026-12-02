@@ -996,3 +996,28 @@ class TestSelfBindingGuard:
         )
         assert agy_store.put_binding(handle, HUMAN_SID, "/tmp") is False
         assert agy_store.get_binding(handle) is None
+
+    def test_bindings_write_invalidates_origin_index_memo_immediately(
+        self, ledger, empty_projects, tmp_path, monkeypatch
+    ):
+        """agy-sessions.json 写入新绑定后，load_origin_index 缓存须立刻失效并认出新子会话父级。"""
+        from frago.session import agy_store
+
+        monkeypatch.setattr(agy_store, "BINDINGS_PATH", tmp_path / "agy-sessions.json")
+        handle = "handle-fast-claim-001"
+        real_sid = "11111111-2222-4333-8444-555555555555"
+        assert session_origin.record_relation(
+            kind="dispatch",
+            child_session_id=handle,
+            parent_session_id=HUMAN_SID,
+            agent_type="agy",
+            cwd="/tmp",
+        )
+        idx1 = session_origin.load_origin_index(projects_root=empty_projects, use_memo=True)
+        assert idx1.parent_of(real_sid) is None
+
+        assert agy_store.put_binding(handle, real_sid, "/tmp") is True
+        idx2 = session_origin.load_origin_index(projects_root=empty_projects, use_memo=True)
+        assert idx2.origin_of(real_sid) == "worker"
+        assert idx2.parent_of(real_sid) == HUMAN_SID
+        session_origin.clear_cache()
