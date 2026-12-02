@@ -19,7 +19,8 @@ import RecordStream, {
   withTurnDecisionCards,
 } from '../RecordStream';
 import { DecisionCardContext } from '../DecisionCard';
-import { TestRail } from './railTestKit';
+import { TestRail, fakeForYou } from './railTestKit';
+import type { DecisionInboxHookState } from '@/hooks/useDecisionInbox';
 import { relativeTime, sessionLifecycleOf, sessionOriginOf, shortAge } from '../SessionItem';
 import { ReportBody, jumpToPendingCard } from '../ReportPanel';
 import { parseAnsiSegments } from '../SessionTerminal';
@@ -63,6 +64,26 @@ const NOOP = () => {};
 vi.mock('@/api/client', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   getSystemDirectories: async () => ({ home: '/Users/frago', cwd: '/Users/frago/Repos/frago' }),
+}));
+
+vi.mock('react-virtuoso', () => ({
+  Virtuoso: ({
+    data,
+    itemContent,
+    components,
+  }: {
+    data: unknown[];
+    itemContent: (index: number, row: unknown) => React.ReactNode;
+    components?: { Header?: () => React.ReactNode; Footer?: () => React.ReactNode };
+  }) => (
+    <div>
+      {components?.Header?.()}
+      {(data ?? []).map((row, i) => (
+        <div key={i}>{itemContent(i, row)}</div>
+      ))}
+      {components?.Footer?.()}
+    </div>
+  ),
 }));
 
 describe('groupRecords 视觉归组', () => {
@@ -1068,9 +1089,9 @@ describe('RecordStream 中栏', () => {
       );
       fireEvent.click(screen.getByTestId('lens-watcher'));
 
-      // 未给 tasks 时自动从 runs 合成 T1，且待拍板条幅存在
+      // 未给 tasks 时自动从 runs 合成 T1；流内无真实交互决策卡时不渲染虚假待拍板条幅
       expect(screen.getByTestId('watcher-tasks-table').textContent).toContain('T1');
-      expect(screen.getByTestId('watcher-decision-banner').textContent).toContain('请选择排版方案');
+      expect(screen.queryByTestId('watcher-decision-banner')).toBeNull();
       expect(screen.getByTestId('watcher-talk-toggle-1').textContent).toContain('1条提问 · 1次工具调用 · 1条回复');
 
       // 切换到英文状态：Talk 切片计数词条切换为英文
@@ -1387,7 +1408,7 @@ describe('RecordStream 中栏', () => {
       expect(screen.queryByTestId('watcher-decision-banner')).toBeNull();
       expect(screen.queryByText('定位决策卡 ↓')).toBeNull();
 
-      // 2. 即使存在 waiting 事项与文本提问，但流里并无真实交互决策卡组件时，只显示提示横幅而不出现虚假「定位决策卡 ↓」
+      // 2. 即使存在 waiting 事项与文本提问，但流里并无真实交互决策卡组件时，也不得伪造 Waiting decision、待拍板 > 0 或 watcher-decision-banner
       const textOnlyWaitingObserver: SessionObserverView = {
         ...staleObserver,
         state: {
@@ -1406,8 +1427,71 @@ describe('RecordStream 中栏', () => {
           {...streamProps({ sessionId: 'ses-stale-1', records: recsNoCard, observer: textOnlyWaitingObserver })}
         />
       );
-      expect(screen.getByTestId('watcher-decision-banner').textContent).toContain('请问是否确认直接发布？');
+      expect(screen.getByTestId('watcher-stat-pills').textContent).toContain('待拍板 0');
+      expect(screen.getByTestId('watcher-current-state').textContent).toContain('Completed');
+      expect(screen.getByTestId('watcher-current-state').textContent).not.toContain('Waiting decision');
+      expect(screen.queryByTestId('watcher-decision-banner')).toBeNull();
       expect(screen.queryByText('定位决策卡 ↓')).toBeNull();
+
+      // 3. 当父层传入 forYou=true 且无真实交互决策卡时，观察员此刻状态呈现「待你处理」（watcher-state-foryou），同样不亮 Waiting decision
+      rerender(
+        <RecordStream
+          {...streamProps({
+            sessionId: 'ses-stale-1',
+            records: recsNoCard,
+            observer: textOnlyWaitingObserver,
+            forYou: true,
+          })}
+        />
+      );
+      expect(screen.getByTestId('watcher-stat-pills').textContent).toContain('待拍板 0');
+      expect(screen.getByTestId('watcher-current-state').textContent).not.toContain('Waiting decision');
+      expect(screen.getByTestId('watcher-state-foryou')).toBeTruthy();
+      expect(screen.queryByTestId('watcher-decision-banner')).toBeNull();
+    });
+
+    it('tasks 仍残留过时 waiting 但 decision 为空且无真实交互决策卡时，待拍板归零、状态为 Completed 且不显示等待横幅 (#9)', () => {
+      const recsNoCard = [
+        record({ id: 'u-stale', seq: 0, kind: 'user.say', payload: { text: '继续推进实现' } }),
+        record({ id: 'a-stale', seq: 1, kind: 'agent.say', payload: { text: '已完成全部修改并通过测试。' } }),
+      ];
+      const staleWaitingObserver: SessionObserverView = {
+        state: {
+          bound: true,
+          anchor: '推进实现与测试',
+          tail: { kind: 'output', text: '全部测试通过，等待下一步安排。' },
+          decision: '',
+          happened: ['已完成修改'],
+          updated_at: 1_753_800_010_000,
+          model: 'minimax-m3.1-flash',
+          status: 'ok',
+          status_detail: null,
+          tasks: [
+            {
+              id: 'T1',
+              proposed_at: 1_753_800_000_000,
+              title: '历史遗留 waiting 项',
+              status: 'waiting',
+              actor: '主会话',
+              conclusion: '',
+            },
+          ],
+          runs: [],
+        },
+        loading: false,
+        error: null,
+      };
+
+      render(
+        <RecordStream
+          {...streamProps({ sessionId: 'ses-stale-waiting', records: recsNoCard, observer: staleWaitingObserver })}
+        />
+      );
+      fireEvent.click(screen.getByTestId('lens-watcher'));
+
+      expect(screen.getByTestId('watcher-stat-pills').textContent).toContain('待拍板 0');
+      expect(screen.getByTestId('watcher-current-state').textContent).not.toContain('Waiting decision');
+      expect(screen.queryByTestId('watcher-decision-banner')).toBeNull();
     });
 
     it('长会话 Progress 视图下早期条目未加载时自动触发 onLoadOlder 补齐历史记录，且真实无对话条目禁用展开避免渲染空框', () => {
@@ -1927,17 +2011,39 @@ describe('SessionRail 左栏', () => {
     expect(screen.queryByText('Claude Code')).toBeNull();
   });
 
-  it('底部汇总为单行静默总数，完整各家分布收进 title 悬停提示，只有已经发生的绝对数', () => {
+  it('撤除旧底部汇总栏，收件箱胶囊紧接在 .rail-top 正下方、三态筛选条正上方 (#2)', () => {
+    const inboxStub: DecisionInboxHookState = {
+      items: [],
+      counts: { pending: 0, schedule: 0, session: 0, snoozed: 0 },
+      loading: false,
+      mutatingId: null,
+      error: null,
+      activeTab: 'pending',
+      setActiveTab: NOOP,
+      selectedProposalId: null,
+      setSelectedProposalId: NOOP,
+      railExpanded: false,
+      setRailExpanded: NOOP,
+      toggleRailExpanded: NOOP,
+      feedback: null,
+      clearFeedback: NOOP,
+      refresh: async () => {},
+      resolve: async () => ({} as never),
+      reject: async () => ({} as never),
+      snooze: async () => ({} as never),
+      unsnooze: async () => ({} as never),
+      undoLast: async () => ({} as never),
+    };
     const { container } = render(
-      <TestRail state={railState()} selectedId={null} onSelect={NOOP} />
+      <TestRail state={railState()} selectedId={null} onSelect={NOOP} inbox={inboxStub} />
     );
-    const foot = screen.getByTestId('rail-foot');
-    expect(foot.textContent).toContain('累计 2 场会话');
-    expect(foot.getAttribute('title')).toContain('共 2 场');
-    const text = container.textContent ?? '';
-    expect(text.match(/\d+\s*%/g)).toBeNull();
-    expect(text.match(/\d+\s*\/\s*\d+/g)).toBeNull();
-    expect(container.querySelectorAll('progress, [role="progressbar"]')).toHaveLength(0);
+    expect(screen.queryByTestId('rail-foot')).toBeNull();
+    const topEl = container.querySelector('.rail-top');
+    const dockEl = screen.getByTestId('rail-inbox-dock');
+    const filtersEl = screen.getByTestId('rail-truth-filters');
+    expect(topEl).toBeTruthy();
+    expect(topEl!.compareDocumentPosition(dockEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(dockEl.compareDocumentPosition(filtersEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('点一场会话把编号交出去', () => {
@@ -1962,7 +2068,7 @@ describe('SessionRail 左栏', () => {
     expect(className).not.toMatch(/\bborder-[lrtb]\b/);
   });
 
-  it('组容器下沉为暗托盘、组间距拉开到 14px，未选中分支卡与选中项样式层级分明', () => {
+  it('分支会话挂在父卡正下方轻缩进（.is-branch），撤除旧暗托盘与双层叠纸，选中态样式分明 (#2)', () => {
     const rows = [
       session({ session_id: 'solo-0', title: '独立会话 0' }),
       session({ session_id: 'parent-1', title: '主会话 1' }),
@@ -1987,45 +2093,29 @@ describe('SessionRail 左栏', () => {
         onSelect={NOOP}
       />
     );
-    const heads = container.querySelectorAll('[data-branch-pos="head"]');
-    const tails = container.querySelectorAll('[data-branch-pos="tail"]');
-    expect(heads).toHaveLength(2);
-    expect(tails).toHaveLength(2);
-    // 第一个组头跟在普通独立卡片后面，补 pt-3（12px + 上一行 2px = 14px）；第二个组头紧跟上一组尾（已有 h-3.5 = 14px），不再重复叠加
-    expect(heads[0].className).toContain('pt-3');
-    expect(heads[1].className).not.toContain('pt-3');
-    // 组容器采用下沉暗托盘 --grp-bg 与淡描边 --grp-border，组内卡片间距为 pb-[5px]
-    expect(heads[0].firstElementChild?.className).toContain('bg-[var(--grp-bg)]');
-    expect(heads[0].firstElementChild?.className).toContain('border-[var(--grp-border)]');
-    expect(heads[0].firstElementChild?.firstElementChild?.className).toContain('pb-[5px]');
-    // 每个分支组尾部留 14px（h-3.5）组间距
-    const gaps = screen.getAllByTestId('group-gap');
-    expect(gaps).toHaveLength(2);
-    for (const g of gaps) {
-      expect(g.className).toContain('h-3.5');
-    }
+    expect(container.querySelectorAll('[data-branch-pos]')).toHaveLength(0);
+    expect(screen.queryAllByTestId('group-gap')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-branch-root]')).toHaveLength(0);
+    expect(container.querySelectorAll('[data-branch-card]')).toHaveLength(0);
+
     const items = screen.getAllByTestId('session-item');
-    // 组内主次：源头父卡浮起在暗槽之上（实色底 + 整圈细描边），派生分支子卡退到暗槽底
     const root1 = items.find((el) => el.textContent?.includes('主会话 1'))!;
-    const root2 = items.find((el) => el.textContent?.includes('主会话 2'))!;
-    for (const root of [root1, root2]) {
-      expect(root.getAttribute('data-branch-root')).toBe('true');
-      expect(root.className).toContain('bg-[var(--grp-card-bg)]');
-      expect(root.className).toContain('var(--grp-card-border)');
-    }
-    // 选中的分支卡整卡换品牌绿底与整圈描边；未选中的分支卡落在暗槽底、不画凸起盒、左缩进 14px、标题降半档字重
     const selectedBranch = items.find((el) => el.textContent?.includes('分支会话 1'))!;
     const unselectedBranch = items.find((el) => el.textContent?.includes('分支会话 2'))!;
-    expect(selectedBranch.getAttribute('data-branch-card')).toBe('true');
+
+    expect(root1.className).not.toContain('is-branch');
+    expect(root1.getAttribute('data-branch')).toBeNull();
+
+    expect(selectedBranch.getAttribute('data-branch')).toBe('true');
+    expect(selectedBranch.className).toContain('is-branch');
     expect(selectedBranch.className).toContain('bg-[var(--sel-bg)]');
     expect(selectedBranch.className).toContain('var(--sel-border)');
     expect(selectedBranch.className).toContain('var(--sel-shadow)');
-    expect(unselectedBranch.getAttribute('data-branch-card')).toBe('true');
-    expect(unselectedBranch.className).toContain('bg-[var(--branch-card-bg)]');
-    expect(unselectedBranch.className).not.toContain('inset_0_0_0_1px_var(--branch-card-border)');
-    expect(unselectedBranch.className).toContain('pl-[14px]');
-    const unselectedTitle = unselectedBranch.querySelector('[data-testid=session-title]')!;
-    expect(unselectedTitle.className).toContain('font-medium');
+    expect(selectedBranch.querySelector('[data-testid="session-branch-tag"]')?.textContent).toBe('分支');
+
+    expect(unselectedBranch.getAttribute('data-branch')).toBe('true');
+    expect(unselectedBranch.className).toContain('is-branch');
+    expect(unselectedBranch.querySelector('[data-testid="session-branch-tag"]')?.textContent).toBe('分支');
   });
 
   it('一场都没匹配上时说清楚，不当成坏了', () => {
@@ -2033,6 +2123,7 @@ describe('SessionRail 左栏', () => {
       <TestRail
         state={railState({
           visible: [],
+          todaySessions: [],
           counts: { all: 0, 'for-you': 0 },
         })}
         selectedId={null}
@@ -2042,24 +2133,26 @@ describe('SessionRail 左栏', () => {
     expect(screen.getByText('没有匹配的会话')).toBeTruthy();
   });
 
-  it('顶栏扩为 All / Needs Decision / Callback Backlog / Running 四档筛选，告警档带 .warn-chip', () => {
-    render(<TestRail state={railState()} selectedId={null} onSelect={NOOP} />);
+  it('顶部筛选条切换为 All / Waiting decision / For you 三态互斥 tablist（#9）', () => {
+    const { container } = render(<TestRail state={railState()} selectedId={null} onSelect={NOOP} />);
+    const bar = screen.getByTestId('rail-truth-filters');
+    expect(bar.getAttribute('role')).toBe('tablist');
     const ids = screen
-      .getAllByTestId(/^list-filter-/)
+      .getAllByTestId(/^rail-filter-/)
       .map((el) => el.getAttribute('data-testid'));
     expect(ids).toEqual([
-      'list-filter-all',
-      'list-filter-decision',
-      'list-filter-backlog',
-      'list-filter-running',
+      'rail-filter-all',
+      'rail-filter-decision',
+      'rail-filter-foryou',
     ]);
-    expect(screen.getByTestId('list-filter-decision').className).toContain('warn-chip');
-    expect(screen.getByTestId('list-filter-backlog').className).toContain('warn-chip');
-    expect(screen.getByTestId('list-filter-running').className).not.toContain('warn-chip');
+    expect(container.querySelector('#rail-truth-filters, .rail-truth-filters')).toBeTruthy();
+    expect(screen.getByTestId('rail-filter-decision').querySelector('.rtf-dot.dec')).toBeTruthy();
+    expect(screen.getByTestId('rail-filter-foryou').querySelector('.rtf-dot.fy')).toBeTruthy();
+    expect(screen.queryByTestId(/^list-filter-/)).toBeNull();
     expect(screen.queryByTestId(/^status-filter-/)).toBeNull();
   });
 
-  it('员工入口创建的会话在卡片上方展示对应 Employee 颜色色带与员工名字，普通会话不展示', () => {
+  it('员工会话展示 24px EmployeeAvatar 与名字按钮，点击头像或名字触发单员工过滤条 (#2)', () => {
     const rows = [
       session({
         session_id: 'emp-session-1',
@@ -2074,7 +2167,7 @@ describe('SessionRail 左栏', () => {
         employee_id: null,
       }),
     ];
-    render(
+    const { container } = render(
       <TestRail
         state={railState({ sessions: rows, visible: rows, todaySessions: rows })}
         selectedId={null}
@@ -2083,74 +2176,61 @@ describe('SessionRail 左栏', () => {
     );
     const items = screen.getAllByTestId('session-item');
     expect(items[0].getAttribute('data-employee')).toBe('stock');
-    expect(items[0].getAttribute('data-emp-color')).toBe('amber');
     expect(items[1].getAttribute('data-employee')).toBeNull();
-    expect(items[1].getAttribute('data-emp-color')).toBeNull();
 
-    const bars = screen.getAllByTestId('session-employee');
-    expect(bars).toHaveLength(1);
-    expect(bars[0].getAttribute('data-employee-id')).toBe('stock');
-    expect(bars[0].className).toContain('si-emp-bar');
-    expect(bars[0].textContent).toBe('Stock 投研与策略专员');
+    // 撤除旧 .si-emp-bar，改用 .emp-av-rail 头像 + 非员工 .emp-av-spacer
+    expect(screen.queryByTestId('session-employee')).toBeNull();
+    expect(container.querySelector('.si-emp-bar')).toBeNull();
+    const av = screen.getByTestId('emp-dot-stock');
+    expect(av.className).toContain('emp-av-rail');
+    expect(items[1].querySelector('.emp-av-spacer')).toBeTruthy();
+    expect(screen.getByTestId('emp-name-stock').textContent).toBe('Stock 投研与策略专员');
 
-    // 已带员工顶栏的卡片不重复渲染 Employee 来源胶囊；常态 Completed 生命周期也不画徽标；非常态 Running 才画生命周期徽标
-    expect(items[0].querySelector('[data-testid="session-origin"]')).toBeNull();
-    expect(items[0].querySelector('[data-testid="session-lifecycle"]')).toBeNull();
-    expect(items[0].querySelector('[data-testid="session-badges"]')).toBeNull();
-    expect(items[1].querySelector('[data-testid="session-origin"]')).toBeNull();
-    expect(items[1].querySelector('[data-testid="session-badges"]')).toBeNull();
+    // 点击员工名字触发单员工过滤并展示 .emp-filter-bar，再点清除恢复全部
+    fireEvent.click(screen.getByTestId('emp-name-stock'));
+    expect(screen.getByTestId('emp-filter-pill').textContent).toContain('Stock 投研与策略专员');
+    expect(screen.getAllByTestId('session-item')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('emp-filter-clear'));
+    expect(screen.queryByTestId('emp-filter-pill')).toBeNull();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(2);
   });
 
-
-  it('每一档带实时计数角标（All / Needs Decision / Callback Backlog / Running）', () => {
-    const rows = [
-      session({ session_id: 's-wait', title: '等待拍板' }),
-      session({ session_id: 's-run', title: '运行中', status: 'running' }),
-      session({ session_id: 's-cb', title: '回传积压' }),
-    ];
-    render(
-      <TestRail
-        state={railState({ sessions: rows, visible: rows, todaySessions: rows })}
-        selectedId={null}
-        onSelect={NOOP}
-        decisionCardOf={(id) => (id === 's-wait' ? '选 A 还是 B？' : null)}
-        callbackSessionIds={new Set(['s-cb'])}
-      />
-    );
-    expect(screen.getByTestId('list-filter-all').textContent).toContain('3');
-    expect(screen.getByTestId('list-filter-decision').textContent).toContain('1');
-    expect(screen.getByTestId('list-filter-backlog').textContent).toContain('1');
-    expect(screen.getByTestId('list-filter-running').textContent).toContain('1');
-  });
-
-  it('点 Needs Decision 切出待决策列表并同步 setFilter，点 Callback Backlog / Running 各自过滤', () => {
+  it('三态筛选条实时计数准确，点击 Waiting decision / For you 各自过滤并同步 setFilter (#9)', () => {
     const setFilter = vi.fn();
     const rows = [
-      session({ session_id: 's-wait', title: '待拍板会话' }),
+      session({ session_id: 's-wait', title: '待拍板会话', need_decision: true }),
+      session({ session_id: 's-fy', title: '待你处理会话', need_decision: false }),
       session({ session_id: 's-run', title: '执行中会话', status: 'running' }),
-      session({ session_id: 's-cb', title: '积压回传会话' }),
     ];
+    const now = Date.now();
     render(
       <TestRail
         state={railState({ sessions: rows, visible: rows, todaySessions: rows, setFilter })}
         selectedId={null}
         onSelect={NOOP}
         decisionCardOf={(id) => (id === 's-wait' ? '请确认？' : null)}
-        callbackSessionIds={new Set(['s-cb'])}
+        forYou={fakeForYou({
+          's-fy': { waitingSince: now - 60_000, words: '下一步怎么做？', unseen: false },
+        })}
       />
     );
-    fireEvent.click(screen.getByTestId('list-filter-decision'));
-    expect(setFilter).toHaveBeenCalledWith('for-you');
+    expect(screen.getByTestId('rail-filter-all').textContent).toContain('3');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('1');
+    expect(screen.getByTestId('rail-filter-foryou').textContent).toContain('1');
+
+    fireEvent.click(screen.getByTestId('rail-filter-decision'));
+    expect(setFilter).toHaveBeenCalledWith('all');
     expect(screen.getAllByTestId('session-title').map((el) => el.textContent)).toEqual(['待拍板会话']);
 
-    fireEvent.click(screen.getByTestId('list-filter-backlog'));
-    expect(screen.getAllByTestId('session-title').map((el) => el.textContent)).toEqual(['积压回传会话']);
+    fireEvent.click(screen.getByTestId('rail-filter-foryou'));
+    expect(setFilter).toHaveBeenCalledWith('for-you');
+    expect(screen.getAllByTestId('session-title').map((el) => el.textContent)).toEqual(['待你处理会话']);
 
-    fireEvent.click(screen.getByTestId('list-filter-running'));
-    expect(screen.getAllByTestId('session-title').map((el) => el.textContent)).toEqual(['执行中会话']);
+    fireEvent.click(screen.getByTestId('rail-filter-all'));
+    expect(screen.getAllByTestId('session-title')).toHaveLength(3);
   });
 
-  it('主会话派发了运行中子 Worker 时显示 Running 且计入「运行中」，绝不误报 Waiting decision / For you', () => {
+  it('主会话派发了运行中子 Worker 时显示 Running 且不计入 Waiting decision / For you，纯后台 Worker 默认隐藏 (#2/#9)', () => {
     const parent = session({
       session_id: 's-parent',
       title: '主会话派发中',
@@ -2189,11 +2269,13 @@ describe('SessionRail 左栏', () => {
       />
     );
 
-    expect(screen.getByTestId('list-filter-decision').textContent).toContain('0');
-    expect(screen.getByTestId('list-filter-backlog').textContent).toContain('1');
-    expect(screen.getByTestId('list-filter-running').textContent).toContain('2');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('0');
+    expect(screen.getByTestId('rail-filter-foryou').textContent).toContain('0');
 
     const items = screen.getAllByTestId('session-item');
+    // 纯后台未选中 worker 默认从极简左栏隐藏
+    expect(items.find((el) => el.textContent?.includes('子 Worker 执行中'))).toBeUndefined();
+
     const parentItem = items.find((el) => el.textContent?.includes('主会话派发中'))!;
     expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Running');
     expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).not.toContain(
@@ -2208,7 +2290,7 @@ describe('SessionRail 左栏', () => {
     expect(plainItem.querySelector('[data-testid="session-lifecycle"]')).toBeNull();
   });
 
-  it('标题上方遵循塔夫特常态静默：仅非默认来源与非常态生命周期才渲染 .si-badges，常态 Direct+Completed 完全静默，仍不暴露摘要预览行', () => {
+  it('极简卡片撤除 .si-badges 与定时任务分组标题：非出错定时任务默认隐藏，选中后可见；仅保留单一状态与时间 (#2)', () => {
     const one = session({
       session_id: SID,
       status: 'error',
@@ -2241,15 +2323,13 @@ describe('SessionRail 左栏', () => {
         onSelect={NOOP}
       />
     );
-    // schedule 来源会话收进独立可折叠「定时任务」分组
-    const schedulesHeader = screen.getByTestId('schedules-header');
-    expect(schedulesHeader.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('schedules-header')).toBeNull();
     expect(screen.queryByText('Schedule daily sync')).toBeNull();
 
-    // 选中定时任务会话重新挂载时自动展开该分组（兼容 jsdom 中未 mock Virtuoso 的初始窗口渲染）
+    // 选中定时任务会话后在平铺流中可见
     rerender(
       <TestRail
-        key="cron-expanded"
+        key="cron-selected"
         state={railState({ sessions: rows, visible: rows, todaySessions: rows })}
         selectedId="cron-1"
         onSelect={NOOP}
@@ -2263,18 +2343,14 @@ describe('SessionRail 左栏', () => {
     const quietItem = items.find((el) => el.textContent?.includes('Normal finished session'))!;
 
     expect(oneItem.querySelector('[data-testid=session-preview]')).toBeNull();
-    // human 默认来源静默，但 Error 属于非常态生命周期正常渲染
     expect(oneItem.querySelector('[data-testid=session-origin]')).toBeNull();
+    expect(oneItem.querySelector('[data-testid=session-badges]')).toBeNull();
     expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('Error');
     expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.className).toContain('text-accent-error');
-    // Pair + Running 双显
-    expect(pairItem.querySelector('[data-testid=session-origin]')?.textContent).toBe('Pair');
+    expect(pairItem.querySelector('[data-testid=session-origin]')).toBeNull();
     expect(pairItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('Running');
-    // Cron 非常态来源渲染，但 Completed 静默
-    expect(cronItem.querySelector('[data-testid=session-origin]')?.textContent).toBe('Cron');
     expect(cronItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
-    // Normal Direct + Completed 整行 .si-badges 容器不渲染
-    expect(quietItem.querySelector('[data-testid=session-badges]')).toBeNull();
+    expect(quietItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
     expect(oneItem.textContent).not.toContain('verdict.jsonl');
 
     expect(
@@ -2309,7 +2385,7 @@ describe('SessionRail 左栏', () => {
     });
   });
 
-  it('左栏摆 Timeline 入口与「只看今天」口径，不再有时间范围档位', () => {
+  it('单行顶栏保留搜索、Timeline 时钟按钮与新建按钮，撤除「只看今天」与时间范围档位 (#2)', () => {
     const onOpenTimeline = vi.fn();
     render(
       <TestRail
@@ -2319,13 +2395,11 @@ describe('SessionRail 左栏', () => {
         onOpenTimeline={onOpenTimeline}
       />
     );
-    // 时间范围档位随这一轮退场：左栏只回答「今天」，全部会话去 Timeline 看。
     expect(screen.queryAllByTestId(/^day-filter-/)).toHaveLength(0);
-    expect(screen.getByText('只看今天')).toBeTruthy();
+    expect(screen.queryByText('只看今天')).toBeNull();
     fireEvent.click(screen.getByTestId('open-timeline'));
     expect(onOpenTimeline).toHaveBeenCalledTimes(1);
-    // 点 Timeline 不动档位那一维。
-    expect(screen.getByTestId('list-filter-all').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('rail-filter-all').getAttribute('aria-selected')).toBe('true');
   });
 
   it('正在起的那一场先在清单上方占一行，直到它自己长出来', () => {

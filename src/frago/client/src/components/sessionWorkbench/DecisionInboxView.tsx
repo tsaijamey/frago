@@ -230,6 +230,35 @@ export default function DecisionInboxView({
         </div>
       </header>
 
+      <div className="inbox-truth-bar" data-testid="inbox-truth-banner">
+        <span className="inbox-truth-seg" data-testid="inbox-truth-dec-cnt">
+          <i className="inbox-truth-dot is-dec" aria-hidden="true" />
+          <b>{t('workbench.inbox.truthBarDecision')}</b>
+          <span>
+            ·{' '}
+            {t('workbench.inbox.truthBarDecisionDetail', {
+              total: inbox.counts.pending,
+              schedule: inbox.counts.schedule,
+              session: inbox.counts.session,
+            })}
+          </span>
+        </span>
+        <span className="inbox-truth-sep" aria-hidden="true" />
+        <span className="inbox-truth-seg" data-testid="inbox-truth-fy-seg">
+          <i className="inbox-truth-dot is-fy" aria-hidden="true" />
+          <b>{t('workbench.inbox.truthBarForYou')}</b>
+          <span className="inbox-truth-note">{t('workbench.inbox.truthBarForYouNote')}</span>
+        </span>
+        <button
+          type="button"
+          className="inbox-truth-link"
+          data-testid="inbox-view-foryou-rail"
+          onClick={onBackToSessions}
+        >
+          {t('workbench.inbox.truthBarViewRail')} →
+        </button>
+      </div>
+
       <div
         className={`inbox-undo-bar ${inbox.feedback ? 'show' : ''}`}
         id="inbox-undo-bar"

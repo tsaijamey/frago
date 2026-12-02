@@ -78,7 +78,6 @@ export function forYouOf(
 ): ForYouInfo | null {
   if (session.origin !== 'human') return null;
   if (session.callback_queued === true || session.has_running_worker === true) return null;
-  if (session.need_decision === false && !card) return null;
   if (!row) return null;
   if (row.client_alive !== true) return null;
   if (row.awaiting_input !== true) return null;

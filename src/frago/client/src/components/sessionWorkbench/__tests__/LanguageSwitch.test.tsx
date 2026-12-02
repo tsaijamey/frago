@@ -73,14 +73,14 @@ describe('换语言不用刷新页面', () => {
     render(
       <TestRail state={railState([session({ session_id: SID })])} selectedId={null} onSelect={NOOP} />
     );
-    expect(screen.getByTestId('list-filter-all').textContent).toContain('全部');
+    expect(screen.getByTestId('rail-filter-all').textContent).toContain('全部');
 
     await switchTo('en');
-    expect(screen.getByTestId('list-filter-all').textContent).toContain('All');
+    expect(screen.getByTestId('rail-filter-all').textContent).toContain('All');
     expect(screen.queryByText('全部')).toBeNull();
 
     await switchTo('zh');
-    expect(screen.getByTestId('list-filter-all').textContent).toContain('全部');
+    expect(screen.getByTestId('rail-filter-all').textContent).toContain('全部');
   });
 
   it('中栏的镜头名当场跟着变', async () => {

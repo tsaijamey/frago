@@ -1601,6 +1601,8 @@ export interface RecordStreamProps {
   onCloseStackPopover?: () => void;
   /** 通知上层收起全屏 FileViewer。 */
   onCloseFileViewer?: () => void;
+  /** 当前会话是否处于「待你处理 (For you)」状态（用于避免无交互卡时误亮等待拍板警报）。 */
+  forYou?: boolean;
 }
 
 interface WatcherSlice {
@@ -1890,6 +1892,7 @@ export default function RecordStream({
   fileViewerOpen = false,
   onCloseStackPopover,
   onCloseFileViewer,
+  forYou = false,
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
@@ -3860,23 +3863,17 @@ export default function RecordStream({
                 }
               }
             }
-            const cleanedStateDecision = cleanTailText(state?.decision);
-            const tasksAllowDecision = watcherTasks.length === 0 || waitingCount > 0;
-            if (!pendingCard && cleanedStateDecision && tasksAllowDecision) {
-              const waitingTask = watcherTasks.find((task) => task.status === 'waiting');
-              pendingCard = {
-                taskId: waitingTask?.id || latestSlice?.taskId || 'T1',
-                question: cleanedStateDecision,
-                hasInteractiveCard: false,
-              };
-            }
-
-            const curStateStatus: 'running' | 'waiting' | 'done' =
-              pendingCard || waitingCount > 0
+            // #9 真源收敛：Waiting decision 与 watcher-decision-banner 仅以真实未答交互决策卡为唯一真源；
+            // 无真实交互决策卡时绝不凭文本 decision / 陈旧 waiting 构造伪 pendingCard 或亮起琥珀等待警报。
+            const effectiveWaitingCount = pendingCard ? waitingCount : 0;
+            const curStateStatus: 'running' | 'waiting' | 'foryou' | 'done' =
+              pendingCard
                 ? 'waiting'
                 : state?.tail?.kind === 'now' || doingCount > 0
                   ? 'running'
-                  : 'done';
+                  : forYou
+                    ? 'foryou'
+                    : 'done';
             const curStateText =
               cleanTailText(state?.tail?.text) ||
               latestSlice?.doing ||
@@ -3985,8 +3982,8 @@ export default function RecordStream({
                         {doingCount > 0 ? <i className="w-dot d-run w-pulse" /> : null}
                         在办 {doingCount}
                       </span>
-                      <span className={`w-stat waiting ${waitingCount > 0 ? 'has' : ''}`}>
-                        待拍板 {waitingCount}
+                      <span className={`w-stat waiting ${effectiveWaitingCount > 0 ? 'has' : ''}`}>
+                        待拍板 {effectiveWaitingCount}
                       </span>
                       <span className="w-stat done">已办结 {doneCount}</span>
                     </div>
@@ -4023,6 +4020,10 @@ export default function RecordStream({
                           <span className="w-box-state waiting">
                             <i className="w-dot d-warn" />
                             Waiting decision
+                          </span>
+                        ) : curStateStatus === 'foryou' ? (
+                          <span className="w-box-state foryou" data-testid="watcher-state-foryou">
+                            {t('workbench.forYou.label')}
                           </span>
                         ) : (
                           <span className="w-box-state done">Completed</span>

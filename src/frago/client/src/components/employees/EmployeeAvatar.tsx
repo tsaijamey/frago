@@ -23,6 +23,7 @@ export type AvatarSize = 16 | 24 | 28 | 32 | 48 | 52 | 72;
 export type AvatarStatusBadge =
   | 'running'
   | 'waiting'
+  | 'foryou'
   | 'error'
   | 'callback'
   | 'completed';

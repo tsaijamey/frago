@@ -1971,9 +1971,14 @@
       "newSession": "New session",
       "reload": "Reload the list",
       "filterAll": "All",
+      "filterDecision": "Decision",
+      "filterForYou": "For you",
       "filterNeedsDecision": "Decision",
       "filterCallbackBacklog": "Backlog",
       "filterRunning": "Running",
+      "branchShort": "Branch",
+      "empFilterClear": "Clear employee filter",
+      "empFilterPrefix": "Only {{name}}",
       "timeline": "Calendar · Timeline",
       "timelineHint": "Monthly token usage calendar & session timeline across all dates",
       "todayOnly": "Today only",
@@ -2149,7 +2154,12 @@
       "feedbackUnsnoozed": "Restored: \"{{title}}\"",
       "feedbackUndone": "Undone: \"{{title}}\"",
       "unassigned": "Unassigned",
-      "noneValue": "—"
+      "noneValue": "—",
+      "truthBarDecision": "Waiting decision",
+      "truthBarDecisionDetail": "{{total}} items ({{schedule}} sched · {{session}} live)",
+      "truthBarForYou": "For you",
+      "truthBarForYouNote": "Normal replies stay in the sidebar under For you and are excluded from this inbox",
+      "truthBarViewRail": "View in sidebar"
     },
     "stream": {
       "lens": {

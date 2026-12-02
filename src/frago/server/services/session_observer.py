@@ -244,6 +244,25 @@ def load_slots(directory: Path, session_id: str, family: str) -> dict[str, Any]:
         return empty_slots(session_id, family)
     base = empty_slots(session_id, family)
     base.update({k: v for k, v in data.items() if k in base})
+    # #9 读取存量旧文件时同步执行无损惰性收敛（仅收敛内存态，不写磁盘）
+    raw_tasks = base.get("tasks")
+    if isinstance(raw_tasks, list) and raw_tasks:
+        fallback_at = base.get("updated_at") or base.get("tail_at") or base.get("anchor_at")
+        norm_tasks = [
+            _normalize_task_item(t, fallback_at) for t in raw_tasks if isinstance(t, dict)
+        ]
+        reconciled_tasks, reconciled_decision = _reconcile_tasks_and_decision(
+            norm_tasks, base.get("decision")
+        )
+        base["tasks"] = reconciled_tasks
+        base["decision"] = reconciled_decision
+        if not reconciled_decision:
+            base["decision_at"] = None
+    else:
+        reconciled_decision = _reconcile_decision_consistency([], base.get("decision"))
+        base["decision"] = reconciled_decision
+        if not reconciled_decision:
+            base["decision_at"] = None
     return base
 
 
@@ -617,12 +636,12 @@ def _synthesize_tasks(
         is_last = idx == len(runs) - 1
 
         conclusion = findings[-1] if findings else (run_tail_text or doing)
-        if is_last and (global_decision or run_decision):
+        if is_last and global_decision and (global_decision or run_decision):
             status = TASK_STATUS_WAITING
-        elif not is_last:
-            status = TASK_STATUS_DONE
-        elif (tail and tail.get("kind") == TAIL_OUTPUT) or (
-            run_tail and run_tail.get("kind") == TAIL_OUTPUT
+        elif (
+            not is_last
+            or (tail and tail.get("kind") == TAIL_OUTPUT)
+            or (run_tail and run_tail.get("kind") == TAIL_OUTPUT)
         ):
             status = TASK_STATUS_DONE
         else:
@@ -660,18 +679,81 @@ def _synthesize_tasks(
     return [by_id[tid] for tid in order]
 
 
-def _reconcile_decision_consistency(
-    tasks: Sequence[dict[str, Any]],
-    decision: Any,
-) -> str:
-    """本体不变量收敛：当事项总控表非空且没有任何待拍板（waiting）事项时，强制清空过期 decision。"""
+def _clean_decision_value(decision: Any) -> str:
     cleaned = _unplaceholder(decision.strip()) if isinstance(decision, str) else ""
     if not cleaned or cleaned.lower() in ("none", "null", "暂无"):
         return ""
-    if tasks and not any(
-        isinstance(t, dict) and t.get("status") == TASK_STATUS_WAITING for t in tasks
+    return cleaned
+
+
+def _reconcile_tasks_and_decision(
+    tasks: Sequence[dict[str, Any]],
+    decision: Any,
+    *,
+    has_trailing_card: bool = False,
+    human_replied: bool = False,
+    prev_decision: str = "",
+    answer_decision: str = "",
+    stamp_ms: int | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """双向本体不变量收敛（读/写共用）：
+
+    1. 后续已有任务推进至 ``done`` 时，位于其前的陈旧 ``waiting`` / ``doing`` 自动收敛为 ``done``；
+    2. 当顶层 ``decision == ""`` 且主会话末尾无未作答交互卡时，过时 ``waiting`` 自动收敛为 ``done``；
+    3. 当出现新的 ``user.say``（``human_replied=True``）且无未作答交互卡，若模型仍机械重复旧
+       ``decision``（或已清空），同步清空 ``decision`` 并把过时 ``waiting`` 收敛为 ``done``；
+    4. 最终若非空 ``tasks`` 中已无任何 ``waiting`` 且无末尾未答卡，清空过期 ``decision``。
+    """
+    cleaned = _clean_decision_value(decision)
+    out_tasks = [dict(t) for t in tasks if isinstance(t, dict)]
+
+    if (
+        human_replied
+        and not has_trailing_card
+        and (not answer_decision or (prev_decision and _clean_decision_value(answer_decision) == prev_decision))
     ):
-        return ""
+        cleaned = ""
+
+    last_done_idx = max(
+        (idx for idx, t in enumerate(out_tasks) if t.get("status") == TASK_STATUS_DONE),
+        default=-1,
+    )
+    for idx, t in enumerate(out_tasks):
+        st = t.get("status")
+        should_close = (
+            (idx < last_done_idx and st in (TASK_STATUS_WAITING, TASK_STATUS_DOING))
+            or (st == TASK_STATUS_WAITING and not has_trailing_card and not cleaned)
+        )
+        if should_close:
+            t["status"] = TASK_STATUS_DONE
+            if stamp_ms is not None:
+                t["updated_at"] = stamp_ms
+
+    if out_tasks and not has_trailing_card and not any(
+        t.get("status") == TASK_STATUS_WAITING for t in out_tasks
+    ):
+        cleaned = ""
+    return out_tasks, cleaned
+
+
+def _reconcile_decision_consistency(
+    tasks: Sequence[dict[str, Any]],
+    decision: Any,
+    *,
+    has_trailing_card: bool = False,
+    human_replied: bool = False,
+    prev_decision: str = "",
+    answer_decision: str = "",
+) -> str:
+    """本体不变量收敛：保持与 ``_reconcile_tasks_and_decision`` 双向一致，返回收敛后 decision。"""
+    _, cleaned = _reconcile_tasks_and_decision(
+        tasks,
+        decision,
+        has_trailing_card=has_trailing_card,
+        human_replied=human_replied,
+        prev_decision=prev_decision,
+        answer_decision=answer_decision,
+    )
     return cleaned
 
 
@@ -698,7 +780,7 @@ def public_state(slots: dict[str, Any], bound: bool) -> dict[str, Any]:
         tasks = [_normalize_task_item(t, fallback_at) for t in raw_tasks if isinstance(t, dict)]
     else:
         tasks = _synthesize_tasks(slots, runs)
-    decision_out = _reconcile_decision_consistency(tasks, slots.get("decision"))
+    tasks, decision_out = _reconcile_tasks_and_decision(tasks, slots.get("decision"))
     return {
         "bound": bound,
         "anchor": anchor_text,
@@ -713,7 +795,7 @@ def public_state(slots: dict[str, Any], bound: bool) -> dict[str, Any]:
         "anchor_at": slots.get("anchor_at"),
         "phase_goal_at": slots.get("phase_goal_at") or slots.get("anchor_at"),
         "tail_at": slots.get("tail_at"),
-        "decision_at": slots.get("decision_at"),
+        "decision_at": slots.get("decision_at") if decision_out else None,
         "updated_at": slots.get("updated_at"),
         "model": slots.get("model"),
         "status": "unbound" if not bound else slots.get("status") or "empty",
@@ -960,6 +1042,23 @@ def _trailing_unanswered_card_decision(records: Sequence[UnifiedRecord]) -> str:
     if last_card["why"]:
         return f"{last_card['question']}（{last_card['why']}）"
     return last_card["question"]
+
+
+def records_have_trailing_unanswered_card(records: Sequence[UnifiedRecord]) -> bool:
+    """检查主会话末轮记录中是否存在尚未被人类回答的交互决策卡（后端与清洗脚本同源判定）。"""
+    from frago.server.services import workbench_queue
+
+    for rec in reversed(records):
+        if rec.agent_path:
+            continue
+        if workbench_queue.is_card_answer_record(rec):
+            return False
+        payload = rec.payload if isinstance(rec.payload, dict) else {}
+        if rec.kind == "user.say" and spoken_text(payload) is not None:
+            return False
+        if workbench_queue.record_has_interactive_card(rec, records):
+            return True
+    return False
 
 
 def record_line(record: UnifiedRecord) -> str | None:
@@ -1255,6 +1354,7 @@ def apply_answer(
             slots[key] = value
             slots[f"{key}_at"] = at
 
+    prev_decision = _clean_decision_value(slots.get("decision") or "")
     upserts_raw = answer.get("task_upserts") or []
     upserts_have_waiting = any(
         isinstance(u, dict) and u.get("status") == TASK_STATUS_WAITING for u in upserts_raw
@@ -1429,11 +1529,30 @@ def apply_answer(
                 len(tasks) - 1,
             )
             tasks[target_idx] = {**tasks[target_idx], "status": TASK_STATUS_WAITING, "updated_at": at}
+        tasks, reconciled_decision = _reconcile_tasks_and_decision(
+            tasks,
+            slots.get("decision") or "",
+            has_trailing_card=has_trailing_card,
+            human_replied=bool(candidates),
+            prev_decision=prev_decision,
+            answer_decision=answer["decision"],
+            stamp_ms=at,
+        )
         slots["tasks"] = tasks[-TASKS_KEEP:]
+    else:
+        reconciled_decision = _reconcile_decision_consistency(
+            tasks,
+            slots.get("decision") or "",
+            has_trailing_card=has_trailing_card,
+            human_replied=bool(candidates),
+            prev_decision=prev_decision,
+            answer_decision=answer["decision"],
+        )
 
-    reconciled_decision = _reconcile_decision_consistency(tasks, slots.get("decision") or "")
     if reconciled_decision != (slots.get("decision") or ""):
         put("decision", reconciled_decision)
+        if not reconciled_decision:
+            slots["decision_at"] = None
 
     changed = _content(slots) != before
     if changed:

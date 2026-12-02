@@ -301,7 +301,10 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
             for t in tasks
             if isinstance(t, dict) and t.get("status") == session_observer.TASK_STATUS_DONE
         )
-        need_dec = bool(reconciled) or waiting_cnt > 0
+        # #9 真相收敛：切断 observer-slots.json 对会话级 need_decision 的覆盖权；
+        # 仅保留 all_done 供在办统计使用，need_decision 唯一由主会话末尾未作答交互卡决定。
+        _ = reconciled
+        need_dec = False
         all_done = bool(tasks) and doing_cnt == 0 and waiting_cnt == 0 and done_cnt > 0
         result = (need_dec, all_done)
         _OBSERVER_DECISION_CACHE[str(slots_path)] = (key, result)
@@ -317,17 +320,10 @@ def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
         return cached[1]
     verdict = False
     try:
-        from frago.server.services import session_observer, workbench_queue
+        from frago.server.services import session_observer
 
-        recs = record_reader.read_records(session_id, limit=25)
-        for rec in reversed(recs):
-            if rec.agent_path:
-                continue
-            if rec.kind == "user.say" and session_observer.spoken_text(rec.payload) is not None:
-                break
-            if workbench_queue.record_has_interactive_card(rec, recs):
-                verdict = True
-                break
+        recs = record_reader.read_records(session_id, limit=50, tail=True)
+        verdict = session_observer.records_have_trailing_unanswered_card(recs)
     except Exception:  # noqa: BLE001
         verdict = False
     _TRAILING_CARD_CACHE[session_id] = (last_active_at, verdict)
@@ -346,7 +342,8 @@ def _session_needs_decision(
     origin: str | None = None,
     is_local_ops: bool = False,
 ) -> bool:
-    """判定会话此刻是否真正存在等待人类拍板的未决事项。"""
+    """判定会话此刻是否真正存在等待人类拍板的未决事项（唯一定锚于末轮未作答交互卡）。"""
+    _ = slots_need_decision  # 保留参数签名兼容调用方，严禁再以此覆盖真源
     resolved_origin = origin if origin is not None else getattr(card, "origin", "human")
     if (
         has_running_worker
@@ -356,13 +353,6 @@ def _session_needs_decision(
         or status == "error"
     ):
         return False
-    need_from_slots = (
-        slots_need_decision
-        if slots_need_decision is not None
-        else _observer_slots_state(card.session_id, card.family)[0]
-    )
-    if need_from_slots:
-        return True
     if is_alive or (now_ms - int(getattr(card, "last_active_at", 0) or 0)) <= _RECENT_DECISION_WINDOW_MS:
         return _has_trailing_unanswered_card(
             card.session_id, int(getattr(card, "last_active_at", 0) or 0)
