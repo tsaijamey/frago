@@ -1070,9 +1070,6 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                   >
                     {t('workbench.newSession.employeeLabel')}
                   </h2>
-                  <span className="text-[12px] text-text-muted">
-                    {t('workbench.newSession.employeeHint')}
-                  </span>
                 </div>
                 <button
                   type="button"

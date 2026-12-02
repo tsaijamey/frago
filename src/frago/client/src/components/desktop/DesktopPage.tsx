@@ -633,18 +633,6 @@ export default function DesktopPage() {
         className="dt-toolbar flex shrink-0 flex-wrap items-center gap-2 border-b border-border-color bg-bg-secondary px-[20px] py-[6px]"
         data-testid="desktop-compact-toolbar"
       >
-        <select
-          className="dt-select dt-select--sm"
-          aria-label={t('desktop.virtualApp', { defaultValue: 'Virtual App' })}
-          value={activeApp}
-          onChange={(e) => selectVirtualApp(e.target.value as VirtualAppKey)}
-        >
-          {VIRTUAL_APPS.map((app) => (
-            <option key={app.key} value={app.key}>
-              {app.label}
-            </option>
-          ))}
-        </select>
         <div className="ui-seg-group" role="group" aria-label={t('desktop.virtualAppSwitcher', { defaultValue: 'Virtual app view' })}>
           {VIRTUAL_APPS.map((app) => (
             <button
@@ -654,7 +642,7 @@ export default function DesktopPage() {
               onClick={() => selectVirtualApp(app.key)}
               aria-pressed={activeApp === app.key}
             >
-              {app.short}
+              {t(`desktop.apps.${app.key}`, { defaultValue: app.short })}
             </button>
           ))}
         </div>

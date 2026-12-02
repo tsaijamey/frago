@@ -171,9 +171,14 @@ describe('页面接上 For you', () => {
       expect(document.querySelectorAll('[data-for-you="true"]')).toHaveLength(1)
     );
     expect(cardBySid(SID).querySelector('[data-testid=session-preview]')).toBeNull();
-    const chip = screen.getAllByTestId('for-you-chip')[0];
-    expect(chip.hasAttribute('data-emphasis')).toBe(false);
-    expect(chip.getAttribute('title')).toBeNull();
+    // 真待拍板卡显示唯一等待态「Waiting decision」，抑制重复 ForYouChip；页头保留 unemphasized ForYouChip
+    const waitBadge = cardBySid(SID).querySelector('[data-testid=session-lifecycle]')!;
+    expect(waitBadge.getAttribute('data-lifecycle')).toBe('waiting');
+    expect(waitBadge.textContent).toContain('Waiting decision');
+    expect(cardBySid(SID).querySelector('[data-testid=for-you-chip]')).toBeNull();
+    const headChip = screen.getByTestId('head-for-you-chip');
+    expect(headChip.hasAttribute('data-emphasis')).toBe(false);
+    expect(headChip.getAttribute('title')).toBeNull();
     done();
   });
 });

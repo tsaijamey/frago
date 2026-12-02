@@ -259,10 +259,10 @@ describe('DesktopPage (P1-5)', () => {
 
     const toolbar = screen.getByTestId('desktop-compact-toolbar');
     expect(toolbar.className).toContain('dt-toolbar');
-    const appSelect = screen.getByLabelText('Virtual App') as HTMLSelectElement;
-    fireEvent.change(appSelect, { target: { value: 'browser' } });
-    expect(appSelect.value).toBe('browser');
-    expect(screen.getByRole('button', { name: 'Browser' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByLabelText('Virtual App')).toBeNull();
+    const browserBtn = screen.getByRole('button', { name: 'Browser' });
+    fireEvent.click(browserBtn);
+    expect(browserBtn.getAttribute('aria-pressed')).toBe('true');
     expect(posted).toContainEqual({ type: 'frago:desktop-app', app: 'browser' });
 
     fireEvent.load(iframe);
@@ -287,7 +287,6 @@ describe('DesktopPage (P1-5)', () => {
     expect(silentPill.getAttribute('aria-checked')).toBe('true');
     expect(costMeter.getAttribute('data-mode')).toBe('silent');
     expect(unlockBtn.textContent).toContain('Audio Ready');
-    expect(appSelect.value).toBe('term');
     expect(screen.getByRole('button', { name: 'Terminal' }).getAttribute('aria-pressed')).toBe('true');
 
     act(() => {

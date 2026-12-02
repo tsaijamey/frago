@@ -365,7 +365,8 @@ describe('SessionRail 置顶区', () => {
       expect(h.className).toContain('uppercase');
       expect(h.className).toContain('text-text-muted');
     }
-    expect(header.textContent).toContain('一直在最上面');
+    expect(header.textContent).toContain('置顶');
+    expect(header.textContent).not.toContain('一直在最上面');
     expect(header.outerHTML).not.toContain('text-accent-primary');
     // 分区标题行前面的那道水平分割线：第一个标题行不带，后面的标题行带
     expect(header.parentElement?.className ?? '').not.toContain('border-t');

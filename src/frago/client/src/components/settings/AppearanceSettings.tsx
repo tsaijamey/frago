@@ -54,7 +54,6 @@ export default function AppearanceSettings() {
   const followed = FOLLOW_INTERFACE[config.language || 'en'];
   const followedName = AGENT_LANGUAGES.find((l) => l.value === followed)?.name ?? 'English';
   const pinnedLang = config.agent_language || '';
-  const pinnedName = AGENT_LANGUAGES.find((l) => l.value === pinnedLang)?.name ?? pinnedLang;
 
   return (
     <div className="s-card">
@@ -80,11 +79,6 @@ export default function AppearanceSettings() {
           <div className="l">
             <div className="t">{t('settings.appearance.agentLanguage')}</div>
             <div className="d">{t('settings.appearance.agentLanguageDesc')}</div>
-            <div className="m">
-              {pinnedLang
-                ? t('settings.appearance.pinnedLanguageMeta', { name: pinnedName })
-                : t('settings.appearance.followingInterfaceMeta', { name: followedName })}
-            </div>
           </div>
           <select
             id="agent-language-select"
