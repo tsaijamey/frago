@@ -57,6 +57,12 @@
   --branch-card-border: rgba(255, 255, 255, 0.18);
   --bg-elevated: #2a2a2a;
   --bg-overlay: rgba(0, 0, 0, 0.6);
+  /* 全站统一宽浮窗基准（PM-RELEASE-20261202-EMPLOYEE-GRID-MODAL-1）：所有业务浮窗同宽同高同骨架 */
+  --modal-w: min(920px, 90vw);
+  --modal-h: min(84vh, 800px);
+  --modal-radius: 14px;
+  --modal-hd-h: 52px;
+  --modal-pad-x: 18px;
   /* 行内代码与代码块的底。原先两处都取 `--bg-subtle`，深色下那是 #1a1a1a，比页面底
      #1f1f1f 还深五个台阶——一段等宽字摆在里面只像是换了字体，认不出是代码。
      按「深色下浮起来=更浅」给一层半透明白：同一条规则盖在任何一级表面上都抬同样一档，
@@ -4792,12 +4798,13 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
 .ui-modal-frame {
   display: flex;
   flex-direction: column;
-  width: 100%;
-  max-width: 480px;
-  max-height: calc(100vh - 2 * var(--spacing-md));
+  width: var(--modal-w);
+  max-width: var(--modal-w);
+  max-height: var(--modal-h);
   min-width: 0;
-  border-radius: var(--radius-lg);
+  border-radius: var(--modal-radius);
   background: var(--surface-elevated);
+  overflow: hidden;
   box-shadow:
     inset 0 1px 0 var(--bezel-highlight),
     inset 0 0 0 1px var(--bezel-inner),
@@ -4805,8 +4812,9 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
     var(--shadow-lg);
 }
 
-/* 宽窗变体：看图、对照表这类内容要的是横向空间，不是 480px 的对话宽度。 */
+/* 宽窗变体：看图、对照表这类超大内容区允许更宽。 */
 .ui-modal-frame--wide {
+  width: min(1280px, 92vw);
   max-width: min(1280px, 92vw);
   max-height: 88vh;
 }
@@ -4814,10 +4822,11 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
 .ui-modal-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 48px;
-  padding: 0 12px 0 16px;
+  gap: 10px;
+  min-height: var(--modal-hd-h);
+  padding: 0 14px 0 var(--modal-pad-x);
   border-bottom: 1px solid var(--border-color);
+  background: var(--bg-secondary);
   flex-shrink: 0;
 }
 
@@ -4840,7 +4849,7 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px;
+  padding: 16px var(--modal-pad-x);
 }
 
 /* 内容自带底与内距的窗（看图、看代码）用这一档：去掉统一内距，避免双层留白。 */
@@ -4854,8 +4863,9 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 16px;
+  padding: 12px var(--modal-pad-x);
   border-top: 1px solid var(--border-color);
+  background: var(--bg-secondary);
   flex-shrink: 0;
 }
 

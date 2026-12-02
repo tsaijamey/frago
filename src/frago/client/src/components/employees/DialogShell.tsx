@@ -25,10 +25,20 @@ interface DialogShellProps {
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
-  /** 窗口宽度上限（px）。语境预览要宽一些，编辑弹窗窄一些。 */
+  /** 可选自定义顶栏左侧内容（如员工头像 + 标题 + ID 标签）。 */
+  headerLeft?: ReactNode;
+  /** 可选自定义顶栏右侧附加操作（位于关闭按钮左侧，如「详情设置」快捷入口）。 */
+  headerRight?: ReactNode;
+  /** 可选窗口宽度上限（px）；未传时默认使用全站统一宽浮窗基准 `--modal-w` (`min(920px, 90vw)`)。 */
   width?: number;
   /** 关窗这件事此刻能不能做。起会话正起着一半时不让关，否则人看不到结果。 */
   closable?: boolean;
+  /** 可选容器附加类名。 */
+  frameClassName?: string;
+  /** 可选内容体附加类名。 */
+  bodyClassName?: string;
+  /** 可选 `data-testid`。 */
+  testId?: string;
 }
 
 export default function DialogShell({
@@ -36,8 +46,13 @@ export default function DialogShell({
   onClose,
   children,
   footer,
-  width = 520,
+  headerLeft,
+  headerRight,
+  width,
   closable = true,
+  frameClassName = '',
+  bodyClassName = '',
+  testId,
 }: DialogShellProps) {
   useEffect(() => {
     if (!closable) return;
@@ -54,24 +69,34 @@ export default function DialogShell({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="ui-modal-frame"
-        style={{ maxWidth: `min(${width}px, 100%)` }}
+        data-testid={testId}
+        className={`ui-modal-frame ${frameClassName}`.trim()}
+        style={width ? { width: `min(${width}px, 90vw)`, maxWidth: `min(${width}px, 90vw)` } : undefined}
       >
         <div className="ui-modal-head">
-          <h3 className="ui-modal-title">{title}</h3>
-          {closable ? (
-            <button
-              type="button"
-              onClick={onClose}
-              className="ui-icon-btn ui-modal-close"
-              aria-label="Close"
-            >
-              <X size={16} strokeWidth={1.5} />
-            </button>
-          ) : null}
+          {headerLeft ? (
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">{headerLeft}</div>
+          ) : (
+            <h3 className="ui-modal-title">{title}</h3>
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {headerRight}
+            {closable ? (
+              <button
+                type="button"
+                onClick={onClose}
+                className="ui-icon-btn ui-modal-close"
+                aria-label="Close"
+              >
+                <X size={16} strokeWidth={1.5} />
+              </button>
+            ) : null}
+          </div>
         </div>
 
-        <div className="ui-modal-body flex flex-col gap-3">{children}</div>
+        <div className={`ui-modal-body flex flex-col gap-3 ${bodyClassName}`.trim()}>
+          {children}
+        </div>
 
         {footer ? <div className="ui-modal-foot">{footer}</div> : null}
       </div>
