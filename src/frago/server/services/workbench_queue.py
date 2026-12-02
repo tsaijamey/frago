@@ -1793,13 +1793,23 @@ def evaluate_queue_state(
     abort_epoch = int(ctrl["abort_epoch"])
     session_stopped = (not busy) and (stop_turn_id is not None) and (not cross_injecting)
     blocked_by_card = has_interactive_card_in_tail_turns(records, window=TAIL_TURN_WINDOW)
+    head_is_card_answer = False
+    if blocked_by_card:
+        try:
+            raw_items = list_raw_queue(session_id)
+            if raw_items:
+                head_text = str(raw_items[0].get("text") or "")
+                head_is_card_answer = head_text.lstrip().startswith("【answer】")
+        except Exception:  # noqa: BLE001
+            head_is_card_answer = False
+    effective_blocked_by_card = blocked_by_card and not head_is_card_answer
     already_injected_this_turn = stop_turn_id is not None and (
         _last_injected_turn.get(session_id) == stop_turn_id
         or persisted_turn == stop_turn_id
     )
     if queue_suspended:
         block_reason: str | None = ctrl["block_reason"] or "queue_suspended"
-    elif blocked_by_card:
+    elif effective_blocked_by_card:
         block_reason = "pending_decision_card"
     elif cross_injecting:
         block_reason = "inject_locked"
@@ -1811,7 +1821,7 @@ def evaluate_queue_state(
     can_inject = (
         session_stopped
         and not queue_suspended
-        and not blocked_by_card
+        and not effective_blocked_by_card
         and not already_injected_this_turn
         and not cross_injecting
     )

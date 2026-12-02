@@ -2277,14 +2277,14 @@ describe('SessionRail 左栏', () => {
     expect(items.find((el) => el.textContent?.includes('子 Worker 执行中'))).toBeUndefined();
 
     const parentItem = items.find((el) => el.textContent?.includes('主会话派发中'))!;
-    expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Running');
+    expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('在跑');
     expect(parentItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).not.toContain(
-      'Waiting decision'
+      '等待拍板'
     );
     expect(parentItem.getAttribute('data-for-you')).toBeNull();
 
     const cbItem = items.find((el) => el.textContent?.includes('等待回调回传会话'))!;
-    expect(cbItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('Callback queued');
+    expect(cbItem.querySelector('[data-testid="session-lifecycle"]')?.textContent).toContain('回执排队中');
 
     const plainItem = items.find((el) => el.textContent?.includes('普通已完结会话'))!;
     expect(plainItem.querySelector('[data-testid="session-lifecycle"]')).toBeNull();
@@ -2345,10 +2345,10 @@ describe('SessionRail 左栏', () => {
     expect(oneItem.querySelector('[data-testid=session-preview]')).toBeNull();
     expect(oneItem.querySelector('[data-testid=session-origin]')).toBeNull();
     expect(oneItem.querySelector('[data-testid=session-badges]')).toBeNull();
-    expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('Error');
+    expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('出错');
     expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.className).toContain('text-accent-error');
     expect(pairItem.querySelector('[data-testid=session-origin]')).toBeNull();
-    expect(pairItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('Running');
+    expect(pairItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('在跑');
     expect(cronItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
     expect(quietItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
     expect(oneItem.textContent).not.toContain('verdict.jsonl');

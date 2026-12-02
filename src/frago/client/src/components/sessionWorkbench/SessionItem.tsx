@@ -602,7 +602,7 @@ export default function SessionItem({
                       <span>
                         {life.label === 'Awaiting input'
                           ? t('workbench.status.awaitingInput')
-                          : life.label}
+                          : t('workbench.status.waitingDecision')}
                       </span>
                     </span>
                   ) : life.key === 'callback' ? (
@@ -616,7 +616,7 @@ export default function SessionItem({
                     >
                       {effectiveCallbackCount > 0
                         ? t('workbench.rail.callbackBadge', { n: effectiveCallbackCount })
-                        : life.label}
+                        : t('workbench.status.callbackQueued')}
                     </span>
                   ) : life.key === 'error' ? (
                     <span
@@ -625,7 +625,7 @@ export default function SessionItem({
                       data-tool-aborted={life.aborted ? 'true' : undefined}
                       className="st-err shrink-0 whitespace-nowrap font-medium text-accent-error"
                     >
-                      {life.aborted ? t('workbench.status.toolAborted') : life.label}
+                      {life.aborted ? t('workbench.status.toolAborted') : t('workbench.status.error')}
                     </span>
                   ) : life.key === 'running' ? (
                     <span
@@ -633,7 +633,7 @@ export default function SessionItem({
                       data-lifecycle="running"
                       className="st-run shrink-0 whitespace-nowrap font-medium text-accent-primary"
                     >
-                      {life.label}
+                      {t('workbench.status.running')}
                     </span>
                   ) : isForYou ? (
                     <span data-testid="rail-status-foryou" className="st-fy shrink-0">

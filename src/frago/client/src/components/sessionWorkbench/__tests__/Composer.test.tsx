@@ -918,14 +918,13 @@ describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Tas
     expect(screen.getByTestId('composer-state-chip').getAttribute('data-state')).toBe('busy');
     expect(screen.getByTestId('composer-state-chip').textContent).toContain('运行中 · 排队优先');
     expect(screen.getByTestId('composer-send').textContent).toContain('排队下一任务');
-    expect(screen.getByTestId('composer-send').textContent).toContain('Next Task');
     expect(screen.getByTestId('composer-interrupt-btn').textContent).toContain('打断并发送');
     expect(screen.getByTestId('composer-kbd-hint').textContent).toContain('排队下一任务');
     expect(screen.queryByTestId('composer-enqueue')).toBeNull();
     expect(screen.queryByTestId('composer-enqueue-badge')).toBeNull();
 
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-    expect(input.placeholder).toContain('排队下一任务');
+    expect(input.placeholder).toContain('排队下一条');
 
     // 忙碌态点主按钮（或单按 Enter）走排队，不直发也不打断
     fireEvent.change(input, { target: { value: '等这轮结束后再跑这句' } });
@@ -1078,7 +1077,7 @@ describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Tas
     fireEvent.click(deleteButtons[0]);
     expect(onRemove).toHaveBeenCalledWith('q-1');
 
-    // 空闲态收起队列条，避免重型包装常驻
+    // 空闲态若仍有排队项（如待拍板卡暂停了自动注入），队列条保持可见以便查看或撤销
     rerender(
       <Composer
         sessionId={SID}
@@ -1090,7 +1089,8 @@ describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Tas
         ]}
       />
     );
-    expect(screen.queryByTestId('session-message-queue')).toBeNull();
+    expect(screen.getByTestId('session-message-queue')).toBeTruthy();
+    expect(screen.getByTestId('session-queue-count').textContent).toContain('1');
   });
 
   it('胶囊静默态有排队项时挂载附件仍自动展开且移除后回缩，同时不展示冗余角标', async () => {

@@ -921,13 +921,15 @@ def build_session_send_runtime_hooks(
         queue_count = len(workbench_queue.list_raw_queue(sid))
         queue_suspended = bool(q_state.get("queue_suspended"))
         cross_injecting = bool(q_state.get("injecting"))
+        candidate_text = raw_text if raw_text is not None else (prompt_override or "")
+        is_card_answer = isinstance(candidate_text, str) and candidate_text.lstrip().startswith("【answer】")
         if queue_suspended:
             block_reason: str | None = q_state.get("block_reason") or "queue_suspended"
         elif cross_injecting:
             block_reason = "inject_locked"
         elif busy:
             block_reason = "running"
-        elif queue_count > 0 and q_state.get("blocked_by_card"):
+        elif queue_count > 0 and q_state.get("blocked_by_card") and not is_card_answer:
             block_reason = "pending_decision_card"
         else:
             block_reason = None

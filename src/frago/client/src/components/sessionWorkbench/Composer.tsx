@@ -834,9 +834,9 @@ export default function Composer({
           </div>
         ) : null}
 
-        {/* 会话自有消息队列：仅在忙碌态且存在排队任务时展开，清理冗余旧标签与工程术语，
-            物理隔离纯异步回执块，确保 Next Task 排队栏仅呈现人类指令。 */}
-        {composerBusy && humanQueueItems.length > 0 ? (
+        {/* 会话自有消息队列：只要存在人类排队任务即始终展示（包括空闲态切回时），
+            物理隔离纯异步回执块，避免切换会话后排队任务隐身不可见。 */}
+        {humanQueueItems.length > 0 ? (
           <div
             data-testid="session-message-queue"
             data-blocked-by-card={queueBlockedByCard ? 'yes' : 'no'}
@@ -1317,9 +1317,6 @@ export default function Composer({
             composerBusy
               ? t('workbench.composer.queueNextTask')
               : t('workbench.composer.send')
-          }
-          submitSubLabel={
-            composerBusy ? t('workbench.composer.queueNextTaskSub') : undefined
           }
           submittingLabel={t('workbench.composer.sending')}
           submitAriaLabel={

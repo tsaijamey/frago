@@ -349,9 +349,18 @@ export default function SessionRail({
       return false;
     };
 
+    // 保持与上游 `sessions`（后端/状态层按 created_at 倒序）一致的固定顺序，
+    // 避免把历史捡回、出错定时或选中会话按插入先后误排到列表末尾。
     const result: WorkbenchSession[] = [];
+    const emitted = new Set<string>();
+    for (const s of sessions) {
+      if (!byId.has(s.session_id) || isHiddenNoise(s)) continue;
+      emitted.add(s.session_id);
+      result.push(s);
+    }
     for (const s of byId.values()) {
-      if (!isHiddenNoise(s)) result.push(s);
+      if (emitted.has(s.session_id) || isHiddenNoise(s)) continue;
+      result.push(s);
     }
     return result;
   }, [sessions, pinnedRows, baseSessions, pickedGroupIds, pickedDirectIds, selectedId, pins]);
@@ -390,15 +399,45 @@ export default function SessionRail({
     });
   }, [visiblePool, empFilter, railFilter, isDecisionSession, isForYouItem]);
 
-  /** 将平铺候选按「置顶优先 → 急事（等待拍板 / 出错中断 / 待你处理）优先 → 最近活跃」组织，分支/交接挂在父卡下轻缩进。 */
+  /** 置顶按置顶序排最前，其余主干严格保持上游「按创建时间固定倒序」原序（不按状态或最近活跃重排），交接链按最新交接创建时间占位，分支/交接挂在父卡下轻缩进。 */
   const { pinnedTop, restTop, branchChildrenOf, handoffChildrenOf } = useMemo(() => {
     const byId = new Map(filteredPool.map((s) => [s.session_id, s]));
     const branches = new Map<string, WorkbenchSession[]>();
     const handoffs = new Map<string, WorkbenchSession[]>();
     const pinnedList: WorkbenchSession[] = [];
     const restList: WorkbenchSession[] = [];
+    const placedRest = new Set<string>();
 
     const pinRank = new Map(pins.pinned.map((id, i) => [id, i]));
+
+    const resolveHandoffRoot = (session: WorkbenchSession): WorkbenchSession => {
+      let cur = session;
+      const seen = new Set<string>([cur.session_id]);
+      while (
+        cur.relation?.kind === 'handoff' &&
+        cur.parent_session_id &&
+        byId.has(cur.parent_session_id) &&
+        !seen.has(cur.parent_session_id)
+      ) {
+        const parent = byId.get(cur.parent_session_id)!;
+        seen.add(parent.session_id);
+        cur = parent;
+      }
+      return cur;
+    };
+
+    const placeRestRoot = (root: WorkbenchSession) => {
+      if (placedRest.has(root.session_id) || pinRank.has(root.session_id)) return;
+      if (
+        (root.relation?.kind === 'branch' || root.relation?.kind === 'handoff') &&
+        root.parent_session_id &&
+        byId.has(root.parent_session_id)
+      ) {
+        return;
+      }
+      placedRest.add(root.session_id);
+      restList.push(root);
+    };
 
     for (const s of filteredPool) {
       const isDerived = s.relation?.kind === 'branch' || s.relation?.kind === 'handoff';
@@ -407,12 +446,15 @@ export default function SessionRail({
         const bucket = targetMap.get(s.parent_session_id);
         if (bucket) bucket.push(s);
         else targetMap.set(s.parent_session_id, [s]);
+        if (s.relation?.kind === 'handoff') {
+          placeRestRoot(resolveHandoffRoot(s));
+        }
         continue;
       }
       if (pinRank.has(s.session_id)) {
         pinnedList.push(s);
       } else {
-        restList.push(s);
+        placeRestRoot(s);
       }
     }
 
@@ -431,58 +473,13 @@ export default function SessionRail({
       });
     }
 
-    const urgencyRank = (s: WorkbenchSession): number => {
-      if (isDecisionSession(s)) return 0;
-      const key = lifeOf(s).key;
-      if (key === 'error') return 1;
-      if (isForYouItem(s)) return 2;
-      return 3;
-    };
-
-    const collectGroup = (root: WorkbenchSession): WorkbenchSession[] => {
-      const out: WorkbenchSession[] = [];
-      const stack = [root];
-      const visited = new Set<string>();
-      while (stack.length > 0) {
-        const cur = stack.pop()!;
-        if (visited.has(cur.session_id)) continue;
-        visited.add(cur.session_id);
-        out.push(cur);
-        for (const h of handoffs.get(cur.session_id) ?? []) stack.push(h);
-        for (const b of branches.get(cur.session_id) ?? []) stack.push(b);
-      }
-      return out;
-    };
-
-    const groupStats = new Map<string, { rank: number; ts: number }>();
-    for (const root of restList) {
-      const members = collectGroup(root);
-      let minRank = urgencyRank(root);
-      let maxTs = activityTs(root);
-      for (const m of members) {
-        const r = urgencyRank(m);
-        if (r < minRank) minRank = r;
-        const ts = activityTs(m);
-        if (ts > maxTs) maxTs = ts;
-      }
-      groupStats.set(root.session_id, { rank: minRank, ts: maxTs });
-    }
-
-    restList.sort((a, b) => {
-      const sa = groupStats.get(a.session_id)!;
-      const sb = groupStats.get(b.session_id)!;
-      const rankDiff = sa.rank - sb.rank;
-      if (rankDiff !== 0) return rankDiff;
-      return sb.ts - sa.ts;
-    });
-
     return {
       pinnedTop: pinnedList,
       restTop: restList,
       branchChildrenOf: branches,
       handoffChildrenOf: handoffs,
     };
-  }, [filteredPool, pins.pinned, isDecisionSession, lifeOf, isForYouItem]);
+  }, [filteredPool, pins.pinned]);
 
   const natural = useMemo<RailSections>(
     () => ({ pinned: pinnedTop, rest: restTop }),

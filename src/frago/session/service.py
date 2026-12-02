@@ -484,6 +484,11 @@ class SessionOntologyService:
             )
             if effective_busy and not effective_block:
                 effective_block = "running"
+            # 人类点击交互决策卡发出的【answer】回执用于解除待拍板卡片；
+            # 会话空闲时绝不能反过来被 pending_decision_card 挡入队列形成死锁。
+            is_card_answer = isinstance(message, str) and message.lstrip().startswith("【answer】")
+            if is_card_answer and not effective_busy and effective_block == "pending_decision_card":
+                effective_block = None
 
             resolved_kernel = str(
                 probed.get("kernel")

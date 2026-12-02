@@ -991,3 +991,32 @@ class TestCancelledEndToEndReadPathProtection:
         disk_rec = disk_data["sessions"][sid]
         assert disk_rec["lifecycle_state"] == "cancelled"
         assert disk_rec["summary"] == "user_cancelled"
+
+
+def test_agy_moment_uses_latest_of_summary_transcript_and_last_reply(tmp_path, monkeypatch) -> None:
+    """Antigravity 摘要库时间戳滞后时，最后活动时间必须取摘要库、实时日志 mtime 与最后回复三者最新值。"""
+    import os
+    from frago.session import agy_store, record_reader
+
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text('{"step": 1}\n', encoding="utf-8")
+    os.utime(transcript, (1_796_201_900.0, 1_796_201_900.0))
+
+    monkeypatch.setattr(agy_store, "transcript_path", lambda _cid: transcript)
+
+    conv = agy_store.AgyConversation(
+        conversation_id="agy-lag-1",
+        title="Test Lag",
+        preview="",
+        workspace="/tmp",
+        last_modified=1_796_118_404.0,  # 滞后 23 小时
+        last_user_input=1_796_118_400.0,
+        step_count=10,
+    )
+    moment = record_reader._agy_moment(conv, last_reply_ts=1_796_201_726.0)
+    assert moment == 1_796_201_900.0
+
+    # 当 transcript 不可读时，仍不得倒挂于 last_reply_ts
+    monkeypatch.setattr(agy_store, "transcript_path", lambda _cid: tmp_path / "missing.jsonl")
+    moment_reply = record_reader._agy_moment(conv, last_reply_ts=1_796_201_726.0)
+    assert moment_reply == 1_796_201_726.0

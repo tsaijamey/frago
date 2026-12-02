@@ -510,24 +510,23 @@ export default function PromptComposerBox({
 
   if (isCompact) {
     const compactMinLines = isPill ? 1 : Math.max(minLines, 2);
+    const hasMetaFooter = Boolean(statusChipSlot || kbdHintSlot);
+    const shellRadius = isPill && !hasMetaFooter ? 'rounded-[24px]' : 'rounded-[16px]';
     return (
       <div
         data-testid={`${idPrefix}-shell`}
         data-variant={variant}
         data-expanded={isExpanded ? 'yes' : 'no'}
         data-focused={focused && !submitting ? 'yes' : 'no'}
-        className={`wb-composer-shell relative transition-[border-radius,border-color,box-shadow] duration-150 ease-out ${
-          isPill ? 'rounded-[24px]' : 'rounded-[16px]'
-        } ${className}`}
+        className={`wb-composer-shell relative transition-[border-radius,border-color,box-shadow] duration-150 ease-out ${shellRadius} ${className}`}
       >
         {topEdgeOverlay}
         {menuOverlay}
-        {statusChipSlot ? <div className="px-3.5 pt-2">{statusChipSlot}</div> : null}
 
         <div
           data-compact={isPill ? 'true' : 'false'}
           className={`wb-pcb-grid relative min-w-0 ${
-            isPill ? 'rounded-[24px] px-2.5 py-[7px]' : 'rounded-[16px] px-3.5 py-2.5'
+            isPill ? `${shellRadius} px-2.5 py-[6px]` : 'rounded-[16px] px-3.5 py-2.5'
           }`}
         >
           <input
@@ -688,8 +687,11 @@ export default function PromptComposerBox({
             </button>
           </div>
         </div>
-        {isPill && kbdHintSlot ? (
-          <div className="flex items-center px-3.5 pb-1.5 pt-0.5">{kbdHintSlot}</div>
+        {hasMetaFooter ? (
+          <div className="flex items-center justify-between gap-2 border-t border-border-subtle/60 px-3 py-1">
+            <div className="min-w-0">{statusChipSlot}</div>
+            {isPill && kbdHintSlot ? <div className="shrink-0">{kbdHintSlot}</div> : null}
+          </div>
         ) : null}
       </div>
     );

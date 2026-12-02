@@ -671,20 +671,26 @@ def _codex_cards(
     return _cards_from_codex_rows(metas, entries, origins, liveness=liveness)
 
 
-def _agy_moment(conv: agy_store.AgyConversation) -> float | None:
-    """这场 agy 会话"最后动过"是哪一刻（epoch 秒）。三处都取不到时 None。
+def _agy_moment(conv: agy_store.AgyConversation, *, last_reply_ts: float | None = None) -> float | None:
+    """取 agy 会话最后活动时刻：综合摘要库、实时转录文件修改时间与最后回复时间取最大值。
 
-    摘要库里那两个时刻在空会话上写的是零值（``0001-01-01``），解析出来是 ``0.0`` 而不是
-    ``None``，所以这里按**大于零**过滤：NEVER 把 0 当成一个真的时刻用下去，那会让这场
-    会话在按时间排的清单里永远沉底，等于宣布它不存在。
+    Antigravity 在对话进行中实时追加 ``transcript.jsonl``，但 SQLite 摘要库的
+    ``last_modified_time`` 常滞后数分钟甚至数小时；只取摘要库会导致
+    ``last_active_at < last_reply_at`` 倒挂，并触发非 tmux 活跃会话误报异常中断。
     """
+    candidates: list[float] = []
     for candidate in (conv.last_modified, conv.last_user_input):
-        if candidate > 0:
-            return candidate
+        if candidate and candidate > 0:
+            candidates.append(float(candidate))
+    if last_reply_ts is not None and last_reply_ts > 0:
+        candidates.append(float(last_reply_ts))
     try:
-        return agy_store.transcript_path(conv.conversation_id).stat().st_mtime
+        t_mtime = agy_store.transcript_path(conv.conversation_id).stat().st_mtime
+        if t_mtime > 0:
+            candidates.append(float(t_mtime))
     except OSError:
-        return None
+        pass
+    return max(candidates) if candidates else None
 
 
 def _cards_from_agy_convs(
@@ -697,12 +703,12 @@ def _cards_from_agy_convs(
     cards: list[SessionCard] = []
     for conv in convs:
         cid = conv.conversation_id
-        moment = _agy_moment(conv)
+        entry = entries.get(cid)
+        tail = entry.tail if entry is not None else TailSignals()
+        moment = _agy_moment(conv, last_reply_ts=tail.last_reply_ts)
         if moment is None:
             logger.debug("agy conversation %s has neither a timestamp nor a transcript", cid)
             continue
-        entry = entries.get(cid)
-        tail = entry.tail if entry is not None else TailSignals()
         alive = liveness.get(cid) if liveness is not None else None
         status = session_index.derive_status(tail.last_kind, moment, now, alive=alive)
         digest_done, digest_stuck = _digests(status, tail)

@@ -118,13 +118,13 @@ describe('For you 在清单上', () => {
     expect(items.some((el) => el.textContent?.includes('Claude Code'))).toBe(false);
   });
 
-  it('平铺清单取消旧分区标题：置顶排最前，急事（For you）紧随其后', () => {
+  it('平铺清单取消旧分区标题：置顶排最前，其余主干按创建时间原序不动（For you 不插队）', () => {
     pins.pinned = ['c'];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} forYou={fakeForYou({ b: info() })} />);
     const titles = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
     expect(titles[0]).toContain('title c');
-    expect(titles[1]).toContain('title b');
-    expect(titles[2]).toContain('title a');
+    expect(titles[1]).toContain('title a');
+    expect(titles[2]).toContain('title b');
     expect(screen.queryByTestId('pinned-header')).toBeNull();
     expect(screen.queryByTestId('rest-header')).toBeNull();
     expect(screen.queryByTestId('for-you-header')).toBeNull();
@@ -162,22 +162,45 @@ describe('For you 在清单上', () => {
     expect(other.querySelector('.emp-av-spacer')).toBeTruthy();
   });
 
-  it('急事优先排序：For you 会话排在普通已完结会话之前，同档内保持最近活跃次序', () => {
+  it('主干固定按上游创建时间顺序：Waiting decision / Error / For you 与更新活跃时间都不重排列表', () => {
+    const orderedRows = [
+      session('newer-plain', {
+        title: '较新建的普通会话',
+        created_at: NOW - 10 * 60_000,
+        last_reply_at: NOW - 10 * 60_000,
+        last_active_at: NOW - 10 * 60_000,
+        status: 'done',
+      }),
+      session('mid-error', {
+        title: '中间创建的异常会话',
+        created_at: NOW - 30 * 60_000,
+        last_reply_at: NOW - 1 * 60_000,
+        last_active_at: NOW - 1 * 60_000,
+        status: 'error',
+      }),
+      session('older-decision', {
+        title: '更早创建的待拍板会话',
+        created_at: NOW - 60 * 60_000,
+        last_reply_at: NOW - 5_000,
+        last_active_at: NOW - 5_000,
+        need_decision: true,
+        status: 'done',
+      }),
+    ];
     render(
       <TestRail
-        state={railState(rows)}
+        state={railState(orderedRows)}
         selectedId={null}
         onSelect={NOOP}
         forYou={fakeForYou({
-          a: info({ waitingSince: NOW - 60_000 }),
-          c: info({ waitingSince: NOW - 3_600_000 }),
+          'older-decision': info({ waitingSince: NOW - 5_000 }),
         })}
       />
     );
     const titles = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
-    expect(titles[0]).toContain('title a');
-    expect(titles[1]).toContain('title c');
-    expect(titles[2]).toContain('title b');
+    expect(titles[0]).toContain('较新建的普通会话');
+    expect(titles[1]).toContain('中间创建的异常会话');
+    expect(titles[2]).toContain('更早创建的待拍板会话');
   });
 
   it('所有 For you 标签同一灰点行内态（.st-fy + .fy-dot），没有绿字也没有橙色或悬停原因', () => {
@@ -340,9 +363,9 @@ describe('不瞬移：选中那张发出后原位不动，切走才归位', () =
     expect(b.querySelector('[data-testid=agent-on-it-chip]')).toBeTruthy();
     expect(b.querySelector('[data-testid=rail-status-foryou]')).toBeNull();
 
-    // 切到别的会话：放开后按最新活跃重排归位（b 回到 c 之后）
+    // 切到别的会话：离开 For you 与松开 holdId 后仍保持固定创建时间顺序，不按最近活跃重排乱跳
     rerender(<TestRail state={railState(holdRows)} selectedId="a" onSelect={NOOP} forYou={after} holdId={null} />);
-    expect(titles()).toEqual(['title a', 'title c', 'title b']);
+    expect(titles()).toEqual(['title a', 'title b', 'title c']);
     expect(screen.queryByTestId('for-you-header')).toBeNull();
   });
 

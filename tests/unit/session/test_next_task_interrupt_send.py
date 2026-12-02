@@ -954,3 +954,81 @@ class TestQueueFenceGuard2AndRoutes:
         assert res == "landed"
         assert len(captured) == 1
         assert captured[0]["confirm_s"] == 12.5
+
+
+def test_decision_card_answer_bypasses_pending_decision_card_deadlock_with_queued_callback(
+    tmp_path, monkeypatch
+) -> None:
+    """空闲会话存在待拍板卡且队列已有异步回执时，【answer】卡片作答必须直发不得被 pending_decision_card 死锁拦入队列。"""
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    sid = "602a5c69-a687-4ec6-abd4-0e7f5c699f7d"
+    store = SessionOntologyStore(
+        store_path=tmp_path / "onto-sessions.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store=store)
+
+    monkeypatch.setattr(
+        session_send,
+        "resolve_target",
+        lambda s, cwd_hint=None: session_send.SendTarget(
+            session_id=s,
+            family="agy",
+            agent_type="agy",
+            cwd="/tmp",
+            is_new=False,
+        ),
+    )
+    monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _s: False)
+    monkeypatch.setattr(
+        workbench_queue,
+        "list_raw_queue",
+        lambda _s: [{"id": "cb-1", "text": "<frago-async-callback>ok</frago-async-callback>"}],
+    )
+    monkeypatch.setattr(
+        workbench_queue,
+        "evaluate_queue_state",
+        lambda _s: {
+            "session_stopped": True,
+            "stop_turn_id": "ag1:say",
+            "blocked_by_card": True,
+            "can_inject": False,
+            "injecting": False,
+            "queue_suspended": False,
+            "abort_epoch": 0,
+            "block_reason": "pending_decision_card",
+        },
+    )
+
+    dispatched: list[str] = []
+    enqueued: list[str] = []
+
+    def _fake_hooks(msg: str):
+        hooks = session_send.build_session_send_runtime_hooks(raw_text=msg, cwd_hint="/tmp", wait=True)
+        hooks["dispatch"] = lambda **kw: (dispatched.append(kw["message"]) or {"status": "ok"})
+        hooks["enqueue"] = lambda **kw: (enqueued.append(kw["message"]) or {"status": "queued", "items": []})
+        return hooks
+
+    ans_msg = "【answer】A · 双端双保险（推荐）"
+    res_ans = svc.enqueue_or_dispatch_next_task(
+        session_id=sid,
+        message=ans_msg,
+        source="web",
+        runtime_ops=_fake_hooks(ans_msg),
+    )
+    assert res_ans["mode"] == "dispatched"
+    assert dispatched == [ans_msg]
+    assert enqueued == []
+
+    normal_msg = "派查：帮我看一下下载按钮"
+    res_norm = svc.enqueue_or_dispatch_next_task(
+        session_id=sid,
+        message=normal_msg,
+        source="web",
+        runtime_ops=_fake_hooks(normal_msg),
+    )
+    assert res_norm["mode"] == "queued"
+    assert res_norm["block_reason"] == "pending_decision_card"
+    assert enqueued == [normal_msg]
