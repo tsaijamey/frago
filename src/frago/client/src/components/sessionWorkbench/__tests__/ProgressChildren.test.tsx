@@ -521,7 +521,7 @@ describe('Progress 面板内的派生来历与执行实况（修订版方案 A�
     expect(screen.getByTestId('child-session-row').textContent).toContain('已完成研究子会话');
   });
 
-  it('AC-06: 同级已完结超过 5 条时默认折留最近 3 条并支持展开全部', () => {
+  it('AC-06: 子会话列表采用固定高度内部滚动容器，直接容纳全部已完结子会话且不再出现展开全部按钮', () => {
     const manyFinished = makeChildrenResp({
       summary: {
         total_children: 7,
@@ -563,12 +563,10 @@ describe('Progress 面板内的派生来历与执行实况（修订版方案 A�
     fireEvent.click(screen.getByTestId('lens-watcher'));
     fireEvent.click(screen.getByTestId('progress-delegation-toggle'));
 
-    expect(screen.getAllByTestId('child-session-row')).toHaveLength(3);
-    const expandMoreBtn = screen.getByTestId('tree-expand-finished-root');
-    expect(expandMoreBtn.textContent).toContain('4');
-
-    fireEvent.click(expandMoreBtn);
+    const scrollBox = screen.getByTestId('progress-child-sessions-scroll');
+    expect(scrollBox.className).toContain('w-tree-list');
     expect(screen.getAllByTestId('child-session-row')).toHaveLength(7);
+    expect(screen.queryByTestId('tree-expand-finished-root')).toBeNull();
   });
 
   it('AC-13: useSessionChildren 不因平台托管 host_alive 进入 4 秒快轮询，仅对 live/has_running/external_host_alive 快轮询', async () => {

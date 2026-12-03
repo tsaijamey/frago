@@ -54,6 +54,10 @@ class StaleTurnSeqError(ValueError):
     """Raised when a late completion/transition event carries an outdated turn_seq."""
 
 
+class StaleAbortEpochError(ValueError):
+    """Raised when an interrupt/resume commit carries a mismatched abort_epoch."""
+
+
 @dataclass
 class SessionOntologyRecord:
     """Persistent domain record for an `AgentSessionProcess` and its state bindings."""
@@ -72,6 +76,8 @@ class SessionOntologyRecord:
     step_count: int = 0
     turn_seq: int = 0
     abort_epoch: int = 0
+    queue_suspended: bool = False
+    block_reason: str | None = None
     employee_id: str | None = None
     prompt_head: str = ""
     summary: str | None = None
@@ -85,6 +91,8 @@ class SessionOntologyRecord:
         self.lifecycle_state = normalize_session_lifecycle_state(self.lifecycle_state)
         self.turn_seq = max(0, int(self.turn_seq or 0))
         self.abort_epoch = max(0, int(self.abort_epoch or 0))
+        self.queue_suspended = bool(self.queue_suspended)
+        self.block_reason = str(self.block_reason).strip() or None if self.block_reason else None
         self.employee_id = str(self.employee_id).strip() or None if self.employee_id else None
         # 先认 worker 身份：worker 就是 worker，出身一律写 worker。
         if self.is_worker or self.origin == "worker":
@@ -113,6 +121,12 @@ class SessionOntologyRecord:
 
     def to_legacy_entry(self) -> dict[str, Any]:
         """Convert into the legacy dictionary format expected by `session_origin.py`."""
+        raw_parent_at = self.extra.get("parent_updated_at")
+        parent_at = (
+            int(raw_parent_at)
+            if isinstance(raw_parent_at, int | float) and raw_parent_at > 0
+            else int(self.created_at)
+        )
         legacy: dict[str, Any] = {
             "child": self.session_id,
             "parent": self.parent_session_id or None,
@@ -121,6 +135,7 @@ class SessionOntologyRecord:
             "cwd": self.cwd,
             "prompt_head": (self.prompt_head or "").strip()[:120],
             "at": int(self.created_at),
+            "parent_updated_at": parent_at,
         }
         if self.relation_kind == "dispatch":
             # 出身判定看这一项：dispatch 一律 worker，哪怕没有父会话。
@@ -184,6 +199,8 @@ class SessionOntologyRecord:
             step_count=int(d.get("step_count", 0)),
             turn_seq=max(0, int(d.get("turn_seq") or 0)),
             abort_epoch=max(0, int(d.get("abort_epoch") or 0)),
+            queue_suspended=bool(d.get("queue_suspended", False)),
+            block_reason=(str(d.get("block_reason")).strip() or None) if d.get("block_reason") else None,
             employee_id=clean_employee,
             prompt_head=str(d.get("prompt_head") or ""),
             summary=d.get("summary"),
@@ -218,6 +235,53 @@ def _keep_closed_branch(legacy_rec: SessionOntologyRecord | None, store_rec: Ses
     for key in ("anchor", "note"):
         if key not in store_rec.extra and key in legacy_rec.extra:
             store_rec.extra[key] = legacy_rec.extra[key]
+
+
+DISPATCH_PARENT_HISTORY_LIMIT = 20
+
+
+def _would_create_parent_cycle(
+    records: Mapping[str, SessionOntologyRecord],
+    child_id: str,
+    candidate_parent_id: str,
+) -> bool:
+    """检查将 ``child_id`` 挂到 ``candidate_parent_id`` 下是否会形成父子环。"""
+    if not child_id or not candidate_parent_id:
+        return False
+    if candidate_parent_id == child_id:
+        return True
+    cur: str | None = candidate_parent_id
+    visited: set[str] = {child_id}
+    for _ in range(64):
+        if not cur:
+            return False
+        if cur in visited:
+            return True
+        visited.add(cur)
+        parent_rec = records.get(cur)
+        cur = parent_rec.parent_session_id if parent_rec is not None else None
+    return False
+
+
+def _record_dispatch_parent_history(
+    extra: dict[str, Any],
+    previous_parent_id: str,
+) -> None:
+    """在 ``extra`` 中保序留存历史派发调用方，保留完整续接谱系。"""
+    clean_prev = str(previous_parent_id or "").strip()
+    if not clean_prev:
+        return
+    raw_history = extra.get("dispatch_parent_history")
+    history: list[str] = [
+        str(item).strip()
+        for item in (raw_history if isinstance(raw_history, list) else [])
+        if str(item).strip()
+    ]
+    if clean_prev not in history:
+        history.append(clean_prev)
+    if len(history) > DISPATCH_PARENT_HISTORY_LIMIT:
+        history = history[-DISPATCH_PARENT_HISTORY_LIMIT:]
+    extra["dispatch_parent_history"] = history
 
 
 class SessionOntologyStore:
@@ -441,18 +505,44 @@ class SessionOntologyStore:
             records = self._read_disk_unlocked(raise_on_error=True)
             existing = records.get(record.session_id)
             if existing is None:
+                if (
+                    record.parent_session_id
+                    and (
+                        record.parent_session_id == record.session_id
+                        or _would_create_parent_cycle(
+                            records, record.session_id, record.parent_session_id
+                        )
+                    )
+                ):
+                    record.parent_session_id = None
                 record.updated_at = int(time.time())
                 records[record.session_id] = record
                 return self._write_disk_unlocked(records)
 
             changed = False
+            candidate_parent = str(record.parent_session_id or "").strip() or None
             if (
-                record.parent_session_id
-                and record.parent_session_id != existing.session_id
-                and not existing.parent_session_id
+                candidate_parent
+                and candidate_parent != existing.session_id
+                and not _would_create_parent_cycle(records, existing.session_id, candidate_parent)
             ):
-                existing.parent_session_id = record.parent_session_id
-                changed = True
+                if not existing.parent_session_id:
+                    existing.parent_session_id = candidate_parent
+                    existing.extra["parent_updated_at"] = int(time.time())
+                    changed = True
+                elif (
+                    record.relation_kind == "dispatch"
+                    and existing.relation_kind in (None, "dispatch")
+                    and candidate_parent != existing.parent_session_id
+                ):
+                    # 派发归属是随每次续接（--resume）变化的 ~R 关系，而不是永久冻结的静态属性：
+                    # 更新当前有效调用方的同时，将历史调用方保序留存于 dispatch_parent_history。
+                    now_ts = int(time.time())
+                    _record_dispatch_parent_history(existing.extra, existing.parent_session_id)
+                    existing.parent_session_id = candidate_parent
+                    existing.extra["parent_updated_at"] = now_ts
+                    existing.updated_at = now_ts
+                    changed = True
             if record.relation_kind and not existing.relation_kind:
                 existing.relation_kind = record.relation_kind
                 changed = True
@@ -512,6 +602,8 @@ class SessionOntologyStore:
             )
             if not changed and in_primary_store:
                 return True
+            if changed:
+                existing.updated_at = max(int(existing.updated_at or 0), int(time.time()))
             return self._write_disk_unlocked(records)
 
     def list_all(self) -> list[SessionOntologyRecord]:
@@ -565,6 +657,139 @@ class SessionOntologyStore:
             if not self._write_disk_unlocked(records):
                 raise FileGuardError(
                     f"Failed to persist bump_abort_epoch for session '{clean_id}'"
+                )
+            return rec
+
+    def set_queue_suspended(
+        self,
+        session_id: str,
+        suspended: bool,
+        *,
+        block_reason: str | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically update ``queue_suspended`` and ``block_reason`` on a session record."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            rec.queue_suspended = bool(suspended)
+            rec.block_reason = str(block_reason).strip() or None if block_reason else None
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist set_queue_suspended for session '{clean_id}'"
+                )
+            return rec
+
+    def begin_interrupt_and_suspend(
+        self,
+        session_id: str,
+        *,
+        reason: str = "interrupt_and_restart_send",
+        expected_prior_epoch: int | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically fence queue injection, bump ``abort_epoch``, and mark ``cancelled`` before interrupt."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            if (
+                expected_prior_epoch is not None
+                and int(rec.abort_epoch) != int(expected_prior_epoch)
+            ):
+                raise StaleAbortEpochError(
+                    f"Abort epoch mismatch for '{clean_id}': expected {expected_prior_epoch}, actual {rec.abort_epoch}"
+                )
+            rec.abort_epoch = max(0, int(rec.abort_epoch)) + 1
+            rec.lifecycle_state = "cancelled"
+            rec.queue_suspended = True
+            rec.block_reason = "queue_suspended"
+            rec.waiting_reason = None
+            rec.summary = str(reason or "interrupt_and_restart_send")
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist begin_interrupt_and_suspend for session '{clean_id}'"
+                )
+            return rec
+
+    def commit_interrupt_resumed(
+        self,
+        session_id: str,
+        *,
+        expected_abort_epoch: int | None = None,
+        summary: str | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically transition an interrupted session back to ``running``, lift suspension, and bump ``turn_seq``."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            if (
+                expected_abort_epoch is not None
+                and int(rec.abort_epoch) != int(expected_abort_epoch)
+            ):
+                raise StaleAbortEpochError(
+                    f"Abort epoch mismatch on resume for '{clean_id}': expected {expected_abort_epoch}, actual {rec.abort_epoch}"
+                )
+            rec.turn_seq = max(0, int(rec.turn_seq)) + 1
+            rec.lifecycle_state = "running"
+            rec.queue_suspended = False
+            rec.block_reason = None
+            rec.waiting_reason = None
+            if summary is not None:
+                rec.summary = str(summary)
+            else:
+                rec.summary = ""
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist commit_interrupt_resumed for session '{clean_id}'"
+                )
+            return rec
+
+    def rollback_interrupt_suspend(
+        self,
+        session_id: str,
+        *,
+        block_reason: str | None = None,
+        restore_lifecycle_state: str | None = None,
+        waiting_reason: str | None = None,
+        summary: str | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Lift ``queue_suspended`` after a pre-disturbance failure while preserving monotonic ``abort_epoch``."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            rec = records.get(clean_id)
+            if rec is None:
+                return None
+            rec.queue_suspended = False
+            rec.block_reason = str(block_reason).strip() or None if block_reason else None
+            if restore_lifecycle_state is not None:
+                rec.lifecycle_state = normalize_session_lifecycle_state(restore_lifecycle_state)
+            if waiting_reason is not None or restore_lifecycle_state is not None:
+                rec.waiting_reason = waiting_reason
+            if summary is not None:
+                rec.summary = str(summary)
+            rec.updated_at = int(time.time())
+            if not self._write_disk_unlocked(records):
+                raise FileGuardError(
+                    f"Failed to persist rollback_interrupt_suspend for session '{clean_id}'"
                 )
             return rec
 
@@ -663,6 +888,45 @@ class SessionOntologyStore:
                 changed += 1
             if changed and not self._write_disk_unlocked(records):
                 raise FileGuardError("Failed to persist batch lifecycle state reconciliations")
+            return changed
+
+    def reconcile_dispatch_parents(
+        self,
+        parent_updates: Mapping[str, str],
+    ) -> int:
+        """批量自愈派发型 worker 的最新调用方归属（保留历史谱系、禁止成环、绝不改写 branch/handoff）。"""
+        if not parent_updates:
+            return 0
+        with self._locked():
+            records = self._read_disk_unlocked(raise_on_error=True)
+            now_ts = int(time.time())
+            changed = 0
+            for raw_child, raw_parent in parent_updates.items():
+                child_id = str(raw_child or "").strip()
+                new_parent = str(raw_parent or "").strip()
+                if not child_id or not new_parent or child_id == new_parent:
+                    continue
+                rec = records.get(child_id)
+                if rec is None:
+                    continue
+                if rec.relation_kind in ("branch", "handoff"):
+                    continue
+                if not rec.is_worker and rec.relation_kind != "dispatch":
+                    continue
+                if rec.parent_session_id == new_parent:
+                    continue
+                if _would_create_parent_cycle(records, child_id, new_parent):
+                    continue
+                if rec.parent_session_id:
+                    _record_dispatch_parent_history(rec.extra, rec.parent_session_id)
+                rec.parent_session_id = new_parent
+                rec.extra["parent_updated_at"] = now_ts
+                if not rec.relation_kind:
+                    rec.relation_kind = "dispatch"
+                rec.updated_at = max(int(rec.updated_at or 0), now_ts)
+                changed += 1
+            if changed and not self._write_disk_unlocked(records):
+                raise FileGuardError("Failed to persist dispatch parent reconciliations")
             return changed
 
     def increment_step(self, session_id: str) -> int:

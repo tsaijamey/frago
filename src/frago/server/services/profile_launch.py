@@ -16,11 +16,15 @@ from frago.init.profile_manager import (
     KIND_OFFICIAL,
     KIND_VENDOR_CLI,
     KIND_WORKBUDDY,
+    MAIN_ROLE,
     OFFICIAL_ID,
     APIProfile,
+    get_harness_main_binding,
+    get_harness_native_model,
     load_profiles,
     official_connection,
 )
+from frago.ontology.projectors import project_effective_harness_model
 from frago.server.services.workbench_agents import COREAGENT_AGENT_TYPE
 
 
@@ -63,10 +67,20 @@ def resolve_kernel_profile_launch(
       或缺少对应协议通道时立即抛 :class:`ProfileLaunchError`。
     """
     cleaned_profile = str(profile_id or "").strip()
-    if not cleaned_profile:
-        return ProfileLaunchSpec(profile_id="", profile_name="")
-
     cleaned_agent = str(agent_type or "").strip()
+    if not cleaned_profile:
+        effective_model: str | None = None
+        if cleaned_agent and cleaned_agent != COREAGENT_AGENT_TYPE:
+            store = load_profiles()
+            if get_harness_main_binding(store, cleaned_agent) == OFFICIAL_ID:
+                effective_model = project_effective_harness_model(
+                    cleaned_agent,
+                    MAIN_ROLE,
+                    main_binding=OFFICIAL_ID,
+                    main_native_model=get_harness_native_model(store, cleaned_agent, MAIN_ROLE),
+                )
+        return ProfileLaunchSpec(profile_id="", profile_name="", model=effective_model)
+
     if not cleaned_agent:
         raise ProfileLaunchError("目标 agent_type 不能为空")
 
@@ -101,12 +115,18 @@ def resolve_kernel_profile_launch(
         raise ProfileLaunchError(reason)
 
     if profile.kind == KIND_OFFICIAL:
+        store = load_profiles()
         return ProfileLaunchSpec(
             profile_id=OFFICIAL_ID,
             profile_name=profile.name,
             kernel_profile_id=None,
             env={},
-            model=None,
+            model=project_effective_harness_model(
+                cleaned_agent,
+                MAIN_ROLE,
+                main_binding=OFFICIAL_ID,
+                main_native_model=get_harness_native_model(store, cleaned_agent, MAIN_ROLE),
+            ),
         )
 
     if profile.kind == KIND_VENDOR_CLI:

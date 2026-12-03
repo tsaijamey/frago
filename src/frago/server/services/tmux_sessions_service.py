@@ -1221,30 +1221,68 @@ def close_sessions(names: list[str]) -> list[dict]:
     results: list[dict] = []
     runner = get_runner()
     for name in names:
-        label = name[len(_PREFIX) :] if name.startswith(_PREFIX) else name
+        is_owned_frago = name.startswith(_PREFIX)
+        label = name[len(_PREFIX) :] if is_owned_frago else name
         ok = False
         via = "tmux"
         error: str | None = None
         try:
+            pooled = runner._pool.peek(label)
+            pooled_tmux_target = getattr(pooled, "tmux_target", None)
+            is_borrowed = (not is_owned_frago) or (
+                pooled is not None
+                and isinstance(pooled_tmux_target, str)
+                and bool(pooled_tmux_target.strip())
+            )
             if label.startswith("core_"):
                 from frago.server.services import coreagent_runner
 
                 stopped = coreagent_runner.stop(label, by="页面上的人")
                 if stopped.get("stopped"):
                     ok, via = True, "coreagent"
-                # 兜底确保同名 tmux 窗口（或 CLI 单轮 worker 的窗口）也被清掉
-                proc = subprocess.run(
-                    ["tmux", "kill-session", "-t", name],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if proc.returncode == 0:
-                    ok = True
-                elif not ok:
-                    error = (proc.stderr or "").strip() or f"exit {proc.returncode}"
+                if is_borrowed:
+                    # 借住终端保护（Guard 2）：绝不对非 frago 自建 tmux 执行 kill-session
+                    if not ok:
+                        via = "borrowed_quit"
+                        error = "当前终端为宿主机共享终端，不支持关闭外层窗口"
+                else:
+                    # 兜底确保同名 tmux 窗口（或 CLI 单轮 worker 的窗口）也被清掉
+                    proc = subprocess.run(
+                        ["tmux", "kill-session", "-t", name],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if proc.returncode == 0:
+                        ok = True
+                    elif not ok:
+                        error = (proc.stderr or "").strip() or f"exit {proc.returncode}"
             elif runner.evict(label):
-                ok, via = True, "pool"
+                ok, via = True, ("borrowed_quit" if is_borrowed else "pool")
+            elif is_borrowed:
+                # Guard 2：借住终端绝不执行 tmux kill-session，仅尝试优雅退回宿主 shell
+                from frago.agent_driver.drivers import get_driver
+                from frago.agent_driver.tmux_session import TmuxAgentSession
+                from frago.session.record_reader import detect_family
+
+                fam = detect_family(label)
+                drv_name = {"claude-code": "claude", "codex": "codex", "opencode": "opencode", "agy": "agy"}.get(
+                    fam, "claude"
+                )
+                borrowed_sess = TmuxAgentSession(
+                    session_id=label,
+                    driver=get_driver(drv_name),
+                    cwd=".",
+                    tmux_target=name,
+                )
+                if borrowed_sess.has_live_agent() is True:
+                    borrowed_sess._quit_agent_in_target()
+                    ok = borrowed_sess.has_live_agent() is not True
+                else:
+                    ok = False
+                via = "borrowed_quit"
+                if not ok:
+                    error = "当前终端为宿主机共享终端，未能退回宿主命令行"
             else:
                 proc = subprocess.run(
                     ["tmux", "kill-session", "-t", name],

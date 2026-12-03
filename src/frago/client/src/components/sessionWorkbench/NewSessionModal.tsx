@@ -112,8 +112,9 @@ import PromptComposerBox, { extractClipboardFiles } from './PromptComposerBox';
 import type { DirectoryListing, EmployeeItem, SkillItem } from '@/types/api';
 import {
   createSession,
+  employeeFollowsMain,
   pickDefaultAgent,
-  rememberLastAgent,
+  resolveEmployeeKernel,
   useAgentClients,
   agentReasonText,
   type PendingLaunch,
@@ -374,22 +375,66 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
    * 本机连跑 120 次有 7 次落在这一帧上，机器快慢不同就时红时绿，报出来的还是「退回默认
    * 没生效」这种指向别处的结论。算在渲染里，清单出现的那一刻选中态就已经成立。
    *
-   * 优先级与从前一致：人自己点过的那个最优先（只要它现在挑得了），其次对齐所选员工的
-   * 内核，最后才是服务端建议的默认值。人点过的那个现在挑不了时（卸了 / 坏了）不声张地
-   * 往下退，不弹任何报错。
+   * 优先级（P1 > P2 > P3，与后端本体那一份投影一致）：人自己点过的那个最优先
+   * （只要它现在挑得了），其次是所选员工岗位专配固定的内核，最后是设置页的
+   * 「默认主 Agent」。人点过的那个现在挑不了时（卸了 / 坏了）不声张地往下退，
+   * 不弹任何报错。
+   *
+   * **未专配的员工（含全部历史员工）跟随默认主 Agent，不拿它自己的 `agent_kernel`
+   * 顶掉。** 从前这里是「对齐所选员工的内核」，于是人好不容易在设置里设好主力 Agent，
+   * 一打开弹窗就被自动选中的那位员工的历史字段带跑。
    */
   const effectiveAgent = useMemo(() => {
     if (agent && selectable.some((a) => a.agent_type === agent)) return agent;
     if (selectedEmployee) {
-      const own = selectable.find((a) => a.agent_type === selectedEmployee.agent_kernel);
-      if (own) return own.agent_type;
+      const own = resolveEmployeeKernel(
+        selectedEmployee,
+        clients.mainDefault,
+        clients.fallbackDefault
+      );
+      if (own && selectable.some((a) => a.agent_type === own)) return own;
     }
-    return pickDefaultAgent(clients.agents, clients.fallbackDefault);
-  }, [agent, selectable, clients.agents, clients.fallbackDefault, selectedEmployee]);
+    return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
+  }, [
+    agent,
+    selectable,
+    clients.agents,
+    clients.fallbackDefault,
+    clients.mainDefault,
+    selectedEmployee,
+  ]);
 
   const chosen = useMemo(
     () => selectable.find((a) => a.agent_type === effectiveAgent) ?? null,
     [selectable, effectiveAgent]
+  );
+
+  /**
+   * 这一趟的「默认那一家」是谁 —— 与 `effectiveAgent` 的区别是它**不采信人点过的那个**。
+   *
+   * 两个值放在一起才答得出「这次是不是临时切走了」：相等 = 默认态（界面保持清爽），
+   * 不等 = 人手动点了别家（显示单行轻提示 + 「切回默认」）。
+   */
+  const defaultAgentType = useMemo(() => {
+    if (selectedEmployee) {
+      const own = resolveEmployeeKernel(
+        selectedEmployee,
+        clients.mainDefault,
+        clients.fallbackDefault
+      );
+      if (own && clients.agents.some((a) => a.agent_type === own)) return own;
+    }
+    return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
+  }, [selectedEmployee, clients.agents, clients.fallbackDefault, clients.mainDefault]);
+
+  const displayNameOf = useCallback(
+    (agentType: string | null) =>
+      clients.agents.find((a) => a.agent_type === agentType)?.display_name ?? agentType ?? '',
+    [clients.agents]
+  );
+
+  const isTempSwitch = Boolean(
+    effectiveAgent && defaultAgentType && effectiveAgent !== defaultAgentType
   );
 
   const applyEmployee = useCallback(
@@ -410,8 +455,9 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         if ((persist || !userTouchedDirRef.current) && choices.length > 0) {
           setDir(choices[0].path);
         }
-        if ((persist || !userTouchedAgentRef.current) && clients.agents.length > 0) {
-          setAgent(pickDefaultAgent(clients.agents, clients.fallbackDefault));
+        if (persist || !userTouchedAgentRef.current) {
+          userTouchedAgentRef.current = false;
+          setAgent(null);
         }
         return;
       }
@@ -438,15 +484,13 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         })
       );
       if (persist || !userTouchedAgentRef.current) {
-        if (clients.agents.length > 0) {
-          const own = clients.agents.find((a) => a.agent_type === post.agent_kernel && a.selectable);
-          setAgent(own?.agent_type ?? pickDefaultAgent(clients.agents, clients.fallbackDefault));
-        } else {
-          setAgent(null);
-        }
+        // 保持 agent=null，使 effectiveAgent 始终随最新 SWR mainDefault 与员工绑定实时派生，
+        // 避免旧缓存里的内核抢先写死覆盖服务端最新默认主 Agent。
+        userTouchedAgentRef.current = false;
+        setAgent(null);
       }
     },
-    [allSkills, choices, clients.agents, clients.fallbackDefault, quickEmployees]
+    [allSkills, choices, quickEmployees]
   );
 
   const selectEmployeeMode = useCallback(() => {
@@ -734,7 +778,9 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         ...(skills.length ? { skills: skills.map((s) => s.name) } : {}),
         ...(selectedEmployee ? { employee: selectedEmployee.member_post_id } : {}),
       });
-      rememberLastAgent(chosen.agent_type);
+      // 这里**不记**这次挑的那一家。临时切换只管这一场：下次打开仍稳定默认设置页里
+      // 的「默认主 Agent」。从前那一行 `rememberLastAgent` 会把一次临时选择永久写进
+      // 浏览器，之后每一场新会话都忘了切回主力。
       if (empState.employees.length > 0) {
         rememberLastEmployee(selectedEmployee ? selectedEmployee.member_post_id : '');
         if (selectedEmployee) {
@@ -1010,9 +1056,6 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                   >
                     {t('workbench.newSession.employeeLabel')}
                   </h2>
-                  <span className="text-[12px] text-text-muted">
-                    {t('workbench.newSession.employeeHint')}
-                  </span>
                 </div>
                 <button
                   type="button"
@@ -1390,10 +1433,59 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
               >
                 {t('workbench.newSession.clientLabel')}
               </h2>
-              <span className="text-[12px] text-text-muted">
-                {t('workbench.newSession.clientHint')}
+              <span className="flex items-center gap-2">
+                {/* 临时切走的轻徽章。默认态下整个不出现——默认就是默认，不需要标签。 */}
+                {isTempSwitch ? (
+                  <span
+                    data-testid="new-session-temp-switch-badge"
+                    className="rounded-[4px] bg-accent-warning-10 px-[5px] text-[11px] font-medium leading-4 text-accent-warning"
+                  >
+                    {t('workbench.newSession.tempSwitchBadge')}
+                  </span>
+                ) : null}
+                <span className="text-[12px] text-text-muted">
+                  {t('workbench.newSession.clientHint')}
+                </span>
               </span>
             </div>
+
+            {/* 选中员工时，一句轻标说清这一档的内核归属。默认态只此一句，不堆微标、无锁图标。 */}
+            {selectedEmployee && defaultAgentType ? (
+              <p
+                className="text-[12px] text-text-muted"
+                data-testid="new-session-employee-kernel-note"
+              >
+                {employeeFollowsMain(selectedEmployee)
+                  ? t('workbench.newSession.employeeFollowsMain', {
+                      name: displayNameOf(defaultAgentType),
+                    })
+                  : t('workbench.newSession.employeePinnedKernel', {
+                      name: displayNameOf(defaultAgentType),
+                    })}
+              </p>
+            ) : null}
+
+            {/* 默认那一家本机跑不起来了：说清楚，给出口，绝不悄悄换一家顶上。 */}
+            {clients.mainDefault?.blocked && !selectedEmployee ? (
+              <div
+                data-testid="new-session-default-unavailable"
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[8px] border border-accent-warning-border bg-accent-warning-10 px-3 py-2 text-[12px] text-text-secondary"
+              >
+                <span>
+                  {t('workbench.newSession.defaultUnavailable', {
+                    name: displayNameOf(clients.mainDefault.agent_kernel),
+                    reason: agentReasonText(clients.mainDefault.block_reason),
+                  })}
+                </span>
+                <a
+                  href="#/settings?tab=general"
+                  className="font-medium text-accent-primary hover:underline"
+                  data-testid="new-session-goto-settings"
+                >
+                  {t('workbench.newSession.gotoSettings')}
+                </a>
+              </div>
+            ) : null}
 
             {clients.loading && !clients.agents.length ? (
               <p className="text-[12px] text-text-muted">
@@ -1459,6 +1551,32 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                 ) : null}
               </div>
             )}
+
+            {/* 临时切走：一行轻提示 + 一键复原。默认态下这一段整个不出现。 */}
+            {isTempSwitch ? (
+              <p
+                data-testid="new-session-temp-switch-hint"
+                className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-[12px] leading-[1.45] text-text-muted"
+              >
+                <span>
+                  {t('workbench.newSession.tempSwitch', {
+                    current: displayNameOf(effectiveAgent),
+                    next: displayNameOf(defaultAgentType),
+                  })}
+                </span>
+                <button
+                  type="button"
+                  data-testid="new-session-revert-default"
+                  onClick={() => {
+                    userTouchedAgentRef.current = false;
+                    setAgent(null);
+                  }}
+                  className="font-medium text-accent-primary hover:underline"
+                >
+                  {t('workbench.newSession.revertDefault')}
+                </button>
+              </p>
+            ) : null}
 
             {/* 编号要等认领的那两家，把这段空窗先说在前头 */}
             {chosen?.id_origin === 'claimed' ? (

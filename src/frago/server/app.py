@@ -430,9 +430,15 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
         stage_orchestrator.resolve_active_desktop_operator_session(ensure_summarizer=True)
 
+    # 启动 24 小时工作台会话清单后台预热与保鲜循环，确保页面刷新始终命中内存快照
+    from frago.server.routes import workbench as workbench_routes
+
+    workbench_routes.start_session_rows_warmer()
+
     yield
 
     # Shutdown
+    await workbench_routes.stop_session_rows_warmer()
     if daemon_service is not None:
         await daemon_service.stop()
     if ingestion_scheduler is not None:

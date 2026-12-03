@@ -1021,7 +1021,38 @@ def execute_employee(
         seq=seq,
         employee_title=record.title or f"@{record.member_post_id}",
     )
-    agent_kernel = str(getattr(record, "agent_kernel", "") or "claude").strip().lower()
+    # 员工入口的 P2 > P3：岗位显式专配固定（pinned）用它的内核，跟随档
+    # （follow_main，含历史无 kernel_mode 的文件）落到全局默认主 Agent。
+    # 定时任务是**非交互式**入口：默认那一家跑不起来时报错中断，绝不静默换核——
+    # 没有人当场看见警示条，悄悄换一家等于让用户以为在用 X 跑批、实际跑在别家。
+    from frago.init.agent_core import (
+        AgentKernelUnavailable,
+        enforce_role_kernel,
+        role_kernel_decision,
+    )
+
+    try:
+        agent_kernel = enforce_role_kernel(
+            role_kernel_decision(
+                "main",
+                employee_kernel=str(getattr(record, "agent_kernel", "") or ""),
+                employee_kernel_mode=str(getattr(record, "kernel_mode", "") or ""),
+            )
+        )
+    except AgentKernelUnavailable as exc:
+        return RunOutcome(
+            ok=False,
+            kind="employee",
+            exit_code=3,
+            error=(
+                f"{exc}；定时员工任务已中断。请在设置页更换「默认主 Agent」，"
+                "或把该岗位改为岗位专配固定并选一家本机可用的内核"
+            ),
+            duration_ms=int((time.monotonic() - started) * 1000),
+            payload={"error_code": "AGENT_KERNEL_UNAVAILABLE", "agent_kernel": exc.kernel},
+            session_title=session_title,
+        )
+
     workdir = _resolve_employee_workdir(record, schedule.get("cwd"))
     schedule_id = str(schedule.get("id") or "").strip()
     schedule_name = str(schedule.get("name") or "").strip()
@@ -1053,6 +1084,8 @@ def execute_employee(
         "FRAGO_AGENT_ROLE": "employee",
         "FRAGO_EMPLOYEE_ID": record.member_post_id,
     }
+    if record.role_type:
+        base_env["FRAGO_EMPLOYEE_ROLE_TYPE"] = record.role_type
     if schedule_id:
         base_env["FRAGO_SCHEDULE_ID"] = schedule_id
     if schedule_name:

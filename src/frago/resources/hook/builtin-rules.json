@@ -649,6 +649,49 @@
       "description": "PM-RELEASE-20261127-ASYNC-CALLBACK-HOOK-1: 5 内核统一 TurnSubmit Hook 搭便车，从 CallbackInbox 原子认领当前会话已就绪的异步回执并按 <=5500 字符安全上限顺带注入。"
     },
     {
+      "id": "builtin-prompt-employee-role-type-migration",
+      "source": "builtin",
+      "event": "UserPromptSubmit",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "env_ne",
+            "name": "FRAGO_AGENT_ROLE",
+            "value": "worker"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_ASYNC_DISPATCH_CHILD",
+            "value": "1"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_EMPLOYEE_ROLE_TYPE",
+            "value": "execution"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_EMPLOYEE_ROLE_TYPE",
+            "value": "management"
+          }
+        ]
+      },
+      "action": {
+        "type": "run_command_and_inject_stdout",
+        "command": [
+          "employee",
+          "check-role-type",
+          "--for-hook"
+        ],
+        "execute_on_user_prompt": true
+      },
+      "dedup_scope": "always",
+      "priority": 185,
+      "created_at": "2026-12-02T00:00:00",
+      "description": "PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1: 5 内核统一 UserPromptSubmit 实时读盘探测缺 role_type 的人类直连员工会话，按需注入一次性职能确认与自更新迁移指引；已落盘或非交互/定时/Worker/跨岗协查会话静默零输出。"
+    },
+    {
       "id": "builtin-prompt-team-message-book",
       "source": "builtin",
       "event": "UserPromptSubmit",

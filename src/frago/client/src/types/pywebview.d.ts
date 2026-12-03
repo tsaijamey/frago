@@ -546,11 +546,6 @@ export interface PyWebviewApi {
    */
   check_gh_cli(): Promise<GhCliStatus>;
 
-  /**
-   * Execute gh auth login in external terminal
-   */
-  gh_auth_login(): Promise<ApiResponse>;
-
   // ============================================================
   // System API
   // ============================================================

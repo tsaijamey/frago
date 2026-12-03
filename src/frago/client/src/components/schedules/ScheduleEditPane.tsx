@@ -580,7 +580,6 @@ export default function ScheduleEditPane({
                     <UserCheck size={14} />
                     {t('schedules.form.empTitle')}
                   </span>
-                  <span className="sc-chip ok">{t('schedules.form.empBadge')}</span>
                 </div>
                 <div className="sc-kind-opt-desc">{t('schedules.form.empDesc')}</div>
               </button>

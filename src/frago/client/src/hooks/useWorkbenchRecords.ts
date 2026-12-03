@@ -1273,6 +1273,12 @@ export function useWorkbenchRecords(
       if (abortControllerRef.current === controller) {
         abortControllerRef.current = null;
       }
+      if (inflightNewer.current === sessionId) {
+        inflightNewer.current = null;
+      }
+      if (inflightOlder.current === sessionId) {
+        inflightOlder.current = null;
+      }
     };
   }, [sessionId, loadTail, appendNewer]);
 

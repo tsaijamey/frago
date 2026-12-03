@@ -363,6 +363,17 @@ def _stop_kernel_worker(entry: DriveEntry) -> None:
 )
 def drive_start(agent_type: str, name: str | None, use_profile: str | None) -> None:
     """Start a resident session and wait until the driver's ready_signal fires."""
+    from frago.employee.service import (
+        ExecutionRoleDispatchForbiddenError,
+        check_execution_role_worker_dispatch_guard,
+    )
+
+    try:
+        check_execution_role_worker_dispatch_guard()
+    except ExecutionRoleDispatchForbiddenError as exc:
+        click.echo(exc.message, err=True)
+        sys.exit(3)
+
     # agent_type 无 driver → 列出已注册 agent_type（负反馈）。
     try:
         load_driver(agent_type)
@@ -525,6 +536,17 @@ def drive_send(
         click.echo("Error: Please provide prompt (argument or --prompt-file).", err=True)
         sys.exit(1)
 
+    from frago.employee.service import (
+        ExecutionRoleDispatchForbiddenError,
+        check_execution_role_worker_dispatch_guard,
+    )
+
+    try:
+        check_execution_role_worker_dispatch_guard(callback_session_id)
+    except ExecutionRoleDispatchForbiddenError as exc:
+        click.echo(exc.message, err=True)
+        sys.exit(3)
+
     entry = _resolve_or_die(name)
     runner = make_runner()
 
@@ -644,12 +666,28 @@ def drive_send(
                     waiting_reason="needs_input",
                 )
             else:
-                onto_svc.complete_turn_if_current(
-                    target_sid,
-                    turn_seq=turn_seq,
-                    target_state="awaiting_input",
-                    waiting_reason="end_turn",
+                from frago.session.service import (
+                    is_background_session,
+                    session_has_unanswered_interactive_card,
                 )
+
+                cur_rec = onto_svc.get_session(target_sid)
+                is_bg = is_background_session(cur_rec) or (
+                    os.environ.get("FRAGO_AGENT_ROLE", "").strip().lower() == "worker"
+                )
+                if is_bg and not session_has_unanswered_interactive_card(target_sid):
+                    onto_svc.complete_turn_if_current(
+                        target_sid,
+                        turn_seq=turn_seq,
+                        target_state="completed",
+                    )
+                else:
+                    onto_svc.complete_turn_if_current(
+                        target_sid,
+                        turn_seq=turn_seq,
+                        target_state="awaiting_input",
+                        waiting_reason="end_turn",
+                    )
 
     # 等不到 done_signal 超时 → 报 timeout + 末屏 + 提示接管（负反馈）。
     if result.status == "timeout":

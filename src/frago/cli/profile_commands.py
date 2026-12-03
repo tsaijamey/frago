@@ -106,6 +106,48 @@ def _binding_lines() -> list[str]:
     return lines
 
 
+def _kernel_default_lines() -> list[str]:
+    """两个默认槽位各自启动哪一家内核，各一行。
+
+    与上面那两行是**正交的两件事**，所以分开列：上面答「跑在某一家上时去连哪个
+    模型」，这里答「不点名时默认启动哪一家」。只看上面那两行，人会以为「主 agent
+    连了 X」等于「新会话默认起 X」——那是两件事，一个说的是模型，一个说的是工具。
+
+    worker 槽位为空时如实说「跟随默认主 Agent」，不把主槽位的值抄一遍显示：
+    抄一遍看着一样，但用户看不出自己是「单设了恰好相同」还是「在跟随」，
+    而这两件事在改主槽位时行为不同。
+    """
+    from frago.init.agent_core import role_kernel_decision
+
+    main = role_kernel_decision("main")
+    worker = role_kernel_decision("worker")
+    main_suffix = _kernel_availability_suffix(main)
+    worker_suffix = _kernel_availability_suffix(worker)
+    worker_desc = (
+        f"跟随默认主 Agent（{worker.resolved_kernel}）"
+        if worker.resolution_source == "main_default"
+        else worker.resolved_kernel
+    )
+    return [
+        f"默认主 Agent（新开会话、员工启动、结对、桌面导演）：{main.resolved_kernel}{main_suffix}",
+
+        f"默认 Worker（frago agent 与后台派活）：{worker_desc}{worker_suffix}",
+    ]
+
+
+def _kernel_availability_suffix(decision) -> str:
+    """默认那一家在本机跑不起来时，行尾补一句「它没了」，而不是装作没事。
+
+    这里是**只读展示**，不做拦截：真要拦的地方是写入闸（设置页 / profile default）
+    与启动路径（`frago agent` 当场失败）。列出来只是让人一眼看见现状。
+    """
+    if not decision.blocked:
+        return ""
+    if decision.availability == "no_connection":
+        return "（本机没给它配连接）"
+    return "（本机没装）"
+
+
 @profile_group.command("bind", cls=AgentFriendlyCommand)
 @click.argument("role", type=click.Choice(["main", "worker"]))
 @click.argument("connection", type=str)
@@ -141,6 +183,51 @@ def profile_bind(role: str, connection: str, targets: tuple[str, ...]):
     click.echo(f"[OK] {role} → {bound.name}")
     click.echo()
     for line in _binding_lines():
+        click.echo(line)
+
+
+@profile_group.command("default", cls=AgentFriendlyCommand)
+@click.argument("role", type=click.Choice(["main", "worker"]), required=False)
+@click.argument("kernel", type=str, required=False)
+def profile_default(role: str | None, kernel: str | None):
+    """查看或设置默认内核（不点名时启动哪一家 AgentKernel）。
+
+    \b
+      frago profile default                      # 看两个槽位现在各是什么
+      frago profile default main codex           # 主会话默认起 codex
+      frago profile default worker follow        # Worker 跟随默认主 Agent
+      frago profile default worker opencode      # Worker 单独固定用 opencode
+
+    不传参数只读，不改任何东西。写的时候走与设置页同一道闸：内核必须属于
+    AgentKernel 闭集、本机装得上、连得通，否则当场拒绝——把一个跑不起来的默认
+    写进去，故障会推迟到下一次开会话才暴露，且看不出根因。
+    """
+    if role is None:
+        click.echo("内核默认（与「连哪个模型」是两件事，见 frago profile list）：")
+        for line in _kernel_default_lines():
+            click.echo(f"  {line}")
+        return
+
+    if kernel is None:
+        raise click.ClickException(
+            "要改的话把目标内核一并写上，例如 `frago profile default main codex`；"
+            "Worker 想跟随主 Agent 写 `follow`。"
+        )
+
+    from frago.init.config_manager import set_role_agent_kernel
+    from frago.ontology import ActionContractError
+    from frago.ontology.runtime import FOLLOW_MAIN_SENTINEL
+
+    target = FOLLOW_MAIN_SENTINEL if kernel.strip().lower() == "follow" else kernel.strip()
+    try:
+        applied = set_role_agent_kernel(role, target)
+    except ActionContractError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    shown = "跟随默认主 Agent" if applied == FOLLOW_MAIN_SENTINEL else applied
+    click.echo(f"[OK] {role} → {shown}")
+    click.echo()
+    for line in _kernel_default_lines():
         click.echo(line)
 
 
@@ -215,6 +302,12 @@ def profile_list(for_hook: bool, json_output: bool):
         for line in _binding_lines():
             click.echo(f"  {line}")
         click.echo()
+        # 内核默认与上面的连接绑定是两件事，分开列：一个答「跑在哪家工具上」，
+        # 一个答「那家工具去连哪个模型」。合并成一栏，读的人会以为是一件事。
+        click.echo("内核默认（不点名时启动哪一家 AgentKernel）：")
+        for line in _kernel_default_lines():
+            click.echo(f"  {line}")
+        click.echo()
         if not profiles:
             click.echo("当前可用 profile：无（尚未在 WebUI 设置里创建任何 profile）。")
         else:
@@ -231,6 +324,9 @@ def profile_list(for_hook: bool, json_output: bool):
 
     click.echo()
     for line in _binding_lines():
+        click.echo(line)
+    click.echo()
+    for line in _kernel_default_lines():
         click.echo(line)
     click.echo()
 

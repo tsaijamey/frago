@@ -190,6 +190,12 @@ export interface EmployeeItem {
   member_post_id: string;
   title?: string;
   agent_kernel?: string;
+  /**
+   * 岗位绑定方式：`follow_main`（随设置页的「默认主 Agent」联动）或 `pinned`
+   * （长期固定用 `agent_kernel`）。历史员工文件没有这个字段，服务端读出来是
+   * `follow_main`——所以它跟随默认主 Agent，不被当年随手填的 `agent_kernel` 顶掉。
+   */
+  kernel_mode?: 'follow_main' | 'pinned';
   description?: string | null;
   work_scope?: string | null;
   cwd?: string | null;
@@ -223,50 +229,25 @@ export interface GhCliStatus {
   rate_limit?: GhRateLimit | null;
 }
 
-/** How this machine would install gh, decided before anything runs. */
-export interface GhInstallPlan {
-  /** "brew" | "winget" | "binary" — the last means frago downloads the release itself. */
-  method: string;
-  /** The equivalent command, for users who would rather run it themselves. Empty for "binary". */
-  command: string;
-  /** True when the result lands outside the shell PATH and the user needs a hint to fix that. */
-  needs_path_hint: boolean;
-  manual_url: string;
-}
-
-export interface GhInstallStartResult {
-  status: string;
-  already_running: boolean;
-  method?: string | null;
-}
-
-export interface GhInstallStatus {
-  status: 'idle' | 'running' | 'success' | 'error';
-  method?: string | null;
-  message: string;
-  error?: string | null;
-  log: string[];
-  /** Shell line that puts frago's own gh install on the user's PATH. */
-  path_hint?: string | null;
-}
-
-/** The one-time code GitHub wants typed into github.com/login/device. */
-export interface GhDeviceLogin {
-  status: string;
-  code?: string | null;
-  url?: string | null;
-  error?: string | null;
-}
-
-export interface GhDeviceLoginStatus {
-  status: string;
-  completed: boolean;
-  authenticated: boolean;
-  username?: string | null;
-  error?: string | null;
-}
-
 // ---- 数据仓库 (~/.frago backed up to the user's own private repo) ----
+
+export type AutoInitState =
+  | 'idle'
+  | 'initializing'
+  | 'ready'
+  | 'conflict'
+  | 'needs_scope'
+  | 'error';
+
+export interface AutoInitStatus {
+  state: AutoInitState;
+  message?: string | null;
+  error?: string | null;
+  remote_url?: string | null;
+  conflict_reason?: 'public_repo' | 'non_empty_remote' | string | null;
+  recommended_command?: string | null;
+  updated_at?: string | null;
+}
 
 export interface PendingFile {
   path: string;
@@ -292,6 +273,7 @@ export interface LastCommit {
 export interface DataRepoStatus {
   /** False when ~/.frago is not a git repository yet — a setup state, not an error. */
   configured: boolean;
+  has_origin?: boolean;
   repo_path: string;
   remote_url?: string | null;
   branch?: string | null;
@@ -306,6 +288,7 @@ export interface DataRepoStatus {
   truncated: boolean;
   last_commit?: LastCommit | null;
   error?: string | null;
+  auto_init?: AutoInitStatus | null;
 }
 
 export interface ExcludedCategory {
@@ -784,6 +767,10 @@ export interface HarnessBinding {
   installed: boolean;
   main_profile_id: string;
   worker_profile_id: string;
+  supports_native_login?: boolean;
+  main_native_model?: string | null;
+  worker_native_model?: string | null;
+  detected_native_model?: string | null;
   /**
    * The window the kernel reads for this harness's daily sessions, taken off the
    * connection the row names. `null` means that connection declares none — for
@@ -792,12 +779,57 @@ export interface HarnessBinding {
   context_window?: number | null;
 }
 
+export interface HarnessNativeModelOption {
+  id: string;
+  label: string;
+}
+
+export interface HarnessModelsResponse {
+  agent_type: string;
+  models: HarnessNativeModelOption[];
+  source: 'live' | 'cache' | 'fallback';
+}
+
+export interface BindHarnessOptions {
+  nativeModel?: string | null;
+  updateNativeModel?: boolean;
+}
+
 export interface ConnectionsResponse {
   /** Every bindable connection, subscription first. */
   connections: ProfileItem[];
   bindings: RoleBinding[];
   vendor_cores: VendorCore[];
   harnesses?: HarnessBinding[];
+}
+
+/**
+ * 一个默认内核槽位此刻的实况。
+ *
+ * `agent_kernel` 是这个槽位**自己存**的那一家；跟随默认主 Agent 时为 `null`
+ * （不是主槽位值的副本——存副本会造出两个会各自漂移的真源）。
+ */
+export interface RoleKernelDefaultView {
+  role: 'main' | 'worker';
+  agent_kernel: string | null;
+  follows_main: boolean;
+  /** 这一档实际会落到哪一家（跟随已解析）。 */
+  effective_kernel: string;
+  /** ready / not_installed / no_connection / unknown。 */
+  availability: string;
+  /** 命中历史失效默认。true 时界面回显该失效值并亮警示条，而不是把它藏起来。 */
+  blocked: boolean;
+  /** 失效原因代号，见 `agent.defaultNotInstalled` / `agent.defaultNoConnection`。 */
+  block_reason: string | null;
+}
+
+export interface AgentDefaultsResponse {
+  main: RoleKernelDefaultView;
+  worker: RoleKernelDefaultView;
+  /** 每一家活跃内核的可用性，供下拉把用不了的项置灰。 */
+  availability: Record<string, string>;
+  /** worker 下拉首项的取值（「跟随默认主 Agent」）。 */
+  follow_main_value: string;
 }
 
 /**

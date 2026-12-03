@@ -29,7 +29,7 @@ from frago.agent_driver.driver import (
     PaneMatcher,
     register_driver,
 )
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.agent_driver.transcript_source import JsonlTranscriptSource
 from frago.compat import find_claude_cli
 from frago.session import transcript_completion as tc_mod
@@ -614,6 +614,20 @@ def _session_settings_args(ctx: LaunchCtx) -> str:
     return f" --settings {shlex.quote(str(path))}"
 
 
+def _model_flag(ctx: LaunchCtx) -> str:
+    """原生登录或显式覆盖时的 --model 启动参数。
+
+    若会话环境已显式设置 ANTHROPIC_MODEL（自定义端点 Profile 通道），不重复追加
+    --model，以免覆盖端点通道指定的模型名。
+    """
+    model = (ctx.model or "").strip()
+    if not model:
+        return ""
+    if (ctx.env or {}).get("ANTHROPIC_MODEL"):
+        return ""
+    return f" --model {shlex.quote(model)}"
+
+
 def _launch(ctx: LaunchCtx) -> str:
     # 起会话前先把 cwd 标记为已信任，否则交互式 TUI 会卡在一次性 workspace-trust
     # 菜单、就绪信号永不出现、干等到超时（见 _ensure_workspace_trusted）。
@@ -630,7 +644,7 @@ def _launch(ctx: LaunchCtx) -> str:
     #
     # 这一场若换了连接，连接的值经 ``--settings`` 带上（见 _session_settings_args）——
     # 只写进 tmux 会话环境的话，用户 settings.json 的 env 段会把它们盖回去。
-    head = "claude --dangerously-skip-permissions" + _session_settings_args(ctx)
+    head = "claude --dangerously-skip-permissions" + _session_settings_args(ctx) + _model_flag(ctx)
     if ctx.native_session_id:
         # 真实 claude 会话 id 原样使用，按 transcript 是否已存在二分——与下方非 native
         # 分支同一套规则：
@@ -867,7 +881,8 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     # transcript 才退回 pane 启发式——理由见 _SUBMIT_VERIFY_POLLS 注释。
     path = transcript_path_for(session)
     baseline_size = _transcript_size(path)
-    for _ in range(1 + _ENTER_RETRIES):
+    confirmed = False
+    for attempt in range(1 + _ENTER_RETRIES):
         if _tui_is_gone(session):
             logger.warning(
                 "claude 在提交前就已经起不来了，不按 Enter（session=%s）——"
@@ -888,6 +903,28 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             session._sleep(session._poll_interval_s)
         if confirmed:
             break
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
+    if not confirmed and baseline_size is not None:
+        tail = ""
+        with contextlib.suppress(Exception):
+            tail = session.capture_pane()[-400:]
+        with contextlib.suppress(Exception):
+            _clear_input(session)
+        attempts = 1 + _ENTER_RETRIES
+        logger.warning(
+            "claude submit unconfirmed after %d enters (session=%s, baseline_size=%s)",
+            attempts,
+            session.session_id,
+            baseline_size,
+        )
+        raise TmuxSendError(
+            session.session_id,
+            f"claude 消息投喂未落地：已尝试 {attempts} 次回车，会话记录仍未增长（baseline={baseline_size}），已清理输入框",
+            tmux_name=getattr(session, "tmux_name", ""),
+            attempts=attempts,
+            tail=tail,
+        )
     # 确认已进入忙碌态再交还 driver 轮询完成，否则首帧落在提交后空窗里会误判完成。
     # 命中即返回；始终未命中（瞬时回复 / fake runner）则跨过 N 轮后放行。
     for _ in range(_BUSY_CONFIRM_POLLS):
@@ -1037,6 +1074,65 @@ def _profile_revert() -> None:
     clear_api_env_from_settings()
 
 
+_CLAUDE_NATIVE_MODELS: tuple[tuple[str, str], ...] = (
+    ("opus", "Opus (alias)"),
+    ("sonnet", "Sonnet (alias)"),
+    ("haiku", "Haiku (alias)"),
+    ("opus[1m]", "Opus 1M (alias)"),
+    ("sonnet[1m]", "Sonnet 1M (alias)"),
+)
+
+
+def _native_model_apply(model: str | None) -> None:
+    """原生登录态下仅原子更新 ``~/.claude/settings.json`` 顶层 ``model`` 键。
+
+    严禁触碰 ``env`` / ``hooks`` / ``permissions`` 等其余键。
+    """
+    path = _claude_settings_path()
+    data: dict[str, Any] = {}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning("claude settings at %s is unreadable; leaving it alone", path)
+            return
+        if not isinstance(loaded, dict):
+            logger.warning("claude settings at %s is not a JSON object; leaving it alone", path)
+            return
+        data = loaded
+    cleaned = (model or "").strip()
+    if cleaned:
+        data["model"] = cleaned
+    else:
+        data.pop("model", None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.frago.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(path))
+
+
+def _read_native_model() -> str | None:
+    """只读探测 ``~/.claude/settings.json`` 顶层 ``model`` 值。"""
+    path = _claude_settings_path()
+    if not path.exists():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    raw = loaded.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _list_native_models() -> list[dict[str, str]]:
+    """返回 Claude Code 原生登录常用模型别名候选。"""
+    return [{"id": mid, "label": label} for mid, label in _CLAUDE_NATIVE_MODELS]
+
+
 register_driver(
     AgentDriver(
         agent_type="claude",
@@ -1071,6 +1167,9 @@ register_driver(
         # 激活 → 写进 ~/.claude/settings.json，人自己起的 claude 也跟着走。
         profile_apply=_profile_apply,
         profile_revert=_profile_revert,
+        native_model_apply=_native_model_apply,
+        list_native_models=_list_native_models,
+        read_native_model=_read_native_model,
         # 显式挂载待输入探针、忙碌探针与 Profile 激活切面
         awaiting_input=awaiting_input,
         is_busy=is_terminal_busy,

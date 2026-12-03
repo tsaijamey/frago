@@ -326,6 +326,16 @@ def _call_engine(engine_payload: dict[str, Any]) -> dict[str, Any]:
         env["FRAGO_EMPLOYEE_ID"] = clean_emp
         env["FRAGO_AGENT_ROLE"] = "employee"
         engine_payload.setdefault("employee_id", clean_emp)
+        try:
+            from frago.employee.service import resolve_employee_role_type
+
+            emp_role_type = resolve_employee_role_type(clean_emp)
+        except Exception:
+            emp_role_type = None
+        if emp_role_type:
+            env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
+        else:
+            env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
 
     try:
         result = subprocess.run(
@@ -381,7 +391,8 @@ def _bind_launch_handle(payload: dict[str, Any]) -> None:
         if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], str)
         else os.getcwd()
     )
-    agy_store.put_binding(handle, cid, cwd)
+    if not agy_store.put_binding(handle, cid, cwd):
+        return
     if not handle.startswith("webui-"):
         with contextlib.suppress(Exception):
             from frago.session.session_origin import record_attributed_dispatch

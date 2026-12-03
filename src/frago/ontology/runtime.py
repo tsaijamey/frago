@@ -33,7 +33,7 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -120,10 +120,49 @@ SESSION_VALID_KERNELS: tuple[str, ...] = (
     "coreagent",
 )
 
+#: 本机机器级「默认内核」角色的两个子角色。与 ``frago.json`` 里
+#: ``MachineKernelDefaultRole.subroles`` 同名，这里只是给代码一个说得出口的常量。
+ROLE_MAIN: str = "main"
+ROLE_WORKER: str = "worker"
+ROLE_KERNEL_VALID_ROLES: tuple[str, ...] = (ROLE_MAIN, ROLE_WORKER)
+
+#: worker 槽位里表示「不另存第二份偏好、直接跟随 main」的那个取值。
+FOLLOW_MAIN_SENTINEL: str = "follow_main"
+
+#: 员工岗位的绑定方式两档。缺字段的历史员工一律按 ``follow_main`` 解。
+KERNEL_MODE_FOLLOW_MAIN: str = "follow_main"
+KERNEL_MODE_PINNED: str = "pinned"
+EMPLOYEE_KERNEL_MODES: tuple[str, ...] = (KERNEL_MODE_FOLLOW_MAIN, KERNEL_MODE_PINNED)
+
+#: 员工岗位的刚性职能类型受控闭集（`EmployeePostResource.role_type`）。
+#: 缺字段的历史员工严禁静默赋默认值，严格保持 ``None`` 以触发迁移 Hook。
+ROLE_TYPE_MANAGEMENT: str = "management"
+ROLE_TYPE_EXECUTION: str = "execution"
+EMPLOYEE_ROLE_TYPES: tuple[str, ...] = (ROLE_TYPE_MANAGEMENT, ROLE_TYPE_EXECUTION)
+
+#: 一家内核在本机的可用性四态。``unknown`` = 判不出，按放行处理。
+KERNEL_READY: str = "ready"
+KERNEL_NOT_INSTALLED: str = "not_installed"
+KERNEL_NO_CONNECTION: str = "no_connection"
+KERNEL_UNKNOWN: str = "unknown"
+KERNEL_UNAVAILABLE_STATES: tuple[str, ...] = (KERNEL_NOT_INSTALLED, KERNEL_NO_CONNECTION)
+
 SESSION_VALID_LIFECYCLE_STATES: tuple[str, ...] = tuple(s.value for s in SessionLifecycleState)
 SESSION_VALID_ORIGINS: tuple[str, ...] = tuple(s.value for s in SessionOriginState)
 SESSION_VALID_DELIVERY_SURFACES: tuple[str, ...] = tuple(s.value for s in DeliverySurfaceState)
 GOVERNANCE_PROFILE_INSTANCES: tuple[str, ...] = tuple(g.value for g in GovernanceProfile)
+
+SESSION_BLOCK_REASONS: tuple[str, ...] = (
+    "running",
+    "pending_decision_card",
+    "session_missing",
+    "session_cancelled",
+    "no_binding_to_resume",
+    "borrowed_terminal_protected",
+    "inject_locked",
+    "queue_suspended",
+    "single_writer_locked",
+)
 
 #: ``AgentSessionProcess`` 在代码里的落点。``frago.json`` 把它登记为 ``Occurrent.Process``
 #: 下的独立领域类，但**类实体只有 ``Process`` 一个**：注册表按 ``class_id`` 建档、按
@@ -640,6 +679,138 @@ def build_adopt_existing_session_contract(
     )
 
 
+def _has_send_payload(args: Mapping[str, Any]) -> bool:
+    if bool(str(args.get("message", "")).strip()):
+        return True
+    for key in ("attachments", "skills", "employees"):
+        val = args.get(key)
+        if isinstance(val, (list, tuple)) and len(val) > 0:
+            return True
+    return False
+
+
+def build_enqueue_or_dispatch_next_task_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `enqueue_or_dispatch_next_task` contract enforcing unified Next Task vs idle dispatch."""
+    return _session_action_contract(
+        "enqueue_or_dispatch_next_task",
+        introspector=introspector,
+        preconditions=(
+            ConditionCheck(
+                description="session_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("session_id", "")).strip()),
+            ),
+            ConditionCheck(
+                description="message MUST be a non-empty string (or carry non-empty attachments).",
+                predicate=_has_send_payload,
+            ),
+            ConditionCheck(
+                description="source MUST be one of {'web', 'cli', 'api'}.",
+                predicate=lambda args: str(args.get("source", "")).strip().lower() in {"web", "cli", "api"},
+            ),
+            ConditionCheck(
+                description="Caller MUST NOT bear SubtaskWorkerRole.",
+                predicate=lambda args: not (
+                    args.get("caller_is_worker") is True
+                    or str(args.get("caller_role") or "") in {"worker", "SubtaskWorkerRole"}
+                ),
+            ),
+            ConditionCheck(
+                description="block_reason (when supplied) MUST be a recognized structured block code.",
+                predicate=lambda args: (
+                    args.get("block_reason") is None
+                    or str(args.get("block_reason") or "").strip() in SESSION_BLOCK_REASONS
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox.",
+                predicate=lambda args: not bool(args.get("is_async_callback")),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST report mode in {'dispatched', 'queued'} and expose structured status.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("mode") in {"dispatched", "queued"}
+                    and "block_reason" in ctx["result"]
+                ),
+            ),
+        ),
+    )
+
+
+def build_interrupt_and_restart_send_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `interrupt_and_restart_send` contract enforcing 4-guard interrupt & same-session rebuild."""
+    return _session_action_contract(
+        "interrupt_and_restart_send",
+        introspector=introspector,
+        preconditions=(
+            ConditionCheck(
+                description="Caller MUST NOT bear SubtaskWorkerRole.",
+                predicate=lambda args: not (
+                    args.get("caller_is_worker") is True
+                    or str(args.get("caller_role") or "") in {"worker", "SubtaskWorkerRole"}
+                ),
+            ),
+            ConditionCheck(
+                description="session_id and message MUST be non-empty strings, and source MUST be one of {'web', 'cli'}.",
+                predicate=lambda args: (
+                    bool(str(args.get("session_id", "")).strip())
+                    and _has_send_payload(args)
+                    and str(args.get("source", "")).strip().lower() in {"web", "cli"}
+                ),
+            ),
+            ConditionCheck(
+                description="prior_abort_epoch MUST be >= 0 and preserved_queue_count MUST be >= 0.",
+                predicate=lambda args: (
+                    isinstance(args.get("prior_abort_epoch"), int)
+                    and not isinstance(args.get("prior_abort_epoch"), bool)
+                    and int(args["prior_abort_epoch"]) >= 0
+                    and isinstance(args.get("preserved_queue_count"), int)
+                    and not isinstance(args.get("preserved_queue_count"), bool)
+                    and int(args["preserved_queue_count"]) >= 0
+                ),
+            ),
+            ConditionCheck(
+                description="If target session is busy, it MUST have verifiable same-session continuity (can_resume_same_session is True).",
+                predicate=lambda args: args.get("can_resume_same_session") is True,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+                predicate=lambda args: not (
+                    isinstance(args.get("result"), Mapping)
+                    and bool(args.get("is_borrowed_harness"))
+                    and bool(args["result"].get("used_tmux_kill_session"))
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="All N existing queued tasks are preserved intact, queue_suspended is lifted on landing, and abort_epoch advances on interrupt.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("queue_suspended") is False
+                    and int(ctx["result"].get("preserved_queue_count", -1))
+                    >= int(ctx.get("preserved_queue_count", 0))
+                    and (
+                        not bool(ctx["result"].get("interrupted"))
+                        or int(ctx["result"].get("abort_epoch", 0))
+                        > int(ctx.get("prior_abort_epoch", 0))
+                    )
+                ),
+            ),
+        ),
+    )
+
+
 def build_drive_agent_turn_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
@@ -696,6 +867,176 @@ def build_drive_agent_turn_contract(
             ),
         ),
     )
+
+
+# ============================================================================
+# Mainline 6: Machine-level Role Default AgentKernel (Gate 3 contract entry)
+# ============================================================================
+
+
+def build_set_role_agent_kernel_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `set_role_agent_kernel` contract with executable Ring 3 checks.
+
+    这条动作是「默认用哪一家内核」唯一的写入闸。从前这件事是调用方各自
+    ``config.agent_core = x; save_config(config)`` 直接改字段——没有任何一处拦得住
+    「把一家本机没装的内核设成默认」，于是故障推迟到下一次开会话时才以驱动层的
+    面目出现，人看不出根因是"你设了一个不存在的东西"。
+
+    判据与 ``frago.json`` 里那段文字说同一句话：这里只补**能当场算出真假**的那几条。
+    ``available_kernels`` 由调用方查好后注入——本体层不读盘、不探本机。
+    """
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "set_role_agent_kernel",
+        preconditions=(
+            ConditionCheck(
+                description="role_id MUST be one of {'main', 'worker'}.",
+                predicate=lambda args: (
+                    str(args.get("role_id", "")).strip().lower() in ROLE_KERNEL_VALID_ROLES
+                ),
+            ),
+            ConditionCheck(
+                description=(
+                    "agent_kernel_id MUST be one of the five AgentKernel values, or 'follow_main' "
+                    "on the worker role only (the main role is the thing being followed; it cannot follow itself)."
+                ),
+                predicate=lambda args: (
+                    (kernel := str(args.get("agent_kernel_id", "")).strip().lower())
+                    in SESSION_VALID_KERNELS
+                    or (
+                        kernel == FOLLOW_MAIN_SENTINEL
+                        and str(args.get("role_id", "")).strip().lower() == ROLE_WORKER
+                    )
+                ),
+            ),
+            ConditionCheck(
+                description=(
+                    "The target kernel MUST be installed and connection-ready: a default that cannot "
+                    "start is refused at write time, NEVER silently swapped for another kernel at launch time."
+                ),
+                predicate=lambda args: (
+                    # 判不出（表里没有 / 整张表没传）时放行：拦下来的代价是一台配好的机器
+                    # 用不了，放行的代价只是启动那一刻报错。与 workbench_agents 同一条取舍。
+                    str(args.get("agent_kernel_id", "")).strip().lower() == FOLLOW_MAIN_SENTINEL
+                    or str(
+                        (args.get("available_kernels") or {}).get(
+                            str(args.get("agent_kernel_id", "")).strip().lower(),
+                            KERNEL_UNKNOWN,
+                        )
+                    )
+                    .strip()
+                    .lower()
+                    not in KERNEL_UNAVAILABLE_STATES
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST name the role and the kernel that was actually persisted.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and str(ctx["result"].get("role_id", ""))
+                    == str(ctx.get("role_id", "")).strip().lower()
+                    and bool(str(ctx["result"].get("agent_kernel_id", "")).strip())
+                ),
+            ),
+        ),
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoleKernelDefaultRuntime:
+    """受控入口：改本机机器级默认内核（main / worker）走这里，不经由它写配置即为越权。
+
+    ``apply`` 由调用方注入——本体层不落盘。这样契约与持久化各守一边：
+    契约保证「改成什么合法」，注入的那个函数保证「怎么落盘」。
+    """
+
+    graph: OntologyGraph
+    registry: DomainClassRegistry
+    contract: OntologicalActionContract
+
+    def set_role_kernel(
+        self,
+        initiator: OntologyEntity,
+        *,
+        role_id: str,
+        agent_kernel_id: str,
+        available_kernels: Mapping[str, str],
+        apply: Callable[[str, str], None],
+    ) -> dict[str, Any]:
+        """在 `set_role_agent_kernel` 契约下改一个角色的默认内核并落盘。"""
+        normalized_role = str(role_id).strip().lower()
+        normalized_kernel = str(agent_kernel_id).strip().lower()
+
+        kernel_uid = f"kernel:{normalized_kernel}"
+        existing_kernel = self.graph.get_entity(kernel_uid)
+        if isinstance(existing_kernel, Actor):
+            kernel_actor = existing_kernel
+        else:
+            created_kernel = self.registry.create("AgentKernel", uid=kernel_uid)
+            assert isinstance(created_kernel, Actor)
+            kernel_actor = created_kernel
+            self.graph.register_entity(kernel_actor)
+
+        machine_uid = "machine:local"
+        existing_machine = self.graph.get_entity(machine_uid)
+        if isinstance(existing_machine, Resource):
+            machine = existing_machine
+        else:
+            created_machine = self.registry.create("MachineRuntimeConfig", uid=machine_uid)
+            assert isinstance(created_machine, Resource)
+            machine = created_machine
+            self.graph.register_entity(machine)
+
+        role_uid = f"{machine.ontological_id()}#role:{normalized_role}"
+        role = self.registry.create(
+            "MachineKernelDefaultRole",
+            bearer_id=kernel_actor.ontological_id(),
+            context_id=role_uid,
+        )
+        assert isinstance(role, Role)
+
+        contract = self.contract
+
+        @ontological_action(contract)
+        def _run_set(
+            initiator: OntologyEntity,
+            target: Role,
+            *,
+            role_id: str,
+            agent_kernel_id: str,
+            available_kernels: Mapping[str, str],
+            apply: Callable[[str, str], None],
+        ) -> dict[str, Any]:
+            # 判据与函数体读同一份入参：契约先跑，它拒掉的那一条必须带上调用方
+            # 认得出的说法。这里再归一化一次，是为了让「落盘的值」与「判据看的值」
+            # 出自同一个表达式——两层各归一化一次，同一次调用会因撞上哪一层而落不同的值。
+            applied_role = str(role_id).strip().lower()
+            applied_kernel = str(agent_kernel_id).strip().lower()
+            apply(applied_role, applied_kernel)
+            self.graph.link(kernel_actor, "plays_role", target)
+            return {
+                "status": "ok",
+                "role_id": applied_role,
+                "agent_kernel_id": applied_kernel,
+                "role_uid": role_uid,
+                "availability": str(
+                    dict(available_kernels).get(applied_kernel, KERNEL_UNKNOWN)
+                ),
+                "initiator_id": initiator.ontological_id(),
+            }
+
+        return _run_set(
+            initiator,
+            role,
+            role_id=normalized_role,
+            agent_kernel_id=normalized_kernel,
+            available_kernels=available_kernels,
+            apply=apply,
+        )
 
 
 # ============================================================================
@@ -954,6 +1295,15 @@ STANDARD_CLI_COMMANDS: dict[str, CliCommandSpec] = {
         target_range="SessionTranscriptArtifact",
         initiates_process_class=None,
         description="过程层只读召回查询，不改变任何独立资源状态。",
+    ),
+    "frago.session.send": CliCommandSpec(
+        command_path="frago.session.send",
+        mutates_state=True,
+        underlying_action_id="enqueue_or_dispatch_next_task",
+        initiator_domain="HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
+        target_range="AgentSessionProcess",
+        initiates_process_class="AgentSessionProcess",
+        description="向指定会话发送指令：空闲直发、忙碌入列 Next Task，显式 --interrupt 时执行打断并同会话重建注入（系统调用契约 enqueue_or_dispatch_next_task / interrupt_and_restart_send）。",
     ),
     "frago.def.find": CliCommandSpec(
         command_path="frago.def.find",

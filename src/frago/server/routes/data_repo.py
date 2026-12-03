@@ -12,9 +12,10 @@ working directory and can start an agent on their machine.
 import asyncio
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Body, Query
 from pydantic import BaseModel, Field
 
+from frago.server.services.data_repo_init_service import DataRepoInitService
 from frago.server.services.data_repo_service import (
     DEFAULT_FILE_LIMIT,
     MAX_FILE_LIMIT,
@@ -54,11 +55,27 @@ class LastCommit(BaseModel):
     committed_at: str
 
 
+class AutoInitStatusResponse(BaseModel):
+    """Status of deterministic ~/.frago data repository auto-initialization."""
+    state: str = "idle"  # idle | initializing | ready | conflict | needs_scope | error
+    message: str = ""
+    error: Optional[str] = None
+    remote_url: Optional[str] = None
+    conflict_reason: Optional[str] = None
+    recommended_command: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
+class AutoInitTriggerRequest(BaseModel):
+    force: bool = False
+
+
 class DataRepoStatusResponse(BaseModel):
     """What is waiting to be backed up."""
     # False when ~/.frago is not a git repository yet — a setup state the page
     # explains, not an error.
     configured: bool
+    has_origin: bool = False
     repo_path: str
     remote_url: Optional[str] = None
     branch: Optional[str] = None
@@ -75,6 +92,7 @@ class DataRepoStatusResponse(BaseModel):
     truncated: bool = False
     last_commit: Optional[LastCommit] = None
     error: Optional[str] = None
+    auto_init: Optional[AutoInitStatusResponse] = None
 
 
 class ExcludedCategory(BaseModel):
@@ -194,3 +212,21 @@ async def data_repo_sync_status() -> SyncStatusResponse:
         running=state.get("running", False),
         task=SyncTask(**task) if task else None,
     )
+
+
+@router.get("/data-repo/auto-init", response_model=AutoInitStatusResponse)
+async def data_repo_auto_init_status() -> AutoInitStatusResponse:
+    """Return current auto-initialization state for ~/.frago."""
+    return AutoInitStatusResponse(**DataRepoInitService.get_status())
+
+
+@router.post("/data-repo/auto-init", response_model=AutoInitStatusResponse)
+async def data_repo_auto_init_trigger(
+    request: Optional[AutoInitTriggerRequest] = Body(default=None),
+) -> AutoInitStatusResponse:
+    """Trigger deterministic single-flight auto-initialization for ~/.frago."""
+    force = request.force if request is not None else False
+    result = await asyncio.get_running_loop().run_in_executor(
+        None, lambda: DataRepoInitService.trigger(force=force)
+    )
+    return AutoInitStatusResponse(**result)

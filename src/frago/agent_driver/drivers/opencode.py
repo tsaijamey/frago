@@ -42,7 +42,7 @@ from frago.agent_driver.driver import (
     PaneMatcher,
     register_driver,
 )
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.compat import find_agent_cli
 from frago.session import opencode_store
 
@@ -69,8 +69,25 @@ _READY = PaneMatcher(
 # ``Build · <model> <provider>`` 状态栏没有耗时，不会误命中（而 ``220ms`` 这类以
 # ``ms`` 结尾的也不会——``[\d.]+s`` 要求 s 紧跟数字，``220m`` 不满足）。
 _DONE = PaneMatcher(name="opencode-done", pattern=r"Build\b.*·\s*[\d.]+s\b")
-# 忙碌：页脚的中断提示 ``esc interrupt``（伴随进度块）。当前 driver 契约没有忙碌
-# 槽位——完成判定走会话库探针，不需要靠"忙碌消失"反推——故只记录不接线。
+# 忙碌：页脚的中断提示 ``esc interrupt`` / ``esc to interrupt`` / ``esc to cancel``
+# 或活跃进度转轮行（仅截取非空末 8 行，避免历史 scrollback 残片误命中）。
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_BUSY_INTERRUPT = re.compile(r"(?i:\besc\s+(?:to\s+)?(?:interrupt|cancel)\b)")
+_BUSY_SPINNER = re.compile(r"(?m)^\s*[✻✽✶✢✳✺✷✸✹✦·*∗•◦⠋⠙⠹⠸⠼⠴⠦⠧][^\n]*…")
+
+
+def is_terminal_busy(pane: str) -> bool:
+    """判断 opencode 终端窗格末屏是否正处于忙碌生成态（仅检查底部控制区末 8 行非空）。"""
+    if not pane:
+        return False
+    plain = _ANSI_ESCAPE_RE.sub("", pane)
+    lines = [ln for ln in plain.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    tail = "\n".join(lines[-8:])
+    return bool(_BUSY_INTERRUPT.search(tail) or _BUSY_SPINNER.search(tail))
+
+
 # 启动期 Update 模态。
 _UPDATE_MODAL = PaneMatcher(name="opencode-update", pattern=r"(?i)\bUpdate\b.*available")
 
@@ -384,7 +401,35 @@ def _prompt_stuck_in_box(session: TmuxAgentSession, tail: str) -> bool:
     )
 
 
+def _clear_input(session: TmuxAgentSession) -> bool:
+    """发送 Ctrl-U 清空 opencode 输入框中的滞留草稿，避免残留文本污染下一轮。"""
+    session.send_keys("C-u")
+    with contextlib.suppress(Exception):
+        return _input_box_text(session.capture_pane()) == ""
+    return False
+
+
 def _submit(session: TmuxAgentSession, prompt: str) -> None:
+    pane_now = ""
+    capture = getattr(session, "capture_pane", None)
+    if callable(capture):
+        with contextlib.suppress(Exception):
+            pane_now = capture() or ""
+    if is_terminal_busy(pane_now):
+        sid = str(getattr(session, "session_id", None) or "")
+        logger.warning(
+            "opencode pane is busy (esc interrupt / spinner); refusing to type into input box (session=%s)",
+            sid,
+        )
+        raise TmuxSendError(
+            sid,
+            f"opencode 会话终端正在执行前台生成，暂不可输入（session={sid}）",
+            tmux_name=str(getattr(session, "tmux_name", "") or ""),
+            tail=pane_now[-400:],
+        )
+
+    bound_sid = _bound_session_id(session)
+    had_baseline = bool(bound_sid and opencode_store.latest_turn(bound_sid) is not None)
     # 认领的起算点 MUST 锚在提交动作之前：会话行是提交那一刻才建的，锚晚了会错过它。
     # 与起算点一起记下这份提示词的尾段——它是**唯一的认人依据**（会话行上没有任何
     # 东西能把"这一条就是我"连起来，见 opencode_store.claim_session）。存进
@@ -410,16 +455,39 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             attempt + 1,
             session.session_id,
         )
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
     # 顺手认一次领：短提示词的会话行这时往往已经写进库了，认到就省得等到探针那一拍。
     # 认不到什么也不做——整轮里每次完成探针都会再试，会话行几十秒后才出现也罩得住。
     _claim_once(session)
     if not landed:
-        # 全部重试之后提示词仍卡在框里：不抛不卡，交给完成轮询的超时兜底。这条日志是
-        # 事后排查"整段提示词滞留输入框"的唯一线索，NEVER 静默走掉。
+        attempts = 1 + _ENTER_RETRIES
+        if had_baseline:
+            tail_pane = ""
+            with contextlib.suppress(Exception):
+                tail_pane = session.capture_pane()[-400:]
+            with contextlib.suppress(Exception):
+                _clear_input(session)
+            logger.warning(
+                "opencode submit unconfirmed after %d enters with baseline; "
+                "cleared input box and aborting (session=%s, bound=%s)",
+                attempts,
+                session.session_id,
+                bound_sid,
+            )
+            raise TmuxSendError(
+                session.session_id,
+                f"opencode 消息投喂未落地：已尝试 {attempts} 次回车，提示词仍滞留输入框"
+                f"（session={bound_sid}），已清理输入框",
+                tmux_name=getattr(session, "tmux_name", ""),
+                attempts=attempts,
+                tail=tail_pane,
+            )
+        # 冷启动无基线且仍滞留时保持宽容路径，交给完成轮询的超时兜底。
         logger.debug(
             "opencode submit unconfirmed after %d enters; falling through to "
             "completion polling (session=%s)",
-            1 + _ENTER_RETRIES,
+            attempts,
             session.session_id,
         )
 
@@ -715,13 +783,17 @@ def _base_config() -> dict[str, Any]:
     return {"permission": dict(_PERMISSION_ALLOW)}
 
 
-def _session_env(_ctx: LaunchCtx) -> dict[str, str]:
-    """opencode 起会话的基线环境变量：权限放行（与 profile 无关）。
+def _session_env(ctx: LaunchCtx) -> dict[str, str]:
+    """opencode 起会话的基线环境变量：权限放行 + 原生模型覆盖（若 ctx.model 非空）。
 
     ``profile_env`` 产出同一个变量，由调用方注入后天然覆盖这份基线，故那边 MUST
     自己也带上权限放行，NEVER 依赖合并。
     """
-    return {"OPENCODE_CONFIG_CONTENT": json.dumps(_base_config())}
+    config = _base_config()
+    model = (ctx.model or "").strip()
+    if model and "OPENCODE_CONFIG_CONTENT" not in (ctx.env or {}):
+        config["model"] = model
+    return {"OPENCODE_CONFIG_CONTENT": json.dumps(config)}
 
 
 def _standalone_flag() -> str:
@@ -962,6 +1034,75 @@ def _profile_revert() -> None:
     _write_config(config)
 
 
+def _native_model_apply(model: str | None) -> None:
+    """原生登录态下仅更新 ``~/.config/opencode/opencode.json`` 顶层 ``model`` 键。
+
+    严禁触碰 ``provider`` 等其余键。
+    """
+    config = _read_config()
+    cleaned = (model or "").strip()
+    if cleaned:
+        config["model"] = cleaned
+    else:
+        config.pop("model", None)
+    _write_config(config)
+
+
+def _read_native_model() -> str | None:
+    """只读探测 ``~/.config/opencode/opencode.json`` 顶层原生 ``model`` 值。"""
+    config = _read_config()
+    raw = _user_owned(config.get("model"))
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _list_native_models() -> list[dict[str, str]]:
+    """执行 ``opencode models``（超时 5s），空/失败时降级读取本地 ``opencode.json`` 已定义模型。"""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    executable = find_agent_cli("opencode") or "opencode"
+    try:
+        proc = subprocess.run(
+            [executable, "models"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for line in proc.stdout.splitlines():
+                candidate = line.strip().split()[0] if line.strip() else ""
+                if "/" in candidate and not candidate.startswith(f"{_FRAGO_PROVIDER}/"):
+                    if candidate not in seen:
+                        seen.add(candidate)
+                        items.append({"id": candidate, "label": candidate})
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("opencode models failed, falling back to local config: %s", exc)
+
+    if items:
+        return items
+
+    config = _read_config()
+    providers = config.get("provider")
+    if isinstance(providers, dict):
+        for prov_name, prov_cfg in providers.items():
+            if prov_name == _FRAGO_PROVIDER or not isinstance(prov_cfg, dict):
+                continue
+            models = prov_cfg.get("models")
+            if isinstance(models, dict):
+                for model_key, model_meta in models.items():
+                    mid = f"{prov_name}/{model_key}"
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    label = mid
+                    if isinstance(model_meta, dict) and isinstance(model_meta.get("name"), str):
+                        label = f"{model_meta['name'].strip()} ({mid})"
+                    items.append({"id": mid, "label": label})
+    return items
+
+
 def _extract(delta: str) -> str:
     lines = [ln for ln in delta.splitlines() if not _CHROME_LINE.match(ln)]
     return "\n".join(ln.strip() for ln in lines).strip()
@@ -978,8 +1119,10 @@ register_driver(
         accepts_session_id=False,
         ready_signal=_READY,
         submit=_submit,
+        clear_input=_clear_input,
         done_signal=_DONE,
         extract=_extract,
+        is_busy=is_terminal_busy,
         needs_input_signal=_NEEDS_INPUT,
         completion_probe=_completion_probe,
         # attached 流式据此读会话库的片段增量（spec 20260725 Phase 2）。
@@ -991,6 +1134,9 @@ register_driver(
         # 激活 → 写进 ~/.config/opencode/opencode.json，人自己起的 opencode 也跟着走。
         profile_apply=_profile_apply,
         profile_revert=_profile_revert,
+        native_model_apply=_native_model_apply,
+        list_native_models=_list_native_models,
+        read_native_model=_read_native_model,
         profile_mode="file_and_env",
         exception_handlers=[
             ExceptionHandler(

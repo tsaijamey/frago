@@ -16,11 +16,24 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+msvcrt: Any = None
+fcntl: Any = None
 if os.name == "nt":  # pragma: no cover - Windows fallback
-    import msvcrt
+    import msvcrt as _msvcrt
+
+    msvcrt = _msvcrt
 else:
-    import fcntl
+    try:
+        import fcntl as _fcntl
+
+        fcntl = _fcntl
+    except ImportError:  # pragma: no cover - non-POSIX / Windows simulation
+        with contextlib.suppress(ImportError):
+            import msvcrt as _msvcrt
+
+            msvcrt = _msvcrt
 
 
 class FileGuardError(RuntimeError):
@@ -68,28 +81,33 @@ def lkg_path_for(path: Path) -> Path:
 
 
 def _try_flock(fd: int, *, exclusive: bool) -> bool:
-    if os.name == "nt":  # pragma: no cover
+    if fcntl is not None:
+        flag = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
         try:
+            fcntl.flock(fd, flag | fcntl.LOCK_NB)
+            return True
+        except (BlockingIOError, OSError):
+            return False
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
             mode = msvcrt.LK_NBLCK if exclusive else msvcrt.LK_NBRLCK
             msvcrt.locking(fd, mode, 1)
             return True
         except OSError:
             return False
-    flag = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-    try:
-        fcntl.flock(fd, flag | fcntl.LOCK_NB)
-        return True
-    except (BlockingIOError, OSError):
-        return False
+    return True
 
 
 def _unlock_fd(fd: int) -> None:
-    if os.name == "nt":  # pragma: no cover
+    if fcntl is not None:
         with contextlib.suppress(OSError):
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            fcntl.flock(fd, fcntl.LOCK_UN)
         return
-    with contextlib.suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_UN)
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 @contextlib.contextmanager

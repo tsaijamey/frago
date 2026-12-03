@@ -1,0 +1,508 @@
+/**
+ * useEmployeeModalQueue — 多员工交互浮窗 FIFO 排队状态机 Hook。
+ *
+ * - 基于真实 `/api/workbench/sessions/{id}/records?tail=true&limit=40` 按需检查归属员工及其关联
+ *   Worker 的候选会话，通过 `extractModalTriggerFromRecords` 严守「最后一张 stop 交互卡 / 图片与流程图组件」边界；
+ * - 严格实现 120 秒自减圆环倒计时、超时自动关窗排回队尾切下一位、决策后立即移出队列停表但绝不自动关窗、
+ *   手动关窗后再弹出下一位、平滑切换过渡动画与防连点锁、`prefers-reduced-motion` 降级。
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
+import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import { loadYaml, yamlNow } from '@/utils/decisionBlock';
+import {
+  EMQ_DEFAULT_DURATION_SEC,
+  enqueueModalItem,
+  extractModalTriggerFromRecords,
+  promoteEmployeeToHead,
+  removeModalItem,
+  requeueItemToTail,
+  resolveSessionEmployeeOwner,
+  type EmployeeModalQueueItem,
+} from '@/utils/employeeModalQueue';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || '';
+
+export type ModalTransitionPhase = 'idle' | 'leaving' | 'entering-init' | 'entering';
+
+function isReducedMotionPreferred(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+function formatHmClock(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+async function fetchTailRecords(
+  sessionId: string,
+  signal: AbortSignal
+): Promise<WorkbenchRecord[]> {
+  const url = `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/records?tail=true&limit=40`;
+  const res = await fetch(url, { signal });
+  if (!res.ok) return [];
+  const body = (await res.json()) as WorkbenchRecord[] | { records?: WorkbenchRecord[] };
+  if (Array.isArray(body)) return body;
+  return Array.isArray(body?.records) ? body.records : [];
+}
+
+export interface UseEmployeeModalQueueOptions {
+  sessions: WorkbenchSession[];
+  employeeTitles: Map<string, string>;
+  enabled?: boolean;
+  /** 默认 120 秒（2 分钟） */
+  durationSec?: number;
+}
+
+export function useEmployeeModalQueue({
+  sessions,
+  employeeTitles,
+  enabled = true,
+  durationSec = EMQ_DEFAULT_DURATION_SEC,
+}: UseEmployeeModalQueueOptions) {
+  const [queue, setQueue] = useState<EmployeeModalQueueItem[]>([]);
+  const [activeItem, setActiveItem] = useState<EmployeeModalQueueItem | null>(null);
+  const [decided, setDecided] = useState(false);
+  const [decisionSummary, setDecisionSummary] = useState('');
+  const [decidedAt, setDecidedAt] = useState('');
+  const [notice, setNotice] = useState('');
+  const [toast, setToast] = useState('');
+  const [remainingMs, setRemainingMs] = useState(durationSec * 1000);
+  const [transitionPhase, setTransitionPhase] = useState<ModalTransitionPhase>('idle');
+
+  const queueRef = useRef<EmployeeModalQueueItem[]>([]);
+  queueRef.current = queue;
+  const activeRef = useRef<EmployeeModalQueueItem | null>(null);
+  activeRef.current = activeItem;
+  const decidedRef = useRef(false);
+  decidedRef.current = decided;
+  const isTransitioningRef = useRef(false);
+  const durationSecRef = useRef(durationSec);
+  durationSecRef.current = durationSec;
+
+  const handledIdsRef = useRef<Set<string>>(new Set());
+  const checkedSignatureRef = useRef<Map<string, string>>(new Map());
+  const deadlineMsRef = useRef<number>(0);
+  const rafIdRef = useRef<number | null>(null);
+  const intervalIdRef = useRef<number | null>(null);
+  const transitionTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const titlesRef = useRef(employeeTitles);
+  titlesRef.current = employeeTitles;
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast('');
+      toastTimerRef.current = null;
+    }, 3800);
+  }, []);
+
+  const stopTimer = useCallback(() => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (intervalIdRef.current !== null) {
+      window.clearInterval(intervalIdRef.current);
+      intervalIdRef.current = null;
+    }
+  }, []);
+
+  const clearTransitionTimer = useCallback(() => {
+    if (transitionTimerRef.current !== null) {
+      window.clearTimeout(transitionTimerRef.current);
+      transitionTimerRef.current = null;
+    }
+    isTransitioningRef.current = false;
+  }, []);
+
+  const openHeadImmediate = useCallback(
+    (nextQueue: EmployeeModalQueueItem[], noticeText = '', animateEnter = false) => {
+      stopTimer();
+      if (!nextQueue.length) {
+        setActiveItem(null);
+        activeRef.current = null;
+        setDecided(false);
+        decidedRef.current = false;
+        setDecisionSummary('');
+        setDecidedAt('');
+        setNotice('');
+        setTransitionPhase('idle');
+        return;
+      }
+      const head = nextQueue[0];
+      const totalMs = Math.max(1000, durationSecRef.current * 1000);
+      setActiveItem(head);
+      activeRef.current = head;
+      setDecided(false);
+      decidedRef.current = false;
+      setDecisionSummary('');
+      setDecidedAt('');
+      setNotice(noticeText);
+      setRemainingMs(totalMs);
+      deadlineMsRef.current = performance.now() + totalMs;
+
+      if (animateEnter) {
+        setTransitionPhase('entering-init');
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            setTransitionPhase('entering');
+          });
+        });
+      } else {
+        setTransitionPhase('idle');
+      }
+    },
+    [stopTimer]
+  );
+
+  const runTransitionToNext = useCallback(
+    (prepareNext: () => { nextQueue: EmployeeModalQueueItem[]; noticeText: string } | null) => {
+      if (isTransitioningRef.current) return;
+      if (!activeRef.current) {
+        const res = prepareNext();
+        if (res) {
+          queueRef.current = res.nextQueue;
+          setQueue(res.nextQueue);
+          openHeadImmediate(res.nextQueue, res.noticeText, false);
+        }
+        return;
+      }
+
+      isTransitioningRef.current = true;
+      stopTimer();
+      setTransitionPhase('leaving');
+
+      const reduced = isReducedMotionPreferred();
+      const leaveMs = reduced ? 120 : 200;
+      const enterMs = reduced ? 140 : 240;
+
+      transitionTimerRef.current = window.setTimeout(() => {
+        transitionTimerRef.current = null;
+        const res = prepareNext();
+        if (!res || !res.nextQueue.length) {
+          isTransitioningRef.current = false;
+          setTransitionPhase('idle');
+          return;
+        }
+        queueRef.current = res.nextQueue;
+        setQueue(res.nextQueue);
+        openHeadImmediate(res.nextQueue, res.noticeText, true);
+
+        transitionTimerRef.current = window.setTimeout(() => {
+          transitionTimerRef.current = null;
+          setTransitionPhase('idle');
+          isTransitioningRef.current = false;
+        }, enterMs + 32);
+      }, leaveMs);
+    },
+    [openHeadImmediate, stopTimer]
+  );
+
+  const handleTimeoutRef = useRef<() => void>(() => {});
+
+  const handleTimeout = useCallback(() => {
+    if (isTransitioningRef.current) return;
+    stopTimer();
+    const cur = activeRef.current;
+    if (!cur || decidedRef.current) return;
+    const empTitle = titlesRef.current.get(cur.employeeId) || cur.employeeId;
+    const curQueue = queueRef.current;
+
+    if (curQueue.length > 1) {
+      const nextQueue = requeueItemToTail(curQueue, cur.id);
+      runTransitionToNext(() => ({
+        nextQueue,
+        noticeText: `「${empTitle}」倒计时结束仍未决策，已自动关闭并排回队尾，现已切换下一位员工。`,
+      }));
+    } else {
+      const nextQueue = requeueItemToTail(curQueue, cur.id);
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+      setActiveItem(null);
+      activeRef.current = null;
+      setDecided(false);
+      decidedRef.current = false;
+      setNotice('');
+      setTransitionPhase('idle');
+      showToast(`「${empTitle}」超时未决策，已收起至顶部待拍板队列，点击胶囊可随时重新打开`);
+    }
+  }, [runTransitionToNext, showToast, stopTimer]);
+
+  handleTimeoutRef.current = handleTimeout;
+
+  // 驱动平滑自减 SVG 圆环倒计时（rAF + 250ms 后台兜底）
+  useEffect(() => {
+    if (!activeItem || decided || transitionPhase === 'leaving') {
+      stopTimer();
+      return;
+    }
+    const totalMs = Math.max(1000, durationSec * 1000);
+    if (deadlineMsRef.current <= performance.now()) {
+      deadlineMsRef.current = performance.now() + totalMs;
+    }
+
+    const tick = () => {
+      if (!activeRef.current || decidedRef.current || isTransitioningRef.current) {
+        stopTimer();
+        return;
+      }
+      const left = Math.max(0, deadlineMsRef.current - performance.now());
+      setRemainingMs(left);
+      if (left <= 0) {
+        handleTimeoutRef.current();
+        return;
+      }
+      rafIdRef.current = window.requestAnimationFrame(tick);
+    };
+
+    rafIdRef.current = window.requestAnimationFrame(tick);
+    intervalIdRef.current = window.setInterval(() => {
+      if (!activeRef.current || decidedRef.current || isTransitioningRef.current) {
+        stopTimer();
+        return;
+      }
+      const left = Math.max(0, deadlineMsRef.current - performance.now());
+      setRemainingMs(left);
+      if (left <= 0) {
+        handleTimeoutRef.current();
+      }
+    }, 250);
+
+    return () => {
+      stopTimer();
+    };
+  }, [activeItem, decided, durationSec, transitionPhase, stopTimer]);
+
+  // 卸载清理所有定时器
+  useEffect(() => {
+    return () => {
+      stopTimer();
+      clearTransitionTimer();
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, [stopTimer, clearTransitionTimer]);
+
+  // 按需扫描候选员工会话及关联 Worker 会话，严格按本体触发条件入队
+  useEffect(() => {
+    if (!enabled || !sessions.length) return;
+    const byId = new Map<string, WorkbenchSession>();
+    for (const s of sessions) {
+      byId.set(s.session_id, s);
+    }
+
+    const candidates: Array<{
+      session: WorkbenchSession;
+      owner: NonNullable<ReturnType<typeof resolveSessionEmployeeOwner>>;
+      sig: string;
+    }> = [];
+
+    for (const s of sessions) {
+      // 只检查停驻等待拍板的会话（need_decision / awaiting_input），避免对全量历史会话发风暴请求
+      if (!s.need_decision && s.lifecycle_state !== 'awaiting_input') continue;
+      const owner = resolveSessionEmployeeOwner(s, byId);
+      if (!owner) continue;
+      const sig = `${s.last_reply_at ?? s.last_active_at}::${s.need_decision ? '1' : '0'}::${s.lifecycle_state ?? ''}`;
+      if (checkedSignatureRef.current.get(s.session_id) === sig) continue;
+      candidates.push({ session: s, owner, sig });
+    }
+
+    if (!candidates.length) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+
+    const scan = async () => {
+      const yaml = yamlNow() ?? (await loadYaml().catch(() => null));
+      if (cancelled || controller.signal.aborted) return;
+
+      for (const { session, owner, sig } of candidates.slice(0, 6)) {
+        if (cancelled || controller.signal.aborted) return;
+        try {
+          const records = await fetchTailRecords(session.session_id, controller.signal);
+          if (cancelled || controller.signal.aborted) return;
+          checkedSignatureRef.current.set(session.session_id, sig);
+
+          const trigger = extractModalTriggerFromRecords({
+            session,
+            owner,
+            records,
+            yaml,
+          });
+          if (!trigger) continue;
+          if (handledIdsRef.current.has(trigger.id)) continue;
+
+          const nextQueue = enqueueModalItem(queueRef.current, trigger);
+          if (nextQueue !== queueRef.current) {
+            queueRef.current = nextQueue;
+            setQueue(nextQueue);
+            if (!activeRef.current && !isTransitioningRef.current) {
+              openHeadImmediate(nextQueue, '', false);
+            }
+          }
+        } catch {
+          // 单条拉取失败或中止静默忽略
+        }
+      }
+    };
+
+    void scan();
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [enabled, sessions, openHeadImmediate]);
+
+  /** 手动注入/入队（供测试或外部事件触发） */
+  const enqueue = useCallback(
+    (item: EmployeeModalQueueItem, autoOpen = true) => {
+      if (handledIdsRef.current.has(item.id)) return false;
+      const nextQueue = enqueueModalItem(queueRef.current, item);
+      if (nextQueue === queueRef.current) return false;
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+      if (autoOpen && !activeRef.current && !isTransitioningRef.current) {
+        openHeadImmediate(nextQueue, '', false);
+      }
+      return true;
+    },
+    [openHeadImmediate]
+  );
+
+  /** 打开队首浮窗 */
+  const openHead = useCallback(() => {
+    if (isTransitioningRef.current || !queueRef.current.length) return;
+    if (activeRef.current) return;
+    openHeadImmediate(queueRef.current, '', false);
+  }, [openHeadImmediate]);
+
+  /** 优先检视某位员工的待拍板项 */
+  const openByEmployeeId = useCallback(
+    (employeeId: string) => {
+      if (isTransitioningRef.current) return;
+      const idx = queueRef.current.findIndex((item) => item.employeeId === employeeId);
+      if (idx === -1) return;
+      if (activeRef.current?.employeeId === employeeId) return;
+      const nextQueue = promoteEmployeeToHead(queueRef.current, employeeId);
+      if (activeRef.current) {
+        runTransitionToNext(() => ({ nextQueue, noticeText: '' }));
+      } else {
+        queueRef.current = nextQueue;
+        setQueue(nextQueue);
+        openHeadImmediate(nextQueue, '', false);
+      }
+    },
+    [openHeadImmediate, runTransitionToNext]
+  );
+
+  /**
+   * 标记当前条目已决策：
+   * 立即移出队列 + 停止倒计时 + 记录已处理，但**绝不自动关闭窗口**！
+   */
+  const markDecided = useCallback(
+    (summary: string) => {
+      const cur = activeRef.current;
+      if (!cur || decidedRef.current || isTransitioningRef.current) return;
+      stopTimer();
+      handledIdsRef.current.add(cur.id);
+      const nextQueue = removeModalItem(queueRef.current, cur.id);
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+      setDecided(true);
+      decidedRef.current = true;
+      setDecisionSummary(summary);
+      setDecidedAt(formatHmClock(Date.now()));
+      setNotice('');
+    },
+    [stopTimer]
+  );
+
+  /**
+   * 关闭当前浮窗：
+   * - 若已决策：已移出队列，此刻关闭后若队列仍有下一位（且非 Esc 直接收起）则平滑切换至下一位；
+   * - 若未决策：排回队尾，若队列有多位（且非 Esc 收起）则平滑切下一位；否则收起至顶部胶囊并轻提示。
+   */
+  const closeModal = useCallback(
+    (dismissToCapsule = false) => {
+      if (isTransitioningRef.current) return;
+      const cur = activeRef.current;
+      if (!cur) return;
+
+      if (decidedRef.current) {
+        if (!dismissToCapsule && queueRef.current.length > 0) {
+          runTransitionToNext(() => ({
+            nextQueue: queueRef.current,
+            noticeText: '',
+          }));
+        } else {
+          stopTimer();
+          setActiveItem(null);
+          activeRef.current = null;
+          setDecided(false);
+          decidedRef.current = false;
+          setDecisionSummary('');
+          setDecidedAt('');
+          setNotice('');
+          setTransitionPhase('idle');
+        }
+        return;
+      }
+
+      const empTitle = titlesRef.current.get(cur.employeeId) || cur.employeeId;
+      const nextQueue = requeueItemToTail(queueRef.current, cur.id);
+
+      if (!dismissToCapsule && queueRef.current.length > 1) {
+        runTransitionToNext(() => ({
+          nextQueue,
+          noticeText: `「${empTitle}」未决策关闭，已排回队尾，现展示队列下一位。`,
+        }));
+      } else {
+        stopTimer();
+        queueRef.current = nextQueue;
+        setQueue(nextQueue);
+        setActiveItem(null);
+        activeRef.current = null;
+        setDecided(false);
+        decidedRef.current = false;
+        setNotice('');
+        setTransitionPhase('idle');
+        showToast(`「${empTitle}」未决策关闭，已收起至顶部待拍板队列`);
+      }
+    },
+    [runTransitionToNext, showToast, stopTimer]
+  );
+
+  const getQueueIndexForEmployee = useCallback(
+    (employeeId: string) => queue.findIndex((item) => item.employeeId === employeeId),
+    [queue]
+  );
+
+  return {
+    queue,
+    activeItem,
+    decided,
+    decisionSummary,
+    decidedAt,
+    notice,
+    toast,
+    remainingMs,
+    durationSec,
+    transitionPhase,
+    enqueue,
+    openHead,
+    openByEmployeeId,
+    markDecided,
+    closeModal,
+    getQueueIndexForEmployee,
+  };
+}

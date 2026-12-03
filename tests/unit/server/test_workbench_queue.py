@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -829,6 +830,133 @@ class TestQueueAutoInjectionAndRoutes:
             if rec.levelno == logging.WARNING and "检查转录完成态失败" in rec.message
         ]
         assert len(warnings) == 1
+
+
+class TestWedgedOntologyErrorUnlock:
+    """Phase 2: 本体 error 收口后解锁队列与 CallbackInbox，且绝不重放卡死指令。"""
+
+    def test_clear_wedged_inject_state_and_settled_error_unlocks_queue_and_callback_inbox(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        import os
+        from types import SimpleNamespace
+
+        from frago.server.services import callback_inbox_dispatcher, tmux_sessions_service
+        from frago.session import service as session_service_mod
+        from frago.session.service import SessionOntologyService
+        from frago.session.store import SessionOntologyRecord, SessionOntologyStore
+
+        monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+        monkeypatch.setenv("FRAGO_SESSION_DIR", str(tmp_path / "sessions"))
+        workbench_queue.reset_runtime_state()
+
+        sid = "00a02979-7eb4-5c70-94ae-867c8281e3f6"
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+
+        # 队列有一条后续待注入消息 + 残留死锁注入锁
+        workbench_queue.enqueue(
+            sid,
+            text="queued next message",
+            prompt="queued next message",
+            auto_schedule=False,
+        )
+        st = workbench_queue._read_queue_state(qdir)
+        st.update(
+            {
+                "injecting_pid": os.getpid(),
+                "injecting_started_at_ms": 1_800_000_000_000,
+                "inflight_item_id": "item-stuck",
+                "inflight_job_id": "disp-stuck",
+            }
+        )
+        workbench_queue._write_queue_state(qdir, st)
+
+        # 清理注入锁后，不得把旧指令塞回队列
+        workbench_queue.clear_wedged_inject_state(sid)
+        after_st = workbench_queue._read_queue_state(qdir)
+        assert "injecting_pid" not in after_st
+        assert "inflight_item_id" not in after_st
+        assert [it["text"] for it in workbench_queue.list_queue(sid)] == ["queued next message"]
+
+        # 本体进入 error（updated_at=1000s），而旧转录末条为未闭合 tool.call（ts=900s < 1000s）
+        store = SessionOntologyStore(
+            tmp_path / "session-ontology-store.json",
+            legacy_ledger_path=tmp_path / "agent-launches.json",
+        )
+        svc = SessionOntologyService(store=store)
+        store.save(
+            SessionOntologyRecord(
+                session_id=sid,
+                agent_kernel="claude",
+                lifecycle_state="error",
+                summary="wedged",
+            )
+        )
+        saved_rec = store.get(sid)
+        assert saved_rec is not None and saved_rec.updated_at is not None
+        error_updated_at = int(saved_rec.updated_at)
+        monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+        monkeypatch.setattr(
+            "frago.server.services.ui_session_runner.get_runner",
+            lambda: SimpleNamespace(_pool=SimpleNamespace(peek=lambda _s: None)),
+        )
+        # 即使冻结旧 tmux 窗格仍显示 busy、且旧转录未闭合，is_session_busy 必须放行
+        monkeypatch.setattr(
+            tmux_sessions_service,
+            "find_for_session",
+            lambda _s: SimpleNamespace(busy=True),
+        )
+        old_unclosed_records = [
+            {
+                "id": "u1",
+                "session_id": sid,
+                "seq": 1,
+                "ts": (error_updated_at - 100) * 1000,
+                "kind": "tool.call",
+                "payload": {"name": "Bash"},
+            }
+        ]
+        monkeypatch.setattr(
+            "frago.session.record_reader.read_records",
+            lambda _s, **_k: old_unclosed_records,
+        )
+
+        assert workbench_queue.is_session_busy(sid) is False
+        q_state = workbench_queue.evaluate_queue_state(sid, records=old_unclosed_records)
+        assert q_state["session_stopped"] is True
+        assert str(q_state["stop_turn_id"]).startswith("error-settled:")
+        assert q_state["can_inject"] is True
+
+        # 队列有待处理人工消息时优先级为 human_queue_pending；人工队列出队后，CallbackInbox 不再被 not_stopped/session_busy 阻塞
+        assert (
+            callback_inbox_dispatcher.callback_inbox_blocked_reason(sid, records=old_unclosed_records)
+            == "human_queue_pending"
+        )
+        popped = workbench_queue.pop_earliest(sid)
+        assert popped is not None and popped["text"] == "queued next message"
+        assert (
+            callback_inbox_dispatcher.callback_inbox_blocked_reason(sid, records=old_unclosed_records)
+            is None
+        )
+
+        # 一旦随后写入了更新的转录记录（ts > updated_at + 1s），不再视作旧 error 已收口
+        newer_records = old_unclosed_records + [
+            {
+                "id": "u2",
+                "session_id": sid,
+                "seq": 2,
+                "ts": (error_updated_at + 5) * 1000,
+                "kind": "user.say",
+                "payload": {"text": "resumed manually"},
+            }
+        ]
+        assert workbench_queue._get_ontology_error_settled_ts(sid, records=newer_records) is None
+        assert callback_inbox_dispatcher.callback_inbox_blocked_reason(sid, records=newer_records) == "not_stopped"
+
+        workbench_queue.reset_runtime_state()
+
 
 
 

@@ -33,11 +33,8 @@ import type {
   SkillItem,
   EmployeeItem,
   GhCliStatus,
-  GhInstallPlan,
-  GhInstallStartResult,
-  GhInstallStatus,
-  GhDeviceLogin,
-  GhDeviceLoginStatus,
+  AutoInitState,
+  AutoInitStatus,
   PendingFile,
   AreaCount,
   LastCommit,
@@ -93,7 +90,11 @@ import type {
   ConnectionRole,
   RoleBinding,
   VendorCore,
+  BindHarnessOptions,
   HarnessBinding,
+  HarnessModelsResponse,
+  HarnessNativeModelOption,
+  AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
   CreateProfileRequest,
@@ -174,11 +175,8 @@ export type {
   SkillItem,
   EmployeeItem,
   GhCliStatus,
-  GhInstallPlan,
-  GhInstallStartResult,
-  GhInstallStatus,
-  GhDeviceLogin,
-  GhDeviceLoginStatus,
+  AutoInitState,
+  AutoInitStatus,
   PendingFile,
   AreaCount,
   LastCommit,
@@ -234,7 +232,11 @@ export type {
   ConnectionRole,
   RoleBinding,
   VendorCore,
+  BindHarnessOptions,
   HarnessBinding,
+  HarnessModelsResponse,
+  HarnessNativeModelOption,
+  AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
   CreateProfileRequest,
@@ -947,12 +949,9 @@ export async function composeSchedule(description: string): Promise<ScheduleComp
 // Settings API
 // ============================================================
 
-export async function checkGhCli(): Promise<GhCliStatus> {
-  return fetchApi<GhCliStatus>('/settings/gh-cli');
-}
-
-export async function ghAuthLogin(): Promise<ApiResponse> {
-  return fetchApi<ApiResponse>('/settings/gh-cli/login', { method: 'POST' });
+export async function checkGhCli(force: boolean = false): Promise<GhCliStatus> {
+  const query = force ? '?force=true' : '';
+  return fetchApi<GhCliStatus>(`/settings/gh-cli${query}`);
 }
 
 // ---- 数据仓库 ----
@@ -960,6 +959,17 @@ export async function ghAuthLogin(): Promise<ApiResponse> {
 export async function getDataRepoStatus(limit?: number): Promise<DataRepoStatus> {
   const query = limit === undefined ? '' : `?limit=${limit}`;
   return fetchApi<DataRepoStatus>(`/data-repo/status${query}`);
+}
+
+export async function getDataRepoAutoInit(): Promise<AutoInitStatus> {
+  return fetchApi<AutoInitStatus>('/data-repo/auto-init');
+}
+
+export async function triggerDataRepoAutoInit(force: boolean = false): Promise<AutoInitStatus> {
+  return fetchApi<AutoInitStatus>('/data-repo/auto-init', {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+  });
 }
 
 export async function getDataRepoPolicy(): Promise<DataRepoPolicy> {
@@ -987,30 +997,6 @@ export async function startDataRepoSync(
 
 export async function getDataRepoSyncStatus(): Promise<SyncRunStatus> {
   return fetchApi<SyncRunStatus>('/data-repo/sync/status');
-}
-
-export async function getGhInstallPlan(): Promise<GhInstallPlan> {
-  return fetchApi<GhInstallPlan>('/settings/gh-cli/install-plan');
-}
-
-export async function startGhInstall(): Promise<GhInstallStartResult> {
-  return fetchApi<GhInstallStartResult>('/settings/gh-cli/install', { method: 'POST' });
-}
-
-export async function getGhInstallStatus(): Promise<GhInstallStatus> {
-  return fetchApi<GhInstallStatus>('/settings/gh-cli/install/status');
-}
-
-export async function startGhDeviceLogin(): Promise<GhDeviceLogin> {
-  return fetchApi<GhDeviceLogin>('/settings/gh-cli/login/web', { method: 'POST' });
-}
-
-export async function getGhDeviceLoginStatus(): Promise<GhDeviceLoginStatus> {
-  return fetchApi<GhDeviceLoginStatus>('/settings/gh-cli/login/web/status');
-}
-
-export async function cancelGhDeviceLogin(): Promise<ApiResponse> {
-  return fetchApi<ApiResponse>('/settings/gh-cli/login/web/cancel', { method: 'POST' });
 }
 
 export async function getMainConfig(): Promise<MainConfig> {
@@ -1577,6 +1563,33 @@ export async function getConnections(): Promise<ConnectionsResponse> {
 }
 
 /**
+ * 两个默认内核槽位：主 Agent（日常会话）与 Worker（后台派活）。
+ *
+ * 与上面那张连接表**是两件正交的事**：连接表答「跑在某一家上时去连哪个模型」，
+ * 这里答「不点名时默认启动哪一家」。合成一个接口的话，读的人会以为改了一处两处都变。
+ */
+export async function getAgentDefaults(): Promise<AgentDefaultsResponse> {
+  return fetchApi<AgentDefaultsResponse>('/settings/agent-defaults');
+}
+
+/**
+ * 改一个默认槽位。
+ *
+ * `agentKernel` 传 `follow_main` 只对 worker 合法——主槽位就是被跟随的那一个，
+ * 它不能跟随自己。服务端会当场拒绝跑不起来的默认（没装 / 没配连接），
+ * 并把拒绝原因写在 detail 里原样可读。
+ */
+export async function setAgentDefault(
+  role: 'main' | 'worker',
+  agentKernel: string,
+): Promise<AgentDefaultsResponse> {
+  return fetchApi<AgentDefaultsResponse>('/settings/agent-defaults', {
+    method: 'PUT',
+    body: JSON.stringify({ role, agent_kernel: agentKernel }),
+  });
+}
+
+/**
  * Point one role at one connection.
  *
  * `targets` is main-only: binding main writes the connection into those agent
@@ -1598,11 +1611,27 @@ export async function bindHarness(
   agentType: string,
   role: 'main' | 'worker',
   profileId: string,
+  options?: BindHarnessOptions,
 ): Promise<ApiResponse> {
+  const payload: Record<string, unknown> = { role, profile_id: profileId };
+  if (options?.updateNativeModel) {
+    payload.update_native_model = true;
+    payload.native_model = options.nativeModel ?? null;
+  }
   return fetchApi<ApiResponse>(`/settings/connections/harnesses/${encodeURIComponent(agentType)}`, {
     method: 'PUT',
-    body: JSON.stringify({ role, profile_id: profileId }),
+    body: JSON.stringify(payload),
   });
+}
+
+export async function getHarnessModels(
+  agentType: string,
+  refresh: boolean = false,
+): Promise<HarnessModelsResponse> {
+  const suffix = refresh ? '?refresh=true' : '?refresh=false';
+  return fetchApi<HarnessModelsResponse>(
+    `/settings/connections/harnesses/${encodeURIComponent(agentType)}/models${suffix}`,
+  );
 }
 
 export async function saveCurrentAsProfile(name: string): Promise<ApiResponse> {

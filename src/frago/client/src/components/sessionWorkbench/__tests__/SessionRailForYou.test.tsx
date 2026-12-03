@@ -9,6 +9,7 @@
  * 挂不挂的判据由 `useForYou.test.ts` 把关，这里直接给定判定结果。
  */
 
+import { useState } from 'react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 
@@ -35,6 +36,16 @@ vi.mock('@/hooks/useSessionPins', () => ({
 }));
 
 vi.mock('@/api', () => ({ closeTmuxSessions: vi.fn(async () => ({ results: [], closed: 1, failed: 0 })) }));
+
+vi.mock('react-virtuoso', () => ({
+  Virtuoso: ({
+    data,
+    itemContent,
+  }: {
+    data: unknown[];
+    itemContent: (index: number, row: unknown) => React.ReactNode;
+  }) => <div>{(data ?? []).map((row, i) => <div key={i}>{itemContent(i, row)}</div>)}</div>,
+}));
 
 const NOOP = () => {};
 const NOW = Date.now();
@@ -84,42 +95,42 @@ beforeEach(() => {
 });
 
 describe('For you 在清单上', () => {
-  it('每张卡两行：标题与状态行，去掉内容预览行；For you 与其余同一结构', () => {
+  it('每张卡两行：单行标题与状态行，去掉内容预览行；菜单按钮放在标题行最右', () => {
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} forYou={fakeForYou({ b: info() })} />);
     const items = screen.getAllByTestId('session-item');
     for (const el of items) {
       expect(el.querySelector('[data-testid=session-title]')).toBeTruthy();
       expect(el.querySelector('[data-testid=session-preview]')).toBeNull();
-      expect(el.querySelector('[data-testid=session-status] [data-testid=session-menu-button]')).toBeTruthy();
+      expect(el.querySelector('.si-r1 [data-testid=session-menu-button]')).toBeTruthy();
       expect(el.className).toContain('px-3');
       expect(el.className).toContain('pt-2');
       expect(el.className).toContain('pb-[7px]');
-      expect(el.querySelector('[data-testid=session-status]')?.className).toContain('mt-[5px]');
+      expect(el.querySelector('[data-testid=session-status]')?.className).toContain('mt-[3px]');
     }
     const waiting = items.find((el) => el.getAttribute('data-for-you') === 'true')!;
     expect(waiting.querySelector('[data-testid=session-status]')?.textContent).toContain('For you');
     expect(waiting.textContent).not.toContain('Want me to log it?');
     const other = items.find((el) => !el.getAttribute('data-for-you'))!;
     expect(other.textContent).not.toContain('did a thing');
-    expect(screen.getAllByTestId('for-you-chip')).toHaveLength(1);
-    // 摘要、预览、来源、状态词都退场了
+    expect(screen.getAllByTestId('rail-status-foryou')).toHaveLength(1);
+    // 摘要、预览、来源胶囊都退场了
     expect(screen.queryByTestId('digest-done')).toBeNull();
     expect(items.some((el) => el.textContent?.includes('Claude Code'))).toBe(false);
   });
 
-  it('分区顺序：Pinned → Everything else，For you 不单独成区', () => {
+  it('平铺清单取消旧分区标题：置顶排最前，其余主干按创建时间原序不动（For you 不插队）', () => {
     pins.pinned = ['c'];
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} forYou={fakeForYou({ b: info() })} />);
     const titles = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
     expect(titles[0]).toContain('title c');
     expect(titles[1]).toContain('title a');
     expect(titles[2]).toContain('title b');
-    expect(screen.getByTestId('pinned-header').textContent).toContain('Always on top');
-    expect(screen.getByTestId('rest-header').textContent).toContain('Everything else');
+    expect(screen.queryByTestId('pinned-header')).toBeNull();
+    expect(screen.queryByTestId('rest-header')).toBeNull();
     expect(screen.queryByTestId('for-you-header')).toBeNull();
   });
 
-  it('置顶区里的 For you 只挂标记，不改置顶次序', () => {
+  it('置顶的 For you 只挂标记并按置顶列表排在最前，平铺卡保留图钉图标', () => {
     pins.pinned = ['c'];
     render(
       <TestRail
@@ -132,52 +143,67 @@ describe('For you 在清单上', () => {
     const items = screen.getAllByTestId('session-item');
     expect(items[0].textContent).toContain('title c');
     expect(items[0].getAttribute('data-for-you')).toBe('true');
+    expect(items[0].querySelector('[data-testid=session-pinned]')).toBeTruthy();
     expect(screen.queryByTestId('for-you-header')).toBeNull();
   });
 
-  it('状态信号点：For you 那场是待拍板，其余是已完成，颜色之外带文字', () => {
-    // 带员工的那一场用来顺带核回归红线：满幅员工色带仍在，与状态点并存互不遮挡。
+  it('员工头像与 8.5px 挖孔状态点并存，For you 渲染灰点行内态且无过期 .si-emp-bar 色带', () => {
     const withEmp = [session('a'), session('b', { employee_id: 'demo', employee_title: '演示专员' }), session('c')];
     render(<TestRail state={railState(withEmp)} selectedId={null} onSelect={NOOP} forYou={fakeForYou({ b: info() })} />);
     const items = screen.getAllByTestId('session-item');
     const waiting = items.find((el) => el.getAttribute('data-for-you') === 'true')!;
     const other = items.find((el) => !el.getAttribute('data-for-you'))!;
-    const wDot = waiting.querySelector('[data-testid=session-signal]')!;
-    const oDot = other.querySelector('[data-testid=session-signal]')!;
-    expect(wDot.getAttribute('data-signal')).toBe('pending');
-    expect(oDot.getAttribute('data-signal')).toBe('done');
-    // 颜色不是唯一通道：点自己带 aria-label / title 说明它是什么档
-    expect(wDot.getAttribute('aria-label')).toBeTruthy();
-    expect(wDot.getAttribute('title')).toBe(wDot.getAttribute('aria-label'));
-    expect(wDot.getAttribute('aria-label')).not.toBe(oDot.getAttribute('aria-label'));
-    // 满幅员工色带仍在（回归红线）：色带与状态点各说各的，都在，互不替代。
-    // 色带的高度由 `.si-emp-bar` 的 CSS 定（28px），jsdom 里不排版，所以这里核的是
-    // 那枚类名还在卡上、且与状态点同时存在。
-    const empBar = waiting.querySelector('.si-emp-bar')!;
-    expect(empBar).toBeTruthy();
-    expect(empBar.className).toContain('si-emp-bar');
-    expect(waiting.querySelector('[data-testid=session-signal]')).toBeTruthy();
+    expect(waiting.querySelector('.si-emp-bar')).toBeNull();
+    expect(waiting.querySelector('[data-testid=session-signal]')).toBeNull();
+    const empAv = waiting.querySelector('[data-testid=emp-dot-demo]')!;
+    expect(empAv.className).toContain('emp-av-rail');
+    expect(empAv.getAttribute('aria-label')).toBe('演示专员');
+    expect(waiting.querySelector('[data-testid=rail-status-foryou]')?.className).toContain('st-fy');
+    expect(other.querySelector('.emp-av-spacer')).toBeTruthy();
   });
 
-  it('For you 不改变清单次序：仍按传入的创建顺序', () => {
+  it('主干固定按上游创建时间顺序：Waiting decision / Error / For you 与更新活跃时间都不重排列表', () => {
+    const orderedRows = [
+      session('newer-plain', {
+        title: '较新建的普通会话',
+        created_at: NOW - 10 * 60_000,
+        last_reply_at: NOW - 10 * 60_000,
+        last_active_at: NOW - 10 * 60_000,
+        status: 'done',
+      }),
+      session('mid-error', {
+        title: '中间创建的异常会话',
+        created_at: NOW - 30 * 60_000,
+        last_reply_at: NOW - 1 * 60_000,
+        last_active_at: NOW - 1 * 60_000,
+        status: 'error',
+      }),
+      session('older-decision', {
+        title: '更早创建的待拍板会话',
+        created_at: NOW - 60 * 60_000,
+        last_reply_at: NOW - 5_000,
+        last_active_at: NOW - 5_000,
+        need_decision: true,
+        status: 'done',
+      }),
+    ];
     render(
       <TestRail
-        state={railState(rows)}
+        state={railState(orderedRows)}
         selectedId={null}
         onSelect={NOOP}
         forYou={fakeForYou({
-          a: info({ waitingSince: NOW - 60_000 }),
-          c: info({ waitingSince: NOW - 3_600_000 }),
+          'older-decision': info({ waitingSince: NOW - 5_000 }),
         })}
       />
     );
     const titles = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
-    expect(titles[0]).toContain('title a');
-    expect(titles[1]).toContain('title b');
-    expect(titles[2]).toContain('title c');
+    expect(titles[0]).toContain('较新建的普通会话');
+    expect(titles[1]).toContain('中间创建的异常会话');
+    expect(titles[2]).toContain('更早创建的待拍板会话');
   });
 
-  it('所有 For you 标签同一画法：品牌绿，没有橙色，没有悬停原因', () => {
+  it('所有 For you 标签同一灰点行内态（.st-fy + .fy-dot），没有绿字也没有橙色或悬停原因', () => {
     render(
       <TestRail
         state={railState(rows)}
@@ -190,22 +216,24 @@ describe('For you 在清单上', () => {
         })}
       />
     );
-    const chips = screen.getAllByTestId('for-you-chip');
+    const chips = screen.getAllByTestId('rail-status-foryou');
     expect(chips).toHaveLength(3);
     expect(new Set(chips.map((c) => c.className)).size).toBe(1);
     for (const c of chips) {
-      expect(c.className).toContain('text-accent-primary');
+      expect(c.className).toContain('st-fy');
+      expect(c.querySelector('.fy-dot')).toBeTruthy();
+      expect(c.className).not.toContain('text-accent-primary');
       expect(c.className).not.toContain('warning');
       expect(c.getAttribute('title')).toBeNull();
       expect(c.hasAttribute('data-emphasis')).toBe(false);
     }
   });
 
-  it('标题最多两行、悬停看全文；时长只写时长，悬停仍说停在几点', () => {
+  it('标题单行省略（truncate）、悬停看全文；时长只写时长，悬停仍说停在几点', () => {
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} forYou={fakeForYou({ a: info() })} />);
     const item = screen.getAllByTestId('session-item').find((el) => el.getAttribute('data-for-you'))!;
     const title = item.querySelector('[data-testid=session-title]')!;
-    expect(title.className).toContain('line-clamp-2');
+    expect(title.className).toContain('truncate');
     expect(title.className).toContain('font-semibold');
     expect(title.getAttribute('title')).toBe('title a');
     const age = item.querySelector('[data-testid=session-age]')!;
@@ -231,22 +259,70 @@ describe('For you 在清单上', () => {
     expect(b.getAttribute('data-for-you')).toBe('true');
   });
 
-  it('顶栏提供四档 P1 筛选项（All / Decision / Backlog / Running），常态 Direct/Completed 卡片保持静默不画多余徽标', () => {
+  it('顶栏提供三态互斥筛选（All / Waiting decision / For you），极简卡片不画多余徽标', () => {
     const extraRows = [
       ...rows,
       session('p1', { origin: 'pair' as WorkbenchSession['origin'], status: 'running' }),
     ];
     render(<TestRail state={railState(extraRows)} selectedId={null} onSelect={NOOP} />);
-    expect(screen.getByTestId('list-filter-all')).toBeTruthy();
-    expect(screen.getByTestId('list-filter-decision').className).toContain('warn-chip');
-    expect(screen.getByTestId('list-filter-backlog').className).toContain('warn-chip');
-    expect(screen.getByTestId('list-filter-running')).toBeTruthy();
-    // 只有 pair/running 那张卡显示 .si-badges、Pair 与 Running；常态 Direct+Completed 卡静默
-    expect(screen.getAllByTestId('session-badges')).toHaveLength(1);
-    expect(screen.getAllByTestId('session-origin')).toHaveLength(1);
-    expect(screen.getAllByTestId('session-origin')[0].textContent).toBe('Pair');
+    expect(screen.getByTestId('rail-filter-all')).toBeTruthy();
+    expect(screen.getByTestId('rail-filter-decision').querySelector('.wd-dot, .rtf-dot.dec')).toBeTruthy();
+    expect(screen.getByTestId('rail-filter-foryou').querySelector('.fy-dot, .rtf-dot.fy')).toBeTruthy();
+    expect(screen.queryByTestId('list-filter-all')).toBeNull();
+    expect(screen.queryByTestId('session-badges')).toBeNull();
+    expect(screen.queryByTestId('session-origin')).toBeNull();
     expect(screen.getAllByTestId('session-lifecycle')).toHaveLength(1);
-    expect(screen.getAllByTestId('session-lifecycle')[0].textContent).toBe('Running');
+    expect(screen.getByTestId('session-lifecycle').textContent).toBe('Running');
+  });
+
+  it('受控父级 filter (useState) 下，全部 → 待你处理 → 等待拍板 → 待你处理 → 全部 双向切换稳定不弹回 (P1-1)', () => {
+    const mixed = [
+      session('dec', { need_decision: true, status: 'idle' }),
+      session('fy', { need_decision: false, status: 'idle' }),
+      session('plain', { need_decision: false, status: 'done' }),
+    ];
+    function ControlledRail() {
+      const [filter, setFilter] = useState<WorkbenchSessionsState['filter']>('all');
+      const state: WorkbenchSessionsState = {
+        ...railState(mixed),
+        filter,
+        setFilter,
+      };
+      return (
+        <TestRail
+          state={state}
+          selectedId={null}
+          onSelect={NOOP}
+          forYou={fakeForYou({ fy: info() })}
+        />
+      );
+    }
+
+    render(<ControlledRail />);
+    const titles = () =>
+      screen
+        .getAllByTestId('session-item')
+        .map((el) => el.querySelector('[data-testid=session-title]')?.textContent);
+
+    expect(screen.getByTestId('rail-filter-all').getAttribute('aria-selected')).toBe('true');
+    expect(titles()).toHaveLength(3);
+
+    fireEvent.click(screen.getByTestId('rail-filter-foryou'));
+    expect(screen.getByTestId('rail-filter-foryou').getAttribute('aria-selected')).toBe('true');
+    expect(titles()).toEqual(['title fy']);
+
+    fireEvent.click(screen.getByTestId('rail-filter-decision'));
+    expect(screen.getByTestId('rail-filter-decision').getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('rail-filter-all').getAttribute('aria-selected')).toBe('false');
+    expect(titles()).toEqual(['title dec']);
+
+    fireEvent.click(screen.getByTestId('rail-filter-foryou'));
+    expect(screen.getByTestId('rail-filter-foryou').getAttribute('aria-selected')).toBe('true');
+    expect(titles()).toEqual(['title fy']);
+
+    fireEvent.click(screen.getByTestId('rail-filter-all'));
+    expect(screen.getByTestId('rail-filter-all').getAttribute('aria-selected')).toBe('true');
+    expect(titles()).toHaveLength(3);
   });
 
   it('时间后面不写 ago', () => {
@@ -265,25 +341,30 @@ describe('不瞬移：选中那张发出后原位不动，切走才归位', () =
   const titles = () => screen.getAllByTestId('session-item').map((el) => el.querySelector('[data-testid=session-title]')?.textContent);
 
   it('发出之后留在原位、状态行 Agent on it；For you 只撤标记', () => {
+    const holdRows = [
+      session('a', { status: 'error' as WorkbenchSession['status'] }),
+      session('b'),
+      session('c', { last_active_at: NOW - 120_000, last_reply_at: NOW - 120_000 }),
+    ];
     const before = fakeForYou({ b: info() });
     const { rerender } = render(
-      <TestRail state={railState(rows)} selectedId="b" onSelect={NOOP} forYou={before} />
+      <TestRail state={railState(holdRows)} selectedId="b" onSelect={NOOP} forYou={before} />
     );
     expect(titles()).toEqual(['title a', 'title b', 'title c']);
 
     // 发出那一刻：这一场离开 For you（suppress 之后判定里没有它了），页面交出 holdId
     const after = fakeForYou({});
     rerender(
-      <TestRail state={railState(rows)} selectedId="b" onSelect={NOOP} forYou={after} holdId="b" busyId="b" />
+      <TestRail state={railState(holdRows)} selectedId="b" onSelect={NOOP} forYou={after} holdId="b" busyId="b" />
     );
     expect(titles()).toEqual(['title a', 'title b', 'title c']);
     expect(screen.queryByTestId('for-you-header')).toBeNull();
     const b = screen.getAllByTestId('session-item').find((el) => el.textContent?.includes('title b'))!;
     expect(b.querySelector('[data-testid=agent-on-it-chip]')).toBeTruthy();
-    expect(b.querySelector('[data-testid=for-you-chip]')).toBeNull();
+    expect(b.querySelector('[data-testid=rail-status-foryou]')).toBeNull();
 
-    // 切到别的会话：放开，位置不变
-    rerender(<TestRail state={railState(rows)} selectedId="a" onSelect={NOOP} forYou={after} holdId={null} />);
+    // 切到别的会话：离开 For you 与松开 holdId 后仍保持固定创建时间顺序，不按最近活跃重排乱跳
+    rerender(<TestRail state={railState(holdRows)} selectedId="a" onSelect={NOOP} forYou={after} holdId={null} />);
     expect(titles()).toEqual(['title a', 'title b', 'title c']);
     expect(screen.queryByTestId('for-you-header')).toBeNull();
   });
@@ -324,7 +405,7 @@ describe('原位保留的纯函数', () => {
   });
 });
 
-describe('可关的终端', () => {
+describe('可关的终端入口已随 #2 顶栏收束退场', () => {
   const exited = {
     name: 'frago-agent-x',
     session_id: 'x',
@@ -335,12 +416,7 @@ describe('可关的终端', () => {
     closing_text: '',
   };
 
-  it('一个都没有时这一行不出现', () => {
-    render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    expect(screen.queryByTestId('closable-terminals')).toBeNull();
-  });
-
-  it('有就报几个，点开默认全勾，按钮是中性的', () => {
+  it('左栏不再渲染 closable-terminals 独立汇总条', () => {
     render(
       <TestRail
         state={railState(rows)}
@@ -349,13 +425,7 @@ describe('可关的终端', () => {
         forYou={fakeForYou({}, { closable: [exited] })}
       />
     );
-    const line = screen.getByTestId('closable-terminals');
-    expect(line.textContent).toContain('1 idle terminal can be closed');
-    fireEvent.click(line.querySelector('button')!);
-    expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(true);
-    const close = screen.getByTestId('close-terminals');
-    expect(close.textContent).toContain('Close 1 terminal');
-    expect(close.className).not.toContain('bg-accent-primary');
+    expect(screen.queryByTestId('closable-terminals')).toBeNull();
   });
 });
 

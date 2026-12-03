@@ -452,9 +452,6 @@ export default function RecipeList() {
             <SectionHead
               title={t('recipes.app.pinned', { defaultValue: isZh ? '已钉应用' : 'Pinned Apps' })}
               count={pinnedEntries.length}
-              tip={t('recipes.app.pinnedTip', {
-                defaultValue: isZh ? '已固定在左侧边栏的交互式配方应用' : 'Interactive recipe apps pinned in the sidebar',
-              })}
             />
             {pinnedEntries.length === 0 ? (
               <div className="rl-pinned-empty">

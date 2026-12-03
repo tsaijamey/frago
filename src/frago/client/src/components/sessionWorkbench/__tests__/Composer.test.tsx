@@ -582,10 +582,24 @@ describe('待发的气泡：与记录流里的「你说」同一种画法', () =
     expect(bubble.getAttribute('data-state')).toBe('sent');
     expect(bubble.className).toContain('border-dashed');
     expect(bubble.textContent).toContain('发送中');
-    expect(bubble.textContent).toContain('已离开这个页面，还没进会话');
+    expect(bubble.textContent).toContain('正在送达会话，请稍候…');
     expect(bubble.textContent).toContain('把 recipes 目录清一遍');
     expect(bubble.textContent?.split('发送中').length).toBe(2);
     expect(screen.queryByTestId('send-progress')).toBeNull();
+  });
+
+  it('后台排队回执（非 midTurn）：显示「已在后台排队，当前轮结束后自动发送」', () => {
+    render(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        onSent={NOOP}
+        outbound={[{ ...WAITING, state: 'queued' }]}
+        trails={[trail({ midTurn: false, steps: { on_its_way: 1, queued: 2 } })]}
+      />
+    );
+    const bubble = screen.getByTestId('composer-outbound');
+    expect(bubble.textContent).toContain('已在后台排队，当前轮结束后自动发送');
   });
 
   it('已入队：实线中性框加时钟，不用绿', () => {
@@ -886,11 +900,11 @@ describe('文档批注打包填入输入框', () => {
   });
 });
 
-describe('Next Task 列表与独立投递按钮', () => {
-  it('会话正在执行（running）时，Send 依然走直接发送（进会话原生队列），Next Task 按钮单独负责停后自动注入', async () => {
+describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Task 列表', () => {
+  it('忙碌态（running）默认主按钮为「排队下一任务 / Next Task」且暴露「打断并发送」，空闲态切回「发送」且隐藏打断按钮', async () => {
     const onSent = vi.fn();
     const onEnqueue = vi.fn(async () => ({}));
-    render(
+    const { rerender } = render(
       <Composer
         sessionId={SID}
         family="claude-code"
@@ -900,77 +914,137 @@ describe('Next Task 列表与独立投递按钮', () => {
       />
     );
 
-    const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-    // 1. 点 Next Task：进入会话 Next Task 队列，不触发直接 send
-    fireEvent.change(input, { target: { value: '等这轮停了再跑这句' } });
-    expect(screen.getByTestId('composer-send').textContent).toContain('发送');
-    expect(screen.getByTestId('composer-enqueue').textContent).toContain('Next Task');
-    fireEvent.click(screen.getByTestId('composer-enqueue'));
+    // 忙碌态检查
+    expect(screen.getByTestId('composer-state-chip').getAttribute('data-state')).toBe('busy');
+    expect(screen.getByTestId('composer-state-chip').textContent).toContain('运行中 · 排队优先');
+    expect(screen.getByTestId('composer-send').textContent).toContain('排队下一任务');
+    expect(screen.getByTestId('composer-interrupt-btn').textContent).toContain('打断并发送');
+    expect(screen.getByTestId('composer-kbd-hint').textContent).toContain('排队下一任务');
+    expect(screen.queryByTestId('composer-enqueue')).toBeNull();
+    expect(screen.queryByTestId('composer-enqueue-badge')).toBeNull();
 
+    const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+    expect(input.placeholder).toContain('排队下一条');
+
+    // 忙碌态点主按钮（或单按 Enter）走排队，不直发也不打断
+    fireEvent.change(input, { target: { value: '等这轮结束后再跑这句' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
     await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(1));
-    expect(onEnqueue).toHaveBeenCalledWith('等这轮停了再跑这句', [], [], []);
+    expect(onEnqueue).toHaveBeenCalledWith('等这轮结束后再跑这句', [], [], []);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(onSent).not.toHaveBeenCalled();
     expect(input.value).toBe('');
 
-    // 2. 点发送（Send）：即使 running 为 true 也照常直接发进当前会话，绝不被 Next Task 替代
-    fireEvent.change(input, { target: { value: '现在直接插话进去' } });
-    fireEvent.click(screen.getByTestId('composer-send'));
+    // 切换到空闲态
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running={false}
+        onSent={onSent}
+        onEnqueue={onEnqueue}
+      />
+    );
+    expect(screen.getByTestId('composer-state-chip').getAttribute('data-state')).toBe('idle');
+    expect(screen.getByTestId('composer-state-chip').textContent).toContain('空闲 · 自然直发');
+    expect(screen.getByTestId('composer-send').textContent).toContain('发送');
+    expect(screen.getByTestId('composer-send').textContent).not.toContain('Next Task');
+    expect(screen.queryByTestId('composer-interrupt-btn')).toBeNull();
+    expect(screen.getByTestId('composer-kbd-hint').textContent).toContain('直接发送');
+
+    // 空闲态单按 Enter 直接发送；Shift+Enter 不提交
+    fireEvent.change(input, { target: { value: '直接开始本轮' } });
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(sentBody(fetchMock).text).toBe('现在直接插话进去');
+    expect(sentBody(fetchMock).text).toBe('直接开始本轮');
   });
 
-  it('输入区有待发送消息（直接发送请求尚未返回）时，Next Task 按钮不被阻塞，仍可继续追加消息', async () => {
-    let resolveSend: (value: Response) => void = () => {};
-    fetchMock.mockImplementationOnce(
-      () =>
-        new Promise<Response>((resolve) => {
-          resolveSend = resolve;
-        })
-    );
-    const onEnqueue = vi.fn(async () => ({}));
-    render(
+  it('行内防误触确认条区分队列 0 条与 N 条两套文案，支持 Esc 关闭及确认执行打断', async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/interrupt-send')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sid: SID,
+            status: 'ok',
+            mode: 'interrupt_and_restart',
+            interrupted: true,
+            abort_epoch: 1,
+            preserved_queue_count: 2,
+            queue_suspended: false,
+            block_reason: null,
+          }),
+        } as unknown as Response;
+      }
+      return okResponse();
+    });
+    const onInterruptSent = vi.fn();
+    const { rerender } = render(
       <Composer
         sessionId={SID}
         family="claude-code"
         running
         onSent={NOOP}
-        onEnqueue={onEnqueue}
-        outbound={[{ id: 'out-pending', text: '正在发往 Agent 的消息', attachments: 0, at: 1, state: 'sent' }]}
+        onInterruptSent={onInterruptSent}
+        queueItems={[]}
       />
     );
 
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-    // 先点 Send 触发一条尚在路上的待发送消息（sending === true）
-    fireEvent.change(input, { target: { value: '正在发往 Agent 的消息' } });
-    fireEvent.click(screen.getByTestId('composer-send'));
-    expect((screen.getByTestId('composer-send') as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(input, { target: { value: '立即改做另一件事' } });
 
-    // 此时输入区有待发送消息，继续在输入框打字并点击 Next Task 追加到 frago 队列
-    fireEvent.change(input, { target: { value: '追加到 Next Task 队列的新消息' } });
-    const enqueueBtn = screen.getByTestId('composer-enqueue') as HTMLButtonElement;
-    expect(enqueueBtn.disabled).toBe(false);
-    fireEvent.click(enqueueBtn);
+    // 1. 队列为 0 时展开确认条，检验 0 条文案 + Esc 收起
+    fireEvent.click(screen.getByTestId('composer-interrupt-btn'));
+    const dialog0 = screen.getByTestId('composer-interrupt-confirm');
+    expect(dialog0.getAttribute('role')).toBe('alertdialog');
+    expect(dialog0.textContent).toContain('确认打断当前执行并立即发送？');
+    expect(dialog0.textContent).toContain('将中止正在运行的工具调用并重启本会话以注入此消息');
 
-    await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(1));
-    expect(onEnqueue).toHaveBeenCalledWith('追加到 Next Task 队列的新消息', [], [], []);
-    expect(input.value).toBe('');
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByTestId('composer-interrupt-confirm')).toBeNull();
 
-    // 收尾释放挂起的发送请求
-    resolveSend(okResponse());
-  });
-
-  it('展示 Next Task 列表、最早标记、交互卡阻断状态并支持删除与移动', () => {
-    const onRemove = vi.fn();
-    const onMove = vi.fn();
-    render(
+    // 2. 队列为 2 条时展开确认条，检验 N 条文案并点击确认执行打断
+    rerender(
       <Composer
         sessionId={SID}
         family="claude-code"
-        running={false}
+        running
+        onSent={NOOP}
+        onInterruptSent={onInterruptSent}
+        queueItems={[
+          { id: 'q-1', text: '排队任务一', skills: [], attachments: 0, created_at: 10 },
+          { id: 'q-2', text: '排队任务二', skills: [], attachments: 0, created_at: 20 },
+        ]}
+      />
+    );
+    fireEvent.click(screen.getByTestId('composer-interrupt-btn'));
+    const dialogN = screen.getByTestId('composer-interrupt-confirm');
+    expect(dialogN.textContent).toContain('队列中仍有 2 条待执行任务');
+    expect(dialogN.textContent).toContain('已排队的 2 条「排队下一任务」会完整保留');
+
+    fireEvent.click(screen.getByTestId('composer-interrupt-exec'));
+    await waitFor(() => expect(onInterruptSent).toHaveBeenCalledTimes(1));
+    expect(fetchMock.mock.calls[0][0]).toContain(`/api/workbench/sessions/${SID}/interrupt-send`);
+    expect(input.value).toBe('');
+    expect(screen.queryByTestId('composer-interrupt-confirm')).toBeNull();
+  });
+
+  it('忙碌态展示 Next Task 列表（无「最早」冗余徽标）、空闲态隐藏队列包装，且友好展示阻塞提示', () => {
+    const onRemove = vi.fn();
+    const onMove = vi.fn();
+    const { rerender } = render(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running
         onSent={NOOP}
         queueBlockedByCard
+        queueBlockReason="pending_decision_card"
         queueItems={[
           { id: 'q-1', text: '第一条待注入', skills: ['git-push'], attachments: 1, created_at: 10 },
           { id: 'q-2', text: '第二条待注入', skills: [], attachments: 0, created_at: 20 },
@@ -984,6 +1058,10 @@ describe('Next Task 列表与独立投递按钮', () => {
     expect(queueBox.getAttribute('data-blocked-by-card')).toBe('yes');
     expect(screen.getByTestId('session-queue-count').textContent).toContain('2');
     expect(screen.getByTestId('session-queue-status').textContent).toContain('最后一轮');
+    expect(screen.queryByTestId('session-queue-earliest-badge')).toBeNull();
+    expect(screen.getByTestId('composer-server-block-reason').textContent).toContain(
+      '当前存在待确认卡片'
+    );
 
     const items = screen.getAllByTestId('session-queue-item');
     expect(items).toHaveLength(2);
@@ -998,9 +1076,24 @@ describe('Next Task 列表与独立投递按钮', () => {
     const deleteButtons = screen.getAllByTestId('session-queue-delete');
     fireEvent.click(deleteButtons[0]);
     expect(onRemove).toHaveBeenCalledWith('q-1');
+
+    // 空闲态若仍有排队项（如待拍板卡暂停了自动注入），队列条保持可见以便查看或撤销
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running={false}
+        onSent={NOOP}
+        queueItems={[
+          { id: 'q-1', text: '第一条待注入', skills: ['git-push'], attachments: 1, created_at: 10 },
+        ]}
+      />
+    );
+    expect(screen.getByTestId('session-message-queue')).toBeTruthy();
+    expect(screen.getByTestId('session-queue-count').textContent).toContain('1');
   });
 
-  it('胶囊静默态有排队项时在 Next Task 图标角标展示队列条数，挂载附件自动展开且移除后回缩', async () => {
+  it('胶囊静默态有排队项时挂载附件仍自动展开且移除后回缩，同时不展示冗余角标', async () => {
     const { container } = render(
       <Composer
         sessionId={SID}
@@ -1014,7 +1107,7 @@ describe('Next Task 列表与独立投递按钮', () => {
       />
     );
     expect(screen.getByTestId('composer-shell').getAttribute('data-expanded')).toBe('no');
-    expect(screen.getByTestId('composer-enqueue-badge').textContent).toBe('1');
+    expect(screen.queryByTestId('composer-enqueue-badge')).toBeNull();
 
     const fileInput = container.querySelector('[data-testid="composer-file"]') as HTMLInputElement;
     const f = new File([new Uint8Array([1, 2, 3])], 'note.txt', { type: 'text/plain' });

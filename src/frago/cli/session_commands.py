@@ -1464,3 +1464,190 @@ def callback_claim_cmd(
         return
 
     async_dispatch.finalize_claimed_callbacks(target_sid, claimed, success=True)
+
+
+def _resolve_send_session_id(raw_sid: str) -> str:
+    """Resolve ``self`` or a unique session prefix to the canonical session id."""
+    needle = (raw_sid or "").strip()
+    if not needle:
+        return ""
+    if needle.lower() == "self":
+        from frago.session.self_id import resolve_self
+
+        resolved_self = resolve_self()
+        if resolved_self and resolved_self.session_id:
+            return resolved_self.session_id
+        return ""
+
+    if len(needle) < 36 and not needle.startswith(("ses_", "core_")):
+        try:
+            from frago.session import record_reader
+
+            cards = record_reader.list_sessions()
+            exact = [c for c in cards if c.session_id == needle]
+            if exact:
+                return exact[0].session_id
+            prefixed = [c for c in cards if c.session_id.startswith(needle)]
+            if len(prefixed) == 1:
+                return prefixed[0].session_id
+            if len(prefixed) > 1:
+                from .agent_friendly import BusinessError
+
+                raise BusinessError(
+                    f"编号前缀 {needle} 匹配到多场会话，请提供更长的会话编号。",
+                    "frago session list  # 查看完整会话编号",
+                )
+        except Exception as exc:
+            from .agent_friendly import BusinessError
+
+            if isinstance(exc, BusinessError):
+                raise
+    return needle
+
+
+def _sanitize_cli_error(msg: str) -> str:
+    """Strip internal engineering jargon from user-facing CLI error messages."""
+    from frago.server.services.session_send import sanitize_user_facing_error
+
+    return sanitize_user_facing_error(msg)
+
+
+@session_group.command("send", cls=AgentFriendlyCommand)
+@click.argument("session_id")
+@click.argument("message", required=False, default=None)
+@click.option(
+    "--interrupt",
+    is_flag=True,
+    help="安全中断当前正在运行的任务，并在保留既有排队任务的前提下立即发送新指令",
+)
+@click.option(
+    "--json",
+    "json_output",
+    is_flag=True,
+    help="以 JSON 格式输出结果",
+)
+def send_cmd(
+    session_id: str,
+    message: str | None,
+    interrupt: bool,
+    json_output: bool,
+):
+    """向指定会话发送指令；目标忙碌时默认入列下一任务，加 --interrupt 可安全打断并续接。
+
+    \b
+    Examples:
+      frago session send 48c10a46 "继续检查剩余测试用例"
+      frago session send 48c10a46 "改用方案 B 处理" --interrupt
+      frago session send 48c10a46 "汇总状态" --json
+    """
+    import os
+
+    from frago.agent_driver.tmux_session import TmuxSendError
+    from frago.ontology import ActionContractError
+    from frago.server.services import coreagent_runner, session_send, workbench_queue
+    from frago.session.record_reader import UnknownSessionFamily
+    from frago.session.service import get_default_session_service
+
+    from .agent_friendly import BusinessError
+
+    target_sid = _resolve_send_session_id(session_id)
+    if not target_sid:
+        raise BusinessError(
+            "找不到指定的会话编号。",
+            "frago session list  # 查看可用会话编号",
+        )
+
+    msg_text = message
+    if msg_text is None and sys.stdin is not None and not sys.stdin.isatty():
+        msg_text = sys.stdin.read()
+    clean_msg = (msg_text or "").strip()
+    if not clean_msg:
+        raise BusinessError(
+            "要发送的指令内容不能为空。",
+            f'frago session send {target_sid} "请继续下一步"',
+        )
+
+    onto_svc = get_default_session_service()
+    hooks = session_send.build_session_send_runtime_hooks(
+        cwd_hint=os.getcwd(),
+        wait=True,
+    )
+
+    try:
+        if interrupt:
+            res = onto_svc.interrupt_and_restart_send(
+                session_id=target_sid,
+                message=clean_msg,
+                source="cli",
+                origin="terminal",
+                runtime_ops=hooks,
+            )
+        else:
+            res = onto_svc.enqueue_or_dispatch_next_task(
+                session_id=target_sid,
+                message=clean_msg,
+                source="cli",
+                origin="terminal",
+                runtime_ops=hooks,
+            )
+    except (
+        UnknownSessionFamily,
+        session_send.SessionGone,
+        session_send.SessionNotResumable,
+        session_send.HarnessReclaimForbiddenError,
+        coreagent_runner.CoreAgentBusy,
+        coreagent_runner.CoreAgentUnavailable,
+        workbench_queue.QueueError,
+        ActionContractError,
+        TmuxSendError,
+    ) as exc:
+        raise BusinessError(
+            _sanitize_cli_error(str(exc)),
+            f'frago session send {target_sid} "<新指令>"',
+        ) from exc
+
+    resolved_sid = str(res.get("session_id") or target_sid)
+    sid_short = resolved_sid[:8]
+    mode = str(res.get("mode") or ("queued" if res.get("status") == "queued" else "dispatched"))
+    interrupted = bool(res.get("interrupted", False))
+    queue_position = res.get("queue_position")
+    preserved_count = int(res.get("preserved_queue_count", 0) or 0)
+
+    if json_output:
+        payload = {
+            "session_id": resolved_sid,
+            "status": res.get("status", "ok"),
+            "mode": mode,
+            "interrupted": interrupted,
+            "queue_position": queue_position,
+            "preserved_queue_count": preserved_count,
+            "queue_suspended": bool(res.get("queue_suspended", False)),
+        }
+        click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if mode == "queued":
+        pos = queue_position or len(res.get("items") or []) or 1
+        click.echo(
+            f"会话 {sid_short} 当前正在执行，已将新指令排入下一任务队列（第 {pos} 位），"
+            "将在当前任务完成后自动继续发送，不会打断当前执行。"
+        )
+        return
+
+    if interrupted:
+        if preserved_count > 0:
+            click.echo(
+                f"已安全中断会话 {sid_short} 的当前执行并发送新指令；"
+                f"原有 {preserved_count} 条排队任务已完整保留，将在本轮完成后继续按序执行。"
+            )
+        else:
+            click.echo(
+                f"已安全中断会话 {sid_short} 的当前执行，并在原会话中继续发送新指令。"
+            )
+        return
+
+    if interrupt:
+        click.echo(f"会话 {sid_short} 当前空闲，已直接发送指令（无需打断重启）。")
+    else:
+        click.echo(f"已发送指令到会话 {sid_short}。")
+

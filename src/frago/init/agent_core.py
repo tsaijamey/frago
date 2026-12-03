@@ -27,6 +27,11 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
 
 def built_in_core() -> str:
     """自带内核的 agent 名（与 `AgentType` 对齐，NEVER 另拼字符串）。"""
@@ -94,6 +99,10 @@ def resolve_agent_core(preference: str) -> tuple[str, str | None]:
 
     偏好里那个装了就用它（说明为 None，无事发生）。没装退回自带内核，并给一句说明——
     "你以为在用 A、实际在用 B"这件事必须当场看得见，静默换掉和静默失败一样坏。
+
+    **这是「探一探偏好那家装没装」的旧helper，不是「该起哪一家」的策略。**
+    策略在 :func:`role_kernel_decision`：它按调用角色区分显式指定与默认，
+    并在默认不可用时**拦下而不是换掉**。新调用方走那一条。
     """
     if core_installed(preference):
         return preference, None
@@ -103,3 +112,113 @@ def resolve_agent_core(preference: str) -> tuple[str, str | None]:
         # 偏好就是自带内核而它也没装：照原样交给内核后端，让它报那句具体的"跑一次 frago init"。
         return fallback, None
     return fallback, f"偏好内核 {preference!r} 本机没装，这一轮改用自带内核 {fallback!r}。"
+
+
+def coreagent_connection_missing() -> bool:
+    """自带内核现在有模型连接可调吗；一个都没配时为 True。
+
+    读不动连接配置时**当作配过了**：拦下来的代价是一台配好的机器用不了，放行的代价
+    只是启动那一刻失败。这条取舍与 :func:`kernel_availability_map` 全篇一致。
+    """
+    try:
+        from frago.init import profile_manager
+
+        return profile_manager.role_view(profile_manager.COREAGENT_ROLE) is None
+    except Exception:  # noqa: BLE001 — 读不动只说明判不出，不说明没配
+        return False
+
+
+def kernel_availability_map() -> dict[str, str]:
+    """本机每一家活跃内核现在什么状态，供默认槽位的判据与界面置灰共用。
+
+    取值见 ``frago.ontology.runtime`` 的 ``KERNEL_READY`` / ``KERNEL_NOT_INSTALLED``
+    / ``KERNEL_NO_CONNECTION``。**装没装一律经 :func:`core_installed`**（全系统唯一
+    判据）；「有没有连接」只对自带内核有意义——另外几家的凭据是它们自己的账号，
+    不由 frago 的 profile 管。
+    """
+    from frago.init.models import known_agent_cores
+    from frago.ontology.runtime import KERNEL_NO_CONNECTION, KERNEL_NOT_INSTALLED, KERNEL_READY
+
+    builtin = built_in_core()
+    availability: dict[str, str] = {}
+    for kernel in sorted(known_agent_cores()):
+        if not core_installed(kernel):
+            availability[kernel] = KERNEL_NOT_INSTALLED
+        elif kernel == builtin and coreagent_connection_missing():
+            availability[kernel] = KERNEL_NO_CONNECTION
+        else:
+            availability[kernel] = KERNEL_READY
+    return availability
+
+
+class AgentKernelUnavailable(RuntimeError):
+    """默认内核在本机跑不起来，且按产品口径**不许静默换一家**。
+
+    `reason` 是本体层给的代号（``agent.defaultNotInstalled`` / ``agent.defaultNoConnection``），
+    `kernel` 是那个不可用的内核——**不是替代品**。调用方按自己的形态处置：
+    交互式入口弹警示条并给修复出口，非交互式（CLI / 后台 Worker）报错中断。
+    """
+
+    def __init__(self, kernel: str, reason: str, *, role: str) -> None:
+        self.kernel = kernel
+        self.reason = reason
+        self.role = role
+        super().__init__(
+            f"默认 {'Worker' if role == 'worker' else '主 Agent'} 内核 {kernel!r} "
+            f"当前不可用（{reason}）"
+        )
+
+
+def role_kernel_decision(
+    role: str,
+    *,
+    explicit_kernel: str | None = None,
+    employee_kernel: str | None = None,
+    employee_kernel_mode: str | None = None,
+    worker_agent_kernel: str | None = None,
+    main_agent_kernel: str | None = None,
+    availability: Mapping[str, str] | None = None,
+):
+    """本机此刻该给这个角色起哪一家内核 —— 六个入口共用的那一句话。
+
+    读配置（主槽位 / Worker 槽位）与本机可用性，交给本体层的纯函数判定，
+    返回 :class:`frago.ontology.projectors.RoleKernelDecision`。
+    **本模块只负责把事实取齐**，次序与拦不拦由本体那一份说了算——
+    六个入口各写一遍次序，正是这次要消灭的东西。
+
+    ``worker_agent_kernel`` / ``main_agent_kernel`` 是给**槽位本身要由调用方补充**
+    的场合用的（今天只有一处：`frago agent` 的 worker 绑定连接自带内核名，
+    那是 Worker 槽位的历史来源）。传了就用传进来的那份，没传就读配置。
+    """
+    from frago.init.config_manager import get_main_agent_kernel, get_worker_agent_kernel
+    from frago.ontology.projectors import project_role_kernel_decision
+
+    return project_role_kernel_decision(
+        role=role,
+        explicit_kernel=explicit_kernel,
+        main_agent_kernel=(
+            main_agent_kernel if main_agent_kernel is not None else get_main_agent_kernel()
+        ),
+        worker_agent_kernel=(
+            worker_agent_kernel
+            if worker_agent_kernel is not None
+            else get_worker_agent_kernel()
+        ),
+        employee_kernel=employee_kernel,
+        employee_kernel_mode=employee_kernel_mode,
+        availability=availability if availability is not None else kernel_availability_map(),
+        builtin_kernel=built_in_core(),
+    )
+
+
+def enforce_role_kernel(decision) -> str:
+    """判定被拦下时抛 :class:`AgentKernelUnavailable`，否则返回选中的内核。
+
+    给**非交互式**入口用（CLI 派活、后台 Worker、定时任务）：这些地方没有人当场
+    看见警示条，静默换一家等于让用户以为自己在用 X 跑批、实际跑在完全不同的工具链上。
+    """
+    if decision.blocked:
+        raise AgentKernelUnavailable(
+            decision.resolved_kernel, decision.block_reason or "", role=decision.role
+        )
+    return decision.resolved_kernel

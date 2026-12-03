@@ -1466,6 +1466,109 @@ class TestDecisionTaskInvariantReconciliation:
         assert slots["tasks"][0]["status"] == "waiting"
         assert slots["decision"] == "采用哪套交互方案？"
 
+    def test_load_slots_and_public_state_lazy_converge_stale_waiting_when_decision_empty_or_later_done(
+        self, tmp_path
+    ):
+        slots_dir = tmp_path / "slots"
+        slots = so.empty_slots(SID, "agy")
+        slots.update(
+            decision="",
+            decision_at=1234,
+            tasks=[
+                {
+                    "id": "T1",
+                    "proposed_at": 1000,
+                    "updated_at": 1000,
+                    "title": "旧待决事项",
+                    "status": "waiting",
+                    "actor": "主会话",
+                    "conclusion": "等待确认",
+                }
+            ],
+        )
+        so.save_slots(slots_dir, slots)
+        raw_before = (slots_dir / so.SLOTS_FILENAME).read_text(encoding="utf-8")
+
+        loaded = so.load_slots(slots_dir, SID, "agy")
+        assert loaded["tasks"][0]["status"] == "done"
+        assert loaded["decision"] == ""
+        assert loaded["decision_at"] is None
+        # 读取只做无损惰性收敛，不改写磁盘文件
+        assert (slots_dir / so.SLOTS_FILENAME).read_text(encoding="utf-8") == raw_before
+
+        # 后续任务推进到 done 时，位于其前的 stale waiting 与 doing 一并收敛为 done，并清空 decision
+        stale_slots = so.empty_slots(SID, "agy")
+        stale_slots.update(
+            decision="旧的过期问题",
+            decision_at=1500,
+            tasks=[
+                {"id": "T1", "proposed_at": 1000, "updated_at": 1000, "title": "旧等待", "status": "waiting", "actor": "主会话", "conclusion": ""},
+                {"id": "T2", "proposed_at": 1500, "updated_at": 1500, "title": "旧进行中", "status": "doing", "actor": "主会话", "conclusion": ""},
+                {"id": "T3", "proposed_at": 2000, "updated_at": 2000, "title": "后续已办结", "status": "done", "actor": "主会话", "conclusion": "已交付"},
+            ],
+        )
+        view = so.public_state(stale_slots, bound=True)
+        assert [t["status"] for t in view["tasks"]] == ["done", "done", "done"]
+        assert view["decision"] == ""
+        assert view["decision_at"] is None
+
+    def test_apply_answer_clears_echoed_decision_and_waiting_on_human_reply_without_card(self):
+        slots = so.empty_slots(SID, "agy")
+        slots["anchor"] = {"seq": 0, "text": "重构状态"}
+        slots["decision"] = "是否保留旧开关？"
+        slots["decision_at"] = 1000
+        slots["tasks"] = [
+            {
+                "id": "T1",
+                "proposed_at": 1000,
+                "updated_at": 1000,
+                "title": "确认旧开关",
+                "status": "waiting",
+                "actor": "主会话",
+                "conclusion": "等拍板",
+            }
+        ]
+        # 新一轮人已发言（candidates 非空），主会话末尾无交互卡，即便模型机械抄回旧 decision 也必须收敛
+        ans = so.parse_answer(
+            reply(
+                output="已按要求移除旧开关并完成构建",
+                decision="是否保留旧开关？",
+            )
+        )
+        so.apply_answer(
+            slots,
+            ans,
+            {5: "直接删掉继续做完"},
+            stamp_ms=3000,
+            has_trailing_card=False,
+        )
+        assert slots["decision"] == ""
+        assert slots["decision_at"] is None
+        assert all(t["status"] == "done" for t in slots["tasks"])
+
+    def test_synthesize_tasks_ignores_stale_run_decision_when_global_decision_empty(self):
+        slots = so.empty_slots(SID, "claude-code")
+        slots.pop("tasks", None)
+        slots.update(
+            decision="",
+            tail={"kind": "output", "text": "全部检查通过"},
+            runs=[
+                {
+                    "id": "run-1",
+                    "at": 2000,
+                    "phase_goal": "核查历史任务",
+                    "tail": {"kind": "output", "text": "全部检查通过"},
+                    "decision": "历史轮次残余问题",
+                    "summary": "已完成核查",
+                }
+            ],
+        )
+        state = so.public_state(slots, bound=True)
+        assert len(state["tasks"]) == 1
+        assert state["tasks"][0]["status"] == "done"
+        assert state["decision"] == ""
+
+
 
 
 

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+from fastapi import Response
 
 from frago.file_guard import (
     FileGuardError,
@@ -1031,7 +1032,9 @@ class TestResumedErrorSessionTurnsRunning:
         monkeypatch.setattr(wb_route, "_observer_slots_state", lambda *_a: (False, False))
         monkeypatch.setattr(wb_route, "_keep_watching_only", lambda _sids: None)
 
-        rows = asyncio.run(wb_route.list_workbench_sessions())
+        rows = asyncio.run(
+            wb_route.list_workbench_sessions(Response(), window_hours=None, include_ids=None)
+        )
         by_id = {r["session_id"]: r for r in rows}
         assert by_id[busy_after_err_sid]["status"] == "running"
         assert by_id[busy_after_err_sid]["lifecycle_state"] == "running"
@@ -1174,7 +1177,9 @@ class TestResumedErrorSessionTurnsRunning:
         monkeypatch.setattr(wb_route, "_observer_slots_state", lambda *_a: (False, False))
         monkeypatch.setattr(wb_route, "_keep_watching_only", lambda _sids: None)
 
-        rows = asyncio.run(wb_route.list_workbench_sessions())
+        rows = asyncio.run(
+            wb_route.list_workbench_sessions(Response(), window_hours=None, include_ids=None)
+        )
         by_id = {r["session_id"]: r for r in rows}
 
         assert by_id[tmux_sid]["status"] == "running"
@@ -1574,7 +1579,9 @@ class TestResumedErrorSessionTurnsRunning:
         monkeypatch.setattr(wb_route, "_observer_slots_state", lambda *_a: (False, False))
         monkeypatch.setattr(wb_route, "_keep_watching_only", lambda _sids: None)
 
-        rows = {r["session_id"]: r for r in asyncio.run(wb_route.list_workbench_sessions())}
+        rows = {r["session_id"]: r for r in asyncio.run(
+            wb_route.list_workbench_sessions(Response(), window_hours=None, include_ids=None)
+        )}
         assert rows[sid_a]["status"] == "done"
         assert rows[sid_a]["lifecycle_state"] == "completed"
         assert rows[sid_a]["digest_stuck"] is None

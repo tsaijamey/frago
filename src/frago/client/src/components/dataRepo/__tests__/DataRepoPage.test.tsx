@@ -24,20 +24,18 @@ const getDataRepoStatus = vi.fn();
 const getDataRepoSyncStatus = vi.fn();
 const getDataRepoPolicy = vi.fn();
 const getDataRepoSyncPrompt = vi.fn();
+const getDataRepoAutoInit = vi.fn();
+const triggerDataRepoAutoInit = vi.fn();
 
 vi.mock('@/api', () => ({
-  checkGhCli: () => checkGhCli(),
+  checkGhCli: (...args: unknown[]) => checkGhCli(...args),
   getDataRepoStatus: () => getDataRepoStatus(),
   getDataRepoSyncStatus: () => getDataRepoSyncStatus(),
   getDataRepoPolicy: () => getDataRepoPolicy(),
   getDataRepoSyncPrompt: () => getDataRepoSyncPrompt(),
+  getDataRepoAutoInit: () => getDataRepoAutoInit(),
+  triggerDataRepoAutoInit: (...args: unknown[]) => triggerDataRepoAutoInit(...args),
   startDataRepoSync: vi.fn(),
-  getGhInstallPlan: vi.fn(),
-  getGhInstallStatus: vi.fn(),
-  startGhInstall: vi.fn(),
-  startGhDeviceLogin: vi.fn(),
-  getGhDeviceLoginStatus: vi.fn(),
-  cancelGhDeviceLogin: vi.fn(),
   getApiMode: () => 'http',
 }));
 
@@ -391,5 +389,71 @@ describe('DataRepoPage 的文件分组', () => {
     for (const label of within(groupOf('data/')).getAllByText(/^dataRepo\.status\./)) {
       expect(label.className).not.toMatch(/amber|green/);
     }
+  });
+});
+
+describe('DataRepoPage 的自动初始化与无 origin 保护', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    checkGhCli.mockResolvedValue(READY);
+    getDataRepoSyncStatus.mockResolvedValue({ running: false });
+  });
+
+  it('已初始化本地 git 但 has_origin === false 时禁用主同步按钮并提示', async () => {
+    getDataRepoStatus.mockResolvedValue({
+      ...STATUS,
+      has_origin: false,
+      remote_url: null,
+    });
+
+    render(<DataRepoPage />);
+
+    await waitFor(() => expect(screen.getByText('dataRepo.noOriginTitle')).toBeTruthy());
+    const syncBtn = screen.getByText('dataRepo.syncButton').closest('button');
+    expect(syncBtn?.disabled).toBe(true);
+  });
+
+  it('展示 auto_init.conflict (public_repo) 与 needs_scope 修复命令', async () => {
+    getDataRepoStatus.mockResolvedValue({
+      ...STATUS,
+      configured: false,
+      has_origin: false,
+      remote_url: null,
+      auto_init: {
+        state: 'conflict',
+        message: 'public repo',
+        conflict_reason: 'public_repo',
+        remote_url: 'https://github.com/someone/frago-data',
+      },
+    });
+
+    render(<DataRepoPage />);
+
+    await waitFor(() =>
+      expect(screen.getByText('dataRepo.autoInit.conflictPublicTitle')).toBeTruthy()
+    );
+    expect(screen.getByText('https://github.com/someone/frago-data')).toBeTruthy();
+
+    getDataRepoStatus.mockResolvedValue({
+      ...STATUS,
+      configured: false,
+      has_origin: false,
+      remote_url: null,
+      auto_init: {
+        state: 'needs_scope',
+        message: 'missing scope',
+        recommended_command: 'gh auth refresh -s repo',
+      },
+    });
+    triggerDataRepoAutoInit.mockResolvedValue({ state: 'ready', message: 'ready' });
+
+    fireEvent.click(screen.getByLabelText('dataRepo.refresh'));
+    await waitFor(() =>
+      expect(screen.getByText('dataRepo.autoInit.needsScopeTitle')).toBeTruthy()
+    );
+    expect(screen.getByText('gh auth refresh -s repo')).toBeTruthy();
+
+    fireEvent.click(screen.getByText('dataRepo.autoInit.retry'));
+    await waitFor(() => expect(triggerDataRepoAutoInit).toHaveBeenCalledWith(true));
   });
 });

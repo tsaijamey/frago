@@ -179,16 +179,13 @@ def _kernel_binary() -> tuple[bool, str | None]:
 def _kernel_connection_missing() -> bool:
     """CoreAgent 现在有连接可调吗；一个都没有时为 True。
 
-    读不动连接配置时**当作配过了**：与探测装没装那一处同一条判断——拦下来的代价是一台
-    配好的机器用不了，放行的代价只是启动那一刻失败。
+    判据只有一份，在 :func:`frago.init.agent_core.coreagent_connection_missing`：
+    默认槽位的写入闸、设置页的失效提示、这份清单、CLI 的报错都要看同一件事，
+    各写一遍的话同一台机器在四个地方会给出四种说法。
     """
-    try:
-        from frago.init import profile_manager
+    from frago.init.agent_core import coreagent_connection_missing
 
-        return profile_manager.role_view(profile_manager.COREAGENT_ROLE) is None
-    except Exception:  # noqa: BLE001 — 读不动只说明判不出，不说明没配
-        logger.warning("读 CoreAgent 的连接配置时出错，当作配过了", exc_info=True)
-        return False
+    return coreagent_connection_missing()
 
 
 def _coreagent_agent() -> WorkbenchAgent:
@@ -287,25 +284,86 @@ def list_agents() -> list[WorkbenchAgent]:
 
 
 def default_agent(agents: list[WorkbenchAgent] | None = None) -> str | None:
-    """默认挑哪一家：全局配好的那个内核优先，它挑不了就退到清单里第一个能挑的。
+    """默认挑哪一家（**保证这一家能挑**）：设置里的默认主 Agent 能挑就用它，
+    挑不了就退到清单里第一个能挑的。
 
     读不到配置不算错——那只说明这台机器还没设过内核，退到清单第一个能挑的即可。
     一家能挑的都没有时返回 None，界面据此说"本机一家都没装"，NEVER 摆一个点了必错
     的默认值。
+
+    **这条回答的是「必须给出一个跑得起来的答案」**，给渠道零配置兜底那类调用方用。
+    界面上「默认选中谁」不要用它：那里必须分得清「配的就是这一家」与「配的那家没了、
+    临时退到别家」——前者界面保持清爽，后者要亮警示条并给修复出口。那两件事见
+    :func:`main_default_decision`。
     """
     agents = list_agents() if agents is None else agents
     selectable = [a for a in agents if a.selectable]
     if not selectable:
         return None
     try:
-        from frago.init.config_manager import get_agent_core
+        from frago.init.config_manager import get_main_agent_kernel
 
-        configured = get_agent_core()
+        configured = get_main_agent_kernel()
     except Exception:  # noqa: BLE001 — 没配过 / 读不动都只是没有偏好
         configured = None
     if configured and any(a.agent_type == configured for a in selectable):
         return configured
     return selectable[0].agent_type
+
+
+@dataclass(frozen=True)
+class RoleKernelDefault:
+    """一个默认槽位此刻的实况，供界面渲染选中项与失效警示。"""
+
+    role: str
+    #: 这一档实际会落到哪一家（跟随已解析）。
+    agent_kernel: str
+    #: 这一档是不是「跟随默认主 Agent」（只有 worker 会是 True）。
+    #:
+    #: 判据是**槽位本身有没有单设**，不是「本次恰好落到了主槽位那个值」：
+    #: 主槽位没设过时也会落到自带内核，那一次走的不是「跟随」这条路，
+    #: 把两者混成一句话，界面就会把「没设过」说成「在跟随」。
+    follows_main: bool
+    #: 判定依据：explicit / employee_pinned / worker_default / main_default / builtin_fallback。
+    resolution_source: str
+    #: ready / not_installed / no_connection / unknown。
+    availability: str
+    #: 命中历史失效默认。True 时界面回显该失效值并亮警示条，而不是把它藏起来。
+    blocked: bool
+    #: 失效原因代号，见 :data:`REASON_*` 与本体层的 ``REASON_DEFAULT_*``。
+    block_reason: str | None
+
+
+def _role_default(role: str) -> RoleKernelDefault:
+    from frago.init.agent_core import role_kernel_decision
+    from frago.init.config_manager import get_worker_agent_kernel
+
+    decision = role_kernel_decision(role)
+    follows_main = False
+    if role == "worker":
+        try:
+            follows_main = get_worker_agent_kernel() is None
+        except Exception:  # noqa: BLE001 — 读不动只说明判不出，按「没单设」解
+            follows_main = True
+    return RoleKernelDefault(
+        role=decision.role,
+        agent_kernel=decision.resolved_kernel,
+        follows_main=follows_main,
+        resolution_source=decision.resolution_source,
+        availability=decision.availability,
+        blocked=decision.blocked,
+        block_reason=decision.block_reason,
+    )
+
+
+def main_default_decision() -> RoleKernelDefault:
+    """默认主 Agent 这一档此刻的实况（可能是失效的——失效也要如实报出来）。"""
+    return _role_default("main")
+
+
+def worker_default_decision() -> RoleKernelDefault:
+    """默认 Worker 这一档此刻的实况。"""
+    return _role_default("worker")
 
 
 def require_selectable(agent_type: str) -> WorkbenchAgent:

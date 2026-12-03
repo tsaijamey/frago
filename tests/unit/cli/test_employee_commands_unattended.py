@@ -100,6 +100,54 @@ def test_employee_turn_propagates_schedule_unattended_env_across_kernel_and_laun
     assert rec2.origin == "schedule"
 
 
+def test_employee_claude_schedule_origin_registered_before_timeout_kill(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """定时任务同步调用 claude 员工遇 429 超时强杀时，本体账本仍须保留 schedule 出身。"""
+    store = SessionOntologyStore(
+        tmp_path / "session-ontology-store.json",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    svc = SessionOntologyService(store)
+    monkeypatch.setattr(session_store_mod, "_DEFAULT_SESSION_STORE", store)
+    monkeypatch.setattr(session_service_mod, "_DEFAULT_SESSION_SERVICE", svc)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: svc)
+
+    monkeypatch.setenv("FRAGO_SESSION_ORIGIN", "schedule")
+    monkeypatch.setenv("FRAGO_UNATTENDED", "1")
+
+    from frago.agent_driver import driver as driver_mod
+    import frago.agent_driver as agent_driver_mod
+
+    monkeypatch.setattr(driver_mod, "runs_on_kernel", lambda _k: False)
+    seen_sids: list[str] = []
+
+    class TimeoutLauncher:
+        def run(self, prompt, **kwargs):  # noqa: ARG002
+            seen_sids.append(kwargs["session_id"])
+            raise TimeoutError("killed after 180s on 429")
+
+    monkeypatch.setattr(agent_driver_mod, "SessionLauncher", TimeoutLauncher)
+
+    with pytest.raises(TimeoutError):
+        employee_commands._run_agent_turn_for_employee(
+            "claude",
+            "盘中扫描",
+            cwd=str(tmp_path),
+            timeout_s=180,
+            employee_id="stock",
+        )
+
+    assert len(seen_sids) == 1
+    canonical = driver_mod.resolve_canonical_session_id(
+        "claude", seen_sids[0], native_session_id=False
+    )
+    rec = store.get(canonical)
+    assert rec is not None
+    assert rec.origin == "schedule"
+    assert rec.is_worker is False
+
+
 def test_worker_sync_turn_retains_schedule_unattended_env(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

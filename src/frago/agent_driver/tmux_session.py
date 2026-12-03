@@ -416,7 +416,7 @@ class TmuxAgentSession:
         # 锁只包住「打字 + 回车」那一小段，NEVER 包住整轮等待——否则第二句话要等
         # 第一轮跑完（几十分钟）才排得进去，而 TUI 自己本来就会把新到的话排队。
         self._submit_lock = threading.Lock()
-        self.status: Literal["starting", "ready", "busy", "idle", "dead"] = "starting"
+        self.status: Literal["starting", "ready", "busy", "idle", "timed_out", "dead"] = "starting"
         # 最后一次成功抓到的可见 pane。抓屏偶发失败时顶上（本拍当作没有新内容），
         # 会话确认消失时作为末屏证据随异常/错误结果上报。None = 一次都没抓到过。
         self._last_pane: str | None = None
@@ -674,8 +674,28 @@ class TmuxAgentSession:
             merged_env["FRAGO_EMPLOYEE_ID"] = _emp_id
             if self.env.get("FRAGO_AGENT_ROLE") != "worker":
                 merged_env["FRAGO_AGENT_ROLE"] = "employee"
+                if not merged_env.get("FRAGO_EMPLOYEE_ROLE_TYPE"):
+                    _rt = (
+                        self.env.get("FRAGO_EMPLOYEE_ROLE_TYPE")
+                        or (
+                            os.environ.get("FRAGO_EMPLOYEE_ROLE_TYPE", "")
+                            if os.environ.get("FRAGO_EMPLOYEE_ID", "").strip() == _emp_id
+                            else ""
+                        )
+                    ).strip()
+                    if not _rt:
+                        with contextlib.suppress(Exception):
+                            from frago.employee.service import resolve_employee_role_type
+
+                            _rt = resolve_employee_role_type(_emp_id) or ""
+                    if _rt:
+                        merged_env["FRAGO_EMPLOYEE_ROLE_TYPE"] = _rt
+            else:
+                merged_env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
         elif self.env.get("FRAGO_AGENT_ROLE"):
             merged_env["FRAGO_AGENT_ROLE"] = self.env["FRAGO_AGENT_ROLE"]
+            if self.env.get("FRAGO_AGENT_ROLE") == "worker":
+                merged_env.pop("FRAGO_EMPLOYEE_ROLE_TYPE", None)
         # 代理设置随会话走，不靠 tmux server 的继承环境。tmux server 是独立守护进程，
         # 它的环境在**第一次被谁拉起**时就定死；之后新建的 pane 继承的是那一份，而不是
         # 本进程当下的环境。于是在必须走代理才能出网的机器上，服务带着代理重启也没用
@@ -1112,7 +1132,22 @@ class TmuxAgentSession:
         ended_wall = datetime.now()
         if duration_ms > 0 and ended_wall <= started_wall:
             ended_wall = started_wall + timedelta(milliseconds=duration_ms)
-        self.status = "idle"
+        if outcome is None:
+            # 本轮超时（既未完成也未触发 needs_input）：绝不盲置 "idle"（否则热池与
+            # 空闲回收会误以为上一轮已安全停妥，放任后续新消息直接堆进卡死/仍在跑的输入框）。
+            # 优先以驱动的终端忙探针二次核实：仍在生成则保持 "busy"，否则标记 "timed_out"
+            # 交由后续协调器/适配器完成态交叉校验处置。
+            busy_probe = self.driver.is_busy
+            pane_for_status = raw_delta
+            if not pane_for_status:
+                with contextlib.suppress(Exception):
+                    pane_for_status = self._capture_resilient()
+            if busy_probe is not None and pane_for_status and busy_probe(pane_for_status):
+                self.status = "busy"
+            else:
+                self.status = "timed_out"
+        else:
+            self.status = "idle"
         self.last_active_at = datetime.now(UTC)
         status: Literal["ok", "timeout", "needs_input", "error"] = outcome or "timeout"
         # 探针可以把一轮"结束了但结束得不正常"降级（如答完却零产出，通常是鉴权失败

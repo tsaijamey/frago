@@ -119,6 +119,7 @@ CACHE_DIR = Path.home() / ".frago" / "workbench"
 
 # 起 worker 那一刻写的账。
 LAUNCH_LEDGER = CACHE_DIR / "agent-launches.json"
+_DEFAULT_LAUNCH_LEDGER = LAUNCH_LEDGER
 
 # 从旧会话记录里捞回来的父子关系。
 PARENT_SCAN_CACHE = CACHE_DIR / "agent-parent-scan.json"
@@ -295,6 +296,13 @@ def record_relation(
     """
     global _memo
     if kind not in RELATION_KINDS:
+        return False
+    if parent_session_id and child_session_id == parent_session_id:
+        logger.warning(
+            "Refusing self-referential relation (%s): child==parent==%s",
+            kind,
+            child_session_id,
+        )
         return False
     # 派活一律算 worker，**与认不认得出父亲无关**。服务端的常驻会话、定时任务派出去的活
     # 本来就没有上级会话可指，但它们绝不是人自己开的那一场。这里若按「有父亲才算 worker」，
@@ -482,8 +490,17 @@ def record_attributed_dispatch(
     if clean_handle and clean_handle != child_session_id:
         pre = find_relation(clean_handle)
         if pre is not None and pre.get("kind") == "dispatch":
-            has_prerecorded_dispatch = True
             pre_parent = pre.get("parent")
+            if pre_parent and str(pre_parent) == child_session_id:
+                # 认领出的会话编号恰好就是启动把手的派发调用方自身：属于误认领，
+                # 绝不能继续把调用方（通常是人类主会话）写成无父 worker。
+                logger.warning(
+                    "Refusing attributed dispatch: claimed child %s equals prerecorded parent of handle %s",
+                    child_session_id,
+                    clean_handle,
+                )
+                return False
+            has_prerecorded_dispatch = True
             if pre_parent and pre_parent not in (child_session_id, clean_handle):
                 parent = str(pre_parent)
             if not prompt_head and pre.get("prompt_head"):
@@ -497,8 +514,15 @@ def record_attributed_dispatch(
             if _bound_session_id_for_handle(env_parent) == child_session_id:
                 env_pre = find_relation(env_parent)
                 if env_pre is not None and env_pre.get("kind") == "dispatch":
-                    has_prerecorded_dispatch = True
                     env_pre_parent = env_pre.get("parent")
+                    if env_pre_parent and str(env_pre_parent) == child_session_id:
+                        logger.warning(
+                            "Refusing attributed dispatch: claimed child %s equals prerecorded parent of env handle %s",
+                            child_session_id,
+                            env_parent,
+                        )
+                        return False
+                    has_prerecorded_dispatch = True
                     if env_pre_parent and env_pre_parent not in (child_session_id, env_parent):
                         parent = str(env_pre_parent)
                     if not prompt_head and env_pre.get("prompt_head"):
@@ -565,14 +589,53 @@ class SessionRelation:
     closed: bool = False
 
 
-def _ledger_pairs() -> tuple[dict[str, str], set[str], dict[str, SessionRelation]]:
-    """账本里的 (子会话 → 父会话)、"确定是 worker"的那批编号、以及每场子会话的关系。
+def _entry_parent_ts(entry: dict[str, Any]) -> float:
+    """提取一条关系账记录中父归属字段的有效写入时刻（Unix 秒）。"""
+    for key in ("parent_updated_at", "at"):
+        raw = entry.get(key)
+        if isinstance(raw, int | float) and raw > 0:
+            return float(raw)
+    return 0.0
+
+
+def _creates_parent_cycle(
+    parents: dict[str, str],
+    child: str,
+    candidate_parent: str,
+) -> bool:
+    """检查将 ``child`` 挂到 ``candidate_parent`` 下是否会构成父子环。"""
+    if not child or not candidate_parent:
+        return False
+    if candidate_parent == child:
+        return True
+    cur: str | None = candidate_parent
+    visited: set[str] = {child}
+    for _ in range(64):
+        if not cur:
+            return False
+        if cur in visited:
+            return True
+        visited.add(cur)
+        cur = parents.get(cur)
+    return True
+
+
+def _ledger_pairs() -> tuple[
+    dict[str, str],
+    set[str],
+    dict[str, SessionRelation],
+    dict[str, float],
+    dict[str, str],
+]:
+    """账本里的 (子会话 → 父会话)、"确定是 worker"的那批编号、每场子会话的关系、
+    父归属更新时刻，以及启动把手绑定映射。
 
     同一场子会话记过好几条时，以后记的为准。
     """
     parents: dict[str, str] = {}
     workers: set[str] = set()
     relations: dict[str, SessionRelation] = {}
+    parent_ts: dict[str, float] = {}
     handle_bindings = _load_handle_bindings()
     for item in _ledger_entries():
         entry = _parse_entry(item)
@@ -598,11 +661,21 @@ def _ledger_pairs() -> tuple[dict[str, str], set[str], dict[str, SessionRelation
             parent = parents.get(parent)
         # 自己不能是自己的父亲：真出现了就是记账时把编号取错了，认下来会让那一行
         # 在清单里既是主干又是它自己的子项。
-        if parent and parent != child:
+        if parent and parent != child and not _creates_parent_cycle(parents, child, parent):
+            ts = _entry_parent_ts(entry)
             parents[child] = parent
-            if bound_child and parent != bound_child:
-                parents.setdefault(bound_child, parent)
-    return parents, workers, relations
+            if ts > 0:
+                parent_ts[child] = max(parent_ts.get(child, 0.0), ts)
+            if (
+                bound_child
+                and parent != bound_child
+                and bound_child not in parents
+                and not _creates_parent_cycle(parents, bound_child, parent)
+            ):
+                parents[bound_child] = parent
+                if ts > 0:
+                    parent_ts.setdefault(bound_child, ts)
+    return parents, workers, relations, parent_ts, handle_bindings
 
 
 def find_relation(child_session_id: str) -> dict[str, Any] | None:
@@ -997,16 +1070,118 @@ def _store_schedule_ids() -> frozenset[str]:
     return frozenset()
 
 
-def _index_stamp() -> tuple[tuple[float, int] | None, tuple[int, int, int] | None]:
-    """合并关系账本与会话本体存储的文件指纹，任一改动均立即刷新内存缓存。"""
+def _async_dispatch_root() -> Path | None:
+    """异步派发权威账本目录（``<FRAGO_HOME>/sessions/async_dispatches``）。
+
+    纯只读（不自动建目录）；单测把 ``LAUNCH_LEDGER`` 重定向到临时目录但未隔离
+    ``FRAGO_HOME`` 时返回 None，避免测试进程回读宿主机真实派发账本造成结果漂移。
+    """
+    with contextlib.suppress(Exception):
+        from frago.session import async_dispatch
+
+        dispatch_dir = async_dispatch.frago_home() / "sessions" / "async_dispatches"
+        default_dispatch_dir = Path.home() / ".frago" / "sessions" / "async_dispatches"
+        if (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            and Path(LAUNCH_LEDGER) != _DEFAULT_LAUNCH_LEDGER
+            and dispatch_dir == default_dispatch_dir
+        ):
+            return None
+        return dispatch_dir if dispatch_dir.is_dir() else None
+    return None
+
+
+def _async_dispatch_stamp(dispatch_dir: Path | None) -> tuple[int, int] | None:
+    """异步派发目录的改动指纹（mtime_ns + 条目数）。
+
+    ``async_dispatch`` 写作业文件一律走 ``atomic_write_text``（临时文件 + ``os.replace``），
+    每次新增或更新派发记录都会刷新父目录的 ``st_mtime_ns``。
+    """
+    if dispatch_dir is None:
+        return None
+    try:
+        st = dispatch_dir.stat()
+        count = sum(1 for _ in dispatch_dir.glob("*.json"))
+    except OSError:
+        return None
+    return (st.st_mtime_ns, count)
+
+
+_dispatch_memo: tuple[Path, tuple[int, int] | None, dict[str, tuple[str, int]]] | None = None
+
+
+def _dispatch_pairs(
+    dispatch_dir: Path | None,
+    dispatch_stamp: tuple[int, int] | None,
+) -> dict[str, tuple[str, int]]:
+    """读取并按目录指纹缓存异步派发权威账本里的 ``target_session_id -> (caller_session_id, created_ts)``。"""
+    global _dispatch_memo
+    if dispatch_dir is None or dispatch_stamp is None:
+        return {}
+    if (
+        _dispatch_memo is not None
+        and _dispatch_memo[0] == dispatch_dir
+        and _dispatch_memo[1] == dispatch_stamp
+    ):
+        return _dispatch_memo[2]
+    with contextlib.suppress(Exception):
+        from frago.session import async_dispatch
+
+        pairs = async_dispatch.latest_dispatch_parents_by_target(dispatch_dir)
+        _dispatch_memo = (dispatch_dir, dispatch_stamp, pairs)
+        return pairs
+    return {}
+
+
+def _bindings_stamp() -> tuple[tuple[int, int] | None, ...]:
+    """三家认领型内核启动把手绑定表的文件指纹，认领落盘即刻使进程内出身缓存失效。"""
+    stamps: list[tuple[int, int] | None] = []
+    with contextlib.suppress(Exception):
+        from frago.session import agy_store, codex_store, opencode_store
+
+        for path_fn in (
+            getattr(agy_store, "_bindings_path", None),
+            getattr(codex_store, "_bindings_path", None),
+            getattr(opencode_store, "_bindings_path", None),
+        ):
+            sig: tuple[int, int] | None = None
+            if callable(path_fn):
+                with contextlib.suppress(OSError):
+                    st = Path(path_fn()).stat()
+                    sig = (st.st_mtime_ns, st.st_size)
+            stamps.append(sig)
+    return tuple(stamps)
+
+
+def _index_stamp(
+    dispatch_dir: Path | None = None,
+    dispatch_stamp: tuple[int, int] | None = None,
+) -> tuple[
+    tuple[float, int] | None,
+    tuple[int, int, int] | None,
+    tuple[int, int] | None,
+    tuple[tuple[int, int] | None, ...],
+]:
+    """合并关系账本、会话本体存储、异步派发账本与认领绑定表的文件指纹，任一改动均立即刷新内存缓存。"""
     store_sig = None
     with contextlib.suppress(Exception):
         store = get_default_session_store()
         store_sig = store._file_sig(store.store_path)
-    return (_ledger_stamp(), store_sig)
+    if dispatch_stamp is None and dispatch_dir is not None:
+        dispatch_stamp = _async_dispatch_stamp(dispatch_dir)
+    return (_ledger_stamp(), store_sig, dispatch_stamp, _bindings_stamp())
 
 
-_memo: tuple[float, OriginIndex, tuple[tuple[float, int] | None, tuple[int, int, int] | None]] | None = None
+_memo: tuple[
+    float,
+    OriginIndex,
+    tuple[
+        tuple[float, int] | None,
+        tuple[int, int, int] | None,
+        tuple[int, int] | None,
+        tuple[tuple[int, int] | None, ...],
+    ],
+] | None = None
 
 
 def load_origin_index(
@@ -1017,12 +1192,14 @@ def load_origin_index(
 ) -> OriginIndex:
     """取出身索引。同一进程内 :data:`MEMO_TTL_S` 秒内复用上一份。
 
-    复用的前提是账本没被人动过：本体存储回写、命令行另起一个进程记账，都会改到同一份文件。
-    只看「离上次读够不够近」的话，那些刚写进去的关系要等到缓存过期才出现在清单上。
+    复用的前提是账本没被人动过：本体存储回写、命令行另起一个进程记账、异步派发新建或续接，
+    都会改到对应文件。只看「离上次读够不够近」的话，那些刚写进去的关系要等到缓存过期才看得见。
     """
     global _memo
     clock = _now() if now is None else now
-    stamp = _index_stamp()
+    dispatch_dir = _async_dispatch_root()
+    dispatch_stamp = _async_dispatch_stamp(dispatch_dir)
+    stamp = _index_stamp(dispatch_dir, dispatch_stamp)
     if (
         use_memo
         and _memo is not None
@@ -1031,7 +1208,7 @@ def load_origin_index(
     ):
         return _memo[1]
 
-    parents, workers, relations = _ledger_pairs()
+    parents, workers, relations, parent_ts, handle_bindings = _ledger_pairs()
     schedules = _store_schedule_ids()
     # 账本记的是当场看见的事实，扫描是事后从记录里捞的；两边都说了话时以账本为准。
     scanned = _scanned_pairs(projects_root or CLAUDE_PROJECTS_DIR, now=clock)
@@ -1040,9 +1217,44 @@ def load_origin_index(
     # 扫描认出的关系一律算派活（判据只认派活留下的痕迹）。
     merged_relations = {child: SessionRelation(kind="dispatch") for child in scanned}
     merged_relations.update(relations)
+    merged_workers = set(workers)
+
+    # 权威异步派发账本回溯与对账：
+    # 1. 补全关系账本中缺失 parent 的异步 worker（如历史漏记或启动握手前中断）；
+    # 2. 对被新调用方 --resume 续接过的 dispatch worker，若权威派发时刻不早于关系账本的
+    #    parent_updated_at，则以最新派发调用方为准（绝不覆盖人工 branch/handoff，且禁止成环）。
+    dispatch_pairs = _dispatch_pairs(dispatch_dir, dispatch_stamp)
+    for raw_child, (raw_caller, dispatch_ts) in dispatch_pairs.items():
+        caller = raw_caller
+        if handle_bindings.get(caller) == raw_child:
+            caller = merged.get(caller) or ""
+        if not caller:
+            continue
+        targets = [raw_child]
+        bound_child = handle_bindings.get(raw_child)
+        if bound_child and bound_child != raw_child:
+            targets.append(bound_child)
+        for target in targets:
+            existing_rel = merged_relations.get(target)
+            if existing_rel is not None and existing_rel.kind in ("branch", "handoff"):
+                continue
+            merged_workers.add(target)
+            if existing_rel is None:
+                merged_relations[target] = SessionRelation(kind="dispatch")
+            if caller == target:
+                continue
+            current_parent = merged.get(target)
+            if current_parent == caller:
+                continue
+            should_adopt = current_parent is None or (
+                dispatch_ts >= parent_ts.get(target, 0.0)
+            )
+            if should_adopt and not _creates_parent_cycle(merged, target, caller):
+                merged[target] = caller
+
     index = OriginIndex(
         parents=merged,
-        workers=frozenset(workers),
+        workers=frozenset(merged_workers),
         relations=merged_relations,
         schedules=schedules,
     )
@@ -1056,7 +1268,8 @@ def clear_cache() -> None:
 
     **账本不动。** 那是记下来的事实，不是算出来的结果，删掉就再也捞不回来了。
     """
-    global _memo
+    global _memo, _dispatch_memo
     _memo = None
+    _dispatch_memo = None
     with contextlib.suppress(OSError):
         PARENT_SCAN_CACHE.unlink()

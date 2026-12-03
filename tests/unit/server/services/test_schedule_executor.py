@@ -443,6 +443,36 @@ class TestEmployeeScheduleExecution:
 
         return {"record": rec, "store": store, "svc": svc, "cwd": emp_cwd, "tmp_path": tmp_path}
 
+    def test_默认内核失效时结构化中断且不静默换核(self, isolated_emp, monkeypatch):
+        """定时员工任务是非交互式入口：默认内核跑不起来时当场失败，绝不悄悄换一家。
+
+        从前这条路会降级回自带内核并在 stderr 留一句话；无人值守跑批的人以为自己在用
+        某一家、实际跑在完全不同的工具链上，且只有翻日志才看得出来。
+        """
+        from frago.init import agent_core
+
+        monkeypatch.setattr(agent_core, "core_installed", lambda _t: False)
+        monkeypatch.setattr(agent_core, "coreagent_connection_missing", lambda: False)
+
+        def _not_launched(*_args, **_kwargs):
+            raise AssertionError("默认内核不可用时不该走到启动那一步")
+
+        monkeypatch.setattr("frago.agent_driver.SessionLauncher", _not_launched)
+
+        s = {
+            "id": "sch_kernel_gone",
+            "name": "内核失效任务",
+            "kind": "employee",
+            "employee_id": "demo-emp",
+            "prompt": "跑一次",
+        }
+        out = ex.execute_employee(s, timeout=30, triggered_at=datetime(2026, 11, 4, 9, 0, 0))
+
+        assert out.ok is False
+        assert out.exit_code == 3
+        assert out.payload["error_code"] == "AGENT_KERNEL_UNAVAILABLE"
+        assert "默认" in out.error
+
     def test_缺失或已删除员工返回结构化失败提示且不崩溃(self, isolated_emp):
         s = {
             "id": "sch_missing",
@@ -647,7 +677,9 @@ class TestEmployeeScheduleExecution:
             member_post_id="claude-stock-emp",
             title="A股盘前调研专员",
             description="使用 claude 执行定时调研",
+            # 同上：岗位专配固定，才验得到 claude 那条路。
             agent_kernel="claude",
+            kernel_mode="pinned",
             cwd=str(isolated_emp["cwd"]),
             skills=[],
         )
@@ -743,7 +775,10 @@ class TestEmployeeScheduleExecution:
             member_post_id="claude-timeout-emp",
             title="超时清理专员",
             description="验证精确句柄清理",
+            # 岗位专配固定：这条用例验的是 claude 那条 tmux 执行路径。缺省（跟随档）
+            # 会让它随设置页的默认主 Agent 走，那就不是这条用例要测的东西了。
             agent_kernel="claude",
+            kernel_mode="pinned",
             cwd=str(isolated_emp["cwd"]),
             skills=[],
         )

@@ -61,6 +61,11 @@ class EmployeeUpsertRequest(BaseModel):
     member_post_id: str = ""
     title: str
     agent_kernel: str = "claude"
+    #: 岗位绑定方式：``follow_main``（随设置页的「默认主 Agent」联动）或 ``pinned``
+    #: （长期固定用 agent_kernel）。``None`` = 这一栏不动，沿用磁盘上已有的值。
+    kernel_mode: str | None = None
+    #: 岗位刚性职能类型：``management`` | ``execution``；``None`` = 这一栏不动，沿用磁盘已有值。
+    role_type: str | None = None
     description: str = ""
     work_scope: str | None = None
     cwd: str | None = None
@@ -357,6 +362,8 @@ async def _upsert(member_post_id: str, request: EmployeeUpsertRequest) -> dict[s
             member_post_id,
             title=request.title,
             agent_kernel=request.agent_kernel,
+            kernel_mode=request.kernel_mode,
+            role_type=request.role_type,
             description=request.description,
             work_scope=request.work_scope,
             cwd=request.cwd,

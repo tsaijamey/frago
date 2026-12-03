@@ -152,6 +152,7 @@
       });
 
       // Prefetch recent-window session data in parallel with bundle download
+      // only when landing on the session workbench route (skip #/employees, etc.),
       // and expose the in-flight promise so React reuses it instead of firing a duplicate request.
       (function () {
         var prefetched = {
@@ -162,25 +163,37 @@
           promise: null,
         };
         try {
-          prefetched.promise = fetch('/api/workbench/sessions?window_hours=24')
-            .then(function (res) {
-              if (!res.ok) throw new Error('Prefetch failed');
-              var totalHeader = res.headers && res.headers.get('X-Frago-Total-Sessions');
-              var totalCount = totalHeader ? parseInt(totalHeader, 10) : null;
-              return res.json().then(function (data) {
-                prefetched.sessions = data;
-                prefetched.totalCount = Number.isFinite(totalCount) ? totalCount : null;
-                prefetched.fetchedAt = Date.now();
-                return { sessions: data, totalCount: prefetched.totalCount };
+          var hash = window.location.hash || '';
+          var shouldPrefetch =
+            !hash ||
+            hash === '#' ||
+            hash === '#/' ||
+            hash.indexOf('#/?') === 0 ||
+            hash.indexOf('#?') === 0 ||
+            hash === '#/sessions' ||
+            hash.indexOf('#/sessions/') === 0 ||
+            hash.indexOf('#/sessions?') === 0;
+          if (shouldPrefetch) {
+            prefetched.promise = fetch('/api/workbench/sessions?window_hours=24')
+              .then(function (res) {
+                if (!res.ok) throw new Error('Prefetch failed');
+                var totalHeader = res.headers && res.headers.get('X-Frago-Total-Sessions');
+                var totalCount = totalHeader ? parseInt(totalHeader, 10) : null;
+                return res.json().then(function (data) {
+                  prefetched.sessions = data;
+                  prefetched.totalCount = Number.isFinite(totalCount) ? totalCount : null;
+                  prefetched.fetchedAt = Date.now();
+                  return { sessions: data, totalCount: prefetched.totalCount };
+                });
+              })
+              .catch(function () {
+                // Silently fail — React will retry on mount
+                return null;
+              })
+              .finally(function () {
+                prefetched.promise = null;
               });
-            })
-            .catch(function () {
-              // Silently fail — React will retry on mount
-              return null;
-            })
-            .finally(function () {
-              prefetched.promise = null;
-            });
+          }
         } catch (_) {
           // Silently fail
         }

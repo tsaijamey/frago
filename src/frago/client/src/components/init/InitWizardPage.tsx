@@ -338,16 +338,6 @@ export function InitWizardPage({ onComplete }: InitWizardPageProps) {
             >
               {t('setupWizard.openSettings')}
             </button>
-            <button
-              type="button"
-              onClick={handleSkip}
-              disabled={submitting}
-              data-testid="setup-skip-top"
-              title={t('setupWizard.skipTopHint')}
-              className="rounded-[6px] border border-[var(--border-color)] bg-[var(--bg-subtle)] px-2.5 py-1 text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-            >
-              {t('setupWizard.skipTop')}
-            </button>
           </div>
         }
       />
@@ -356,10 +346,7 @@ export function InitWizardPage({ onComplete }: InitWizardPageProps) {
         <div className="mx-auto max-w-[680px]" data-testid="setup-container">
           {/* Section Header */}
           <div className="mb-3">
-            <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
-              {t('setupWizard.introTitle')}
-            </h2>
-            <p className="mt-1 text-[13px] leading-[1.6] text-[var(--text-secondary)]">
+            <p className="text-[13px] leading-[1.6] text-[var(--text-secondary)]">
               {t('setupWizard.introDesc')}
             </p>
           </div>
@@ -379,9 +366,6 @@ export function InitWizardPage({ onComplete }: InitWizardPageProps) {
                     })}
               </span>
             </div>
-            <span className="shrink-0 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent-primary)]">
-              {isBare ? t('setupWizard.envCoreReadyBadge') : t('setupWizard.envClisDetectedBadge')}
-            </span>
           </div>
 
           {/* Card 1: Interface & Reply Language */}
@@ -584,10 +568,6 @@ export function InitWizardPage({ onComplete }: InitWizardPageProps) {
                     </div>
                   </div>
                 </div>
-
-                <p className="mt-2 text-[12px] leading-[1.5] text-[var(--text-muted)]">
-                  {t('setupWizard.apiKeyHelper')}
-                </p>
 
                 {/* Collapsible Engineering & Role Binding Options */}
                 <div className="mt-2.5">

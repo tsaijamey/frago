@@ -228,6 +228,7 @@ describe('Composer 焦点保留与 Next Task 队列纯净性', () => {
       <Composer
         sessionId={SID}
         family="claude-code"
+        running
         onSent={NOOP}
         queueItems={[
           {
@@ -312,7 +313,7 @@ describe('SessionItem 左侧会话栏低饱和回执角标', () => {
     expect(cbBadge.className).toContain('bg-bg-hover');
     expect(cbBadge.className).not.toContain('text-accent-warning');
 
-    expect(waitBadge.textContent).toContain('Waiting decision');
+    expect(waitBadge.textContent).toContain('等待拍板');
     expect(waitBadge.className).toContain('text-accent-warning');
     expect(waitBadge.className).toContain('font-semibold');
   });
@@ -336,7 +337,7 @@ describe('SessionItem 左侧会话栏低饱和回执角标', () => {
       />
     );
 
-    expect(screen.getByTestId('session-lifecycle').textContent).toContain('Running');
+    expect(screen.getByTestId('session-lifecycle').textContent).toContain('在跑');
     const extraBadge = screen.getByTestId('session-callback-badge');
     expect(extraBadge.textContent).toContain('有 2 份新回执');
     expect(extraBadge.className).toContain('text-text-muted');
@@ -366,7 +367,7 @@ describe('SessionItem 左侧会话栏低饱和回执角标', () => {
 
     const primaryBadge = screen.getByTestId('session-lifecycle');
     expect(primaryBadge.getAttribute('data-lifecycle')).toBe('waiting');
-    expect(primaryBadge.textContent).toContain('Waiting decision');
+    expect(primaryBadge.textContent).toContain('等待拍板');
     expect(primaryBadge.className).toContain('text-accent-warning');
     expect(primaryBadge.className).toContain('font-semibold');
 

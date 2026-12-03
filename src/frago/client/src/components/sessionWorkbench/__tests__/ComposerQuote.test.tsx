@@ -369,4 +369,25 @@ describe('暂存双向草稿同步与非轨兜底胶囊', () => {
     );
     expect(screen.queryByTestId('composer-stack-pill')).toBeNull();
   });
+
+  it('showStackPill 为真且无暂存仅有 Quote 时渲染蓝调「已引用 N」兜底胶囊并触发汇总回调', () => {
+    const onOpenStackSummary = vi.fn();
+    render(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        stackCount={0}
+        quoteCount={2}
+        showStackPill
+        onOpenStackSummary={onOpenStackSummary}
+        onSent={NOOP}
+      />
+    );
+    const pill = screen.getByTestId('composer-quote-pill');
+    expect(pill.className).toContain('is-quote');
+    expect(pill.textContent).toContain('已引用');
+    expect(pill.textContent).toContain('2');
+    fireEvent.click(pill);
+    expect(onOpenStackSummary).toHaveBeenCalledTimes(1);
+  });
 });
