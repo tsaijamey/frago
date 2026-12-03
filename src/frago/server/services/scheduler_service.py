@@ -861,6 +861,29 @@ class SchedulerService:
             if notify_result.get("status") == "queued":
                 await self._enqueue_notice(schedule, decision.text)
                 notify_result = {"status": "ok", "target": "pa"}
+            elif notify_result.get("status") == "error":
+                notify_err = str(
+                    notify_result.get("error") or notify_result.get("reason") or "unknown delivery error"
+                )[:300]
+                notify_target = str(
+                    notify_result.get("target") or (schedule.get("notify") or {}).get("to") or "default"
+                )
+                prior_nf = int(schedule.get("consecutive_notify_failures") or 0) + 1
+                logger.error(
+                    "[scheduler] notify delivery failed schedule_id=%s name=%s target=%s consecutive=%d reason=%s",
+                    schedule_id,
+                    schedule.get("name") or schedule_id,
+                    notify_target,
+                    prior_nf,
+                    notify_err,
+                )
+                if prior_nf in ex.FAILURE_ESCALATION_POINTS and self._pa_enqueue:
+                    with contextlib.suppress(Exception):
+                        await self._enqueue_notice(
+                            schedule,
+                            f"⚠️ 定时任务「{schedule.get('name') or schedule_id}」通知推送失败"
+                            f"（连续 {prior_nf} 次，目标={notify_target}）：{notify_err}",
+                        )
 
         # 状态写回：成功清零失败计数并推进指纹，失败只累加计数、指纹不动
         # （指纹代表「上一次成功的样子」，失败没有样子可言）。
@@ -886,6 +909,19 @@ class SchedulerService:
                         s["staleness_notified_at"] = None
                     else:
                         s["consecutive_failures"] = int(s.get("consecutive_failures", 0)) + 1
+                    notify_status = notify_result.get("status")
+                    notify_error_text = (
+                        str(notify_result.get("error") or notify_result.get("reason") or "")[:300]
+                        if notify_status == "error"
+                        else None
+                    )
+                    if notify_status == "error":
+                        s["consecutive_notify_failures"] = int(s.get("consecutive_notify_failures") or 0) + 1
+                        s["last_notify_error"] = notify_error_text
+                        s["last_notify_error_at"] = _now_utc().isoformat()
+                    elif notify_status == "ok":
+                        s["consecutive_notify_failures"] = 0
+                        s["last_notify_error"] = None
                     run_item = {
                         "triggered_at": triggered_at or s.get("last_run_at", _now_utc().isoformat()),
                         "manual": triggered_at is not None,
@@ -895,8 +931,9 @@ class SchedulerService:
                         "duration_ms": outcome.duration_ms,
                         "error": outcome.error[:300] if outcome.error else "",
                         "notified": decision.should,
-                        "notify_status": notify_result.get("status"),
+                        "notify_status": notify_status,
                         "notify_reason": decision.reason,
+                        "notify_error": notify_error_text,
                         "task_id": None,
                         # 自然语言任务这一趟 CoreAgent 开的那场会话，以及命令/员工调用可能关联的会话编号。
                         "session_id": outcome.session_id or None,

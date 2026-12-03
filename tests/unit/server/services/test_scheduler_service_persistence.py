@@ -87,3 +87,41 @@ def test_config_mutations_append_audit_log_and_runtime_updates_do_not(tmp_path: 
     assert rows[2]["changes"]["enabled"] == {"before": True, "after": False}
     assert rows[3]["schedule_name"] == "daily-check-v2"
     assert rows[3]["after_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_notify_delivery_failure_logs_error_and_escalates(tmp_path: Path, caplog) -> None:
+    """#125 (PM-RELEASE-20261204-SCHEDULE-NOTIFY-ERR-1): notify error must log, count, and escalate."""
+    from unittest.mock import AsyncMock, patch
+    from frago.server.services import schedule_executor as ex
+
+    svc = _make_service(tmp_path)
+    sched = svc.add_schedule(
+        command="echo changed",
+        interval_seconds=60,
+        name="alert-check",
+        notify={"on": "always", "to": "webhook:bad"},
+    )
+    pa_notices: list[dict] = []
+
+    async def fake_pa_enqueue(msg: dict) -> None:
+        pa_notices.append(msg)
+
+    svc.set_pa_enqueue(fake_pa_enqueue)
+    fake_outcome = ex.RunOutcome(ok=True, kind="command", stdout="changed", digest="d1", exit_code=0, duration_ms=10)
+
+    with (
+        patch.object(ex, "run_scheduled", new=AsyncMock(return_value=fake_outcome)),
+        patch.object(ex, "deliver", return_value={"status": "error", "target": "webhook:bad", "error": "HTTP 401"}),
+        caplog.at_level("ERROR"),
+    ):
+        await svc._execute_native(sched)
+
+    updated = svc.list_schedules()[0]
+    assert updated["consecutive_notify_failures"] == 1
+    assert updated["last_notify_error"] == "HTTP 401"
+    assert updated["last_run"]["notify_status"] == "error"
+    assert updated["last_run"]["notify_error"] == "HTTP 401"
+    assert any("notify delivery failed" in r.message and "HTTP 401" in r.message for r in caplog.records)
+    assert len(pa_notices) == 1
+    assert "通知推送失败" in pa_notices[0]["prompt"]
