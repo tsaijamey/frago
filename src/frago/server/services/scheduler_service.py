@@ -101,6 +101,10 @@ class SchedulerService:
         self._active_schedule_ids: set = set()
         # Per-schedule_id reentrancy lock: prevents concurrent runs across tick & manual trigger
         self._schedule_locks: dict[str, asyncio.Lock] = {}
+        # Concurrent execution tasks spawned by _loop so one long schedule never freezes others
+        self._running_tasks: set[asyncio.Task[Any]] = set()
+        self._concurrency_sem: asyncio.Semaphore | None = None
+        self._max_concurrent_runs: int = 8
 
     def _get_schedule_lock(self, schedule_id: str) -> asyncio.Lock:
         lock = self._schedule_locks.get(schedule_id)
@@ -566,17 +570,38 @@ class SchedulerService:
         logger.info(f"Recipe scheduler started ({count} schedule{'s' if count != 1 else ''})")
 
     async def stop(self) -> None:
-        if self._task is None or self._task.done():
-            return
-        self._stop_event.set()
-        self._task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await self._task
-        self._task = None
+        if self._task is not None and not self._task.done():
+            self._stop_event.set()
+            self._task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._task
+            self._task = None
+        if self._running_tasks:
+            tasks = list(self._running_tasks)
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._running_tasks.clear()
         logger.info("Recipe scheduler stopped")
 
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    def _spawn_due_execution(self, schedule: dict[str, Any]) -> asyncio.Task[Any]:
+        """将到期任务隔离到独立 asyncio.Task 并发执行，防止单个长任务冻结主调度循环。"""
+        if self._concurrency_sem is None:
+            self._concurrency_sem = asyncio.Semaphore(max(1, int(self._max_concurrent_runs)))
+        sem = self._concurrency_sem
+
+        async def _guarded_run() -> None:
+            async with sem:
+                await self._execute(schedule)
+
+        task = asyncio.create_task(_guarded_run())
+        self._running_tasks.add(task)
+        task.add_done_callback(self._running_tasks.discard)
+        return task
 
     def _is_due(self, schedule: dict[str, Any], now: datetime) -> bool:
         """Check if a schedule is due for triggering."""
@@ -729,7 +754,10 @@ class SchedulerService:
                         logger.warning("[scheduler] expire writeback skipped (%s): %s", schedule["id"], exc)
                     continue
                 if self._is_due(schedule, now):
-                    await self._execute(schedule)
+                    # 避免同一轮重复派发已在运行中的 overlap=skip 任务
+                    if schedule.get("overlap", "skip") == "skip" and schedule["id"] in self._active_schedule_ids:
+                        continue
+                    self._spawn_due_execution(schedule)
             # Wait for tick or stop
             try:
                 await asyncio.wait_for(

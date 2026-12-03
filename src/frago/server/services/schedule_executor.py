@@ -856,8 +856,13 @@ def _wait_for_employee_children(
     *,
     deadline: float,
     poll_interval_s: float = 0.1,
+    callback_settle_grace_s: float = 30.0,
 ) -> tuple[bool, str | None]:
     """多跳等待屏障：若员工在首轮里异步派发了子 worker，等到所有未结子派发收口。
+
+    当全部子 worker 已实际完工退出（无 pending/running），但回执因父会话终态等原因
+    在 ``callback_settle_grace_s`` 内仍无法投递时，不再死等到 7200s 超时，直接按子任务
+    实际产物收口（有成功产出即判 settled=True 并返回产物）。
 
     Returns:
         ``(settled, cascaded_text)``。若到达 ``deadline`` 时仍有未结子派发或队列忙碌，
@@ -886,18 +891,66 @@ def _wait_for_employee_children(
             busy = workbench_queue.is_session_busy(target_sid)
         return queued or busy
 
+    def _all_children_finished_execution(jobs: list[Any]) -> bool:
+        if not jobs:
+            return False
+        for j in jobs:
+            if getattr(j, "status", None) in ("pending", "running"):
+                return False
+        return True
+
     idle_streak = 0
+    all_done_since: float | None = None
+    last_retry_at: float = 0.0
+    settled_by_child_outputs: str | None = None
+
     while time.monotonic() < deadline:
         if not _is_unsettled():
             idle_streak += 1
             if idle_streak >= 2:
                 break
+            all_done_since = None
         else:
             idle_streak = 0
+            cur_jobs = async_dispatch.list_dispatch_jobs(caller_session_id=target_sid, active_only=False)
+            if _all_children_finished_execution(cur_jobs):
+                now_m = time.monotonic()
+                if all_done_since is None:
+                    all_done_since = now_m
+                # 周期性主动推动一次回执投递，避免单次失败后永久滞留
+                if now_m - last_retry_at >= max(1.0, poll_interval_s * 5):
+                    last_retry_at = now_m
+                    with contextlib.suppress(Exception):
+                        from frago.server.services import callback_inbox_dispatcher
+
+                        callback_inbox_dispatcher.try_deliver_callback_inbox(target_sid)
+                if now_m - all_done_since >= max(0.0, float(callback_settle_grace_s)):
+                    # 所有子 worker 已实际执行完毕，但回执在宽限期内仍无法投回父会话；
+                    # 若已有明确成功产物则以子产物收口，避免死等到 7200s 误判失败。
+                    outputs = [
+                        j.output.strip()
+                        for j in cur_jobs
+                        if getattr(j, "status", None) == "completed"
+                        and getattr(j, "output", None)
+                        and j.output.strip()
+                    ]
+                    if outputs:
+                        logger.warning(
+                            "[schedule_executor] %s 子任务均已完工但回执未能在 %.1fs 内送达，直接按子任务产物收口",
+                            target_sid,
+                            callback_settle_grace_s,
+                        )
+                        settled_by_child_outputs = "\n\n".join(outputs)
+                        break
+            else:
+                all_done_since = None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         time.sleep(min(poll_interval_s, remaining))
+
+    if settled_by_child_outputs is not None:
+        return True, settled_by_child_outputs
 
     if _is_unsettled():
         return False, None
@@ -1256,7 +1309,18 @@ def execute_employee(
     # 多跳等待屏障：若员工在首轮里异步派发了子 worker，必须等到所有未结子派发收口
     settled, cascaded_text = _wait_for_employee_children(real_sid, deadline=deadline)
     if not settled:
-        err_msg = f"员工定时任务超时（{effective_timeout}s 内未完成子派发收口）"
+        detail_suffix = ""
+        with contextlib.suppress(Exception):
+            from frago.session import async_dispatch
+
+            stuck = async_dispatch.list_dispatch_jobs(caller_session_id=real_sid, active_only=False)
+            if stuck:
+                summary_bits = [
+                    f"{j.job_id}(status={j.status},delivery={getattr(j, 'callback_delivery_status', '?')})"
+                    for j in stuck[:3]
+                ]
+                detail_suffix = "：" + ", ".join(summary_bits)
+        err_msg = f"员工定时任务超时（{effective_timeout}s 内未完成子派发收口{detail_suffix}）"
         _cleanup_employee_timeout(
             real_sid,
             agent_kernel,
