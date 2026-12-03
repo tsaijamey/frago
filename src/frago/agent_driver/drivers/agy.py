@@ -1325,6 +1325,7 @@ register_driver(
         extract=_extract,
         needs_input_signal=_NEEDS_INPUT,  # type: ignore[arg-type]
         completion_probe=_completion_probe,
+        work_before_done=True,
         transcript_source=_transcript_source,
         # 会话级注入：只影响 frago 起的这一个 tmux 会话，用户的 agy 配置一个字不改
         # （与 opencode 的 ``OPENCODE_CONFIG_CONTENT`` 同一条纪律）。
