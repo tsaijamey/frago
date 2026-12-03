@@ -71,6 +71,8 @@ const state = {
     selectedEmployeeId: "",
     agents: [],
     defaultAgent: "",
+    mainDefault: null,
+    manualAgent: "",
     defaultCwd: "",
     currentBrowsePath: "",
     parentBrowsePath: "",
@@ -1749,16 +1751,32 @@ function updateSendButtonState() {
 }
 
 // ══════════ Lightweight New Session Config Bar ══════════
+const agentRes = globalThis.FragoAgentResolution;
+
+function currentSelectedEmployee() {
+    if (!state.selectedEmployeeId) return null;
+    return (
+        state.employees.find((e) => (e.member_post_id || e.id) === state.selectedEmployeeId) ||
+        null
+    );
+}
+
+function displayNameOfAgent(agentType) {
+    const found = state.agents.find((a) => a.agent_type === agentType);
+    return found?.display_name || found?.label || agentType || "";
+}
+
 async function loadNewSessionMetadata() {
     try {
         const [empResp, agentsResp, dirsResp] = await Promise.all([
             listEmployees(state.serverCfg).catch(() => ({ employees: [] })),
-            listWorkbenchAgents(state.serverCfg).catch(() => ({ agents: [], default: "" })),
+            listWorkbenchAgents(state.serverCfg).catch(() => ({ agents: [], default: "", main_default: null })),
             getSystemDirectories(state.serverCfg).catch(() => ({})),
         ]);
         state.employees = Array.isArray(empResp?.employees) ? empResp.employees : (Array.isArray(empResp) ? empResp : []);
         state.agents = Array.isArray(agentsResp?.agents) ? agentsResp.agents : [];
         state.defaultAgent = agentsResp?.default || "";
+        state.mainDefault = agentsResp?.main_default || null;
         state.defaultCwd = dirsResp?.cwd || dirsResp?.home || dirsResp?.default_cwd || "";
 
         if (!el.cwdInput.value && (state.settings.lastNewSessionCwd || state.defaultCwd)) {
@@ -1769,10 +1787,38 @@ async function loadNewSessionMetadata() {
 }
 
 function isAgentSelectable(ag) {
+    if (agentRes) return agentRes.isAgentSelectable(ag);
     if (!ag) return false;
     if (typeof ag.selectable === "boolean") return ag.selectable;
     if (typeof ag.available === "boolean") return ag.available;
     return Boolean(ag.installed);
+}
+
+function resolveDefaultAgentForCurrentSlot() {
+    const emp = currentSelectedEmployee();
+    if (agentRes) {
+        return agentRes.resolveDefaultForSlot({
+            employee: emp,
+            agents: state.agents,
+            mainDefault: state.mainDefault,
+            fallbackDefault: state.defaultAgent,
+        });
+    }
+    return state.mainDefault?.agent_kernel || state.defaultAgent || "";
+}
+
+function resolveEffectiveNewSessionAgent() {
+    const emp = currentSelectedEmployee();
+    if (agentRes) {
+        return agentRes.resolveNewSessionAgent({
+            manualAgent: state.manualAgent,
+            employee: emp,
+            agents: state.agents,
+            mainDefault: state.mainDefault,
+            fallbackDefault: state.defaultAgent,
+        });
+    }
+    return state.manualAgent || resolveDefaultAgentForCurrentSlot();
 }
 
 function renderNewSessionBar() {
@@ -1805,7 +1851,9 @@ function renderNewSessionBar() {
         opt.disabled = !selectable;
         el.agentSelect.appendChild(opt);
     }
-    const preferredAgent = state.settings.lastAgent || state.defaultAgent;
+    // 严格对齐 WebUI：仅采信当次手动临时选择 > 员工专配固定 > 服务端全局默认主 Agent，
+    // 不再读取扩展本地旧 lastAgent 覆写服务端默认。
+    const preferredAgent = resolveEffectiveNewSessionAgent();
     if (preferredAgent && Array.from(el.agentSelect.options).some((o) => o.value === preferredAgent && !o.disabled)) {
         el.agentSelect.value = preferredAgent;
     } else {
@@ -1817,14 +1865,12 @@ function renderNewSessionBar() {
 
 function applyEmployeeSelection(empId) {
     state.selectedEmployeeId = empId || "";
+    // 切换员工/普通会话时清除当次临时 Agent 覆盖，让新槽位按跟随默认或岗位专配自动落位。
+    state.manualAgent = "";
     saveBridgeSettings({ lastEmployeeId: state.selectedEmployeeId }).catch(() => {});
-    const emp = state.employees.find((e) => (e.member_post_id || e.id) === state.selectedEmployeeId);
+    const emp = currentSelectedEmployee();
     if (emp) {
-        const empAgent = emp.agent_kernel || emp.default_agent;
         const empCwd = emp.cwd || emp.default_cwd;
-        if (empAgent && Array.from(el.agentSelect.options).some((o) => o.value === empAgent && !o.disabled)) {
-            el.agentSelect.value = empAgent;
-        }
         if (empCwd) {
             el.cwdInput.value = empCwd;
         }
@@ -1833,13 +1879,29 @@ function applyEmployeeSelection(empId) {
 }
 
 function updateAgentHint() {
-    const chosen = state.agents.find((a) => a.agent_type === el.agentSelect.value);
+    const selectedType = el.agentSelect.value;
+    const chosen = state.agents.find((a) => a.agent_type === selectedType);
     if (chosen && !isAgentSelectable(chosen) && chosen.reason) {
         el.agentHint.textContent = chosen.reason;
         el.agentHint.classList.remove("is-hidden");
-    } else {
-        el.agentHint.classList.add("is-hidden");
+        return;
     }
+    const defaultForSlot = resolveDefaultAgentForCurrentSlot();
+    const emp = currentSelectedEmployee();
+    if (state.manualAgent && defaultForSlot && state.manualAgent !== defaultForSlot) {
+        el.agentHint.textContent = `本次临时使用 ${displayNameOfAgent(state.manualAgent)}（下次新建仍默认 ${displayNameOfAgent(defaultForSlot)}）`;
+        el.agentHint.classList.remove("is-hidden");
+        return;
+    }
+    if (emp && defaultForSlot) {
+        const followsMain = agentRes ? agentRes.employeeFollowsMain(emp) : emp.kernel_mode !== "pinned";
+        el.agentHint.textContent = followsMain
+            ? `跟随默认主 Agent：${displayNameOfAgent(defaultForSlot)}`
+            : `岗位专配固定：${displayNameOfAgent(defaultForSlot)}`;
+        el.agentHint.classList.remove("is-hidden");
+        return;
+    }
+    el.agentHint.classList.add("is-hidden");
 }
 
 async function openDirectoryBrowser(path = "") {
@@ -1870,6 +1932,7 @@ function enterNewSessionMode() {
     el.sessionDrawer.classList.add("is-hidden");
     state.newSessionMode = true;
     state.selectedSid = "";
+    state.manualAgent = "";
     state.records = [];
     state.optimisticMessages = [];
     state.lastStreamSignature = "";
@@ -1971,9 +2034,11 @@ async function dispatchSessionMessage(overrideText = null, { clearComposerDraft 
 
     // 1. New Session Flow
     if (state.newSessionMode || !state.selectedSid) {
-        const agent = el.agentSelect.value || state.defaultAgent || "claude";
+        const agent = el.agentSelect.value || resolveEffectiveNewSessionAgent() || "claude";
         const cwd = el.cwdInput.value.trim() || state.defaultCwd || "";
-        await saveBridgeSettings({ lastNewSessionCwd: cwd, lastAgent: agent });
+        // 临时切换仅对本次新建生效，不持久化 lastAgent，避免下次新建被旧值锁死。
+        state.manualAgent = "";
+        await saveBridgeSettings({ lastNewSessionCwd: cwd });
 
         state.newSessionMode = false;
         el.newSessionBar.classList.add("is-hidden");
@@ -2252,7 +2317,10 @@ function bindEvents() {
     });
 
     // New Session Bar
-    el.agentSelect.addEventListener("change", updateAgentHint);
+    el.agentSelect.addEventListener("change", () => {
+        state.manualAgent = el.agentSelect.value || "";
+        updateAgentHint();
+    });
     el.browseDirBtn.addEventListener("click", () => {
         if (el.dirBrowser.classList.contains("is-hidden")) {
             openDirectoryBrowser(el.cwdInput.value.trim() || state.defaultCwd || "");

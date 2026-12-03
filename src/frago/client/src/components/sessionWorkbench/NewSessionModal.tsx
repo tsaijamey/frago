@@ -455,10 +455,9 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         if ((persist || !userTouchedDirRef.current) && choices.length > 0) {
           setDir(choices[0].path);
         }
-        if ((persist || !userTouchedAgentRef.current) && clients.agents.length > 0) {
-          setAgent(
-            pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault)
-          );
+        if (persist || !userTouchedAgentRef.current) {
+          userTouchedAgentRef.current = false;
+          setAgent(null);
         }
         return;
       }
@@ -485,26 +484,13 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
         })
       );
       if (persist || !userTouchedAgentRef.current) {
-        if (clients.agents.length > 0) {
-          // 岗位专配固定的才用它的内核；未专配（含全部历史员工）跟随默认主 Agent。
-          const own = resolveEmployeeKernel(post, clients.mainDefault, clients.fallbackDefault);
-          setAgent(
-            own ??
-              pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault)
-          );
-        } else {
-          setAgent(null);
-        }
+        // 保持 agent=null，使 effectiveAgent 始终随最新 SWR mainDefault 与员工绑定实时派生，
+        // 避免旧缓存里的内核抢先写死覆盖服务端最新默认主 Agent。
+        userTouchedAgentRef.current = false;
+        setAgent(null);
       }
     },
-    [
-      allSkills,
-      choices,
-      clients.agents,
-      clients.fallbackDefault,
-      clients.mainDefault,
-      quickEmployees,
-    ]
+    [allSkills, choices, quickEmployees]
   );
 
   const selectEmployeeMode = useCallback(() => {
@@ -1583,7 +1569,7 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
                   data-testid="new-session-revert-default"
                   onClick={() => {
                     userTouchedAgentRef.current = false;
-                    setAgent(defaultAgentType);
+                    setAgent(null);
                   }}
                   className="font-medium text-accent-primary hover:underline"
                 >

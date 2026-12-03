@@ -433,11 +433,18 @@ class ChannelRouteResolver:
         )
         emp_record = _load_employee_record(employee_id) if employee_id else None
 
+        emp_pinned_kernel = (
+            emp_record.agent_kernel
+            if emp_record is not None
+            and getattr(emp_record, "kernel_mode", "follow_main") == "pinned"
+            and emp_record.agent_kernel
+            else None
+        )
         agent_kernel = (
             (matched_binding.agent_kernel if matched_binding else None)
             or (ch.default_agent_kernel if ch else None)
-            or (emp_record.agent_kernel if emp_record is not None else None)
-            or _resolve_fallback_kernel(config.agent_core)
+            or emp_pinned_kernel
+            or _resolve_fallback_kernel(config.main_agent_kernel or config.agent_core)
         )
 
         profile_id = (
@@ -451,7 +458,9 @@ class ChannelRouteResolver:
         elif emp_record is not None and getattr(emp_record, "cwd", ""):
             cwd = emp_record.cwd
         elif emp_record is not None:
-            cwd = str(config_manager.frago_home())
+            from frago.employee.store import frago_home
+
+            cwd = str(frago_home())
         else:
             cwd = str(Path.home())
 

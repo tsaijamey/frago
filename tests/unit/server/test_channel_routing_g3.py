@@ -775,3 +775,53 @@ def test_non_claude_tmux_idle_watcher_and_eviction(
     svc._watch_config["idle_evict_seconds"] = 60.0
     asyncio.run(pa_lifecycle.evict_idle_sessions(svc))
     assert "feishu:group:oc_codex" not in svc._conv_session_meta
+
+
+def test_channel_route_respects_employee_kernel_mode(
+    isolated_g3_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """follow_main 员工忽略遗留 agent_kernel 字段并跟随全局 main_agent_kernel；pinned 员工保持固定内核。"""
+    monkeypatch.setattr(resolver_mod, "core_installed", lambda _k: True)
+    monkeypatch.setattr(resolver_mod, "resolve_agent_core", lambda pref: (pref, None))
+
+    save_post(
+        EmployeePostRecord(
+            member_post_id="follow-emp",
+            title="跟随主默认员工",
+            kernel_mode="follow_main",
+            agent_kernel="coreagent",
+            work_scope="跟主默认",
+        )
+    )
+    save_post(
+        EmployeePostRecord(
+            member_post_id="pinned-emp",
+            title="岗位专配员工",
+            kernel_mode="pinned",
+            agent_kernel="codex",
+            work_scope="固定内核",
+        )
+    )
+
+    cfg = config_manager.load_config()
+    cfg.main_agent_kernel = "agy"
+    cfg.agent_core = "agy"
+    config_manager.save_config(cfg)
+
+    resolver = get_channel_route_resolver()
+    resolver.update_channel_bindings(
+        "feishu",
+        bindings=[
+            {"match_conv_key": "feishu:p2p:follow", "employee_id": "follow-emp"},
+            {"match_conv_key": "feishu:p2p:pinned", "employee_id": "pinned-emp"},
+        ],
+    )
+
+    r_follow = resolver.resolve("feishu", "feishu:p2p:follow", {})
+    assert r_follow.employee_id == "follow-emp"
+    assert r_follow.agent_kernel == "agy"
+
+    r_pinned = resolver.resolve("feishu", "feishu:p2p:pinned", {})
+    assert r_pinned.employee_id == "pinned-emp"
+    assert r_pinned.agent_kernel == "codex"
+

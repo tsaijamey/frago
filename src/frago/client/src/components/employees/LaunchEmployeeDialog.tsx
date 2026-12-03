@@ -102,16 +102,30 @@ export default function LaunchEmployeeDialog({
 
   const clients = useAgentClients(open);
   const selectable = useMemo(() => clients.agents.filter((a) => a.selectable), [clients.agents]);
-  const chosen = useMemo(
-    () => selectable.find((a) => a.agent_type === agent) ?? null,
-    [selectable, agent]
-  );
 
   const defaultAgentType = useMemo(() => {
     const own = resolveEmployeeKernel(post, clients.mainDefault, clients.fallbackDefault);
     if (own && clients.agents.some((a) => a.agent_type === own)) return own;
     return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
   }, [post, clients.agents, clients.fallbackDefault, clients.mainDefault]);
+
+  /**
+   * 实际生效内核在渲染期实时派生：仅当用户本次手动点选别家时采信 `agent`，
+   * 其余场景始终随最新 SWR `mainDefault` 与岗位绑定实时更新，避免旧缓存锁死。
+   */
+  const effectiveAgent = useMemo(() => {
+    if (agent && selectable.some((a) => a.agent_type === agent)) return agent;
+    if (post) {
+      const own = resolveEmployeeKernel(post, clients.mainDefault, clients.fallbackDefault);
+      if (own && selectable.some((a) => a.agent_type === own)) return own;
+    }
+    return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
+  }, [agent, selectable, post, clients.agents, clients.fallbackDefault, clients.mainDefault]);
+
+  const chosen = useMemo(
+    () => selectable.find((a) => a.agent_type === effectiveAgent) ?? null,
+    [selectable, effectiveAgent]
+  );
 
   useEffect(() => {
     if (!post) return;
@@ -133,15 +147,7 @@ export default function LaunchEmployeeDialog({
     clear();
   }, [post, clear, allSkills]);
 
-  useEffect(() => {
-    if (!post || !clients.agents.length) return;
-    setAgent((prev) => {
-      if (prev) return prev;
-      const own = resolveEmployeeKernel(post, clients.mainDefault, clients.fallbackDefault);
-      if (own && clients.agents.some((a) => a.agent_type === own)) return own;
-      return pickDefaultAgent(clients.agents, clients.fallbackDefault, clients.mainDefault);
-    });
-  }, [post, clients.agents, clients.fallbackDefault, clients.mainDefault]);
+  // 默认内核已并入上面的 `effectiveAgent` 渲染期计算，不再经由副作用回写 `agent` 锁死旧缓存。
 
   // 点击外部收起内核下拉菜单
   useEffect(() => {
@@ -245,7 +251,8 @@ export default function LaunchEmployeeDialog({
   const isDefaultBlocked = Boolean(clients.mainDefault?.blocked && employeeFollowsMain(post));
   const isTempSwitch = Boolean(chosen && defaultAgentType && chosen.agent_type !== defaultAgentType);
   const currentKernelDisplay =
-    chosen?.display_name ?? (agent ? kernelLabel(agent) : t('employees.launch.kernelProbing'));
+    chosen?.display_name ??
+    (effectiveAgent ? kernelLabel(effectiveAgent) : t('employees.launch.kernelProbing'));
   const displayCwd = withTilde(cwd.trim() || post.cwd || DEFAULT_CWD);
 
   return (
@@ -370,7 +377,7 @@ export default function LaunchEmployeeDialog({
               >
                 <div className="emp-launch-kmenu-hd">本次会话内核（临时覆盖）</div>
                 {clients.agents.map((c) => {
-                  const selected = c.agent_type === agent;
+                  const selected = c.agent_type === effectiveAgent;
                   return (
                     <button
                       key={c.agent_type}
@@ -419,7 +426,7 @@ export default function LaunchEmployeeDialog({
               type="button"
               className="emp-launch-restore"
               data-testid="launch-emp-revert-default"
-              onClick={() => setAgent(defaultAgentType)}
+              onClick={() => setAgent(null)}
             >
               <RotateCcw size={11.5} strokeWidth={1.8} />
               恢复默认 ({kernelLabel(defaultAgentType)})

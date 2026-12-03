@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 
 const md = require(path.resolve(
@@ -13,6 +14,10 @@ const recLib = require(path.resolve(
 const composer = require(path.resolve(
     __dirname,
     "../../src/frago/_resources/extension_bundle/shared/message_composer.js"
+));
+const agentRes = require(path.resolve(
+    __dirname,
+    "../../src/frago/_resources/extension_bundle/shared/agent_resolution.js"
 ));
 
 test("markdown parser parses headings, fenced code, tables, lists, blockquotes, and rejects unsafe links", () => {
@@ -202,4 +207,85 @@ test("deriveLiveRunState detects active tool execution after last agent.say", ()
     ];
     const doneState = recLib.deriveLiveRunState(finishedRecords, { status: "running", alive: true, need_decision: false });
     assert.equal(doneState.isRunning, false);
+});
+
+test("agent_resolution aligns sidepanel with WebUI main_default and employee kernel_mode", () => {
+    const agents = [
+        { agent_type: "claude", display_name: "Claude Code", selectable: true },
+        { agent_type: "coreagent", display_name: "CoreAgent", selectable: true },
+        { agent_type: "codex", display_name: "Codex CLI", selectable: true },
+        { agent_type: "agy", display_name: "Antigravity CLI", selectable: true },
+    ];
+    const mainDefault = { role: "main", agent_kernel: "agy", blocked: false };
+
+    // follow_main 员工（如 lenovo）始终跟随全局默认主 Agent，不被历史字段带偏
+    assert.equal(
+        agentRes.resolveNewSessionAgent({
+            manualAgent: "",
+            employee: { member_post_id: "lenovo", agent_kernel: "coreagent", kernel_mode: "follow_main" },
+            agents,
+            mainDefault,
+            fallbackDefault: "claude",
+        }),
+        "agy"
+    );
+
+    // 历史员工缺少 kernel_mode 字段时默认按 follow_main 解，同样跟随主 Agent
+    assert.equal(
+        agentRes.resolveNewSessionAgent({
+            manualAgent: "",
+            employee: { member_post_id: "legacy", agent_kernel: "codex" },
+            agents,
+            mainDefault,
+            fallbackDefault: "claude",
+        }),
+        "agy"
+    );
+
+    // 岗位专配固定（pinned）优先于全局默认主 Agent
+    assert.equal(
+        agentRes.resolveNewSessionAgent({
+            manualAgent: "",
+            employee: { member_post_id: "stock", agent_kernel: "claude", kernel_mode: "pinned" },
+            agents,
+            mainDefault,
+            fallbackDefault: "agy",
+        }),
+        "claude"
+    );
+
+    // 本次显式手动选择临时覆盖，清零后自动回到默认主 Agent
+    assert.equal(
+        agentRes.resolveNewSessionAgent({
+            manualAgent: "coreagent",
+            employee: { member_post_id: "lenovo", agent_kernel: "agy", kernel_mode: "follow_main" },
+            agents,
+            mainDefault,
+            fallbackDefault: "agy",
+        }),
+        "coreagent"
+    );
+
+    // 普通会话无员工时直接落到服务端全局默认主 Agent
+    assert.equal(
+        agentRes.resolveNewSessionAgent({
+            manualAgent: "",
+            employee: null,
+            agents,
+            mainDefault,
+            fallbackDefault: "claude",
+        }),
+        "agy"
+    );
+});
+
+test("sidepanel.js does not override server main_default with legacy persisted lastAgent", () => {
+    const src = fs.readFileSync(
+        path.resolve(__dirname, "../../src/frago/_resources/extension_bundle/sidepanel/sidepanel.js"),
+        "utf8"
+    );
+    assert.equal(src.includes("state.settings.lastAgent"), false);
+    assert.equal(/saveBridgeSettings\([^)]*lastAgent/.test(src), false);
+    assert.ok(src.includes("state.mainDefault = agentsResp?.main_default || null;"));
+    assert.ok(src.includes("resolveEffectiveNewSessionAgent()"));
 });
