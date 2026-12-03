@@ -578,13 +578,36 @@ def _success_text(name: str, outcome: RunOutcome, *, always: bool) -> str:
     return f"{head}\n{body}"
 
 
-def staleness_text(schedule: dict[str, Any], overdue: timedelta) -> str:
+def human_span(delta: timedelta) -> str:
+    """将时间跨度格式化为简洁中文时长。"""
+    secs = max(0, int(delta.total_seconds()))
+    if secs >= 3600:
+        hours = secs / 3600
+        return f"{hours:.0f} 小时"
+    minutes = max(1, round(secs / 60)) if secs > 0 else 0
+    return f"{minutes} 分钟"
+
+
+def staleness_text(
+    schedule: dict[str, Any],
+    overdue: timedelta,
+    *,
+    now: datetime | None = None,
+) -> str:
     name = schedule.get("name") or schedule.get("id", "")
-    hours = overdue.total_seconds() / 3600
-    span = f"{hours:.0f} 小时" if hours >= 1 else f"{overdue.total_seconds() / 60:.0f} 分钟"
+    over_span = human_span(overdue)
+    last_ok = schedule.get("last_success_at")
+    gap_part = ""
+    if now is not None:
+        ref = _parse_staleness_ref(schedule)
+        if ref is not None:
+            now_naive = now.replace(tzinfo=None)
+            gap = max(timedelta(0), now_naive - ref)
+            gap_label = "距上次成功" if last_ok else "距创建"
+            gap_part = f"（{gap_label} {human_span(gap)}）"
     return (
-        f"⚠️ 定时任务「{name}」已经 {span} 没有成功运行了。\n"
-        f"最后一次成功：{schedule.get('last_success_at') or '从来没有成功过'}。\n"
+        f"⚠️ 定时任务「{name}」已超过容忍线 {over_span} 没有成功运行{gap_part}。\n"
+        f"最后一次成功：{last_ok or '从来没有成功过'}。\n"
         f"这条提醒本身说明调度器还活着——不跑的是这个任务，去看 "
         f"frago schedule history {schedule.get('id')}。"
     )
@@ -1356,21 +1379,66 @@ async def run_scheduled(schedule: dict[str, Any]) -> RunOutcome:
     raise ValueError(f"run_scheduled 不认识 kind={kind}")
 
 
-def is_stale(schedule: dict[str, Any], now: datetime, period_seconds: int | None) -> timedelta | None:
-    """这条任务是不是已经该跑而没跑。返回逾期了多久，没逾期返回 None。"""
-    if not period_seconds or period_seconds <= 0:
-        return None
+STALENESS_CRON_GRACE_S = 180
+STALENESS_CRON_GRACE_MAX_S = 3600
+
+
+def _parse_staleness_ref(schedule: dict[str, Any]) -> datetime | None:
     last_ok = schedule.get("last_success_at")
-    ref = None
     if last_ok:
         try:
-            ref = datetime.fromisoformat(last_ok).replace(tzinfo=None)
+            return datetime.fromisoformat(str(last_ok)).replace(tzinfo=None)
         except ValueError:
-            ref = None
+            pass
+    try:
+        return datetime.fromisoformat(str(schedule["created_at"])).replace(tzinfo=None)
+    except (KeyError, ValueError):
+        return None
+
+
+def cron_late_grace_s(schedule: dict[str, Any]) -> int:
+    """cron 排程在计划触发点之后的容忍宽限（按 timeout 放宽，夹在 180–3600 秒）。"""
+    raw_timeout = schedule.get("timeout")
+    try:
+        timeout_s = int(raw_timeout) if raw_timeout is not None else STALENESS_CRON_GRACE_S
+    except (TypeError, ValueError):
+        timeout_s = STALENESS_CRON_GRACE_S
+    return max(STALENESS_CRON_GRACE_S, min(STALENESS_CRON_GRACE_MAX_S, timeout_s))
+
+
+def next_planned_at(cron_expr: str, ref: datetime) -> datetime | None:
+    """计算 ref 之后的下一个 cron 计划触发时刻（naive 时间对齐）。"""
+    try:
+        from croniter import croniter
+
+        return croniter(cron_expr, ref.replace(tzinfo=None)).get_next(datetime).replace(tzinfo=None)
+    except Exception:  # noqa: BLE001 — 坏 cron 表达式退回间隔口径，绝不抛错
+        return None
+
+
+def is_stale(schedule: dict[str, Any], now: datetime, period_seconds: int | None) -> timedelta | None:
+    """这条任务是不是已经该跑而没跑。返回逾期了多久，没逾期返回 None。
+
+    - cron 型：按「上次成功之后的下一个计划触发点 + 容忍宽限」判断，计划窗口外静止不报假警；
+      cron 表达式无效时平滑退回固定间隔口径。
+    - 固定间隔型：维持 ``last_success + STALENESS_PERIODS * period_seconds`` 口径不变。
+    """
+    ref = _parse_staleness_ref(schedule)
     if ref is None:
-        try:
-            ref = datetime.fromisoformat(schedule["created_at"]).replace(tzinfo=None)
-        except (KeyError, ValueError):
-            return None
-    overdue = now - ref - timedelta(seconds=period_seconds * STALENESS_PERIODS)
+        return None
+    now_naive = now.replace(tzinfo=None)
+
+    cron_expr = str(schedule.get("cron") or "").strip()
+    if cron_expr:
+        planned = next_planned_at(cron_expr, ref)
+        if planned is not None:
+            if now_naive < planned:
+                return None
+            grace = timedelta(seconds=cron_late_grace_s(schedule))
+            overdue = now_naive - (planned + grace)
+            return overdue if overdue.total_seconds() > 0 else None
+
+    if not period_seconds or period_seconds <= 0:
+        return None
+    overdue = now_naive - ref - timedelta(seconds=period_seconds * STALENESS_PERIODS)
     return overdue if overdue.total_seconds() > 0 else None

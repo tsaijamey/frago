@@ -660,9 +660,10 @@ class SchedulerService:
             overdue = ex.is_stale(schedule, now, self._period_seconds(schedule))
             if overdue is None:
                 continue
-            result = ex.deliver(schedule, ex.staleness_text(schedule, overdue), self._pa_enqueue)
+            text = ex.staleness_text(schedule, overdue, now=now)
+            result = ex.deliver(schedule, text, self._pa_enqueue)
             if result.get("status") == "queued":
-                await self._enqueue_notice(schedule, ex.staleness_text(schedule, overdue))
+                await self._enqueue_notice(schedule, text)
             try:
                 with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
                     self._load(strict=True)

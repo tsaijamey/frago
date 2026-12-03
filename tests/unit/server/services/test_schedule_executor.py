@@ -151,6 +151,45 @@ class TestStaleness:
         assert "star 名单" in text
         assert "30 小时" in text
 
+    def test_cron_计划窗口外静止不报逾期(self):
+        # 9-22 点每 30 分钟一次（最后一班 22:30）：22:35 成功后，次日 00:53 尚未到达 09:00 计划点，不应逾期
+        s = sched(
+            cron="*/30 9-22 * * *",
+            timeout=900,
+            last_success_at=datetime(2026, 8, 22, 22, 35, 0).isoformat(),
+        )
+        assert ex.is_stale(s, datetime(2026, 8, 23, 0, 53, 0), 1800) is None
+
+    def test_cron_双时间点之间静止不报逾期(self):
+        # 每天 3 点与 7 点：03:01 成功后，05:00 尚未到达 07:00 计划点，不应逾期
+        s = sched(
+            cron="0 3,7 * * *",
+            timeout=300,
+            last_success_at=datetime(2026, 8, 22, 3, 1, 0).isoformat(),
+        )
+        assert ex.is_stale(s, datetime(2026, 8, 22, 5, 0, 0), 4 * 3600) is None
+
+    def test_cron_窗口内真停摆判逾期且文案区分超线与断档(self):
+        # 09:12 成功，下一个计划点是 09:30，宽限 900s -> 09:45 容忍线；10:30 判定应逾期 45 分钟，断档 1 小时
+        s = sched(
+            name="日间巡检",
+            cron="*/30 9-22 * * *",
+            timeout=900,
+            last_success_at=datetime(2026, 8, 22, 9, 12, 0).isoformat(),
+        )
+        now = datetime(2026, 8, 22, 10, 30, 0)
+        overdue = ex.is_stale(s, now, 1800)
+        assert overdue == timedelta(minutes=45)
+        text = ex.staleness_text(s, overdue, now=now)
+        assert "45 分钟" in text
+        assert "距上次成功" in text
+
+    def test_坏_cron_表达式平滑退回固定间隔口径(self):
+        now = datetime(2026, 8, 22, 10, 0, 0)
+        s = sched(cron="not a cron", last_success_at=(now - timedelta(days=3)).isoformat())
+        overdue = ex.is_stale(s, now, 12 * 3600)
+        assert overdue is not None and overdue.total_seconds() > 0
+
 
 # --- 命令执行 ---------------------------------------------------------------
 
