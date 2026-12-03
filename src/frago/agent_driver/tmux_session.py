@@ -719,6 +719,10 @@ class TmuxAgentSession:
         # 每条命令都带 FRAGO_SESSION_ID）；这里对它们是同名覆盖成同一个编号，不冲突。
         # 借住模式同样注入：借的是别人的窗口，跑的是本场的 agent，命令前缀只覆盖这一条
         # 命令，不碰主人的环境。
+        from frago.session.self_id import _KERNEL_ENV_KEYS
+
+        if self.driver.agent_type in _KERNEL_ENV_KEYS:
+            merged_env.setdefault("FRAGO_CLI_AGENT", self.driver.agent_type)
         if self._own_listed_id():
             merged_env.setdefault("FRAGO_SESSION_ID", self._own_listed_id())
         elif self.session_id and (
@@ -790,6 +794,12 @@ class TmuxAgentSession:
                         self._tmux("kill-session", "-t", self._boot_session)
                     self._boot_session = None
             launch = self.driver.launch_command(ctx)
+            if self.driver.agent_type in _KERNEL_ENV_KEYS:
+                from frago.session.self_id import inherited_session_identity_unset_keys
+
+                unset_keys = inherited_session_identity_unset_keys(keep=merged_env.keys())
+                if unset_keys:
+                    launch = f"unset {' '.join(unset_keys)} && {launch}"
             if _WINDOWS:
                 launch = f"cd {shlex.quote(self.cwd)} && {launch}"
             self.send_text(launch)
