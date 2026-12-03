@@ -16,7 +16,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
-import fcntl
 import json
 import logging
 import os
@@ -221,20 +220,8 @@ def _lightweight_queue_dir(session_id: str) -> Path:
 
 @contextlib.contextmanager
 def _lightweight_flock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd: int | None = None
-    try:
-        if fcntl is not None:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+    with _flock_path(lock_path):
         yield
-    finally:
-        if fd is not None:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _lightweight_register_active_queue(session_id: str) -> None:
@@ -831,16 +818,33 @@ def _safe_lock_token(session_id: str) -> str:
 
 @contextlib.contextmanager
 def _flock_path(lock_path: Path) -> Iterator[None]:
+    """跨平台进程级排他文件锁（Unix 用 ``fcntl.flock``，Windows 用 ``msvcrt.locking``）。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked_unix = False
+    locked_win_msvcrt: Any = None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked_unix = True
+        else:
+            try:
+                import msvcrt as _msvcrt
+            except ImportError:
+                _msvcrt = None
+            if _msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                locked_win_msvcrt = _msvcrt
+        yield
+    finally:
+        if locked_unix and fcntl is not None:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
+        elif locked_win_msvcrt is not None:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                locked_win_msvcrt.locking(fd, locked_win_msvcrt.LK_UNLCK, 1)
         with contextlib.suppress(OSError):
             os.close(fd)
 
