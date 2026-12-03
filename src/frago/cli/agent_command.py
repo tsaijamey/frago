@@ -1047,6 +1047,12 @@ def should_use_ccr(config: dict | None, force_ccr: bool = False) -> tuple[bool, 
 
 # 动词名 → frago agent 的常驻会话子命令（实现在 drive_command）及身份自查子命令。
 _AGENT_SUBCOMMANDS = frozenset({"start", "send", "peek", "ls", "stop", "attach", "self", "whoami", "list-types"})
+# 常见子命令误写拦截名单（#124，PM-RELEASE-20261204-AGENT-CLI-TYPO-GUARD-1）：
+# 仅在无 --prompt-file / --resume 且仅有单个位置参数时拦截，避免误派空转 Worker。
+_AGENT_TYPO_SUBCOMMANDS = frozenset({
+    "status", "list", "ls", "ps", "help", "stop", "kill",
+    "logs", "cancel", "info", "show", "version",
+})
 # 隐藏的默认命令名：承载原 `frago agent <prompt> [options]` 全部逻辑。
 _DEFAULT_RUN_CMD = "__run__"
 
@@ -1064,6 +1070,28 @@ class AgentGroup(AgentFriendlyGroup):
     def parse_args(self, ctx, args):
         if args and (args[0] in _AGENT_SUBCOMMANDS or args[0] in ("--help", "-h")):
             return super().parse_args(ctx, args)
+        # PM-RELEASE-20261204-AGENT-CLI-TYPO-GUARD-1（#124）：
+        # 拦截敲错的单个子命令词（如 `frago agent status` / `frago agent list`），防止被当成裸 prompt 派出空转 Worker。
+        has_explicit_input = any(
+            a == "--prompt-file"
+            or a.startswith("--prompt-file=")
+            or a == "--resume"
+            or a.startswith("--resume=")
+            for a in args
+        )
+        if not has_explicit_input and args and not args[0].startswith("-"):
+            positionals = [a for a in args if not a.startswith("-")]
+            if len(positionals) == 1 and positionals[0].strip().lower() in (
+                _AGENT_TYPO_SUBCOMMANDS | _AGENT_SUBCOMMANDS
+            ):
+                bad = positionals[0].strip()
+                raise click.UsageError(
+                    f"未知子命令 '{bad}'（已拦截，未派出后台 Worker）。\n"
+                    f"合法子命令：{', '.join(sorted(_AGENT_SUBCOMMANDS))}；"
+                    "查看会话列表请用 `frago session list` 或 `frago agent ls`。\n"
+                    "若您确实要将该词作为任务内容执行，请使用 `--prompt-file` 传入或写明完整任务句子。",
+                    ctx=ctx,
+                )
         # 旧的裸 prompt / 选项在前 / 空参 → 默认命令，参数原样透传。
         return super().parse_args(ctx, [_DEFAULT_RUN_CMD, *args])
 
