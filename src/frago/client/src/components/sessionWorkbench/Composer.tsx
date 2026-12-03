@@ -57,6 +57,7 @@ import {
   GitBranch,
   ListOrdered,
   Loader2,
+  Quote,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -138,8 +139,9 @@ export interface ComposerProps {
   removeQuoteByMarkId?: { markId: string; note?: string; at: number } | null;
   /** 将草稿中的引用卡片列表同步给外层，用于驱动滚动条暂存轨双向状态。 */
   onQuotesChange?: (quotes: ComposerQuoteItem[]) => void;
-  /** 非轨视图 / 窄屏下在底部输入区右侧展示的「暂存 N」兜底入口。 */
+  /** 非轨视图 / 窄屏下在底部输入区右侧展示的「暂存 N / 已引用 N」兜底入口。 */
   stackCount?: number;
+  quoteCount?: number;
   showStackPill?: boolean;
   onOpenStackSummary?: (triggerEl: HTMLElement) => void;
   /**
@@ -353,6 +355,7 @@ export default function Composer({
   removeQuoteByMarkId = null,
   onQuotesChange,
   stackCount = 0,
+  quoteCount = 0,
   showStackPill = false,
   onOpenStackSummary,
   packedPrompt = null,
@@ -1276,6 +1279,18 @@ export default function Composer({
                   <span className="csp-dot" aria-hidden="true" />
                   <span>{t('workbench.stack.title')}</span>
                   <span className="csp-cnt">{stackCount}</span>
+                </button>
+              ) : showStackPill && quoteCount > 0 && !blocked && onOpenStackSummary ? (
+                <button
+                  type="button"
+                  data-testid="composer-quote-pill"
+                  className="composer-stack-pill is-quote"
+                  title={t('workbench.stack.summaryQuoteTitle', { count: quoteCount })}
+                  onClick={(e) => onOpenStackSummary(e.currentTarget)}
+                >
+                  <Quote size={11} strokeWidth={2.3} className="csp-ic" aria-hidden="true" />
+                  <span>{t('workbench.stack.statusQuoted')}</span>
+                  <span className="csp-cnt">{quoteCount}</span>
                 </button>
               ) : null}
               {composerBusy && !sending && !blocked ? (

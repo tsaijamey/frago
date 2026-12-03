@@ -35,7 +35,6 @@ import {
   dedupChildSessions,
   describeProcessSource,
   formatElapsedHuman,
-  partitionTreeSiblings,
   summarizeChildProcess,
   type ChildSessionTreeNode,
 } from '@/utils/sessionChildrenTree';
@@ -164,12 +163,10 @@ export function ProgressDelegationSection({
 
   const [historyExpandedBySid, setHistoryExpandedBySid] = useState<Record<string, boolean>>({});
   const [nodeExpandedOverrides, setNodeExpandedOverrides] = useState<Record<string, boolean>>({});
-  const [showAllFinishedMap, setShowAllFinishedMap] = useState<Record<string, boolean>>({});
   const [procDetailsOpen, setProcDetailsOpen] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     setNodeExpandedOverrides({});
-    setShowAllFinishedMap({});
     setProcDetailsOpen({});
   }, [sessionId]);
 
@@ -201,17 +198,6 @@ export function ProgressDelegationSection({
         const cur = key in prev ? prev[key] : node.defaultExpanded;
         return { ...prev, [key]: !cur };
       });
-    },
-    [sessionId]
-  );
-
-  const toggleFinishedSiblings = useCallback(
-    (parentKey: string) => {
-      const fullKey = `${sessionId}:${parentKey}`;
-      setShowAllFinishedMap((prev) => ({
-        ...prev,
-        [fullKey]: !prev[fullKey],
-      }));
     },
     [sessionId]
   );
@@ -248,14 +234,10 @@ export function ProgressDelegationSection({
     );
   }
 
-  const renderSiblingList = (nodes: ChildSessionTreeNode[], parentKey: string) => {
-    const partition = partitionTreeSiblings(nodes);
-    const showAll = Boolean(showAllFinishedMap[`${sessionId}:${parentKey}`]);
-    const listToRender = showAll ? nodes : partition.visibleNodes;
-
+  const renderSiblingList = (nodes: ChildSessionTreeNode[]) => {
     return (
       <>
-        {listToRender.map((node) => {
+        {nodes.map((node) => {
           const child = node.session;
           const meta = childStatusMeta(child.status, t);
           const nodeKey = `${sessionId}:${child.session_id}`;
@@ -368,33 +350,11 @@ export function ProgressDelegationSection({
               </div>
 
               {node.children.length > 0 && isNodeExpanded
-                ? renderSiblingList(node.children, child.session_id)
+                ? renderSiblingList(node.children)
                 : null}
             </div>
           );
         })}
-
-        {partition.hiddenCount > 0 ? (
-          <div
-            className="w-tree-more-wrap"
-            style={{
-              paddingLeft: `${Math.max(0, (nodes[0]?.visualDepth ?? 1) - 1) * 16}px`,
-            }}
-          >
-            <button
-              type="button"
-              data-testid={`tree-expand-finished-${parentKey}`}
-              onClick={() => toggleFinishedSiblings(parentKey)}
-              className="w-tree-more-btn"
-            >
-              {showAll
-                ? t('workbench.children.collapseFinished')
-                : t('workbench.children.expandAllFinished', {
-                    count: partition.hiddenCount,
-                  })}
-            </button>
-          </div>
-        ) : null}
       </>
     );
   };
@@ -449,7 +409,12 @@ export function ProgressDelegationSection({
               <span>{t('workbench.children.sessionsSection')}</span>
               <span className="w-delegation-count">{dedupedSessions.length}</span>
             </div>
-            <div className="w-tree-list">{renderSiblingList(treeNodes, 'root')}</div>
+            <div
+              data-testid="progress-child-sessions-scroll"
+              className="w-tree-list"
+            >
+              {renderSiblingList(treeNodes)}
+            </div>
           </div>
         ) : null}
 

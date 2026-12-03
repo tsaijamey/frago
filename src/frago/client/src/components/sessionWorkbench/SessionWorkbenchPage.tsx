@@ -287,12 +287,13 @@ export default function SessionWorkbenchPage() {
   const views = useSessionViews();
   const pins = useSessionPins();
   const [timelineOpen, setTimelineOpen] = useState(false);
+  const { hasFullHistory, loadingHistory, loadFullHistory } = sessions;
   // 首屏只拉轻量 24h 窗口；用户真正打开时间轴时再按需加载全量历史。
   useEffect(() => {
-    if (timelineOpen && !sessions.hasFullHistory && !sessions.loadingHistory) {
-      void sessions.loadFullHistory?.();
+    if (timelineOpen && !hasFullHistory && !loadingHistory) {
+      void loadFullHistory?.();
     }
-  }, [timelineOpen, sessions.hasFullHistory, sessions.loadingHistory, sessions.loadFullHistory]);
+  }, [timelineOpen, hasFullHistory, loadingHistory, loadFullHistory]);
   /** 顶栏点击数字员工头像或岗位芯片时打开自定义头像弹窗。 */
   const [avatarTarget, setAvatarTarget] = useState<EmployeeAvatarTarget | null>(null);
   /** 中栏是否正在展示内联「新建会话」起始页（替代原模态弹窗）。 */
@@ -528,7 +529,7 @@ export default function SessionWorkbenchPage() {
       }
     }
     return null;
-  }, [records, recordsSessionId, selectedId, selected?.tool_aborted]);
+  }, [records, recordsSessionId, selectedId]);
 
   const hasRunningWorker = Boolean(selected?.has_running_worker);
   const isToolAborted = Boolean(
@@ -1518,6 +1519,10 @@ export default function SessionWorkbenchPage() {
     () => marks.marks.filter((m) => m.kind === 'stack' && !m.used),
     [marks.marks]
   );
+  const quoteMarks = useMemo(
+    () => marks.marks.filter((m) => m.kind === 'quote'),
+    [marks.marks]
+  );
   const loadedRecordIds = useMemo(
     () => new Set((recordsSessionId === selectedId ? records : []).map((r) => r.id)),
     [records, recordsSessionId, selectedId]
@@ -1525,11 +1530,11 @@ export default function SessionWorkbenchPage() {
   const unloadedMarkIds = useMemo(
     () =>
       new Set(
-        activeStackMarks
+        [...activeStackMarks, ...quoteMarks]
           .filter((m) => !loadedRecordIds.has(m.record_id))
           .map((m) => m.id)
       ),
-    [activeStackMarks, loadedRecordIds]
+    [activeStackMarks, quoteMarks, loadedRecordIds]
   );
 
   const hasMainPane = Boolean(selectedId || isInboxOpen || showLaunch || creatingNew);
@@ -2133,6 +2138,7 @@ export default function SessionWorkbenchPage() {
           removeQuoteByMarkId={removeQuoteByMarkId}
           onQuotesChange={setComposerQuotes}
           stackCount={activeStackMarks.length}
+          quoteCount={quoteMarks.length}
           showStackPill={streamNonRail || isNarrowViewport}
           onOpenStackSummary={handleOpenStackSummaryFromComposer}
           packedPrompt={packedPrompt}

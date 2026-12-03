@@ -378,4 +378,39 @@ describe('StackPopover 3 态浮层交互', () => {
     fireEvent.click(backBtn);
     expect(onBack).toHaveBeenCalledTimes(1);
   });
+
+  it('summary 态在仅存在未加载 Quote 时展示已引用清单与未加载徽标，并支持一键定位原文', () => {
+    const q1 = mk('q1', {
+      kind: 'quote',
+      record_id: 'ag713:say',
+      text: 'APEXP-4913 Account Insights Action',
+      note: '',
+    });
+    const onLocate = vi.fn();
+
+    render(
+      <StackPopover
+        state={{ mode: 'summary', anchorRect: ANCHOR, triggerEl: null, placement: 'left' }}
+        marks={[q1]}
+        inDraftMarkIds={new Set()}
+        unloadedMarkIds={new Set(['q1'])}
+        onClose={vi.fn()}
+        onSwitchToItem={vi.fn()}
+        onFill={vi.fn()}
+        onRemoveFromDraft={vi.fn()}
+        onLocate={onLocate}
+        onDelete={vi.fn()}
+        onNoteChange={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('stack-popover').textContent).toContain('已引用 · 1 条');
+    const row = screen.getByTestId('stack-list-row');
+    expect(row.getAttribute('data-status')).toBe('quote');
+    expect(screen.getByTestId('stack-unloaded-badge').textContent).toContain('更早消息');
+
+    fireEvent.click(screen.getByTestId('stack-row-locate'));
+    expect(onLocate).toHaveBeenCalledTimes(1);
+    expect(onLocate).toHaveBeenCalledWith(q1);
+  });
 });

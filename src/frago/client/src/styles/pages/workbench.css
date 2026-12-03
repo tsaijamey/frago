@@ -3733,6 +3733,13 @@
   min-width: 0;
 }
 
+.w-tree-list {
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 4px;
+}
+
 .w-tree-branch {
   display: flex;
   flex-direction: column;
@@ -5013,11 +5020,31 @@
   background: var(--bg-card);
 }
 
+.mm-top-pill.has-unloaded-quote {
+  border-color: var(--accent-info-border);
+  color: var(--text-primary);
+  background: var(--bg-card);
+}
+
+.mm-top-pill.has-unloaded-quote:hover,
+.mm-top-pill.has-unloaded-quote.is-active {
+  border-color: var(--accent-info);
+  background: color-mix(in srgb, var(--accent-info) 12%, var(--bg-card));
+}
+
 .mm-top-pill .tp-dot {
   width: 5px;
   height: 5px;
   border-radius: 50%;
   background: var(--accent-warning);
+  flex-shrink: 0;
+}
+
+.mm-top-pill .tp-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-info);
   flex-shrink: 0;
 }
 
@@ -5125,6 +5152,10 @@
 
 .sp-st.is-draft {
   color: var(--accent-primary);
+}
+
+.sp-st.is-quote {
+  color: var(--accent-info);
 }
 
 .sp-st.is-used {
@@ -5456,6 +5487,15 @@
 
 .sp-row-dot.is-used {
   background: var(--text-muted);
+}
+
+.sp-row-ic.is-quote {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-info);
+  margin-top: 3px;
+  flex-shrink: 0;
 }
 
 .sp-row-text {
@@ -7290,7 +7330,29 @@
   gap: 3px;
 }
 
-/* Composer 非轨兜底「暂存 N」微胶囊 */
+.sp-quote-sec {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sp-quote-sec-hd {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent-info);
+}
+
+.sp-quote-sec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* Composer 非轨兜底「暂存 N / 已引用 N」微胶囊 */
 .composer-stack-pill {
   display: inline-flex;
   align-items: center;
@@ -7311,11 +7373,25 @@
   border-color: var(--accent-warning);
 }
 
+.composer-stack-pill.is-quote {
+  border-color: var(--accent-info-border);
+}
+
+.composer-stack-pill.is-quote:hover {
+  border-color: var(--accent-info);
+  background: color-mix(in srgb, var(--accent-info) 10%, var(--bg-secondary));
+}
+
 .composer-stack-pill .csp-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--accent-warning);
+}
+
+.composer-stack-pill .csp-ic {
+  color: var(--accent-info);
+  flex-shrink: 0;
 }
 
 .composer-stack-pill .csp-cnt {

@@ -18,6 +18,7 @@ import {
   Copy,
   Crosshair,
   Loader2,
+  Quote,
   Trash2,
   X,
 } from 'lucide-react';
@@ -128,7 +129,11 @@ export default function StackPopover({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const stackMarks = useMemo(() => marks.filter((m) => m.kind === 'stack'), [marks]);
-  const markById = useMemo(() => new Map(stackMarks.map((m) => [m.id, m])), [stackMarks]);
+  const quoteMarks = useMemo(() => marks.filter((m) => m.kind === 'quote'), [marks]);
+  const markById = useMemo(
+    () => new Map([...stackMarks, ...quoteMarks].map((m) => [m.id, m])),
+    [stackMarks, quoteMarks]
+  );
 
   const singleMark =
     state?.mode === 'item' ? (markById.get(state.markId) ?? null) : null;
@@ -191,7 +196,7 @@ export default function StackPopover({
       const top = clamp(rect.top - 12, 12, Math.max(12, vh - popH - 12));
       setCoords({ top, left });
     }
-  }, [state, stackMarks.length, usedExpanded, editingNoteId]);
+  }, [state, stackMarks.length, quoteMarks.length, usedExpanded, editingNoteId]);
 
   // 点击浮层外关闭 / Esc 编辑态仅取消编辑、非编辑态关闭并归还焦点至触发元素
   const onCloseRef = useRef(onClose);
@@ -262,6 +267,14 @@ export default function StackPopover({
   };
 
   const renderStatusPill = (mark: WorkbenchMark) => {
+    if (mark.kind === 'quote') {
+      return (
+        <span className="sp-st is-quote" data-testid="stack-popover-status">
+          <Quote size={10} strokeWidth={2.3} aria-hidden="true" />
+          {t('workbench.stack.statusQuoted')}
+        </span>
+      );
+    }
     const st = stackStatusOf(mark, inDraftMarkIds);
     if (st === 'draft') {
       return (
@@ -286,7 +299,8 @@ export default function StackPopover({
   };
 
   const renderRow = (mark: WorkbenchMark, backTarget?: StackPopoverBackTarget) => {
-    const st = stackStatusOf(mark, inDraftMarkIds);
+    const isQuote = mark.kind === 'quote';
+    const st = isQuote ? 'quote' : stackStatusOf(mark, inDraftMarkIds);
     const isUnloaded = unloadedMarkIds?.has(mark.id) ?? false;
     const isSearching = locateState?.[mark.id] === 'searching';
     const isNotFound = locateState?.[mark.id] === 'notFound';
@@ -298,14 +312,20 @@ export default function StackPopover({
         data-testid="stack-list-row"
         data-mark-id={mark.id}
         data-status={st}
-        className={`sp-row ${st === 'used' ? 'is-used' : ''}`}
+        className={`sp-row ${st === 'used' ? 'is-used' : ''} ${isQuote ? 'is-quote' : ''}`}
       >
         <button
           type="button"
           className="sp-row-main"
           onClick={() => onSwitchToItem?.(mark.id, backTarget)}
         >
-          <span className={`sp-row-dot is-${st}`} aria-hidden="true" />
+          {isQuote ? (
+            <span className="sp-row-ic is-quote" aria-hidden="true">
+              <Quote size={11} strokeWidth={2.3} />
+            </span>
+          ) : (
+            <span className={`sp-row-dot is-${st}`} aria-hidden="true" />
+          )}
           <span className="sp-row-text">
             <span className="sp-row-title">{title}</span>
             {snippet ? <span className="sp-row-sub">{snippet}</span> : null}
@@ -331,7 +351,18 @@ export default function StackPopover({
           >
             {isSearching ? <Loader2 size={11} className="animate-spin" /> : <Crosshair size={11} />}
           </button>
-          {st === 'draft' ? (
+          {isQuote ? (
+            <button
+              type="button"
+              className="sp-mini-btn"
+              data-testid="stack-row-copy"
+              title={t('workbench.stack.copyQuote')}
+              aria-label={t('workbench.stack.copyQuote')}
+              onClick={() => void handleCopy(mark)}
+            >
+              {copiedId === mark.id ? <Check size={11} /> : <Copy size={11} />}
+            </button>
+          ) : st === 'draft' ? (
             <button
               type="button"
               className="sp-mini-btn is-active"
@@ -350,7 +381,7 @@ export default function StackPopover({
               {mark.used ? t('workbench.stack.fillAgain') : t('workbench.stack.fill')}
             </button>
           )}
-          {mark.used ? (
+          {!isQuote && mark.used ? (
             <button
               type="button"
               className="sp-mini-btn is-danger"
@@ -432,7 +463,7 @@ export default function StackPopover({
               </button>
             </div>
 
-            {!mark.used ? (
+            {mark.kind === 'quote' ? null : !mark.used ? (
               <div className="sp-note-wrap">
                 <div className="sp-note-lbl">
                   <label htmlFor={`sp-note-${mark.id}`}>{t('workbench.stack.addNote')}</label>
@@ -532,7 +563,7 @@ export default function StackPopover({
               </button>
             </div>
 
-            {st === 'draft' ? (
+            {mark.kind === 'quote' ? null : st === 'draft' ? (
               <button
                 type="button"
                 className="sp-btn is-draft-remove"
@@ -559,8 +590,11 @@ export default function StackPopover({
     if (state.mode === 'cluster') {
       const items = state.markIds
         .map((id) => markById.get(id))
-        .filter((m): m is WorkbenchMark => Boolean(m && !m.used));
-      const pendingItems = items.filter((m) => stackStatusOf(m, inDraftMarkIds) === 'pending');
+        .filter((m): m is WorkbenchMark => Boolean(m && (m.kind === 'quote' || !m.used)));
+      const allQuoteCluster = items.length > 0 && items.every((m) => m.kind === 'quote');
+      const pendingItems = items.filter(
+        (m) => m.kind === 'stack' && stackStatusOf(m, inDraftMarkIds) === 'pending'
+      );
       const backTarget: StackPopoverBackTarget = {
         mode: 'cluster',
         clusterId: state.clusterId,
@@ -571,7 +605,9 @@ export default function StackPopover({
         <>
           <div className="sp-hd">
             <span className="sp-title">
-              {t('workbench.stack.clusterTitle', { count: items.length })}
+              {allQuoteCluster
+                ? t('workbench.stack.clusterQuoteTitle', { count: items.length })
+                : t('workbench.stack.clusterTitle', { count: items.length })}
             </span>
             <button
               type="button"
@@ -615,13 +651,19 @@ export default function StackPopover({
     const unloadedActive = active.filter((m) => unloadedMarkIds?.has(m.id));
     const loadedActive = active.filter((m) => !unloadedMarkIds?.has(m.id));
     const orderedActive = [...unloadedActive, ...loadedActive];
+    const unloadedQuotes = quoteMarks.filter((m) => unloadedMarkIds?.has(m.id));
+    const loadedQuotes = quoteMarks.filter((m) => !unloadedMarkIds?.has(m.id));
+    const orderedQuotes = [...unloadedQuotes, ...loadedQuotes];
+    const quoteOnlySummary = active.length === 0 && orderedQuotes.length > 0;
     const backTarget: StackPopoverBackTarget = { mode: 'summary' };
 
     return (
       <>
         <div className="sp-hd">
           <span className="sp-title">
-            {t('workbench.stack.summaryTitle', { count: active.length })}
+            {quoteOnlySummary
+              ? t('workbench.stack.summaryQuoteTitle', { count: orderedQuotes.length })
+              : t('workbench.stack.summaryTitle', { count: active.length })}
           </span>
           <button
             type="button"
@@ -637,9 +679,23 @@ export default function StackPopover({
         <div className="sp-list">
           {orderedActive.length > 0 ? (
             orderedActive.map((m) => renderRow(m, backTarget))
+          ) : orderedQuotes.length > 0 ? (
+            orderedQuotes.map((m) => renderRow(m, backTarget))
           ) : (
             <div className="sp-empty">{t('workbench.stack.emptyShort')}</div>
           )}
+
+          {orderedActive.length > 0 && orderedQuotes.length > 0 ? (
+            <div className="sp-quote-sec" data-testid="stack-summary-quotes">
+              <div className="sp-quote-sec-hd">
+                <Quote size={11} strokeWidth={2.3} aria-hidden="true" />
+                <span>{t('workbench.stack.quoteSection', { count: orderedQuotes.length })}</span>
+              </div>
+              <div className="sp-quote-sec-list">
+                {orderedQuotes.map((m) => renderRow(m, backTarget))}
+              </div>
+            </div>
+          ) : null}
 
           {used.length > 0 ? (
             <div className="sp-used-sec">

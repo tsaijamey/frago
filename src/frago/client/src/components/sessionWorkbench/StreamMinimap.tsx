@@ -71,6 +71,7 @@ interface Layout {
 interface StackLayoutSnapshot {
   entities: StackRailEntity[];
   unloadedStacks: WorkbenchMark[];
+  unloadedQuotes: WorkbenchMark[];
   usedStacks: WorkbenchMark[];
   hasTopPill: boolean;
   layerWidth: number;
@@ -91,6 +92,7 @@ const EMPTY_LAYOUT: Layout = {
 const EMPTY_STACK_LAYOUT: StackLayoutSnapshot = {
   entities: [],
   unloadedStacks: [],
+  unloadedQuotes: [],
   usedStacks: [],
   hasTopPill: false,
   layerWidth: 152,
@@ -284,10 +286,13 @@ export default function StreamMinimap({
 
     const tickTopById = new Map<string, number>();
     const measuredTicks: Tick[] = ticksRef.current.map((tick) => {
-      const rect =
+      let rect =
         typeof tick.range.getBoundingClientRect === 'function'
           ? tick.range.getBoundingClientRect()
           : (tick.range.startContainer.parentElement?.getBoundingClientRect() ?? null);
+      if (rect && rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0) {
+        rect = tick.range.startContainer.parentElement?.getBoundingClientRect() ?? rect;
+      }
       const y = rect ? topOf(rect) * k : 0;
       tickTopById.set(tick.id, y);
       return { key: tick.id, top: y, tone: tick.tone };
@@ -348,6 +353,7 @@ export default function StreamMinimap({
     };
 
     const unloadedStacks: WorkbenchMark[] = [];
+    const unloadedQuotes: WorkbenchMark[] = [];
     const usedStacks: WorkbenchMark[] = [];
     const activeItems: StackRailItem[] = [];
 
@@ -371,7 +377,9 @@ export default function StreamMinimap({
 
     for (const m of currentQuotes) {
       const rawY = locateMarkRawY(m);
-      if (rawY !== null) {
+      if (rawY === null) {
+        unloadedQuotes.push(m);
+      } else {
         activeItems.push({
           mark: m,
           status: 'quote',
@@ -380,9 +388,10 @@ export default function StreamMinimap({
       }
     }
 
+    const hasUnloaded = unloadedStacks.length > 0 || unloadedQuotes.length > 0;
     const hasActiveStacks = activeItems.some((it) => it.status !== 'quote');
     const hasTopPill =
-      unloadedStacks.length > 0 || (usedStacks.length > 0 && hasActiveStacks);
+      hasUnloaded || (usedStacks.length > 0 && hasActiveStacks);
     const topReserve = hasTopPill ? 28 : 4;
     const entities = layoutStackLabels(activeItems, effectiveRailH, topReserve);
     const layerWidth = labelsLayerRef.current?.clientWidth || 152;
@@ -391,6 +400,7 @@ export default function StreamMinimap({
     setStackLayout({
       entities,
       unloadedStacks,
+      unloadedQuotes,
       usedStacks,
       hasTopPill,
       layerWidth,
@@ -608,45 +618,66 @@ export default function StreamMinimap({
             })}
           </svg>
 
-          {stackLayout.hasTopPill ? (
-            <button
-              type="button"
-              data-testid="stack-top-summary"
-              className={`mm-top-pill${stackLayout.unloadedStacks.length > 0 ? ' has-unloaded' : ''}${
-                summaryActive ? ' is-active' : ''
-              }`}
-              onClick={(e) => {
-                e.stopPropagation();
-                clearHoverTip();
-                onOpenPopover?.({
-                  mode: 'summary',
-                  anchorRect: toAnchorRect(e.currentTarget),
-                  triggerEl: e.currentTarget,
-                  placement: 'left',
-                });
-              }}
-            >
-              {stackLayout.unloadedStacks.length > 0 ? (
-                <>
-                  <span className="tp-dot" aria-hidden="true" />
+          {stackLayout.hasTopPill ? (() => {
+            const unloadedCount =
+              stackLayout.unloadedStacks.length + stackLayout.unloadedQuotes.length;
+            const quoteOnlyUnloaded =
+              stackLayout.unloadedStacks.length === 0 && stackLayout.unloadedQuotes.length > 0;
+            return (
+              <button
+                type="button"
+                data-testid="stack-top-summary"
+                data-quote-only={quoteOnlyUnloaded ? 'true' : undefined}
+                className={`mm-top-pill${
+                  stackLayout.unloadedStacks.length > 0
+                    ? ' has-unloaded'
+                    : quoteOnlyUnloaded
+                      ? ' has-unloaded-quote'
+                      : ''
+                }${summaryActive ? ' is-active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  clearHoverTip();
+                  onOpenPopover?.({
+                    mode: 'summary',
+                    anchorRect: toAnchorRect(e.currentTarget),
+                    triggerEl: e.currentTarget,
+                    placement: 'left',
+                  });
+                }}
+              >
+                {unloadedCount > 0 ? (
+                  <>
+                    {quoteOnlyUnloaded ? (
+                      <span className="tp-ic" aria-hidden="true">
+                        <Quote size={10} strokeWidth={2.3} />
+                      </span>
+                    ) : (
+                      <span className="tp-dot" aria-hidden="true" />
+                    )}
+                    <span className="lbl-txt">
+                      {stackLayout.usedStacks.length > 0
+                        ? t('workbench.stack.topEarlierAndUsed', {
+                            earlier: unloadedCount,
+                            used: stackLayout.usedStacks.length,
+                          })
+                        : quoteOnlyUnloaded
+                          ? t('workbench.stack.topEarlierQuote', {
+                              count: stackLayout.unloadedQuotes.length,
+                            })
+                          : t('workbench.stack.topEarlier', {
+                              count: unloadedCount,
+                            })}
+                    </span>
+                  </>
+                ) : (
                   <span className="lbl-txt">
-                    {stackLayout.usedStacks.length > 0
-                      ? t('workbench.stack.topEarlierAndUsed', {
-                          earlier: stackLayout.unloadedStacks.length,
-                          used: stackLayout.usedStacks.length,
-                        })
-                      : t('workbench.stack.topEarlier', {
-                          count: stackLayout.unloadedStacks.length,
-                        })}
+                    {t('workbench.stack.topUsed', { count: stackLayout.usedStacks.length })}
                   </span>
-                </>
-              ) : (
-                <span className="lbl-txt">
-                  {t('workbench.stack.topUsed', { count: stackLayout.usedStacks.length })}
-                </span>
-              )}
-            </button>
-          ) : null}
+                )}
+              </button>
+            );
+          })() : null}
 
           {stackLayout.entities.map((ent) => {
             if (ent.kind === 'single') {
@@ -717,11 +748,9 @@ export default function StreamMinimap({
             }
 
             const isActive =
-              !ent.allQuote &&
               activePopover?.mode === 'cluster' &&
               activePopover.clusterId === ent.id;
             const clusterMarks = ent.items.map((x) => x.mark);
-            const clusterStackMarks = clusterMarks.filter((m) => m.kind === 'stack');
             const label = stackLabelText(ent.prefItem.mark);
             return (
               <button
@@ -741,14 +770,14 @@ export default function StreamMinimap({
                 onClick={(e) => {
                   e.stopPropagation();
                   clearHoverTip();
-                  if (ent.allQuote || clusterStackMarks.length === 0) {
+                  if (!onOpenPopover) {
                     locateOrScrollMark(ent.prefItem.mark, ent.prefItem.rawY);
                     return;
                   }
-                  onOpenPopover?.({
+                  onOpenPopover({
                     mode: 'cluster',
                     clusterId: ent.id,
-                    markIds: clusterStackMarks.map((m) => m.id),
+                    markIds: clusterMarks.map((m) => m.id),
                     anchorRect: toAnchorRect(e.currentTarget),
                     triggerEl: e.currentTarget,
                     placement: 'left',

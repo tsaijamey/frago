@@ -638,6 +638,56 @@ describe('方案 4A：过程旁白过滤、滚动条暂存轨、180ms 悬停提�
       expect(onLocateMark).toHaveBeenCalledTimes(1);
       expect(onLocateMark).toHaveBeenCalledWith(quoteMark);
       expect(onOpenPopover).not.toHaveBeenCalled();
+
+      // 向下滚到底部时（原文仍在已加载 DOM 内），引用标签保持固定在右侧轨道不消失
+      scrollBox.scrollTop = 720;
+      userEl.getBoundingClientRect = () =>
+        ({ top: 120 - 720, left: 0, right: 200, bottom: 180 - 720 } as DOMRect);
+      replyEl.getBoundingClientRect = () =>
+        ({ top: 520 - 720, left: 0, right: 200, bottom: 600 - 720 } as DOMRect);
+      fireEvent.scroll(scrollBox);
+      act(() => {
+        vi.advanceTimersByTime(20);
+      });
+      expect(screen.getByTestId('quote-rail-label').getAttribute('data-mark-id')).toBe('q-rail-1');
+    } finally {
+      scrollBox.remove();
+    }
+  });
+
+  it('原文落在更早未加载页时，Quote 在轨道顶部切换为蓝调汇总胶囊（与 Stack 同源常驻）', () => {
+    const unloadedQuote = mark('q-unloaded-1', 'ag713:say', 'APEXP-4913 Account Insights Action', {
+      kind: 'quote',
+    });
+    const onOpenPopover = vi.fn();
+    const scrollBox = document.createElement('div');
+    scrollBox.getBoundingClientRect = () =>
+      ({ top: 0, left: 0, right: 600, bottom: 480, width: 600, height: 480 } as DOMRect);
+    Object.defineProperty(scrollBox, 'scrollHeight', { configurable: true, value: 2400 });
+    Object.defineProperty(scrollBox, 'clientHeight', { configurable: true, value: 480 });
+    scrollBox.scrollTop = 1920;
+    document.body.appendChild(scrollBox);
+
+    try {
+      render(
+        <StreamMinimap
+          scrollRef={{ current: scrollBox }}
+          ticks={[]}
+          version={1}
+          onUserScroll={vi.fn()}
+          marks={[unloadedQuote]}
+          onOpenPopover={onOpenPopover}
+        />
+      );
+
+      const topPill = screen.getByTestId('stack-top-summary');
+      expect(topPill.className).toContain('has-unloaded-quote');
+      expect(topPill.getAttribute('data-quote-only')).toBe('true');
+      expect(topPill.textContent).toContain('更早引用 · 1');
+
+      fireEvent.click(topPill);
+      expect(onOpenPopover).toHaveBeenCalledTimes(1);
+      expect(onOpenPopover.mock.calls[0][0].mode).toBe('summary');
     } finally {
       scrollBox.remove();
     }
