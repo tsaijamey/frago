@@ -691,7 +691,7 @@ def _send_soft_interrupt_keys(
     if pooled is not None and callable(getattr(pooled, "send_keys", None)):
         with contextlib.suppress(Exception):
             pooled.send_keys("Escape")
-        sleep_fn(0.35)
+        sleep_fn(0.25)
         with contextlib.suppress(Exception):
             pooled.send_keys("C-c")
         return
@@ -704,7 +704,7 @@ def _send_soft_interrupt_keys(
             timeout=5,
             check=False,
         )
-    sleep_fn(0.35)
+    sleep_fn(0.25)
     with contextlib.suppress(Exception):
         subprocess.run(
             ["tmux", "send-keys", "-t", tmux_target, "C-c"],
@@ -786,7 +786,7 @@ def _interrupt_and_reinject_impl(
     # Tier 1: Soft interrupt on live tmux harness
     if tmux_name:
         _send_soft_interrupt_keys(tmux_name, pooled, sleep_fn=sleep_fn)
-        soft_deadline = clock_fn() + 2.5
+        soft_deadline = clock_fn() + 1.5
         while clock_fn() < soft_deadline:
             if not workbench_queue.is_session_busy(session_id):
                 status = send_when_idle(session_id, prompt_text, landed=landed, confirm_s=12.0)
@@ -799,7 +799,7 @@ def _interrupt_and_reinject_impl(
                         "preserved_queue_count": preserved_queue_count,
                     }
                 break
-            sleep_fn(0.25)
+            sleep_fn(0.15)
 
     # Tier 2: Safe exit / rebuild
     if borrowed:
@@ -1057,15 +1057,19 @@ def build_session_send_runtime_hooks(
         preserved_queue_count: int = 0,
     ) -> dict[str, Any]:
         final_prompt = prompt_override if prompt_override is not None else message
-        return _interrupt_and_reinject_impl(
-            session_id=session_id,
-            prompt_text=final_prompt,
-            cwd_hint=cwd_hint,
-            source=source,
-            abort_epoch=abort_epoch,
-            is_borrowed_harness=is_borrowed_harness,
-            preserved_queue_count=preserved_queue_count,
-        )
+        workbench_queue.mark_interrupt_in_progress(session_id, True)
+        try:
+            return _interrupt_and_reinject_impl(
+                session_id=session_id,
+                prompt_text=final_prompt,
+                cwd_hint=cwd_hint,
+                source=source,
+                abort_epoch=abort_epoch,
+                is_borrowed_harness=is_borrowed_harness,
+                preserved_queue_count=preserved_queue_count,
+            )
+        finally:
+            workbench_queue.mark_interrupt_in_progress(session_id, False)
 
     def _write_audit_record(
         *,
