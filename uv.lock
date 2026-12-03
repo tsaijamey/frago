@@ -378,7 +378,7 @@ wheels = [
 
 [[package]]
 name = "frago-cli"
-version = "1.5.129"
+version = "1.5.130"
 source = { editable = "." }
 dependencies = [
     { name = "arxiv" },
