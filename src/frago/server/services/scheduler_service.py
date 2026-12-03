@@ -18,8 +18,11 @@ PA 仍可以是 ``frago schedule add`` 的调用方（agent 可以给自己或�
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
+import os
+import sys
 import threading
 import time
 import uuid
@@ -27,6 +30,15 @@ from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
+
+from frago.file_guard import (
+    FileLockTimeoutError,
+    ProtectedFileReadError,
+    atomic_write_text,
+    backup_corrupted_file,
+    has_nonempty_file,
+    locked_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,25 +117,76 @@ class SchedulerService:
                     cls._instance = cls()
         return cls._instance
 
-    def _load(self) -> None:
-        if self._schedules_path.exists():
-            try:
-                data = json.loads(self._schedules_path.read_text(encoding="utf-8"))
-                self._schedules = [
-                    self._migrate_schedule(s) for s in data.get("schedules", [])
-                ]
-            except (json.JSONDecodeError, KeyError) as e:
-                logger.warning(f"Failed to load schedules: {e}")
+    _CONFIG_LOCK_TIMEOUT_S = 5.0
+    _RUNTIME_LOCK_TIMEOUT_S = 1.0
+    _AUDIT_MAX_BYTES = 2 * 1024 * 1024
+
+    def _audit_path(self) -> Path:
+        return self._schedules_path.with_name(f"{self._schedules_path.stem}.audit.jsonl")
+
+    def _append_audit(
+        self,
+        *,
+        action: str,
+        schedule_id: str,
+        schedule_name: str,
+        before_count: int,
+        after_count: int,
+        after_sha256: str,
+        changes: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        audit_path = self._audit_path()
+        record: dict[str, Any] = {
+            "ts": _now_utc().isoformat(),
+            "action": action,
+            "schedule_id": schedule_id,
+            "schedule_name": schedule_name,
+            "pid": os.getpid(),
+            "argv": list(sys.argv[:6]),
+            "before_count": before_count,
+            "after_count": after_count,
+            "after_sha256": after_sha256,
+        }
+        if changes:
+            record["changes"] = changes
+        try:
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            if audit_path.exists() and audit_path.stat().st_size >= self._AUDIT_MAX_BYTES:
+                rotated = audit_path.with_name(f"{audit_path.name}.1")
+                os.replace(audit_path, rotated)
+            with audit_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        except OSError as exc:
+            logger.warning("[scheduler] Failed to append audit log: %s", exc)
+
+    def _load(self, *, strict: bool = False) -> None:
+        if not self._schedules_path.exists():
+            self._schedules = []
+            return
+        try:
+            raw_text = self._schedules_path.read_text(encoding="utf-8")
+            if not raw_text.strip():
                 self._schedules = []
-        else:
+                return
+            data = json.loads(raw_text)
+            if not isinstance(data, dict) or not isinstance(data.get("schedules", []), list):
+                raise KeyError("schedules must be a list")
+            self._schedules = [
+                self._migrate_schedule(s) for s in data.get("schedules", [])
+            ]
+        except (json.JSONDecodeError, KeyError, TypeError, OSError) as e:
+            logger.warning(f"Failed to load schedules: {e}")
+            if strict and has_nonempty_file(self._schedules_path):
+                backup_corrupted_file(self._schedules_path, reason="corrupt")
+                raise ProtectedFileReadError(
+                    f"Refusing to overwrite corrupted schedules file {self._schedules_path}: {e}"
+                ) from e
             self._schedules = []
 
-    def _save(self) -> None:
-        self._schedules_path.parent.mkdir(parents=True, exist_ok=True)
-        self._schedules_path.write_text(
-            json.dumps({"schedules": self._schedules}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+    def _save(self) -> str:
+        payload = json.dumps({"schedules": self._schedules}, ensure_ascii=False, indent=2)
+        atomic_write_text(self._schedules_path, payload, encoding="utf-8", save_lkg=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     # --- PA integration ---
 
@@ -138,31 +201,35 @@ class SchedulerService:
         self, schedule_id: str, status: str, task_id: str | None = None
     ) -> None:
         """Update schedule execution result. Called by PA after decision."""
-        self._load()
-        for s in self._schedules:
-            if s["id"] == schedule_id:
-                s["last_status"] = status
-                # Append to history
-                history = s.setdefault("history", [])
-                entry: dict[str, Any] = {
-                    "triggered_at": s.get("last_run_at", _now_utc().isoformat()),
-                    "status": status,
-                    "msg_id": "",
-                    "task_id": task_id,
-                }
-                history.append(entry)
-                # Keep only the most recent 50 entries
-                if len(history) > 50:
-                    s["history"] = history[-50:]
-                self._save()
-                # Clear active flag for overlap control
-                self._active_schedule_ids.discard(schedule_id)
-                logger.info(
-                    "[scheduler] Schedule %s result updated: %s (task=%s)",
-                    schedule_id, status, task_id,
-                )
-                return
-        logger.warning("[scheduler] update_schedule_result: schedule %s not found", schedule_id)
+        try:
+            with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
+                self._load(strict=True)
+                for s in self._schedules:
+                    if s["id"] == schedule_id:
+                        s["last_status"] = status
+                        # Append to history
+                        history = s.setdefault("history", [])
+                        entry: dict[str, Any] = {
+                            "triggered_at": s.get("last_run_at", _now_utc().isoformat()),
+                            "status": status,
+                            "msg_id": "",
+                            "task_id": task_id,
+                        }
+                        history.append(entry)
+                        # Keep only the most recent 50 entries
+                        if len(history) > 50:
+                            s["history"] = history[-50:]
+                        self._save()
+                        # Clear active flag for overlap control
+                        self._active_schedule_ids.discard(schedule_id)
+                        logger.info(
+                            "[scheduler] Schedule %s result updated: %s (task=%s)",
+                            schedule_id, status, task_id,
+                        )
+                        return
+                logger.warning("[scheduler] update_schedule_result: schedule %s not found", schedule_id)
+        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+            logger.warning("[scheduler] update_schedule_result skipped (%s): %s", schedule_id, exc)
 
     @staticmethod
     def _migrate_schedule(s: dict[str, Any]) -> dict[str, Any]:
@@ -246,117 +313,144 @@ class SchedulerService:
         employee_id: str | None = None,
         session_title_template: str | None = None,
     ) -> dict[str, Any]:
-        self._load()
-        clean_emp = str(employee_id).strip() if employee_id else None
-        clean_tpl = str(session_title_template).strip() if session_title_template else None
-        if clean_emp:
-            kind = "employee"
-        elif command:
-            kind = "command"
-        elif recipe_name:
-            kind = "recipe"
-        else:
-            kind = "prompt"
-        schedule_name = (
-            name
-            or recipe_name
-            or (f"@{clean_emp}" if clean_emp else "")
-            or (command or "")[:40]
-            or "unnamed"
-        )
-        schedule_prompt = prompt or (f"执行 recipe {recipe_name}" if recipe_name else "")
-        schedule = {
-            "id": f"sch_{uuid.uuid4().hex[:8]}",
-            "name": schedule_name,
-            "kind": kind,
-            "employee_id": clean_emp,
-            "session_title_template": clean_tpl,
-            "prompt": schedule_prompt,
-            "recipe": recipe_name,
-            "recipe_name": recipe_name,  # backward compat
-            "command": command,
-            "cwd": cwd,
-            "instructions": instructions,
-            "allowed_tools": list(allowed_tools or []),
-            "disallowed_tools": list(disallowed_tools or []),
-            "notify": notify or {"on": "change", "to": None, "context": {}},
-            "params": params or {},
-            "interval_seconds": interval_seconds,
-            "cron": cron,
-            "overlap": overlap,
-            "timeout": timeout,
-            "start_at": start_at,
-            "end_at": end_at,
-            "reply_channel": reply_channel,
-            "reply_context": reply_context or {},
-            "enabled": True,
-            "created_at": _now_utc().isoformat(),
-            "last_run_at": None,
-            "last_status": None,
-            "last_success_at": None,
-            "last_digest": None,
-            "consecutive_failures": 0,
-            "staleness_notified_at": None,
-            "run_count": 0,
-            "history": [],
-        }
-        self._schedules.append(schedule)
-        self._save()
-        return schedule
+        with locked_file(self._schedules_path, timeout_s=self._CONFIG_LOCK_TIMEOUT_S, exclusive=True):
+            self._load(strict=True)
+            before_count = len(self._schedules)
+            clean_emp = str(employee_id).strip() if employee_id else None
+            clean_tpl = str(session_title_template).strip() if session_title_template else None
+            if clean_emp:
+                kind = "employee"
+            elif command:
+                kind = "command"
+            elif recipe_name:
+                kind = "recipe"
+            else:
+                kind = "prompt"
+            schedule_name = (
+                name
+                or recipe_name
+                or (f"@{clean_emp}" if clean_emp else "")
+                or (command or "")[:40]
+                or "unnamed"
+            )
+            schedule_prompt = prompt or (f"执行 recipe {recipe_name}" if recipe_name else "")
+            schedule = {
+                "id": f"sch_{uuid.uuid4().hex[:8]}",
+                "name": schedule_name,
+                "kind": kind,
+                "employee_id": clean_emp,
+                "session_title_template": clean_tpl,
+                "prompt": schedule_prompt,
+                "recipe": recipe_name,
+                "recipe_name": recipe_name,  # backward compat
+                "command": command,
+                "cwd": cwd,
+                "instructions": instructions,
+                "allowed_tools": list(allowed_tools or []),
+                "disallowed_tools": list(disallowed_tools or []),
+                "notify": notify or {"on": "change", "to": None, "context": {}},
+                "params": params or {},
+                "interval_seconds": interval_seconds,
+                "cron": cron,
+                "overlap": overlap,
+                "timeout": timeout,
+                "start_at": start_at,
+                "end_at": end_at,
+                "reply_channel": reply_channel,
+                "reply_context": reply_context or {},
+                "enabled": True,
+                "created_at": _now_utc().isoformat(),
+                "last_run_at": None,
+                "last_status": None,
+                "last_success_at": None,
+                "last_digest": None,
+                "consecutive_failures": 0,
+                "staleness_notified_at": None,
+                "run_count": 0,
+                "history": [],
+            }
+            self._schedules.append(schedule)
+            sha = self._save()
+            self._append_audit(
+                action="add",
+                schedule_id=schedule["id"],
+                schedule_name=schedule_name,
+                before_count=before_count,
+                after_count=len(self._schedules),
+                after_sha256=sha,
+            )
+            logger.info("[scheduler] Added schedule %s (%s, kind=%s)", schedule["id"], schedule_name, kind)
+            return schedule
 
     def update_schedule(self, schedule_id: str, **updates: Any) -> dict[str, Any] | None:
         """原地更新一条定时任务的可编辑字段，保留 ID、创建时间、历史与运行统计。"""
-        self._load()
-        target: dict[str, Any] | None = None
-        for s in self._schedules:
-            if s["id"] == schedule_id:
-                target = s
-                break
-        if target is None:
-            return None
+        with locked_file(self._schedules_path, timeout_s=self._CONFIG_LOCK_TIMEOUT_S, exclusive=True):
+            self._load(strict=True)
+            before_count = len(self._schedules)
+            target: dict[str, Any] | None = None
+            for s in self._schedules:
+                if s["id"] == schedule_id:
+                    target = s
+                    break
+            if target is None:
+                return None
 
-        editable_keys = (
-            "name",
-            "kind",
-            "employee_id",
-            "session_title_template",
-            "prompt",
-            "recipe",
-            "recipe_name",
-            "command",
-            "cwd",
-            "params",
-            "instructions",
-            "allowed_tools",
-            "disallowed_tools",
-            "interval_seconds",
-            "cron",
-            "overlap",
-            "timeout",
-            "start_at",
-            "end_at",
-            "notify",
-            "enabled",
-        )
-        for key in editable_keys:
-            if key not in updates:
-                continue
-            val = updates[key]
-            if key in ("employee_id", "session_title_template"):
-                val = str(val).strip() if val else None
-            elif key in ("allowed_tools", "disallowed_tools"):
-                val = list(val or [])
-            elif key == "params":
-                val = dict(val or {})
-            target[key] = val
+            editable_keys = (
+                "name",
+                "kind",
+                "employee_id",
+                "session_title_template",
+                "prompt",
+                "recipe",
+                "recipe_name",
+                "command",
+                "cwd",
+                "params",
+                "instructions",
+                "allowed_tools",
+                "disallowed_tools",
+                "interval_seconds",
+                "cron",
+                "overlap",
+                "timeout",
+                "start_at",
+                "end_at",
+                "notify",
+                "enabled",
+            )
+            changes: dict[str, dict[str, Any]] = {}
+            for key in editable_keys:
+                if key not in updates:
+                    continue
+                old_val = target.get(key)
+                val = updates[key]
+                if key in ("employee_id", "session_title_template"):
+                    val = str(val).strip() if val else None
+                elif key in ("allowed_tools", "disallowed_tools"):
+                    val = list(val or [])
+                elif key == "params":
+                    val = dict(val or {})
+                if old_val != val:
+                    changes[key] = {"before": old_val, "after": val}
+                target[key] = val
 
-        if "recipe" in updates and "recipe_name" not in updates:
-            target["recipe_name"] = target.get("recipe")
-        elif "recipe_name" in updates and "recipe" not in updates:
-            target["recipe"] = target.get("recipe_name")
+            if "recipe" in updates and "recipe_name" not in updates:
+                target["recipe_name"] = target.get("recipe")
+            elif "recipe_name" in updates and "recipe" not in updates:
+                target["recipe"] = target.get("recipe_name")
 
-        self._save()
-        return target
+            sha = self._save()
+            self._append_audit(
+                action="update",
+                schedule_id=schedule_id,
+                schedule_name=str(target.get("name") or schedule_id),
+                before_count=before_count,
+                after_count=len(self._schedules),
+                after_sha256=sha,
+                changes=changes,
+            )
+            logger.info("[scheduler] Updated schedule %s (fields=%s)", schedule_id, sorted(changes.keys()))
+            return target
 
     def preview_next_runs(
         self,
@@ -413,22 +507,47 @@ class SchedulerService:
         return rows
 
     def remove_schedule(self, schedule_id: str) -> bool:
-        self._load()
-        before = len(self._schedules)
-        self._schedules = [s for s in self._schedules if s["id"] != schedule_id]
-        if len(self._schedules) < before:
-            self._save()
+        with locked_file(self._schedules_path, timeout_s=self._CONFIG_LOCK_TIMEOUT_S, exclusive=True):
+            self._load(strict=True)
+            before_count = len(self._schedules)
+            removed = next((s for s in self._schedules if s["id"] == schedule_id), None)
+            if removed is None:
+                return False
+            self._schedules = [s for s in self._schedules if s["id"] != schedule_id]
+            sha = self._save()
+            removed_name = str(removed.get("name") or schedule_id)
+            self._append_audit(
+                action="remove",
+                schedule_id=schedule_id,
+                schedule_name=removed_name,
+                before_count=before_count,
+                after_count=len(self._schedules),
+                after_sha256=sha,
+            )
+            logger.info("[scheduler] Removed schedule %s (%s)", schedule_id, removed_name)
             return True
-        return False
 
     def toggle_schedule(self, schedule_id: str) -> bool | None:
-        self._load()
-        for s in self._schedules:
-            if s["id"] == schedule_id:
-                s["enabled"] = not s["enabled"]
-                self._save()
-                return s["enabled"]
-        return None
+        with locked_file(self._schedules_path, timeout_s=self._CONFIG_LOCK_TIMEOUT_S, exclusive=True):
+            self._load(strict=True)
+            before_count = len(self._schedules)
+            for s in self._schedules:
+                if s["id"] == schedule_id:
+                    old_enabled = bool(s.get("enabled", True))
+                    s["enabled"] = not old_enabled
+                    sha = self._save()
+                    self._append_audit(
+                        action="toggle",
+                        schedule_id=schedule_id,
+                        schedule_name=str(s.get("name") or schedule_id),
+                        before_count=before_count,
+                        after_count=len(self._schedules),
+                        after_sha256=sha,
+                        changes={"enabled": {"before": old_enabled, "after": s["enabled"]}},
+                    )
+                    logger.info("[scheduler] Toggled schedule %s enabled=%s", schedule_id, s["enabled"])
+                    return s["enabled"]
+            return None
 
     def list_schedules(self) -> list[dict[str, Any]]:
         self._load()
@@ -544,8 +663,16 @@ class SchedulerService:
             result = ex.deliver(schedule, ex.staleness_text(schedule, overdue), self._pa_enqueue)
             if result.get("status") == "queued":
                 await self._enqueue_notice(schedule, ex.staleness_text(schedule, overdue))
-            schedule["staleness_notified_at"] = now.isoformat()
-            self._save()
+            try:
+                with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
+                    self._load(strict=True)
+                    for s in self._schedules:
+                        if s["id"] == schedule["id"]:
+                            s["staleness_notified_at"] = now.isoformat()
+                            self._save()
+                            break
+            except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+                logger.warning("[scheduler] staleness writeback skipped (%s): %s", schedule["id"], exc)
             logger.warning(
                 "[scheduler] %s 已逾期 %s 未成功运行，已通知（%s）",
                 schedule["id"], overdue, result.get("status"),
@@ -588,9 +715,17 @@ class SchedulerService:
                     continue
                 if end and now > end:
                     # Auto-disable expired schedules
-                    schedule["enabled"] = False
-                    self._save()
-                    logger.info("[scheduler] Schedule %s expired (end_at reached), disabled", schedule["id"])
+                    try:
+                        with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
+                            self._load(strict=True)
+                            for s in self._schedules:
+                                if s["id"] == schedule["id"]:
+                                    s["enabled"] = False
+                                    self._save()
+                                    break
+                        logger.info("[scheduler] Schedule %s expired (end_at reached), disabled", schedule["id"])
+                    except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+                        logger.warning("[scheduler] expire writeback skipped (%s): %s", schedule["id"], exc)
                     continue
                 if self._is_due(schedule, now):
                     await self._execute(schedule)
@@ -629,9 +764,21 @@ class SchedulerService:
                         break
 
                 # Immediately update last_run_at to prevent re-triggering on next tick
-                schedule["last_run_at"] = _now_utc().isoformat()
-                schedule["run_count"] = schedule.get("run_count", 0) + 1
-                self._save()
+                now_iso = _now_utc().isoformat()
+                try:
+                    with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
+                        self._load(strict=True)
+                        for s in self._schedules:
+                            if s["id"] == schedule_id:
+                                s["last_run_at"] = now_iso
+                                s["run_count"] = s.get("run_count", 0) + 1
+                                schedule = s
+                                self._save()
+                                break
+                except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+                    logger.warning("[scheduler] last_run_at writeback skipped (%s): %s", schedule_id, exc)
+                    schedule["last_run_at"] = now_iso
+                    schedule["run_count"] = schedule.get("run_count", 0) + 1
 
                 await self._execute_native(schedule)
         finally:
@@ -688,50 +835,54 @@ class SchedulerService:
 
         # 状态写回：成功清零失败计数并推进指纹，失败只累加计数、指纹不动
         # （指纹代表「上一次成功的样子」，失败没有样子可言）。
-        self._load()
-        for s in self._schedules:
-            if s["id"] != schedule_id:
-                continue
-            if triggered_at is None and schedule.get("last_run_at"):
-                s["last_run_at"] = schedule["last_run_at"]
-                s["run_count"] = max(
-                    int(s.get("run_count", 0)), int(schedule.get("run_count", 0))
-                )
-            s["last_status"] = "success" if outcome.ok else "failed"
-            s["last_session_id"] = outcome.session_id or None
-            if outcome.session_title:
-                s["last_session_title"] = outcome.session_title
-            if outcome.ok:
-                s["last_success_at"] = _now_utc().isoformat()
-                s["last_digest"] = outcome.digest
-                s["consecutive_failures"] = 0
-                s["staleness_notified_at"] = None
-            else:
-                s["consecutive_failures"] = int(s.get("consecutive_failures", 0)) + 1
-            run_item = {
-                "triggered_at": triggered_at or s.get("last_run_at", _now_utc().isoformat()),
-                "manual": triggered_at is not None,
-                "status": s["last_status"],
-                "kind": s.get("kind"),
-                "exit_code": outcome.exit_code,
-                "duration_ms": outcome.duration_ms,
-                "error": outcome.error[:300] if outcome.error else "",
-                "notified": decision.should,
-                "notify_status": notify_result.get("status"),
-                "notify_reason": decision.reason,
-                "task_id": None,
-                # 自然语言任务这一趟 CoreAgent 开的那场会话，以及命令/员工调用可能关联的会话编号。
-                "session_id": outcome.session_id or None,
-                "session_title": outcome.session_title or None,
-                "answer": outcome.stdout[:_ANSWER_LIMIT] if outcome.kind in ("prompt", "employee") else None,
-            }
-            s["last_run"] = run_item
-            history = s.setdefault("history", [])
-            history.append(run_item)
-            if len(history) > 50:
-                s["history"] = history[-50:]
-            self._save()
-            break
+        try:
+            with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
+                self._load(strict=True)
+                for s in self._schedules:
+                    if s["id"] != schedule_id:
+                        continue
+                    if triggered_at is None and schedule.get("last_run_at"):
+                        s["last_run_at"] = schedule["last_run_at"]
+                        s["run_count"] = max(
+                            int(s.get("run_count", 0)), int(schedule.get("run_count", 0))
+                        )
+                    s["last_status"] = "success" if outcome.ok else "failed"
+                    s["last_session_id"] = outcome.session_id or None
+                    if outcome.session_title:
+                        s["last_session_title"] = outcome.session_title
+                    if outcome.ok:
+                        s["last_success_at"] = _now_utc().isoformat()
+                        s["last_digest"] = outcome.digest
+                        s["consecutive_failures"] = 0
+                        s["staleness_notified_at"] = None
+                    else:
+                        s["consecutive_failures"] = int(s.get("consecutive_failures", 0)) + 1
+                    run_item = {
+                        "triggered_at": triggered_at or s.get("last_run_at", _now_utc().isoformat()),
+                        "manual": triggered_at is not None,
+                        "status": s["last_status"],
+                        "kind": s.get("kind"),
+                        "exit_code": outcome.exit_code,
+                        "duration_ms": outcome.duration_ms,
+                        "error": outcome.error[:300] if outcome.error else "",
+                        "notified": decision.should,
+                        "notify_status": notify_result.get("status"),
+                        "notify_reason": decision.reason,
+                        "task_id": None,
+                        # 自然语言任务这一趟 CoreAgent 开的那场会话，以及命令/员工调用可能关联的会话编号。
+                        "session_id": outcome.session_id or None,
+                        "session_title": outcome.session_title or None,
+                        "answer": outcome.stdout[:_ANSWER_LIMIT] if outcome.kind in ("prompt", "employee") else None,
+                    }
+                    s["last_run"] = run_item
+                    history = s.setdefault("history", [])
+                    history.append(run_item)
+                    if len(history) > 50:
+                        s["history"] = history[-50:]
+                    self._save()
+                    break
+        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+            logger.warning("[scheduler] native result writeback skipped (%s): %s", schedule_id, exc)
 
         logger.info(
             "[scheduler] %s (%s) → %s in %dms; notify=%s (%s)",
