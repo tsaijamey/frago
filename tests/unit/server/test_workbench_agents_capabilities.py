@@ -50,6 +50,7 @@ def test_list_agents_contains_capabilities_and_ui_features() -> None:
     assert opencode is not None
     assert opencode.capabilities.get("identity_probe") == "adapted"
     assert opencode.capabilities.get("transcript_sync") == "adapted"
+    assert opencode.capabilities.get("busy_probe") == "adapted"
     assert opencode.capabilities.get("awaiting_input_probe") == "fallback"
     assert opencode.supports_branch is True
 

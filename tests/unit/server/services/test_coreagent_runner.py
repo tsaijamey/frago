@@ -287,14 +287,35 @@ class TestStop:
         outcome = cr.stop("core_never")
         assert outcome == {"running": False, "stopped": False, "busy": False, "dropped": 0}
 
-    def test_叫停把排队中的话一并作废(self, fake_binary, no_real_popen):
-        for i in range(3):
-            cr.send_queued("core_q", f"第{i}句", cwd="/tmp")
-        time.sleep(0.2)
+    def test_叫停把排队中的话一并作废(self, tmp_path, monkeypatch, fake_binary, no_real_popen):
+        """Gate 4：叫停时不再丢弃 feeder 尚未喂出的提示词，而是统一转存保留到 workbench_queue。"""
+        from frago.server.services import workbench_queue
 
-        outcome = cr.stop("core_q")
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda sid: tmp_path / sid)
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: True)
 
-        assert outcome["dropped"] >= 1, "停的时候还排着的话要一起丢掉"
+        gate = threading.Event()
+        orig_feed_one = cr._feed_one
+
+        def slow_feed_one(sess, prompt):
+            orig_feed_one(sess, prompt)
+            gate.wait(timeout=2.0)
+
+        monkeypatch.setattr(cr, "_feed_one", slow_feed_one)
+
+        try:
+            for i in range(3):
+                cr.send_queued("core_q", f"第{i}句", cwd="/tmp")
+            time.sleep(0.1)
+
+            outcome = cr.stop("core_q")
+        finally:
+            gate.set()
+
+        assert outcome["dropped"] == 0, "Gate 4：叫停绝不丢弃已提交但未喂出的任务"
+        assert outcome["preserved"] == 2, "尚未喂出的 2 条句子必须转存到 workbench_queue"
+        saved = workbench_queue.list_queue("core_q")
+        assert [it["text"] for it in saved] == ["第1句", "第2句"]
         assert cr.queued_count("core_q") == 0
 
     def test_叫停往会话记录里补一行说是谁停的(self, monkeypatch, tmp_path, fake_binary, no_real_popen):

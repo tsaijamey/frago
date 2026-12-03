@@ -1241,6 +1241,36 @@ function isVisuallyRenderedSegment(seg: StreamSegment): boolean {
 }
 
 /**
+ * 判断一条统一记录是否为主会话的真实用户消息（非子代理、非工具回执、非纯异步回调注入）。
+ */
+export function isUserMessageRecord(record: WorkbenchRecord): boolean {
+  return (
+    record.kind === 'user.say' &&
+    record.agent_path.length === 0 &&
+    !record.payload.is_tool_result &&
+    !isPureAsyncCallbackRecord(record)
+  );
+}
+
+/**
+ * 严格基于当前镜头过滤、折叠、合并后最终渲染出来的可见列表（`segments`），
+ * 从末尾倒序寻找最后一条实际渲染出来的主会话用户消息（`user.say`）。
+ * 若整段记录中不存在可见的用户消息，返回 `null`（由调用方回退贴底）。
+ */
+export function findVisualLastUserRecord(
+  segments: StreamSegment[]
+): WorkbenchRecord | null {
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (!isVisuallyRenderedSegment(seg)) continue;
+    if (seg.kind === 'record' && isUserMessageRecord(seg.record)) {
+      return seg.record;
+    }
+  }
+  return null;
+}
+
+/**
  * 严格基于当前镜头过滤、折叠、合并后最终渲染出来的可见列表（`segments`），
  * 判定「视觉上最后一条显示出来的消息」是否为 stop 消息：
  * - 若列表末尾挂有兜底的活跃进展指示器（`agentOnIt`），说明当前轮尚在进行中，视觉末条非 stop；
@@ -1521,6 +1551,8 @@ export interface RecordStreamProps {
   locateTarget?: { mark: WorkbenchMark; at: number } | null;
   /** 跳回原处的下场：找到了、正在往前翻页找、翻到开头也没找到。 */
   onLocateResult?: (id: string, result: LocateState | 'found') => void;
+  /** 点击滚动条轨侧的引用标签/刻度时跳回并闪亮对应原文。 */
+  onLocateMark?: (mark: WorkbenchMark) => void;
   /**
    * 挂不挂缩略滚动条。会话页挂；Teams 页也用这条记录流，但那一页守着「一屏只有一处实心
    * 绿」，人发言的绿条放过去就破了它，所以默认不挂。
@@ -1607,6 +1639,8 @@ export interface RecordStreamProps {
   onCloseStackPopover?: () => void;
   /** 通知上层收起全屏 FileViewer。 */
   onCloseFileViewer?: () => void;
+  /** 当前会话是否处于「待你处理 (For you)」状态（用于避免无交互卡时误亮等待拍板警报）。 */
+  forYou?: boolean;
 }
 
 interface WatcherSlice {
@@ -1869,6 +1903,7 @@ export default function RecordStream({
   marks = NO_MARKS,
   locateTarget = null,
   onLocateResult,
+  onLocateMark,
   minimap = false,
   onSelectSession,
   onOpenFileDiff,
@@ -1897,6 +1932,7 @@ export default function RecordStream({
   fileViewerOpen = false,
   onCloseStackPopover,
   onCloseFileViewer,
+  forYou = false,
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
@@ -2879,18 +2915,15 @@ export default function RecordStream({
       }
     } else if (prev.first === null) {
       // 2. 初次装载会话最新页（或关闭文件/终端遮罩后补执行首次落地）：
-      //    仅在待执行会话切换落地且用户未手动滚动时，以当前镜头最终渲染出的视觉末条判定：
-      //    - 视觉末条为 stop 消息 -> 顶对齐该条消息头部并上落地锁（stopPinnedRecordId），
-      //      仅当完全无底部溢出（gap <= 0.5px）时才允许武装 followArmed，彻底杜绝 (0, 100.5px]
-      //      区间或异步撑高场景被 ResizeObserver 拽回底部；
-      //    - 视觉末条非 stop 消息 -> 保持默认贴底并武装自动跟随。
-      const shouldCheckStop = pendingSessionLanding.current && !userInteractedInSession.current;
+      //    仅在待执行会话切换落地且用户未手动滚动时，定位到当前镜头最后一条可见用户消息（user.say）：
+      //    - 存在可见 user.say -> 顶对齐该条用户消息头部并上落地锁（stopPinnedRecordId），
+      //      仅当完全无底部溢出（gap <= 0.5px）时才允许武装 followArmed，防止异步撑高被拽回底部；
+      //    - 无可见 user.say -> 回退贴底并武装自动跟随。
+      const shouldLandOnUser = pendingSessionLanding.current && !userInteractedInSession.current;
       pendingSessionLanding.current = false;
-      const visualStop = shouldCheckStop
-        ? findVisualLastStopRecord(segmentsRef.current, trailingProgressRef.current)
-        : null;
-      if (visualStop && scrollToRecordTop(visualStop.id)) {
-        stopPinnedRecordId.current = visualStop.id;
+      const lastUser = shouldLandOnUser ? findVisualLastUserRecord(segmentsRef.current) : null;
+      if (lastUser && scrollToRecordTop(lastUser.id)) {
+        stopPinnedRecordId.current = lastUser.id;
         const gap = el ? el.scrollHeight - el.scrollTop - el.clientHeight : 0;
         followArmed.current = gap <= 0.5;
         if (el) {
@@ -3432,7 +3465,7 @@ export default function RecordStream({
     showMinimap &&
     !filesOpen &&
     !terminalOpen &&
-    marks.some((m) => m.kind === 'stack' && !m.used);
+    marks.some((m) => (m.kind === 'stack' && !m.used) || m.kind === 'quote');
   const streamNonRail =
     !sessionId || !showMinimap || filesOpen || terminalOpen;
 
@@ -3916,23 +3949,17 @@ export default function RecordStream({
                 }
               }
             }
-            const cleanedStateDecision = cleanTailText(state?.decision);
-            const tasksAllowDecision = watcherTasks.length === 0 || waitingCount > 0;
-            if (!pendingCard && cleanedStateDecision && tasksAllowDecision) {
-              const waitingTask = watcherTasks.find((task) => task.status === 'waiting');
-              pendingCard = {
-                taskId: waitingTask?.id || latestSlice?.taskId || 'T1',
-                question: cleanedStateDecision,
-                hasInteractiveCard: false,
-              };
-            }
-
-            const curStateStatus: 'running' | 'waiting' | 'done' =
-              pendingCard || waitingCount > 0
+            // #9 真源收敛：Waiting decision 与 watcher-decision-banner 仅以真实未答交互决策卡为唯一真源；
+            // 无真实交互决策卡时绝不凭文本 decision / 陈旧 waiting 构造伪 pendingCard 或亮起琥珀等待警报。
+            const effectiveWaitingCount = pendingCard ? waitingCount : 0;
+            const curStateStatus: 'running' | 'waiting' | 'foryou' | 'done' =
+              pendingCard
                 ? 'waiting'
                 : state?.tail?.kind === 'now' || doingCount > 0
                   ? 'running'
-                  : 'done';
+                  : forYou
+                    ? 'foryou'
+                    : 'done';
             const curStateText =
               cleanTailText(state?.tail?.text) ||
               latestSlice?.doing ||
@@ -4041,8 +4068,8 @@ export default function RecordStream({
                         {doingCount > 0 ? <i className="w-dot d-run w-pulse" /> : null}
                         在办 {doingCount}
                       </span>
-                      <span className={`w-stat waiting ${waitingCount > 0 ? 'has' : ''}`}>
-                        待拍板 {waitingCount}
+                      <span className={`w-stat waiting ${effectiveWaitingCount > 0 ? 'has' : ''}`}>
+                        待拍板 {effectiveWaitingCount}
                       </span>
                       <span className="w-stat done">已办结 {doneCount}</span>
                     </div>
@@ -4079,6 +4106,10 @@ export default function RecordStream({
                           <span className="w-box-state waiting">
                             <i className="w-dot d-warn" />
                             Waiting decision
+                          </span>
+                        ) : curStateStatus === 'foryou' ? (
+                          <span className="w-box-state foryou" data-testid="watcher-state-foryou">
+                            {t('workbench.forYou.label')}
                           </span>
                         ) : (
                           <span className="w-box-state done">Completed</span>
@@ -4682,6 +4713,7 @@ export default function RecordStream({
           popoverOpen={Boolean(stackPopover)}
           activePopover={stackPopover}
           onOpenPopover={onOpenStackPopover}
+          onLocateMark={onLocateMark}
           showStackRail={!filesOpen && !terminalOpen}
         />
       ) : null}

@@ -55,6 +55,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import subprocess
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -322,6 +324,14 @@ def _bound_session_id(session: TmuxAgentSession) -> str | None:
     return agy_store.get_binding(session.session_id)
 
 
+def _model_flag(ctx: LaunchCtx) -> str:
+    """原生登录或显式覆盖时的 --model 启动参数；仅当 ctx.model 非空时注入。"""
+    model = (ctx.model or "").strip()
+    if not model:
+        return ""
+    return f" --model {shlex.quote(model)}"
+
+
 def _launch(ctx: LaunchCtx) -> str:
     """启动命令。续接时先确认那场会话的记录还在。
 
@@ -331,21 +341,22 @@ def _launch(ctx: LaunchCtx) -> str:
     故读失败 NEVER 误清一条好绑定。
     """
     _ensure_workspace_trusted(ctx.cwd)
+    model_part = _model_flag(ctx)
 
     if ctx.native_session_id:
         if agy_store.conversation_exists(ctx.session_id):
-            return f"agy {_BASE_FLAGS} --conversation {ctx.session_id}"
+            return f"agy {_BASE_FLAGS}{model_part} --conversation {ctx.session_id}"
         _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
-        return f"agy {_BASE_FLAGS}"
+        return f"agy {_BASE_FLAGS}{model_part}"
 
     bound = agy_store.get_binding(ctx.session_id)
     if bound:
         if agy_store.conversation_exists(bound):
-            return f"agy {_BASE_FLAGS} --conversation {bound}"
+            return f"agy {_BASE_FLAGS}{model_part} --conversation {bound}"
         agy_store.drop_binding(ctx.session_id)
     # 认领的起算点锚在新会话裸起之前：转录与摘要行都是会话建出来之后才写的，锚晚了会错过它。
     _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
-    return f"agy {_BASE_FLAGS}"
+    return f"agy {_BASE_FLAGS}{model_part}"
 
 
 # ── 认领 ────────────────────────────────────────────────────────────
@@ -391,7 +402,32 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
             return None
         if session in _FINALIZED_CLAIMS:
             return None
+        exclude_ids: set[str] = set()
+        with contextlib.suppress(Exception):
+            from frago.session.session_origin import find_relation, parent_from_env
+
+            env_parent = parent_from_env()
+            if env_parent:
+                exclude_ids.add(env_parent)
+            pre_rel = find_relation(session.session_id)
+            if pre_rel is not None and pre_rel.get("parent"):
+                exclude_ids.add(str(pre_rel["parent"]))
+        with contextlib.suppress(Exception):
+            from frago.session.async_dispatch import list_dispatch_jobs
+
+            for job in list_dispatch_jobs(target_session_id=session.session_id):
+                if job.caller_session_id:
+                    exclude_ids.add(job.caller_session_id)
+
         existing = agy_store.get_binding(session.session_id)
+        if existing is not None and existing in exclude_ids:
+            logger.warning(
+                "Dropping self-referential agy binding %s -> %s (matches caller)",
+                session.session_id,
+                existing,
+            )
+            agy_store.drop_binding(session.session_id)
+            existing = None
         if existing is not None:
             # 若本会话以未绑定状态裸起（锚点在），说明 agy-hook 已在 SessionStart 抢先写好了
             # 绑定；此处仍需完成一次驱动侧收尾（记派活账、改 tmux 窗口名）。
@@ -408,10 +444,12 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
                 since_ms,
                 prompt_tail=_CLAIM_PROMPT_TAILS.get(session),
                 handle=session.session_id,
+                exclude_ids=exclude_ids or None,
             )
             if not claimed:
                 return None
-            agy_store.put_binding(session.session_id, claimed, session.cwd)
+            if not agy_store.put_binding(session.session_id, claimed, session.cwd):
+                return None
         _FINALIZED_CLAIMS[session] = claimed
         # 认到真编号，顺手把「这场是 frago 派出去的」记进会话关系账——父会话编号从起会话
         # 那一刻的环境里认。记账 MUST 在这里做：绑定表在会话收场时就清了，跑完之后再想拿
@@ -664,6 +702,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
 
     _claim_once(session)
     baseline = _transcript_size(session)
+    had_baseline = baseline is not None and baseline > 0
     prepared = _prepare_agy_prompt(prompt, session_id=session.session_id)
     squeezed_tail = "".join(prepared.split())[-_TAIL_CHARS:]
     if squeezed_tail:
@@ -697,11 +736,32 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             attempt + 1,
             session.session_id,
         )
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
     if not landed:
+        attempts = 1 + _ENTER_RETRIES
+        if had_baseline:
+            tail = _capture_pane_safe(session)[-400:]
+            with contextlib.suppress(Exception):
+                session.send_keys("C-u")
+            sid = str(getattr(session, "session_id", None) or "")
+            logger.warning(
+                "agy submit unconfirmed after %d enters with baseline=%s (session=%s)",
+                attempts,
+                baseline,
+                sid,
+            )
+            raise TmuxSendError(
+                sid,
+                f"agy 消息投喂未落地：已尝试 {attempts} 次回车，会话记录仍未增长（baseline={baseline}），已清理输入框",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                attempts=attempts,
+                tail=tail,
+            )
         logger.debug(
-            "agy submit unconfirmed after %d enters; falling through to "
+            "agy cold-start submit unconfirmed after %d enters; falling through to "
             "completion polling (session=%s)",
-            1 + _ENTER_RETRIES,
+            attempts,
             session.session_id,
         )
 
@@ -1154,6 +1214,98 @@ def _write_settings(path: Path, data: dict[str, Any]) -> None:
     os.replace(str(tmp), str(path))
 
 
+_FALLBACK_KNOWN_MODELS: tuple[str, ...] = (
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "claude-opus-5-5-high",
+    "claude-opus-5-5-medium",
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium",
+)
+
+
+def _native_model_apply(model: str | None) -> None:
+    """原生登录态下仅原子更新 ``~/.gemini/antigravity-cli/settings.json`` 顶层 ``model`` 键。
+
+    严禁触碰 ``modelProvider`` / ``trustedWorkspaces`` / ``contextWindow`` 等其余键。
+    ``model`` 为 None 或空串时移除 ``model`` 键（交由 agy 默认）。
+    """
+    path = _settings_path()
+    data = _load_settings(path)
+    if data is None:
+        logger.warning("agy settings at %s is not a JSON object; leaving it alone", path)
+        return
+    cleaned = (model or "").strip()
+    if cleaned:
+        data["model"] = cleaned
+    else:
+        data.pop("model", None)
+    _write_settings(path, data)
+
+
+def _read_native_model() -> str | None:
+    """只读探测 ``~/.gemini/antigravity-cli/settings.json`` 当前的顶层 ``model`` 值。"""
+    data = _load_settings(_settings_path())
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _parse_agy_models_output(stdout: str) -> list[dict[str, str]]:
+    """解析 ``agy models`` 输出的 ``<model_id>\\t<Display Name>`` 列表。"""
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "\t" in stripped:
+            model_id, label = stripped.split("\t", 1)
+        else:
+            parts = re.split(r"\s{2,}", stripped, maxsplit=1)
+            model_id = parts[0]
+            label = parts[1] if len(parts) > 1 else parts[0]
+        model_id = model_id.strip()
+        label = label.strip() or model_id
+        if not model_id or model_id in seen:
+            continue
+        # 跳过可能的表头或分隔线
+        if model_id.lower() in ("id", "model", "model_id") or set(model_id) <= {"-", "=", "_"}:
+            continue
+        seen.add(model_id)
+        items.append({"id": model_id, "label": label})
+    return items
+
+
+def _list_native_models() -> list[dict[str, str]]:
+    """执行 ``agy models``（超时 5s）拉取实时可用模型，失败时降级到 ``_FALLBACK_KNOWN_MODELS``。"""
+    exe = _locate() or "agy"
+    try:
+        proc = subprocess.run(
+            [exe, "models"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            parsed = _parse_agy_models_output(proc.stdout)
+            if parsed:
+                return parsed
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("agy models failed, falling back to static list: %s", exc)
+    return [{"id": m, "label": m} for m in _FALLBACK_KNOWN_MODELS]
+
+
 register_driver(
     AgentDriver(
         agent_type="agy",
@@ -1182,25 +1334,14 @@ register_driver(
         # 是两个端点。
         profile_apply=_profile_apply,
         profile_revert=_profile_revert,
+        native_model_apply=_native_model_apply,
+        list_native_models=_list_native_models,
+        read_native_model=_read_native_model,
         # agy 只讲 Gemini 协议，不接受 Anthropic 那套通道。
         profile_protocol="gemini",
         profile_mode="file_and_env",
         is_busy=is_terminal_busy,
-        # 名单由 agy 自己的服务端下发（``agy models``），frago 无从推断。
-        known_models=(
-            "Gemini 4 Argon (High)",
-            "Gemini 4 Argon (Medium)",
-            "Gemini 4 Argon (Max)",
-            "gemini-3.8-flash-high",
-            "gemini-3.8-flash-medium",
-            "gemini-3.8-flash-low",
-            "claude-opus-5-5-high",
-            "claude-opus-5-5-medium",
-            "claude-opus-5-5-low",
-            "claude-sonnet-5-5-high",
-            "claude-sonnet-5-5-medium",
-            "claude-sonnet-5-5-low",
-            "gpt-oss-120b-medium",
-        ),
+        # 名单由 agy 自己的服务端下发（``agy models``），这里仅作离线兜底。
+        known_models=_FALLBACK_KNOWN_MODELS,
     )
 )

@@ -18,6 +18,7 @@ NEVER imports `frago.server` or `frago.cli`.
 from __future__ import annotations
 
 import contextlib
+import os
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,11 @@ from frago.employee.avatar import (
     save_uploaded_avatar_file,
 )
 from frago.employee.store import (
+    KERNEL_MODE_FOLLOW_MAIN,
+    ROLE_TYPE_EXECUTION,
+    ROLE_TYPE_MANAGEMENT,
     VALID_AGENT_KERNELS,
+    VALID_EMPLOYEE_ROLE_TYPES,
     EmployeeLedger,
     EmployeePostRecord,
     apply_resource_exclusions,
@@ -108,6 +113,8 @@ class EmployeeOntologyService:
         *,
         title: str,
         agent_kernel: str = "claude",
+        kernel_mode: str | None = None,
+        role_type: str | None = None,
         description: str = "",
         work_scope: str | None = None,
         cwd: str | None = None,
@@ -130,6 +137,19 @@ class EmployeeOntologyService:
             member_post_id=member_post_id,
             title=title,
             agent_kernel=agent_kernel,
+            # None = 这一栏不动，沿用磁盘上已有的值。历史文件没有这个字段，
+            # 读出来就是 follow_main——所以「不动」在旧文件上等于「跟随」。
+            kernel_mode=(
+                kernel_mode
+                if kernel_mode is not None
+                else (existing.kernel_mode if existing else KERNEL_MODE_FOLLOW_MAIN)
+            ),
+            # None = 这一栏不动，更新其他字段时保留磁盘已有值；全新创建且未传时保持 None（不静默赋默认）。
+            role_type=(
+                role_type
+                if role_type is not None
+                else (existing.role_type if existing else None)
+            ),
             description=description,
             work_scope=(
                 work_scope
@@ -186,6 +206,7 @@ class EmployeeOntologyService:
         member_post_id: str,
         *,
         agent_kernel: str | None = None,
+        role_type: str | None = None,
         work_scope: str | None = None,
         cwd: str | None = None,
         knowledge_domains: Sequence[str] = (),
@@ -207,6 +228,8 @@ class EmployeeOntologyService:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
         if agent_kernel is not None:
             record.agent_kernel = agent_kernel
+        if role_type is not None:
+            record.role_type = role_type
         if work_scope is not None:
             record.work_scope = work_scope
         if cwd is not None:
@@ -734,9 +757,10 @@ class EmployeeOntologyService:
             self._sync_ledger_quietly(post_id)
             ledger = load_ledger(post_id, base_dir=self._base_dir)
 
+        role_type_attr = record.role_type or "unset"
         lines: list[str] = [
             f'<frago-employee id="{record.member_post_id}" title="{record.title}" '
-            f'kernel="{record.agent_kernel}">'
+            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}">'
         ]
 
         lines.append("【员工身份与工作范畴】")
@@ -745,12 +769,26 @@ class EmployeeOntologyService:
             lines.append(f"职责：{record.description}")
         if record.work_scope:
             lines.append(f"工作范畴与方法论：{record.work_scope}")
-        lines.append(
-            "职责边界与泛化原则：凡属本岗位核心职责领域内的新问题（包括上面未逐一枚举的同类事项），"
-            "均按本岗位的执行准则、数据底账与配方工具链统筹推进；但必须死守**职责围栏**——"
-            "「非我职责绝对不由我来处理：因为我缺少目标领域的上下文、执行准则与专属 Worker 会话池，"
-            "强行越界处理需要耗费大量额外时间预备上下文，且执行路径不确定、风险极高」。"
-        )
+        if record.role_type == ROLE_TYPE_EXECUTION:
+            lines.append(
+                "职责边界与泛化原则：凡属本岗位核心职责领域内的新问题（包括上面未逐一枚举的同类事项），"
+                "均按本岗位的执行准则、数据底账与配方工具链推进；但必须死守**职责围栏**——"
+                "「非我职责绝对不由我来处理：因为我缺少目标领域的上下文与执行准则，"
+                "强行越界处理需要耗费大量额外时间预备上下文，且执行路径不确定、风险极高」。"
+            )
+        elif record.role_type == ROLE_TYPE_MANAGEMENT:
+            lines.append(
+                "职责边界与泛化原则：凡属本岗位核心职责领域内的新问题（包括上面未逐一枚举的同类事项），"
+                "均按本岗位的执行准则、数据底账与配方工具链统筹推进；但必须死守**职责围栏**——"
+                "「非我职责绝对不由我来处理：因为我缺少目标领域的上下文、执行准则与专属 Worker 会话池，"
+                "强行越界处理需要耗费大量额外时间预备上下文，且执行路径不确定、风险极高」。"
+            )
+        else:
+            lines.append(
+                "职责边界与泛化原则：凡属本岗位核心职责领域内的新问题（包括上面未逐一枚举的同类事项），"
+                "均按本岗位的执行准则、数据底账与配方工具链推进；但必须死守**职责围栏**——"
+                "「非我职责绝对不由我来处理，遇到非本岗问题应移交下方花名册中的对口同侪处理」。"
+            )
         lines.append("")
         if record.member_post_id == "desktop-operator":
             lines.append("【桌面主操作员核心范式：像人类使用操作系统一样使用 Agent OS（最捷径原则与两层硬边界）】")
@@ -790,71 +828,31 @@ class EmployeeOntologyService:
             lines.append(
                 "     - **第二层（录制视频或剧本演示 · 显式解说旁白 `narration`）**：当执行视频录制（`rec start` 或 `play --name <片名>`）时，系统会自动静默旁路 `ambient` 播音；此时你**应当**在 `frago desktop play` 剧本中通过 `say \"<解说词>\" --speak`（默认 `narration` 通道）主动发出面向成片观众的明确解说旁白（Narration），与操作步骤节拍同步收录进视频音轨。解说词必须直接讲解业务操作内容本身，严禁出现「现在开始录制」「我已经把录制停下来了」等跳戏的元状态话术。"
             )
+        elif record.role_type == ROLE_TYPE_MANAGEMENT:
+            lines.append("【职能定位：管理职能】")
+            lines.append(
+                "你是管理与统筹协调岗位，负责对齐人类意图、路由专业分工并把关交付，遵守以下三条红线："
+            )
+            lines.append(
+                "  1. **原样透传，不改写专业细节**：向专业执行岗转交任务或协查时，只传递人类原话（或与本次任务直接相关的关键原句与原始附件路径）、业务目标与不可逾越的红线，不替专业岗位消化改写方案细节、文案口径或技术实现方式。"
+            )
+            lines.append(
+                "  2. **尊重专业分工，不绕开同侪**：属于下方同侪花名册中某专业执行岗管辖领域的事务，必须通过 `frago employee invoke/ask` 交由对口执行岗处理，严禁绕开专业执行岗自行派通用 Worker 代做专业活。"
+            )
+            lines.append(
+                "  3. **只验货打回，不下手改成品**：执行岗或 Worker 交付成品后，你只对照人类原话、目标与红线核验把关；不符合要求时明确指出差距并打回原执行岗修订，严禁在管理会话里亲自下手修改专业成品。"
+            )
+            lines.append(
+                "  调度与回投要点：派发通用 Worker 前先对照下方「本岗在管 Worker 会话池」水位（`< 500k` 充裕可 `--resume` 续接，`>= 500k` 严禁硬塞须新开）；`frago employee invoke/ask` 与 `frago agent` 默认秒级返回 `[dispatched]` 并在完成后通过 `<frago-async-callback>` 回投当前会话流，收到回传后在当前你自己的会话里向人类交付完整结果与建议（需人类拍板时调 `frago app ask`，定时/子任务禁发卡）。"
+            )
+        elif record.role_type == ROLE_TYPE_EXECUTION:
+            # 执行职能首屏做减法：完整摘除旧管理铁律与 Worker 调度段，且不堆砌软提示词禁令（由 CLI 技术性否决兜底）。
+            pass
         else:
-            lines.append("【岗位角色定位：领域主理人与统筹指挥者】——管理者与人类决策参谋（严禁充当具体执行者）")
+            lines.append("【职能定位：待确认（尚未配置 role_type）】")
             lines.append(
-                "你是本领域的常驻主理人与统筹指挥者（Orchestrator），是**管理者与基于已知进度向人类给出决策建议的角色，绝对不是具体的执行者**。"
-                "你管理的核心内容只有四项：① **领域知识**（本岗知识域、数据底账、业务词汇表）；"
-                "② **执行准则**（本岗方法论、验收标准、归档规范）；"
-                "③ **事务围栏**（本岗职责边界 vs 同侪边界、安全禁令、需人类拍板的分叉点）；"
-                "④ **Worker 会话池与任务路由**（哪些会话在执行哪些任务、现有任务可以塞到哪些已有 Worker 会话里继续执行）。"
-                "你必须严格贯彻以下四条管理铁律："
-            )
-            lines.append(
-                "  1. **非我职责绝对不由我来处理（非本岗任务强制移交同侪）**：收到人类诉求的第一步是判定职责归属。"
-                "对于不属于本岗核心职责的任务，绝对不能由你自行处理或派你名下的普通 Worker 硬做——"
-                "因为你缺少目标岗位的领域上下文、执行准则与在管会话池，强行越界需要花大量额外时间预备上下文且执行路径会不确定。"
-                "遇到非本岗或跨领域任务时，MUST 立即执行 "
-                '`frago employee invoke <同侪员工id> "<完整转交人类诉求与已知关联背景>"`'
-                '（或 `frago employee ask <同侪员工id> "<问题与背景>"`）正式移交给下方花名册中的对口同侪员工处理；'
-            )
-            lines.append(
-                "  2. **先锚定终态、判清「直答 vs 派 Worker」，严禁把主会话变成执行现场或交半成品**："
-                "属本岗职责时，先做**意图反推**——只反推并锚定「人类最终要在真实环境里看到/拿到什么才算彻底办完」"
-                "（不在主会话替执行员细拆代码级排查步骤，也不得擅自加塞未授权需求），"
-                "严禁把中间动作当交付或缩水（如解 MR 冲突指远端冲突解除且可合并，不是本地 merge 完就收工）。"
-                "**免确认直推与动前确认边界**：只读核查、本地可逆试算、用户原话已明确做到哪一步或既定常规步骤，"
-                "**禁止再问、直接推进**；仅当同时满足「涉不可逆外部副作用（如远端推送、合并、改线上状态、对外发布/群发）"
-                "**且**用户原话未明说做到哪一步」时，才先动前确认（补事实用一句话问清；"
-                "需在互斥方案间拍板时，交互式主会话 MUST 调 `frago app ask` 出决策卡，定时/子任务禁发卡，严禁裸写纯文本选项）。"
-                "接着自问：**「凭当前对话、本岗位首屏语境、近期活跃事项、业务词汇表或刚交付的摘要，能否准确、无猜地直接回答？」**"
-                "**能直答的场景当场直接回答（不派 Worker）**："
-                "① 上下文已有明确答案（当前对话、`<frago-employee>` 语境、近期活跃事项、业务词汇表或刚交付摘要已覆盖）；"
-                "② 纯思考、判断与参谋（原理讨论、方案权衡、利弊分析、优先级排序、方向建议）；"
-                "③ 轻量追问与意图澄清（解释刚给过的结论、说明设计理由、上述边界对齐与动前确认）。"
-                "**必须派 Worker 的场景**（一旦缺一手证据不查会猜、或涉真实执行与改动，Employee **绝对不要自己去理解问题细节**——"
-                "严禁在主会话里亲自翻读业务源码、探查网页/视频/接口、下载切片、直接改文件或跑重度检索）："
-                "① 缺一手证据（需翻读源码、查日志、跨目录或历史会话取证、联网调研）；"
-                "② 涉及真实执行与改动（写代码、改配置与账本、跑配方或脚本、批量处理文件、长耗时多步流程）；"
-                "③ 需要独立视角验证（重要改动后的交叉代审与实测验收）；"
-                "④ 保护主会话上下文（中间过程会产生大量工具输出、会撑爆管理者工作记忆）。"
-                "进入派 Worker 分支时，结合已挂载的背景知识目录，把**可能与问题相关的所有参考信息的「方向」**"
-                "（候选知识域名 `frago <domain> find`、候选配方名 `frago recipe info/run <name> --params '<JSON>'`、"
-                "数据槽位路径、关联历史会话 `frago session ask <session_id>`，以及本岗执行准则、事务围栏与归档路径 "
-                "`~/.frago/data/<主体>/<YYYYMMDD>-<语义-slug>/`）写成任务书（`.md`），"
-                "**并在任务书中写清人类验收的终态定义与终态回读核验步骤**（两句实话写清终点标准与到哪儿回读确认），"
-                "交给 Worker 去探查、做事，并**让 Worker 帮 Employee 自身进行审核**；"
-            )
-            lines.append(
-                "  3. **Worker 会话池与 Context 水位调度决策（决定塞进已存在的 Worker 会话继续执行 vs. 新开 Worker 会话执行）**："
-                "对会话的管理除了知道**它在干什么**，还必须盯紧**它的 Context 水位已经多长了**，绝不能无限地往同一个 Worker 会话里塞相关的新 prompt！"
-                "派活前先查阅下方「本岗在管 Worker 会话池与在办任务台账」（仅分两档：`充裕 = 小于 500k`、`不充裕 = 大于等于 500k`）："
-                "仅当当前 prompt 属于某个已存在 Worker 会话正在推进的同一事务（后续追问、返工修正或补充核查）**且该会话的 Context 充裕（`< 500k tokens`）**时，"
-                "才执行 `frago agent --resume <已有worker_session_id> --prompt-file <任务书.md>`"
-                "（常驻会话亦可用 `frago agent send <name> --prompt-file <任务书.md>`）把任务塞进该已有会话继续执行；"
-                "若该已有会话的 **Context 不充裕（`>= 500k tokens`）**，或者当前是全新独立事务、多路并行子任务、独立交叉代审，"
-                "则**严禁继续往旧会话里硬塞**，必须执行 `frago agent --prompt-file <任务书.md>` 新开一个 Worker 会话执行"
-                "（并在新任务书中写明让新 Worker 执行 `frago session ask <旧worker_session_id> \"<需继承的前序结论与文件路径>\"` 交接上下文）；"
-            )
-            lines.append(
-                "  4. **默认非阻塞派发、终态回读核验与会话流自动回投闭环（必须在自身会话里给人类结果与决策建议，严禁让人类自查后台会话）**："
-                "人类只看着当前与你对话的这个会话窗口，**人类可能根本不知道任务发生在哪个 Worker 会话或同侪会话里**！"
-                "`frago employee invoke/ask` 与 `frago agent` 在员工会话中**默认秒级非阻塞返回 `[dispatched]` 回执**（无需任何 CLI 后台参数，亦无需加 `--wait`），"
-                "由 Frago 后台守护进程盯梢执行并在完成后将产出封装为 `<frago-async-callback>` 报文**自动投递回你当前会话的消息流**唤醒你；"
-                "收到 `[dispatched]` 后请先向人类简要同步派发状态并结束当前回合，待 `<frago-async-callback>` 回传到达后，你 MUST 基于已知进度完成管理审核与 `notebook.md` 沉淀，"
-                "**由后台 Worker 在人类最终看到的位置（如远端 MR 状态、8093 实际服务页面或真实落地文件）亲眼执行终态回读并将回读实证带回 `<frago-async-callback>` 报文；"
-                "主会话只基于回传证据做管理审阅把关——若发现缺少真实位置回读或仅交中间态，主会话严禁亲自调工具补查，必须续接原 Worker 或新开独立 Worker 补做终态回读，拿到实证后**再在**当前你自己的会话里**直接向 Human（人类）给出完整结果与下一步决策建议"
-                "（需人类拍板时调 `frago app ask`，定时/子任务禁发卡），绝不允许误以为人类会自己去看对应的后台会话！"
+                "当前岗位尚未配置「职能类型（管理职能 / 执行职能）」。人类直连交互会话请配合系统迁移提醒完成一次性职能确认并落盘；"
+                "完成配置前，仅按本岗位职责边界与既有数据资产稳妥响应当前请求，非本岗事务可经下方花名册移交对口同侪。"
             )
 
         peer_posts = [
@@ -870,7 +868,12 @@ class EmployeeOntologyService:
             )
             for peer in peer_posts:
                 peer_desc = peer.description or peer.work_scope[:80] or "领域专员"
-                lines.append(f"  - `{peer.member_post_id}`（{peer.title}）：{peer_desc}")
+                role_badge = (
+                    " [管理]"
+                    if peer.role_type == ROLE_TYPE_MANAGEMENT
+                    else (" [执行]" if peer.role_type == ROLE_TYPE_EXECUTION else "")
+                )
+                lines.append(f"  - `{peer.member_post_id}`（{peer.title}）{role_badge}：{peer_desc}")
                 assets_parts: list[str] = []
                 if peer.knowledge_domains:
                     assets_parts.append(f"知识域={','.join(peer.knowledge_domains[:5])}")
@@ -880,13 +883,22 @@ class EmployeeOntologyService:
                     assets_parts.append(f"数据槽位={','.join(peer.data_slots[:4])}")
                 if assets_parts:
                     lines.append(f"      管辖资产：{'；'.join(assets_parts)}")
-            lines.append(
-                "  跨域移交与协查命令：当人类诉求落入上述同侪员工的职责范畴时，MUST 执行 "
-                '`frago employee invoke <同侪员工id> "<完整转交人类诉求与已知关联背景>"` '
-                '（或 `frago employee ask <同侪员工id> "<附带必要背景的精准协查问题或任务>"`）'
-                "发起非阻塞移交（命令秒级返回 `[dispatched]`，后台完成后自动将 `<frago-async-callback>` 回传报文注入你当前会话流），"
-                "并在收到回传后在**当前你自己的会话里**向人类汇总交付结果与决策建议。"
-            )
+            if record.role_type == ROLE_TYPE_MANAGEMENT:
+                lines.append(
+                    "  跨域移交与协查命令：当人类诉求落入上述同侪员工的职责范畴时，MUST 原样透传人类原话（或关键原句与原始附件路径）、业务目标与红线，执行 "
+                    '`frago employee invoke <同侪员工id> "<人类原话、目标与红线>"` '
+                    '（或 `frago employee ask <同侪员工id> "<附带必要背景的精准协查问题或任务>"`）'
+                    "发起非阻塞移交（秒级返回 `[dispatched]`，完成后自动经 `<frago-async-callback>` 回投当前会话流），"
+                    "并在收到回传后在**当前你自己的会话里**向人类汇总交付结果与决策建议。"
+                )
+            else:
+                lines.append(
+                    "  跨域移交与协查命令：当人类诉求落入上述同侪员工的职责范畴时，MUST 执行 "
+                    '`frago employee invoke <同侪员工id> "<完整转交人类诉求与已知关联背景>"` '
+                    '（或 `frago employee ask <同侪员工id> "<附带必要背景的精准协查问题或任务>"`）'
+                    "发起非阻塞移交（命令秒级返回 `[dispatched]`，后台完成后自动将 `<frago-async-callback>` 回传报文注入你当前会话流），"
+                    "并在收到回传后在**当前你自己的会话里**向人类汇总交付结果与决策建议。"
+                )
 
         slot_sections: list[str] = []
         for slot in record.data_slots:
@@ -927,26 +939,56 @@ class EmployeeOntologyService:
             or is_frago_dev_post
         ):
             lines.append("")
-            lines.append("【管辖的知识域与配方工具链】——供写入任务书指派给 Worker 的参考方向目录")
-            if record.knowledge_domains:
-                lines.append(
-                    f"知识域：{', '.join(record.knowledge_domains)}"
-                    "（已有结论已在上下文或摘要中时可直接引用；需取证核验时把域名与终态核验写入任务书交 Worker 执行 `frago <domain> find`，主会话勿自行盲搜）"
-                )
-            if record.recipes:
-                lines.append(
-                    f"配方：{', '.join(record.recipes)}"
-                    "（把相关配方名作为参考方向写进任务书，交由 Worker 执行 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'`，切勿用 `-p`）"
-                )
+            if record.role_type == ROLE_TYPE_EXECUTION:
+                lines.append("【管辖的知识域与配方工具链】")
+                if record.knowledge_domains:
+                    lines.append(
+                        f"知识域：{', '.join(record.knowledge_domains)}"
+                        "（需取证核验时在当前会话直接执行 `frago <domain> find` 查询）"
+                    )
+                if record.recipes:
+                    lines.append(
+                        f"配方：{', '.join(record.recipes)}"
+                        "（需调用时在当前会话直接执行 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'`，切勿用 `-p`）"
+                    )
+            elif record.role_type == ROLE_TYPE_MANAGEMENT:
+                lines.append("【管辖的知识域与配方工具链】——供写入任务书指派给 Worker 或对口执行岗的参考方向目录")
+                if record.knowledge_domains:
+                    lines.append(
+                        f"知识域：{', '.join(record.knowledge_domains)}"
+                        "（已有结论已在上下文或摘要中时可直接引用；需取证核验时把域名与终态核验写入任务书交 Worker 执行 `frago <domain> find`，主会话勿自行盲搜）"
+                    )
+                if record.recipes:
+                    lines.append(
+                        f"配方：{', '.join(record.recipes)}"
+                        "（把相关配方名作为参考方向写进任务书，交由 Worker 执行 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'`，切勿用 `-p`）"
+                    )
+            else:
+                lines.append("【管辖的知识域与配方工具链】")
+                if record.knowledge_domains:
+                    lines.append(
+                        f"知识域：{', '.join(record.knowledge_domains)}"
+                        "（可通过 `frago <domain> find` 检索）"
+                    )
+                if record.recipes:
+                    lines.append(
+                        f"配方：{', '.join(record.recipes)}"
+                        "（可通过 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'` 查看或运行，切勿用 `-p`）"
+                    )
             if record.skills:
                 lines.append(
                     f"默认技能：{', '.join(record.skills)}"
                     "（新会话自动挂载技能正文；含舞台技能时自动触发三角色协同编排）"
                 )
             if is_recipe_author_post:
+                recipe_lead = (
+                    "配方构建权威章节与边界铁律：编写配方规格与实现前，MUST 先阅读 "
+                    if record.role_type == ROLE_TYPE_EXECUTION
+                    else "配方构建权威章节与边界铁律：派发配方规格与实现任务书时，MUST 指示 Worker 阅读 "
+                )
                 lines.append(
-                    "配方构建权威章节与边界铁律：派发配方规格与实现任务书时，MUST 指示 Worker 阅读 "
-                    "`frago book recipe-spec-writing`、`frago book recipe-creation`、"
+                    recipe_lead
+                    + "`frago book recipe-spec-writing`、`frago book recipe-creation`、"
                     "`frago book interactive-recipe`、`frago book must-recipe-data`；"
                     "**本机配方落盘即自动生效（直通 `local` 区主人权限，无需重启服务，更无需设置权限）**——"
                     "带页面的配方只需将 `default_mode` 设为打开页面的 mode（内部调用 `self.publish` + `self.open_page`）"
@@ -956,13 +998,18 @@ class EmployeeOntologyService:
                     "（`expose` 仅用于多账号服务器端向外部人员开放访问，除非用户当轮明确要求部署/开放给外部账号，否则绝不触碰）。"
                 )
             if is_frago_dev_post:
+                dev_tail = (
+                    "执行涉及服务重启的操作前，MUST 先阅读 `frago book must-system-frago` 与 `frago book better-server-restart`。"
+                    if record.role_type == ROLE_TYPE_EXECUTION
+                    else "派发涉及服务重启的任务书时，MUST 指示 Worker 阅读 `frago book must-system-frago` 与 `frago book better-server-restart`。"
+                )
                 lines.append(
                     "【frago 本机服务重启与代码生效铁律】改完 `frago` 源码后要在本机 `8093` 端口生效，"
                     "唯一标准动作是在 `/Users/frago/Repos/frago` 仓库目录执行 `uv run frago server restart`"
                     "（若改了前端 `src/frago/client` 则先 `npm run build`）；"
                     "该命令内部已自动完成本地版本打包与切换，"
                     "**严禁**在任务书、方案文档或 `frago app ask` 决策卡片中手写或推荐 `uv tool install` / `uv tool install --reinstall`！"
-                    "派发涉及服务重启的任务书时，MUST 指示 Worker 阅读 `frago book must-system-frago` 与 `frago book better-server-restart`。"
+                    + dev_tail
                 )
 
         canonical_prototype = _resolve_canonical_webui_prototype(record)
@@ -1017,12 +1064,22 @@ class EmployeeOntologyService:
         )
 
         recent_sessions = resolve_employee_recent_sessions(record, ledger, limit=10)
-        worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+        if record.role_type == ROLE_TYPE_EXECUTION:
+            worker_sessions = None
+            include_worker_pool = False
+        elif record.role_type == ROLE_TYPE_MANAGEMENT:
+            worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+            include_worker_pool = True
+        else:
+            worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+            include_worker_pool = bool(worker_sessions)
         lines.extend(
             _render_ledger_sections(
                 ledger,
                 recent_sessions=recent_sessions,
                 worker_sessions=worker_sessions,
+                include_worker_pool=include_worker_pool,
+                role_type=record.role_type,
             )
         )
 
@@ -1277,6 +1334,8 @@ def _render_ledger_sections(
     *,
     recent_sessions: Sequence[dict[str, Any]] | None = None,
     worker_sessions: Sequence[dict[str, Any]] | None = None,
+    include_worker_pool: bool = True,
+    role_type: str | None = None,
 ) -> list[str]:
     """账本的四栏精华、本岗在管 Worker 会话池与近期会话脉络，拼进新会话第一句话前面。
 
@@ -1286,7 +1345,7 @@ def _render_ledger_sections(
     每一栏空了就整段不写：一个空标题在每场会话里都占一行，读的人还得判断它是不是
     「还没填」——那是噪声，不是信息。
     """
-    if ledger is None and not recent_sessions and not worker_sessions:
+    if ledger is None and not recent_sessions and (not include_worker_pool or not worker_sessions):
         return []
     lines: list[str] = []
 
@@ -1308,9 +1367,18 @@ def _render_ledger_sections(
     if ledger is not None and ledger.intent_playbooks:
         lines.append("")
         lines.append("【高频意图与默认动作】")
-        lines.append(
-            "用户说下面这类话时，按「上下文可无猜直答则直答；需取证或执行按默认动作派 Worker 写清终态与回读；仅涉未明说边界的不可逆外部副作用才动前确认」处理："
-        )
+        if role_type == ROLE_TYPE_EXECUTION:
+            lines.append(
+                "用户说下面这类话时，按本岗位默认动作在当前会话直接推进交付；仅涉未明说边界的不可逆外部副作用才动前确认："
+            )
+        elif role_type == ROLE_TYPE_MANAGEMENT:
+            lines.append(
+                "用户说下面这类话时，按「上下文可无猜直答则直答；需取证或执行按默认动作路由对口执行岗或派 Worker 写清终态与回读；仅涉未明说边界的不可逆外部副作用才动前确认」处理："
+            )
+        else:
+            lines.append(
+                "用户说下面这类话时，优先参考下方默认动作稳妥处理；仅涉未明说边界的不可逆外部副作用才动前确认："
+            )
         for entry in ledger.intent_playbooks[:20]:
             intent = str(entry.get("intent", "")).strip()
             if not intent:
@@ -1338,50 +1406,51 @@ def _render_ledger_sections(
             if conclusion:
                 lines.append(f"      {conclusion}")
 
-    lines.append("")
-    lines.append("【本岗在管 Worker 会话池与在办任务台账（结合「在办内容」与「Context 水位」决定塞入已有会话 vs 新开会话）】")
-    lines.append(
-        "作为管理者，对会话的管理除了清楚**它在干什么**，还必须盯紧**它的 Context 水位已经多长了**（仅分两档：`充裕 = 小于 500k`、`不充裕 = 大于等于 500k`），绝不能无限往同一个会话里塞新 prompt："
-    )
-    lines.append(
-        "  - **塞进已存在的 Worker 会话继续执行**（同事务追问/返工修改，且该会话 `Context < 500k` 充裕）："
-        "`frago agent --resume <worker_session_id> --prompt-file <续接任务书.md>`"
-    )
-    lines.append(
-        "  - **新开一个 Worker 会话执行**（旧会话 `Context >= 500k` 不充裕、全新独立事务、多路并行子任务或独立视角交叉审核）："
-        "`frago agent --prompt-file <新任务书.md>`（若为 `>= 500k` 换仓，在新任务书中写明让新 Worker 执行 `frago session ask <旧worker_session_id> \"<需继承的前序结论与文件路径>\"`）"
-    )
-    if worker_sessions:
-        for w in worker_sessions[:12]:
-            w_sid = str(w.get("session_id", "")).strip()
-            if not w_sid:
-                continue
-            w_status = "运行中" if w.get("status") == "running" else "可续接"
-            w_agent = str(w.get("agent_type", "") or "worker").strip()
-            w_title = str(w.get("title", "") or w_sid).strip()
-            w_when = str(w.get("last_activity", "")).strip()
-            w_watermark = str(w.get("context_watermark", "") or "未知（< 500k · 充裕）").strip()
-            w_state = str(w.get("context_state", "") or "low").strip()
-            when_part = f"（{w_when}）" if w_when else ""
-            lines.append(
-                f"  - [Worker:{w_status}] worker_session_id=`{w_sid}` | 内核={w_agent} | 上下文水位={w_watermark} | 任务：{w_title}{when_part}"
-            )
-            w_conc = str(w.get("latest_conclusion", "")).strip()
-            if w_conc and w_conc != w_title:
-                lines.append(f"      最新进展/结论：{w_conc}")
-            if w_state == "high":
-                lines.append(
-                    f"      ⚠️ 上下文不充裕（>= 500k），严禁继续 --resume 塞入新 prompt！若需推进该事务，请执行 `frago agent --prompt-file <新任务书.md>` 新开 Worker，并在任务书中指示新 Worker 执行 `frago session ask {w_sid} \"<需提取的前序结论与文件路径>\"`"
-                )
-            else:
-                lines.append(
-                    f"      塞入该会话继续执行：`frago agent --resume {w_sid} --prompt-file <新任务书.md>`"
-                )
-    else:
+    if include_worker_pool:
+        lines.append("")
+        lines.append("【本岗在管 Worker 会话池与在办任务台账（结合「在办内容」与「Context 水位」决定塞入已有会话 vs 新开会话）】")
         lines.append(
-            "  - （当前暂无已记录的本岗专属 Worker 会话；首次派活请执行 `frago agent --prompt-file <任务书.md>` 新开 Worker，"
-            "系统会自动记录其 `worker_session_id` 供后续回合使用 `--resume` 塞入同一会话继续执行。）"
+            "作为管理者，对会话的管理除了清楚**它在干什么**，还必须盯紧**它的 Context 水位已经多长了**（仅分两档：`充裕 = 小于 500k`、`不充裕 = 大于等于 500k`），绝不能无限往同一个会话里塞新 prompt："
         )
+        lines.append(
+            "  - **塞进已存在的 Worker 会话继续执行**（同事务追问/返工修改，且该会话 `Context < 500k` 充裕）："
+            "`frago agent --resume <worker_session_id> --prompt-file <续接任务书.md>`"
+        )
+        lines.append(
+            "  - **新开一个 Worker 会话执行**（旧会话 `Context >= 500k` 不充裕、全新独立事务、多路并行子任务或独立视角交叉审核）："
+            "`frago agent --prompt-file <新任务书.md>`（若为 `>= 500k` 换仓，在新任务书中写明让新 Worker 执行 `frago session ask <旧worker_session_id> \"<需继承的前序结论与文件路径>\"`）"
+        )
+        if worker_sessions:
+            for w in worker_sessions[:12]:
+                w_sid = str(w.get("session_id", "")).strip()
+                if not w_sid:
+                    continue
+                w_status = "运行中" if w.get("status") == "running" else "可续接"
+                w_agent = str(w.get("agent_type", "") or "worker").strip()
+                w_title = str(w.get("title", "") or w_sid).strip()
+                w_when = str(w.get("last_activity", "")).strip()
+                w_watermark = str(w.get("context_watermark", "") or "未知（< 500k · 充裕）").strip()
+                w_state = str(w.get("context_state", "") or "low").strip()
+                when_part = f"（{w_when}）" if w_when else ""
+                lines.append(
+                    f"  - [Worker:{w_status}] worker_session_id=`{w_sid}` | 内核={w_agent} | 上下文水位={w_watermark} | 任务：{w_title}{when_part}"
+                )
+                w_conc = str(w.get("latest_conclusion", "")).strip()
+                if w_conc and w_conc != w_title:
+                    lines.append(f"      最新进展/结论：{w_conc}")
+                if w_state == "high":
+                    lines.append(
+                        f"      ⚠️ 上下文不充裕（>= 500k），严禁继续 --resume 塞入新 prompt！若需推进该事务，请执行 `frago agent --prompt-file <新任务书.md>` 新开 Worker，并在任务书中指示新 Worker 执行 `frago session ask {w_sid} \"<需提取的前序结论与文件路径>\"`"
+                    )
+                else:
+                    lines.append(
+                        f"      塞入该会话继续执行：`frago agent --resume {w_sid} --prompt-file <新任务书.md>`"
+                    )
+        else:
+            lines.append(
+                "  - （当前暂无已记录的本岗专属 Worker 会话；首次派活请执行 `frago agent --prompt-file <任务书.md>` 新开 Worker，"
+                "系统会自动记录其 `worker_session_id` 供后续回合使用 `--resume` 塞入同一会话继续执行。）"
+            )
 
     matched_sessions = (
         list(recent_sessions)
@@ -1390,14 +1459,23 @@ def _render_ledger_sections(
     )
     if matched_sessions:
         lines.append("")
-        lines.append("【本岗位生命延续：近期会话脉络与按需续接（供写入任务书的参考方向目录）】")
-        lines.append(
-            "新开员工会话从 0 历史消息 Token 轻装启动，但你的岗位生命周期连续不断代："
-            "当人类继续前序话题、提及「上次 / 之前 / 刚才 / 继续 / 那个报告」，"
-            "或当前任务与下列近期会话相关时，优先对照下方已列出的阶段结论——已够回答时当场直答；"
-            "若需调取前序会话里的深层细节，可将 `frago session ask <session_id> \"<要提取的前序结论、参数或文件路径>\"` "
-            "写入任务书交由 Worker 调取核实（或单轮轻量提取），切勿要求人类重述："
-        )
+        if role_type == ROLE_TYPE_EXECUTION:
+            lines.append("【本岗位生命延续：近期会话脉络与按需续接】")
+            lines.append(
+                "新开员工会话从 0 历史消息 Token 轻装启动，但你的岗位生命周期连续不断代："
+                "当人类继续前序话题、提及「上次 / 之前 / 刚才 / 继续 / 那个报告」，"
+                "或当前任务与下列近期会话相关时，优先对照下方已列出的阶段结论；"
+                "若需调取前序会话里的深层细节，可直接执行 `frago session ask <session_id> \"<要提取的前序结论、参数或文件路径>\"`，切勿要求人类重述："
+            )
+        else:
+            lines.append("【本岗位生命延续：近期会话脉络与按需续接（供写入任务书的参考方向目录）】")
+            lines.append(
+                "新开员工会话从 0 历史消息 Token 轻装启动，但你的岗位生命周期连续不断代："
+                "当人类继续前序话题、提及「上次 / 之前 / 刚才 / 继续 / 那个报告」，"
+                "或当前任务与下列近期会话相关时，优先对照下方已列出的阶段结论——已够回答时当场直答；"
+                "若需调取前序会话里的深层细节，可将 `frago session ask <session_id> \"<要提取的前序结论、参数或文件路径>\"` "
+                "写入任务书交由 Worker 调取核实（或单轮轻量提取），切勿要求人类重述："
+            )
         for entry in matched_sessions[:10]:
             sid = str(entry.get("session_id", "")).strip()
             title = str(entry.get("title", "")).strip() or sid
@@ -1556,6 +1634,7 @@ DEFAULT_STOCK_EMPLOYEE_SPEC: dict[str, Any] = {
     "member_post_id": "stock",
     "title": "Stock 投研与策略专员",
     "agent_kernel": "claude",
+    "role_type": ROLE_TYPE_EXECUTION,
     "description": (
         "专门负责股票与 ETF 全场景投研工作：涵盖日常对答、标的与行业调研、策略研究、"
         "策略回测与归因分析、特定股票与 ETF 的日常分析，以及 ~/.frago/data/stock "
@@ -1598,6 +1677,7 @@ def ensure_builtin_stock_employee(
         DEFAULT_STOCK_EMPLOYEE_SPEC["member_post_id"],
         title=DEFAULT_STOCK_EMPLOYEE_SPEC["title"],
         agent_kernel=DEFAULT_STOCK_EMPLOYEE_SPEC["agent_kernel"],
+        role_type=DEFAULT_STOCK_EMPLOYEE_SPEC["role_type"],
         description=DEFAULT_STOCK_EMPLOYEE_SPEC["description"],
         work_scope=DEFAULT_STOCK_EMPLOYEE_SPEC["work_scope"],
         knowledge_domains=DEFAULT_STOCK_EMPLOYEE_SPEC["knowledge_domains"],
@@ -1621,6 +1701,7 @@ DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC: dict[str, Any] = {
     "member_post_id": "desktop-operator",
     "title": "桌面主操作员",
     "agent_kernel": "coreagent",
+    "role_type": ROLE_TYPE_EXECUTION,
     "description": (
         "虚拟桌面（frago desktop / agent_os）主操作员，像人类使用操作系统一样通过浏览器、CLI Agent 与桌面视觉工具高效完成任务；"
         "仅调用 agent_os 工具，严禁亲自直接修改项目源码；采用双层语音体系（日常交互由旁路 ambient 播报，录制视频时通过 say --speak 发出显式 narration 解说旁白）。"
@@ -1669,6 +1750,7 @@ def ensure_builtin_desktop_operator_employee(
         DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["member_post_id"],
         title=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["title"],
         agent_kernel=resolved_kernel,
+        role_type=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["role_type"],
         description=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["description"],
         work_scope=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["work_scope"],
         knowledge_domains=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["knowledge_domains"],
@@ -1677,4 +1759,145 @@ def ensure_builtin_desktop_operator_employee(
         schedule_ids=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["schedule_ids"],
     )
     return record
+
+
+EXECUTION_ROLE_DISPATCH_FORBIDDEN_CODE: str = "EXECUTION_ROLE_DISPATCH_FORBIDDEN"
+
+
+def format_execution_role_dispatch_forbidden_message(member_post_id: str) -> str:
+    """放行单 PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1 锁定的执行职能否决标准报错文案。"""
+    return (
+        f"【已拒绝：当前岗位为「执行职能」，禁止派发 Worker】"
+        f"当前岗位（{member_post_id}）的职能类型为「执行职能」，不允许调用 `frago agent` 启动后台 Worker 子会话。"
+        f"请直接在当前会话中亲自完成本岗位的查询、分析、修改与验证任务。"
+        f"如遇到超出本岗位专业边界的问题，仍可正常使用 `frago employee ask` 或 `frago employee invoke` 向对口同侪发起协查或移交。"
+    )
+
+
+class ExecutionRoleDispatchForbiddenError(PermissionError):
+    """执行职能岗位尝试派发后台 Worker 时抛出的技术性否决异常。"""
+
+    def __init__(self, employee_id: str, *, title: str = "") -> None:
+        self.employee_id = employee_id
+        self.title = title or employee_id
+        self.role_type = ROLE_TYPE_EXECUTION
+        self.error_code = EXECUTION_ROLE_DISPATCH_FORBIDDEN_CODE
+        self.message = format_execution_role_dispatch_forbidden_message(employee_id)
+        super().__init__(self.message)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "employee_id": self.employee_id,
+            "role_type": self.role_type,
+            "message": self.message,
+        }
+
+
+def resolve_employee_role_type(
+    employee_id: str | None,
+    *,
+    base_dir: Path | None = None,
+) -> str | None:
+    """实时读盘返回员工岗位的 `role_type`（`management` | `execution` | `None`）。"""
+    clean_emp = str(employee_id or "").strip()
+    if not clean_emp:
+        return None
+    with contextlib.suppress(Exception):
+        record = get_post(clean_emp, base_dir=base_dir)
+        if record is not None and record.role_type in VALID_EMPLOYEE_ROLE_TYPES:
+            return record.role_type
+    return None
+
+
+def employee_role_env_vars(
+    employee_id: str | None,
+    *,
+    base_dir: Path | None = None,
+) -> dict[str, str]:
+    """构建应注入员工会话的环境变量（含 `FRAGO_EMPLOYEE_ID`、`FRAGO_AGENT_ROLE` 及已设时的 `FRAGO_EMPLOYEE_ROLE_TYPE`）。"""
+    clean_emp = str(employee_id or "").strip()
+    if not clean_emp:
+        return {}
+    env: dict[str, str] = {
+        "FRAGO_EMPLOYEE_ID": clean_emp,
+        "FRAGO_AGENT_ROLE": "employee",
+    }
+    role_type = resolve_employee_role_type(clean_emp, base_dir=base_dir)
+    if role_type:
+        env["FRAGO_EMPLOYEE_ROLE_TYPE"] = role_type
+    return env
+
+
+def resolve_caller_employee_id_for_guard(
+    callback_session_id: str | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> str | None:
+    """双轨解析当前调用方归属的员工岗位 ID（不单依赖 `FRAGO_EMPLOYEE_ID`）。
+
+    路径 1：直接环境变量 `FRAGO_EMPLOYEE_ID`；
+    路径 2：`resolve_caller_session_id(callback_session_id)` -> `is_employee_caller_session` /
+            `resolve_session_employee_id` 四级证据链反查。
+    """
+    env_emp = os.environ.get("FRAGO_EMPLOYEE_ID", "").strip()
+    if env_emp:
+        return env_emp
+
+    from frago.session.async_dispatch import (
+        is_employee_caller_session,
+        resolve_caller_session_id,
+    )
+
+    caller_sid = resolve_caller_session_id(callback_session_id)
+    if (
+        not caller_sid
+        and os.environ.get("PYTEST_CURRENT_TEST")
+        and (
+            base_dir is not None
+            or os.environ.get("FRAGO_EMPLOYEES_DIR", "").strip()
+            or os.environ.get("FRAGO_TEST_ALLOW_ROLE_TYPE_GUARD") == "1"
+        )
+    ):
+        from frago.session.self_id import ENV_KEYS
+
+        for env_key in ENV_KEYS:
+            candidate = os.environ.get(env_key, "").strip()
+            if candidate:
+                caller_sid = candidate
+                break
+
+    if not caller_sid:
+        return None
+
+    if base_dir is not None:
+        return resolve_session_employee_id(caller_sid, base_dir=base_dir)
+
+    is_emp, emp_id = is_employee_caller_session(caller_sid)
+    return emp_id if is_emp and emp_id else None
+
+
+def check_execution_role_worker_dispatch_guard(
+    callback_session_id: str | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> None:
+    """技术性否决守卫：若当前调用方为「执行职能（execution）」员工，禁止派发后台 Worker。
+
+    - `role_type == "execution"` -> 立即抛出 `ExecutionRoleDispatchForbiddenError`；
+    - `role_type == "management"`、`role_type is None`（缺字段过渡态）、非员工会话 -> 放行。
+    """
+    emp_id = resolve_caller_employee_id_for_guard(
+        callback_session_id,
+        base_dir=base_dir,
+    )
+    if not emp_id:
+        return
+    record = get_post(emp_id, base_dir=base_dir)
+    if record is not None and record.role_type == ROLE_TYPE_EXECUTION:
+        raise ExecutionRoleDispatchForbiddenError(
+            record.member_post_id,
+            title=record.title,
+        )
 

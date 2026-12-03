@@ -25,7 +25,8 @@
 
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowUp, Check, Copy, Loader2, RefreshCw, X } from 'lucide-react';
+import { ArrowUp, BookOpen, Check, Copy, Loader2, RefreshCw, X } from 'lucide-react';
+import GitHubSetupModal from '@/components/github/GitHubSetupModal';
 import type { EnvironmentState, EnvironmentUpgradeState } from '@/hooks/useEnvironment';
 import type { EnvironmentItem, EnvironmentUpgradeItemState } from '@/types/api';
 
@@ -63,6 +64,7 @@ function toneOf(item: EnvironmentItem, job?: EnvironmentUpgradeItemState): Tone 
  */
 function isUpgradable(item: EnvironmentItem, fragoSource: string): boolean {
   if (item.id === 'frago' && fragoSource === 'local') return false;
+  if (item.id === 'gh' && !item.installed) return false;
   if (!item.latest) return false;
   return item.outdated || !item.installed;
 }
@@ -117,6 +119,7 @@ export default function EnvironmentModal({ environment, upgrade: job, onClose }:
   const { t } = useTranslation();
   const { data, loading, error, reload } = environment;
   const { status, upgrade, busy } = job;
+  const [ghTutorialOpen, setGhTutorialOpen] = useState(false);
 
   const items = data?.items ?? [];
   const fragoSource = data?.frago_source ?? 'unknown';
@@ -303,6 +306,15 @@ export default function EnvironmentModal({ environment, upgrade: job, onClose }:
                             ? t('envCheck.upgradeOne')
                             : t('envCheck.installOne')}
                         </button>
+                      ) : item.id === 'gh' && !item.installed && !working ? (
+                        <button
+                          type="button"
+                          className="envc-cell-upgrade"
+                          onClick={() => setGhTutorialOpen(true)}
+                        >
+                          <BookOpen size={12} />
+                          {t('envCheck.viewGhTutorial')}
+                        </button>
                       ) : null}
                     </div>
                   );
@@ -312,6 +324,13 @@ export default function EnvironmentModal({ environment, upgrade: job, onClose }:
           ))}
         </div>
       </div>
+
+      <GitHubSetupModal
+        isOpen={ghTutorialOpen}
+        onClose={() => setGhTutorialOpen(false)}
+        ghStatus={{ installed: false, authenticated: false }}
+        onStatusChange={() => void reload(true)}
+      />
     </div>
   );
 }

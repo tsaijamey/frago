@@ -19,9 +19,6 @@ import i18n from '@/i18n';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
-/** 上次挑的那一家记在本地。这是"我这台机器习惯用哪个"，不是跨设备的数据。 */
-const LAST_AGENT_KEY = 'frago-workbench-last-agent';
-
 export type CapabilityLevel = 'native' | 'adapted' | 'fallback' | 'unsupported';
 
 export type AgentCapabilityMatrix = Record<string, CapabilityLevel>;
@@ -154,20 +151,54 @@ export interface PendingLaunch {
   employee_color?: string | null;
 }
 
+/**
+ * 一个默认槽位此刻的实况。与 `AgentClient` 分开：那个说的是「本机装了哪几家」，
+ * 这个说的是「设置里默认用哪一家、它现在还能不能用」。
+ */
+export interface RoleKernelDefault {
+  role: 'main' | 'worker';
+  /** 这一档实际会落到哪一家。 */
+  agent_kernel: string;
+  /** 这一档是不是「跟随默认主 Agent」（只有 worker 会是 true）。 */
+  follows_main: boolean;
+  /** 判定依据：explicit / employee_pinned / worker_default / main_default / builtin_fallback。 */
+  resolution_source: string;
+  /** ready / not_installed / no_connection / unknown。 */
+  availability: string;
+  /** 命中历史失效默认。true 时界面回显该失效值并亮警示条，而不是把它藏起来。 */
+  blocked: boolean;
+  /** 失效原因代号（agent.defaultNotInstalled / agent.defaultNoConnection）。 */
+  block_reason: string | null;
+}
+
 export interface AgentClientsState {
   agents: AgentClient[];
-  /** 服务端建议默认挑哪一家；一家都挑不了时为 null。 */
+  /** 服务端建议默认挑哪一家（保证能挑）；一家都挑不了时为 null。 */
   fallbackDefault: string | null;
+  /** 设置里的「默认主 Agent」此刻的实况。 */
+  mainDefault: RoleKernelDefault | null;
+  /** 设置里的「默认 Worker」此刻的实况。 */
+  workerDefault: RoleKernelDefault | null;
+  /** 每一家活跃内核的可用性，供下拉把用不了的项置灰。 */
+  availability: Record<string, string>;
   loading: boolean;
   error: string | null;
 }
 
-export async function fetchAgents(): Promise<{ agents: AgentClient[]; default: string | null }> {
+export interface AgentsResponse {
+  agents: AgentClient[];
+  default: string | null;
+  main_default?: RoleKernelDefault | null;
+  worker_default?: RoleKernelDefault | null;
+  availability?: Record<string, string>;
+}
+
+export async function fetchAgents(): Promise<AgentsResponse> {
   const res = await fetch(`${API_BASE_URL}/api/workbench/agents`);
   if (!res.ok) {
     throw new Error(i18n.t('workbench.errors.agentsFetchFailed', { status: res.status }));
   }
-  return (await res.json()) as { agents: AgentClient[]; default: string | null };
+  return (await res.json()) as AgentsResponse;
 }
 
 async function readError(res: Response, fallback: string): Promise<string> {
@@ -288,25 +319,9 @@ export async function waitForSession(
   throw new Error(i18n.t('workbench.errors.waitTimeout'));
 }
 
-export function readLastAgent(): string | null {
-  try {
-    return localStorage.getItem(LAST_AGENT_KEY);
-  } catch {
-    return null;
-  }
-}
+let _cachedAgentClients: AgentsResponse | null = null;
 
-export function rememberLastAgent(agentType: string): void {
-  try {
-    localStorage.setItem(LAST_AGENT_KEY, agentType);
-  } catch {
-    // 记不住只是下次回到默认那一家，不值得打断任何事。
-  }
-}
-
-let _cachedAgentClients: { agents: AgentClient[]; fallbackDefault: string | null } | null = null;
-
-/** 重置模块级客户端缓存（仅供单测隔离使用）。 */
+/** 重置模块级客户端缓存（设置页变更默认内核后及单测隔离使用）。 */
 export function resetAgentClientsCache(): void {
   _cachedAgentClients = null;
 }
@@ -320,7 +335,16 @@ export function resetAgentClientsCache(): void {
 export function useAgentClients(enabled: boolean): AgentClientsState {
   const [agents, setAgents] = useState<AgentClient[]>(() => _cachedAgentClients?.agents ?? []);
   const [fallbackDefault, setFallbackDefault] = useState<string | null>(
-    () => _cachedAgentClients?.fallbackDefault ?? null
+    () => _cachedAgentClients?.default ?? null
+  );
+  const [mainDefault, setMainDefault] = useState<RoleKernelDefault | null>(
+    () => _cachedAgentClients?.main_default ?? null
+  );
+  const [workerDefault, setWorkerDefault] = useState<RoleKernelDefault | null>(
+    () => _cachedAgentClients?.worker_default ?? null
+  );
+  const [availability, setAvailability] = useState<Record<string, string>>(
+    () => _cachedAgentClients?.availability ?? {}
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -331,7 +355,10 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
     const hasWarmCache = _cachedAgentClients !== null && _cachedAgentClients.agents.length > 0;
     if (hasWarmCache && _cachedAgentClients) {
       setAgents(_cachedAgentClients.agents);
-      setFallbackDefault(_cachedAgentClients.fallbackDefault);
+      setFallbackDefault(_cachedAgentClients.default ?? null);
+      setMainDefault(_cachedAgentClients.main_default ?? null);
+      setWorkerDefault(_cachedAgentClients.worker_default ?? null);
+      setAvailability(_cachedAgentClients.availability ?? {});
       setLoading(false);
     } else {
       setLoading(true);
@@ -341,10 +368,12 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
       .then((body) => {
         if (!alive) return;
         const nextAgents = body.agents ?? [];
-        const nextDefault = body.default ?? null;
-        _cachedAgentClients = { agents: nextAgents, fallbackDefault: nextDefault };
+        _cachedAgentClients = body;
         setAgents(nextAgents);
-        setFallbackDefault(nextDefault);
+        setFallbackDefault(body.default ?? null);
+        setMainDefault(body.main_default ?? null);
+        setWorkerDefault(body.worker_default ?? null);
+        setAvailability(body.availability ?? {});
       })
       .catch((e: unknown) => {
         if (!alive) return;
@@ -361,24 +390,33 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
     };
   }, [enabled]);
 
-  return { agents, fallbackDefault, loading, error };
+  return { agents, fallbackDefault, mainDefault, workerDefault, availability, loading, error };
 }
 
 /**
- * 这次该默认选中哪一家：上次挑的那个优先，它现在挑不了就退到服务端建议的那个。
+ * 这次该默认选中哪一家 —— 「新建会话」这类**要选一个能跑的**入口用。
  *
- * 上次挑的优先，是因为人换机位是有惯性的——昨天用 codex 的人今天多半还用 codex。
- * 它现在挑不了（卸了 / 坏了）时**不声张地**退回默认：为一个上次的选择弹一句报错，
- * 除了打断没有用处，界面上选中的是谁本来就看得见。
+ * **默认只来自服务端。** 从前这里会先读 `localStorage['frago-workbench-last-agent']`，
+ * 于是人只要临时切一次 Agent，浏览器就死死记住那一次，之后每一场新会话都忘了切回
+ * 自己的主力——临时切换本该只管那一次。现在那条记忆彻底不参与默认决策。
+ *
+ * 优先序：设置里的「默认主 Agent」（它**现在挑得了**时）→ 服务端建议的那个 →
+ * 清单里第一个能挑的。
+ *
+ * **配的那一家本机挑不了时不选中它。** 那种情况下界面该做的不是替人挑一家顶上，
+ * 而是亮出警示条说清「你配的那家没了，去设置改，或本次改选别的」——人当场看得见
+ * 自己选的是谁，也看得见默认那家为什么不在。这一条与设置页/桌面顶栏不同：那两处
+ * 是**回显现状**的地方，要把失效值摆出来；这里是**要选一个能跑的**的地方。
  */
 export function pickDefaultAgent(
   agents: AgentClient[],
-  fallbackDefault: string | null
+  fallbackDefault: string | null,
+  mainDefault?: RoleKernelDefault | null
 ): string | null {
   const selectable = agents.filter((a) => a.selectable);
+  const configured = mainDefault?.agent_kernel ?? null;
+  if (configured && selectable.some((a) => a.agent_type === configured)) return configured;
   if (!selectable.length) return null;
-  const remembered = readLastAgent();
-  if (remembered && selectable.some((a) => a.agent_type === remembered)) return remembered;
   if (fallbackDefault && selectable.some((a) => a.agent_type === fallbackDefault)) {
     return fallbackDefault;
   }
@@ -400,4 +438,37 @@ export function agentReasonText(code: string | null | undefined): string | null 
   const key = `agent.${code.replace(/^agent\./, '')}`;
   const said = i18n.t(key);
   return said === key ? code : said;
+}
+
+/** 一个岗位的绑定方式，与后端 `EmployeePostRecord.kernel_mode` 同名同义。 */
+export interface EmployeeKernelBinding {
+  agent_kernel?: string | null;
+  kernel_mode?: string | null;
+}
+
+/**
+ * 选中某个员工时，这一档该用哪一家内核 —— 各入口共用的一句话。
+ *
+ * 次序是 P2 岗位专配固定 > P3 全局默认主 Agent，与后端本体那一份投影一致。
+ * **历史员工没有 `kernel_mode` 字段**（服务端读出来是 `follow_main`），所以它跟随
+ * 默认主 Agent，不被当年随手填的 `agent_kernel` 顶掉——那正是这次要消灭的那件事：
+ * 用户在设置里好不容易设好主力 Agent，一打开弹窗又被某位员工的历史字段带跑。
+ */
+export function resolveEmployeeKernel(
+  employee: EmployeeKernelBinding | null | undefined,
+  mainDefault: RoleKernelDefault | null | undefined,
+  fallbackDefault: string | null
+): string | null {
+  if (employee?.kernel_mode === 'pinned' && employee.agent_kernel) {
+    return employee.agent_kernel;
+  }
+  return mainDefault?.agent_kernel ?? fallbackDefault;
+}
+
+/**
+ * 这一档是不是「跟随默认主 Agent」——界面据此决定标「跟随默认 · X」还是「岗位专配 · X」。
+ * 与 :func:`resolveEmployeeKernel` 用同一条判据，两处各判一次迟早说不到一块去。
+ */
+export function employeeFollowsMain(employee: EmployeeKernelBinding | null | undefined): boolean {
+  return employee?.kernel_mode !== 'pinned' || !employee?.agent_kernel;
 }

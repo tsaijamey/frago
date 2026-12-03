@@ -92,6 +92,17 @@ beforeAll(async () => {
   await i18n.changeLanguage('en');
 });
 
+/** 设置页里那两个默认槽位的实况。各用例按需要覆盖。 */
+const MAIN_DEFAULT = {
+  role: 'main' as const,
+  agent_kernel: 'claude',
+  follows_main: false,
+  resolution_source: 'main_default',
+  availability: 'ready',
+  blocked: false,
+  block_reason: null,
+};
+
 beforeEach(() => {
   mockGetDesktopNarrationMode.mockReset();
   mockGetDesktopNarrationMode.mockResolvedValue({ narration_mode: 'broadcast' });
@@ -102,6 +113,11 @@ beforeEach(() => {
   mockUseAgentClients.mockReturnValue({
     agents: SAMPLE_AGENTS,
     fallbackDefault: 'claude',
+    // 设置页里配好的默认主 Agent。桌面顶栏的选中项与次序都从它来——
+    // 从前这里有一张前端写死的 DESKTOP_AGENT_PRIORITY，它会把设置里的选择直接抢掉。
+    mainDefault: { ...MAIN_DEFAULT, agent_kernel: 'coreagent', blocked: true, block_reason: 'agent.noConnection' },
+    workerDefault: null,
+    availability: {},
     loading: false,
     error: null,
   });
@@ -137,17 +153,32 @@ describe('DesktopPage (P1-5)', () => {
     expect(header).toBeTruthy();
     expect(screen.getByTestId('desktop-status-pill')).toBeTruthy();
 
-    // Agent selector sorted by coreagent > claude > codex > agy > opencode; coreagent unavailable -> defaults to claude
+    // 次序来自设置页的「默认主 Agent」（coreagent），其余按「能用的在前、同名按字母」排。
+    // coreagent 这一档此刻不可用，但它是配好的默认值，所以照样回显、不置灰；
+    // 其余的 agy 没装，置灰。
     const agentSelect = screen.getByTestId('desktop-agent-select') as HTMLSelectElement;
     const optionValues = Array.from(agentSelect.options).map((o) => o.value);
-    expect(optionValues).toEqual(['coreagent', 'claude', 'codex', 'agy', 'opencode']);
-    expect(agentSelect.options[0].disabled).toBe(true);
-    expect(agentSelect.options[3].disabled).toBe(true);
-    await waitFor(() => expect(agentSelect.value).toBe('claude'));
+    expect(optionValues).toEqual(['coreagent', 'claude', 'codex', 'opencode', 'agy']);
+    expect(agentSelect.options[0].disabled).toBe(false);
+    expect(agentSelect.options[4].disabled).toBe(true);
+    // 配好的默认那家失效了：回显它 + 一句轻提示 + 前往设置，而不是悄悄换一家顶上。
+    expect(screen.getByTestId('desktop-agent-stale')).toBeTruthy();
+    expect(screen.getByTestId('desktop-agent-goto-settings')).toBeTruthy();
+    expect(screen.queryByTestId('desktop-agent-temp')).toBeNull();
+    await waitFor(() => expect(agentSelect.value).toBe('coreagent'));
 
     fireEvent.change(agentSelect, { target: { value: 'codex' } });
     expect(agentSelect.value).toBe('codex');
     expect(posted).toContainEqual({ type: 'frago:desktop-agent', agent: 'codex' });
+    // 临时切走：说的是「下次回到谁」+「切回」；默认那家可不可用已经不是这一栏的事了，
+    // 所以失效提示与「前往设置」同时收起，免得同一条问题说两遍。
+    expect(screen.getByTestId('desktop-agent-temp')).toBeTruthy();
+    expect(screen.queryByTestId('desktop-agent-stale')).toBeNull();
+    expect(screen.queryByTestId('desktop-agent-goto-settings')).toBeNull();
+    fireEvent.click(screen.getByTestId('desktop-agent-revert'));
+    expect(agentSelect.value).toBe('coreagent');
+    // 切回默认后，失效提示回来（那家还是不可用）。
+    expect(screen.getByTestId('desktop-agent-stale')).toBeTruthy();
 
     const resSelect = screen.getByLabelText('Resolution') as HTMLSelectElement;
     expect(resSelect.value).toBe('1920×1080');
@@ -228,10 +259,10 @@ describe('DesktopPage (P1-5)', () => {
 
     const toolbar = screen.getByTestId('desktop-compact-toolbar');
     expect(toolbar.className).toContain('dt-toolbar');
-    const appSelect = screen.getByLabelText('Virtual App') as HTMLSelectElement;
-    fireEvent.change(appSelect, { target: { value: 'browser' } });
-    expect(appSelect.value).toBe('browser');
-    expect(screen.getByRole('button', { name: 'Browser' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.queryByLabelText('Virtual App')).toBeNull();
+    const browserBtn = screen.getByRole('button', { name: 'Browser' });
+    fireEvent.click(browserBtn);
+    expect(browserBtn.getAttribute('aria-pressed')).toBe('true');
     expect(posted).toContainEqual({ type: 'frago:desktop-app', app: 'browser' });
 
     fireEvent.load(iframe);
@@ -256,7 +287,6 @@ describe('DesktopPage (P1-5)', () => {
     expect(silentPill.getAttribute('aria-checked')).toBe('true');
     expect(costMeter.getAttribute('data-mode')).toBe('silent');
     expect(unlockBtn.textContent).toContain('Audio Ready');
-    expect(appSelect.value).toBe('term');
     expect(screen.getByRole('button', { name: 'Terminal' }).getAttribute('aria-pressed')).toBe('true');
 
     act(() => {
@@ -273,18 +303,23 @@ describe('DesktopPage (P1-5)', () => {
     expect(costMeter.getAttribute('data-mode')).toBe('broadcast');
   });
 
-  it('defaults to CoreAgent when CoreAgent is selectable', async () => {
+  it('defaults to the configured default main Agent when it is selectable', async () => {
     mockUseAgentClients.mockReturnValue({
       agents: SAMPLE_AGENTS.map((a) =>
         a.agent_type === 'coreagent' ? { ...a, selectable: true, reason: null } : a,
       ),
       fallbackDefault: 'claude',
+      mainDefault: { ...MAIN_DEFAULT, agent_kernel: 'coreagent' },
+      workerDefault: null,
+      availability: {},
       loading: false,
       error: null,
     });
     render(<DesktopPage />);
     const agentSelect = screen.getByTestId('desktop-agent-select') as HTMLSelectElement;
     await waitFor(() => expect(agentSelect.value).toBe('coreagent'));
+    // 默认那家好好的：不亮失效提示。
+    expect(screen.queryByTestId('desktop-agent-stale')).toBeNull();
   });
 
   it('does not inject random ?session= on normal load and syncs header sessionId via postMessage without reloading iframe', () => {

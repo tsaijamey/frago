@@ -499,7 +499,19 @@ class TestDecisionRoutesActions:
             ]
 
         monkeypatch.setattr(decisions_route, "collect_workbench_session_rows", _fake_rows)
-        monkeypatch.setattr(decisions_route, "_extract_session_card_sync", lambda _sid: None)
+        monkeypatch.setattr(
+            decisions_route,
+            "_extract_session_card_sync",
+            lambda sid: {
+                "action_type": "single-choice",
+                "question": f"请确认 {sid}",
+                "why": "存在未决交互卡",
+                "options": [{"key": "A", "label": "确认", "effect": "继续", "recommended": True}],
+                "recommended": "A",
+                "draft": None,
+                "suggestions": [],
+            },
+        )
 
         app = FastAPI()
         app.include_router(decisions_route.router, prefix="/api")
@@ -511,3 +523,90 @@ class TestDecisionRoutesActions:
         assert payload["counts"] == {"pending": 2, "schedule": 0, "session": 2, "snoozed": 0}
         ids = {item["proposal_id"] for item in payload["items"]}
         assert ids == {"session:ses-20h", "session:ses-picked-child"}
+
+    def test_plain_statement_session_without_card_never_synthesized_into_inbox(
+        self, inbox_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#9 真相收敛：末尾无真实交互卡的普通陈述会话绝不合成为 action_type=text-answer 塞入收件箱。"""
+        from frago.server.services import workbench_today
+        from frago.session.adapters import UnifiedRecord
+
+        monkeypatch.setattr(workbench_today, "list_picked", lambda: {})
+        now_ms = int(time.time() * 1000)
+        card_json = (
+            '{"frago_ui_component":"decision-card","data":'
+            '{"type":"single-choice","question":"确认发布？",'
+            '"options":[{"key":"A","label":"发布","effect":"上线","recommended":true}]}}'
+        )
+
+        async def _fake_rows() -> list[dict[str, Any]]:
+            return [
+                {
+                    "session_id": "ses-statement-only",
+                    "title": "普通陈述会话",
+                    "status": "idle",
+                    "lifecycle_state": "idle",
+                    "need_decision": True,  # 即使上游误给 True，无卡也绝不合成 text-answer
+                    "local_ops": False,
+                    "origin": "interactive",
+                    "last_reply_at": now_ms - 5_000,
+                    "created_at": now_ms - 10_000,
+                },
+                {
+                    "session_id": "ses-real-card",
+                    "title": "真交互卡会话",
+                    "status": "idle",
+                    "lifecycle_state": "idle",
+                    "need_decision": True,
+                    "local_ops": False,
+                    "origin": "interactive",
+                    "last_reply_at": now_ms - 3_000,
+                    "created_at": now_ms - 10_000,
+                },
+            ]
+
+        seen_tail: list[bool | None] = []
+
+        def _fake_read_records(session_id: str, **kwargs):
+            seen_tail.append(kwargs.get("tail"))
+            if session_id == "ses-statement-only":
+                return [
+                    UnifiedRecord(
+                        id="r1",
+                        session_id=session_id,
+                        group_id="g1",
+                        seq=1,
+                        ts=now_ms - 5_000,
+                        kind="agent.say",
+                        agent_path=[],
+                        payload={"text": "全部处理完成，无待确认事项。"},
+                        raw_available=False,
+                    )
+                ]
+            return [
+                UnifiedRecord(
+                    id="r2",
+                    session_id=session_id,
+                    group_id="g1",
+                    seq=2,
+                    ts=now_ms - 3_000,
+                    kind="tool.result",
+                    agent_path=[],
+                    payload={"status": "ok", "body": card_json},
+                    raw_available=False,
+                )
+            ]
+
+        monkeypatch.setattr(decisions_route, "collect_workbench_session_rows", _fake_rows)
+        monkeypatch.setattr(decisions_route.record_reader, "read_records", _fake_read_records)
+
+        app = FastAPI()
+        app.include_router(decisions_route.router, prefix="/api")
+        client = TestClient(app, client=("127.0.0.1", 50000))
+
+        resp = client.get("/api/workbench/decisions")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["counts"] == {"pending": 1, "schedule": 0, "session": 1, "snoozed": 0}
+        assert [i["proposal_id"] for i in payload["items"]] == ["session:ses-real-card"]
+        assert all(t is True for t in seen_tail)

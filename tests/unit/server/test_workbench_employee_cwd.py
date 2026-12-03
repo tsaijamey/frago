@@ -543,7 +543,10 @@ class TestEmployeeSession:
         dev_record = EmployeePostRecord(
             member_post_id="frago-developer",
             title="frago Developer",
+            # 岗位专配固定：这条用例验的是「显式 @ 一个员工，就用那个员工自己的会话配置」。
+            # 缺省（跟随档）会让内核随设置页的默认主 Agent 走，那样就验不到这一栏了。
             agent_kernel="codex",
+            kernel_mode="pinned",
             cwd=str(fake_home),
             skills=["frago-local-deploy"],
             active_session_ids=[],

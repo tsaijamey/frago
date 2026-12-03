@@ -274,6 +274,7 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
             "general-specialist",
             title="通用业务专员",
             agent_kernel="claude",
+            role_type="management",
             description="处理通用分析与业务协同。",
             knowledge_domains=["ops-notes"],
             recipes=["daily_summary"],
@@ -309,48 +310,61 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
         # C-1: 严禁出现「多份」数量灰区
         assert "多份" not in block
 
-        # 直答三场景 & 派 Worker 四场景
-        assert "能直答的场景当场直接回答（不派 Worker）" in block
-        assert "① 上下文已有明确答案" in block
-        assert "② 纯思考、判断与参谋" in block
-        assert "③ 轻量追问与意图澄清" in block
-        assert "必须派 Worker 的场景" in block
-        assert "① 缺一手证据" in block
-        assert "② 涉及真实执行与改动" in block
-        assert "③ 需要独立视角验证" in block
-        assert "④ 保护主会话上下文" in block
-
-        # 终态交付四准则 + C-6 免问边界与决策卡口径
-        assert "意图反推" in block
-        assert "免确认直推与动前确认边界" in block
-        assert "禁止再问、直接推进" in block
+        # 管理职能新版统一简洁三条红线 + 水位与回投要点
+        assert 'role_type="management"' in block
+        assert "【职能定位：管理职能】" in block
+        assert "原样透传，不改写专业细节" in block
+        assert "尊重专业分工，不绕开同侪" in block
+        assert "只验货打回，不下手改成品" in block
         assert "frago app ask" in block
         assert "定时/子任务禁发卡" in block
-        assert "严禁裸写纯文本选项" in block
-        assert "并在任务书中写清人类验收的终态定义与终态回读核验步骤" in block
-
-        # C-7 终态回读由 Worker 执行，主会话只审不代查
-        assert "由后台 Worker 在人类最终看到的位置" in block
-        assert "主会话只基于回传证据做管理审阅把关" in block
-        assert "主会话严禁亲自调工具补查，必须续接原 Worker 或新开独立 Worker 补做终态回读" in block
-
-        # C-8 导语去重压长 & 四铁律基线保留
-        assert "直接动手，不要先反问再找" not in block
+        assert "【本岗在管 Worker 会话池与在办任务台账" in block
+        assert ">= 500k" in block
         assert "上下文可无猜直答则直答" in block
         assert "非我职责绝对不由我来处理" in block
-        assert "Employee **绝对不要自己去理解问题细节**" in block
-        assert ">= 500k tokens" in block
+        assert "直接动手，不要先反问再找" not in block
 
-        # desktop-operator 分支仍保持独立范式
+        # 执行职能首屏做减法：无旧管理铁律与 Worker 会话池
+        svc.hire(
+            "exec-specialist",
+            title="执行专员",
+            agent_kernel="claude",
+            role_type="execution",
+            description="亲自完成本领域调研与交付。",
+            knowledge_domains=["ops-notes"],
+            recipes=["daily_summary"],
+        )
+        exec_block = svc.build_business_context_block("exec-specialist", auto_sync=False)
+        assert 'role_type="execution"' in exec_block
+        assert "【职能定位：管理职能】" not in exec_block
+        assert "领域主理人" not in exec_block
+        assert "严禁充当具体执行者" not in exec_block
+        assert "本岗在管 Worker 会话池" not in exec_block
+        assert "专属 Worker 会话池" not in exec_block
+
+        # 缺字段过渡态：中性提示，无冲突强铁律
+        svc.hire(
+            "legacy-specialist",
+            title="历史专员",
+            agent_kernel="claude",
+            description="历史存量岗位。",
+        )
+        legacy_block = svc.build_business_context_block("legacy-specialist", auto_sync=False)
+        assert 'role_type="unset"' in legacy_block
+        assert "【职能定位：待确认" in legacy_block
+        assert "严禁充当具体执行者" not in legacy_block
+
+        # desktop-operator 分支仍保持独立范式优先
         svc.hire(
             "desktop-operator",
             title="桌面操作员",
             agent_kernel="agy",
+            role_type="execution",
             description="操作 agent_os 虚拟桌面。",
         )
         desktop_block = svc.build_business_context_block("desktop-operator", auto_sync=False)
         assert "【桌面主操作员核心范式" in desktop_block
-        assert "能直答的场景当场直接回答" not in desktop_block
+        assert "【职能定位：管理职能】" not in desktop_block
 
     def test_derive_intent_playbooks_direct_answer_terminal_and_neutrality(self) -> None:
         import json
@@ -420,18 +434,21 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
         text = prompt_path.read_text(encoding="utf-8")
         assert "多份" not in text
 
-        emp_line = next(
-            line for line in text.splitlines() if line.startswith("**员工岗位会话")
-        )
-        assert "免问直推" in emp_line
-        assert "动前确认" in emp_line
-        assert "frago app ask" in emp_line
-        assert "定时/子任务禁发卡" in emp_line
-        assert "②a" in emp_line and "②b" in emp_line
-        assert "终态定义及回读核验步骤" in emp_line
-        assert "主会话只审 Worker 带回的真实位置终态回读证据" in emp_line
-        assert "严禁主会话亲自补查，必须续接/补派 Worker 核验" in emp_line
-        assert ">=500k" in emp_line
+        emp_start = text.index("**员工岗位会话")
+        emp_end = text.index("\n固定输出五段", emp_start)
+        emp_section = text[emp_start:emp_end]
+        assert 'role_type="execution"' in emp_section
+        assert "严禁催派或建议调用 `frago agent`" in emp_section
+        assert 'role_type="management"' in emp_section
+        assert "原样透传" in emp_section
+        assert "尊重专业分工" in emp_section
+        assert "只验货打回" in emp_section
+        assert "frago employee invoke" in emp_section
+        assert "<500k" in emp_section
+        assert "终态回读证据" in emp_section
+        assert 'role_type="unset"' in emp_section
+        assert "frago app ask single-choice" in emp_section
+        assert "frago employee bind" in emp_section
 
 
 def test_ut07_employee_ledger_prunes_synthetic_empty_agy_shell_and_preserves_normal_sessions(

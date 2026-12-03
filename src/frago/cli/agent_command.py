@@ -182,52 +182,57 @@ def _resolve_worker_agent_core(
 ) -> tuple[str, object | None, str | None]:
     """决定本次 worker 会话实际使用的内核与绑定连接，返回 ``(agent_type, worker_connection, core_note)``。
 
-    解析优先级：
-    1. 显式 ``--agent-type``（或从 ``--session-id``/``--resume`` 已有会话识别出的内核）直接采用；
-    2. 未显式指定时，若 worker 绑定连接自带内核名（``worker_connection.agent_type``），采用该内核；
-    3. 否则退回全局配置偏好（``get_agent_core()``）。
+    解析优先级（W1 > W2 > W3，次序出自本体层
+    :func:`frago.ontology.projectors.project_role_kernel_decision`，本函数不另写一套）：
 
-    绑定连接自带内核未安装时的校验与降级取舍：
-    - 只要未显式点名内核，不论内核来自绑定连接（``worker_connection.agent_type``）还是来自
-      全局配置偏好，**一律经 ``frago.init.agent_core.resolve_agent_core`` 做同源安装判据校验**，
-      NEVER 跳过 ``resolve_agent_core`` 直接放行到驱动层崩溃。
-    - 取舍：当绑定连接指定的内核本机未安装（``not core_installed(bound_core)``）时，选择
-      **经 ``resolve_agent_core`` 统一降级回自带内核（``coreagent``）并在 stderr 输出换核说明**，
-      而不是硬报错退出；同时按降级后的内核重新解析 ``_worker_bound_connection(resolved_core)``
-      （覆盖掉原本指向未安装外部 CLI 的连接对象，若 ``coreagent`` 未绑连接则为 ``None``），
-      避免把只属于未安装外部 CLI 的连接/账号误传给 ``coreagent``。
+    1. **W1 显式点名**：``--agent-type``，或从 ``--session-id`` / ``--resume``
+       已有会话识别出的内核。仅本轮有效，绝不改写全局配置。
+    2. **W2 Worker 自己的默认**：设置页「默认 Worker」单设的那一家。
+    3. **W2'（历史来源）**：worker 绑定连接自带内核名（``worker_connection.agent_type``，
+       厂商 CLI 型连接的内核就是它本身）。只在 W2 没单设时顶上。
+    4. **W3 跟随默认主 Agent**：以上都没有时落到设置页的「默认主 Agent」。
+
+    **默认内核在本机跑不起来时，当场报错中断，绝不静默换核。** 从前这里是
+    「统一降级回自带内核并在 stderr 亮明换核说明」——那条路让用户以为自己在用
+    ``agy`` 跑批，实际跑在完全不同的模型与工具链上，且只在 stderr 留一句话。
+    按产品口径，非交互式的后台派活 MUST 明确失败（退出码 3），把「哪一家没了、
+    怎么修」说清楚；换不换是人的决定，不是这条命令替他做的。
+
+    显式点名的那一路不做可用性拦截：那是人的选择，这一层只把可用性原样带出去。
+
+    ``core_note`` 仍然返回，但**只在显式点名时可能非空**——默认那一路要么原样使用，
+    要么抛 :class:`~frago.init.agent_core.AgentKernelUnavailable`，没有第三种结局。
     """
+    from frago.init.agent_core import enforce_role_kernel, role_kernel_decision
+
+    worker_slot = None
+    try:
+        from frago.init.config_manager import get_worker_agent_kernel
+
+        worker_slot = get_worker_agent_kernel()
+    except Exception:  # noqa: BLE001 — 读不动只是没有单设，落到跟随主 Agent
+        worker_slot = None
+
+    if worker_slot is None and worker_connection is not None:
+        bound_core = str(getattr(worker_connection, "agent_type", "") or "").strip().lower()
+        if bound_core:
+            worker_slot = bound_core
+
+    decision = role_kernel_decision(
+        "worker", explicit_kernel=explicit_agent_type, worker_agent_kernel=worker_slot
+    )
+    resolved_core = enforce_role_kernel(decision)
+
     if explicit_agent_type:
         return explicit_agent_type, worker_connection, None
 
-    from frago.init.agent_core import resolve_agent_core
-
-    if worker_connection is not None and worker_connection.agent_type:
-        bound_core = worker_connection.agent_type
-        resolved_core, core_note = resolve_agent_core(bound_core)
-        if resolved_core != bound_core:
-            # 绑定连接指定的内核未安装、已降级：改用降级后内核自身的绑定连接，
-            # 防止把属于未安装外部 CLI 的连接对象继续留给 coreagent。
-            next_conn = (
-                None
-                if (use_profile or has_inline_creds)
-                else _worker_bound_connection(resolved_core)
-            )
-            return resolved_core, next_conn, core_note
-        if not use_profile and not has_inline_creds and resolved_core:
-            specific_conn = _worker_bound_connection(resolved_core)
-            if specific_conn is not None:
-                worker_connection = specific_conn
-        return resolved_core, worker_connection, core_note
-
-    from frago.init.config_manager import get_agent_core
-
-    resolved_core, core_note = resolve_agent_core(get_agent_core())
     if not use_profile and not has_inline_creds and resolved_core:
+        # 按**实际要跑的那一家**重新取绑定连接：连接对象只属于它自己那一家，
+        # 把别家的连接留在这里，等于把账号/端点配到了另一个工具链上。
         specific_conn = _worker_bound_connection(resolved_core)
         if specific_conn is not None:
             worker_connection = specific_conn
-    return resolved_core, worker_connection, core_note
+    return resolved_core, worker_connection, None
 
 
 # 停机态 → 退出码契约（spec 20260607 Phase 7）。调用方 Agent 靠它判断下一步，
@@ -863,6 +868,10 @@ def _run_worker_turn_sync(
     env_list: list[str] | None = None,
 ) -> tuple[str, str, str]:
     """供后台异步派发 watcher 调用的同步单轮 Worker 执行器，返回 `(real_session_id, status, text)`。"""
+    from frago.employee.service import check_execution_role_worker_dispatch_guard
+
+    check_execution_role_worker_dispatch_guard()
+
     from frago.agent_driver.driver import resolve_canonical_session_id, runs_on_kernel
 
     run_env: dict[str, str] = {}
@@ -1288,6 +1297,22 @@ def agent_run(
         click.echo("Error: prompt cannot be empty", err=True)
         sys.exit(1)
 
+    # 执行职能技术性否决（PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1）：
+    # 置于 --resume 解析之前，全量覆盖新开、--resume、--wait/--async、--prompt-file 与 CoreAgent/tmux 模式。
+    from frago.employee.service import (
+        ExecutionRoleDispatchForbiddenError,
+        check_execution_role_worker_dispatch_guard,
+    )
+
+    try:
+        check_execution_role_worker_dispatch_guard(callback_session_id)
+    except ExecutionRoleDispatchForbiddenError as exc:
+        if json_out:
+            click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+        else:
+            click.echo(exc.message, err=True)
+        sys.exit(_EXIT_CODES["error"])
+
     # --session-id / --resume 互斥：一个是让 driver 派生的 frago 侧标识，一个是原样
     # 续接的 agent 真实会话 id，同时给出无法判定该走哪条。
     if session_id and resume_session_id:
@@ -1315,17 +1340,28 @@ def agent_run(
         None if (use_profile or has_inline_creds) else _worker_bound_connection(agent_type)
     )
 
-    # --agent-type 是"这一次破例用谁"；其次是 worker 那条连接自带的内核（厂商 CLI 型
-    # 连接的内核就是它本身，换模型也只能在它自己身上换）；最后才是界面上选定的内核。
+    # --agent-type 是"这一次破例用谁"；其次是设置里的「默认 Worker」；再其次是 worker
+    # 那条连接自带的内核（厂商 CLI 型连接的内核就是它本身）；最后跟随「默认主 Agent」。
     #
-    # 绑定连接自带内核与全局偏好一致，一律经 resolve_agent_core 校验：本机没装时统一
-    # 降级回自带内核并在 stderr 亮明换核说明（判据见 frago.init.agent_core，与页面同源）。
-    agent_type, worker_connection, core_note = _resolve_worker_agent_core(
-        agent_type,
-        worker_connection,
-        use_profile=use_profile,
-        has_inline_creds=has_inline_creds,
-    )
+    # 默认那一家本机跑不起来时**当场失败**（退出码 3），不静默换核：后台派活没有人
+    # 当场看见警示条，悄悄换一家等于让人以为在用 X 跑批、实际跑在完全不同的工具链上。
+    from frago.init.agent_core import AgentKernelUnavailable
+
+    try:
+        agent_type, worker_connection, core_note = _resolve_worker_agent_core(
+            agent_type,
+            worker_connection,
+            use_profile=use_profile,
+            has_inline_creds=has_inline_creds,
+        )
+    except AgentKernelUnavailable as exc:
+        click.echo(f"Error: {exc}", err=True)
+        click.echo(
+            "换一家内核是人的决定：去设置页的「默认 Worker」改选一家本机可用的，"
+            "或本次用 --agent-type 显式指定。",
+            err=True,
+        )
+        sys.exit(_EXIT_CODES["error"])
     if core_note:
         click.echo(f"[!] {core_note}", err=True)
 
@@ -1407,13 +1443,24 @@ def agent_run(
 
     # 只认启动开关、不认 ANTHROPIC_MODEL 的内核从这里拿模型；认环境变量
     # 的内核忽略它，模型仍从下面的 ANTHROPIC_MODEL 走，两条路不会打架。
-    launch_model = model or (worker_connection.default_model if worker_connection else None)
+    if model:
+        launch_model: str | None = model
+    elif use_profile:
+        launch_model = None
+    elif worker_connection is not None:
+        launch_model = worker_connection.default_model
+    else:
+        from frago.init.profile_manager import WORKER_ROLE, resolve_harness_effective_model
+
+        launch_model = resolve_harness_effective_model(agent_type, role=WORKER_ROLE)
 
     if worker_connection is not None and not quiet:
         where = f"{worker_connection.name} on {agent_type}"
         if launch_model:
             where += f" ({launch_model})"
         click.echo(f"[OK] worker connection: {where}", err=json_out)
+    elif not use_profile and launch_model and not quiet:
+        click.echo(f"[OK] worker connection: official on {agent_type} ({launch_model})", err=json_out)
 
     # CLI 覆盖（最高优先级）。--model 走 ANTHROPIC_MODEL——profile 本就用该变量表达
     # 模型覆盖，同源同义；内核后端（CoreAgent）同时同步 FRAGO_KERNEL_*，支持无 profiles.json 直连。

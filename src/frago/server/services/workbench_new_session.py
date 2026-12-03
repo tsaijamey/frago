@@ -152,6 +152,7 @@ def start_with_id(
     *,
     session_id: str | None,
     profile: str = "",
+    employee_id: str = "",
 ) -> PendingLaunch:
     """同 :func:`start`，但编号由调用方给（只对编号由页面定的那一家有意义）。
 
@@ -164,6 +165,12 @@ def start_with_id(
     agent = workbench_agents.require_selectable(agent_type)
     launch_spec = resolve_kernel_profile_launch(agent.agent_type, profile)
     directory = str(Path(cwd).expanduser()) if cwd.strip() else str(Path.home())
+    clean_emp_id = (employee_id or "").strip()
+    employee_env: dict[str, str] = {}
+    if clean_emp_id:
+        from frago.employee.service import employee_role_env_vars
+
+        employee_env = employee_role_env_vars(clean_emp_id)
 
     if agent.family == workbench_agents.COREAGENT_FAMILY:
         # 判的是家族而不是名字：「这一场的记录属于哪一家」本来就是整个工作台的轴，而
@@ -174,6 +181,8 @@ def start_with_id(
             prompt,
             session_id=session_id,
             profile_id=launch_spec.kernel_profile_id,
+            employee_id=clean_emp_id,
+            extra_env=employee_env or None,
         )
 
     if agent.id_origin == "caller":
@@ -194,6 +203,7 @@ def start_with_id(
         display_name=agent.display_name,
         cwd=directory,
         session_id=session_id,
+        employee_id=clean_emp_id,
         profile_id=launch_spec.profile_id,
     )
     with _lock:
@@ -210,10 +220,14 @@ def start_with_id(
         except Exception:  # noqa: BLE001 — 登记失败不该把一场会话拦下
             logger.warning("登记 webui 会话 %s 失败", launch_id, exc_info=True)
 
+    merged_profile_env = dict(launch_spec.env or {})
+    if employee_env:
+        merged_profile_env.update(employee_env)
+
     thread = threading.Thread(
         target=_run_first_turn,
         args=(launch, prompt, native),
-        kwargs={"profile_env": launch_spec.env, "model": launch_spec.model},
+        kwargs={"profile_env": merged_profile_env or None, "model": launch_spec.model},
         name=f"webui-new-session-{launch_id[:12]}",
         daemon=True,
     )
@@ -247,6 +261,8 @@ def _start_coreagent(
     *,
     session_id: str | None,
     profile_id: str | None = None,
+    employee_id: str = "",
+    extra_env: dict[str, str] | None = None,
 ) -> PendingLaunch:
     """起一场 CoreAgent 会话并把第一句话交给内核。见模块头："CoreAgent 是第三条路"。
 
@@ -262,6 +278,7 @@ def _start_coreagent(
         agent_type=agent.agent_type,
         display_name=agent.display_name,
         cwd=cwd,
+        employee_id=employee_id,
         profile_id=profile_id or "",
     )
     launch.session_id = launch.handle
@@ -272,7 +289,7 @@ def _start_coreagent(
     thread = threading.Thread(
         target=_run_coreagent_first_turn,
         args=(launch, prompt),
-        kwargs={"profile_id": profile_id},
+        kwargs={"profile_id": profile_id, "extra_env": extra_env},
         name=f"webui-new-coreagent-{launch.handle[:16]}",
         daemon=True,
     )
@@ -285,6 +302,7 @@ def _run_coreagent_first_turn(
     prompt: str,
     *,
     profile_id: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> None:
     """后台跑 CoreAgent 的首轮。
 
@@ -301,6 +319,8 @@ def _run_coreagent_first_turn(
             kwargs["surface"] = "webui"
         if profile_id and _accepts_kw(coreagent_runner.send, "profile_id"):
             kwargs["profile_id"] = profile_id
+        if extra_env and _accepts_kw(coreagent_runner.send, "extra_env"):
+            kwargs["extra_env"] = extra_env
         coreagent_runner.send(launch.handle, prompt, **kwargs)
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
         launch.error = f"{launch.display_name} 没起来：{e}"

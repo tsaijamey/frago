@@ -108,28 +108,31 @@ async def _emit_tool_result(
 
 
 def resolve_agent_type(agent_type: str | None) -> str:
-    """Which core actually runs a turn: explicit argument, else the configured
-    preference, else the built-in core.
+    """Which core actually runs a turn: explicit argument, else the default main
+    Agent, else the built-in core.
 
     Both start paths (detached and attached) go through this, so the core
-    picked in the WebUI wizard governs every server-started session the same
+    picked in the WebUI settings governs every server-started session the same
     way it governs a bare `frago agent` on the command line.
 
-    那份偏好只是偏好：它指向的内核本机没装时退回自带内核（判据见
-    :func:`frago.init.agent_core.resolve_agent_core`，与命令行那条同源）。
+    **默认那一家本机跑不起来时不换核，原样交出去。** 从前这里会经
+    :func:`frago.init.agent_core.resolve_agent_core` 悄悄退回自带内核；那条路
+    让人以为会话跑在 X 上、实际跑在别家，且没有任何一处提示。按产品口径，
+    失效的默认要么在交互式入口当场警示，要么在非交互式入口报错中断，
+    NEVER 替用户换一家。这里属于后者——上层拿到这个内核之后会以驱动层的错
+    失败，而界面那侧早已由 `/workbench/agents` 的 ``main_default.blocked``
+    把「你配的那家没了」说在前面。
 
-    **这里只答"按偏好该用谁"，不答"这条后端接不接得住"。** 接得住接不住是后端自己的
+    **这里只答"该用谁"，不答"这条后端接不接得住"。** 接得住接不住是后端自己的
     事：detached 那条把活交给 `frago agent`，那里自带内核走内核后端、其余几家走各自的
-    driver，偏好里每个合法取值都接得住；attached 那条有两个后端，挑哪一个见
+    driver；attached 那条有两个后端，挑哪一个见
     :func:`resolve_attached_agent_type`。
     """
     if agent_type:
         return agent_type
-    from frago.init.agent_core import resolve_agent_core
-    from frago.init.config_manager import get_agent_core
+    from frago.init.agent_core import role_kernel_decision
 
-    resolved, _note = resolve_agent_core(get_agent_core())
-    return resolved
+    return role_kernel_decision("main").resolved_kernel
 
 
 def resolve_attached_agent_type(agent_type: str | None) -> str:

@@ -105,30 +105,36 @@ function todayState(): SessionTodayState {
 
 describe('SessionTimeline Completed Affairs View', () => {
   it('月历网格展示已完成事务数徽章、微缩标题预览及头部汇总指标', async () => {
-    render(
-      <SessionTimeline
-        sessions={[]}
-        selectedId={null}
-        today={todayState()}
-        onSelect={() => {}}
-        onClose={() => {}}
-        initialDate={null}
-      />
-    );
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date('2026-11-08T12:00:00Z'));
+    try {
+      render(
+        <SessionTimeline
+          sessions={[]}
+          selectedId={null}
+          today={todayState()}
+          onSelect={() => {}}
+          onClose={() => {}}
+          initialDate={null}
+        />
+      );
 
-    // 等待数据加载
-    await waitFor(() => {
-      expect(screen.getByTestId('month-affairs-badge')).toBeTruthy();
-    });
+      // 等待数据加载
+      await waitFor(() => {
+        expect(screen.getByTestId('month-affairs-badge')).toBeTruthy();
+      });
 
-    // 1. 月历顶部汇总指标区
-    expect(screen.getByTestId('month-affairs-badge').textContent).toContain('2');
+      // 1. 月历顶部汇总指标区
+      expect(screen.getByTestId('month-affairs-badge').textContent).toContain('2');
 
-    // 2. 2026-11-08 格子内显著展示事务徽章、微缩预览与最高热力分位
-    const cell = screen.getByTestId('calendar-cell-2026-11-08');
-    expect(cell).toBeTruthy();
-    expect(cell.textContent).toContain('实现 Agent Ontology 架构方案');
-    expect(cell.getAttribute('data-heat')).toBe('3');
+      // 2. 2026-11-08 格子内显著展示事务徽章、微缩预览与最高热力分位
+      const cell = screen.getByTestId('calendar-cell-2026-11-08');
+      expect(cell).toBeTruthy();
+      expect(cell.textContent).toContain('实现 Agent Ontology 架构方案');
+      expect(cell.getAttribute('data-heat')).toBe('3');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('点击日期默认展示已完成事务 Tab，渲染事务卡片与一键直达会话', async () => {

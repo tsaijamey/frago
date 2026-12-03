@@ -36,6 +36,7 @@ import EmployeeAvatarModal, {
 } from '@/components/employees/EmployeeAvatarModal';
 import { useDataStore } from '@/stores/dataStore';
 import SessionRail from './SessionRail';
+import { sessionLifecycleOf } from './SessionItem';
 import RecordStream from './RecordStream';
 import SessionFiles from './SessionFiles';
 import { SessionTerminal } from './SessionTerminal';
@@ -95,6 +96,53 @@ export interface DetailTrackLayout {
   tier: 'wide' | 'medium-wide' | 'narrow';
   gutterL: number;
   gutterR: number;
+}
+
+export type HeadLifecyclePill = 'running' | 'abort' | 'wait' | 'done' | null;
+
+/**
+ * 复用左栏 `sessionLifecycleOf` 单一状态机计算右栏页头生命周期胶囊：
+ * 当主会话自己已收口停在 `awaiting_input`、但名下仍有后台 worker 在跑（`has_running_worker=true`）时，
+ * 与左栏卡片保持一致返回 `running`，绝不误标「等待输入 · 需人工介入」。
+ */
+export function resolveHeadLifecyclePill(params: {
+  selected: WorkbenchSession | null;
+  sessionRunning: boolean;
+  isToolAborted: boolean;
+  hasForYou: boolean;
+  sending?: boolean;
+  agentOnIt?: boolean;
+  hasDecisionCard?: boolean;
+}): HeadLifecyclePill {
+  const {
+    selected,
+    sessionRunning,
+    isToolAborted,
+    hasForYou,
+    sending = false,
+    agentOnIt = false,
+    hasDecisionCard = false,
+  } = params;
+  if (!selected) return null;
+  if (sessionRunning) return null;
+  const life = sessionLifecycleOf(selected, {
+    sending,
+    agentOnIt,
+    hasDecisionCard,
+  });
+  if (life.key === 'running') return 'running';
+  if (isToolAborted) return 'abort';
+  const onto = (selected.lifecycle_state ?? '').toLowerCase();
+  if (onto === 'awaiting_input' && !hasForYou) return 'wait';
+  if (
+    (selected.status === 'done' || onto === 'completed') &&
+    onto !== 'error' &&
+    onto !== 'awaiting_input' &&
+    !hasForYou
+  ) {
+    return 'done';
+  }
+  return null;
 }
 
 /**
@@ -239,12 +287,13 @@ export default function SessionWorkbenchPage() {
   const views = useSessionViews();
   const pins = useSessionPins();
   const [timelineOpen, setTimelineOpen] = useState(false);
+  const { hasFullHistory, loadingHistory, loadFullHistory } = sessions;
   // 首屏只拉轻量 24h 窗口；用户真正打开时间轴时再按需加载全量历史。
   useEffect(() => {
-    if (timelineOpen && !sessions.hasFullHistory && !sessions.loadingHistory) {
-      void sessions.loadFullHistory?.();
+    if (timelineOpen && !hasFullHistory && !loadingHistory) {
+      void loadFullHistory?.();
     }
-  }, [timelineOpen, sessions.hasFullHistory, sessions.loadingHistory, sessions.loadFullHistory]);
+  }, [timelineOpen, hasFullHistory, loadingHistory, loadFullHistory]);
   /** 顶栏点击数字员工头像或岗位芯片时打开自定义头像弹窗。 */
   const [avatarTarget, setAvatarTarget] = useState<EmployeeAvatarTarget | null>(null);
   /** 中栏是否正在展示内联「新建会话」起始页（替代原模态弹窗）。 */
@@ -468,8 +517,8 @@ export default function SessionWorkbenchPage() {
       const r = records[i];
       if (r.agent_path.length > 0) continue;
       if (r.kind === 'agent.say' && typeof r.payload.text === 'string' && r.payload.text.trim()) {
-        // 工具调用之后已有正式回答且服务端未标 tool_aborted 时，不误判为工具中断
-        if (selected?.tool_aborted !== true) return null;
+        // 已有最新正式回答时即停止倒查，绝不越过正式回答把更早轮次未配对的历史工具名错填到红条里
+        return null;
       }
       if (r.kind === 'tool.call') {
         const cid = typeof r.payload.call_id === 'string' ? r.payload.call_id : '';
@@ -480,33 +529,32 @@ export default function SessionWorkbenchPage() {
       }
     }
     return null;
-  }, [records, recordsSessionId, selectedId, selected?.tool_aborted]);
+  }, [records, recordsSessionId, selectedId]);
 
+  const hasRunningWorker = Boolean(selected?.has_running_worker);
   const isToolAborted = Boolean(
     selected &&
       !sessionRunning &&
+      !hasRunningWorker &&
       (selected.tool_aborted === true ||
         (selected.lifecycle_state === 'error' &&
           selected.status !== 'done' &&
           abortedToolInfo !== null))
   );
 
-  const headLifecyclePill = useMemo<'abort' | 'wait' | 'done' | null>(() => {
-    if (!selected) return null;
-    if (sessionRunning) return null;
-    if (isToolAborted) return 'abort';
-    const onto = (selected.lifecycle_state ?? '').toLowerCase();
-    if (onto === 'awaiting_input' && !selectedForYou) return 'wait';
-    if (
-      (selected.status === 'done' || onto === 'completed') &&
-      onto !== 'error' &&
-      onto !== 'awaiting_input' &&
-      !selectedForYou
-    ) {
-      return 'done';
-    }
-    return null;
-  }, [selected, sessionRunning, isToolAborted, selectedForYou]);
+  const headLifecyclePill = useMemo<'running' | 'abort' | 'wait' | 'done' | null>(
+    () =>
+      resolveHeadLifecyclePill({
+        selected,
+        sessionRunning,
+        isToolAborted,
+        hasForYou: Boolean(selectedForYou),
+        sending: Boolean(sendingId && selected && sendingId === selected.session_id),
+        agentOnIt: Boolean(busyId && selected && busyId === selected.session_id),
+        hasDecisionCard: Boolean(cardQuestion && selected && cardQuestion.sid === selected.session_id),
+      }),
+    [selected, sessionRunning, isToolAborted, selectedForYou, sendingId, busyId, cardQuestion]
+  );
 
   const [draftPrefill, setDraftPrefill] = useState<{ text: string; at: number } | null>(null);
   const draftPrefillSeq = useRef(0);
@@ -1471,6 +1519,10 @@ export default function SessionWorkbenchPage() {
     () => marks.marks.filter((m) => m.kind === 'stack' && !m.used),
     [marks.marks]
   );
+  const quoteMarks = useMemo(
+    () => marks.marks.filter((m) => m.kind === 'quote'),
+    [marks.marks]
+  );
   const loadedRecordIds = useMemo(
     () => new Set((recordsSessionId === selectedId ? records : []).map((r) => r.id)),
     [records, recordsSessionId, selectedId]
@@ -1478,11 +1530,11 @@ export default function SessionWorkbenchPage() {
   const unloadedMarkIds = useMemo(
     () =>
       new Set(
-        activeStackMarks
+        [...activeStackMarks, ...quoteMarks]
           .filter((m) => !loadedRecordIds.has(m.record_id))
           .map((m) => m.id)
       ),
-    [activeStackMarks, loadedRecordIds]
+    [activeStackMarks, quoteMarks, loadedRecordIds]
   );
 
   const hasMainPane = Boolean(selectedId || isInboxOpen || showLaunch || creatingNew);
@@ -1717,7 +1769,18 @@ export default function SessionWorkbenchPage() {
                     </>
                   );
                 })() : null}
-                {headLifecyclePill === 'abort' ? (
+                {headLifecyclePill === 'running' ? (
+                  <>
+                    <span
+                      data-testid="hdr-status-running"
+                      className="wb-status-pill running"
+                    >
+                      <span aria-hidden className="pill-dot" />
+                      <span>Running</span>
+                    </span>
+                    <span aria-hidden className="wb-meta-sep">·</span>
+                  </>
+                ) : headLifecyclePill === 'abort' ? (
                   <>
                     <span
                       data-testid="hdr-status-abort"
@@ -1751,6 +1814,19 @@ export default function SessionWorkbenchPage() {
                     <span aria-hidden className="wb-meta-sep">·</span>
                   </>
                 ) : null}
+                <span
+                  data-testid="head-dual-state"
+                  data-state={sessionRunning ? 'busy' : 'idle'}
+                  className={`cbox-state-chip ${sessionRunning ? 'is-busy' : 'is-idle'}`}
+                >
+                  <span aria-hidden className="csc-dot" />
+                  <span>
+                    {sessionRunning
+                      ? t('workbench.composer.dualState.headBusy')
+                      : t('workbench.composer.dualState.headIdle')}
+                  </span>
+                </span>
+                <span aria-hidden className="wb-meta-sep">·</span>
                 {headStatus ? (
                   // 状态字放得下就全写，放不下自己截断——它原先是不收缩的，长了就把右边
                   // 目录整段挤没；目录截断还看得出是哪一层，状态截断靠 title 补全。
@@ -1923,6 +1999,7 @@ export default function SessionWorkbenchPage() {
             <DecisionCardContext.Provider value={cards.host}>
             <RecordStream
               sessionId={selectedId}
+              forYou={Boolean(selectedId && forYou.infoOf(selectedId))}
               // 换会话那一拍手上还是上一场的记录，不摆出来：摆了人会以为新这一场就长这样。
               records={recordsSessionId === selectedId ? records : []}
               loading={loading}
@@ -1959,6 +2036,11 @@ export default function SessionWorkbenchPage() {
               onSelectSession={openSession}
               locateTarget={locateTarget}
               onLocateResult={onLocateResult}
+              onLocateMark={(mark) => {
+                onLocateResult(mark.id, 'found');
+                setLocateTarget({ mark, at: Date.now() });
+                setStackPopover(null);
+              }}
               /* 「文件」那一档：与镜头同一排的兄弟按钮，清单由这一页备好交过来——它要调
                  这一页的浮窗、要在换会话时跟着收掉，状态留在这一页才不用两头同步。 */
               filesView={
@@ -2056,6 +2138,7 @@ export default function SessionWorkbenchPage() {
           removeQuoteByMarkId={removeQuoteByMarkId}
           onQuotesChange={setComposerQuotes}
           stackCount={activeStackMarks.length}
+          quoteCount={quoteMarks.length}
           showStackPill={streamNonRail || isNarrowViewport}
           onOpenStackSummary={handleOpenStackSummaryFromComposer}
           packedPrompt={packedPrompt}
@@ -2064,6 +2147,13 @@ export default function SessionWorkbenchPage() {
           onBringBack={canBringBack ? bringBack : undefined}
           queueItems={sessionQueue.items}
           queueBlockedByCard={sessionQueue.blockedByCard}
+          queueSuspended={sessionQueue.queueSuspended}
+          queueBlockReason={sessionQueue.blockReason}
+          onInterruptSent={() => {
+            void sessionQueue.reload();
+            void reload();
+            void sessions.reload();
+          }}
           onEnqueue={sessionQueue.enqueue}
           onRemoveQueueItem={sessionQueue.remove}
           onMoveQueueItem={sessionQueue.move}

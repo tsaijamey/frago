@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ShieldAlert, Download, LogIn, Loader2, RefreshCw } from 'lucide-react';
+import { ShieldAlert, BookOpen, LogIn, RefreshCw } from 'lucide-react';
 import * as api from '@/api';
 import { getApiMode } from '@/api';
 import type { GhCliStatus } from '@/types/api';
@@ -29,15 +29,14 @@ export default function GitHubGuardBanner() {
   const { t } = useTranslation();
   const [status, setStatus] = useState<GhCliStatus | null>(null);
   const [checking, setChecking] = useState(false);
-  const [installRunning, setInstallRunning] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
 
   const serverMode = getApiMode() === 'http';
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = false) => {
     setChecking(true);
     try {
-      setStatus(await api.checkGhCli());
+      setStatus(await api.checkGhCli(force));
     } catch (err) {
       // A failed check is not evidence of anything: leave the last known
       // answer alone rather than flashing a warning at someone who is fine.
@@ -49,11 +48,11 @@ export default function GitHubGuardBanner() {
 
   useEffect(() => {
     if (!serverMode) return;
-    refresh();
-    const timer = setInterval(refresh, POLL_INTERVAL_MS);
+    void refresh(false);
+    const timer = setInterval(() => void refresh(false), POLL_INTERVAL_MS);
     // Coming back to the tab is the usual moment after installing or logging
-    // in elsewhere, so check then rather than waiting out the interval.
-    const onFocus = () => refresh();
+    // in elsewhere, so bypass the 5s cache then rather than waiting.
+    const onFocus = () => void refresh(true);
     window.addEventListener('focus', onFocus);
     return () => {
       clearInterval(timer);
@@ -61,36 +60,7 @@ export default function GitHubGuardBanner() {
     };
   }, [serverMode, refresh]);
 
-  // While an install runs, the button says so even if the user closed the
-  // window it was started from.
-  useEffect(() => {
-    if (!serverMode || !status || status.installed) {
-      setInstallRunning(false);
-      return;
-    }
-    let cancelled = false;
-    const poll = async () => {
-      try {
-        const result = await api.getGhInstallStatus();
-        if (cancelled) return;
-        setInstallRunning(result.status === 'running');
-        if (result.status === 'success') refresh();
-      } catch {
-        // Nothing to do — the banner still shows the un-installed state.
-      }
-    };
-    poll();
-    const timer = setInterval(poll, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [serverMode, status, refresh]);
-
   const handlePrimary = useCallback(() => {
-    // Both paths open the explaining window rather than firing straight off.
-    // Installing software and authorizing an account are things a user should
-    // see coming, and the window is where the "why" lives.
     setModalOpen(true);
   }, []);
 
@@ -101,9 +71,6 @@ export default function GitHubGuardBanner() {
 
   return (
     <>
-      {/* 横幅走全站告警令牌（`--accent-warning` 系列），不用 Tailwind 的 `amber-*` 调色板。
-          那一套是写死的十六进制，深浅两套主题下都是同一个色——浅色主题上它的对比度掉到
-          4.5:1 以下，而令牌是逐主题调过的一对。 */}
       <div className="github-banner">
         <div className="flex min-w-0 items-start gap-3">
           <ShieldAlert size={18} className="github-banner-icon" />
@@ -125,21 +92,12 @@ export default function GitHubGuardBanner() {
           <button
             type="button"
             onClick={handlePrimary}
-            disabled={installRunning}
             className="github-banner-action"
           >
-            {installRunning ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : needsInstall ? (
-              <Download size={14} />
-            ) : (
-              <LogIn size={14} />
-            )}
-            {installRunning
-              ? t('githubGuard.installing')
-              : needsInstall
-                ? t('githubGuard.installNow')
-                : t('githubGuard.loginNow')}
+            {needsInstall ? <BookOpen size={14} /> : <LogIn size={14} />}
+            {needsInstall
+              ? t('githubGuard.openInstallGuide')
+              : t('githubGuard.loginNow')}
           </button>
           <button
             type="button"
@@ -150,7 +108,7 @@ export default function GitHubGuardBanner() {
           </button>
           <button
             type="button"
-            onClick={refresh}
+            onClick={() => void refresh(true)}
             disabled={checking}
             className="ui-icon-btn"
             aria-label={t('githubGuard.recheck')}
@@ -165,7 +123,7 @@ export default function GitHubGuardBanner() {
         isOpen={modalOpen}
         onClose={() => setModalOpen(false)}
         ghStatus={status}
-        onStatusChange={refresh}
+        onStatusChange={() => refresh(true)}
       />
     </>
   );

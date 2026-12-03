@@ -164,3 +164,48 @@ class TestSyncStatusAndPrompt:
 
         started.assert_not_called()
         assert "分组提交" in body["prompt"]
+
+
+class TestAutoInitRoutes:
+    def test_status_exposes_has_origin_and_auto_init(self, client):
+        enriched = {
+            **STATUS,
+            "has_origin": True,
+            "auto_init": {
+                "state": "ready",
+                "message": "私有数据仓库已就绪",
+                "error": None,
+                "remote_url": "https://github.com/someone/frago-working-dir.git",
+                "conflict_reason": None,
+                "recommended_command": None,
+                "updated_at": "2026-11-30T00:00:00+00:00",
+            },
+        }
+        with patch.object(routes, "get_status", return_value=enriched):
+            body = client.get("/api/data-repo/status").json()
+
+        assert body["has_origin"] is True
+        assert body["auto_init"]["state"] == "ready"
+
+    def test_get_and_post_auto_init_endpoints(self, client):
+        idle = {
+            "state": "idle",
+            "message": "",
+            "error": None,
+            "remote_url": None,
+            "conflict_reason": None,
+            "recommended_command": None,
+            "updated_at": None,
+        }
+        initializing = {**idle, "state": "initializing", "message": "正在初始化"}
+
+        with patch.object(routes.DataRepoInitService, "get_status", return_value=idle):
+            assert client.get("/api/data-repo/auto-init").json()["state"] == "idle"
+
+        with patch.object(
+            routes.DataRepoInitService, "trigger", return_value=initializing
+        ) as triggered:
+            body = client.post("/api/data-repo/auto-init", json={"force": True}).json()
+
+        triggered.assert_called_once_with(force=True)
+        assert body["state"] == "initializing"

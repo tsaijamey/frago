@@ -8,6 +8,7 @@ import platform
 import re
 import subprocess
 import threading
+import time
 from typing import Any
 
 from frago.server.services.subprocess_utils import get_gh_command, run_subprocess
@@ -17,12 +18,35 @@ logger = logging.getLogger(__name__)
 # Default sync repository name
 DEFAULT_SYNC_REPO_NAME = "frago-working-dir"
 
+# Short TTL for gh CLI status checks so concurrent tabs/banners coalesce without
+# masking external terminal logins for more than a few seconds.
+_STATUS_CACHE_TTL_SECONDS = 5.0
+
 
 class GitHubService:
     """Service for GitHub CLI operations."""
 
-    @staticmethod
-    def check_gh_cli() -> dict[str, Any]:
+    _status_cache: dict[str, Any] | None = None
+    _status_cache_at: float = 0.0
+    _status_cache_lock = threading.Lock()
+    _last_auth_identity: tuple[bool, bool, str | None] | None = None
+
+    @classmethod
+    def clear_status_cache(cls) -> None:
+        """Invalidate cached gh CLI status (does not touch token cache)."""
+        with cls._status_cache_lock:
+            cls._status_cache = None
+            cls._status_cache_at = 0.0
+
+    @classmethod
+    def reset_caches(cls) -> None:
+        """Reset all status and token caches (primarily for tests)."""
+        cls.clear_status_cache()
+        cls._last_auth_identity = None
+        cls.clear_token_cache()
+
+    @classmethod
+    def check_gh_cli(cls, force: bool = False) -> dict[str, Any]:
         """Check gh CLI installation and login status.
 
         ``gh auth status`` does not read local state — it calls GitHub to
@@ -41,6 +65,9 @@ class GitHubService:
           logged-in user through every network blip.
         - status fails and no token is stored → genuinely logged out.
 
+        Args:
+            force: Bypass the short TTL cache (e.g. explicit user re-check).
+
         Returns:
             Dictionary with:
             - installed: Whether gh CLI is installed
@@ -50,6 +77,37 @@ class GitHubService:
             - verified: Whether GitHub confirmed the credential just now
             - verify_error: Why it could not be confirmed, when it could not
         """
+        with cls._status_cache_lock:
+            if (
+                not force
+                and cls._status_cache is not None
+                and (time.monotonic() - cls._status_cache_at) < _STATUS_CACHE_TTL_SECONDS
+            ):
+                return dict(cls._status_cache)
+
+            result = cls._probe_gh_cli()
+
+            new_identity = (
+                bool(result["authenticated"]),
+                bool(result["verified"]),
+                result["username"],
+            )
+            prev_identity = cls._last_auth_identity
+            cls._last_auth_identity = new_identity
+
+            # Refresh/invalidate cached API token when auth identity changes
+            # (including external `gh auth login`) or when newly authenticated
+            # while no token was cached yet so community recipes get 5000/hr immediately.
+            if prev_identity != new_identity or (new_identity[0] and cls._cached_token is None):
+                cls.clear_token_cache()
+
+            cls._status_cache = dict(result)
+            cls._status_cache_at = time.monotonic()
+            return dict(result)
+
+    @staticmethod
+    def _probe_gh_cli() -> dict[str, Any]:
+        """Uncached gh CLI version & auth probe."""
         result = {
             "installed": False,
             "version": None,
@@ -557,14 +615,6 @@ class GitHubService:
 
             # Clear token cache since auth state is changing
             cls.clear_token_cache()
-
-            # Manually open browser since subprocess may not trigger it
-            import webbrowser
-            try:
-                webbrowser.open(cls._login_url)
-                logger.info("Opened browser for GitHub device login: %s", cls._login_url)
-            except Exception as e:
-                logger.warning("Failed to open browser: %s", e)
 
             return {
                 "status": "ok",

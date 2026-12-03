@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -432,11 +433,18 @@ class ChannelRouteResolver:
         )
         emp_record = _load_employee_record(employee_id) if employee_id else None
 
+        emp_pinned_kernel = (
+            emp_record.agent_kernel
+            if emp_record is not None
+            and getattr(emp_record, "kernel_mode", "follow_main") == "pinned"
+            and emp_record.agent_kernel
+            else None
+        )
         agent_kernel = (
             (matched_binding.agent_kernel if matched_binding else None)
             or (ch.default_agent_kernel if ch else None)
-            or (emp_record.agent_kernel if emp_record is not None else None)
-            or _resolve_fallback_kernel(config.agent_core)
+            or emp_pinned_kernel
+            or _resolve_fallback_kernel(config.main_agent_kernel or config.agent_core)
         )
 
         profile_id = (
@@ -450,7 +458,9 @@ class ChannelRouteResolver:
         elif emp_record is not None and getattr(emp_record, "cwd", ""):
             cwd = emp_record.cwd
         elif emp_record is not None:
-            cwd = str(config_manager.frago_home())
+            from frago.employee.store import frago_home
+
+            cwd = str(frago_home())
         else:
             cwd = str(Path.home())
 
@@ -490,6 +500,12 @@ class ChannelRouteResolver:
         if employee_id:
             env["FRAGO_EMPLOYEE_ID"] = employee_id
             env["FRAGO_AGENT_ROLE"] = "employee"
+            with contextlib.suppress(Exception):
+                from frago.employee.service import resolve_employee_role_type
+
+                emp_role_type = resolve_employee_role_type(employee_id)
+                if emp_role_type:
+                    env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
         else:
             env["FRAGO_AGENT_ROLE"] = "primary"
 

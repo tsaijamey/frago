@@ -170,11 +170,11 @@ describe('SessionRail 分批加载', () => {
   });
 
   it('换一个筛选档就回到第一批——那几页是上一批会话的进度', () => {
-    const rows = trunkOf(765).map((r) => ({ ...r, status: 'running' as const }));
+    const rows = trunkOf(765).map((r) => ({ ...r, need_decision: true }));
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
     fireEvent.click(screen.getByTestId('scroll-to-end'));
     expect(shownCount()).toBe(100);
-    fireEvent.click(screen.getByTestId('list-filter-running'));
+    fireEvent.click(screen.getByTestId('rail-filter-decision'));
     expect(shownCount()).toBe(50);
   });
 
@@ -187,7 +187,7 @@ describe('SessionRail 分批加载', () => {
   });
 });
 
-describe('SessionRail 分批加载与末尾那一区', () => {
+describe('SessionRail 分批加载与后台 worker 默认隐藏 (#2)', () => {
   const rows = [
     ...trunkOf(60),
     ...Array.from({ length: 10 }, (_, i) =>
@@ -195,15 +195,15 @@ describe('SessionRail 分批加载与末尾那一区', () => {
     ),
   ];
 
-  it('折着的时候一条都不占名额，主干照样先摆五十场', () => {
+  it('纯后台非选中 worker 不占名额，主干照样先摆五十场且无旧分区标题', () => {
     render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
+    expect(screen.queryByTestId('workers-header')).toBeNull();
     expect(shownCount()).toBe(50);
   });
 
-  it('点开那一区就看得见里面的会话，不是一个空标题', () => {
-    render(<TestRail state={railState(rows)} selectedId={null} onSelect={NOOP} />);
-    fireEvent.click(screen.getByTestId('workers-header'));
-    // 主干 60 场此时也一并摆开：名额提到了主干之后再加一批。
-    expect(shownCount()).toBe(70);
+  it('当前选中的 worker 会直接浮出在列表里', () => {
+    render(<TestRail state={railState(rows)} selectedId="loner-0" onSelect={NOOP} />);
+    const titles = screen.getAllByTestId('session-item').map((el) => el.textContent ?? '');
+    expect(titles.some((title) => title.includes('loner-0'))).toBe(true);
   });
 });

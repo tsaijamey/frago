@@ -60,6 +60,16 @@ from frago.ontology.metamodel import (
 from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY, DomainClassRegistry
 from frago.ontology.relations import OntologyGraph
 from frago.ontology.runtime import (
+    EMPLOYEE_KERNEL_MODES,
+    EMPLOYEE_ROLE_TYPES,
+    FOLLOW_MAIN_SENTINEL,
+    KERNEL_MODE_FOLLOW_MAIN,
+    KERNEL_MODE_PINNED,
+    KERNEL_NO_CONNECTION,
+    KERNEL_NOT_INSTALLED,
+    KERNEL_UNKNOWN,
+    ROLE_MAIN,
+    ROLE_WORKER,
     SESSION_VALID_KERNELS,
     AgentFivePartDecomposition,
     compute_desktop_content_id,
@@ -124,7 +134,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "lifecycle_action": CAPABILITY_NATIVE,
         "transcript_sync": CAPABILITY_ADAPTED,
         "awaiting_input_probe": CAPABILITY_FALLBACK,
-        "busy_probe": CAPABILITY_FALLBACK,
+        "busy_probe": CAPABILITY_ADAPTED,
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
     },
@@ -157,6 +167,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "cli_flag",
         "capability_tier": "tier1",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["claude"],
@@ -169,6 +181,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "cli_flag",
         "capability_tier": "tier2",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["agy"],
@@ -181,6 +195,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "session_env",
         "capability_tier": "tier2",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["opencode"],
@@ -193,6 +209,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": True,
+        "native_model_injection": "cli_flag",
         "capability_tier": "tier1",
         "profile_mode": "file_and_env",
         "capabilities": AGENT_CAPABILITY_MATRIX["codex"],
@@ -205,6 +223,8 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
         "supports_resume": True,
         "supports_branch": True,
         "supports_for_you": True,
+        "supports_native_login": False,
+        "native_model_injection": "none",
         "capability_tier": "tier1",
         "profile_mode": "native_kernel",
         "capabilities": AGENT_CAPABILITY_MATRIX["coreagent"],
@@ -231,6 +251,8 @@ def get_agent_kernel_metadata(kernel: str) -> dict[str, Any]:
         "supports_resume": False,
         "supports_branch": False,
         "supports_for_you": False,
+        "supports_native_login": False,
+        "native_model_injection": "none",
         "capability_tier": "unsupported",
         "profile_mode": "unsupported",
         "capabilities": dict.fromkeys(AGENT_ORTHOGONAL_FACETS, CAPABILITY_UNSUPPORTED),
@@ -253,6 +275,69 @@ def supports_for_you(kernel: str) -> bool:
     return bool(get_agent_kernel_metadata(kernel).get("supports_for_you", False))
 
 
+def supports_native_login(kernel: str) -> bool:
+    """Return True if the kernel supports official CLI-managed native login."""
+    return bool(get_agent_kernel_metadata(kernel).get("supports_native_login", False))
+
+
+def get_native_model_injection(kernel: str) -> str:
+    """Return the native model injection mechanism ('cli_flag' | 'session_env' | 'none')."""
+    return str(get_agent_kernel_metadata(kernel).get("native_model_injection", "none"))
+
+
+def _clean_optional_model(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+def project_effective_harness_model(
+    agent_type: str,
+    role: str = ROLE_MAIN,
+    *,
+    explicit_model: str | None = None,
+    main_binding: str = "official",
+    worker_binding: str = "follow",
+    main_native_model: str | None = None,
+    worker_native_model: str | None = None,
+    profile_model: str | None = None,
+) -> str | None:
+    """Single authoritative projection for the effective model of a harness launch.
+
+    Orthogonally separates connection/auth source (`official` | `profile:<id>` | `follow`)
+    from native model selection. Precedence (highest to lowest):
+      1. `explicit_model` (explicit `--model` override on this invocation)
+      2. When `role == "worker"`:
+         - `worker_binding == "follow"` -> fall through to `role == "main"`
+         - `worker_binding == "official"` -> `worker_native_model` (only if kernel supports native login)
+         - otherwise (custom profile) -> `profile_model`
+      3. When `role == "main"`:
+         - `main_binding == "official"` -> `main_native_model` (only if kernel supports native login)
+         - otherwise (custom profile) -> `profile_model`
+      4. None (defer to CLI default model).
+    """
+    override = _clean_optional_model(explicit_model)
+    if override is not None:
+        return override
+
+    normalized_role = normalize_role_id(role)
+    native_supported = supports_native_login(agent_type)
+    norm_main = str(main_binding or "official").strip() or "official"
+    norm_worker = str(worker_binding or "follow").strip() or "follow"
+
+    if normalized_role == ROLE_WORKER:
+        if norm_worker != "follow":
+            if norm_worker == "official":
+                return _clean_optional_model(worker_native_model) if native_supported else None
+            return _clean_optional_model(profile_model)
+        # worker_binding == "follow" -> inherit main binding & main native model
+
+    if norm_main == "official":
+        return _clean_optional_model(main_native_model) if native_supported else None
+    return _clean_optional_model(profile_model)
+
+
 def get_agent_capability_level(agent_kernel: str, facet: str) -> str:
     """Return the four-level capability declaration ('native' | 'adapted' | 'fallback' | 'unsupported')."""
     normalized = agent_kernel.strip().lower()
@@ -260,6 +345,102 @@ def get_agent_capability_level(agent_kernel: str, facet: str) -> str:
     if kernel_caps is None:
         return CAPABILITY_UNSUPPORTED
     return kernel_caps.get(facet, CAPABILITY_UNSUPPORTED)
+
+
+AGENT_SEND_ACTION_MATRIX: dict[str, dict[str, dict[str, Any]]] = {
+    "claude": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_NATIVE,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_NATIVE,
+            "interrupt_strategy": "soft_escape_then_safe_close",
+            "resume_strategy": "claude_resume_uuid",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": False,
+        },
+    },
+    "codex": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_ADAPTED,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_ADAPTED,
+            "interrupt_strategy": "soft_interrupt_wait_single_writer_lock_release",
+            "resume_strategy": "codex_resume_binding",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": True,
+            "no_binding_policy": "reject_no_binding_to_resume",
+        },
+    },
+    "opencode": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_ADAPTED,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_ADAPTED,
+            "interrupt_strategy": "soft_escape_ctrl_c_then_safe_close",
+            "resume_strategy": "opencode_s_binding",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": True,
+            "no_binding_policy": "reject_no_binding_to_resume",
+        },
+    },
+    "agy": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_ADAPTED,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_ADAPTED,
+            "interrupt_strategy": "soft_escape_ctrl_c_then_safe_close",
+            "resume_strategy": "agy_conversation_binding",
+            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
+            "requires_binding": True,
+            "no_binding_policy": "reject_no_binding_to_resume",
+        },
+    },
+    "coreagent": {
+        "enqueue_or_dispatch_next_task": {
+            "level": CAPABILITY_NATIVE,
+            "idle_dispatch": "direct_send",
+            "busy_strategy": "enqueue_workbench_queue",
+            "requires_binding": False,
+        },
+        "interrupt_and_restart_send": {
+            "level": CAPABILITY_NATIVE,
+            "interrupt_strategy": "cancel_active_turn_preserve_queue_suspend",
+            "resume_strategy": "coreagent_same_jsonl_restart",
+            "borrowed_terminal_policy": "in_process_kernel_stop_no_tmux_kill",
+            "requires_binding": False,
+        },
+    },
+}
+
+
+def get_agent_send_action_capability(agent_kernel: str, action: str) -> dict[str, Any]:
+    """Return the send/interrupt-send capability declaration for an agent kernel."""
+    normalized = agent_kernel.strip().lower()
+    if normalized == "claude-code":
+        normalized = "claude"
+    kernel_actions = AGENT_SEND_ACTION_MATRIX.get(normalized)
+    if kernel_actions is None:
+        return {"level": CAPABILITY_UNSUPPORTED, "requires_binding": False}
+    decl = kernel_actions.get(action)
+    if decl is None:
+        return {"level": CAPABILITY_UNSUPPORTED, "requires_binding": False}
+    return dict(decl)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -323,6 +504,273 @@ def project_agent_kernel_dict(
 
 class ProjectionValidationError(OntologyError):
     """Raised when an on-disk JSON dictionary violates ontological projection constraints."""
+
+
+# ============================================================================
+# Role default AgentKernel resolution — the single decision every entry shares
+# ============================================================================
+#
+# 这一节回答的是同一个问题在六处被各写一遍的那个：「这一次该起哪一家内核？」
+# WebUI 新建会话、员工启动、结对、虚拟桌面、`frago agent` 派活、定时员工任务，
+# 从前各有一套自己的 if/else，于是同一次启动会因为走哪条路而挑中不同的内核。
+# 这里把它收敛成一个纯函数：输入全是调用方从自己那一侧读来的事实，输出一份
+# 确定的判定（选谁、依据是哪一条、是否被拦下）。**这个模块不读盘、不探本机**——
+# 「这一家装没装」由调用方查好后作为 `availability` 传进来。
+#
+# 主会话与员工入口（P1–P3）与 Worker 入口（W1–W3）的次序**刻意不同**，不是笔误：
+# 员工岗位专配只在主会话那一侧有意义（Worker 派活不认员工岗位），而 Worker 的
+# 第二顺位是它自己的默认槽位，主默认只在它选择跟随、或压根没设时才轮到。
+
+#: 判定依据。调用方拿它决定「要不要弹警示条」「报错文案里说哪一层」。
+RESOLUTION_EXPLICIT: str = "explicit"
+RESOLUTION_EMPLOYEE_PINNED: str = "employee_pinned"
+RESOLUTION_WORKER_DEFAULT: str = "worker_default"
+RESOLUTION_MAIN_DEFAULT: str = "main_default"
+RESOLUTION_BUILTIN_FALLBACK: str = "builtin_fallback"
+
+#: 拦下来的原因代号。与 `workbench_agents.REASON_*` 同一条规矩：这一层说
+#: 「是哪一种情况」，界面负责「这件事用当前语言怎么说」。
+REASON_DEFAULT_NOT_INSTALLED: str = "agent.defaultNotInstalled"
+REASON_DEFAULT_NO_CONNECTION: str = "agent.defaultNoConnection"
+REASON_NOTHING_SELECTABLE: str = "agent.noSelectable"
+
+
+def normalize_role_id(raw_role: str | None) -> str:
+    """把角色名收敛成 ``main`` / ``worker``；认不出来的一律当 ``main``。
+
+    认不出来时落到 ``main`` 而不是抛：这条函数在启动路径上被调，一次拼错的角色名
+    不该让一场会话起不来。真要判「这个角色名合不合法」用
+    :data:`ROLE_KERNEL_VALID_ROLES`。
+    """
+    cleaned = str(raw_role or "").strip().lower()
+    return ROLE_WORKER if cleaned == ROLE_WORKER else ROLE_MAIN
+
+
+def normalize_kernel_mode(raw_mode: str | None) -> str:
+    """把员工岗位的 ``kernel_mode`` 收敛成两档；缺字段 / 认不出一律按 ``follow_main``。
+
+    历史员工文件里没有这个字段（本机 26 份全部如此）。按 ``follow_main`` 解，是让
+    「用户在设置里换一次默认主 Agent，未专配的员工立刻跟着换」这件事成立；把缺字段
+    当成 ``pinned`` 会让那 26 份文件里当年随手填的值暗中顶掉用户的显式选择。
+    """
+    cleaned = str(raw_mode or "").strip().lower()
+    return KERNEL_MODE_PINNED if cleaned == KERNEL_MODE_PINNED else KERNEL_MODE_FOLLOW_MAIN
+
+
+def normalize_worker_default(raw_kernel: str | None) -> str | None:
+    """worker 槽位的取值收敛：空 / ``follow_main`` 都表示「跟随 main」，回 ``None``。"""
+    cleaned = str(raw_kernel or "").strip().lower()
+    if not cleaned or cleaned == FOLLOW_MAIN_SENTINEL:
+        return None
+    return cleaned
+
+
+@dataclass(frozen=True, kw_only=True)
+class RoleKernelDecision:
+    """「这一次起哪一家内核」的完整判定：选谁、依据、有没有被拦下。"""
+
+    role: str
+    #: 最终选中的内核。被拦下时仍是那个**不可用的**内核——不是别的。
+    #: 拦下的意思就是「不许换」，所以这里 NEVER 填一个替代品。
+    resolved_kernel: str
+    resolution_source: str
+    #: 被拦下没有。True 时调用方按自己的形态处置：交互式弹警示条，非交互式报错中断。
+    blocked: bool
+    block_reason: str | None
+    #: 这一家的可用性（调用方传进来的那一份，原样带出，省得再查一遍）。
+    availability: str
+    #: 槽位解析过程中的说明：worker 跟随了 main、或员工岗位是跟随档因而落到主默认。
+    #: 它**不是错误**，只是「为什么是这一家」的来路；界面用它写那句轻提示。
+    note: str | None
+
+
+def project_role_kernel_decision(
+    *,
+    role: str,
+    explicit_kernel: str | None = None,
+    main_agent_kernel: str | None = None,
+    worker_agent_kernel: str | None = None,
+    employee_kernel: str | None = None,
+    employee_kernel_mode: str | None = None,
+    availability: Mapping[str, str] | None = None,
+    builtin_kernel: str = "coreagent",
+) -> RoleKernelDecision:
+    """按调用角色解析本次要起的内核，输出一份确定判定。
+
+    主会话与员工入口（由高到低）::
+
+        P1 本次显式切换（WebUI 点选 / CLI --agent-type / --resume 识别出的家族）
+        P2 员工岗位专配固定（employee_kernel_mode == 'pinned'）
+        P3 全局默认主 Agent（main_agent_kernel）
+        →  以上都没有 / 都没设：自带内核
+
+    Worker 入口（由高到低）::
+
+        W1 本次显式指定（--agent-type / --resume / API 显式 agent_type）
+        W2 全局默认 Worker（worker_agent_kernel，非 follow_main 时）
+        W3 跟随默认主 Agent（worker 槽位为空或 'follow_main'）
+        →  以上都没有 / 都没设：自带内核
+
+    **显式指定的那一路不做可用性拦截**：人点名要跑在某一家上，那是他的选择，
+    这一层只把可用性原样带出去让调用方处置。拦下来的是**默认**——用户没点名，
+    系统替他挑了一个跑不起来的东西，这时候静默换一家等于骗他。被拦下时
+    ``resolved_kernel`` 仍是那个不可用的内核，不是替代品。
+
+    ``availability`` 的值取 :data:`KERNEL_READY` / :data:`KERNEL_NOT_INSTALLED` /
+    :data:`KERNEL_NO_CONNECTION` / :data:`KERNEL_UNKNOWN`。表里没有、或整张表没传，
+    一律按 :data:`KERNEL_UNKNOWN` 处理并**放行**：判不出的代价是一台配好的机器用不了，
+    放行的代价只是启动那一刻报错，两害相权取其轻（与 ``workbench_agents`` 同一条取舍）。
+    """
+    normalized_role = normalize_role_id(role)
+    avail: Mapping[str, str] = availability if availability is not None else {}
+    builtin = str(builtin_kernel or "").strip().lower() or "coreagent"
+
+    def _status(kernel: str) -> str:
+        return str(avail.get(kernel, KERNEL_UNKNOWN)).strip().lower() or KERNEL_UNKNOWN
+
+    explicit = str(explicit_kernel or "").strip().lower()
+    if explicit:
+        return RoleKernelDecision(
+            role=normalized_role,
+            resolved_kernel=explicit,
+            resolution_source=RESOLUTION_EXPLICIT,
+            blocked=False,
+            block_reason=None,
+            availability=_status(explicit),
+            note=None,
+        )
+
+    main_default = str(main_agent_kernel or "").strip().lower() or builtin
+    worker_default = normalize_worker_default(worker_agent_kernel)
+    mode = normalize_kernel_mode(employee_kernel_mode)
+    pinned_kernel = str(employee_kernel or "").strip().lower()
+
+    note: str | None = None
+    if normalized_role == ROLE_WORKER:
+        if worker_default is not None:
+            candidate, source = worker_default, RESOLUTION_WORKER_DEFAULT
+        else:
+            candidate, source = main_default, RESOLUTION_MAIN_DEFAULT
+            note = "worker 槽位未单独指定，跟随默认主 Agent"
+    elif mode == KERNEL_MODE_PINNED and pinned_kernel:
+        candidate, source = pinned_kernel, RESOLUTION_EMPLOYEE_PINNED
+    else:
+        candidate, source = main_default, RESOLUTION_MAIN_DEFAULT
+        if mode == KERNEL_MODE_FOLLOW_MAIN and pinned_kernel:
+            note = "岗位为跟随档，本次落到全局默认主 Agent"
+
+    if source == RESOLUTION_MAIN_DEFAULT and not str(main_agent_kernel or "").strip():
+        source = RESOLUTION_BUILTIN_FALLBACK
+        note = note or "本机还没设过默认主 Agent，落到自带内核"
+
+    status = _status(candidate)
+    blocked = status in (KERNEL_NOT_INSTALLED, KERNEL_NO_CONNECTION)
+    block_reason: str | None = None
+    if blocked:
+        block_reason = (
+            REASON_DEFAULT_NOT_INSTALLED
+            if status == KERNEL_NOT_INSTALLED
+            else REASON_DEFAULT_NO_CONNECTION
+        )
+
+    return RoleKernelDecision(
+        role=normalized_role,
+        resolved_kernel=candidate,
+        resolution_source=source,
+        blocked=blocked,
+        block_reason=block_reason,
+        availability=status,
+        note=note,
+    )
+
+
+def project_machine_runtime_config_dict(
+    raw_config: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    graph: OntologyGraph | None = None,
+) -> MachineRuntimeConfigProjection:
+    """把 ``~/.frago/config.json`` 投影成 `MachineRuntimeConfig` (+R) 与其 `MachineKernelDefaultRole` (~R)。
+
+    刚性核心是「这是哪台机器」（``machine_fingerprint``）；默认内核是**内核在本机上扮演的角色**，
+    反刚性——换一家内核不动机器身份。两个子角色各自一个节点，靠 ``context_id`` 区分；
+    worker 槽位为 ``follow_main`` 时**不建 worker 节点**：它表达的就是「本机没有第二份偏好」，
+    凭空建一个等于把「跟随」写成一份会各自漂移的副本。
+    """
+    g = graph if graph is not None else OntologyGraph()
+    fingerprint = str(
+        raw_config.get("machine_fingerprint")
+        or raw_config.get("machine_id")
+        or raw_config.get("hostname")
+        or "local"
+    ).strip() or "local"
+    machine = registry.create("MachineRuntimeConfig", uid=f"machine:{fingerprint}")
+    assert isinstance(machine, Resource)
+    g.register_entity(machine)
+
+    main_kernel = str(raw_config.get("main_agent_kernel") or "").strip().lower()
+    if not main_kernel:
+        # 向后兼容：老 config.json 只有 agent_core，它就是当时的「默认主 Agent」。
+        main_kernel = str(raw_config.get("agent_core") or "").strip().lower()
+    if not main_kernel:
+        main_kernel = "coreagent"
+    if main_kernel not in AGENT_CAPABILITY_MATRIX:
+        raise ProjectionValidationError(
+            f"Unknown main_agent_kernel '{main_kernel}'. "
+            f"Allowed kernels: {sorted(AGENT_CAPABILITY_MATRIX.keys())}."
+        )
+
+    def _bind(role_id: str, kernel: str) -> Role:
+        kernel_uid = f"kernel:{kernel}"
+        existing_kernel = g.get_entity(kernel_uid)
+        if isinstance(existing_kernel, Actor):
+            kernel_actor = existing_kernel
+        else:
+            created = registry.create("AgentKernel", uid=kernel_uid)
+            assert isinstance(created, Actor)
+            kernel_actor = created
+            g.register_entity(kernel_actor)
+        role = registry.create(
+            "MachineKernelDefaultRole",
+            bearer_id=kernel_actor.ontological_id(),
+            context_id=f"{machine.ontological_id()}#role:{role_id}",
+        )
+        assert isinstance(role, Role)
+        g.link(kernel_actor, "plays_role", role)
+        return role
+
+    main_role = _bind(ROLE_MAIN, main_kernel)
+
+    worker_raw = normalize_worker_default(raw_config.get("worker_agent_kernel"))
+    worker_role: Role | None = None
+    if worker_raw is not None:
+        if worker_raw not in AGENT_CAPABILITY_MATRIX:
+            raise ProjectionValidationError(
+                f"Unknown worker_agent_kernel '{worker_raw}'. Allowed kernels: "
+                f"{sorted(AGENT_CAPABILITY_MATRIX.keys())}, or '{FOLLOW_MAIN_SENTINEL}'."
+            )
+        worker_role = _bind(ROLE_WORKER, worker_raw)
+
+    return MachineRuntimeConfigProjection(
+        machine=machine,
+        main_default=main_role,
+        worker_default=worker_role,
+        follows_main=worker_role is None,
+        graph=g,
+    )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MachineRuntimeConfigProjection:
+    """Projected `MachineRuntimeConfig` (+R) with its anti-rigid `MachineKernelDefaultRole` (~R)."""
+
+    machine: Resource
+    #: main 子角色：本机默认主 Agent 由哪一家内核扮演。
+    main_default: Role
+    #: worker 槽位单设时为那个角色节点；跟随 main 时为 None（本机没有第二份偏好）。
+    worker_default: Role | None
+    follows_main: bool
+    graph: OntologyGraph
 
 
 # ============================================================================
@@ -1462,6 +1910,10 @@ class EmployeePostProjection:
     post: Resource
     employee_role: Role
     kernel: Actor
+    #: 这个岗位的绑定方式（`follow_main` / `pinned`），见 `DomainEmployeeRole.kernel_mode`。
+    kernel_mode: str
+    #: 刚性岗位职能类型（`management` / `execution` / `None`），见 `EmployeePostResource.role_type`。
+    role_type: str | None = None
     domains: tuple[Resource, ...]
     recipes: tuple[Resource, ...]
     data_slots: tuple[Resource, ...]
@@ -1492,6 +1944,36 @@ def project_employee_post_dict(
         raise ProjectionValidationError(
             "EmployeePost JSON requires a non-empty 'member_post_id'."
         )
+
+    raw_kernel_mode = raw_post.get("kernel_mode")
+    if raw_kernel_mode is not None and str(raw_kernel_mode).strip():
+        cleaned_mode = str(raw_kernel_mode).strip().lower()
+        if cleaned_mode not in EMPLOYEE_KERNEL_MODES:
+            raise ProjectionValidationError(
+                f"EmployeePost 'kernel_mode' must be one of {list(EMPLOYEE_KERNEL_MODES)}, "
+                f"got '{raw_kernel_mode}'."
+            )
+    kernel_mode = normalize_kernel_mode(
+        None if raw_kernel_mode is None else str(raw_kernel_mode)
+    )
+
+    post_spec = registry.get_spec("EmployeePostResource")
+    allowed_role_types = set(post_spec.get("allowed_role_types") or EMPLOYEE_ROLE_TYPES)
+    raw_role_type = raw_post.get("role_type")
+    projected_role_type: str | None = None
+    if raw_role_type is not None:
+        if not isinstance(raw_role_type, str):
+            raise ProjectionValidationError(
+                f"EmployeePost 'role_type' must be a string in {sorted(allowed_role_types)}, "
+                f"got {type(raw_role_type).__name__}."
+            )
+        cleaned_role_type = raw_role_type.strip().lower()
+        if cleaned_role_type not in allowed_role_types:
+            raise ProjectionValidationError(
+                f"EmployeePost 'role_type' must be one of {sorted(allowed_role_types)}, "
+                f"got '{raw_role_type}'."
+            )
+        projected_role_type = cleaned_role_type
 
     kernel_spec = registry.get_spec("AgentKernel")
     allowed_kernels = set(kernel_spec.get("allowed_values") or ())
@@ -1712,6 +2194,8 @@ def project_employee_post_dict(
         post=post_res,
         employee_role=emp_role,
         kernel=kernel,
+        kernel_mode=kernel_mode,
+        role_type=projected_role_type,
         domains=tuple(domains),
         recipes=tuple(recipes),
         data_slots=tuple(data_slots),

@@ -301,6 +301,14 @@ class AgentDriver:
     # 可选：撤销 ``profile_apply``——把该 agent 的常驻配置还原成 frago 接管前的样子。
     # 与 apply 成对出现：只实现一半，用户就只能激活不能取消，或取消后留下半份配置。
     profile_revert: Callable[[], None] | None = None
+    # 可选：原生登录态下的日常模型写入/清除，仅更新 CLI 配置文件顶层 model 键，
+    # 绝不写入第三方 provider / API Key / BASE_URL。
+    native_model_apply: Callable[[str | None], None] | None = None
+    # 可选：原生登录态下的可用模型列表动态拉取，返回 [{"id": ..., "label": ...}]，
+    # 须内置超时保护与静态 known_models 兜底。
+    list_native_models: Callable[[], list[dict[str, str]]] | None = None
+    # 可选：只读探测 CLI 常驻配置文件当前的 model 值，供前端占位回显。
+    read_native_model: Callable[[], str | None] | None = None
     # profile 里哪条协议通道是给这一家的。claude / opencode 说 Anthropic 协议，codex 只认
     # OpenAI Responses。一条 profile 能不能给这一家用，看它有没有这条通道——判据出自
     # driver，NEVER 在上层写 ``if agent == "codex"``。
@@ -443,6 +451,8 @@ class AgentDriver:
             "supports_resume": meta.get("supports_resume", True),
             "supports_branch": meta.get("supports_branch", False),
             "supports_for_you": meta.get("supports_for_you", True),
+            "supports_native_login": meta.get("supports_native_login", False),
+            "native_model_injection": meta.get("native_model_injection", "none"),
             "capability_tier": meta.get("capability_tier", "tier2"),
             "profile_mode": self.facets.hook_injection.profile_mode,
             "capabilities": dict(meta.get("capabilities", {})),

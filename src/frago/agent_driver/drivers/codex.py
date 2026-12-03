@@ -366,6 +366,16 @@ def _bound_session_id(session: TmuxAgentSession) -> str | None:
     return codex_store.get_binding(session.session_id)
 
 
+def _native_model_flag(ctx: LaunchCtx) -> str:
+    """原生登录态下（未走自定义 frago-profile）按 -m 注入会话级模型。"""
+    if (ctx.env or {}).get(_ENV_BASE_URL):
+        return ""
+    model = (ctx.model or "").strip()
+    if not model:
+        return ""
+    return f" -m {shlex.quote(model)}"
+
+
 def _launch(ctx: LaunchCtx) -> str:
     """启动命令。发 ``resume`` 之前先确认那个会话的记录还在。
 
@@ -378,11 +388,7 @@ def _launch(ctx: LaunchCtx) -> str:
     # 认领的起算点锚在启动之前：rollout 文件是 TUI 起来那一刻建的，锚晚了会错过它。
     _LAUNCH_ANCHORS.setdefault(ctx.session_id, int(time.time() * 1000))
 
-    if ctx.native_session_id:
-        if codex_store.session_exists(ctx.session_id):
-            return f"codex {_BASE_FLAGS} resume {ctx.session_id}"
-        return f"codex {_BASE_FLAGS}"
-    flags = f"{_BASE_FLAGS}{_provider_flags(ctx)}"
+    flags = f"{_BASE_FLAGS}{_provider_flags(ctx)}{_native_model_flag(ctx)}"
     if ctx.native_session_id:
         if codex_store.session_exists(ctx.session_id):
             return f"codex {flags} resume {ctx.session_id}"
@@ -881,12 +887,16 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             attempt + 1,
             session.session_id,
         )
+        if attempt < _ENTER_RETRIES:
+            session._sleep(min(0.5 * (2**attempt), 2.0))
     if not landed:
         attempts = 1 + _ENTER_RETRIES
         if had_baseline:
             tail = ""
             with contextlib.suppress(Exception):
                 tail = _pane_tail(session.capture_pane())
+            with contextlib.suppress(Exception):
+                _clear_input(session)
             logger.warning(
                 "codex submit unconfirmed after %d enters with baseline=%s (session=%s)",
                 attempts,
@@ -1045,6 +1055,94 @@ def _extract(delta: str) -> str:
     return "\n".join(ln.strip() for ln in lines).strip()
 
 
+_CODEX_FALLBACK_MODELS: tuple[str, ...] = (
+    "gpt-5.4",
+    "gpt-5.3-codex",
+    "gpt-5.2-codex",
+    "o3",
+    "o4-mini",
+)
+
+
+def _native_model_apply(model: str | None) -> None:
+    """原生登录态下仅更新 ``~/.codex/config.toml`` 顶层 ``model`` 键。
+
+    严禁触碰 ``model_provider``、表段、MCP 或信任哈希。
+    """
+    lines = _read_config_lines()
+    cleaned = (model or "").strip()
+    updated = _set_top_level(lines, {"model": cleaned or None})
+    _write_config(updated)
+
+
+def _read_native_model() -> str | None:
+    """只读探测 ``~/.codex/config.toml`` 顶层 ``model`` 值。"""
+    import tomllib
+
+    path = _config_path()
+    if not path.exists():
+        return None
+    try:
+        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if parsed.get("model_provider") == PROFILE_PROVIDER_ID:
+        return None
+    raw = parsed.get("model")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _extract_codex_model_entries(payload: Any) -> list[dict[str, str]]:
+    """从 codex 的 models_cache.json / models.json 中提取模型列表。"""
+    out: list[dict[str, str]] = []
+    models_raw: Any = None
+    if isinstance(payload, dict):
+        models_raw = payload.get("models")
+    elif isinstance(payload, list):
+        models_raw = payload
+    if not isinstance(models_raw, list):
+        return out
+    for entry in models_raw:
+        if isinstance(entry, str) and entry.strip():
+            out.append({"id": entry.strip(), "label": entry.strip()})
+        elif isinstance(entry, dict):
+            slug = entry.get("slug") or entry.get("id") or entry.get("model")
+            if isinstance(slug, str) and slug.strip():
+                display = entry.get("display_name") or entry.get("name") or slug
+                out.append({"id": slug.strip(), "label": str(display).strip() or slug.strip()})
+    return out
+
+
+def _list_native_models() -> list[dict[str, str]]:
+    """读取 ``~/.codex/models_cache.json`` 与 ``~/.codex/models.json`` 并合并内置候选。"""
+    import json
+
+    codex_dir = _config_path().parent
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for fname in ("models_cache.json", "models.json"):
+        p = codex_dir / fname
+        if not p.exists():
+            continue
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for item in _extract_codex_model_entries(payload):
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                items.append(item)
+    for fallback in _CODEX_FALLBACK_MODELS:
+        if fallback not in seen:
+            seen.add(fallback)
+            items.append({"id": fallback, "label": fallback})
+    return items
+
+
 register_driver(
     AgentDriver(
         agent_type="codex",
@@ -1070,6 +1168,9 @@ register_driver(
         profile_env=_profile_env,
         profile_apply=_profile_apply,
         profile_revert=_profile_revert,
+        native_model_apply=_native_model_apply,
+        list_native_models=_list_native_models,
+        read_native_model=_read_native_model,
         profile_protocol="responses",
         awaiting_input=awaiting_input,
         is_busy=is_terminal_busy,

@@ -105,7 +105,13 @@ def callback_inbox_blocked_reason(
     ):
         return "blocked_by_card"
 
-    if len(workbench_queue.list_queue(sid)) > 0:
+    if len(
+        async_dispatch.filter_human_next_task_items(
+            sid,
+            workbench_queue.list_queue(sid),
+            strip_disk=True,
+        )
+    ) > 0:
         return "human_queue_pending"
 
     if check_inject_lock:
@@ -117,7 +123,11 @@ def callback_inbox_blocked_reason(
     if workbench_queue.is_session_busy(sid):
         return "session_busy"
 
-    if records and workbench_queue.detect_stop_turn_id(records) is None:
+    if (
+        records
+        and workbench_queue.detect_stop_turn_id(records) is None
+        and workbench_queue._get_ontology_error_settled_ts(sid, records=records) is None
+    ):
         return "not_stopped"
 
     return None
@@ -223,7 +233,13 @@ def try_deliver_callback_inbox(
             }
 
         # 发送前再次确认没有在窗口期间突发写入人类 Next Task 或交互卡
-        if len(workbench_queue.list_queue(sid)) > 0:
+        if len(
+            async_dispatch.filter_human_next_task_items(
+                sid,
+                workbench_queue.list_queue(sid),
+                strip_disk=True,
+            )
+        ) > 0:
             async_dispatch.finalize_claimed_callbacks(
                 sid, to_send, success=False, reason="Deferred: human Next Task arrived before send"
             )

@@ -1,53 +1,35 @@
-/**
- * 这个窗口存在的理由：设备码登录长得和钓鱼一模一样。
- *
- * 它让人去 github.com 输一串自己没申请过的码，再点「授权」。分不清真假的用户
- * 要么中途放弃，要么养成闭眼点授权的习惯——两种都比不登录更糟。所以四步说明
- * 必须在码出现之前就摆在那儿，而不是出了码再补解释。
- *
- * 装的那一半同理：先说清这台机器打算跑什么，再让人按下去。
- */
-
-import { describe, expect, it, vi, beforeEach } from 'vitest';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { GhCliStatus } from '@/types/api';
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
-    // 带插值的键回成 "key(参数)"，好断言值真的传进去了。
     t: (key: string, vars?: Record<string, unknown>) =>
       vars ? `${key}(${Object.values(vars).join(',')})` : key,
   }),
 }));
 
-const getGhInstallPlan = vi.fn();
-const getGhInstallStatus = vi.fn();
-const startGhInstall = vi.fn();
-const startGhDeviceLogin = vi.fn();
-const getGhDeviceLoginStatus = vi.fn();
-const cancelGhDeviceLogin = vi.fn();
+const checkGhCli = vi.fn();
+const getDataRepoAutoInit = vi.fn();
+const triggerDataRepoAutoInit = vi.fn();
 
 vi.mock('@/api', () => ({
-  getGhInstallPlan: () => getGhInstallPlan(),
-  getGhInstallStatus: () => getGhInstallStatus(),
-  startGhInstall: () => startGhInstall(),
-  startGhDeviceLogin: () => startGhDeviceLogin(),
-  getGhDeviceLoginStatus: () => getGhDeviceLoginStatus(),
-  cancelGhDeviceLogin: () => cancelGhDeviceLogin(),
-  checkGhCli: vi.fn(),
+  checkGhCli: (...args: unknown[]) => checkGhCli(...args),
+  getDataRepoAutoInit: () => getDataRepoAutoInit(),
+  triggerDataRepoAutoInit: (...args: unknown[]) => triggerDataRepoAutoInit(...args),
   getApiMode: () => 'http',
 }));
 
 import GitHubSetupModal from '../GitHubSetupModal';
 
 const NOT_INSTALLED: GhCliStatus = { installed: false, authenticated: false };
-const NOT_LOGGED_IN: GhCliStatus = { installed: true, authenticated: false };
-
-const BREW_PLAN = {
-  method: 'brew',
-  command: 'brew install gh',
-  needs_path_hint: false,
-  manual_url: 'https://cli.github.com/',
+const NOT_LOGGED_IN: GhCliStatus = { installed: true, authenticated: false, version: '2.65.0' };
+const READY: GhCliStatus = {
+  installed: true,
+  authenticated: true,
+  verified: true,
+  username: 'octocat',
+  version: '2.65.0',
 };
 
 function renderModal(ghStatus: GhCliStatus) {
@@ -63,147 +45,142 @@ function renderModal(ghStatus: GhCliStatus) {
   return { ...result, onStatusChange };
 }
 
-describe('GitHubSetupModal 的安装那一半', () => {
+describe('GitHubSetupModal 三系统安装与登录教程', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    getGhInstallPlan.mockResolvedValue(BREW_PLAN);
-    getGhInstallStatus.mockResolvedValue({ status: 'idle', message: '', log: [] });
-    startGhInstall.mockResolvedValue({ status: 'ok', already_running: false, method: 'brew' });
   });
 
-  it('先摆出这台机器打算跑的命令，再给按钮', async () => {
-    renderModal(NOT_INSTALLED);
-
-    await waitFor(() => expect(screen.getByText('brew install gh')).toBeTruthy());
-    expect(screen.getByText('githubGuard.planBrew')).toBeTruthy();
-    expect(screen.getByText('githubGuard.startInstall')).toBeTruthy();
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
-  it('三条理由一条都不少——这是用户唯一能判断值不值的依据', async () => {
+  it('只展示真实的两条理由，不展示跨机同步空承诺', () => {
     renderModal(NOT_INSTALLED);
 
-    await waitFor(() => expect(screen.getByText('githubGuard.why1')).toBeTruthy());
-    expect(screen.getByText('githubGuard.why2')).toBeTruthy();
+    expect(screen.getByText('githubGuard.why1')).toBeTruthy();
     expect(screen.getByText('githubGuard.why3')).toBeTruthy();
+    expect(screen.queryByText('githubGuard.why2')).toBeNull();
   });
 
-  it('按下去才开装，装的时候把输出显出来', async () => {
+  it('支持 macOS / Windows / Linux 三系统切换且各端命令与提示完整', () => {
     renderModal(NOT_INSTALLED);
 
-    await waitFor(() => expect(screen.getByText('githubGuard.startInstall')).toBeTruthy());
-    expect(startGhInstall).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId('os-tab-macos'));
+    expect(screen.getByText('brew install gh')).toBeTruthy();
 
-    getGhInstallStatus.mockResolvedValue({
-      status: 'running',
-      method: 'brew',
-      message: '',
-      log: ['$ brew install gh', '==> Downloading'],
-    });
-    fireEvent.click(screen.getByText('githubGuard.startInstall'));
+    fireEvent.click(screen.getByTestId('os-tab-windows'));
+    expect(screen.getByText('winget install --id GitHub.cli')).toBeTruthy();
+    expect(screen.getByText('githubGuard.windowsReopenTerminal')).toBeTruthy();
 
-    expect(startGhInstall).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.getByText(/==> Downloading/)).toBeTruthy());
+    fireEvent.click(screen.getByTestId('os-tab-linux'));
+    expect(screen.getByText('sudo apt update && sudo apt install gh')).toBeTruthy();
+    expect(screen.getByText('sudo dnf install gh')).toBeTruthy();
+    expect(screen.getByText('sudo pacman -S github-cli')).toBeTruthy();
   });
 
-  it('没账号的人有去处，不是死路', async () => {
-    renderModal(NOT_INSTALLED);
-
-    await waitFor(() => expect(screen.getByText('githubGuard.registerLink')).toBeTruthy());
-    const link = screen.getByText('githubGuard.registerLink').closest('a');
-    expect(link?.getAttribute('href')).toBe('https://github.com/signup');
-  });
-});
-
-describe('GitHubSetupModal 的登录那一半', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    getGhDeviceLoginStatus.mockResolvedValue({
-      status: 'ok',
-      completed: false,
-      authenticated: false,
-    });
-  });
-
-  it('四步说明在码出现之前就在那儿', async () => {
+  it('第二步展示终端登录命令、四步选择、SSH 无浏览器提示与验证命令', () => {
     renderModal(NOT_LOGGED_IN);
 
-    // 还没点登录，说明已经全文可见。
-    expect(startGhDeviceLogin).not.toHaveBeenCalled();
-    for (const step of ['step1', 'step2', 'step3', 'step4']) {
-      expect(screen.getByText(`githubGuard.${step}Title`)).toBeTruthy();
-      expect(screen.getByText(`githubGuard.${step}Text`)).toBeTruthy();
-    }
-  });
-
-  it('码和 GitHub 链接一起摆出来——少一样这一步就走不完', async () => {
-    startGhDeviceLogin.mockResolvedValue({
-      status: 'ok',
-      code: '2741-EE59',
-      url: 'https://github.com/login/device',
-    });
-    renderModal(NOT_LOGGED_IN);
-
-    fireEvent.click(screen.getByText('githubGuard.startLogin'));
-
-    await waitFor(() => expect(screen.getByText('2741-EE59')).toBeTruthy());
-    const link = screen.getByText('githubGuard.openGitHub').closest('a');
-    expect(link?.getAttribute('href')).toBe('https://github.com/login/device');
-  });
-
-  it('对面授权完，这里自己变成已登录', async () => {
-    startGhDeviceLogin.mockResolvedValue({
-      status: 'ok',
-      code: '2741-EE59',
-      url: 'https://github.com/login/device',
-    });
-    const { onStatusChange } = renderModal(NOT_LOGGED_IN);
-
-    fireEvent.click(screen.getByText('githubGuard.startLogin'));
-    await waitFor(() => expect(screen.getByText('2741-EE59')).toBeTruthy());
-
-    getGhDeviceLoginStatus.mockResolvedValue({
-      status: 'ok',
-      completed: true,
-      authenticated: true,
-      username: 'octocat',
-    });
-
-    await waitFor(
-      () => expect(screen.getByText('githubGuard.loginSuccess(octocat)')).toBeTruthy(),
-      { timeout: 4000 }
+    expect(screen.getByText('gh auth login')).toBeTruthy();
+    expect(screen.getByText('githubGuard.loginChoice1')).toBeTruthy();
+    expect(screen.getByText('githubGuard.loginChoice2')).toBeTruthy();
+    expect(screen.getByText('githubGuard.loginChoice3')).toBeTruthy();
+    expect(screen.getByText('githubGuard.loginChoice4')).toBeTruthy();
+    expect(screen.getByText('githubGuard.headlessTip')).toBeTruthy();
+    expect(screen.getByText('gh auth status')).toBeTruthy();
+    expect(screen.getByText('githubGuard.registerLink').closest('a')?.getAttribute('href')).toBe(
+      'https://github.com/signup'
     );
+  });
+
+  it('点击我已登录立即检测会绕过缓存并触发自动初始化，就绪后展示远端地址', async () => {
+    checkGhCli.mockResolvedValue(READY);
+    triggerDataRepoAutoInit.mockResolvedValue({
+      state: 'ready',
+      message: 'ready',
+      remote_url: 'https://github.com/octocat/frago-data',
+    });
+
+    const { onStatusChange } = renderModal(NOT_LOGGED_IN);
+    fireEvent.click(screen.getByText('githubGuard.checkNowBtn'));
+
+    await waitFor(() => expect(checkGhCli).toHaveBeenCalledWith(true));
+    expect(triggerDataRepoAutoInit).toHaveBeenCalledWith(false);
+    await waitFor(() =>
+      expect(screen.getByText('githubGuard.autoInitReady(octocat)')).toBeTruthy()
+    );
+    expect(screen.getByText('https://github.com/octocat/frago-data')).toBeTruthy();
     expect(onStatusChange).toHaveBeenCalled();
   });
 
-  it('起不来就说为什么，不留个转圈的按钮', async () => {
-    startGhDeviceLogin.mockResolvedValue({
-      status: 'error',
-      error: 'gh CLI not found. Please install GitHub CLI first.',
-    });
+  it('窗口重新获得焦点时自动触发检测', async () => {
+    checkGhCli.mockResolvedValue(NOT_LOGGED_IN);
     renderModal(NOT_LOGGED_IN);
 
-    fireEvent.click(screen.getByText('githubGuard.startLogin'));
+    fireEvent(window, new Event('focus'));
 
-    await waitFor(() =>
-      expect(screen.getByText(/gh CLI not found/)).toBeTruthy()
-    );
+    await waitFor(() => expect(checkGhCli).toHaveBeenCalledWith(true));
+    expect(screen.getByText('githubGuard.stillNotAuthenticated')).toBeTruthy();
   });
 
-  it('半路走开的登录能撤掉，不把 gh 进程挂在那儿轮询到码过期', async () => {
-    startGhDeviceLogin.mockResolvedValue({
-      status: 'ok',
-      code: '2741-EE59',
-      url: 'https://github.com/login/device',
+  it('离线未核验时不报已退出，也不强行触发远端初始化', async () => {
+    checkGhCli.mockResolvedValue({
+      ...READY,
+      verified: false,
+      verify_error: 'offline',
     });
-    cancelGhDeviceLogin.mockResolvedValue({ status: 'ok' });
+
     renderModal(NOT_LOGGED_IN);
+    fireEvent.click(screen.getByText('githubGuard.checkNowBtn'));
 
-    fireEvent.click(screen.getByText('githubGuard.startLogin'));
-    await waitFor(() => expect(screen.getByText('2741-EE59')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('offline')).toBeTruthy());
+    expect(triggerDataRepoAutoInit).not.toHaveBeenCalled();
+  });
 
-    fireEvent.click(screen.getByText('githubGuard.cancelLogin'));
+  it('展示 public_repo 冲突、needs_scope 补权命令与 error 重试', async () => {
+    checkGhCli.mockResolvedValue(READY);
+    triggerDataRepoAutoInit.mockResolvedValueOnce({
+      state: 'conflict',
+      message: 'public repo',
+      conflict_reason: 'public_repo',
+      remote_url: 'https://github.com/octocat/frago-data',
+    });
 
-    expect(cancelGhDeviceLogin).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.queryByText('2741-EE59')).toBeNull());
+    renderModal(NOT_LOGGED_IN);
+    fireEvent.click(screen.getByText('githubGuard.checkNowBtn'));
+
+    await waitFor(() =>
+      expect(screen.getByText('githubGuard.autoInitConflictPublicTitle')).toBeTruthy()
+    );
+
+    triggerDataRepoAutoInit.mockResolvedValueOnce({
+      state: 'needs_scope',
+      message: 'missing scope',
+      recommended_command: 'gh auth refresh -s repo',
+    });
+    fireEvent.click(screen.getByText('githubGuard.checkNowBtn'));
+
+    await waitFor(() =>
+      expect(screen.getByText('githubGuard.autoInitNeedsScopeTitle')).toBeTruthy()
+    );
+    expect(screen.getByText('gh auth refresh -s repo')).toBeTruthy();
+
+    triggerDataRepoAutoInit.mockResolvedValueOnce({
+      state: 'error',
+      message: 'failed',
+      error: 'network timeout',
+    });
+    fireEvent.click(screen.getByText('githubGuard.checkNowBtn'));
+
+    await waitFor(() =>
+      expect(screen.getByText('githubGuard.autoInitErrorTitle')).toBeTruthy()
+    );
+    triggerDataRepoAutoInit.mockResolvedValueOnce({
+      state: 'ready',
+      message: 'ready',
+      remote_url: 'https://github.com/octocat/frago-data',
+    });
+    fireEvent.click(screen.getByText('githubGuard.retryAutoInit'));
+    await waitFor(() => expect(triggerDataRepoAutoInit).toHaveBeenLastCalledWith(true));
   });
 });

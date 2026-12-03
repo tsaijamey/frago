@@ -247,12 +247,13 @@ describe('SessionRail 32px 紧凑胶囊与同源计数', () => {
     await waitFor(() => expect(result.current.loading).toBe(false));
 
     const onOpenInbox = vi.fn();
-    const s1 = makeSession({ session_id: 'ses-1', title: '索引排查会话' });
-    const s2 = makeSession({ session_id: 'ses-2', title: '稍后会话' });
+    const s1 = makeSession({ session_id: 'ses-1', title: '索引排查会话', need_decision: true });
+    const s2 = makeSession({ session_id: 'ses-2', title: '稍后会话', need_decision: true });
     const sCron = makeSession({
       session_id: 'sch-sess-1',
       title: '定时巡检会话',
       origin: 'schedule' as WorkbenchSession['origin'],
+      need_decision: true,
     });
 
     const forYou = fakeForYou({
@@ -278,8 +279,8 @@ describe('SessionRail 32px 紧凑胶囊与同源计数', () => {
     expect(cntBadge.className).not.toContain('zero');
     expect(screen.queryByTestId('rail-inbox-mini-drawer')).toBeNull();
 
-    // 同源计数对齐：ses-2 已被 snoozed，sCron 为 schedule 会话，因此左栏「待决」筛选计数必须仅计入 ses-1 (= 1)
-    const decisionChip = screen.getByTestId('list-filter-decision');
+    // 同源计数对齐：ses-2 已被 snoozed，sCron 为 schedule 会话，因此左栏「等待拍板」筛选计数必须仅计入 ses-1 (= 1)
+    const decisionChip = screen.getByTestId('rail-filter-decision');
     expect(decisionChip.textContent).toContain('1');
 
     fireEvent.click(decisionChip);
@@ -603,11 +604,11 @@ describe('SessionRail 待决口径与 counts.session 严格同源对齐', () => 
         onOpenInbox={() => {}}
       />
     );
-    expect(screen.getByTestId('list-filter-decision').textContent).toContain('0');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('0');
 
     // 2. 同时存在普通待决、已搁置在线会话、已搁置 branch 子会话的父会话、以及 schedule 会话（local_ops: false & origin: schedule）
-    const activeOnline = makeSession({ session_id: 'ses-active', title: '唯一应计入的在线待决' });
-    const snzSession = makeSession({ session_id: 'ses-snz', title: '已搁置主会话' });
+    const activeOnline = makeSession({ session_id: 'ses-active', title: '唯一应计入的在线待决', need_decision: true });
+    const snzSession = makeSession({ session_id: 'ses-snz', title: '已搁置主会话', need_decision: true });
     const parentOfSnzBranch = makeSession({
       session_id: 'ses-parent',
       title: '父会话本身未待决',
@@ -618,18 +619,21 @@ describe('SessionRail 待决口径与 counts.session 严格同源对齐', () => 
       title: '已搁置分支子会话',
       parent_session_id: 'ses-parent',
       relation: { kind: 'branch', closed: false },
+      need_decision: true,
     });
     const cronOriginSession = makeSession({
       session_id: 'ses-cron-only-origin',
       title: '定时来源会话',
       local_ops: false,
       origin: 'schedule' as WorkbenchSession['origin'],
+      need_decision: true,
     });
     const cronLocalOpsSession = makeSession({
       session_id: 'ses-cron-local-ops',
       title: '本机运维定时会话',
       local_ops: true,
       origin: 'schedule' as WorkbenchSession['origin'],
+      need_decision: true,
     });
 
     const allSessions = [
@@ -663,10 +667,10 @@ describe('SessionRail 待决口径与 counts.session 严格同源对齐', () => 
     );
 
     // railCounts.decision 与后端 counts.session (= 1) 严格相等
-    const decisionChip = screen.getByTestId('list-filter-decision');
+    const decisionChip = screen.getByTestId('rail-filter-decision');
     expect(decisionChip.textContent).toContain('1');
 
-    // 点击筛选「待决」，仅展示 activeOnline，schedule 与 snoozed / snoozed-branch 均不出现
+    // 点击筛选「等待拍板」，仅展示 activeOnline，schedule 与 snoozed / snoozed-branch 均不出现
     fireEvent.click(decisionChip);
     const visibleTitles = screen.getAllByTestId('session-title').map((el) => el.textContent);
     expect(visibleTitles).toEqual(['唯一应计入的在线待决']);
@@ -674,5 +678,32 @@ describe('SessionRail 待决口径与 counts.session 严格同源对齐', () => 
     expect(screen.queryByText('本机运维定时会话')).toBeNull();
     expect(screen.queryByText('已搁置主会话')).toBeNull();
     expect(screen.queryByText('父会话本身未待决')).toBeNull();
+  });
+
+  it('DecisionInboxView 渲染 .inbox-truth-bar 真相导语与等待拍板/待你处理说明', async () => {
+    const item = makeItem({ proposal_id: 'prop-truth-1', source: 'session', session_id: 'ses-t1' });
+    apiMocks.getDecisionInbox.mockResolvedValue({
+      items: [item],
+      counts: { pending: 1, schedule: 0, session: 1, snoozed: 0 },
+    } satisfies DecisionInboxListResponse);
+
+    const { result } = renderHook(() => useDecisionInbox());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    const onBack = vi.fn();
+    render(
+      <DecisionInboxView
+        inbox={result.current}
+        onBackToSessions={onBack}
+        onOpenSession={() => {}}
+      />
+    );
+
+    const banner = screen.getByTestId('inbox-truth-banner');
+    expect(banner.className).toContain('inbox-truth-bar');
+    expect(screen.getByTestId('inbox-truth-dec-cnt').textContent).toContain('1');
+    expect(screen.getByTestId('inbox-truth-fy-seg').textContent).toContain('待你处理');
+    fireEvent.click(screen.getByTestId('inbox-view-foryou-rail'));
+    expect(onBack).toHaveBeenCalledTimes(1);
   });
 });

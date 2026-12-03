@@ -15,7 +15,7 @@ import pytest
 
 from frago.agent_driver.driver import LaunchCtx, load_driver
 from frago.agent_driver.drivers import opencode as opencode_driver
-from frago.agent_driver.tmux_session import TmuxAgentSession
+from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxSendError
 from frago.session import opencode_store
 from tests.agent_driver.test_tmux_session import FakeTmux
 
@@ -408,12 +408,15 @@ def test_submit_resends_enter_when_swallowed() -> None:
 
 
 def test_submit_gives_up_after_retry_budget(live_db: sqlite3.Connection) -> None:
-    """文本一直卡着：Enter 次数不超过 1 + 重试上限，照常返回不抛。"""
+    """存在基线且文本一直卡着：耗尽重试后发送 C-u 清框并显性抛出 TmuxSendError。"""
     _seed_bound_turn(live_db, "t4", "ses_stuck")
     driver = load_driver("opencode")
     fake = _SwallowingTmux(_PROMPT, swallow=99)
-    driver.submit(_session(fake, "t4"), _PROMPT)
+    with pytest.raises(TmuxSendError) as exc_info:
+        driver.submit(_session(fake, "t4"), _PROMPT)
+    assert exc_info.value.attempts == 3
     assert fake.enters == 3
+    assert any(k[-1] == "C-u" for k in fake.sent_keys())
     # 绑定没被改写——认领只读会话库，NEVER 顺手改已有状态。
     assert opencode_store.get_binding("t4") == "ses_stuck"
 
@@ -608,12 +611,15 @@ def test_echo_in_message_area_does_not_count_as_stuck() -> None:
 
 
 def test_resend_when_prompt_still_in_input_box(live_db: sqlite3.Connection) -> None:
-    """输入框里仍看得见尾段 → Enter 确实被吞了，补发。"""
+    """输入框里仍看得见尾段 → Enter 确实被吞了，补发；有基线且耗尽重试后清框并显性报错。"""
     _seed_bound_turn(live_db, "g2", "ses_gate2")
     driver = load_driver("opencode")
     fake = FakeTmux([_stuck_pane(_PROMPT)])
-    driver.submit(_session(fake, "g2"), _PROMPT)
+    with pytest.raises(TmuxSendError) as exc_info:
+        driver.submit(_session(fake, "g2"), _PROMPT)
+    assert exc_info.value.attempts == 1 + opencode_driver._ENTER_RETRIES
     assert _enters(fake) == 1 + opencode_driver._ENTER_RETRIES
+    assert any(k[-1] == "C-u" for k in fake.sent_keys())
 
 
 def test_gate_sees_tail_across_wrapped_box_lines() -> None:
@@ -992,4 +998,55 @@ def test_probe_empty_answer_separates_needs_input_and_error(live_db: sqlite3.Con
 
     v_perm = driver.completion_probe(_session(FakeTmux([_PERMISSION_PANE]), "p_empty"))
     assert v_perm is not None and v_perm.done is True and v_perm.status == "needs_input"
+
+
+def test_opencode_is_terminal_busy_and_retry_backoff() -> None:
+    """Phase 1 (3A)：opencode driver 接线 is_busy 且吞回车重发带指数退避。"""
+    driver = load_driver("opencode")
+    assert driver.is_busy is not None
+    assert driver.facets.busy_probe.capability_level == "adapted"
+    assert driver.is_busy("Press esc interrupt") is True
+    assert driver.is_busy("⠋ Working…") is True
+    noise = "\n".join(f"line {i}" for i in range(15)) + "\nesc interrupt\n" + "\n".join(f"ok {i}" for i in range(10))
+    assert driver.is_busy(noise) is False
+
+    clock = _VirtualClock()
+    sleeps: list[float] = []
+
+    def _rec_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock.sleep(seconds)
+
+    fake = _SwallowingTmux(_PROMPT, swallow=99)
+    sess = _session(fake, "oc-backoff", sleep=_rec_sleep, clock=clock)
+    driver.submit(sess, _PROMPT)
+    assert fake.enters == 3
+    assert [s for s in sleeps if s >= 0.5] == [0.5, 1.0]
+
+
+def test_opencode_is_terminal_busy_and_submit_busy_guard() -> None:
+    """Gate 2: opencode.is_terminal_busy 识别 esc interrupt 且仅看底部控制区，_submit 忙态快速拦截。"""
+    from frago.agent_driver.tmux_session import TmuxSendError
+
+    driver = load_driver("opencode")
+    assert callable(driver.facets.busy_probe.is_busy)
+    assert driver.facets.busy_probe.capability_level == "adapted"
+
+    assert opencode_driver.is_terminal_busy("┃  esc interrupt\n┃  Build · claude-opus") is True
+    assert opencode_driver.is_terminal_busy("Press esc to interrupt") is True
+    assert opencode_driver.is_terminal_busy("⠋ Generating response…") is True
+    assert opencode_driver.is_terminal_busy("┃  Ask anything\n┃  Build · m p") is False
+
+    scrollback_noise = (
+        "Earlier line mentioned esc interrupt.\n"
+        + "\n".join(f"line {i}" for i in range(15))
+        + "\n┃  Ask anything\n┃  Build · m p\n"
+    )
+    assert opencode_driver.is_terminal_busy(scrollback_noise) is False
+
+    busy_pane = "┃  Thinking...\n┃  esc interrupt\n┃  Build · m p"
+    fake = FakeTmux([busy_pane])
+    with pytest.raises(TmuxSendError):
+        driver.submit(_session(fake, "busy-o1"), "next prompt")
+    assert _enters(fake) == 0
 

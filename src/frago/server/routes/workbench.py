@@ -26,7 +26,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime
 from pathlib import Path
@@ -79,6 +79,9 @@ from frago.skills.skill_prompt import UnknownSkill, embed_skills, load_skills
 
 router = APIRouter()
 
+_DEFAULT_RECORD_READER_LIST_SESSIONS = record_reader.list_sessions
+_DEFAULT_WORKBENCH_TITLES_LOAD = workbench_titles.load
+
 MAX_ROUTE_CACHE_ENTRIES = 1024
 _ROUTE_CACHE_LOCK = threading.Lock()
 _OBSERVER_DECISION_CACHE: OrderedDict[str, tuple[tuple[int, int], tuple[bool, bool]]] = OrderedDict()
@@ -88,9 +91,120 @@ _ENSURE_WATCHING_TASKS: set[asyncio.Task[None]] = set()
 _SESSION_ROWS_INFLIGHT: dict[
     tuple[Any, ...], asyncio.Task[tuple[list[dict[str, Any]], int]]
 ] = {}
+_SESSION_ROWS_CACHE: OrderedDict[tuple[Any, ...], tuple[float, list[dict[str, Any]], int]] = (
+    OrderedDict()
+)
+_SESSION_ROWS_CACHE_MAX = 16
+_SESSION_ROWS_FRESH_TTL_S = 10.0
+_SESSION_ROWS_STALE_TTL_S = 3600.0
+_SESSION_ROWS_WARM_INTERVAL_S = 20.0
+_SESSION_ROWS_WARMER_TASK: asyncio.Task[None] | None = None
+_ALLOW_SESSION_ROWS_CACHE_IN_TESTS = False
+_DISPATCH_JOBS_CACHE: tuple[float, int, int, list[Any]] | None = None
+_DISPATCH_JOBS_CACHE_TTL_S = 5.0
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
 _DISPATCH_STARTUP_GRACE_MS = 60_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
+
+
+def _invalidate_session_rows_cache() -> None:
+    """在置顶、今日捡回等工作台状态变更后将快照标旧并异步触发后台重算，避免下次刷新被迫同步冷算。"""
+    with _ROUTE_CACHE_LOCK:
+        for key, (_ts, rows, total_count) in list(_SESSION_ROWS_CACHE.items()):
+            _SESSION_ROWS_CACHE[key] = (0.0, rows, total_count)
+    if not _session_rows_cache_enabled():
+        return
+    with contextlib.suppress(RuntimeError):
+        asyncio.get_running_loop()
+        base_key = (None, 24.0, frozenset())
+        bg_task = _start_session_rows_task(
+            base_key,
+            filter_employee_id=None,
+            window_hours=24.0,
+            include_ids=None,
+        )
+        bg_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+
+def start_session_rows_warmer() -> None:
+    """启动 24 小时会话清单快照的后台预热与定时保鲜循环。"""
+    global _SESSION_ROWS_WARMER_TASK
+    if not _session_rows_cache_enabled():
+        return
+    if _SESSION_ROWS_WARMER_TASK is not None and not _SESSION_ROWS_WARMER_TASK.done():
+        return
+
+    async def _warmer_loop() -> None:
+        base_key = (None, 24.0, frozenset())
+        # 启动后让出事件循环片刻，立刻预热第一份 24h 快照
+        await asyncio.sleep(0.5)
+        while True:
+            try:
+                cached = _session_rows_cache_get(base_key)
+                age_s = (time.monotonic() - cached[0]) if cached is not None else float("inf")
+                if age_s >= _SESSION_ROWS_FRESH_TTL_S:
+                    task = _start_session_rows_task(
+                        base_key,
+                        filter_employee_id=None,
+                        window_hours=24.0,
+                        include_ids=None,
+                    )
+                    await asyncio.shield(task)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Session rows warmer refresh failed", exc_info=True)
+            await asyncio.sleep(_SESSION_ROWS_WARM_INTERVAL_S)
+
+    _SESSION_ROWS_WARMER_TASK = asyncio.create_task(_warmer_loop(), name="workbench-session-warmer")
+
+
+async def stop_session_rows_warmer() -> None:
+    """优雅停止后台保鲜循环。"""
+    global _SESSION_ROWS_WARMER_TASK
+    task = _SESSION_ROWS_WARMER_TASK
+    _SESSION_ROWS_WARMER_TASK = None
+    if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def _list_dispatch_jobs_cached() -> list[Any]:
+    """带目录 mtime 与短 TTL 的异步派发单缓存，避免同一轮清单计算重复全扫数千份派发文件。"""
+    global _DISPATCH_JOBS_CACHE
+    from frago.session import async_dispatch
+
+    list_fn = async_dispatch.list_dispatch_jobs
+    fn_id = id(list_fn)
+    if os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS:
+        return list_fn(active_only=False)
+
+    dir_mtime_ns = 0
+    with contextlib.suppress(Exception):
+        dispatch_dir = getattr(async_dispatch, "get_dispatch_dir", None)
+        if callable(dispatch_dir):
+            dir_mtime_ns = Path(dispatch_dir()).stat().st_mtime_ns
+        else:
+            root = Path.home() / ".frago" / "logs" / "async_dispatches"
+            if root.exists():
+                dir_mtime_ns = root.stat().st_mtime_ns
+
+    now_mono = time.monotonic()
+    with _ROUTE_CACHE_LOCK:
+        cached = _DISPATCH_JOBS_CACHE
+        if (
+            cached is not None
+            and cached[1] == fn_id
+            and cached[2] == dir_mtime_ns
+            and (now_mono - cached[0]) < _DISPATCH_JOBS_CACHE_TTL_S
+        ):
+            return cached[3]
+
+    jobs = list_fn(active_only=False)
+    with _ROUTE_CACHE_LOCK:
+        _DISPATCH_JOBS_CACHE = (now_mono, fn_id, dir_mtime_ns, jobs)
+    return jobs
 
 
 def _lru_cache_get(cache: OrderedDict[str, Any], key: str) -> Any:
@@ -122,12 +236,14 @@ def _iso_to_epoch_ms(raw: str | None) -> int | None:
 logger = logging.getLogger(__name__)
 
 
-def _callback_inbox_summaries_by_caller() -> dict[str, dict[str, Any]]:
+def _callback_inbox_summaries_by_caller(
+    *,
+    jobs: Sequence[Any] | None = None,
+) -> dict[str, dict[str, Any]]:
     """构建每个存在待消化异步回执的发起方会话 ``CallbackInbox`` 只读摘要映射。"""
     try:
-        from frago.session.async_dispatch import list_dispatch_jobs
-
-        jobs = list_dispatch_jobs(active_only=False)
+        if jobs is None:
+            jobs = _list_dispatch_jobs_cached()
         grouped: dict[str, list[Any]] = {}
         for job in jobs:
             if (job.status or "").strip().lower() != "delivering":
@@ -183,12 +299,13 @@ def _dispatch_states_by_caller(
     active_target_ids: set[str] | None = None,
     caller_last_reply_ms: dict[str, int] | None = None,
     now_ms: int | None = None,
+    *,
+    jobs: Sequence[Any] | None = None,
 ) -> tuple[set[str], set[str]]:
     """一次扫描异步派发单并校验真实活性与时序，返回 (有运行中子任务的主会话集合, 有排队/送达中回调的主会话集合)。"""
     try:
-        from frago.session.async_dispatch import list_dispatch_jobs
-
-        jobs = list_dispatch_jobs(active_only=False)
+        if jobs is None:
+            jobs = _list_dispatch_jobs_cached()
         if not jobs:
             return set(), set()
 
@@ -328,9 +445,6 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
             tasks = session_observer._synthesize_tasks(
                 slots, session_observer._normalize_runs(base_runs)
             )
-        reconciled = session_observer._reconcile_decision_consistency(
-            tasks, slots.get("decision")
-        )
         doing_cnt = sum(
             1
             for t in tasks
@@ -346,7 +460,9 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
             for t in tasks
             if isinstance(t, dict) and t.get("status") == session_observer.TASK_STATUS_DONE
         )
-        need_dec = bool(reconciled) or waiting_cnt > 0
+        # #9 / PM-RELEASE-20261130-WAITING-DECISION-TRUTH-2:
+        # 切断 observer-slots.json 越权覆写 need_decision；唯一真源收敛为主会话末尾真实未答交互卡
+        need_dec = False
         all_done = bool(tasks) and doing_cnt == 0 and waiting_cnt == 0 and done_cnt > 0
         result = (need_dec, all_done)
         _lru_cache_set(_OBSERVER_DECISION_CACHE, cache_key, (key, result))
@@ -365,17 +481,10 @@ def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
         return cached[1]
     verdict = False
     try:
-        from frago.server.services import session_observer, workbench_queue
+        from frago.server.services import session_observer
 
-        recs = record_reader.read_records(session_id, limit=25)
-        for rec in reversed(recs):
-            if rec.agent_path:
-                continue
-            if rec.kind == "user.say" and session_observer.spoken_text(rec.payload) is not None:
-                break
-            if workbench_queue.record_has_interactive_card(rec, recs):
-                verdict = True
-                break
+        recs = record_reader.read_records(session_id, limit=50, tail=True)
+        verdict = session_observer.records_have_trailing_unanswered_card(recs)
     except Exception:  # noqa: BLE001
         verdict = False
     _lru_cache_set(_TRAILING_CARD_CACHE, session_id, (last_active_at, verdict))
@@ -394,7 +503,12 @@ def _session_needs_decision(
     origin: str | None = None,
     is_local_ops: bool = False,
 ) -> bool:
-    """判定会话此刻是否真正存在等待人类拍板的未决事项。"""
+    """判定会话此刻是否真正存在等待人类拍板的未决事项。
+
+    真源唯一收敛：仅以主会话末尾真实未作答交互卡为准；
+    ``slots_need_decision`` 参数保留用于函数签名兼容，严禁再越权覆写 ``need_decision``。
+    """
+    _ = slots_need_decision
     resolved_origin = origin if origin is not None else getattr(card, "origin", "human")
     if (
         has_running_worker
@@ -404,13 +518,6 @@ def _session_needs_decision(
         or status == "error"
     ):
         return False
-    need_from_slots = (
-        slots_need_decision
-        if slots_need_decision is not None
-        else _observer_slots_state(card.session_id, card.family)[0]
-    )
-    if need_from_slots:
-        return True
     if is_alive or (now_ms - int(getattr(card, "last_active_at", 0) or 0)) <= _RECENT_DECISION_WINDOW_MS:
         return _has_trailing_unanswered_card(
             card.session_id, int(getattr(card, "last_active_at", 0) or 0)
@@ -541,88 +648,152 @@ async def collect_workbench_session_rows(
     return rows
 
 
+def _session_rows_cache_enabled() -> bool:
+    if os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS:
+        return False
+    return True
+
+
+def _session_rows_cache_get(
+    key: tuple[Any, ...],
+) -> tuple[float, list[dict[str, Any]], int] | None:
+    with _ROUTE_CACHE_LOCK:
+        entry = _SESSION_ROWS_CACHE.get(key)
+        if entry is not None:
+            _SESSION_ROWS_CACHE.move_to_end(key)
+        return entry
+
+
+def _session_rows_cache_set(
+    key: tuple[Any, ...], rows: list[dict[str, Any]], total_count: int
+) -> None:
+    with _ROUTE_CACHE_LOCK:
+        _SESSION_ROWS_CACHE[key] = (time.monotonic(), rows, total_count)
+        _SESSION_ROWS_CACHE.move_to_end(key)
+        while len(_SESSION_ROWS_CACHE) > _SESSION_ROWS_CACHE_MAX:
+            _SESSION_ROWS_CACHE.popitem(last=False)
+
+
+def _start_session_rows_task(
+    key: tuple[Any, ...],
+    *,
+    filter_employee_id: str | None,
+    window_hours: float | None,
+    include_ids: frozenset[str] | None,
+) -> asyncio.Task[tuple[list[dict[str, Any]], int]]:
+    existing = _SESSION_ROWS_INFLIGHT.get(key)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def _runner() -> tuple[list[dict[str, Any]], int]:
+        try:
+            result = await _collect_workbench_session_rows_impl(
+                filter_employee_id=filter_employee_id,
+                window_hours=window_hours,
+                include_ids=include_ids,
+            )
+            if _session_rows_cache_enabled():
+                _session_rows_cache_set(key, result[0], result[1])
+            return result
+        finally:
+            if _SESSION_ROWS_INFLIGHT.get(key) is task:
+                _SESSION_ROWS_INFLIGHT.pop(key, None)
+
+    task = asyncio.create_task(_runner())
+    _SESSION_ROWS_INFLIGHT[key] = task
+    return task
+
+
 async def _collect_workbench_session_rows_coalesced(
     *,
     filter_employee_id: str | None = None,
     window_hours: float | None = None,
     include_ids: frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """合并同一时刻到达的相同参数并发请求（单飞），避免页面刷新重复扫描。"""
-    key = (filter_employee_id, window_hours, include_ids or frozenset())
-    existing = _SESSION_ROWS_INFLIGHT.get(key)
-    if existing is not None and not existing.done():
-        return await asyncio.shield(existing)
+    """永不阻塞 SWR 快照缓存 + 基础快照复用 + 并发单飞合并。
 
-    task = asyncio.create_task(
-        _collect_workbench_session_rows_impl(
-            filter_employee_id=filter_employee_id,
-            window_hours=window_hours,
-            include_ids=include_ids,
-        )
+    - 带 ``include_ids`` 的窗口请求若目标编号已全部包含在基础窗口快照中，直接复用基础快照，
+      避免每次打开不同会话 URL 刷新时穿透缓存触发全量冷扫；
+    - 新鲜期（10s）内直接秒返；超过新鲜期但已有旧快照时，先毫秒级返回旧快照并后台异步刷新，
+      不再让浏览器同步干等冷计算。
+    """
+    norm_include = include_ids or frozenset()
+    key = (filter_employee_id, window_hours, norm_include)
+    if _session_rows_cache_enabled():
+        cached = _session_rows_cache_get(key)
+        refresh_key = key
+        refresh_include: frozenset[str] | None = norm_include or None
+        if cached is None and window_hours is not None and norm_include:
+            base_key = (filter_employee_id, window_hours, frozenset())
+            base_cached = _session_rows_cache_get(base_key)
+            if base_cached is not None:
+                base_sids = {
+                    row.get("session_id")
+                    for row in base_cached[1]
+                    if isinstance(row, dict)
+                }
+                if norm_include.issubset(base_sids):
+                    cached = base_cached
+                    refresh_key = base_key
+                    refresh_include = None
+        if cached is not None:
+            age_s = time.monotonic() - cached[0]
+            if age_s <= _SESSION_ROWS_FRESH_TTL_S:
+                return cached[1], cached[2]
+            if age_s <= _SESSION_ROWS_STALE_TTL_S or cached[0] == 0.0:
+                bg_task = _start_session_rows_task(
+                    refresh_key,
+                    filter_employee_id=filter_employee_id,
+                    window_hours=window_hours,
+                    include_ids=refresh_include,
+                )
+                # 防止后台刷新任务未消费异常触发 asyncio 警告
+                bg_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                return cached[1], cached[2]
+
+    task = _start_session_rows_task(
+        key,
+        filter_employee_id=filter_employee_id,
+        window_hours=window_hours,
+        include_ids=include_ids,
     )
-    _SESSION_ROWS_INFLIGHT[key] = task
-    try:
-        return await asyncio.shield(task)
-    finally:
-        if _SESSION_ROWS_INFLIGHT.get(key) is task:
-            _SESSION_ROWS_INFLIGHT.pop(key, None)
+    return await asyncio.shield(task)
 
 
-async def _collect_workbench_session_rows_impl(
+async def _finalize_workbench_rows(
     *,
-    filter_employee_id: str | None = None,
-    window_hours: float | None = None,
-    include_ids: frozenset[str] | None = None,
+    cards: list[Any],
+    open_names: set[str],
+    core_alive: Mapping[str, bool],
+    liveness: _WorkbenchLiveness,
+    probes: Any,
+    onto_svc: Any,
+    onto_by_sid: Mapping[str, Any],
+    local_ops_ids: set[str],
+    employee_posts: list[Any],
+    filter_employee_id: str | None,
+    window_hours: float | None,
+    include_ids: frozenset[str] | None,
+    dispatch_jobs: Sequence[Any] | None = None,
+    custom_titles: Mapping[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """复用工作台同源状态机与四级血缘判定，构建会话行并返回 `(rows, total_count)`。"""
+    """与工作台共用的会话状态收敛、四级血缘归属与行序列化主流程。"""
     from frago.agent_driver.tmux_session import tmux_name_for
-    from frago.server.services import tmux_sessions_service as tsvc
     from frago.session.service import (
         can_write_ontology_store,
-        collect_live_runtime_probes,
         evaluate_session_liveness_and_state,
-        get_default_session_service,
     )
 
-    # 一次问清哪些 tmux 会话与 CoreAgent 场次还活着，并作为真实存活映射传入 record_reader，
-    # 防止无 liveness 调用把刚 start_turn() 的新轮次反手覆写回 error 或被 90 秒窗口吞掉 error。
-    open_names, core_alive = await asyncio.gather(
-        asyncio.to_thread(tsvc.open_session_names),
-        asyncio.to_thread(coreagent_runner.live_states),
-    )
     now_s = time.time()
-    live_tmux_ids = {
-        n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
-    }
-    probes = await asyncio.to_thread(
-        collect_live_runtime_probes,
-        live_tmux_ids=live_tmux_ids,
-        core_alive=core_alive,
-        now_s=now_s,
+    now_ms = int(now_s * 1000)
+    cutoff_ms = (
+        int(now_ms - window_hours * 3600.0 * 1000.0) if window_hours is not None else None
     )
-    liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
-    sig = inspect.signature(record_reader.list_sessions)
-    has_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    titles = (
+        custom_titles
+        if custom_titles is not None
+        else await asyncio.to_thread(workbench_titles.load)
     )
-    list_kwargs: dict[str, Any] = {}
-    if "liveness" in sig.parameters or has_var_kw:
-        list_kwargs["liveness"] = liveness
-    if "probes" in sig.parameters or has_var_kw:
-        list_kwargs["probes"] = probes
-    cards = await asyncio.to_thread(record_reader.list_sessions, **list_kwargs)
-    onto_svc = get_default_session_service()
-    onto_records, titles, local_ops_ids, employee_posts = await asyncio.gather(
-        asyncio.to_thread(onto_svc.list_sessions),
-        asyncio.to_thread(workbench_titles.load),
-        asyncio.to_thread(workbench_groups.local_ops_session_ids),
-        asyncio.to_thread(list_posts),
-    )
-    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
-    now_s = time.time()
-    # ``tmux_name``：开着时那个 tmux 会话的名字，页面「关闭 tmux 会话」的弹窗原样摆出来，
-    # 命名规则不在前端再抄一份。没开着为 null。
-    # 会话页上起过的名字盖在各家自己的标题上（见 ``workbench_titles``）。
     posts_by_id = {post.member_post_id: post for post in employee_posts}
     active_employee_by_sid: dict[str, str] = {
         sid: post.member_post_id
@@ -632,6 +803,9 @@ async def _collect_workbench_session_rows_impl(
     }
 
     def _evaluate_cards() -> tuple[
+        int,
+        dict[str, str],
+        dict[str, str | None],
         dict[str, str],
         dict[str, str | None],
         list[tuple[Any, str, bool, str, bool, str, bool, str | None]],
@@ -639,36 +813,140 @@ async def _collect_workbench_session_rows_impl(
         set[str],
         dict[str, int],
         list[tuple[Any, ...]],
+        dict[str, str],
+        set[str] | None,
     ]:
         direct_emp: dict[str, str] = {}
         parent_map: dict[str, str | None] = {}
-        states: list[tuple[Any, str, bool, str, bool, str, bool, str | None]] = []
-        worker_parents: set[str] = set()
-        target_ids: set[str] = set()
+        origin_map: dict[str, str] = {}
+        rel_kind_map: dict[str, str | None] = {}
+        dispatch_parent_heals: dict[str, str] = {}
         reply_ms: dict[str, int] = {}
-        heals: list[tuple[Any, ...]] = []
+        unique_cards: list[Any] = []
         seen_card_sids: set[str] = set()
+        prelim_active_targets: set[str] = set()
+        prelim_worker_parents: set[str] = set()
+
         for card in cards:
-            if not card.session_id or card.session_id in seen_card_sids:
+            sid = card.session_id
+            if not sid or sid in seen_card_sids:
                 continue
-            seen_card_sids.add(card.session_id)
-            parent_map[card.session_id] = card.parent_session_id
-            onto_rec = onto_by_sid.get(card.session_id)
+            seen_card_sids.add(sid)
+            unique_cards.append(card)
+            parent_map[sid] = card.parent_session_id
+            card_origin = str(getattr(card, "origin", "human") or "human")
+            card_rel = getattr(card, "relation", None)
+            card_rel_kind = (
+                card_rel.get("kind")
+                if isinstance(card_rel, dict)
+                else getattr(card_rel, "kind", None)
+            )
+            origin_map[sid] = card_origin
+            rel_kind_map[sid] = str(card_rel_kind) if card_rel_kind else None
+            onto_rec = onto_by_sid.get(sid)
+            if (
+                card_origin == "worker"
+                and card.parent_session_id
+                and card_rel_kind in (None, "dispatch")
+                and onto_rec is not None
+                and onto_rec.relation_kind in (None, "dispatch")
+                and onto_rec.parent_session_id != card.parent_session_id
+            ):
+                dispatch_parent_heals[sid] = card.parent_session_id
             emp_id = (
                 card.employee_id
                 or (onto_rec.employee_id if onto_rec is not None else None)
-                or active_employee_by_sid.get(card.session_id)
+                or active_employee_by_sid.get(sid)
             )
             if emp_id:
-                direct_emp[card.session_id] = emp_id
-            name = tmux_name_for(card.session_id)
+                direct_emp[sid] = emp_id
+            reply_ts = getattr(card, "last_reply_at", None)
+            if isinstance(reply_ts, int) and reply_ts > 0:
+                reply_ms[sid] = reply_ts
+            if card.status == "running" or tmux_name_for(sid) in open_names or sid in core_alive:
+                prelim_active_targets.add(sid)
+                if getattr(card, "origin", "human") == "worker" and card.parent_session_id:
+                    prelim_worker_parents.add(card.parent_session_id)
+
+        early_keep_sids: set[str] | None = None
+        if cutoff_ms is not None:
+            seed_sids: set[str] = set(include_ids or ())
+            with contextlib.suppress(Exception):
+                seed_sids.update(workbench_pins.list_pins())
+            with contextlib.suppress(Exception):
+                today_snap = workbench_today.snapshot()
+                today_picked = today_snap.get("picked") if isinstance(today_snap, dict) else None
+                if isinstance(today_picked, list):
+                    seed_sids.update(s for s in today_picked if isinstance(s, str) and s)
+            prelim_running_callers, prelim_cb_callers = _dispatch_states_by_caller(
+                active_target_ids=prelim_active_targets,
+                caller_last_reply_ms=reply_ms,
+                now_ms=now_ms,
+                jobs=dispatch_jobs,
+            )
+            seed_sids.update(prelim_worker_parents)
+            seed_sids.update(prelim_running_callers)
+            seed_sids.update(prelim_cb_callers)
+            for job in dispatch_jobs or ():
+                if (job.status or "").strip().lower() == "delivering":
+                    cid = (job.caller_session_id or "").strip()
+                    if cid:
+                        seed_sids.add(cid)
+            for card in unique_cards:
+                sid = card.session_id
+                if (
+                    sid in seed_sids
+                    or sid in prelim_active_targets
+                    or liveness[sid]
+                ):
+                    seed_sids.add(sid)
+                    continue
+                reply_ts = getattr(card, "last_reply_at", None)
+                if isinstance(reply_ts, int | float) and reply_ts >= cutoff_ms:
+                    seed_sids.add(sid)
+                    continue
+                if reply_ts is None and (getattr(card, "created_at", 0) or 0) >= cutoff_ms:
+                    seed_sids.add(sid)
+            early_keep_sids = _expand_window_family_sids(seed_sids, parent_map)
+
+        states: list[tuple[Any, str, bool, str, bool, str, bool, str | None]] = []
+        worker_parents: set[str] = set()
+        target_ids: set[str] = set()
+        heals: list[tuple[Any, ...]] = []
+        for card in unique_cards:
+            sid = card.session_id
+            if early_keep_sids is not None and sid not in early_keep_sids:
+                continue
+            onto_rec = onto_by_sid.get(sid)
+            name = tmux_name_for(sid)
             alive = name in open_names
             reply_ts = getattr(card, "last_reply_at", None)
             last_reply_s = (
                 (reply_ts / 1000.0) if isinstance(reply_ts, int | float) and reply_ts > 0 else None
             )
+            has_unanswered_card: bool | None = None
+            if onto_rec is not None and (
+                str(getattr(onto_rec, "lifecycle_state", "") or "").strip().lower()
+                == "awaiting_input"
+            ):
+                onto_wr = str(getattr(onto_rec, "waiting_reason", "") or "").strip().lower()
+                if onto_wr in ("", "end_turn"):
+                    with contextlib.suppress(Exception):
+                        from frago.server.services import workbench_queue
+
+                        try:
+                            recs = record_reader.read_records(
+                                card.session_id, tail=True, limit=200
+                            )
+                        except TypeError:
+                            recs = record_reader.read_records(card.session_id)
+                        has_unanswered_card = (
+                            workbench_queue.has_interactive_card_in_tail_turns(recs)
+                            if recs
+                            else False
+                        )
             ev = evaluate_session_liveness_and_state(
-                session_id=card.session_id,
+                session_id=sid,
                 onto_rec=onto_rec,
                 card_status=card.status,
                 last_kind=getattr(card, "last_kind", None),
@@ -676,25 +954,24 @@ async def _collect_workbench_session_rows_impl(
                 last_reply_s=last_reply_s,
                 digest_stuck=getattr(card, "digest_stuck", None),
                 in_tmux=alive,
-                liveness_flag=liveness[card.session_id],
+                liveness_flag=liveness[sid],
                 core_alive=core_alive,
                 probes=probes,
                 now_s=now_s,
                 collapse_unmanaged_dead=True,
+                has_unanswered_card=has_unanswered_card,
             )
             status = ev.ui_status
             lifecycle_state = ev.lifecycle_state
-            is_alive = _still_alive(card.session_id, in_tmux=alive, core_alive=core_alive) or (
+            is_alive = _still_alive(sid, in_tmux=alive, core_alive=core_alive) or (
                 ev.actively_running
             )
             if ev.heal_target is not None:
                 heals.append(
-                    (card.session_id, ev.heal_target, ev.heal_summary, ev.heal_waiting_reason)
+                    (sid, ev.heal_target, ev.heal_summary, ev.heal_waiting_reason)
                 )
             if status == "running" or (card.family == "coreagent" and is_alive):
-                target_ids.add(card.session_id)
-            if isinstance(reply_ts, int) and reply_ts > 0:
-                reply_ms[card.session_id] = reply_ts
+                target_ids.add(sid)
             if (
                 getattr(card, "origin", "human") == "worker"
                 and card.parent_session_id
@@ -718,21 +995,72 @@ async def _collect_workbench_session_rows_impl(
                     str(abort_reason).strip() or None if abort_reason else None,
                 )
             )
-        return direct_emp, parent_map, states, worker_parents, target_ids, reply_ms, heals
+        return (
+            len(unique_cards),
+            direct_emp,
+            parent_map,
+            origin_map,
+            rel_kind_map,
+            states,
+            worker_parents,
+            target_ids,
+            reply_ms,
+            heals,
+            dispatch_parent_heals,
+            early_keep_sids,
+        )
 
     (
+        total_count,
         direct_employee_by_sid,
         parent_by_sid,
+        card_origin_by_sid,
+        card_rel_kind_by_sid,
         computed_states,
         running_worker_parents,
         active_target_ids,
         caller_last_reply_ms,
         pending_onto_heals,
+        pending_dispatch_parent_heals,
+        early_keep_sids,
     ) = await asyncio.to_thread(_evaluate_cards)
-    total_count = len(computed_states)
     if pending_onto_heals and can_write_ontology_store(onto_svc):
         with contextlib.suppress(Exception):
             await asyncio.to_thread(onto_svc.store.batch_reconcile_states, pending_onto_heals)
+    if pending_dispatch_parent_heals and can_write_ontology_store(onto_svc):
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                onto_svc.store.reconcile_dispatch_parents, pending_dispatch_parent_heals
+            )
+
+    def _resolve_host_session_id(card: Any) -> str | None:
+        """沿父子链向上穿透平铺 worker，返回该会话的权威非平铺宿主会话 ID。
+
+        供前端在中间平铺 worker 滑出 24h 时间窗或尚未入列时，仍能把多跳子 worker 挂回
+        真实主干/分支/交接/定时宿主，避免误落孤儿分组。
+        """
+        cur = getattr(card, "parent_session_id", None)
+        visited: set[str] = {card.session_id}
+        for _ in range(32):
+            if not cur or cur in visited:
+                return None
+            visited.add(cur)
+            if cur in card_origin_by_sid:
+                origin = card_origin_by_sid.get(cur, "human")
+                rel_kind = card_rel_kind_by_sid.get(cur)
+                next_parent = parent_by_sid.get(cur)
+            else:
+                onto_parent = onto_by_sid.get(cur)
+                if onto_parent is None:
+                    return None
+                origin = "worker" if onto_parent.is_worker else str(onto_parent.origin or "human")
+                rel_kind = onto_parent.relation_kind
+                next_parent = onto_parent.parent_session_id
+            is_flat_worker = origin == "worker" and rel_kind not in ("branch", "handoff")
+            if not is_flat_worker:
+                return cur
+            cur = next_parent
+        return None
 
     def _resolve_employee_id(card: Any) -> str | None:
         direct = direct_employee_by_sid.get(card.session_id)
@@ -752,57 +1080,33 @@ async def _collect_workbench_session_rows_impl(
             cur = parent_by_sid.get(cur)
         return None
 
-    now_ms = int(time.time() * 1000)
-    cutoff_ms = (
-        int(now_ms - window_hours * 3600.0 * 1000.0) if window_hours is not None else None
-    )
-
     def _build_rows() -> list[dict[str, Any]]:
+        shared_jobs = dispatch_jobs
+        if shared_jobs is None:
+            try:
+                from frago.session.async_dispatch import list_dispatch_jobs
+
+                shared_jobs = list_dispatch_jobs(active_only=False)
+            except Exception:  # noqa: BLE001
+                shared_jobs = ()
         running_callers, callback_callers = _dispatch_states_by_caller(
             active_target_ids=active_target_ids,
             caller_last_reply_ms=caller_last_reply_ms,
             now_ms=now_ms,
+            jobs=shared_jobs,
         )
-        callback_inbox_map = _callback_inbox_summaries_by_caller()
+        callback_inbox_map = _callback_inbox_summaries_by_caller(jobs=shared_jobs)
         effective_running_parents = running_worker_parents | running_callers
         existing_observer_dirs = (
             _scan_existing_observer_dirs()
-            if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE
+            if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE and len(computed_states) > 20
             else None
         )
 
-        keep_sids: set[str] | None = None
-        if cutoff_ms is not None:
-            seed_sids: set[str] = set(include_ids or ())
-            for (
-                card,
-                _name,
-                _alive,
-                status,
-                is_alive,
-                _lifecycle_state,
-                _tool_aborted,
-                _abort_reason,
-            ) in computed_states:
-                sid = card.session_id
-                if (
-                    sid in seed_sids
-                    or status == "running"
-                    or is_alive
-                    or sid in effective_running_parents
-                    or sid in callback_callers
-                    or sid in callback_inbox_map
-                ):
-                    seed_sids.add(sid)
-                    continue
-                reply_ts = getattr(card, "last_reply_at", None)
-                if isinstance(reply_ts, int | float) and reply_ts >= cutoff_ms:
-                    seed_sids.add(sid)
-                    continue
-                if reply_ts is None and (getattr(card, "created_at", 0) or 0) >= cutoff_ms:
-                    seed_sids.add(sid)
-            keep_sids = _expand_window_family_sids(seed_sids, parent_by_sid)
+        keep_sids = early_keep_sids
 
+        avatar_cache: dict[str, Any] = {}
+        emp_base_dir = employees_dir()
         built: list[dict[str, Any]] = []
         for (
             card,
@@ -877,18 +1181,25 @@ async def _collect_workbench_session_rows_impl(
                 if matched_post is not None
                 else (default_employee_color(employee_id) if employee_id else None)
             )
-            employee_avatar = (
-                resolve_avatar_state(
-                    employee_id,
-                    matched_post.avatar if matched_post is not None else None,
-                    employees_base_dir=employees_dir(),
-                )
-                if employee_id
-                else None
+            if employee_id:
+                if employee_id not in avatar_cache:
+                    avatar_cache[employee_id] = resolve_avatar_state(
+                        employee_id,
+                        matched_post.avatar if matched_post is not None else None,
+                        employees_base_dir=emp_base_dir,
+                    )
+                employee_avatar = avatar_cache[employee_id]
+            else:
+                employee_avatar = None
+            custom_title = (
+                custom_titles.get(card.session_id)
+                if custom_titles is not None
+                else workbench_titles.get_title(card.session_id, family=card.family)
             )
             row = {
                 **card_data,
                 "origin": effective_origin,
+                "host_session_id": _resolve_host_session_id(card),
                 "status": status,
                 "digest_stuck": card.digest_stuck if status == "error" else None,
                 "lifecycle_state": lifecycle_state or (
@@ -904,7 +1215,7 @@ async def _collect_workbench_session_rows_impl(
                 "employee_color": employee_color,
                 "employee_avatar": employee_avatar,
                 "raw_title": card.title,
-                "custom_title": titles.get(card.session_id),
+                "custom_title": custom_title,
                 "in_tmux": alive,
                 "tmux_name": name if alive else None,
                 "alive": is_alive,
@@ -915,8 +1226,8 @@ async def _collect_workbench_session_rows_impl(
                 or {"count": 0, "blocked_reason": None, "items": []},
                 "need_decision": need_decision,
             }
-            if card.session_id in titles:
-                row["title"] = titles[card.session_id]
+            if custom_title is not None:
+                row["title"] = custom_title
             built.append(row)
         return built
 
@@ -929,6 +1240,259 @@ async def _collect_workbench_session_rows_impl(
     return rows, total_count
 
 
+async def _collect_employee_session_rows_fast(
+    filter_employee_id: str,
+) -> tuple[list[dict[str, Any]], int] | None:
+    """按员工归属 + 8 跳血缘候选集下推并异步加载；缓存未预热时返回 None 回退全量。"""
+    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.server.services import tmux_sessions_service as tsvc
+    from frago.session import session_index, session_origin
+    from frago.session.async_dispatch import list_dispatch_jobs
+    from frago.session.service import (
+        collect_live_runtime_probes,
+        get_default_session_service,
+    )
+
+    onto_svc = get_default_session_service()
+    (
+        open_names,
+        core_alive,
+        onto_records,
+        local_ops_ids,
+        employee_posts,
+        hints,
+        origins,
+        dispatch_jobs,
+    ) = await asyncio.gather(
+        asyncio.to_thread(tsvc.open_session_names),
+        asyncio.to_thread(coreagent_runner.live_states),
+        asyncio.to_thread(onto_svc.list_sessions),
+        asyncio.to_thread(workbench_groups.local_ops_session_ids),
+        asyncio.to_thread(list_posts),
+        asyncio.to_thread(session_index.cached_employee_hints),
+        asyncio.to_thread(session_origin.load_origin_index),
+        asyncio.to_thread(list_dispatch_jobs, active_only=False),
+    )
+    if not hints.caches_populated:
+        return None
+
+    now_s = time.time()
+    live_tmux_ids = {
+        n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
+    }
+    probes = await asyncio.to_thread(
+        collect_live_runtime_probes,
+        live_tmux_ids=live_tmux_ids,
+        core_alive=core_alive,
+        now_s=now_s,
+        dispatch_jobs=dispatch_jobs,
+    )
+    liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
+
+    def _prepare_cards() -> list[Any]:
+        active_employee_by_sid: dict[str, str] = {
+            sid: post.member_post_id
+            for post in employee_posts
+            for sid in post.active_session_ids
+            if sid
+        }
+        direct_emp_prelim: dict[str, str] = {}
+        for sid in (
+            hints.emp_by_sid.keys() | onto_by_sid.keys() | active_employee_by_sid.keys()
+        ):
+            onto_rec = onto_by_sid.get(sid)
+            emp = (
+                hints.emp_by_sid.get(sid)
+                or (onto_rec.employee_id if onto_rec is not None else None)
+                or active_employee_by_sid.get(sid)
+            )
+            if emp:
+                direct_emp_prelim[sid] = emp
+
+        children_by_parent: dict[str, list[str]] = {}
+        for child_sid, parent_sid in origins.parents.items():
+            if parent_sid and child_sid and child_sid != parent_sid:
+                children_by_parent.setdefault(parent_sid, []).append(child_sid)
+
+        roots = {
+            sid for sid, emp in direct_emp_prelim.items() if emp == filter_employee_id
+        }
+        visited: set[str] = set(roots)
+        lineage_all: set[str] = set(roots)
+        eval_sids: set[str] = set(roots)
+        bfs_parent: dict[str, str] = {}
+        frontier: set[str] = set(roots)
+
+        for _ in range(8):
+            if not frontier:
+                break
+            next_frontier: set[str] = set()
+            for parent_sid in frontier:
+                for child_sid in children_by_parent.get(parent_sid, ()):
+                    if child_sid in visited:
+                        continue
+                    child_emp = direct_emp_prelim.get(child_sid)
+                    if child_emp and child_emp != filter_employee_id:
+                        continue
+                    visited.add(child_sid)
+                    bfs_parent[child_sid] = parent_sid
+                    lineage_all.add(child_sid)
+                    if (
+                        origins.origin_of(child_sid) != "worker"
+                        or child_emp == filter_employee_id
+                    ):
+                        eval_sids.add(child_sid)
+                    next_frontier.add(child_sid)
+            frontier = next_frontier
+
+        # Ensure intermediate worker ancestors on paths to included non-worker descendants
+        # are present in parent_by_sid so _resolve_employee_id can traverse the full chain.
+        for sid in list(eval_sids):
+            cur = bfs_parent.get(sid)
+            while cur and cur not in eval_sids:
+                eval_sids.add(cur)
+                cur = bfs_parent.get(cur)
+
+        live_probe_ids = (
+            live_tmux_ids
+            | {sid for sid, busy in core_alive.items() if busy}
+            | set(probes.live_drive_pids)
+            | set(probes.live_drive_tmux)
+            | set(probes.live_core_markers)
+            | set(probes.live_dispatch_targets)
+        )
+        eval_sids.update(live_probe_ids)
+
+        for sid in lineage_all:
+            if sid in eval_sids:
+                continue
+            onto_rec = onto_by_sid.get(sid)
+            lc_state = getattr(onto_rec, "lifecycle_state", None) if onto_rec is not None else None
+            last_active_s = hints.last_active_s_by_sid.get(sid, 0.0)
+            if lc_state in ("running", "queued") or last_active_s >= (now_s - 300.0):
+                eval_sids.add(sid)
+
+        dispatch_frontier = set(eval_sids)
+        while dispatch_frontier:
+            next_dispatch: set[str] = set()
+            for job in dispatch_jobs:
+                st = (getattr(job, "status", None) or "").strip().lower()
+                if st not in ("pending", "running"):
+                    continue
+                cid = (getattr(job, "caller_session_id", None) or "").strip()
+                tid = (getattr(job, "target_session_id", None) or "").strip()
+                if cid in dispatch_frontier and tid and tid not in eval_sids:
+                    eval_sids.add(tid)
+                    next_dispatch.add(tid)
+            dispatch_frontier = next_dispatch
+
+        return record_reader.list_sessions_for_ids(
+            eval_sids,
+            liveness=liveness,
+            probes=probes,
+            hints=hints,
+            origins=origins,
+            onto_by_sid=onto_by_sid,
+        )
+
+    cards = await asyncio.to_thread(_prepare_cards)
+    return await _finalize_workbench_rows(
+        cards=cards,
+        open_names=open_names,
+        core_alive=core_alive,
+        liveness=liveness,
+        probes=probes,
+        onto_svc=onto_svc,
+        onto_by_sid=onto_by_sid,
+        local_ops_ids=local_ops_ids,
+        employee_posts=employee_posts,
+        filter_employee_id=filter_employee_id,
+        window_hours=None,
+        include_ids=None,
+        dispatch_jobs=dispatch_jobs,
+        custom_titles=None,
+    )
+
+
+async def _collect_workbench_session_rows_impl(
+    *,
+    filter_employee_id: str | None = None,
+    window_hours: float | None = None,
+    include_ids: frozenset[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """复用工作台同源状态机与四级血缘判定，构建会话行并返回 `(rows, total_count)`。"""
+    if (
+        filter_employee_id is not None
+        and window_hours is None
+        and include_ids is None
+        and record_reader.list_sessions is _DEFAULT_RECORD_READER_LIST_SESSIONS
+        and workbench_titles.load is _DEFAULT_WORKBENCH_TITLES_LOAD
+    ):
+        fast_result = await _collect_employee_session_rows_fast(filter_employee_id)
+        if fast_result is not None:
+            return fast_result
+
+    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.server.services import tmux_sessions_service as tsvc
+    from frago.session.service import (
+        collect_live_runtime_probes,
+        get_default_session_service,
+    )
+
+    # 一次问清哪些 tmux 会话与 CoreAgent 场次还活着，并作为真实存活映射传入 record_reader，
+    # 防止无 liveness 调用把刚 start_turn() 的新轮次反手覆写回 error 或被 90 秒窗口吞掉 error。
+    open_names, core_alive = await asyncio.gather(
+        asyncio.to_thread(tsvc.open_session_names),
+        asyncio.to_thread(coreagent_runner.live_states),
+    )
+    now_s = time.time()
+    live_tmux_ids = {
+        n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
+    }
+    probes = await asyncio.to_thread(
+        collect_live_runtime_probes,
+        live_tmux_ids=live_tmux_ids,
+        core_alive=core_alive,
+        now_s=now_s,
+    )
+    liveness = _WorkbenchLiveness(open_names, core_alive, tmux_name_for)
+    sig = inspect.signature(record_reader.list_sessions)
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    list_kwargs: dict[str, Any] = {}
+    if "liveness" in sig.parameters or has_var_kw:
+        list_kwargs["liveness"] = liveness
+    if "probes" in sig.parameters or has_var_kw:
+        list_kwargs["probes"] = probes
+    cards = await asyncio.to_thread(record_reader.list_sessions, **list_kwargs)
+    onto_svc = get_default_session_service()
+    onto_records, titles, local_ops_ids, employee_posts = await asyncio.gather(
+        asyncio.to_thread(onto_svc.list_sessions),
+        asyncio.to_thread(workbench_titles.load),
+        asyncio.to_thread(workbench_groups.local_ops_session_ids),
+        asyncio.to_thread(list_posts),
+    )
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
+    return await _finalize_workbench_rows(
+        cards=cards,
+        open_names=open_names,
+        core_alive=core_alive,
+        liveness=liveness,
+        probes=probes,
+        onto_svc=onto_svc,
+        onto_by_sid=onto_by_sid,
+        local_ops_ids=local_ops_ids,
+        employee_posts=employee_posts,
+        filter_employee_id=filter_employee_id,
+        window_hours=window_hours,
+        include_ids=include_ids,
+        dispatch_jobs=None,
+        custom_titles=titles,
+    )
+
+
 @router.get("/workbench/agents")
 async def list_workbench_agents() -> dict[str, Any]:
     """新建会话时能挑哪几家 CLI，各是什么状况。
@@ -939,11 +1503,24 @@ async def list_workbench_agents() -> dict[str, Any]:
     前端再写一张 agent 名单，接新家的人改完 driver 会发现界面上它根本不出现。
 
     ``default`` 是这台机器上该默认挑哪一家；一家都挑不了时为 null。
+
+    ``main_default`` / ``worker_default`` 是设置里两个默认槽位此刻的实况，
+    另附 ``availability``（每一家的可用性，供界面把用不了的项置灰）。
+    界面要靠它们分得清两件不同的事：**配的就是这一家**（保持清爽），与
+    **配的那家后来没了**（回显失效值、亮警示条、给修复出口）。
+    把这两件事压成一个 ``default`` 字段，界面就只能猜。
     """
+    from frago.init.agent_core import kernel_availability_map
+
     agents = await asyncio.to_thread(workbench_agents.list_agents)
+    main_default = await asyncio.to_thread(workbench_agents.main_default_decision)
+    worker_default = await asyncio.to_thread(workbench_agents.worker_default_decision)
     return {
         "agents": [asdict(agent) for agent in agents],
         "default": workbench_agents.default_agent(agents),
+        "main_default": asdict(main_default),
+        "worker_default": asdict(worker_default),
+        "availability": await asyncio.to_thread(kernel_availability_map),
     }
 
 
@@ -1154,6 +1731,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         start_kwargs: dict[str, Any] = {"session_id": launch_id}
         if _accepts_kw(workbench_new_session.start_with_id, "profile"):
             start_kwargs["profile"] = request.profile
+        if employee_record is not None and _accepts_kw(
+            workbench_new_session.start_with_id, "employee_id"
+        ):
+            start_kwargs["employee_id"] = employee_record.member_post_id
         launch = await asyncio.to_thread(
             workbench_new_session.start_with_id,
             request.agent,
@@ -1408,10 +1989,19 @@ async def branch_workbench_session(sid: str, request: BranchRequest) -> dict[str
             raise HTTPException(
                 status_code=400, detail=f"员工编号 '{explicit_employee}' 不存在"
             )
-        from frago.ontology.projectors import list_agent_kernels
+        # 员工入口的 P2 > P3：岗位显式专配固定（pinned）时用它的内核，跟随档
+        # （follow_main，含历史无 kernel_mode 的文件）落到全局默认主 Agent。
+        # 判据出自本体那一份投影，本模块不另写次序。
+        from frago.init.agent_core import role_kernel_decision
 
-        if employee_record.agent_kernel in list_agent_kernels():
-            branch = replace(branch, agent_type=employee_record.agent_kernel)
+        employee_decision = await asyncio.to_thread(
+            role_kernel_decision,
+            "main",
+            employee_kernel=employee_record.agent_kernel,
+            employee_kernel_mode=employee_record.kernel_mode,
+        )
+        if employee_decision.resolved_kernel != branch.agent_type:
+            branch = replace(branch, agent_type=employee_decision.resolved_kernel)
     else:
         employee_record = await asyncio.to_thread(_resolve_parent_employee_record, sid)
 
@@ -2131,6 +2721,7 @@ async def pin_workbench_session(sid: str) -> dict[str, list[str]]:
         pinned = await asyncio.to_thread(workbench_pins.pin, sid)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_session_rows_cache()
     return {"pinned": pinned}
 
 
@@ -2142,7 +2733,9 @@ async def unpin_workbench_session(sid: str) -> dict[str, list[str]]:
     为此回 404 只会让界面在连点两下时弹一句没有意义的报错。同理，这里**不校验编号属于
     哪一家**——不管什么形状，把它从名单里去掉都是对的。
     """
-    return {"pinned": await asyncio.to_thread(workbench_pins.unpin, sid)}
+    pinned = await asyncio.to_thread(workbench_pins.unpin, sid)
+    _invalidate_session_rows_cache()
+    return {"pinned": pinned}
 
 
 class FilePinBody(BaseModel):
@@ -2278,6 +2871,7 @@ async def pick_workbench_today(sid: str) -> dict[str, object]:
         await asyncio.to_thread(workbench_today.pick, sid)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _invalidate_session_rows_cache()
     return await asyncio.to_thread(workbench_today.snapshot)
 
 
@@ -2289,6 +2883,7 @@ async def unpick_workbench_today(sid: str) -> dict[str, object]:
     编号属于哪一家——不管什么形状，把它从名单里去掉都是对的。
     """
     await asyncio.to_thread(workbench_today.unpick, sid)
+    _invalidate_session_rows_cache()
     return await asyncio.to_thread(workbench_today.snapshot)
 
 
@@ -2449,6 +3044,8 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     CoreAgent 那一场此刻正在干活——后者要等当前这一步结束才被读到，页面据此把这句话
     标成排队中。
     """
+    if not sid or not sid.strip():
+        raise HTTPException(status_code=404, detail=f"会话编号 {sid!r} 不属于已知的任何一家")
     if (
         not request.text.strip()
         and not request.images
@@ -2463,44 +3060,62 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
         raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
-    prompt, _ = _apply_employees_and_skills(
+    prompt, effective_skills = _apply_employees_and_skills(
         build_prompt_with_attachments(request.text, image_paths, doc_paths),
         request.text,
         request.skills,
         request.employees,
     )
+    attachments_payload = [
+        {"kind": "image", "path": p} for p in image_paths
+    ] + [
+        {"kind": "doc", "path": p} for p in doc_paths
+    ]
+
+    from frago.ontology import ActionContractError
+    from frago.session.service import get_default_session_service
 
     try:
-        if not request.wait:
-            if (
-                "how-frago-agent-runs-an-agent-os" in (request.skills or [])
-                or coreagent_runner._is_desktop_operator_session(sid, "")
-            ):
-                from frago.server.services import stage_orchestrator
+        if not request.wait and (
+            "how-frago-agent-runs-an-agent-os" in (request.skills or [])
+            or coreagent_runner._is_desktop_operator_session(sid, "")
+        ):
+            from frago.server.services import stage_orchestrator
 
-                dispatch_res = await asyncio.to_thread(
-                    stage_orchestrator.dispatch_desktop_voice_command,
-                    request.text,
-                    session_id=sid,
-                    cwd=request.cwd,
-                )
-                _ensure_watching(dispatch_res["session_id"])
-                return {"sid": dispatch_res["session_id"], "status": "queued", "text": ""}
-            # 只排队：判落点仍会读盘，照样进工作线程；投喂本身由它自己开的线程做。
-            await asyncio.to_thread(session_send.send_queued, sid, prompt, cwd_hint=request.cwd)
-            return {"sid": sid, "status": "queued", "text": ""}
-        # CoreAgent 那一场正在干活：这一句会写进它的 stdin，内核在这一轮的下一个回合边界
-        # 接上（见 coreagent_runner._feed_loop 与内核的「中途插话」），不必等整件事做完。
-        # 仍然当场回「排队中」：它确实要等到那个边界才被读到，这一刻还没进模型的历史。
-        # 这一趟不等它，页面据此把这句话标成排队，而不是一路显示「已发送」。
-        #
-        # 忙的时候不等，丢不掉失败信号：同步能出的错只剩「队列满」（send_queued 照样
-        # 当场抛），而「内核不在」「没配连接」那几种——它正跑着，不可能碰得上。
-        if coreagent_runner.busy(sid):
-            await asyncio.to_thread(session_send.send_queued, sid, prompt, cwd_hint=request.cwd)
-            return {"sid": sid, "status": "queued", "text": ""}
-        # tmux + 轮询是阻塞的，丢进工作线程，免得一轮投喂把整个事件循环停住。
-        activation = await asyncio.to_thread(session_send.send, sid, prompt, cwd_hint=request.cwd)
+            dispatch_res = await asyncio.to_thread(
+                stage_orchestrator.dispatch_desktop_voice_command,
+                request.text,
+                session_id=sid,
+                cwd=request.cwd,
+            )
+            _ensure_watching(dispatch_res["session_id"])
+            return {
+                "sid": dispatch_res["session_id"],
+                "status": "queued",
+                "text": "",
+                "block_reason": "running",
+                "queue_suspended": False,
+            }
+
+        onto_svc = get_default_session_service()
+        hooks = session_send.build_session_send_runtime_hooks(
+            prompt_override=prompt,
+            raw_text=request.text,
+            cwd_hint=request.cwd,
+            wait=request.wait,
+        )
+        res = await asyncio.to_thread(
+            onto_svc.enqueue_or_dispatch_next_task,
+            session_id=sid,
+            message=request.text,
+            source="web",
+            is_session_busy=(not request.wait),
+            block_reason=("running" if not request.wait else None),
+            attachments=attachments_payload,
+            skills=effective_skills,
+            employees=request.employees,
+            runtime_ops=hooks,
+        )
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except (
@@ -2510,8 +3125,13 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         session_send.SessionNotResumable,
         # CoreAgent 那一场还在跑：等它答完就能发，跟"发失败"不是一回事。
         coreagent_runner.CoreAgentBusy,
+        workbench_queue.QueueError,
+        ActionContractError,
     ) as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        raise HTTPException(
+            status_code=409,
+            detail=session_send.sanitize_user_facing_error(str(e)),
+        ) from e
     except coreagent_runner.CoreAgentUnavailable as e:
         # 内核不在、或者 CoreAgent 还没配连接：这一轮在会话记录里一行都没留下，
         # 页面上除了这句话没有别的线索，所以理由必须原样带出去。
@@ -2525,10 +3145,113 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
 
+    if res.get("mode") == "queued" or res.get("status") == "queued":
+        return {
+            "sid": sid,
+            "status": "queued",
+            "text": "",
+            "queue_position": res.get("queue_position", 0),
+            "items": res.get("items", []),
+            "block_reason": res.get("block_reason"),
+            "queue_suspended": bool(res.get("queue_suspended", False)),
+        }
     return {
-        "sid": activation.session_id,
-        "status": activation.status,
-        "text": activation.text,
+        "sid": res.get("session_id", sid),
+        "status": res.get("status", "activating"),
+        "text": res.get("text", ""),
+        "items": res.get("items", []),
+        "block_reason": res.get("block_reason"),
+        "queue_suspended": bool(res.get("queue_suspended", False)),
+    }
+
+
+@router.post("/workbench/sessions/{sid}/interrupt-send")
+async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[str, Any]:
+    """显式「打断并发送」：保留并挂起旧队列、安全打断当前轮、同会话原地续接注入并写审计。"""
+    if not sid or not sid.strip():
+        raise HTTPException(status_code=404, detail=f"会话编号 {sid!r} 不属于已知的任何一家")
+    if (
+        not request.text.strip()
+        and not request.images
+        and not request.documents
+        and not request.skills
+        and not request.employees
+    ):
+        raise HTTPException(status_code=400, detail="要发的话和附件不能都是空的")
+
+    try:
+        image_paths = save_uploaded_images(request.images, sid)
+        doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
+    except ImageUploadError as e:
+        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+
+    prompt, effective_skills = _apply_employees_and_skills(
+        build_prompt_with_attachments(request.text, image_paths, doc_paths),
+        request.text,
+        request.skills,
+        request.employees,
+    )
+    attachments_payload = [
+        {"kind": "image", "path": p} for p in image_paths
+    ] + [
+        {"kind": "doc", "path": p} for p in doc_paths
+    ]
+
+    from frago.ontology import ActionContractError
+    from frago.session.service import get_default_session_service
+
+    try:
+        onto_svc = get_default_session_service()
+        hooks = session_send.build_session_send_runtime_hooks(
+            prompt_override=prompt,
+            raw_text=request.text,
+            cwd_hint=request.cwd,
+            wait=True,
+        )
+        res = await asyncio.to_thread(
+            onto_svc.interrupt_and_restart_send,
+            session_id=sid,
+            message=request.text,
+            source="web",
+            attachments=attachments_payload,
+            skills=effective_skills,
+            employees=request.employees,
+            runtime_ops=hooks,
+        )
+        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+    except UnknownSessionFamily as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except (
+        session_send.SessionGone,
+        session_send.SessionNotResumable,
+        session_send.HarnessReclaimForbiddenError,
+        coreagent_runner.CoreAgentBusy,
+        workbench_queue.QueueError,
+        ActionContractError,
+    ) as e:
+        raise HTTPException(
+            status_code=409,
+            detail=session_send.sanitize_user_facing_error(str(e)),
+        ) from e
+    except coreagent_runner.CoreAgentUnavailable as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+    except TmuxSendError as e:
+        logger.warning("workbench interrupt-send TmuxSendError (sid=%s): %s", sid, e)
+        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+    except Exception as e:  # noqa: BLE001
+        logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+
+    return {
+        "sid": sid,
+        "status": "ok",
+        "mode": res.get("mode", "interrupted_and_dispatched"),
+        "interrupted": bool(res.get("interrupted", False)),
+        "abort_epoch": int(res.get("abort_epoch", 0) or 0),
+        "preserved_queue_count": int(res.get("preserved_queue_count", 0) or 0),
+        "queue_suspended": bool(res.get("queue_suspended", False)),
+        "block_reason": res.get("block_reason"),
+        "items": items,
     }
 
 
@@ -2600,6 +3323,7 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
             cwd=request.cwd,
         )
         items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except workbench_queue.QueueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -2607,6 +3331,8 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         "sid": sid,
         "item": item,
         "items": items,
+        "queue_suspended": ctrl["queue_suspended"],
+        "block_reason": ctrl["block_reason"],
     }
 
 
@@ -2836,6 +3562,7 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
         result = svc.close_sessions([link.name])[0]
         if result["ok"]:
             _bump_abort_epoch_safe(sid)
+        ctrl = workbench_queue.get_queue_control_state(sid)
         return {
             "sid": sid,
             "alive": True,
@@ -2845,6 +3572,8 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
             "name": link.name,
             "via": result["via"],
             "error": result["error"],
+            "queue_suspended": ctrl["queue_suspended"],
+            "block_reason": ctrl["block_reason"],
         }
 
     # 找会话要跑 tmux、读屏，关闭要跑 ps 与 kill，整趟都是阻塞 IO。

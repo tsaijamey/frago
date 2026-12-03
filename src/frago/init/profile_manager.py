@@ -211,6 +211,10 @@ class ProfileStore(BaseModel):
     harness_profiles: dict[str, str] = Field(default_factory=dict)
     # Per-harness worker binding: agent_type -> "follow" | "official" | profile_id.
     worker_harness_profiles: dict[str, str] = Field(default_factory=dict)
+    # Per-harness native model selection when bound to "official" (daily session).
+    harness_native_models: dict[str, str] = Field(default_factory=dict)
+    # Per-harness native model selection when worker is bound to "official".
+    worker_harness_native_models: dict[str, str] = Field(default_factory=dict)
     profiles: list[APIProfile] = Field(default_factory=list)
 
 
@@ -964,7 +968,65 @@ def resolve_worker_profile(agent_type: str | None = None) -> APIProfile:
     return official_connection()
 
 
-def bind_harness(agent_type: str, role: str, profile_id: str) -> APIProfile | None:
+_UNSET: Any = object()
+
+
+def get_harness_native_model(
+    store: ProfileStore,
+    agent_type: str,
+    role: str = MAIN_ROLE,
+) -> str | None:
+    """Read the configured native-login model for ``agent_type`` on ``role`` ('main' | 'worker')."""
+    mapping = (
+        store.worker_harness_native_models
+        if role == WORKER_ROLE
+        else store.harness_native_models
+    )
+    raw = mapping.get(agent_type)
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def resolve_harness_effective_model(
+    agent_type: str,
+    role: str = MAIN_ROLE,
+    *,
+    explicit_model: str | None = None,
+    store: ProfileStore | None = None,
+) -> str | None:
+    """Resolve the effective model for ``agent_type`` on ``role`` via the ontology projector."""
+    from frago.ontology.projectors import project_effective_harness_model
+
+    loaded = store if store is not None else load_profiles()
+    by_id = {p.id: p for p in loaded.profiles}
+    main_binding = get_harness_main_binding(loaded, agent_type)
+    worker_binding = get_harness_worker_binding(loaded, agent_type)
+
+    active_binding = worker_binding if role == WORKER_ROLE and worker_binding != "follow" else main_binding
+    profile_model: str | None = None
+    if active_binding not in (OFFICIAL_ID, "follow") and active_binding in by_id:
+        profile_model = by_id[active_binding].default_model
+
+    return project_effective_harness_model(
+        agent_type,
+        role,
+        explicit_model=explicit_model,
+        main_binding=main_binding,
+        worker_binding=worker_binding,
+        main_native_model=get_harness_native_model(loaded, agent_type, MAIN_ROLE),
+        worker_native_model=get_harness_native_model(loaded, agent_type, WORKER_ROLE),
+        profile_model=profile_model,
+    )
+
+
+def bind_harness(
+    agent_type: str,
+    role: str,
+    profile_id: str,
+    *,
+    native_model: Any = _UNSET,
+) -> APIProfile | None:
     """Bind a specific harness CLI's ``main`` (daily session) or ``worker`` role independently."""
     from frago.init.profile_targets import HARNESS_TARGETS
 
@@ -976,13 +1038,20 @@ def bind_harness(agent_type: str, role: str, profile_id: str) -> APIProfile | No
         raise ValueError(f"Unknown harness role '{role}' (expected 'main' or 'worker')")
 
     with locked_file(PROFILES_PATH, exclusive=True):
-        return _bind_harness_locked(agent_type, role, profile_id)
+        return _bind_harness_locked(agent_type, role, profile_id, native_model=native_model)
 
 
-def _bind_harness_locked(agent_type: str, role: str, profile_id: str) -> APIProfile | None:
+def _bind_harness_locked(
+    agent_type: str,
+    role: str,
+    profile_id: str,
+    *,
+    native_model: Any = _UNSET,
+) -> APIProfile | None:
     from frago.init.config_manager import load_config, save_config
     from frago.init.profile_targets import (
         HARNESS_TARGETS,
+        apply_native_model,
         apply_profile,
         can_apply_to,
         missing_channel_reason,
@@ -1043,9 +1112,24 @@ def _bind_harness_locked(agent_type: str, role: str, profile_id: str) -> APIProf
         for t in store.active_targets or list(DEFAULT_TARGETS):
             store.harness_profiles.setdefault(t, store.active_profile_id)
 
+    if native_model is not _UNSET:
+        cleaned_native = str(native_model or "").strip()
+        target_map = (
+            store.worker_harness_native_models
+            if role == WORKER_ROLE
+            else store.harness_native_models
+        )
+        if cleaned_native:
+            target_map[agent_type] = cleaned_native
+        else:
+            target_map.pop(agent_type, None)
+
     if role == MAIN_ROLE:
         if not profile_id or profile_id == OFFICIAL_ID:
             revert_targets([agent_type])
+            effective_native = get_harness_native_model(store, agent_type, MAIN_ROLE)
+            if native_model is not _UNSET or effective_native is not None:
+                apply_native_model(agent_type, effective_native)
             if agent_type == "claude":
                 config = load_config()
                 config.auth_method = "official"

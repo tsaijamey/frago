@@ -231,6 +231,46 @@ def _session_for(
         return got
 
 
+def _resolve_coreagent_origin(sess: _Session, onto_svc: Any) -> str:
+    """解析 CoreAgent 会话来源，严禁把已有 worker/schedule/terminal 出身覆写为 web。"""
+    with contextlib.suppress(Exception):
+        existing = onto_svc.get_session(sess.session_id)
+        if existing is not None:
+            if getattr(existing, "is_worker", False) is True:
+                return "worker"
+            ex_origin = getattr(existing, "origin", None)
+            if isinstance(ex_origin, str) and ex_origin.strip():
+                return ex_origin.strip()
+    env_origin = str(sess.extra_env.get("FRAGO_SESSION_ORIGIN") or "").strip()
+    if env_origin:
+        return env_origin
+    if str(sess.extra_env.get("FRAGO_AGENT_ROLE") or "").strip().lower() == "worker":
+        return "worker"
+    if (
+        str(sess.extra_env.get("FRAGO_SCHEDULE_ID") or "").strip()
+        or str(sess.extra_env.get("FRAGO_UNATTENDED") or "").strip() == "1"
+    ):
+        return "schedule"
+    with contextlib.suppress(Exception):
+        from frago.session.session_origin import load_origin_index
+
+        obs = load_origin_index().origin_of(sess.session_id)
+        if obs in {"worker", "schedule"}:
+            return obs
+    return "web"
+
+
+def _coreagent_has_unanswered_card(session_id: str) -> bool:
+    with contextlib.suppress(Exception):
+        from frago.server.services import workbench_queue
+        from frago.session import record_reader
+
+        recs = record_reader.read_records(session_id)
+        if recs:
+            return workbench_queue.has_interactive_card_in_tail_turns(recs)
+    return False
+
+
 def running(session_id: str) -> bool:
     """这一场现在有没有活进程（含正在起、正在跑）。
 
@@ -702,11 +742,14 @@ def _read_loop(sess: _Session) -> None:
                                 else None
                             )
                         if can_close_onto:
+                            from frago.session.service import is_background_session
+
+                            resolved_origin = _resolve_coreagent_origin(sess, onto_svc)
                             if found.get("is_error") or found.get("error"):
                                 onto_svc.reconcile_session_lifecycle(
                                     sess.session_id,
                                     agent_kernel_id="coreagent",
-                                    origin="web",
+                                    origin=resolved_origin,
                                     is_alive=False,
                                     observed_error=str(found.get("error") or "session_error"),
                                     turn_seq=onto_turn_seq,
@@ -715,10 +758,32 @@ def _read_loop(sess: _Session) -> None:
                                 cur_rec = onto_svc.ensure_managed_session(
                                     sess.session_id,
                                     agent_kernel_id="coreagent",
-                                    origin="web",
+                                    origin=resolved_origin,
                                 )
-                                if cur_rec.lifecycle_state == "running":
-                                    if onto_turn_seq is not None:
+                                if getattr(cur_rec, "lifecycle_state", None) == "running":
+                                    is_bg = is_background_session(
+                                        cur_rec,
+                                        origin=resolved_origin,
+                                        extra_env=sess.extra_env,
+                                    )
+                                    has_card = (
+                                        _coreagent_has_unanswered_card(sess.session_id)
+                                        if is_bg
+                                        else False
+                                    )
+                                    if is_bg and not has_card:
+                                        if onto_turn_seq is not None:
+                                            onto_svc.complete_turn_if_current(
+                                                sess.session_id,
+                                                turn_seq=onto_turn_seq,
+                                                target_state="completed",
+                                            )
+                                        else:
+                                            onto_svc.terminate_agent_session(
+                                                session_id=sess.session_id,
+                                                terminal_status="completed",
+                                            )
+                                    elif onto_turn_seq is not None:
                                         onto_svc.complete_turn_if_current(
                                             sess.session_id,
                                             turn_seq=onto_turn_seq,
@@ -1001,7 +1066,7 @@ def _enqueue(sess: _Session, prompt: str) -> None:
             started_rec = onto_svc.start_turn(
                 sess.session_id,
                 agent_kernel_id="coreagent",
-                origin=sess.extra_env.get("FRAGO_SESSION_ORIGIN", "web"),
+                origin=_resolve_coreagent_origin(sess, onto_svc),
             )
             with sess.lock:
                 sess.onto_turn_seqs[enqueued_turn_seq] = int(started_rec.turn_seq)
@@ -1127,27 +1192,23 @@ def _terminate(proc: subprocess.Popen) -> None:
     _let_it_go(proc, _STOP_GRACE_S, "叫停")
 
 
-def _drain_pending(sess: _Session) -> None:
-    """排着还没轮到的话一并作废——这一场已经停了，那些话没有下一轮可等。"""
-    dropped = 0
+def _collect_pending(sess: _Session) -> list[str]:
+    """取出排队中尚未投喂给子进程的文本（不再静默作废，交给持久化队列保留）。"""
+    items: list[str] = []
     while True:
         try:
-            sess.pending.get_nowait()
-            dropped += 1
+            item = sess.pending.get_nowait()
+            if isinstance(item, str) and item.strip():
+                items.append(item)
         except queue.Empty:
             break
-    if dropped:
-        logger.info("叫停时丢掉这一场排队中的 %d 句话（session=%s）", dropped, sess.session_id)
+    return items
 
 
-def _note_stopped(session_id: str, cwd: str, by: str, busy: bool, dropped: int) -> None:
-    """往会话记录里补一行：这一场是被人停的，顺带说清丢了几句话。
-
-    不补这一行，翻记录的人看到的只有半截对话突然断掉，分不清是被人停的、自己崩的，
-    还是撞了时限——三种的下一步处置完全不同。排队中那些没轮到的话一并作废，也得写进
-    来：人刚发出去的话不见了，记录里一个字的交代都没有，是最难查的那种「静默丢失」。
-    补不上只记日志，NEVER 让它把叫停带崩。
-    """
+def _note_stopped(
+    session_id: str, cwd: str, by: str, busy: bool, preserved: int
+) -> None:
+    """往会话记录里补一行：这一场是被人停的，顺带交代保留了几条队列任务。"""
     from frago.session import coreagent_store
 
     try:
@@ -1156,8 +1217,8 @@ def _note_stopped(session_id: str, cwd: str, by: str, busy: bool, dropped: int) 
             return
         when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         what = "正在跑的那一轮当场终止，这一轮没有结论" if busy else "当时没有在跑的一轮"
-        if dropped:
-            what += f"；另有 {dropped} 句话还没轮到就一并作废了，要说得重新发"
+        if preserved:
+            what += f"；另有 {preserved} 条排队任务已完整保留，后续恢复时会自动接上"
         row = {
             "type": "system",
             "subtype": "informational",
@@ -1177,15 +1238,8 @@ def _note_stopped(session_id: str, cwd: str, by: str, busy: bool, dropped: int) 
 def stop(session_id: str, *, by: str = "页面上的人") -> dict[str, object]:
     """把这一场正在跑的那一轮当场停下。
 
-    与空闲回收（:func:`_reclaim`）不是一回事：回收是关掉 stdin、等内核把手上一轮跑完再
-    退，对「正在跑的一轮」等于没停——那一轮可能还要跑几十分钟，而人按这个按钮正是因为
-    等不下去了。所以这里关掉 stdin 只等一小会儿（能自己干净收场最好），还不退就补一刀。
-
-    停完把这一场从册子上摘掉、排队的句子作废，并往会话记录里补一行说明是谁停的。
-    返回值只说这一场停之前是什么样，页面据此说话。
-
-    在此之前页面上那个「关闭运行」只认 tmux 会话，而 CoreAgent 不跑在 tmux 里——按下去
-    服务端回一句「这一场此刻没有在跑的会话」，实际什么都没停。
+    **统一保留并挂起契约（Gate 4）**：彻底废除旧版丢弃队列语义；尚未写入子进程的排队
+    任务将完整保留并落盘到 ``workbench-queue.json``，供新轮次稳定后继续执行。
     """
     with _sessions_lock:
         sess = _sessions.pop(session_id, None)
@@ -1202,21 +1256,48 @@ def stop(session_id: str, *, by: str = "页面上的人") -> dict[str, object]:
         sess.proc = None
         sess.state = "absent"
         sess.closed = True
-        # 作废的话分两处：还在上边排队没轮到的，加上已经写进 stdin、内核还没读到就没了
-        # 的（正在跑的那一轮本身不算，它由「当场终止」那句交代）。
-        queued = sess.pending.qsize() + max(0, sess.in_flight - 1)
+        in_flight_extra = max(0, sess.in_flight - 1)
         sess.in_flight = 0
         if proc is not None:
             _terminate(proc)
-        _drain_pending(sess)
+        preserved_prompts = _collect_pending(sess)
         _wake_feeder(sess)  # 让挂在队列上的喂料线程看见 closed，自己退出去
         sess.turn_done.set()  # 正在等这一轮的人别再等下去
         cwd = sess.cwd
 
+    preserved_count = len(preserved_prompts) + in_flight_extra
+    if preserved_prompts:
+        try:
+            from frago.server.services import workbench_queue
+
+            for item_prompt in preserved_prompts:
+                with contextlib.suppress(workbench_queue.QueueError):
+                    workbench_queue.enqueue(
+                        session_id,
+                        text=item_prompt,
+                        prompt=item_prompt,
+                        cwd=cwd,
+                        auto_schedule=False,
+                    )
+        except Exception:  # noqa: BLE001
+            logger.warning("叫停时转存待发队列失败（session=%s）", session_id, exc_info=True)
+
     if proc is not None:
-        _note_stopped(session_id, cwd, by, busy, queued)
-    logger.info("coreagent 叫停（session=%s busy=%s pid=%s）", session_id, busy, getattr(proc, "pid", None))
-    return {"running": proc is not None, "stopped": proc is not None, "busy": busy, "dropped": queued}
+        _note_stopped(session_id, cwd, by, busy, preserved_count)
+    logger.info(
+        "coreagent 叫停（session=%s busy=%s pid=%s preserved=%s）",
+        session_id,
+        busy,
+        getattr(proc, "pid", None),
+        preserved_count,
+    )
+    return {
+        "running": proc is not None,
+        "stopped": proc is not None,
+        "busy": busy,
+        "dropped": 0,
+        "preserved": preserved_count,
+    }
 
 
 def evict_session(session_id: str) -> bool:

@@ -40,6 +40,9 @@ def cores_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     from frago.init import agent_core
 
     monkeypatch.setattr(agent_core, "core_installed", lambda _agent_type: True)
+    # 「自带内核有没有配连接」读的是本机真实 profiles.json；不钉住的话这些用例的
+    # 结果取决于跑测试的机器上配过什么。
+    monkeypatch.setattr(agent_core, "coreagent_connection_missing", lambda: False)
 
 
 # ============================================================
@@ -404,27 +407,32 @@ class TestFallBackToBuiltInCore:
         self._stub(monkeypatch, set())
         assert resolve_agent_core("coreagent") == ("coreagent", None)
 
-    def test_cli_uses_the_fallback_and_says_so(self, monkeypatch: pytest.MonkeyPatch):
+    def test_cli_refuses_to_switch_when_the_default_is_not_installed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """默认内核没装时**当场失败（退出码 3）**，不静默换一家。
+
+        从前这里是「降级回自带内核 + stderr 亮一句换核说明」。按产品口径，后台派活
+        没有人当场看见警示条，悄悄换一家等于让人以为在用 X 跑批、实际跑在完全不同的
+        工具链上——换不换是人的决定。
+        """
         from click.testing import CliRunner
 
         from frago.cli import agent_command
 
         self._stub(monkeypatch, set())
-        config_manager.save_config(Config(agent_core="claude"))
-        seen: dict[str, str] = {}
+        monkeypatch.setattr(agent_command, "_worker_bound_connection", lambda _a=None: None)
+        config_manager.save_config(Config(main_agent_kernel="claude"))
 
-        def _not_tmux(*_args, **_kwargs):
-            raise AssertionError("偏好没装时不该走 tmux 那条路")
+        def _not_driver(*_args, **_kwargs):
+            raise AssertionError("默认内核没装时不该走到驱动层")
 
-        def _kernel(_prompt_text, *, agent_type, **_kwargs):
-            seen["agent_type"] = agent_type
-
-        monkeypatch.setattr(agent_command, "_run_tmux_driver", _not_tmux)
-        monkeypatch.setattr(agent_command, "_run_kernel", _kernel)
+        monkeypatch.setattr(agent_command, "_run_tmux_driver", _not_driver)
+        monkeypatch.setattr(agent_command, "_run_kernel", _not_driver)
         res = CliRunner().invoke(agent_command.agent_run, ["hello"])
 
-        assert seen["agent_type"] == "coreagent"
-        assert "改用自带内核" in res.stderr
+        assert res.exit_code == 3
+        assert "claude" in res.stderr
 
     def test_availability_includes_the_built_in_core(self, monkeypatch: pytest.MonkeyPatch):
         from frago.init import agent_core

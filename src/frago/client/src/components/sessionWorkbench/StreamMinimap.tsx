@@ -17,7 +17,7 @@ import {
   type RefObject,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check } from 'lucide-react';
+import { Check, Quote } from 'lucide-react';
 import type { WorkbenchMark } from '../../types/api';
 import { RECORD_BODY_ATTR } from './SelectionQuote';
 import type { MarkTick } from './RecordStream';
@@ -71,6 +71,7 @@ interface Layout {
 interface StackLayoutSnapshot {
   entities: StackRailEntity[];
   unloadedStacks: WorkbenchMark[];
+  unloadedQuotes: WorkbenchMark[];
   usedStacks: WorkbenchMark[];
   hasTopPill: boolean;
   layerWidth: number;
@@ -91,6 +92,7 @@ const EMPTY_LAYOUT: Layout = {
 const EMPTY_STACK_LAYOUT: StackLayoutSnapshot = {
   entities: [],
   unloadedStacks: [],
+  unloadedQuotes: [],
   usedStacks: [],
   hasTopPill: false,
   layerWidth: 152,
@@ -106,7 +108,7 @@ const EMPTY_SET: ReadonlySet<string> = new Set();
 const TICK_CLASS: Record<MarkTick['tone'], string> = {
   stack: 'bg-accent-warning',
   branch: 'bg-text-primary',
-  quote: 'bg-text-muted',
+  quote: 'bg-accent-info',
 };
 
 export interface StreamMinimapProps {
@@ -121,7 +123,7 @@ export interface StreamMinimapProps {
    * 解除自动跟随——与拖原生滚动条同一待遇。
    */
   onUserScroll: () => void;
-  /** Stack 标注列表（默认空数组，向后兼容旧调用方）。 */
+  /** 标注列表（Stack 与 Quote，默认空数组，向后兼容旧调用方）。 */
   marks?: WorkbenchMark[];
   /** 已入 Composer 草稿箱的 stack mark ID 集合。 */
   inDraftMarkIds?: ReadonlySet<string>;
@@ -131,6 +133,8 @@ export interface StreamMinimapProps {
   activePopover?: StackPopoverState | null;
   /** 点击标签 / 簇 / 顶部汇总胶囊 / 窄屏刻度时打开 3 态浮层。 */
   onOpenPopover?: (state: StackPopoverState) => void;
+  /** 点击引用标签或引用刻度时跳回并闪亮对应原文。 */
+  onLocateMark?: (mark: WorkbenchMark) => void;
   /** 是否显示左侧标签轨（如 Files/Terminal 遮罩打开时仅保留滚动条或隐藏标签）。 */
   showStackRail?: boolean;
   /** 冻结状态变化回调（便于调试与测试验证）。 */
@@ -147,6 +151,7 @@ export default function StreamMinimap({
   popoverOpen = false,
   activePopover = null,
   onOpenPopover,
+  onLocateMark,
   showStackRail = true,
   onFreezeChange,
 }: StreamMinimapProps) {
@@ -185,12 +190,20 @@ export default function StreamMinimap({
     [marks]
   );
 
+  const quoteMarks = useMemo(
+    () => marks.filter((m) => m.kind === 'quote'),
+    [marks]
+  );
+
   const marksSig = useMemo(
     () =>
-      stackMarks
-        .map((m) => `${m.id}:${m.used ? 1 : 0}:${inDraftMarkIds.has(m.id) ? 1 : 0}:${m.note ?? ''}`)
-        .join('|'),
-    [stackMarks, inDraftMarkIds]
+      [
+        ...stackMarks.map(
+          (m) => `s:${m.id}:${m.used ? 1 : 0}:${inDraftMarkIds.has(m.id) ? 1 : 0}:${m.note ?? ''}`
+        ),
+        ...quoteMarks.map((m) => `q:${m.id}:${m.record_id}:${m.text.length}`),
+      ].join('|'),
+    [stackMarks, quoteMarks, inDraftMarkIds]
   );
 
   const stackMarkById = useMemo(() => {
@@ -198,6 +211,12 @@ export default function StreamMinimap({
     for (const m of stackMarks) map.set(m.id, m);
     return map;
   }, [stackMarks]);
+
+  const quoteMarkById = useMemo(() => {
+    const map = new Map<string, WorkbenchMark>();
+    for (const m of quoteMarks) map.set(m.id, m);
+    return map;
+  }, [quoteMarks]);
 
   useEffect(() => {
     onFreezeChange?.(isFrozen);
@@ -267,10 +286,13 @@ export default function StreamMinimap({
 
     const tickTopById = new Map<string, number>();
     const measuredTicks: Tick[] = ticksRef.current.map((tick) => {
-      const rect =
+      let rect =
         typeof tick.range.getBoundingClientRect === 'function'
           ? tick.range.getBoundingClientRect()
           : (tick.range.startContainer.parentElement?.getBoundingClientRect() ?? null);
+      if (rect && rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.left === 0) {
+        rect = tick.range.startContainer.parentElement?.getBoundingClientRect() ?? rect;
+      }
       const y = rect ? topOf(rect) * k : 0;
       tickTopById.set(tick.id, y);
       return { key: tick.id, top: y, tone: tick.tone };
@@ -291,10 +313,14 @@ export default function StreamMinimap({
     });
 
     const currentStacks = marksRef.current.filter((m) => m.kind === 'stack');
+    const currentQuotes = marksRef.current.filter((m) => m.kind === 'quote');
     const currentInDraft = inDraftRef.current;
-    const currentSig = currentStacks
-      .map((m) => `${m.id}:${m.used ? 1 : 0}:${currentInDraft.has(m.id) ? 1 : 0}:${m.note ?? ''}`)
-      .join('|');
+    const currentSig = [
+      ...currentStacks.map(
+        (m) => `s:${m.id}:${m.used ? 1 : 0}:${currentInDraft.has(m.id) ? 1 : 0}:${m.note ?? ''}`
+      ),
+      ...currentQuotes.map((m) => `q:${m.id}:${m.record_id}:${m.text.length}`),
+    ].join('|');
     const marksChanged = currentSig !== prevMarksSigRef.current;
     prevMarksSigRef.current = currentSig;
 
@@ -303,7 +329,7 @@ export default function StreamMinimap({
       return;
     }
 
-    if (!showStackRailRef.current || currentStacks.length === 0) {
+    if (!showStackRailRef.current || (currentStacks.length === 0 && currentQuotes.length === 0)) {
       hasFrozenSnapshotRef.current = false;
       setStackLayout(EMPTY_STACK_LAYOUT);
       return;
@@ -327,6 +353,7 @@ export default function StreamMinimap({
     };
 
     const unloadedStacks: WorkbenchMark[] = [];
+    const unloadedQuotes: WorkbenchMark[] = [];
     const usedStacks: WorkbenchMark[] = [];
     const activeItems: StackRailItem[] = [];
 
@@ -348,8 +375,23 @@ export default function StreamMinimap({
       }
     }
 
+    for (const m of currentQuotes) {
+      const rawY = locateMarkRawY(m);
+      if (rawY === null) {
+        unloadedQuotes.push(m);
+      } else {
+        activeItems.push({
+          mark: m,
+          status: 'quote',
+          rawY,
+        });
+      }
+    }
+
+    const hasUnloaded = unloadedStacks.length > 0 || unloadedQuotes.length > 0;
+    const hasActiveStacks = activeItems.some((it) => it.status !== 'quote');
     const hasTopPill =
-      unloadedStacks.length > 0 || (usedStacks.length > 0 && activeItems.length > 0);
+      hasUnloaded || (usedStacks.length > 0 && hasActiveStacks);
     const topReserve = hasTopPill ? 28 : 4;
     const entities = layoutStackLabels(activeItems, effectiveRailH, topReserve);
     const layerWidth = labelsLayerRef.current?.clientWidth || 152;
@@ -358,6 +400,7 @@ export default function StreamMinimap({
     setStackLayout({
       entities,
       unloadedStacks,
+      unloadedQuotes,
       usedStacks,
       hasTopPill,
       layerWidth,
@@ -474,19 +517,34 @@ export default function StreamMinimap({
   const scheduleHoverTip = (mark: WorkbenchMark, dispY: number) => {
     if (popoverOpen) return;
     clearHoverTip();
-    const st = stackStatusOf(mark, inDraftMarkIds);
     const title = mark.note?.trim() ? mark.note.trim() : cleanQuoteText(mark.text);
-    const statusLabel =
-      st === 'draft'
-        ? t('workbench.stack.statusDraft')
-        : st === 'used'
-          ? t('workbench.stack.statusUsed')
-          : t('workbench.stack.statusPending');
+    let statusLabel: string;
+    if (mark.kind === 'quote') {
+      statusLabel = t('workbench.stack.statusQuoted');
+    } else {
+      const st = stackStatusOf(mark, inDraftMarkIds);
+      statusLabel =
+        st === 'draft'
+          ? t('workbench.stack.statusDraft')
+          : st === 'used'
+            ? t('workbench.stack.statusUsed')
+            : t('workbench.stack.statusPending');
+    }
     const top = Math.max(4, Math.min(Math.max(4, svgHeight - 56), dispY));
     hoverTipTimerRef.current = window.setTimeout(() => {
       hoverTipTimerRef.current = null;
       setHoverTip({ id: mark.id, title, statusLabel, top });
     }, HOVER_TIP_DELAY_MS);
+  };
+
+  const locateOrScrollMark = (mark: WorkbenchMark, rawY?: number) => {
+    if (onLocateMark) {
+      onLocateMark(mark);
+      return;
+    }
+    const box = scrollRef.current;
+    if (!box || rawY === undefined) return;
+    scrollTo(rawY / Math.max(layout.scale, 1e-6) - box.clientHeight / 2);
   };
 
   const summaryActive = activePopover?.mode === 'summary';
@@ -513,9 +571,12 @@ export default function StreamMinimap({
             {stackLayout.entities.map((ent) => {
               if (ent.kind === 'single') {
                 const mark = ent.item.mark;
-                const st = stackStatusOf(mark, inDraftMarkIds);
+                const isQuote = ent.item.status === 'quote';
+                const lineCls = isQuote ? 'quote' : stackStatusOf(mark, inDraftMarkIds);
                 const isActive =
-                  activePopover?.mode === 'item' && activePopover.markId === mark.id;
+                  !isQuote &&
+                  activePopover?.mode === 'item' &&
+                  activePopover.markId === mark.id;
                 const midY = ent.dispY + ent.h / 2;
                 const anchorY = ent.item.rawY;
                 const isBent = Math.abs(midY - anchorY) > 1.5;
@@ -526,24 +587,30 @@ export default function StreamMinimap({
                 return (
                   <path
                     key={`line-${ent.id}`}
-                    className={`mm-leader-line is-${st}${isActive ? ' is-active' : ''}`}
+                    className={`mm-leader-line is-${lineCls}${isActive ? ' is-active' : ''}`}
                     d={d}
                   />
                 );
               }
               const isActive =
-                activePopover?.mode === 'cluster' && activePopover.clusterId === ent.id;
+                !ent.allQuote &&
+                activePopover?.mode === 'cluster' &&
+                activePopover.clusterId === ent.id;
               const midY = ent.dispY + ent.h / 2;
               const midX = labelRightX + 3;
               return ent.items.map((sub) => {
                 const anchorY = sub.rawY;
                 const d = `M ${labelRightX} ${midY.toFixed(1)} L ${midX} ${midY.toFixed(1)} L ${midX} ${anchorY.toFixed(1)} L ${layerW} ${anchorY.toFixed(1)}`;
+                const subCls =
+                  sub.status === 'quote'
+                    ? 'is-quote'
+                    : ent.allDraft
+                      ? 'is-draft'
+                      : 'is-cluster';
                 return (
                   <path
                     key={`line-${ent.id}-${sub.mark.id}`}
-                    className={`mm-leader-line ${ent.allDraft ? 'is-draft' : 'is-cluster'}${
-                      isActive ? ' is-active' : ''
-                    }`}
+                    className={`mm-leader-line ${subCls}${isActive ? ' is-active' : ''}`}
                     d={d}
                   />
                 );
@@ -551,53 +618,100 @@ export default function StreamMinimap({
             })}
           </svg>
 
-          {stackLayout.hasTopPill ? (
-            <button
-              type="button"
-              data-testid="stack-top-summary"
-              className={`mm-top-pill${stackLayout.unloadedStacks.length > 0 ? ' has-unloaded' : ''}${
-                summaryActive ? ' is-active' : ''
-              }`}
-              onClick={(e) => {
-                e.stopPropagation();
-                clearHoverTip();
-                onOpenPopover?.({
-                  mode: 'summary',
-                  anchorRect: toAnchorRect(e.currentTarget),
-                  triggerEl: e.currentTarget,
-                  placement: 'left',
-                });
-              }}
-            >
-              {stackLayout.unloadedStacks.length > 0 ? (
-                <>
-                  <span className="tp-dot" aria-hidden="true" />
+          {stackLayout.hasTopPill ? (() => {
+            const unloadedCount =
+              stackLayout.unloadedStacks.length + stackLayout.unloadedQuotes.length;
+            const quoteOnlyUnloaded =
+              stackLayout.unloadedStacks.length === 0 && stackLayout.unloadedQuotes.length > 0;
+            return (
+              <button
+                type="button"
+                data-testid="stack-top-summary"
+                data-quote-only={quoteOnlyUnloaded ? 'true' : undefined}
+                className={`mm-top-pill${
+                  stackLayout.unloadedStacks.length > 0
+                    ? ' has-unloaded'
+                    : quoteOnlyUnloaded
+                      ? ' has-unloaded-quote'
+                      : ''
+                }${summaryActive ? ' is-active' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  clearHoverTip();
+                  onOpenPopover?.({
+                    mode: 'summary',
+                    anchorRect: toAnchorRect(e.currentTarget),
+                    triggerEl: e.currentTarget,
+                    placement: 'left',
+                  });
+                }}
+              >
+                {unloadedCount > 0 ? (
+                  <>
+                    {quoteOnlyUnloaded ? (
+                      <span className="tp-ic" aria-hidden="true">
+                        <Quote size={10} strokeWidth={2.3} />
+                      </span>
+                    ) : (
+                      <span className="tp-dot" aria-hidden="true" />
+                    )}
+                    <span className="lbl-txt">
+                      {stackLayout.usedStacks.length > 0
+                        ? t('workbench.stack.topEarlierAndUsed', {
+                            earlier: unloadedCount,
+                            used: stackLayout.usedStacks.length,
+                          })
+                        : quoteOnlyUnloaded
+                          ? t('workbench.stack.topEarlierQuote', {
+                              count: stackLayout.unloadedQuotes.length,
+                            })
+                          : t('workbench.stack.topEarlier', {
+                              count: unloadedCount,
+                            })}
+                    </span>
+                  </>
+                ) : (
                   <span className="lbl-txt">
-                    {stackLayout.usedStacks.length > 0
-                      ? t('workbench.stack.topEarlierAndUsed', {
-                          earlier: stackLayout.unloadedStacks.length,
-                          used: stackLayout.usedStacks.length,
-                        })
-                      : t('workbench.stack.topEarlier', {
-                          count: stackLayout.unloadedStacks.length,
-                        })}
+                    {t('workbench.stack.topUsed', { count: stackLayout.usedStacks.length })}
                   </span>
-                </>
-              ) : (
-                <span className="lbl-txt">
-                  {t('workbench.stack.topUsed', { count: stackLayout.usedStacks.length })}
-                </span>
-              )}
-            </button>
-          ) : null}
+                )}
+              </button>
+            );
+          })() : null}
 
           {stackLayout.entities.map((ent) => {
             if (ent.kind === 'single') {
               const mark = ent.item.mark;
+              const isQuote = ent.item.status === 'quote';
+              const label = stackLabelText(mark);
+              if (isQuote) {
+                return (
+                  <button
+                    key={ent.id}
+                    type="button"
+                    data-testid="quote-rail-label"
+                    data-mark-id={mark.id}
+                    data-status="quote"
+                    style={{ top: `${ent.dispY.toFixed(1)}px` }}
+                    className="mm-label is-quote"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      clearHoverTip();
+                      locateOrScrollMark(mark, ent.item.rawY);
+                    }}
+                    onMouseEnter={() => scheduleHoverTip(mark, ent.dispY)}
+                    onMouseLeave={clearHoverTip}
+                  >
+                    <span className="lbl-ic" aria-hidden="true">
+                      <Quote size={10} strokeWidth={2.3} />
+                    </span>
+                    <span className="lbl-txt">{label}</span>
+                  </button>
+                );
+              }
               const st = stackStatusOf(mark, inDraftMarkIds);
               const isActive =
                 activePopover?.mode === 'item' && activePopover.markId === mark.id;
-              const label = stackLabelText(mark);
               return (
                 <button
                   key={ent.id}
@@ -634,24 +748,33 @@ export default function StreamMinimap({
             }
 
             const isActive =
-              activePopover?.mode === 'cluster' && activePopover.clusterId === ent.id;
+              activePopover?.mode === 'cluster' &&
+              activePopover.clusterId === ent.id;
             const clusterMarks = ent.items.map((x) => x.mark);
             const label = stackLabelText(ent.prefItem.mark);
             return (
               <button
                 key={ent.id}
                 type="button"
-                data-testid="stack-rail-cluster"
+                data-testid={ent.allQuote ? 'quote-rail-cluster' : 'stack-rail-cluster'}
                 data-cluster-id={ent.id}
                 data-cluster-ids={JSON.stringify(clusterMarks.map((m) => m.id))}
                 style={{ top: `${ent.dispY.toFixed(1)}px` }}
-                className={`mm-cluster${ent.allDraft ? ' is-all-draft' : ''}${
-                  isActive ? ' is-active' : ''
-                }`}
+                className={`mm-cluster${
+                  ent.allQuote
+                    ? ' is-all-quote'
+                    : ent.allDraft
+                      ? ' is-all-draft'
+                      : ''
+                }${isActive ? ' is-active' : ''}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   clearHoverTip();
-                  onOpenPopover?.({
+                  if (!onOpenPopover) {
+                    locateOrScrollMark(ent.prefItem.mark, ent.prefItem.rawY);
+                    return;
+                  }
+                  onOpenPopover({
                     mode: 'cluster',
                     clusterId: ent.id,
                     markIds: clusterMarks.map((m) => m.id),
@@ -718,17 +841,24 @@ export default function StreamMinimap({
         ))}
         {layout.ticks.map((tick) => {
           const stackMark = tick.tone === 'stack' ? stackMarkById.get(tick.key) : undefined;
+          const quoteMark = tick.tone === 'quote' ? quoteMarkById.get(tick.key) : undefined;
           const status = stackMark ? stackStatusOf(stackMark, inDraftMarkIds) : undefined;
-          const clickable = Boolean(stackMark && status && status !== 'used' && onOpenPopover);
+          const clickableStack = Boolean(stackMark && status && status !== 'used' && onOpenPopover);
+          const clickableQuote = Boolean(quoteMark);
+          const tickStatusClass = status
+            ? ` is-stack is-${status}`
+            : quoteMark
+              ? ' is-quote'
+              : '';
           return (
             <div
               key={tick.key}
               data-minimap-tick={tick.tone}
-              data-mark-id={stackMark?.id}
-              data-status={status}
+              data-mark-id={stackMark?.id ?? quoteMark?.id}
+              data-status={status ?? (quoteMark ? 'quote' : undefined)}
               style={{ top: tick.top }}
               onClick={
-                clickable && stackMark
+                clickableStack && stackMark
                   ? (e) => {
                       e.stopPropagation();
                       onOpenPopover?.({
@@ -739,11 +869,16 @@ export default function StreamMinimap({
                         placement: 'left',
                       });
                     }
-                  : undefined
+                  : clickableQuote && quoteMark
+                    ? (e) => {
+                        e.stopPropagation();
+                        locateOrScrollMark(quoteMark, tick.top);
+                      }
+                    : undefined
               }
               className={`mm-tick pointer-events-none absolute inset-x-0 h-[2px] ${
                 TICK_CLASS[tick.tone]
-              }${status ? ` is-stack is-${status}` : ''}`}
+              }${tickStatusClass}`}
             />
           );
         })}

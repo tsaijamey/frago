@@ -11,6 +11,13 @@ import pytest
 from frago.server.services.github_service import GitHubService
 
 
+@pytest.fixture(autouse=True)
+def _reset_github_service_caches():
+    GitHubService.reset_caches()
+    yield
+    GitHubService.reset_caches()
+
+
 class TestGitHubServiceCheckGhCli:
     """Test GitHubService.check_gh_cli() method."""
 
@@ -301,3 +308,63 @@ class TestOfflineAuthIsNotLogout:
         assert result["verified"] is True
         assert result["verify_error"] is None
         assert result["username"] == "tsaijamey"
+
+
+class TestStatusCacheAndTokenRefresh:
+    """Short TTL cache coalesces probes; auth transitions refresh API token cache."""
+
+    def test_ttl_cache_coalesces_back_to_back_checks_and_force_bypasses(self):
+        v = MagicMock(returncode=0, stdout="gh version 2.86.0")
+        a = MagicMock(returncode=0, stdout="", stderr="Logged in to github.com account octo (keyring)")
+
+        with patch(
+            "frago.server.services.github_service.run_subprocess",
+            side_effect=[v, a, v, a],
+        ) as run_mock:
+            first = GitHubService.check_gh_cli()
+            second = GitHubService.check_gh_cli()
+            third = GitHubService.check_gh_cli(force=True)
+
+        assert first == second == third
+        # First call ran 2 subprocesses (--version + auth status), second hit cache (0),
+        # third with force=True ran 2 subprocesses again = 4 total.
+        assert run_mock.call_count == 4
+
+    def test_external_login_clears_stale_empty_token_cache(self):
+        v = MagicMock(returncode=0, stdout="gh version 2.86.0")
+        logged_out = MagicMock(returncode=1, stdout="", stderr="not logged in")
+        no_tok = MagicMock(returncode=1, stdout="")
+        logged_in = MagicMock(returncode=0, stdout="", stderr="Logged in to github.com as octo")
+        fresh_tok = MagicMock(returncode=0, stdout="gho_fresh_5000\n")
+
+        with patch(
+            "frago.server.services.github_service.run_subprocess",
+            side_effect=[v, logged_out, no_tok, no_tok, v, logged_in, fresh_tok],
+        ):
+            assert GitHubService.check_gh_cli()["authenticated"] is False
+            # Community recipes checked token while logged out -> cached None.
+            assert GitHubService.get_auth_token() is None
+            # User runs `gh auth login` in terminal; check_gh_cli sees transition.
+            status = GitHubService.check_gh_cli(force=True)
+            assert status["authenticated"] is True
+            # Next token lookup immediately gets the fresh token without manual restart.
+            assert GitHubService.get_auth_token() == "gho_fresh_5000"
+
+    def test_auth_login_web_does_not_open_server_host_browser(self):
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout.readline.side_effect = [
+            "First copy your one-time code: 1234-ABCD\n",
+            "Open this URL to continue in your web browser: https://github.com/login/device\n",
+        ]
+
+        with (
+            patch("subprocess.Popen", return_value=fake_proc),
+            patch("webbrowser.open") as open_mock,
+        ):
+            res = GitHubService.auth_login_web()
+
+        assert res["status"] == "ok"
+        assert res["code"] == "1234-ABCD"
+        open_mock.assert_not_called()
+        GitHubService.cancel_auth_login()

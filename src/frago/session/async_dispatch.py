@@ -14,17 +14,19 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
-import fcntl
 import json
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,6 +53,7 @@ from frago.ontology import (
     compute_callback_wait_disposition,
     ontological_action,
 )
+from frago.session.hot_cache import register_hot_cache
 from frago.session.report_offload import (
     current_next_seq,
     extract_latest_substantive_assistant_output,
@@ -217,20 +220,8 @@ def _lightweight_queue_dir(session_id: str) -> Path:
 
 @contextlib.contextmanager
 def _lightweight_flock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd: int | None = None
-    try:
-        if fcntl is not None:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+    with _flock_path(lock_path):
         yield
-    finally:
-        if fd is not None:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _lightweight_register_active_queue(session_id: str) -> None:
@@ -477,27 +468,158 @@ class AsyncDispatchJob:
         return cls(**filtered)
 
 
-def save_dispatch_job(job: AsyncDispatchJob) -> Path:
-    """持久化异步派发任务单（fsync 原子写盘）。"""
-    job.updated_at = _utc_now()
-    path = dispatch_store_dir() / f"{job.job_id}.json"
-    atomic_write_text(
-        path,
-        json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
-        save_lkg=False,
-    )
-    return path
+_DISPATCH_INDEX_MAX_BUCKETS = 16
+_DISPATCH_INDEX_LOCK = threading.RLock()
 
 
-def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
-    """读取异步派发任务单。"""
-    path = (
-        Path(job_id_or_path)
-        if isinstance(job_id_or_path, Path) or str(job_id_or_path).endswith(".json")
-        else dispatch_store_dir() / f"{job_id_or_path}.json"
+def _scan_dispatch_snapshot(root: Path) -> list[tuple[Path, AsyncDispatchJob]]:
+    """兼容 top3 调用方的快照扫描适配，底层复用增量派发桶。"""
+    return [(root / f"{j.job_id}.json", _clone_dispatch_job(j)) for j in _refresh_dispatch_bucket(root)]
+
+
+def _parse_dispatch_ts(raw_ts: Any, fallback_mtime: float = 0.0) -> int:
+    """将派发单的 ISO-8601 时间字符串或数值解析为 epoch 秒。"""
+    if isinstance(raw_ts, int | float) and raw_ts > 0:
+        return int(raw_ts)
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        text = raw_ts.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        with contextlib.suppress(ValueError):
+            return int(datetime.fromisoformat(text).timestamp())
+    return int(fallback_mtime) if fallback_mtime > 0 else 0
+
+
+def latest_dispatch_parents_by_target(
+    dispatch_dir: Path | None = None,
+) -> dict[str, tuple[str, int]]:
+    """从权威异步派发账本反查每条 worker 的最新调用方归属。
+
+    返回 ``{target_session_id: (latest_caller_session_id, created_at_epoch)}``。
+    按派发创建时刻 ``created_at``（同秒时按 ``turn_seq``、``job_id`` 递增）取最新一条，
+    绝不创建目录，也不修改任何磁盘文件。
+    """
+    target_dir = (
+        dispatch_dir
+        if dispatch_dir is not None
+        else (frago_home() / "sessions" / "async_dispatches")
     )
-    if not path.is_file():
+    if not target_dir.is_dir():
+        return {}
+    best: dict[str, tuple[int, int, str, str]] = {}
+    for path in target_dir.glob("*.json"):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        kind = str(raw.get("kind") or "").strip().lower()
+        if kind not in ("worker", "employee"):
+            continue
+        caller = str(raw.get("caller_session_id") or "").strip()
+        if not caller:
+            continue
+        fallback_mtime = 0.0
+        with contextlib.suppress(OSError):
+            fallback_mtime = path.stat().st_mtime
+        ts = _parse_dispatch_ts(raw.get("created_at"), fallback_mtime=fallback_mtime)
+        turn_seq = int(raw.get("turn_seq") or 0)
+        job_id = str(raw.get("job_id") or path.stem).strip()
+        rank = (ts, turn_seq, job_id)
+        for key in ("target_session_id", "resume"):
+            child = str(raw.get(key) or "").strip()
+            if not child or child == caller:
+                continue
+            prev = best.get(child)
+            if prev is None or rank >= (prev[0], prev[1], prev[2]):
+                best[child] = (ts, turn_seq, job_id, caller)
+    return {child: (item[3], item[0]) for child, item in best.items()}
+
+
+def _can_write_relation_ledger() -> bool:
+    """避免 pytest 在未重定向默认账本路径时误写本机 ~/.frago/workbench/agent-launches.json。"""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    try:
+        from frago.session import session_origin
+
+        default_ledger = Path.home() / ".frago" / "workbench" / "agent-launches.json"
+        return Path(session_origin.LAUNCH_LEDGER) != default_ledger
+    except Exception:
+        return False
+
+
+def _record_dispatch_relation_best_effort(
+    *,
+    child_session_id: str,
+    parent_session_id: str,
+    agent_type: str,
+    cwd: str,
+    prompt_head: str,
+) -> None:
+    if not child_session_id or not parent_session_id or child_session_id == parent_session_id:
+        return
+    if not _can_write_relation_ledger():
+        return
+    with contextlib.suppress(Exception):
+        from frago.session.session_origin import record_relation
+
+        record_relation(
+            kind="dispatch",
+            child_session_id=child_session_id,
+            parent_session_id=parent_session_id,
+            agent_type=agent_type,
+            cwd=cwd,
+            prompt_head=prompt_head,
+        )
+
+
+@dataclasses.dataclass(slots=True)
+class _DispatchSnapshotEntry:
+    sig: tuple[int, int, int]  # (st_mtime_ns, st_size, st_ino)
+    job: AsyncDispatchJob
+
+
+@dataclasses.dataclass(slots=True)
+class _DispatchDirBucket:
+    initialized: bool = False
+    entries: dict[str, _DispatchSnapshotEntry] = dataclasses.field(default_factory=dict)
+
+
+_DISPATCH_INDEX_BUCKETS: OrderedDict[str, _DispatchDirBucket] = OrderedDict()
+_DISPATCH_CACHE_STATS: dict[str, int] = {
+    "hits": 0,
+    "misses": 0,
+    "reloads": 0,
+    "evictions": 0,
+    "write_throughs": 0,
+}
+
+
+def _clone_dispatch_job(job: AsyncDispatchJob) -> AsyncDispatchJob:
+    cloned = copy.copy(job)
+    cloned.env_list = list(job.env_list)
+    return cloned
+
+
+def _get_dispatch_bucket(root: Path, *, create: bool = True) -> _DispatchDirBucket | None:
+    key = os.path.abspath(root)
+    bucket = _DISPATCH_INDEX_BUCKETS.get(key)
+    if bucket is not None:
+        _DISPATCH_INDEX_BUCKETS.move_to_end(key)
+        return bucket
+    if not create:
         return None
+    while len(_DISPATCH_INDEX_BUCKETS) >= _DISPATCH_INDEX_MAX_BUCKETS:
+        _DISPATCH_INDEX_BUCKETS.popitem(last=False)
+        _DISPATCH_CACHE_STATS["evictions"] += 1
+    bucket = _DispatchDirBucket()
+    _DISPATCH_INDEX_BUCKETS[key] = bucket
+    return bucket
+
+
+def _read_dispatch_job_file(path: Path) -> AsyncDispatchJob | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -505,6 +627,161 @@ def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
     except Exception:
         return None
     return None
+
+
+def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
+    """进程内纯内存增量快照刷新：仅重读 ``(mtime_ns, size, ino)`` 变更的文件，零磁盘旁路。"""
+    if not root.is_dir():
+        with _DISPATCH_INDEX_LOCK:
+            _DISPATCH_INDEX_BUCKETS.pop(os.path.abspath(root), None)
+        return []
+
+    with _DISPATCH_INDEX_LOCK:
+        bucket = _get_dispatch_bucket(root, create=True)
+        assert bucket is not None
+        prev_entries = bucket.entries
+        new_entries: dict[str, _DispatchSnapshotEntry] = {}
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                    cached = prev_entries.get(name)
+                    if cached is not None and cached.sig == sig:
+                        new_entries[name] = cached
+                        _DISPATCH_CACHE_STATS["hits"] += 1
+                        continue
+                    job = _read_dispatch_job_file(Path(entry.path))
+                    if job is None:
+                        continue
+                    new_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job)
+                    if cached is not None:
+                        _DISPATCH_CACHE_STATS["reloads"] += 1
+                    else:
+                        _DISPATCH_CACHE_STATS["misses"] += 1
+        except OSError:
+            return []
+
+        bucket.entries = new_entries
+        bucket.initialized = True
+        return [new_entries[name].job for name in sorted(new_entries)]
+
+
+def clear_dispatch_cache() -> int:
+    """清空进程内派发任务快照缓存并返回被清理的条目总数。"""
+    with _DISPATCH_INDEX_LOCK:
+        cleared = sum(len(b.entries) for b in _DISPATCH_INDEX_BUCKETS.values())
+        _DISPATCH_INDEX_BUCKETS.clear()
+        return cleared
+
+
+def dispatch_cache_stats() -> dict[str, int]:
+    """返回派发任务内存快照缓存的只读统计信息。"""
+    with _DISPATCH_INDEX_LOCK:
+        entries = sum(len(b.entries) for b in _DISPATCH_INDEX_BUCKETS.values())
+        return {
+            "buckets": len(_DISPATCH_INDEX_BUCKETS),
+            "entries": entries,
+            "hits": _DISPATCH_CACHE_STATS["hits"],
+            "misses": _DISPATCH_CACHE_STATS["misses"],
+            "reloads": _DISPATCH_CACHE_STATS["reloads"],
+            "evictions": _DISPATCH_CACHE_STATS["evictions"],
+            "write_throughs": _DISPATCH_CACHE_STATS["write_throughs"],
+        }
+
+
+def _evict_stale_dispatch_buckets() -> int:
+    """清理目录已不存在的缓存桶（供 hot_cache 周期巡检调用）。"""
+    with _DISPATCH_INDEX_LOCK:
+        stale_keys = [k for k in _DISPATCH_INDEX_BUCKETS if not Path(k).is_dir()]
+        evicted = 0
+        for key in stale_keys:
+            bucket = _DISPATCH_INDEX_BUCKETS.pop(key, None)
+            if bucket is not None:
+                evicted += len(bucket.entries)
+        _DISPATCH_CACHE_STATS["evictions"] += evicted
+        return evicted
+
+
+def save_dispatch_job(job: AsyncDispatchJob) -> Path:
+    """持久化异步派发任务单（fsync 原子写盘并写通内存快照）。"""
+    job.updated_at = _utc_now()
+    path = dispatch_store_dir() / f"{job.job_id}.json"
+    atomic_write_text(
+        path,
+        json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        save_lkg=False,
+    )
+    try:
+        st = os.stat(path)
+    except OSError:
+        st = None
+    if st is not None and stat.S_ISREG(st.st_mode):
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _get_dispatch_bucket(path.parent, create=True)
+            assert bucket is not None
+            bucket.entries[path.name] = _DispatchSnapshotEntry(
+                sig=sig,
+                job=_clone_dispatch_job(job),
+            )
+            _DISPATCH_CACHE_STATS["write_throughs"] += 1
+    return path
+
+
+def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
+    """读取异步派发任务单（命中内存快照且 ``(mtime_ns, size, ino)`` 一致时免读盘）。"""
+    path = (
+        Path(job_id_or_path)
+        if isinstance(job_id_or_path, Path) or str(job_id_or_path).endswith(".json")
+        else dispatch_store_dir() / f"{job_id_or_path}.json"
+    )
+    try:
+        st = os.stat(path)
+    except OSError:
+        if not path.name.startswith(".") and path.name.endswith(".json"):
+            with _DISPATCH_INDEX_LOCK:
+                bucket = _get_dispatch_bucket(path.parent, create=False)
+                if bucket is not None:
+                    bucket.entries.pop(path.name, None)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+
+    cacheable = not path.name.startswith(".") and path.name.endswith(".json")
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if cacheable:
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _get_dispatch_bucket(path.parent, create=False)
+            if bucket is not None:
+                cached = bucket.entries.get(path.name)
+                if cached is not None and cached.sig == sig:
+                    _DISPATCH_CACHE_STATS["hits"] += 1
+                    return _clone_dispatch_job(cached.job)
+
+    job = _read_dispatch_job_file(path)
+    if job is None:
+        return None
+    if cacheable:
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _get_dispatch_bucket(path.parent, create=True)
+            assert bucket is not None
+            existed = path.name in bucket.entries
+            bucket.entries[path.name] = _DispatchSnapshotEntry(sig=sig, job=job)
+            if existed:
+                _DISPATCH_CACHE_STATS["reloads"] += 1
+            else:
+                _DISPATCH_CACHE_STATS["misses"] += 1
+        return _clone_dispatch_job(job)
+    return job
 
 
 _RECORD_DELIVERY_OUTCOME_CONTRACT = build_record_callback_delivery_outcome_contract()
@@ -541,16 +818,33 @@ def _safe_lock_token(session_id: str) -> str:
 
 @contextlib.contextmanager
 def _flock_path(lock_path: Path) -> Iterator[None]:
+    """跨平台进程级排他文件锁（Unix 用 ``fcntl.flock``，Windows 用 ``msvcrt.locking``）。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    locked_unix = False
+    locked_win_msvcrt: Any = None
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            locked_unix = True
+        else:
+            try:
+                import msvcrt as _msvcrt
+            except ImportError:
+                _msvcrt = None
+            if _msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                locked_win_msvcrt = _msvcrt
+        yield
+    finally:
+        if locked_unix and fcntl is not None:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
+        elif locked_win_msvcrt is not None:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                locked_win_msvcrt.locking(fd, locked_win_msvcrt.LK_UNLCK, 1)
         with contextlib.suppress(OSError):
             os.close(fd)
 
@@ -1186,12 +1480,10 @@ def reconcile_superseded_dispatch_jobs() -> list[str]:
     """幂等扫描并自愈存量 ``superseded + queued/delivering`` 派发单与已完结旧 ``agy`` 会话。"""
     reconciled: list[str] = []
     root = dispatch_store_dir()
-    for p in sorted(root.glob("*.json")):
-        if p.name.startswith("."):
+    for raw_job in _refresh_dispatch_bucket(root):
+        if raw_job.status != "superseded":
             continue
-        job = load_dispatch_job(p)
-        if job is None or job.status != "superseded":
-            continue
+        job = _clone_dispatch_job(raw_job)
         cur_delivery = getattr(job, "delivery_state", "queued") or "queued"
         if cur_delivery in ("queued", "delivering"):
             _mark_job_superseded(
@@ -1216,30 +1508,27 @@ def list_dispatch_jobs(
     """按条件检索异步派发任务单。"""
     root = dispatch_store_dir()
     jobs: list[AsyncDispatchJob] = []
-    for p in sorted(root.glob("*.json")):
-        if p.name.startswith("."):
-            continue
-        job = load_dispatch_job(p)
-        if job is None:
-            continue
+    for raw_job in _refresh_dispatch_bucket(root):
         if (
             _reconcile
-            and job.status == "superseded"
-            and (getattr(job, "delivery_state", "queued") or "queued") in ("queued", "delivering")
+            and raw_job.status == "superseded"
+            and (getattr(raw_job, "delivery_state", "queued") or "queued") in ("queued", "delivering")
         ):
             job = _mark_job_superseded(
-                job,
-                superseded_by=job.superseded_by,
-                reason=job.error or None,
+                _clone_dispatch_job(raw_job),
+                superseded_by=raw_job.superseded_by,
+                reason=raw_job.error or None,
                 close_stale_agy=True,
             )
+        else:
+            job = raw_job
         if caller_session_id and job.caller_session_id != caller_session_id:
             continue
         if target_session_id and job.target_session_id != target_session_id:
             continue
         if active_only and job.status not in ("pending", "running", "delivering"):
             continue
-        jobs.append(job)
+        jobs.append(_clone_dispatch_job(job) if job is raw_job else job)
     return jobs
 
 
@@ -1267,11 +1556,17 @@ def sync_claimed_target_session_id(
         return []
     updated_job_ids: list[str] = []
     root = dispatch_store_dir()
-    for p in sorted(root.glob("*.json")):
-        if p.name.startswith("."):
+    for raw_job in _refresh_dispatch_bucket(root):
+        if raw_job.target_session_id != old_sid:
             continue
-        job = load_dispatch_job(p)
-        if job is None or job.target_session_id != old_sid:
+        job = _clone_dispatch_job(raw_job)
+        if new_sid == (job.caller_session_id or "").strip():
+            logger.warning(
+                "Refusing to bind claimed target_session_id=%s equal to caller_session_id for job %s (handle=%s)",
+                new_sid,
+                job.job_id,
+                old_sid,
+            )
             continue
         job.target_session_id = new_sid
         if job.target_name == old_sid:
@@ -1641,6 +1936,7 @@ def sanitize_child_env(
     for extra_k in (
         "FRAGO_CALLBACK_SESSION_ID",
         "FRAGO_EMPLOYEE_ID",
+        "FRAGO_EMPLOYEE_ROLE_TYPE",
         "FRAGO_LAUNCH_HANDLE",
     ):
         env.pop(extra_k, None)
@@ -1649,6 +1945,12 @@ def sanitize_child_env(
     if target_employee_id:
         env["FRAGO_EMPLOYEE_ID"] = target_employee_id
         env["FRAGO_AGENT_ROLE"] = "employee"
+        with contextlib.suppress(Exception):
+            from frago.employee.service import resolve_employee_role_type
+
+            target_rt = resolve_employee_role_type(target_employee_id)
+            if target_rt:
+                env["FRAGO_EMPLOYEE_ROLE_TYPE"] = target_rt
     elif env.get("FRAGO_AGENT_ROLE") == "employee":
         env.pop("FRAGO_AGENT_ROLE", None)
     env["FRAGO_ASYNC_DISPATCH_CHILD"] = "1"
@@ -2096,8 +2398,11 @@ def deliver_callback_to_session(
             return True
         port = _lightweight_local_server_port()
         if port is not None:
-            outcome = _poke_server_queue_drain(port, caller_session_id)
+            outcome = _poke_server_callback_drain(port, caller_session_id)
             if isinstance(outcome, dict) and outcome.get("delivered"):
+                delivered_ids = outcome.get("delivered_job_ids") or []
+                if jid and jid in delivered_ids:
+                    return True
                 delivered_item = outcome.get("item")
                 if isinstance(delivered_item, dict) and (
                     (_item_id and delivered_item.get("id") == _item_id)
@@ -2280,6 +2585,13 @@ def dispatch_employee_turn_async(
         supersede_key=clean_key,
     )
     job_path = save_dispatch_job(job)
+    _record_dispatch_relation_best_effort(
+        child_session_id=target_session_id,
+        parent_session_id=caller_session_id,
+        agent_type=agent,
+        cwd=cwd,
+        prompt_head=task_summary,
+    )
     if replace_active or clean_key is not None:
         supersede_active_jobs_for_target(
             target_session_id,
@@ -2314,6 +2626,9 @@ def dispatch_worker_turn_async(
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
     """登记下属 Worker 异步派发任务并拉起后台 watcher。"""
+    from frago.employee.service import check_execution_role_worker_dispatch_guard
+
+    check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     job = AsyncDispatchJob(
@@ -2345,6 +2660,13 @@ def dispatch_worker_turn_async(
         supersede_key=clean_key,
     )
     job_path = save_dispatch_job(job)
+    _record_dispatch_relation_best_effort(
+        child_session_id=target_session_id,
+        parent_session_id=caller_session_id,
+        agent_type=agent,
+        cwd=cwd,
+        prompt_head=task_summary,
+    )
     is_explicit_resume = mode == "resume" and bool(resume)
     if is_explicit_resume or replace_active or clean_key is not None:
         supersede_active_jobs_for_target(
@@ -2375,6 +2697,9 @@ def dispatch_drive_send_async(
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
     """登记 ``frago agent send`` 异步派发任务并拉起后台 watcher。"""
+    from frago.employee.service import check_execution_role_worker_dispatch_guard
+
+    check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     job = AsyncDispatchJob(
@@ -2542,6 +2867,8 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             kwargs["session_id"] = active_target
         if "employee_id" in sig.parameters:
             kwargs["employee_id"] = job.employee_id
+        if "model" in sig.parameters and job.model:
+            kwargs["model"] = job.model
 
         last_exc = None
         exc_detail = ""
@@ -2953,7 +3280,12 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             target_employee_id=job.employee_id,
         )
         for k in list(os.environ.keys()):
-            if k in SESSION_IDENTITY_ENV or k in ("FRAGO_CALLBACK_SESSION_ID", "FRAGO_EMPLOYEE_ID", "FRAGO_LAUNCH_HANDLE"):
+            if k in SESSION_IDENTITY_ENV or k in (
+                "FRAGO_CALLBACK_SESSION_ID",
+                "FRAGO_EMPLOYEE_ID",
+                "FRAGO_EMPLOYEE_ROLE_TYPE",
+                "FRAGO_LAUNCH_HANDLE",
+            ):
                 os.environ.pop(k, None)
         for k, v in cleaned.items():
             os.environ[k] = v
@@ -3207,9 +3539,15 @@ def reconcile_recoverable_callback_deliveries(
     }
     root = dispatch_store_dir()
     processed = 0
-    for job_path in sorted(root.glob("*.json")):
+    for job_path, pre_job in _scan_dispatch_snapshot(root):
         if processed >= max_jobs_per_pass:
             break
+        if (
+            pre_job.status == "superseded"
+            or not pre_job.caller_session_id
+            or pre_job.delivery_state == "delivered"
+        ):
+            continue
         try:
             with locked_file(job_path, timeout_s=1.0):
                 job = load_dispatch_job(job_path)
@@ -3456,6 +3794,130 @@ def _probe_caller_reachability(
     return False, False, True
 
 
+_LEGACY_CALLBACK_TAG_JOB_ID_RE = re.compile(
+    r'<frago-async-callback\b[^>]*\bjob_id=(?:"([^"]+)"|\'([^\']+)\')'
+)
+
+
+def _extract_callback_job_id_from_queue_item(item: Mapping[str, Any]) -> str | None:
+    """从 ``workbench-queue.json`` 条目提取结构化或旧格式 ``<frago-async-callback job_id="...">``。"""
+    raw_jid = item.get("job_id")
+    if isinstance(raw_jid, str) and raw_jid.strip():
+        return raw_jid.strip()
+    for field in ("prompt", "text"):
+        val = item.get(field)
+        if isinstance(val, str) and "<frago-async-callback" in val:
+            m = _LEGACY_CALLBACK_TAG_JOB_ID_RE.search(val)
+            if m:
+                jid = (m.group(1) or m.group(2) or "").strip()
+                if jid:
+                    return jid
+    return None
+
+
+def callback_inbox_owned_job_ids(caller_session_id: str) -> set[str]:
+    """返回发起方当前由 ``CallbackInbox`` 接管（``delivering`` 且 ``queued/delivering``）的 ``job_id`` 集合。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return set()
+    return {
+        j.job_id
+        for j in list_callback_inbox_jobs(sid, states=("queued", "delivering"))
+        if j.job_id
+    }
+
+
+def strip_callback_inbox_owned_queue_items(
+    caller_session_id: str,
+    *,
+    inbox_job_ids: set[str] | None = None,
+) -> list[str]:
+    """从 ``workbench-queue.json`` 剥离已由 ``CallbackInbox`` 接管的同 ``job_id`` 旧格式自阻塞回执项。
+
+    严格保留真实人类 ``Next Task``（无匹配 ``job_id``）及未接管队列项与原有 FIFO 顺序。
+    """
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return []
+    owned_ids = (
+        inbox_job_ids if inbox_job_ids is not None else callback_inbox_owned_job_ids(sid)
+    )
+    if not owned_ids:
+        return []
+
+    removed_ids: list[str] = []
+    try:
+        from frago.server.services import workbench_queue
+
+        raw_items = workbench_queue.list_raw_queue(sid)
+        for it in raw_items:
+            jid = _extract_callback_job_id_from_queue_item(it)
+            if jid and jid in owned_ids and it.get("id"):
+                removed_ids.append(str(it["id"]))
+        for item_id in removed_ids:
+            workbench_queue.remove_item(sid, item_id)
+        return removed_ids
+    except Exception:
+        pass
+
+    with contextlib.suppress(Exception):
+        directory = _lightweight_queue_dir(sid)
+        q_path = directory / "workbench-queue.json"
+        if not q_path.is_file():
+            return []
+        with _lightweight_flock(directory / "workbench-queue.lock"):
+            raw = json.loads(q_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
+                return []
+            kept: list[Any] = []
+            for it in raw["items"]:
+                if isinstance(it, dict):
+                    jid = _extract_callback_job_id_from_queue_item(it)
+                    if jid and jid in owned_ids:
+                        removed_ids.append(str(it.get("id") or jid))
+                        continue
+                kept.append(it)
+            if removed_ids:
+                tmp = q_path.with_name(
+                    f"workbench-queue.json.tmp{os.getpid()}.{uuid.uuid4().hex[:6]}"
+                )
+                tmp.write_text(
+                    json.dumps(
+                        {"version": raw.get("version", 1), "items": kept},
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, q_path)
+    return removed_ids
+
+
+def filter_human_next_task_items(
+    caller_session_id: str,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    strip_disk: bool = True,
+) -> list[dict[str, Any]]:
+    """过滤掉 ``workbench-queue.json`` 中同 ``job_id`` 的 ``CallbackInbox`` 自阻塞项，仅保留真实人类 Next Task。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return [dict(it) for it in items]
+    owned_ids = callback_inbox_owned_job_ids(sid)
+    if not owned_ids:
+        return [dict(it) for it in items]
+    if strip_disk:
+        with contextlib.suppress(Exception):
+            strip_callback_inbox_owned_queue_items(sid, inbox_job_ids=owned_ids)
+    filtered: list[dict[str, Any]] = []
+    for it in items:
+        jid = _extract_callback_job_id_from_queue_item(it)
+        if jid and jid in owned_ids:
+            continue
+        filtered.append(dict(it))
+    return filtered
+
+
 def compute_caller_wait_disposition(
     caller_session_id: str,
     *,
@@ -3511,7 +3973,12 @@ def compute_caller_wait_disposition(
         blocked_by_card = workbench_queue.has_interactive_card_in_tail_turns(
             recs, window=workbench_queue.TAIL_TURN_WINDOW
         )
-        has_human_next_task = len(workbench_queue.list_queue(caller_session_id)) > 0
+        human_items = filter_human_next_task_items(
+            caller_session_id,
+            workbench_queue.list_queue(caller_session_id),
+            strip_disk=True,
+        )
+        has_human_next_task = len(human_items) > 0
         directory = workbench_queue.queue_dir(caller_session_id)
         persisted_state = workbench_queue._read_queue_state(directory)
         is_busy = workbench_queue._is_cross_process_injecting(
@@ -3519,13 +3986,20 @@ def compute_caller_wait_disposition(
         ) or workbench_queue.is_session_busy(caller_session_id)
         not_stopped = bool(recs) and workbench_queue.detect_stop_turn_id(recs) is None
     except Exception:
-        # 轻量钩子上下文兜底：直接检查磁盘上的 Next Task 队列
+        # 轻量钩子上下文兜底：直接检查磁盘上的 Next Task 队列并剥离同 job_id 遗留自阻塞项
         with contextlib.suppress(Exception):
             q_path = _lightweight_queue_dir(caller_session_id) / "workbench-queue.json"
             if q_path.is_file():
                 raw = json.loads(q_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("items"):
-                    has_human_next_task = True
+                raw_items = raw.get("items") if isinstance(raw, dict) else None
+                if isinstance(raw_items, list) and raw_items:
+                    human_items = filter_human_next_task_items(
+                        caller_session_id,
+                        [it for it in raw_items if isinstance(it, dict)],
+                        strip_disk=True,
+                    )
+                    if human_items:
+                        has_human_next_task = True
 
     blocked_reason: str | None = None
     if blocked_by_card:
@@ -3841,24 +4315,42 @@ def reconcile_callback_ledger_and_orphans(
 
     root = dispatch_store_dir()
     caller_probe_cache: dict[str, tuple[str, bool, bool]] = {}
-    processed = 0
 
-    for job_path in sorted(root.glob("*.json")):
-        if processed >= max_jobs_per_pass:
-            break
+    snapshot_jobs = _scan_dispatch_snapshot(root)
+    non_terminal_candidates: list[tuple[Path, AsyncDispatchJob]] = []
+    for job_path, pre_job in snapshot_jobs:
+        pre_status = (pre_job.status or "").strip().lower()
+        pre_ds = (getattr(pre_job, "delivery_state", "queued") or "queued").strip().lower()
+        if pre_ds == "delivered" or pre_status in (
+            "completed",
+            "failed",
+            "superseded",
+            "cancelled",
+        ):
+            continue
+        non_terminal_candidates.append((job_path, pre_job))
+
+    def _reconcile_priority_key(entry: tuple[Path, AsyncDispatchJob]) -> tuple[int, str, str]:
+        _path, j = entry
+        st = (j.status or "").strip().lower()
+        cid = (j.caller_session_id or "").strip()
+        if st == "delivering":
+            tier = 0 if cid in active_callers else 1
+        elif st in ("pending", "running"):
+            tier = 2
+        else:
+            tier = 3
+        ts_key = j.updated_at or j.created_at or ""
+        return (tier, ts_key, j.job_id)
+
+    non_terminal_candidates.sort(key=_reconcile_priority_key)
+    if max_jobs_per_pass >= 0:
+        non_terminal_candidates = non_terminal_candidates[:max_jobs_per_pass]
+
+    for job_path, pre_job in non_terminal_candidates:
         try:
-            pre_job = load_dispatch_job(job_path)
-            if pre_job is None:
-                continue
             pre_status = (pre_job.status or "").strip().lower()
             pre_ds = (getattr(pre_job, "delivery_state", "queued") or "queued").strip().lower()
-            if pre_ds == "delivered" or pre_status in (
-                "completed",
-                "failed",
-                "superseded",
-                "cancelled",
-            ):
-                continue
 
             # 在锁外先做可能较慢的进程/会话探针，随后进锁二次读盘确认
             watcher_alive = False
@@ -3922,7 +4414,6 @@ def reconcile_callback_ledger_and_orphans(
                                 ):
                                     save_dispatch_job(job)
                                     summary["updated_dispositions"].append(job.job_id)
-                            processed += 1
                             continue
 
                         reap_orphan_dispatch_job(
@@ -3939,7 +4430,6 @@ def reconcile_callback_ledger_and_orphans(
                             grace_s=CALLBACK_ORPHAN_RUNNING_GRACE_S,
                         )
                         summary["reaped_type_a"].append(job.job_id)
-                        processed += 1
                     continue
 
                 if cur_status == "delivering" and cur_ds == "queued":
@@ -3991,7 +4481,6 @@ def reconcile_callback_ledger_and_orphans(
                                 grace_s=CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
                             )
                             summary["reaped_type_b"].append(job.job_id)
-                            processed += 1
         except ActionContractError as exc:
             logger.warning(
                 "Orphan/ledger reconciliation skipped %s due to ontology contract error: %s",
@@ -4016,6 +4505,13 @@ def reconcile_callback_ledger_and_orphans(
         summary["active_callers_pruned"] = len(initial_callers - rebuilt)
 
     return summary
+
+
+register_hot_cache(
+    "async_dispatch_jobs",
+    _evict_stale_dispatch_buckets,
+    dispatch_cache_stats,
+)
 
 
 def main(argv: list[str] | None = None) -> int:

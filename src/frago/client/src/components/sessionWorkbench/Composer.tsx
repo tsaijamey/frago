@@ -49,6 +49,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Clock,
@@ -56,8 +57,10 @@ import {
   GitBranch,
   ListOrdered,
   Loader2,
+  Quote,
   RotateCcw,
   ShieldAlert,
+  Square,
   Trash2,
   X,
 } from 'lucide-react';
@@ -136,8 +139,9 @@ export interface ComposerProps {
   removeQuoteByMarkId?: { markId: string; note?: string; at: number } | null;
   /** 将草稿中的引用卡片列表同步给外层，用于驱动滚动条暂存轨双向状态。 */
   onQuotesChange?: (quotes: ComposerQuoteItem[]) => void;
-  /** 非轨视图 / 窄屏下在底部输入区右侧展示的「暂存 N」兜底入口。 */
+  /** 非轨视图 / 窄屏下在底部输入区右侧展示的「暂存 N / 已引用 N」兜底入口。 */
   stackCount?: number;
+  quoteCount?: number;
   showStackPill?: boolean;
   onOpenStackSummary?: (triggerEl: HTMLElement) => void;
   /**
@@ -177,10 +181,14 @@ export interface ComposerProps {
    * 会话自有消息队列里的待发消息（按先进先出顺序排列，首项为最早一条）。
    */
   queueItems?: QueuedMessageItem[];
-  /**
-   * 检测到末尾 `[end, end-5]` 轮会话存在未作答的交互卡时为 true，暂停自动注入。
-   */
+  /** 检测到末尾 `[end, end-5]` 轮会话存在未作答的交互卡时为 true，暂停自动注入。 */
   queueBlockedByCard?: boolean;
+  /** 队列是否因打断重建而处于挂起态（暂不允许自动出队）。 */
+  queueSuspended?: boolean;
+  /** 队列/发送链路透传的结构化阻塞原因码。 */
+  queueBlockReason?: string | null;
+  /** 打断并发送成功后回调（用于刷新队列与会话列表）。 */
+  onInterruptSent?: () => void | Promise<void>;
   /**
    * 把当前输入区的内容加入会话自有消息队列（不在 agent 执行过程中发进其原生运行队列）。
    */
@@ -347,6 +355,7 @@ export default function Composer({
   removeQuoteByMarkId = null,
   onQuotesChange,
   stackCount = 0,
+  quoteCount = 0,
   showStackPill = false,
   onOpenStackSummary,
   packedPrompt = null,
@@ -357,6 +366,9 @@ export default function Composer({
   onBringBack,
   queueItems = [],
   queueBlockedByCard = false,
+  queueSuspended = false,
+  queueBlockReason = null,
+  onInterruptSent,
   onEnqueue,
   onRemoveQueueItem,
   onMoveQueueItem,
@@ -367,8 +379,10 @@ export default function Composer({
   const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
   const blocked = blockReason(sessionId);
+  const composerBusy = Boolean(running);
   const [enqueueing, setEnqueueing] = useState(false);
   const [queueError, setQueueError] = useState<string | null>(null);
+  const [interruptConfirmOpen, setInterruptConfirmOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const humanQueueItems = useMemo(
     () =>
@@ -390,6 +404,7 @@ export default function Composer({
     addFiles,
     removeImage,
     removeDocument,
+    restoreAttachments,
     skills: picked,
     addSkill,
     removeSkill,
@@ -403,8 +418,10 @@ export default function Composer({
     clearQuotes,
     sending,
     error,
+    serverBlockReason,
     canSend,
     send,
+    interruptSend,
     retry,
     sendText,
     held,
@@ -414,13 +431,21 @@ export default function Composer({
       onSent,
       onSendFailed,
       onQueued,
+      onInterruptSent: () => onInterruptSent?.(),
       deliveredAt,
     });
 
   useEffect(() => {
     setQueueError(null);
     setEnqueueing(false);
+    setInterruptConfirmOpen(false);
   }, [sessionId]);
+
+  useEffect(() => {
+    if (!composerBusy && interruptConfirmOpen) {
+      setInterruptConfirmOpen(false);
+    }
+  }, [composerBusy, interruptConfirmOpen]);
 
   const hasDraft = Boolean(
     text.trim() ||
@@ -431,6 +456,8 @@ export default function Composer({
       pickedEmployees.length > 0
   );
   const canEnqueue = Boolean(!blocked && sessionId && onEnqueue && !enqueueing && hasDraft);
+  const primaryCanSubmit = composerBusy && onEnqueue ? canEnqueue : canSend;
+  const primarySubmitting = composerBusy && onEnqueue ? enqueueing : sending;
 
   const handleEnqueue = useCallback(async () => {
     if (!sessionId || !onEnqueue || enqueueing || !hasDraft) return;
@@ -473,6 +500,7 @@ export default function Composer({
       for (const q of draftQuotes) addQuote(q.text, q.sourceMarkId);
       for (const sk of draftSkills) addSkill(sk);
       for (const emp of draftEmployees) addEmployee(emp);
+      restoreAttachments(draftImages, draftDocs);
     } finally {
       setEnqueueing(false);
     }
@@ -494,9 +522,41 @@ export default function Composer({
     removeEmployee,
     removeImage,
     removeDocument,
+    restoreAttachments,
     addSkill,
     addEmployee,
   ]);
+
+  const handlePrimarySubmit = useCallback(async () => {
+    if (composerBusy && onEnqueue) {
+      await handleEnqueue();
+      return;
+    }
+    await send(composerBusy ? { wait: false } : { wait: true });
+  }, [composerBusy, onEnqueue, handleEnqueue, send]);
+
+  const handleExecuteInterrupt = useCallback(async () => {
+    if (!composerBusy || !hasDraft || sending) return;
+    setInterruptConfirmOpen(false);
+    await interruptSend();
+  }, [composerBusy, hasDraft, sending, interruptSend]);
+
+  const effectiveBlockCode = serverBlockReason || queueBlockReason || null;
+  const effectiveBlockMessage = useMemo(() => {
+    if (!effectiveBlockCode || effectiveBlockCode === 'running') return null;
+    const knownKeys = [
+      'pending_decision_card',
+      'queue_suspended',
+      'inject_locked',
+      'session_missing',
+      'no_binding_to_resume',
+      'borrowed_terminal_protected',
+    ];
+    if (knownKeys.includes(effectiveBlockCode)) {
+      return t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
+    }
+    return effectiveBlockCode;
+  }, [effectiveBlockCode, t]);
   /**
    * 引用刚落进来时光标该停在哪。
    *
@@ -767,36 +827,46 @@ export default function Composer({
           </div>
         ) : null}
 
-        {/* 会话自有消息队列：不在 agent 执行时发进其原生运行队列，堆积在此，
-            当且仅当会话 stop 且 [end, end-5] 轮无交互卡时自动注入最早一条并从队列移除。
-            物理隔离纯异步回执块，确保 Next Task 排队栏仅呈现人类指令。 */}
+        {effectiveBlockMessage ? (
+          <div
+            data-testid="composer-server-block-reason"
+            className="flex items-center gap-2 rounded-[8px] bg-bg-subtle px-3 py-1.5 text-[12px] text-text-secondary"
+          >
+            <ShieldAlert size={13} className="shrink-0 text-accent-warning" />
+            <span className="min-w-0 flex-1 break-words">{effectiveBlockMessage}</span>
+          </div>
+        ) : null}
+
+        {/* 会话自有消息队列：只要存在人类排队任务即始终展示（包括空闲态切回时），
+            物理隔离纯异步回执块，避免切换会话后排队任务隐身不可见。 */}
         {humanQueueItems.length > 0 ? (
           <div
             data-testid="session-message-queue"
             data-blocked-by-card={queueBlockedByCard ? 'yes' : 'no'}
+            data-queue-suspended={queueSuspended ? 'yes' : 'no'}
             data-system-callback-count="0"
-            className="flex min-w-0 flex-col gap-1.5 rounded-[10px] border border-border-color bg-bg-subtle px-3 py-2"
+            className="nt-queue-bar"
           >
-            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+            <div className="nt-queue-head">
               <div className="flex min-w-0 items-center gap-1.5">
-                <ListOrdered size={13} className="shrink-0 text-text-secondary" />
-                <span className="shrink-0 text-[12px] font-medium text-text-primary">
-                  {t('workbench.queue.title')}
+                <span className="nt-queue-title">
+                  <ListOrdered size={13} className="shrink-0 text-text-secondary" />
+                  <span>{t('workbench.queue.title')}</span>
                 </span>
                 <span
                   data-testid="session-queue-count"
-                  className="shrink-0 rounded-full bg-bg-secondary px-2 py-[1px] text-[11px] font-medium text-text-secondary"
+                  className="shrink-0 text-[12px] font-medium text-text-secondary"
                 >
-                  {t('workbench.queue.count', { n: humanQueueItems.length })}
+                  {t('workbench.queue.countShort', { n: humanQueueItems.length })}
                 </span>
               </div>
               <span
                 data-testid="session-queue-status"
                 className={`flex min-w-0 items-center gap-1 text-[11px] ${
-                  queueBlockedByCard ? 'text-accent-warning' : 'text-text-muted'
+                  queueBlockedByCard || queueSuspended ? 'text-accent-warning' : 'text-text-muted'
                 }`}
               >
-                {queueBlockedByCard ? (
+                {queueBlockedByCard || queueSuspended ? (
                   <ShieldAlert size={12} className="shrink-0 text-accent-warning" />
                 ) : (
                   <Clock size={12} className="shrink-0 text-text-muted" />
@@ -804,33 +874,23 @@ export default function Composer({
                 <span className="truncate">
                   {queueBlockedByCard
                     ? t('workbench.queue.blockedByCard')
-                    : running
-                      ? t('workbench.queue.waitingForStop')
-                      : t('workbench.queue.readyToInject')}
+                    : queueSuspended
+                      ? t('workbench.queue.suspendedHint')
+                      : t('workbench.queue.waitingForTurn')}
                 </span>
               </span>
             </div>
 
-            <div className="flex flex-col gap-1">
+            <div className="nt-queue-items">
               {humanQueueItems.map((item, idx) => (
                 <div
                   key={item.id}
                   data-testid="session-queue-item"
                   data-task-kind="human"
                   data-earliest={idx === 0 ? 'yes' : 'no'}
-                  className="flex min-w-0 items-center gap-2 rounded-[7px] border border-border-color bg-bg-primary px-2.5 py-1.5"
+                  className="nt-queue-item"
                 >
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-text-muted">
-                    #{idx + 1}
-                  </span>
-                  {idx === 0 ? (
-                    <span
-                      data-testid="session-queue-earliest-badge"
-                      className="shrink-0 rounded-[4px] bg-bg-subtle px-1.5 py-[1px] text-[10px] font-medium text-text-secondary"
-                    >
-                      {t('workbench.queue.nextBadge')}
-                    </span>
-                  ) : null}
+                  <span className="nt-queue-idx">#{idx + 1}</span>
                   {item.skills?.map((name) => (
                     <span
                       key={name}
@@ -839,7 +899,7 @@ export default function Composer({
                       /{name}
                     </span>
                   ))}
-                  <span className="min-w-0 flex-1 truncate text-[12px] text-text-primary">
+                  <span className="nt-queue-text">
                     {(item.text ? stripTextQuoteBlocks(item.text) : '') ||
                       (item.skills?.length ? '' : t('workbench.composer.attachmentsOnly'))}
                   </span>
@@ -881,9 +941,10 @@ export default function Composer({
                       title={t('workbench.queue.remove')}
                       aria-label={t('workbench.queue.remove')}
                       onClick={() => void onRemoveQueueItem(item.id)}
-                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-accent-error"
+                      className="nt-queue-rm"
                     >
                       <Trash2 size={11} />
+                      <span>{t('workbench.queue.remove')}</span>
                     </button>
                   ) : null}
                 </div>
@@ -962,7 +1023,13 @@ export default function Composer({
                     <TextQuoteBlocksView parsed={parsedOutbound} hideProse />
                   ) : null}
                   <p className="text-[11px] text-text-muted">
-                    {t(queued ? 'workbench.composer.queuedHint' : 'workbench.composer.onItsWayHint')}
+                    {t(
+                      queued
+                        ? trail?.midTurn
+                          ? 'workbench.composer.queuedHint'
+                          : 'workbench.composer.onItsWayQueuedHint'
+                        : 'workbench.composer.onItsWayHint'
+                    )}
                   </p>
                   {trail ? (
                     <SendProgress trail={trail} headline={queued ? 'queued' : 'on_its_way'} />
@@ -1045,17 +1112,93 @@ export default function Composer({
           holdingByCard={Boolean(callbackHolding || queueBlockedByCard)}
         />
 
+        {interruptConfirmOpen && composerBusy && !blocked ? (
+          <div
+            role="alertdialog"
+            data-testid="composer-interrupt-confirm"
+            className="composer-interrupt-bar"
+          >
+            <AlertTriangle size={16} className="cib-icon" />
+            <div className="cib-body">
+              <div className="cib-title">
+                {humanQueueItems.length > 0
+                  ? t('workbench.composer.interruptConfirm.titleWithQueue', {
+                      n: humanQueueItems.length,
+                    })
+                  : t('workbench.composer.interruptConfirm.titleEmpty')}
+              </div>
+              <div className="cib-sub">
+                {humanQueueItems.length > 0
+                  ? t('workbench.composer.interruptConfirm.subWithQueue', {
+                      n: humanQueueItems.length,
+                    })
+                  : t('workbench.composer.interruptConfirm.subEmpty')}
+              </div>
+            </div>
+            <div className="cib-actions">
+              <button
+                type="button"
+                data-testid="composer-interrupt-exec"
+                disabled={!hasDraft || sending}
+                onClick={() => void handleExecuteInterrupt()}
+                className="btn danger-exec"
+              >
+                {t('workbench.composer.interruptConfirm.confirmBtn')}
+              </button>
+              <button
+                type="button"
+                data-testid="composer-interrupt-cancel"
+                onClick={() => setInterruptConfirmOpen(false)}
+                className="cib-cancel"
+              >
+                {t('workbench.composer.interruptConfirm.cancelBtn')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <PromptComposerBox
           variant="compact"
           minLines={1}
           maxLines={9}
           hasExtraContent={attachCount > 0 || Boolean(packedBanner)}
           onExpandedChange={setIsExpanded}
+          submitOnEnter
+          showSubmitTextInPill
           topEdgeOverlay={
             <LineWalker
               walking={running || sending}
               insetClass={isExpanded ? 'inset-x-4' : 'inset-x-6'}
             />
+          }
+          statusChipSlot={
+            !blocked ? (
+              <div className="flex items-center">
+                <span
+                  data-testid="composer-state-chip"
+                  data-state={composerBusy ? 'busy' : 'idle'}
+                  className={`cbox-state-chip ${composerBusy ? 'is-busy' : 'is-idle'}`}
+                >
+                  <span aria-hidden className="csc-dot" />
+                  <span>
+                    {composerBusy
+                      ? t('workbench.composer.dualState.chipBusy')
+                      : t('workbench.composer.dualState.chipIdle')}
+                  </span>
+                </span>
+              </div>
+            ) : null
+          }
+          kbdHintSlot={
+            !blocked ? (
+              <span data-testid="composer-kbd-hint" className="cbox-kbd-hint">
+                <kbd>Enter</kbd>{' '}
+                {composerBusy
+                  ? t('workbench.composer.dualState.kbdBusySend')
+                  : t('workbench.composer.dualState.kbdIdleSend')}{' '}
+                · <kbd>Shift+Enter</kbd> {t('workbench.composer.dualState.kbdNewline')}
+              </span>
+            ) : null
           }
           text={text}
           onChangeText={setText}
@@ -1070,18 +1213,25 @@ export default function Composer({
           onRemoveQuote={removeQuote}
           onAddFiles={takeFiles}
           attachCount={attachCount}
-          canSubmit={canSend}
-          submitting={sending}
-          onSubmit={send}
+          canSubmit={primaryCanSubmit}
+          submitting={primarySubmitting}
+          onSubmit={handlePrimarySubmit}
+          onCancel={interruptConfirmOpen ? () => setInterruptConfirmOpen(false) : undefined}
           disabled={Boolean(blocked)}
           placeholder={
             blocked
               ? ''
-              : family
-                ? t('workbench.composer.placeholderCompactWithFamily', {
-                    family: familyLabel(family),
-                  })
-                : t('workbench.composer.placeholderCompact')
+              : composerBusy
+                ? family
+                  ? t('workbench.composer.placeholderBusyWithFamily', {
+                      family: familyLabel(family),
+                    })
+                  : t('workbench.composer.placeholderBusy')
+                : family
+                  ? t('workbench.composer.placeholderWithFamily', {
+                      family: familyLabel(family),
+                    })
+                  : t('workbench.composer.placeholder')
           }
           idPrefix="composer"
           menuPlacement="above"
@@ -1130,53 +1280,29 @@ export default function Composer({
                   <span>{t('workbench.stack.title')}</span>
                   <span className="csp-cnt">{stackCount}</span>
                 </button>
-              ) : null}
-              {onEnqueue && !blocked ? (
+              ) : showStackPill && quoteCount > 0 && !blocked && onOpenStackSummary ? (
                 <button
                   type="button"
-                  data-testid="composer-enqueue"
-                  aria-label={t('workbench.composer.enqueue')}
-                  disabled={!canEnqueue}
-                  onClick={() => void handleEnqueue()}
-                  title={t('workbench.composer.enqueueHint')}
-                  className={
-                    isExpanded
-                      ? 'flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-border-color px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40'
-                      : `relative flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-full transition-colors disabled:opacity-40 ${
-                          canEnqueue
-                            ? 'text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                            : 'text-text-dim'
-                        }`
-                  }
+                  data-testid="composer-quote-pill"
+                  className="composer-stack-pill is-quote"
+                  title={t('workbench.stack.summaryQuoteTitle', { count: quoteCount })}
+                  onClick={(e) => onOpenStackSummary(e.currentTarget)}
                 >
-                  <ListOrdered size={isExpanded ? 13 : 15} strokeWidth={1.5} />
-                  {isExpanded ? (
-                    enqueueing ? (
-                      t('workbench.composer.enqueueing')
-                    ) : (
-                      t('workbench.composer.enqueue')
-                    )
-                  ) : (
-                    <>
-                      <span className="sr-only">
-                        {enqueueing
-                          ? t('workbench.composer.enqueueing')
-                          : t('workbench.composer.enqueue')}
-                      </span>
-                      {queueItems.length > 0 ? (
-                        <span
-                          data-testid="composer-enqueue-badge"
-                          className={`pointer-events-none absolute -right-0.5 -top-0.5 flex h-3.5 min-w-[14px] items-center justify-center rounded-full border px-0.5 font-mono text-[9px] leading-none tabular-nums ${
-                            queueBlockedByCard
-                              ? 'border-accent-warning-border bg-bg-tertiary text-accent-warning'
-                              : 'border-border-color bg-bg-tertiary text-text-primary'
-                          }`}
-                        >
-                          {queueItems.length}
-                        </span>
-                      ) : null}
-                    </>
-                  )}
+                  <Quote size={11} strokeWidth={2.3} className="csp-ic" aria-hidden="true" />
+                  <span>{t('workbench.stack.statusQuoted')}</span>
+                  <span className="csp-cnt">{quoteCount}</span>
+                </button>
+              ) : null}
+              {composerBusy && !sending && !blocked ? (
+                <button
+                  type="button"
+                  data-testid="composer-interrupt-btn"
+                  aria-expanded={interruptConfirmOpen}
+                  onClick={() => setInterruptConfirmOpen((prev) => !prev)}
+                  className={`btn danger-interrupt ${interruptConfirmOpen ? 'is-armed' : ''}`}
+                >
+                  <Square size={11} strokeWidth={2} />
+                  <span>{t('workbench.composer.interruptAndSend')}</span>
                 </button>
               ) : null}
               {onBringBack && !blocked ? (
@@ -1202,9 +1328,17 @@ export default function Composer({
               ) : null}
             </>
           }
-          submitLabel={t('workbench.composer.send')}
+          submitLabel={
+            composerBusy
+              ? t('workbench.composer.queueNextTask')
+              : t('workbench.composer.send')
+          }
           submittingLabel={t('workbench.composer.sending')}
-          submitAriaLabel={t('workbench.composer.send')}
+          submitAriaLabel={
+            composerBusy
+              ? t('workbench.composer.queueNextTask')
+              : t('workbench.composer.send')
+          }
           submitTestId="composer-send"
         />
       </div>

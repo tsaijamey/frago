@@ -12,7 +12,10 @@ vi.mock('@/stores/appStore', () => ({
 const getMainConfig = vi.fn();
 const getProfiles = vi.fn();
 const getConnections = vi.fn();
+const getAgentDefaults = vi.fn();
+const setAgentDefault = vi.fn();
 const bindHarness = vi.fn();
+const getHarnessModels = vi.fn();
 const bindRole = vi.fn();
 const deleteProfile = vi.fn();
 const getHookReviewStatus = vi.fn();
@@ -26,8 +29,19 @@ vi.mock('@/api', () => ({
   getMainConfig: () => getMainConfig(),
   getProfiles: () => getProfiles(),
   getConnections: () => getConnections(),
-  bindHarness: (agentType: string, role: 'main' | 'worker', profileId: string) =>
-    bindHarness(agentType, role, profileId),
+  getAgentDefaults: () => getAgentDefaults(),
+  setAgentDefault: (role: 'main' | 'worker', kernel: string) => setAgentDefault(role, kernel),
+  bindHarness: (
+    agentType: string,
+    role: 'main' | 'worker',
+    profileId: string,
+    options?: unknown,
+  ) =>
+    options !== undefined
+      ? bindHarness(agentType, role, profileId, options)
+      : bindHarness(agentType, role, profileId),
+  getHarnessModels: (agentType: string, refresh?: boolean) =>
+    getHarnessModels(agentType, refresh),
   bindRole: (role: string, profileId: string) => bindRole(role, profileId),
   deleteProfile: (id: string) => deleteProfile(id),
   getHookReviewStatus: () => getHookReviewStatus(),
@@ -140,6 +154,39 @@ const SAMPLE_HARNESSES = [
   },
 ];
 
+/**
+ * 两个默认内核槽位的实况。**所有内核一律标成可用**：这条判据在本机读的是真实安装，
+ * 不钉住的话用例的答案会随跑用例这台机器上装了什么而变。
+ */
+const DEFAULT_AGENT_DEFAULTS = {
+  main: {
+    role: 'main',
+    agent_kernel: 'coreagent',
+    follows_main: false,
+    effective_kernel: 'coreagent',
+    availability: 'ready',
+    blocked: false,
+    block_reason: null,
+  },
+  worker: {
+    role: 'worker',
+    agent_kernel: null,
+    follows_main: true,
+    effective_kernel: 'coreagent',
+    availability: 'ready',
+    blocked: false,
+    block_reason: null,
+  },
+  availability: {
+    claude: 'ready',
+    codex: 'ready',
+    opencode: 'ready',
+    agy: 'ready',
+    coreagent: 'ready',
+  },
+  follow_main_value: 'follow_main',
+};
+
 describe('GeneralSettings · 顶部三段切换与多 Harness 独立绑定', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -168,6 +215,26 @@ describe('GeneralSettings · 顶部三段切换与多 Harness 独立绑定', () 
       vendor_cores: [],
       harnesses: SAMPLE_HARNESSES,
     });
+    getAgentDefaults.mockResolvedValue(DEFAULT_AGENT_DEFAULTS);
+    getHarnessModels.mockResolvedValue({
+      agent_type: 'agy',
+      models: [
+        { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+        { id: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)' },
+      ],
+      source: 'live',
+    });
+    setAgentDefault.mockImplementation((role: 'main' | 'worker', kernel: string) =>
+      Promise.resolve({
+        ...DEFAULT_AGENT_DEFAULTS,
+        [role]: {
+          ...DEFAULT_AGENT_DEFAULTS[role],
+          agent_kernel: kernel === 'follow_main' ? null : kernel,
+          follows_main: kernel === 'follow_main',
+          effective_kernel: kernel === 'follow_main' ? 'coreagent' : kernel,
+        },
+      })
+    );
     getHookReviewStatus.mockResolvedValue({
       enabled: true,
       env_off: false,
@@ -187,6 +254,125 @@ describe('GeneralSettings · 顶部三段切换与多 Harness 独立绑定', () 
     bindHarness.mockResolvedValue({ status: 'ok' });
     bindRole.mockResolvedValue({ status: 'ok' });
     openConfigInVSCode.mockResolvedValue({ status: 'ok' });
+  });
+
+  it('默认内核卡片：两个槽位并列，用不了的项常态置灰并写明是哪一种', async () => {
+    // 当前默认设成一家可用的（claude），这样「用不了的两家」都是「一直就不能选」，
+    // 而不是「回显的失效默认」——两者的文案不同，这里要验的是常态置灰那一种。
+    getAgentDefaults.mockResolvedValue({
+      ...DEFAULT_AGENT_DEFAULTS,
+      main: {
+        ...DEFAULT_AGENT_DEFAULTS.main,
+        agent_kernel: 'claude',
+        effective_kernel: 'claude',
+      },
+      availability: {
+        claude: 'ready',
+        codex: 'ready',
+        opencode: 'ready',
+        agy: 'not_installed',
+        coreagent: 'no_connection',
+      },
+    });
+    render(<GeneralSettings />);
+
+    await screen.findByTestId('zone-agent-defaults');
+    const mainSelect = screen.getByTestId('agent-default-select-main') as HTMLSelectElement;
+
+    const opt = (value: string) =>
+      Array.from(mainSelect.querySelectorAll('option')).find((o) => o.value === value);
+
+    // 用不了的两家置灰，且各标各的原因——把「没配连接」说成「没装」会把人指错方向。
+    expect(opt('agy')?.disabled).toBe(true);
+    expect(opt('agy')?.textContent).toContain('未安装');
+    expect(opt('coreagent')?.disabled).toBe(true);
+    expect(opt('coreagent')?.textContent).toContain('未配置连接');
+    // 能用的那几家不置灰。
+    expect(opt('claude')?.disabled).toBe(false);
+
+    // worker 槽位首项是「跟随默认主 Agent」。
+    const workerSelect = screen.getByTestId('agent-default-select-worker') as HTMLSelectElement;
+    expect(workerSelect.options[0].value).toBe('follow_main');
+  });
+
+  it('默认内核卡片：配好的那家失效时回显它并亮琥珀警示条与修复入口', async () => {
+    getAgentDefaults.mockResolvedValue({
+      ...DEFAULT_AGENT_DEFAULTS,
+      main: {
+        ...DEFAULT_AGENT_DEFAULTS.main,
+        agent_kernel: 'agy',
+        effective_kernel: 'agy',
+        availability: 'not_installed',
+        blocked: true,
+        block_reason: 'agent.defaultNotInstalled',
+      },
+      availability: { ...DEFAULT_AGENT_DEFAULTS.availability, agy: 'not_installed' },
+    });
+    render(<GeneralSettings />);
+
+    await screen.findByTestId('zone-agent-defaults');
+    const mainSelect = screen.getByTestId('agent-default-select-main') as HTMLSelectElement;
+
+    // 回显失效值，且它**能选中**——不然浏览器根本摆不出这个值。
+    expect(mainSelect.value).toBe('agy');
+    const staleOption = Array.from(mainSelect.querySelectorAll('option')).find(
+      (o) => o.value === 'agy',
+    );
+    expect(staleOption?.disabled).toBe(false);
+    expect(staleOption?.textContent).toContain('已失效');
+
+    // 琥珀警示条 + 修复入口。
+    const banner = screen.getByTestId('agent-default-stale-main');
+    expect(banner.textContent).toContain('上次设为默认的');
+    expect(screen.getByTestId('agent-default-fix-main').textContent).toBe('检查安装环境');
+  });
+
+  it('默认内核卡片：缺连接的那一家给的是「前往 AI 服务商」而不是「检查安装环境」', async () => {
+    getAgentDefaults.mockResolvedValue({
+      ...DEFAULT_AGENT_DEFAULTS,
+      main: {
+        ...DEFAULT_AGENT_DEFAULTS.main,
+        agent_kernel: 'coreagent',
+        effective_kernel: 'coreagent',
+        availability: 'no_connection',
+        blocked: true,
+        block_reason: 'agent.defaultNoConnection',
+      },
+      availability: { ...DEFAULT_AGENT_DEFAULTS.availability, coreagent: 'no_connection' },
+    });
+    render(<GeneralSettings />);
+
+    await screen.findByTestId('agent-default-stale-main');
+
+    expect(screen.getByTestId('agent-default-fix-main').textContent).toBe('前往 AI 服务商');
+  });
+
+  it('默认内核卡片：改选可用项后失效项退回置灰、警示条消失', async () => {
+    getAgentDefaults.mockResolvedValue({
+      ...DEFAULT_AGENT_DEFAULTS,
+      main: {
+        ...DEFAULT_AGENT_DEFAULTS.main,
+        agent_kernel: 'agy',
+        effective_kernel: 'agy',
+        availability: 'not_installed',
+        blocked: true,
+        block_reason: 'agent.defaultNotInstalled',
+      },
+      availability: { ...DEFAULT_AGENT_DEFAULTS.availability, agy: 'not_installed' },
+    });
+    render(<GeneralSettings />);
+
+    await screen.findByTestId('agent-default-stale-main');
+    const mainSelect = screen.getByTestId('agent-default-select-main') as HTMLSelectElement;
+
+    fireEvent.change(mainSelect, { target: { value: 'claude' } });
+
+    await waitFor(() => expect(setAgentDefault).toHaveBeenCalledWith('main', 'claude'));
+    // 桩按调用参数算出的新实况：claude 可用，警示条随之消失。
+    await waitFor(() =>
+      expect(screen.queryByTestId('agent-default-stale-main')).toBeNull(),
+    );
+    expect(mainSelect.value).toBe('claude');
   });
 
   it('默认展示 5 行 Harness 工具矩阵（含 CoreAgent）与 4 工具 Danger Zone，并可独立切换绑定', async () => {
@@ -553,5 +739,94 @@ describe('GeneralSettings · 顶部三段切换与多 Harness 独立绑定', () 
     const warn = await screen.findByTestId('delete-profile-affected-warn');
     expect(warn.textContent).toContain('Codex CLI Worker');
     expect(warn.textContent).toContain('Light AI');
+  });
+
+  it('原生登录态下展示紧凑模型选择器，支持选择、自定义、刷新与跟随日常继承透出', async () => {
+    getConnections.mockResolvedValue({
+      connections: SAMPLE_PROFILES,
+      bindings: [
+        { role: 'lightagent', profile_id: 'deepseek', connection: SAMPLE_PROFILES[0], targets: [] },
+        { role: 'observer', profile_id: null, connection: null, targets: [] },
+        { role: 'asr', profile_id: null, connection: null, targets: [] },
+      ],
+      vendor_cores: [],
+      harnesses: [
+        {
+          agent_type: 'coreagent',
+          display_name: 'CoreAgent',
+          protocol: 'anthropic',
+          protocol_label: '内置内核 · Anthropic',
+          config_path: '~/.frago/profiles.json',
+          installed: true,
+          main_profile_id: 'official',
+          worker_profile_id: 'follow',
+          supports_native_login: false,
+        },
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          protocol: 'gemini',
+          protocol_label: 'Gemini / 厂商 CLI',
+          config_path: '~/.gemini/antigravity-cli/settings.json',
+          installed: true,
+          main_profile_id: 'official',
+          worker_profile_id: 'follow',
+          supports_native_login: true,
+          main_native_model: 'gemini-4-neon-medium',
+          worker_native_model: null,
+          detected_native_model: 'Gemini 4 Neon (Medium)',
+        },
+        {
+          agent_type: 'claude',
+          display_name: 'Claude Code',
+          protocol: 'anthropic',
+          protocol_label: 'Anthropic',
+          config_path: '~/.claude/settings.json',
+          installed: true,
+          main_profile_id: 'official',
+          worker_profile_id: 'official',
+          supports_native_login: true,
+          main_native_model: null,
+          worker_native_model: 'haiku',
+          detected_native_model: 'sonnet',
+        },
+      ],
+    });
+
+    render(<GeneralSettings />);
+    await screen.findByTestId('zone-harnesses');
+
+    // coreagent 不支持原生登录，不渲染原生模型选择器
+    expect(screen.queryByTestId('native-model-picker-coreagent-main')).toBeNull();
+    expect(screen.queryByTestId('native-model-picker-coreagent-worker')).toBeNull();
+
+    // agy 日常列出现原生模型选择器；Worker 为 follow 时不渲染输入框但透出继承结果
+    const agyMainSelect = (await screen.findByTestId(
+      'native-model-select-agy-main',
+    )) as HTMLSelectElement;
+    expect(agyMainSelect.value).toBe('gemini-4-neon-medium');
+    expect(screen.queryByTestId('native-model-picker-agy-worker')).toBeNull();
+    const agyRow = screen.getByTestId('harness-row-agy');
+    expect(agyRow.textContent).toContain('跟随日常 · 原生登录 (gemini-4-neon-medium)');
+
+    // claude 日常与 Worker 均为 official，两列均出现原生模型选择器
+    expect(screen.getByTestId('native-model-picker-claude-main')).toBeTruthy();
+    const claudeWorkerSelect = screen.getByTestId(
+      'native-model-select-claude-worker',
+    ) as HTMLSelectElement;
+    expect(claudeWorkerSelect.value).toBe('haiku');
+
+    // 切换 agy 日常模型触发 PUT 带 updateNativeModel: true
+    fireEvent.change(agyMainSelect, { target: { value: 'gemini-4-hydrogen-medium' } });
+    await waitFor(() =>
+      expect(bindHarness).toHaveBeenCalledWith('agy', 'main', 'official', {
+        nativeModel: 'gemini-4-hydrogen-medium',
+        updateNativeModel: true,
+      }),
+    );
+
+    // 点击刷新按钮触发 force_refresh=true
+    fireEvent.click(screen.getByTestId('native-model-refresh-agy-main'));
+    await waitFor(() => expect(getHarnessModels).toHaveBeenCalledWith('agy', true));
   });
 });

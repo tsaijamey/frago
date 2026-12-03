@@ -136,13 +136,14 @@ describe('复制续接命令', () => {
     expect(screen.queryByTestId('copy-resume')).toBeNull();
   });
 
-  it('五家会话在卡片右下角各自显示对应的程序图标，CoreAgent 采用 frago 图标', () => {
-    const cases: Array<{ family: WorkbenchSession['family']; src: string; alt: string }> = [
-      { family: 'claude-code', src: '/icons/claude-code.svg', alt: 'Claude Code' },
-      { family: 'codex', src: '/icons/codex.svg', alt: 'Codex' },
-      { family: 'opencode', src: '/icons/opencode.svg', alt: 'OpenCode' },
-      { family: 'agy', src: '/icons/antigravity.png', alt: 'Antigravity' },
-      { family: 'coreagent', src: '/icons/coreagent.png', alt: 'CoreAgent' },
+  it('五家会话的极简卡片不再渲染 session-family-icon（#2 简化，FAMILY_ICON 词表保留用于其他位）', async () => {
+    const { FAMILY_ICON } = await import('../SessionItem');
+    const cases: Array<{ family: WorkbenchSession['family']; src: string; label: string }> = [
+      { family: 'claude-code', src: '/icons/claude-code.svg', label: 'Claude Code' },
+      { family: 'codex', src: '/icons/codex.svg', label: 'Codex' },
+      { family: 'opencode', src: '/icons/opencode.svg', label: 'OpenCode' },
+      { family: 'agy', src: '/icons/antigravity.png', label: 'Antigravity' },
+      { family: 'coreagent', src: '/icons/coreagent.png', label: 'CoreAgent' },
     ];
     const { rerender } = render(
       <SessionItem
@@ -154,6 +155,7 @@ describe('复制续接命令', () => {
       />
     );
     for (const c of cases) {
+      expect(FAMILY_ICON[c.family]).toEqual({ src: c.src, label: c.label });
       rerender(
         <SessionItem
           session={session({ session_id: `s-${c.family}`, family: c.family })}
@@ -163,10 +165,7 @@ describe('复制续接命令', () => {
           onCopy={NOOP}
         />
       );
-      const img = screen.getByTestId('session-family-icon') as HTMLImageElement;
-      expect(img.getAttribute('src')).toBe(c.src);
-      expect(img.getAttribute('alt')).toBe(c.alt);
-      expect(img.getAttribute('data-family')).toBe(c.family);
+      expect(screen.queryByTestId('session-family-icon')).toBeNull();
     }
   });
 });

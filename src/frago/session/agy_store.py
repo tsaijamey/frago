@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -425,6 +426,7 @@ class AgyTurn:
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
+_BG_TASK_TIMER_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Timer:", re.IGNORECASE)
 _BG_TASK_DONE_RE = re.compile(
     r'Task id "([^"]+)" (?:finished with result:|was canceled with result:|failed with)'
 )
@@ -484,6 +486,11 @@ def _is_recurring_bg_task_start(content: str) -> bool:
     同时不影响一次性 ``Timer``（``Task Description: Timer: ...``）与普通后台 shell 命令。
     """
     return bool(_BG_TASK_CRON_DESC_RE.search(content))
+
+
+def _is_timer_bg_task_start(content: str) -> bool:
+    """判断 ``status == RUNNING`` 的后台任务启动记录是否属于一次性轮询 ``Timer:``。"""
+    return bool(_BG_TASK_TIMER_DESC_RE.search(content))
 
 
 def _split_system_message_segments(content: str) -> list[str]:
@@ -557,20 +564,39 @@ def _classify_bg_system_segment(segment: str) -> _BgSystemEvent:
     return _BgSystemEvent(_BgSystemEventKind.OTHER)
 
 
-def _update_pending_bg_tasks(record: dict[str, Any], pending: set[str]) -> bool:
-    """按单条记录推进本轮后台任务集合，并返回是否收到非终态运行中心跳提醒。
+def _update_pending_bg_tasks(
+    record: dict[str, Any],
+    pending: set[str],
+    *,
+    pending_timers: set[str] | None = None,
+    cron_task_ids: set[str] | None = None,
+) -> bool:
+    """按单条记录推进本轮后台任务与一次性 Timer 集合，并返回是否收到非终态运行中心跳提醒。
 
-    入集仅限阻塞当前轮次的一次性后台命令/Timer（剥离周期型 Cron）；
+    入集分流：
+    - 周期型 ``Cron:``：仅登记到 ``cron_task_ids``（不阻塞轮次）；
+    - 一次性轮询 ``Timer:``：登记到 ``pending_timers``（若传入；否则退回 ``pending``）；
+      当任一真实后台任务收到 ``TERMINAL_RESULT`` 或非 Cron 触发器唤醒模型时，
+      此前排队的孤儿轮询 Timer 随唤醒一并作废清空（若模型还需继续等，会在下一拍重建新 Timer）；
+    - 普通一次性后台命令 / 子代理：登记到 ``pending``，仅在其自身 ``TERMINAL_RESULT`` /
+      显式完结或 ``STOPPED_ALL`` 时销账，严禁因其他任务完结或心跳提醒而被误清。
+
     消费 ``SYSTEM_MESSAGE`` 时按 ``[Message]`` 分段做显式事件语义分流：
-    - ``RUNNING_HEARTBEAT``：严禁销账，保持任务留在 ``pending`` 中，并返回 ``True``
-      以指示上层清空此前缓存的过渡播报文本；
-    - ``TERMINAL_RESULT`` / ``TIMER_OR_TRIGGER``：按语义执行 ``pending.discard``；
-    - ``STOPPED_ALL``：清空全部挂起后台任务。
+    - ``RUNNING_HEARTBEAT``：严禁销账，保持任务留在 ``pending`` / ``pending_timers`` 中，
+      并返回 ``True`` 以指示上层清空此前缓存的过渡播报文本；
+    - ``TERMINAL_RESULT``：按语义执行 ``pending.discard``，同时清空失效的 ``pending_timers``；
+    - ``TIMER_OR_TRIGGER``：按语义执行 ``discard``；若并非纯周期 ``Cron:`` 触发，一并清空
+      早先遗留的 ``pending_timers``；
+    - ``STOPPED_ALL``：清空全部挂起后台任务与 ``pending_timers``。
     """
     record_type = record.get("type")
     if record_type == RECORD_CONVERSATION_HISTORY:
-        # 跨进程续接会话回放边界：此前进程遗留的后台任务全部失效归零
+        # 跨进程续接会话回放边界：此前进程遗留的后台任务与 Timer 全部失效归零
         pending.clear()
+        if pending_timers is not None:
+            pending_timers.clear()
+        if cron_task_ids is not None:
+            cron_task_ids.clear()
         return False
 
     content = record.get("content")
@@ -579,8 +605,14 @@ def _update_pending_bg_tasks(record: dict[str, Any], pending: set[str]) -> bool:
     if record.get("status") == "RUNNING":
         match = _BG_TASK_START_RE.search(content)
         if match:
-            if not _is_recurring_bg_task_start(content):
-                pending.add(match.group(1))
+            tid = match.group(1)
+            if _is_recurring_bg_task_start(content):
+                if cron_task_ids is not None:
+                    cron_task_ids.add(tid)
+            elif pending_timers is not None and _is_timer_bg_task_start(content):
+                pending_timers.add(tid)
+            else:
+                pending.add(tid)
             return False
     if record_type == RECORD_PLANNER:
         # 模型自身发言（含过渡播报末尾可能粘连的 fused 文本）不执行任务销账，
@@ -592,22 +624,47 @@ def _update_pending_bg_tasks(record: dict[str, Any], pending: set[str]) -> bool:
             event = _classify_bg_system_segment(segment)
             if event.kind == _BgSystemEventKind.STOPPED_ALL:
                 pending.clear()
+                if pending_timers is not None:
+                    pending_timers.clear()
             elif event.kind == _BgSystemEventKind.RUNNING_HEARTBEAT:
                 saw_heartbeat = True
-            elif event.kind in (
-                _BgSystemEventKind.TERMINAL_RESULT,
-                _BgSystemEventKind.TIMER_OR_TRIGGER,
-            ):
+            elif event.kind == _BgSystemEventKind.TERMINAL_RESULT:
                 for task_id in event.task_ids:
                     pending.discard(task_id)
+                    if pending_timers is not None:
+                        pending_timers.discard(task_id)
+                if pending_timers is not None and pending_timers:
+                    # 被盯梢的后台任务已终结并唤醒模型；此前为轮询而设的 Timer 已成孤儿，随唤醒一并作废。
+                    pending_timers.clear()
+            elif event.kind == _BgSystemEventKind.TIMER_OR_TRIGGER:
+                for task_id in event.task_ids:
+                    pending.discard(task_id)
+                    if pending_timers is not None:
+                        pending_timers.discard(task_id)
+                if pending_timers is not None and pending_timers:
+                    is_pure_cron_trigger = bool(
+                        cron_task_ids
+                        and event.task_ids
+                        and all(tid in cron_task_ids for tid in event.task_ids)
+                    )
+                    if not is_pure_cron_trigger:
+                        pending_timers.clear()
         return saw_heartbeat
     if _BG_TASK_STOPPED_ALL in content:
         pending.clear()
+        if pending_timers is not None:
+            pending_timers.clear()
         return False
     for match in _BG_TASK_DONE_RE.finditer(content):
-        pending.discard(match.group(1))
+        tid = match.group(1)
+        pending.discard(tid)
+        if pending_timers is not None:
+            pending_timers.discard(tid)
     for match in _BG_TASK_CANCEL_RE.finditer(content):
-        pending.discard(match.group(1))
+        tid = match.group(1)
+        pending.discard(tid)
+        if pending_timers is not None:
+            pending_timers.discard(tid)
     return False
 
 
@@ -662,11 +719,23 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     final_text: str | None = None
     terminal_error: str | None = None
     pending_bg_tasks: set[str] = set()
+    pending_timers: set[str] = set()
+    cron_task_ids: set[str] = set()
     for record in records[last_user_pos + 1 :]:
         before_pending = set(pending_bg_tasks)
-        saw_running_heartbeat = _update_pending_bg_tasks(record, pending_bg_tasks)
-        if saw_running_heartbeat or (before_pending - pending_bg_tasks):
-            # 收到运行中心跳提醒或有后台任务刚完结/取消/到期/中止：
+        before_timers = set(pending_timers)
+        saw_running_heartbeat = _update_pending_bg_tasks(
+            record,
+            pending_bg_tasks,
+            pending_timers=pending_timers,
+            cron_task_ids=cron_task_ids,
+        )
+        if (
+            saw_running_heartbeat
+            or (before_pending - pending_bg_tasks)
+            or (before_timers - pending_timers)
+        ):
+            # 收到运行中心跳提醒或有后台任务/Timer 刚完结/取消/到期/作废/中止：
             # 此前为了等待而留下的过渡播报作废，等待后续真正的收尾回复。
             final_text = None
             terminal_error = None
@@ -700,13 +769,14 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         elif record_type not in (RECORD_CONVERSATION_HISTORY, RECORD_SYSTEM_MESSAGE):
             terminal_error = None
     marker = str(last_user_step) if last_user_step is not None else None
-    if final_text is None or pending_bg_tasks:
+    has_pending = bool(pending_bg_tasks or pending_timers)
+    if final_text is None or has_pending:
         return AgyTurn(
             turn_id=marker,
             done=False,
             text="",
-            error=None if pending_bg_tasks else terminal_error,
-            pending_bg_tasks=bool(pending_bg_tasks),
+            error=None if has_pending else terminal_error,
+            pending_bg_tasks=has_pending,
         )
     return AgyTurn(turn_id=marker, done=True, text=final_text, error=None)
 
@@ -916,6 +986,72 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
     return out[:limit] if limit is not None else out
 
 
+def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConversation]:
+    """按给定 conversation_id 集合精准查询 agy 会话（只读，等价于 list_conversations 的子集）。"""
+    ids = [cid for cid in dict.fromkeys(conversation_ids) if isinstance(cid, str) and cid]
+    if not ids:
+        return []
+    ids_set = set(ids)
+    conn = _open_summaries()
+    rows: list[Any] = []
+    if conn is not None:
+        try:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    conn.execute(
+                        f"SELECT conversation_id, title, preview, workspace_uris, last_modified_time,"  # noqa: S608
+                        f" last_user_input_time, step_count"
+                        f" FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                )
+        except sqlite3.Error as exc:
+            logger.debug("agy summaries query by ids failed: %s", exc)
+            rows = []
+        finally:
+            conn.close()
+    out = [
+        AgyConversation(
+            conversation_id=str(row[0]),
+            title=str(row[1] or ""),
+            preview=str(row[2] or ""),
+            workspace=_workspace_of(row[3]) or (bound_directory(str(row[0])) or ""),
+            last_modified=_parse_modified(row[4]),
+            last_user_input=_parse_modified(row[5]),
+            step_count=int(row[6] or 0),
+        )
+        for row in rows
+        if row and row[0]
+    ]
+    seen_ids = {conv.conversation_id for conv in out}
+    for entry in _load_bindings().values():
+        cid = entry.get("agy_conversation_id")
+        if not isinstance(cid, str) or not cid or cid not in ids_set or cid in seen_ids:
+            continue
+        t_path = transcript_path(cid)
+        try:
+            st_mtime = t_path.stat().st_mtime
+        except OSError:
+            continue
+        directory = entry.get("directory")
+        out.append(
+            AgyConversation(
+                conversation_id=cid,
+                title="",
+                preview="",
+                workspace=directory.strip() if isinstance(directory, str) else "",
+                last_modified=st_mtime,
+                last_user_input=st_mtime,
+                step_count=0,
+            )
+        )
+        seen_ids.add(cid)
+    out.sort(key=lambda c: c.last_modified, reverse=True)
+    return out
+
+
 def _last_conversation_for(directory: str) -> str | None:
     """``cache/last_conversations.json`` 里这个目录对应的会话编号。
 
@@ -1086,6 +1222,7 @@ def claim_conversation(
     *,
     prompt_tail: str | None = None,
     handle: str | None = None,
+    exclude_ids: set[str] | frozenset[str] | None = None,
 ) -> str | None:
     """认领会话编号：取工作目录匹配、在 ``since_ms`` 之后动过、且还没被认过的那个。
 
@@ -1105,12 +1242,14 @@ def claim_conversation(
     """
     if handle:
         already = get_binding(handle)
-        if already:
+        if already and (not exclude_ids or already not in exclude_ids):
             return already
 
     candidates = {directory, normalize_directory(directory)}
     since_s = since_ms / 1000.0
-    taken = bound_session_ids()
+    taken = set(bound_session_ids())
+    if exclude_ids:
+        taken.update(s.strip() for s in exclude_ids if isinstance(s, str) and s.strip())
 
     def _matches(conv: AgyConversation) -> bool:
         return conv.workspace in candidates or normalize_directory(conv.workspace) in candidates
@@ -1269,8 +1408,48 @@ def bound_directory(conversation_id: str) -> str | None:
     return None
 
 
-def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> None:
-    """写入映射。一旦建立就不再重认（重认会让两场会话的记录互串）。"""
+def _is_caller_of_handle(frago_session_id: str, candidate_conversation_id: str) -> bool:
+    """判断 candidate_conversation_id 是否正是该启动把手的派发调用方自身。
+
+    认领型内核在并发或环境继承场景下，可能把调用方主会话的 ID 误当成新子会话去绑定。
+    命中此检查说明绑定目标就是发起者本人，必须拒绝落盘，避免污染调用方会话出身。
+    """
+    handle = (frago_session_id or "").strip()
+    cid = (candidate_conversation_id or "").strip()
+    if not handle or not cid or handle == cid:
+        return False
+    try:
+        from frago.session.session_origin import find_relation
+
+        rel = find_relation(handle)
+        if rel is not None and str(rel.get("parent") or "").strip() == cid:
+            return True
+    except Exception:
+        pass
+    try:
+        from frago.session.async_dispatch import list_dispatch_jobs
+
+        for job in list_dispatch_jobs(target_session_id=handle):
+            if str(job.caller_session_id or "").strip() == cid:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> bool:
+    """写入映射。一旦建立就不再重认（重认会让两场会话的记录互串）。
+
+    若目标 ``conversation_id`` 恰好是该 ``frago_session_id`` 的派发调用方自身，则拒绝写入并
+    返回 ``False``，从源头阻断「把调用方误认领为子会话」的污染链路。
+    """
+    if _is_caller_of_handle(frago_session_id, conversation_id):
+        logger.warning(
+            "Refusing agy put_binding: conversation_id=%s equals caller of handle=%s",
+            conversation_id,
+            frago_session_id,
+        )
+        return False
     bindings = _load_bindings()
     bindings[frago_session_id] = {
         "frago_session_id": frago_session_id,
@@ -1295,6 +1474,13 @@ def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> 
             conversation_id,
             exc_info=True,
         )
+    try:
+        from frago.server.routes import workbench as workbench_routes
+
+        workbench_routes._invalidate_session_rows_cache()
+    except Exception:
+        pass
+    return True
 
 
 def drop_binding(frago_session_id: str) -> None:

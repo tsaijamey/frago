@@ -216,6 +216,20 @@
           "context_watermark",
           "hook_injection"
         ],
+        "supports_native_login": {
+          "claude": true,
+          "codex": true,
+          "opencode": true,
+          "agy": true,
+          "coreagent": false
+        },
+        "native_model_injection": {
+          "claude": "cli_flag",
+          "codex": "cli_flag",
+          "opencode": "session_env",
+          "agy": "cli_flag",
+          "coreagent": "none"
+        },
         "current_code_locations": [
           "src/frago/session/models.py#AgentType",
           "src/frago/agent_driver/driver.py",
@@ -349,9 +363,11 @@
         "identity": "machine_fingerprint",
         "current_code_locations": [
           "src/frago/config/",
-          "src/frago/init/"
+          "src/frago/init/",
+          "src/frago/init/config_manager.py",
+          "src/frago/server/routes/settings.py"
         ],
-        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言等设备本地状态）。"
+        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言等设备本地状态）。角色默认内核（main_agent_kernel / worker_agent_kernel）不内嵌为本实体的嵌套字段，而是作为反刚性子本体 RoleKernelDefaultState 随本机而生灭；本实体只承载「哪台机器」这一刚性身份。"
       },
       {
         "class_id": "KnowledgeDomain",
@@ -391,13 +407,17 @@
         "pillar": "3. 记忆与召回 / 4. 配方 / 5. 边界",
         "rigidity": "+R",
         "identity": "member_post_id",
+        "allowed_role_types": [
+          "management",
+          "execution"
+        ],
         "current_code_locations": [
           "src/frago/employee/store.py",
           "src/frago/employee/avatar.py",
           "src/frago/employee/service.py",
           "src/frago/cli/employee_commands.py"
         ],
-        "description": "主动型固定员工的持久岗位编制与领地资源（#teams 工牌）：跨会话恒定保存员工画像、视觉外观配置（color 与 avatar：默认确定性 Micah / 内置 Micah 选定 / 受控本地栅格图引用，作为反刚性 ~R 属性随岗位单文件落盘、无旁路文件）、专属管理的 KnowledgeDomain 列表、专属管理的 RecipeModule 与 DataSlot 底账路径及允许调用的命令范围。"
+        "description": "主动型固定员工的持久岗位编制与领地资源（#teams 工牌）：跨会话恒定保存员工画像、职能类型（role_type，可选受控闭集：'management' 管理职能 | 'execution' 执行职能 | None 未配置待迁移，读取历史数据严禁静默赋默认值）、视觉外观配置（color 与 avatar：默认确定性 Micah / 内置 Micah 选定 / 受控本地栅格图引用，作为反刚性 ~R 属性随岗位单文件落盘、无旁路文件）、专属管理的 KnowledgeDomain 列表、专属管理的 RecipeModule 与 DataSlot 底账路径及允许调用的命令范围。"
       },
       {
         "class_id": "DecisionInboxItem",
@@ -420,12 +440,33 @@
         "rigidity": "~R",
         "bearer_type": "AgentKernel",
         "context_type": "EmployeePostResource",
+        "role_binding_modes": [
+          "follow_main",
+          "pinned"
+        ],
         "current_code_locations": [
           "src/frago/employee/store.py",
           "src/frago/employee/service.py",
           "src/frago/cli/employee_commands.py"
         ],
-        "description": "拟人（主动型固定员工角色）：由任意 AgentKernel（claude/codex/agy 等）通过 plays_role 关系在持久岗位编制（EmployeePostResource）上扮演的领域自治角色，履行五大职责——管理知识 Domain、管理相关 Recipe、接收会话、可被调用、more（自调 schedule / 操控 Desktop / 发起 ask 拍板）。"
+        "description": "拟人（主动型固定员工角色）：由任意 AgentKernel（claude/codex/agy 等）通过 plays_role 关系在持久岗位编制（EmployeePostResource）上扮演的领域自治角色，履行五大职责——管理知识 Domain、管理相关 Recipe、接收会话、可被调用、more（自调 schedule / 操控 Desktop / 发起 ask 拍板）。绑定方式由本角色自身的 kernel_mode 承载：'follow_main'（本岗位随本机 MachineKernelDefaultRole 的 main 槽位联动，历史文件缺该字段时一律按此解）或 'pinned'（本岗位长期固定用 agent_kernel 指名的那一家）。kernel_mode 是角色绑定自身的属性，NEVER 下沉为 EmployeePostResource 的嵌套字段。"
+      },
+      {
+        "class_id": "MachineKernelDefaultRole",
+        "pillar": "人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "AgentKernel",
+        "context_type": "MachineRuntimeConfig",
+        "subroles": [
+          "MainAgentDefaultRole",
+          "WorkerAgentDefaultRole"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_role_kernel_decision",
+          "src/frago/init/config_manager.py",
+          "src/frago/server/routes/settings.py"
+        ],
+        "description": "本机机器级「默认内核」角色（~R）：某一家 AgentKernel 通过 plays_role 在 MachineRuntimeConfig 上扮演的默认启动角色，随本机配置而生灭。两个子角色各自独立——MainAgentDefaultRole 回答「人类主控的新建会话默认启动哪一家」，WorkerAgentDefaultRole 回答「后台派活默认启动哪一家」。worker 槽位没单设时**不建这个角色节点**：那表达的就是「本机没有第二份偏好、直接跟随 main」，凭空建一个等于把「跟随」写成一份会各自漂移的副本。此角色 NEVER 反过来覆盖 kernel_mode='pinned' 的员工岗位专配。"
       },
       {
         "class_id": "PrimarySchedulerRole",
@@ -569,13 +610,26 @@
         "rigidity": "~R",
         "bearer_type": "AgentSessionProcess | AgentHarness",
         "allowed_values": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
+        "queue_suspend_states": ["active", "suspended"],
+        "block_reason_codes": [
+          "running",
+          "pending_decision_card",
+          "session_missing",
+          "session_cancelled",
+          "no_binding_to_resume",
+          "borrowed_terminal_protected",
+          "inject_locked",
+          "queue_suspended",
+          "single_writer_locked"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
           "src/frago/session/models.py#MonitoredSession",
-          "src/frago/session/transcript_completion.py"
+          "src/frago/session/transcript_completion.py",
+          "src/frago/server/services/workbench_queue.py"
         ],
-        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。"
+        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（打断临界期防抢注挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。"
       },
       {
         "class_id": "DesktopInstanceRuntimeState",
@@ -712,14 +766,17 @@
         "rigidity": "+R",
         "temporality": "interval",
         "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
+        "audit_fields": ["turn_seq", "abort_epoch", "queue_suspended", "block_reason"],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
           "src/frago/session/models.py#MonitoredSession",
           "src/frago/session/storage.py",
-          "src/frago/cli/session_commands.py"
+          "src/frago/cli/session_commands.py",
+          "src/frago/server/services/workbench_queue.py",
+          "src/frago/server/services/session_send.py"
         ],
-        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件。"
+        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件；内部维护单调递增 turn_seq / abort_epoch、queue_suspended 队列暂挂状态与结构化 block_reason。"
       },
       {
         "class_id": "HarnessTurnProcess",
@@ -1462,7 +1519,7 @@
     },
     {
       "action_id": "launch_agent_session",
-      "parameters": ["session_id", "agent_kernel_id", "origin", "initial_prompt"],
+      "parameters": ["session_id", "agent_kernel_id", "origin", "initial_prompt", "model_override"],
       "signature": {
         "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
         "target_range": "AgentSessionProcess",
@@ -1470,7 +1527,8 @@
           "session_id": "str",
           "agent_kernel_id": "str",
           "origin": "str",
-          "initial_prompt": "str"
+          "initial_prompt": "str",
+          "model_override": "str | None"
         },
         "return_type": "dict",
         "error_types": ["InvalidSessionOriginError", "DuplicateSessionIdError", "NestedWorkerLaunchError"]
@@ -1485,7 +1543,8 @@
           "AgentSessionProcess is instantiated and enters 'running' state with associated SessionOriginState."
         ],
         "invariants": [
-          "A session process MUST be bound to exactly one AgentKernel and one AgentHarness."
+          "A session process MUST be bound to exactly one AgentKernel and one AgentHarness.",
+          "Under official native login, model_override MUST only change the target model and MUST NOT inject third-party BASE_URL or API_KEY; worker-slot model_override applies only to the current session and MUST NOT rewrite persistent CLI config files."
         ],
         "side_effects": {
           "initiates": "AgentSessionProcess",
@@ -1936,6 +1995,150 @@
         "side_effects": {
           "mutates": ["PendingDecisionProcess", "DecisionInboxItem"],
           "produces": ["HumanDecisionReceipt"]
+        }
+      }
+    },
+    {
+      "action_id": "set_role_agent_kernel",
+      "parameters": [
+        "role_id",
+        "agent_kernel_id",
+        "available_kernels"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal",
+        "target_range": "MachineKernelDefaultRole",
+        "input_types": {
+          "role_id": "str",
+          "agent_kernel_id": "str",
+          "available_kernels": "dict[str, str]"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "InvalidRoleIdError",
+          "UnknownAgentKernelError",
+          "AgentKernelUnavailableError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "role_id MUST be one of {'main', 'worker'}.",
+          "agent_kernel_id MUST be a member of the AgentKernel closed set, or the literal 'follow_main' — and 'follow_main' is ONLY legal on the worker role (the main role is the thing being followed; it cannot follow itself).",
+          "The target kernel MUST be installed AND connection-ready on this machine, per the availability map the caller injects; a default that cannot start is refused at write time, NEVER silently swapped for another kernel at launch time."
+        ],
+        "postconditions": [
+          "MachineKernelDefaultRole for role_id is persisted; the worker role accepts 'follow_main' to delegate to the main role instead of storing a second copy of the main kernel.",
+          "The legacy alias 'agent_core' stays in sync with the main role kernel so readers written before this role existed observe no drift."
+        ],
+        "invariants": [
+          "Setting a role default NEVER mutates any AgentSessionProcess already running under a different kernel.",
+          "A machine-level role default NEVER overrides an employee post whose kernel_mode is 'pinned'.",
+          "Unavailability is reported as a structured block, NEVER resolved by quietly picking a different kernel."
+        ],
+        "side_effects": {
+          "mutates": ["MachineKernelDefaultRole", "MachineRuntimeConfig"],
+          "emits": ["SessionStepEvent"]
+        }
+      }
+    },
+    {
+      "action_id": "enqueue_or_dispatch_next_task",
+      "parameters": [
+        "session_id",
+        "message",
+        "source",
+        "is_session_busy",
+        "lifecycle_state",
+        "block_reason"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "session_id": "str",
+          "message": "str",
+          "source": "str",
+          "is_session_busy": "bool",
+          "lifecycle_state": "str",
+          "block_reason": "str | None"
+        },
+        "return_type": "dict",
+        "error_types": ["ActionContractError", "SessionNotFoundError"]
+      },
+      "contract": {
+        "preconditions": [
+          "session_id MUST be a non-empty string.",
+          "message MUST be a non-empty string (or carry non-empty attachments).",
+          "source MUST be one of {'web', 'cli', 'api'}.",
+          "Target AgentSessionProcess MUST NOT be in protected terminal state 'cancelled' when dispatching a live turn without explicit re-adoption.",
+          "Execution MUST hold the session-level queue lock before deciding dispatch vs enqueue."
+        ],
+        "postconditions": [
+          "If target session is idle and unblocked, dispatches directly to the active or resumed kernel harness (mode='dispatched').",
+          "If target session is busy or blocked from immediate injection, appends the task in FIFO order to workbench-queue.json without interrupting the active turn (mode='queued') and returns structured block_reason."
+        ],
+        "invariants": [
+          "All five kernels (claude, codex, opencode, agy, coreagent) converge on this single contract; coreagent NEVER silently bypasses workbench-queue.json into an isolated in-memory drop queue.",
+          "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox."
+        ],
+        "side_effects": {
+          "mutates": ["AgentSessionProcess"],
+          "emits": ["SessionStepEvent"]
+        }
+      }
+    },
+    {
+      "action_id": "interrupt_and_restart_send",
+      "parameters": [
+        "session_id",
+        "message",
+        "source",
+        "prior_abort_epoch",
+        "is_borrowed_harness",
+        "can_resume_same_session",
+        "preserved_queue_count"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "session_id": "str",
+          "message": "str",
+          "source": "str",
+          "prior_abort_epoch": "int",
+          "is_borrowed_harness": "bool",
+          "can_resume_same_session": "bool",
+          "preserved_queue_count": "int"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SessionNotFoundError",
+          "HarnessReclaimForbiddenError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "Caller MUST NOT bear SubtaskWorkerRole.",
+          "session_id and message MUST be non-empty strings, and source MUST be one of {'web', 'cli'}.",
+          "prior_abort_epoch MUST be >= 0 and preserved_queue_count MUST be >= 0.",
+          "If target session is busy, it MUST have verifiable same-session continuity (can_resume_same_session is True; codex/opencode/agy without binding MUST fail explicitly without creating a fresh historyless session).",
+          "Critical section MUST hold session queue lock and cross-process workbench-inject.lock, suspend queue auto-inject (queue_suspended=True), and atomically increment abort_epoch before issuing interrupt."
+        ],
+        "postconditions": [
+          "All N existing queued tasks in workbench-queue.json are preserved intact in original order (zero silent discard), while the interrupting message is injected first.",
+          "abort_epoch is strictly greater than prior_abort_epoch when an active turn was interrupted, terminal state 'cancelled' and a system audit record are persisted, and queue_suspended is lifted ONLY after the interrupting message is confirmed landed.",
+          "On any failure, draft message and all N queued tasks remain completely intact (atomic fail-safe rollback)."
+        ],
+        "invariants": [
+          "Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+          "Same-session continuity: rebuilt kernel process MUST resume canonical session_id / transcript / binding and NEVER silently fork a new historyless session.",
+          "Epoch fence: stale auto-inject or settle retries carrying prior abort_epoch NEVER jump ahead of the interrupting message."
+        ],
+        "side_effects": {
+          "mutates": ["AgentSessionProcess", "AgentHarness"],
+          "emits": ["SessionStepEvent"],
+          "produces": ["SessionTranscriptArtifact"]
         }
       }
     }

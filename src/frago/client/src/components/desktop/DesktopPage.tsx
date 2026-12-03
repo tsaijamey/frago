@@ -19,7 +19,12 @@ import {
   setDesktopNarrationMode,
   type DesktopNarrationMode,
 } from '@/api/client';
-import { agentReasonText, useAgentClients, type AgentClient } from '@/hooks/useAgentClients';
+import {
+  agentReasonText,
+  pickDefaultAgent,
+  useAgentClients,
+  type AgentClient,
+} from '@/hooks/useAgentClients';
 import { usePageStore } from '@/stores/pageStore';
 import { useWebSocket } from '@/hooks/useWebSocket';
 import EmptyState from '@/components/ui/EmptyState';
@@ -85,7 +90,6 @@ function parseNarrationMode(raw: unknown): DesktopNarrationMode | null {
 
 const RESOLUTIONS = ['1920×1080', '1440×900', '1280×720'] as const;
 const FPS_OPTIONS = ['30 fps', '60 fps', '15 fps'] as const;
-const DESKTOP_AGENT_PRIORITY = ['coreagent', 'claude', 'codex', 'agy', 'opencode'] as const;
 
 const VIRTUAL_APPS: { key: VirtualAppKey; label: string; short: string }[] = [
   { key: 'all', label: 'All apps (Desktop)', short: 'All' },
@@ -98,13 +102,6 @@ const VIRTUAL_APPS: { key: VirtualAppKey; label: string; short: string }[] = [
 ];
 
 const VIRTUAL_APP_KEYS = new Set<VirtualAppKey>(VIRTUAL_APPS.map((a) => a.key));
-
-function agentPriorityRank(agentType: string): number {
-  const idx = DESKTOP_AGENT_PRIORITY.indexOf(
-    agentType.toLowerCase() as (typeof DESKTOP_AGENT_PRIORITY)[number]
-  );
-  return idx >= 0 ? idx : DESKTOP_AGENT_PRIORITY.length;
-}
 
 export default function DesktopPage() {
   const { t } = useTranslation();
@@ -135,23 +132,59 @@ export default function DesktopPage() {
     controlMode: 'observe' as ControlMode,
   });
 
-  const { agents: rawAgents, loading: loadingAgents } = useAgentClients(true);
+  const {
+    agents: rawAgents,
+    fallbackDefault,
+    mainDefault,
+    loading: loadingAgents,
+  } = useAgentClients(true);
 
+  // **次序不再由前端写死。** 从前这里有一张 `DESKTOP_AGENT_PRIORITY`
+  // （coreagent → claude → codex → agy → opencode），它把设置页里选好的默认主 Agent
+  // 直接抢掉：人在设置里设了 codex，打开桌面看到的还是 coreagent。次序现在只有一个来源，
+  // 就是后端那份投影；这里只按它排。
   const orderedAgents: AgentClient[] = useMemo(() => {
+    const preferred = mainDefault?.agent_kernel ?? fallbackDefault;
     return [...rawAgents].sort((a, b) => {
-      const ra = agentPriorityRank(a.agent_type);
-      const rb = agentPriorityRank(b.agent_type);
-      if (ra !== rb) return ra - rb;
+      if (preferred) {
+        const ra = a.agent_type === preferred ? 0 : 1;
+        const rb = b.agent_type === preferred ? 0 : 1;
+        if (ra !== rb) return ra - rb;
+      }
+      if (a.selectable !== b.selectable) return a.selectable ? -1 : 1;
       return a.agent_type.localeCompare(b.agent_type);
     });
-  }, [rawAgents]);
+  }, [rawAgents, mainDefault, fallbackDefault]);
 
   const selectableAgents = useMemo(
     () => orderedAgents.filter((a) => a.selectable),
     [orderedAgents]
   );
 
-  const defaultPriorityAgent = selectableAgents[0]?.agent_type ?? '';
+  // 导演 Agent 默认选中谁：设置页里的「默认主 Agent」。它现在挑不了时**照样选中它**
+  // （它在清单里，只是不可挑），让顶栏显示成"当前就是这个、但它现在用不了"，
+  // 而不是悄悄换一家顶上。
+  const defaultPriorityAgent = useMemo(() => {
+    const configured = mainDefault?.agent_kernel;
+    if (configured && orderedAgents.some((a) => a.agent_type === configured)) return configured;
+    return pickDefaultAgent(orderedAgents, fallbackDefault, mainDefault) ?? '';
+  }, [mainDefault, orderedAgents, fallbackDefault]);
+
+  // 默认那一家在人话里叫什么——提示条要写「默认 Codex 不可用」「下次回到 Codex」，
+  // 光写内核代号，读的人还得自己翻译。
+  const mainDisplayName = useMemo(
+    () =>
+      orderedAgents.find((a) => a.agent_type === mainDefault?.agent_kernel)?.display_name ??
+      mainDefault?.agent_kernel ??
+      '',
+    [orderedAgents, mainDefault]
+  );
+
+  // 本次是否手动切出了默认：只有这个状态下才挂提示与「切回」。
+  const isTempSwitch =
+    Boolean(selectedAgent) &&
+    Boolean(defaultPriorityAgent) &&
+    selectedAgent !== defaultPriorityAgent;
 
   const src = desktopAppUrl(explicitSessionId);
 
@@ -600,18 +633,6 @@ export default function DesktopPage() {
         className="dt-toolbar flex shrink-0 flex-wrap items-center gap-2 border-b border-border-color bg-bg-secondary px-[20px] py-[6px]"
         data-testid="desktop-compact-toolbar"
       >
-        <select
-          className="dt-select dt-select--sm"
-          aria-label={t('desktop.virtualApp', { defaultValue: 'Virtual App' })}
-          value={activeApp}
-          onChange={(e) => selectVirtualApp(e.target.value as VirtualAppKey)}
-        >
-          {VIRTUAL_APPS.map((app) => (
-            <option key={app.key} value={app.key}>
-              {app.label}
-            </option>
-          ))}
-        </select>
         <div className="ui-seg-group" role="group" aria-label={t('desktop.virtualAppSwitcher', { defaultValue: 'Virtual app view' })}>
           {VIRTUAL_APPS.map((app) => (
             <button
@@ -621,7 +642,7 @@ export default function DesktopPage() {
               onClick={() => selectVirtualApp(app.key)}
               aria-pressed={activeApp === app.key}
             >
-              {app.short}
+              {t(`desktop.apps.${app.key}`, { defaultValue: app.short })}
             </button>
           ))}
         </div>
@@ -657,11 +678,14 @@ export default function DesktopPage() {
                 )}
                 {orderedAgents.map((a) => {
                   const reason = !a.selectable && a.reason ? agentReasonText(a.reason) : null;
+                  // 失效的当前值照样可选（要回显它），其余用不了的一律置灰——
+                  // 与设置页那条规矩同源：从源头杜绝「选完再弹拒绝」的无效交互。
+                  const isCurrent = a.agent_type === defaultPriorityAgent;
                   return (
                     <option
                       key={a.agent_type}
                       value={a.agent_type}
-                      disabled={!a.selectable}
+                      disabled={!a.selectable && !isCurrent}
                       title={reason ?? undefined}
                     >
                       {a.display_name}
@@ -672,6 +696,46 @@ export default function DesktopPage() {
               </>
             )}
           </select>
+          {/* 默认态整段不出现；两种异常各说各的：
+              ① 还跟着默认、而那个默认现在用不了 —— 说清是哪一家不可用，给「前往设置」；
+              ② 本次临时切走了 —— 说清下次会回到谁，给「切回」。
+              两者互斥：已经临时切走时，默认那家可不可用已经不是这一栏的事了。 */}
+          {mainDefault?.blocked && !isTempSwitch ? (
+            <span
+              data-testid="desktop-agent-stale"
+              className="text-[11px] text-text-muted"
+              title={agentReasonText(mainDefault.block_reason) ?? undefined}
+            >
+              {t('desktop.agentStale', { name: mainDisplayName, defaultValue: 'Default unavailable' })}
+            </span>
+          ) : null}
+          {mainDefault?.blocked && !isTempSwitch ? (
+            <a
+              data-testid="desktop-agent-goto-settings"
+              href="#/settings?tab=general"
+              className="text-[11px] text-accent-primary hover:underline"
+            >
+              {t('desktop.agentGotoSettings', { defaultValue: 'Settings' })}
+            </a>
+          ) : null}
+          {isTempSwitch ? (
+            <>
+              <span data-testid="desktop-agent-temp" className="text-[11px] text-text-muted">
+                {t('desktop.agentTemp', {
+                  name: mainDisplayName,
+                  defaultValue: 'Switched for this session',
+                })}
+              </span>
+              <button
+                type="button"
+                data-testid="desktop-agent-revert"
+                onClick={() => selectOperatorAgent(defaultPriorityAgent)}
+                className="text-[11px] text-text-muted underline-offset-2 hover:text-text-secondary hover:underline"
+              >
+                {t('desktop.agentRevert', { defaultValue: 'Back to default' })}
+              </button>
+            </>
+          ) : null}
         </div>
       </div>
 

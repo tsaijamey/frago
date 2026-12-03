@@ -70,6 +70,20 @@ export interface SendResult {
   sid: string;
   status: string;
   text: string;
+  block_reason?: string | null;
+  queue_suspended?: boolean;
+  abort_epoch?: number;
+}
+
+export interface InterruptSendResult {
+  sid: string;
+  status: string;
+  mode: string;
+  interrupted: boolean;
+  abort_epoch: number;
+  preserved_queue_count: number;
+  queue_suspended: boolean;
+  block_reason?: string | null;
 }
 
 export interface SendToSessionState {
@@ -81,6 +95,7 @@ export interface SendToSessionState {
   addFiles: (files: FileList | File[]) => Promise<void>;
   removeImage: (id: string) => void;
   removeDocument: (id: string) => void;
+  restoreAttachments: (images: AttachedImage[], documents: AttachedDoc[]) => void;
   /**
    * 人敲 `/` 挑中的 skill，按挑的先后排。发出去时只带名字，服务端把全文嵌进这句话。
    */
@@ -105,9 +120,13 @@ export interface SendToSessionState {
   sending: boolean;
   /** 失败原因，照抄服务端的说法。成功或重新发送时清掉。 */
   error: string | null;
+  /** 服务端最近一次返回的结构化阻塞原因（如 pending_decision_card / no_binding_to_resume 等）。 */
+  serverBlockReason: string | null;
   /** 有内容（或手上还压着一单没发成的）、不在发送中、且这场会话本来就能发。 */
   canSend: boolean;
-  send: () => Promise<void>;
+  send: (options?: { wait?: boolean }) => Promise<void>;
+  /** 打断当前正在执行的任务并重新注入此消息（服务端保留并挂起既有 Next Task 队列）。 */
+  interruptSend: () => Promise<boolean>;
   /**
    * 报错条上的「重试」动作：手上若压着一单因输入框非空而暂存的 `failed`，优先重发那一单；
    * 否则重发已退回输入框的内容。与输入框自身的 `send` 解耦，避免用户按 Send / Cmd+Enter
@@ -156,12 +175,47 @@ export async function sendToSession(
   images: string[],
   documents: { name: string; data: string }[] = [],
   skills: string[] = [],
-  employees: string[] = []
+  employees: string[] = [],
+  options: { wait?: boolean } = {}
 ): Promise<SendResult> {
   let res: Response;
   try {
     res = await fetch(
       `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/send`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text,
+          images,
+          documents,
+          skills,
+          ...(employees.length ? { employees } : {}),
+          ...(options.wait === false ? { wait: false } : {}),
+        }),
+      }
+    );
+  } catch (e) {
+    throw new ConnectionLostError(e instanceof Error ? e.message : String(e));
+  }
+  if (!res.ok) {
+    throw new Error(await explainFailure(res));
+  }
+  return (await res.json()) as SendResult;
+}
+
+export async function interruptSendToSession(
+  sessionId: string,
+  text: string,
+  images: string[] = [],
+  documents: { name: string; data: string }[] = [],
+  skills: string[] = [],
+  employees: string[] = []
+): Promise<InterruptSendResult> {
+  let res: Response;
+  try {
+    res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/interrupt-send`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -180,7 +234,7 @@ export async function sendToSession(
   if (!res.ok) {
     throw new Error(await explainFailure(res));
   }
-  return (await res.json()) as SendResult;
+  return (await res.json()) as InterruptSendResult;
 }
 
 export interface UseSendToSessionOptions {
@@ -212,6 +266,8 @@ export interface UseSendToSessionOptions {
    * 「排队中」，而不是一路显示「已发送」——后者会让人以为话已经被接住了。
    */
   onQueued?: (outboundId?: string) => void;
+  /** 打断并发送完成后回调（用于刷新队列与会话列表）。 */
+  onInterruptSent?: (result: InterruptSendResult) => void | Promise<void>;
   /**
    * 那句话**确实落进会话**的时刻（页面接的是记录流的 `deliveredAt`）。它一变就把发送
    * 按钮放回去，人可以接着说下一句。
@@ -231,6 +287,7 @@ export function useSendToSession(
     onSent,
     onSendFailed,
     onQueued,
+    onInterruptSent,
     deliveredAt = null,
   }: UseSendToSessionOptions = {}
 ): SendToSessionState {
@@ -243,6 +300,7 @@ export function useSendToSession(
     useAttachments();
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [serverBlockReason, setServerBlockReason] = useState<string | null>(null);
   // 发出去了却没发成、又退不回输入框（人已经在里面打了别的）的那一单，严格绑定发起时的 sessionId。
   const [failedState, setFailedState] = useState<{
     sessionId: string;
@@ -294,6 +352,8 @@ export function useSendToSession(
   onSendFailedRef.current = onSendFailed;
   const onQueuedRef = useRef(onQueued);
   onQueuedRef.current = onQueued;
+  const onInterruptSentRef = useRef(onInterruptSent);
+  onInterruptSentRef.current = onInterruptSent;
 
   useEffect(() => {
     mounted.current = true;
@@ -325,6 +385,7 @@ export function useSendToSession(
     clear();
     setSending(false);
     setError(null);
+    setServerBlockReason(null);
     setFailedState(null);
   }, [sessionId, clear]);
 
@@ -449,7 +510,7 @@ export function useSendToSession(
 
   /** 真正把一单投出去。内容此刻已经不在输入框里了，成败都只影响 `failed` 与错误提示。 */
   const dispatch = useCallback(
-    async (payload: OutboundPayload) => {
+    async (payload: OutboundPayload, options: { wait?: boolean } = {}) => {
       if (!sessionId) return;
       const targetSessionId = sessionId;
       const mine = ++ticket.current;
@@ -457,6 +518,7 @@ export function useSendToSession(
       let pending = false;
       setSending(true);
       setError(null);
+      setServerBlockReason(null);
       // 请求还没出门就先喊一声，顺手换回这一单的信封编号。这条接口要等整整一轮才回来，
       // 等它回来再喊就晚了整轮。
       // 没挑 skill 时照旧只喊两个参数：页面那一侧不必为了一个空数组多认一种调用。
@@ -473,11 +535,19 @@ export function useSendToSession(
           payload.images.map((im) => im.dataUrl),
           payload.documents.map((d) => ({ name: d.name, data: d.dataUrl })),
           payload.skills.map((s) => s.name),
-          payload.employees.map((e) => e.member_post_id)
+          payload.employees.map((e) => e.member_post_id),
+          options
         );
         if (!mounted.current || currentSessionId.current !== targetSessionId) return;
-        // 服务端说这一单是排队投进去的（那一场正忙），信封当场换成「排队中」。
-        if (result?.status === 'queued') onQueuedRef.current?.(outboundId);
+        setServerBlockReason(result?.block_reason ?? null);
+        // 服务端说这一单是排队投进去的（那一场正忙），信封当场换成「排队中」并立即收起发送中状态，避免按钮空转。
+        if (result?.status === 'queued') {
+          onQueuedRef.current?.(outboundId);
+          if (ticket.current === mine) {
+            clearedTicket.current = mine;
+            setSending(false);
+          }
+        }
         setFailedState(null);
         await onSentRef.current?.(outboundId);
         if (!mounted.current || currentSessionId.current !== targetSessionId) return;
@@ -537,8 +607,62 @@ export function useSendToSession(
     [sessionId, giveBack]
   );
 
-  const send = useCallback(async () => {
-    if (!enabled || !sessionId || sending) return;
+  const send = useCallback(
+    async (options?: { wait?: boolean }) => {
+      if (!enabled || !sessionId || sending) return;
+      const rawText = text.trim();
+      const serializedText = serializeQuotesWithPrompt(quotes, rawText);
+      const payload: OutboundPayload = {
+        text: serializedText,
+        rawText,
+        quotes,
+        images,
+        documents,
+        skills,
+        employees,
+      };
+      const hasDraft =
+        Boolean(payload.text) ||
+        payload.quotes.length > 0 ||
+        payload.images.length > 0 ||
+        payload.documents.length > 0 ||
+        payload.skills.length > 0 ||
+        payload.employees.length > 0;
+      if (!hasDraft) {
+        if (failed) {
+          const retryPayload = failed;
+          setFailedState(null);
+          await dispatch(retryPayload, options);
+        }
+        return;
+      }
+      // 点了发送就撤不回了，输入框当场交还给人。那句话改由上方的信封替它站着。
+      setText('');
+      setQuotes([]);
+      setSkills([]);
+      setEmployees([]);
+      clear();
+      boxEmpty.current = true;
+      await dispatch(payload, options);
+    },
+    [
+      enabled,
+      sessionId,
+      sending,
+      failed,
+      text,
+      quotes,
+      images,
+      documents,
+      skills,
+      employees,
+      clear,
+      dispatch,
+    ]
+  );
+
+  const interruptSend = useCallback(async (): Promise<boolean> => {
+    if (!enabled || !sessionId || sending) return false;
     const rawText = text.trim();
     const serializedText = serializeQuotesWithPrompt(quotes, rawText);
     const payload: OutboundPayload = {
@@ -557,27 +681,71 @@ export function useSendToSession(
       payload.documents.length > 0 ||
       payload.skills.length > 0 ||
       payload.employees.length > 0;
-    if (!hasDraft) {
-      if (failed) {
-        const retryPayload = failed;
-        setFailedState(null);
-        await dispatch(retryPayload);
-      }
-      return;
-    }
-    // 点了发送就撤不回了，输入框当场交还给人。那句话改由上方的信封替它站着。
+    if (!hasDraft) return false;
+
+    const targetSessionId = sessionId;
+    const mine = ++ticket.current;
+    lastGiveBack.current = null;
+    setSending(true);
+    setError(null);
+    setServerBlockReason(null);
+
+    const attachments = payload.images.length + payload.documents.length;
+    const skillNames = payload.skills.map((s) => s.name);
+    const outboundId =
+      (skillNames.length
+        ? onSendStartRef.current?.(payload.text, attachments, skillNames)
+        : onSendStartRef.current?.(payload.text, attachments)) || undefined;
+
     setText('');
     setQuotes([]);
     setSkills([]);
     setEmployees([]);
     clear();
     boxEmpty.current = true;
-    await dispatch(payload);
+
+    try {
+      const result = await interruptSendToSession(
+        targetSessionId,
+        payload.text,
+        payload.images.map((im) => im.dataUrl),
+        payload.documents.map((d) => ({ name: d.name, data: d.dataUrl })),
+        payload.skills.map((s) => s.name),
+        payload.employees.map((e) => e.member_post_id)
+      );
+      if (!mounted.current || currentSessionId.current !== targetSessionId) return false;
+      setServerBlockReason(result.block_reason ?? null);
+      if (result.status !== 'ok') {
+        giveBack(
+          targetSessionId,
+          payload,
+          result.block_reason || i18n.t('workbench.errors.sendFailed', { status: 409 }),
+          outboundId
+        );
+        return false;
+      }
+      setFailedState(null);
+      await onInterruptSentRef.current?.(result);
+      await onSentRef.current?.(outboundId);
+      return true;
+    } catch (e) {
+      if (!mounted.current || currentSessionId.current !== targetSessionId) return false;
+      const reason = e instanceof Error ? e.message : String(e);
+      giveBack(targetSessionId, payload, reason, outboundId);
+      return false;
+    } finally {
+      if (
+        mounted.current &&
+        currentSessionId.current === targetSessionId &&
+        ticket.current === mine
+      ) {
+        setSending(false);
+      }
+    }
   }, [
     enabled,
     sessionId,
     sending,
-    failed,
     text,
     quotes,
     images,
@@ -585,7 +753,7 @@ export function useSendToSession(
     skills,
     employees,
     clear,
-    dispatch,
+    giveBack,
   ]);
 
   const retry = useCallback(async () => {
@@ -624,6 +792,7 @@ export function useSendToSession(
     addFiles,
     removeImage,
     removeDocument,
+    restoreAttachments: restore,
     skills,
     addSkill,
     removeSkill,
@@ -637,8 +806,10 @@ export function useSendToSession(
     clearQuotes,
     sending,
     error,
+    serverBlockReason,
     canSend,
     send,
+    interruptSend,
     retry,
     sendText,
     held: failed !== null,

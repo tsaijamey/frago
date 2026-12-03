@@ -273,11 +273,6 @@ export async function checkGhCli(): Promise<GhCliStatus> {
   return api.check_gh_cli();
 }
 
-export async function ghAuthLogin(): Promise<ApiResponse> {
-  const api = await waitForPywebview();
-  return api.gh_auth_login();
-}
-
 // ============================================================
 // Tutorial API
 // ============================================================

@@ -31,7 +31,7 @@
  * 自己纳管的槽位）。这一侧 NEVER 自己拼路径去写——那正是契约要拦的那件事。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, ChevronRight, FolderPlus, Image, Loader2, RefreshCw, X } from 'lucide-react';
 import DialogShell from './DialogShell';
@@ -51,7 +51,7 @@ import {
   type EmployeeDetail,
   type EmployeePost,
 } from '@/hooks/useEmployees';
-import { useAgentClients } from '@/hooks/useAgentClients';
+import { agentReasonText, useAgentClients } from '@/hooks/useAgentClients';
 import { useDataStore } from '@/stores/dataStore';
 
 interface EmployeeDetailDialogProps {
@@ -140,6 +140,8 @@ export default function EmployeeDetailDialog({
   const [memberPostId, setMemberPostId] = useState('');
   const [title, setTitle] = useState('');
   const [kernel, setKernel] = useState('claude');
+  /** 岗位绑定方式：`follow_main` 随设置页的「默认主 Agent」联动，`pinned` 长期固定。 */
+  const [kernelMode, setKernelMode] = useState<'follow_main' | 'pinned'>('follow_main');
   const [color, setColor] = useState<EmployeeColorId>('ocean');
   const [colorTouched, setColorTouched] = useState(false);
   const [description, setDescription] = useState('');
@@ -194,6 +196,19 @@ export default function EmployeeDetailDialog({
     return known.length ? known : [kernel || 'claude'];
   }, [clients.agents, activePost, kernel]);
 
+  /** 把内核代号说成人看得懂的名字。清单里没有它时原样显示代号——总比留空强。 */
+  const displayNameOf = useCallback(
+    (agentType: string) =>
+      clients.agents.find((a) => a.agent_type === agentType)?.display_name ?? agentType,
+    [clients.agents]
+  );
+
+  /** 岗位专配选中的那一家此刻能不能跑。判不出（unknown）时按能跑算——见 agentReasonText 的取舍。 */
+  const pinnedUsable = useMemo(() => {
+    const status = clients.availability[kernel] ?? 'unknown';
+    return status === 'ready' || status === 'unknown';
+  }, [clients.availability, kernel]);
+
   // 换一个员工就把整块重建：上一个人的领地路径留在框里，人一按保存就把它写到新的那个
   // 员工名下了。
   useEffect(() => {
@@ -244,6 +259,8 @@ export default function EmployeeDetailDialog({
     setMemberPostId(activePost.member_post_id);
     setTitle(activePost.title);
     setKernel(activePost.agent_kernel);
+    // 缺字段的历史员工一律按跟随档解——那正是服务端读出来的值，界面照它显示。
+    setKernelMode(activePost.kernel_mode === 'pinned' ? 'pinned' : 'follow_main');
     setColor(resolveEmployeeColor(activePost.color, activePost.member_post_id));
     setColorTouched(true);
     setDescription(activePost.description);
@@ -290,6 +307,7 @@ export default function EmployeeDetailDialog({
           member_post_id: memberPostId.trim(),
           title: title.trim(),
           agent_kernel: kernel,
+          kernel_mode: kernelMode,
           description: description.trim(),
           // 这两栏给空串就是「清空」；给 null 才是「这一栏不动」。编辑时人看见的就是当前值，
           // 所以这里照他框里的写。
@@ -444,8 +462,24 @@ export default function EmployeeDetailDialog({
     <DialogShell
       title={heading}
       onClose={onClose}
-      width={620}
       closable={!saving && !registering && !syncing}
+      testId="employee-detail-dialog"
+      headerLeft={
+        <>
+          {!isCreate && activePost ? (
+            <EmployeeAvatar
+              employeeId={activePost.member_post_id}
+              avatar={detail?.employee?.avatar_resolved ?? activePost.avatar_resolved}
+              size={24}
+              ariaLabel={activePost.title}
+            />
+          ) : null}
+          <h3 className="ui-modal-title">{heading}</h3>
+          {!isCreate && activePost ? (
+            <span className="emp-detail-hd-tag">{activePost.member_post_id}</span>
+          ) : null}
+        </>
+      }
       footer={
         <>
           <button type="button" className="page-header-btn" onClick={onClose} disabled={saving}>
@@ -464,252 +498,340 @@ export default function EmployeeDetailDialog({
         </>
       }
     >
-      <div className="fgrid2">
-        <div className="fgrp">
-          <label htmlFor="employee-id">{t('employees.detail.idLabel')}</label>
-          <input
-            id="employee-id"
-            type="text"
-            className="sinput mono"
-            value={memberPostId}
-            onChange={(e) => {
-              const nextId = e.target.value;
-              setMemberPostId(nextId);
-              if (isCreate && !colorTouched) {
-                setColor(resolveEmployeeColor(undefined, nextId));
-              }
-            }}
-            disabled={!isCreate}
-            spellCheck={false}
-            placeholder="stock"
-          />
-          {/* 编号是这一份编制在磁盘上的文件名，也是起会话时对得上的那个 key，改了等于换一个岗位。 */}
-          <p className="hint">
-            {isCreate ? t('employees.detail.idHint') : t('employees.detail.idLocked')}
-          </p>
-        </div>
-        <div className="fgrp">
-          <label htmlFor="employee-kernel">{t('employees.detail.kernelLabel')}</label>
-          <select
-            id="employee-kernel"
-            className="sselect"
-            value={kernel}
-            onChange={(e) => setKernel(e.target.value)}
-          >
-            {kernelOptions.map((k) => (
-              <option key={k} value={k}>
-                {k}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      <div className="fgrp">
-        <label htmlFor="employee-title">{t('employees.detail.titleLabel')}</label>
-        <input
-          id="employee-title"
-          type="text"
-          className="sinput"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-      </div>
-
-      {!isCreate && activePost ? (
-        <div className="fgrp">
-          <label>{t('employees.avatar.detailLabel')}</label>
-          <div className="emp-detail-avrow" data-testid="employee-detail-avatar-row">
-            <EmployeeAvatar
-              employeeId={activePost.member_post_id}
-              avatar={detail?.employee?.avatar_resolved ?? activePost.avatar_resolved}
-              size={48}
-              testId="employee-detail-avatar"
-              ariaLabel={activePost.title}
-            />
-            <div className="emp-detail-avinfo">
-              <div className="t">{activePost.title}</div>
-              <div className="d">{t('employees.avatar.detailHint')}</div>
+      <div className="emp-detail-grid" data-testid="employee-detail-two-col">
+        <div className="emp-detail-col">
+          <div className="emp-dgroup">
+            <div className="emp-dgroup-h">
+              <span className="emp-dgroup-t">基本身份与职责</span>
             </div>
-            {onChangeAvatar ? (
-              <button
-                type="button"
-                className="emp-btn shrink-0"
-                data-testid="employee-detail-change-avatar-btn"
-                onClick={() => onChangeAvatar(detail?.employee ?? activePost)}
-              >
-                <Image size={13} strokeWidth={1.5} />
-                {t('employees.avatar.changeBtn')}
-              </button>
+            <div className="fgrid2">
+              <div className="fgrp">
+                <label htmlFor="employee-id">{t('employees.detail.idLabel')}</label>
+                <input
+                  id="employee-id"
+                  type="text"
+                  className="sinput mono"
+                  value={memberPostId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setMemberPostId(nextId);
+                    if (isCreate && !colorTouched) {
+                      setColor(resolveEmployeeColor(undefined, nextId));
+                    }
+                  }}
+                  disabled={!isCreate}
+                  spellCheck={false}
+                  placeholder="stock"
+                />
+                {/* 编号是这一份编制在磁盘上的文件名，也是起会话时对得上的那个 key，改了等于换一个岗位。 */}
+                <p className="hint">
+                  {isCreate ? t('employees.detail.idHint') : t('employees.detail.idLocked')}
+                </p>
+              </div>
+              <div className="fgrp">
+                <label htmlFor="employee-title">{t('employees.detail.titleLabel')}</label>
+                <input
+                  id="employee-title"
+                  type="text"
+                  className="sinput"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {!isCreate && activePost ? (
+              <div className="fgrp">
+                <label>{t('employees.avatar.detailLabel')}</label>
+                <div className="emp-detail-avrow" data-testid="employee-detail-avatar-row">
+                  <EmployeeAvatar
+                    employeeId={activePost.member_post_id}
+                    avatar={detail?.employee?.avatar_resolved ?? activePost.avatar_resolved}
+                    size={48}
+                    testId="employee-detail-avatar"
+                    ariaLabel={activePost.title}
+                  />
+                  <div className="emp-detail-avinfo">
+                    <div className="t">{activePost.title}</div>
+                    <div className="d">{t('employees.avatar.detailHint')}</div>
+                  </div>
+                  {onChangeAvatar ? (
+                    <button
+                      type="button"
+                      className="emp-btn shrink-0"
+                      data-testid="employee-detail-change-avatar-btn"
+                      onClick={() => onChangeAvatar(detail?.employee ?? activePost)}
+                    >
+                      <Image size={13} strokeWidth={1.5} />
+                      {t('employees.avatar.changeBtn')}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
             ) : null}
+
+            <div className="fgrp">
+              <label htmlFor="employee-desc">{t('employees.detail.descLabel')}</label>
+              <input
+                id="employee-desc"
+                type="text"
+                className="sinput"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder={t('employees.detail.descPlaceholder')}
+              />
+              {/* 卡片上那一行摘要取的就是这一栏的第一句。写清这一句，卡片才好认。 */}
+              <p className="hint">{t('employees.detail.descHint')}</p>
+            </div>
+
+            <div className="fgrp">
+              <label htmlFor="employee-scope">{t('employees.detail.scopeLabel')}</label>
+              <textarea
+                id="employee-scope"
+                className="sinput"
+                style={{ minHeight: 96, padding: '7px 9px', resize: 'vertical', lineHeight: 1.5 }}
+                value={workScope}
+                onChange={(e) => setWorkScope(e.target.value)}
+                placeholder={t('employees.detail.scopePlaceholder')}
+              />
+              <p className="hint">{t('employees.detail.scopeHint')}</p>
+            </div>
+
+            <div className="fgrp">
+              <label htmlFor="employee-cwd">{t('employees.detail.cwdLabel')}</label>
+              <input
+                id="employee-cwd"
+                type="text"
+                className="sinput mono"
+                value={cwd}
+                onChange={(e) => setCwd(e.target.value)}
+                spellCheck={false}
+                placeholder="~/.frago"
+              />
+              <p className="hint">{t('employees.detail.cwdHint')}</p>
+            </div>
+          </div>
+
+          <div className="emp-dgroup">
+            {/* 外观颜色配置：模仿 Chrome/Edge 外观主题选色，深浅主题分别给两套色彩体系但建立 1:1 映射关系 */}
+            <div className="fgrp" data-testid="employee-color-picker">
+              <div className="flex items-center justify-between gap-2">
+                <label>{t('employees.detail.colorLabel')}</label>
+                <span
+                  className="font-mono text-[11px] text-text-secondary"
+                  data-testid="employee-color-current-label"
+                >
+                  {(() => {
+                    const meta = getEmployeeColorMeta(color, memberPostId);
+                    const translated = t(meta.labelKey, { defaultValue: meta.defaultLabel });
+                    return `${translated} (${meta.id})`;
+                  })()}
+                </span>
+              </div>
+              <div
+                className="emp-swatch-grid"
+                role="radiogroup"
+                aria-label={t('employees.detail.colorLabel')}
+              >
+                {EMPLOYEE_COLORS.map((c) => {
+                  const selected = c.id === color;
+                  const swatchName = t(c.labelKey, { defaultValue: c.defaultLabel });
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      aria-label={swatchName}
+                      title={`${swatchName} · Dark ${c.darkBg} ↔ Light ${c.lightBg}`}
+                      data-testid={`employee-color-swatch-${c.id}`}
+                      data-color-id={c.id}
+                      className={`emp-swatch ${selected ? 'on' : ''}`}
+                      onClick={() => {
+                        setColor(c.id);
+                        setColorTouched(true);
+                      }}
+                    >
+                      <span
+                        className="emp-swatch-split"
+                        style={{
+                          background: `linear-gradient(135deg, ${c.darkBg} 0% 50%, ${c.lightBg} 50% 100%)`,
+                        }}
+                      />
+                      <span className="emp-swatch-check" aria-hidden="true">
+                        <Check size={13} strokeWidth={2.5} />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              {(() => {
+                const meta = getEmployeeColorMeta(color, memberPostId);
+                const previewName = title.trim() || memberPostId.trim() || 'Employee';
+                return (
+                  <div className="emp-map-preview" data-testid="employee-color-map-preview">
+                    <div className="emp-map-card dark-preview">
+                      <div className="emp-map-head">
+                        <span>{t('employees.detail.darkPalette')}</span>
+                        <span>{meta.darkBg}</span>
+                      </div>
+                      <div className="emp-map-sample">
+                        <div
+                          className="bar"
+                          style={{
+                            background: meta.darkBg,
+                            color: meta.darkFg,
+                            borderBottom: `1px solid ${meta.darkBorder}`,
+                          }}
+                        >
+                          {previewName}
+                        </div>
+                        <div className="sbody">{t('employees.detail.sampleSessionTitle')}</div>
+                      </div>
+                    </div>
+                    <div className="emp-map-card light-preview">
+                      <div className="emp-map-head">
+                        <span>{t('employees.detail.lightPalette')}</span>
+                        <span>{meta.lightBg}</span>
+                      </div>
+                      <div className="emp-map-sample">
+                        <div
+                          className="bar"
+                          style={{
+                            background: meta.lightBg,
+                            color: meta.lightFg,
+                            borderBottom: `1px solid ${meta.lightBorder}`,
+                          }}
+                        >
+                          {previewName}
+                        </div>
+                        <div className="sbody">{t('employees.detail.sampleSessionTitle')}</div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+              <p className="hint">{t('employees.detail.colorHint')}</p>
+            </div>
           </div>
         </div>
-      ) : null}
 
-      {/* 外观颜色配置：模仿 Chrome/Edge 外观主题选色，深浅主题分别给两套色彩体系但建立 1:1 映射关系 */}
-      <div className="fgrp" data-testid="employee-color-picker">
-        <div className="flex items-center justify-between gap-2">
-          <label>{t('employees.detail.colorLabel')}</label>
-          <span
-            className="font-mono text-[11px] text-text-secondary"
-            data-testid="employee-color-current-label"
-          >
-            {(() => {
-              const meta = getEmployeeColorMeta(color, memberPostId);
-              const translated = t(meta.labelKey, { defaultValue: meta.defaultLabel });
-              return `${translated} (${meta.id})`;
-            })()}
-          </span>
-        </div>
-        <div
-          className="emp-swatch-grid"
-          role="radiogroup"
-          aria-label={t('employees.detail.colorLabel')}
-        >
-          {EMPLOYEE_COLORS.map((c) => {
-            const selected = c.id === color;
-            const swatchName = t(c.labelKey, { defaultValue: c.defaultLabel });
-            return (
-              <button
-                key={c.id}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                aria-label={swatchName}
-                title={`${swatchName} · Dark ${c.darkBg} ↔ Light ${c.lightBg}`}
-                data-testid={`employee-color-swatch-${c.id}`}
-                data-color-id={c.id}
-                className={`emp-swatch ${selected ? 'on' : ''}`}
-                onClick={() => {
-                  setColor(c.id);
-                  setColorTouched(true);
-                }}
+        <div className="emp-detail-col">
+          <div className="emp-dgroup">
+            <div className="fgrp" data-testid="emp-kernel-policy-group">
+              <label>{t('employees.detail.kernelLabel')}</label>
+              <div
+                className="emp-kernel-seg"
+                role="radiogroup"
+                aria-label={t('employees.detail.kernelLabel')}
               >
-                <span
-                  className="emp-swatch-split"
-                  style={{
-                    background: `linear-gradient(135deg, ${c.darkBg} 0% 50%, ${c.lightBg} 50% 100%)`,
-                  }}
-                />
-                <span className="emp-swatch-check" aria-hidden="true">
-                  <Check size={13} strokeWidth={2.5} />
-                </span>
-              </button>
-            );
-          })}
-        </div>
-        {(() => {
-          const meta = getEmployeeColorMeta(color, memberPostId);
-          const previewName = title.trim() || memberPostId.trim() || 'Employee';
-          return (
-            <div className="emp-map-preview" data-testid="employee-color-map-preview">
-              <div className="emp-map-card dark-preview">
-                <div className="emp-map-head">
-                  <span>{t('employees.detail.darkPalette')}</span>
-                  <span>{meta.darkBg}</span>
-                </div>
-                <div className="emp-map-sample">
-                  <div
-                    className="bar"
-                    style={{
-                      background: meta.darkBg,
-                      color: meta.darkFg,
-                      borderBottom: `1px solid ${meta.darkBorder}`,
-                    }}
-                  >
-                    {previewName}
-                  </div>
-                  <div className="sbody">{t('employees.detail.sampleSessionTitle')}</div>
-                </div>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={kernelMode === 'follow_main'}
+                  data-testid="emp-kernel-mode-follow"
+                  onClick={() => setKernelMode('follow_main')}
+                  className={`emp-kernel-seg-btn${kernelMode === 'follow_main' ? ' is-active' : ''}`}
+                >
+                  {t('employees.detail.kernelModeFollow')}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={kernelMode === 'pinned'}
+                  data-testid="emp-kernel-mode-pinned"
+                  onClick={() => setKernelMode('pinned')}
+                  className={`emp-kernel-seg-btn${kernelMode === 'pinned' ? ' is-active' : ''}`}
+                >
+                  {t('employees.detail.kernelModePinned')}
+                </button>
               </div>
-              <div className="emp-map-card light-preview">
-                <div className="emp-map-head">
-                  <span>{t('employees.detail.lightPalette')}</span>
-                  <span>{meta.lightBg}</span>
-                </div>
-                <div className="emp-map-sample">
-                  <div
-                    className="bar"
-                    style={{
-                      background: meta.lightBg,
-                      color: meta.lightFg,
-                      borderBottom: `1px solid ${meta.lightBorder}`,
-                    }}
+
+              {kernelMode === 'pinned' ? (
+                <>
+                  <select
+                    id="employee-kernel"
+                    className="sselect"
+                    data-testid="employee-kernel"
+                    value={kernel}
+                    onChange={(e) => setKernel(e.target.value)}
                   >
-                    {previewName}
-                  </div>
-                  <div className="sbody">{t('employees.detail.sampleSessionTitle')}</div>
-                </div>
-              </div>
+                    {kernelOptions.map((k) => {
+                      const client = clients.agents.find((a) => a.agent_type === k);
+                      const status = clients.availability[k] ?? 'unknown';
+                      const usable = status === 'ready' || status === 'unknown';
+                      const isCurrent = k === kernel;
+                      return (
+                        <option key={k} value={k} disabled={!usable && !isCurrent}>
+                          {client?.display_name ?? k}
+                          {usable
+                            ? ''
+                            : t(
+                                isCurrent
+                                  ? status === 'no_connection'
+                                    ? 'settings.general.agentDefaults.staleSuffixNoConnection'
+                                    : 'settings.general.agentDefaults.staleSuffixNotInstalled'
+                                  : status === 'no_connection'
+                                    ? 'settings.general.agentDefaults.noConnectionSuffix'
+                                    : 'settings.general.agentDefaults.notInstalledSuffix'
+                              )}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {!pinnedUsable ? (
+                    <p className="hint" data-testid="emp-kernel-pinned-stale">
+                      {t('employees.detail.kernelPinnedStaleNote', {
+                        name: displayNameOf(kernel),
+                        reason:
+                          agentReasonText(
+                            clients.agents.find((a) => a.agent_type === kernel)?.reason
+                          ) ?? '',
+                      })}
+                    </p>
+                  ) : null}
+                </>
+              ) : null}
+
+              <p className="hint" data-testid="emp-kernel-mode-note">
+                {kernelMode === 'follow_main'
+                  ? t('employees.detail.kernelFollowNote', {
+                      name: displayNameOf(clients.mainDefault?.agent_kernel ?? ''),
+                    })
+                  : t('employees.detail.kernelPinnedNote')}
+              </p>
+              {kernelMode === 'follow_main' &&
+              activePost?.agent_kernel &&
+              activePost.agent_kernel !== clients.mainDefault?.agent_kernel ? (
+                <p className="hint" data-testid="emp-kernel-legacy-note">
+                  {t('employees.detail.kernelLegacyNote', { old: activePost.agent_kernel })}
+                </p>
+              ) : null}
             </div>
-          );
-        })()}
-        <p className="hint">{t('employees.detail.colorHint')}</p>
-      </div>
+          </div>
 
-      <div className="fgrp">
-        <label htmlFor="employee-desc">{t('employees.detail.descLabel')}</label>
-        <input
-          id="employee-desc"
-          type="text"
-          className="sinput"
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder={t('employees.detail.descPlaceholder')}
-        />
-        {/* 卡片上那一行摘要取的就是这一栏的第一句。写清这一句，卡片才好认。 */}
-        <p className="hint">{t('employees.detail.descHint')}</p>
-      </div>
+          {/* 新建这一态不出现资源栏：员工还没查过，问人等于让人替它猜。 */}
+          {isCreate ? (
+            <p className="rounded-[8px] bg-bg-secondary px-3 py-2 text-[12px] leading-relaxed text-text-secondary">
+              {t('employees.detail.autoDiscoverHint')}
+            </p>
+          ) : null}
 
-      <div className="fgrp">
-        <label htmlFor="employee-scope">{t('employees.detail.scopeLabel')}</label>
-        <textarea
-          id="employee-scope"
-          className="sinput"
-          style={{ minHeight: 96, padding: '7px 9px', resize: 'vertical', lineHeight: 1.5 }}
-          value={workScope}
-          onChange={(e) => setWorkScope(e.target.value)}
-          placeholder={t('employees.detail.scopePlaceholder')}
-        />
-        <p className="hint">{t('employees.detail.scopeHint')}</p>
-      </div>
-
-      <div className="fgrp">
-        <label htmlFor="employee-cwd">{t('employees.detail.cwdLabel')}</label>
-        <input
-          id="employee-cwd"
-          type="text"
-          className="sinput mono"
-          value={cwd}
-          onChange={(e) => setCwd(e.target.value)}
-          spellCheck={false}
-          placeholder="~/.frago"
-        />
-        <p className="hint">{t('employees.detail.cwdHint')}</p>
-      </div>
-
-      {/* 新建这一态不出现资源栏：员工还没查过，问人等于让人替它猜。 */}
-      {isCreate ? (
-        <p className="rounded-[8px] bg-bg-secondary px-3 py-2 text-[12px] leading-relaxed text-text-secondary">
-          {t('employees.detail.autoDiscoverHint')}
-        </p>
-      ) : null}
-
-      {saveError ? (
-        <p className="break-words rounded-[8px] bg-accent-error-10 px-3 py-2 text-[12px] text-accent-error">
-          {t('employees.detail.saveFailed', { reason: saveError })}
-        </p>
-      ) : null}
-      {justCreatedId && activePost?.member_post_id === justCreatedId ? (
-        <p className="rounded-[8px] bg-bg-secondary px-3 py-2 text-[12px] text-text-secondary">
-          {t('employees.detail.created')}
-        </p>
-      ) : null}
-      {savedNote ? (
-        <p className="rounded-[8px] bg-bg-secondary px-3 py-2 text-[12px] text-text-secondary">
-          {savedNote}
-        </p>
-      ) : null}
+          {saveError ? (
+            <p className="break-words rounded-[8px] bg-accent-error-10 px-3 py-2 text-[12px] text-accent-error">
+              {t('employees.detail.saveFailed', { reason: saveError })}
+            </p>
+          ) : null}
+          {justCreatedId && activePost?.member_post_id === justCreatedId ? (
+            <p className="rounded-[8px] bg-bg-secondary px-3 py-2 text-[12px] text-text-secondary">
+              {t('employees.detail.created')}
+            </p>
+          ) : null}
+          {savedNote ? (
+            <p className="rounded-[8px] bg-bg-secondary px-3 py-2 text-[12px] text-text-secondary">
+              {savedNote}
+            </p>
+          ) : null}
 
       {/* 巡检认领与资源管理：员工自己查到的东西摆在这里，人确认、剔除、补绑。 */}
       {!isCreate ? (
@@ -1218,6 +1340,8 @@ export default function EmployeeDetailDialog({
           </div>
         </div>
       ) : null}
+        </div>
+      </div>
     </DialogShell>
   );
 }
