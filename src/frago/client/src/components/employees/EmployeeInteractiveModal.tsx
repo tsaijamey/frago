@@ -87,20 +87,24 @@ export default function EmployeeInteractiveModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const activeItemId = activeItem?.id;
+  const activeTriggerKind = activeItem?.triggerKind;
+  const activeDecisionBlock = activeItem?.decisionBlock;
+
   // 切换队列条目时重置表单选态与错误
   useEffect(() => {
-    if (!activeItem) return;
+    if (!activeItemId) return;
     setSubmitError(null);
     setSubmitting(false);
-    setNote(activeItem.decisionBlock?.draft ?? '');
-    if (activeItem.triggerKind === 'stop_card' && activeItem.decisionBlock) {
-      const opts = activeItem.decisionBlock.options;
+    setNote(activeDecisionBlock?.draft ?? '');
+    if (activeTriggerKind === 'stop_card' && activeDecisionBlock) {
+      const opts = activeDecisionBlock.options;
       const rec = opts.find((o) => o.recommended) ?? opts[0];
       setSelectedKeys(rec ? [rec.key] : []);
     } else {
       setSelectedKeys([]);
     }
-  }, [activeItem?.id, activeItem?.triggerKind, activeItem?.decisionBlock]);
+  }, [activeItemId, activeTriggerKind, activeDecisionBlock]);
 
   // Esc 关闭浮窗（收起至胶囊或结束当前已决策浮窗）
   useEffect(() => {

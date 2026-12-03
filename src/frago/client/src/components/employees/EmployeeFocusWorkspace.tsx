@@ -10,7 +10,7 @@
  *    `AbortController` 与定时器清理，彻底杜绝跨会话请求与定时器串流。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Loader2, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import { useEmployeeSessions } from '@/hooks/useEmployeeSessions';
@@ -216,12 +216,15 @@ export default function EmployeeFocusWorkspace({
     });
   }, [empSessionsState.sessions, workbenchSessions]);
 
+  const allSessionsRef = useRef(allSessions);
+  allSessionsRef.current = allSessions;
+
   // 切换员工或指定初始会话时重置选中项
   useEffect(() => {
     setSelectedSessionId(initialSessionId ?? null);
     setSearchQuery('');
     if (initialSessionId) {
-      const target = allSessions.find((s) => s.session_id === initialSessionId);
+      const target = allSessionsRef.current.find((s) => s.session_id === initialSessionId);
       if (target) {
         const cutoff = Date.now() - TODAY_WINDOW_MS;
         const in24h = isSessionRunning(target) || activityTs(target) >= cutoff;
