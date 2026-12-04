@@ -916,6 +916,40 @@ class AgyConversation:
     last_user_input: float
     """最后一条用户输入的时刻（epoch 秒）。上面那个为零时拿它兜底。"""
     step_count: int
+    parent_conversation_id: str = ""
+    """原生子代理的父会话编号（老版本缺列或普通主会话为空串）。"""
+    nesting_depth: int = 0
+    """原生子代理嵌套层级（普通主会话为 0，>0 表示原生派生子代理）。"""
+    agent_name: str = ""
+    """原生子代理/工作流代理名（如 'self'、'research'；普通主会话为空串）。"""
+
+    @property
+    def is_native_subagent(self) -> bool:
+        """三元组联合判定是否为 agy 原生子代理或工作流子会话。"""
+        return bool(
+            (self.parent_conversation_id or "").strip()
+            or int(self.nesting_depth or 0) > 0
+            or (self.agent_name or "").strip()
+        )
+
+
+def _summaries_select_exprs(conn: sqlite3.Connection) -> str:
+    """根据摘要库实际列集合生成兼容老版本的 SELECT 字段列表（缺列平稳降级）。"""
+    try:
+        cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            if r and len(r) > 1
+        }
+    except sqlite3.Error:
+        cols = set()
+    parent_expr = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+    depth_expr = "nesting_depth" if "nesting_depth" in cols else "0"
+    agent_expr = "agent_name" if "agent_name" in cols else "''"
+    return (
+        "conversation_id, title, preview, workspace_uris, last_modified_time,"
+        f" last_user_input_time, step_count, {parent_expr}, {depth_expr}, {agent_expr}"
+    )
 
 
 def _open_summaries() -> sqlite3.Connection | None:
@@ -977,10 +1011,16 @@ def _workspace_of(raw: Any) -> str:
     return first[7:] if first.startswith("file://") else first
 
 
-def list_conversations(limit: int | None = None) -> list[AgyConversation]:
+def list_conversations(
+    limit: int | None = None,
+    *,
+    include_native_subagents: bool = False,
+) -> list[AgyConversation]:
     """列出本机的 agy 会话，最新在上。读不到时返回空列表。
 
     排序按最后修改时刻。摘要库里的行是 agy 自己维护的，本模块只读不改。
+    默认排除 agy 原生子代理/工作流会话（``is_native_subagent`` 为真），保留
+    ``include_native_subagents=True`` 供排障显式开启。
     当新会话首轮连续密集调工具、``conversation_summaries.db`` 尚未写入这一行，但
     ``agy-sessions.json`` 已完成认领且 ``brain/<id>/.../transcript.jsonl`` 已落盘时，
     按绑定的目录与转录修改时刻补入清单，避免新会话在摘要库滞后期的 60~95 秒内从左栏和备份隐身。
@@ -989,9 +1029,9 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
     rows: list[Any] = []
     if conn is not None:
         try:
+            select_cols = _summaries_select_exprs(conn)
             rows = conn.execute(
-                "SELECT conversation_id, title, preview, workspace_uris, last_modified_time,"
-                " last_user_input_time, step_count"
+                f"SELECT {select_cols}"  # noqa: S608
                 " FROM conversation_summaries ORDER BY last_modified_time DESC"
             ).fetchall()
         except sqlite3.Error as exc:
@@ -999,7 +1039,7 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
             rows = []
         finally:
             conn.close()
-    out = [
+    raw_convs = [
         AgyConversation(
             conversation_id=str(row[0]),
             title=str(row[1] or ""),
@@ -1008,14 +1048,25 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
+            parent_conversation_id=str(row[7] or "") if len(row) > 7 else "",
+            nesting_depth=int(row[8] or 0) if len(row) > 8 else 0,
+            agent_name=str(row[9] or "") if len(row) > 9 else "",
         )
         for row in rows
         if row and row[0]
     ]
+    native_subagent_ids = {c.conversation_id for c in raw_convs if c.is_native_subagent}
+    out = (
+        list(raw_convs)
+        if include_native_subagents
+        else [c for c in raw_convs if not c.is_native_subagent]
+    )
     seen_ids = {conv.conversation_id for conv in out}
     for entry in _load_bindings().values():
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid in seen_ids:
+            continue
+        if not include_native_subagents and cid in native_subagent_ids:
             continue
         t_path = transcript_path(cid)
         try:
@@ -1049,13 +1100,13 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
     rows: list[Any] = []
     if conn is not None:
         try:
+            select_cols = _summaries_select_exprs(conn)
             for start in range(0, len(ids), 500):
                 chunk = ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 rows.extend(
                     conn.execute(
-                        f"SELECT conversation_id, title, preview, workspace_uris, last_modified_time,"  # noqa: S608
-                        f" last_user_input_time, step_count"
+                        f"SELECT {select_cols}"  # noqa: S608
                         f" FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
                         chunk,
                     ).fetchall()
@@ -1074,6 +1125,9 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
+            parent_conversation_id=str(row[7] or "") if len(row) > 7 else "",
+            nesting_depth=int(row[8] or 0) if len(row) > 8 else 0,
+            agent_name=str(row[9] or "") if len(row) > 9 else "",
         )
         for row in rows
         if row and row[0]
@@ -1293,21 +1347,33 @@ def claim_conversation(
 
     找不到返回 None，NEVER 抛。
     """
+    all_conversations = {
+        c.conversation_id: c for c in list_conversations(include_native_subagents=True)
+    }
+    native_subagent_ids = {
+        cid for cid, conv in all_conversations.items() if conv.is_native_subagent
+    }
+    conversations = {
+        cid: conv for cid, conv in all_conversations.items() if cid not in native_subagent_ids
+    }
+
     if handle:
         already = get_binding(handle)
-        if already and (not exclude_ids or already not in exclude_ids):
+        if (
+            already
+            and already not in native_subagent_ids
+            and (not exclude_ids or already not in exclude_ids)
+        ):
             return already
 
     candidates = {directory, normalize_directory(directory)}
     since_s = since_ms / 1000.0
-    taken = set(bound_session_ids())
+    taken = set(bound_session_ids()) | native_subagent_ids
     if exclude_ids:
         taken.update(s.strip() for s in exclude_ids if isinstance(s, str) and s.strip())
 
     def _matches(conv: AgyConversation) -> bool:
         return conv.workspace in candidates or normalize_directory(conv.workspace) in candidates
-
-    conversations = {c.conversation_id: c for c in list_conversations()}
 
     safe_handle = (
         "".join(c if (c.isalnum() or c in "_-") else "_" for c in handle) if handle else ""
