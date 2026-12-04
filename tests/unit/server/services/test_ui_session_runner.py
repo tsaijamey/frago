@@ -541,3 +541,86 @@ def test_turn_finished_releases_ontology_settled_error_only_on_ready_idle_pane(m
     # 4) 已进入本体 error 收口且新 --resume 会话已就绪空闲：允许放行
     assert usr._turn_finished(ready_session) is True
 
+
+def test_stale_busy_and_timed_out_self_heal_when_probe_confirms_idle(monkeypatch):
+    """回归（23889305）：同步 send 超时退出后（_in_flight=False）滞留的 busy/timed_out，
+    经权威探针证实已停妥时自动自愈回 idle，放行队列注入与空闲计时。"""
+    from datetime import UTC, datetime
+
+    from frago.server.services import ui_session_runner as usr
+
+    for stale_status in ("busy", "timed_out"):
+        session, typed, _ = _fake_session(finished=True)
+        session.status = stale_status
+        session._in_flight = False
+        session.session_id = f"sid-{stale_status}"
+        session.last_active_at = datetime.fromtimestamp(1000.0, tz=UTC)
+
+        runner = _runner_for(monkeypatch, session, finished=True)
+        got = runner.submit_when_idle(
+            session.session_id,
+            "排队里的下一条任务",
+            landed=lambda: True,
+            sleep=lambda _s: None,
+        )
+        assert got == "landed"
+        assert typed == ["排队里的下一条任务"]
+        assert session.status == "idle"
+
+        # _idle_age 同样能对滞留态自愈并恢复空闲计时
+        session.status = stale_status
+        session.last_active_at = datetime.fromtimestamp(1000.0, tz=UTC)
+        age = usr._idle_age(session, now=2500.0)
+        assert age == 1500.0
+        assert session.status == "idle"
+
+
+def test_stale_busy_and_timed_out_stay_blocked_while_still_running(monkeypatch):
+    """超时退出后（_in_flight=False）若权威探针仍判定未完成，继续拦截投喂与回收且不改写状态。"""
+    from datetime import UTC, datetime
+
+    from frago.server.services import ui_session_runner as usr
+
+    for stale_status in ("busy", "timed_out"):
+        session, typed, _ = _fake_session(finished=False)
+        session.status = stale_status
+        session._in_flight = False
+        session.session_id = f"sid-still-{stale_status}"
+        session.last_active_at = datetime.fromtimestamp(1000.0, tz=UTC)
+
+        runner = _runner_for(monkeypatch, session, finished=False)
+        assert (
+            runner.submit_when_idle(
+                session.session_id, "别误投", landed=lambda: True, sleep=lambda _s: None
+            )
+            == "not_now"
+        )
+        assert typed == []
+        assert session.status == stale_status
+        assert usr._idle_age(session, now=5000.0) is None
+        assert session.status == stale_status
+
+
+def test_in_flight_session_is_strictly_protected_even_if_turn_finished(monkeypatch):
+    """当本进程确有活跃线程正在 send() 中（_in_flight=True）时，绝不被并发投喂或空闲回收。"""
+    from datetime import UTC, datetime
+
+    from frago.server.services import ui_session_runner as usr
+
+    session, typed, _ = _fake_session(finished=True)
+    session.status = "busy"
+    session._in_flight = True
+    session.session_id = "sid-in-flight"
+    session.last_active_at = datetime.fromtimestamp(1000.0, tz=UTC)
+
+    runner = _runner_for(monkeypatch, session, finished=True)
+    assert (
+        runner.submit_when_idle("sid-in-flight", "别插话", landed=lambda: True)
+        == "not_now"
+    )
+    assert typed == []
+    assert session.status == "busy"
+    assert usr._idle_age(session, now=5000.0) is None
+    assert session.status == "busy"
+
+

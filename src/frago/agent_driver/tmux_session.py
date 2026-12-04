@@ -469,6 +469,10 @@ class TmuxAgentSession:
         # 第一轮跑完（几十分钟）才排得进去，而 TUI 自己本来就会把新到的话排队。
         self._submit_lock = threading.Lock()
         self.status: Literal["starting", "ready", "busy", "idle", "timed_out", "dead"] = "starting"
+        # 本进程当前是否正有活跃线程停留在 send() 调用栈内驱动本轮。
+        # 与 status 严格正交：send() 超时返回后 _in_flight 必然归 False，此时 status 虽保守
+        # 停留在 "busy"/"timed_out"，但后续空闲投喂与巡检可经权威适配器交叉核验并自愈回 "idle"。
+        self._in_flight: bool = False
         # 最后一次成功抓到的可见 pane。抓屏偶发失败时顶上（本拍当作没有新内容），
         # 会话确认消失时作为末屏证据随异常/错误结果上报。None = 一次都没抓到过。
         self._last_pane: str | None = None
@@ -1066,6 +1070,7 @@ class TmuxAgentSession:
         """
         start = self._clock()
         started_wall = datetime.now()
+        self._in_flight = True
         self.status = "busy"
         try:
             return self._send_turn(
@@ -1106,6 +1111,8 @@ class TmuxAgentSession:
                 self.status = "idle"
                 self.last_active_at = datetime.now(UTC)
             raise
+        finally:
+            self._in_flight = False
 
     def _send_turn(
         self,
