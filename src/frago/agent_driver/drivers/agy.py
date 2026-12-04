@@ -439,16 +439,14 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
             since_ms = _claim_anchor(session)
             if since_ms is None:
                 return None
-            claimed = agy_store.claim_conversation(
+            claimed = agy_store.claim_and_bind(
+                session.session_id,
                 session.cwd,
                 since_ms,
                 prompt_tail=_CLAIM_PROMPT_TAILS.get(session),
-                handle=session.session_id,
                 exclude_ids=exclude_ids or None,
             )
             if not claimed:
-                return None
-            if not agy_store.put_binding(session.session_id, claimed, session.cwd):
                 return None
         _FINALIZED_CLAIMS[session] = claimed
         # 认到真编号，顺手把「这场是 frago 派出去的」记进会话关系账——父会话编号从起会话
@@ -1325,6 +1323,7 @@ register_driver(
         extract=_extract,
         needs_input_signal=_NEEDS_INPUT,  # type: ignore[arg-type]
         completion_probe=_completion_probe,
+        work_before_done=True,
         transcript_source=_transcript_source,
         # 会话级注入：只影响 frago 起的这一个 tmux 会话，用户的 agy 配置一个字不改
         # （与 opencode 的 ``OPENCODE_CONFIG_CONTENT`` 同一条纪律）。

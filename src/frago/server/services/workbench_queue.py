@@ -702,6 +702,7 @@ def suspend_queue(
         st["queue_suspended"] = True
         st["abort_epoch"] = next_epoch
         st["block_reason"] = block_reason or "queue_suspended"
+        st["suspended_at_ms"] = int(time.time() * 1000)
         _write_queue_state(directory, st)
         items = list(read_queue(directory)["items"])
     _broadcast_queue_update(clean_sid, items)
@@ -735,6 +736,7 @@ def resume_queue(
             _active_abort_epoch[clean_sid] = epoch
         st["queue_suspended"] = False
         st["abort_epoch"] = epoch
+        st.pop("suspended_at_ms", None)
         if block_reason:
             st["block_reason"] = block_reason
         else:
@@ -1636,26 +1638,109 @@ def _get_ontology_error_settled_ts(
     return updated_at
 
 
-def clear_wedged_inject_state(session_id: str) -> None:
-    """清理死锁会话遗留的跨进程注入锁与未完成 inflight 标记，绝不把卡死指令放回队首重放。"""
+_interrupt_in_progress: set[str] = set()
+_STALE_SUSPEND_HEAL_GRACE_S = 3.0
+
+
+def mark_interrupt_in_progress(session_id: str, active: bool) -> None:
+    """标记会话当前是否正在执行打断重注入（在途期间严禁提前解挂抢跑）。"""
     sid = (session_id or "").strip()
     if not sid:
         return
+    with _locks_guard:
+        if active:
+            _interrupt_in_progress.add(sid)
+        else:
+            _interrupt_in_progress.discard(sid)
+
+
+def is_interrupt_in_progress(session_id: str) -> bool:
+    sid = (session_id or "").strip()
+    if not sid:
+        return False
+    with _locks_guard:
+        return sid in _interrupt_in_progress
+
+
+def _sync_ontology_interrupt_resumed(session_id: str, epoch: int) -> None:
+    with contextlib.suppress(Exception):
+        from frago.session.service import get_default_session_service
+
+        onto_svc = get_default_session_service()
+        rec = onto_svc.store.get_session(session_id)
+        if rec is not None and rec.queue_suspended:
+            onto_svc.store.commit_interrupt_resumed(
+                session_id,
+                expected_abort_epoch=max(int(rec.abort_epoch or 0), int(epoch or 0)),
+            )
+
+
+def heal_stale_queue_suspension(session_id: str, *, grace_s: float = _STALE_SUSPEND_HEAL_GRACE_S) -> bool:
+    """空闲态自愈解挂（PM-RELEASE-20261204-QUEUE-SUSPEND-HEAL-1）：
+
+    当队列仍停留在 ``queue_suspended=True``，但本进程已无在途打断、会话已彻底回到空闲态、
+    且挂起时间已超过安全宽限期时，自动解除残留挂起态，防止排队任务永久卡死。
+    """
+    sid = (session_id or "").strip()
+    if not sid or is_interrupt_in_progress(sid):
+        return False
+    ctrl = get_queue_control_state(sid)
+    if not ctrl.get("queue_suspended"):
+        return False
+    if is_session_busy(sid):
+        return False
+    st = _read_queue_state(queue_dir(sid))
+    suspended_at_ms = st.get("suspended_at_ms")
+    if isinstance(suspended_at_ms, (int, float)) and suspended_at_ms > 0:
+        elapsed_s = (time.time() * 1000.0 - float(suspended_at_ms)) / 1000.0
+        if elapsed_s < max(0.0, float(grace_s)):
+            return False
+    resumed = resume_queue(sid, abort_epoch=int(ctrl.get("abort_epoch") or 0), block_reason=None)
+    _sync_ontology_interrupt_resumed(sid, int(resumed.get("abort_epoch") or 0))
+    logger.warning(
+        "[workbench_queue] 自愈解除残留 queue_suspended 挂起态（session=%s, epoch=%s）",
+        sid,
+        resumed.get("abort_epoch"),
+    )
+    return True
+
+
+def clear_wedged_inject_state(session_id: str) -> None:
+    """清理死锁会话遗留的跨进程注入锁、未完成 inflight 标记与残留 queue_suspended 挂起态，绝不重放卡死指令。"""
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    was_suspended = False
+    epoch = 0
+    items: list[dict[str, Any]] = []
     with _lock_for(sid):
         _injecting_sessions.discard(sid)
         _last_injected_turn.pop(sid, None)
         directory = queue_dir(sid)
         st = _read_queue_state(directory)
         changed = False
-        for k in ("injecting_pid", "injecting_started_at_ms", "inflight_item_id", "inflight_job_id"):
+        for k in ("injecting_pid", "injecting_started_at_ms", "inflight_item_id", "inflight_job_id", "suspended_at_ms"):
             if k in st:
                 st.pop(k, None)
                 changed = True
+        if st.get("queue_suspended"):
+            st["queue_suspended"] = False
+            st.pop("block_reason", None)
+            was_suspended = True
+            changed = True
+        try:
+            epoch = int(st.get("abort_epoch") or 0)
+        except (TypeError, ValueError):
+            epoch = 0
         if changed:
             _write_queue_state(directory, st)
         data = read_queue(directory)
-        if not data["items"]:
+        items = list(data["items"])
+        if not items:
             unregister_active_queue_session(sid)
+    if was_suspended:
+        _sync_ontology_interrupt_resumed(sid, epoch)
+        _broadcast_queue_update(sid, items)
 
 
 def is_session_busy(session_id: str) -> bool:
@@ -2076,6 +2161,9 @@ def try_auto_inject(
             }
 
         state = evaluate_queue_state(session_id, records=records)
+        if state.get("queue_suspended"):
+            if heal_stale_queue_suspension(session_id):
+                state = evaluate_queue_state(session_id, records=records)
         if state.get("queue_suspended"):
             return {
                 "injected": False,

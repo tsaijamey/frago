@@ -258,6 +258,10 @@ class AgentDriver:
     # 返回 CompletionVerdict；探针不可用（如 jsonl 尚未生成）时返回 None，driver
     # 当帧退回 pane done_signal。不设置时（opencode/codex）行为完全不变。
     completion_probe: Callable[[TmuxAgentSession], CompletionVerdict | None] | None = None
+    # 可选：先开工门禁（#126）。当 completion_probe 返回 None 退回 done_signal 时，
+    # 若本轮从未出现过开工迹象（忙碌屏或探针推进），不得立刻把停留的就绪屏误判成「答完」，
+    # 须在有界观察窗（FRAGO_TURN_NO_WORK_GRACE_S，默认 180s）内继续等待，窗口用尽再降级收口。
+    work_before_done: bool = False
     # 可选：清空输入框残留文本的自愈动作，返回"确已清空"与否。给 claude 这类
     # 懒重绘 TUI 用——清行键（C-u）立即清空缓冲区，但 pane 不重绘、仍显示旧文本，
     # "发键后读屏等空输入框"的通用验证注定失败，必须由 driver 自己用结构手段

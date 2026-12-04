@@ -421,14 +421,20 @@ def run_turn(
         effective_env["FRAGO_KERNEL_MODEL"] = model.strip()
     if wire and wire.strip():
         effective_env["FRAGO_KERNEL_WIRE"] = wire.strip().lower()
-    unset_env: tuple[str, ...] = ()
-    if profile_id is not None and not has_inline_api_key:
-        unset_env = tuple(k for k in _KERNEL_CRED_ENVS if k not in effective_env)
+    from frago.session.self_id import inherited_session_identity_unset_keys
+
+    effective_env.setdefault("FRAGO_CLI_AGENT", "coreagent")
     if session_id:
         effective_env.setdefault("FRAGO_SESSION_ID", session_id)
         effective_env.setdefault(
             "FRAGO_CONV_KEY", os.environ.get("FRAGO_CONV_KEY") or session_id
         )
+    unset_list: list[str] = list(inherited_session_identity_unset_keys(keep=effective_env.keys()))
+    if profile_id is not None and not has_inline_api_key:
+        for k in _KERNEL_CRED_ENVS:
+            if k not in effective_env and k not in unset_list:
+                unset_list.append(k)
+    unset_env: tuple[str, ...] = tuple(unset_list)
     if _should_use_tmux():
         try:
             tmux_collected = _run_tmux_process(

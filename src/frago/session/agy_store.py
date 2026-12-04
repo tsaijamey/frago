@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 # 与 codex / opencode 的映射文件同级同规格。
 _DEFAULT_BINDINGS_PATH = Path.home() / ".frago" / "agy-sessions.json"
 BINDINGS_PATH = _DEFAULT_BINDINGS_PATH
-_claim_lock = threading.Lock()
+_claim_lock = threading.RLock()
 
 
 def _bindings_path() -> Path:
@@ -1267,15 +1267,31 @@ def claim_conversation(
             since_s, taken, conversations, _matches
         )
         if len(safe_handle) >= 6:
-            for _moment, cid, first_content in fresh_transcripts:
-                if first_content and safe_handle in first_content:
-                    return cid
+            handle_hits = [
+                cid
+                for _moment, cid, first_content in fresh_transcripts
+                if first_content and safe_handle in first_content
+            ]
+            if len(handle_hits) == 1:
+                return handle_hits[0]
+            if len(handle_hits) > 1:
+                return None
         if squeezed_tail and not _history_contradicts_workspace(
             candidates, since_s, squeezed_tail
         ):
-            for _moment, cid, first_content in fresh_transcripts:
-                if first_content and squeezed_tail in _squeeze(first_content):
-                    return cid
+            tail_hits = [
+                cid
+                for _moment, cid, first_content in fresh_transcripts
+                if first_content and squeezed_tail in _squeeze(first_content)
+            ]
+            if len(tail_hits) == 1:
+                return tail_hits[0]
+            if len(tail_hits) > 1:
+                return None
+        # 同目录并发歧义保护（#123）：存在多个未认领新鲜会话且有 handle 时，
+        # 禁止落入启发式盲猜，宁可留待下一拍也不把甲认成乙。
+        if handle and len(fresh_transcripts) > 1:
+            return None
 
     hinted = _last_conversation_for(directory)
     if hinted and hinted not in taken:
@@ -1332,9 +1348,12 @@ def claim_and_bind(
     since_ms: int,
     *,
     prompt_tail: str | None = None,
+    exclude_ids: set[str] | frozenset[str] | None = None,
 ) -> str | None:
-    """互斥执行「认领 + 落盘绑定」：防止并发会话在各自写绑定前挑中同一个编号。"""
-    with _claim_lock:
+    """跨进程+进程内互斥执行「认领 + 落盘绑定」：防止并发会话在各自写绑定前挑中同一个编号（#123）。"""
+    from frago.file_guard import locked_file
+
+    with locked_file(_bindings_path(), timeout_s=5.0, exclusive=True), _claim_lock:
         existing = get_binding(frago_session_id)
         if existing is not None:
             return existing
@@ -1343,10 +1362,12 @@ def claim_and_bind(
             since_ms,
             prompt_tail=prompt_tail,
             handle=frago_session_id,
+            exclude_ids=exclude_ids,
         )
         if not claimed:
             return None
-        put_binding(frago_session_id, claimed, directory)
+        if not put_binding(frago_session_id, claimed, directory):
+            return None
         return claimed
 
 
@@ -1440,9 +1461,11 @@ def _is_caller_of_handle(frago_session_id: str, candidate_conversation_id: str) 
 def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> bool:
     """写入映射。一旦建立就不再重认（重认会让两场会话的记录互串）。
 
-    若目标 ``conversation_id`` 恰好是该 ``frago_session_id`` 的派发调用方自身，则拒绝写入并
-    返回 ``False``，从源头阻断「把调用方误认领为子会话」的污染链路。
+    若目标 ``conversation_id`` 恰好是该 ``frago_session_id`` 的派发调用方自身，或已被其他
+    ``frago_session_id`` 抢先占用，则拒绝写入并返回 ``False``，从源头阻断并发串线（#123）。
     """
+    from frago.file_guard import locked_file
+
     if _is_caller_of_handle(frago_session_id, conversation_id):
         logger.warning(
             "Refusing agy put_binding: conversation_id=%s equals caller of handle=%s",
@@ -1450,14 +1473,24 @@ def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> 
             frago_session_id,
         )
         return False
-    bindings = _load_bindings()
-    bindings[frago_session_id] = {
-        "frago_session_id": frago_session_id,
-        "agy_conversation_id": conversation_id,
-        "directory": normalize_directory(directory),
-        "claimed_at": int(time.time() * 1000),
-    }
-    _save_bindings(bindings)
+    with locked_file(_bindings_path(), timeout_s=5.0, exclusive=True), _claim_lock:
+        bindings = _load_bindings()
+        for other_key, other_entry in bindings.items():
+            if other_key != frago_session_id and other_entry.get("agy_conversation_id") == conversation_id:
+                logger.warning(
+                    "Refusing agy put_binding: conversation_id=%s already bound to %s (requested by %s)",
+                    conversation_id,
+                    other_key,
+                    frago_session_id,
+                )
+                return False
+        bindings[frago_session_id] = {
+            "frago_session_id": frago_session_id,
+            "agy_conversation_id": conversation_id,
+            "directory": normalize_directory(directory),
+            "claimed_at": int(time.time() * 1000),
+        }
+        _save_bindings(bindings)
     try:
         from frago.session.async_dispatch import sync_claimed_target_session_id
 
@@ -1485,10 +1518,13 @@ def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> 
 
 def drop_binding(frago_session_id: str) -> None:
     """清掉映射（如续接一场已被用户删掉的 agy 会话）。"""
-    bindings = _load_bindings()
-    if bindings.pop(frago_session_id, None) is None:
-        return
-    _save_bindings(bindings)
+    from frago.file_guard import locked_file
+
+    with locked_file(_bindings_path(), timeout_s=5.0, exclusive=True), _claim_lock:
+        bindings = _load_bindings()
+        if bindings.pop(frago_session_id, None) is None:
+            return
+        _save_bindings(bindings)
 
 
 def drop_bindings_pointing_at(conversation_id: str) -> list[str]:
@@ -1497,18 +1533,21 @@ def drop_bindings_pointing_at(conversation_id: str) -> list[str]:
     与 codex / opencode 同一条规矩：映射的键是 frago 侧的编号、值是 agy 侧的编号，
     两边不是同一个编号空间，按值反查并摘除。
     """
-    bindings = _load_bindings()
-    dropped = [
-        key
-        for key, entry in bindings.items()
-        if entry.get("agy_conversation_id") == conversation_id
-    ]
-    if not dropped:
-        return []
-    for key in dropped:
-        del bindings[key]
-    _save_bindings(bindings)
-    return dropped
+    from frago.file_guard import locked_file
+
+    with locked_file(_bindings_path(), timeout_s=5.0, exclusive=True), _claim_lock:
+        bindings = _load_bindings()
+        dropped = [
+            key
+            for key, entry in bindings.items()
+            if entry.get("agy_conversation_id") == conversation_id
+        ]
+        if not dropped:
+            return []
+        for key in dropped:
+            del bindings[key]
+        _save_bindings(bindings)
+        return dropped
 
 
 # ── 会话删除 ────────────────────────────────────────────────────────
