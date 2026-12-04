@@ -24,10 +24,31 @@ from pathlib import Path
 from frago_recipe import Recipe
 
 # 飞书是国内服务，带着代理打飞书会被判地域异常。
-# 这六个变量必须在 import lark_oapi 之前清理。
+# 仅清理代理环境变量还不够：Python 的 requests / urllib 在无环境变量时会回退读取
+# 操作系统级代理（macOS/Windows 系统代理），必须同时把飞书域名写入 NO_PROXY 兜底。
+# 以上操作必须在 import lark_oapi 之前完成。
 for _leaked in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                 "http_proxy", "https_proxy", "all_proxy"):
     os.environ.pop(_leaked, None)
+_NO_PROXY_REQUIRED = (
+    "open.feishu.cn",
+    ".feishu.cn",
+    "feishu.cn",
+    "open.larksuite.com",
+    ".larksuite.com",
+    "localhost",
+    "127.0.0.1",
+    "::1",
+)
+_existing_no_proxy = [
+    item.strip()
+    for key in ("NO_PROXY", "no_proxy")
+    for item in os.environ.get(key, "").split(",")
+    if item.strip()
+]
+_merged_no_proxy = ",".join(dict.fromkeys([*_existing_no_proxy, *_NO_PROXY_REQUIRED]))
+os.environ["NO_PROXY"] = _merged_no_proxy
+os.environ["no_proxy"] = _merged_no_proxy
 
 import lark_oapi as lark  # noqa: E402
 from lark_oapi.api.im.v1 import (  # noqa: E402
