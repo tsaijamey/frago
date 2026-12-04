@@ -958,5 +958,93 @@ class TestWedgedOntologyErrorUnlock:
         workbench_queue.reset_runtime_state()
 
 
+class TestCardAnswerAsyncEnqueue:
+    """PM-RELEASE-20261204-EMPLOYEE-GRID-MODAL-FIX-1: 决策卡 wait=false 异步入队优先插队并自动解挂。"""
+
+    def test_enqueue_prepend_puts_card_answer_before_existing_next_tasks(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        sid = "00a02979-7eb4-5c70-94ae-867c8281e3f7"
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+        workbench_queue.reset_runtime_state()
+
+        workbench_queue.enqueue(
+            sid,
+            text="后续任务 1",
+            prompt="后续任务 1",
+            auto_schedule=False,
+        )
+        workbench_queue.enqueue(
+            sid,
+            text="【answer】A",
+            prompt="【answer】A",
+            auto_schedule=False,
+            prepend=True,
+        )
+
+        texts = [it["text"] for it in workbench_queue.list_queue(sid)]
+        assert texts == ["【answer】A", "后续任务 1"]
+        workbench_queue.reset_runtime_state()
+
+    def test_session_send_enqueue_resumes_suspended_queue_for_card_answer(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from types import SimpleNamespace
+
+        from frago.server.services import session_send
+
+        sid = "00a02979-7eb4-5c70-94ae-867c8281e3f8"
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+        workbench_queue.reset_runtime_state()
+
+        # 预设：队列中已有旧任务且处于挂起态
+        workbench_queue.enqueue(
+            sid,
+            text="旧排队任务",
+            prompt="旧排队任务",
+            auto_schedule=False,
+        )
+        workbench_queue.suspend_queue(sid, block_reason="queue_suspended")
+        assert workbench_queue.get_queue_control_state(sid)["queue_suspended"] is True
+
+        scheduled: list[str] = []
+        monkeypatch.setattr(
+            workbench_queue,
+            "schedule_auto_inject_after_settle",
+            lambda s, **_kw: scheduled.append(s),
+        )
+        monkeypatch.setattr(
+            session_send,
+            "resolve_target",
+            lambda _sid, cwd_hint=None: SimpleNamespace(
+                is_new=False, family="agy", agent_type="agy", cwd=str(tmp_path)
+            ),
+        )
+
+        hooks = session_send.build_session_send_runtime_hooks(
+            prompt_override="【answer】A",
+            raw_text="【answer】A",
+            wait=False,
+        )
+        res = hooks["enqueue"](
+            session_id=sid,
+            message="【answer】A",
+            block_reason="queue_suspended",
+            queue_suspended=True,
+        )
+
+        assert res["status"] == "queued"
+        assert res["queue_suspended"] is False
+        assert workbench_queue.get_queue_control_state(sid)["queue_suspended"] is False
+        assert [it["text"] for it in workbench_queue.list_queue(sid)] == ["【answer】A", "旧排队任务"]
+        assert scheduled == [sid]
+        workbench_queue.reset_runtime_state()
+
+
+
 
 

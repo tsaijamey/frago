@@ -958,6 +958,12 @@ def build_session_send_runtime_hooks(
         final_prompt = prompt_override if prompt_override is not None else message
         display_text = raw_text if raw_text is not None else message
         img_paths, doc_paths = _extract_attachment_paths(attachments)
+        is_card_answer = isinstance(display_text, str) and display_text.lstrip().startswith("【answer】")
+        if is_card_answer and queue_suspended:
+            workbench_queue.resume_queue(session_id)
+            queue_suspended = False
+            if block_reason == "queue_suspended":
+                block_reason = None
         workbench_queue.enqueue(
             session_id,
             text=display_text,
@@ -967,6 +973,7 @@ def build_session_send_runtime_hooks(
             doc_paths=doc_paths,
             cwd=target.cwd or cwd_hint,
             auto_schedule=not queue_suspended,
+            prepend=is_card_answer,
         )
         items = workbench_queue.list_queue(session_id)
         return {
