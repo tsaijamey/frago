@@ -900,10 +900,29 @@ describe('文档批注打包填入输入框', () => {
   });
 });
 
-describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Task 列表', () => {
-  it('忙碌态（running）默认主按钮为「排队下一任务 / Next Task」且暴露「打断并发送」，空闲态切回「发送」且隐藏打断按钮', async () => {
+describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、快捷键契约与 Next Task 列表', () => {
+  it('运行中空输入仅留纯「停止」键，有输入切「打断并发送」+「排队发送」，空闲态为标准「发送」，全站仅 Cmd/Ctrl+Enter 提交、Enter 不提交', async () => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/stop')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sid: SID,
+            alive: true,
+            busy: true,
+            stopped: true,
+            name: 'frago-test',
+            via: 'tmux',
+            error: null,
+          }),
+        } as unknown as Response;
+      }
+      return okResponse();
+    });
     const onSent = vi.fn();
     const onEnqueue = vi.fn(async () => ({}));
+    const onStopped = vi.fn();
     const { rerender } = render(
       <Composer
         sessionId={SID}
@@ -911,31 +930,56 @@ describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Tas
         running
         onSent={onSent}
         onEnqueue={onEnqueue}
+        onStopped={onStopped}
       />
     );
 
-    // 忙碌态检查
-    expect(screen.getByTestId('composer-state-chip').getAttribute('data-state')).toBe('busy');
-    expect(screen.getByTestId('composer-state-chip').textContent).toContain('运行中 · 排队优先');
-    expect(screen.getByTestId('composer-send').textContent).toContain('排队下一任务');
-    expect(screen.getByTestId('composer-interrupt-btn').textContent).toContain('打断并发送');
-    expect(screen.getByTestId('composer-kbd-hint').textContent).toContain('排队下一任务');
-    expect(screen.queryByTestId('composer-enqueue')).toBeNull();
-    expect(screen.queryByTestId('composer-enqueue-badge')).toBeNull();
+    // 1. 运行中 + 空输入：彻底移除冗余状态胶囊与快捷键条；右侧仅显示纯「停止」键
+    expect(screen.queryByTestId('composer-state-chip')).toBeNull();
+    expect(screen.queryByTestId('composer-kbd-hint')).toBeNull();
+    expect(screen.queryByTestId('composer-interrupt-btn')).toBeNull();
+    expect(screen.queryByTestId('composer-send')).toBeNull();
+    expect(screen.getByTestId('composer-stop-btn').textContent).toContain('停止');
+
+    // 点击纯「停止」键走 POST /stop { force: true } 并触发 onStopped
+    fireEvent.click(screen.getByTestId('composer-stop-btn'));
+    await waitFor(() => expect(onStopped).toHaveBeenCalledTimes(1));
+    expect(fetchMock.mock.calls[0][0]).toContain(`/api/workbench/sessions/${SID}/stop`);
+    expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string)).toEqual({ force: true });
+    fetchMock.mockClear();
 
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-    expect(input.placeholder).toContain('排队下一条');
+    expect(input.placeholder).toContain('发下一条消息');
 
-    // 忙碌态点主按钮（或单按 Enter）走排队，不直发也不打断
+    // 2. 运行中 + 有输入：切出中性「打断并发送」+ 品牌绿「排队发送」，隐藏纯「停止」键
     fireEvent.change(input, { target: { value: '等这轮结束后再跑这句' } });
-    fireEvent.click(screen.getByTestId('composer-send'));
+    expect(screen.queryByTestId('composer-stop-btn')).toBeNull();
+    expect(screen.getByTestId('composer-interrupt-btn').textContent).toContain('打断并发送');
+    expect(screen.getByTestId('composer-send').textContent).toContain('排队发送');
+
+    // 运行态单按 Enter 绝不触发排队或发送
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onEnqueue).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 运行态按 Cmd+Enter 触发排队发送
+    fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
     await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(1));
     expect(onEnqueue).toHaveBeenCalledWith('等这轮结束后再跑这句', [], [], []);
     expect(fetchMock).not.toHaveBeenCalled();
     expect(onSent).not.toHaveBeenCalled();
     expect(input.value).toBe('');
 
-    // 切换到空闲态
+    // 草稿清空后立刻回落为纯「停止」键
+    expect(screen.getByTestId('composer-stop-btn').textContent).toContain('停止');
+    expect(screen.queryByTestId('composer-interrupt-btn')).toBeNull();
+
+    // 运行态按 Ctrl+Enter 同样触发排队发送
+    fireEvent.change(input, { target: { value: 'Windows/Linux Ctrl+Enter 排队' } });
+    fireEvent.keyDown(input, { key: 'Enter', ctrlKey: true });
+    await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(2));
+
+    // 3. 空闲态：标准「发送」按钮（空输入禁用、有输入激活），无停止/打断按钮
     rerender(
       <Composer
         sessionId={SID}
@@ -943,21 +987,23 @@ describe('双态输入区（#sessions/top2-send）、打断确认条与 Next Tas
         running={false}
         onSent={onSent}
         onEnqueue={onEnqueue}
+        onStopped={onStopped}
       />
     );
-    expect(screen.getByTestId('composer-state-chip').getAttribute('data-state')).toBe('idle');
-    expect(screen.getByTestId('composer-state-chip').textContent).toContain('空闲 · 自然直发');
-    expect(screen.getByTestId('composer-send').textContent).toContain('发送');
-    expect(screen.getByTestId('composer-send').textContent).not.toContain('Next Task');
+    expect(screen.queryByTestId('composer-state-chip')).toBeNull();
+    expect(screen.queryByTestId('composer-kbd-hint')).toBeNull();
+    expect(screen.queryByTestId('composer-stop-btn')).toBeNull();
     expect(screen.queryByTestId('composer-interrupt-btn')).toBeNull();
-    expect(screen.getByTestId('composer-kbd-hint').textContent).toContain('直接发送');
+    expect(screen.getByTestId('composer-send').textContent).toContain('发送');
+    expect((screen.getByTestId('composer-send') as HTMLButtonElement).disabled).toBe(true);
 
-    // 空闲态单按 Enter 直接发送；Shift+Enter 不提交
+    // 空闲态输入文字后，单按 Enter 绝不发送；Cmd/Ctrl+Enter 发送
     fireEvent.change(input, { target: { value: '直接开始本轮' } });
-    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect((screen.getByTestId('composer-send') as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.keyDown(input, { key: 'Enter' });
     expect(fetchMock).not.toHaveBeenCalled();
 
-    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.keyDown(input, { key: 'Enter', metaKey: true });
     await waitFor(() => expect(onSent).toHaveBeenCalledTimes(1));
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(sentBody(fetchMock).text).toBe('直接开始本轮');

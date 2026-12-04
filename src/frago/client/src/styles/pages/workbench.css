@@ -4340,39 +4340,35 @@
   );
 }
 
-/* Double-Bezel 输入盒外框：彻底替代刺眼的 3px --focus-ring 常亮粗绿圈 */
+/* 全圆角胶囊输入盒外框：中性细描边，聚焦态仅中性微提亮（零高饱和绿框与浅绿光晕） */
 .wb-composer-shell {
-  border: 1px solid var(--border-color);
+  border: 1px solid var(--border-strong);
   background: var(--bg-card);
-  box-shadow:
-    inset 0 1px 0 var(--bezel-highlight),
-    inset 0 0 0 1px var(--border-subtle),
-    var(--shadow-card);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+[data-theme='light'] .wb-composer-shell {
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .wb-composer-shell:hover:not([data-focused='yes']) {
-  border-color: var(--border-strong);
-  box-shadow:
-    inset 0 1px 0 var(--bezel-highlight),
-    inset 0 0 0 1px var(--border-subtle),
-    var(--shadow-card-hover);
+  border-color: rgba(255, 255, 255, 0.22);
 }
 
-/* 常规点击聚焦：克制的中性绿混色细边框 + 2px 极淡微晕 */
-.wb-composer-shell[data-focused='yes'] {
-  border-color: color-mix(in srgb, var(--accent-primary) 42%, var(--border-color));
-  box-shadow:
-    inset 0 1px 0 var(--bezel-highlight),
-    0 0 0 2px color-mix(in srgb, var(--accent-primary) 10%, transparent),
-    var(--shadow-card);
+[data-theme='light'] .wb-composer-shell:hover:not([data-focused='yes']) {
+  border-color: rgba(0, 0, 0, 0.24);
 }
 
-/* 纯键盘 Tab 聚焦（:focus-within 且内部有 :focus-visible）：满足无障碍高亮 */
-.wb-composer-shell:has(:focus-visible) {
-  border-color: var(--accent-primary);
-  box-shadow:
-    inset 0 1px 0 var(--bezel-highlight),
-    0 0 0 3px color-mix(in srgb, var(--accent-primary) 18%, transparent);
+.wb-composer-shell[data-focused='yes'],
+.wb-composer-shell:focus-within {
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+}
+
+[data-theme='light'] .wb-composer-shell[data-focused='yes'],
+[data-theme='light'] .wb-composer-shell:focus-within {
+  border-color: rgba(0, 0, 0, 0.3);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .wb-pcb-grid[data-compact='true'] {
@@ -5683,30 +5679,81 @@
   border-left: 1px solid rgba(255, 255, 255, 0.35);
 }
 
-.btn.danger-interrupt {
+/* 运行态按钮状态机：全圆角胶囊（32px），克制中性描边「停止」「打断并发送」，零红绿撞色 */
+.btn.composer-stop {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 9px;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
   border-radius: 999px;
-  font-size: 11.5px;
+  font-size: 12.5px;
   font-weight: 500;
-  background: transparent;
-  color: var(--accent-danger, #dc2626);
-  border: 1px solid rgba(220, 38, 38, 0.38);
-  transition: background-color 0.15s ease, border-color 0.15s ease;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
   cursor: pointer;
   white-space: nowrap;
 }
 
-.btn.danger-interrupt:hover:not(:disabled),
-.btn.danger-interrupt.is-armed {
-  background: rgba(220, 38, 38, 0.1);
-  border-color: var(--accent-danger, #dc2626);
+.btn.composer-stop:hover:not(:disabled) {
+  background: var(--accent-error-10, rgba(220, 38, 38, 0.1));
+  border-color: var(--accent-error-border, rgba(220, 38, 38, 0.35));
+  color: var(--accent-error, #dc2626);
 }
 
-.btn.danger-interrupt:disabled {
+.btn.composer-stop:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--border-strong);
+}
+
+.btn.composer-stop:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn.composer-interrupt {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 500;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid var(--border-strong);
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease,
+    color 0.12s ease;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn.composer-interrupt:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.btn.composer-interrupt:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--border-strong);
+}
+
+.btn.composer-interrupt.is-armed {
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.btn.composer-interrupt:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }

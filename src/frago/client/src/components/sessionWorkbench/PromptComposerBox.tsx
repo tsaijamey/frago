@@ -115,11 +115,11 @@ export interface PromptComposerBoxProps {
   statusChipSlot?: ReactNode;
   /** 快捷键提示插槽（位于输入盒底部，不影响 compact 胶囊折叠判定）。 */
   kbdHintSlot?: ReactNode;
-  /** 单按 Enter（非 Shift/组合键且非 IME 组字中）直接触发提交；Shift+Enter 换行。 */
-  submitOnEnter?: boolean;
+  /** 隐藏主提交按钮（例如运行中且空输入时仅保留右侧纯「停止」胶囊键）。 */
+  hideSubmitButton?: boolean;
   /** 主提交按钮的英文/辅助副标（如 "Next Task"），在按钮内部随主标签展示。 */
   submitSubLabel?: string;
-  /** 在 compact 胶囊态下也显示文字主按钮（用于双态「排队下一任务」/「发送」及 Next Task 副标）。 */
+  /** 在 compact 胶囊态下也显示文字主按钮（用于「排队发送」/「发送」）。 */
   showSubmitTextInPill?: boolean;
   submitLabel: string;
   submittingLabel?: string;
@@ -180,7 +180,7 @@ export default function PromptComposerBox({
   rightActionsSlot,
   statusChipSlot,
   kbdHintSlot,
-  submitOnEnter = false,
+  hideSubmitButton = false,
   submitSubLabel,
   showSubmitTextInPill = false,
   submitLabel,
@@ -420,20 +420,7 @@ export default function PromptComposerBox({
         onCancel();
         return;
       }
-      if (
-        submitOnEnter &&
-        e.key === 'Enter' &&
-        !e.shiftKey &&
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        !e.nativeEvent.isComposing
-      ) {
-        e.preventDefault();
-        if (canSubmit) void onSubmit();
-        return;
-      }
-      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
         e.preventDefault();
         if (canSubmit) void onSubmit();
       }
@@ -442,7 +429,6 @@ export default function PromptComposerBox({
       canSubmit,
       onSubmit,
       onCancel,
-      submitOnEnter,
       menuOpen,
       menuEntries,
       menuActive,
@@ -510,8 +496,7 @@ export default function PromptComposerBox({
 
   if (isCompact) {
     const compactMinLines = isPill ? 1 : Math.max(minLines, 2);
-    const hasMetaFooter = Boolean(statusChipSlot || kbdHintSlot);
-    const shellRadius = isPill && !hasMetaFooter ? 'rounded-[24px]' : 'rounded-[16px]';
+    const shellRadius = isPill ? 'rounded-[24px]' : 'rounded-[20px]';
     return (
       <div
         data-testid={`${idPrefix}-shell`}
@@ -526,7 +511,7 @@ export default function PromptComposerBox({
         <div
           data-compact={isPill ? 'true' : 'false'}
           className={`wb-pcb-grid relative min-w-0 ${
-            isPill ? `${shellRadius} px-2.5 py-[6px]` : 'rounded-[16px] px-3.5 py-2.5'
+            isPill ? 'min-h-[46px] rounded-[24px] px-2 py-[6px]' : 'rounded-[20px] px-3 py-2'
           }`}
         >
           <input
@@ -608,13 +593,9 @@ export default function PromptComposerBox({
                 title={t('workbench.composer.addAttachment')}
                 disabled={disabled || attachCount >= MAX_ATTACHMENTS}
                 onClick={() => filePicker.current?.click()}
-                className={
-                  isPill
-                    ? 'flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40'
-                    : 'flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-text-muted transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40'
-                }
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"
               >
-                <Plus size={isPill ? 17 : 16} strokeWidth={isPill ? 1.6 : 1.5} />
+                <Plus size={17} strokeWidth={1.6} />
               </button>
             )}
           </div>
@@ -627,68 +608,62 @@ export default function PromptComposerBox({
             className={
               isPill
                 ? 'flex shrink-0 items-center gap-1.5 [grid-area:actions]'
-                : 'mt-1.5 flex shrink-0 items-center gap-2 justify-self-end [grid-area:actions]'
+                : 'mt-1.5 flex shrink-0 items-center gap-1.5 justify-self-end [grid-area:actions]'
             }
           >
             {rightActionsSlot}
 
-            <button
-              type="button"
-              data-testid={submitTestId ?? `${idPrefix}-send`}
-              aria-label={submitAriaLabel ?? submitLabel}
-              title={submitAriaLabel ?? submitLabel}
-              disabled={!canSubmit}
-              onClick={() => void onSubmit()}
-              className={
-                isPill && !showSubmitTextInPill
-                  ? `flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed ${
-                      submitting
-                        ? 'bg-bg-active text-text-secondary'
-                        : canSubmit
-                          ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
-                          : 'bg-bg-active text-text-dim'
-                    }`
-                  : isPill
-                    ? `flex h-7 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed ${
+            {!hideSubmitButton ? (
+              <button
+                type="button"
+                data-testid={submitTestId ?? `${idPrefix}-send`}
+                aria-label={submitAriaLabel ?? submitLabel}
+                title={submitAriaLabel ?? submitLabel}
+                disabled={!canSubmit}
+                onClick={() => void onSubmit()}
+                className={
+                  isPill && !showSubmitTextInPill
+                    ? `flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed ${
                         submitting
                           ? 'bg-bg-active text-text-secondary'
                           : canSubmit
                             ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
                             : 'bg-bg-active text-text-dim'
                       }`
-                    : `flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] px-3 text-[12px] font-medium transition-colors disabled:cursor-not-allowed ${
+                    : `flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed ${
                         submitting
                           ? 'bg-bg-active text-text-secondary'
                           : canSubmit
                             ? 'bg-accent-primary text-[var(--text-on-accent)] hover:brightness-105'
                             : 'bg-bg-active text-text-dim'
                       }`
-              }
-            >
-              {submitting ? (
-                <Loader2 size={isPill && !showSubmitTextInPill ? 15 : 13} className="animate-spin" />
-              ) : isPill && !showSubmitTextInPill ? (
-                <ArrowUp size={16} strokeWidth={2} />
-              ) : (
-                <SendHorizontal size={13} />
-              )}
-              {isPill && !showSubmitTextInPill ? (
-                <span className="sr-only">
-                  {submitting ? (submittingLabel ?? submitLabel) : submitLabel}
-                </span>
-              ) : (
-                <>
-                  <span>{submitting ? (submittingLabel ?? submitLabel) : submitLabel}</span>
-                  {!submitting && submitSubLabel ? (
-                    <span className="wb-submit-sub btn-sub">{submitSubLabel}</span>
-                  ) : null}
-                </>
-              )}
-            </button>
+                }
+              >
+                {submitting ? (
+                  <Loader2 size={isPill && !showSubmitTextInPill ? 15 : 13} className="animate-spin" />
+                ) : isPill && !showSubmitTextInPill ? (
+                  <ArrowUp size={16} strokeWidth={2} />
+                ) : (
+                  <SendHorizontal size={13} />
+                )}
+                {isPill && !showSubmitTextInPill ? (
+                  <span className="sr-only">
+                    {submitting ? (submittingLabel ?? submitLabel) : submitLabel}
+                  </span>
+                ) : (
+                  <>
+                    <span>{submitting ? (submittingLabel ?? submitLabel) : submitLabel}</span>
+                    {!submitting && submitSubLabel ? (
+                      <span className="wb-submit-sub btn-sub">{submitSubLabel}</span>
+                    ) : null}
+                  </>
+                )}
+              </button>
+            ) : null}
           </div>
         </div>
-        {hasMetaFooter ? (
-          <div className="flex items-center justify-between gap-2 border-t border-border-subtle/60 px-3 py-1">
+        {statusChipSlot || kbdHintSlot ? (
+          <div className="flex items-center justify-between gap-2 px-3 py-1">
             <div className="min-w-0">{statusChipSlot}</div>
             {isPill && kbdHintSlot ? <div className="shrink-0">{kbdHintSlot}</div> : null}
           </div>
