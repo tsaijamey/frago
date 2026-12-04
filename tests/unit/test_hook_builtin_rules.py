@@ -921,3 +921,85 @@ def test_cite_sources_five_kernels_agy_and_opencode_alignment(tmp_path: Path) ->
         env_overrides={"FRAGO_HARNESS": "agy"},
     )
     assert CITE_SNIPPET not in pre_agy_2.get("hookSpecificOutput", {}).get("additionalContext", "")
+
+
+AGY_NATIVE_SUBAGENT_DENY_RULE_ID = "builtin-tool-agy-native-subagent-workflow-deny"
+
+
+def test_agy_native_subagent_workflow_deny_rule_and_polished_agent_deny_structure() -> None:
+    new_rule = _get_rule(AGY_NATIVE_SUBAGENT_DENY_RULE_ID)
+    assert new_rule["source"] == "builtin"
+    assert new_rule["event"] == "PreToolUse"
+    assert new_rule["priority"] == 290
+    assert new_rule["dedup_scope"] == "always"
+    assert new_rule["action"]["type"] == "deny_tool_call"
+    reason = new_rule["action"]["reason"]
+    assert "frago agent --prompt-file" in reason
+    assert "frago employee invoke" in reason
+    assert "FRAGO_AGENT_ROLE=worker" in reason
+
+    assert new_rule["match"]["type"] == "any_of"
+    matched_tools = {
+        c["value"]
+        for c in new_rule["match"]["clauses"]
+        if c.get("type") == "tool_name_eq"
+    }
+    assert matched_tools == {"run_workflow", "invoke_subagent", "define_subagent", "swarm"}
+
+    agent_rule = _get_rule("builtin-tool-agent-deny")
+    agent_reason = agent_rule["action"]["reason"]
+    assert "Claude Code 自带的子代理" not in agent_reason
+    assert "内核自带的子代理" in agent_reason
+    assert "frago agent --prompt-file" in agent_reason
+    assert "frago employee invoke" in agent_reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        ("run_workflow", {"Script": "print(1)", "Description": "test"}),
+        ("invoke_subagent", {"TypeName": "research", "Role": "Test", "Prompt": "hi"}),
+        ("define_subagent", {"Name": "tmp", "Description": "d", "SystemPrompt": "s"}),
+        ("swarm", {"action": "add", "name": "w1", "brief": "b"}),
+        ("Agent", {"prompt": "hi", "subagent_type": "Explore"}),
+    ],
+)
+def test_agy_native_subagent_workflow_deny_blocks_all_target_tools_via_engine(
+    tmp_path: Path, tool_name: str, tool_input: dict
+) -> None:
+    out = _run_tool_event_via_frago_core_engine(
+        tmp_path,
+        event="PreToolUse",
+        tool_name=tool_name,
+        tool_input=tool_input,
+        session_id=f"agy-deny-{tool_name}-{uuid.uuid4().hex[:8]}",
+        env_overrides={"FRAGO_HARNESS": "agy"},
+    )
+    hook_out = out.get("hookSpecificOutput", {})
+    assert hook_out.get("permissionDecision") == "deny", f"Expected deny for {tool_name}, got {out!r}"
+    reason = hook_out.get("permissionDecisionReason", "")
+    assert "frago agent --prompt-file" in reason
+    assert "frago employee invoke" in reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        ("Bash", {"command": "ls"}),
+        ("Read", {"file_path": "/tmp/a.txt"}),
+        ("Write", {"file_path": "/tmp/a.txt", "content": "hi"}),
+    ],
+)
+def test_agy_native_subagent_workflow_deny_zero_false_positives_on_regular_tools(
+    tmp_path: Path, tool_name: str, tool_input: dict
+) -> None:
+    out = _run_tool_event_via_frago_core_engine(
+        tmp_path,
+        event="PreToolUse",
+        tool_name=tool_name,
+        tool_input=tool_input,
+        session_id=f"agy-allow-{tool_name}-{uuid.uuid4().hex[:8]}",
+        env_overrides={"FRAGO_HARNESS": "agy"},
+    )
+    hook_out = out.get("hookSpecificOutput", {})
+    assert hook_out.get("permissionDecision") != "deny", f"Unexpected deny for {tool_name}: {out!r}"
