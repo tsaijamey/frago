@@ -2023,6 +2023,8 @@
       "filterCallbackBacklog": "待回传",
       "filterRunning": "运行中",
       "branchShort": "分支",
+      "empFilterActive": "已筛选",
+      "empFilterClearShort": "清除",
       "empFilterClear": "清除员工过滤",
       "empFilterPrefix": "只看 {{name}}",
       "timeline": "日历 · 时间轴",

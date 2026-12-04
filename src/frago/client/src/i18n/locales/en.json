@@ -2023,6 +2023,8 @@
       "filterCallbackBacklog": "Backlog",
       "filterRunning": "Running",
       "branchShort": "Branch",
+      "empFilterActive": "Filtered",
+      "empFilterClearShort": "Clear",
       "empFilterClear": "Clear employee filter",
       "empFilterPrefix": "Only {{name}}",
       "timeline": "Calendar · Timeline",

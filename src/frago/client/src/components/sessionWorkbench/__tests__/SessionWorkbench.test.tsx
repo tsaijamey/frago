@@ -2186,11 +2186,23 @@ describe('SessionRail 左栏', () => {
     expect(items[1].querySelector('.emp-av-spacer')).toBeTruthy();
     expect(screen.getByTestId('emp-name-stock').textContent).toBe('Stock 投研与策略专员');
 
-    // 点击员工名字触发单员工过滤并展示 .emp-filter-bar，再点清除恢复全部
+    // 点击员工名字触发单员工过滤并展示 .emp-filter-bar（含「已筛选」标识与独立「清除」按钮），再点清除恢复全部
     fireEvent.click(screen.getByTestId('emp-name-stock'));
     expect(screen.getByTestId('emp-filter-pill').textContent).toContain('Stock 投研与策略专员');
+    expect(screen.getByTestId('emp-filter-badge').textContent).toContain('已筛选');
+    const clearBtn = screen.getByTestId('emp-filter-clear');
+    expect(clearBtn.textContent).toContain('清除');
+    expect(clearBtn.getAttribute('title')).toBe('清除员工过滤');
     expect(screen.getAllByTestId('session-item')).toHaveLength(1);
-    fireEvent.click(screen.getByTestId('emp-filter-clear'));
+    fireEvent.click(clearBtn);
+    expect(screen.queryByTestId('emp-filter-pill')).toBeNull();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(2);
+
+    // 误触退出兜底：处于单员工过滤态时，点击上方「全部」标签一并清除员工过滤
+    fireEvent.click(screen.getByTestId('emp-name-stock'));
+    expect(screen.getByTestId('emp-filter-pill')).toBeTruthy();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('rail-filter-all'));
     expect(screen.queryByTestId('emp-filter-pill')).toBeNull();
     expect(screen.getAllByTestId('session-item')).toHaveLength(2);
   });

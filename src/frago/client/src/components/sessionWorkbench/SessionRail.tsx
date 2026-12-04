@@ -20,6 +20,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Filter,
   Loader2,
   Plus,
   Search,
@@ -202,6 +203,9 @@ export default function SessionRail({
       pendingParentFilterRef.current = nextParent !== prevPropFilter.current ? nextParent : null;
       setRailFilter(next);
       setFilter(nextParent);
+      if (next === 'all') {
+        setEmpFilter(null);
+      }
     },
     [setFilter]
   );
@@ -819,6 +823,7 @@ export default function SessionRail({
           aria-selected={railFilter === 'all'}
           aria-pressed={railFilter === 'all'}
           data-testid="rail-filter-all"
+          title={empFilter ? t('workbench.rail.empFilterClear') : undefined}
           onClick={() => selectRailFilter('all')}
           className={`rtf-btn ${railFilter === 'all' ? 'on' : ''}`}
         >
@@ -865,9 +870,17 @@ export default function SessionRail({
           className="emp-filter-bar shrink-0"
           data-testid="emp-filter-pill"
           data-emp-color={empMeta.color}
+          role="status"
+          aria-live="polite"
         >
+          <span className="emp-filter-badge" data-testid="emp-filter-badge">
+            <Filter size={11} strokeWidth={2.2} aria-hidden="true" />
+            <span>{t('workbench.rail.empFilterActive')}</span>
+          </span>
           <EmployeeAvatar employeeId={empMeta.id} size={16} testId="emp-filter-av" />
-          <span className="emp-filter-name trunc">{empMeta.title}</span>
+          <span className="emp-filter-name trunc" title={empMeta.title}>
+            {empMeta.title}
+          </span>
           <span className="emp-filter-cnt num">{rows.length}</span>
           <button
             type="button"
@@ -877,7 +890,8 @@ export default function SessionRail({
             aria-label={t('workbench.rail.empFilterClear')}
             onClick={() => setEmpFilter(null)}
           >
-            <X size={12} />
+            <span>{t('workbench.rail.empFilterClearShort')}</span>
+            <X size={12} strokeWidth={2.2} aria-hidden="true" />
           </button>
         </div>
       ) : null}
@@ -1002,15 +1016,27 @@ export default function SessionRail({
             ))}
           </div>
         ) : !rows.length ? (
-          <p className="px-3 py-8 text-center text-[12px] text-text-muted">
-            {empFilter
-              ? t('workbench.rail.emptyEmployee')
-              : railFilter === 'decision'
-                ? t('workbench.rail.emptyDecision')
-                : railFilter === 'foryou'
-                  ? t('workbench.rail.emptyForYou')
-                  : t('workbench.rail.empty')}
-          </p>
+          <div className="px-3 py-8 text-center text-[12px] text-text-muted">
+            <p>
+              {empFilter
+                ? t('workbench.rail.emptyEmployee')
+                : railFilter === 'decision'
+                  ? t('workbench.rail.emptyDecision')
+                  : railFilter === 'foryou'
+                    ? t('workbench.rail.emptyForYou')
+                    : t('workbench.rail.empty')}
+            </p>
+            {empFilter ? (
+              <button
+                type="button"
+                className="emp-filter-empty-clear"
+                data-testid="emp-filter-empty-clear"
+                onClick={() => setEmpFilter(null)}
+              >
+                {t('workbench.rail.empFilterClear')}
+              </button>
+            ) : null}
+          </div>
         ) : (
           <Virtuoso
             ref={virtuoso}
