@@ -450,6 +450,8 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         await daemon_service.stop()
     if ingestion_scheduler is not None:
         await ingestion_scheduler.stop()
+        from frago.server.services.ingestion.scheduler import set_ingestion_scheduler
+        set_ingestion_scheduler(None)
     await tab_cleanup.stop()
     await ui_session_lifecycle.stop()
     await virtual_os.stop()
@@ -475,22 +477,24 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
 
 async def _start_ingestion_scheduler(logger):
-    """Start the task ingestion scheduler if enabled in config."""
+    """Initialize the task ingestion scheduler (always registered for hot-reload) and start if enabled."""
     try:
         import json as _json
-
-        config_file = Path.home() / ".frago" / "config.json"
-        if not config_file.exists():
-            return None
-        raw_config = _json.loads(config_file.read_text(encoding="utf-8"))
-        ingestion_config = raw_config.get("task_ingestion") or {}
-        if not ingestion_config.get("enabled", False):
-            return None
 
         from frago.server.services.ingestion.scheduler import (
             ChannelConfig,
             IngestionScheduler,
+            set_ingestion_scheduler,
         )
+
+        config_file = Path.home() / ".frago" / "config.json"
+        raw_config = (
+            _json.loads(config_file.read_text(encoding="utf-8"))
+            if config_file.exists()
+            else {}
+        )
+        ingestion_config = raw_config.get("task_ingestion") or {}
+        enabled = bool(ingestion_config.get("enabled", False))
 
         channel_configs = [
             cfg for cfg in (
@@ -498,11 +502,17 @@ async def _start_ingestion_scheduler(logger):
             )
             if cfg.enabled
         ]
-        if not channel_configs:
-            logger.info("No enabled ingestion channels configured, skipping scheduler")
-            return None
 
         scheduler = IngestionScheduler(channels=channel_configs)
+        set_ingestion_scheduler(scheduler)
+
+        if not enabled:
+            logger.info("Task ingestion disabled in config; scheduler registered idle for hot-reload")
+            return scheduler
+        if not channel_configs:
+            logger.info("No enabled ingestion channels configured; scheduler registered idle for hot-reload")
+            return scheduler
+
         await scheduler.start()
         return scheduler
     except Exception as e:

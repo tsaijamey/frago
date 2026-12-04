@@ -8,7 +8,7 @@ import subprocess
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from frago.init import agent_core as _agent_core_mod
 from frago.init.agent_core import core_installed
@@ -499,13 +499,26 @@ async def get_recipe_secrets(recipe_name: str) -> RecipeSecretsResponse:
 
 @router.put("/settings/recipe-secrets/{recipe_name}", response_model=ApiResponse)
 async def update_recipe_secrets(recipe_name: str, request: RecipeSecretsUpdateRequest) -> ApiResponse:
-    """Update secrets for a recipe in recipes.local.json."""
+    """Update secrets for a recipe in recipes.local.json and hot-restart matching stream channels."""
     result = RecipeSecretsService.update_recipe_secrets(recipe_name, request.updates)
 
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("error"))
 
-    return ApiResponse(status="ok", message="Recipe secrets updated")
+    restarted: list[str] = []
+    try:
+        from frago.server.services.ingestion.scheduler import get_ingestion_scheduler
+
+        scheduler = get_ingestion_scheduler()
+        if scheduler is not None:
+            restarted = await scheduler.restart_recipe_streams(recipe_name)
+    except Exception:
+        logger.warning("Hot-restart stream channels after secret update failed", exc_info=True)
+
+    msg = "Recipe secrets updated"
+    if restarted:
+        msg = f"Recipe secrets updated; restarted stream channel(s): {', '.join(restarted)}"
+    return ApiResponse(status="ok", message=msg)
 
 
 # ============================================================
@@ -1678,6 +1691,12 @@ class TaskIngestionChannelDTO(BaseModel):
     notify_recipe: str
     poll_interval_seconds: int = 120
     poll_timeout_seconds: int = 20
+    mode: str = "poll"
+    enabled: bool = True
+    default_employee_id: str | None = None
+    default_agent_kernel: str | None = None
+    default_profile_id: str | None = None
+    bindings: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class TaskIngestionConfigDTO(BaseModel):
@@ -1735,14 +1754,18 @@ async def get_task_ingestion() -> TaskIngestionGetResponse:
 async def put_task_ingestion(
     payload: TaskIngestionConfigDTO,
 ) -> TaskIngestionPutResponse:
-    """Validate and persist task ingestion configuration.
+    """Validate, persist, and hot-reload task ingestion configuration.
 
-    Returns `requires_restart: true` so the UI can prompt the user to restart
-    the server — the IngestionScheduler only reads this config at boot.
+    Preserves existing `mode`, `enabled`, `default_*`, and `bindings` on
+    already-registered channels when older callers omit those optional fields.
     """
     from frago.init.config_manager import load_config, save_config
     from frago.init.models import TaskIngestionChannel, TaskIngestionConfig
     from frago.recipes.lookup import validate_recipe_exists
+    from frago.server.services.ingestion.scheduler import (
+        ChannelConfig,
+        get_ingestion_scheduler,
+    )
 
     # Validate every referenced recipe exists up-front so partial writes don't
     # happen on first bad name.
@@ -1753,23 +1776,63 @@ async def put_task_ingestion(
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
+    config = load_config()
+    existing_by_name = {c.name: c for c in config.task_ingestion.channels}
+    _PRESERVE_IF_OMITTED = (
+        "mode",
+        "enabled",
+        "default_employee_id",
+        "default_agent_kernel",
+        "default_profile_id",
+        "bindings",
+    )
+
+    merged_channels: list[TaskIngestionChannel] = []
     try:
+        for ch in payload.channels:
+            data = ch.model_dump()
+            prev = existing_by_name.get(ch.name)
+            if prev is not None:
+                prev_data = prev.model_dump()
+                for field_name in _PRESERVE_IF_OMITTED:
+                    if field_name not in ch.model_fields_set:
+                        data[field_name] = prev_data.get(field_name)
+            merged_channels.append(TaskIngestionChannel(**data))
+
         new_ti = TaskIngestionConfig(
             enabled=payload.enabled,
-            channels=[
-                TaskIngestionChannel(**ch.model_dump()) for ch in payload.channels
-            ],
+            channels=merged_channels,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    config = load_config()
     config.task_ingestion = new_ti
     save_config(config)
 
+    try:
+        from frago.server.services.routing.channel_route_resolver import (
+            get_channel_route_resolver,
+        )
+
+        get_channel_route_resolver().reload(config)
+    except Exception:
+        logger.debug("ChannelRouteResolver reload skipped", exc_info=True)
+
+    scheduler = get_ingestion_scheduler()
+    requires_restart = True
+    if scheduler is not None:
+        try:
+            await scheduler.reload(
+                enabled=new_ti.enabled,
+                channels=[ChannelConfig(**c.model_dump()) for c in new_ti.channels],
+            )
+            requires_restart = False
+        except Exception:
+            logger.warning("Hot-reload of IngestionScheduler failed", exc_info=True)
+
     return TaskIngestionPutResponse(
         status="ok",
-        requires_restart=True,
+        requires_restart=requires_restart,
         message=f"Saved {len(new_ti.channels)} channel(s)",
     )
 

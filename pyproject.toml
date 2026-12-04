@@ -60,6 +60,9 @@ dependencies = [
     "edge-tts>=7.2.8",
     # 内置 Excel 工作簿原位读写（frago app xlsx），配合 pillow 保证带图表格往返不丢图。
     "openpyxl>=3.1.0",
+    # 飞书随包内置配方（feishu_stream_messages / feishu_send_message）的官方 SDK 依赖，
+    # 确保全新机器装完 frago 即可开箱收发飞书消息与长连接，无需手动补装。
+    "lark-oapi>=1.4.0",
 ]
 
 [project.optional-dependencies]
