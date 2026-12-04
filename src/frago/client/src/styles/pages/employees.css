@@ -3659,6 +3659,51 @@ mark.emp-hl {
   flex-wrap: wrap;
 }
 
+.emq-session-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: inherit;
+  line-height: 1.4;
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.14s, background 0.14s;
+}
+
+.emq-session-link:hover:not(:disabled) {
+  color: var(--accent-primary);
+  background: var(--bg-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.emq-session-link:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.emq-session-link:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.emq-session-link-ico {
+  flex-shrink: 0;
+  opacity: 0.78;
+  transition: transform 0.14s, opacity 0.14s;
+}
+
+.emq-session-link:hover:not(:disabled) .emq-session-link-ico {
+  opacity: 1;
+  transform: translate(1px, -1px);
+}
+
 .emq-opts {
   display: flex;
   flex-direction: column;

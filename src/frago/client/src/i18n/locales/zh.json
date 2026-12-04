@@ -3442,6 +3442,11 @@
       "totalSessions": "共 {{count}} 场",
       "totalSessionsStandby": "待命 · 共 {{count}} 场"
     },
+    "interactiveModal": {
+      "sessionMeta": "所属会话：{{title}}",
+      "goToSession": "前往会话",
+      "goToSessionTitle": "收起浮窗并前往会话：{{title}}"
+    },
     "avatar": {
       "modalTitle": "自定义员工头像",
       "closeTitle": "关闭（不保存更改）",

@@ -3442,6 +3442,11 @@
       "totalSessions": "{{count}} total",
       "totalSessionsStandby": "Standby · {{count}} total"
     },
+    "interactiveModal": {
+      "sessionMeta": "Session: {{title}}",
+      "goToSession": "Open Session",
+      "goToSessionTitle": "Minimize modal and open session: {{title}}"
+    },
     "avatar": {
       "modalTitle": "Customize Employee Avatar",
       "closeTitle": "Close without saving",

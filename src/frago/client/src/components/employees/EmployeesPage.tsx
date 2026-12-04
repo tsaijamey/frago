@@ -19,7 +19,10 @@ import { useEmployeeList, type EmployeePost } from '@/hooks/useEmployees';
 import { useWorkbenchSessions, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { useEmployeeModalQueue } from '@/hooks/useEmployeeModalQueue';
 import { useAutoRefresh } from '@/hooks/useAutoRefresh';
-import { resolveSessionEmployeeOwner } from '@/utils/employeeModalQueue';
+import {
+  resolveSessionEmployeeOwner,
+  type EmployeeModalQueueItem,
+} from '@/utils/employeeModalQueue';
 import EmployeeCardGrid, { type EmployeeGridStatusFilter } from './EmployeeCardGrid';
 import EmployeeFocusWorkspace from './EmployeeFocusWorkspace';
 import EmployeeInteractiveModal from './EmployeeInteractiveModal';
@@ -36,6 +39,8 @@ function employeeActiveCount(post: EmployeePost): number {
 export default function EmployeesPage() {
   const { t } = useTranslation();
   const launchWorkbenchSession = usePageStore((s) => s.launchWorkbenchSession);
+  const promoteSessionToToday = usePageStore((s) => s.promoteSessionToToday);
+  const switchPage = usePageStore((s) => s.switchPage);
 
   const { employees, loading, error, reload: reloadEmployees } = useEmployeeList(true);
   const workbenchState = useWorkbenchSessions();
@@ -122,6 +127,25 @@ export default function EmployeesPage() {
     setFocusedEmpId(null);
     setFocusedSessionId(null);
   }, []);
+
+  // 多员工交互浮窗直达对应会话（PM-RELEASE-20261204-MODAL-GOTO-SESSION-1）：
+  // 1. 统一按「收起至顶部胶囊（保留原队位）」处理；
+  // 2. 所属员工主任务且匹配到在岗员工 -> 留在「员工」视图内原地展开并精准选中目标会话；
+  // 3. 关联后台执行任务（worker）或未匹配到员工 -> 触发当日豁免置顶并跳转全局任务工作台打开。
+  const handleGoToModalSession = useCallback(
+    (item: EmployeeModalQueueItem) => {
+      modalQueue.closeModal(true);
+      const matchedEmployee =
+        item.sourceType !== 'worker' ? employeeById.get(item.employeeId) ?? null : null;
+      if (matchedEmployee) {
+        handleFocusEmployee(matchedEmployee, item.sessionId);
+        return;
+      }
+      promoteSessionToToday(item.sessionId);
+      switchPage('session_workbench', item.sessionId);
+    },
+    [modalQueue, employeeById, handleFocusEmployee, promoteSessionToToday, switchPage]
+  );
 
   // 返回网格后恢复之前的纵向滚动位置
   useEffect(() => {
@@ -282,6 +306,7 @@ export default function EmployeesPage() {
         durationSec={modalQueue.durationSec}
         transitionPhase={modalQueue.transitionPhase}
         onSubmittingChange={modalQueue.setTimerPaused}
+        onGoToSession={handleGoToModalSession}
         onDecided={modalQueue.markDecided}
         onClose={modalQueue.closeModal}
       />

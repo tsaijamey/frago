@@ -462,4 +462,281 @@ describe('EmployeesPage (PM-RELEASE-20261202-EMPLOYEE-GRID-MODAL-1)', () => {
     expect(parsedBody.text).toContain('【answer】');
     fetchSpy.mockRestore();
   });
+
+  it('已决策复核态可点击「所属会话」与「前往会话」跳转，提交在途态两个入口禁用防竞态', async () => {
+    const onGoToSession = vi.fn();
+    const onDecided = vi.fn();
+    const onClose = vi.fn();
+    let resolveSend!: () => void;
+    const onSendDecision = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        })
+    );
+
+    const item: EmployeeModalQueueItem = {
+      id: 'emp-goto-1::rec-1::stop_card',
+      employeeId: 'stock',
+      sessionId: 'emp-goto-1',
+      sessionTitle: 'APEXP-5109 澄清说明草稿复核',
+      recordId: 'rec-1',
+      sourceType: 'employee',
+      triggerKind: 'stop_card',
+      isLastStopCard: true,
+      title: '请审核上方草稿',
+      description: '',
+      decisionBlock: {
+        type: 'single-choice',
+        question: '请审核上方草稿',
+        why: '',
+        options: [
+          { key: 'A', label: '草稿 OK', effect: '挂起等沟通', reversible: true, recommended: true },
+        ],
+        multi: false,
+        draft: null,
+        suggestions: [],
+        fromTeammate: false,
+        request: null,
+        changes: null,
+      },
+      requeuedCount: 0,
+      enqueuedAt: NOW,
+    };
+
+    const { rerender } = render(
+      <EmployeeInteractiveModal
+        activeItem={item}
+        employee={STOCK_POST}
+        queueLength={2}
+        decided={false}
+        decisionSummary=""
+        decidedAt=""
+        notice=""
+        remainingMs={90_000}
+        durationSec={120}
+        transitionPhase="idle"
+        onSendDecision={onSendDecision}
+        onGoToSession={onGoToSession}
+        onDecided={onDecided}
+        onClose={onClose}
+      />
+    );
+
+    // 未决策态：两个入口均可点击跳转
+    const sessionLink = screen.getByTestId('emq-session-link');
+    const goToBtn = screen.getByTestId('emq-goto-session-btn');
+    expect(sessionLink).toHaveTextContent('APEXP-5109 澄清说明草稿复核');
+    expect(goToBtn).toBeEnabled();
+    fireEvent.click(sessionLink);
+    fireEvent.click(goToBtn);
+    expect(onGoToSession).toHaveBeenCalledTimes(2);
+    expect(onGoToSession).toHaveBeenLastCalledWith(item);
+
+    // 提交请求在途：两个入口均被禁用，点击不触发跳转
+    fireEvent.click(screen.getByTestId('emq-confirm-decision-btn'));
+    expect(screen.getByTestId('emq-session-link')).toBeDisabled();
+    expect(screen.getByTestId('emq-goto-session-btn')).toBeDisabled();
+    fireEvent.click(screen.getByTestId('emq-session-link'));
+    fireEvent.click(screen.getByTestId('emq-goto-session-btn'));
+    expect(onGoToSession).toHaveBeenCalledTimes(2);
+
+    resolveSend();
+    await waitFor(() => {
+      expect(onDecided).toHaveBeenCalledTimes(1);
+    });
+
+    // 已决策复核态：两个入口恢复可用并可点击跳转
+    rerender(
+      <EmployeeInteractiveModal
+        activeItem={item}
+        employee={STOCK_POST}
+        queueLength={1}
+        decided={true}
+        decisionSummary="已选择 [A] 草稿 OK"
+        decidedAt="17:15"
+        notice=""
+        remainingMs={75_000}
+        durationSec={120}
+        transitionPhase="idle"
+        onSendDecision={onSendDecision}
+        onGoToSession={onGoToSession}
+        onDecided={onDecided}
+        onClose={onClose}
+      />
+    );
+    expect(screen.getByTestId('emq-session-link')).toBeEnabled();
+    expect(screen.getByTestId('emq-goto-session-btn')).toBeEnabled();
+    fireEvent.click(screen.getByTestId('emq-goto-session-btn'));
+    expect(onGoToSession).toHaveBeenCalledTimes(3);
+  });
+
+  it('所属员工主任务（含超出 24h 时间窗）点击「前往会话」原地展开并保留原队位；worker 条目兜底跳全局工作台并触发当日豁免置顶', async () => {
+    const oldTs = NOW - 48 * 3600_000;
+    const oldStockSession: WorkbenchSession = {
+      session_id: 'ses-stock-old-48h',
+      family: 'claude-code',
+      title: '48小时前历史复盘草稿',
+      directory: '~/.frago/data/stock',
+      created_at: oldTs - 3600_000,
+      last_active_at: oldTs,
+      last_reply_at: oldTs,
+      agent_paths: [],
+      status: 'done',
+      lifecycle_state: 'completed',
+      digest_done: '待核对草稿',
+      digest_stuck: null,
+      origin: 'human',
+      parent_session_id: null,
+      employee_id: 'stock',
+      need_decision: true,
+    };
+    const pmPendingSession: WorkbenchSession = {
+      ...MOCK_SESSIONS[1],
+      need_decision: true,
+    };
+    const workerPendingSession: WorkbenchSession = {
+      session_id: 'ses-worker-pending-1',
+      family: 'claude-code',
+      title: 'Worker 后台巡检任务',
+      directory: '~/.frago/data/stock',
+      created_at: NOW - 600_000,
+      last_active_at: NOW - 60_000,
+      last_reply_at: NOW - 60_000,
+      agent_paths: [],
+      status: 'done',
+      lifecycle_state: 'completed',
+      digest_done: '待确认',
+      digest_stuck: null,
+      origin: 'worker',
+      parent_session_id: 'ses-stock-1',
+      employee_id: null,
+      need_decision: true,
+    };
+
+    const makeDecisionRecord = (id: string, q: string) => ({
+      id,
+      seq: 1,
+      ts: NOW,
+      kind: 'tool.result',
+      agent_path: [],
+      payload: {
+        status: 'ok',
+        body: JSON.stringify({
+          frago_ui_component: 'decision-card',
+          component_type: 'single-choice',
+          data: {
+            type: 'single-choice',
+            question: q,
+            why: '请先核对上下文草稿',
+            options: [{ key: 'A', label: '确认', effect: '继续执行', recommended: true }],
+          },
+        }),
+      },
+    });
+
+    // 第一幕：员工主任务（超出 24h 窗）原地展开 + 保留原队位 #1
+    usePageStore.setState({
+      currentPage: 'employees',
+      workbenchSessionId: null,
+      promotedTodayIds: [],
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/employees/stock/sessions')) {
+        return mockJsonResponse({
+          employee_id: 'stock',
+          sessions: [MOCK_SESSIONS[0], oldStockSession],
+          total: 2,
+          active_count: 1,
+          completed_count: 1,
+          has_more: false,
+        });
+      }
+      if (url.includes('/api/employees/frago-pm/sessions')) {
+        return mockJsonResponse({
+          employee_id: 'frago-pm',
+          sessions: [pmPendingSession],
+          total: 1,
+          active_count: 0,
+          completed_count: 1,
+          has_more: false,
+        });
+      }
+      if (url.includes('/api/employees')) {
+        return mockJsonResponse({ employees: [STOCK_POST, PM_POST], total: 2 });
+      }
+      if (url.includes('/api/workbench/sessions/ses-stock-old-48h/records')) {
+        return mockJsonResponse({
+          records: [makeDecisionRecord('rec-old-1', '请确认 48h 前草稿')],
+        });
+      }
+      if (url.includes('/api/workbench/sessions/ses-pm-1/records')) {
+        return mockJsonResponse({
+          records: [makeDecisionRecord('rec-pm-1', '请确认 PM 议题')],
+        });
+      }
+      if (url.includes('/api/workbench/sessions')) {
+        return mockJsonResponse([oldStockSession, pmPendingSession, MOCK_SESSIONS[0]]);
+      }
+      return mockJsonResponse({ records: [] });
+    });
+
+    const firstRender = render(<EmployeesPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId('emp-queue-modal')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('emq-session-link')).toHaveTextContent('48小时前历史复盘草稿');
+
+    fireEvent.click(screen.getByTestId('emq-goto-session-btn'));
+
+    // 浮窗收起，留在员工视图原地展开，并命中 48h 前旧会话，同时保留队列第 1 位
+    await waitFor(() => {
+      expect(screen.queryByTestId('emp-queue-modal')).not.toBeInTheDocument();
+      expect(screen.getByTestId('emp-focus-workspace')).toBeInTheDocument();
+      expect(screen.getByTestId('emp-focus-active-session-title')).toHaveTextContent(
+        '48小时前历史复盘草稿'
+      );
+    });
+    expect(usePageStore.getState().currentPage).toBe('employees');
+    expect(screen.getByTestId('emp-focus-pending-btn')).toHaveTextContent('待拍板 · #1');
+    firstRender.unmount();
+
+    // 第二幕：worker 关联执行任务兜底跳全局任务工作台并触发当日豁免置顶
+    usePageStore.setState({
+      currentPage: 'employees',
+      workbenchSessionId: null,
+      promotedTodayIds: [],
+    });
+    fetchMock.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/employees')) {
+        return mockJsonResponse({ employees: [STOCK_POST], total: 1 });
+      }
+      if (url.includes('/api/workbench/sessions/ses-worker-pending-1/records')) {
+        return mockJsonResponse({
+          records: [makeDecisionRecord('rec-worker-1', '请确认后台任务')],
+        });
+      }
+      if (url.includes('/api/workbench/sessions')) {
+        return mockJsonResponse([MOCK_SESSIONS[0], workerPendingSession]);
+      }
+      return mockJsonResponse({ records: [] });
+    });
+
+    render(<EmployeesPage />);
+    await waitFor(() => {
+      expect(screen.getByTestId('emp-queue-modal')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('modal-worker-source-tag')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('emq-session-link'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('emp-queue-modal')).not.toBeInTheDocument();
+      expect(usePageStore.getState().currentPage).toBe('session_workbench');
+      expect(usePageStore.getState().workbenchSessionId).toBe('ses-worker-pending-1');
+    });
+    expect(usePageStore.getState().promotedTodayIds).toContain('ses-worker-pending-1');
+  });
 });
