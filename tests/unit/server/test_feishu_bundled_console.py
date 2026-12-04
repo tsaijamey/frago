@@ -434,3 +434,52 @@ def test_feishu_console_blank_protection_no_secret_leak_and_order(tmp_path: Path
     assert state["secrets"]["feishu_stream_messages"]["app_id"] == "cli_updated_id"
     assert state["secrets"]["feishu_stream_messages"]["app_secret"] == "sec_top_secret"
     assert state["secrets"]["feishu_send_message"]["app_secret"] == "sec_top_secret"
+
+
+def test_feishu_recipes_bypass_os_system_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 feishu_send_message 与 feishu_stream_messages 清理代理并设置 NO_PROXY，绕过操作系统级代理。"""
+    import os
+    import sys
+    import urllib.request
+    import requests.utils
+
+    bundled_root = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "frago"
+        / "resources"
+        / "recipes"
+        / "atomic"
+        / "system"
+    )
+    runtime_dir = str(Path(__file__).resolve().parents[3] / "src" / "frago" / "recipes" / "runtime")
+    if runtime_dir not in sys.path:
+        sys.path.insert(0, runtime_dir)
+
+    fake_os_proxies = {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: fake_os_proxies)
+    monkeypatch.setattr(requests.utils, "getproxies", lambda: fake_os_proxies)
+
+    for recipe_name, main_call in (
+        ("feishu_send_message", "\nFeishuSendMessage.main()\n"),
+        ("feishu_stream_messages", "\nFeishuStreamMessages.main()\n"),
+    ):
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+        monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+        monkeypatch.setenv("NO_PROXY", "internal.corp")
+        monkeypatch.delenv("no_proxy", raising=False)
+
+        recipe_path = bundled_root / recipe_name / "recipe.py"
+        source = recipe_path.read_text(encoding="utf-8").replace(main_call, "\n")
+        exec(compile(source, str(recipe_path), "exec"), {"__name__": f"{recipe_name}_proxy_test"})
+
+        for leaked in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            assert leaked not in os.environ
+
+        assert "internal.corp" in os.environ["NO_PROXY"]
+        assert "open.feishu.cn" in os.environ["NO_PROXY"]
+        assert os.environ["no_proxy"] == os.environ["NO_PROXY"]
+        assert requests.utils.get_environ_proxies("https://open.feishu.cn/open-apis/im/v1/messages") == {}
+        assert requests.utils.get_environ_proxies("http://127.0.0.1:8093/api/health") == {}
+        assert urllib.request.proxy_bypass("open.feishu.cn") is True
