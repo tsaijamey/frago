@@ -378,4 +378,88 @@ describe('EmployeesPage (PM-RELEASE-20261202-EMPLOYEE-GRID-MODAL-1)', () => {
     fireEvent.click(screen.getByTestId('emq-close-after-decide-btn'));
     expect(onClose).toHaveBeenCalledWith(false);
   });
+
+  it('点右上角 × 与遮罩层直接收起至胶囊（true），点「暂不拍板」才排回队尾切下一位（false），默认提交传 wait:false', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy.mockClear();
+    fetchSpy.mockResolvedValueOnce(
+      new Response(JSON.stringify({ status: 'queued' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const onDecided = vi.fn();
+    const onClose = vi.fn();
+    const onSubmittingChange = vi.fn();
+
+    const item: EmployeeModalQueueItem = {
+      id: 'emp-1::rec-1::stop_card',
+      employeeId: 'stock',
+      sessionId: 'emp-1',
+      sessionTitle: '决策会话',
+      recordId: 'rec-1',
+      sourceType: 'employee',
+      triggerKind: 'stop_card',
+      isLastStopCard: true,
+      title: '是否继续？',
+      description: '',
+      decisionBlock: {
+        type: 'single-choice',
+        question: '是否继续？',
+        why: '',
+        options: [
+          { key: 'A', label: '继续', effect: '开始执行', reversible: true, recommended: true },
+        ],
+        multi: false,
+        draft: null,
+        suggestions: [],
+        fromTeammate: false,
+        request: null,
+        changes: null,
+      },
+      requeuedCount: 0,
+      enqueuedAt: NOW,
+    };
+
+    render(
+      <EmployeeInteractiveModal
+        activeItem={item}
+        employee={STOCK_POST}
+        queueLength={2}
+        decided={false}
+        decisionSummary=""
+        decidedAt=""
+        notice=""
+        remainingMs={90_000}
+        durationSec={120}
+        transitionPhase="idle"
+        onSubmittingChange={onSubmittingChange}
+        onDecided={onDecided}
+        onClose={onClose}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('modal-close-btn'));
+    expect(onClose).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByTestId('emq-modal-backdrop'));
+    expect(onClose).toHaveBeenLastCalledWith(true);
+
+    fireEvent.click(screen.getByTestId('emq-defer-btn'));
+    expect(onClose).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(screen.getByTestId('emq-confirm-decision-btn'));
+    await waitFor(() => {
+      expect(onDecided).toHaveBeenCalledWith('已选择 [A] 继续', item.id);
+    });
+    expect(onSubmittingChange).toHaveBeenCalledWith(true);
+    expect(onSubmittingChange).toHaveBeenLastCalledWith(false);
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [, init] = fetchSpy.mock.calls[0];
+    const parsedBody = JSON.parse(String(init?.body ?? '{}')) as { text?: string; wait?: boolean };
+    expect(parsedBody.wait).toBe(false);
+    expect(parsedBody.text).toContain('【answer】');
+    fetchSpy.mockRestore();
+  });
 });

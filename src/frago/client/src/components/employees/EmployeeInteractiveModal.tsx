@@ -11,13 +11,11 @@
  * - 队列切换三路径保持遮罩稳定不闪烁，浮窗本体平滑平移缩放过渡（支持 `prefers-reduced-motion` 降级）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bot, Check, Clock, Loader2, X } from 'lucide-react';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import type { ModalTransitionPhase } from '@/hooks/useEmployeeModalQueue';
-import ImageGridCard from '@/components/sessionWorkbench/ImageGridCard';
-import MermaidDiagram from '@/components/ui/MermaidDiagram';
 import { composeAnswer, isMany } from '@/utils/decisionBlock';
 import {
   EMQ_RING_C,
@@ -35,7 +33,8 @@ async function sendDecisionToSession(sessionId: string, text: string): Promise<v
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text }),
+      // 传 wait: false 走异步入队调度，立即返回不阻塞等整轮（防 180s 超时与 120s 倒计时打架）
+      body: JSON.stringify({ text, wait: false }),
     }
   );
   if (!res.ok) {
@@ -63,7 +62,9 @@ export interface EmployeeInteractiveModalProps {
   transitionPhase: ModalTransitionPhase;
   /** 可选自定义发送实现（供单测注入，缺省走真实 `/api/workbench/sessions/{sid}/send`）。 */
   onSendDecision?: (sessionId: string, text: string) => Promise<void>;
-  onDecided: (summary: string) => void;
+  /** 提交请求在途状态变更通知（用于暂停/恢复倒计时，防止请求未完被倒计时切走）。 */
+  onSubmittingChange?: (submitting: boolean) => void;
+  onDecided: (summary: string, expectedItemId?: string) => void;
   onClose: (dismissToCapsule?: boolean) => void;
 }
 
@@ -79,6 +80,7 @@ export default function EmployeeInteractiveModal({
   durationSec,
   transitionPhase,
   onSendDecision,
+  onSubmittingChange,
   onDecided,
   onClose,
 }: EmployeeInteractiveModalProps) {
@@ -88,6 +90,8 @@ export default function EmployeeInteractiveModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const activeItemId = activeItem?.id;
+  const activeItemIdRef = useRef<string | undefined>(activeItemId);
+  activeItemIdRef.current = activeItemId;
   const activeTriggerKind = activeItem?.triggerKind;
   const activeDecisionBlock = activeItem?.decisionBlock;
 
@@ -96,6 +100,7 @@ export default function EmployeeInteractiveModal({
     if (!activeItemId) return;
     setSubmitError(null);
     setSubmitting(false);
+    onSubmittingChange?.(false);
     setNote(activeDecisionBlock?.draft ?? '');
     if (activeTriggerKind === 'stop_card' && activeDecisionBlock) {
       const opts = activeDecisionBlock.options;
@@ -104,7 +109,7 @@ export default function EmployeeInteractiveModal({
     } else {
       setSelectedKeys([]);
     }
-  }, [activeItemId, activeTriggerKind, activeDecisionBlock]);
+  }, [activeItemId, activeTriggerKind, activeDecisionBlock, onSubmittingChange]);
 
   // Esc 关闭浮窗（收起至胶囊或结束当前已决策浮窗）
   useEffect(() => {
@@ -134,12 +139,7 @@ export default function EmployeeInteractiveModal({
       : '已移出队列 · 队列已清空'
     : `第 1 / ${Math.max(1, queueLength)} 位员工`;
 
-  const kindLabel =
-    activeItem.triggerKind === 'stop_card'
-      ? '最后 stop 交互卡'
-      : activeItem.triggerKind === 'flowchart'
-        ? '流程图交互组件'
-        : '设计预览图组件';
+  const kindLabel = '最后 stop 交互卡';
 
   const tipText = decided
     ? '已决策 · 已移出队列并停表'
@@ -182,33 +182,23 @@ export default function EmployeeInteractiveModal({
           (trimmedNote ? `（附注：${trimmedNote}）` : '')
         : trimmedNote;
 
+    const targetItemId = activeItem.id;
     setSubmitting(true);
+    onSubmittingChange?.(true);
     setSubmitError(null);
     try {
       const sender = onSendDecision ?? sendDecisionToSession;
       await sender(activeItem.sessionId, answerText);
-      onDecided(`已选择 ${summaryText}`);
+      onDecided(`已选择 ${summaryText}`, targetItemId);
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '提交失败，请重试');
+      if (activeItemIdRef.current === targetItemId) {
+        setSubmitError(err instanceof Error ? err.message : '提交失败，请重试');
+      }
     } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleSubmitVisualDecision = async (actionLabel: string) => {
-    if (decided || submitting) return;
-    const trimmedNote = note.trim();
-    const message = trimmedNote ? `${actionLabel}：${trimmedNote}` : actionLabel;
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const sender = onSendDecision ?? sendDecisionToSession;
-      await sender(activeItem.sessionId, message);
-      onDecided(message);
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '提交失败，请重试');
-    } finally {
-      setSubmitting(false);
+      if (activeItemIdRef.current === targetItemId) {
+        setSubmitting(false);
+      }
+      onSubmittingChange?.(false);
     }
   };
 
@@ -230,7 +220,7 @@ export default function EmployeeInteractiveModal({
         className="emq-bd"
         data-testid="emq-modal-backdrop"
         onClick={() => {
-          if (!submitting) onClose(false);
+          if (!submitting) onClose(true);
         }}
       />
       <div
@@ -341,10 +331,10 @@ export default function EmployeeInteractiveModal({
               type="button"
               className="emq-close"
               data-testid="modal-close-btn"
-              title="关闭窗口 (Esc)"
+              title="收起至顶部胶囊 (Esc)"
               aria-label="Close"
               disabled={submitting}
-              onClick={() => onClose(false)}
+              onClick={() => onClose(true)}
             >
               <X size={15} strokeWidth={1.8} />
             </button>
@@ -440,18 +430,6 @@ export default function EmployeeInteractiveModal({
             </>
           ) : null}
 
-          {activeItem.triggerKind === 'flowchart' && activeItem.mermaidCode ? (
-            <div className="emq-diagram-stage" data-testid="emq-flowchart-stage">
-              <MermaidDiagram source={activeItem.mermaidCode} />
-            </div>
-          ) : null}
-
-          {activeItem.triggerKind === 'image_grid' && activeItem.imageGrid ? (
-            <div data-testid="emq-image-gallery">
-              <ImageGridCard block={activeItem.imageGrid} />
-            </div>
-          ) : null}
-
           {submitError ? (
             <div className="rounded-[8px] border border-accent-error-border bg-accent-error-10 px-3 py-2 text-[12px] text-accent-error">
               {submitError}
@@ -488,68 +466,29 @@ export default function EmployeeInteractiveModal({
                 超时未决策将自动关闭并排回队尾；提交决策后立即移出队列并停表，保留窗口供复核。
               </span>
               <div className="emq-ft-acts">
-                {activeItem.triggerKind === 'stop_card' ? (
-                  <>
-                    <button
-                      type="button"
-                      className="emp-btn"
-                      data-testid="emq-defer-btn"
-                      disabled={submitting}
-                      onClick={() => onClose(false)}
-                    >
-                      暂不拍板（排回队尾）
-                    </button>
-                    <button
-                      type="button"
-                      className="emp-btn emp-btn-primary"
-                      data-testid="emq-confirm-decision-btn"
-                      disabled={!canConfirmStopCard}
-                      onClick={() => void handleSubmitStopCard()}
-                    >
-                      {submitting ? (
-                        <Loader2 size={13} className="cs-spin" />
-                      ) : (
-                        <Check size={13} strokeWidth={2} />
-                      )}
-                      确认拍板
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="emp-btn"
-                      data-testid="emq-defer-btn"
-                      disabled={submitting}
-                      onClick={() => onClose(false)}
-                    >
-                      暂不拍板（排回队尾）
-                    </button>
-                    <button
-                      type="button"
-                      className="emp-btn"
-                      data-testid="emq-secondary-decision-btn"
-                      disabled={submitting}
-                      onClick={() => void handleSubmitVisualDecision('退回修订')}
-                    >
-                      退回修订
-                    </button>
-                    <button
-                      type="button"
-                      className="emp-btn emp-btn-primary"
-                      data-testid="emq-confirm-decision-btn"
-                      disabled={submitting}
-                      onClick={() => void handleSubmitVisualDecision('确认放行')}
-                    >
-                      {submitting ? (
-                        <Loader2 size={13} className="cs-spin" />
-                      ) : (
-                        <Check size={13} strokeWidth={2} />
-                      )}
-                      确认放行
-                    </button>
-                  </>
-                )}
+                <button
+                  type="button"
+                  className="emp-btn"
+                  data-testid="emq-defer-btn"
+                  disabled={submitting}
+                  onClick={() => onClose(false)}
+                >
+                  暂不拍板（排回队尾）
+                </button>
+                <button
+                  type="button"
+                  className="emp-btn emp-btn-primary"
+                  data-testid="emq-confirm-decision-btn"
+                  disabled={!canConfirmStopCard}
+                  onClick={() => void handleSubmitStopCard()}
+                >
+                  {submitting ? (
+                    <Loader2 size={13} className="cs-spin" />
+                  ) : (
+                    <Check size={13} strokeWidth={2} />
+                  )}
+                  确认拍板
+                </button>
               </div>
             </>
           )}

@@ -15,6 +15,7 @@ import {
   EMQ_DEFAULT_DURATION_SEC,
   enqueueModalItem,
   extractModalTriggerFromRecords,
+  hasExhaustedTimeoutRound,
   promoteEmployeeToHead,
   removeModalItem,
   requeueItemToTail,
@@ -72,6 +73,7 @@ export function useEmployeeModalQueue({
   const [toast, setToast] = useState('');
   const [remainingMs, setRemainingMs] = useState(durationSec * 1000);
   const [transitionPhase, setTransitionPhase] = useState<ModalTransitionPhase>('idle');
+  const [timerPaused, setTimerPausedState] = useState(false);
 
   const queueRef = useRef<EmployeeModalQueueItem[]>([]);
   queueRef.current = queue;
@@ -79,6 +81,10 @@ export function useEmployeeModalQueue({
   activeRef.current = activeItem;
   const decidedRef = useRef(false);
   decidedRef.current = decided;
+  const timerPausedRef = useRef(false);
+  timerPausedRef.current = timerPaused;
+  const remainingMsRef = useRef(durationSec * 1000);
+  remainingMsRef.current = remainingMs;
   const isTransitioningRef = useRef(false);
   const durationSecRef = useRef(durationSec);
   durationSecRef.current = durationSec;
@@ -143,9 +149,12 @@ export function useEmployeeModalQueue({
       activeRef.current = head;
       setDecided(false);
       decidedRef.current = false;
+      setTimerPausedState(false);
+      timerPausedRef.current = false;
       setDecisionSummary('');
       setDecidedAt('');
       setNotice(noticeText);
+      remainingMsRef.current = totalMs;
       setRemainingMs(totalMs);
       deadlineMsRef.current = performance.now() + totalMs;
 
@@ -206,41 +215,56 @@ export function useEmployeeModalQueue({
     [openHeadImmediate, stopTimer]
   );
 
+  const setTimerPaused = useCallback((paused: boolean) => {
+    timerPausedRef.current = paused;
+    setTimerPausedState(paused);
+    if (!paused && activeRef.current && !decidedRef.current) {
+      const keepMs = Math.max(1000, remainingMsRef.current);
+      deadlineMsRef.current = performance.now() + keepMs;
+    }
+  }, []);
+
   const handleTimeoutRef = useRef<() => void>(() => {});
 
   const handleTimeout = useCallback(() => {
-    if (isTransitioningRef.current) return;
+    if (isTransitioningRef.current || timerPausedRef.current) return;
     stopTimer();
     const cur = activeRef.current;
     if (!cur || decidedRef.current) return;
     const empTitle = titlesRef.current.get(cur.employeeId) || cur.employeeId;
     const curQueue = queueRef.current;
+    const nextQueue = requeueItemToTail(curQueue, cur.id);
 
-    if (curQueue.length > 1) {
-      const nextQueue = requeueItemToTail(curQueue, cur.id);
+    // 每条最多自动超时重排 1 次：全员超时一轮仍未决策即收起至顶部胶囊，终止循环
+    if (curQueue.length > 1 && !hasExhaustedTimeoutRound(nextQueue)) {
       runTransitionToNext(() => ({
         nextQueue,
         noticeText: `「${empTitle}」倒计时结束仍未决策，已自动关闭并排回队尾，现已切换下一位员工。`,
       }));
     } else {
-      const nextQueue = requeueItemToTail(curQueue, cur.id);
       queueRef.current = nextQueue;
       setQueue(nextQueue);
       setActiveItem(null);
       activeRef.current = null;
       setDecided(false);
       decidedRef.current = false;
+      setTimerPausedState(false);
+      timerPausedRef.current = false;
       setNotice('');
       setTransitionPhase('idle');
-      showToast(`「${empTitle}」超时未决策，已收起至顶部待拍板队列，点击胶囊可随时重新打开`);
+      showToast(
+        curQueue.length > 1
+          ? '本轮待拍板员工均已超时未决策，已自动收起至顶部待拍板队列，点击胶囊可随时重新打开'
+          : `「${empTitle}」超时未决策，已收起至顶部待拍板队列，点击胶囊可随时重新打开`
+      );
     }
   }, [runTransitionToNext, showToast, stopTimer]);
 
   handleTimeoutRef.current = handleTimeout;
 
-  // 驱动平滑自减 SVG 圆环倒计时（rAF + 250ms 后台兜底）
+  // 驱动平滑自减 SVG 圆环倒计时（rAF + 250ms 后台兜底；提交在途暂停倒计时）
   useEffect(() => {
-    if (!activeItem || decided || transitionPhase === 'leaving') {
+    if (!activeItem || decided || timerPaused || transitionPhase === 'leaving') {
       stopTimer();
       return;
     }
@@ -250,11 +274,12 @@ export function useEmployeeModalQueue({
     }
 
     const tick = () => {
-      if (!activeRef.current || decidedRef.current || isTransitioningRef.current) {
+      if (!activeRef.current || decidedRef.current || timerPausedRef.current || isTransitioningRef.current) {
         stopTimer();
         return;
       }
       const left = Math.max(0, deadlineMsRef.current - performance.now());
+      remainingMsRef.current = left;
       setRemainingMs(left);
       if (left <= 0) {
         handleTimeoutRef.current();
@@ -265,11 +290,12 @@ export function useEmployeeModalQueue({
 
     rafIdRef.current = window.requestAnimationFrame(tick);
     intervalIdRef.current = window.setInterval(() => {
-      if (!activeRef.current || decidedRef.current || isTransitioningRef.current) {
+      if (!activeRef.current || decidedRef.current || timerPausedRef.current || isTransitioningRef.current) {
         stopTimer();
         return;
       }
       const left = Math.max(0, deadlineMsRef.current - performance.now());
+      remainingMsRef.current = left;
       setRemainingMs(left);
       if (left <= 0) {
         handleTimeoutRef.current();
@@ -279,7 +305,7 @@ export function useEmployeeModalQueue({
     return () => {
       stopTimer();
     };
-  }, [activeItem, decided, durationSec, transitionPhase, stopTimer]);
+  }, [activeItem, decided, timerPaused, durationSec, transitionPhase, stopTimer]);
 
   // 卸载清理所有定时器
   useEffect(() => {
@@ -408,16 +434,25 @@ export function useEmployeeModalQueue({
   /**
    * 标记当前条目已决策：
    * 立即移出队列 + 停止倒计时 + 记录已处理，但**绝不自动关闭窗口**！
+   * 若传入 `expectedItemId` 且当前展示窗口已切走，仅静默移出该条目，绝不错标当前窗口。
    */
   const markDecided = useCallback(
-    (summary: string) => {
+    (summary: string, expectedItemId?: string) => {
       const cur = activeRef.current;
-      if (!cur || decidedRef.current || isTransitioningRef.current) return;
-      stopTimer();
-      handledIdsRef.current.add(cur.id);
-      const nextQueue = removeModalItem(queueRef.current, cur.id);
+      const targetId = expectedItemId || cur?.id;
+      if (!targetId) return;
+
+      handledIdsRef.current.add(targetId);
+      const nextQueue = removeModalItem(queueRef.current, targetId);
       queueRef.current = nextQueue;
       setQueue(nextQueue);
+
+      if (!cur || cur.id !== targetId || decidedRef.current || isTransitioningRef.current) {
+        return;
+      }
+      stopTimer();
+      setTimerPausedState(false);
+      timerPausedRef.current = false;
       setDecided(true);
       decidedRef.current = true;
       setDecisionSummary(summary);
@@ -459,12 +494,27 @@ export function useEmployeeModalQueue({
       }
 
       const empTitle = titlesRef.current.get(cur.employeeId) || cur.employeeId;
+
+      if (dismissToCapsule) {
+        stopTimer();
+        setActiveItem(null);
+        activeRef.current = null;
+        setDecided(false);
+        decidedRef.current = false;
+        setTimerPausedState(false);
+        timerPausedRef.current = false;
+        setNotice('');
+        setTransitionPhase('idle');
+        showToast(`已收起至顶部待拍板队列（余 ${queueRef.current.length} 位）`);
+        return;
+      }
+
       const nextQueue = requeueItemToTail(queueRef.current, cur.id);
 
-      if (!dismissToCapsule && queueRef.current.length > 1) {
+      if (queueRef.current.length > 1) {
         runTransitionToNext(() => ({
           nextQueue,
-          noticeText: `「${empTitle}」未决策关闭，已排回队尾，现展示队列下一位。`,
+          noticeText: `「${empTitle}」暂不拍板，已排回队尾，现展示队列下一位。`,
         }));
       } else {
         stopTimer();
@@ -474,6 +524,8 @@ export function useEmployeeModalQueue({
         activeRef.current = null;
         setDecided(false);
         decidedRef.current = false;
+        setTimerPausedState(false);
+        timerPausedRef.current = false;
         setNotice('');
         setTransitionPhase('idle');
         showToast(`「${empTitle}」未决策关闭，已收起至顶部待拍板队列`);
@@ -503,6 +555,7 @@ export function useEmployeeModalQueue({
     openByEmployeeId,
     markDecided,
     closeModal,
+    setTimerPaused,
     getQueueIndexForEmployee,
   };
 }
