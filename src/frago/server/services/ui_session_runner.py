@@ -229,7 +229,7 @@ class UiSessionRunner:
             cwd or self._cwd,
             **acquire_kwargs,
         )
-        if getattr(session, "status", None) in ("busy", "timed_out") or not _turn_finished(session):
+        if not reconcile_pooled_session_idle(session):
             return "not_now"
         try:
             with session._submit_lock:
@@ -297,6 +297,47 @@ class UiSessionRunner:
         self._pool.shutdown()
 
 
+def is_session_actively_driven(session: object) -> bool:
+    """判断本进程当前是否正有活跃线程在 ``session.send()`` 调用栈内驱动该会话。
+
+    对真实 ``TmuxAgentSession``（声明了布尔 ``_in_flight`` 属性）以 ``_in_flight`` 为准：
+    - ``send()`` 运行期间为 ``True``，禁止并发投喂与空闲回收；
+    - ``send()`` 超时退出后 ``_in_flight`` 归 ``False``，即便 ``status`` 仍保守滞留在
+      ``"busy"`` / ``"timed_out"``，也允许后续经权威适配器探针交叉核验并自愈回 ``"idle"``。
+    对未声明 ``_in_flight`` 的轻量测试替身（如 ``SimpleNamespace(status="busy")``），
+    回退为 ``status == "busy"``。
+    """
+    in_flight = getattr(session, "_in_flight", None)
+    if isinstance(in_flight, bool):
+        return in_flight
+    return getattr(session, "status", None) == "busy"
+
+
+def reconcile_pooled_session_idle(session: TmuxAgentSession) -> bool:
+    """结合「是否活跃驱动中」与「权威适配器真实完成/空闲探针」判定会话是否可安全视作空闲。
+
+    若上一轮同步发送超时退出后 ``session.status`` 滞留在 ``"busy"`` / ``"timed_out"``，
+    但权威探针（``_turn_finished``）证实最新一轮已终结且终端真实空闲，则当场将
+    ``session.status`` 自愈复位为 ``"idle"`` 并返回 ``True``，解除后续队列注入与空闲回收的永久卡死。
+    """
+    if is_session_actively_driven(session):
+        return False
+    if not _turn_finished(session):
+        return False
+    prev_status = getattr(session, "status", None)
+    if prev_status in ("busy", "timed_out"):
+        with contextlib.suppress(Exception):
+            session.status = "idle"
+            if getattr(session, "last_active_at", None) is None:
+                session.last_active_at = datetime.now(UTC)
+        logger.info(
+            "Reconciled stale pooled session status %s -> idle via authoritative probe (session=%s)",
+            prev_status,
+            getattr(session, "session_id", ""),
+        )
+    return True
+
+
 def _idle_age(session: TmuxAgentSession, now: float) -> float | None:
     """这个常驻会话已经静默了多少秒；判不出来（还在干活 / 没有锚点）返回 None。
 
@@ -316,19 +357,20 @@ def _idle_age(session: TmuxAgentSession, now: float) -> float | None:
     是任意大。PA 那条路早把这一条钉在 ``primary/lifecycle.py`` 的注释上了，工作台这
     条路一直没跟上，本函数就是来跟上的。
 
-    ``status == "busy"`` 时同样返回 None：本进程此刻正驱动着这一轮（投喂、等答），
-    这是内存里的事实，比任何档案都新。档案的滞后正是上面那个窗口的成因。
+    本进程正活跃驱动着这一轮（``_in_flight=True``）时直接返回 None；若上一轮超时退出后
+    ``status`` 滞留在 ``"busy"`` / ``"timed_out"``，则交由 :func:`reconcile_pooled_session_idle`
+    经权威探针交叉核验，确已停妥即自愈回 ``"idle"`` 并恢复空闲计时。
 
     全程吞异常：判不出空闲只是这一轮不回收它，NEVER 让一次读盘失败把整趟巡检打死。
     """
-    # 本进程正驱动着这一轮（或刚超时尚未核验停妥）→ 不是空闲，一个字都不用再问。
-    if getattr(session, "status", None) in ("busy", "timed_out"):
+    # 本进程正活跃驱动着这一轮 → 不是空闲，一个字都不用再问。
+    if is_session_actively_driven(session):
         return None
     # 没有锚点就算不出静默多久——算不出就不回收（与"档案里没有终结时刻"同一档）。
     last_active = getattr(session, "last_active_at", None)
     if last_active is None:
         return None
-    if not _turn_finished(session):
+    if not reconcile_pooled_session_idle(session):
         return None
     return now - last_active.timestamp()
 

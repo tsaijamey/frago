@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,11 @@ RECORD_PLANNER = "PLANNER_RESPONSE"
 """模型这一拍的产出。带 ``tool_calls`` 表示还要动手，带 ``content`` 表示给话。"""
 
 STATUS_ERROR = "ERROR"
+STATUS_CANCELED_SET: frozenset[str] = frozenset(
+    {"CANCELED", "CANCELLED", "INTERRUPTED", "HALTED"}
+)
+TURN_CANCELED_REASON = "turn_canceled_mid_thinking"
+TURN_CANCELED_MESSAGE = "agy 思考中途被取消（turn_canceled_mid_thinking）"
 """``status`` 取这个值表示这一拍没跑通。
 
 **它不等于"工具失败了"。** 实测（agy 1.3.5，2026-10-20）两种情形要分开看：
@@ -399,6 +404,9 @@ def _is_final_model_turn(record: dict[str, Any]) -> bool:
     """
     if record.get("type") != RECORD_PLANNER:
         return False
+    rec_status = str(record.get("status") or "").strip().upper()
+    if rec_status in STATUS_CANCELED_SET or rec_status == STATUS_ERROR:
+        return False
     if record.get("tool_calls"):
         return False
     return bool(_model_text(record))
@@ -412,16 +420,22 @@ class AgyTurn:
     """本轮的锚点：那一条用户输入的 ``step_index``。每轮唯一，用作去重。"""
 
     done: bool
-    """本轮是否已答完（用户输入之后出现了收尾的模型回复）。"""
+    """本轮是否已答完（用户输入之后出现了收尾的模型回复，或本轮被明确取消/中断）。"""
 
     text: str
     """本轮终答。"""
 
     error: str | None
-    """若本轮末尾停在 SYSTEM ERROR_MESSAGE 且无后续推进与后台任务，记录该错误文本；否则为 None。"""
+    """若本轮末尾停在 SYSTEM ERROR_MESSAGE 或 PLANNER_RESPONSE CANCELED 且无后续推进，记录该错误文本；否则为 None。"""
 
     pending_bg_tasks: bool = False
     """本轮当前是否仍有尚未收到终态通知的后台任务或一次性 Timer。"""
+
+    canceled: bool = False
+    """本轮是否因 PLANNER_RESPONSE CANCELED/INTERRUPTED/HALTED 中途终止。"""
+
+    turn_outcome: Literal["running", "completed", "canceled", "error"] = "running"
+    """本轮结构化终态枚举：running / completed / canceled / error。"""
 
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
@@ -718,6 +732,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     # 不划这条线的话，第二轮刚提交就会被判成"已经答完"，取回上一轮的答案。
     final_text: str | None = None
     terminal_error: str | None = None
+    canceled = False
     pending_bg_tasks: set[str] = set()
     pending_timers: set[str] = set()
     cron_task_ids: set[str] = set()
@@ -739,16 +754,31 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             # 此前为了等待而留下的过渡播报作废，等待后续真正的收尾回复。
             final_text = None
             terminal_error = None
+            canceled = False
         record_type = record.get("type")
-        if record_type == RECORD_PLANNER and record.get("tool_calls"):
+        rec_status = str(record.get("status") or "").strip().upper()
+        if record_type == RECORD_PLANNER and rec_status in STATUS_CANCELED_SET:
+            # 思考/生成中途被取消或中断（如 PLANNER_RESPONSE status=CANCELED）：
+            # 直接标记结构化取消终态，禁止落入未完成态进而被外层终端正则误判 needs_input。
+            final_text = None
+            canceled = True
+            raw_err = record.get("error")
+            terminal_error = (
+                str(raw_err).strip()
+                if isinstance(raw_err, str) and str(raw_err).strip()
+                else TURN_CANCELED_MESSAGE
+            )
+        elif record_type == RECORD_PLANNER and record.get("tool_calls"):
             # 模型继续发起新一拍工具调用：早先的文字回复只是中间播报。
             final_text = None
             terminal_error = None
+            canceled = False
         elif record_type == RECORD_ERROR_MESSAGE and record.get("source") == "SYSTEM":
             # 系统级错误帧（如 401 UNAUTHENTICATED / unexpected EOF / stream interrupted）：
             # 先废掉此前可能落盘的半截回复并记录错误文本；若后续 agy 自动续写（追加
             # EPHEMERAL_MESSAGE 或新的 PLANNER_RESPONSE），则在后续帧中清掉 terminal_error。
             final_text = None
+            canceled = False
             raw_err = record.get("error") or record.get("content")
             terminal_error = (
                 str(raw_err).strip()
@@ -756,19 +786,32 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 else "AGY system error (ERROR_MESSAGE)"
             )
         elif record_type in (RECORD_ERROR_MESSAGE, RECORD_EPHEMERAL_MESSAGE) or (
-            record.get("status") == STATUS_ERROR
+            rec_status == STATUS_ERROR
         ):
             # 流式断连报错（ERROR_MESSAGE）或新一拍模型调用启动前的 PreInvocation 注入
             # （EPHEMERAL_MESSAGE）出现在回复之后：说明方才那条无 tool_calls 的
             # PLANNER_RESPONSE 只是断流残片或中间播报，本轮尚未真正收尾。
             final_text = None
             terminal_error = None
+            canceled = False
         elif _is_final_model_turn(record):
             final_text = _model_text(record)
             terminal_error = None
+            canceled = False
         elif record_type not in (RECORD_CONVERSATION_HISTORY, RECORD_SYSTEM_MESSAGE):
             terminal_error = None
+            canceled = False
     marker = str(last_user_step) if last_user_step is not None else None
+    if canceled:
+        return AgyTurn(
+            turn_id=marker,
+            done=True,
+            text="",
+            error=terminal_error or TURN_CANCELED_MESSAGE,
+            pending_bg_tasks=False,
+            canceled=True,
+            turn_outcome="canceled",
+        )
     has_pending = bool(pending_bg_tasks or pending_timers)
     if final_text is None or has_pending:
         return AgyTurn(
@@ -777,8 +820,18 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             text="",
             error=None if has_pending else terminal_error,
             pending_bg_tasks=has_pending,
+            canceled=False,
+            turn_outcome="error" if (not has_pending and terminal_error) else "running",
         )
-    return AgyTurn(turn_id=marker, done=True, text=final_text, error=None)
+    return AgyTurn(
+        turn_id=marker,
+        done=True,
+        text=final_text,
+        error=None,
+        pending_bg_tasks=False,
+        canceled=False,
+        turn_outcome="completed",
+    )
 
 
 # ── 模型名 ──────────────────────────────────────────────────────────
@@ -863,6 +916,40 @@ class AgyConversation:
     last_user_input: float
     """最后一条用户输入的时刻（epoch 秒）。上面那个为零时拿它兜底。"""
     step_count: int
+    parent_conversation_id: str = ""
+    """原生子代理的父会话编号（老版本缺列或普通主会话为空串）。"""
+    nesting_depth: int = 0
+    """原生子代理嵌套层级（普通主会话为 0，>0 表示原生派生子代理）。"""
+    agent_name: str = ""
+    """原生子代理/工作流代理名（如 'self'、'research'；普通主会话为空串）。"""
+
+    @property
+    def is_native_subagent(self) -> bool:
+        """三元组联合判定是否为 agy 原生子代理或工作流子会话。"""
+        return bool(
+            (self.parent_conversation_id or "").strip()
+            or int(self.nesting_depth or 0) > 0
+            or (self.agent_name or "").strip()
+        )
+
+
+def _summaries_select_exprs(conn: sqlite3.Connection) -> str:
+    """根据摘要库实际列集合生成兼容老版本的 SELECT 字段列表（缺列平稳降级）。"""
+    try:
+        cols = {
+            str(r[1])
+            for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            if r and len(r) > 1
+        }
+    except sqlite3.Error:
+        cols = set()
+    parent_expr = "parent_conversation_id" if "parent_conversation_id" in cols else "''"
+    depth_expr = "nesting_depth" if "nesting_depth" in cols else "0"
+    agent_expr = "agent_name" if "agent_name" in cols else "''"
+    return (
+        "conversation_id, title, preview, workspace_uris, last_modified_time,"
+        f" last_user_input_time, step_count, {parent_expr}, {depth_expr}, {agent_expr}"
+    )
 
 
 def _open_summaries() -> sqlite3.Connection | None:
@@ -924,10 +1011,16 @@ def _workspace_of(raw: Any) -> str:
     return first[7:] if first.startswith("file://") else first
 
 
-def list_conversations(limit: int | None = None) -> list[AgyConversation]:
+def list_conversations(
+    limit: int | None = None,
+    *,
+    include_native_subagents: bool = False,
+) -> list[AgyConversation]:
     """列出本机的 agy 会话，最新在上。读不到时返回空列表。
 
     排序按最后修改时刻。摘要库里的行是 agy 自己维护的，本模块只读不改。
+    默认排除 agy 原生子代理/工作流会话（``is_native_subagent`` 为真），保留
+    ``include_native_subagents=True`` 供排障显式开启。
     当新会话首轮连续密集调工具、``conversation_summaries.db`` 尚未写入这一行，但
     ``agy-sessions.json`` 已完成认领且 ``brain/<id>/.../transcript.jsonl`` 已落盘时，
     按绑定的目录与转录修改时刻补入清单，避免新会话在摘要库滞后期的 60~95 秒内从左栏和备份隐身。
@@ -936,9 +1029,9 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
     rows: list[Any] = []
     if conn is not None:
         try:
+            select_cols = _summaries_select_exprs(conn)
             rows = conn.execute(
-                "SELECT conversation_id, title, preview, workspace_uris, last_modified_time,"
-                " last_user_input_time, step_count"
+                f"SELECT {select_cols}"  # noqa: S608
                 " FROM conversation_summaries ORDER BY last_modified_time DESC"
             ).fetchall()
         except sqlite3.Error as exc:
@@ -946,7 +1039,7 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
             rows = []
         finally:
             conn.close()
-    out = [
+    raw_convs = [
         AgyConversation(
             conversation_id=str(row[0]),
             title=str(row[1] or ""),
@@ -955,14 +1048,25 @@ def list_conversations(limit: int | None = None) -> list[AgyConversation]:
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
+            parent_conversation_id=str(row[7] or "") if len(row) > 7 else "",
+            nesting_depth=int(row[8] or 0) if len(row) > 8 else 0,
+            agent_name=str(row[9] or "") if len(row) > 9 else "",
         )
         for row in rows
         if row and row[0]
     ]
+    native_subagent_ids = {c.conversation_id for c in raw_convs if c.is_native_subagent}
+    out = (
+        list(raw_convs)
+        if include_native_subagents
+        else [c for c in raw_convs if not c.is_native_subagent]
+    )
     seen_ids = {conv.conversation_id for conv in out}
     for entry in _load_bindings().values():
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid in seen_ids:
+            continue
+        if not include_native_subagents and cid in native_subagent_ids:
             continue
         t_path = transcript_path(cid)
         try:
@@ -996,13 +1100,13 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
     rows: list[Any] = []
     if conn is not None:
         try:
+            select_cols = _summaries_select_exprs(conn)
             for start in range(0, len(ids), 500):
                 chunk = ids[start : start + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 rows.extend(
                     conn.execute(
-                        f"SELECT conversation_id, title, preview, workspace_uris, last_modified_time,"  # noqa: S608
-                        f" last_user_input_time, step_count"
+                        f"SELECT {select_cols}"  # noqa: S608
                         f" FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
                         chunk,
                     ).fetchall()
@@ -1021,6 +1125,9 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
+            parent_conversation_id=str(row[7] or "") if len(row) > 7 else "",
+            nesting_depth=int(row[8] or 0) if len(row) > 8 else 0,
+            agent_name=str(row[9] or "") if len(row) > 9 else "",
         )
         for row in rows
         if row and row[0]
@@ -1240,21 +1347,33 @@ def claim_conversation(
 
     找不到返回 None，NEVER 抛。
     """
+    all_conversations = {
+        c.conversation_id: c for c in list_conversations(include_native_subagents=True)
+    }
+    native_subagent_ids = {
+        cid for cid, conv in all_conversations.items() if conv.is_native_subagent
+    }
+    conversations = {
+        cid: conv for cid, conv in all_conversations.items() if cid not in native_subagent_ids
+    }
+
     if handle:
         already = get_binding(handle)
-        if already and (not exclude_ids or already not in exclude_ids):
+        if (
+            already
+            and already not in native_subagent_ids
+            and (not exclude_ids or already not in exclude_ids)
+        ):
             return already
 
     candidates = {directory, normalize_directory(directory)}
     since_s = since_ms / 1000.0
-    taken = set(bound_session_ids())
+    taken = set(bound_session_ids()) | native_subagent_ids
     if exclude_ids:
         taken.update(s.strip() for s in exclude_ids if isinstance(s, str) and s.strip())
 
     def _matches(conv: AgyConversation) -> bool:
         return conv.workspace in candidates or normalize_directory(conv.workspace) in candidates
-
-    conversations = {c.conversation_id: c for c in list_conversations()}
 
     safe_handle = (
         "".join(c if (c.isalnum() or c in "_-") else "_" for c in handle) if handle else ""

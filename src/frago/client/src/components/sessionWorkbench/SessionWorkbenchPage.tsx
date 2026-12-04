@@ -2154,6 +2154,12 @@ export default function SessionWorkbenchPage() {
             void reload();
             void sessions.reload();
           }}
+          onStopped={() => {
+            forYou.refresh();
+            void reload();
+            void sessions.reload();
+            void sessionChildren.reload();
+          }}
           onEnqueue={sessionQueue.enqueue}
           onRemoveQueueItem={sessionQueue.remove}
           onMoveQueueItem={sessionQueue.move}

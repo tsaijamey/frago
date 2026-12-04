@@ -125,6 +125,7 @@ class TaskIngestionChannel(BaseModel):
     # subprocess emitting one JSON event per stdout line. See
     # server/services/ingestion/scheduler.py for the full contract.
     mode: Literal["poll", "stream"] = "poll"
+    enabled: bool = True
     default_employee_id: str | None = None
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None

@@ -20,6 +20,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Filter,
   Loader2,
   Plus,
   Search,
@@ -202,6 +203,9 @@ export default function SessionRail({
       pendingParentFilterRef.current = nextParent !== prevPropFilter.current ? nextParent : null;
       setRailFilter(next);
       setFilter(nextParent);
+      if (next === 'all') {
+        setEmpFilter(null);
+      }
     },
     [setFilter]
   );
@@ -819,6 +823,7 @@ export default function SessionRail({
           aria-selected={railFilter === 'all'}
           aria-pressed={railFilter === 'all'}
           data-testid="rail-filter-all"
+          title={empFilter ? t('workbench.rail.empFilterClear') : undefined}
           onClick={() => selectRailFilter('all')}
           className={`rtf-btn ${railFilter === 'all' ? 'on' : ''}`}
         >
@@ -865,9 +870,17 @@ export default function SessionRail({
           className="emp-filter-bar shrink-0"
           data-testid="emp-filter-pill"
           data-emp-color={empMeta.color}
+          role="status"
+          aria-live="polite"
         >
+          <span className="emp-filter-badge" data-testid="emp-filter-badge">
+            <Filter size={11} strokeWidth={2.2} aria-hidden="true" />
+            <span>{t('workbench.rail.empFilterActive')}</span>
+          </span>
           <EmployeeAvatar employeeId={empMeta.id} size={16} testId="emp-filter-av" />
-          <span className="emp-filter-name trunc">{empMeta.title}</span>
+          <span className="emp-filter-name trunc" title={empMeta.title}>
+            {empMeta.title}
+          </span>
           <span className="emp-filter-cnt num">{rows.length}</span>
           <button
             type="button"
@@ -877,86 +890,117 @@ export default function SessionRail({
             aria-label={t('workbench.rail.empFilterClear')}
             onClick={() => setEmpFilter(null)}
           >
-            <X size={12} />
+            <span>{t('workbench.rail.empFilterClearShort')}</span>
+            <X size={12} strokeWidth={2.2} aria-hidden="true" />
           </button>
         </div>
       ) : null}
 
-      {/* 5. 启动中占位卡（两行极简结构，无 .si-emp-bar） */}
-      {launch ? (
-        <div className="shrink-0 px-1 pt-1.5">
-          <div
-            data-testid="rail-launch"
-            data-phase={launch.phase}
-            data-employee={launch.employeeId ?? undefined}
-            onClick={() => {
-              if (launch.sessionId) onSelect(launch.sessionId);
-            }}
-            className={`si cursor-pointer ${
-              !creatingNew && (selectedId === null || selectedId === launch.sessionId)
-                ? 'bg-[var(--sel-bg)] [box-shadow:inset_0_0_0_1px_var(--sel-border),var(--sel-shadow)]'
-                : 'hover:bg-bg-hover'
-            }`}
-          >
-            <div className="si-grid">
-              {launch.employeeId ? (
-                <EmployeeAvatar
-                  employeeId={launch.employeeId}
-                  size={24}
-                  statusBadge={launch.phase === 'failed' ? 'error' : 'running'}
-                  className="emp-av-rail"
-                />
-              ) : (
-                <span className="emp-av-spacer" aria-hidden="true" />
-              )}
-              <div className="si-body">
-                <div className="si-r1">
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-[1.3] text-text-primary">
-                    {(launch.text
-                      ? stripTextQuoteBlocks(stripWebBridgeContext(launch.text)) || launch.text
-                      : '') || t('workbench.launch.railTitle')}
-                  </span>
-                </div>
-                <div className="si-r2">
-                  {launch.phase === 'failed' ? (
-                    <span className="inline-flex min-w-0 flex-1 items-center gap-1 font-medium text-accent-error">
-                      <AlertTriangle size={11} className="shrink-0" />
-                      <span className="truncate">{t('workbench.launch.failedTitle')}</span>
-                    </span>
-                  ) : launch.phase === 'claiming' ? (
-                    <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 font-medium text-text-secondary">
-                      <Loader2 size={10} className="shrink-0 animate-spin text-text-muted" />
-                      <span className="truncate">{t('workbench.forYou.sending')}</span>
-                    </span>
-                  ) : (
-                    <span className="inline-flex min-w-0 flex-1 items-center gap-1.5 font-medium text-text-secondary">
-                      <span
-                        aria-hidden
-                        className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-primary"
-                      />
-                      <span className="truncate">{t('workbench.forYou.agentOnIt')}</span>
-                    </span>
-                  )}
-                  {launch.phase === 'failed' ? (
-                    <button
-                      type="button"
-                      data-testid="rail-launch-dismiss"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onDismissLaunch?.();
-                      }}
-                      aria-label={t('workbench.launch.dismiss')}
-                      className="shrink-0 rounded-[6px] p-0.5 text-text-muted hover:bg-bg-hover hover:text-text-primary"
+      {/* 5. 启动中占位卡（与 SessionItem 共用两行极简卡片结构与尺寸，过渡零跳变） */}
+      {launch ? (() => {
+        const isLaunchSelected =
+          !creatingNew && (selectedId === null || selectedId === launch.sessionId);
+        const launchTitle =
+          (launch.text
+            ? stripTextQuoteBlocks(stripWebBridgeContext(launch.text)) || launch.text
+            : '') || t('workbench.launch.railTitle');
+        return (
+          <div className="shrink-0 px-1 pt-1.5 pb-0.5">
+            <div
+              role="button"
+              tabIndex={0}
+              aria-current={isLaunchSelected ? 'true' : undefined}
+              data-testid="rail-launch"
+              data-phase={launch.phase}
+              data-employee={launch.employeeId ?? undefined}
+              onClick={() => {
+                if (launch.sessionId) onSelect(launch.sessionId);
+              }}
+              onKeyDown={(e) => {
+                if ((e.key === 'Enter' || e.key === ' ') && launch.sessionId) {
+                  e.preventDefault();
+                  onSelect(launch.sessionId);
+                }
+              }}
+              className={`si relative z-[1] w-full cursor-pointer rounded-[8px] px-3 pt-2 pb-[7px] text-left transition-colors duration-200 ${
+                isLaunchSelected
+                  ? 'bg-[var(--sel-bg)] [box-shadow:inset_0_0_0_1px_var(--sel-border),var(--sel-shadow)]'
+                  : 'hover:bg-bg-hover'
+              }`}
+            >
+              <div className="si-grid">
+                {launch.employeeId ? (
+                  <EmployeeAvatar
+                    employeeId={launch.employeeId}
+                    size={24}
+                    statusBadge={launch.phase === 'failed' ? 'error' : 'running'}
+                    className="emp-av-rail"
+                  />
+                ) : (
+                  <span className="emp-av-spacer" aria-hidden="true" />
+                )}
+                <div className="si-body">
+                  <div className="si-r1 flex min-w-0 items-center gap-1.5">
+                    <span
+                      title={launchTitle}
+                      className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-[1.35] text-text-primary"
                     >
-                      <X size={13} />
-                    </button>
-                  ) : null}
+                      {launchTitle}
+                    </span>
+                  </div>
+                  <div className="si-r2 mt-[3px] flex h-[17px] min-w-0 items-center gap-1.5 text-[11px] leading-[17px] text-[var(--card-meta)]">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                      {launch.employeeId ? (
+                        <>
+                          <span className="max-w-[110px] shrink-0 truncate text-text-muted">
+                            {launch.employeeTitle || launch.employeeId}
+                          </span>
+                          <span aria-hidden="true" className="shrink-0 text-text-dim">
+                            ·
+                          </span>
+                        </>
+                      ) : null}
+                      {launch.phase === 'failed' ? (
+                        <span className="inline-flex min-w-0 items-center gap-1 font-medium text-accent-error">
+                          <AlertTriangle size={11} className="shrink-0" />
+                          <span className="truncate">{t('workbench.launch.failedTitle')}</span>
+                        </span>
+                      ) : launch.phase === 'claiming' ? (
+                        <span className="inline-flex min-w-0 items-center gap-1 text-text-muted">
+                          <Loader2 size={10} className="shrink-0 animate-spin" />
+                          <span className="truncate">{t('workbench.forYou.sending')}</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-accent-primary">
+                          <span
+                            aria-hidden
+                            className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-primary"
+                          />
+                          <span className="truncate">{t('workbench.forYou.agentOnIt')}</span>
+                        </span>
+                      )}
+                    </div>
+                    {launch.phase === 'failed' ? (
+                      <button
+                        type="button"
+                        data-testid="rail-launch-dismiss"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDismissLaunch?.();
+                        }}
+                        aria-label={t('workbench.launch.dismiss')}
+                        className="shrink-0 rounded-[6px] p-0.5 text-text-muted hover:bg-bg-hover hover:text-text-primary"
+                      >
+                        <X size={13} />
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </div>
             </div>
           </div>
-        </div>
-      ) : null}
+        );
+      })() : null}
 
       {/* 6. 选中项滑出视口时的快捷回跳条 */}
       {offscreen ? (
@@ -1002,15 +1046,27 @@ export default function SessionRail({
             ))}
           </div>
         ) : !rows.length ? (
-          <p className="px-3 py-8 text-center text-[12px] text-text-muted">
-            {empFilter
-              ? t('workbench.rail.emptyEmployee')
-              : railFilter === 'decision'
-                ? t('workbench.rail.emptyDecision')
-                : railFilter === 'foryou'
-                  ? t('workbench.rail.emptyForYou')
-                  : t('workbench.rail.empty')}
-          </p>
+          <div className="px-3 py-8 text-center text-[12px] text-text-muted">
+            <p>
+              {empFilter
+                ? t('workbench.rail.emptyEmployee')
+                : railFilter === 'decision'
+                  ? t('workbench.rail.emptyDecision')
+                  : railFilter === 'foryou'
+                    ? t('workbench.rail.emptyForYou')
+                    : t('workbench.rail.empty')}
+            </p>
+            {empFilter ? (
+              <button
+                type="button"
+                className="emp-filter-empty-clear"
+                data-testid="emp-filter-empty-clear"
+                onClick={() => setEmpFilter(null)}
+              >
+                {t('workbench.rail.empFilterClear')}
+              </button>
+            ) : null}
+          </div>
         ) : (
           <Virtuoso
             ref={virtuoso}

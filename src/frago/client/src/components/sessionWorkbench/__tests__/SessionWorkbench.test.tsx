@@ -2186,11 +2186,23 @@ describe('SessionRail 左栏', () => {
     expect(items[1].querySelector('.emp-av-spacer')).toBeTruthy();
     expect(screen.getByTestId('emp-name-stock').textContent).toBe('Stock 投研与策略专员');
 
-    // 点击员工名字触发单员工过滤并展示 .emp-filter-bar，再点清除恢复全部
+    // 点击员工名字触发单员工过滤并展示 .emp-filter-bar（含「已筛选」标识与独立「清除」按钮），再点清除恢复全部
     fireEvent.click(screen.getByTestId('emp-name-stock'));
     expect(screen.getByTestId('emp-filter-pill').textContent).toContain('Stock 投研与策略专员');
+    expect(screen.getByTestId('emp-filter-badge').textContent).toContain('已筛选');
+    const clearBtn = screen.getByTestId('emp-filter-clear');
+    expect(clearBtn.textContent).toContain('清除');
+    expect(clearBtn.getAttribute('title')).toBe('清除员工过滤');
     expect(screen.getAllByTestId('session-item')).toHaveLength(1);
-    fireEvent.click(screen.getByTestId('emp-filter-clear'));
+    fireEvent.click(clearBtn);
+    expect(screen.queryByTestId('emp-filter-pill')).toBeNull();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(2);
+
+    // 误触退出兜底：处于单员工过滤态时，点击上方「全部」标签一并清除员工过滤
+    fireEvent.click(screen.getByTestId('emp-name-stock'));
+    expect(screen.getByTestId('emp-filter-pill')).toBeTruthy();
+    expect(screen.getAllByTestId('session-item')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('rail-filter-all'));
     expect(screen.queryByTestId('emp-filter-pill')).toBeNull();
     expect(screen.getAllByTestId('session-item')).toHaveLength(2);
   });
@@ -2419,9 +2431,38 @@ describe('SessionRail 左栏', () => {
 
     const card = screen.getByTestId('rail-launch');
     expect(card.getAttribute('data-phase')).toBe('claiming');
+    expect(card.getAttribute('aria-current')).toBe('true');
+    expect(card.className).toContain('rounded-[8px]');
+    expect(card.className).toContain('px-3');
+    expect(card.querySelector('.si-r1')?.className).toContain('flex');
+    expect(card.querySelector('.si-r2')?.className).toContain('text-[11px]');
     expect(card.textContent).toContain('起一场新的');
     expect(card.textContent).toContain('发送中');
     expect(card.querySelector('p')).toBeNull();
+  });
+
+  it('员工会话启动占位卡显示员工名且与普通会话卡共用结构', () => {
+    const launch = {
+      handle: 'launch-emp',
+      agentName: 'Antigravity',
+      cwd: '/Users/frago/Repos/frago',
+      text: 'debug: agy --conversation 23889305-e-very-long-title',
+      sessionId: null,
+      employeeId: 'frago-developer',
+      employeeTitle: 'frago Developer',
+      phase: 'claiming' as const,
+      error: null,
+      at: Date.now(),
+    };
+    render(
+      <TestRail state={railState()} selectedId={null} onSelect={NOOP} launch={launch} />
+    );
+
+    const card = screen.getByTestId('rail-launch');
+    expect(card.getAttribute('data-employee')).toBe('frago-developer');
+    expect(card.textContent).toContain('frago Developer');
+    expect(card.textContent).toContain('发送中');
+    expect(card.querySelector('.si-r1 span')?.getAttribute('title')).toBe(launch.text);
   });
 
   it('没有正在起的会话时，清单上方不多出任何东西', () => {

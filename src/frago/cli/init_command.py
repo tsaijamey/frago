@@ -180,6 +180,13 @@ def init(
         with spinner_context("Saving configuration", "Configuration saved"):
             save_config(config)
 
+        try:
+            from frago.employee.builtin_posts import seed_builtin_employees
+
+            seed_builtin_employees()
+        except Exception as exc:
+            click.secho(f"[WARN] Failed to seed builtin employees: {exc}", fg="yellow")
+
         # 5. Initialize default browser (CfT wrapper + dedicated extension profile)
         _initialize_browser_environment(skip_download=skip_deps)
 

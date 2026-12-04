@@ -3,11 +3,13 @@ import * as yaml from 'js-yaml';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import {
+  EMQ_MAX_TIMEOUT_REQUEUE,
   EMQ_RING_C,
   computeCountdownRing,
   enqueueModalItem,
   extractLastMermaidBlock,
   extractModalTriggerFromRecords,
+  hasExhaustedTimeoutRound,
   promoteEmployeeToHead,
   removeModalItem,
   requeueItemToTail,
@@ -135,26 +137,25 @@ describe('employeeModalQueue 本体归属与触发判定', () => {
     expect(answered).toBeNull();
   });
 
-  it('无未决 stop_card 时可识别最新一轮未回复产出中的图片网格与 Mermaid 流程图', () => {
-    const session = makeSession({ title: '流程图设计' });
-    const owner = { employeeId: 'ui-designer', sourceType: 'employee' as const };
+  it('普通 Markdown Mermaid 图块与纯展示图片网格（image-grid）绝不触发决策浮窗', () => {
+    const session = makeSession({ title: 'Agy Conversation Next Tasks Debug', need_decision: false });
+    const owner = { employeeId: 'frago-developer', sourceType: 'employee' as const };
 
     const flowchartTrigger = extractModalTriggerFromRecords({
       session,
       owner,
       yaml,
       records: [
-        makeRecord({ id: 'u1', seq: 1, kind: 'user.say', payload: { text: '画个状态机图' } }),
+        makeRecord({ id: 'u1', seq: 1, kind: 'user.say', payload: { text: '画个时序图解释根因' } }),
         makeRecord({
           id: 'a1',
           seq: 2,
           kind: 'agent.say',
-          payload: { text: '如下：\n```mermaid\nflowchart LR\nA-->B\n```' },
+          payload: { text: '如下：\n```mermaid\nsequenceDiagram\nA->>B: send\n```' },
         }),
       ],
     });
-    expect(flowchartTrigger?.triggerKind).toBe('flowchart');
-    expect(flowchartTrigger?.mermaidCode).toContain('flowchart LR');
+    expect(flowchartTrigger).toBeNull();
 
     const imgGridJson = JSON.stringify({
       frago_ui_component: 'image-grid',
@@ -173,8 +174,34 @@ describe('employeeModalQueue 本体归属与触发判定', () => {
         makeRecord({ id: 't1', seq: 2, kind: 'tool.result', payload: { body: imgGridJson, status: 'ok' } }),
       ],
     });
-    expect(imgTrigger?.triggerKind).toBe('image_grid');
-    expect(imgTrigger?.imageGrid?.title).toBe('视觉方案三选一');
+    expect(imgTrigger).toBeNull();
+  });
+
+  it('超时重排轮次耗尽判定（hasExhaustedTimeoutRound）可终止多员工队列死循环', () => {
+    const mkItem = (id: string, requeuedCount: number): EmployeeModalQueueItem => ({
+      id,
+      employeeId: `emp-${id}`,
+      sessionId: `s-${id}`,
+      sessionTitle: `会话 ${id}`,
+      recordId: `r-${id}`,
+      sourceType: 'employee',
+      triggerKind: 'stop_card',
+      isLastStopCard: true,
+      title: `问题 ${id}`,
+      description: '',
+      requeuedCount,
+      enqueuedAt: 1,
+    });
+
+    expect(hasExhaustedTimeoutRound([])).toBe(false);
+    expect(hasExhaustedTimeoutRound([mkItem('1', 0), mkItem('2', 0)])).toBe(false);
+    expect(hasExhaustedTimeoutRound([mkItem('1', EMQ_MAX_TIMEOUT_REQUEUE), mkItem('2', 0)])).toBe(false);
+    expect(
+      hasExhaustedTimeoutRound([
+        mkItem('1', EMQ_MAX_TIMEOUT_REQUEUE),
+        mkItem('2', EMQ_MAX_TIMEOUT_REQUEUE),
+      ])
+    ).toBe(true);
   });
 
   it('FIFO 队列状态机与严格入队守卫、重排、优先检视及 SVG 自减圆环计算正确', () => {

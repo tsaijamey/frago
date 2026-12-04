@@ -65,6 +65,7 @@ import {
   X,
 } from 'lucide-react';
 import { useSendToSession } from '@/hooks/useSendToSession';
+import { useStopSessionRun } from '@/hooks/useStopSessionRun';
 import type { QueuedMessageItem } from '@/hooks/useSessionQueue';
 import AttachmentStrip from '@/components/ui/AttachmentStrip';
 import PromptComposerBox, { directiveQuery, mentionQuery, slashQuery } from './PromptComposerBox';
@@ -189,6 +190,8 @@ export interface ComposerProps {
   queueBlockReason?: string | null;
   /** 打断并发送成功后回调（用于刷新队列与会话列表）。 */
   onInterruptSent?: () => void | Promise<void>;
+  /** 点击纯「停止」按钮成功中止当前运行后回调（用于刷新会话列表与状态）。 */
+  onStopped?: () => void | Promise<void>;
   /**
    * 把当前输入区的内容加入会话自有消息队列（不在 agent 执行过程中发进其原生运行队列）。
    */
@@ -369,6 +372,7 @@ export default function Composer({
   queueSuspended = false,
   queueBlockReason = null,
   onInterruptSent,
+  onStopped,
   onEnqueue,
   onRemoveQueueItem,
   onMoveQueueItem,
@@ -441,11 +445,8 @@ export default function Composer({
     setInterruptConfirmOpen(false);
   }, [sessionId]);
 
-  useEffect(() => {
-    if (!composerBusy && interruptConfirmOpen) {
-      setInterruptConfirmOpen(false);
-    }
-  }, [composerBusy, interruptConfirmOpen]);
+  const { phase: stopPhase, run: runStopSession } = useStopSessionRun(sessionId);
+  const stopping = stopPhase === 'stopping';
 
   const hasDraft = Boolean(
     text.trim() ||
@@ -455,6 +456,25 @@ export default function Composer({
       picked.length > 0 ||
       pickedEmployees.length > 0
   );
+
+  useEffect(() => {
+    if ((!composerBusy || !hasDraft) && interruptConfirmOpen) {
+      setInterruptConfirmOpen(false);
+    }
+  }, [composerBusy, hasDraft, interruptConfirmOpen]);
+
+  const handleStopRun = useCallback(async () => {
+    if (!sessionId || stopping) return;
+    setQueueError(null);
+    const next = await runStopSession(true);
+    if (next === 'stopped' || next === 'absent') {
+      await onStopped?.();
+    } else if (next === 'failed') {
+      setQueueError(t('workbench.composer.stopFailed'));
+    }
+  }, [sessionId, stopping, runStopSession, onStopped, t]);
+
+  const showStopOnly = Boolean(composerBusy && !hasDraft && !sending && !blocked);
   const canEnqueue = Boolean(!blocked && sessionId && onEnqueue && !enqueueing && hasDraft);
   const primaryCanSubmit = composerBusy && onEnqueue ? canEnqueue : canSend;
   const primarySubmitting = composerBusy && onEnqueue ? enqueueing : sending;
@@ -1163,42 +1183,13 @@ export default function Composer({
           maxLines={9}
           hasExtraContent={attachCount > 0 || Boolean(packedBanner)}
           onExpandedChange={setIsExpanded}
-          submitOnEnter
           showSubmitTextInPill
+          hideSubmitButton={showStopOnly}
           topEdgeOverlay={
             <LineWalker
               walking={running || sending}
               insetClass={isExpanded ? 'inset-x-4' : 'inset-x-6'}
             />
-          }
-          statusChipSlot={
-            !blocked ? (
-              <div className="flex items-center">
-                <span
-                  data-testid="composer-state-chip"
-                  data-state={composerBusy ? 'busy' : 'idle'}
-                  className={`cbox-state-chip ${composerBusy ? 'is-busy' : 'is-idle'}`}
-                >
-                  <span aria-hidden className="csc-dot" />
-                  <span>
-                    {composerBusy
-                      ? t('workbench.composer.dualState.chipBusy')
-                      : t('workbench.composer.dualState.chipIdle')}
-                  </span>
-                </span>
-              </div>
-            ) : null
-          }
-          kbdHintSlot={
-            !blocked ? (
-              <span data-testid="composer-kbd-hint" className="cbox-kbd-hint">
-                <kbd>Enter</kbd>{' '}
-                {composerBusy
-                  ? t('workbench.composer.dualState.kbdBusySend')
-                  : t('workbench.composer.dualState.kbdIdleSend')}{' '}
-                · <kbd>Shift+Enter</kbd> {t('workbench.composer.dualState.kbdNewline')}
-              </span>
-            ) : null
           }
           text={text}
           onChangeText={setText}
@@ -1293,15 +1284,33 @@ export default function Composer({
                   <span className="csp-cnt">{quoteCount}</span>
                 </button>
               ) : null}
-              {composerBusy && !sending && !blocked ? (
+              {showStopOnly ? (
+                <button
+                  type="button"
+                  data-testid="composer-stop-btn"
+                  disabled={stopping}
+                  title={t('workbench.composer.stopTitle')}
+                  aria-label={t('workbench.composer.stop')}
+                  onClick={() => void handleStopRun()}
+                  className="btn composer-stop"
+                >
+                  {stopping ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <Square size={10} fill="currentColor" strokeWidth={0} />
+                  )}
+                  <span>{stopping ? t('workbench.composer.stopping') : t('workbench.composer.stop')}</span>
+                </button>
+              ) : composerBusy && hasDraft && !sending && !blocked ? (
                 <button
                   type="button"
                   data-testid="composer-interrupt-btn"
                   aria-expanded={interruptConfirmOpen}
+                  title={t('workbench.composer.interruptAndSendTitle')}
                   onClick={() => setInterruptConfirmOpen((prev) => !prev)}
-                  className={`btn danger-interrupt ${interruptConfirmOpen ? 'is-armed' : ''}`}
+                  className={`btn composer-interrupt ${interruptConfirmOpen ? 'is-armed' : ''}`}
                 >
-                  <Square size={11} strokeWidth={2} />
+                  <Square size={10} fill="currentColor" strokeWidth={0} />
                   <span>{t('workbench.composer.interruptAndSend')}</span>
                 </button>
               ) : null}

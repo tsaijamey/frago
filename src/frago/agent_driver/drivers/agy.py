@@ -766,6 +766,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
 
 # ── 完成探针 ────────────────────────────────────────────────────────
 _EMPTY_ANSWER_NOTE = "agy 本轮结束但未产出有效文本输出，可能是上游异常或空答中断。"
+_TURN_CANCELED_NOTE = agy_store.TURN_CANCELED_MESSAGE
 _STARTUP_EMPTY_EXIT_NOTE = (
     "agy 启动期/早期无声退出且未产出任何有效文本回复（可能登录态失效、模型不可用或进程异常退出）。"
 )
@@ -923,6 +924,19 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             _reset_idle_streak(session)
         return CompletionVerdict(done=False, text=None, marker=turn.turn_id)
     _reset_idle_streak(session)
+    if turn.canceled or turn.turn_outcome == "canceled":
+        logger.warning(
+            "agy turn canceled mid-thinking (session=%s, turn=%s): %s",
+            sid,
+            turn.turn_id,
+            turn.error,
+        )
+        return CompletionVerdict(
+            done=True,
+            text=turn.error or _TURN_CANCELED_NOTE,
+            marker=f"{turn.turn_id or '0'}:turn-canceled",
+            status="error",
+        )
     if turn.error:
         logger.warning(
             "agy turn finished with hidden error (session=%s, turn=%s): %s",

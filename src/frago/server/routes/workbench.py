@@ -100,6 +100,9 @@ _SESSION_ROWS_STALE_TTL_S = 3600.0
 _SESSION_ROWS_WARM_INTERVAL_S = 20.0
 _SESSION_ROWS_WARMER_TASK: asyncio.Task[None] | None = None
 _ALLOW_SESSION_ROWS_CACHE_IN_TESTS = False
+_SESSION_TITLE_PATCH_GEN = 0
+_SESSION_TITLE_PATCHES: dict[str, tuple[int, str]] = {}
+_SESSION_TITLE_PATCHES_MAX = 256
 _DISPATCH_JOBS_CACHE: tuple[float, int, int, list[Any]] | None = None
 _DISPATCH_JOBS_CACHE_TTL_S = 5.0
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -674,6 +677,61 @@ def _session_rows_cache_set(
             _SESSION_ROWS_CACHE.popitem(last=False)
 
 
+def _apply_session_title_patches_locked(
+    rows: list[dict[str, Any]], *, min_gen: int = 0
+) -> list[dict[str, Any]]:
+    """在持有 ``_ROUTE_CACHE_LOCK`` 时，将代次晚于 ``min_gen`` 的标题写入补丁覆盖到快照行上。"""
+    if not _SESSION_TITLE_PATCHES or not rows:
+        return rows
+    applicable = {
+        sid: title
+        for sid, (gen, title) in _SESSION_TITLE_PATCHES.items()
+        if gen > min_gen
+    }
+    if not applicable:
+        return rows
+    patched: list[dict[str, Any]] | None = None
+    for idx, row in enumerate(rows):
+        sid = row.get("session_id") if isinstance(row, dict) else None
+        new_title = applicable.get(sid) if isinstance(sid, str) else None
+        if new_title is None:
+            if patched is not None:
+                patched.append(row)
+            continue
+        if row.get("title") == new_title and row.get("custom_title") == new_title:
+            if patched is not None:
+                patched.append(row)
+            continue
+        if patched is None:
+            patched = list(rows[:idx])
+        updated_row = dict(row)
+        if not updated_row.get("raw_title") and updated_row.get("title"):
+            updated_row["raw_title"] = updated_row["title"]
+        updated_row["custom_title"] = new_title
+        updated_row["title"] = new_title
+        patched.append(updated_row)
+    return patched if patched is not None else rows
+
+
+def _patch_session_title_in_cache(session_id: str, title: str) -> None:
+    """标题落盘后立即原地同步所有列表快照缓存，并登记递增代次阻断在途旧任务反写。"""
+    global _SESSION_TITLE_PATCH_GEN
+    sid = (session_id or "").strip()
+    if not sid or not title:
+        return
+    with _ROUTE_CACHE_LOCK:
+        _SESSION_TITLE_PATCH_GEN += 1
+        gen = _SESSION_TITLE_PATCH_GEN
+        _SESSION_TITLE_PATCHES[sid] = (gen, title)
+        if len(_SESSION_TITLE_PATCHES) > _SESSION_TITLE_PATCHES_MAX:
+            oldest_sid = min(_SESSION_TITLE_PATCHES, key=lambda k: _SESSION_TITLE_PATCHES[k][0])
+            _SESSION_TITLE_PATCHES.pop(oldest_sid, None)
+        for key, (ts, rows, total_count) in list(_SESSION_ROWS_CACHE.items()):
+            patched_rows = _apply_session_title_patches_locked(rows, min_gen=gen - 1)
+            if patched_rows is not rows:
+                _SESSION_ROWS_CACHE[key] = (ts, patched_rows, total_count)
+
+
 def _start_session_rows_task(
     key: tuple[Any, ...],
     *,
@@ -687,14 +745,24 @@ def _start_session_rows_task(
 
     async def _runner() -> tuple[list[dict[str, Any]], int]:
         try:
-            result = await _collect_workbench_session_rows_impl(
+            with _ROUTE_CACHE_LOCK:
+                patch_gen_at_start = _SESSION_TITLE_PATCH_GEN
+            rows, total_count = await _collect_workbench_session_rows_impl(
                 filter_employee_id=filter_employee_id,
                 window_hours=window_hours,
                 include_ids=include_ids,
             )
-            if _session_rows_cache_enabled():
-                _session_rows_cache_set(key, result[0], result[1])
-            return result
+            with _ROUTE_CACHE_LOCK:
+                if _SESSION_TITLE_PATCH_GEN > patch_gen_at_start:
+                    rows = _apply_session_title_patches_locked(
+                        rows, min_gen=patch_gen_at_start
+                    )
+                if _session_rows_cache_enabled():
+                    _SESSION_ROWS_CACHE[key] = (time.monotonic(), rows, total_count)
+                    _SESSION_ROWS_CACHE.move_to_end(key)
+                    while len(_SESSION_ROWS_CACHE) > _SESSION_ROWS_CACHE_MAX:
+                        _SESSION_ROWS_CACHE.popitem(last=False)
+            return rows, total_count
         finally:
             if _SESSION_ROWS_INFLIGHT.get(key) is task:
                 _SESSION_ROWS_INFLIGHT.pop(key, None)
@@ -1860,6 +1928,9 @@ async def handoff_workbench_session(sid: str) -> dict[str, Any]:
         old_title, new_title = await asyncio.to_thread(
             workbench_handoff.name_pair, sid, launch, handoff=handoff
         )
+        _patch_session_title_in_cache(sid, old_title)
+        if launch.session_id:
+            _patch_session_title_in_cache(launch.session_id, new_title)
         return {
             **_launch_payload(launch),
             "text": handoff.text,
@@ -1892,6 +1963,7 @@ async def update_workbench_session_title(sid: str, request: UpdateTitleRequest) 
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    _patch_session_title_in_cache(sid, saved)
     return {"session_id": sid, "title": saved}
 
 
@@ -1909,6 +1981,7 @@ async def generate_workbench_session_title(sid: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except workbench_titles.TitleGenerationFailed as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
+    _patch_session_title_in_cache(sid, saved)
     return {"session_id": sid, "title": saved}
 
 

@@ -4,13 +4,12 @@
 业务语境拼装全做完了（:mod:`frago.employee`）。这一层只做三件事：把请求体翻成领域层
 的入参、把领域层的异常翻成状态码、把结果原样序列化出去。
 
-**本机一台机器至少要有一个员工。** 清单为空时先落一个内置的 `stock` 岗位
-（见 :func:`~frago.employee.ensure_builtin_stock_employee`）：员工页是点卡片起会话的
-入口，一个都没有的话人打开页面看到的是一片空白，而不是一个能直接用的起点。
+装机自带员工由 :func:`~frago.employee.seed_builtin_employees` 经本体服务幂等播种，并受
+``~/.frago/employees/.builtin-seeded.json`` 防复活标记约束：全新装机开箱即见默认岗位，
+用户删空后列表保持为空，不再强行复活或补落旧保底岗位。
 
 员工编号不存在一律回 404，不新造一个：人以为自己在改某个岗位的领地，实际改的是一个
-刚被凭空建出来的同名岗位，两边的期望当场分岔。唯一自动建岗位的地方是清单那一条，
-判据是「一个都没有」，不是「这个名字没有」。
+刚被凭空建出来的同名岗位，两边的期望当场分岔。
 """
 
 from __future__ import annotations
@@ -30,7 +29,6 @@ from frago.employee import (
     EmployeeOntologyService,
     EmployeePostRecord,
     employees_dir,
-    ensure_builtin_stock_employee,
     get_post,
     ledger_summary,
     list_available_resources,
@@ -38,6 +36,7 @@ from frago.employee import (
     load_ledger,
     resolve_avatar_state,
     scan_data_slot_entries,
+    seed_builtin_employees,
 )
 from frago.ontology import ContractViolationError, ProjectionValidationError
 from frago.server.services.employee_usage import (
@@ -132,12 +131,13 @@ def _data_summary_from_managed(managed_slots: list[dict[str, Any]]) -> dict[str,
     return {"slot_count": len(slots), "entry_count": total, "slots": slots}
 
 
-def _load_posts_with_stock_fallback() -> list[EmployeePostRecord]:
-    """读取全部员工编制，仅在目录为空时原子补落内置 `stock` 岗位（消除重复 `list_posts()`）。"""
+def _load_posts() -> list[EmployeePostRecord]:
+    """读取全部员工编制；仅在目录为空时按播种标记体系幂等触发装机自带员工播种。"""
     records = list_posts()
     if not records:
-        ensure_builtin_stock_employee()
-        records = list_posts()
+        report = seed_builtin_employees()
+        if report.seeded:
+            records = list_posts()
     return records
 
 
@@ -169,13 +169,13 @@ async def list_employees(
     """所有员工，默认全量视图（带领地数据总览、会话计数与最近使用时间）；`view=picker` 返回轻视图。
 
     - `view=picker`：仅读员工编制元数据并合并进程内内存用量快照，绝不同步扫描会话与领地目录，
-      保持 `O(员工数)` 常数耗时，专供「新建会话」选择器毫秒级拉取；空目录仍原子补落 `stock`。
+      保持 `O(员工数)` 常数耗时，专供「新建会话」选择器毫秒级拉取。
     - 默认 / `view=full`：保持 100% 向后兼容；全量计算与 `_data_summary` 全部在线程池内完成。
     """
     if view == "picker":
 
         def _build_picker() -> dict[str, Any]:
-            records = _load_posts_with_stock_fallback()
+            records = _load_posts()
             last_used_ms = get_employee_last_used_ms_snapshot(records)
             ordered = sorted(
                 records,
@@ -196,7 +196,7 @@ async def list_employees(
         return await run_in_threadpool(_build_picker)
 
     def _build_full() -> dict[str, Any]:
-        records = _load_posts_with_stock_fallback()
+        records = _load_posts()
         last_used_ms, session_counts = get_employee_usage_summary(records)
         ordered = sorted(
             records,

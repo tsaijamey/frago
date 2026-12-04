@@ -24,9 +24,9 @@ try {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # Constants & Mirror Definitions
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 
 $AliyunPypiBase = "https://mirrors.aliyun.com/pypi"
 $TencentPypiBase = "https://mirrors.cloud.tencent.com/pypi"
@@ -48,9 +48,9 @@ $Script:UvWheelPinnedPath = "packages/8e/4f/041b59d2a38807a3e31ef41064cf3e45d275
 $Script:FfmpegWheelTag = "win_amd64.whl"
 $Script:FfmpegWheelPinnedPath = "packages/82/0c/a1d49f3dd2688bd750b4986f8e271ad11f8e729a896070ea25f587b44da8/imageio_ffmpeg-0.8.1-py3-none-win_amd64.whl"
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # Color and Style Functions
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 
 $UseAnsiColors = ($env:WT_SESSION -or $env:TERM_PROGRAM) -and ($PSVersionTable.PSVersion.Major -ge 7)
 
@@ -75,20 +75,34 @@ function Write-GradientLine {
 }
 
 function Write-Banner {
+    $lines = @(
+        '#######)######)  #####)  ######)  ######) ',
+        '##(====]##(==##)##(==##)##(====] ##(===##)',
+        '#####)  ######(]#######|##|  ###)##|   ##|',
+        '##(==]  ##(==##)##(==##|##|   ##|##|   ##|',
+        '##|     ##|  ##|##|  ##|[######(][######(]',
+        '[=]     [=]  [=][=]  [=] [=====]  [=====] '
+    )
+    $b  = [string][char]0x2588
+    $h  = [string][char]0x2550
+    $v  = [string][char]0x2551
+    $tl = [string][char]0x2554
+    $tr = [string][char]0x2557
+    $bl = [string][char]0x255A
+    $br = [string][char]0x255D
     Write-Host ""
-    Write-GradientLine '███████╗██████╗  █████╗  ██████╗  ██████╗ ' 0
-    Write-GradientLine '██╔════╝██╔══██╗██╔══██╗██╔════╝ ██╔═══██╗' 1
-    Write-GradientLine '█████╗  ██████╔╝███████║██║  ███╗██║   ██║' 2
-    Write-GradientLine '██╔══╝  ██╔══██╗██╔══██║██║   ██║██║   ██║' 3
-    Write-GradientLine '██║     ██║  ██║██║  ██║╚██████╔╝╚██████╔╝' 4
-    Write-GradientLine '╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝  ╚═════╝ ' 5
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $rendered = $lines[$i].Replace('#', $b).Replace('=', $h).Replace('|', $v).Replace('(', $tl).Replace(')', $tr).Replace('[', $bl).Replace(']', $br)
+        Write-GradientLine $rendered $i
+    }
     Write-Host ""
 }
 
 function Write-Section {
     param([string]$Title)
+    $bar = ([string][char]0x2501) * 3
     Write-Host ""
-    Write-Host "━━━ $Title ━━━" -ForegroundColor Cyan
+    Write-Host "$bar $Title $bar" -ForegroundColor Cyan
     Write-Host ""
 }
 
@@ -119,12 +133,12 @@ function Write-Warn {
 
 function Write-Err {
     param([string]$Message)
-    Write-Host " ✗ $Message" -ForegroundColor Red
+    Write-Host " x $Message" -ForegroundColor Red
 }
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # Utility & Platform Detection Functions
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 
 function Test-Command {
     param([string]$Command)
@@ -284,9 +298,9 @@ function Select-PlatformTarget {
     }
 }
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # Network Detection & Domestic Mirror Configuration
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 
 function Test-HttpReachable {
     param([string]$Uri, [int]$TimeoutSec = 3)
@@ -351,9 +365,9 @@ function Select-NetworkProfile {
     }
 }
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # Zero-Python Binary Bootstrap Helpers (Native curl.exe + PyPI Wheel Extraction)
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 
 function Invoke-NativeSilent {
     param([scriptblock]$CommandBlock)
@@ -420,18 +434,18 @@ function Invoke-FileDownload {
             if ($lastUpdate.ElapsedMilliseconds -ge 300) {
                 if ($totalBytes -gt 0) {
                     $pct = [int](($totalRead / $totalBytes) * 100)
-                    $msg = ("`r  -> 已下载 {0:N1} MB / {1:N1} MB ({2}%)" -f ($totalRead / 1MB), ($totalBytes / 1MB), $pct)
+                    $msg = ("`r  -> Downloaded {0:N1} MB / {1:N1} MB ({2}%)" -f ($totalRead / 1MB), ($totalBytes / 1MB), $pct)
                 } else {
-                    $msg = ("`r  -> 已下载 {0:N1} MB" -f ($totalRead / 1MB))
+                    $msg = ("`r  -> Downloaded {0:N1} MB" -f ($totalRead / 1MB))
                 }
                 Write-Host -NoNewline $msg
                 $lastUpdate.Restart()
             }
         }
         if ($totalBytes -gt 0) {
-            Write-Host ("`r  -> 已下载 {0:N1} MB / {1:N1} MB (100%)" -f ($totalRead / 1MB), ($totalBytes / 1MB))
+            Write-Host ("`r  -> Downloaded {0:N1} MB / {1:N1} MB (100%)" -f ($totalRead / 1MB), ($totalBytes / 1MB))
         } else {
-            Write-Host ("`r  -> 已下载 {0:N1} MB (完成)" -f ($totalRead / 1MB))
+            Write-Host ("`r  -> Downloaded {0:N1} MB (done)" -f ($totalRead / 1MB))
         }
         $fs.Flush()
         $fs.Close()
@@ -651,12 +665,14 @@ function Find-WindowsGitRoot {
     if ($gitCmd -and $gitCmd.Source) {
         $dir = Split-Path -Parent $gitCmd.Source
         $root = Split-Path -Parent $dir
-        if (Test-Path (Join-Path $root "bin\bash.exe")) {
+        if ($root -and [System.IO.File]::Exists([System.IO.Path]::Combine($root, "bin\bash.exe"))) {
             return $root
         }
-        $scoopRoot = Join-Path $root "apps\git\current"
-        if (Test-Path (Join-Path $scoopRoot "bin\bash.exe")) {
-            return $scoopRoot
+        if ($root) {
+            $scoopRoot = [System.IO.Path]::Combine($root, "apps\git\current")
+            if ([System.IO.File]::Exists([System.IO.Path]::Combine($scoopRoot, "bin\bash.exe"))) {
+                return $scoopRoot
+            }
         }
     }
     $roots = @(
@@ -675,7 +691,7 @@ function Find-WindowsGitRoot {
         $roots += (Join-Path $env:USERPROFILE "scoop\apps\git\current")
     }
     foreach ($r in $roots) {
-        if ($r -and (Test-Path (Join-Path $r "bin\bash.exe"))) {
+        if ($r -and [System.IO.File]::Exists([System.IO.Path]::Combine($r, "bin\bash.exe"))) {
             return $r
         }
     }
@@ -1026,14 +1042,38 @@ function Install-Ffmpeg {
     Write-Warn "ffmpeg installation skipped (optional for video recording)"
 }
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # frago-cli & Default CoreAgent Runtime Installation
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
+
+function Stop-RunningFragoProcesses {
+    if (Test-Command "frago") {
+        Invoke-NativeSilent { & frago server stop *>$null } | Out-Null
+        Start-Sleep -Milliseconds 500
+    }
+    if ($Script:OsFamily -ne "windows") {
+        return
+    }
+    try {
+        $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            ($_.ExecutablePath -and ($_.ExecutablePath -match '\\uv\\tools\\frago-cli\\')) -or
+            ($_.CommandLine -and ($_.CommandLine -match 'frago\.server|frago-cli\\Scripts'))
+        }
+        foreach ($p in $procs) {
+            if ($p.ProcessId -ne $PID) {
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        if ($procs) {
+            Start-Sleep -Milliseconds 800
+        }
+    } catch {}
+}
 
 function Invoke-UvToolInstall {
     param([string]$Action)
     if ($Action -eq "upgrade") {
-        $rc = Invoke-NativeSilent { & uv tool upgrade --python 3.13 --refresh-package frago-cli frago-cli | Out-Host }
+        $rc = Invoke-NativeSilent { & uv tool upgrade --python 3.13 --reinstall-package frago-cli frago-cli | Out-Host }
         if ($rc -ne 0) {
             $rc = Invoke-NativeSilent { & uv tool install --python 3.13 --refresh-package frago-cli frago-cli --force | Out-Host }
         }
@@ -1049,6 +1089,8 @@ function Install-Frago {
 
     $action = if (Test-Command "frago") { "upgrade" } else { "install" }
     if ($action -eq "upgrade") {
+        Write-Step "Stopping running frago processes before upgrade..."
+        Stop-RunningFragoProcesses
         Write-Step "Upgrading frago-cli (Python 3.13 + built-in CoreAgent)..."
     } else {
         Write-Step "Installing frago-cli (Python 3.13 + built-in CoreAgent)..."
@@ -1152,7 +1194,7 @@ function Wait-ForServer {
     Write-Host ""
     $logPath = Join-Path (if ($HOME) { $HOME } elseif ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }) ".frago\server.log"
     if (Test-Path $logPath) {
-        Write-Host "  Last 10 lines of $logPath:" -ForegroundColor DarkGray
+        Write-Host "  Last 10 lines of ${logPath}:" -ForegroundColor DarkGray
         Get-Content $logPath -Tail 10 -ErrorAction SilentlyContinue | ForEach-Object {
             Write-Host "    $_" -ForegroundColor DarkGray
         }
@@ -1192,9 +1234,9 @@ function Start-Frago {
     }
 }
 
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 # Main
-# ═══════════════════════════════════════════════════════════════════════════════
+# ===============================================================================
 
 function Main {
     Write-Banner

@@ -172,8 +172,12 @@ def frago_install_source() -> str:
     """这份 frago 是从哪儿装的：``local`` 本地构建的 wheel、``index`` 索引、``unknown``。
 
     安装记录里写着来源，这是可机读的事实，不用拿版本号去猜。开发机上 `uv run frago
-    server start` 会打一个 wheel 到临时目录再装，那条记录里留的就是一个 file: 地址。
+    server start` 会打一个 wheel 到临时目录再装，那条记录里留的就是一个 file: 地址，
+    同时版本号带有 ``+local`` 本地标识。两项中任一命中即判为 ``local``。
     """
+    current_ver = _local_frago() or ""
+    if "+local" in current_ver:
+        return "local"
     try:
         from importlib.metadata import distribution
 
@@ -184,6 +188,59 @@ def frago_install_source() -> str:
         return "local" if url.startswith("file:") else "index"
     except Exception:
         return "unknown"
+
+
+_uv_tool_managed_cache: bool | None = None
+
+
+def is_uv_tool_managed(use_cache: bool = True) -> bool:
+    """判断当前 frago 是否由 ``uv tool`` 托管安装。"""
+    global _uv_tool_managed_cache
+    if use_cache and _uv_tool_managed_cache is not None:
+        return _uv_tool_managed_cache
+
+    managed = False
+    try:
+        result = subprocess.run(
+            ["uv", "tool", "list"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+        if result.returncode == 0:
+            for line in (result.stdout or "").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("frago-cli ") or stripped == "frago-cli":
+                    managed = True
+                    break
+    except (OSError, subprocess.SubprocessError):
+        managed = False
+
+    if use_cache:
+        _uv_tool_managed_cache = managed
+    return managed
+
+
+def is_auto_update_eligible(current_version: str | None = None) -> tuple[bool, str]:
+    """统一判据：当前运行的 frago 是否允许从 PyPI 自动更新。
+
+    返回 ``(eligible, reason)``：
+    - ``(False, "local_build")``：本地源码/开发构建（``+local`` 或 ``file://`` 源），静默屏蔽。
+    - ``(False, "non_index_source")``：安装来源不明或非索引源。
+    - ``(False, "non_uv_tool")``：非 ``uv tool`` 托管安装（如 pip / venv）。
+    - ``(True, "eligible")``：标准 PyPI ``uv tool`` 安装，允许自动更新。
+    """
+    ver = current_version if current_version is not None else (_local_frago() or "")
+    source = frago_install_source()
+    if "+local" in ver or source == "local":
+        return False, "local_build"
+    if source != "index":
+        return False, "non_index_source"
+    if not is_uv_tool_managed():
+        return False, "non_uv_tool"
+    return True, "eligible"
 
 
 def _local_browser() -> str | None:

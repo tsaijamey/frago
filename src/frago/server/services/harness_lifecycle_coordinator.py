@@ -490,9 +490,11 @@ class AgentHarnessLifecycleCoordinator:
             )
 
         # Guard 5: 物理忙碌与后台运行子外壳保护
-        # 先查内存热池状态与 coreagent 常驻运行器状态
+        # 先查内存热池是否正有活跃驱动线程在执行中（超时后滞留的 busy/timed_out 交由下方权威探针核验）
+        from frago.server.services.ui_session_runner import is_session_actively_driven
+
         pooled = self._find_pooled_session(harness.session_id)
-        if pooled is not None and getattr(pooled, "status", None) == "busy":
+        if pooled is not None and is_session_actively_driven(pooled):
             return GuardVerdict(
                 is_protected=True,
                 guard_name="Guard 5 (Pool Busy)",
@@ -756,8 +758,10 @@ class AgentHarnessLifecycleCoordinator:
         sid = harness.session_id
         if not sid:
             return None
+        from frago.server.services.ui_session_runner import is_session_actively_driven
+
         pooled = self._find_pooled_session(sid)
-        if pooled is not None and getattr(pooled, "status", None) == "busy":
+        if pooled is not None and is_session_actively_driven(pooled):
             return None
         if self._is_coreagent_runner_busy(sid):
             return None

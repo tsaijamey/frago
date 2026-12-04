@@ -1611,15 +1611,32 @@ button.emp-av:focus-visible {
   align-items: center;
   gap: 6px;
   margin: 0 10px 6px;
-  padding: 4px 6px 4px 8px;
-  border-radius: 7px;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-color);
-  font-size: 11.5px;
+  padding: 5px 6px 5px 8px;
+  min-height: 32px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent-info) 12%, var(--surface-fill));
+  border: 1px solid var(--accent-info-border);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--accent-info) 10%, transparent);
+  font-size: 12px;
   line-height: 1.3;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   min-width: 0;
   flex-shrink: 0;
+}
+
+.emp-filter-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.1;
+  color: var(--accent-info-text);
+  background: color-mix(in srgb, var(--accent-info) 16%, transparent);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .emp-filter-name {
@@ -1629,31 +1646,76 @@ button.emp-av:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text-primary);
-  font-weight: 500;
+  font-weight: 600;
 }
 
 .emp-filter-cnt {
   font-size: 11px;
-  color: var(--text-muted);
+  font-weight: 600;
+  color: var(--accent-info-text);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
 
 .emp-filter-clear {
-  width: 18px;
-  height: 18px;
-  border-radius: 4px;
+  height: 22px;
+  padding: 0 7px 0 8px;
+  border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--text-muted);
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--accent-info-text);
+  background: color-mix(in srgb, var(--accent-info) 14%, var(--bg-card));
+  border: 1px solid var(--accent-info-border);
   flex-shrink: 0;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 
 .emp-filter-clear:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  background: var(--accent-info);
+  border-color: var(--accent-info);
+  color: #0c141d;
+}
+
+[data-theme='light'] .emp-filter-clear:hover {
+  color: #ffffff;
+}
+
+.emp-filter-clear:focus-visible {
+  outline: 2px solid var(--accent-info);
+  outline-offset: 1px;
+}
+
+.emp-filter-empty-clear {
+  margin-top: 10px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent-info-text);
+  background: color-mix(in srgb, var(--accent-info) 12%, var(--bg-card));
+  border: 1px solid var(--accent-info-border);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.emp-filter-empty-clear:hover {
+  background: var(--accent-info);
+  color: #0c141d;
+}
+
+[data-theme='light'] .emp-filter-empty-clear:hover {
+  color: #ffffff;
 }
 
 /* 2. 会话顶栏：28px 头像 + 悬停编辑微标 + 可点岗位芯片 */

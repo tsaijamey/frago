@@ -39,8 +39,8 @@ class RecipeSecretsService:
 
         registry = get_registry()
         try:
-            recipe = registry.get(recipe_name)
-            return recipe.metadata
+            recipe = registry.find(recipe_name)
+            return recipe.metadata if recipe is not None else None
         except Exception:
             return None
 

@@ -1421,3 +1421,245 @@ class TestCallbackWaitDispositionAndOrphanReap:
         assert still_pending.status == "pending"
 
 
+class TestP01CallbackLoopAndDeliveringWatcherDead:
+    """PM-RELEASE-20261204-P0P1-RELIABILITY-1 [P0-1]:
+    - Retry cap & TTL exhaustion atomically converges delivery_state + job.status to failed
+    - Dangling delivering+failed (e.g. disp-e0f3e912f1ff) heals in 1 reconcile pass
+    - Extended Type B (delivering+queued, watcher dead, >=4h stall) attempts safe redelivery then reaps
+    """
+
+    def test_finalize_claimed_callbacks_circuit_breaker_then_reconcile_converges_to_failed(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        now = 1_700_050_000.0
+        job = async_dispatch.AsyncDispatchJob(
+            job_id="disp-p01-exhaust-01",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name="worker-exhaust",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="run",
+            task_summary="exhaust test",
+            status="delivering",
+            delivery_state="delivering",
+            delivery_attempts=async_dispatch.CALLBACK_TRANSIENT_MAX_ATTEMPTS - 1,
+            worker_finished_at=_iso(now - 600),
+            created_at=_iso(now - 700),
+            exit_code=0,
+        )
+        async_dispatch.save_dispatch_job(job)
+        async_dispatch.register_active_callback_caller(CALLER_SID)
+
+        async_dispatch.finalize_claimed_callbacks(
+            CALLER_SID,
+            [job],
+            success=False,
+            reason="Target session did not accept callback batch",
+        )
+
+        # PR #134 circuit breaker trips delivery_state -> failed
+        tripped = async_dispatch.load_dispatch_job("disp-p01-exhaust-01")
+        assert tripped is not None
+        assert tripped.delivery_state == "failed"
+        assert tripped.delivery_attempts == async_dispatch.CALLBACK_TRANSIENT_MAX_ATTEMPTS
+        assert "Callback circuit breaker tripped" in (tripped.delivery_error or "")
+
+        # P0-1 reconcile converges delivering+failed -> terminal failed in 1 pass
+        summary = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=now + 60,
+        )
+        assert "disp-p01-exhaust-01" in summary["finalized_exhausted"]
+        assert CALLER_SID not in async_dispatch.list_active_callback_callers()
+        after = async_dispatch.load_dispatch_job("disp-p01-exhaust-01")
+        assert after is not None
+        assert after.status == "failed"
+        assert after.delivery_state == "failed"
+        assert after.delivery_attempts == async_dispatch.CALLBACK_TRANSIENT_MAX_ATTEMPTS
+
+        # Second reconcile pass is a no-op
+        summary2 = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=now + 120,
+        )
+        assert summary2["finalized_exhausted"] == []
+
+    def test_reconcile_heals_dangling_delivering_failed_circuit_breaker_job(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        now = 1_700_050_000.0
+        job = async_dispatch.AsyncDispatchJob(
+            job_id="disp-e0f3e912f1ff",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name="worker-loop",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="run",
+            task_summary="circuit breaker loop",
+            status="delivering",
+            delivery_state="failed",
+            delivery_attempts=4989,
+            wait_disposition="eligible",
+            delivery_error="Callback circuit breaker tripped (transient, attempts=4989): Target session did not accept callback batch",
+            watcher_pid=999_999_991,
+            worker_finished_at=_iso(now - 200_000),
+            created_at=_iso(now - 200_100),
+            exit_code=0,
+        )
+        async_dispatch.save_dispatch_job(job)
+        async_dispatch.register_active_callback_caller(CALLER_SID)
+
+        summary = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=now,
+        )
+        assert "disp-e0f3e912f1ff" in summary["finalized_exhausted"]
+        assert CALLER_SID not in async_dispatch.list_active_callback_callers()
+
+        healed = async_dispatch.load_dispatch_job("disp-e0f3e912f1ff")
+        assert healed is not None
+        assert healed.status == "failed"
+        assert healed.delivery_state == "failed"
+        assert healed.failure_kind == "permanent"
+        assert healed.delivery_failure_kind == "permanent"
+        assert healed.wait_disposition is None
+        assert healed.prior_wait_disposition == "eligible"
+        assert healed.delivery_attempts == 4989
+
+    def test_reconcile_extended_type_b_delivering_watcher_dead_redelivers_or_reaps(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        now = 1_700_050_000.0
+        caller_file = tmp_path / "sessions" / "claude-code" / CALLER_SID / "raw.jsonl"
+        caller_file.parent.mkdir(parents=True, exist_ok=True)
+        caller_file.write_text("{}\n", encoding="utf-8")
+        monkeypatch.setattr(record_reader, "locate_session_file", lambda _sid: caller_file)
+        monkeypatch.setattr(async_dispatch, "_is_watcher_alive", lambda _job: False)
+
+        # Case A: stalled >= 4h, caller eligible -> safe redelivery succeeds
+        monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: _ready_turn())
+        monkeypatch.setattr(
+            async_dispatch,
+            "deliver_callback_to_session",
+            lambda *_a, **_k: True,
+        )
+        job_ok = async_dispatch.AsyncDispatchJob(
+            job_id="disp-p01-redeliver-ok",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name="worker-redeliver",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="run",
+            task_summary="redeliver ok",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_992,
+            worker_finished_at=_iso(now - 20_000),
+            created_at=_iso(now - 20_100),
+            exit_code=0,
+        )
+        async_dispatch.save_dispatch_job(job_ok)
+
+        s1 = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=now,
+        )
+        assert "disp-p01-redeliver-ok" in s1["redelivered_type_b"]
+        j_ok = async_dispatch.load_dispatch_job("disp-p01-redeliver-ok")
+        assert j_ok is not None
+        assert j_ok.status == "completed"
+        assert j_ok.delivery_state == "delivered"
+
+        # Case B: stalled >= 4h with blocked_by_card and dead watcher -> reaped
+        # Case C: stalled < 4h (2h) with blocked_by_card -> NOT reaped
+        monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: _card_turn())
+        job_stale = async_dispatch.AsyncDispatchJob(
+            job_id="disp-de60db431343",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name="worker-stale",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="run",
+            task_summary="stale delivering",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_993,
+            worker_finished_at=_iso(now - 48 * 3600),
+            created_at=_iso(now - 48 * 3600 - 60),
+            exit_code=0,
+        )
+        job_fresh = async_dispatch.AsyncDispatchJob(
+            job_id="disp-p01-fresh-card",
+            kind="worker",
+            mode="new",
+            caller_session_id=CALLER_SID,
+            caller_employee_id=None,
+            caller_cwd=str(tmp_path),
+            target_session_id=TARGET_SID,
+            target_name="worker-fresh",
+            employee_id=None,
+            agent="coreagent",
+            cwd=str(tmp_path),
+            prompt="run",
+            task_summary="fresh card wait",
+            status="delivering",
+            delivery_state="queued",
+            watcher_pid=999_999_994,
+            worker_finished_at=_iso(now - 7200),
+            created_at=_iso(now - 7260),
+            exit_code=0,
+        )
+        async_dispatch.save_dispatch_job(job_stale)
+        async_dispatch.save_dispatch_job(job_fresh)
+
+        s2 = async_dispatch.reconcile_callback_ledger_and_orphans(
+            trigger="periodic_reconcile",
+            now_ts=now,
+        )
+        assert "disp-de60db431343" in s2["reaped_type_b"]
+        assert "disp-p01-fresh-card" not in s2["reaped_type_b"]
+
+        j_stale = async_dispatch.load_dispatch_job("disp-de60db431343")
+        assert j_stale is not None
+        assert j_stale.status == "failed"
+        assert j_stale.delivery_state == "failed"
+        assert j_stale.reap_reason == "orphan_delivering_watcher_dead"
+        assert j_stale.failure_kind == "permanent"
+        assert j_stale.prior_wait_disposition == "blocked_by_card"
+
+        j_fresh = async_dispatch.load_dispatch_job("disp-p01-fresh-card")
+        assert j_fresh is not None
+        assert j_fresh.status == "delivering"
+        assert j_fresh.delivery_state == "queued"
+        assert j_fresh.wait_disposition == "blocked_by_card"
+
+
+
