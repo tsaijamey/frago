@@ -1015,7 +1015,7 @@ install_uv() {
 run_uv_tool_install() {
     action="$1"
     if [ "$action" = "upgrade" ]; then
-        uv tool upgrade --python 3.13 --refresh-package frago-cli frago-cli || uv tool install --python 3.13 --refresh-package frago-cli frago-cli --force
+        uv tool upgrade --python 3.13 --reinstall-package frago-cli frago-cli || uv tool install --python 3.13 --refresh-package frago-cli frago-cli --force
     else
         uv tool install --python 3.13 --refresh-package frago-cli frago-cli
     fi
