@@ -57,6 +57,7 @@ from .start_command import start
 from .team_commands import team_group
 from .todo_commands import todo_group
 from .update_command import update
+from .usage_commands import usage_group
 from .user_commands import user_group
 from .view_command import view
 from .workspace_commands import workspace_group
@@ -65,14 +66,14 @@ from .workspace_commands import workspace_group
 COMMAND_GROUPS = OrderedDict([
     ("Daily Use", ["start", "calendar", "browser", "desktop", "recipe", "skill", "book", "def", "todo", "context", "view", "server", "serve", "app"]),
     ("Files", ["cp", "mv", "rm"]),
-    ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "reply", "channel", "daemon", "remote"]),
+    ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "usage", "reply", "channel", "daemon", "remote"]),
     ("Cloud", ["login", "logout", "whoami", "config", "market", "install"]),
     ("Environment", ["init", "status", "workspace", "update", "autostart"]),
     ("Developer", ["dev", "init-dirs"]),
 ])
 
 # Command groups to expand subcommands
-EXPAND_SUBCOMMANDS = ["browser", "calendar", "recipe", "dev", "session", "app"]
+EXPAND_SUBCOMMANDS = ["browser", "calendar", "recipe", "dev", "session", "app", "usage"]
 
 # Silent aliases: accepted on the command line, absent from --help. The session
 # group reads naturally in the plural ("search my sessions"), and an agent that
@@ -420,6 +421,10 @@ cli.add_command(agent_status)
 
 # Session management command group
 cli.add_command(session_group)
+
+# Usage ledger command group - token 用量账本的日报/覆盖/回填。
+# 账本是 `~/.frago/usage/` 下两个只追加的 jsonl；没有命令行入口的统计等于不存在。
+cli.add_command(usage_group)
 
 # agy lifecycle hook shim — invoked by agy's hooks.json, not by hand
 cli.add_command(agy_hook)
