@@ -374,4 +374,80 @@ describe('预取在途复用与按需全量历史', () => {
     const kept = withinToday([oldRoot, oldMiddleWorker, staleSibling, wokenWorker], new Set(), now);
     expect(kept.map((s) => s.session_id)).toEqual(['old-human-root', 'woken-by-callback']);
   });
+
+  it('在途轮询请求晚于 setSessionTitle 返回时不会将新标题滑回旧值', async () => {
+    const now = Date.now();
+    const staleRow = session({
+      session_id: 's-race',
+      title: '旧标题',
+      created_at: now - 10_000,
+      last_active_at: now - 5_000,
+    });
+    const freshRow = session({
+      session_id: 's-race',
+      title: '服务端最新标题',
+      custom_title: '服务端最新标题',
+      created_at: now - 10_000,
+      last_active_at: now - 1_000,
+    });
+
+    let resolveInFlight!: (value: Response) => void;
+    let call = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        call += 1;
+        if (call === 1) {
+          return Promise.resolve({
+            ok: true,
+            headers: new Headers({ 'X-Frago-Total-Sessions': '1' }),
+            json: async () => [staleRow],
+          });
+        }
+        if (call === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveInFlight = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          headers: new Headers({ 'X-Frago-Total-Sessions': '1' }),
+          json: async () => [freshRow],
+        });
+      }) as unknown as typeof fetch
+    );
+
+    const hook = renderHook(() => useWorkbenchSessions());
+    await waitFor(() => expect(hook.result.current.sessions).toHaveLength(1));
+    expect(hook.result.current.sessions[0].title).toBe('旧标题');
+
+    // 第 2 次轮询先发出去，仍处于在途状态
+    let reloadPromise!: Promise<void>;
+    act(() => {
+      reloadPromise = hook.result.current.reload();
+    });
+
+    // 轮询在途期间用户改名或星标生成，本地立刻写入新标题
+    act(() => {
+      hook.result.current.setSessionTitle?.('s-race', '刚改好的新标题');
+    });
+    expect(hook.result.current.sessions[0].title).toBe('刚改好的新标题');
+
+    // 早先发出的第 2 次轮询此时带着旧标题返回，不应把新标题盖回旧值
+    await act(async () => {
+      resolveInFlight({
+        ok: true,
+        headers: new Headers({ 'X-Frago-Total-Sessions': '1' }),
+        json: async () => [staleRow],
+      } as unknown as Response);
+      await reloadPromise;
+    });
+    expect(hook.result.current.sessions[0].title).toBe('刚改好的新标题');
+
+    // 后续新发起的第 3 次轮询返回服务端最新标题时，正常采纳
+    await act(async () => {
+      await hook.result.current.reload();
+    });
+    expect(hook.result.current.sessions[0].title).toBe('服务端最新标题');
+  });
 });

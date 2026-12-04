@@ -647,11 +647,40 @@ export function useWorkbenchSessions(
   const [loadingHistory, setLoadingHistory] = useState(false);
   const hasFullHistoryRef = useRef(hasFullHistory);
   hasFullHistoryRef.current = hasFullHistory;
+  /** 本地标题写入代次：拦截在改名/星标生成前已发出、之后才返回的在途列表请求把新标题盖回旧值。 */
+  const titlePatchSeqRef = useRef(0);
+  const titlePatchesRef = useRef<Map<string, { seq: number; title: string }>>(new Map());
 
   const setSessions = useCallback(
-    (next: WorkbenchSession[], nextTotal?: number | null, mergeWithExisting = false) => {
+    (
+      next: WorkbenchSession[],
+      nextTotal?: number | null,
+      mergeWithExisting = false,
+      fetchedAtTitleSeq = titlePatchSeqRef.current
+    ) => {
       // 服务端会把 opencode 的同一场回两行；按编号收一道，左栏与时间轴都只认一场。
-      const unique = dedupeSessions(next);
+      let unique = dedupeSessions(next);
+      if (titlePatchesRef.current.size > 0) {
+        if (titlePatchSeqRef.current > fetchedAtTitleSeq) {
+          unique = unique.map((s) => {
+            const patch = titlePatchesRef.current.get(s.session_id);
+            if (!patch || patch.seq <= fetchedAtTitleSeq) return s;
+            if (s.title === patch.title && s.custom_title === patch.title) return s;
+            return {
+              ...s,
+              raw_title: s.raw_title ?? s.title,
+              custom_title: patch.title,
+              title: patch.title,
+            };
+          });
+        }
+        // 已晚于该次标题写入发起的新鲜响应到达后，清理已追平的本地保护记录
+        for (const [sid, patch] of titlePatchesRef.current.entries()) {
+          if (patch.seq <= fetchedAtTitleSeq) {
+            titlePatchesRef.current.delete(sid);
+          }
+        }
+      }
       setSessionsState((prev) => {
         const finalList =
           mergeWithExisting && prev.length > 0 ? mergeWindowIntoFull(prev, unique) : unique;
@@ -666,6 +695,8 @@ export function useWorkbenchSessions(
     []
   );
   const setSessionTitle = useCallback((sessionId: string, title: string) => {
+    titlePatchSeqRef.current += 1;
+    titlePatchesRef.current.set(sessionId, { seq: titlePatchSeqRef.current, title });
     setSessionsState((prev) => {
       const next = prev.map((s) =>
         s.session_id === sessionId
@@ -701,7 +732,7 @@ export function useWorkbenchSessions(
     const prefetched = w.__frago_prefetched__;
     if (!prefetched) return false;
     if (prefetched.sessions?.length) {
-      setSessions(prefetched.sessions, prefetched.totalCount ?? null, false);
+      setSessions(prefetched.sessions, prefetched.totalCount ?? null, false, 0);
       return true;
     }
     if (prefetched.promise) {
@@ -709,7 +740,7 @@ export function useWorkbenchSessions(
       try {
         const resolved = await prefetched.promise;
         if (resolved?.sessions?.length) {
-          setSessions(resolved.sessions, resolved.totalCount ?? null, false);
+          setSessions(resolved.sessions, resolved.totalCount ?? null, false, 0);
           setError(null);
           return true;
         }
@@ -729,12 +760,13 @@ export function useWorkbenchSessions(
   const load = useCallback(
     async (silent: boolean) => {
       if (!silent) setLoading(true);
+      const seqAtStart = titlePatchSeqRef.current;
       try {
         const payload = await fetchWorkbenchSessionsWithMeta({
           windowHours: DEFAULT_WINDOW_HOURS,
           includeIds: extraIncludeIdsRef.current,
         });
-        setSessions(payload.sessions, payload.totalCount, hasFullHistoryRef.current);
+        setSessions(payload.sessions, payload.totalCount, hasFullHistoryRef.current, seqAtStart);
         setError(null);
       } catch (e) {
         // 取不到就说取不到，但**手上那份清单留着**——定时重取偶尔失手时把整片清单
@@ -749,11 +781,12 @@ export function useWorkbenchSessions(
 
   const loadFullHistory = useCallback(async () => {
     setLoadingHistory(true);
+    const seqAtStart = titlePatchSeqRef.current;
     try {
       const payload = await fetchWorkbenchSessionsWithMeta({ windowHours: null });
       lastFullHistoryLoaded.set(true);
       setHasFullHistory(true);
-      setSessions(payload.sessions, payload.totalCount ?? payload.sessions.length, false);
+      setSessions(payload.sessions, payload.totalCount ?? payload.sessions.length, false, seqAtStart);
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
