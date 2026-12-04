@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,11 @@ RECORD_PLANNER = "PLANNER_RESPONSE"
 """模型这一拍的产出。带 ``tool_calls`` 表示还要动手，带 ``content`` 表示给话。"""
 
 STATUS_ERROR = "ERROR"
+STATUS_CANCELED_SET: frozenset[str] = frozenset(
+    {"CANCELED", "CANCELLED", "INTERRUPTED", "HALTED"}
+)
+TURN_CANCELED_REASON = "turn_canceled_mid_thinking"
+TURN_CANCELED_MESSAGE = "agy 思考中途被取消（turn_canceled_mid_thinking）"
 """``status`` 取这个值表示这一拍没跑通。
 
 **它不等于"工具失败了"。** 实测（agy 1.3.5，2026-10-20）两种情形要分开看：
@@ -399,6 +404,9 @@ def _is_final_model_turn(record: dict[str, Any]) -> bool:
     """
     if record.get("type") != RECORD_PLANNER:
         return False
+    rec_status = str(record.get("status") or "").strip().upper()
+    if rec_status in STATUS_CANCELED_SET or rec_status == STATUS_ERROR:
+        return False
     if record.get("tool_calls"):
         return False
     return bool(_model_text(record))
@@ -412,16 +420,22 @@ class AgyTurn:
     """本轮的锚点：那一条用户输入的 ``step_index``。每轮唯一，用作去重。"""
 
     done: bool
-    """本轮是否已答完（用户输入之后出现了收尾的模型回复）。"""
+    """本轮是否已答完（用户输入之后出现了收尾的模型回复，或本轮被明确取消/中断）。"""
 
     text: str
     """本轮终答。"""
 
     error: str | None
-    """若本轮末尾停在 SYSTEM ERROR_MESSAGE 且无后续推进与后台任务，记录该错误文本；否则为 None。"""
+    """若本轮末尾停在 SYSTEM ERROR_MESSAGE 或 PLANNER_RESPONSE CANCELED 且无后续推进，记录该错误文本；否则为 None。"""
 
     pending_bg_tasks: bool = False
     """本轮当前是否仍有尚未收到终态通知的后台任务或一次性 Timer。"""
+
+    canceled: bool = False
+    """本轮是否因 PLANNER_RESPONSE CANCELED/INTERRUPTED/HALTED 中途终止。"""
+
+    turn_outcome: Literal["running", "completed", "canceled", "error"] = "running"
+    """本轮结构化终态枚举：running / completed / canceled / error。"""
 
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
@@ -718,6 +732,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     # 不划这条线的话，第二轮刚提交就会被判成"已经答完"，取回上一轮的答案。
     final_text: str | None = None
     terminal_error: str | None = None
+    canceled = False
     pending_bg_tasks: set[str] = set()
     pending_timers: set[str] = set()
     cron_task_ids: set[str] = set()
@@ -739,16 +754,31 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             # 此前为了等待而留下的过渡播报作废，等待后续真正的收尾回复。
             final_text = None
             terminal_error = None
+            canceled = False
         record_type = record.get("type")
-        if record_type == RECORD_PLANNER and record.get("tool_calls"):
+        rec_status = str(record.get("status") or "").strip().upper()
+        if record_type == RECORD_PLANNER and rec_status in STATUS_CANCELED_SET:
+            # 思考/生成中途被取消或中断（如 PLANNER_RESPONSE status=CANCELED）：
+            # 直接标记结构化取消终态，禁止落入未完成态进而被外层终端正则误判 needs_input。
+            final_text = None
+            canceled = True
+            raw_err = record.get("error")
+            terminal_error = (
+                str(raw_err).strip()
+                if isinstance(raw_err, str) and str(raw_err).strip()
+                else TURN_CANCELED_MESSAGE
+            )
+        elif record_type == RECORD_PLANNER and record.get("tool_calls"):
             # 模型继续发起新一拍工具调用：早先的文字回复只是中间播报。
             final_text = None
             terminal_error = None
+            canceled = False
         elif record_type == RECORD_ERROR_MESSAGE and record.get("source") == "SYSTEM":
             # 系统级错误帧（如 401 UNAUTHENTICATED / unexpected EOF / stream interrupted）：
             # 先废掉此前可能落盘的半截回复并记录错误文本；若后续 agy 自动续写（追加
             # EPHEMERAL_MESSAGE 或新的 PLANNER_RESPONSE），则在后续帧中清掉 terminal_error。
             final_text = None
+            canceled = False
             raw_err = record.get("error") or record.get("content")
             terminal_error = (
                 str(raw_err).strip()
@@ -756,19 +786,32 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 else "AGY system error (ERROR_MESSAGE)"
             )
         elif record_type in (RECORD_ERROR_MESSAGE, RECORD_EPHEMERAL_MESSAGE) or (
-            record.get("status") == STATUS_ERROR
+            rec_status == STATUS_ERROR
         ):
             # 流式断连报错（ERROR_MESSAGE）或新一拍模型调用启动前的 PreInvocation 注入
             # （EPHEMERAL_MESSAGE）出现在回复之后：说明方才那条无 tool_calls 的
             # PLANNER_RESPONSE 只是断流残片或中间播报，本轮尚未真正收尾。
             final_text = None
             terminal_error = None
+            canceled = False
         elif _is_final_model_turn(record):
             final_text = _model_text(record)
             terminal_error = None
+            canceled = False
         elif record_type not in (RECORD_CONVERSATION_HISTORY, RECORD_SYSTEM_MESSAGE):
             terminal_error = None
+            canceled = False
     marker = str(last_user_step) if last_user_step is not None else None
+    if canceled:
+        return AgyTurn(
+            turn_id=marker,
+            done=True,
+            text="",
+            error=terminal_error or TURN_CANCELED_MESSAGE,
+            pending_bg_tasks=False,
+            canceled=True,
+            turn_outcome="canceled",
+        )
     has_pending = bool(pending_bg_tasks or pending_timers)
     if final_text is None or has_pending:
         return AgyTurn(
@@ -777,8 +820,18 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             text="",
             error=None if has_pending else terminal_error,
             pending_bg_tasks=has_pending,
+            canceled=False,
+            turn_outcome="error" if (not has_pending and terminal_error) else "running",
         )
-    return AgyTurn(turn_id=marker, done=True, text=final_text, error=None)
+    return AgyTurn(
+        turn_id=marker,
+        done=True,
+        text=final_text,
+        error=None,
+        pending_bg_tasks=False,
+        canceled=False,
+        turn_outcome="completed",
+    )
 
 
 # ── 模型名 ──────────────────────────────────────────────────────────
