@@ -308,12 +308,7 @@ export default function EmployeeCardGrid({
                 <div className="emp-qpop-list">
                   {queue.map((item, idx) => {
                     const emp = employeeById.get(item.employeeId);
-                    const tag =
-                      item.triggerKind === 'stop_card'
-                        ? '交互卡'
-                        : item.triggerKind === 'flowchart'
-                          ? '流程图'
-                          : '预览图';
+                    const tag = '交互卡';
                     return (
                       <button
                         key={item.id}

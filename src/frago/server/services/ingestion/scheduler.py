@@ -57,6 +57,7 @@ class IngestionScheduler:
         self._channels = channels
         self._channel_tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_event = asyncio.Event()
+        self._lock = asyncio.Lock()
         # Phase 3 (去账本): 渠道重投防御从 board.append_msg 线性扫描降级为轻量内存
         # seen-set（够用——只防 lark WS / email re-poll 的 msg_id 重复）。FIFO 截断
         # 防无界增长；重启丢失无妨（重启后渠道游标本就重置）。
@@ -108,6 +109,70 @@ class IngestionScheduler:
         await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
         self._channel_tasks.clear()
         logger.info("IngestionScheduler stopped")
+
+    @property
+    def is_running(self) -> bool:
+        return bool(self._channel_tasks)
+
+    @property
+    def active_channel_names(self) -> list[str]:
+        return list(self._channel_tasks.keys())
+
+    async def reload(
+        self,
+        *,
+        enabled: bool,
+        channels: list[ChannelConfig],
+    ) -> dict[str, Any]:
+        """热重载任务摄入调度器：按最新配置停止旧循环并按需拉起启用通道。"""
+        async with self._lock:
+            await self.stop()
+            active = [c for c in channels if c.enabled]
+            self._channels = active
+            if enabled and active:
+                await self.start()
+                return {
+                    "running": True,
+                    "active_channels": [c.name for c in active],
+                }
+            return {
+                "running": False,
+                "active_channels": [],
+            }
+
+    async def restart_recipe_streams(self, recipe_name: str) -> list[str]:
+        """更新运行中流配方密钥后，仅重启引用该配方的流式长连接通道。"""
+        target = (recipe_name or "").strip()
+        if not target:
+            return []
+        async with self._lock:
+            if not self._channel_tasks:
+                return []
+            restarted: list[str] = []
+            for ch in self._channels:
+                if ch.mode != "stream":
+                    continue
+                if ch.poll_recipe != target and ch.notify_recipe != target:
+                    continue
+                old_task = self._channel_tasks.pop(ch.name, None)
+                if old_task is None:
+                    continue
+                old_task.cancel()
+                await asyncio.gather(old_task, return_exceptions=True)
+                if not self._stop_event.is_set():
+                    new_task = asyncio.create_task(
+                        self._stream_loop(ch),
+                        name=f"ingestion-stream-{ch.name}",
+                    )
+                    self._channel_tasks[ch.name] = new_task
+                    restarted.append(ch.name)
+            if restarted:
+                logger.info(
+                    "IngestionScheduler restarted stream channels for recipe %s: %s",
+                    target,
+                    restarted,
+                )
+            return restarted
 
     async def _channel_loop(self, ch: ChannelConfig) -> None:
         """Per-channel polling loop with its own interval."""
@@ -356,4 +421,19 @@ class _ChannelIngestSink:
             self._ch.name,
             line.decode(errors="replace").rstrip(),
         )
+
+
+_scheduler_instance: IngestionScheduler | None = None
+
+
+def get_ingestion_scheduler() -> IngestionScheduler | None:
+    """Return the active server IngestionScheduler instance, if initialized."""
+    return _scheduler_instance
+
+
+def set_ingestion_scheduler(scheduler: IngestionScheduler | None) -> None:
+    """Register or clear the server-level IngestionScheduler instance."""
+    global _scheduler_instance
+    _scheduler_instance = scheduler
+
 

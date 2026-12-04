@@ -1686,6 +1686,16 @@ export async function putTaskIngestion(
   });
 }
 
+export async function getRestartImpact(): Promise<import('@/types/api').RestartImpactResponse> {
+  return fetchApi<import('@/types/api').RestartImpactResponse>('/server/restart-impact');
+}
+
+export async function triggerSelfUpdate(): Promise<import('@/types/api').UpdateStatus> {
+  return fetchApi<import('@/types/api').UpdateStatus>('/settings/self-update', {
+    method: 'POST',
+  });
+}
+
 export async function restartServer(): Promise<{ status: string; message: string }> {
   return fetchApi<{ status: string; message: string }>('/server/restart', {
     method: 'POST',

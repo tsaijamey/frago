@@ -177,6 +177,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     except Exception as e:
         logger.warning("Failed to seed user resources: %s", e)
 
+    try:
+        from frago.employee.builtin_posts import seed_builtin_employees
+
+        logger.info("builtin employees: %s", seed_builtin_employees().summary())
+    except Exception as e:
+        logger.warning("Failed to seed builtin employees: %s", e)
+
     # Startup: Initialize state manager (unified state)
     state_manager = StateManager.get_instance()
     await state_manager.initialize()
@@ -443,6 +450,8 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         await daemon_service.stop()
     if ingestion_scheduler is not None:
         await ingestion_scheduler.stop()
+        from frago.server.services.ingestion.scheduler import set_ingestion_scheduler
+        set_ingestion_scheduler(None)
     await tab_cleanup.stop()
     await ui_session_lifecycle.stop()
     await virtual_os.stop()
@@ -468,22 +477,24 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
 
 async def _start_ingestion_scheduler(logger):
-    """Start the task ingestion scheduler if enabled in config."""
+    """Initialize the task ingestion scheduler (always registered for hot-reload) and start if enabled."""
     try:
         import json as _json
-
-        config_file = Path.home() / ".frago" / "config.json"
-        if not config_file.exists():
-            return None
-        raw_config = _json.loads(config_file.read_text(encoding="utf-8"))
-        ingestion_config = raw_config.get("task_ingestion") or {}
-        if not ingestion_config.get("enabled", False):
-            return None
 
         from frago.server.services.ingestion.scheduler import (
             ChannelConfig,
             IngestionScheduler,
+            set_ingestion_scheduler,
         )
+
+        config_file = Path.home() / ".frago" / "config.json"
+        raw_config = (
+            _json.loads(config_file.read_text(encoding="utf-8"))
+            if config_file.exists()
+            else {}
+        )
+        ingestion_config = raw_config.get("task_ingestion") or {}
+        enabled = bool(ingestion_config.get("enabled", False))
 
         channel_configs = [
             cfg for cfg in (
@@ -491,11 +502,17 @@ async def _start_ingestion_scheduler(logger):
             )
             if cfg.enabled
         ]
-        if not channel_configs:
-            logger.info("No enabled ingestion channels configured, skipping scheduler")
-            return None
 
         scheduler = IngestionScheduler(channels=channel_configs)
+        set_ingestion_scheduler(scheduler)
+
+        if not enabled:
+            logger.info("Task ingestion disabled in config; scheduler registered idle for hot-reload")
+            return scheduler
+        if not channel_configs:
+            logger.info("No enabled ingestion channels configured; scheduler registered idle for hot-reload")
+            return scheduler
+
         await scheduler.start()
         return scheduler
     except Exception as e:
@@ -792,6 +809,16 @@ def create_app(
                 await manager.send_personal(
                     websocket,
                     create_message(MessageType.DATA_VERSION, {"data": version_info}),
+                )
+
+            # Push current self-update status so newly opened/reloaded tabs sync immediately
+            from frago.server.services.update_service import UpdateService
+
+            update_status = UpdateService.get_instance().get_status()
+            if update_status:
+                await manager.send_personal(
+                    websocket,
+                    create_message(MessageType.DATA_UPDATE_STATUS, update_status),
                 )
 
             # Keep connection alive and handle incoming messages

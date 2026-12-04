@@ -446,11 +446,11 @@ def test_picker_view_does_not_scan_sessions_or_data_slots_and_uses_memory_snapsh
     assert warm_items[1]["last_used_at"] is None
 
 
-def test_picker_view_empty_directory_creates_builtin_stock_employee(
+def test_picker_view_empty_directory_seeds_builtin_starter_employees(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """零员工目录访问 `?view=picker` 仍原子补落内置 `stock` 岗位，且不扫描会话。"""
+    """零员工目录访问 `?view=picker` 按播种标记体系补落装机自带员工（不再补落 `stock`），且不扫描会话。"""
     monkeypatch.setattr(
         record_reader,
         "list_sessions",
@@ -459,9 +459,10 @@ def test_picker_view_empty_directory_creates_builtin_stock_employee(
     res = client.get("/api/employees?view=picker")
     assert res.status_code == 200
     body = res.json()
-    assert body["total"] >= 1
+    assert body["total"] == 2
     ids = [e["member_post_id"] for e in body["employees"]]
-    assert "stock" in ids
+    assert ids == ["hr", "personal-assistant"]
+    assert "stock" not in ids
 
 
 def test_full_view_eliminates_duplicate_list_posts_and_prunes_observer_slots(

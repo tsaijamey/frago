@@ -377,3 +377,50 @@ def test_agent_disciplines_ships_irrelevant_hook_silence_rule_and_seeds(tmp_path
     assert str(seeded) in report.written
     assert seeded.read_text(encoding="utf-8") == text
     assert read_manifest(tmp_path)["files"]["agent-disciplines.md"] == digest(text)
+
+
+def test_builtin_rules_ships_agy_native_subagent_deny_and_overwrites_on_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Upgrading frago must deliver the new builtin-tool-agy-native-subagent-workflow-deny
+    rule to ~/.frago/hook/builtin-rules.json: direct overwrite when untouched,
+    backup-then-overwrite when hand-edited."""
+    from importlib.resources import files as pkg_files
+
+    res = pkg_files("frago.resources")
+    shipped_rules_text = (res / "hook" / "builtin-rules.json").read_text(encoding="utf-8")
+    shipped_data = json.loads(shipped_rules_text)
+    rule_ids = {r["id"] for r in shipped_data["rules"]}
+    assert "builtin-tool-agy-native-subagent-workflow-deny" in rule_ids
+
+    # Case 1: untouched older builtin-rules.json -> overwritten directly without backup
+    home_clean = tmp_path / "home_clean"
+    (home_clean / "hook").mkdir(parents=True)
+    old_text = json.dumps({"version": 1, "rules": []}, ensure_ascii=False)
+    (home_clean / "hook" / "builtin-rules.json").write_text(old_text, encoding="utf-8")
+    (home_clean / ".seed-manifest.json").write_text(
+        json.dumps({"version": "1.5.0", "files": {"hook/builtin-rules.json": digest(old_text)}}),
+        encoding="utf-8",
+    )
+    set_version(monkeypatch, "1.6.0")
+    report_clean = user_resource_seed.seed_user_resources(home_clean)
+    target_clean = home_clean / "hook" / "builtin-rules.json"
+    assert str(target_clean) in report_clean.overwritten
+    assert backups_of(home_clean, "hook/builtin-rules.json") == []
+    assert "builtin-tool-agy-native-subagent-workflow-deny" in target_clean.read_text(encoding="utf-8")
+
+    # Case 2: hand-edited older builtin-rules.json -> backed up before overwrite
+    home_edited = tmp_path / "home_edited"
+    (home_edited / "hook").mkdir(parents=True)
+    edited_text = json.dumps({"version": 1, "rules": [{"id": "custom"}]}, ensure_ascii=False)
+    (home_edited / "hook" / "builtin-rules.json").write_text(edited_text, encoding="utf-8")
+    (home_edited / ".seed-manifest.json").write_text(
+        json.dumps({"version": "1.5.0", "files": {"hook/builtin-rules.json": digest(old_text)}}),
+        encoding="utf-8",
+    )
+    report_edited = user_resource_seed.seed_user_resources(home_edited)
+    target_edited = home_edited / "hook" / "builtin-rules.json"
+    assert str(target_edited) in report_edited.overwritten
+    [backup] = backups_of(home_edited, "hook/builtin-rules.json")
+    assert backup.read_text(encoding="utf-8") == edited_text
+    assert "builtin-tool-agy-native-subagent-workflow-deny" in target_edited.read_text(encoding="utf-8")

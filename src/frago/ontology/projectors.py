@@ -1125,13 +1125,18 @@ CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS: frozenset[str] = frozenset(
     }
 )
 CALLBACK_ORPHAN_REAP_REASONS: frozenset[str] = frozenset(
-    {"orphan_watcher_dead", "orphan_caller_unreachable"}
+    {
+        "orphan_watcher_dead",
+        "orphan_caller_unreachable",
+        "orphan_delivering_watcher_dead",
+    }
 )
 CALLBACK_ORPHAN_REAP_TRIGGERS: frozenset[str] = frozenset(
     {"startup_reconcile", "periodic_reconcile", "manual"}
 )
 CALLBACK_ORPHAN_RUNNING_GRACE_S: float = 300.0
 CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S: float = 1800.0
+CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S: float = 4 * 3600.0
 CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS: int = 2
 CALLBACK_DELIVERY_TRANSITIONS: Mapping[str, frozenset[str]] = {
     "queued": frozenset({"delivering", "failed"}),

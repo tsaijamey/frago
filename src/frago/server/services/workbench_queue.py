@@ -804,6 +804,7 @@ def enqueue(
     cwd: str | None = None,
     job_id: str | None = None,
     auto_schedule: bool = True,
+    prepend: bool = False,
 ) -> dict[str, Any]:
     """把一条消息追加到会话自有队列末尾（FIFO）。
 
@@ -843,7 +844,10 @@ def enqueue(
         data = read_queue(directory)
         if len(data["items"]) >= MAX_QUEUE_ITEMS:
             raise QueueError(f"消息队列已满（最多 {MAX_QUEUE_ITEMS} 条）")
-        data["items"].append(item)
+        if prepend:
+            data["items"].insert(0, item)
+        else:
+            data["items"].append(item)
         write_queue(directory, data)
         items = list(data["items"])
         ctrl = get_queue_control_state(session_id)

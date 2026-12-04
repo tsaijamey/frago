@@ -532,12 +532,46 @@
       },
       "action": {
         "type": "deny_tool_call",
-        "reason": "当前会话不再用 Claude Code 自带的子代理。要外包活，用 `frago agent --prompt-file <任务书>` 起 worker —— 它按 Worker 那一栏的模型起会话，完成会通知你验收。若是被拉起的 worker，自己做完，不要再派会话。用法见 frago book agent-worker-driving。"
+        "reason": "当前会话不再用内核自带的子代理。要外包活，用 `frago agent --prompt-file <任务书>` 起 worker —— 它按 Worker 那一栏的模型起会话，完成会通知你验收；若属既有岗位职责，用 `frago employee invoke <员工id> \"<完整诉求与背景>\"` 转交对应员工处理。若是被拉起的 worker，自己做完，不要再派会话。用法见 frago book agent-worker-driving。"
       },
       "dedup_scope": "always",
       "priority": 290,
       "description": "why: 会话内派子代理不经 Worker 配置，内置 Explore 更会按 Anthropic opus 档发请求、被第三方端点接成自家旗舰（2026-09-11 实测：Explore 子代理按 deepseek-v4-pro 计费，用户设的 flash 被绕过），与 frago 的 worker 路由并行成两套；how: 命中即否决，统一收敛到 frago agent，worker 会话内不递归。",
       "created_at": "2026-09-12T00:00:00"
+    },
+    {
+      "id": "builtin-tool-agy-native-subagent-workflow-deny",
+      "source": "builtin",
+      "event": "PreToolUse",
+      "match": {
+        "type": "any_of",
+        "clauses": [
+          {
+            "type": "tool_name_eq",
+            "value": "run_workflow"
+          },
+          {
+            "type": "tool_name_eq",
+            "value": "invoke_subagent"
+          },
+          {
+            "type": "tool_name_eq",
+            "value": "define_subagent"
+          },
+          {
+            "type": "tool_name_eq",
+            "value": "swarm"
+          }
+        ]
+      },
+      "action": {
+        "type": "deny_tool_call",
+        "reason": "【已拦截·禁止使用内核原生子代理 / 工作流 / 集群工具】\n`run_workflow`、`invoke_subagent`、`define_subagent`、`swarm` 会在内核内部直接派生子会话，绕过 Frago 派发记账与模型路由配置，导致大量孤立子会话泄漏到工作台顶层列表。\n\n请改用 Frago 统一派发机制：\n- 通用后台拆分 / 并行批处理任务：将任务书写入文件后调用 `frago agent --prompt-file <任务书.md>`（由 Worker 角色配置模型执行，完成后自动异步回传结果，用法见 `frago book agent-worker-driving`）；\n- 属于既有岗位职责的事项：调用 `frago employee invoke <员工id> \"<完整诉求与背景>\"`（或 `frago employee ask <员工id> \"<协查问题>\"`）转交对应员工处理。\n- 若你本身就是被派发的 Worker 会话（已设置 `FRAGO_AGENT_ROLE=worker`），请在当前会话内直接完成任务，禁止再次派生子会话。"
+      },
+      "dedup_scope": "always",
+      "priority": 290,
+      "created_at": "2026-12-03T00:00:00",
+      "description": "why: 2026-12-03 实测普通 agy 会话调用内置 run_workflow 批量生成 13+ 条原生子代理会话，完全绕过 Frago 派发记账并在工作台左栏顶层刷屏泄漏（02-rca-report.md）。how: 在 PreToolUse 层按精确工具名硬拦截 run_workflow / invoke_subagent / define_subagent / swarm（invoke_subagent 同时由 agy_hook.py 映射为 Agent 命中 builtin-tool-agent-deny，此处一并兜底），统一引导改用 frago agent --prompt-file 或 frago employee invoke。"
     },
     {
       "id": "builtin-bash-git-discard-worktree-deny",

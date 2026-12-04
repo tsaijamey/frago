@@ -225,6 +225,10 @@ _TITLE_FILE_CACHE: dict[str, tuple[int, str | None]] = {}
 #: 全量标题表内存快照：``(signature, monotonic_ts, titles_dict)``。
 _MEM_TITLES_CACHE: tuple[tuple[str, int, tuple[int, ...]], float, dict[str, str]] | None = None
 _MEM_TITLES_TTL_S = 5.0
+#: 写入代次与近期写入记录：防止并发 ``load()`` 扫描完后拿旧快照覆盖刚刚 ``set_title()`` 写出的新标题。
+_MEM_TITLES_GEN = 0
+_RECENT_SET_TITLES: dict[str, tuple[int, str]] = {}
+_RECENT_SET_TITLES_MAX = 256
 
 
 def _titles_signature(base: Path) -> tuple[str, int, tuple[int, ...]]:
@@ -251,13 +255,16 @@ def load() -> dict[str, str]:
     base = _sessions_base_dir()
     sig = _titles_signature(base)
     now = time.monotonic()
-    if (
-        TITLES_FILE == _DEFAULT_TITLES_FILE
-        and _MEM_TITLES_CACHE is not None
-        and _MEM_TITLES_CACHE[0] == sig
-        and (now - _MEM_TITLES_CACHE[1]) < _MEM_TITLES_TTL_S
-    ):
-        return dict(_MEM_TITLES_CACHE[2])
+    with _lock:
+        gen_at_start = _MEM_TITLES_GEN
+        cached = _MEM_TITLES_CACHE
+        if (
+            TITLES_FILE == _DEFAULT_TITLES_FILE
+            and cached is not None
+            and cached[0] == sig
+            and (now - cached[1]) < _MEM_TITLES_TTL_S
+        ):
+            return dict(cached[2])
 
     titles = _read_legacy_file()
     if not base.is_dir():
@@ -277,7 +284,12 @@ def load() -> dict[str, str]:
                         titles[entry.name] = name
         except OSError:
             continue
-    _MEM_TITLES_CACHE = (_titles_signature(base), now, dict(titles))
+    with _lock:
+        if _MEM_TITLES_GEN != gen_at_start:
+            for sid_key, (write_gen, newer_name) in _RECENT_SET_TITLES.items():
+                if write_gen > gen_at_start:
+                    titles[sid_key] = newer_name
+        _MEM_TITLES_CACHE = (_titles_signature(base), now, dict(titles))
     return titles
 
 
@@ -313,7 +325,7 @@ def get_title(session_id: str, *, family: str | None = None) -> str | None:
 
 def set_title(session_id: str, title: str, *, family: str | None = None) -> str:
     """把修改后的标题存进该会话在 ``~/.frago/sessions`` 下的同目录数据文件里。"""
-    global _MEM_TITLES_CACHE
+    global _MEM_TITLES_CACHE, _MEM_TITLES_GEN
     sid = session_id.strip()
     name = " ".join(title.split())[:MAX_TITLE_LEN]
     if not sid or not name:
@@ -326,6 +338,11 @@ def set_title(session_id: str, title: str, *, family: str | None = None) -> str:
             _TITLE_FILE_CACHE[str(target)] = (st.st_mtime_ns, name)
         except OSError:
             _TITLE_FILE_CACHE.pop(str(target), None)
+        _MEM_TITLES_GEN += 1
+        _RECENT_SET_TITLES[sid] = (_MEM_TITLES_GEN, name)
+        if len(_RECENT_SET_TITLES) > _RECENT_SET_TITLES_MAX:
+            oldest_key = min(_RECENT_SET_TITLES, key=lambda k: _RECENT_SET_TITLES[k][0])
+            _RECENT_SET_TITLES.pop(oldest_key, None)
         if _MEM_TITLES_CACHE is not None:
             updated = dict(_MEM_TITLES_CACHE[2])
             updated[sid] = name

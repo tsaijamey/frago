@@ -2,9 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy, FileText, FolderOpen, Maximize2, X } from 'lucide-react';
 import { getSessionFileContent } from '@/api';
+import MarkdownContent from '@/components/ui/MarkdownContent';
 import { parseLineAnchorRange, type CiteDefinition } from '@/components/ui/citations';
 import type { SessionFileContent } from '@/types/api';
-import { baseOf, withTilde } from './filePaths';
+import { baseOf, mediaKindOf, previewKindOf, withTilde } from './filePaths';
+
+function fileRawUrl(path: string): string {
+  return `/api/file?disposition=inline&path=${encodeURIComponent(path)}`;
+}
 
 export type CiteDrawerTarget =
   | { mode: 'cite'; def: CiteDefinition }
@@ -46,6 +51,14 @@ export default function CiteDrawer({
   const filePath = target.mode === 'cite' ? (target.def.filePath ?? '') : target.path;
   const lineAnchor = target.mode === 'cite' ? target.def.line : target.line;
   const lineRange = useMemo(() => parseLineAnchorRange(lineAnchor), [lineAnchor]);
+  const previewKind = useMemo(
+    () => (target.mode === 'file' ? previewKindOf(filePath) : null),
+    [target.mode, filePath]
+  );
+  const mediaKind = useMemo(
+    () => (target.mode === 'file' ? mediaKindOf(filePath) : null),
+    [target.mode, filePath]
+  );
   const hlStart =
     target.mode === 'cite'
       ? (target.def.hlStart ?? lineRange?.startLine)
@@ -82,7 +95,11 @@ export default function CiteDrawer({
         if (!alive) return;
         setFileContent(res);
         if (res.text === null || res.reason) {
-          setErrorMsg(mapFileError(null, res.reason, t));
+          if (mediaKind && res.reason === 'not-text') {
+            setErrorMsg(null);
+          } else {
+            setErrorMsg(mapFileError(null, res.reason, t));
+          }
         }
         setLoading(false);
       })
@@ -95,7 +112,7 @@ export default function CiteDrawer({
     return () => {
       alive = false;
     };
-  }, [sessionId, filePath, t]);
+  }, [sessionId, filePath, mediaKind, t]);
 
   const lines = useMemo(
     () => (typeof fileContent?.text === 'string' ? fileContent.text.split(/\r?\n/) : []),
@@ -132,6 +149,19 @@ export default function CiteDrawer({
       copyTimerRef.current = null;
     }, 1800);
   };
+
+  const isMediaPreview =
+    target.mode === 'file' &&
+    mediaKind !== null &&
+    !errorMsg &&
+    fileContent !== null &&
+    Boolean(resolvedPath);
+  const isDocPreview =
+    target.mode === 'file' &&
+    !lineRange &&
+    previewKind !== null &&
+    typeof fileContent?.text === 'string';
+  const isPreviewView = isMediaPreview || isDocPreview;
 
   return (
     <aside
@@ -221,7 +251,10 @@ export default function CiteDrawer({
         </div>
       )}
 
-      <div className="cite-drawer-body" ref={bodyRef}>
+      <div
+        className={`cite-drawer-body${isPreviewView ? ' is-preview' : ''}`}
+        ref={bodyRef}
+      >
         {loading ? (
           <div className="px-4 py-6 text-[12px] text-text-muted">
             {t('workbench.citations.loading')}
@@ -233,6 +266,66 @@ export default function CiteDrawer({
           >
             {errorMsg}
           </div>
+        ) : isMediaPreview ? (
+          mediaKind === 'image' ? (
+            <div
+              data-testid="cite-drawer-media-preview"
+              className="flex h-full items-center justify-center overflow-auto bg-bg-base p-4"
+            >
+              <img
+                data-testid="cite-drawer-image-preview"
+                src={fileRawUrl(resolvedPath)}
+                alt={displayName}
+                className="max-h-full max-w-full rounded-[6px] object-contain"
+              />
+            </div>
+          ) : mediaKind === 'video' ? (
+            <div
+              data-testid="cite-drawer-media-preview"
+              className="flex h-full items-center justify-center bg-bg-base p-4"
+            >
+              <video
+                src={fileRawUrl(resolvedPath)}
+                controls
+                className="max-h-full max-w-full"
+              />
+            </div>
+          ) : mediaKind === 'audio' ? (
+            <div
+              data-testid="cite-drawer-media-preview"
+              className="flex h-full items-center justify-center bg-bg-base p-4"
+            >
+              <audio
+                src={fileRawUrl(resolvedPath)}
+                controls
+                className="w-[min(360px,100%)]"
+              />
+            </div>
+          ) : (
+            <iframe
+              data-testid="cite-drawer-pdf-preview"
+              title={displayName}
+              src={fileRawUrl(resolvedPath)}
+              className="h-full w-full border-0 bg-bg-base"
+            />
+          )
+        ) : isDocPreview ? (
+          previewKind === 'markdown' ? (
+            <div
+              data-testid="cite-drawer-md-preview"
+              className="px-4 py-3.5 text-[13px] leading-[1.7] text-text-primary"
+            >
+              <MarkdownContent content={fileContent?.text ?? ''} />
+            </div>
+          ) : (
+            <iframe
+              data-testid="cite-drawer-html-preview"
+              title={displayName}
+              srcDoc={fileContent?.text ?? ''}
+              sandbox="allow-scripts allow-same-origin"
+              className="h-full min-h-[420px] w-full border-0 bg-white"
+            />
+          )
         ) : lines.length > 0 ? (
           <div className="cite-code">
             {lines.map((lineText, idx) => {

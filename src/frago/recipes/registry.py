@@ -75,17 +75,12 @@ class RecipeRegistry:
         self._setup_search_paths()
 
     def _setup_search_paths(self) -> None:
-        """Set up search paths for User > Community priority.
+        """Set up search paths for User > Community > Official (bundled) priority.
 
-        There used to be a third path here: a `recipes/` directory inside the
-        installed frago package, scanned as the `Official` source. It is gone —
-        public recipes live in their own repository now, and the package ships
-        none. Nothing to fall back to means nothing to look in, so the path is
-        not registered rather than registered-and-always-missing.
-
-        `Official` survives as a label because installs made before the split
-        may still carry recipes filed under it; it is simply never produced by
-        a scan any more.
+        Search order:
+        1. User recipes (`~/.frago/recipes`) — highest priority
+        2. Community recipes (`~/.frago/community-recipes`)
+        3. Bundled Official recipes (`<frago>/resources/recipes`) — shipped with the package
         """
         # 1. User recipes (highest priority)
         user_path = Path.home() / '.frago' / 'recipes'
@@ -96,6 +91,11 @@ class RecipeRegistry:
         community_path = Path.home() / '.frago' / 'community-recipes'
         if community_path.exists():
             self.search_paths.append(community_path)
+
+        # 3. Bundled Official recipes shipped inside the frago package
+        bundled_path = Path(__file__).resolve().parent.parent / 'resources' / 'recipes'
+        if bundled_path.exists():
+            self.search_paths.append(bundled_path)
 
     def needs_rescan(self) -> bool:
         """Check if any recipe directory or metadata file was modified since last scan.

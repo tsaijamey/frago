@@ -1,13 +1,14 @@
 /**
  * employeeModalQueue — 多员工交互浮窗 FIFO 排队状态机与本体触发判定引擎。
  *
- * 严格守本体边界（PM-RELEASE-20261202-EMPLOYEE-GRID-MODAL-1）：
- * 1. 仅当「员工任务」或其派出的「关联 Worker 任务」产出以下两类内容之一时才允许入队：
+ * 严格守本体边界（PM-RELEASE-20261204-EMPLOYEE-GRID-MODAL-FIX-1）：
+ * 1. 仅当「员工任务」或其派出的「关联 Worker 任务」尾部存在真正的未决决策卡（`stop_card`）时才允许入队：
  *    - `stop_card`：必须是**最后一个与 stop 相关的未决交互卡**（会话停驻等待人类拍板时对应的最后一张卡，
  *      其后无人类回复、无新的 agent.say 正文或新工具调用覆盖停驻态；历史旧卡绝不入队）；
- *    - `image_grid` / `flowchart`：当前最新一轮尚未经人类回复确认的产出中包含图片网格组件或 Mermaid 流程图。
+ *    - 普通 Markdown Mermaid 流程图块与纯展示图片网格（`image-grid`）绝不触发决策浮窗。
  * 2. 多员工同时触发时按 FIFO 排队，同一时刻仅展示队首大浮窗；
- * 3. 默认 120 秒（2 分钟）倒计时，超时未决策自动关窗并排回队尾、切下一位；
+ * 3. 默认 120 秒（2 分钟）倒计时，每条最多自动超时重排 1 次（`EMQ_MAX_TIMEOUT_REQUEUE = 1`），
+ *    全员超时一轮仍未决策即自动收起至顶部胶囊并轻提示，严禁死循环；
  * 4. 用户做出决策后立即移出队列并停表，但**绝不自动关闭窗口**；必须等窗口关闭后才弹出下一位。
  */
 
@@ -21,13 +22,13 @@ import {
   type DecisionBlock,
   type Yaml,
 } from '@/utils/decisionBlock';
-import { parseAllImageGridOutputs, type ImageGridBlock } from '@/utils/imageGridBlock';
 
 export const EMQ_DEFAULT_DURATION_SEC = 120;
+export const EMQ_MAX_TIMEOUT_REQUEUE = 1;
 export const EMQ_RING_R = 7.2;
 export const EMQ_RING_C = Number((2 * Math.PI * EMQ_RING_R).toFixed(3));
 
-export type EmployeeModalTriggerKind = 'stop_card' | 'image_grid' | 'flowchart';
+export type EmployeeModalTriggerKind = 'stop_card';
 
 export interface EmployeeModalQueueItem {
   /** 唯一稳定 ID（`sessionId::recordId::triggerKind`），用于去重与已决策屏蔽。 */
@@ -43,10 +44,6 @@ export interface EmployeeModalQueueItem {
   isLastStopCard: boolean;
   /** `stop_card` 载荷 */
   decisionBlock?: DecisionBlock;
-  /** `image_grid` 载荷 */
-  imageGrid?: ImageGridBlock;
-  /** `flowchart` 载荷（Mermaid 源码与标题） */
-  mermaidCode?: string;
   title: string;
   description: string;
   requeuedCount: number;
@@ -139,14 +136,11 @@ export interface ExtractTriggerOptions {
 /**
  * 严格按本体边界从会话尾部记录中提取允许触发大浮窗的条目。
  *
- * 规则：
- * 1. 先查最后一个未决交互卡（`agent.say` 尾部的 `answer-needed-by-human` 或 `tool.result` 的 `decision-card`）：
- *    - 若已被人类回复（在 `repliesAfter` 中），忽略；
- *    - 若其后出现了新的 `agent.say` / `tool.call`（说明不是最后一个与 stop 相关的交互卡），严禁触发！
- * 2. 若无未决 stop 交互卡，再检查最新一轮（最后一条人类回复之后）的尾部产出是否包含：
- *    - 图片网格组件（`frago_ui_component: "image-grid"`）
- *    - Mermaid 流程图（```` ```mermaid ````）
- *    且该条记录之后没有新的人类回复。
+ * 规则（PM-RELEASE-20261204-EMPLOYEE-GRID-MODAL-FIX-1）：
+ * - 仅查最后一个未决交互卡（`agent.say` 尾部的 `answer-needed-by-human` 或 `tool.result` 的 `decision-card`）：
+ *   - 若已被人类回复（在 `repliesAfter` 中），忽略；
+ *   - 若其后出现了新的 `agent.say` / `tool.call`（说明不是最后一个与 stop 相关的交互卡），严禁触发；
+ * - 普通 Markdown Mermaid 代码块与纯展示图片网格（`image-grid`）绝不触发决策浮窗。
  */
 export function extractModalTriggerFromRecords({
   session,
@@ -215,76 +209,30 @@ export function extractModalTriggerFromRecords({
     }
   }
 
-  // 2. 若无未决 stop 交互卡，检查最新一轮未回复产出中的图片网格或 Mermaid 流程图
-  for (let i = records.length - 1; i >= 0; i -= 1) {
-    const r = records[i];
-    if (r.agent_path.length > 0) continue;
-    if (r.kind === 'user.say') break;
-    if (replies.has(r.id)) break;
-
-    if (r.kind === 'tool.result' && r.payload.status !== 'error') {
-      const grids = parseAllImageGridOutputs(recordBodyText(r));
-      if (grids.length > 0) {
-        const grid = grids[grids.length - 1];
-        return {
-          id: `${session.session_id}::${r.id}::image_grid`,
-          employeeId: owner.employeeId,
-          sessionId: session.session_id,
-          sessionTitle: session.title,
-          recordId: r.id,
-          sourceType: owner.sourceType,
-          workerTaskTitle: owner.workerTaskTitle,
-          triggerKind: 'image_grid',
-          isLastStopCard: false,
-          imageGrid: grid,
-          title: grid.title || session.title,
-          description: '',
-          requeuedCount: 0,
-          enqueuedAt: r.ts || Date.now(),
-        };
-      }
-    }
-
-    if (r.kind === 'agent.say') {
-      const text = recordBodyText(r);
-      const mermaidCode = extractLastMermaidBlock(text);
-      if (mermaidCode) {
-        return {
-          id: `${session.session_id}::${r.id}::flowchart`,
-          employeeId: owner.employeeId,
-          sessionId: session.session_id,
-          sessionTitle: session.title,
-          recordId: r.id,
-          sourceType: owner.sourceType,
-          workerTaskTitle: owner.workerTaskTitle,
-          triggerKind: 'flowchart',
-          isLastStopCard: false,
-          mermaidCode,
-          title: session.title,
-          description: '',
-          requeuedCount: 0,
-          enqueuedAt: r.ts || Date.now(),
-        };
-      }
-    }
-  }
-
   return null;
 }
 
-/** 严格入队守卫：非最后一个 stop 相关的交互卡严禁入队；同 ID 不重复入队。 */
+/** 严格入队守卫：仅最后一个 stop 相关的交互卡允许入队；同 ID 不重复入队。 */
 export function enqueueModalItem(
   queue: EmployeeModalQueueItem[],
   item: EmployeeModalQueueItem
 ): EmployeeModalQueueItem[] {
   if (!item.employeeId) return queue;
-  if (item.triggerKind === 'stop_card' && !item.isLastStopCard) {
+  if (item.triggerKind !== 'stop_card' || !item.isLastStopCard) {
     return queue;
   }
   if (queue.some((q) => q.id === item.id)) {
     return queue;
   }
   return [...queue, item];
+}
+
+/** 判定队列中所有条目是否均已达到超时重排上限（用于终止无限轮播死循环）。 */
+export function hasExhaustedTimeoutRound(
+  queue: EmployeeModalQueueItem[],
+  maxRequeue = EMQ_MAX_TIMEOUT_REQUEUE
+): boolean {
+  return queue.length > 0 && queue.every((item) => (item.requeuedCount || 0) >= maxRequeue);
 }
 
 export function removeModalItem(

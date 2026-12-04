@@ -42,6 +42,7 @@ from frago.file_guard import atomic_write_text, locked_file
 from frago.ontology import (
     CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
     CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
+    CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S,
     CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS,
     CALLBACK_ORPHAN_RUNNING_GRACE_S,
     CALLBACK_WAIT_DISPOSITIONS,
@@ -1355,10 +1356,11 @@ def finalize_dispatch_job(
             job.unreachable_since = None
             job.unreachable_scan_count = 0
         elif delivery_state == "failed" or job_status == "failed":
-            if getattr(job, "wait_disposition", None) is not None and not getattr(
-                job, "prior_wait_disposition", None
-            ):
-                job.prior_wait_disposition = job.wait_disposition
+            if getattr(job, "wait_disposition", None) is not None:
+                if not getattr(job, "prior_wait_disposition", None):
+                    job.prior_wait_disposition = job.wait_disposition
+                job.wait_disposition = None
+            job.next_retry_at = None
         save_dispatch_job(job)
     return job_status
 
@@ -4245,6 +4247,7 @@ def reap_orphan_dispatch_job(
     target_session_alive: bool = False,  # noqa: ARG001
     caller_alive: bool = False,  # noqa: ARG001
     caller_permanently_gone: bool = False,  # noqa: ARG001
+    redelivery_attempted: bool = False,  # noqa: ARG001
     elapsed_since_update_s: float = 0.0,
     elapsed_since_create_s: float = 0.0,  # noqa: ARG001
     elapsed_unreachable_s: float = 0.0,  # noqa: ARG001
@@ -4275,7 +4278,10 @@ def reap_orphan_dispatch_job(
                 f"Dispatch job '{job_id}' is already terminal/delivered on disk "
                 f"(status='{disk_status}', delivery_state='{disk_ds}'); refusing to reap."
             )
-        if disk_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS:
+        if (
+            reap_reason != "orphan_delivering_watcher_dead"
+            and disk_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS
+        ):
             raise ActionContractError(
                 f"Dispatch job '{job_id}' is in legitimate wait_disposition '{disk_wd}'; "
                 f"refusing to reap."
@@ -4298,6 +4304,15 @@ def reap_orphan_dispatch_job(
                 f"Dispatch job '{job_id}' disk state "
                 f"(status='{disk_status}', delivery_state='{disk_ds}', wait_disposition='{disk_wd}') "
                 f"does not match orphan_caller_unreachable requirements."
+            )
+        elif (
+            reap_reason == "orphan_delivering_watcher_dead"
+            and (disk_status != "delivering" or disk_ds != "queued")
+        ):
+            raise ActionContractError(
+                f"Dispatch job '{job_id}' disk state "
+                f"(status='{disk_status}', delivery_state='{disk_ds}') "
+                f"does not match orphan_delivering_watcher_dead requirements."
             )
 
         now_iso = _utc_now()
@@ -4370,6 +4385,8 @@ def reconcile_callback_ledger_and_orphans(
         "recovered_stale_delivering": [],
         "updated_dispositions": [],
         "salvaged": [],
+        "finalized_exhausted": [],
+        "redelivered_type_b": [],
         "reaped_type_a": [],
         "reaped_type_b": [],
         "active_callers_healed": 0,
@@ -4434,6 +4451,7 @@ def reconcile_callback_ledger_and_orphans(
                 watcher_alive = _is_watcher_alive(pre_job)
                 target_alive = _is_target_session_alive(pre_job.target_session_id)
             elif pre_status == "delivering" and pre_ds == "queued":
+                watcher_alive = _is_watcher_alive(pre_job)
                 cid = (pre_job.caller_session_id or "").strip()
                 if cid:
                     cached = caller_probe_cache.get(cid)
@@ -4504,6 +4522,27 @@ def reconcile_callback_ledger_and_orphans(
                         summary["reaped_type_a"].append(job.job_id)
                     continue
 
+                if cur_status == "delivering" and cur_ds == "failed":
+                    if not job.failure_kind:
+                        job.failure_kind = "permanent"
+                    if not job.delivery_failure_kind:
+                        job.delivery_failure_kind = job.failure_kind
+                    if not job.error:
+                        job.error = (
+                            job.delivery_error
+                            or "Callback delivery permanently failed (callback_delivery_exhausted)"
+                        )
+                    save_dispatch_job(job)
+                    finalize_dispatch_job(
+                        job.job_id,
+                        exit_code=job.exit_code,
+                        delivery_state="failed",
+                        job_status="failed",
+                        prior_delivery_state="failed",
+                    )
+                    summary["finalized_exhausted"].append(job.job_id)
+                    continue
+
                 if cur_status == "delivering" and cur_ds == "queued":
                     cid = (job.caller_session_id or "").strip()
                     if cid and caller_disp is None:
@@ -4522,6 +4561,7 @@ def reconcile_callback_ledger_and_orphans(
                         save_dispatch_job(job)
                         summary["updated_dispositions"].append(job.job_id)
 
+                    reaped_b = False
                     if (
                         getattr(job, "wait_disposition", None) == "caller_unreachable"
                         and not caller_alive
@@ -4553,6 +4593,60 @@ def reconcile_callback_ledger_and_orphans(
                                 grace_s=CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
                             )
                             summary["reaped_type_b"].append(job.job_id)
+                            reaped_b = True
+
+                    if not reaped_b and not watcher_alive:
+                        ref_ts = (
+                            _parse_utc_ts(job.worker_finished_at)
+                            or _parse_utc_ts(job.execution_completed_at)
+                            or _parse_utc_ts(job.updated_at)
+                            or _parse_utc_ts(job.created_at)
+                            or now
+                        )
+                        elapsed_delivering = max(0.0, now - ref_ts)
+                        if elapsed_delivering >= CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S:
+                            delivered_jobs = _read_caller_delivered_job_ids(cid) if cid else set()
+                            if job.job_id in delivered_jobs:
+                                _converge_job_to_delivered_locked(
+                                    job.job_id,
+                                    exit_code=job.exit_code,
+                                    allow_from_failed_reason="Confirmed delivered in caller queue receipt",
+                                )
+                                summary["redelivered_type_b"].append(job.job_id)
+                                continue
+
+                            redelivered = False
+                            if cid and getattr(job, "wait_disposition", None) == "eligible":
+                                with contextlib.suppress(Exception):
+                                    redelivered = bool(
+                                        deliver_callback_to_session(
+                                            cid,
+                                            format_callback_prompt(job),
+                                            job_id=job.job_id,
+                                            cwd_hint=job.caller_cwd,
+                                        )
+                                    )
+                            if redelivered:
+                                _converge_job_to_delivered_locked(
+                                    job.job_id,
+                                    exit_code=job.exit_code,
+                                    allow_from_failed_reason="Safe redelivery succeeded during orphan reconcile",
+                                )
+                                summary["redelivered_type_b"].append(job.job_id)
+                            else:
+                                reap_orphan_dispatch_job(
+                                    job.job_id,
+                                    reap_reason="orphan_delivering_watcher_dead",
+                                    reap_trigger=trigger,
+                                    prior_job_status=cur_status,
+                                    prior_delivery_state=cur_ds,
+                                    prior_wait_disposition=getattr(job, "wait_disposition", None),
+                                    watcher_alive=False,
+                                    redelivery_attempted=True,
+                                    elapsed_since_update_s=elapsed_delivering,
+                                    grace_s=CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S,
+                                )
+                                summary["reaped_type_b"].append(job.job_id)
         except ActionContractError as exc:
             logger.warning(
                 "Orphan/ledger reconciliation skipped %s due to ontology contract error: %s",

@@ -2533,6 +2533,7 @@ def build_reap_orphan_dispatch_job_contract(
         CALLBACK_DELIVERY_STATES,
         CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
         CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
+        CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S,
         CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS,
         CALLBACK_ORPHAN_REAP_REASONS,
         CALLBACK_ORPHAN_REAP_TRIGGERS,
@@ -2573,6 +2574,10 @@ def build_reap_orphan_dispatch_job_contract(
         return bool(p_st and p_st not in terminal_job_statuses)
 
     def _not_legitimate_wait_disposition(args: Mapping[str, Any]) -> bool:
+        if _norm_str(args.get("reap_reason")) == "orphan_delivering_watcher_dead":
+            # Extended Type B (delivering + dead watcher + >=4h stall + safe redelivery attempted)
+            # is explicitly guarded by _type_b_delivering_watcher_dead_ok.
+            return True
         p_wd = _norm_lower(args.get("prior_wait_disposition"))
         return not (p_wd and p_wd in CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS)
 
@@ -2615,6 +2620,25 @@ def build_reap_orphan_dispatch_job_contract(
         if grace < CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S:
             return False
         return unreach_s >= grace and scans >= CALLBACK_ORPHAN_MIN_UNREACHABLE_SCANS
+
+    def _type_b_delivering_watcher_dead_ok(args: Mapping[str, Any]) -> bool:
+        if _norm_str(args.get("reap_reason")) != "orphan_delivering_watcher_dead":
+            return True
+        if _norm_lower(args.get("prior_job_status")) != "delivering":
+            return False
+        if _norm_lower(args.get("prior_delivery_state")) != "queued":
+            return False
+        if args.get("watcher_alive") is not False:
+            return False
+        if args.get("redelivery_attempted") is not True:
+            return False
+        grace = _as_float(args.get("grace_s"))
+        upd_s = _as_float(args.get("elapsed_since_update_s"))
+        if grace is None or upd_s is None:
+            return False
+        if grace < CALLBACK_ORPHAN_DELIVERING_WATCHER_DEAD_GRACE_S:
+            return False
+        return upd_s >= grace
 
     def _postcondition_audit_ok(ctx: Mapping[str, Any]) -> bool:
         res = ctx.get("result")
@@ -2673,6 +2697,10 @@ def build_reap_orphan_dispatch_job_contract(
             ConditionCheck(
                 description="Type B (orphan_caller_unreachable) requires delivering+queued, wait_disposition='caller_unreachable', caller_alive=False, caller_permanently_gone=True, elapsed_unreachable_s >= grace_s >= 1800, and consecutive_unreachable_scans >= 2.",
                 predicate=_type_b_caller_unreachable_ok,
+            ),
+            ConditionCheck(
+                description="Extended Type B (orphan_delivering_watcher_dead) requires delivering+queued, watcher_alive=False, redelivery_attempted=True, and elapsed_since_update_s >= grace_s >= 14400.",
+                predicate=_type_b_delivering_watcher_dead_ok,
             ),
         ),
         invariants=(

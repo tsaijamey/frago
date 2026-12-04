@@ -269,3 +269,108 @@ class TestGenerateTitleWithCoreAgent:
         )
         resp = client.post(f"/api/workbench/sessions/{SID}/title/generate")
         assert resp.status_code == 409
+
+
+class TestTitleCacheAndRaceGuard:
+    """回归：开启列表快照缓存后，改名与星标生成必须同步更新缓存且不被在途旧任务反写。"""
+
+    def test_开启列表快照缓存后手动改名与星标生成立刻生效不滑回(self, client, monkeypatch):
+        from frago.server.routes import workbench as wb
+
+        monkeypatch.setattr(wb, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+        with wb._ROUTE_CACHE_LOCK:
+            wb._SESSION_ROWS_CACHE.clear()
+            wb._SESSION_TITLE_PATCHES.clear()
+
+        monkeypatch.setattr(record_reader, "detect_family", lambda sid: "claude-code")
+        monkeypatch.setattr(
+            session_observer,
+            "load_slots",
+            lambda directory, sid, family: session_observer.empty_slots(sid, family),
+        )
+        monkeypatch.setattr(
+            record_reader,
+            "read_records",
+            lambda sid, after=0, limit=200, tail=False: list(RECORDS),
+        )
+        monkeypatch.setattr(
+            workbench_titles,
+            "_ask_coreagent",
+            lambda prompt: '{"title": "星标生成新标题"}',
+        )
+
+        # 1. 先预热服务端列表快照缓存（此时为原始卡片标题）
+        r0 = client.get("/api/workbench/sessions")
+        assert r0.status_code == 200
+        assert r0.json()[0]["title"] == "原始卡片标题"
+
+        # 2. 手动改名后立刻再次拉取列表（命中新鲜缓存），不应滑回旧标题
+        r_put = client.put(
+            f"/api/workbench/sessions/{SID}/title",
+            json={"title": "手动新标题"},
+        )
+        assert r_put.status_code == 200
+        r1 = client.get("/api/workbench/sessions")
+        assert r1.status_code == 200
+        assert r1.json()[0]["title"] == "手动新标题"
+        assert r1.json()[0]["custom_title"] == "手动新标题"
+
+        # 3. 星标生成后立刻再次拉取列表（仍命中新鲜缓存），不应滑回手动标题或原标题
+        r_gen = client.post(f"/api/workbench/sessions/{SID}/title/generate")
+        assert r_gen.status_code == 200
+        assert r_gen.json()["title"] == "星标生成新标题"
+        r2 = client.get("/api/workbench/sessions")
+        assert r2.status_code == 200
+        assert r2.json()[0]["title"] == "星标生成新标题"
+        assert r2.json()[0]["custom_title"] == "星标生成新标题"
+
+    def test_在途列表重算任务晚于改名完成时不会将旧标题写回缓存(self, monkeypatch):
+        import asyncio
+
+        from frago.server.routes import workbench as wb
+
+        monkeypatch.setattr(wb, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+        with wb._ROUTE_CACHE_LOCK:
+            wb._SESSION_ROWS_CACHE.clear()
+            wb._SESSION_TITLE_PATCHES.clear()
+
+        async def _run() -> None:
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def _fake_impl(**_kwargs):
+                started.set()
+                await release.wait()
+                return (
+                    [
+                        {
+                            "session_id": SID,
+                            "title": "旧快照标题",
+                            "raw_title": "旧快照标题",
+                            "custom_title": None,
+                        }
+                    ],
+                    1,
+                )
+
+            monkeypatch.setattr(wb, "_collect_workbench_session_rows_impl", _fake_impl)
+            key = (None, 24.0, frozenset())
+            task = wb._start_session_rows_task(
+                key,
+                filter_employee_id=None,
+                window_hours=24.0,
+                include_ids=None,
+            )
+            await started.wait()
+            # 在途任务执行期间，用户改名落盘并登记标题补丁
+            wb._patch_session_title_in_cache(SID, "并发改名后的新标题")
+            release.set()
+            rows, _total = await task
+            assert rows[0]["title"] == "并发改名后的新标题"
+            assert rows[0]["custom_title"] == "并发改名后的新标题"
+            cached = wb._session_rows_cache_get(key)
+            assert cached is not None
+            assert cached[1][0]["title"] == "并发改名后的新标题"
+
+        asyncio.run(_run())
+

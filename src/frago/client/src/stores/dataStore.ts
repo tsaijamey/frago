@@ -45,6 +45,9 @@ export interface DataSlice {
 
   // Self-update status
   updateStatus: UpdateStatus | null;
+  updateBannerDismissed: boolean;
+  updateModalOpen: boolean;
+  expectedRestartVersion: string | null;
 
   // GitHub Star state
   githubStarStatus: {
@@ -74,6 +77,9 @@ export interface DataSlice {
   loadCommunityRecipes: () => Promise<void>;
   setVersionInfo: (info: VersionInfo) => void;
   setUpdateStatus: (status: UpdateStatus | null) => void;
+  setUpdateBannerDismissed: (dismissed: boolean) => void;
+  setUpdateModalOpen: (open: boolean) => void;
+  setExpectedRestartVersion: (version: string | null) => void;
   setDataFromPush: (data: {
     version?: number;
     recipes?: RecipeItem[];
@@ -115,6 +121,9 @@ export const useDataStore = create<DataSlice>((set, get) => ({
   dataInitialized: false,
   versionInfo: null,
   updateStatus: null,
+  updateBannerDismissed: false,
+  updateModalOpen: false,
+  expectedRestartVersion: null,
   githubStarStatus: {
     isStarred: null,
     ghConfigured: false,
@@ -374,7 +383,27 @@ export const useDataStore = create<DataSlice>((set, get) => ({
   },
 
   setUpdateStatus: (updateStatus) => {
-    set({ updateStatus });
+    const prev = get().updateStatus;
+    const newlyReady =
+      updateStatus?.status === 'ready_to_restart' &&
+      (prev?.status !== 'ready_to_restart' ||
+        prev?.installed_version !== updateStatus.installed_version);
+    set((state) => ({
+      updateStatus,
+      updateBannerDismissed: newlyReady ? false : state.updateBannerDismissed,
+    }));
+  },
+
+  setUpdateBannerDismissed: (updateBannerDismissed) => {
+    set({ updateBannerDismissed });
+  },
+
+  setUpdateModalOpen: (updateModalOpen) => {
+    set({ updateModalOpen });
+  },
+
+  setExpectedRestartVersion: (expectedRestartVersion) => {
+    set({ expectedRestartVersion });
   },
 
   loadCommunityRecipes: async () => {

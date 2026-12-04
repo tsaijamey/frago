@@ -281,6 +281,7 @@ export default function EmployeesPage() {
         remainingMs={modalQueue.remainingMs}
         durationSec={modalQueue.durationSec}
         transitionPhase={modalQueue.transitionPhase}
+        onSubmittingChange={modalQueue.setTimerPaused}
         onDecided={modalQueue.markDecided}
         onClose={modalQueue.closeModal}
       />

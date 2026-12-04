@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy, RefreshCw, Terminal, ChevronUp, ChevronDown, X } from 'lucide-react';
 import { RECONNECTED_EVENT, useConnectionStore, WAKE_COMMAND } from '@/api/connection';
+import { useDataStore } from '@/stores/dataStore';
 
 const ENTRY_SCRIPT_RE = /assets\/(index-[A-Za-z0-9_-]+\.js)/;
 
@@ -82,6 +83,8 @@ export default function ReconnectOverlay({
   const probing = useConnectionStore((state) => state.probing);
   const setCollapsed = useConnectionStore((state) => state.setCollapsed);
   const probeNow = useConnectionStore((state) => state.probeNow);
+  const expectedRestartVersion = useDataStore((state) => state.expectedRestartVersion);
+  const setExpectedRestartVersion = useDataStore((state) => state.setExpectedRestartVersion);
   const { t } = useTranslation();
 
   const [copied, setCopied] = useState(false);
@@ -114,6 +117,13 @@ export default function ReconnectOverlay({
           if (latest && latest !== loaded) {
             if (!hasUnsentPageDraft()) {
               reloadPage();
+            } else {
+              setStaleBuild(true);
+            }
+          } else if (useDataStore.getState().expectedRestartVersion) {
+            // 即使前端构建哈希未变，后端版本已重启完成时也按草稿策略提示或刷新
+            if (!hasUnsentPageDraft()) {
+              setExpectedRestartVersion(null);
             } else {
               setStaleBuild(true);
             }
@@ -160,7 +170,11 @@ export default function ReconnectOverlay({
         <div className="reconnect-compact-bar">
           <div className="reconnect-compact-main">
             <span className="reconnect-status-dot" aria-hidden="true" />
-            <span className="reconnect-compact-text">{t('reconnect.staleBuildBanner')}</span>
+            <span className="reconnect-compact-text">
+              {expectedRestartVersion
+                ? t('autoUpdate.reconnect.readyWithVersion', { version: expectedRestartVersion })
+                : t('reconnect.staleBuildBanner')}
+            </span>
           </div>
           <div className="reconnect-compact-actions">
             <button
@@ -266,8 +280,16 @@ export default function ReconnectOverlay({
       >
         <div className="reconnect-card">
           <div className="spinner" />
-          <div className="reconnect-title">{t('reconnect.title')}</div>
-          <div className="reconnect-hint">{t('reconnect.hint')}</div>
+          <div className="reconnect-title">
+            {expectedRestartVersion
+              ? t('autoUpdate.reconnect.restartingTitle', { version: expectedRestartVersion })
+              : t('reconnect.title')}
+          </div>
+          <div className="reconnect-hint">
+            {expectedRestartVersion
+              ? t('autoUpdate.reconnect.restartingHint')
+              : t('reconnect.hint')}
+          </div>
         </div>
       </div>
     );

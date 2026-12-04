@@ -843,14 +843,162 @@ def _is_pid_alive(pid: int | None) -> bool:
         return False
 
 
-def check_active_tasks() -> dict[str, Any]:
-    """Check if there are active tasks that would be killed by server stop/restart.
+def _count_active_tmux_sessions() -> int:
+    """Count live independent tmux sessions (unaffected by server restart)."""
+    try:
+        result = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if result.returncode != 0:
+            return 0
+        return len([ln for ln in (result.stdout or "").splitlines() if ln.strip()])
+    except Exception:
+        return 0
 
-    Phase 3 (去账本): board run-type task 状态机已退役，sub-agent worker 由
-    `frago agent start` 常驻会话承载，不再由服务端 board 跟踪。restart guard 不再
-    阻断（始终返回无活跃任务）。常驻会话续接交给 claude 原生 transcript。
+
+def get_restart_impact() -> dict[str, Any]:
+    """Aggregate real runtime impact of restarting the Frago server.
+
+    Separates server-hosted workloads (recipes, active schedule triggers,
+    in-flight environment upgrades, managed daemons) from exempt workloads
+    (independent tmux agent sessions and virtual desktop broker).
     """
-    return {"has_active": False, "executing_tasks": [], "message": ""}
+    running_recipes: list[dict[str, Any]] = []
+    active_schedules: list[dict[str, Any]] = []
+    active_upgrades: list[dict[str, Any]] = []
+    running_daemons: list[dict[str, Any]] = []
+
+    # 1. Running recipes
+    try:
+        from frago.server.services.recipe_service import RecipeService
+
+        now_ts = time.time()
+        for ex in RecipeService.list_executions(limit=50, status="running"):
+            started_raw = ex.get("started_at")
+            elapsed_seconds: int | None = None
+            if isinstance(started_raw, str) and started_raw:
+                try:
+                    dt = datetime.fromisoformat(started_raw.replace("Z", "+00:00"))
+                    elapsed_seconds = max(0, int(now_ts - dt.timestamp()))
+                except Exception:
+                    elapsed_seconds = None
+            running_recipes.append(
+                {
+                    "id": ex.get("id") or ex.get("execution_id") or "",
+                    "name": ex.get("recipe_name") or ex.get("name") or "recipe",
+                    "started_at": started_raw,
+                    "elapsed_seconds": elapsed_seconds,
+                }
+            )
+    except Exception:
+        pass
+
+    # 2. Active schedule triggers currently executing
+    try:
+        from frago.server.services.scheduler_service import SchedulerService
+
+        scheduler = SchedulerService.get_instance()
+        active_ids = set(getattr(scheduler, "_active_schedule_ids", set()) or set())
+        if active_ids:
+            names_by_id: dict[str, str] = {}
+            try:
+                for item in scheduler.list_schedules():
+                    sid = item.get("id")
+                    if sid:
+                        names_by_id[str(sid)] = str(item.get("name") or item.get("title") or sid)
+            except Exception:
+                pass
+            for sid in sorted(active_ids):
+                active_schedules.append(
+                    {
+                        "id": str(sid),
+                        "name": names_by_id.get(str(sid), str(sid)),
+                    }
+                )
+    except Exception:
+        pass
+
+    # 3. Environment tool upgrades in progress
+    try:
+        from frago.server.services.environment_upgrade_service import (
+            EnvironmentUpgradeService,
+        )
+
+        upgrade_svc = EnvironmentUpgradeService.get_instance()
+        if upgrade_svc.is_running():
+            st = upgrade_svc.status()
+            items_map = st.get("items") or {}
+            for item_id in st.get("order") or []:
+                info = items_map.get(item_id) or {}
+                if info.get("state") in ("pending", "running"):
+                    active_upgrades.append(
+                        {
+                            "id": str(item_id),
+                            "name": str(item_id),
+                            "state": str(info.get("state") or "running"),
+                        }
+                    )
+    except Exception:
+        pass
+
+    # 4. Managed long-lived daemons (brief disconnect + auto-reconnect)
+    try:
+        from frago.server.services.daemon_service import DaemonService
+
+        for d in DaemonService.get_instance().status():
+            if d.get("alive"):
+                running_daemons.append(
+                    {
+                        "name": str(d.get("name") or d.get("recipe") or "daemon"),
+                        "recipe": str(d.get("recipe") or ""),
+                        "pid": d.get("pid"),
+                    }
+                )
+    except Exception:
+        pass
+
+    can_restart, _ = is_server_running()
+    blocking_count = len(running_recipes) + len(active_schedules) + len(active_upgrades)
+    tmux_sessions_count = _count_active_tmux_sessions()
+
+    return {
+        "can_restart": bool(can_restart),
+        "has_blocking_tasks": blocking_count > 0,
+        "blocking_count": blocking_count,
+        "running_recipes": running_recipes,
+        "active_schedules": active_schedules,
+        "active_upgrades": active_upgrades,
+        "running_daemons": running_daemons,
+        "tmux_sessions_count": tmux_sessions_count,
+    }
+
+
+def check_active_tasks() -> dict[str, Any]:
+    """Check if there are active server-hosted tasks that would be interrupted by restart."""
+    impact = get_restart_impact()
+    executing: list[dict[str, Any]] = []
+    for r in impact["running_recipes"]:
+        executing.append({"kind": "recipe", "id": r["id"], "name": r["name"]})
+    for s in impact["active_schedules"]:
+        executing.append({"kind": "schedule", "id": s["id"], "name": s["name"]})
+    for u in impact["active_upgrades"]:
+        executing.append({"kind": "upgrade", "id": u["id"], "name": u["name"]})
+
+    has_active = len(executing) > 0
+    message = (
+        f"{len(executing)} active server task(s) would be interrupted by restart."
+        if has_active
+        else ""
+    )
+    return {
+        "has_active": has_active,
+        "executing_tasks": executing,
+        "message": message,
+        "impact": impact,
+    }
 
 
 def force_cleanup_active_tasks(report: dict[str, Any]) -> None:  # noqa: ARG001 — kept for caller signature
