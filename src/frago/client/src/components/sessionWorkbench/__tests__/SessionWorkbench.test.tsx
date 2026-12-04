@@ -2431,9 +2431,38 @@ describe('SessionRail 左栏', () => {
 
     const card = screen.getByTestId('rail-launch');
     expect(card.getAttribute('data-phase')).toBe('claiming');
+    expect(card.getAttribute('aria-current')).toBe('true');
+    expect(card.className).toContain('rounded-[8px]');
+    expect(card.className).toContain('px-3');
+    expect(card.querySelector('.si-r1')?.className).toContain('flex');
+    expect(card.querySelector('.si-r2')?.className).toContain('text-[11px]');
     expect(card.textContent).toContain('起一场新的');
     expect(card.textContent).toContain('发送中');
     expect(card.querySelector('p')).toBeNull();
+  });
+
+  it('员工会话启动占位卡显示员工名且与普通会话卡共用结构', () => {
+    const launch = {
+      handle: 'launch-emp',
+      agentName: 'Antigravity',
+      cwd: '/Users/frago/Repos/frago',
+      text: 'debug: agy --conversation 23889305-e-very-long-title',
+      sessionId: null,
+      employeeId: 'frago-developer',
+      employeeTitle: 'frago Developer',
+      phase: 'claiming' as const,
+      error: null,
+      at: Date.now(),
+    };
+    render(
+      <TestRail state={railState()} selectedId={null} onSelect={NOOP} launch={launch} />
+    );
+
+    const card = screen.getByTestId('rail-launch');
+    expect(card.getAttribute('data-employee')).toBe('frago-developer');
+    expect(card.textContent).toContain('frago Developer');
+    expect(card.textContent).toContain('发送中');
+    expect(card.querySelector('.si-r1 span')?.getAttribute('title')).toBe(launch.text);
   });
 
   it('没有正在起的会话时，清单上方不多出任何东西', () => {
