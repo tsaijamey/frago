@@ -190,16 +190,29 @@ class VersionInfoResponse(BaseModel):
     current_version: str
     latest_version: str | None = None
     update_available: bool = False
+    auto_update_eligible: bool = False
+    eligibility_reason: str | None = None
     checked_at: str | None = None
     error: str | None = None
 
 
 class UpdateStatusResponse(BaseModel):
     """Self-update status response"""
-    status: str  # idle, updating, restarting, completed, error
+    status: str  # idle, checking, downloading, installing, ready_to_restart, restarting, error
     progress: int = 0
     message: str = ""
     error: str | None = None
+    current_version: str | None = None
+    target_version: str | None = None
+    installed_version: str | None = None
+    installed_at: str | None = None
+    downloaded_bytes: int = 0
+    total_bytes: int = 0
+    auto_update_eligible: bool = False
+    eligibility_reason: str | None = None
+    retry_count: int = 0
+    next_retry_at: str | None = None
+    silent_failure: bool = False
 
 
 # ============================================================
@@ -868,6 +881,8 @@ async def get_version_info() -> VersionInfoResponse:
         current_version=info.get("current_version", "0.0.0"),
         latest_version=info.get("latest_version"),
         update_available=info.get("update_available", False),
+        auto_update_eligible=info.get("auto_update_eligible", False),
+        eligibility_reason=info.get("eligibility_reason"),
         checked_at=info.get("checked_at"),
         error=info.get("error"),
     )
@@ -882,39 +897,27 @@ async def get_version_info() -> VersionInfoResponse:
 async def start_self_update() -> UpdateStatusResponse:
     """Start self-update process.
 
-    Initiates `uv tool upgrade frago-cli` and restarts the server.
+    Downloads wheel with real progress and installs via uv, stopping at
+    ``ready_to_restart`` for explicit user confirmation.
     Progress is broadcast via WebSocket (data_update_status).
     """
     service = UpdateService.get_instance()
-    result = await service.start_update()
+    result = await service.start_update(auto=False)
 
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("error"))
 
-    status = service.get_status()
-    return UpdateStatusResponse(
-        status=status["status"],
-        progress=status["progress"],
-        message=status["message"],
-        error=status["error"],
-    )
+    return UpdateStatusResponse(**service.get_status())
 
 
 @router.get("/settings/self-update/status", response_model=UpdateStatusResponse)
 async def get_update_status() -> UpdateStatusResponse:
     """Get current self-update status.
 
-    Returns the current status of any ongoing update operation.
+    Returns the current status of any ongoing or completed update operation.
     """
     service = UpdateService.get_instance()
-    status = service.get_status()
-
-    return UpdateStatusResponse(
-        status=status["status"],
-        progress=status["progress"],
-        message=status["message"],
-        error=status["error"],
-    )
+    return UpdateStatusResponse(**service.get_status())
 
 
 # ============================================================
@@ -2119,6 +2122,25 @@ async def put_opencode_service_setting(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class RestartImpactResponse(BaseModel):
+    can_restart: bool
+    has_blocking_tasks: bool
+    blocking_count: int
+    running_recipes: list[dict[str, Any]]
+    active_schedules: list[dict[str, Any]]
+    active_upgrades: list[dict[str, Any]]
+    running_daemons: list[dict[str, Any]]
+    tmux_sessions_count: int
+
+
+@router.get("/server/restart-impact", response_model=RestartImpactResponse)
+async def get_server_restart_impact() -> RestartImpactResponse:
+    """Probe active server-hosted workloads to display before user-confirmed restart."""
+    from frago.server.daemon import get_restart_impact
+
+    return RestartImpactResponse(**get_restart_impact())
+
+
 class RestartResponse(BaseModel):
     status: str
     message: str
@@ -2141,6 +2163,9 @@ async def restart_server() -> RestartResponse:
             status_code=409,
             detail="Server is not running in daemon mode; restart manually.",
         )
+
+    # Notify connected clients that a user-confirmed restart is underway
+    await UpdateService.get_instance().mark_restarting()
 
     # Fire-and-forget: restart_daemon spawns a detached restarter and then
     # stops the current process. The HTTP response may or may not make it

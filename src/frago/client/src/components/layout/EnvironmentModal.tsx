@@ -27,6 +27,8 @@ import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUp, BookOpen, Check, Copy, Loader2, RefreshCw, X } from 'lucide-react';
 import GitHubSetupModal from '@/components/github/GitHubSetupModal';
+import { triggerSelfUpdate } from '@/api/client';
+import { useDataStore } from '@/stores/dataStore';
 import type { EnvironmentState, EnvironmentUpgradeState } from '@/hooks/useEnvironment';
 import type { EnvironmentItem, EnvironmentUpgradeItemState } from '@/types/api';
 
@@ -118,6 +120,8 @@ function ManualCommand({ command }: { command: string }) {
 export default function EnvironmentModal({ environment, upgrade: job, onClose }: Props) {
   const { t } = useTranslation();
   const { data, loading, error, reload } = environment;
+  const updateStatus = useDataStore((s) => s.updateStatus);
+  const [retryingAutoUpdate, setRetryingAutoUpdate] = useState(false);
   const { status, upgrade, busy } = job;
   const [ghTutorialOpen, setGhTutorialOpen] = useState(false);
 
@@ -219,6 +223,27 @@ export default function EnvironmentModal({ environment, upgrade: job, onClose }:
             那一格写着「本机 1.2.242 · 外面 1.2.0」会读成 frago 落后了。 */}
         {fragoSource === 'local' ? (
           <div className="envc-note">{t('envCheck.localBuildNote')}</div>
+        ) : null}
+
+        {fragoSource !== 'local' && updateStatus?.status === 'error' ? (
+          <div className="envc-note au-env-retry-note" data-testid="au-env-error-note">
+            <span>
+              {t('autoUpdate.env.failedNote', {
+                error: updateStatus.error || t('autoUpdate.env.unknownError'),
+              })}
+            </span>
+            <button
+              type="button"
+              className="au-btn"
+              disabled={retryingAutoUpdate}
+              onClick={() => {
+                setRetryingAutoUpdate(true);
+                void triggerSelfUpdate().finally(() => setRetryingAutoUpdate(false));
+              }}
+            >
+              {retryingAutoUpdate ? t('autoUpdate.env.retrying') : t('autoUpdate.env.retryBtn')}
+            </button>
+          </div>
         ) : null}
 
         <div className="envc-body">

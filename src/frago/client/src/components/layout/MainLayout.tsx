@@ -19,6 +19,8 @@
 import { ReactNode } from 'react';
 import Sidebar from './Sidebar';
 import MobileTabBar from './MobileTabBar';
+import AutoUpdateBanner from './AutoUpdateBanner';
+import AutoUpdateRestartModal from './AutoUpdateRestartModal';
 import GitHubGuardBanner from '@/components/github/GitHubGuardBanner';
 import RecipeAppHost from '@/components/recipes/RecipeAppHost';
 import SessionSearchPalette from '@/components/sessionWorkbench/SessionSearchPalette';
@@ -39,6 +41,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
 
         {/* Content Area */}
         <div className="content-area">
+          <AutoUpdateBanner />
           <main className="main-content">
             {/* 打开过的配方页面常驻在这里，切到别的页面时只是藏起来——
                 人在上面没保存的输入不会因为去点了一下运行就没了。 */}
@@ -53,6 +56,9 @@ export default function MainLayout({ children }: MainLayoutProps) {
 
       {/* ⌘K 搜会话的浮窗挂在这一层，哪一页按都能开。 */}
       <SessionSearchPalette />
+
+      {/* PyPI 自动更新重启确认浮窗 */}
+      <AutoUpdateRestartModal />
     </div>
   );
 }

@@ -610,10 +610,65 @@ export interface OfficialSyncResult {
 }
 
 export interface UpdateStatus {
-  status: 'idle' | 'updating' | 'restarting' | 'completed' | 'error';
+  status:
+    | 'idle'
+    | 'checking'
+    | 'downloading'
+    | 'installing'
+    | 'ready_to_restart'
+    | 'restarting'
+    | 'updating'
+    | 'completed'
+    | 'error';
   progress: number;
   message: string;
   error: string | null;
+  current_version?: string | null;
+  target_version?: string | null;
+  installed_version?: string | null;
+  installed_at?: string | null;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  auto_update_eligible?: boolean;
+  eligibility_reason?: string | null;
+  retry_count?: number;
+  next_retry_at?: string | null;
+  silent_failure?: boolean;
+}
+
+export interface RestartImpactRecipe {
+  id: string;
+  name: string;
+  started_at?: string | null;
+  elapsed_seconds?: number | null;
+}
+
+export interface RestartImpactSchedule {
+  id: string;
+  name: string;
+}
+
+export interface RestartImpactUpgrade {
+  id: string;
+  name: string;
+  state: string;
+}
+
+export interface RestartImpactDaemon {
+  name: string;
+  recipe?: string;
+  pid?: number | null;
+}
+
+export interface RestartImpactResponse {
+  can_restart: boolean;
+  has_blocking_tasks: boolean;
+  blocking_count: number;
+  running_recipes: RestartImpactRecipe[];
+  active_schedules: RestartImpactSchedule[];
+  active_upgrades: RestartImpactUpgrade[];
+  running_daemons: RestartImpactDaemon[];
+  tmux_sessions_count: number;
 }
 
 export interface StarredStatus {

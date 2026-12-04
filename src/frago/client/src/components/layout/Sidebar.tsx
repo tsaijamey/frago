@@ -59,6 +59,7 @@ import { useTmuxSessionCount } from '@/hooks/useTmuxSessions';
 import { countAttention, useEnvironment, useEnvironmentUpgrade } from '@/hooks/useEnvironment';
 import TmuxSessionsModal from './TmuxSessionsModal';
 import EnvironmentModal from './EnvironmentModal';
+import AutoUpdateRailCard from './AutoUpdateRailCard';
 import type { ClaudeUsageBucket } from '@/types/api';
 
 export interface RailItem {
@@ -525,6 +526,7 @@ export default function Sidebar() {
 
       <div className="rail-foot">
         <UsageBars expanded={expanded} />
+        <AutoUpdateRailCard expanded={expanded} />
         <RailTools />
       </div>
     </nav>

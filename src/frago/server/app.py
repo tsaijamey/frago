@@ -794,6 +794,16 @@ def create_app(
                     create_message(MessageType.DATA_VERSION, {"data": version_info}),
                 )
 
+            # Push current self-update status so newly opened/reloaded tabs sync immediately
+            from frago.server.services.update_service import UpdateService
+
+            update_status = UpdateService.get_instance().get_status()
+            if update_status:
+                await manager.send_personal(
+                    websocket,
+                    create_message(MessageType.DATA_UPDATE_STATUS, update_status),
+                )
+
             # Keep connection alive and handle incoming messages
             while True:
                 data = await websocket.receive_text()
