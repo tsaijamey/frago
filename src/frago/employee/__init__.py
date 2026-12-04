@@ -29,6 +29,15 @@ from frago.employee.avatar import (
     stable_avatar_hash,
     validate_avatar_upload,
 )
+from frago.employee.builtin_posts import (
+    BUILTIN_SEED_MARKER_FILENAME,
+    BUILTIN_STARTER_EMPLOYEE_SPECS,
+    SEED_STATUS_ADOPTED_EXISTING,
+    SEED_STATUS_SEEDED,
+    BuiltinEmployeeSeedReport,
+    builtin_seed_marker_path,
+    seed_builtin_employees,
+)
 from frago.employee.ledger import (
     LEDGER_SYNC_CRON,
     ensure_employee_ledger_schedule,
@@ -88,6 +97,9 @@ from frago.employee.store import (
 
 __all__ = [
     "AVATAR_BG_PALETTE",
+    "BUILTIN_SEED_MARKER_FILENAME",
+    "BUILTIN_STARTER_EMPLOYEE_SPECS",
+    "BuiltinEmployeeSeedReport",
     "DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC",
     "DEFAULT_STOCK_EMPLOYEE_SPEC",
     "EMPLOYEE_LEDGER_SUFFIX",
@@ -97,6 +109,8 @@ __all__ = [
     "MAX_AVATAR_UPLOAD_BYTES",
     "ROLE_TYPE_EXECUTION",
     "ROLE_TYPE_MANAGEMENT",
+    "SEED_STATUS_ADOPTED_EXISTING",
+    "SEED_STATUS_SEEDED",
     "VALID_AGENT_KERNELS",
     "VALID_EMPLOYEE_COLORS",
     "VALID_EMPLOYEE_ROLE_TYPES",
@@ -107,6 +121,7 @@ __all__ = [
     "LedgerCursor",
     "apply_resource_exclusions",
     "avatars_dir",
+    "builtin_seed_marker_path",
     "check_execution_role_worker_dispatch_guard",
     "cleanup_avatar_file",
     "create_data_slot_entry",
@@ -147,6 +162,7 @@ __all__ = [
     "save_post",
     "save_uploaded_avatar_file",
     "scan_data_slot_entries",
+    "seed_builtin_employees",
     "stable_avatar_hash",
     "strip_injected_session_blocks",
     "sync_employee_ledger",

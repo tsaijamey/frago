@@ -177,6 +177,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     except Exception as e:
         logger.warning("Failed to seed user resources: %s", e)
 
+    try:
+        from frago.employee.builtin_posts import seed_builtin_employees
+
+        logger.info("builtin employees: %s", seed_builtin_employees().summary())
+    except Exception as e:
+        logger.warning("Failed to seed builtin employees: %s", e)
+
     # Startup: Initialize state manager (unified state)
     state_manager = StateManager.get_instance()
     await state_manager.initialize()
