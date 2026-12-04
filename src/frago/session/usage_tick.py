@@ -45,6 +45,7 @@ __all__ = [
     "build_tick",
     "empty_breakdown",
     "infer_context_window",
+    "row_from_breakdown",
 ]
 
 #: 四个分项在统一记录里叫什么 → Claude Code / CoreAgent 原始 ``usage`` 里叫什么。
@@ -209,4 +210,67 @@ def build_tick(
         "total_tokens": total_before + turn if total_tokens is None else total_tokens,
         "breakdown": dict(breakdown),
         "model": model,
+    }
+
+
+def row_from_breakdown(
+    breakdown: dict[str, int],
+    *,
+    kernel: str,
+    role: str,
+    session_id: str,
+    ts: str,
+    origin: str = "ingest",
+    employee: str | None = None,
+    cwd: str | None = None,
+    profile_id: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    wire: str | None = None,
+    context_tokens: int | None = None,
+    duration_ms: int | None = None,
+    status: str = "ok",
+    source_ref: str | None = None,
+    row_id: str | None = None,
+) -> dict[str, Any]:
+    """把一份换算好的分项装成**一行用量账**（字段见 :mod:`frago.session.usage_ledger`）。
+
+    换算本身不在这里：四个分项必须由上面那几个 ``breakdown_from_*`` 出，本函数只做装配，
+    免得同一个数在账本与 ``usage.tick`` 两处各算一遍后对不上。
+
+    ``total`` 与 ``context_tokens`` 都按现有口径推：``total`` 是四项之和（**缓存读取算在
+    里面**，那些 token 确实被读了一遍也确实计费）；``context_tokens`` 只数提示词那一侧
+    （:data:`PROMPT_FIELDS`），输出这一段要下一次请求才进上下文，算进水位会凭空高出一截。
+
+    ``row_id`` 不给时按 ``(kernel, session_id, ts, model, total, source_ref)`` 取稳定哈希——
+    同一条记录重读一遍得到的键必须一样，去重才不会把账算两遍。
+    """
+    from frago.session.usage_ledger import local_day, make_id
+
+    tokens = {field: int(breakdown.get(field, 0)) for field in USAGE_FIELDS}
+    total = sum(tokens.values())
+    if context_tokens is None:
+        context_tokens = sum(tokens[field] for field in PROMPT_FIELDS)
+    if row_id is None:
+        row_id = make_id(kernel, session_id, ts, model, total, source_ref)
+    return {
+        "id": row_id,
+        "ts": ts,
+        "day": local_day(ts),
+        "origin": origin,
+        "kernel": kernel,
+        "role": role,
+        "session_id": session_id,
+        "employee": employee,
+        "cwd": cwd,
+        "profile_id": profile_id,
+        "provider": provider,
+        "model": model,
+        "wire": wire,
+        "tokens": tokens,
+        "total": total,
+        "context_tokens": context_tokens,
+        "duration_ms": duration_ms,
+        "status": status,
+        "source_ref": source_ref,
     }
