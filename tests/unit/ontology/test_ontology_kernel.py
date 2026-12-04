@@ -5330,6 +5330,7 @@ class TestCallbackWaitDispositionAndOrphanReapGate:
             target_session_alive: bool = False,
             caller_alive: bool = False,
             caller_permanently_gone: bool = False,
+            redelivery_attempted: bool = False,
             elapsed_since_update_s: float = 0.0,
             elapsed_since_create_s: float = 0.0,
             elapsed_unreachable_s: float = 0.0,
@@ -5455,6 +5456,36 @@ class TestCallbackWaitDispositionAndOrphanReapGate:
             consecutive_unreachable_scans=2,
         )
         assert res_b["failure_kind"] == "permanent"
+
+        # Guardrail: Extended Type B (orphan_delivering_watcher_dead) requires
+        # watcher_alive=False, redelivery_attempted=True, elapsed >= grace_s >= 14400
+        with pytest.raises(PreconditionViolationError):
+            _fake_reap(
+                job_id="j7",
+                reap_reason="orphan_delivering_watcher_dead",
+                reap_trigger="periodic_reconcile",
+                prior_job_status="delivering",
+                prior_delivery_state="queued",
+                prior_wait_disposition="blocked_by_card",
+                elapsed_since_update_s=15000.0,
+                grace_s=14400.0,
+                watcher_alive=False,
+                redelivery_attempted=False,
+            )
+
+        res_b2 = _fake_reap(
+            job_id="j8",
+            reap_reason="orphan_delivering_watcher_dead",
+            reap_trigger="periodic_reconcile",
+            prior_job_status="delivering",
+            prior_delivery_state="queued",
+            prior_wait_disposition="blocked_by_card",
+            elapsed_since_update_s=15000.0,
+            grace_s=14400.0,
+            watcher_alive=False,
+            redelivery_attempted=True,
+        )
+        assert res_b2["failure_kind"] == "permanent"
 
 
 
