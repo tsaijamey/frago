@@ -6937,6 +6937,11 @@
   background: var(--code-bg);
 }
 
+.cite-drawer-body.is-preview {
+  padding: 0;
+  background: var(--bg-base);
+}
+
 .cite-code {
   min-width: 0;
 }

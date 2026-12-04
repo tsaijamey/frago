@@ -332,4 +332,119 @@ describe('RecordStream — 句段引用溯源交互、零预拉取与蓝虚线/�
     const citeSection = css.slice(citeSectionStart, citeSectionEnd > citeSectionStart ? citeSectionEnd : undefined);
     expect(citeSection, '引用样式段不应出现硬编码十六进制色值').not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
   });
+
+  it('点击普通 Markdown file:// 链接在右侧抽屉直接呈现渲染预览（与弹出 FileViewer 一致）', async () => {
+    const MD_PATH = '/Users/demo/docs/report.md';
+    getSessionFileContent.mockResolvedValueOnce({
+      path: MD_PATH,
+      size: 64,
+      text: '# 研发交付报告\n\n这是**加粗正文**内容。',
+      reason: null,
+    });
+    renderStream({
+      records: [
+        {
+          session_id: SID,
+          group_id: null,
+          id: 'r-md',
+          seq: 0,
+          ts: 1_753_800_000_000,
+          kind: 'agent.say',
+          agent_path: [],
+          payload: {
+            text: `请查阅 [研发交付报告](file://${MD_PATH})。`,
+          },
+          raw_available: true,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('link', { name: '研发交付报告' }));
+
+    const mdPreview = await screen.findByTestId('cite-drawer-md-preview');
+    expect(mdPreview.querySelector('h1')?.textContent).toBe('研发交付报告');
+    expect(mdPreview.querySelector('strong')?.textContent).toBe('加粗正文');
+    const drawer = screen.getByTestId('cite-preview-drawer');
+    expect(drawer.querySelectorAll('.cite-code-line').length).toBe(0);
+    expect(drawer.querySelector('.cite-drawer-body.is-preview')).not.toBeNull();
+  });
+
+  it('点击带 #L 行号锚点的 Markdown file:// 链接回退到源码视图以便定位行号', async () => {
+    const MD_PATH = '/Users/demo/docs/report.md';
+    getSessionFileContent.mockResolvedValueOnce({
+      path: MD_PATH,
+      size: 64,
+      text: '# 标题\n第二行正文',
+      reason: null,
+    });
+    renderStream({
+      records: [
+        {
+          session_id: SID,
+          group_id: null,
+          id: 'r-md-line',
+          seq: 0,
+          ts: 1_753_800_000_000,
+          kind: 'agent.say',
+          agent_path: [],
+          payload: {
+            text: `定位到 [report.md](file://${MD_PATH}#L2)。`,
+          },
+          raw_available: true,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('link', { name: 'report.md' }));
+
+    const drawer = screen.getByTestId('cite-preview-drawer');
+    await waitFor(() => {
+      expect(drawer.querySelector('[data-line="2"]')).not.toBeNull();
+    });
+    expect(screen.queryByTestId('cite-drawer-md-preview')).toBeNull();
+  });
+
+  it('点击普通 HTML / 图片 file:// 链接在右侧抽屉直接呈现对应预览', async () => {
+    const HTML_PATH = '/Users/demo/docs/demo.html';
+    const IMG_PATH = '/Users/demo/docs/shot.png';
+
+    getSessionFileContent.mockResolvedValueOnce({
+      path: HTML_PATH,
+      size: 40,
+      text: '<h1>Hello HTML</h1>',
+      reason: null,
+    });
+    renderStream({
+      records: [
+        {
+          session_id: SID,
+          group_id: null,
+          id: 'r-html-img',
+          seq: 0,
+          ts: 1_753_800_000_000,
+          kind: 'agent.say',
+          agent_path: [],
+          payload: {
+            text: `查看 [demo.html](file://${HTML_PATH}) 与 [shot.png](file://${IMG_PATH})。`,
+          },
+          raw_available: true,
+        },
+      ],
+    });
+
+    fireEvent.click(screen.getByRole('link', { name: 'demo.html' }));
+    const htmlFrame = (await screen.findByTestId('cite-drawer-html-preview')) as HTMLIFrameElement;
+    expect(htmlFrame.getAttribute('srcdoc')).toBe('<h1>Hello HTML</h1>');
+
+    getSessionFileContent.mockResolvedValueOnce({
+      path: IMG_PATH,
+      size: 2048,
+      text: null,
+      reason: 'not-text',
+    });
+    fireEvent.click(screen.getByRole('link', { name: 'shot.png' }));
+    const imgEl = (await screen.findByTestId('cite-drawer-image-preview')) as HTMLImageElement;
+    expect(imgEl.getAttribute('src')).toContain('/api/file?disposition=inline&path=');
+    expect(screen.queryByTestId('cite-drawer-error')).toBeNull();
+  });
 });
