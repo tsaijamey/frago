@@ -64,6 +64,22 @@ SESSION_IDENTITY_ENV = (
     "ANTIGRAVITY_SOURCE_METADATA",
 )
 
+# 按内核划分允许采信的会话身份环境变量：跨内核子会话继承了父会话变量时，
+# 只采信当前内核自己的变量，绝不采信别家内核的会话编号（#122）。
+_KERNEL_ENV_KEYS: dict[str, tuple[str, ...]] = {
+    "claude": ("CLAUDE_CODE_SESSION_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
+    "agy": ("ANTIGRAVITY_CONVERSATION_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
+    "codex": ("CODEX_THREAD_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
+    "opencode": ("OPENCODE_SESSION_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
+    "coreagent": ("FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
+}
+
+
+def inherited_session_identity_unset_keys(keep: set[str] | frozenset[str] | tuple[str, ...] = ()) -> tuple[str, ...]:
+    """返回拉起子会话时必须彻底清除的父会话身份环境变量名单（排除本次显式注入的键）。"""
+    keep_set = set(keep)
+    return tuple(k for k in SESSION_IDENTITY_ENV if k not in keep_set)
+
 # 兜底时只认「最近还在写」的记录：当前这场会话每调一次工具就会追加一行，文件修改
 # 时间是秒级新鲜的。一小时以外的那些是别的会话留下的，认了就是认错人。
 FALLBACK_MAX_AGE_S = 3600
@@ -165,7 +181,10 @@ def resolve_self(
     here = cwd or os.getcwd()
     root = projects_root or CLAUDE_PROJECTS_DIR
 
-    for key in ENV_KEYS:
+    declared_kernel = (environ.get("FRAGO_CLI_AGENT") or "").strip().lower()
+    candidate_keys = _KERNEL_ENV_KEYS.get(declared_kernel, ENV_KEYS)
+
+    for key in candidate_keys:
         raw_sid = (environ.get(key) or "").strip()
         if not raw_sid:
             continue
@@ -176,11 +195,16 @@ def resolve_self(
         else:
             sid, bound_agent = raw_sid, None
         transcript = locate_transcript(sid, cwd=here, projects_root=root)
+        inferred_agent = (
+            declared_kernel
+            if declared_kernel in _KERNEL_ENV_KEYS
+            else ("claude" if transcript else (bound_agent or "unknown"))
+        )
         return SelfSession(
             session_id=sid,
             source=f"env:{key}",
             certain=True,
-            agent="claude" if transcript else (bound_agent or "unknown"),
+            agent=inferred_agent,
             cwd=here,
             transcript=str(transcript) if transcript else None,
             resume_command=f"claude --resume {sid}" if transcript else None,

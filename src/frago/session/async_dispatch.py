@@ -137,6 +137,19 @@ def _parse_utc_ts(raw: str | None) -> float | None:
         return None
 
 
+CALLBACK_PERMANENT_MAX_ATTEMPTS = 3
+CALLBACK_TRANSIENT_MAX_ATTEMPTS = 5
+CALLBACK_MAX_RETRY_WINDOW_S = 900.0
+_PERMANENT_CALLBACK_ERROR_RE = re.compile(
+    r"(?i)(?:eligibility\s+check\s+failed|not\s+found|unknown\s+session|"
+    r"archived|unauthorized|forbidden|invalid\s+session|permanently|\beof\b)"
+)
+
+
+def _is_permanent_callback_error(reason: str | None) -> bool:
+    return bool(reason and _PERMANENT_CALLBACK_ERROR_RE.search(reason))
+
+
 def _compute_next_retry_at(attempts: int, *, now_ts: float | None = None) -> str:
     idx = min(max(0, int(attempts)), len(CALLBACK_DELIVERY_BACKOFF_SECONDS) - 1)
     base = float(now_ts) if now_ts is not None else time.time()
@@ -1066,6 +1079,13 @@ def claim_ready_callbacks_for_session(
     with callback_claim_lock(sid):
         recover_stale_delivering_callbacks(sid, stale_after_s=stale_after_s)
         queued = list_callback_inbox_jobs(sid, states=("queued",))
+        now_epoch_s = time.time()
+        queued = [
+            j
+            for j in queued
+            if not j.next_retry_at
+            or (_parse_utc_ts(j.next_retry_at) or 0.0) <= now_epoch_s
+        ]
         if not queued:
             _refresh_caller_callback_index(sid)
             return []
@@ -1148,13 +1168,65 @@ def finalize_claimed_callbacks(
                     )
             else:
                 if cur_ds == "delivering":
-                    record_callback_delivery_outcome(
-                        cur.job_id,
-                        from_state="delivering",
-                        to_state="queued",
-                        reason=reason or "Deferred back to CallbackInbox",
-                        prior_delivery_state=cur_ds,
-                    )
+                    err_text = reason or "Deferred back to CallbackInbox"
+                    is_deferred_yield = err_text.startswith("Deferred:")
+                    if is_deferred_yield:
+                        record_callback_delivery_outcome(
+                            cur.job_id,
+                            from_state="delivering",
+                            to_state="queued",
+                            reason=err_text,
+                            prior_delivery_state=cur_ds,
+                        )
+                    else:
+                        next_attempts = int(getattr(cur, "delivery_attempts", 0) or 0) + 1
+                        is_permanent = _is_permanent_callback_error(err_text)
+                        started_ts = (
+                            _parse_utc_ts(getattr(cur, "worker_finished_at", None))
+                            or _parse_utc_ts(getattr(cur, "execution_completed_at", None))
+                        )
+                        elapsed_s = (
+                            max(0.0, time.time() - started_ts) if started_ts is not None else 0.0
+                        )
+                        tripped = (
+                            (is_permanent and next_attempts >= CALLBACK_PERMANENT_MAX_ATTEMPTS)
+                            or (next_attempts >= CALLBACK_TRANSIENT_MAX_ATTEMPTS)
+                            or (next_attempts >= 2 and elapsed_s >= CALLBACK_MAX_RETRY_WINDOW_S)
+                        )
+                        failure_kind = "permanent" if is_permanent else "transient"
+                        if tripped:
+                            circuit_reason = (
+                                f"Callback circuit breaker tripped ({failure_kind}, attempts={next_attempts}): "
+                                f"{err_text}"
+                            )
+                            record_callback_delivery_outcome(
+                                cur.job_id,
+                                from_state="delivering",
+                                to_state="failed",
+                                reason=circuit_reason,
+                                prior_delivery_state=cur_ds,
+                                failure_kind=failure_kind,
+                                next_retry_at=None,
+                            )
+                            logger.error(
+                                "[callback_circuit_breaker] job=%s caller=%s tripped (%s, attempts=%d, elapsed=%.0fs): %s",
+                                cur.job_id,
+                                sid,
+                                failure_kind,
+                                next_attempts,
+                                elapsed_s,
+                                err_text,
+                            )
+                        else:
+                            record_callback_delivery_outcome(
+                                cur.job_id,
+                                from_state="delivering",
+                                to_state="queued",
+                                reason=err_text,
+                                prior_delivery_state=cur_ds,
+                                failure_kind=failure_kind,
+                                next_retry_at=_compute_next_retry_at(next_attempts),
+                            )
         _refresh_caller_callback_index(sid)
 
 

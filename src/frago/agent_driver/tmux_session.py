@@ -62,6 +62,58 @@ _PROXY_ENV_NAMES = (
     "no_proxy",
 )
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_KERNEL_ERROR_LINE_RE = re.compile(
+    r"(?i)\b(?:error|failed|failure|eligibility|eof|unauthorized|forbidden|quota|"
+    r"rate[\s_-]?limit|denied|rejected|refused|exception|traceback|invalid[\s_-]?model|"
+    r"connection\s+reset|timed?\s*out)\b"
+)
+DEFAULT_TURN_NO_WORK_GRACE_S = 180.0
+
+
+def _turn_no_work_grace_s() -> float:
+    raw = os.environ.get("FRAGO_TURN_NO_WORK_GRACE_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TURN_NO_WORK_GRACE_S
+
+
+def kernel_error_excerpt(pane: str, *, max_lines: int = 2, max_chars: int = 240) -> str:
+    """从末屏文本中提取内核打出的最后若干行强语义报错原话（去 ANSI、单行截断）。"""
+    if not pane:
+        return ""
+    clean = _ANSI_RE.sub("", pane)
+    matched: list[str] = []
+    for raw_line in clean.splitlines():
+        line = " ".join(raw_line.strip().split())
+        if not line:
+            continue
+        if _KERNEL_ERROR_LINE_RE.search(line):
+            if len(line) > max_chars:
+                line = line[: max_chars - 1] + "…"
+            if not matched or matched[-1] != line:
+                matched.append(line)
+    if not matched:
+        return ""
+    return " | ".join(matched[-max(1, max_lines) :])
+
+
+def empty_answer_note(agent_type: str, pane: str) -> str:
+    """拼装空答降级诊断说明，若有内核末屏报错原话则原样附带。"""
+    base = (
+        f"{agent_type} 未产出任何有效文本回复"
+        "（可能启动异常、未认领会话或空答退回就绪屏）。"
+    )
+    excerpt = kernel_error_excerpt(pane)
+    if excerpt:
+        return f"{base} 内核末屏报错：{excerpt}"
+    return base
+
 
 def _ansi_codepage() -> int | None:
     """本机 ANSI 代码页（Windows 的 GetACP）。问不出来（非 Windows / 测试环境）→ None。
@@ -719,6 +771,10 @@ class TmuxAgentSession:
         # 每条命令都带 FRAGO_SESSION_ID）；这里对它们是同名覆盖成同一个编号，不冲突。
         # 借住模式同样注入：借的是别人的窗口，跑的是本场的 agent，命令前缀只覆盖这一条
         # 命令，不碰主人的环境。
+        from frago.session.self_id import _KERNEL_ENV_KEYS
+
+        if self.driver.agent_type in _KERNEL_ENV_KEYS:
+            merged_env.setdefault("FRAGO_CLI_AGENT", self.driver.agent_type)
         if self._own_listed_id():
             merged_env.setdefault("FRAGO_SESSION_ID", self._own_listed_id())
         elif self.session_id and (
@@ -790,6 +846,12 @@ class TmuxAgentSession:
                         self._tmux("kill-session", "-t", self._boot_session)
                     self._boot_session = None
             launch = self.driver.launch_command(ctx)
+            if self.driver.agent_type in _KERNEL_ENV_KEYS:
+                from frago.session.self_id import inherited_session_identity_unset_keys
+
+                unset_keys = inherited_session_identity_unset_keys(keep=merged_env.keys())
+                if unset_keys:
+                    launch = f"unset {' '.join(unset_keys)} && {launch}"
             if _WINDOWS:
                 launch = f"cd {shlex.quote(self.cwd)} && {launch}"
             self.send_text(launch)
@@ -1081,8 +1143,15 @@ class TmuxAgentSession:
         # 本轮新完成）；探针不可用（返回 None / 抛错）当帧退回 pane done_signal，
         # 保证无 transcript 时与原行为一致、绝不卡死。pane 仍独占 needs_input 门。
         probe_box: dict[str, CompletionVerdict | None] = {"verdict": None}
+        saw_work = False
+        no_work_grace_s = _turn_no_work_grace_s() if self.driver.work_before_done else 0.0
 
         def _ok(pane: str) -> bool:
+            nonlocal saw_work
+            if self.driver.is_busy is not None:
+                with contextlib.suppress(Exception):
+                    if self.driver.is_busy(pane):
+                        saw_work = True
             if probe is None:
                 return self.driver.done_signal.matches(pane)
             try:
@@ -1090,7 +1159,16 @@ class TmuxAgentSession:
             except Exception:
                 verdict = None
             if verdict is None:
-                return self.driver.done_signal.matches(pane)
+                if not self.driver.done_signal.matches(pane):
+                    return False
+                if self.driver.work_before_done and not saw_work:
+                    # 内核尚未开工（可能前置校验失败停在就绪屏）：有界观察窗口内继续等，
+                    # 避免把拒收误判为瞬间答完，窗口用尽后按空答收口绝不永挂。
+                    if (self._clock() - start) < no_work_grace_s:
+                        return False
+                return True
+            if verdict.marker != baseline_marker:
+                saw_work = True
             if verdict.done and verdict.marker != baseline_marker:
                 probe_box["verdict"] = verdict
                 return True
@@ -1167,10 +1245,7 @@ class TmuxAgentSession:
                 status = "needs_input"
             elif self.driver.has_native_transcript or probe is not None:
                 status = "error"
-                text = (
-                    f"{self.driver.agent_type} 未产出任何有效文本回复"
-                    "（可能启动异常、未认领会话或空答退回就绪屏）。"
-                )
+                text = empty_answer_note(self.driver.agent_type, pane_now)
         return TurnResult(
             text=text,
             raw_delta=raw_delta,
