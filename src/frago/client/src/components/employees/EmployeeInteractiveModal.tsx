@@ -13,7 +13,8 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Bot, Check, Clock, Loader2, X } from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { ArrowUpRight, Bot, Check, Clock, Loader2, X } from 'lucide-react';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import type { ModalTransitionPhase } from '@/hooks/useEmployeeModalQueue';
 import { composeAnswer, isMany } from '@/utils/decisionBlock';
@@ -64,6 +65,8 @@ export interface EmployeeInteractiveModalProps {
   onSendDecision?: (sessionId: string, text: string) => Promise<void>;
   /** 提交请求在途状态变更通知（用于暂停/恢复倒计时，防止请求未完被倒计时切走）。 */
   onSubmittingChange?: (submitting: boolean) => void;
+  /** 收起浮窗并直达该条目对应的具体会话（未决策与已决策复核态均可用，提交在途禁用）。 */
+  onGoToSession?: (item: EmployeeModalQueueItem) => void;
   onDecided: (summary: string, expectedItemId?: string) => void;
   onClose: (dismissToCapsule?: boolean) => void;
 }
@@ -81,9 +84,11 @@ export default function EmployeeInteractiveModal({
   transitionPhase,
   onSendDecision,
   onSubmittingChange,
+  onGoToSession,
   onDecided,
   onClose,
 }: EmployeeInteractiveModalProps) {
+  const { t } = useTranslation();
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -367,7 +372,36 @@ export default function EmployeeInteractiveModal({
               <div className="emq-desc">{activeItem.description}</div>
             ) : null}
             <div className="emq-meta-line">
-              <span>所属会话：{activeItem.sessionTitle}</span>
+              {onGoToSession ? (
+                <button
+                  type="button"
+                  className="emq-session-link"
+                  data-testid="emq-session-link"
+                  disabled={submitting}
+                  title={t('employees.interactiveModal.goToSessionTitle', {
+                    title: activeItem.sessionTitle,
+                    defaultValue: `收起浮窗并前往会话：${activeItem.sessionTitle}`,
+                  })}
+                  onClick={() => {
+                    if (!submitting) onGoToSession(activeItem);
+                  }}
+                >
+                  <span>
+                    {t('employees.interactiveModal.sessionMeta', {
+                      title: activeItem.sessionTitle,
+                      defaultValue: `所属会话：${activeItem.sessionTitle}`,
+                    })}
+                  </span>
+                  <ArrowUpRight size={12} strokeWidth={1.9} className="emq-session-link-ico" />
+                </button>
+              ) : (
+                <span>
+                  {t('employees.interactiveModal.sessionMeta', {
+                    title: activeItem.sessionTitle,
+                    defaultValue: `所属会话：${activeItem.sessionTitle}`,
+                  })}
+                </span>
+              )}
               {activeItem.requeuedCount > 0 ? (
                 <span>· 已超时重排 {activeItem.requeuedCount} 次</span>
               ) : null}
@@ -448,6 +482,24 @@ export default function EmployeeInteractiveModal({
                 。
               </span>
               <div className="emq-ft-acts">
+                {onGoToSession ? (
+                  <button
+                    type="button"
+                    className="emp-btn"
+                    data-testid="emq-goto-session-btn"
+                    disabled={submitting}
+                    title={t('employees.interactiveModal.goToSessionTitle', {
+                      title: activeItem.sessionTitle,
+                      defaultValue: `收起浮窗并前往会话：${activeItem.sessionTitle}`,
+                    })}
+                    onClick={() => {
+                      if (!submitting) onGoToSession(activeItem);
+                    }}
+                  >
+                    <ArrowUpRight size={13} strokeWidth={1.9} />
+                    {t('employees.interactiveModal.goToSession', '前往会话')}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="emp-btn emp-btn-primary"
@@ -466,6 +518,24 @@ export default function EmployeeInteractiveModal({
                 超时未决策将自动关闭并排回队尾；提交决策后立即移出队列并停表，保留窗口供复核。
               </span>
               <div className="emq-ft-acts">
+                {onGoToSession ? (
+                  <button
+                    type="button"
+                    className="emp-btn"
+                    data-testid="emq-goto-session-btn"
+                    disabled={submitting}
+                    title={t('employees.interactiveModal.goToSessionTitle', {
+                      title: activeItem.sessionTitle,
+                      defaultValue: `收起浮窗并前往会话：${activeItem.sessionTitle}`,
+                    })}
+                    onClick={() => {
+                      if (!submitting) onGoToSession(activeItem);
+                    }}
+                  >
+                    <ArrowUpRight size={13} strokeWidth={1.9} />
+                    {t('employees.interactiveModal.goToSession', '前往会话')}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="emp-btn"

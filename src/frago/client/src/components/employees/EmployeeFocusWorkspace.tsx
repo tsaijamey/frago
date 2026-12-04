@@ -218,22 +218,40 @@ export default function EmployeeFocusWorkspace({
 
   const allSessionsRef = useRef(allSessions);
   allSessionsRef.current = allSessions;
+  const pendingInitialSessionRef = useRef<string | null>(initialSessionId ?? null);
 
-  // 切换员工或指定初始会话时重置选中项
+  // 切换员工或指定初始会话时重置选中项；若目标会话已就绪且不在 24h 窗内立即切至「全部」
   useEffect(() => {
     setSelectedSessionId(initialSessionId ?? null);
     setSearchQuery('');
+    pendingInitialSessionRef.current = initialSessionId ?? null;
     if (initialSessionId) {
       const target = allSessionsRef.current.find((s) => s.session_id === initialSessionId);
       if (target) {
         const cutoff = Date.now() - TODAY_WINDOW_MS;
         const in24h = isSessionRunning(target) || activityTs(target) >= cutoff;
         setTimeWindow(in24h ? '24h' : 'all');
+        pendingInitialSessionRef.current = null;
         return;
       }
     }
     setTimeWindow('24h');
   }, [employee.member_post_id, initialSessionId]);
+
+  // 异步会话列表回包后，若待命中的初始会话刚到达且超出 24h 过滤窗，自动切至「全部」并精准选中
+  useEffect(() => {
+    const pendingId = pendingInitialSessionRef.current;
+    if (!pendingId) return;
+    const target = allSessions.find((s) => s.session_id === pendingId);
+    if (!target) return;
+    const cutoff = Date.now() - TODAY_WINDOW_MS;
+    const in24h = isSessionRunning(target) || activityTs(target) >= cutoff;
+    if (!in24h) {
+      setTimeWindow('all');
+    }
+    setSelectedSessionId(pendingId);
+    pendingInitialSessionRef.current = null;
+  }, [allSessions]);
 
   const recent24hSessions = useMemo(() => {
     const cutoff = Date.now() - TODAY_WINDOW_MS;
@@ -247,13 +265,14 @@ export default function EmployeeFocusWorkspace({
     return base.filter((s) => cleanTitle(s).toLowerCase().includes(q));
   }, [timeWindow, recent24hSessions, allSessions, searchQuery]);
 
-  // 自动选中当前窗口内第一条会话（若当前无选中）
+  // 自动选中当前窗口内第一条会话（若当前无选中；异步等待目标初始会话期间不抢先覆盖）
   useEffect(() => {
     if (!visibleSessions.length) return;
+    if (pendingInitialSessionRef.current && empSessionsState.loading) return;
     if (!selectedSessionId || !allSessions.some((s) => s.session_id === selectedSessionId)) {
       setSelectedSessionId(visibleSessions[0].session_id);
     }
-  }, [visibleSessions, allSessions, selectedSessionId]);
+  }, [visibleSessions, allSessions, selectedSessionId, empSessionsState.loading]);
 
   const activeSession = useMemo(
     () =>
