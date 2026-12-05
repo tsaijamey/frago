@@ -624,3 +624,158 @@ def test_in_flight_session_is_strictly_protected_even_if_turn_finished(monkeypat
     assert session.status == "busy"
 
 
+def test_workbench_queue_is_session_busy_reconciles_stale_pooled_status_and_delivers(
+    monkeypatch, tmp_path
+):
+    """回归（35a09fcb）：上一轮 180s 超时后热池滞留 busy/timed_out（_in_flight=False），
+    但真实转录与终端已停妥时，workbench_queue.is_session_busy() 必须经权威探针自愈回 idle，
+    放行队列巡检并将排队任务实际投递出去。"""
+    from frago.server.services import ui_session_runner as usr
+    from frago.server.services import workbench_queue as wq
+    from frago.session import agy_store, record_reader
+    from frago.session.unified_record import UnifiedRecord
+
+    sid = "35a09fcb-stale-busy-test"
+    qdir = tmp_path / "agy" / sid
+    qdir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(wq, "queue_dir", lambda _sid: qdir)
+    monkeypatch.setattr(wq, "sessions_root", lambda: tmp_path)
+    monkeypatch.setattr(record_reader, "detect_family", lambda _sid: "agy")
+    monkeypatch.setattr(
+        agy_store,
+        "latest_turn",
+        lambda _sid: SimpleNamespace(done=True),
+    )
+    monkeypatch.setattr(
+        "frago.server.services.tmux_sessions_service.find_for_session",
+        lambda _sid: None,
+    )
+    monkeypatch.setattr(wq, "_get_ontology_error_settled_ts", lambda _sid, records=None: None)
+    monkeypatch.setattr(wq, "_broadcast_queue_update", lambda _sid, _items: None)
+
+    for stale_status in ("busy", "timed_out"):
+        session, _, _ = _fake_session(finished=True)
+        session.status = stale_status
+        session._in_flight = False
+        session.session_id = sid
+        fake_pool = FakePool()
+        fake_pool.sessions[sid] = session
+        fake_runner = UiSessionRunner(pool=fake_pool, cwd=str(tmp_path))
+
+        monkeypatch.setattr(usr, "get_runner", lambda _r=fake_runner: _r)
+        monkeypatch.setattr(usr, "_turn_finished", lambda _s: True)
+
+        assert wq.is_session_busy(sid) is False
+        assert session.status == "idle"
+
+    # 端到端验证：带滞留 busy 态入队后，try_auto_inject 能自愈并真正投递任务
+    session, _, _ = _fake_session(finished=True)
+    session.status = "busy"
+    session._in_flight = False
+    session.session_id = sid
+    fake_pool = FakePool()
+    fake_pool.sessions[sid] = session
+    fake_runner = UiSessionRunner(pool=fake_pool, cwd=str(tmp_path))
+    monkeypatch.setattr(usr, "get_runner", lambda: fake_runner)
+    monkeypatch.setattr(usr, "_turn_finished", lambda _s: True)
+
+    delivered: list[str] = []
+    monkeypatch.setattr(wq, "_sender_override", lambda _sid, prompt, _cwd: delivered.append(prompt) or True)
+
+    stop_rec = UnifiedRecord(
+        id="ag783:say",
+        session_id=sid,
+        group_id="g1",
+        seq=1,
+        kind="agent.say",
+        ts=1796450000000,
+        payload={"text": "上一轮已完整答完"},
+    )
+    monkeypatch.setattr(record_reader, "read_records", lambda _sid, **_kw: [stop_rec])
+
+    wq.enqueue(sid, text="排队里的下一条任务", prompt="排队里的下一条任务", cwd=str(tmp_path))
+    res = wq.try_auto_inject(sid, sync=True)
+
+    assert res["injected"] is True
+    assert delivered == ["排队里的下一条任务"]
+    assert session.status == "idle"
+    assert wq.list_queue(sid) == []
+
+
+def test_workbench_queue_is_session_busy_keeps_blocking_when_active_or_running(monkeypatch):
+    """_in_flight=True、真实未完成、或无 _in_flight 标记的旧替身，队列忙闲检查必须继续拦截。"""
+    from frago.server.services import ui_session_runner as usr
+    from frago.server.services import workbench_queue as wq
+    from frago.session import record_reader
+
+    sid = "sid-still-busy"
+    monkeypatch.setattr(record_reader, "detect_family", lambda _sid: "agy")
+
+    # 1) _in_flight=True：即使探针返回 True 也必须判定忙
+    s_inflight, _, _ = _fake_session(finished=True)
+    s_inflight.status = "busy"
+    s_inflight._in_flight = True
+    pool1 = FakePool()
+    pool1.sessions[sid] = s_inflight
+    monkeypatch.setattr(usr, "get_runner", lambda: UiSessionRunner(pool=pool1, cwd="/tmp"))
+    monkeypatch.setattr(usr, "_turn_finished", lambda _s: True)
+    assert wq.is_session_busy(sid) is True
+    assert s_inflight.status == "busy"
+
+    # 2) _in_flight=False 但权威探针证实仍在跑：必须判定忙且不改状态
+    s_running, _, _ = _fake_session(finished=False)
+    s_running.status = "busy"
+    s_running._in_flight = False
+    pool2 = FakePool()
+    pool2.sessions[sid] = s_running
+    monkeypatch.setattr(usr, "get_runner", lambda: UiSessionRunner(pool=pool2, cwd="/tmp"))
+    monkeypatch.setattr(usr, "_turn_finished", lambda _s: False)
+    assert wq.is_session_busy(sid) is True
+    assert s_running.status == "busy"
+
+    # 3) 兼容无 _in_flight 属性的轻量替身
+    s_legacy = SimpleNamespace(status="busy")
+    pool3 = FakePool()
+    pool3.sessions[sid] = s_legacy
+    monkeypatch.setattr(usr, "get_runner", lambda: UiSessionRunner(pool=pool3, cwd="/tmp"))
+    assert wq.is_session_busy(sid) is True
+
+
+def test_warm_pool_evict_if_needed_reconciles_stale_busy_sessions(monkeypatch):
+    """热池容量驱逐遇到超时滞留 busy/timed_out 时，经 reconcile_idle 自愈后允许淘汰，仍在跑的绝不淘汰。"""
+    from frago.agent_driver.pool import WarmSessionPool
+    from frago.server.services import ui_session_runner as usr
+
+    closed: list[str] = []
+
+    def _make_pooled(sid: str, *, status: str, in_flight: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            session_id=sid,
+            status=status,
+            _in_flight=in_flight,
+            last_active_at=None,
+            close=lambda: closed.append(sid),
+        )
+
+    pool = WarmSessionPool(max_size=1, reconcile_idle=usr.reconcile_pooled_session_idle)
+    stale = _make_pooled("sid-stale", status="busy", in_flight=False)
+    fresh = _make_pooled("sid-fresh", status="idle", in_flight=False)
+    pool._sessions["sid-stale"] = stale
+    pool._sessions["sid-fresh"] = fresh
+
+    # 探针证实仍在跑 → 宁可暂时超编也不驱逐
+    monkeypatch.setattr(usr, "_turn_finished", lambda _s: False)
+    pool._evict_if_needed(protect="sid-fresh")
+    assert "sid-stale" in pool._sessions
+    assert closed == []
+
+    # 探针证实已停妥 → 自愈回 idle 并完成 LRU 驱逐
+    monkeypatch.setattr(usr, "_turn_finished", lambda _s: True)
+    pool._evict_if_needed(protect="sid-fresh")
+    assert "sid-stale" not in pool._sessions
+    assert stale.status == "idle"
+    assert closed == ["sid-stale"]
+
+
+

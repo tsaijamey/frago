@@ -50,6 +50,7 @@ class WarmSessionPool:
         runner: TmuxRunner | None = None,
         clock: Callable[[], float] = time.monotonic,
         default_env: dict[str, str] | None = None,
+        reconcile_idle: Callable[[TmuxAgentSession], bool] | None = None,
     ) -> None:
         if max_size < 1:
             raise ValueError("max_size must be >= 1")
@@ -57,6 +58,7 @@ class WarmSessionPool:
         self._runner = runner
         self._clock = clock
         self._default_env = dict(default_env) if default_env else {}
+        self._reconcile_idle = reconcile_idle
         # OrderedDict 充当 LRU：末尾为最近使用。
         self._sessions: OrderedDict[str, TmuxAgentSession] = OrderedDict()
         # 别名 → 池里的真实键。见 ``alias``。
@@ -333,6 +335,18 @@ class WarmSessionPool:
                 exc_info=True,
             )
 
+    def _is_evictable(
+        self, sid: str, session: TmuxAgentSession, protect: str | None
+    ) -> bool:
+        if sid == protect:
+            return False
+        if session.status not in ("busy", "timed_out"):
+            return True
+        if self._reconcile_idle is not None:
+            with contextlib.suppress(Exception):
+                return bool(self._reconcile_idle(session))
+        return False
+
     def _evict_if_needed(self, *, protect: str | None = None) -> None:
         """超出数量上限时按最久未用回收，**两类会话一个都不动**。
 
@@ -343,6 +357,8 @@ class WarmSessionPool:
         二是**正在干活的**。从前这里只看"谁最久没被碰过"：一场跑了二十分钟的长任务，
         期间人在页面上点开并发话给另外若干场会话，它就会被挤掉——那一轮的工具调用、
         后台起的 worker，连同还没落盘的产出一起没，而界面上看不出发生过这件事。
+        若提供了 ``reconcile_idle`` 权威探针回调，对超时滞留的 ``busy``/``timed_out``
+        先核验真实空闲态，确认已完成并自愈回 ``idle`` 后才允许回收。
 
         两类都排除完还是超编就**宁可超着**：多留一个 tmux 进程的代价，远小于杀掉一个
         正在干活的会话。空闲巡检随后会把真正闲下来的收走。
@@ -352,7 +368,7 @@ class WarmSessionPool:
                 (
                     sid
                     for sid, s in self._sessions.items()
-                    if sid != protect and s.status not in ("busy", "timed_out")
+                    if self._is_evictable(sid, s, protect)
                 ),
                 None,
             )

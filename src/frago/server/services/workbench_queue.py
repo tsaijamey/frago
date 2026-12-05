@@ -1785,14 +1785,20 @@ def is_session_busy(session_id: str) -> bool:
             logger.warning("检查转录完成态失败（session=%s）", session_id, exc_info=True)
         return False
 
-    # 检查 UI 会话池
+    # 检查 UI 会话池：若热池状态因上一轮 180s 超时滞留在 busy / timed_out，
+    # 交由权威探针自愈入口 reconcile_pooled_session_idle 交叉核验（活跃驱动中或真实未完成仍返回忙，
+    # 真实已完成且终端空闲则自愈复位为 idle 并放行，避免巡检被过期内存态永久挡在门外）。
     try:
-        from frago.server.services.ui_session_runner import get_runner
+        from frago.server.services.ui_session_runner import (
+            get_runner,
+            reconcile_pooled_session_idle,
+        )
 
         runner = get_runner()
         pooled = runner._pool.peek(session_id)
-        if pooled is not None and getattr(pooled, "status", None) == "busy":
-            return True
+        if pooled is not None and getattr(pooled, "status", None) in ("busy", "timed_out"):
+            if not reconcile_pooled_session_idle(pooled):
+                return True
     except Exception:  # noqa: BLE001
         pass
 

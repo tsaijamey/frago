@@ -89,6 +89,7 @@ class UiSessionRunner:
             pool = WarmSessionPool(
                 max_size=max_size,
                 default_env={"FRAGO_SURFACE": "webui"},
+                reconcile_idle=reconcile_pooled_session_idle,
             )
         self._pool = pool
         self._cwd = cwd or str(Path.home())
