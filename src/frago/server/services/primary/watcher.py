@@ -41,8 +41,10 @@ def _resolve_conv_transcript_target(svc: Any, conv_key: str) -> tuple[str, str]:
             get_channel_route_resolver,
         )
 
-        channel = conv_key.split(":", 1)[0] if ":" in conv_key else ""
+        from frago.server.services.routing.conv_key import channel_from_conv_key
+
         route_cache = getattr(svc, "_conv_route_cache", {}).get(conv_key) or {}
+        channel = str(route_cache.get("channel") or "").strip() or channel_from_conv_key(conv_key)
         reply_ctx = route_cache.get("reply_context") or {}
         resolved = get_channel_route_resolver().resolve(
             channel, conv_key, reply_ctx if isinstance(reply_ctx, dict) else {}

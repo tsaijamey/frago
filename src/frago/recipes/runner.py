@@ -512,6 +512,7 @@ class RecipeRunner:
         step_index: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
+        secret_profile: str | None = None,
     ) -> dict[str, Any]:
         """
         Execute the specified Recipe
@@ -568,7 +569,12 @@ class RecipeRunner:
 
         # Load and inject secrets from recipes.local.json
         if recipe.metadata.secrets:
-            secrets = self._resolve_secrets(name, recipe.metadata.secrets)
+            effective_profile = secret_profile or (
+                str((params or {}).get("secret_profile") or "").strip() or None
+            )
+            secrets = self._resolve_secrets(
+                name, recipe.metadata.secrets, secret_profile=effective_profile
+            )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
         # Register Execution
@@ -630,7 +636,12 @@ class RecipeRunner:
 
         # Load and inject secrets from recipes.local.json
         if recipe.metadata.secrets:
-            secrets = self._resolve_secrets(name, recipe.metadata.secrets)
+            effective_profile = secret_profile or (
+                str((params or {}).get("secret_profile") or "").strip() or None
+            )
+            secrets = self._resolve_secrets(
+                name, recipe.metadata.secrets, secret_profile=effective_profile
+            )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
         # Pre-register Execution (PENDING state)
@@ -670,6 +681,7 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
+        secret_profile: str | None = None,
     ) -> dict[str, Any]:
         """Run it, and drop the note about whose run it was when it ends.
 
@@ -698,6 +710,7 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
+        secret_profile: str | None = None,
     ) -> dict[str, Any]:
         """Core execution logic after find/validate/resolve/create.
 
@@ -1050,12 +1063,18 @@ class RecipeRunner:
             with _process_lock:
                 _active_processes.pop(execution_id, None)
 
-    def _resolve_secrets(self, recipe_name: str, secrets_schema: dict[str, Any]) -> dict[str, Any]:
+    def _resolve_secrets(
+        self,
+        recipe_name: str,
+        secrets_schema: dict[str, Any],
+        secret_profile: str | None = None,
+    ) -> dict[str, Any]:
         """从 recipes.local.json 加载凭证，解析 $ref，校验 required 字段。
 
         Args:
             recipe_name: recipe name（recipes.local.json 的 key）
             secrets_schema: recipe.md 中声明的 secrets 字段定义
+            secret_profile: 可选多实例密钥槽位（非空时读取 ``<recipe_name>:<secret_profile>``）
 
         Returns:
             凭证字典（只包含 schema 中声明的字段）
@@ -1063,12 +1082,14 @@ class RecipeRunner:
         Raises:
             RecipeValidationError: 缺少 required 字段
         """
+        profile = (secret_profile or "").strip()
+        lookup_key = f"{recipe_name}:{profile}" if profile else recipe_name
         config_path = Path.home() / ".frago" / "recipes.local.json"
         if not config_path.exists():
             raw = {}
         else:
             all_config = json.loads(config_path.read_text(encoding="utf-8"))
-            raw = all_config.get(recipe_name, {})
+            raw = all_config.get(lookup_key, {})
             if "$ref" in raw:
                 raw = all_config.get(raw["$ref"], {})
 
@@ -1081,7 +1102,7 @@ class RecipeRunner:
             if isinstance(v, dict) and v.get("required") and k not in filtered
         ]
         if missing:
-            raise RecipeValidationError(recipe_name, [
+            raise RecipeValidationError(lookup_key, [
                 f"Missing required secrets: {', '.join(missing)}. "
                 f"Configure in Web UI or edit ~/.frago/recipes.local.json"
             ])

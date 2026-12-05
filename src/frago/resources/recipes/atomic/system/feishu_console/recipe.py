@@ -83,6 +83,7 @@ def _default_local_policy() -> dict[str, Any]:
             "whitelist_open_ids": [],
         },
         "chat_meta": {},
+        "bot_meta": {},
         "updated_at": "",
     }
 
@@ -141,6 +142,17 @@ def _normalize_local_policy(raw: Any) -> dict[str, Any]:
             "require_keyword": bool(item.get("require_keyword", ctype == "group")),
         }
     out["chat_meta"] = norm_meta
+    bot_meta_src = raw.get("bot_meta")
+    norm_bot_meta: dict[str, dict[str, Any]] = {}
+    if isinstance(bot_meta_src, dict):
+        for bkey, bitem in bot_meta_src.items():
+            bk = str(bkey or "").strip()
+            if not bk or not isinstance(bitem, dict):
+                continue
+            dname = str(bitem.get("display_name") or "").strip()
+            if dname:
+                norm_bot_meta[bk] = {"display_name": dname}
+    out["bot_meta"] = norm_bot_meta
     out["updated_at"] = str(raw.get("updated_at") or "").strip()
     return out
 
@@ -173,7 +185,7 @@ class FeishuConsole(Recipe):
     default_mode = "open"
 
     imports = {
-        FEISHU_STREAM_RECIPE: ("directory",),
+        FEISHU_STREAM_RECIPE: ("directory", "read_group_messages"),
     }
 
     # ── 内部工具 ──────────────────────────────────────────────────────────
@@ -223,39 +235,53 @@ class FeishuConsole(Recipe):
         code, body = self._hub_request("GET", path, timeout=timeout)
         return body if 200 <= code < 300 else None
 
-    def _read_credentials_status(self) -> dict[str, Any]:
+    def _read_credentials_status(self, profile: str | None = None) -> dict[str, Any]:
         """读取收发两个飞书配方的脱敏密钥配置状态（绝不返回明文）。"""
+        from urllib.parse import urlencode
+
+        clean_profile = str(profile or "").strip()
+        qs = f"?{urlencode({'profile': clean_profile})}" if clean_profile else ""
         stream_code, stream_data = self._hub_request(
-            "GET", f"/api/settings/recipe-secrets/{FEISHU_STREAM_RECIPE}"
+            "GET", f"/api/settings/recipe-secrets/{FEISHU_STREAM_RECIPE}{qs}"
         )
         send_code, send_data = self._hub_request(
-            "GET", f"/api/settings/recipe-secrets/{FEISHU_SEND_RECIPE}"
+            "GET", f"/api/settings/recipe-secrets/{FEISHU_SEND_RECIPE}{qs}"
         )
         available = (200 <= stream_code < 300) and (200 <= send_code < 300)
 
-        def _extract_flags(data: Any) -> dict[str, bool]:
+        def _extract_flags(data: Any) -> tuple[dict[str, bool], str]:
             flags = {"app_id": False, "app_secret": False}
+            masked_app_id = ""
             if isinstance(data, dict):
                 for f in data.get("fields") or []:
                     if isinstance(f, dict) and f.get("key") in flags:
                         flags[f["key"]] = bool(f.get("has_value"))
-            return flags
+                        if f.get("key") == "app_id" and f.get("masked_value"):
+                            masked_app_id = str(f["masked_value"])
+            return flags, masked_app_id
 
-        sf = _extract_flags(stream_data)
-        nf = _extract_flags(send_data)
+        sf, s_masked = _extract_flags(stream_data)
+        nf, n_masked = _extract_flags(send_data)
         stream_ready = sf["app_id"] and sf["app_secret"]
         send_ready = nf["app_id"] and nf["app_secret"]
         return {
             "available": available,
             "app_id_configured": sf["app_id"] and nf["app_id"],
             "app_secret_configured": sf["app_secret"] and nf["app_secret"],
+            "masked_app_id": s_masked or n_masked,
             "stream_configured": stream_ready,
             "send_configured": send_ready,
             "ready": stream_ready and send_ready,
         }
 
-    def _save_credentials(self, raw_creds: dict[str, Any]) -> dict[str, Any]:
+    def _save_credentials(
+        self, raw_creds: dict[str, Any], profile: str | None = None
+    ) -> dict[str, Any]:
         """留空不覆盖地同步更新收发两个配方的本地密钥（recipes.local.json）。"""
+        from urllib.parse import urlencode
+
+        clean_profile = str(profile or "").strip()
+        qs = f"?{urlencode({'profile': clean_profile})}" if clean_profile else ""
         updates: dict[str, str] = {}
         if "app_id" in raw_creds:
             val = str(raw_creds.get("app_id") or "").strip()
@@ -270,7 +296,7 @@ class FeishuConsole(Recipe):
             return {
                 "updated": False,
                 "updated_keys": [],
-                "credentials": self._read_credentials_status(),
+                "credentials": self._read_credentials_status(profile=clean_profile or None),
                 "messages": [],
             }
 
@@ -278,7 +304,7 @@ class FeishuConsole(Recipe):
         for recipe_name in (FEISHU_STREAM_RECIPE, FEISHU_SEND_RECIPE):
             code, body = self._hub_request(
                 "PUT",
-                f"/api/settings/recipe-secrets/{recipe_name}",
+                f"/api/settings/recipe-secrets/{recipe_name}{qs}",
                 payload={"updates": updates},
             )
             if not (200 <= code < 300):
@@ -290,9 +316,52 @@ class FeishuConsole(Recipe):
         return {
             "updated": True,
             "updated_keys": sorted(updates.keys()),
-            "credentials": self._read_credentials_status(),
+            "credentials": self._read_credentials_status(profile=clean_profile or None),
             "messages": messages,
         }
+
+    def _list_feishu_bots(self) -> list[dict[str, Any]]:
+        """列出底座全部飞书鉴权通道实例（默认 feishu + 多实例 feishu:<slug>），绝不含明文密钥。"""
+        ingestion = self._fetch_hub_json("/api/settings/task-ingestion")
+        if not isinstance(ingestion, dict):
+            return []
+        id_to_name, _ = self._profile_maps()
+        local_policy = self._read_local_policy()
+        bot_meta_map = local_policy.get("bot_meta") or {}
+        bots: list[dict[str, Any]] = []
+        for ch in ingestion.get("channels") or []:
+            if not isinstance(ch, dict):
+                continue
+            cname = str(ch.get("name") or "").strip()
+            if not (
+                cname == "feishu"
+                or cname.startswith("feishu:")
+                or ch.get("poll_recipe") == FEISHU_STREAM_RECIPE
+            ):
+                continue
+            prof = str(ch.get("secret_profile") or "").strip()
+            if not prof and cname.startswith("feishu:"):
+                prof = cname.split(":", 1)[1].strip()
+            cred = self._read_credentials_status(profile=prof or None)
+            raw_pid = str(ch.get("default_profile_id") or "").strip()
+            bmeta = bot_meta_map.get(cname) if isinstance(bot_meta_map, dict) else None
+            dname = str((bmeta or {}).get("display_name") or "").strip()
+            bots.append({
+                "channel_name": cname,
+                "display_name": dname,
+                "secret_profile": prof,
+                "is_default": cname == "feishu",
+                "enabled": bool(ch.get("enabled", True)),
+                "default_employee_id": str(ch.get("default_employee_id") or "").strip(),
+                "default_agent_kernel": str(ch.get("default_agent_kernel") or "").strip() or "claude",
+                "default_profile_name": id_to_name.get(raw_pid, raw_pid),
+                "credentials_ready": bool(cred.get("ready")),
+                "app_id_configured": bool(cred.get("app_id_configured")),
+                "app_secret_configured": bool(cred.get("app_secret_configured")),
+                "masked_app_id": str(cred.get("masked_app_id") or ""),
+            })
+        bots.sort(key=lambda b: (not b["is_default"], b["channel_name"]))
+        return bots
 
     def _profile_maps(self) -> tuple[dict[str, str], dict[str, str]]:
         """返回 (profile_id -> profile_name, profile_name -> profile_id) 映射。"""
@@ -613,8 +682,17 @@ class FeishuConsole(Recipe):
         }
         return _sanitize_for_publish(snap)
 
-    def _safe_ask(self, recipe: str, mode: str, timeout: int = 8, silent_if_missing: bool = False) -> dict[str, Any] | None:
+    def _safe_ask(
+        self,
+        recipe: str,
+        mode: str,
+        timeout: int = 8,
+        silent_if_missing: bool = False,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         try:
+            if params:
+                return self.ask(recipe, mode, params=params, timeout=timeout)
             return self.ask(recipe, mode, timeout=timeout)
         except (RecipeFailed, BusUnavailable, Exception) as exc:
             if not silent_if_missing:
@@ -649,6 +727,7 @@ class FeishuConsole(Recipe):
         return {
             "config": cfg,
             "credentials": credentials,
+            "bots": self._list_feishu_bots(),
             "persisted": persisted,
             "base_state": base_state,
             "gaps": gaps,
@@ -732,11 +811,19 @@ class FeishuConsole(Recipe):
 
     @export
     def mode_directory(self) -> dict[str, Any]:
-        """只读契约：合并流式名录及可选辅助同步计数，区分 p2p 与 group。"""
+        """只读契约：按指定机器人槽位（默认主机器人）实时拉取飞书群列表并合并绑定信息。"""
         cfg, _, _, _ = self._read_merged_view()
-        stream_dir = self._safe_ask(FEISHU_STREAM_RECIPE, "directory", timeout=8)
-        # 未随包的可选辅助配方：不存在时静默降级，不输出误导性告警
-        check_dir = self._safe_ask("feishu_check_messages", "directory", timeout=5, silent_if_missing=True)
+        secret_profile = str(self.params.get("secret_profile") or "").strip()
+        ask_params = {"secret_profile": secret_profile} if secret_profile else None
+        stream_dir = self._safe_ask(FEISHU_STREAM_RECIPE, "directory", timeout=15, params=ask_params)
+        stream_is_live = isinstance(stream_dir, dict) and stream_dir.get("source") == "live"
+        # 当 stream 已从飞书开放平台实时拉取当前 app_id 的群列表时，不再合并旧版 poll 配方残留名录，
+        # 防止已切换组织后的历史群记录被重新混入列表。
+        check_dir = (
+            None
+            if stream_is_live
+            else self._safe_ask("feishu_check_messages", "directory", timeout=5, silent_if_missing=True)
+        )
         sync_status = self._safe_ask("feishu_sync_chat_history", "status", timeout=5, silent_if_missing=True)
 
         sync_map: dict[str, dict[str, Any]] = {}
@@ -833,6 +920,13 @@ class FeishuConsole(Recipe):
         return {
             "chats": chats,
             "senders": senders,
+            "source": (stream_dir.get("source") if isinstance(stream_dir, dict) else "cache_fallback"),
+            "app_id": (stream_dir.get("app_id") if isinstance(stream_dir, dict) else ""),
+            "pruned_legacy_count": (
+                int(stream_dir.get("pruned_legacy_count") or 0)
+                if isinstance(stream_dir, dict)
+                else 0
+            ),
             "counts": {
                 "total_chats": len(chats),
                 "p2p_chats": sum(1 for c in chats if c["chat_type"] == "p2p"),
@@ -842,6 +936,22 @@ class FeishuConsole(Recipe):
             },
             "warnings": list(self.warnings),
         }
+
+    @export
+    def mode_read_group_messages(self) -> dict[str, Any]:
+        """只读命令：委托 feishu_stream_messages 读取当前机器人已在群的全部历史消息。"""
+        fwd_params = {
+            k: v
+            for k, v in self.params.items()
+            if k in ("chat_id", "days", "max_pages_per_chat", "page_size", "save_snapshot", "secret_profile")
+        }
+        try:
+            res = self.ask(FEISHU_STREAM_RECIPE, "read_group_messages", params=fwd_params, timeout=60)
+        except Exception as err:  # noqa: BLE001
+            raise self.fail(f"读取飞书已在群消息失败：{err}") from err
+        if not isinstance(res, dict):
+            raise self.fail("读取飞书已在群消息返回格式异常")
+        return res
 
     @action
     def mode_save_credentials(self) -> dict[str, Any]:
@@ -855,8 +965,187 @@ class FeishuConsole(Recipe):
             "saved": res["updated"],
             "updated_keys": res["updated_keys"],
             "credentials": credentials,
+            "bots": self._list_feishu_bots(),
             "messages": res["messages"],
             "snapshot": snap,
+        }
+
+    @action
+    def mode_save_bot(self) -> dict[str, Any]:
+        """页面动作：新增或编辑一组飞书鉴权（免手填 slug，自动按 App ID 生成独立槽位），绑定数字员工并热重载。"""
+        code, current = self._hub_request("GET", "/api/settings/task-ingestion")
+        if not (200 <= code < 300) or not isinstance(current, dict):
+            raise self.fail(f"读取底座 task-ingestion 失败（HTTP {code}）")
+
+        channels = [dict(c) for c in (current.get("channels") or []) if isinstance(c, dict)]
+        existing_names = {str(c.get("name") or "") for c in channels}
+
+        explicit_channel = str(self.params.get("channel_name") or "").strip()
+        raw_bot_key = str(self.params.get("bot_key") or "").strip()
+        app_id_input = str(self.params.get("app_id") or "").strip()
+
+        if explicit_channel:
+            # 编辑已有行（含默认 feishu）
+            channel_name = explicit_channel
+            if channel_name == "feishu":
+                secret_profile = ""
+            elif channel_name.startswith("feishu:"):
+                secret_profile = channel_name.split(":", 1)[1].strip()
+            else:
+                raise self.fail(f"不支持的飞书通道名：{channel_name!r}")
+        elif raw_bot_key:
+            # 兼容显式传 bot_key
+            if raw_bot_key in ("feishu", "default"):
+                channel_name = "feishu"
+                secret_profile = ""
+            else:
+                slug = raw_bot_key.split(":", 1)[1].strip() if raw_bot_key.startswith("feishu:") else raw_bot_key
+                if not re.match(r"^[a-z0-9][a-z0-9_-]{0,31}$", slug):
+                    raise self.fail(f"鉴权实例标识格式无效：{slug!r}")
+                channel_name = f"feishu:{slug}"
+                secret_profile = slug
+        else:
+            # 新增模式：免手填 slug，自动按 App ID 生成唯一槽位；若尚未有默认 feishu 则先占 feishu
+            if not app_id_input or not str(self.params.get("app_secret") or "").strip():
+                raise self.fail("新增飞书鉴权时必须填写 App ID 与 App Secret")
+            if "feishu" not in existing_names:
+                channel_name = "feishu"
+                secret_profile = ""
+            else:
+                base_slug = re.sub(r"[^a-z0-9]+", "_", app_id_input.lower()).strip("_")[:24]
+                if not base_slug or not base_slug[0].isalnum():
+                    base_slug = f"bot_{int(time.time()) % 100000}"
+                slug = base_slug
+                idx = 2
+                while f"feishu:{slug}" in existing_names:
+                    slug = f"{base_slug[:20]}_{idx}"
+                    idx += 1
+                channel_name = f"feishu:{slug}"
+                secret_profile = slug
+
+        employee_id = str(self.params.get("employee_id") or "").strip()
+        agent_type = str(self.params.get("agent_type") or "").strip() or "claude"
+        if not VALID_AGENT_RE.match(agent_type):
+            raise self.fail(f"agent_type 格式无效：{agent_type!r}")
+        enabled = bool(self.params.get("enabled", True))
+        profile_name = str(self.params.get("profile_name") or "").strip()
+        _, name_to_id = self._profile_maps()
+        resolved_profile_id = name_to_id.get(profile_name, profile_name) or None
+
+        cred_res = self._save_credentials(self.params, profile=secret_profile or None)
+
+        target_ch = next((c for c in channels if c.get("name") == channel_name), None)
+        if target_ch is None:
+            target_ch = {
+                "name": channel_name,
+                "poll_recipe": FEISHU_STREAM_RECIPE,
+                "notify_recipe": FEISHU_SEND_RECIPE,
+                "poll_interval_seconds": 10,
+                "poll_timeout_seconds": 20,
+                "mode": "stream",
+                "bindings": [],
+            }
+            channels.append(target_ch)
+
+        target_ch["poll_recipe"] = FEISHU_STREAM_RECIPE
+        target_ch["notify_recipe"] = FEISHU_SEND_RECIPE
+        target_ch["mode"] = "stream"
+        target_ch["enabled"] = enabled
+        target_ch["secret_profile"] = secret_profile or None
+        target_ch["default_employee_id"] = employee_id or None
+        target_ch["default_agent_kernel"] = agent_type
+        target_ch["default_profile_id"] = resolved_profile_id
+
+        top_enabled = bool(current.get("enabled", False)) or enabled
+        put_code, put_body = self._hub_request(
+            "PUT",
+            "/api/settings/task-ingestion",
+            payload={"enabled": top_enabled, "channels": channels},
+        )
+        if not (200 <= put_code < 300):
+            detail = (put_body or {}).get("detail") if isinstance(put_body, dict) else f"HTTP {put_code}"
+            raise self.fail(f"保存飞书鉴权通道 {channel_name} 失败：{detail}")
+
+        if "display_name" in self.params:
+            dname = str(self.params.get("display_name") or "").strip()
+            local_policy = self._read_local_policy()
+            bot_meta = dict(local_policy.get("bot_meta") or {})
+            if dname:
+                bot_meta[channel_name] = {"display_name": dname}
+            else:
+                bot_meta.pop(channel_name, None)
+            local_policy["bot_meta"] = bot_meta
+            self._write_local_policy(local_policy)
+
+        bots = self._list_feishu_bots()
+        saved_bot = next((b for b in bots if b["channel_name"] == channel_name), None)
+        return {
+            "saved": True,
+            "channel_name": channel_name,
+            "secret_profile": secret_profile,
+            "updated_secret_keys": cred_res["updated_keys"],
+            "requires_restart": bool((put_body or {}).get("requires_restart", False))
+            if isinstance(put_body, dict)
+            else False,
+            "bot": saved_bot,
+            "bots": bots,
+        }
+
+    @action
+    def mode_delete_bot(self) -> dict[str, Any]:
+        """页面动作：移除任一飞书鉴权实例（含默认 feishu）并清理对应密钥槽位。"""
+        from urllib.parse import urlencode
+
+        channel_name = str(self.params.get("channel_name") or "").strip()
+        if not channel_name or not (channel_name == "feishu" or channel_name.startswith("feishu:")):
+            raise self.fail(f"仅支持删除飞书鉴权通道，收到 {channel_name!r}")
+
+        code, current = self._hub_request("GET", "/api/settings/task-ingestion")
+        if not (200 <= code < 300) or not isinstance(current, dict):
+            raise self.fail(f"读取底座 task-ingestion 失败（HTTP {code}）")
+
+        channels = [
+            dict(c)
+            for c in (current.get("channels") or [])
+            if isinstance(c, dict) and c.get("name") != channel_name
+        ]
+        put_code, put_body = self._hub_request(
+            "PUT",
+            "/api/settings/task-ingestion",
+            payload={"enabled": bool(current.get("enabled", False)), "channels": channels},
+        )
+        if not (200 <= put_code < 300):
+            detail = (put_body or {}).get("detail") if isinstance(put_body, dict) else f"HTTP {put_code}"
+            raise self.fail(f"删除飞书鉴权通道 {channel_name} 失败：{detail}")
+
+        if channel_name == "feishu":
+            for recipe_name in (FEISHU_STREAM_RECIPE, FEISHU_SEND_RECIPE):
+                self._hub_request(
+                    "PUT",
+                    f"/api/settings/recipe-secrets/{recipe_name}",
+                    payload={"updates": {"app_id": None, "app_secret": None}},
+                )
+        else:
+            slug = channel_name.split(":", 1)[1].strip()
+            if slug:
+                qs = urlencode({"profile": slug})
+                for recipe_name in (FEISHU_STREAM_RECIPE, FEISHU_SEND_RECIPE):
+                    self._hub_request("DELETE", f"/api/settings/recipe-secrets/{recipe_name}?{qs}")
+
+        local_policy = self._read_local_policy()
+        bot_meta = dict(local_policy.get("bot_meta") or {})
+        if channel_name in bot_meta:
+            bot_meta.pop(channel_name, None)
+            local_policy["bot_meta"] = bot_meta
+            self._write_local_policy(local_policy)
+
+        return {
+            "deleted": True,
+            "channel_name": channel_name,
+            "requires_restart": bool((put_body or {}).get("requires_restart", False))
+            if isinstance(put_body, dict)
+            else False,
+            "bots": self._list_feishu_bots(),
         }
 
     @action
@@ -945,7 +1234,10 @@ class FeishuConsole(Recipe):
                 }
             merged_chat_bindings_for_sync = merged_cb
 
-        # 3. 严格按顺序同步底座：先登记/更新 task-ingestion 通道与开关，再写 bindings（防新机 404）
+        # 3. 先将控制台自有门禁策略（p2p_policy / chat_meta 白名单）落盘，
+        #    再同步底座 task-ingestion 触发调度器热重载，确保重拉起的流式长连接立即读到最新门禁策略。
+        self._write_local_policy(updated_local)
+
         channel_enabled_param = (
             bool(self.params["channel_enabled"])
             if "channel_enabled" in self.params
@@ -960,9 +1252,6 @@ class FeishuConsole(Recipe):
                 default_binding=default_binding_param,
                 chat_bindings=merged_chat_bindings_for_sync,
             )
-
-        # 4. 仅将控制台自有策略写入 self.store
-        self._write_local_policy(updated_local)
 
         cfg, credentials, gaps, base_state = self._read_merged_view()
         snap = self._build_publish_snapshot(cfg, credentials, gaps)

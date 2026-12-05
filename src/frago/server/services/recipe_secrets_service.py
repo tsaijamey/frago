@@ -55,22 +55,35 @@ class RecipeSecretsService:
         return raw, False, None
 
     @staticmethod
-    def get_recipe_secrets(recipe_name: str) -> dict[str, Any]:
-        """Get secrets info for a recipe.
+    def _storage_key(recipe_name: str, profile: str | None = None) -> str:
+        clean_profile = (profile or "").strip()
+        return f"{recipe_name}:{clean_profile}" if clean_profile else recipe_name
+
+    @staticmethod
+    def _mask_identifier(key: str, raw_val: Any) -> str | None:
+        """仅为非敏感标识字段（如 app_id）返回脱敏展示串；密钥字段恒返回 None。"""
+        k = (key or "").lower()
+        if any(s in k for s in ("secret", "token", "password", "key", "cookie")):
+            return None
+        val = str(raw_val or "").strip()
+        if not val:
+            return None
+        if len(val) >= 14:
+            return f"{val[:8]}****{val[-4:]}"
+        if len(val) >= 6:
+            return f"{val[:4]}****"
+        return "****"
+
+    @staticmethod
+    def get_recipe_secrets(recipe_name: str, profile: str | None = None) -> dict[str, Any]:
+        """Get secrets info for a recipe (optionally scoped to a multi-bot secret profile).
 
         Merges recipe.md secrets schema with configured values from recipes.local.json.
-        Values are not returned (only has_value indicator).
-
-        Returns:
-            {
-                "recipe_name": str,
-                "fields": [{"key", "type", "required", "description", "has_value", "default"}],
-                "is_ref": bool,
-                "ref_target": str | None,
-            }
+        Values are not returned (only has_value indicator, plus masked_value for non-secret IDs).
         """
         metadata = RecipeSecretsService._get_recipe_metadata(recipe_name)
         secrets_schema = metadata.secrets if metadata else {}
+        storage_key = RecipeSecretsService._storage_key(recipe_name, profile)
 
         try:
             all_config = RecipeSecretsService._load_secrets_file()
@@ -78,43 +91,37 @@ class RecipeSecretsService:
             logger.error("Failed to load recipes.local.json: %s", e)
             all_config = {}
 
-        config_data, is_ref, ref_target = RecipeSecretsService._resolve_ref(all_config, recipe_name)
+        config_data, is_ref, ref_target = RecipeSecretsService._resolve_ref(all_config, storage_key)
 
         fields: list[dict[str, Any]] = []
         for key, schema_def in secrets_schema.items():
             if not isinstance(schema_def, dict):
                 continue
+            has_val = key in config_data and config_data[key] not in (None, "")
             field_info: dict[str, Any] = {
                 "key": key,
                 "type": schema_def.get("type", "string"),
                 "required": schema_def.get("required", False),
                 "description": schema_def.get("description", ""),
-                "has_value": key in config_data and config_data[key] not in (None, ""),
+                "has_value": has_val,
+                "masked_value": RecipeSecretsService._mask_identifier(key, config_data.get(key)) if has_val else None,
             }
             if "default" in schema_def:
                 field_info["default"] = schema_def["default"]
             fields.append(field_info)
 
         return {
-            "recipe_name": recipe_name,
+            "recipe_name": storage_key,
             "fields": fields,
             "is_ref": is_ref,
             "ref_target": ref_target,
         }
 
     @staticmethod
-    def update_recipe_secrets(recipe_name: str, updates: dict[str, Any]) -> dict[str, Any]:
-        """Update secrets for a recipe in recipes.local.json.
-
-        If the recipe is a $ref, updates are written to the ref target.
-
-        Args:
-            recipe_name: Recipe name
-            updates: Key-value pairs to set. None values remove the key.
-
-        Returns:
-            {"status": "ok"} or {"status": "error", "error": str}
-        """
+    def update_recipe_secrets(
+        recipe_name: str, updates: dict[str, Any], profile: str | None = None
+    ) -> dict[str, Any]:
+        """Update secrets for a recipe (or a profiled slot) in recipes.local.json."""
         try:
             all_config = RecipeSecretsService._load_secrets_file()
         except (json.JSONDecodeError, OSError) as e:
@@ -122,8 +129,8 @@ class RecipeSecretsService:
             return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
 
         # Resolve $ref — write to the target
-        write_key = recipe_name
-        raw = all_config.get(recipe_name, {})
+        write_key = RecipeSecretsService._storage_key(recipe_name, profile)
+        raw = all_config.get(write_key, {})
         if "$ref" in raw:
             write_key = raw["$ref"]
 
@@ -147,3 +154,27 @@ class RecipeSecretsService:
             return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
 
         return {"status": "ok"}
+
+    @staticmethod
+    def delete_recipe_secrets(recipe_name: str, profile: str) -> dict[str, Any]:
+        """Delete a profiled secret slot ``<recipe_name>:<profile>`` from recipes.local.json."""
+        clean_profile = (profile or "").strip()
+        if not clean_profile:
+            return {"status": "error", "error": "profile is required for deleting secret slots"}
+        try:
+            all_config = RecipeSecretsService._load_secrets_file()
+        except (json.JSONDecodeError, OSError) as e:
+            logger.error("Failed to load recipes.local.json: %s", e)
+            return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
+
+        target_key = RecipeSecretsService._storage_key(recipe_name, clean_profile)
+        removed = target_key in all_config
+        if removed:
+            all_config.pop(target_key, None)
+            try:
+                RecipeSecretsService._save_secrets_file(all_config)
+            except OSError as e:
+                logger.error("Failed to save recipes.local.json: %s", e)
+                return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
+
+        return {"status": "ok", "removed": removed}

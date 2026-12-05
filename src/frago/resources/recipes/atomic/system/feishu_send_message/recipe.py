@@ -734,10 +734,9 @@ class FeishuSendMessage(Recipe):
         app_secret = str(secrets.get("app_secret") or "").strip()
         if not app_id or not app_secret:
             raise self.fail(
-                "飞书凭证没拿到：FRAGO_SECRETS 里缺 app_id / app_secret。"
-                "去 ~/.frago/recipes.local.json 或 Web UI 里给 feishu_send_message 配上。"
-                "当前它是一条指向 feishu_stream_messages 的 $ref——收发共用同一个飞书应用，"
-                "NEVER 另配一份：两份凭证就是两个机器人。"
+                "飞书鉴权凭证未配置：FRAGO_SECRETS 里缺 app_id / app_secret。"
+                "必须通过「飞书控制台 (feishu_console)」页面配置鉴权信息（收发共用同一套飞书应用凭证），"
+                "平台会通过 FRAGO_SECRETS 注入；本配方不再读取 config.json。"
             )
 
         return (

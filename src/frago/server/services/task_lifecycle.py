@@ -87,14 +87,21 @@ class TaskLifecycle:
         return str(raw_ext).strip() if raw_ext else None
 
     @staticmethod
-    def _resolve_notify_recipe(channel: str) -> str | None:
-        """查 channel 的 notify_recipe（config.json）。无则 None。"""
+    def _resolve_channel_delivery(channel: str) -> tuple[str | None, str | None]:
+        """查 channel 的 (notify_recipe, secret_profile)（config.json）。无则 (None, None)。"""
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         channels = (raw.get("task_ingestion") or {}).get("channels") or []
         for ch in channels:
             if ch.get("name") == channel:
-                return ch.get("notify_recipe")
-        return None
+                prof = (ch.get("secret_profile") or "").strip() or None
+                return ch.get("notify_recipe"), prof
+        return None, None
+
+    @staticmethod
+    def _resolve_notify_recipe(channel: str) -> str | None:
+        """查 channel 的 notify_recipe（config.json）。无则 None。"""
+        notify_recipe, _ = TaskLifecycle._resolve_channel_delivery(channel)
+        return notify_recipe
 
     @staticmethod
     def _attachment_params(
@@ -156,7 +163,7 @@ class TaskLifecycle:
             reply_params = self._merge_reply_context(reply_params, reply_context)
 
         try:
-            notify_recipe = self._resolve_notify_recipe(channel)
+            notify_recipe, secret_profile = self._resolve_channel_delivery(channel)
             if not notify_recipe:
                 logger.warning("No notify_recipe configured for channel %s", channel)
                 return {"status": "error", "error": f"no notify_recipe for {channel}"}
@@ -186,7 +193,9 @@ class TaskLifecycle:
                     json.dumps(send_params, ensure_ascii=False, default=str),
                 )
                 try:
-                    run_res = runner.run(notify_recipe, params=send_params)
+                    run_res = runner.run(
+                        notify_recipe, params=send_params, secret_profile=secret_profile
+                    )
                 except RecipeValidationError as ve:
                     if "decision_card" in send_params and "decision_card" in str(ve):
                         logger.info(
@@ -194,7 +203,9 @@ class TaskLifecycle:
                             notify_recipe,
                         )
                         send_params = self._degrade_decision_card_to_text(send_params)
-                        run_res = runner.run(notify_recipe, params=send_params)
+                        run_res = runner.run(
+                            notify_recipe, params=send_params, secret_profile=secret_profile
+                        )
                     else:
                         raise
                 logger.info("Reply sent via %s for channel %s", notify_recipe, channel)
@@ -237,7 +248,7 @@ class TaskLifecycle:
                     notify_recipe,
                     json.dumps(params, ensure_ascii=False, default=str),
                 )
-                runner.run(notify_recipe, params=params)
+                runner.run(notify_recipe, params=params, secret_profile=secret_profile)
                 sent_attachments += 1
             if attachments:
                 logger.info(

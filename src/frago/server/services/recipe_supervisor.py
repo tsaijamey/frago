@@ -54,6 +54,9 @@ class SupervisedRecipe:
     startup_delay: float = 5.0
     # Human-facing label for logs; defaults to the recipe name.
     name: str | None = None
+    # Optional multi-instance secret profile slot in recipes.local.json
+    # (when set, resolves ``<recipe>:<secret_profile>`` instead of ``<recipe>``).
+    secret_profile: str | None = None
 
     @property
     def label(self) -> str:
@@ -191,7 +194,11 @@ class RecipeSupervisor:
         # the parent's logger when it writes to server.log.
         env["PYTHONIOENCODING"] = "utf-8"
         if recipe.metadata.secrets:
-            secrets = runner._resolve_secrets(self._spec.recipe, recipe.metadata.secrets)
+            secrets = runner._resolve_secrets(
+                self._spec.recipe,
+                recipe.metadata.secrets,
+                secret_profile=self._spec.secret_profile,
+            )
             env["FRAGO_SECRETS"] = json.dumps(secrets)
         # Whose run this is, where it writes, what it is built on, how it
         # reaches the hub — the same answers a hand-started run gets, from the

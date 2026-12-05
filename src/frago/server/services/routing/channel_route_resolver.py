@@ -392,7 +392,10 @@ class ChannelRouteResolver:
         rc = reply_context if isinstance(reply_context, dict) else {}
         ch_name = (channel or "").strip()
         if (not ch_name or ch_name == "cli") and ":" in (conv_key or ""):
-            candidate_ch = conv_key.split(":", 1)[0].strip()
+            from frago.server.services.routing.conv_key import channel_from_conv_key
+
+            known = [c.name for c in config.task_ingestion.channels if c.name]
+            candidate_ch = channel_from_conv_key(conv_key, known_channels=known)
             if candidate_ch and (
                 not ch_name or self._find_channel(config, candidate_ch) is not None
             ):

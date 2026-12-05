@@ -266,7 +266,17 @@ async def dispatch_group_tmux(
             meta_entry["core_sid"] = core_session_id_for_conv(session_key)
         session_meta_map[session_key] = meta_entry
 
-    parts = [system_prompt]
+    from frago.server.services.pa_prompts import (
+        PA_SYSTEM_PROMPT,
+        build_pa_system_prompt,
+    )
+
+    effective_system_prompt = (
+        build_pa_system_prompt(channel)
+        if system_prompt == PA_SYSTEM_PROMPT
+        else system_prompt
+    )
+    parts = [effective_system_prompt]
     if resolved.business_context_block:
         parts.append(resolved.business_context_block)
     parts.append(bootstrap)

@@ -24,6 +24,7 @@ from typing import Any
 
 from frago.server.services.pa_prompts import (
     PA_SYSTEM_PROMPT as PRIMARY_AGENT_SYSTEM_PROMPT,
+    build_pa_system_prompt,
 )
 from frago.server.services.pa_prompts import (
     SUB_AGENT_PROMPT_TEMPLATE,
@@ -334,8 +335,11 @@ class PrimaryAgentService:
         runner = self._pa_tmux_runner
         if runner is None:
             return
+        from frago.server.services.routing.conv_key import channel_from_conv_key
+
         for conv_key, prev_meta in list(self._conv_session_meta.items()):
-            channel = conv_key.split(":", 1)[0] if ":" in conv_key else ""
+            route_cache = self._conv_route_cache.get(conv_key) or {}
+            channel = str(route_cache.get("channel") or "").strip() or channel_from_conv_key(conv_key)
             reply_ctx = self._reply_context_cache.get(f"conv:{conv_key}") or {}
             resolved = resolver.resolve(channel, conv_key, reply_ctx)
             if prev_meta.get("fingerprint") and prev_meta.get("fingerprint") != resolved.fingerprint:
@@ -532,14 +536,17 @@ class PrimaryAgentService:
                     get_channel_route_resolver,
                 )
 
-                ch_name = conv_key.split(":", 1)[0] if ":" in conv_key else ""
+                from frago.server.services.routing.conv_key import channel_from_conv_key
+
+                route_cache = self._conv_route_cache.get(conv_key) or {}
+                ch_name = str(route_cache.get("channel") or "").strip() or channel_from_conv_key(conv_key)
                 reply_ctx = self._reply_context_cache.get(f"conv:{conv_key}") or {}
                 resolved = get_channel_route_resolver().resolve(ch_name, conv_key, reply_ctx)
 
                 bootstrap, _ = self._build_bootstrap_prompt(
                     thread_id=conv_key, create_reason="preheat"
                 )
-                parts = [PRIMARY_AGENT_SYSTEM_PROMPT]
+                parts = [build_pa_system_prompt(ch_name)]
                 if resolved.business_context_block:
                     parts.append(resolved.business_context_block)
                 parts.append(bootstrap)

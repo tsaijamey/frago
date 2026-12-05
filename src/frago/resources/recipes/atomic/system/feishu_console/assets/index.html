@@ -197,7 +197,7 @@
     color: var(--muted);
     margin-top: 4px;
   }
-  input[type="text"], select, textarea {
+  input[type="text"], input[type="password"], select, textarea {
     width: 100%;
     border: 1px solid var(--border-strong);
     border-radius: 7px;
@@ -335,16 +335,15 @@
   <header class="topbar">
     <div class="brand">
       <h1>
-        飞书通道交互控制台
+        飞书机器人控制台
         <span id="channelBadge" class="pill pill-gray">加载中</span>
-        <span id="phaseBadge" class="pill pill-blue">Phase 2A</span>
       </h1>
-      <div class="sub">统一管理 1v1 私聊与群聊的 Employee / CLI Agent / Profile 绑定、Card 2.0 开关及底座 G1–G4 契约联调占位</div>
+      <div class="sub">添加多个飞书机器人、指定各自接话的数字员工，并管理私聊和群聊的收信规则</div>
     </div>
     <div class="actions-bar">
-      <button type="button" class="btn" id="refreshBtn">刷新状态</button>
-      <button type="button" class="btn" id="quickToggleBtn">切换通道总开关</button>
-      <button type="button" class="btn btn-primary" id="saveBtn">保存配置</button>
+      <button type="button" class="btn" id="refreshBtn">刷新</button>
+      <button type="button" class="btn" id="quickToggleBtn">暂停 / 开启全部</button>
+      <button type="button" class="btn btn-primary" id="saveBtn">保存规则</button>
     </div>
   </header>
 
@@ -352,22 +351,22 @@
 
   <section class="summary-grid" id="summaryGrid">
     <div class="stat-card">
-      <div class="label">飞书通道配置</div>
+      <div class="label">总开关状态</div>
       <div class="val" id="statChannel">—</div>
-      <div class="hint" id="statUpdated">尚未加载</div>
+      <div class="hint" id="statUpdated">加载中</div>
     </div>
     <div class="stat-card">
-      <div class="label">默认路由绑定</div>
+      <div class="label">默认接话员工</div>
       <div class="val" id="statBinding">—</div>
       <div class="hint" id="statProfile">—</div>
     </div>
     <div class="stat-card">
-      <div class="label">1v1 私聊策略 (p2p)</div>
+      <div class="label">私聊规则</div>
       <div class="val" id="statP2p">—</div>
       <div class="hint" id="statWhitelist">—</div>
     </div>
     <div class="stat-card">
-      <div class="label">交互卡片与会话名录</div>
+      <div class="label">已接入群聊与私聊</div>
       <div class="val" id="statCards">—</div>
       <div class="hint" id="statDirectory">—</div>
     </div>
@@ -376,81 +375,103 @@
   <section class="panel" id="credentialsPanel">
     <div class="panel-header">
       <div>
-        <h2 class="panel-title">0. 飞书应用凭证（App ID / App Secret）</h2>
-        <p class="panel-desc">凭证直接写入本机 <code>recipes.local.json</code> 并同步供收信与发信配方读取，不会写入控制台配置或页面快照；留空保存不会覆盖已有密钥。</p>
+        <h2 class="panel-title">1. 飞书机器人列表</h2>
+        <p class="panel-desc">可以添加多个飞书机器人同时在线，每个机器人各自指定一位数字员工来接话。App Secret 只保存在本机私密文件中，不会对外泄露。</p>
       </div>
-      <span id="credStatusPill" class="pill pill-gray">检测凭证状态中</span>
+      <span id="credStatusPill" class="pill pill-gray">检查中</span>
+    </div>
+
+    <div class="table-wrap" style="margin-bottom: 14px;">
+      <table>
+        <thead>
+          <tr>
+            <th>机器人名称 / App ID</th>
+            <th>连接凭证</th>
+            <th>接话员工与执行工具</th>
+            <th>在线状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="botsTbody">
+          <tr><td colspan="5" style="text-align:center;color:var(--muted);">加载中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div id="botFormModeBanner" style="margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; background: var(--surface-2, #f3f6fb); display: flex; align-items: center; justify-content: space-between; font-size: 13px;">
+      <span id="botFormModeText"><strong>+ 添加新机器人</strong>：填好名称、App ID、App Secret 并选好接话员工即可上线</span>
+      <button type="button" class="btn btn-sm" id="cancelEditBotBtn" style="display: none;">取消编辑</button>
     </div>
 
     <div class="form-grid">
       <div class="field">
-        <label for="feishuAppIdInput">飞书 App ID</label>
-        <input type="text" id="feishuAppIdInput" autocomplete="off" placeholder="留空表示保持当前已配置值，例如 cli_xxxxxxxxxxxxxxxx">
-        <div class="help" id="credAppIdHint">同步写入 feishu_stream_messages 与 feishu_send_message。</div>
+        <label for="botDisplayNameInput">机器人名称</label>
+        <input type="text" id="botDisplayNameInput" autocomplete="off" placeholder="例如：个人大助理 / 公司研发群机器人">
+        <div class="help">给自己看的名字，方便区分多个机器人；不填则默认显示 App ID。</div>
       </div>
       <div class="field">
-        <label for="feishuAppSecretInput">飞书 App Secret</label>
-        <input type="password" id="feishuAppSecretInput" autocomplete="new-password" placeholder="留空表示保持当前已配置密钥（绝不回显明文）">
-        <div class="help" id="credAppSecretHint">更新正在运行的流式监听密钥后将自动热重启长连接。</div>
+        <label for="botAppIdInput">飞书 App ID</label>
+        <input type="text" id="botAppIdInput" autocomplete="off" placeholder="在飞书开放平台复制，如 cli_xxxxxxxxxxxxxxxx">
+        <div class="help" id="botAppIdHelp">新增必填；编辑时留空表示继续沿用原来的 App ID。</div>
       </div>
-    </div>
-
-    <div style="margin-top: 12px; display: flex; justify-content: flex-end; gap: 8px;">
-      <button type="button" class="btn btn-primary" id="saveCredentialsBtn">仅保存凭证</button>
+      <div class="field">
+        <label for="botAppSecretInput">飞书 App Secret</label>
+        <input type="password" id="botAppSecretInput" autocomplete="new-password" placeholder="在飞书开放平台复制">
+        <div class="help" id="botAppSecretHelp">新增必填；编辑留空则保持不变。</div>
+      </div>
+      <div class="field">
+        <label for="botEmployeeSelect">接话员工</label>
+        <select id="botEmployeeSelect">
+          <option value="">不指定员工</option>
+        </select>
+        <div class="help">发给这个机器人的消息默认由此员工回复。</div>
+      </div>
+      <div class="field">
+        <label for="botAgentSelect">执行工具</label>
+        <select id="botAgentSelect"></select>
+        <div class="help">这个机器人背后的 AI 工具。</div>
+      </div>
+      <div class="field">
+        <label for="botProfileSelect">模型配置</label>
+        <select id="botProfileSelect">
+          <option value="">跟随系统默认</option>
+        </select>
+        <div class="help">可选给这个机器人单独指定一套模型。</div>
+      </div>
+      <div class="field" style="justify-content: flex-end;">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+          <label style="display:flex;align-items:center;gap:6px;margin:0;white-space:nowrap;">
+            <input type="checkbox" id="botEnabledChk" checked> 启用这个机器人
+          </label>
+          <button type="button" class="btn btn-primary" id="saveBotBtn" style="white-space:nowrap;">+ 添加机器人</button>
+        </div>
+      </div>
     </div>
   </section>
 
   <section class="panel">
     <div class="panel-header">
       <div>
-        <h2 class="panel-title">1. 默认绑定与交互策略</h2>
-        <p class="panel-desc">默认按「一窗一常驻会话」路由：未单独绑定的群聊与 1v1 私聊由飞书默认员工接话；开关与路由绑定直接写通底座主配置。</p>
+        <h2 class="panel-title">2. 收信规则与总开关</h2>
+        <p class="panel-desc">群里默认要 @ 机器人或提到 frago 才会回；私聊默认直接回。修改保存后会立刻生效，不用手动重启。</p>
       </div>
-      <span id="persistedPill" class="pill pill-gray">检测落盘状态中</span>
+      <span id="persistedPill" class="pill pill-gray">检查中</span>
     </div>
 
     <div class="form-grid">
       <div class="field">
-        <label for="employeeSelect">默认数字员工 (Employee)</label>
-        <select id="employeeSelect">
-          <option value="">（不指定数字员工，直接路由到 CLI Agent）</option>
-        </select>
-        <div class="help" id="employeeHint">选择数字员工后自动带出推荐内核与工作目录。</div>
-      </div>
-
-      <div class="field">
-        <label for="agentSelect">CLI Agent (agent_type)</label>
-        <select id="agentSelect"></select>
-        <div class="help" id="agentCompatHint">建议生产任务优先使用 claude / coreagent / codex。</div>
-      </div>
-
-      <div class="field">
-        <label for="profileSelect">Endpoint Profile</label>
-        <select id="profileSelect">
-          <option value="">（跟随系统当前活跃 Profile）</option>
-        </select>
-        <div class="help">可选指定飞书会话使用的模型/端点配置。</div>
-      </div>
-
-      <div class="field">
-        <label for="cwdInput">关联工作区标识 (只读展示)</label>
-        <input type="text" id="cwdInput" readonly placeholder="未绑定工作区（跟随 Employee 默认配置）">
-        <div class="help">来自所选数字员工的工作区标识（安全脱敏展示，不含本机绝对路径）。</div>
-      </div>
-
-      <div class="field">
-        <label for="p2pWhitelistMode">1v1 私聊接入模式 (p2p_policy)</label>
+        <label for="p2pWhitelistMode">谁可以私聊机器人</label>
         <select id="p2pWhitelistMode">
-          <option value="open">open · 所有已触达私聊用户均可直通（免 @）</option>
-          <option value="whitelist_only">whitelist_only · 仅允许下方白名单 open_id</option>
+          <option value="open">所有人都能直接私聊</option>
+          <option value="whitelist_only">只允许下面名单里的人私聊</option>
         </select>
-        <div class="help">群聊仍保留 @机器人 / "frago" 门禁；私聊默认免 @ 直通。</div>
+        <div class="help">只影响一对一私聊，不影响群聊规则。</div>
       </div>
 
       <div class="field">
-        <label for="p2pWhitelistIds">1v1 白名单 open_id（逗号或换行分隔）</label>
-        <textarea id="p2pWhitelistIds" placeholder="例如：ou_xxxxxxxxxxxxxxxxxxxxxxxx"></textarea>
-        <div class="help">whitelist_only 模式下生效；也可在下方会话目录一键加入。</div>
+        <label for="p2pWhitelistIds">允许私聊的人员名单</label>
+        <textarea id="p2pWhitelistIds" placeholder="填入飞书 open_id，每行一个或逗号隔开"></textarea>
+        <div class="help">选择「只允许名单里的人私聊」时生效。</div>
       </div>
     </div>
 
@@ -458,48 +479,24 @@
       <label class="switch-row">
         <input type="checkbox" id="chkChannelEnabled">
         <div>
-          <strong>启用飞书通道配置 (channel_enabled)</strong>
-          <span>控制飞书配置激活标记；底座任务摄入状态见顶部提示。</span>
-        </div>
-      </label>
-
-      <label class="switch-row">
-        <input type="checkbox" id="chkCardsEnabled">
-        <div>
-          <strong>启用 Card 2.0 决策卡片 (cards_enabled)</strong>
-          <span>支持 single-choice / multi-choice / text-answer / choice-and-text 四类结构化卡片。</span>
-        </div>
-      </label>
-
-      <label class="switch-row">
-        <input type="checkbox" id="chkConfirmIrreversible">
-        <div>
-          <strong>不可逆操作二次确认弹窗 (confirm_irreversible)</strong>
-          <span>reversible=false 的按钮自动注入 Feishu Card 2.0 confirm 确认框。</span>
+          <strong>开启飞书收信总开关</strong>
+          <span>关掉后，本机所有飞书机器人都会暂停收消息；打开后，上面勾选启用的机器人都会同时上线。</span>
         </div>
       </label>
 
       <label class="switch-row">
         <input type="checkbox" id="chkP2pEnabled">
         <div>
-          <strong>开启 1v1 私聊接收与发送 (p2p_policy.enabled)</strong>
-          <span>允许飞书单聊（chat_type=p2p）接入并通过 open_id / chat_id 回复。</span>
+          <strong>允许私聊机器人</strong>
+          <span>勾选后，别人在飞书单聊里发消息，机器人会直接回复文字和文件；取消则只回群聊。</span>
         </div>
       </label>
 
       <label class="switch-row">
         <input type="checkbox" id="chkP2pRequireKeyword">
         <div>
-          <strong>1v1 私聊也强制要求 @机器人 / frago</strong>
-          <span>默认关闭（推荐）：1v1 私聊直接触发，群聊继续严格执行 @ 门禁。</span>
-        </div>
-      </label>
-
-      <label class="switch-row">
-        <input type="checkbox" id="chkFreezeCard">
-        <div>
-          <strong>回调后冻结已作答卡片 (freeze_after_submit)</strong>
-          <span>通过 patch_card 更新为只读态，防止重复点击。</span>
+          <strong>私聊也必须 @ 机器人或提 frago 才回复</strong>
+          <span>一般不用勾：不勾时私聊直接回复；群聊无论是否勾选，都必须 @ 机器人才会回。</span>
         </div>
       </label>
     </div>
@@ -508,61 +505,61 @@
   <section class="panel">
     <div class="panel-header">
       <div>
-        <h2 class="panel-title">2. 底座 G1–G4 缺口联调契约占位</h2>
-        <p class="panel-desc">底座改动由 frago-developer 评审排期；当前配方层已完成收发升级与本地控制台持久化，等待以下底座接口就绪后无缝接管。</p>
+        <h2 class="panel-title">3. 机器人所在的群与私聊</h2>
+        <p class="panel-desc">实时显示所选机器人目前加入的全部飞书群，可给某个群单独换接话员工、开关放行，或一键拉取群里的历史消息。</p>
       </div>
-      <span class="pill pill-warn" id="baseIngestionPill">检查底座任务摄入状态中</span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <select id="dirBotSelect" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border);font-size:13px;">
+          <option value="">默认机器人</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-primary" id="readGroupMsgsBtn">读取所有群的历史消息</button>
+      </div>
     </div>
-    <div class="gaps-grid" id="gapsGrid"></div>
-  </section>
 
-  <section class="panel">
-    <div class="panel-header">
-      <div>
-        <h2 class="panel-title">3. 会话名录与单聊 / 群聊覆盖配置</h2>
-        <p class="panel-desc">自动聚合 feishu_stream_messages、feishu_check_messages 与 feishu_sync_chat_history 同步数据，可按会话覆盖 Employee / Agent 或开关白名单。</p>
-      </div>
+    <div id="groupMsgsPreview" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;background:var(--surface-2,#f3f6fb);font-size:13px;"></div>
+
+    <div style="margin-bottom:12px;display:flex;justify-content:flex-end;">
       <div class="tabs" id="dirTabs">
-        <button type="button" class="tab active" data-filter="all">全部会话</button>
-        <button type="button" class="tab" data-filter="p2p">1v1 私聊</button>
+        <button type="button" class="tab active" data-filter="all">全部</button>
+        <button type="button" class="tab" data-filter="p2p">私聊</button>
         <button type="button" class="tab" data-filter="group">群聊</button>
-        <button type="button" class="tab" data-filter="bound">已自定义绑定</button>
+        <button type="button" class="tab" data-filter="bound">单独设过规则</button>
       </div>
     </div>
 
     <div class="add-p2p-row">
       <div class="field">
-        <label for="newOpenIdInput">新增 / 登记 1v1 open_id 或 chat_id</label>
+        <label for="newOpenIdInput">联系人或群编号</label>
         <input type="text" id="newOpenIdInput" placeholder="ou_... 或 oc_...">
       </div>
       <div class="field">
-        <label for="newNameInput">联系人 / 会话备注名</label>
-        <input type="text" id="newNameInput" placeholder="例如：研发群 / 张三（私聊）">
+        <label for="newNameInput">备注名称</label>
+        <input type="text" id="newNameInput" placeholder="例如：研发群 / 张三">
       </div>
       <div class="field">
-        <label for="newTypeSelect">会话类型</label>
+        <label for="newTypeSelect">类型</label>
         <select id="newTypeSelect">
-          <option value="p2p">1v1 私聊 (p2p)</option>
-          <option value="group">群聊 (group)</option>
+          <option value="p2p">私聊</option>
+          <option value="group">群聊</option>
         </select>
       </div>
-      <button type="button" class="btn" id="addTargetBtn">添加到配置</button>
+      <button type="button" class="btn" id="addTargetBtn">添加</button>
     </div>
 
     <div class="table-wrap">
       <table>
         <thead>
           <tr>
-            <th>名称 / 标识</th>
+            <th>名称 / 编号</th>
             <th>类型</th>
-            <th>来源 &amp; 同步数</th>
-            <th>专属绑定（未设置则继承默认）</th>
-            <th>白名单</th>
+            <th>来源</th>
+            <th>单独指定的接话员工</th>
+            <th>是否允许</th>
             <th>操作</th>
           </tr>
         </thead>
         <tbody id="dirBody">
-          <tr><td colspan="6" style="color: var(--muted);">正在读取飞书名录…</td></tr>
+          <tr><td colspan="6" style="color: var(--muted);">正在读取群列表…</td></tr>
         </tbody>
       </table>
     </div>
@@ -571,43 +568,43 @@
 
 <div class="modal-backdrop" id="chatModal">
   <div class="modal">
-    <h3 id="modalTitle">编辑会话绑定</h3>
+    <h3 id="modalTitle">单独设置这个群 / 联系人</h3>
     <div class="form-grid" style="grid-template-columns: 1fr;">
       <div class="field">
         <label for="modalDisplayName">备注名称</label>
         <input type="text" id="modalDisplayName">
       </div>
       <div class="field">
-        <label for="modalChatType">会话类型</label>
+        <label for="modalChatType">类型</label>
         <select id="modalChatType">
-          <option value="p2p">1v1 私聊 (p2p)</option>
-          <option value="group">群聊 (group)</option>
+          <option value="p2p">私聊</option>
+          <option value="group">群聊</option>
         </select>
       </div>
       <div class="field">
-        <label for="modalEmployee">专属数字员工 (Employee)</label>
+        <label for="modalEmployee">单独指定接话员工</label>
         <select id="modalEmployee"></select>
       </div>
       <div class="field">
-        <label for="modalAgent">专属 CLI Agent</label>
+        <label for="modalAgent">单独指定执行工具</label>
         <select id="modalAgent"></select>
       </div>
       <div class="field">
-        <label for="modalProfile">专属 Endpoint Profile</label>
+        <label for="modalProfile">单独指定模型配置</label>
         <select id="modalProfile"></select>
       </div>
       <label class="switch-row">
         <input type="checkbox" id="modalWhitelisted">
         <div>
-          <strong>加入白名单 (whitelisted)</strong>
-          <span>允许该会话触发接管与投递。</span>
+          <strong>允许回复这个群 / 联系人</strong>
+          <span>取消勾选后，机器人会忽略这个群或联系人发来的消息。</span>
         </div>
       </label>
     </div>
     <div class="modal-footer">
-      <button type="button" class="btn" id="modalClearBtn">清除覆盖</button>
+      <button type="button" class="btn" id="modalClearBtn">恢复跟随默认</button>
       <button type="button" class="btn" id="modalCancelBtn">取消</button>
-      <button type="button" class="btn btn-primary" id="modalSaveBtn">保存该会话绑定</button>
+      <button type="button" class="btn btn-primary" id="modalSaveBtn">保存</button>
     </div>
   </div>
 </div>
@@ -700,52 +697,137 @@
       sel.value = prev;
     };
 
-    fillEmp($("employeeSelect"), "（不指定数字员工，直接路由到 CLI Agent）");
-    fillEmp($("modalEmployee"), "（继承默认数字员工）");
-    fillAgent($("agentSelect"), false);
+    fillEmp($("modalEmployee"), "跟随机器人默认");
+    fillEmp($("botEmployeeSelect"), "不指定员工");
     fillAgent($("modalAgent"), true);
-    fillProfile($("profileSelect"), "（跟随系统当前活跃 Profile）");
-    fillProfile($("modalProfile"), "（继承默认 Profile）");
+    fillAgent($("botAgentSelect"), false);
+    fillProfile($("botProfileSelect"), "跟随系统默认");
+    fillProfile($("modalProfile"), "跟随默认");
   }
 
-  function updateAgentHint() {
-    const agent = $("agentSelect").value;
-    const empId = $("employeeSelect").value;
-    const emp = ((S.catalog && S.catalog.employees) || []).find((e) => e.member_post_id === empId);
-    if (agent === "agy") {
-      $("agentCompatHint").innerHTML = `<span style="color: var(--warn);">⚠ agy 为 tier2 适配内核：已保存至绑定配置；若底座调度仅接受 claude/coreagent/codex，可在 G3 接管时回退。</span>`;
-    } else {
-      $("agentCompatHint").textContent = "已对齐底座 tier1 调度能力。";
+  function populateDirBotSelector(bots) {
+    const sel = $("dirBotSelect");
+    if (!sel) return;
+    const prev = sel.value;
+    const list = Array.isArray(bots) ? bots : [];
+    sel.innerHTML = "";
+    if (!list.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "默认机器人 (feishu)";
+      sel.appendChild(opt);
+      return;
     }
-    if (emp) {
-      $("employeeHint").textContent = emp.description || `已选数字员工 @${emp.member_post_id}`;
-    } else {
-      $("employeeHint").textContent = "未绑定数字员工，飞书指令将直接由所选 CLI Agent 处理。";
+    list.forEach((b) => {
+      const opt = document.createElement("option");
+      opt.value = b.secret_profile || "";
+      const primary = b.display_name || b.masked_app_id || b.channel_name;
+      const emp = b.default_employee_id ? ` · @${b.default_employee_id}` : "";
+      opt.textContent = `${primary}${emp}`;
+      sel.appendChild(opt);
+    });
+    if (Array.from(sel.options).some((o) => o.value === prev)) {
+      sel.value = prev;
     }
+  }
+
+  function resetBotFormToCreate() {
+    S.editingBotChannel = null;
+    $("botFormModeText").innerHTML = '<strong>+ 添加新机器人</strong>：填好名称、App ID、App Secret 并选好接话员工即可上线';
+    $("cancelEditBotBtn").style.display = "none";
+    $("saveBotBtn").textContent = "+ 添加机器人";
+    if ($("botDisplayNameInput")) $("botDisplayNameInput").value = "";
+    $("botAppIdInput").value = "";
+    $("botAppSecretInput").value = "";
+    $("botEmployeeSelect").value = "";
+    $("botAgentSelect").value = "claude";
+    if ($("botProfileSelect")) $("botProfileSelect").value = "";
+    $("botEnabledChk").checked = true;
+  }
+
+  function renderBots(bots) {
+    const tbody = $("botsTbody");
+    if (!tbody) return;
+    const list = Array.isArray(bots) ? bots : [];
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);">暂无飞书鉴权，请在下方直接填写 App ID 与 App Secret 新增</td></tr>';
+      return;
+    }
+    tbody.innerHTML = list.map((b) => {
+      const credPill = b.credentials_ready
+        ? '<span class="pill pill-ok">已配置</span>'
+        : '<span class="pill pill-warn">缺凭证</span>';
+      const statePill = b.enabled
+        ? '<span class="pill pill-ok">在线中</span>'
+        : '<span class="pill pill-gray">已暂停</span>';
+      const fallbackId = b.masked_app_id || (b.app_id_configured ? "已配置 App ID" : "未填写 App ID");
+      const titleHtml = b.display_name
+        ? `<div><strong>${esc(b.display_name)}</strong>${b.is_default ? ' <span class="pill pill-gray">默认</span>' : ''}</div><div style="font-size:12px;color:var(--muted);margin-top:2px;"><code>${esc(fallbackId)}</code></div>`
+        : `<div><code>${esc(fallbackId)}</code>${b.is_default ? ' <span class="pill pill-gray">默认</span>' : ''}</div>`;
+      const empText = b.default_employee_id ? `@${esc(b.default_employee_id)}` : '未指定员工';
+      return `<tr>
+        <td>${titleHtml}</td>
+        <td>${credPill}</td>
+        <td>${empText} · <code>${esc(b.default_agent_kernel || 'claude')}</code></td>
+        <td>${statePill}</td>
+        <td><button type="button" class="btn btn-sm" data-edit-bot="${esc(b.channel_name)}">编辑</button> <button type="button" class="btn btn-sm btn-danger" data-del-bot="${esc(b.channel_name)}">删除</button></td>
+      </tr>`;
+    }).join("");
+
+    tbody.querySelectorAll("[data-edit-bot]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const cname = btn.getAttribute("data-edit-bot");
+        const target = list.find((x) => x.channel_name === cname);
+        if (!target) return;
+        S.editingBotChannel = target.channel_name;
+        const label = target.display_name || target.masked_app_id || target.channel_name;
+        const idHint = target.masked_app_id ? `（当前 App ID：<code>${esc(target.masked_app_id)}</code>）` : "";
+        $("botFormModeText").innerHTML = `<strong>正在编辑：${esc(label)}</strong>${idHint} —— 填新 App ID / Secret 可直接更换，留空则保持不变`;
+        $("cancelEditBotBtn").style.display = "inline-block";
+        $("saveBotBtn").textContent = "保存修改";
+        if ($("botDisplayNameInput")) $("botDisplayNameInput").value = target.display_name || "";
+        $("botEmployeeSelect").value = target.default_employee_id || "";
+        $("botAgentSelect").value = target.default_agent_kernel || "claude";
+        if ($("botProfileSelect")) $("botProfileSelect").value = target.default_profile_name || "";
+        $("botEnabledChk").checked = Boolean(target.enabled);
+        $("botAppIdInput").value = "";
+        $("botAppSecretInput").value = "";
+        $("botDisplayNameInput").focus();
+      });
+    });
+
+    tbody.querySelectorAll("[data-del-bot]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cname = btn.getAttribute("data-del-bot");
+        if (!cname || S.busy) return;
+        const target = list.find((x) => x.channel_name === cname);
+        const label = (target && (target.display_name || target.masked_app_id)) || cname;
+        if (!window.confirm(`确定删除机器人「${label}」并清除它的密钥吗？`)) return;
+        S.busy = true;
+        try {
+          const res = await apiMode("delete_bot", { channel_name: cname });
+          if (S.editingBotChannel === cname) resetBotFormToCreate();
+          if (S.status) S.status.bots = res.bots || [];
+          renderBots(res.bots || []);
+          populateDirBotSelector(res.bots || []);
+          showToast(`已删除机器人「${label}」`, "ok");
+        } catch (err) {
+          showToast(err.message || "删除失败", "err");
+        } finally {
+          S.busy = false;
+        }
+      });
+    });
   }
 
   function renderFormFromConfig(cfg) {
     if (!cfg) return;
-    const db = cfg.default_binding || {};
     const p2p = cfg.p2p_policy || {};
-    const co = cfg.card_options || {};
-
-    $("employeeSelect").value = db.member_post_id || "";
-    if (db.agent_type) $("agentSelect").value = db.agent_type;
-    $("profileSelect").value = db.profile_name || "";
-    $("cwdInput").value = db.workspace_label || "";
-
     $("p2pWhitelistMode").value = p2p.whitelist_mode || "open";
     $("p2pWhitelistIds").value = (p2p.whitelist_open_ids || []).join("\n");
-
     $("chkChannelEnabled").checked = Boolean(cfg.channel_enabled);
-    $("chkCardsEnabled").checked = Boolean(cfg.cards_enabled);
-    $("chkConfirmIrreversible").checked = co.confirm_irreversible !== false;
     $("chkP2pEnabled").checked = p2p.enabled !== false;
     $("chkP2pRequireKeyword").checked = Boolean(p2p.require_keyword);
-    $("chkFreezeCard").checked = co.freeze_after_submit !== false;
-
-    updateAgentHint();
   }
 
   function renderSummary(cfg) {
@@ -763,7 +845,7 @@
       $("statChannel").textContent = "已暂停";
     }
     $("statUpdated").textContent = cfg.updated_at ? `上次保存：${cfg.updated_at}` : "当前使用默认初始配置";
-    $("persistedPill").textContent = (S.status && S.status.persisted) ? "已持久化到 config.json" : "尚未写入（保存后落盘）";
+    $("persistedPill").textContent = (S.status && S.status.persisted) ? "已保存" : "未保存";
     $("persistedPill").className = (S.status && S.status.persisted) ? "pill pill-ok" : "pill pill-gray";
 
     $("statBinding").textContent = db.member_post_id ? `@${db.member_post_id} · ${db.agent_type}` : `${db.agent_type || "claude"}`;
@@ -781,58 +863,22 @@
     const c = creds || {};
     const pill = $("credStatusPill");
     if (!c.available) {
-      pill.textContent = "未连接底座密钥接口";
+      pill.textContent = "服务未连接";
       pill.className = "pill pill-gray";
     } else if (c.ready) {
-      pill.textContent = "凭证已就绪（收发均已配置）";
+      pill.textContent = "默认机器人凭证正常";
       pill.className = "pill pill-ok";
     } else if (c.app_id_configured || c.app_secret_configured) {
-      pill.textContent = "凭证配置不完整";
+      pill.textContent = "默认机器人缺凭证";
       pill.className = "pill pill-warn";
     } else {
-      pill.textContent = "尚未配置凭证";
+      pill.textContent = "尚未添加机器人";
       pill.className = "pill pill-warn";
     }
-    $("credAppIdHint").textContent = c.app_id_configured
-      ? "当前状态：已配置（留空保存将保留原 App ID）。"
-      : "当前状态：未配置（请输入飞书应用 App ID）。";
-    $("credAppSecretHint").textContent = c.app_secret_configured
-      ? "当前状态：已配置（留空保存将保留原密钥，绝不回显明文）。"
-      : "当前状态：未配置（请输入飞书应用 App Secret）。";
   }
 
   function renderGaps() {
-    const gaps = (S.status && S.status.gaps) || (S.catalog && S.catalog.gaps) || [];
-    const ti = (S.catalog && S.catalog.task_ingestion) || {};
-    const pill = $("baseIngestionPill");
-    if (ti.available) {
-      const fch = ti.feishu_channel || {};
-      pill.textContent = ti.enabled
-        ? `底座任务摄入运行中 (${fch.poll_recipe || "feishu"})`
-        : (fch.name ? "底座任务摄入当前关闭" : "尚未登记飞书通道（保存配置后自动登记）");
-      pill.className = ti.enabled ? "pill pill-ok" : "pill pill-warn";
-    } else {
-      pill.textContent = "未连接底座 settings 接口（本地独立运行）";
-      pill.className = "pill pill-gray";
-    }
-
-    const statusBadge = (st) => {
-      if (st === "ready") return `<span class="pill pill-ok">已就绪</span>`;
-      if (st === "pending_registration") return `<span class="pill pill-blue">待登记通道</span>`;
-      if (st === "offline") return `<span class="pill pill-gray">服务离线</span>`;
-      return `<span class="pill pill-warn">待底座就绪</span>`;
-    };
-
-    $("gapsGrid").innerHTML = gaps.map((g) => `
-      <div class="gap-item">
-        <div class="gap-item-head">
-          <span>${esc(g.id)} · ${esc(g.title)}</span>
-          ${statusBadge(g.status)}
-        </div>
-        <p>${esc(g.summary)}</p>
-        <p style="margin-top:4px;" class="mono">契约: ${esc(g.contract_ref)} · 责任: ${esc(g.owner)}</p>
-      </div>
-    `).join("");
+    // 底座 G1–G4 联调面板已从主视图移除，保留空实现兼容既有调用点。
   }
 
   function renderDirectory() {
@@ -914,35 +960,13 @@
     $("chatModal").classList.remove("open");
   }
 
-  function collectCredentialsPayload() {
-    const appId = ($("feishuAppIdInput").value || "").trim();
-    const appSecret = ($("feishuAppSecretInput").value || "").trim();
-    const creds = {};
-    // 留空保护：仅发送非空字段，严禁传空字符串覆盖已有密钥
-    if (appId) creds.app_id = appId;
-    if (appSecret) creds.app_secret = appSecret;
-    return creds;
-  }
-
   function collectMainFormPayload() {
     const rawIds = $("p2pWhitelistIds").value
       .split(/[\s,，\n]+/)
       .map((s) => s.trim())
       .filter(Boolean);
-    const payload = {
+    return {
       channel_enabled: $("chkChannelEnabled").checked,
-      cards_enabled: $("chkCardsEnabled").checked,
-      card_options: {
-        confirm_irreversible: $("chkConfirmIrreversible").checked,
-        freeze_after_submit: $("chkFreezeCard").checked,
-        fallback_text_on_error: true,
-      },
-      default_binding: {
-        member_post_id: $("employeeSelect").value.trim(),
-        agent_type: $("agentSelect").value.trim() || "claude",
-        profile_name: $("profileSelect").value.trim(),
-        workspace_label: $("cwdInput").value.trim(),
-      },
       p2p_policy: {
         enabled: $("chkP2pEnabled").checked,
         require_keyword: $("chkP2pRequireKeyword").checked,
@@ -950,35 +974,6 @@
         whitelist_open_ids: Array.from(new Set(rawIds)),
       },
     };
-    const creds = collectCredentialsPayload();
-    if (Object.keys(creds).length > 0) {
-      payload.credentials = creds;
-    }
-    return payload;
-  }
-
-  async function saveCredentialsOnly() {
-    if (S.busy) return;
-    const creds = collectCredentialsPayload();
-    if (!Object.keys(creds).length) {
-      showToast("请至少填写 App ID 或 App Secret（留空不会覆盖已有密钥）", "warn");
-      return;
-    }
-    S.busy = true;
-    $("saveCredentialsBtn").disabled = true;
-    try {
-      const res = await apiMode("save_credentials", creds);
-      $("feishuAppIdInput").value = "";
-      $("feishuAppSecretInput").value = "";
-      if (S.status) S.status.credentials = res.credentials;
-      renderCredentials(res.credentials);
-      showToast("飞书应用凭证已安全保存并同步至收发配方", "ok");
-    } catch (err) {
-      showToast(err.message || "保存凭证失败", "err");
-    } finally {
-      S.busy = false;
-      $("saveCredentialsBtn").disabled = false;
-    }
   }
 
   async function saveBindings(extraParams = {}, successMsg = "配置已保存并同步到底座") {
@@ -989,10 +984,6 @@
       const payload = { ...collectMainFormPayload(), ...extraParams };
       const res = await apiMode("save_bindings", payload);
       S.config = res.config;
-      if (res.credentials_updated) {
-        $("feishuAppIdInput").value = "";
-        $("feishuAppSecretInput").value = "";
-      }
       if (S.status) {
         S.status.config = res.config;
         S.status.credentials = res.credentials;
@@ -1046,6 +1037,8 @@
       populateSelectOptions();
       renderFormFromConfig(S.config);
       renderCredentials(statusRes.credentials || (catalogRes && catalogRes.credentials));
+      renderBots(statusRes.bots || []);
+      populateDirBotSelector(statusRes.bots || []);
       renderSummary(S.config);
       renderGaps();
       renderDirectory();
@@ -1064,7 +1057,42 @@
   // Event bindings
   $("refreshBtn").addEventListener("click", () => loadAll());
   $("saveBtn").addEventListener("click", () => saveBindings());
-  $("saveCredentialsBtn").addEventListener("click", () => saveCredentialsOnly());
+  $("cancelEditBotBtn").addEventListener("click", () => resetBotFormToCreate());
+  $("saveBotBtn").addEventListener("click", async () => {
+    if (S.busy) return;
+    const isEdit = Boolean(S.editingBotChannel);
+    const appId = $("botAppIdInput").value.trim();
+    const appSecret = $("botAppSecretInput").value.trim();
+    if (!isEdit && (!appId || !appSecret)) {
+      showToast("新增飞书鉴权时请填写 App ID 和 App Secret", "warn");
+      return;
+    }
+    S.busy = true;
+    $("saveBotBtn").disabled = true;
+    try {
+      const payload = {
+        channel_name: S.editingBotChannel || "",
+        display_name: $("botDisplayNameInput") ? $("botDisplayNameInput").value.trim() : "",
+        employee_id: $("botEmployeeSelect").value,
+        agent_type: $("botAgentSelect").value,
+        profile_name: $("botProfileSelect") ? $("botProfileSelect").value : "",
+        app_id: appId,
+        app_secret: appSecret,
+        enabled: $("botEnabledChk").checked,
+      };
+      const res = await apiMode("save_bot", payload);
+      resetBotFormToCreate();
+      if (S.status) S.status.bots = res.bots || [];
+      renderBots(res.bots || []);
+      populateDirBotSelector(res.bots || []);
+      showToast(`${isEdit ? "已保存修改" : "已添加机器人"}${res.requires_restart ? "（重启服务后生效）" : "（已立即生效）"}`, "ok");
+    } catch (err) {
+      showToast(err.message || "保存鉴权失败", "err");
+    } finally {
+      S.busy = false;
+      $("saveBotBtn").disabled = false;
+    }
+  });
 
   $("quickToggleBtn").addEventListener("click", async () => {
     if (S.busy || !S.config) return;
@@ -1102,22 +1130,42 @@
     }
   });
 
-  $("employeeSelect").addEventListener("change", () => {
-    const empId = $("employeeSelect").value;
-    const emp = ((S.catalog && S.catalog.employees) || []).find((e) => e.member_post_id === empId);
-    if (emp) {
-      if (emp.agent_kernel) {
-        const hasOpt = Array.from($("agentSelect").options).some((o) => o.value === emp.agent_kernel);
-        if (hasOpt) $("agentSelect").value = emp.agent_kernel;
-      }
-      $("cwdInput").value = emp.workspace_label || "";
-    } else {
-      $("cwdInput").value = "";
+  $("dirBotSelect").addEventListener("change", async () => {
+    const prof = $("dirBotSelect").value || "";
+    try {
+      S.directory = await apiMode("directory", prof ? { secret_profile: prof } : {});
+      renderDirectory();
+      showToast("已切换并刷新该机器人的实时群名录", "ok");
+    } catch (err) {
+      showToast(err.message || "拉取该机器人群名录失败", "err");
     }
-    updateAgentHint();
   });
 
-  $("agentSelect").addEventListener("change", updateAgentHint);
+  $("readGroupMsgsBtn").addEventListener("click", async () => {
+    if (S.busy) return;
+    const prof = $("dirBotSelect") ? ($("dirBotSelect").value || "") : "";
+    S.busy = true;
+    $("readGroupMsgsBtn").disabled = true;
+    $("readGroupMsgsBtn").textContent = "拉取中…";
+    try {
+      const res = await apiMode("read_group_messages", prof ? { secret_profile: prof } : {});
+      const box = $("groupMsgsPreview");
+      const groups = res.groups || [];
+      const lines = groups.map((g) => {
+        if (g.error) return `<li><strong>${esc(g.name)}</strong>：<span style="color:var(--warn);">${esc(g.error)}</span></li>`;
+        return `<li><strong>${esc(g.name)}</strong>：已读取 ${g.message_count} 条消息${g.has_more ? "（还有更早记录）" : ""}</li>`;
+      }).join("");
+      box.innerHTML = `<div><strong>已拉取 ${res.group_count || 0} 个群共 ${res.total_messages || 0} 条消息</strong>（时间窗：${esc(res.window || "feishu_max")}，已落盘快照 <code>${esc(res.snapshot_file || "")}</code>）</div><ul style="margin:6px 0 0 18px;padding:0;">${lines}</ul>`;
+      box.style.display = "block";
+      showToast(`已读取 ${res.group_count || 0} 个群共 ${res.total_messages || 0} 条历史消息`, "ok");
+    } catch (err) {
+      showToast(err.message || "读取群消息失败", "err");
+    } finally {
+      S.busy = false;
+      $("readGroupMsgsBtn").disabled = false;
+      $("readGroupMsgsBtn").textContent = "读取已在群全部消息";
+    }
+  });
 
   $("dirTabs").querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {

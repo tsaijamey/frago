@@ -3,6 +3,7 @@
 Provides endpoints for main config, environment variables, and GitHub integration.
 """
 
+import logging
 import os
 import subprocess
 from typing import TYPE_CHECKING, Any, Literal
@@ -24,6 +25,7 @@ from frago.server.state import StateManager
 if TYPE_CHECKING:
     from frago.init.profile_manager import APIProfile
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -157,6 +159,7 @@ class RecipeSecretsFieldResponse(BaseModel):
     required: bool = False
     description: str = ""
     has_value: bool = False
+    masked_value: str | None = None
     default: Any | None = None
 
 
@@ -481,13 +484,13 @@ async def update_auth(request: AuthUpdateRequest) -> ApiResponse:
 
 
 @router.get("/settings/recipe-secrets/{recipe_name}", response_model=RecipeSecretsResponse)
-async def get_recipe_secrets(recipe_name: str) -> RecipeSecretsResponse:
-    """Get secrets schema and configured status for a recipe.
+async def get_recipe_secrets(recipe_name: str, profile: str | None = None) -> RecipeSecretsResponse:
+    """Get secrets schema and configured status for a recipe (or a multi-bot profile slot).
 
     Merges recipe.md secrets schema with recipes.local.json values.
     Values are masked — only has_value is returned.
     """
-    result = RecipeSecretsService.get_recipe_secrets(recipe_name)
+    result = RecipeSecretsService.get_recipe_secrets(recipe_name, profile=profile)
 
     return RecipeSecretsResponse(
         recipe_name=result["recipe_name"],
@@ -498,9 +501,13 @@ async def get_recipe_secrets(recipe_name: str) -> RecipeSecretsResponse:
 
 
 @router.put("/settings/recipe-secrets/{recipe_name}", response_model=ApiResponse)
-async def update_recipe_secrets(recipe_name: str, request: RecipeSecretsUpdateRequest) -> ApiResponse:
-    """Update secrets for a recipe in recipes.local.json and hot-restart matching stream channels."""
-    result = RecipeSecretsService.update_recipe_secrets(recipe_name, request.updates)
+async def update_recipe_secrets(
+    recipe_name: str, request: RecipeSecretsUpdateRequest, profile: str | None = None
+) -> ApiResponse:
+    """Update secrets for a recipe (or profile slot) in recipes.local.json and hot-restart matching stream channels."""
+    result = RecipeSecretsService.update_recipe_secrets(
+        recipe_name, request.updates, profile=profile
+    )
 
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("error"))
@@ -511,7 +518,12 @@ async def update_recipe_secrets(recipe_name: str, request: RecipeSecretsUpdateRe
 
         scheduler = get_ingestion_scheduler()
         if scheduler is not None:
-            restarted = await scheduler.restart_recipe_streams(recipe_name)
+            if profile is not None:
+                restarted = await scheduler.restart_recipe_streams(
+                    recipe_name, secret_profile=profile
+                )
+            else:
+                restarted = await scheduler.restart_recipe_streams(recipe_name)
     except Exception:
         logger.warning("Hot-restart stream channels after secret update failed", exc_info=True)
 
@@ -519,6 +531,15 @@ async def update_recipe_secrets(recipe_name: str, request: RecipeSecretsUpdateRe
     if restarted:
         msg = f"Recipe secrets updated; restarted stream channel(s): {', '.join(restarted)}"
     return ApiResponse(status="ok", message=msg)
+
+
+@router.delete("/settings/recipe-secrets/{recipe_name}", response_model=ApiResponse)
+async def delete_recipe_secrets(recipe_name: str, profile: str) -> ApiResponse:
+    """Delete a profiled secret slot (e.g. when removing an extra Feishu bot)."""
+    result = RecipeSecretsService.delete_recipe_secrets(recipe_name, profile=profile)
+    if result.get("status") == "error":
+        raise HTTPException(status_code=400, detail=result.get("error"))
+    return ApiResponse(status="ok", message="Recipe secret profile deleted")
 
 
 # ============================================================
@@ -1696,6 +1717,7 @@ class TaskIngestionChannelDTO(BaseModel):
     default_employee_id: str | None = None
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None
+    secret_profile: str | None = None
     bindings: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -1767,15 +1789,6 @@ async def put_task_ingestion(
         get_ingestion_scheduler,
     )
 
-    # Validate every referenced recipe exists up-front so partial writes don't
-    # happen on first bad name.
-    for ch in payload.channels:
-        try:
-            validate_recipe_exists(ch.poll_recipe)
-            validate_recipe_exists(ch.notify_recipe)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
-
     config = load_config()
     existing_by_name = {c.name: c for c in config.task_ingestion.channels}
     _PRESERVE_IF_OMITTED = (
@@ -1784,10 +1797,12 @@ async def put_task_ingestion(
         "default_employee_id",
         "default_agent_kernel",
         "default_profile_id",
+        "secret_profile",
         "bindings",
     )
 
     merged_channels: list[TaskIngestionChannel] = []
+    skipped_invalid_channels: list[str] = []
     try:
         for ch in payload.channels:
             data = ch.model_dump()
@@ -1797,12 +1812,43 @@ async def put_task_ingestion(
                 for field_name in _PRESERVE_IF_OMITTED:
                     if field_name not in ch.model_fields_set:
                         data[field_name] = prev_data.get(field_name)
-            merged_channels.append(TaskIngestionChannel(**data))
+            merged_ch = TaskIngestionChannel(**data)
+
+            # 仅对本次新增、修改了配方名，或显式从停用切为启用的通道执行强校验；
+            # 历史存量失效通道或停用通道不阻断其他正常通道及总开关的保存。
+            is_new = prev is None
+            recipes_changed = prev is not None and (
+                merged_ch.poll_recipe != prev.poll_recipe
+                or merged_ch.notify_recipe != prev.notify_recipe
+            )
+            explicitly_enabled_now = (
+                "enabled" in ch.model_fields_set
+                and bool(ch.enabled)
+                and (prev is None or not prev.enabled)
+            )
+            strict_validate = is_new or recipes_changed or explicitly_enabled_now
+
+            try:
+                validate_recipe_exists(merged_ch.poll_recipe)
+                validate_recipe_exists(merged_ch.notify_recipe)
+            except ValueError as e:
+                if strict_validate:
+                    raise HTTPException(status_code=400, detail=str(e)) from e
+                skipped_invalid_channels.append(merged_ch.name)
+                logger.warning(
+                    "Skipping missing recipe validation for unchanged/disabled historical channel '%s': %s",
+                    merged_ch.name,
+                    e,
+                )
+
+            merged_channels.append(merged_ch)
 
         new_ti = TaskIngestionConfig(
             enabled=payload.enabled,
             channels=merged_channels,
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -1822,18 +1868,28 @@ async def put_task_ingestion(
     requires_restart = True
     if scheduler is not None:
         try:
+            invalid_set = set(skipped_invalid_channels)
+            runnable_channels = [
+                ChannelConfig(**c.model_dump())
+                for c in new_ti.channels
+                if c.name not in invalid_set
+            ]
             await scheduler.reload(
                 enabled=new_ti.enabled,
-                channels=[ChannelConfig(**c.model_dump()) for c in new_ti.channels],
+                channels=runnable_channels,
             )
             requires_restart = False
         except Exception:
             logger.warning("Hot-reload of IngestionScheduler failed", exc_info=True)
 
+    msg = f"Saved {len(new_ti.channels)} channel(s)"
+    if skipped_invalid_channels:
+        msg += f" (skipped missing-recipe channel(s): {', '.join(skipped_invalid_channels)})"
+
     return TaskIngestionPutResponse(
         status="ok",
         requires_restart=requires_restart,
-        message=f"Saved {len(new_ti.channels)} channel(s)",
+        message=msg,
     )
 
 

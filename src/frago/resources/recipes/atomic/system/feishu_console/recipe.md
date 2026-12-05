@@ -19,11 +19,12 @@ output_targets:
 imports:
   feishu_stream_messages:
     - directory
+    - read_group_messages
 inputs:
   mode:
     type: string
     required: false
-    description: "open（默认，发布状态并打开控制台页面）| status（@export 只读配置、脱敏凭证与底座状态）| directory（@export 会话名录与绑定汇总）| catalog（@export 员工/Agent/Profile 候选）| save_credentials（@action 写入飞书 app_id/app_secret，留空不覆盖）| save_bindings（@action 同步保存凭证、登记通道并写入底座绑定与本地策略）| toggle_channel（@action 快捷切换开关）"
+    description: "open（默认，发布状态并打开控制台页面）| status（@export 只读配置、多鉴权实例、脱敏凭证与底座状态）| directory（@export 会话名录与绑定汇总）| read_group_messages（@export 直接读取机器人已在群全部历史消息）| catalog（@export 员工/Agent/Profile 候选）| save_credentials（@action 写入默认飞书 app_id/app_secret，留空不覆盖）| save_bot（@action 新增或更新飞书多鉴权实例并绑定数字员工）| delete_bot（@action 删除非默认飞书多鉴权实例及其密钥槽位）| save_bindings（@action 同步保存凭证、登记通道并写入底座绑定与本地策略）| toggle_channel（@action 快捷切换开关）"
   app_id:
     type: string
     required: false

@@ -70,7 +70,9 @@ def load_warm_convs(config_file: Path) -> list[str]:
                     continue
                 s = str(c)
                 if enabled_channels is not None and ":" in s:
-                    ch_name = s.split(":", 1)[0]
+                    from frago.server.services.routing.conv_key import channel_from_conv_key
+
+                    ch_name = channel_from_conv_key(s, known_channels=enabled_channels)
                     if ch_name not in enabled_channels:
                         continue
                 result.append(s)

@@ -129,12 +129,14 @@ class TaskIngestionChannel(BaseModel):
     default_employee_id: str | None = None
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None
+    secret_profile: str | None = None
     bindings: list[ChannelSessionBinding] = Field(default_factory=list)
 
     @field_validator(
         "default_employee_id",
         "default_agent_kernel",
         "default_profile_id",
+        "secret_profile",
         mode="before",
     )
     @classmethod

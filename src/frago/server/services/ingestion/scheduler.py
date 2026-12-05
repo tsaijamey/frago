@@ -45,6 +45,7 @@ class ChannelConfig:
     default_employee_id: str | None = None
     default_agent_kernel: str | None = None
     default_profile_id: str | None = None
+    secret_profile: str | None = None
     bindings: list[Any] = field(default_factory=list)
 
 
@@ -140,9 +141,12 @@ class IngestionScheduler:
                 "active_channels": [],
             }
 
-    async def restart_recipe_streams(self, recipe_name: str) -> list[str]:
-        """更新运行中流配方密钥后，仅重启引用该配方的流式长连接通道。"""
+    async def restart_recipe_streams(
+        self, recipe_name: str, secret_profile: str | None = None
+    ) -> list[str]:
+        """更新运行中流配方密钥后，仅重启引用该配方（且匹配密钥槽位）的流式长连接通道。"""
         target = (recipe_name or "").strip()
+        target_profile = (secret_profile or "").strip() if secret_profile is not None else None
         if not target:
             return []
         async with self._lock:
@@ -153,6 +157,9 @@ class IngestionScheduler:
                 if ch.mode != "stream":
                     continue
                 if ch.poll_recipe != target and ch.notify_recipe != target:
+                    continue
+                ch_profile = (ch.secret_profile or "").strip()
+                if target_profile is not None and ch_profile != target_profile:
                     continue
                 old_task = self._channel_tasks.pop(ch.name, None)
                 if old_task is None:
@@ -204,6 +211,7 @@ class IngestionScheduler:
         result = await asyncio.to_thread(
             self._runner.run, ch.poll_recipe,
             params={"notify_recipe": ch.notify_recipe},
+            secret_profile=ch.secret_profile,
         )
         if not result.get("success"):
             logger.warning(
@@ -265,7 +273,9 @@ class IngestionScheduler:
             classify as thread_classify,
         )
 
-        reply_ctx = msg.get("reply_context") or {}
+        reply_ctx = dict(msg.get("reply_context") or {})
+        if getattr(ch, "secret_profile", None) and not reply_ctx.get("secret_profile"):
+            reply_ctx["secret_profile"] = str(ch.secret_profile).strip()
         sender = reply_ctx.get("sender_id") or reply_ctx.get("sender") or ""
         classify_result = thread_classify(
             channel=ch.name,
@@ -351,6 +361,7 @@ class IngestionScheduler:
             initial_backoff=2,
             startup_delay=5.0,
             name=ch.name,
+            secret_profile=ch.secret_profile,
         )
         supervisor = RecipeSupervisor(
             spec,

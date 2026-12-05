@@ -200,7 +200,10 @@ IN_PROGRESS_KINDS = _IN_PROGRESS_KINDS
 #
 # NEVER 改成按回复正文判（比如认「No response requested.」这句话）：那是在猜模型说了
 # 什么，换个模型、换种措辞就失效，而且会误伤真的只回了一句短话的人类对话。
-FRAGO_WAKE_MARKERS = ("你是 frago agent OS 的常驻主控会话（Primary Agent）。",)
+FRAGO_WAKE_MARKERS = (
+    "你是 frago agent OS 的常驻主控会话（Primary Agent）。",
+    "[渠道投递约束]",
+)
 """frago 自己发出的唤醒词开头。**出处是 ``server/services/pa_prompts.py`` 的
 ``PA_SYSTEM_PROMPT``**，两处由单测钉在一起（改了那边这边的测试就红），本模块属核心
 数据层不能反向 import ``server/``。"""

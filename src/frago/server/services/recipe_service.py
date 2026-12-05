@@ -209,9 +209,16 @@ class RecipeService:
         try:
             from frago.recipes.runner import RecipeRunner
 
+            call_params = dict(params or {})
+            secret_profile = str(call_params.get("secret_profile") or "").strip() or None
             runner = RecipeRunner()
             result = runner.run(
-                name, params or {}, timeout=timeout, ctx=ctx, show_page=show_page
+                name,
+                call_params,
+                timeout=timeout,
+                ctx=ctx,
+                show_page=show_page,
+                secret_profile=secret_profile,
             )
 
             duration_ms = int((time.time() - start_time) * 1000)

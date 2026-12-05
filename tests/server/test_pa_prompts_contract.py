@@ -1,13 +1,9 @@
-"""Contract tests: PA_SYSTEM_PROMPT 必须与代码现实一致。
-
-Phase 2 (spec 20260627-pa-deboard-resident-agent) 去掉了 JSON 决策协议——常驻 agent
-自然说话，最终文本即回复内容。本契约锁住"提示词不再教 JSON 决策协议"这一成果，防止
-旧的 run/reply/resume/dismiss 四 action 教学漂移回来。
-"""
+"""Contract tests: PA_SYSTEM_PROMPT 必须保持极简渠道投递约束，不再塞入冗余预设台词。"""
 
 import frago.server.services.pa_prompts as M
 from frago.server.services.pa_prompts import (
     PA_SYSTEM_PROMPT,
+    build_pa_system_prompt,
 )
 
 
@@ -28,32 +24,22 @@ def test_schedule_failed_template_removed() -> None:
     assert not hasattr(M, "PA_SCHEDULE_FAILED_TEMPLATE")
 
 
-def test_teaches_natural_language_output() -> None:
-    """提示词教 agent 用自然语言、最终文本即回复内容。"""
-    assert "自然语言" in PA_SYSTEM_PROMPT
-    assert "最终文本" in PA_SYSTEM_PROMPT
+def test_no_redundant_preset_roleplay_bloat() -> None:
+    """已去掉冗余角色台词与旧版指令教学，避免与完善的系统背景信息重复。"""
+    assert "LORD" not in PA_SYSTEM_PROMPT
+    assert "frago agent start" not in PA_SYSTEM_PROMPT
+    assert "常驻主控会话" not in PA_SYSTEM_PROMPT
 
 
-def test_teaches_frago_agent_start_worker() -> None:
-    """派重活用 frago agent start，worker 完成以新消息回来。"""
-    assert "frago agent start" in PA_SYSTEM_PROMPT
-    assert "worker" in PA_SYSTEM_PROMPT
-    assert "新消息" in PA_SYSTEM_PROMPT
+def test_channel_delivery_and_no_interactive_card_constraint() -> None:
+    """极简提示词必须声明消息来源/返回渠道、禁止交互卡、仅纯文本与文档/文件。"""
+    assert "交互卡" in PA_SYSTEM_PROMPT
+    assert "plain text" in PA_SYSTEM_PROMPT
+    assert "文档、文件" in PA_SYSTEM_PROMPT
 
-
-def test_message_structure_uses_msg_tag() -> None:
-    """消息结构描述仍对齐运行期 <msg> 模板。"""
-    assert "<instruction>" not in PA_SYSTEM_PROMPT
-    assert "<context>" not in PA_SYSTEM_PROMPT
-    assert "<msg msg_id" in PA_SYSTEM_PROMPT
-
-
-def test_received_queue_types_have_handling() -> None:
-    """PA 会收到的系统投递消息类型仍有处理契约。"""
-    for kw in (
-        "agent_completed",
-        "scheduled_task",
-        "reply_failed",
-        "recovered_failed_task",
-    ):
-        assert kw in PA_SYSTEM_PROMPT, kw
+    feishu_prompt = build_pa_system_prompt("feishu")
+    assert "消息来源是飞书" in feishu_prompt
+    assert "发回飞书" in feishu_prompt
+    assert "交互卡" in feishu_prompt
+    assert "plain text" in feishu_prompt
+    assert "文档、文件" in feishu_prompt

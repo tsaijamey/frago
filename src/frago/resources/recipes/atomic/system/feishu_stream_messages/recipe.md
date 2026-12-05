@@ -32,7 +32,31 @@ inputs:
   mode:
     type: string
     required: false
-    description: "stream（默认，起长连接，不退出）| directory（只读名录）。别的值一律致命"
+    description: "stream（默认，起长连接，不退出）| directory（实时拉取当前应用群列表并更新名录）| read_group_messages（读取机器人已在群全部历史消息，默认取飞书最大允许时间窗）。别的值一律致命"
+  chat_id:
+    type: string
+    required: false
+    description: "read_group_messages 可选：指定单个群 chat_id；留空则遍历当前机器人所在全部群"
+  days:
+    type: string
+    required: false
+    description: "read_group_messages 可选：拉取最近 N 天消息；留空或传 max 表示按飞书允许的最大时间范围拉取"
+  max_pages_per_chat:
+    type: integer
+    required: false
+    description: "read_group_messages 可选：单群最大分页数（默认 10 页，上限 40 页；仅查最近上下文时建议传 1）"
+  page_size:
+    type: integer
+    required: false
+    description: "read_group_messages 可选：每页拉取消息条数（1-50，默认 50；仅查最近上下文时建议传 20）"
+  save_snapshot:
+    type: boolean
+    required: false
+    description: "read_group_messages 可选：是否同时落盘群消息快照（默认 true）"
+  secret_profile:
+    type: string
+    required: false
+    description: "可选：多飞书机器人并发时指定密钥槽位名（对应 recipes.local.json 的 <recipe>:<profile>）"
   notify_recipe:
     type: string
     required: false
@@ -69,12 +93,11 @@ outputs:
 ### 群聊与 1v1 私聊（`p2p`）门禁规则
 
 - **J1**：发送者为机器人自己（`sender_type == "app"`) → 丢弃且不记名录。
-- **J2**：
-  - `chat_type != "p2p"`（群聊）：走 `~/.frago/config.json` 的 `allowed_chats` 群白名单（空 = 全放行）。
+- **J2**（全部读取 `feishu_console` 策略，不再读取 `~/.frago/config.json`）：
+  - `chat_type != "p2p"`（群聊）：读取 `feishu_console` 的 `chat_bindings`（若显式设为 `whitelisted: false` 则拦截，否则放行）。
   - `chat_type == "p2p"`（1v1 私聊）：读取 `feishu_console` 的 `p2p_policy`（不可达时按 `enabled=true, require_keyword=false, whitelist_mode="open"` 安全降级）；当 `whitelist_mode == "whitelist_only"` 时校验 `sender_id in whitelist_open_ids`。
 - **记名录**：在 J2 之后记录 `chat_id`、`chat_name`、`chat_type` 与 `open_id`（私聊），供 `feishu_console`、`feishu_send_message` 等消费。
-- **J3**：`allowed_senders` 发送人白名单校验（空 = 全放行）。
-- **J4**：
+- **J3**：
   - **群聊**：必须 `@机器人` 或正文包含 `frago`（忽略大小写），语义与老版本完全一致。
   - **1v1 私聊（`p2p`）**：默认**豁免** `@机器人` / `frago` 硬门禁，直接放行；仅当显式开启 `p2p_require_keyword=true` 时才要求触发词。
 

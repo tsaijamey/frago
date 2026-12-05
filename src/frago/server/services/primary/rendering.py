@@ -16,6 +16,9 @@ from frago.server.services.pa_prompts import (
     PA_AGENT_FAILED_TEMPLATE,
     PA_MERGED_MESSAGES_TEMPLATE,
     PA_MESSAGE_TEMPLATE,
+    PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE,
+    PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE,
+    PA_QUEUE_FEISHU_REPLY_GUIDE,
     PA_QUEUE_GROUP_LINE_TEMPLATE,
     PA_QUEUE_LAST_STATUS_LINE_TEMPLATE,
     PA_QUEUE_LOGS_SECTION_TEMPLATE,
@@ -50,19 +53,61 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
         current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
     ))
 
+    has_feishu_user_msg = any(
+        isinstance(m, dict)
+        and m.get("type") == "user_message"
+        and (
+            str(m.get("channel") or "").strip().lower() == "feishu"
+            or str(m.get("channel") or "").strip().lower().startswith("feishu")
+        )
+        for m in messages
+    )
+    if has_feishu_user_msg:
+        msg_parts.append("")
+        msg_parts.append(PA_QUEUE_FEISHU_REPLY_GUIDE)
+
     for msg in messages:
         msg_type = msg.get("type", "unknown")
         msg_parts.append("")
 
         if msg_type == "user_message":
             recovered_note = PA_QUEUE_RECOVERED_NOTE if msg.get("_recovered") else ""
-            channel_name = msg.get("channel", "?")
+            channel_name = str(msg.get("channel", "?"))
             reply_ctx = msg.get("reply_context") or {}
-            chat_name = reply_ctx.get("chat_name")
-            group_line = (
-                PA_QUEUE_GROUP_LINE_TEMPLATE.format(chat_name=chat_name)
-                if chat_name else ""
-            )
+            chat_id = str(reply_ctx.get("chat_id") or "").strip()
+            chat_name = str(reply_ctx.get("chat_name") or "").strip()
+            chat_type = str(reply_ctx.get("chat_type") or "").strip().lower()
+            secret_profile = str(reply_ctx.get("secret_profile") or "").strip()
+
+            is_feishu = channel_name.lower() == "feishu" or channel_name.lower().startswith("feishu")
+            if is_feishu and chat_id:
+                display_name = chat_name or chat_id
+                fetch_params: dict[str, Any] = {
+                    "mode": "read_group_messages",
+                    "chat_id": chat_id,
+                    "page_size": 20,
+                    "max_pages_per_chat": 1,
+                    "save_snapshot": False,
+                }
+                if secret_profile:
+                    fetch_params["secret_profile"] = secret_profile
+                profile_part = f" | secret_profile: {secret_profile}" if secret_profile else ""
+                tpl = (
+                    PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE
+                    if chat_type == "p2p"
+                    else PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE
+                )
+                group_line = tpl.format(
+                    chat_name=display_name,
+                    chat_id=chat_id,
+                    profile_part=profile_part,
+                    fetch_params_json=json.dumps(fetch_params, ensure_ascii=False, separators=(",", ":")),
+                )
+            else:
+                group_line = (
+                    PA_QUEUE_GROUP_LINE_TEMPLATE.format(chat_name=chat_name)
+                    if chat_name else ""
+                )
 
             msg_parts.append(PA_MESSAGE_TEMPLATE.format(
                 channel=channel_name,

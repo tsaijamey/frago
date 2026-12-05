@@ -10,12 +10,15 @@ G3（20261129-feishu-channel-base-plan）：解除对 ``claude`` 与 ``$HOME`` �
 from __future__ import annotations
 
 import inspect
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from frago.agent_driver.pool import WarmSessionPool
 from frago.agent_driver.tmux_session import TurnResult
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from frago.agent_driver.tmux_session import TmuxAgentSession
@@ -235,7 +238,7 @@ class PaTmuxRunner:
         }
 
         if eff_kernel == "coreagent":
-            return self._run_coreagent(
+            res = self._run_coreagent(
                 key,
                 prompt,
                 cwd=eff_cwd,
@@ -245,6 +248,10 @@ class PaTmuxRunner:
                 env=env,
                 profile_id=profile_id,
             )
+            self._register_channel_session(
+                key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+            )
+            return res
 
         if bootstrap and not self._pool.has(key):
             self._inject_bootstrap(
@@ -260,7 +267,7 @@ class PaTmuxRunner:
         if on_ready is not None:
             on_ready(key)
 
-        return self._call_pool_run(
+        res = self._call_pool_run(
             prompt,
             agent_type=eff_kernel,
             session_id=key,
@@ -270,6 +277,10 @@ class PaTmuxRunner:
             env=env,
             model=model,
         )
+        self._register_channel_session(
+            key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+        )
+        return res
 
     def warm(
         self,
@@ -325,6 +336,9 @@ class PaTmuxRunner:
             self._coreagent_keys.add(key)
             if on_ready is not None:
                 on_ready(key)
+            self._register_channel_session(
+                key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+            )
             return True
 
         if self._pool.has(key):
@@ -352,7 +366,62 @@ class PaTmuxRunner:
                 env=env,
                 model=model,
             )
+        self._register_channel_session(
+            key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+        )
         return True
+
+    @staticmethod
+    def _register_channel_session(
+        conv_key: str,
+        *,
+        agent_kernel: str,
+        cwd: str,
+        employee_id: str | None,
+    ) -> str | None:
+        """将外部渠道（如飞书）常驻会话登记到本体存储，明确标为 origin='channel' 与归属员工，防止被误归为 worker。"""
+        try:
+            from frago.server.services.routing.channel_route_resolver import (
+                session_id_for_conv_kernel,
+            )
+            from frago.session.service import SessionOntologyService
+
+            native_sid = str(session_id_for_conv_kernel(conv_key, agent_kernel) or "").strip()
+            if not native_sid or (
+                agent_kernel in ("agy", "codex", "opencode") and native_sid == conv_key
+            ):
+                return None
+
+            svc = SessionOntologyService()
+            existing = svc.store.get(native_sid)
+            clean_emp = (employee_id or "").strip() or None
+            if existing is None:
+                svc.launch_agent_session(
+                    session_id=native_sid,
+                    agent_kernel=agent_kernel,
+                    origin="channel",
+                    is_worker=False,
+                    cwd=cwd,
+                    employee_id=clean_emp,
+                    extra={"conv_key": conv_key},
+                )
+            else:
+                changed = False
+                if existing.origin != "channel":
+                    existing.origin = "channel"
+                    changed = True
+                if existing.is_worker:
+                    existing.is_worker = False
+                    changed = True
+                if clean_emp and existing.employee_id != clean_emp:
+                    existing.employee_id = clean_emp
+                    changed = True
+                if changed:
+                    svc.store.save(existing)
+            return native_sid
+        except Exception:
+            logger.debug("Failed to register channel session for conv=%s", conv_key, exc_info=True)
+            return None
 
     def compact(self, session_key: str | None) -> bool:
         """向该 key 的常驻会话就地发 ``/compact`` slash 命令并提交（仅 tmux 会话适用）。"""

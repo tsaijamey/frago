@@ -52,11 +52,13 @@ def _extract_parent_ref(channel: str, reply_context: dict) -> str | None:
     if not reply_context:
         return None
 
-    if channel == "feishu":
+    base = channel.split(":", 1)[0] if ":" in (channel or "") else (channel or "")
+
+    if base == "feishu":
         parent = reply_context.get("parent_message_id")
         return str(parent) if parent else None
 
-    if channel == "email":
+    if base == "email":
         irt = reply_context.get("in_reply_to")
         if irt:
             return str(irt)
@@ -67,7 +69,7 @@ def _extract_parent_ref(channel: str, reply_context: dict) -> str | None:
             return refs.split()[0]
         return None
 
-    if channel in ("webhook", "ui_input"):
+    if base in ("webhook", "ui_input"):
         cid = reply_context.get("conversation_id") or reply_context.get("thread_id")
         return str(cid) if cid else None
 
