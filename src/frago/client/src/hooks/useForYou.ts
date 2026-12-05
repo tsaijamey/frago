@@ -76,7 +76,7 @@ export function forYouOf(
   viewedAt: number | undefined,
   card: string | null = null
 ): ForYouInfo | null {
-  if (session.origin !== 'human') return null;
+  if (session.origin !== 'human' && (session.origin as string) !== 'channel') return null;
   if (session.callback_queued === true || session.has_running_worker === true) return null;
   if (!row) return null;
   if (row.client_alive !== true) return null;

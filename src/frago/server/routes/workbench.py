@@ -1196,7 +1196,9 @@ async def _finalize_workbench_rows(
             onto_rec = onto_by_sid.get(card.session_id)
             is_local_ops = card.session_id in local_ops_ids
             effective_origin = getattr(card, "origin", "human")
-            if effective_origin != "worker" and (
+            if onto_rec is not None and getattr(onto_rec, "origin", None) == "channel":
+                effective_origin = "channel"
+            elif effective_origin != "worker" and (
                 (onto_rec is not None and getattr(onto_rec, "origin", None) == "schedule")
                 or (is_local_ops and effective_origin == "human")
             ):

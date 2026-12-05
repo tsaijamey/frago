@@ -815,7 +815,9 @@ def _apply_ontology_alignment(
         for card in cards:
             rec = resolved_onto.get(card.session_id)
             alive = liveness.get(card.session_id) if liveness is not None else None
-            if rec is not None and rec.origin == "schedule" and card.origin != "worker":
+            if rec is not None and rec.origin == "channel":
+                card.origin = "channel"
+            elif rec is not None and rec.origin == "schedule" and card.origin != "worker":
                 card.origin = "schedule"
             if not card.employee_id and rec is not None and rec.employee_id:
                 card.employee_id = rec.employee_id
