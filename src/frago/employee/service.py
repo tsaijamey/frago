@@ -729,6 +729,7 @@ class EmployeeOntologyService:
         auto_sync: bool = True,
         record: EmployeePostRecord | None = None,
         ledger: EmployeeLedger | None | Any = _UNSET,
+        kernel: str | None = None,
     ) -> str:
         """Render the block prepended to the first message of a new conversation for this post.
 
@@ -741,6 +742,11 @@ class EmployeeOntologyService:
         账本存在时，这一段还会带上账本里的四栏精华：用户自己的词指什么、某句话通常要
         干什么、上次停在哪、手上有哪些东西。没有账本时（且 ``auto_sync``）先跑一次巡检
         补上——第一场会话最需要它，而那一刻恰恰是最可能还没有账本的时候。
+
+        ``kernel`` 是**这一场实际要跑哪一家**。写进身份标签里的 ``kernel=`` 一律取它，
+        不取岗位配置：那一位在界面上是可以临时换掉的，换掉之后若仍照抄岗位配置，这场
+        会话的出身说明就与事实相反（会留下「标签写 agy、实际跑 opus」这种查不回来的
+        记录）。不给 ``kernel`` 时取岗位配置，与从前一致。
 
         A section with nothing to say is omitted whole; an empty heading would just be noise in
         every conversation. An unbound post still gets its identity block.
@@ -757,14 +763,28 @@ class EmployeeOntologyService:
             self._sync_ledger_quietly(post_id)
             ledger = load_ledger(post_id, base_dir=self._base_dir)
 
+        # 这一场实际跑哪一家：调用方明说了就听它的，没说明才取岗位配置。
+        configured_kernel = str(record.agent_kernel or "").strip()
+        actual_kernel = str(kernel or configured_kernel).strip()
+
         role_type_attr = record.role_type or "unset"
         lines: list[str] = [
             f'<frago-employee id="{record.member_post_id}" title="{record.title}" '
-            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}">'
+            f'kernel="{actual_kernel}" role_type="{role_type_attr}">'
         ]
 
         lines.append("【员工身份与工作范畴】")
         lines.append(f"岗位：{record.title}（id: {record.member_post_id}）")
+        if actual_kernel.lower() != configured_kernel.lower():
+            # 只在两者不一致时才说一句。一致时多这一行是每场会话都要付的噪音，而这一句
+            # 存在的理由恰恰是「不一致时没人看得出来」——把这件事实写进会话自己的开头，
+            # 事后翻记录的人不必再去比对岗位配置当时的取值。
+            #
+            # 只陈述两个值，不解释为什么不一样：不一致的来路不止一条（界面上换的、
+            # 从一场老会话交接/分支过来的），这里猜哪一条都会猜错一半。
+            lines.append(
+                f"内核：本场实际在跑 {actual_kernel}（岗位配置写的是 {configured_kernel}）"
+            )
         if record.description:
             lines.append(f"职责：{record.description}")
         if record.work_scope:

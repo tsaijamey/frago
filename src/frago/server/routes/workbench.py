@@ -56,6 +56,7 @@ from frago.server.services import (
     workbench_branch,
     workbench_groups,
     workbench_handoff,
+    workbench_kernel_audit,
     workbench_new_session,
     workbench_pins,
     workbench_queue,
@@ -1613,6 +1614,11 @@ class CreateSessionRequest(BaseModel):
     ``agent`` 是挑中的那一家（``/workbench/agents`` 里的 ``agent_type``）；
     ``cwd`` 是会话的起始目录；``text`` 是第一句话。
 
+    ``agent`` **可以整栏不写**。不写时这一场按点中的那张员工卡片的岗位配置定内核
+    （见 :func:`_resolve_session_kernel`）——岗位配置本来就是「这个岗位平时跑哪一家」的
+    答案，界面上默认选中它、老调用方不写这一栏，两处应当落到同一家。不是员工会话又
+    不写这一栏时回 400：没有哪一家是「不用问就该跑」的。
+
     ``employee`` 是点哪张员工卡片起的这一场。给了编号，服务端就把该员工的业务语境块
     拼在第一句话最前面（见 :func:`_with_employee_context`），人不必每开一场都重述
     「我是谁、我手上有哪些数据」。默认空串，老的调用方一个字都不用改。
@@ -1623,7 +1629,7 @@ class CreateSessionRequest(BaseModel):
     起来之后再补发一次。允许文字为空但带附件。
     """
 
-    agent: str
+    agent: str = ""
     cwd: str
     text: str = ""
     images: list[str] = []
@@ -1633,11 +1639,40 @@ class CreateSessionRequest(BaseModel):
     profile: str = ""
 
 
-def _with_employee_context(prompt: str, employee_id: str) -> str:
+def _resolve_session_kernel(requested: str, employee_record: Any) -> str:
+    """这一场到底跑哪一家。
+
+    请求里写了就听请求的（人手上选的那一家最贴近这一场要做的事，允许与岗位配置不同）；
+    没写才按岗位配置补齐。两边都没有时回 400 而不是猜一家——猜出来的那一场会按另一家
+    计费，而账单上没有一处写着这是猜的。
+    """
+    explicit = str(requested or "").strip().lower()
+    if explicit:
+        return explicit
+    configured = (
+        str(getattr(employee_record, "agent_kernel", "") or "").strip().lower()
+        if employee_record is not None
+        else ""
+    )
+    if configured:
+        return configured
+    raise HTTPException(
+        status_code=400,
+        detail="没说要起哪一家 agent：这一场不是员工会话（或者那张员工卡片没配内核）",
+    )
+
+
+def _with_employee_context(
+    prompt: str, employee_id: str, *, kernel: str | None = None
+) -> str:
     """点员工卡片起会话：把该员工的业务语境块拼在这句话最前面。
 
     排在 skill 块之前，顺序是「员工语境 → skill 正文 → 人的原话」：员工块讲的是这一场
     归谁管、手上有什么，是最外层的框；skill 是这一场具体要用的做法；人的原话收尾。
+
+    ``kernel`` 是**这一场实际要跑哪一家**，原样写进身份标签的 ``kernel=``。由调用方把
+    起会话用的那个值传进来，NEVER 让这里自己去读岗位配置：两者可以不一致（人在界面上
+    换过），照抄岗位配置会留下一条与实际相反、事后无法分辨的出身说明。
 
     编号对不上任何员工就回 400，NEVER 当成没写照样发——人以为这一场带着员工画像起来的，
     实际它什么都没带，等到 agent 答偏了才发现，那时已经查不回原因。
@@ -1646,7 +1681,7 @@ def _with_employee_context(prompt: str, employee_id: str) -> str:
     if not cleaned:
         return prompt
     try:
-        block = EmployeeOntologyService().build_business_context_block(cleaned)
+        block = EmployeeOntologyService().build_business_context_block(cleaned, kernel=kernel)
     except KeyError as e:
         raise HTTPException(
             status_code=400, detail=f"员工编号 '{cleaned}' 不存在：{e}"
@@ -1765,10 +1800,20 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
     )
     from frago.server.services.ui_session_runner import _accepts_kw
 
+    # 这一场跑哪一家：请求里说了就听请求的，没说才按岗位配置补齐。定在这里是有意的——
+    # 它要同时喂给三处：起会话那一步、身份说明里的 ``kernel=``、以及「换了别家」的记录。
+    # 三处各读一次岗位配置，迟早会有一处读到改配置之后的别的值。
+    session_kernel = _resolve_session_kernel(request.agent, employee_record)
+    configured_kernel = (
+        str(getattr(employee_record, "agent_kernel", "") or "").strip()
+        if employee_record is not None
+        else ""
+    )
+
     if request.profile.strip():
         try:
-            workbench_agents.require_selectable(request.agent)
-            resolve_kernel_profile_launch(request.agent, request.profile)
+            workbench_agents.require_selectable(session_kernel)
+            resolve_kernel_profile_launch(session_kernel, request.profile)
         except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -1792,6 +1837,7 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         _with_employee_context(
             build_prompt_with_attachments(request.text.strip(), image_paths, doc_paths),
             request.employee,
+            kernel=session_kernel,
         ),
         effective_skills,
         request.text,
@@ -1807,7 +1853,7 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
             start_kwargs["employee_id"] = employee_record.member_post_id
         launch = await asyncio.to_thread(
             workbench_new_session.start_with_id,
-            request.agent,
+            session_kernel,
             session_cwd,
             prompt,
             **start_kwargs,
@@ -1830,6 +1876,20 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         from frago.server.services.employee_usage import invalidate_employee_usage_cache
 
         invalidate_employee_usage_cache(employee_record.member_post_id)
+
+        if configured_kernel and configured_kernel.lower() != session_kernel.lower():
+            # 与岗位配置不一样：照常放行，但留一条事后查得到的账。人刚在界面上做的这个
+            # 选择，自己当然知道；这条记录是给几天后对账的人用的——他要能从「这场会话
+            # 属于 hr」一路查到「它当时跑的是 claude，而 hr 配的是 agy」。
+            await asyncio.to_thread(
+                workbench_kernel_audit.record_kernel_override,
+                employee_id=employee_record.member_post_id,
+                configured_kernel=configured_kernel,
+                actual_kernel=session_kernel,
+                session_id=launch.session_id,
+                handle=launch.handle,
+                cwd=session_cwd,
+            )
 
     return _launch_payload(launch)
 
@@ -1893,7 +1953,11 @@ async def handoff_workbench_session(sid: str) -> dict[str, Any]:
                 str(sk).strip() for sk in employee_record.skills if str(sk).strip()
             ]
             wrapped_text = _with_skills(
-                _with_employee_context(handoff.text, employee_record.member_post_id),
+                _with_employee_context(
+                    handoff.text,
+                    employee_record.member_post_id,
+                    kernel=handoff.agent_type,
+                ),
                 effective_skills,
                 "",
             )
@@ -2090,6 +2154,7 @@ async def branch_workbench_session(sid: str, request: BranchRequest) -> dict[str
         _with_employee_context(
             rendered,
             employee_record.member_post_id if employee_record is not None else "",
+            kernel=branch.agent_type,
         ),
         effective_skills,
         request.note,

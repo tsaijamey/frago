@@ -105,7 +105,7 @@ def test_create_employee_session_promotes_employee_immediately(
 
     # Mock session start & context block
     class _FakeService:
-        def build_business_context_block(self, _post_id: str) -> str:
+        def build_business_context_block(self, _post_id: str, **_kw) -> str:
             return "<frago-employee>ctx</frago-employee>"
 
     monkeypatch.setattr("frago.server.routes.workbench.EmployeeOntologyService", _FakeService)
