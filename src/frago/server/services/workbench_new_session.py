@@ -54,6 +54,7 @@ frago 自己的内核，交一件事、跑完就退，没有可挂的 TUI，也�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -64,6 +65,9 @@ from pathlib import Path
 from frago.server.services import workbench_agents
 
 logger = logging.getLogger(__name__)
+
+#: WebSocket 广播事件名：新建会话把手认领到真编号或启动失败。
+WS_SESSION_LAUNCH_RESOLVED = "session_launch_resolved"
 
 #: 把手的前缀。见模块头："形状上就不许像会话编号"。
 HANDLE_PREFIX = "webui-"
@@ -327,6 +331,8 @@ def _run_coreagent_first_turn(
         logger.warning("新建 CoreAgent 会话失败（session=%s）", launch.handle, exc_info=True)
     finally:
         launch.finished = True
+        if launch.error:
+            _broadcast_launch_resolved(launch)
 
 
 def _run_first_turn(
@@ -379,6 +385,9 @@ def _run_first_turn(
                 # 已认到真编号的会话窗口已改名为 frago-agent-<真编号> 且登记了别名，
                 # 留在池里保活，避免强杀正在跑后台任务或自动续写的会话。
                 _retire(launch)
+                _broadcast_launch_resolved(launch)
+        elif launch.error:
+            _broadcast_launch_resolved(launch)
 
 
 def _watch_claim(launch: PendingLaunch) -> None:
@@ -454,7 +463,39 @@ def _adopt_claimed(launch: PendingLaunch) -> bool:
         launch.agent_type,
         claimed,
     )
+    _broadcast_launch_resolved(launch)
     return True
+
+
+def _broadcast_launch_resolved(launch: PendingLaunch) -> None:
+    """通过现有 WebSocket 通道推送新建会话认领成功/失败事件，减少前端轮询空等。"""
+    try:
+        from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
+        from frago.server.websocket import create_message, manager
+
+        bridge = WorkbenchStreamBridge.get_instance()
+        loop = bridge._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        msg = create_message(
+            WS_SESSION_LAUNCH_RESOLVED,
+            {
+                "handle": launch.handle,
+                "session_id": launch.session_id,
+                "error": launch.error,
+                "employee_id": launch.employee_id,
+                "agent_type": launch.agent_type,
+                "display_name": launch.display_name,
+                "cwd": launch.cwd,
+                "finished": launch.finished,
+            },
+        )
+        asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
+    except Exception:  # noqa: BLE001 — 广播失败不阻断新建会话主流程，前端仍有轮询兜底
+        logger.debug("广播新建会话认领事件失败（handle=%s）", launch.handle, exc_info=True)
 
 
 def _retire(launch: PendingLaunch) -> None:

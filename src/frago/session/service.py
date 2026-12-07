@@ -456,10 +456,51 @@ class SessionOntologyService:
             )
 
         ops = self._resolve_ops(runtime_ops)
-        lock_fn = ops.get("session_lock")
-        lock_cm = lock_fn(clean_sid) if callable(lock_fn) else contextlib.nullcontext()
+        queue_lock_fn = ops.get("queue_lock")
+        inject_guard_fn = ops.get("inject_guard")
+        post_dispatch_fn = ops.get("post_dispatch")
+        use_two_phase_lock = callable(queue_lock_fn) and callable(inject_guard_fn)
 
-        with lock_cm:
+        def _run_enqueue(
+            *,
+            eff_block: str | None,
+            eff_suspended: bool,
+            probed_state: Mapping[str, Any],
+        ) -> dict[str, Any]:
+            enqueue_fn = ops.get("enqueue")
+            if callable(enqueue_fn):
+                enq_res = enqueue_fn(
+                    session_id=clean_sid,
+                    message=message,
+                    attachments=list(attachments or ()),
+                    skills=list(skills or ()),
+                    employees=list(employees or ()),
+                    source=source,
+                    block_reason=eff_block,
+                    queue_suspended=eff_suspended,
+                )
+                res_dict = dict(enq_res) if isinstance(enq_res, Mapping) else {}
+            else:
+                res_dict = {
+                    "status": "queued",
+                    "queue_position": int(probed_state.get("queue_count", 0)) + 1,
+                    "items": [],
+                }
+            res_dict.setdefault("status", "queued")
+            res_dict["mode"] = "queued"
+            res_dict["session_id"] = clean_sid
+            res_dict.setdefault("block_reason", eff_block)
+            res_dict.setdefault("queue_suspended", eff_suspended)
+            return res_dict
+
+        def _decide_in_queue_lock() -> tuple[
+            dict[str, Any] | None,
+            str,
+            str,
+            Any,
+            Mapping[str, Any],
+            bool,
+        ]:
             rec = self._store.get(clean_sid)
             probe_fn = ops.get("probe_dispatch_state")
             probed: Mapping[str, Any] = {}
@@ -502,44 +543,35 @@ class SessionOntologyService:
             ).strip().lower()
 
             if effective_busy or effective_block:
-                enqueue_fn = ops.get("enqueue")
-                if callable(enqueue_fn):
-                    enq_res = enqueue_fn(
-                        session_id=clean_sid,
-                        message=message,
-                        attachments=list(attachments or ()),
-                        skills=list(skills or ()),
-                        employees=list(employees or ()),
-                        source=source,
-                        block_reason=effective_block,
-                        queue_suspended=effective_suspended,
-                    )
-                    res_dict = dict(enq_res) if isinstance(enq_res, Mapping) else {}
-                else:
-                    res_dict = {
-                        "status": "queued",
-                        "queue_position": int(probed.get("queue_count", 0)) + 1,
-                        "items": [],
-                    }
-                res_dict.setdefault("status", "queued")
-                res_dict["mode"] = "queued"
-                res_dict["session_id"] = clean_sid
-                res_dict.setdefault("block_reason", effective_block)
-                res_dict.setdefault("queue_suspended", effective_suspended)
-                return res_dict
-
-            dispatch_fn = ops.get("dispatch")
-            if callable(dispatch_fn):
-                disp_res = dispatch_fn(
-                    session_id=clean_sid,
-                    message=message,
-                    attachments=list(attachments or ()),
-                    skills=list(skills or ()),
-                    employees=list(employees or ()),
-                    source=source,
-                    agent_kernel_id=resolved_kernel,
-                    origin=resolved_origin,
+                return (
+                    _run_enqueue(
+                        eff_block=effective_block,
+                        eff_suspended=effective_suspended,
+                        probed_state=probed,
+                    ),
+                    resolved_kernel,
+                    resolved_origin,
+                    rec,
+                    probed,
+                    effective_suspended,
                 )
+            return (
+                None,
+                resolved_kernel,
+                resolved_origin,
+                rec,
+                probed,
+                effective_suspended,
+            )
+
+        def _finalize_dispatch(
+            disp_res: Any,
+            *,
+            resolved_kernel: str,
+            resolved_origin: str,
+            rec: Any,
+        ) -> dict[str, Any]:
+            if disp_res is not None:
                 res_dict = dict(disp_res) if isinstance(disp_res, Mapping) else {"status": "ok"}
                 if res_dict.get("status") == "queued":
                     res_dict["mode"] = "queued"
@@ -570,6 +602,101 @@ class SessionOntologyService:
                 "block_reason": None,
                 "queue_suspended": False,
             }
+
+        if use_two_phase_lock:
+            inject_stack = contextlib.ExitStack()
+            try:
+                # 阶段 1（决策段）：仅在队列锁内判定忙闲与抢占注入锁，判定后立刻释放队列锁。
+                with queue_lock_fn(clean_sid):
+                    queued_res, resolved_kernel, resolved_origin, rec, probed, effective_suspended = (
+                        _decide_in_queue_lock()
+                    )
+                    if queued_res is not None:
+                        return queued_res
+                    dispatch_fn = ops.get("dispatch")
+                    if callable(dispatch_fn):
+                        inject_acquired = bool(
+                            inject_stack.enter_context(inject_guard_fn(clean_sid))
+                        )
+                        if not inject_acquired:
+                            # 并发直发命中第一条消息的注入锁：平滑转入 Next Task 队列，绝不报错打回。
+                            inject_stack.close()
+                            return _run_enqueue(
+                                eff_block="running",
+                                eff_suspended=effective_suspended,
+                                probed_state=probed,
+                            )
+                    else:
+                        return _finalize_dispatch(
+                            None,
+                            resolved_kernel=resolved_kernel,
+                            resolved_origin=resolved_origin,
+                            rec=rec,
+                        )
+
+                # 阶段 2（派发等待段）：已释放队列锁，仅持注入锁执行投喂与同步等待。
+                disp_res = dispatch_fn(
+                    session_id=clean_sid,
+                    message=message,
+                    attachments=list(attachments or ()),
+                    skills=list(skills or ()),
+                    employees=list(employees or ()),
+                    source=source,
+                    agent_kernel_id=resolved_kernel,
+                    origin=resolved_origin,
+                )
+            finally:
+                # 先彻底释放注入锁，再进入阶段 3 队列收尾，杜绝持注入锁反拿队列锁的反向套锁。
+                inject_stack.close()
+
+            res_dict = _finalize_dispatch(
+                disp_res,
+                resolved_kernel=resolved_kernel,
+                resolved_origin=resolved_origin,
+                rec=rec,
+            )
+            # 阶段 3（派发后队列收尾）：无注入锁状态下恢复挂起并读取最新队列。
+            if callable(post_dispatch_fn):
+                post_res = post_dispatch_fn(session_id=clean_sid, dispatch_result=res_dict)
+                if isinstance(post_res, Mapping):
+                    res_dict.update(post_res)
+            return res_dict
+
+        lock_fn = ops.get("session_lock")
+        lock_cm = lock_fn(clean_sid) if callable(lock_fn) else contextlib.nullcontext()
+        with lock_cm:
+            queued_res, resolved_kernel, resolved_origin, rec, _probed, _eff_susp = (
+                _decide_in_queue_lock()
+            )
+            if queued_res is not None:
+                return queued_res
+
+            dispatch_fn = ops.get("dispatch")
+            disp_res = (
+                dispatch_fn(
+                    session_id=clean_sid,
+                    message=message,
+                    attachments=list(attachments or ()),
+                    skills=list(skills or ()),
+                    employees=list(employees or ()),
+                    source=source,
+                    agent_kernel_id=resolved_kernel,
+                    origin=resolved_origin,
+                )
+                if callable(dispatch_fn)
+                else None
+            )
+            res_dict = _finalize_dispatch(
+                disp_res,
+                resolved_kernel=resolved_kernel,
+                resolved_origin=resolved_origin,
+                rec=rec,
+            )
+            if callable(post_dispatch_fn):
+                post_res = post_dispatch_fn(session_id=clean_sid, dispatch_result=res_dict)
+                if isinstance(post_res, Mapping):
+                    res_dict.update(post_res)
+            return res_dict
 
     # ──────────────────────────────────────────────────────────────────────────
     # Ring 3 Action 7: interrupt_and_restart_send

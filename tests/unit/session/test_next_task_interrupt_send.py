@@ -756,8 +756,18 @@ class TestQueueFenceGuard2AndRoutes:
             source="web",
             runtime_ops=hooks,
         )
-        assert order_log[:2] == ["enter_queue_lock", "enter_inject_guard"]
-        assert order_log[-2:] == ["exit_inject_guard", "exit_queue_lock"]
+        # 两阶段锁分离（PM-RELEASE-20261205-NEXT-TASK-LOCK-UI-1）：
+        # 先 enter_queue_lock，在其内抢占 enter_inject_guard 后立即 exit_queue_lock；
+        # 派发结束后先 exit_inject_guard，再在锁外执行 post_dispatch 队列收尾（无反向套锁）。
+        assert order_log[0] == "enter_queue_lock"
+        first_inject_enter = order_log.index("enter_inject_guard")
+        first_inject_exit = order_log.index("exit_inject_guard")
+        assert first_inject_enter < first_inject_exit
+        # 队列锁必须在退出 inject_guard 之前已经释放（决策段结束即放锁）
+        assert "exit_queue_lock" in order_log[first_inject_enter:first_inject_exit]
+        # 派发尾部的队列收尾在 exit_inject_guard 之后发生
+        assert order_log[first_inject_exit + 1] == "enter_queue_lock"
+        assert order_log[-1] == "exit_queue_lock"
 
         order_log.clear()
         monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: True)
@@ -771,9 +781,12 @@ class TestQueueFenceGuard2AndRoutes:
         assert order_log[:2] == ["enter_queue_lock", "enter_inject_guard"]
         assert order_log[-2:] == ["exit_inject_guard", "exit_queue_lock"]
 
-        # 2. 外部进程/链路已占用 workbench-inject.lock 时，必须拒绝并发注入并抛出 InjectLockedError
+        # 2. 外部进程/链路已占用 workbench-inject.lock 时：
+        #    - enqueue_or_dispatch_next_task 必须平滑转入 Next Task 队列（不向用户抛 InjectLockedError 打回）；
+        #    - interrupt_and_restart_send 仍必须拒绝并发打断并抛出 InjectLockedError。
         monkeypatch.setattr(workbench_queue, "_lock_for", orig_lock_for)
         monkeypatch.setattr(workbench_queue, "cross_process_inject_guard", orig_inject_guard)
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: False)
 
         # 通过短超时与零睡眠快速验证非阻塞竞争，并在同一进程内用 _try_acquire_inject_lock 模拟外部持锁
         lock_fd = workbench_queue._try_acquire_inject_lock(CC_SID)
@@ -790,13 +803,16 @@ class TestQueueFenceGuard2AndRoutes:
                 "landed": True
             }
 
-            with pytest.raises(workbench_queue.InjectLockedError):
-                svc.enqueue_or_dispatch_next_task(
-                    session_id=CC_SID,
-                    message="并发偷发",
-                    source="web",
-                    runtime_ops=short_hooks,
-                )
+            queued_res = svc.enqueue_or_dispatch_next_task(
+                session_id=CC_SID,
+                message="并发偷发",
+                source="web",
+                runtime_ops=short_hooks,
+            )
+            assert queued_res["mode"] == "queued"
+            assert queued_res["status"] == "queued"
+            assert any(it["text"] == "并发偷发" for it in queued_res["items"])
+
             with pytest.raises(workbench_queue.InjectLockedError):
                 svc.interrupt_and_restart_send(
                     session_id=CC_SID,
@@ -837,6 +853,121 @@ class TestQueueFenceGuard2AndRoutes:
         t.join(timeout=2.0)
         assert not t.is_alive()
         assert bg_errors == []
+
+    def test_two_phase_lock_does_not_block_next_task_enqueue_during_slow_dispatch(
+        self, tmp_path, monkeypatch
+    ):
+        """[PM-RELEASE-20261205-NEXT-TASK-LOCK-UI-1] 慢派发等待期间：
+        1. 并发 workbench_queue.enqueue / list_queue 毫秒级完成不被阻塞；
+        2. 并发第二条 enqueue_or_dispatch_next_task 平滑转入队且不报错、不死锁；
+        3. post_dispatch 队列收尾在释放注入锁之后才执行。
+        """
+        import threading
+        import time
+
+        store = SessionOntologyStore(
+            store_path=tmp_path / "onto-sessions.json",
+            legacy_ledger_path=tmp_path / "agent-launches.json",
+        )
+        svc = SessionOntologyService(store=store)
+        transcript = tmp_path / f"{CC_SID}.jsonl"
+        transcript.write_text('{"type":"user","cwd":"/repos/cc"}\n', encoding="utf-8")
+        monkeypatch.setattr(
+            "frago.session.transcript_completion.locate_transcript",
+            lambda sid: transcript if sid == CC_SID else None,
+        )
+        monkeypatch.setattr(
+            session_send,
+            "resolve_target",
+            lambda sid, cwd_hint=None: session_send.SendTarget(
+                session_id=sid,
+                family="claude-code",
+                agent_type="claude",
+                cwd="/repos/cc",
+                is_new=False,
+            ),
+        )
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: False)
+
+        dispatch_entered = threading.Event()
+        release_dispatch = threading.Event()
+        post_dispatch_inject_held: list[bool] = []
+
+        def _slow_send(sid: str, prompt: str, **_kw):
+            dispatch_entered.set()
+            assert release_dispatch.wait(timeout=3.0)
+            return type("Act", (), {"status": "activating", "text": ""})()
+
+        monkeypatch.setattr(session_send, "send", _slow_send)
+
+        hooks = session_send.build_session_send_runtime_hooks(cwd_hint="/repos/cc", wait=True)
+        orig_post_dispatch = hooks["post_dispatch"]
+
+        def _checked_post_dispatch(*, session_id: str, dispatch_result=None):
+            # 此时注入锁必须已经彻底释放（非阻塞尝试获取应成功）
+            with workbench_queue.cross_process_inject_guard(session_id) as acquired:
+                post_dispatch_inject_held.append(not acquired)
+            return orig_post_dispatch(session_id=session_id, dispatch_result=dispatch_result)
+
+        hooks["post_dispatch"] = _checked_post_dispatch
+
+        first_result: dict[str, Any] = {}
+        first_errors: list[BaseException] = []
+
+        def _run_first():
+            try:
+                first_result.update(
+                    svc.enqueue_or_dispatch_next_task(
+                        session_id=CC_SID,
+                        message="前一个长耗时提示词",
+                        source="web",
+                        runtime_ops=hooks,
+                    )
+                )
+            except BaseException as exc:  # noqa: BLE001
+                first_errors.append(exc)
+
+        t1 = threading.Thread(target=_run_first, daemon=True)
+        t1.start()
+        assert dispatch_entered.wait(timeout=2.0)
+
+        # 1. 前一个提示词正在派发等待期间，POST /queue（workbench_queue.enqueue）必须毫秒级落盘
+        t0 = time.monotonic()
+        enqueued = workbench_queue.enqueue(
+            CC_SID,
+            text="紧随其后的 Next Task",
+            prompt="紧随其后的 Next Task",
+            auto_schedule=False,
+        )
+        listed = workbench_queue.list_queue(CC_SID)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"enqueue/list_queue blocked for {elapsed:.3f}s"
+        assert enqueued["text"] == "紧随其后的 Next Task"
+        assert any(it["text"] == "紧随其后的 Next Task" for it in listed)
+
+        # 2. 并发第二条 enqueue_or_dispatch_next_task 平滑转入队列，不报 InjectLockedError
+        second_hooks = session_send.build_session_send_runtime_hooks(cwd_hint="/repos/cc", wait=True)
+        second_res = svc.enqueue_or_dispatch_next_task(
+            session_id=CC_SID,
+            message="并发第二条直发",
+            source="web",
+            runtime_ops=second_hooks,
+        )
+        assert second_res["mode"] == "queued"
+        assert second_res["status"] == "queued"
+        assert [it["text"] for it in second_res["items"]] == [
+            "紧随其后的 Next Task",
+            "并发第二条直发",
+        ]
+
+        release_dispatch.set()
+        t1.join(timeout=3.0)
+        assert not t1.is_alive()
+        assert first_errors == []
+        assert first_result["mode"] == "dispatched"
+        # 3. post_dispatch 执行时注入锁已释放（无反向套锁）
+        assert post_dispatch_inject_held == [False]
+        assert len(first_result["items"]) == 2
 
     def test_borrowed_tmux_target_rejects_blank_string_and_mock_object(self, monkeypatch):
         """[P2-2] 空字符串或 MagicMock 的 tmux_target 不得误判为宿主机借住终端。"""

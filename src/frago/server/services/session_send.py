@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from frago.agent_driver.tmux_session import TmuxSendError
+from frago.compat import strip_windows_drive_leading_slash
 from frago.session import agy_store, codex_store, opencode_store, record_reader
 from frago.session import claude_sessions as claude_svc
 from frago.session import transcript_completion as tc
@@ -156,7 +157,7 @@ def _fallback_cwd(*candidates: str | None) -> str:
     """
     for candidate in candidates:
         if isinstance(candidate, str) and candidate.strip():
-            return candidate.strip()
+            return strip_windows_drive_leading_slash(candidate.strip())
     return str(Path.home())
 
 
@@ -1003,17 +1004,24 @@ def build_session_send_runtime_hooks(
             cwd_hint=cwd_hint,
             origin=eff_origin,
         )
+        return {
+            "status": activation.status,
+            "text": activation.text,
+            "session_id": session_id,
+            "items": [],
+        }
+
+    def _post_dispatch(
+        *,
+        session_id: str,
+        dispatch_result: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         with contextlib.suppress(record_reader.UnknownSessionFamily):
             if workbench_queue.get_queue_control_state(session_id).get("queue_suspended"):
                 workbench_queue.resume_queue(session_id)
             items = workbench_queue.list_queue(session_id)
-        return {
-            "status": activation.status,
-            "text": activation.text,
-            "session_id": session_id,
-            "items": items,
-        }
+        return {"items": items}
 
     def _probe_interrupt_state(sid: str) -> dict[str, Any]:
         target = resolve_target(sid, cwd_hint=cwd_hint)
@@ -1096,10 +1104,13 @@ def build_session_send_runtime_hooks(
 
     return {
         "session_lock": workbench_queue.session_inject_lock,
+        "queue_lock": workbench_queue._lock_for,
+        "inject_guard": workbench_queue.cross_process_inject_guard,
         "probe_dispatch_state": _probe_dispatch_state,
         "enqueue": _enqueue,
         "dispatch": _dispatch,
         "dispatch_idle": _dispatch,
+        "post_dispatch": _post_dispatch,
         "probe_interrupt_state": _probe_interrupt_state,
         "suspend_queue": workbench_queue.suspend_queue,
         "resume_queue": workbench_queue.resume_queue,

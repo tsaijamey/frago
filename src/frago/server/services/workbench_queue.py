@@ -87,6 +87,8 @@ _session_locks: dict[str, threading.RLock] = {}
 _file_lock_state: dict[str, list[Any]] = {}
 #: 当前正由本进程线程通过 ``session_inject_lock`` 持有双锁的会话：``session_id -> (thread_ident, depth)``。
 _composite_inject_threads: dict[str, tuple[int, int]] = {}
+#: 当前正由本进程线程通过 ``cross_process_inject_guard`` 持有注入锁的会话：``session_id -> thread_ident``。
+_active_inject_guard_threads: dict[str, int] = {}
 
 #: 正在执行自动注入的会话集合（防止同一时刻并发触发两次 pop）。
 _injecting_sessions: set[str] = set()
@@ -220,15 +222,36 @@ def _release_inject_lock(fd: int | None) -> None:
 
 @contextlib.contextmanager
 def cross_process_inject_guard(session_id: str) -> Iterator[bool]:
-    """供外部调用方（如 ``async_dispatch`` 兜底直发路径）使用的非阻塞跨进程注入互斥护栏。"""
+    """供外部调用方（如 ``async_dispatch`` 兜底直发路径与两阶段派发路径）使用的非阻塞注入互斥护栏。
+
+    同时提供进程内线程互斥（覆盖无 ``fcntl`` 平台与尚未建档的新会话）与跨进程文件排他锁。
+    """
+    ident = threading.get_ident()
+    with _locks_guard:
+        if session_id in _active_inject_guard_threads:
+            already_held = True
+        else:
+            _active_inject_guard_threads[session_id] = ident
+            already_held = False
+    if already_held:
+        yield False
+        return
     fd = _try_acquire_inject_lock(session_id)
     if fd is None:
+        with _locks_guard:
+            if _active_inject_guard_threads.get(session_id) == ident:
+                _active_inject_guard_threads.pop(session_id, None)
         yield False
         return
     try:
         yield True
     finally:
-        _release_inject_lock(fd)
+        try:
+            _release_inject_lock(fd)
+        finally:
+            with _locks_guard:
+                if _active_inject_guard_threads.get(session_id) == ident:
+                    _active_inject_guard_threads.pop(session_id, None)
 
 
 @contextlib.contextmanager
@@ -448,9 +471,13 @@ def _is_cross_process_injecting(session_id: str, state_data: dict[str, Any] | No
     """检查是否有本进程或其他存活子进程正在向 ``session_id`` 投喂消息。"""
     if session_id in _injecting_sessions:
         return True
+    cur_ident = threading.get_ident()
     with _locks_guard:
         composite_holder = _composite_inject_threads.get(session_id)
-    if composite_holder is None or composite_holder[0] != threading.get_ident():
+        guard_holder = _active_inject_guard_threads.get(session_id)
+    if guard_holder is not None and guard_holder != cur_ident:
+        return True
+    if composite_holder is None or composite_holder[0] != cur_ident:
         probe_fd = _try_acquire_inject_lock(session_id)
         if probe_fd is None:
             return True
@@ -487,6 +514,7 @@ def reset_runtime_state() -> None:
         _session_locks.clear()
         _file_lock_state.clear()
         _composite_inject_threads.clear()
+        _active_inject_guard_threads.clear()
         _injecting_sessions.clear()
         _last_injected_turn.clear()
         _active_turn_seq.clear()

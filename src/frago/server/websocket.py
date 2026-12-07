@@ -110,6 +110,8 @@ class MessageType:
     # Workbench session streaming (replaces 5s record polling)
     SESSION_RECORDS_APPEND = "session_records_append"
     SESSION_TURN_DONE = "session_turn_done"
+    # 新建会话把手认领到真编号或启动失败：毫秒级推送给前端，消除轮询空等
+    SESSION_LAUNCH_RESOLVED = "session_launch_resolved"
     # 会话页右栏：旁路 AI 改完了一场会话的槽位
     SESSION_OBSERVER_UPDATE = "session_observer_update"
     # 统一决策收件箱变更推送

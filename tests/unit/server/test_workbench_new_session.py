@@ -301,3 +301,69 @@ class TestFailures:
 
     def test_没有这个把手时报没有(self):
         assert workbench_new_session.status("webui-never-existed") is None
+
+
+class TestLaunchBroadcast:
+    def test_认领成功时推送实时通道事件(self, runner, selectable, bindings, monkeypatch):
+        pushed: list[dict] = []
+        monkeypatch.setattr(
+            workbench_new_session,
+            "_broadcast_launch_resolved",
+            lambda launch: pushed.append(
+                {
+                    "handle": launch.handle,
+                    "session_id": launch.session_id,
+                    "error": launch.error,
+                    "employee_id": launch.employee_id,
+                }
+            ),
+        )
+        launch = workbench_new_session.start_with_id(
+            "codex", "/tmp/repo", "干活", session_id=None, employee_id="stock"
+        )
+        runner.started.wait(timeout=5)
+
+        bindings[launch.handle] = "01a01a98-82e9-7013-b24e-e5e91b03995b"
+        deadline = threading.Event()
+        for _ in range(40):
+            if pushed:
+                break
+            deadline.wait(0.1)
+
+        _finish(runner)
+        assert len(pushed) == 1
+        assert pushed[0]["handle"] == launch.handle
+        assert pushed[0]["session_id"] == "01a01a98-82e9-7013-b24e-e5e91b03995b"
+        assert pushed[0]["error"] is None
+        assert pushed[0]["employee_id"] == "stock"
+
+    def test_启动失败时推送实时通道失败事件(self, runner, selectable, bindings, monkeypatch):
+        pushed: list[dict] = []
+        monkeypatch.setattr(
+            workbench_new_session,
+            "_broadcast_launch_resolved",
+            lambda launch: pushed.append(
+                {
+                    "handle": launch.handle,
+                    "session_id": launch.session_id,
+                    "error": launch.error,
+                    "finished": launch.finished,
+                }
+            ),
+        )
+        runner.fail_with = RuntimeError("启动异常测试")
+        launch = workbench_new_session.start("codex", "/tmp/repo", "干活")
+        runner.started.wait(timeout=5)
+        _finish(runner)
+
+        deadline = threading.Event()
+        for _ in range(20):
+            if pushed:
+                break
+            deadline.wait(0.05)
+
+        assert len(pushed) >= 1
+        assert pushed[-1]["handle"] == launch.handle
+        assert pushed[-1]["session_id"] is None
+        assert "启动异常测试" in (pushed[-1]["error"] or "")
+        assert pushed[-1]["finished"] is True
