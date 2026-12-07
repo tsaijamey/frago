@@ -394,7 +394,30 @@ export async function updateEmployeeAvatarMicah(
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(input),
+      body: JSON.stringify({ kind: 'micah', ...input }),
+    }
+  );
+  if (!res.ok) {
+    throw new Error(
+      await readError(res, i18n.t('employees.avatar.errors.saveFailed', { status: res.status }))
+    );
+  }
+  const updated = (await res.json()) as EmployeePost;
+  syncEmployeeInStore(updated);
+  return updated;
+}
+
+/** 保存内置多套风格预设头像（如赛博员工 24 选 1）。 */
+export async function updateEmployeeAvatarPreset(
+  memberPostId: string,
+  input: { pack_id: string; avatar_id: string }
+): Promise<EmployeePost> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/employees/${encodeURIComponent(memberPostId)}/avatar`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'preset', ...input }),
     }
   );
   if (!res.ok) {

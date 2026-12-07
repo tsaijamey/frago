@@ -12,6 +12,7 @@ import { useDataStore } from '@/stores/dataStore';
 import {
   defaultAvatarSpec,
   generateMicahDataUri,
+  resolvePresetAvatarUrl,
   type AvatarDraft,
   type EmployeeAvatarResolved,
 } from '@/utils/employeeAvatar';
@@ -100,19 +101,36 @@ export default function EmployeeAvatar({
           return {
             src: resolveUploadUrl(previewDraft.dataUrl),
             kind: 'upload' as const,
-            isUpload: true,
+            isRaster: true,
           };
         }
         return {
           src: fallbackMicahUri,
           kind: 'default' as const,
-          isUpload: false,
+          isRaster: false,
+        };
+      }
+      if (previewDraft.kind === 'preset') {
+        const presetSrc =
+          previewDraft.presetUrl ||
+          resolvePresetAvatarUrl(previewDraft.packId, previewDraft.avatarId);
+        if (presetSrc) {
+          return {
+            src: resolveUploadUrl(presetSrc),
+            kind: 'preset' as const,
+            isRaster: true,
+          };
+        }
+        return {
+          src: fallbackMicahUri,
+          kind: 'default' as const,
+          isRaster: false,
         };
       }
       return {
         src: generateMicahDataUri(previewDraft.seed, previewDraft.bgColor),
         kind: previewDraft.kind,
-        isUpload: false,
+        isRaster: false,
       };
     }
 
@@ -124,8 +142,21 @@ export default function EmployeeAvatar({
       return {
         src: resolveUploadUrl(effectiveResolved.upload_url),
         kind: 'upload' as const,
-        isUpload: true,
+        isRaster: true,
       };
+    }
+
+    if (effectiveResolved && effectiveResolved.effective_kind === 'preset') {
+      const presetSrc =
+        effectiveResolved.preset_url ||
+        resolvePresetAvatarUrl(effectiveResolved.pack_id, effectiveResolved.avatar_id);
+      if (presetSrc) {
+        return {
+          src: resolveUploadUrl(presetSrc),
+          kind: 'preset' as const,
+          isRaster: true,
+        };
+      }
     }
 
     if (effectiveResolved && effectiveResolved.seed) {
@@ -135,26 +166,26 @@ export default function EmployeeAvatar({
           effectiveResolved.bg_color || defaultAvatarSpec(employeeId).bg_color
         ),
         kind: effectiveResolved.effective_kind,
-        isUpload: false,
+        isRaster: false,
       };
     }
 
     return {
       src: fallbackMicahUri,
       kind: 'default' as const,
-      isUpload: false,
+      isRaster: false,
     };
   }, [previewDraft, effectiveResolved, employeeId, fallbackMicahUri]);
 
-  const [uploadFailed, setUploadFailed] = useState(false);
+  const [rasterFailed, setRasterFailed] = useState(false);
 
-  // 每当源 URL 变动时重置错误回退态，确保重新上传有效图后立刻恢复显示。
+  // 每当源 URL 变动时重置错误回退态，确保重新选图/上传有效图后立刻恢复显示。
   useEffect(() => {
-    setUploadFailed(false);
+    setRasterFailed(false);
   }, [computed.src]);
 
-  const imgSrc = computed.isUpload && uploadFailed ? fallbackMicahUri : computed.src;
-  const effectiveKind = computed.isUpload && uploadFailed ? 'default' : computed.kind;
+  const imgSrc = computed.isRaster && rasterFailed ? fallbackMicahUri : computed.src;
+  const effectiveKind = computed.isRaster && rasterFailed ? 'default' : computed.kind;
 
   const rootCls = `emp-av emp-av-${size} ${className}`.trim();
 
@@ -168,8 +199,8 @@ export default function EmployeeAvatar({
         height={size}
         draggable={false}
         onError={() => {
-          if (computed.isUpload && !uploadFailed) {
-            setUploadFailed(true);
+          if (computed.isRaster && !rasterFailed) {
+            setRasterFailed(true);
           }
         }}
       />
@@ -200,7 +231,7 @@ export default function EmployeeAvatar({
         data-testid={testId}
         data-avatar-kind={effectiveKind}
         data-avatar-fallback={
-          uploadFailed
+          rasterFailed
             ? 'client-error'
             : effectiveResolved?.fallback_reason || undefined
         }
@@ -218,7 +249,7 @@ export default function EmployeeAvatar({
       data-testid={testId}
       data-avatar-kind={effectiveKind}
       data-avatar-fallback={
-        uploadFailed
+        rasterFailed
           ? 'client-error'
           : effectiveResolved?.fallback_reason || undefined
       }

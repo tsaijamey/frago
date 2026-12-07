@@ -239,4 +239,99 @@ describe('EmployeeAvatar & DiceBear Micah system', () => {
     expect(screen.queryByTestId('settings-snav-about-link')).toBeNull();
     expect(screen.getByTestId('settings-nav-about')).toBeTruthy();
   });
+
+  it('supports switching between Micah and Cyber Crew (24 presets), live preview, save, and fallback on error', async () => {
+    const emp = makeEmployee({ member_post_id: 'frago-dev', title: '开发者' });
+    useDataStore.setState({ employees: [emp] });
+    const onClose = vi.fn();
+
+    render(
+      <div>
+        <EmployeeAvatar employeeId="frago-dev" size={48} testId="emp-card-preset" />
+        <EmployeeAvatarModal
+          employee={{
+            member_post_id: emp.member_post_id,
+            title: emp.title ?? emp.member_post_id,
+            avatar_resolved: emp.avatar_resolved,
+          }}
+          onClose={onClose}
+        />
+      </div>
+    );
+
+    // Default tab is first-set Micah
+    expect(screen.getByTestId('avatar-candidate-grid')).toBeTruthy();
+    expect(screen.queryByTestId('avatar-preset-grid')).toBeNull();
+
+    // Switch to second style pack (Cyber Crew, 24 avatars)
+    fireEvent.click(screen.getByTestId('avatar-style-tab-cyber-crew'));
+    const presetGrid = screen.getByTestId('avatar-preset-grid');
+    expect(presetGrid.querySelectorAll('button.av-preset-cand')).toHaveLength(24);
+
+    // Pick #13 -> updates live 72px preview immediately
+    fireEvent.click(screen.getByTestId('avatar-preset-cyber-13'));
+    const previewImg = screen
+      .getByTestId('avatar-preview-main')
+      .querySelector('img') as HTMLImageElement;
+    expect(previewImg.getAttribute('src')).toBe('/avatars/cyber-crew/cyber-13.webp');
+
+    // Save sends PUT with kind='preset' and syncs store
+    const savedEmployee = makeEmployee({
+      member_post_id: 'frago-dev',
+      title: '开发者',
+      avatar: {
+        kind: 'preset',
+        pack_id: 'cyber-crew',
+        avatar_id: 'cyber-13',
+        updated_at: '2026-12-07T04:00:00Z',
+      },
+      avatar_resolved: {
+        kind: 'preset',
+        effective_kind: 'preset',
+        seed: 'frago-dev',
+        bg_color: '#e8edf3',
+        palette_id: 'mist-blue',
+        pack_id: 'cyber-crew',
+        avatar_id: 'cyber-13',
+        preset_url: '/avatars/cyber-crew/cyber-13.webp',
+        mime_type: 'image/webp',
+        upload_url: null,
+        fallback_reason: null,
+        updated_at: '2026-12-07T04:00:00Z',
+      },
+    });
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => savedEmployee,
+    });
+
+    fireEvent.click(screen.getByTestId('avatar-save-btn'));
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledWith(
+        '/api/employees/frago-dev/avatar',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({
+            kind: 'preset',
+            pack_id: 'cyber-crew',
+            avatar_id: 'cyber-13',
+          }),
+        })
+      );
+    });
+
+    await waitFor(() => {
+      const cardImg = screen
+        .getByTestId('emp-card-preset')
+        .querySelector('img') as HTMLImageElement;
+      expect(cardImg.getAttribute('src')).toBe('/avatars/cyber-crew/cyber-13.webp');
+    });
+
+    // Broken preset image falls back cleanly to deterministic Micah
+    const cardImg = screen
+      .getByTestId('emp-card-preset')
+      .querySelector('img') as HTMLImageElement;
+    fireEvent.error(cardImg);
+    expect(cardImg.getAttribute('src')?.startsWith('data:image/svg+xml;utf8,')).toBe(true);
+  });
 });

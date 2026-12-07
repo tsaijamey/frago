@@ -39,13 +39,74 @@ export const ALLOWED_AVATAR_MIME_TYPES = new Set([
 
 export const ALLOWED_AVATAR_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
 
-export type AvatarKind = 'default' | 'micah' | 'upload';
+export type AvatarKind = 'default' | 'micah' | 'preset' | 'upload';
+
+export interface AvatarPresetItem {
+  id: string;
+  index: number;
+  url: string;
+  labelZh: string;
+  labelEn: string;
+}
+
+export interface AvatarPresetPack {
+  id: string;
+  labelZh: string;
+  labelEn: string;
+  items: readonly AvatarPresetItem[];
+}
+
+export const AVATAR_PRESET_PACKS: readonly AvatarPresetPack[] = [
+  {
+    id: 'cyber-crew',
+    labelZh: '赛博员工',
+    labelEn: 'Cyber Crew',
+    items: Array.from({ length: 24 }, (_, idx) => {
+      const num = String(idx + 1).padStart(2, '0');
+      const id = `cyber-${num}`;
+      return {
+        id,
+        index: idx + 1,
+        url: `/avatars/cyber-crew/${id}.webp`,
+        labelZh: `#${num}`,
+        labelEn: `#${num}`,
+      };
+    }),
+  },
+] as const;
+
+export function findPresetPack(packId?: string | null): AvatarPresetPack | undefined {
+  if (!packId) return undefined;
+  const clean = packId.trim().toLowerCase();
+  return AVATAR_PRESET_PACKS.find((p) => p.id === clean);
+}
+
+export function findPresetAvatar(
+  packId?: string | null,
+  avatarId?: string | null
+): { pack: AvatarPresetPack; item: AvatarPresetItem } | undefined {
+  const pack = findPresetPack(packId);
+  if (!pack || !avatarId) return undefined;
+  const cleanId = avatarId.trim().toLowerCase();
+  const item = pack.items.find((it) => it.id === cleanId);
+  if (!item) return undefined;
+  return { pack, item };
+}
+
+export function resolvePresetAvatarUrl(
+  packId?: string | null,
+  avatarId?: string | null
+): string | null {
+  return findPresetAvatar(packId, avatarId)?.item.url ?? null;
+}
 
 export interface EmployeeAvatarSpec {
   kind: AvatarKind;
   seed?: string;
   bg_color?: string;
   palette_id?: string;
+  pack_id?: string | null;
+  avatar_id?: string | null;
   upload_file?: string | null;
   mime_type?: string | null;
   updated_at?: string;
@@ -57,6 +118,9 @@ export interface EmployeeAvatarResolved {
   seed: string;
   bg_color: string;
   palette_id: string;
+  pack_id?: string | null;
+  avatar_id?: string | null;
+  preset_url?: string | null;
   mime_type?: string | null;
   upload_url?: string | null;
   fallback_reason?: 'missing' | 'corrupted' | 'unreadable' | null;
@@ -83,6 +147,12 @@ export type AvatarDraft =
       seed: string;
       bgColor: string;
       paletteId: string;
+    }
+  | {
+      kind: 'preset';
+      packId: string;
+      avatarId: string;
+      presetUrl: string;
     }
   | {
       kind: 'upload';
@@ -290,6 +360,18 @@ export function avatarDraftFromResolved(
       mimeType: resolved.mime_type || 'image/png',
       existingUrl: resolved.upload_url,
     };
+  }
+  if (resolved.effective_kind === 'preset' && resolved.pack_id && resolved.avatar_id) {
+    const presetUrl =
+      resolved.preset_url || resolvePresetAvatarUrl(resolved.pack_id, resolved.avatar_id);
+    if (presetUrl) {
+      return {
+        kind: 'preset',
+        packId: resolved.pack_id,
+        avatarId: resolved.avatar_id,
+        presetUrl,
+      };
+    }
   }
   if (resolved.effective_kind === 'micah') {
     const palette =

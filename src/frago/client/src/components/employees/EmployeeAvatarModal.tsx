@@ -16,20 +16,25 @@ import EmployeeAvatar from './EmployeeAvatar';
 import {
   resetEmployeeAvatar,
   updateEmployeeAvatarMicah,
+  updateEmployeeAvatarPreset,
   uploadEmployeeAvatarFile,
   type EmployeeAvatarResolved,
   type EmployeePost,
 } from '@/hooks/useEmployees';
 import {
+  AVATAR_PRESET_PACKS,
   avatarDraftFromResolved,
   defaultAvatarSpec,
   findPaletteEntry,
+  findPresetAvatar,
+  findPresetPack,
   generateShuffleBatch,
   isDraftDefault,
   readFileAsDataUrl,
   validateAvatarFileClient,
   type AvatarCandidate,
   type AvatarDraft,
+  type AvatarPresetItem,
 } from '@/utils/employeeAvatar';
 
 export interface EmployeeAvatarTarget {
@@ -53,6 +58,7 @@ export default function EmployeeAvatarModal({
   const isZh = i18n.language?.startsWith('zh');
 
   const [draft, setDraft] = useState<AvatarDraft | null>(null);
+  const [activeStyle, setActiveStyle] = useState<string>('micah');
   const [batch, setBatch] = useState(0);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -64,13 +70,16 @@ export default function EmployeeAvatarModal({
   useEffect(() => {
     if (!employee) {
       setDraft(null);
+      setActiveStyle('micah');
       setBatch(0);
       setSaving(false);
       setErrorMsg(null);
       setToastMsg(null);
       return;
     }
-    setDraft(avatarDraftFromResolved(employee.member_post_id, employee.avatar_resolved));
+    const initDraft = avatarDraftFromResolved(employee.member_post_id, employee.avatar_resolved);
+    setDraft(initDraft);
+    setActiveStyle(initDraft.kind === 'preset' ? initDraft.packId : 'micah');
     setBatch(0);
     setSaving(false);
     setErrorMsg(null);
@@ -148,6 +157,20 @@ export default function EmployeeAvatarModal({
     []
   );
 
+  const handlePickPreset = useCallback(
+    (packId: string, item: AvatarPresetItem) => {
+      setErrorMsg(null);
+      setToastMsg(null);
+      setDraft({
+        kind: 'preset',
+        packId,
+        avatarId: item.id,
+        presetUrl: item.url,
+      });
+    },
+    []
+  );
+
   const handleShuffle = useCallback(() => {
     setErrorMsg(null);
     setBatch((b) => b + 1);
@@ -182,6 +205,11 @@ export default function EmployeeAvatarModal({
           filename: draft.fileName,
           content_type: draft.mimeType,
         });
+      } else if (draft.kind === 'preset') {
+        updated = await updateEmployeeAvatarPreset(employee.member_post_id, {
+          pack_id: draft.packId,
+          avatar_id: draft.avatarId,
+        });
       } else if (isDraftDefault(employee.member_post_id, draft)) {
         updated = await resetEmployeeAvatar(employee.member_post_id);
       } else {
@@ -206,16 +234,19 @@ export default function EmployeeAvatarModal({
 
   const isDef = isDraftDefault(employee.member_post_id, draft);
   const activePalette =
-    draft.kind !== 'upload'
+    draft.kind === 'default' || draft.kind === 'micah'
       ? findPaletteEntry(draft.bgColor, draft.paletteId)
       : undefined;
   const paletteLabel = activePalette
     ? isZh
       ? activePalette.labelZh
       : activePalette.labelEn
-    : draft.kind !== 'upload'
+    : draft.kind === 'default' || draft.kind === 'micah'
       ? draft.bgColor
       : '';
+  const activePresetInfo =
+    draft.kind === 'preset' ? findPresetAvatar(draft.packId, draft.avatarId) : undefined;
+  const selectedPack = activeStyle !== 'micah' ? findPresetPack(activeStyle) : undefined;
 
   const content = (
     <div
@@ -270,6 +301,23 @@ export default function EmployeeAvatarModal({
                         {t('employees.avatar.sourceUpload')}
                       </span>
                       <span className="truncate">{draft.fileName}</span>
+                    </>
+                  ) : draft.kind === 'preset' ? (
+                    <>
+                      <span className="av-src-pill">
+                        {activePresetInfo
+                          ? isZh
+                            ? activePresetInfo.pack.labelZh
+                            : activePresetInfo.pack.labelEn
+                          : t('employees.avatar.sourcePreset')}
+                      </span>
+                      <span>
+                        {activePresetInfo
+                          ? isZh
+                            ? activePresetInfo.item.labelZh
+                            : activePresetInfo.item.labelEn
+                          : draft.avatarId}
+                      </span>
                     </>
                   ) : isDef ? (
                     <>
@@ -364,65 +412,151 @@ export default function EmployeeAvatarModal({
             </div>
           </div>
 
-          {/* 区段 2：内置 DiceBear Micah 4×2 换一批挑选 */}
+          {/* 区段 2：多套内置风格切换（第一套 DiceBear Micah + 第二套赛博数字员工 24 选 1） */}
           <div className="av-sec">
             <div className="av-sec-h">
-              <span className="av-sec-t">{t('employees.avatar.micahSectionTitle')}</span>
-              <button
-                type="button"
-                className="emp-btn av-shuffle-btn"
-                data-testid="avatar-shuffle-btn"
-                disabled={saving}
-                onClick={handleShuffle}
-              >
-                <RefreshCw size={12} strokeWidth={1.7} />
-                {t('employees.avatar.shuffle')}
-              </button>
-            </div>
-            <div
-              className="av-cand-grid"
-              data-testid="avatar-candidate-grid"
-              data-batch={batch}
-            >
-              {candidates.map((cand, idx) => {
-                const isSelected =
-                  draft.kind !== 'upload' &&
-                  draft.seed === cand.seed &&
-                  draft.bgColor.toLowerCase() === cand.bgColor.toLowerCase();
-                const candDraft: AvatarDraft = {
-                  kind: 'micah',
-                  seed: cand.seed,
-                  bgColor: cand.bgColor,
-                  paletteId: cand.paletteId,
-                };
-                return (
+              <div className="av-sec-title-group">
+                <span className="av-sec-t">{t('employees.avatar.stylesSectionTitle')}</span>
+                <div
+                  className="av-style-tabs"
+                  role="tablist"
+                  aria-label={t('employees.avatar.stylesSectionTitle')}
+                  data-testid="avatar-style-tabs"
+                >
                   <button
-                    key={`${cand.seed}|${cand.bgColor}`}
                     type="button"
-                    className={`av-cand ${isSelected ? 'on' : ''}`}
-                    data-testid={`avatar-cand-${idx}`}
-                    data-cand-key={`${cand.seed}|${cand.bgColor}`}
-                    aria-pressed={isSelected}
+                    role="tab"
+                    aria-selected={activeStyle === 'micah'}
+                    className={`av-style-tab ${activeStyle === 'micah' ? 'on' : ''}`}
+                    data-testid="avatar-style-tab-micah"
                     disabled={saving}
-                    onClick={() => handlePickCandidate(cand)}
+                    onClick={() => setActiveStyle('micah')}
                   >
-                    <EmployeeAvatar
-                      employeeId={employee.member_post_id}
-                      previewDraft={candDraft}
-                      size={52}
-                    />
-                    <span className="av-cand-lbl">
-                      <i
-                        className="av-cand-swatch"
-                        style={{ background: cand.bgColor }}
-                        aria-hidden="true"
-                      />
-                      {isZh ? cand.labelZh : cand.labelEn}
-                    </span>
+                    {t('employees.avatar.styleMicah')}
                   </button>
-                );
-              })}
+                  {AVATAR_PRESET_PACKS.map((pack) => (
+                    <button
+                      key={pack.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeStyle === pack.id}
+                      className={`av-style-tab ${activeStyle === pack.id ? 'on' : ''}`}
+                      data-testid={`avatar-style-tab-${pack.id}`}
+                      disabled={saving}
+                      onClick={() => setActiveStyle(pack.id)}
+                    >
+                      <span>{isZh ? pack.labelZh : pack.labelEn}</span>
+                      <span className="av-style-count">{pack.items.length}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {activeStyle === 'micah' ? (
+                <button
+                  type="button"
+                  className="emp-btn av-shuffle-btn"
+                  data-testid="avatar-shuffle-btn"
+                  disabled={saving}
+                  onClick={handleShuffle}
+                >
+                  <RefreshCw size={12} strokeWidth={1.7} />
+                  {t('employees.avatar.shuffle')}
+                </button>
+              ) : (
+                <span className="av-sec-sub">
+                  {t('employees.avatar.presetPackHint', {
+                    count: selectedPack?.items.length ?? 0,
+                  })}
+                </span>
+              )}
             </div>
+
+            {activeStyle === 'micah' ? (
+              <div
+                className="av-cand-grid"
+                data-testid="avatar-candidate-grid"
+                data-batch={batch}
+              >
+                {candidates.map((cand, idx) => {
+                  const isSelected =
+                    (draft.kind === 'default' || draft.kind === 'micah') &&
+                    draft.seed === cand.seed &&
+                    draft.bgColor.toLowerCase() === cand.bgColor.toLowerCase();
+                  const candDraft: AvatarDraft = {
+                    kind: 'micah',
+                    seed: cand.seed,
+                    bgColor: cand.bgColor,
+                    paletteId: cand.paletteId,
+                  };
+                  return (
+                    <button
+                      key={`${cand.seed}|${cand.bgColor}`}
+                      type="button"
+                      className={`av-cand ${isSelected ? 'on' : ''}`}
+                      data-testid={`avatar-cand-${idx}`}
+                      data-cand-key={`${cand.seed}|${cand.bgColor}`}
+                      aria-pressed={isSelected}
+                      disabled={saving}
+                      onClick={() => handlePickCandidate(cand)}
+                    >
+                      <EmployeeAvatar
+                        employeeId={employee.member_post_id}
+                        previewDraft={candDraft}
+                        size={52}
+                      />
+                      <span className="av-cand-lbl">
+                        <i
+                          className="av-cand-swatch"
+                          style={{ background: cand.bgColor }}
+                          aria-hidden="true"
+                        />
+                        {isZh ? cand.labelZh : cand.labelEn}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : selectedPack ? (
+              <div
+                className="av-cand-grid av-preset-grid"
+                data-testid="avatar-preset-grid"
+                data-pack-id={selectedPack.id}
+              >
+                {selectedPack.items.map((item) => {
+                  const isSelected =
+                    draft.kind === 'preset' &&
+                    draft.packId === selectedPack.id &&
+                    draft.avatarId === item.id;
+                  const itemDraft: AvatarDraft = {
+                    kind: 'preset',
+                    packId: selectedPack.id,
+                    avatarId: item.id,
+                    presetUrl: item.url,
+                  };
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`av-cand av-preset-cand ${isSelected ? 'on' : ''}`}
+                      data-testid={`avatar-preset-${item.id}`}
+                      data-preset-id={item.id}
+                      aria-pressed={isSelected}
+                      disabled={saving}
+                      onClick={() => handlePickPreset(selectedPack.id, item)}
+                    >
+                      <EmployeeAvatar
+                        employeeId={employee.member_post_id}
+                        previewDraft={itemDraft}
+                        size={52}
+                      />
+                      <span className="av-cand-lbl">
+                        {isZh ? item.labelZh : item.labelEn}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
           </div>
 
           {errorMsg ? (
