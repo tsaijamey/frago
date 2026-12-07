@@ -27,8 +27,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import i18n from '@/i18n';
+import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
 import { fetchPending, waitForSession, type PendingLaunch } from '@/hooks/useAgentClients';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 
 /**
  * 编号有了之后，隔多久重取一次会话清单。
@@ -72,6 +74,8 @@ export interface SessionLaunch {
   phase: LaunchPhase;
   /** 没起来的原因，照抄服务端的说法。 */
   error: string | null;
+  /** 提交时的完整草稿与附件，供启动态展示附件及启动失败后「编辑重发」无损回填。 */
+  draft?: NewSessionDraft;
   at: number;
 }
 
@@ -79,7 +83,7 @@ export interface SessionLaunchState {
   /** 正在起的那一场；没有就是 null。 */
   launch: SessionLaunch | null;
   /** 对话框建完那一刻调它，把这次新建接过来。 */
-  begin: (pending: PendingLaunch, text: string) => void;
+  begin: (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => void;
   /** 人把没起来的那张卡收掉。 */
   dismiss: () => void;
 }
@@ -110,31 +114,82 @@ export function useSessionLaunch({
   recordCount = 0,
 }: UseSessionLaunchOptions): SessionLaunchState {
   const [launch, setLaunch] = useState<SessionLaunch | null>(null);
+  const launchRef = useRef<SessionLaunch | null>(launch);
+  launchRef.current = launch;
   // 这两个回调每渲染都是新的，放进 ref 让效应不必跟着它们重跑。
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
 
-  const begin = useCallback((pending: PendingLaunch, text: string) => {
-    setLaunch({
-      handle: pending.handle,
-      agentName: pending.display_name,
-      cwd: pending.cwd,
-      text: text.trim(),
-      sessionId: pending.session_id,
-      employeeId: pending.employee_id ?? null,
-      employeeTitle: pending.employee_title ?? null,
-      employeeColor: pending.employee_color ?? null,
-      // 编号当场就有的（claude）直接进第二档：它没有"认领"这一段可等。
-      phase: pending.session_id ? 'warming' : 'claiming',
-      error: null,
-      at: Date.now(),
-    });
-    if (pending.session_id) onReadyRef.current(pending.session_id);
-  }, []);
+  const begin = useCallback(
+    (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => {
+      setLaunch({
+        handle: pending.handle,
+        agentName: pending.display_name,
+        cwd: pending.cwd,
+        text: text.trim(),
+        sessionId: pending.session_id,
+        employeeId: pending.employee_id ?? null,
+        employeeTitle: pending.employee_title ?? null,
+        employeeColor: pending.employee_color ?? null,
+        // 编号当场就有的（claude）直接进第二档：它没有"认领"这一段可等。
+        phase: pending.session_id ? 'warming' : 'claiming',
+        error: null,
+        draft,
+        at: Date.now(),
+      });
+      if (pending.session_id) onReadyRef.current(pending.session_id);
+    },
+    []
+  );
 
   const dismiss = useCallback(() => setLaunch(null), []);
+
+  // 实时通道监听：后端认领到真编号或启动失败时，毫秒级推送 session_launch_resolved，减少轮询空等。
+  useEffect(() => {
+    if (!launch || launch.phase === 'failed') return;
+    const handle = launch.handle;
+    const ws = getWebSocketClient();
+    const unsub = ws.on(MessageType.SESSION_LAUNCH_RESOLVED, (msg: WebSocketMessage) => {
+      const data = msg.data;
+      if (!data || data.handle !== handle) return;
+      const err = typeof data.error === 'string' && data.error.trim() ? data.error : null;
+      const sid = typeof data.session_id === 'string' && data.session_id.trim() ? data.session_id : null;
+      const finished = Boolean(data.finished);
+
+      if (err) {
+        setLaunch((cur) =>
+          cur && cur.handle === handle ? { ...cur, phase: 'failed', error: err } : cur
+        );
+        return;
+      }
+      if (sid) {
+        const cur = launchRef.current;
+        const shouldNotifyReady = Boolean(cur && cur.handle === handle && !cur.sessionId);
+        setLaunch((prev) => {
+          if (!prev || prev.handle !== handle) return prev;
+          if (prev.sessionId === sid && prev.phase === 'warming') return prev;
+          return { ...prev, sessionId: sid, phase: 'warming', error: null };
+        });
+        if (shouldNotifyReady) {
+          onReadyRef.current(sid);
+        }
+        void reloadRef.current();
+        return;
+      }
+      if (finished) {
+        setLaunch((cur) =>
+          cur && cur.handle === handle && !cur.sessionId
+            ? { ...cur, phase: 'failed', error: i18n.t('workbench.errors.launchFailed') }
+            : cur
+        );
+      }
+    });
+    return () => {
+      unsub();
+    };
+  }, [launch?.handle, launch?.phase]);
 
   // 认领编号那一档：问到编号就转进「正在启动」，问不到就照实说没起来。
   useEffect(() => {

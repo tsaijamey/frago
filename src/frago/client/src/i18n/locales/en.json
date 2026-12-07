@@ -2853,7 +2853,8 @@
       "suspendedHint": "Auto-send paused until the interrupting message completes",
       "moveUp": "Move up",
       "moveDown": "Move down",
-      "remove": "Cancel"
+      "remove": "Cancel",
+      "enqueuing": "Queuing…"
     },
     "callbackInbox": {
       "runningBar": "{{n}} background receipt(s) ready — will merge after this turn",
@@ -3049,19 +3050,26 @@
     },
     "launch": {
       "title": "Starting a {{name}} task",
-      "failedTitle": "This one didn't start",
+      "failedTitle": "Failed to start",
       "firstMessage": "The first message, already sent",
-      "stepClaim": "{{name}} reports the session id",
-      "stepFirstRecord": "It writes its first record",
-      "hint": "This panel gives way to the record stream once the task is up — usually a few seconds.",
-      "failed": "Didn't start: {{reason}}",
-      "backToEdit": "Back to edit",
-      "dismiss": "Dismiss",
-      "ceilingTimeout": "Still not in the list after {{seconds}}s — it may not have started; check the server log",
+      "stepClaim": "Preparing session",
+      "stepFirstRecord": "Sending",
+      "stepPrepare": "Preparing session",
+      "stepSending": "Sending",
+      "stepPickedUp": "Picked up",
+      "hint": "This view joins the conversation automatically — usually a few seconds.",
+      "failed": "Failed to start: {{reason}}",
+      "backToEdit": "Edit & resend",
+      "dismiss": "Discard",
+      "ceilingTimeout": "Still not ready after {{seconds}}s — it may not have started; check the server log",
       "railTitle": "New task",
-      "railClaiming": "Starting {{name}}, waiting for its id",
-      "railWarming": "{{name}} is up, waiting for its first record",
-      "railFailed": "Didn't start — see the middle column"
+      "railClaiming": "Preparing session",
+      "railWarming": "Running",
+      "railFailed": "Failed to start — click to view",
+      "composerWaitHint": "You can follow up once the session is ready",
+      "composerWaitBtn": "Waiting…",
+      "composerDraftReadyHint": "You can draft a follow-up while the session gets ready",
+      "detailSettings": "Settings"
     },
     "progress": {
       "onItsWay": "On its way",

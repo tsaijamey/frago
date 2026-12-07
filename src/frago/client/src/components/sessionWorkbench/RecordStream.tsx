@@ -101,6 +101,8 @@ import {
 } from '@/utils/asyncCallbackBlocks';
 import type { WorkbenchMark } from '@/hooks/useSessionMarks';
 import SendProgress from './SendProgress';
+import LaunchStreamEntry from './LaunchStreamEntry';
+import type { SessionLaunch } from '@/hooks/useSessionLaunch';
 import StreamMinimap from './StreamMinimap';
 import type { StackPopoverState } from './StackPopover';
 import { computeFinalAgentSayIds } from '@/utils/stackRailLayout';
@@ -1641,6 +1643,12 @@ export interface RecordStreamProps {
   onCloseFileViewer?: () => void;
   /** 当前会话是否处于「待你处理 (For you)」状态（用于避免无交互卡时误亮等待拍板警报）。 */
   forYou?: boolean;
+  /** 新建会话提交后的原地启动态：由真实对话流直接承接，彻底撤销独立假壳。 */
+  pendingLaunch?: SessionLaunch | null;
+  /** 启动失败时放弃本次新建的回调。 */
+  onDismissLaunch?: () => void;
+  /** 启动失败时回到新建页编辑重发的回调。 */
+  onEditRetryLaunch?: () => void;
 }
 
 interface WatcherSlice {
@@ -1933,6 +1941,9 @@ export default function RecordStream({
   onCloseStackPopover,
   onCloseFileViewer,
   forYou = false,
+  pendingLaunch = null,
+  onDismissLaunch,
+  onEditRetryLaunch,
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
@@ -3522,7 +3533,7 @@ export default function RecordStream({
     onStreamScrollbarWidthChange,
   ]);
 
-  if (!sessionId) {
+  if (!sessionId && !pendingLaunch) {
     return (
       <div className="wb-empty-fill">
         <EmptyState
@@ -3826,7 +3837,16 @@ export default function RecordStream({
             </p>
           ) : null}
 
+          {pendingLaunch && !records.length && !watcherOpen ? (
+            <LaunchStreamEntry
+              launch={pendingLaunch}
+              onDismiss={onDismissLaunch}
+              onBackToEdit={onEditRetryLaunch}
+            />
+          ) : null}
+
           {!records.length &&
+          !pendingLaunch &&
           !loading &&
           !watcherWaitingForInitial &&
           !error &&

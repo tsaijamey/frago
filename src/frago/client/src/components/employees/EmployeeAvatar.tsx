@@ -19,7 +19,7 @@ import {
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
-export type AvatarSize = 16 | 24 | 28 | 32 | 40 | 48 | 52 | 64 | 72;
+export type AvatarSize = 16 | 20 | 22 | 24 | 28 | 32 | 40 | 48 | 52 | 64 | 72;
 
 export type AvatarStatusBadge =
   | 'running'
@@ -188,6 +188,14 @@ export default function EmployeeAvatar({
   const effectiveKind = computed.isRaster && rasterFailed ? 'default' : computed.kind;
 
   const rootCls = `emp-av emp-av-${size} ${className}`.trim();
+  const rootSizeStyle = {
+    width: size,
+    height: size,
+    minWidth: size,
+    minHeight: size,
+    maxWidth: size,
+    maxHeight: size,
+  };
 
   const inner = (
     <>
@@ -197,6 +205,7 @@ export default function EmployeeAvatar({
         alt={ariaLabel || title || employeeId}
         width={size}
         height={size}
+        style={{ width: size, height: size, maxWidth: '100%', maxHeight: '100%' }}
         draggable={false}
         onError={() => {
           if (computed.isRaster && !rasterFailed) {
@@ -225,6 +234,7 @@ export default function EmployeeAvatar({
       <button
         type="button"
         className={rootCls}
+        style={rootSizeStyle}
         onClick={onClick}
         title={title}
         aria-label={ariaLabel || title || employeeId}
@@ -244,6 +254,7 @@ export default function EmployeeAvatar({
   return (
     <span
       className={rootCls}
+      style={rootSizeStyle}
       title={title}
       aria-label={ariaLabel}
       data-testid={testId}

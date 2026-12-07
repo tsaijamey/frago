@@ -72,6 +72,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent,
 import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -82,7 +83,9 @@ import {
   Home,
   Info,
   RefreshCw,
+  RotateCcw,
   Search,
+  SlidersHorizontal,
   Sparkles,
   SquareTerminal,
   X,
@@ -91,7 +94,12 @@ import { browseDirectories, getSystemDirectories } from '../../api/client';
 import { getRecentDirectories, addRecentDirectory } from '../../utils/recentDirectories';
 import { readEmployeeMru, sortEmployeesByMru, touchEmployeeMru } from '../../utils/employeeMru';
 import AttachmentStrip from '@/components/ui/AttachmentStrip';
-import { useAttachments } from '@/hooks/useAttachments';
+import {
+  useAttachments,
+  type AttachedDoc,
+  type AttachedImage,
+} from '@/hooks/useAttachments';
+import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import { modKey } from '@/hooks/usePlatform';
 import { useDataStore } from '@/stores/dataStore';
 import { usePageStore } from '@/stores/pageStore';
@@ -161,14 +169,33 @@ function rememberLastEmployee(memberPostId: string): void {
   }
 }
 
+export interface NewSessionDraft {
+  text: string;
+  images: AttachedImage[];
+  documents: AttachedDoc[];
+  cwd?: string;
+  agent?: string | null;
+}
+
 interface NewSessionModalProps {
   isOpen: boolean;
   onClose: () => void;
   /**
    * 建出去了。第二个参数是人刚打的那第一句话——面板交接后就没别的地方存了，而接下来
-   * 那十几秒的等待要靠它告诉人"你在等的是哪一句"。
+   * 那十几秒的等待要靠它告诉人"你在等的是哪一句"。第三个参数携带完整草稿（含附件），
+   * 供启动失败时原位保留与「编辑重发」无损还原。
    */
-  onCreated: (launch: PendingLaunch, text: string) => void;
+  onCreated: (launch: PendingLaunch, text: string, draft?: NewSessionDraft) => void;
+  /**
+   * 锁定员工精简模式（员工聚焦页右栏内联新建）：
+   * 传入后跳过全量员工拉取，隐藏模式二选一与员工网格，顶部收拢为 44px 员工上下文身份条，
+   * 且不改写全局 Tasks 页的 `LAST_EMPLOYEE_KEY` 记忆。
+   */
+  lockedEmployee?: EmployeePost | null;
+  /** 锁定员工模式下顶栏「详情设置」回调。 */
+  onOpenEmployeeDetail?: (post: EmployeePost) => void;
+  /** 启动失败后点「编辑重发」回填的原始草稿与附件。 */
+  initialDraft?: NewSessionDraft | null;
 }
 
 interface DirChoice {
@@ -176,8 +203,16 @@ interface DirChoice {
   hint?: string;
 }
 
-export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessionModalProps) {
+export default function NewSessionModal({
+  isOpen,
+  onClose,
+  onCreated,
+  lockedEmployee = null,
+  onOpenEmployeeDetail,
+  initialDraft = null,
+}: NewSessionModalProps) {
   const { t } = useTranslation();
+  const isLocked = Boolean(lockedEmployee);
   const switchPage = usePageStore((s) => s.switchPage);
   const allSkills = useDataStore((s) => s.skills);
   const [choices, setChoices] = useState<DirChoice[]>([]);
@@ -187,7 +222,8 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
   const [error, setError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [agent, setAgent] = useState<string | null>(null);
-  const [showUnavailable, setShowUnavailable] = useState(false);
+  const [kernelMenuOpen, setKernelMenuOpen] = useState(false);
+  const [cwdDrawerOpen, setCwdDrawerOpen] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [listing, setListing] = useState<DirectoryListing | null>(null);
   const [browseLoading, setBrowseLoading] = useState(false);
@@ -214,6 +250,7 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
   const [expectSkeletonC3, setExpectSkeletonC3] = useState<boolean>(
     () => readLastEmployee() !== ''
   );
+  const kernelWrapRef = useRef<HTMLDivElement | null>(null);
   const empPickerRef = useRef<HTMLDivElement | null>(null);
   const empSearchRef = useRef<HTMLInputElement | null>(null);
   const detailCacheRef = useRef<Map<string, EmployeeDetail>>(new Map());
@@ -221,7 +258,7 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
   const userTouchedEmployeeRef = useRef(false);
   const userTouchedAgentRef = useRef(false);
   const userTouchedDirRef = useRef(false);
-  const { images, documents, addFiles, removeImage, removeDocument, clear, count } =
+  const { images, documents, addFiles, removeImage, removeDocument, clear, restore, count } =
     useAttachments();
   /** 连点几层，回来的顺序未必是点下去的顺序。只认最后一次点的那一层。 */
   const browseSeq = useRef(0);
@@ -233,7 +270,8 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     setSkills((prev) => prev.filter((s) => s.name !== name));
   }, []);
 
-  const empState = useEmployeeList(isOpen, {
+  // 锁定员工模式下跳过全量员工拉取，首屏即开即用
+  const empState = useEmployeeList(isOpen && !isLocked, {
     view: 'picker',
     timeoutMs: EMPLOYEE_LOAD_TIMEOUT_MS,
   });
@@ -322,9 +360,10 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     [empState.employees, mruMap]
   );
   const selectedEmployee = useMemo<EmployeePost | null>(() => {
+    if (lockedEmployee) return lockedEmployee;
     if (!selectedEmployeeId) return null;
     return orderedEmployees.find((e) => e.member_post_id === selectedEmployeeId) ?? null;
-  }, [orderedEmployees, selectedEmployeeId]);
+  }, [lockedEmployee, orderedEmployees, selectedEmployeeId]);
 
   /**
    * 优先展示区（最多 6 个最近选用员工）：
@@ -365,7 +404,6 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
 
   const clients = useAgentClients(isOpen);
   const selectable = useMemo(() => clients.agents.filter((a) => a.selectable), [clients.agents]);
-  const unavailable = useMemo(() => clients.agents.filter((a) => !a.selectable), [clients.agents]);
 
   /**
    * 这一趟该选中谁，**在渲染里当场算出来**，不等任何副作用补。
@@ -525,6 +563,25 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     };
   }, [empPickerOpen]);
 
+  // 内核下拉菜单外点与 Esc 收起
+  useEffect(() => {
+    if (!kernelMenuOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (kernelWrapRef.current && !kernelWrapRef.current.contains(e.target as Node)) {
+        setKernelMenuOpen(false);
+      }
+    };
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setKernelMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [kernelMenuOpen]);
+
   useEffect(() => {
     if (!isOpen) {
       setSkeletonShownAt(null);
@@ -533,15 +590,23 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
       setPlainFallback(false);
       return;
     }
-    setText('');
-    setSkills([]);
+    setText(initialDraft?.text ?? '');
+    setSkills(
+      lockedEmployee
+        ? (lockedEmployee.skills ?? []).map((name) => {
+            const matched = allSkills.find((s) => s.name === name);
+            return matched ?? { name, description: '', file_path: '' };
+          })
+        : []
+    );
     setError(null);
     setCreating(false);
-    setShowUnavailable(false);
+    setKernelMenuOpen(false);
+    setCwdDrawerOpen(false);
     setBrowsing(false);
     setListing(null);
     setFilter('');
-    setSelectedEmployeeId(null);
+    setSelectedEmployeeId(lockedEmployee ? lockedEmployee.member_post_id : null);
     setEmpDetail(null);
     setEmpDetailLoading(false);
     setEmpDetailError(null);
@@ -558,10 +623,21 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     detailCacheRef.current.clear();
     detailSeqRef.current += 1;
     userTouchedEmployeeRef.current = false;
-    userTouchedAgentRef.current = false;
-    userTouchedDirRef.current = false;
-    setAgent(null);
-    clear();
+    userTouchedAgentRef.current = Boolean(initialDraft?.agent);
+    userTouchedDirRef.current = Boolean(initialDraft?.cwd);
+    setAgent(initialDraft?.agent ?? null);
+    if (initialDraft && (initialDraft.images.length > 0 || initialDraft.documents.length > 0)) {
+      restore(initialDraft.images, initialDraft.documents);
+    } else {
+      clear();
+    }
+    if (initialDraft?.cwd) {
+      setDir(initialDraft.cwd);
+    } else if (lockedEmployee) {
+      setDir(lockedEmployee.cwd || DEFAULT_EMPLOYEE_CWD);
+    } else {
+      setDir('');
+    }
 
     let cancelled = false;
 
@@ -591,7 +667,7 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     return () => {
       cancelled = true;
     };
-  }, [isOpen, clear]);
+  }, [isOpen, clear, restore, lockedEmployee, initialDraft, allSkills]);
 
   /**
    * 员工列表加载完成后，默认选中上次挑过的员工（或第一位员工）。
@@ -600,7 +676,7 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
    * - C2 安全回退：若当前选中的记忆员工已被删除，自动安全回退首位可用员工（0 员工回退普通会话），且不覆盖用户手改的目录/内核/草稿。
    */
   useEffect(() => {
-    if (!isOpen || !empState.loaded || empState.error !== null) return;
+    if (!isOpen || isLocked || !empState.loaded || empState.error !== null) return;
 
     if (selectedEmployeeId === null) {
       if (userTouchedEmployeeRef.current || !orderedEmployees.length) return;
@@ -781,11 +857,11 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
       // 这里**不记**这次挑的那一家。临时切换只管这一场：下次打开仍稳定默认设置页里
       // 的「默认主 Agent」。从前那一行 `rememberLastAgent` 会把一次临时选择永久写进
       // 浏览器，之后每一场新会话都忘了切回主力。
-      if (empState.employees.length > 0) {
+      if (!isLocked && empState.employees.length > 0) {
         rememberLastEmployee(selectedEmployee ? selectedEmployee.member_post_id : '');
-        if (selectedEmployee) {
-          setMruMap(touchEmployeeMru(selectedEmployee.member_post_id));
-        }
+      }
+      if (selectedEmployee) {
+        setMruMap(touchEmployeeMru(selectedEmployee.member_post_id));
       }
       addRecentDirectory(dir.trim());
       const enrichedLaunch: PendingLaunch = selectedEmployee
@@ -799,7 +875,14 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
             ),
           }
         : launch;
-      onCreated(enrichedLaunch, first);
+      const submittedDraft: NewSessionDraft = {
+        text: first,
+        images: [...images],
+        documents: [...documents],
+        cwd: dir.trim(),
+        agent: chosen.agent_type,
+      };
+      onCreated(enrichedLaunch, first, submittedDraft);
       onClose();
     } catch (e) {
       // 建不起来就**留在起始页里**并把话原样摆出来。关掉再弹一句提示，人打的那段话
@@ -809,84 +892,136 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
     }
   };
 
+  const currentKernelDisplay =
+    chosen?.display_name ??
+    (effectiveAgent ? kernelLabel(effectiveAgent) : t('workbench.newSession.probing'));
+  const displayCwd = withTilde(dir.trim() || selectedEmployee?.cwd || DEFAULT_EMPLOYEE_CWD);
+  const isDefaultBlocked = Boolean(
+    clients.mainDefault?.blocked && (!selectedEmployee || employeeFollowsMain(selectedEmployee))
+  );
+
   if (!isOpen) return null;
 
   return (
     <div
       data-testid="new-session-inline"
+      data-locked-employee={lockedEmployee ? lockedEmployee.member_post_id : undefined}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-bg-primary"
       onDragOver={(e) => e.preventDefault()}
       onDrop={handleDrop}
       onPaste={handleContainerPaste}
     >
-      {/* 顶部栏：与会话详情页头同高（52px），实时反映当前挑中的员工岗位、CLI Agent 与工作目录 */}
-      <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-border-color px-4">
-        <button
-          type="button"
-          onClick={onClose}
-          className="hidden shrink-0 text-text-muted hover:text-text-primary phone:block"
-          aria-label={t('workbench.page.backToList')}
-        >
-          <ChevronLeft size={16} />
-        </button>
-        <div className="flex min-w-0 flex-1 flex-col justify-center">
-          <h1 className="min-w-0 truncate text-[14px] font-semibold leading-[1.3] text-text-primary">
-            {selectedEmployee
-              ? t('workbench.newSession.titleWithEmployee', { name: selectedEmployee.title })
-              : t('workbench.newSession.title')}
-          </h1>
-          <div className="flex min-h-[15px] min-w-0 items-center gap-1.5 text-[11px] leading-[1.4] text-text-muted">
-            {selectedEmployee ? (
-              <>
-                <span
-                  data-emp-color={resolveEmployeeColor(
-                    selectedEmployee.color,
-                    selectedEmployee.member_post_id
-                  )}
-                  className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--emp-fg,var(--text-secondary))]"
-                >
-                  <span
-                    aria-hidden
-                    className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--emp-fg,var(--accent-primary))]"
-                  />
-                  <span>{selectedEmployee.title}</span>
-                </span>
-                {(chosen || dir.trim()) ? (
-                  <span aria-hidden className="shrink-0 text-text-dim">·</span>
-                ) : null}
-              </>
-            ) : null}
-            {chosen ? (
-              <>
-                <span className="shrink-0 whitespace-nowrap text-text-secondary">
-                  {chosen.display_name}
-                </span>
-                {dir.trim() ? <span aria-hidden className="shrink-0 text-text-dim">·</span> : null}
-              </>
-            ) : null}
-            {dir.trim() ? (
-              <span className="min-w-[56px] truncate font-mono" title={dir.trim()}>
-                {withTilde(dir.trim())}
-              </span>
-            ) : null}
+      {/* 顶部栏：锁定员工模式为一行 44px 员工上下文身份条；全局 Tasks 模式保持 52px 页头 */}
+      {lockedEmployee ? (
+        <header className="empf-new-hd" data-testid="emp-focus-new-header">
+          <div className="empf-new-hd-l">
+            <EmployeeAvatar
+              employeeId={lockedEmployee.member_post_id}
+              avatar={lockedEmployee.avatar_resolved}
+              size={24}
+              testId="emp-focus-new-avatar"
+              ariaLabel={lockedEmployee.title}
+            />
+            <h1 className="empf-new-hd-ttl">
+              {t('workbench.newSession.titleWithEmployee', { name: lockedEmployee.title })}
+            </h1>
           </div>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          className="h-7 shrink-0 rounded-[7px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
-        >
-          {t('workbench.newSession.cancel')}
-        </button>
-      </header>
+          <div className="empf-new-hd-r">
+            {onOpenEmployeeDetail ? (
+              <button
+                type="button"
+                className="emp-launch-settings"
+                data-testid="emp-focus-new-detail-btn"
+                title={t('employees.sessions.editPost')}
+                onClick={() => onOpenEmployeeDetail(lockedEmployee)}
+              >
+                <SlidersHorizontal size={13} strokeWidth={1.7} />
+                <span>{t('workbench.launch.detailSettings')}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              data-testid="emp-focus-new-cancel-btn"
+              onClick={onClose}
+              className="h-7 shrink-0 rounded-[7px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+            >
+              {t('workbench.newSession.cancel')}
+            </button>
+          </div>
+        </header>
+      ) : (
+        <header className="flex h-[52px] shrink-0 items-center gap-2.5 border-b border-border-color px-4">
+          <button
+            type="button"
+            onClick={onClose}
+            className="hidden shrink-0 text-text-muted hover:text-text-primary phone:block"
+            aria-label={t('workbench.page.backToList')}
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <div className="flex min-w-0 flex-1 flex-col justify-center">
+            <h1 className="min-w-0 truncate text-[14px] font-semibold leading-[1.3] text-text-primary">
+              {selectedEmployee
+                ? t('workbench.newSession.titleWithEmployee', { name: selectedEmployee.title })
+                : t('workbench.newSession.title')}
+            </h1>
+            <div className="flex min-h-[15px] min-w-0 items-center gap-1.5 text-[11px] leading-[1.4] text-text-muted">
+              {selectedEmployee ? (
+                <>
+                  <span
+                    data-emp-color={resolveEmployeeColor(
+                      selectedEmployee.color,
+                      selectedEmployee.member_post_id
+                    )}
+                    className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--emp-fg,var(--text-secondary))]"
+                  >
+                    <span
+                      aria-hidden
+                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--emp-fg,var(--accent-primary))]"
+                    />
+                    <span>{selectedEmployee.title}</span>
+                  </span>
+                  {(chosen || dir.trim()) ? (
+                    <span aria-hidden className="shrink-0 text-text-dim">·</span>
+                  ) : null}
+                </>
+              ) : null}
+              {chosen ? (
+                <>
+                  <span className="shrink-0 whitespace-nowrap text-text-secondary">
+                    {chosen.display_name}
+                  </span>
+                  {dir.trim() ? <span aria-hidden className="shrink-0 text-text-dim">·</span> : null}
+                </>
+              ) : null}
+              {dir.trim() ? (
+                <span className="min-w-[56px] truncate font-mono" title={dir.trim()}>
+                  {withTilde(dir.trim())}
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-7 shrink-0 rounded-[7px] px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+          >
+            {t('workbench.newSession.cancel')}
+          </button>
+        </header>
+      )}
 
-      {/* 居中 New Chat 风格起始舞台。
-          底部内距按视口高度收：这一段是滚动的，最后那块（工作目录）在常见视口高度下
-          必须能滚到、点得到——原先写死 pb-12，矮窗口里最后一行贴着底边被切。 */}
-      <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-8 pb-[clamp(24px,5vh,48px)] pt-[clamp(24px,5vh,64px)]">
-        <div className="flex w-full max-w-[720px] flex-col gap-6">
-          {/* 1. 会话模式引导（五态状态机：loading-silent / loading-skeleton / ready-employees / ready-empty / error-timeout） */}
-          {employeePhase === 'loading-silent' ? (
+      {/* 居中起始舞台：锁定员工模式省去员工选择区，首屏重心直接给到宽敞输入框 */}
+      <div
+        className={
+          isLocked
+            ? 'empf-new-wrap'
+            : 'flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-8 pb-[clamp(24px,5vh,48px)] pt-[clamp(24px,5vh,64px)]'
+        }
+      >
+        <div className={isLocked ? 'empf-new-stage' : 'flex w-full max-w-[720px] flex-col gap-5'}>
+          {/* 1. 会话模式引导（仅全局 Tasks 模式呈现，锁定员工模式跳过） */}
+          {isLocked ? null : employeePhase === 'loading-silent' ? (
             <div
               data-testid="new-session-employee-silent"
               aria-busy="true"
@@ -1420,222 +1555,51 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
             </div>
           ) : null}
 
-          {/* 2. CLI Agent 选择条（选中员工时自动对齐该岗位默认内核，也可按需临时改派） */}
-          <div className="flex flex-col gap-2.5 px-0.5">
-            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-              <h2
-                id="new-session-client"
-                className={`${
-                  empState.employees.length > 0
-                    ? 'text-[15px] font-semibold text-text-primary'
-                    : 'text-[15px] font-semibold leading-[1.25] tracking-[-0.015em] text-text-primary'
-                }`}
-              >
-                {t('workbench.newSession.clientLabel')}
-              </h2>
-              <span className="flex items-center gap-2">
-                {/* 临时切走的轻徽章。默认态下整个不出现——默认就是默认，不需要标签。 */}
-                {isTempSwitch ? (
-                  <span
-                    data-testid="new-session-temp-switch-badge"
-                    className="rounded-[4px] bg-accent-warning-10 px-[5px] text-[11px] font-medium leading-4 text-accent-warning"
-                  >
-                    {t('workbench.newSession.tempSwitchBadge')}
-                  </span>
-                ) : null}
-                <span className="text-[12px] text-text-muted">
-                  {t('workbench.newSession.clientHint')}
-                </span>
-              </span>
-            </div>
-
-            {/* 选中员工时，一句轻标说清这一档的内核归属。默认态只此一句，不堆微标、无锁图标。 */}
-            {selectedEmployee && defaultAgentType ? (
-              <p
-                className="text-[12px] text-text-muted"
-                data-testid="new-session-employee-kernel-note"
-              >
-                {employeeFollowsMain(selectedEmployee)
-                  ? t('workbench.newSession.employeeFollowsMain', {
-                      name: displayNameOf(defaultAgentType),
-                    })
-                  : t('workbench.newSession.employeePinnedKernel', {
-                      name: displayNameOf(defaultAgentType),
-                    })}
-              </p>
-            ) : null}
-
-            {/* 默认那一家本机跑不起来了：说清楚，给出口，绝不悄悄换一家顶上。 */}
-            {clients.mainDefault?.blocked && !selectedEmployee ? (
-              <div
-                data-testid="new-session-default-unavailable"
-                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[8px] border border-accent-warning-border bg-accent-warning-10 px-3 py-2 text-[12px] text-text-secondary"
-              >
-                <span>
-                  {t('workbench.newSession.defaultUnavailable', {
-                    name: displayNameOf(clients.mainDefault.agent_kernel),
-                    reason: agentReasonText(clients.mainDefault.block_reason),
-                  })}
-                </span>
-                <a
-                  href="#/settings?tab=general"
-                  className="font-medium text-accent-primary hover:underline"
-                  data-testid="new-session-goto-settings"
-                >
-                  {t('workbench.newSession.gotoSettings')}
-                </a>
-              </div>
-            ) : null}
-
-            {clients.loading && !clients.agents.length ? (
-              <p className="text-[12px] text-text-muted">
-                {t('workbench.newSession.probing')}
-              </p>
-            ) : clients.error ? (
-              <p className="break-words text-xs text-accent-error">{clients.error}</p>
-            ) : !selectable.length ? (
-              <p className="break-words text-xs text-accent-error">
-                {t('workbench.newSession.noneAvailable')}
-              </p>
-            ) : (
-              <div
-                className="flex flex-wrap items-center gap-2"
-                role="radiogroup"
-                aria-labelledby="new-session-client"
-              >
-                {selectable.map((c) => {
-                  const selected = c.agent_type === effectiveAgent;
-                  return (
-                    <button
-                      key={c.agent_type}
-                      type="button"
-                      role="radio"
-                      aria-checked={selected}
-                      data-testid={`agent-${c.agent_type}`}
-                      onClick={() => {
-                        userTouchedAgentRef.current = true;
-                        setAgent(c.agent_type);
-                      }}
-                      title={c.path ?? undefined}
-                      className={`inline-flex h-8 items-center gap-1.5 rounded-[8px] border px-3 text-[13px] transition-colors ${
-                        selected
-                          ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] font-medium text-text-primary'
-                          : 'border-border-color bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                      }`}
-                    >
-                      <span
-                        aria-hidden
-                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          selected ? 'bg-accent-primary' : 'bg-text-dim'
-                        }`}
-                      />
-                      {c.display_name}
-                    </button>
-                  );
-                })}
-
-                {/* 用不了的那几家不藏：折在一句话后面，点开看原因 */}
-                {unavailable.length ? (
-                  <button
-                    type="button"
-                    onClick={() => setShowUnavailable((v) => !v)}
-                    aria-expanded={showUnavailable}
-                    data-testid="toggle-unavailable-agents"
-                    className="inline-flex h-7 items-center gap-1 rounded-[6px] px-2.5 text-[12px] text-text-muted transition-colors hover:bg-bg-hover hover:text-text-secondary"
-                  >
-                    {showUnavailable ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-                    <span>
-                      {t('workbench.newSession.unavailableCount', { n: unavailable.length })}
-                    </span>
-                  </button>
-                ) : null}
-              </div>
-            )}
-
-            {/* 临时切走：一行轻提示 + 一键复原。默认态下这一段整个不出现。 */}
-            {isTempSwitch ? (
-              <p
-                data-testid="new-session-temp-switch-hint"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 text-[12px] leading-[1.45] text-text-muted"
-              >
-                <span>
-                  {t('workbench.newSession.tempSwitch', {
-                    current: displayNameOf(effectiveAgent),
-                    next: displayNameOf(defaultAgentType),
-                  })}
-                </span>
-                <button
-                  type="button"
-                  data-testid="new-session-revert-default"
-                  onClick={() => {
-                    userTouchedAgentRef.current = false;
-                    setAgent(null);
-                  }}
-                  className="font-medium text-accent-primary hover:underline"
-                >
-                  {t('workbench.newSession.revertDefault')}
-                </button>
-              </p>
-            ) : null}
-
-            {/* 编号要等认领的那两家，把这段空窗先说在前头 */}
-            {chosen?.id_origin === 'claimed' ? (
-              <p className="flex items-center gap-1.5 pt-0.5 text-[12px] leading-[1.45] text-text-muted">
-                <Info size={13} className="shrink-0 text-text-dim" />
-                <span>{t('workbench.newSession.claimedHint', { name: chosen.display_name })}</span>
-              </p>
-            ) : null}
-
-            {showUnavailable && unavailable.length ? (
-              <div className="flex flex-col gap-1 rounded-[8px] border border-dashed border-border-strong bg-bg-secondary px-3 py-2.5 text-[12px] text-text-muted">
-                {unavailable.map((c) => (
-                  <p key={c.agent_type} className="leading-relaxed">
-                    <span className="font-medium text-text-secondary">{c.display_name}</span>
-                    {' — '}
-                    {agentReasonText(c.reason)}
-                  </p>
-                ))}
-              </div>
-            ) : null}
-          </div>
-
-          {/* 3. 核心首条消息输入框卡片（复用统一的 PromptComposerBox，支持 `@` 挑员工、`/` 挑 skill、自动增高、粘贴/拖拽附件） */}
+          {/* 2. 核心首条消息输入框卡片（复用统一的 PromptComposerBox，支持 `@` 挑员工、`/` 挑 skill、自动增高、粘贴/拖拽附件） */}
           <PromptComposerBox
             text={text}
             onChangeText={setText}
             skills={skills}
             onAddSkill={addSkill}
             onRemoveSkill={removeSkill}
-            employees={selectedEmployee ? [selectedEmployee] : []}
-            employeesCatalog={orderedEmployees}
-            onAddEmployee={(emp) => applyEmployee(emp, true)}
-            onRemoveEmployee={() => applyEmployee(null, true)}
+            employees={isLocked ? [] : selectedEmployee ? [selectedEmployee] : []}
+            employeesCatalog={isLocked ? [] : orderedEmployees}
+            onAddEmployee={isLocked ? undefined : (emp) => applyEmployee(emp, true)}
+            onRemoveEmployee={isLocked ? undefined : () => applyEmployee(null, true)}
             onAddFiles={addFiles}
             attachCount={count}
             canSubmit={canSubmit}
             submitting={creating}
             onSubmit={handleCreate}
-            placeholder={t('workbench.newSession.firstMessagePlaceholder')}
+            onCancel={isLocked ? onClose : undefined}
+            autoFocus={isLocked}
+            placeholder={
+              lockedEmployee
+                ? t('employees.launch.firstMessagePlaceholder', { name: lockedEmployee.title })
+                : t('workbench.newSession.firstMessagePlaceholder')
+            }
             idPrefix="new-session"
             textareaId="new-session-input-box"
-            ariaLabelledBy="new-session-first"
+            ariaLabelledBy={isLocked ? undefined : 'new-session-first'}
             minLines={4}
             maxLines={9}
             menuPlacement="below"
             className="shadow-[0_6px_24px_rgba(0,0,0,0.14)]"
             headerSlot={
-              <div className="mb-1 flex items-baseline justify-between gap-2">
-                <label
-                  id="new-session-first"
-                  htmlFor="new-session-input-box"
-                  className="text-[13px] font-medium text-text-secondary"
-                >
-                  {t('workbench.newSession.firstMessage')}
-                </label>
-                <span className="text-[12px] text-text-muted">
-                  {t('workbench.newSession.firstMessageOptional')}
-                </span>
-              </div>
+              isLocked ? undefined : (
+                <div className="mb-1 flex items-baseline justify-between gap-2">
+                  <label
+                    id="new-session-first"
+                    htmlFor="new-session-input-box"
+                    className="text-[13px] font-medium text-text-secondary"
+                  >
+                    {t('workbench.newSession.firstMessage')}
+                  </label>
+                  <span className="text-[12px] text-text-muted">
+                    {t('workbench.newSession.firstMessageOptional')}
+                  </span>
+                </div>
+              )
             }
             attachmentSlot={
               <AttachmentStrip
@@ -1650,8 +1614,152 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
             rightActionsSlot={
               <span className="mr-1 font-mono text-[11px] text-text-dim">{modKey}↵</span>
             }
-            submitLabel={t('workbench.newSession.create')}
+            submitLabel={
+              isLocked ? t('employees.launch.start') : t('workbench.newSession.create')
+            }
           />
+
+          {/* 3. 全站同构单行紧凑参数条：本次内核下拉 + 工作目录胶囊（按需展开抽屉） */}
+          <div className="ns-unified-params" data-testid="ns-unified-params">
+            {/* 本次内核紧凑下拉 */}
+            <div className="emp-launch-kwrap" ref={kernelWrapRef}>
+              <button
+                type="button"
+                className={`emp-launch-pill ${kernelMenuOpen ? 'on' : ''} ${
+                  isDefaultBlocked && !isTempSwitch ? 'is-warn' : ''
+                }`}
+                data-testid="ns-kernel-trigger"
+                aria-expanded={kernelMenuOpen}
+                aria-haspopup="listbox"
+                disabled={creating || (clients.loading && !clients.agents.length)}
+                onClick={() => setKernelMenuOpen((v) => !v)}
+              >
+                <span className="kdot" />
+                <span className="klbl">{currentKernelDisplay}</span>
+                {isTempSwitch ? (
+                  <span className="ktag" data-testid="new-session-temp-switch-badge">
+                    {t('workbench.newSession.tempSwitchBadge')}
+                  </span>
+                ) : null}
+                <ChevronDown size={12.5} strokeWidth={1.7} />
+              </button>
+
+              {kernelMenuOpen ? (
+                <div
+                  className="emp-launch-kmenu"
+                  role="listbox"
+                  aria-label={t('workbench.newSession.clientLabel')}
+                  data-testid="ns-kernel-menu"
+                >
+                  <div className="emp-launch-kmenu-hd">{t('workbench.newSession.clientLabel')}</div>
+                  {clients.agents.map((c) => {
+                    const selected = c.agent_type === effectiveAgent;
+                    return (
+                      <button
+                        key={c.agent_type}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        disabled={!c.selectable}
+                        data-testid={`agent-${c.agent_type}`}
+                        title={c.path ?? undefined}
+                        className={`emp-launch-kopt ${selected ? 'on' : ''}`}
+                        onClick={() => {
+                          userTouchedAgentRef.current = true;
+                          setAgent(c.agent_type);
+                          setKernelMenuOpen(false);
+                        }}
+                      >
+                        <span className="kdot" />
+                        <span className="kn">{c.display_name}</span>
+                        {!c.selectable ? (
+                          <span className="kmeta">{agentReasonText(c.reason)}</span>
+                        ) : selected ? (
+                          <Check
+                            size={13}
+                            strokeWidth={2.2}
+                            style={{ color: 'var(--accent-primary)' }}
+                          />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+
+            {/* 工作目录紧凑路径胶囊（点击按需展开抽屉） */}
+            <button
+              type="button"
+              className={`emp-launch-pill emp-launch-cwd-pill ${cwdDrawerOpen ? 'on' : ''}`}
+              data-testid="ns-cwd-toggle"
+              aria-expanded={cwdDrawerOpen}
+              disabled={creating}
+              title={dir.trim() || displayCwd}
+              onClick={() => {
+                setCwdDrawerOpen((v) => !v);
+              }}
+            >
+              <Folder size={12.5} strokeWidth={1.7} />
+              <span className="path">{displayCwd}</span>
+              <ChevronDown size={12} strokeWidth={1.7} />
+            </button>
+
+            {isTempSwitch && defaultAgentType ? (
+              <button
+                type="button"
+                className="emp-launch-restore"
+                data-testid="new-session-revert-default"
+                onClick={() => {
+                  userTouchedAgentRef.current = false;
+                  setAgent(null);
+                }}
+              >
+                <RotateCcw size={11.5} strokeWidth={1.8} />
+                <span>
+                  {t('workbench.newSession.revertDefault')} ({displayNameOf(defaultAgentType)})
+                </span>
+              </button>
+            ) : null}
+          </div>
+
+          {/* 默认内核异常或无可用内核时的极简出口提示 */}
+          {isDefaultBlocked && clients.mainDefault ? (
+            <div
+              data-testid="new-session-default-unavailable"
+              className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[8px] border border-accent-warning-border bg-accent-warning-10 px-3 py-2 text-[12px] text-text-secondary"
+            >
+              <span>
+                {t('workbench.newSession.defaultUnavailable', {
+                  name: displayNameOf(clients.mainDefault.agent_kernel),
+                  reason: agentReasonText(clients.mainDefault.block_reason),
+                })}
+              </span>
+              <a
+                href="#/settings?tab=general"
+                className="font-medium text-accent-primary hover:underline"
+                data-testid="new-session-goto-settings"
+              >
+                {t('workbench.newSession.gotoSettings')}
+              </a>
+            </div>
+          ) : null}
+
+          {clients.error ? (
+            <p className="break-words text-xs text-accent-error">{clients.error}</p>
+          ) : !clients.loading && !selectable.length ? (
+            <p className="break-words text-xs text-accent-error">
+              {t('workbench.newSession.noneAvailable')}
+            </p>
+          ) : null}
+
+          {/* 编号需认领的内核给一句轻提示 */}
+          {chosen?.id_origin === 'claimed' ? (
+            <p className="flex items-center gap-1.5 text-[11.5px] leading-[1.45] text-text-muted">
+              <Info size={12.5} className="shrink-0 text-text-dim" />
+              <span>{t('workbench.newSession.claimedHint', { name: chosen.display_name })}</span>
+            </p>
+          ) : null}
 
           {error && (
             <p className="break-words rounded-[8px] bg-accent-error-10 px-3 py-2 text-xs text-accent-error">
@@ -1659,143 +1767,145 @@ export default function NewSessionModal({ isOpen, onClose, onCreated }: NewSessi
             </p>
           )}
 
-          {/* 4. 启动目录（Working folder）内联配置卡 */}
-          <div className="flex flex-col gap-2.5 rounded-[12px] border border-border-color bg-bg-secondary px-4 py-3.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <label
-                id="new-session-cwd"
-                htmlFor="new-session-cwd-path"
-                className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-text-secondary"
-                title={t('workbench.newSession.cwdHint')}
-              >
-                <Folder size={14} className="text-text-muted" />
-                {t('workbench.newSession.cwdLabel')}
-              </label>
-
-              <input
-                id="new-session-cwd-path"
-                type="text"
-                value={dir}
-                onChange={(e) => {
-                  userTouchedDirRef.current = true;
-                  setDir(e.target.value);
-                }}
-                placeholder="/absolute/path"
-                aria-label={t('workbench.newSession.cwdPathLabel')}
-                className="h-7 min-w-[160px] flex-1 rounded-[7px] border border-border-color bg-bg-primary px-2.5 font-mono text-[12px] text-text-primary outline-none focus:border-[var(--sel-border)]"
-              />
-
-              <button
-                type="button"
-                data-testid="toggle-browse-dirs"
-                onClick={toggleBrowsing}
-                aria-expanded={browsing}
-                className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 text-[12px] transition-colors ${
-                  browsing
-                    ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] text-text-primary'
-                    : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                }`}
-              >
-                <FolderSearch size={13} strokeWidth={1.5} />
-                {browsing
-                  ? t('workbench.newSession.cwdBrowseClose')
-                  : t('workbench.newSession.cwdBrowse')}
-              </button>
-            </div>
-
-            {browsing ? (
-              <div className="flex flex-col gap-2 border-t border-border-color pt-2.5">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid="browse-up"
-                    disabled={!listing?.parent || browseLoading}
-                    onClick={() => listing?.parent && void openFolder(listing.parent)}
-                    title={t('workbench.newSession.cwdUp')}
-                    aria-label={t('workbench.newSession.cwdUp')}
-                    className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-border-color bg-bg-primary px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"
-                  >
-                    <CornerLeftUp size={13} strokeWidth={1.5} />
-                    <span>{t('workbench.newSession.cwdUp')}</span>
-                  </button>
-                  <input
-                    type="text"
-                    value={filter}
-                    onChange={(e) => setFilter(e.target.value)}
-                    placeholder={t('workbench.newSession.cwdFilter')}
-                    data-testid="browse-filter"
-                    className="h-7 min-w-0 flex-1 rounded-[7px] border border-border-color bg-bg-primary px-2.5 text-[12px] text-text-primary outline-none focus:border-[var(--sel-border)]"
-                  />
-                </div>
-
-                <div
-                  className="flex max-h-80 flex-col divide-y divide-border-color overflow-y-auto rounded-[8px] border border-border-color bg-bg-primary"
-                  data-testid="browse-list"
+          {/* 按需展开的工作目录抽屉 */}
+          {cwdDrawerOpen ? (
+            <div className="emp-launch-cwd-drawer" data-testid="ns-cwd-drawer">
+              <div className="flex flex-wrap items-center gap-2">
+                <label
+                  id="new-session-cwd"
+                  htmlFor="new-session-cwd-path"
+                  className="inline-flex shrink-0 items-center gap-1.5 text-[12px] font-medium text-text-secondary"
+                  title={t('workbench.newSession.cwdHint')}
                 >
-                  {browseLoading && !listing ? (
-                    <p className="px-3 py-3 text-[12px] text-text-muted">
-                      {t('workbench.newSession.cwdLoading')}
-                    </p>
-                  ) : visibleEntries.length ? (
-                    visibleEntries.map((e) => (
+                  <Folder size={14} className="text-text-muted" />
+                  {t('workbench.newSession.cwdLabel')}
+                </label>
+
+                <input
+                  id="new-session-cwd-path"
+                  type="text"
+                  value={dir}
+                  onChange={(e) => {
+                    userTouchedDirRef.current = true;
+                    setDir(e.target.value);
+                  }}
+                  placeholder="/absolute/path"
+                  aria-label={t('workbench.newSession.cwdPathLabel')}
+                  className="h-7 min-w-[160px] flex-1 rounded-[7px] border border-border-color bg-bg-primary px-2.5 font-mono text-[12px] text-text-primary outline-none focus:border-[var(--sel-border)]"
+                />
+
+                <button
+                  type="button"
+                  data-testid="toggle-browse-dirs"
+                  onClick={toggleBrowsing}
+                  aria-expanded={browsing}
+                  className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 text-[12px] transition-colors ${
+                    browsing
+                      ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] text-text-primary'
+                      : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                  }`}
+                >
+                  <FolderSearch size={13} strokeWidth={1.5} />
+                  {browsing
+                    ? t('workbench.newSession.cwdBrowseClose')
+                    : t('workbench.newSession.cwdBrowse')}
+                </button>
+              </div>
+
+              {browsing ? (
+                <div className="flex flex-col gap-2 border-t border-border-color pt-2.5">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="browse-up"
+                      disabled={!listing?.parent || browseLoading}
+                      onClick={() => listing?.parent && void openFolder(listing.parent)}
+                      title={t('workbench.newSession.cwdUp')}
+                      aria-label={t('workbench.newSession.cwdUp')}
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-border-color bg-bg-primary px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"
+                    >
+                      <CornerLeftUp size={13} strokeWidth={1.5} />
+                      <span>{t('workbench.newSession.cwdUp')}</span>
+                    </button>
+                    <input
+                      type="text"
+                      value={filter}
+                      onChange={(e) => setFilter(e.target.value)}
+                      placeholder={t('workbench.newSession.cwdFilter')}
+                      data-testid="browse-filter"
+                      className="h-7 min-w-0 flex-1 rounded-[7px] border border-border-color bg-bg-primary px-2.5 text-[12px] text-text-primary outline-none focus:border-[var(--sel-border)]"
+                    />
+                  </div>
+
+                  <div
+                    className="flex max-h-48 flex-col divide-y divide-border-color overflow-y-auto rounded-[8px] border border-border-color bg-bg-primary"
+                    data-testid="browse-list"
+                  >
+                    {browseLoading && !listing ? (
+                      <p className="px-3 py-3 text-[12px] text-text-muted">
+                        {t('workbench.newSession.cwdLoading')}
+                      </p>
+                    ) : visibleEntries.length ? (
+                      visibleEntries.map((e) => (
+                        <button
+                          key={e.path}
+                          type="button"
+                          onClick={() => {
+                            userTouchedDirRef.current = true;
+                            void openFolder(e.path);
+                          }}
+                          title={e.path}
+                          className="flex h-8 w-full shrink-0 items-center gap-2.5 px-3 text-left font-mono text-[13px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+                        >
+                          <Folder size={14} className="shrink-0 text-text-muted" />
+                          <span className="min-w-0 flex-1 truncate">{e.name}</span>
+                          <ChevronRight size={13} className="shrink-0 text-text-dim" />
+                        </button>
+                      ))
+                    ) : (
+                      <p className="px-3 py-3 text-center text-[12px] text-text-muted">
+                        {t('workbench.newSession.cwdEmpty')}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              ) : choices.length ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {choices.slice(0, MAX_INLINE_DIR_CHOICES).map((c) => {
+                    const active = c.path === dir;
+                    return (
                       <button
-                        key={e.path}
+                        key={c.path}
                         type="button"
                         onClick={() => {
                           userTouchedDirRef.current = true;
-                          void openFolder(e.path);
+                          setDir(c.path);
                         }}
-                        title={e.path}
-                        className="flex h-8 w-full shrink-0 items-center gap-2.5 px-3 text-left font-mono text-[13px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary"
+                        title={c.path}
+                        className={`inline-flex h-[25px] max-w-full items-center gap-1.5 rounded-[7px] border px-2.5 font-mono text-[12px] transition-colors ${
+                          active
+                            ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] text-text-primary'
+                            : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
+                        }`}
                       >
-                        <Folder size={14} className="shrink-0 text-text-muted" />
-                        <span className="min-w-0 flex-1 truncate">{e.name}</span>
-                        <ChevronRight size={13} className="shrink-0 text-text-dim" />
+                        {c.hint === 'home' ? (
+                          <Home size={12} className="shrink-0 text-text-muted" />
+                        ) : (
+                          <Folder size={12} className="shrink-0 text-text-muted" />
+                        )}
+                        <span className="truncate">{withTilde(c.path)}</span>
+                        {c.hint && (
+                          <span className="shrink-0 font-sans text-[10px] uppercase tracking-[0.03em] text-text-dim">
+                            {c.hint}
+                          </span>
+                        )}
                       </button>
-                    ))
-                  ) : (
-                    <p className="px-3 py-3 text-center text-[12px] text-text-muted">
-                      {t('workbench.newSession.cwdEmpty')}
-                    </p>
-                  )}
+                    );
+                  })}
                 </div>
-              </div>
-            ) : choices.length ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {choices.slice(0, MAX_INLINE_DIR_CHOICES).map((c) => {
-                  const active = c.path === dir;
-                  return (
-                    <button
-                      key={c.path}
-                      type="button"
-                      onClick={() => {
-                        userTouchedDirRef.current = true;
-                        setDir(c.path);
-                      }}
-                      title={c.path}
-                      className={`inline-flex h-[25px] max-w-full items-center gap-1.5 rounded-[7px] border px-2.5 font-mono text-[12px] transition-colors ${
-                        active
-                          ? 'border-[var(--sel-border)] bg-[var(--sel-bg)] text-text-primary'
-                          : 'border-border-color bg-bg-primary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                      }`}
-                    >
-                      {c.hint === 'home' ? (
-                        <Home size={12} className="shrink-0 text-text-muted" />
-                      ) : (
-                        <Folder size={12} className="shrink-0 text-text-muted" />
-                      )}
-                      <span className="truncate">{withTilde(c.path)}</span>
-                      {c.hint && (
-                        <span className="shrink-0 font-sans text-[10px] uppercase tracking-[0.03em] text-text-dim">
-                          {c.hint}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

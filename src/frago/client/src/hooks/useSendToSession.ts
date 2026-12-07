@@ -365,7 +365,13 @@ export function useSendToSession(
   }, []);
 
   // 换会话时把上一场没发出去的内容、错误与在飞请求全部收走：那段话是对上一场说的。
+  // 例外：新建会话在 1–3 秒认领空窗期（sessionId 从 null 跃迁为真编号）允许用户提前打字草拟，
+  // 编号就绪这一刻保留草稿不清空，供自动放行或用户直接发送。
+  const prevSessionIdRef = useRef<string | null>(sessionId);
   useEffect(() => {
+    const prevSid = prevSessionIdRef.current;
+    prevSessionIdRef.current = sessionId;
+    const promotedFromLaunch = prevSid === null && sessionId !== null;
     currentSessionId.current = sessionId;
     ticket.current += 1;
     clearedTicket.current = ticket.current;
@@ -378,11 +384,13 @@ export function useSendToSession(
       unconfirmed.current = null;
     }
     lastGiveBack.current = null;
-    setText('');
-    setSkills([]);
-    setEmployees([]);
-    setQuotes([]);
-    clear();
+    if (!promotedFromLaunch) {
+      setText('');
+      setSkills([]);
+      setEmployees([]);
+      setQuotes([]);
+      clear();
+    }
     setSending(false);
     setError(null);
     setServerBlockReason(null);

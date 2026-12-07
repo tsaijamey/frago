@@ -26,7 +26,6 @@ import {
 import EmployeeCardGrid, { type EmployeeGridStatusFilter } from './EmployeeCardGrid';
 import EmployeeFocusWorkspace from './EmployeeFocusWorkspace';
 import EmployeeInteractiveModal from './EmployeeInteractiveModal';
-import LaunchEmployeeDialog from './LaunchEmployeeDialog';
 import EmployeeDetailDialog from './EmployeeDetailDialog';
 import EmployeeAvatarModal from './EmployeeAvatarModal';
 
@@ -38,7 +37,6 @@ function employeeActiveCount(post: EmployeePost): number {
 
 export default function EmployeesPage() {
   const { t } = useTranslation();
-  const launchWorkbenchSession = usePageStore((s) => s.launchWorkbenchSession);
   const promoteSessionToToday = usePageStore((s) => s.promoteSessionToToday);
   const switchPage = usePageStore((s) => s.switchPage);
 
@@ -55,7 +53,6 @@ export default function EmployeesPage() {
   const savedScrollTopRef = useRef(0);
 
   // 全站统一宽浮窗状态
-  const [launchFor, setLaunchFor] = useState<EmployeePost | null>(null);
   const [detailFor, setDetailFor] = useState<EmployeePost | null>(null);
   const [avatarFor, setAvatarFor] = useState<EmployeePost | null>(null);
   const [creating, setCreating] = useState(false);
@@ -168,9 +165,9 @@ export default function EmployeesPage() {
           pendingQueueIndex={modalQueue.getQueueIndexForEmployee(focusedEmployee.member_post_id)}
           onBackToGrid={handleBackToGrid}
           onOpenDetail={(post) => setDetailFor(post)}
-          onLaunchSession={(post) => setLaunchFor(post)}
           onChangeAvatar={(post) => setAvatarFor(post)}
           onOpenPendingModal={(empId) => modalQueue.openByEmployeeId(empId)}
+          onSessionCreated={reloadAll}
         />
       ) : (
         <>
@@ -256,16 +253,6 @@ export default function EmployeesPage() {
           </div>
         </>
       )}
-
-      {/* 极简收敛版「新建 Employee 会话」统一宽浮窗 */}
-      <LaunchEmployeeDialog
-        post={launchFor}
-        onClose={() => setLaunchFor(null)}
-        onOpenDetail={(post) => setDetailFor(post)}
-        onCreated={(launch, text) => {
-          launchWorkbenchSession(launch, text);
-        }}
-      />
 
       {/* 两栏舒展版「员工详情设置」统一宽浮窗 */}
       <EmployeeDetailDialog

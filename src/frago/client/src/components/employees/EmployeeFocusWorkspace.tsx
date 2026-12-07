@@ -22,7 +22,10 @@ import {
 } from '@/hooks/useWorkbenchSessions';
 import { useWorkbenchRecords } from '@/hooks/useWorkbenchRecords';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
+import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
+import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { DecisionCardContext } from '@/components/sessionWorkbench/DecisionCard';
+import NewSessionModal, { type NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 import RecordStream from '@/components/sessionWorkbench/RecordStream';
 import Composer from '@/components/sessionWorkbench/Composer';
 import { shortAge } from '@/components/sessionWorkbench/SessionItem';
@@ -49,17 +52,37 @@ function cleanTitle(s: WorkbenchSession): string {
   return stripTextQuoteBlocks(stripWebBridgeContext(s.title)) || s.title;
 }
 
+function launchTitle(launch: SessionLaunch): string {
+  const cleaned = launch.text
+    ? stripTextQuoteBlocks(stripWebBridgeContext(launch.text)) || launch.text
+    : '';
+  return cleaned.trim() || '新会话';
+}
+
 interface InlineSessionPaneProps {
-  session: WorkbenchSession;
+  session: WorkbenchSession | null;
+  pendingLaunch?: SessionLaunch | null;
+  onDismissLaunch?: () => void;
+  onEditRetryLaunch?: () => void;
+  onRecordsReady?: (sessionId: string | null, count: number) => void;
 }
 
 /**
- * 独立轻量化内嵌会话面板（按 `key={session.session_id}` 挂载，彻底防止会话切换串流）。
+ * 独立轻量化内嵌会话面板（按 `key` 挂载，同时承接已有会话与新建启动态，彻底消除假壳与跨会话串流）。
  */
-function InlineSessionPane({ session }: InlineSessionPaneProps) {
-  const running = isSessionRunning(session);
-  const errored = !running && isSessionError(session);
-  const live = isSessionAlive(session) || running;
+function InlineSessionPane({
+  session,
+  pendingLaunch = null,
+  onDismissLaunch,
+  onEditRetryLaunch,
+  onRecordsReady,
+}: InlineSessionPaneProps) {
+  const activeSessionId = session?.session_id ?? pendingLaunch?.sessionId ?? null;
+  const launchingActive = Boolean(pendingLaunch && pendingLaunch.phase !== 'failed');
+  const launchFailed = Boolean(pendingLaunch && pendingLaunch.phase === 'failed');
+  const running = session ? isSessionRunning(session) : launchingActive;
+  const errored = session ? !running && isSessionError(session) : launchFailed;
+  const live = session ? isSessionAlive(session) || running : launchingActive;
 
   const {
     records,
@@ -78,15 +101,28 @@ function InlineSessionPane({ session }: InlineSessionPaneProps) {
     markQueued,
     settleSent,
     clearSent,
-  } = useWorkbenchRecords(session.session_id, { live });
+  } = useWorkbenchRecords(activeSessionId, { live });
 
   // 双保险防跨会话串流：仅当 recordsSessionId 严格匹配当前会话时才渲染记录
-  const scopedRecords = recordsSessionId === session.session_id ? records : [];
+  const scopedRecords =
+    activeSessionId && recordsSessionId === activeSessionId ? records : [];
 
+  useEffect(() => {
+    onRecordsReady?.(recordsSessionId, scopedRecords.length);
+  }, [onRecordsReady, recordsSessionId, scopedRecords.length]);
+
+  const sessionQueue = useSessionQueue(activeSessionId, {
+    records: scopedRecords,
+    recordsSessionId,
+    running,
+    onInjected: () => {
+      void reload();
+    },
+  });
   const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
 
   const cards = useDecisionCards({
-    sessionId: session.session_id,
+    sessionId: activeSessionId,
     records: scopedRecords,
     blockedReason: null,
     onSendStart: markSent,
@@ -105,24 +141,38 @@ function InlineSessionPane({ session }: InlineSessionPaneProps) {
     setScrollTarget({ recordId, at: Date.now() });
   }, []);
 
-  const title = cleanTitle(session);
-  const relTime = shortAge(activityTs(session));
+  const title = session ? cleanTitle(session) : pendingLaunch ? launchTitle(pendingLaunch) : '';
+  const relTime = session
+    ? shortAge(activityTs(session))
+    : pendingLaunch
+      ? shortAge(pendingLaunch.at)
+      : '';
 
   return (
     <div className="empf-main" data-testid="emp-focus-session-pane">
       <div className="empf-main-hd">
         <span
           className={`empf-main-st ${
-            running ? 'is-run' : errored ? 'is-err' : session.need_decision ? 'is-wait' : ''
+            running
+              ? 'is-run'
+              : errored
+                ? 'is-err is-fail'
+                : session?.need_decision
+                  ? 'is-wait'
+                  : ''
           }`}
         >
-          {running
-            ? '运行中'
-            : errored
-              ? '异常'
-              : session.need_decision
-                ? '待拍板'
-                : '已完成'}
+          {pendingLaunch?.phase === 'claiming'
+            ? '准备会话中'
+            : running
+              ? '运行中'
+              : errored
+                ? launchFailed
+                  ? '启动失败'
+                  : '异常'
+                : session?.need_decision
+                  ? '待拍板'
+                  : '已完成'}
         </span>
         <span className="empf-main-ttl" title={title} data-testid="emp-focus-active-session-title">
           {title}
@@ -133,7 +183,10 @@ function InlineSessionPane({ session }: InlineSessionPaneProps) {
       <DecisionCardContext.Provider value={cards.host}>
         <div className="empf-stream-host">
           <RecordStream
-            sessionId={session.session_id}
+            sessionId={activeSessionId}
+            pendingLaunch={pendingLaunch}
+            onDismissLaunch={onDismissLaunch}
+            onEditRetryLaunch={onEditRetryLaunch}
             records={scopedRecords}
             loading={loading}
             loadingOlder={loadingOlder}
@@ -147,22 +200,39 @@ function InlineSessionPane({ session }: InlineSessionPaneProps) {
           />
         </div>
 
-        <div className="empf-composer" data-testid="emp-focus-composer">
-          <Composer
-            sessionId={session.session_id}
-            family={session.family}
-            running={running}
-            onSendStart={cards.onSendStart}
-            onSent={handleSent}
-            onSendFailed={cards.onSendFailed}
-            onQueued={markQueued}
-            deliveredAt={deliveredAt}
-            outbound={outbound}
-            trails={trails}
-            onShowInStream={handleShowInStream}
-            answer={cards.answer}
-          />
-        </div>
+        {launchFailed ? null : (
+          <div className="empf-composer" data-testid="emp-focus-composer">
+            <Composer
+              sessionId={activeSessionId}
+              family={session?.family ?? null}
+              launchPending={Boolean(pendingLaunch && !activeSessionId && !launchFailed)}
+              running={running}
+              onSendStart={cards.onSendStart}
+              onSent={handleSent}
+              onSendFailed={cards.onSendFailed}
+              onQueued={markQueued}
+              deliveredAt={deliveredAt}
+              outbound={outbound}
+              trails={trails}
+              onShowInStream={handleShowInStream}
+              answer={cards.answer}
+              queueItems={sessionQueue.items}
+              queueBlockedByCard={sessionQueue.blockedByCard}
+              queueSuspended={sessionQueue.queueSuspended}
+              queueBlockReason={sessionQueue.blockReason}
+              onEnqueue={sessionQueue.enqueue}
+              onRemoveQueueItem={sessionQueue.remove}
+              onMoveQueueItem={sessionQueue.move}
+              onInterruptSent={() => {
+                void sessionQueue.reload();
+                void reload();
+              }}
+              onStopped={() => {
+                void reload();
+              }}
+            />
+          </div>
+        )}
       </DecisionCardContext.Provider>
     </div>
   );
@@ -178,9 +248,10 @@ export interface EmployeeFocusWorkspaceProps {
   pendingQueueIndex: number;
   onBackToGrid: () => void;
   onOpenDetail: (post: EmployeePost) => void;
-  onLaunchSession: (post: EmployeePost) => void;
   onChangeAvatar: (post: EmployeePost) => void;
   onOpenPendingModal: (employeeId: string) => void;
+  /** 在员工聚焦页原地新建会话后触发外层刷新全局列表。 */
+  onSessionCreated?: () => void;
 }
 
 export default function EmployeeFocusWorkspace({
@@ -190,14 +261,20 @@ export default function EmployeeFocusWorkspace({
   pendingQueueIndex,
   onBackToGrid,
   onOpenDetail,
-  onLaunchSession,
   onChangeAvatar,
   onOpenPendingModal,
+  onSessionCreated,
 }: EmployeeFocusWorkspaceProps) {
   const empSessionsState = useEmployeeSessions(employee.member_post_id, 'all');
   const [timeWindow, setTimeWindow] = useState<SessionTimeWindow>('24h');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(initialSessionId);
+  const [creatingNew, setCreatingNew] = useState(false);
+  const [retryDraft, setRetryDraft] = useState<NewSessionDraft | null>(null);
+  const [paneRecordsMeta, setPaneRecordsMeta] = useState<{
+    sessionId: string | null;
+    count: number;
+  }>({ sessionId: null, count: 0 });
 
   // 合并员工接口返回的会话与全局 workbench 最新快照（去重并按活跃时间倒序）
   const allSessions = useMemo(() => {
@@ -216,14 +293,44 @@ export default function EmployeeFocusWorkspace({
     });
   }, [empSessionsState.sessions, workbenchSessions]);
 
+  const handleReloadAll = useCallback(() => {
+    void empSessionsState.reload();
+    onSessionCreated?.();
+  }, [empSessionsState, onSessionCreated]);
+
+  const { launch, begin: beginLaunch, dismiss: dismissLaunch } = useSessionLaunch({
+    sessions: allSessions,
+    reload: handleReloadAll,
+    onReady: (sid) => {
+      setSelectedSessionId(sid);
+      setCreatingNew(false);
+    },
+    recordsSessionId: paneRecordsMeta.sessionId,
+    recordCount: paneRecordsMeta.count,
+  });
+
+  const handleRecordsReady = useCallback((sid: string | null, count: number) => {
+    setPaneRecordsMeta((prev) =>
+      prev.sessionId === sid && prev.count === count ? prev : { sessionId: sid, count }
+    );
+  }, []);
+
+  const openInlineNew = useCallback(() => {
+    setRetryDraft(null);
+    setCreatingNew(true);
+  }, []);
+
   const allSessionsRef = useRef(allSessions);
   allSessionsRef.current = allSessions;
   const pendingInitialSessionRef = useRef<string | null>(initialSessionId ?? null);
 
-  // 切换员工或指定初始会话时重置选中项；若目标会话已就绪且不在 24h 窗内立即切至「全部」
+  // 切换员工或指定初始会话时重置选中项与新建态；若目标会话已就绪且不在 24h 窗内立即切至「全部」
   useEffect(() => {
     setSelectedSessionId(initialSessionId ?? null);
     setSearchQuery('');
+    setCreatingNew(false);
+    setRetryDraft(null);
+    dismissLaunch();
     pendingInitialSessionRef.current = initialSessionId ?? null;
     if (initialSessionId) {
       const target = allSessionsRef.current.find((s) => s.session_id === initialSessionId);
@@ -236,7 +343,7 @@ export default function EmployeeFocusWorkspace({
       }
     }
     setTimeWindow('24h');
-  }, [employee.member_post_id, initialSessionId]);
+  }, [employee.member_post_id, initialSessionId, dismissLaunch]);
 
   // 异步会话列表回包后，若待命中的初始会话刚到达且超出 24h 过滤窗，自动切至「全部」并精准选中
   useEffect(() => {
@@ -265,21 +372,30 @@ export default function EmployeeFocusWorkspace({
     return base.filter((s) => cleanTitle(s).toLowerCase().includes(q));
   }, [timeWindow, recent24hSessions, allSessions, searchQuery]);
 
-  // 自动选中当前窗口内第一条会话（若当前无选中；异步等待目标初始会话期间不抢先覆盖）
+  // 自动选中当前窗口内第一条会话（若当前无选中且不在新建/启动态；异步等待目标初始会话期间不抢先覆盖）
   useEffect(() => {
+    if (creatingNew || launch) return;
     if (!visibleSessions.length) return;
     if (pendingInitialSessionRef.current && empSessionsState.loading) return;
     if (!selectedSessionId || !allSessions.some((s) => s.session_id === selectedSessionId)) {
       setSelectedSessionId(visibleSessions[0].session_id);
     }
-  }, [visibleSessions, allSessions, selectedSessionId, empSessionsState.loading]);
+  }, [creatingNew, launch, visibleSessions, allSessions, selectedSessionId, empSessionsState.loading]);
 
+  const showLaunchPane = Boolean(
+    launch && (!selectedSessionId || selectedSessionId === launch.sessionId)
+  );
   const activeSession = useMemo(
     () =>
-      allSessions.find((s) => s.session_id === selectedSessionId) ??
-      visibleSessions[0] ??
-      null,
-    [allSessions, selectedSessionId, visibleSessions]
+      showLaunchPane
+        ? (launch?.sessionId ? allSessions.find((s) => s.session_id === launch.sessionId) ?? null : null)
+        : allSessions.find((s) => s.session_id === selectedSessionId) ??
+          visibleSessions[0] ??
+          null,
+    [showLaunchPane, launch?.sessionId, allSessions, selectedSessionId, visibleSessions]
+  );
+  const showLaunchRowInList = Boolean(
+    launch && !(launch.sessionId && visibleSessions.some((s) => s.session_id === launch.sessionId))
   );
 
   const roleDesc = (employee.description || employee.work_scope || '').trim();
@@ -344,9 +460,10 @@ export default function EmployeeFocusWorkspace({
 
           <button
             type="button"
-            className="emp-btn emp-btn-primary"
+            className={`emp-btn ${creatingNew ? '' : 'emp-btn-primary'}`}
+            aria-pressed={creatingNew}
             data-testid="emp-focus-new-session-btn"
-            onClick={() => onLaunchSession(employee)}
+            onClick={openInlineNew}
           >
             <Plus size={14} strokeWidth={1.8} />
             新建会话
@@ -400,12 +517,45 @@ export default function EmployeeFocusWorkspace({
           </div>
 
           <div className="empf-list">
-            {empSessionsState.loading && !allSessions.length ? (
+            {showLaunchRowInList && launch ? (
+              <button
+                type="button"
+                className={`empf-row is-launching ${!creatingNew && showLaunchPane ? 'on' : ''}`}
+                data-testid="emp-focus-launching-row"
+                onClick={() => {
+                  setCreatingNew(false);
+                  setSelectedSessionId(launch.sessionId);
+                }}
+              >
+                <span
+                  className={`empf-dot ${launch.phase === 'failed' ? 'is-err is-fail' : 'is-run'}`}
+                />
+                <span className="empf-row-body">
+                  <span className="empf-row-ttl" title={launchTitle(launch)}>
+                    {launchTitle(launch)}
+                  </span>
+                  <span className="empf-row-meta">
+                    <span
+                      className={`empf-st ${launch.phase === 'failed' ? 'is-err is-fail' : 'is-run'}`}
+                    >
+                      {launch.phase === 'failed'
+                        ? '启动失败'
+                        : launch.phase === 'claiming'
+                          ? '准备会话中'
+                          : '运行中'}
+                    </span>
+                    <span className="empf-tm">{shortAge(launch.at)}</span>
+                  </span>
+                </span>
+              </button>
+            ) : null}
+
+            {empSessionsState.loading && !allSessions.length && !showLaunchRowInList ? (
               <div className="empf-empty flex items-center justify-center gap-2">
                 <Loader2 size={13} className="cs-spin" />
                 <span>加载会话中…</span>
               </div>
-            ) : !visibleSessions.length ? (
+            ) : !visibleSessions.length && !showLaunchRowInList ? (
               <div className="empf-empty" data-testid="emp-focus-empty-list">
                 {timeWindow === '24h' && allSessions.length > 0
                   ? '最近 24 小时暂无会话，可切换至「全部」查看历史记录'
@@ -413,7 +563,7 @@ export default function EmployeeFocusWorkspace({
               </div>
             ) : (
               visibleSessions.map((s) => {
-                const active = activeSession?.session_id === s.session_id;
+                const active = !creatingNew && activeSession?.session_id === s.session_id;
                 const running = isSessionRunning(s);
                 const errored = !running && isSessionError(s);
                 const ttl = cleanTitle(s);
@@ -424,7 +574,10 @@ export default function EmployeeFocusWorkspace({
                     type="button"
                     className={`empf-row ${active ? 'on' : ''}`}
                     data-testid={`emp-focus-session-row-${s.session_id}`}
-                    onClick={() => setSelectedSessionId(s.session_id)}
+                    onClick={() => {
+                      setCreatingNew(false);
+                      setSelectedSessionId(s.session_id);
+                    }}
                   >
                     <span
                       className={`empf-dot ${
@@ -475,7 +628,7 @@ export default function EmployeeFocusWorkspace({
               type="button"
               className="empf-newlink"
               data-testid="emp-focus-side-new-session"
-              onClick={() => onLaunchSession(employee)}
+              onClick={openInlineNew}
             >
               <Plus size={13} strokeWidth={1.8} />
               <span>新建会话</span>
@@ -483,7 +636,47 @@ export default function EmployeeFocusWorkspace({
           </div>
         </aside>
 
-        {activeSession ? (
+        {creatingNew ? (
+          <div className="empf-main" data-testid="emp-focus-new-pane">
+            <NewSessionModal
+              isOpen={creatingNew}
+              lockedEmployee={employee}
+              initialDraft={retryDraft}
+              onOpenEmployeeDetail={onOpenDetail}
+              onClose={() => {
+                setCreatingNew(false);
+                setRetryDraft(null);
+              }}
+              onCreated={(pending, text, draft) => {
+                setCreatingNew(false);
+                setRetryDraft(null);
+                setSelectedSessionId(pending.session_id);
+                beginLaunch(pending, text, draft);
+                onSessionCreated?.();
+              }}
+            />
+          </div>
+        ) : showLaunchPane && launch ? (
+          <InlineSessionPane
+            key={`launch-${launch.handle}`}
+            session={activeSession}
+            pendingLaunch={launch}
+            onDismissLaunch={dismissLaunch}
+            onEditRetryLaunch={() => {
+              setRetryDraft(
+                launch.draft ?? {
+                  text: launch.text,
+                  images: [],
+                  documents: [],
+                  cwd: launch.cwd,
+                }
+              );
+              dismissLaunch();
+              setCreatingNew(true);
+            }}
+            onRecordsReady={handleRecordsReady}
+          />
+        ) : activeSession ? (
           /* key={activeSession.session_id} 保证切换会话彻底隔离请求、定时器与草稿，杜绝跨会话串流 */
           <InlineSessionPane key={activeSession.session_id} session={activeSession} />
         ) : (
@@ -493,7 +686,7 @@ export default function EmployeeFocusWorkspace({
               <button
                 type="button"
                 className="emp-btn emp-btn-primary"
-                onClick={() => onLaunchSession(employee)}
+                onClick={openInlineNew}
               >
                 <Plus size={13} strokeWidth={1.8} />
                 给「{employee.title}」发起新会话

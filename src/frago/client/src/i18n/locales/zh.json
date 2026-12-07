@@ -2853,7 +2853,8 @@
       "suspendedHint": "已暂停自动发送，等待当前打断消息完成",
       "moveUp": "上移",
       "moveDown": "下移",
-      "remove": "撤销"
+      "remove": "撤销",
+      "enqueuing": "入队中…"
     },
     "callbackInbox": {
       "runningBar": "{{n}} 份后台回执已收齐，本轮结束后自动并入",
@@ -3049,19 +3050,26 @@
     },
     "launch": {
       "title": "正在启动 {{name}} 的任务",
-      "failedTitle": "这一场没起来",
+      "failedTitle": "启动失败",
       "firstMessage": "已经发出去的第一句话",
-      "stepClaim": "{{name}} 报出会话编号",
-      "stepFirstRecord": "它往档案里写下第一笔",
-      "hint": "任务启动后这块就会让位给记录流，通常几秒到十几秒。",
-      "failed": "没起来：{{reason}}",
-      "backToEdit": "返回修改",
-      "dismiss": "收起",
-      "ceilingTimeout": "等了 {{seconds}} 秒还没在清单里出现，可能没起来——看看服务日志",
+      "stepClaim": "准备会话",
+      "stepFirstRecord": "发送中",
+      "stepPrepare": "准备会话",
+      "stepSending": "发送中",
+      "stepPickedUp": "已接手",
+      "hint": "任务启动后将自动接入对话流，通常只需几秒。",
+      "failed": "启动失败：{{reason}}",
+      "backToEdit": "编辑重发",
+      "dismiss": "放弃",
+      "ceilingTimeout": "等了 {{seconds}} 秒还没就绪，可能没起来——看看服务日志",
       "railTitle": "新任务",
-      "railClaiming": "正在起 {{name}}，等它报出编号",
-      "railWarming": "{{name}} 起来了，在等它写下第一笔",
-      "railFailed": "没起来，去中栏看原因"
+      "railClaiming": "准备会话中",
+      "railWarming": "运行中",
+      "railFailed": "启动失败，点击查看原因",
+      "composerWaitHint": "会话就绪后可继续追问",
+      "composerWaitBtn": "等待就绪",
+      "composerDraftReadyHint": "会话就绪后可继续追问，此刻可先打字草拟",
+      "detailSettings": "详情设置"
     },
     "progress": {
       "onItsWay": "在路上",

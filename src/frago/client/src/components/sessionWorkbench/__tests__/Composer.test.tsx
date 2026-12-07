@@ -1195,4 +1195,57 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
       }
     }
   });
+
+  it('乐观占位条目展示「入队中」微状态且禁止删除/排序，入队失败时回滚草稿并展示错误条', async () => {
+    const onRemove = vi.fn();
+    const onMove = vi.fn();
+    const onEnqueue = vi.fn(async () => {
+      throw new Error('网络抖动');
+    });
+    render(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running
+        onSent={NOOP}
+        onEnqueue={onEnqueue}
+        onRemoveQueueItem={onRemove}
+        onMoveQueueItem={onMove}
+        queueItems={[
+          {
+            id: 'q-real-1',
+            text: '已落盘任务',
+            skills: [],
+            attachments: 0,
+            created_at: 1000,
+          },
+          {
+            id: 'optimistic-1',
+            text: '正在提交的新任务',
+            skills: [],
+            attachments: 0,
+            created_at: 2000,
+            optimistic: true,
+          },
+        ]}
+      />
+    );
+
+    const rows = screen.getAllByTestId('session-queue-item');
+    expect(rows).toHaveLength(2);
+    expect(rows[0].getAttribute('data-optimistic')).toBe('no');
+    expect(rows[1].getAttribute('data-optimistic')).toBe('yes');
+    expect(screen.getAllByTestId('session-queue-optimistic-status')).toHaveLength(1);
+    expect(screen.getByTestId('session-queue-optimistic-status').textContent).toContain('入队中');
+    // 仅已落盘条目有删除按钮，占位条目不可误删
+    expect(screen.getAllByTestId('session-queue-delete')).toHaveLength(1);
+
+    // 验证入队失败回滚草稿并显示错误提示
+    const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '失败后应回滚的草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+    await waitFor(() => expect(screen.getByTestId('composer-queue-error')).toBeTruthy());
+    expect(screen.getByTestId('composer-queue-error').textContent).toContain('网络抖动');
+    expect(input.value).toBe('失败后应回滚的草稿');
+  });
 });

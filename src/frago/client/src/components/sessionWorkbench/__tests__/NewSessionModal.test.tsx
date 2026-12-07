@@ -154,10 +154,30 @@ async function fillFirstMessage(text = '干活') {
   });
 }
 
+async function waitForAgentsReady(expectedName = 'Claude Code') {
+  await waitFor(() => {
+    const trigger = screen.getByTestId('ns-kernel-trigger');
+    expect(trigger.textContent).toContain(expectedName);
+  });
+}
+
+async function openKernelMenu() {
+  if (!screen.queryByTestId('ns-kernel-menu')) {
+    fireEvent.click(screen.getByTestId('ns-kernel-trigger'));
+  }
+  return screen.findByTestId('ns-kernel-menu');
+}
+
+function openCwdDrawer() {
+  if (!screen.queryByTestId('ns-cwd-drawer')) {
+    fireEvent.click(screen.getByTestId('ns-cwd-toggle'));
+  }
+}
+
 describe('NewSessionModal — 第一句话带附件', () => {
   it('截图粘进第一句话就跟着一起发出去，不用等会话起来再补', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
     await fillFirstMessage('照这张图改');
 
     fireEvent.paste(screen.getByTestId('new-session-input'), {
@@ -173,7 +193,7 @@ describe('NewSessionModal — 第一句话带附件', () => {
 
   it('一个字没打、只有一张图，照样建得出来', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
     // 人截了张图想说"看这个"，逼他再补一句废话没有道理。
     expect((screen.getByText('创建') as HTMLButtonElement).disabled).toBe(true);
 
@@ -187,7 +207,7 @@ describe('NewSessionModal — 第一句话带附件', () => {
 
   it('粘错的那一张能单独拿掉，不必整批重来', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
 
     fireEvent.paste(screen.getByTestId('new-session-input'), {
       clipboardData: { files: [new File(['fake-png-bytes'], 'shot.png', { type: 'image/png' })] },
@@ -202,61 +222,71 @@ describe('NewSessionModal — 第一句话带附件', () => {
 describe('NewSessionModal — 挑客户端', () => {
   it('候选来自服务端，不是写死的三个名字', async () => {
     open();
-    expect((await screen.findByTestId('agent-claude')).textContent).toContain('Claude Code');
+    await waitForAgentsReady();
+    await openKernelMenu();
+    expect(screen.getByTestId('agent-claude').textContent).toContain('Claude Code');
     expect(screen.getByTestId('agent-codex').textContent).toContain('Codex CLI');
   });
 
-  it('用不了的那一家不摆在可挑的那一排里', async () => {
+  it('用不了的那一家在下拉菜单里置灰且不可点', async () => {
     open();
-    await screen.findByTestId('agent-claude');
-    expect(screen.queryByTestId('agent-ghost')).toBeNull();
+    await waitForAgentsReady();
+    await openKernelMenu();
+    const ghost = screen.getByTestId('agent-ghost') as HTMLButtonElement;
+    expect(ghost.disabled).toBe(true);
   });
 
-  it('用不了的那几家折在一句话后面，点开说得出为什么', async () => {
+  it('用不了的那几家在内核下拉里说得出为什么', async () => {
     open();
-    const toggle = await screen.findByTestId('toggle-unavailable-agents');
-    expect(toggle.textContent).toContain('还有 1 个用不了');
-    // 折着的时候不占地方，理由也不在页面上。
+    await waitForAgentsReady();
+    // 收起态不占页面空间
     expect(screen.queryByText(/读不进工作台/)).toBeNull();
-
-    fireEvent.click(toggle);
+    await openKernelMenu();
     expect(screen.getByText(/读不进工作台/)).toBeTruthy();
   });
 
   it('默认选中服务端建议的那一家', async () => {
     open();
-    const claude = await screen.findByTestId('agent-claude');
-    expect(claude.getAttribute('aria-checked')).toBe('true');
-    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('false');
+    await waitForAgentsReady();
+    await openKernelMenu();
+    expect(screen.getByTestId('agent-claude').getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('agent-codex').getAttribute('aria-selected')).toBe('false');
   });
 
   it('浏览器里存着上次挑的那一家时，默认仍取设置页里的那一家', async () => {
-    // 临时切换只管那一场。从前这里会优先读 localStorage['frago-workbench-last-agent']，
-    // 于是人只要切过一次，之后每一场新会话都忘了切回主力——那条记忆不再参与默认决策。
     localStorage.setItem('frago-workbench-last-agent', 'codex');
     open();
-    expect((await screen.findByTestId('agent-claude')).getAttribute('aria-checked')).toBe('true');
-    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('false');
+    await waitForAgentsReady();
+    await openKernelMenu();
+    expect(screen.getByTestId('agent-claude').getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByTestId('agent-codex').getAttribute('aria-selected')).toBe('false');
   });
 
   it('设置页配好的默认主 Agent 优先于服务端建议的兜底值', async () => {
     open();
-    expect((await screen.findByTestId('agent-claude')).getAttribute('aria-checked')).toBe('true');
+    await waitForAgentsReady();
+    await openKernelMenu();
+    expect(screen.getByTestId('agent-claude').getAttribute('aria-selected')).toBe('true');
   });
 
   it('编号要等认领的那一家，先把这段空窗说在前头', async () => {
     open();
-    fireEvent.click(await screen.findByTestId('agent-codex'));
+    await waitForAgentsReady();
+    await openKernelMenu();
+    fireEvent.click(screen.getByTestId('agent-codex'));
     expect(screen.getByText(/会话编号由它自己分配/)).toBeTruthy();
 
     // 编号当场就有的那一家不该多这句话——没有等待却说要等，是另一种谎报。
+    await openKernelMenu();
     fireEvent.click(screen.getByTestId('agent-claude'));
     expect(screen.queryByText(/会话编号由它自己分配/)).toBeNull();
   });
 
   it('挑了谁就把谁送出去，且不把这次的选择写进浏览器记忆', async () => {
     const onCreated = open();
-    fireEvent.click(await screen.findByTestId('agent-codex'));
+    await waitForAgentsReady();
+    await openKernelMenu();
+    fireEvent.click(screen.getByTestId('agent-codex'));
     await fillFirstMessage();
     fireEvent.click(screen.getByText('创建'));
 
@@ -265,8 +295,9 @@ describe('NewSessionModal — 挑客户端', () => {
     expect(posted[0].text).toBe('干活');
     // 临时切换**不写**浏览器记忆：下次打开仍稳定默认设置页里的那一家。
     expect(localStorage.getItem('frago-workbench-last-agent')).toBeNull();
-    // 界面上给一句轻提示与一键复原，手误切错了当场能改回来。
-    expect(screen.getByTestId('new-session-temp-switch-hint')).toBeTruthy();
+    // 界面上给临时覆盖微标与一键复原按钮，手误切错了当场能改回来。
+    expect(screen.getByTestId('new-session-temp-switch-badge')).toBeTruthy();
+    expect(screen.getByTestId('new-session-revert-default')).toBeTruthy();
 
     // 编号还没有的那条路，把手照原样交出去，NEVER 在这里编一个编号。
     await waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
@@ -289,7 +320,7 @@ describe('NewSessionModal — 挑客户端', () => {
     });
 
     const onCreated = open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
     await fillFirstMessage('别丢了这句话');
     fireEvent.click(screen.getByText('创建'));
 
@@ -315,7 +346,8 @@ describe('NewSessionModal — 挑客户端', () => {
 describe('NewSessionModal — 挑工作目录', () => {
   it('第一次用的人也有路可走：翻目录一层一层点进去', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
+    openCwdDrawer();
 
     fireEvent.click(screen.getByTestId('toggle-browse-dirs'));
     expect(await screen.findByText('Repos')).toBeTruthy();
@@ -332,7 +364,8 @@ describe('NewSessionModal — 挑工作目录', () => {
 
   it('子目录多的时候打字筛得动', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
+    openCwdDrawer();
     fireEvent.click(screen.getByTestId('toggle-browse-dirs'));
     await screen.findByText('Repos');
 
@@ -343,7 +376,8 @@ describe('NewSessionModal — 挑工作目录', () => {
 
   it('翻到的那一层就是建会话时送出去的工作目录', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
+    openCwdDrawer();
     fireEvent.click(screen.getByTestId('toggle-browse-dirs'));
     fireEvent.click(await screen.findByText('Repos'));
     await waitFor(() => expect(screen.getByText('frago')).toBeTruthy());
@@ -372,7 +406,7 @@ describe('NewSessionModal — 敲 / 挑 skill（与详情输入区统一组件�
     });
 
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
 
     const input = screen.getByTestId('new-session-input') as HTMLTextAreaElement;
     fireEvent.focus(input);
@@ -499,23 +533,13 @@ describe('NewSessionModal — 选择 Employee 创建员工会话（主入口）'
     await waitFor(() => expect(devCard.getAttribute('aria-checked')).toBe('true'));
 
     // 内核跟随设置页的「默认主 Agent」（claude），**不**被该员工历史记的 codex 顶掉：
-    // 未专配的岗位（含全部历史员工）随默认联动，那正是这次要消灭的那件事。
-    await waitFor(() =>
-      expect(screen.getByTestId('agent-claude').getAttribute('aria-checked')).toBe('true')
-    );
-    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('false');
-    // 归属说在明处，不堆微标。
-    expect(screen.getByTestId('new-session-employee-kernel-note').textContent).toContain(
-      '跟随默认'
-    );
+    await waitForAgentsReady('Claude Code');
     // 工作目录仍对齐到该员工那一栏。
+    openCwdDrawer();
     await waitFor(() =>
       expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
         '/Users/frago/repos/frago'
       )
-    );
-    expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
-      '/Users/frago/repos/frago'
     );
     expect(screen.getByTestId('new-session-skills').textContent).toContain('/frago-local-deploy');
 
@@ -986,6 +1010,7 @@ describe('NewSessionModal — W7-1 五态防闪现、全局缓存 SWR、C2/C3/C5
 
     // 用户输入草稿与自定义目录
     await fillFirstMessage('不要丢掉我的草稿');
+    openCwdDrawer();
     const dirInput = screen.getByPlaceholderText('/absolute/path') as HTMLInputElement;
     fireEvent.change(dirInput, { target: { value: '/custom/work/dir' } });
 
@@ -1024,11 +1049,13 @@ describe('NewSessionModal — W7-1 五态防闪现、全局缓存 SWR、C2/C3/C5
     });
 
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
 
     // 用户手动切选 stock、手选 codex、手改目录、输入草稿
     fireEvent.click(screen.getByTestId('new-session-employee-stock'));
+    await openKernelMenu();
     fireEvent.click(screen.getByTestId('agent-codex'));
+    openCwdDrawer();
     const dirInput = screen.getByPlaceholderText('/absolute/path') as HTMLInputElement;
     fireEvent.change(dirInput, { target: { value: '/my/manual/path' } });
     await fillFirstMessage('手动输入的任务');
@@ -1050,7 +1077,7 @@ describe('NewSessionModal — W7-1 五态防闪现、全局缓存 SWR、C2/C3/C5
     expect(screen.getByTestId('new-session-employee-stock').getAttribute('aria-checked')).toBe(
       'true'
     );
-    expect(screen.getByTestId('agent-codex').getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Codex CLI');
     expect(dirInput.value).toBe('/my/manual/path');
     expect((screen.getByPlaceholderText('要它做什么…') as HTMLTextAreaElement).value).toBe(
       '手动输入的任务'
@@ -1121,7 +1148,7 @@ describe('NewSessionModal — W7-1 五态防闪现、全局缓存 SWR、C2/C3/C5
 
   it('M5-1: HTTP 200 空员工数组进入 ready-empty，干净隐藏员工区无报错无骨架，五引擎可直接建会话', async () => {
     open();
-    await screen.findByTestId('agent-claude');
+    await waitForAgentsReady();
     await waitFor(() => {
       expect(screen.queryByTestId('new-session-employee-silent')).toBeNull();
       expect(screen.queryByTestId('new-session-employee-skeleton')).toBeNull();

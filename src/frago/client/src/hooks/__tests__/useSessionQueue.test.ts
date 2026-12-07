@@ -4,6 +4,7 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook, waitFor } from '@testing-library/react';
+import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import {
   detectStopTurnId,
@@ -473,5 +474,187 @@ describe('useSessionQueue 自动注入联动', () => {
     });
     expect(drainCalls).toBe(0);
     expect(onInjected).not.toHaveBeenCalled();
+  });
+
+  it('POST /queue 挂起期间 0ms 立即展示乐观占位，连发与早到 WS 推送不误删在途条目且无重复，失败精准回滚', async () => {
+    const ws = getWebSocketClient();
+    const queueHandlers: Array<(msg: WebSocketMessage) => void> = [];
+    const origOn = ws.on.bind(ws);
+    const onSpy = vi.spyOn(ws, 'on').mockImplementation((type, handler) => {
+      if (type === MessageType.SESSION_QUEUE_UPDATE) {
+        queueHandlers.push(handler);
+      }
+      return origOn(type, handler);
+    });
+    const pendingResolvers: Array<(res: Response) => void> = [];
+    const pendingRejectors: Array<(err: Error) => void> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/queue') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ sid: 'sess-opt', items: [] }), { status: 200 });
+      }
+      if (url.endsWith('/queue') && init?.method === 'POST') {
+        return await new Promise<Response>((resolve, reject) => {
+          pendingResolvers.push(resolve);
+          pendingRejectors.push(reject);
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      const { result } = renderHook(() =>
+        useSessionQueue('sess-opt', {
+          records: [],
+          recordsSessionId: 'sess-opt',
+          running: true,
+        })
+      );
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      // 连发两条，HTTP 均未返回
+      let p1!: Promise<unknown>;
+      let p2!: Promise<unknown>;
+      act(() => {
+        p1 = result.current.enqueue('第一条任务', [], [], []);
+        p2 = result.current.enqueue('第二条任务', [], [], []);
+      });
+      expect(result.current.items).toHaveLength(2);
+      expect(result.current.items[0].text).toBe('第一条任务');
+      expect(result.current.items[0].optimistic).toBe(true);
+      expect(result.current.items[1].text).toBe('第二条任务');
+      expect(result.current.items[1].optimistic).toBe(true);
+
+      // WS 广播早于两条 HTTP 返回到达，仅带回第一条已落盘条目：
+      // 1) 第一条不双影；2) 仍在途的第二条占位绝不被误抹除
+      const srvItem1 = {
+        id: 'q-srv-1',
+        text: '第一条任务',
+        skills: [],
+        attachments: 0,
+        created_at: Date.now(),
+      };
+      act(() => {
+        for (const fn of queueHandlers) {
+          fn({
+            type: MessageType.SESSION_QUEUE_UPDATE,
+            timestamp: new Date().toISOString(),
+            data: {
+              session_id: 'sess-opt',
+              items: [srvItem1],
+            },
+          });
+        }
+      });
+      expect(result.current.items).toHaveLength(2);
+      expect(result.current.items[0].id).toBe('q-srv-1');
+      expect(result.current.items[0].optimistic).toBeUndefined();
+      expect(result.current.items[1].text).toBe('第二条任务');
+      expect(result.current.items[1].optimistic).toBe(true);
+
+      // 第一条 HTTP 返回，第二条仍保持占位；随后第二条失败回滚
+      await act(async () => {
+        pendingResolvers[0](
+          new Response(JSON.stringify({ sid: 'sess-opt', item: srvItem1, items: [srvItem1] }), {
+            status: 200,
+          })
+        );
+        await p1;
+      });
+      expect(result.current.items).toHaveLength(2);
+      expect(result.current.items[1].optimistic).toBe(true);
+
+      let caughtErr: unknown = null;
+      await act(async () => {
+        pendingRejectors[1](new Error('network boom'));
+        try {
+          await p2;
+        } catch (e) {
+          caughtErr = e;
+        }
+      });
+      expect(caughtErr).toBeInstanceOf(Error);
+      expect(result.current.items).toHaveLength(1);
+      expect(result.current.items[0].id).toBe('q-srv-1');
+    } finally {
+      onSpy.mockRestore();
+    }
+  });
+
+  it('仅有未落盘乐观占位条目且会话空闲时，不会误触发 drainSessionQueue', async () => {
+    let drainCalls = 0;
+    let resolveEnqueue!: (res: Response) => void;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/queue') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ sid: 'sess-opt-idle', items: [] }), { status: 200 });
+      }
+      if (url.endsWith('/queue') && init?.method === 'POST') {
+        return await new Promise<Response>((resolve) => {
+          resolveEnqueue = resolve;
+        });
+      }
+      if (url.endsWith('/queue/drain')) {
+        drainCalls += 1;
+        return new Response(JSON.stringify({ sid: 'sess-opt-idle', injected: false, items: [] }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const stopRecord: WorkbenchRecord = {
+      id: 'rec-stop-1',
+      session_id: 'sess-opt-idle',
+      seq: 1,
+      raw_available: true,
+      kind: 'agent.say',
+      ts: 1000,
+      agent_path: [],
+      group_id: 'g1',
+      payload: { text: '本轮已完成' },
+    };
+
+    const { result } = renderHook(() =>
+      useSessionQueue('sess-opt-idle', {
+        records: [stopRecord],
+        recordsSessionId: 'sess-opt-idle',
+        running: false,
+      })
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    act(() => {
+      void result.current.enqueue('乐观占位消息', [], [], []);
+    });
+    expect(result.current.items).toHaveLength(1);
+    expect(result.current.items[0].optimistic).toBe(true);
+
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(drainCalls).toBe(0);
+
+    // 清理挂起 promise
+    await act(async () => {
+      resolveEnqueue(
+        new Response(
+          JSON.stringify({
+            sid: 'sess-opt-idle',
+            item: { id: 'q-real', text: '乐观占位消息', skills: [], attachments: 0, created_at: 2000 },
+            items: [{ id: 'q-real', text: '乐观占位消息', skills: [], attachments: 0, created_at: 2000 }],
+          }),
+          { status: 200 }
+        )
+      );
+      await Promise.resolve();
+    });
   });
 });

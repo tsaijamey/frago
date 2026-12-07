@@ -56,6 +56,8 @@ export interface QueuedMessageItem {
   employees?: string[];
   attachments: number;
   created_at: number;
+  /** 仅在客户端提交尚在途、未收到服务端落盘确认时为 true。 */
+  optimistic?: boolean;
 }
 
 export interface SessionQueueResponse {
@@ -726,7 +728,8 @@ export function useSessionQueue(
   sessionId: string | null,
   { records, recordsSessionId, running, onInjected }: UseSessionQueueOptions
 ) {
-  const [items, setItems] = useState<QueuedMessageItem[]>([]);
+  const [serverItems, setServerItems] = useState<QueuedMessageItem[]>([]);
+  const [optimisticItems, setOptimisticItems] = useState<QueuedMessageItem[]>([]);
   const [queueSuspended, setQueueSuspended] = useState(false);
   const [blockReason, setBlockReason] = useState<string | null>(null);
   const [abortEpoch, setAbortEpoch] = useState(0);
@@ -738,6 +741,38 @@ export function useSessionQueue(
   onInjectedRef.current = onInjected;
   const drainingRef = useRef(false);
   const lastDrainedTurnRef = useRef<string | null>(null);
+  const optimisticSeqRef = useRef(0);
+
+  /**
+   * 合并服务端真源队列与仍在途的客户端乐观占位条目：
+   * - 若 WebSocket 广播早于 HTTP 回包到达且已包含刚刚落盘的同签名条目，
+   *   跳过对应在途占位避免短暂双影；
+   * - 其余仍在途的并发占位条目一律保留，绝不被早到广播或前一条回包误抹除。
+   */
+  const items = useMemo(() => {
+    if (optimisticItems.length === 0) return serverItems;
+    const matchedServerIdx = new Set<number>();
+    const remainingOptimistic: QueuedMessageItem[] = [];
+    for (const opt of optimisticItems) {
+      const optText = opt.text.trim();
+      const optSkills = (opt.skills || []).join('\0');
+      const idx = serverItems.findIndex((srv, i) => {
+        if (matchedServerIdx.has(i)) return false;
+        if (srv.created_at + 5000 < opt.created_at) return false;
+        return (
+          srv.text.trim() === optText &&
+          srv.attachments === opt.attachments &&
+          (srv.skills || []).join('\0') === optSkills
+        );
+      });
+      if (idx >= 0) {
+        matchedServerIdx.add(idx);
+      } else {
+        remainingOptimistic.push(opt);
+      }
+    }
+    return remainingOptimistic.length > 0 ? [...serverItems, ...remainingOptimistic] : serverItems;
+  }, [serverItems, optimisticItems]);
 
   const applyServerQueueMeta = useCallback(
     (data: {
@@ -761,7 +796,8 @@ export function useSessionQueue(
   const reload = useCallback(
     async (sid: string | null = activeSessionRef.current) => {
       if (!sid) {
-        setItems([]);
+        setServerItems([]);
+        setOptimisticItems([]);
         setQueueSuspended(false);
         setBlockReason(null);
         setAbortEpoch(0);
@@ -770,12 +806,12 @@ export function useSessionQueue(
       try {
         const data = await fetchSessionQueue(sid);
         if (activeSessionRef.current === sid) {
-          setItems(data.items ?? []);
+          setServerItems(data.items ?? []);
           applyServerQueueMeta(data);
         }
       } catch {
         if (activeSessionRef.current === sid) {
-          setItems([]);
+          setServerItems([]);
           setQueueSuspended(false);
           setBlockReason(null);
         }
@@ -785,7 +821,8 @@ export function useSessionQueue(
   );
 
   useEffect(() => {
-    setItems([]);
+    setServerItems([]);
+    setOptimisticItems([]);
     setQueueSuspended(false);
     setBlockReason(null);
     setAbortEpoch(0);
@@ -813,7 +850,7 @@ export function useSessionQueue(
         | undefined;
       if (!data || data.session_id !== sid) return;
       if (Array.isArray(data.items)) {
-        setItems(data.items);
+        setServerItems(data.items);
       }
       applyServerQueueMeta(data);
     };
@@ -851,19 +888,40 @@ export function useSessionQueue(
       employees: string[] = []
     ) => {
       if (!sessionId) return null;
-      const res = await enqueueSessionMessage(
-        sessionId,
-        text,
-        images,
-        documents,
-        skills,
-        employees
-      );
-      if (activeSessionRef.current === sessionId) {
-        setItems(res.items ?? []);
-        applyServerQueueMeta(res);
+      const targetSid = sessionId;
+      optimisticSeqRef.current += 1;
+      const tempId = `optimistic-${Date.now()}-${optimisticSeqRef.current}`;
+      const optimisticItem: QueuedMessageItem = {
+        id: tempId,
+        text: text.trim(),
+        skills: [...skills],
+        ...(employees.length ? { employees: [...employees] } : {}),
+        attachments: images.length + documents.length,
+        created_at: Date.now(),
+        optimistic: true,
+      };
+      setOptimisticItems((prev) => [...prev, optimisticItem]);
+      try {
+        const res = await enqueueSessionMessage(
+          targetSid,
+          text,
+          images,
+          documents,
+          skills,
+          employees
+        );
+        if (activeSessionRef.current === targetSid) {
+          setOptimisticItems((prev) => prev.filter((it) => it.id !== tempId));
+          setServerItems(res.items ?? []);
+          applyServerQueueMeta(res);
+        }
+        return res.item;
+      } catch (err) {
+        if (activeSessionRef.current === targetSid) {
+          setOptimisticItems((prev) => prev.filter((it) => it.id !== tempId));
+        }
+        throw err;
       }
-      return res.item;
     },
     [sessionId, applyServerQueueMeta]
   );
@@ -871,11 +929,12 @@ export function useSessionQueue(
   const remove = useCallback(
     async (itemId: string) => {
       if (!sessionId) return;
-      setItems((prev) => prev.filter((it) => it.id !== itemId));
+      if (itemId.startsWith('optimistic-')) return;
+      setServerItems((prev) => prev.filter((it) => it.id !== itemId));
       try {
         const next = await deleteSessionQueueItem(sessionId, itemId);
         if (activeSessionRef.current === sessionId) {
-          setItems(next);
+          setServerItems(next);
         }
       } catch {
         void reload(sessionId);
@@ -887,33 +946,35 @@ export function useSessionQueue(
   const move = useCallback(
     async (itemId: string, direction: 'up' | 'down') => {
       if (!sessionId) return;
-      const idx = items.findIndex((it) => it.id === itemId);
+      if (itemId.startsWith('optimistic-')) return;
+      const idx = serverItems.findIndex((it) => it.id === itemId);
       if (idx < 0) return;
       const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
-      if (targetIdx < 0 || targetIdx >= items.length) return;
-      const next = [...items];
+      if (targetIdx < 0 || targetIdx >= serverItems.length) return;
+      const next = [...serverItems];
       const [moved] = next.splice(idx, 1);
       next.splice(targetIdx, 0, moved);
-      setItems(next);
+      setServerItems(next);
       try {
         const saved = await reorderSessionQueue(
           sessionId,
           next.map((it) => it.id)
         );
         if (activeSessionRef.current === sessionId) {
-          setItems(saved);
+          setServerItems(saved);
         }
       } catch {
         void reload(sessionId);
       }
     },
-    [sessionId, items, reload]
+    [sessionId, serverItems, reload]
   );
 
-  // 当且仅当会话已收尾、检测到可注入轮次、非挂起态、且末尾 5 轮无交互卡时，触发自动注入最早一条消息
+  // 当且仅当会话已收尾、检测到可注入轮次、非挂起态、且末尾无交互卡时，触发自动注入最早一条已落盘消息
+  // （仅统计服务端真源 serverItems，排除尚未落盘的乐观占位条目）
   useEffect(() => {
     if (!sessionId || !recordsMatchSession) return;
-    if (items.length === 0) return;
+    if (serverItems.length === 0) return;
     if (running) return;
     if (!stopTurnId) return;
     if (blockedByCard) return;
@@ -931,7 +992,7 @@ export function useSessionQueue(
         }
         const res = await drainSessionQueue(sessionId);
         if (activeSessionRef.current !== sessionId) return;
-        setItems(res.items ?? []);
+        setServerItems(res.items ?? []);
         applyServerQueueMeta(res);
         if (res.injected && res.item) {
           lastDrainedTurnRef.current = turnKey;
@@ -951,7 +1012,7 @@ export function useSessionQueue(
   }, [
     sessionId,
     recordsMatchSession,
-    items.length,
+    serverItems.length,
     running,
     stopTurnId,
     blockedByCard,

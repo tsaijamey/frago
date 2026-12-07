@@ -216,6 +216,8 @@ export interface ComposerProps {
    * - 'embedded'：用于 VibeTeamingPage 左栏底部等已由外层提供分割线与上下提示行的嵌入容器
    */
   layout?: 'floating' | 'embedded';
+  /** 新建会话提交后的 1–3s 准备空窗期（sessionId 尚为 null）：保持真实输入框可打字草拟，就绪后自动放行。 */
+  launchPending?: boolean;
 }
 
 /** 输入框上方那一行原地提示。 */
@@ -379,15 +381,16 @@ export default function Composer({
   callbackInbox = null,
   callbackHolding = false,
   layout = 'floating',
+  launchPending = false,
 }: ComposerProps) {
   const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
   const blocked = blockReason(sessionId);
   const composerBusy = Boolean(running);
-  const [enqueueing, setEnqueueing] = useState(false);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [interruptConfirmOpen, setInterruptConfirmOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
+  const [armedForReady, setArmedForReady] = useState(false);
   const humanQueueItems = useMemo(
     () =>
       queueItems.filter((item) => {
@@ -441,7 +444,6 @@ export default function Composer({
 
   useEffect(() => {
     setQueueError(null);
-    setEnqueueing(false);
     setInterruptConfirmOpen(false);
   }, [sessionId]);
 
@@ -474,13 +476,17 @@ export default function Composer({
     }
   }, [sessionId, stopping, runStopSession, onStopped, t]);
 
-  const showStopOnly = Boolean(composerBusy && !hasDraft && !sending && !blocked);
-  const canEnqueue = Boolean(!blocked && sessionId && onEnqueue && !enqueueing && hasDraft);
-  const primaryCanSubmit = composerBusy && onEnqueue ? canEnqueue : canSend;
-  const primarySubmitting = composerBusy && onEnqueue ? enqueueing : sending;
+  const showStopOnly = Boolean(composerBusy && !hasDraft && !sending && !blocked && !launchPending);
+  const canEnqueue = Boolean(!blocked && sessionId && onEnqueue && hasDraft);
+  const primaryCanSubmit = launchPending
+    ? hasDraft
+    : composerBusy && onEnqueue
+      ? canEnqueue
+      : canSend;
+  const primarySubmitting = launchPending ? false : composerBusy && onEnqueue ? false : sending;
 
   const handleEnqueue = useCallback(async () => {
-    if (!sessionId || !onEnqueue || enqueueing || !hasDraft) return;
+    if (!sessionId || !onEnqueue || !hasDraft) return;
     const rawDraftText = text.trim();
     const draftQuotes = [...quotes];
     const draftText = serializeQuotesWithPrompt(draftQuotes, rawDraftText);
@@ -488,7 +494,6 @@ export default function Composer({
     const draftDocs = [...documents];
     const draftSkills = [...picked];
     const draftEmployees = [...pickedEmployees];
-    setEnqueueing(true);
     setQueueError(null);
     setPackedBanner(null);
     setText('');
@@ -516,18 +521,17 @@ export default function Composer({
       }
     } catch (e) {
       setQueueError(e instanceof Error ? e.message : String(e));
-      setText(rawDraftText);
+      if (!textRef.current.trim()) {
+        setText(rawDraftText);
+      }
       for (const q of draftQuotes) addQuote(q.text, q.sourceMarkId);
       for (const sk of draftSkills) addSkill(sk);
       for (const emp of draftEmployees) addEmployee(emp);
       restoreAttachments(draftImages, draftDocs);
-    } finally {
-      setEnqueueing(false);
     }
   }, [
     sessionId,
     onEnqueue,
-    enqueueing,
     hasDraft,
     text,
     quotes,
@@ -548,12 +552,32 @@ export default function Composer({
   ]);
 
   const handlePrimarySubmit = useCallback(async () => {
+    if (launchPending) {
+      if (hasDraft) setArmedForReady(true);
+      return;
+    }
     if (composerBusy && onEnqueue) {
       await handleEnqueue();
       return;
     }
     await send(composerBusy ? { wait: false } : { wait: true });
-  }, [composerBusy, onEnqueue, handleEnqueue, send]);
+  }, [launchPending, hasDraft, composerBusy, onEnqueue, handleEnqueue, send]);
+
+  // 编号就绪（退出 launchPending 且拿到真 sessionId）后，若用户空窗期已点发送则自动放行（或接入 Next Task 排队）
+  useEffect(() => {
+    if (!launchPending && sessionId && armedForReady) {
+      setArmedForReady(false);
+      if (hasDraft) {
+        void handlePrimarySubmit();
+      }
+    }
+  }, [launchPending, sessionId, armedForReady, hasDraft, handlePrimarySubmit]);
+
+  useEffect(() => {
+    if (!launchPending && !sessionId) {
+      setArmedForReady(false);
+    }
+  }, [launchPending, sessionId]);
 
   const handleExecuteInterrupt = useCallback(async () => {
     if (!composerBusy || !hasDraft || sending) return;
@@ -902,13 +926,17 @@ export default function Composer({
             </div>
 
             <div className="nt-queue-items">
-              {humanQueueItems.map((item, idx) => (
+              {humanQueueItems.map((item, idx) => {
+                const isOptimistic = Boolean(item.optimistic);
+                const settledCount = humanQueueItems.filter((it) => !it.optimistic).length;
+                return (
                 <div
                   key={item.id}
                   data-testid="session-queue-item"
                   data-task-kind="human"
                   data-earliest={idx === 0 ? 'yes' : 'no'}
-                  className="nt-queue-item"
+                  data-optimistic={isOptimistic ? 'yes' : 'no'}
+                  className={`nt-queue-item${isOptimistic ? ' opacity-75' : ''}`}
                 >
                   <span className="nt-queue-idx">#{idx + 1}</span>
                   {item.skills?.map((name) => (
@@ -928,47 +956,60 @@ export default function Composer({
                       {t('workbench.composer.outboundAttachments', { n: item.attachments })}
                     </span>
                   ) : null}
-                  {onMoveQueueItem && humanQueueItems.length > 1 ? (
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        data-testid={`session-queue-up-${idx}`}
-                        disabled={idx === 0}
-                        title={t('workbench.queue.moveUp')}
-                        aria-label={t('workbench.queue.moveUp')}
-                        onClick={() => void onMoveQueueItem(item.id, 'up')}
-                        className="flex h-5 w-5 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-text-primary disabled:opacity-30"
-                      >
-                        <ArrowUp size={11} />
-                      </button>
-                      <button
-                        type="button"
-                        data-testid={`session-queue-down-${idx}`}
-                        disabled={idx === humanQueueItems.length - 1}
-                        title={t('workbench.queue.moveDown')}
-                        aria-label={t('workbench.queue.moveDown')}
-                        onClick={() => void onMoveQueueItem(item.id, 'down')}
-                        className="flex h-5 w-5 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-text-primary disabled:opacity-30"
-                      >
-                        <ArrowDown size={11} />
-                      </button>
-                    </div>
-                  ) : null}
-                  {onRemoveQueueItem ? (
-                    <button
-                      type="button"
-                      data-testid="session-queue-delete"
-                      title={t('workbench.queue.remove')}
-                      aria-label={t('workbench.queue.remove')}
-                      onClick={() => void onRemoveQueueItem(item.id)}
-                      className="nt-queue-rm"
+                  {isOptimistic ? (
+                    <span
+                      data-testid="session-queue-optimistic-status"
+                      className="flex shrink-0 items-center gap-1 text-[11px] text-text-muted"
                     >
-                      <Trash2 size={11} />
-                      <span>{t('workbench.queue.remove')}</span>
-                    </button>
-                  ) : null}
+                      <Loader2 size={11} className="shrink-0 animate-spin" />
+                      <span>{t('workbench.queue.enqueuing')}</span>
+                    </span>
+                  ) : (
+                    <>
+                      {onMoveQueueItem && settledCount > 1 ? (
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <button
+                            type="button"
+                            data-testid={`session-queue-up-${idx}`}
+                            disabled={idx === 0}
+                            title={t('workbench.queue.moveUp')}
+                            aria-label={t('workbench.queue.moveUp')}
+                            onClick={() => void onMoveQueueItem(item.id, 'up')}
+                            className="flex h-5 w-5 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-text-primary disabled:opacity-30"
+                          >
+                            <ArrowUp size={11} />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`session-queue-down-${idx}`}
+                            disabled={idx === settledCount - 1}
+                            title={t('workbench.queue.moveDown')}
+                            aria-label={t('workbench.queue.moveDown')}
+                            onClick={() => void onMoveQueueItem(item.id, 'down')}
+                            className="flex h-5 w-5 items-center justify-center rounded-[4px] text-text-muted hover:bg-bg-hover hover:text-text-primary disabled:opacity-30"
+                          >
+                            <ArrowDown size={11} />
+                          </button>
+                        </div>
+                      ) : null}
+                      {onRemoveQueueItem ? (
+                        <button
+                          type="button"
+                          data-testid="session-queue-delete"
+                          title={t('workbench.queue.remove')}
+                          aria-label={t('workbench.queue.remove')}
+                          onClick={() => void onRemoveQueueItem(item.id)}
+                          className="nt-queue-rm"
+                        >
+                          <Trash2 size={11} />
+                          <span>{t('workbench.queue.remove')}</span>
+                        </button>
+                      ) : null}
+                    </>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : null}
@@ -1177,6 +1218,19 @@ export default function Composer({
           </div>
         ) : null}
 
+        {launchPending ? (
+          <div className="cbox-launch-hint" data-testid="composer-launch-wait-hint">
+            <span className="l">
+              <Loader2 size={12} className="shrink-0 animate-spin text-text-muted" />
+              <span>
+                {armedForReady
+                  ? t('workbench.launch.composerDraftReadyHint')
+                  : t('workbench.launch.composerWaitHint')}
+              </span>
+            </span>
+          </div>
+        ) : null}
+
         <PromptComposerBox
           variant="compact"
           minLines={1}
@@ -1187,7 +1241,7 @@ export default function Composer({
           hideSubmitButton={showStopOnly}
           topEdgeOverlay={
             <LineWalker
-              walking={running || sending}
+              walking={running || sending || launchPending}
               insetClass={isExpanded ? 'inset-x-4' : 'inset-x-6'}
             />
           }
@@ -1208,21 +1262,23 @@ export default function Composer({
           submitting={primarySubmitting}
           onSubmit={handlePrimarySubmit}
           onCancel={interruptConfirmOpen ? () => setInterruptConfirmOpen(false) : undefined}
-          disabled={Boolean(blocked)}
+          disabled={Boolean(blocked && !launchPending)}
           placeholder={
-            blocked
-              ? ''
-              : composerBusy
-                ? family
-                  ? t('workbench.composer.placeholderBusyWithFamily', {
-                      family: familyLabel(family),
-                    })
-                  : t('workbench.composer.placeholderBusy')
-                : family
-                  ? t('workbench.composer.placeholderWithFamily', {
-                      family: familyLabel(family),
-                    })
-                  : t('workbench.composer.placeholder')
+            launchPending
+              ? t('workbench.launch.composerWaitHint')
+              : blocked
+                ? ''
+                : composerBusy
+                  ? family
+                    ? t('workbench.composer.placeholderBusyWithFamily', {
+                        family: familyLabel(family),
+                      })
+                    : t('workbench.composer.placeholderBusy')
+                  : family
+                    ? t('workbench.composer.placeholderWithFamily', {
+                        family: familyLabel(family),
+                      })
+                    : t('workbench.composer.placeholder')
           }
           idPrefix="composer"
           menuPlacement="above"
@@ -1338,15 +1394,19 @@ export default function Composer({
             </>
           }
           submitLabel={
-            composerBusy
-              ? t('workbench.composer.queueNextTask')
-              : t('workbench.composer.send')
+            launchPending
+              ? t('workbench.launch.composerWaitBtn')
+              : composerBusy
+                ? t('workbench.composer.queueNextTask')
+                : t('workbench.composer.send')
           }
           submittingLabel={t('workbench.composer.sending')}
           submitAriaLabel={
-            composerBusy
-              ? t('workbench.composer.queueNextTask')
-              : t('workbench.composer.send')
+            launchPending
+              ? t('workbench.launch.composerWaitBtn')
+              : composerBusy
+                ? t('workbench.composer.queueNextTask')
+                : t('workbench.composer.send')
           }
           submitTestId="composer-send"
         />

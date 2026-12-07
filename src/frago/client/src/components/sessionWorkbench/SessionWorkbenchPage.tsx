@@ -50,8 +50,7 @@ import { DecisionCardContext } from './DecisionCard';
 import DecisionInboxView from './DecisionInboxView';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
-import NewSessionModal from './NewSessionModal';
-import SessionLaunchPanel from './SessionLaunchPanel';
+import NewSessionModal, { type NewSessionDraft } from './NewSessionModal';
 import SessionMenu from './SessionMenu';
 import SessionTimeline from './SessionTimeline';
 import { useSessionPins } from '@/hooks/useSessionPins';
@@ -298,6 +297,8 @@ export default function SessionWorkbenchPage() {
   const [avatarTarget, setAvatarTarget] = useState<EmployeeAvatarTarget | null>(null);
   /** 中栏是否正在展示内联「新建会话」起始页（替代原模态弹窗）。 */
   const [creatingNew, setCreatingNew] = useState(false);
+  /** 启动失败后点「编辑重发」暂存的原始草稿与附件。 */
+  const [retryDraft, setRetryDraft] = useState<NewSessionDraft | null>(null);
   useEffect(() => {
     if (routeSessionId) setCreatingNew(false);
   }, [routeSessionId]);
@@ -1601,11 +1602,16 @@ export default function SessionWorkbenchPage() {
         {creatingNew ? (
           <NewSessionModal
             isOpen={creatingNew}
-            onClose={() => setCreatingNew(false)}
-            onCreated={(pending, text) => {
+            initialDraft={retryDraft}
+            onClose={() => {
               setCreatingNew(false);
+              setRetryDraft(null);
+            }}
+            onCreated={(pending, text, draft) => {
+              setCreatingNew(false);
+              setRetryDraft(null);
               setWorkbenchSessionId(null);
-              begin(pending, text);
+              begin(pending, text, draft);
             }}
           />
         ) : isInboxOpen ? (
@@ -1669,7 +1675,14 @@ export default function SessionWorkbenchPage() {
                 }
               />
             );
-          })() : null}
+          })() : showLaunch && launch?.employeeId ? (
+            <EmployeeAvatar
+              employeeId={launch.employeeId}
+              size={28}
+              testId="session-header-avatar"
+              ariaLabel={launch.employeeTitle || launch.employeeId}
+            />
+          ) : null}
           <div className="flex min-w-0 flex-1 flex-col justify-center">
             {selected ? (
               <div className="flex min-w-0 items-center gap-1.5">
@@ -1870,29 +1883,44 @@ export default function SessionWorkbenchPage() {
                 </span>
               </div>
             ) : showLaunch && launch ? (
-              <div className="wb-meta">
+              <div data-testid="head-meta" className="wb-meta">
+                {launch.employeeTitle ? (
+                  <>
+                    <span className="ch-emp-chip">{launch.employeeTitle}</span>
+                    <span aria-hidden className="wb-meta-sep">·</span>
+                  </>
+                ) : null}
                 {launch.phase === 'failed' ? (
                   <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-error">
                     <AlertTriangle size={11} className="shrink-0" />
                     <span className="truncate">{t('workbench.launch.failedTitle')}</span>
                     <span aria-hidden className="wb-meta-sep">·</span>
                   </span>
-                ) : launch.phase === 'claiming' ? (
-                  <span className="flex min-w-0 shrink-0 items-center gap-1 text-text-secondary">
-                    <Loader2 size={10} className="shrink-0 animate-spin" />
-                    <span className="truncate">
-                      {t('workbench.launch.railClaiming', { name: launch.agentName })}
-                    </span>
-                    <span aria-hidden className="wb-meta-sep">·</span>
-                  </span>
                 ) : (
-                  <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary">
-                    <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary" />
-                    <span className="truncate">
-                      {t('workbench.launch.title', { name: launch.agentName })}
+                  <>
+                    <span
+                      data-testid="head-dual-state"
+                      data-state="busy"
+                      className="cbox-state-chip is-busy"
+                    >
+                      <span aria-hidden className="csc-dot" />
+                      <span>{t('workbench.composer.dualState.headBusy')}</span>
                     </span>
                     <span aria-hidden className="wb-meta-sep">·</span>
-                  </span>
+                    <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary">
+                      {launch.phase === 'claiming' ? (
+                        <Loader2 size={10} className="shrink-0 animate-spin" />
+                      ) : (
+                        <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary" />
+                      )}
+                      <span className="truncate">
+                        {launch.phase === 'claiming'
+                          ? t('workbench.launch.railClaiming', { name: launch.agentName })
+                          : t('workbench.launch.railWarming', { name: launch.agentName })}
+                      </span>
+                      <span aria-hidden className="wb-meta-sep">·</span>
+                    </span>
+                  </>
                 )}
                 <span className="wb-meta-attr">{launch.agentName}</span>
                 <span aria-hidden className="wb-meta-sep">·</span>
@@ -1986,19 +2014,25 @@ export default function SessionWorkbenchPage() {
         ) : null}
 
         <div className="min-h-0 flex-1">
-          {showLaunch && launch ? (
-            <SessionLaunchPanel
-              launch={launch}
-              onDismiss={dismiss}
-              onBackToEdit={() => {
-                dismiss();
-                setCreatingNew(true);
-              }}
-            />
-          ) : (
             <DecisionCardContext.Provider value={cards.host}>
             <RecordStream
               sessionId={selectedId}
+              pendingLaunch={showLaunch ? launch : null}
+              onDismissLaunch={dismiss}
+              onEditRetryLaunch={() => {
+                if (launch) {
+                  setRetryDraft(
+                    launch.draft ?? {
+                      text: launch.text,
+                      images: [],
+                      documents: [],
+                      cwd: launch.cwd,
+                    }
+                  );
+                }
+                dismiss();
+                setCreatingNew(true);
+              }}
               forYou={Boolean(selectedId && forYou.infoOf(selectedId))}
               // 换会话那一拍手上还是上一场的记录，不摆出来：摆了人会以为新这一场就长这样。
               records={recordsSessionId === selectedId ? records : []}
@@ -2107,24 +2141,17 @@ export default function SessionWorkbenchPage() {
               onCloseFileViewer={() => setViewerIndex(null)}
             />
             </DecisionCardContext.Provider>
-          )}
         </div>
 
-        {/* 分两刻做两件事。
-            **出门那一刻**举起"在等 agent 开口"、给那句话开一个信封并转入快节拍
-            （markSent）——发送这条接口要等整整一轮才回来，挂在回来那一刻等于整轮之内
-            中栏一动不动。
-            **回来那一刻**把自己刚说的那句拉进流里（reload），并让左栏状态跟着从"已完成"
-            转成"在跑"、升到顶部。
-            信封由记录流照着真记录判档：还找不到它就是"已发送"，找到的是一张还在队列上的
-            插话卡就是"已入队列"。输入区只管画，不自己猜。 */}
-        {showLaunch ? null : (
+        {/* 统一真实两头圆胶囊输入框：新建空窗期（sessionId 尚未认领）照常可打字草拟并提示就绪后继续追问 */}
+        {showLaunch && launch?.phase === 'failed' ? null : (
         <Composer
           sessionId={selectedId}
           family={selected?.family ?? null}
+          launchPending={Boolean(showLaunch && launch && !selectedId && launch.phase !== 'failed')}
           // 上沿那条线上的小人跟着这一场走：会话在跑、或者刚发出去还没等到 agent 开口，
           // 他就在线上踱步；两样都落下他才坐下。
-          running={sessionRunning}
+          running={sessionRunning || Boolean(showLaunch && launch && launch.phase !== 'failed')}
           onSendStart={cards.onSendStart}
           onSendFailed={cards.onSendFailed}
           onQueued={markQueued}

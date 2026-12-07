@@ -30,6 +30,8 @@ export const MessageType = {
   SESSION_RECORDS_APPEND: 'session_records_append',
   SESSION_TURN_DONE: 'session_turn_done',
   SESSION_QUEUE_UPDATE: 'session_queue_update',
+  // 新建会话把手认领到真编号或启动失败：毫秒级推送，消除轮询空等
+  SESSION_LAUNCH_RESOLVED: 'session_launch_resolved',
   // The session page's side panel: the observer finished a pass over one session.
   SESSION_OBSERVER_UPDATE: 'session_observer_update',
   // 统一待拍板收件箱有增改：通知收件箱列表与左栏胶囊实时重拉
