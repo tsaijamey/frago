@@ -854,6 +854,14 @@ def create_app(
                 StaticFiles(directory=str(icons_path)),
                 name="icons",
             )
+        # Mount bundled digital-employee preset avatars directory
+        avatars_path = frontend_path / "avatars"
+        if avatars_path.exists():
+            app.mount(
+                "/avatars",
+                StaticFiles(directory=str(avatars_path)),
+                name="avatars",
+            )
 
     # The offline shell's service worker. It has to be a route of its own: the
     # SPA catch-all below answers everything unmatched with index.html, and a
@@ -893,7 +901,7 @@ def create_app(
         # Resolve nested relative static asset requests (e.g. /sessions/assets/index-*.js
         # or /sessions/icons/logo-*.png) caused by Vite `base: './'` when visiting a
         # multi-segment SPA route like /sessions/<session_id>.
-        for static_dir_name in ("assets", "icons"):
+        for static_dir_name in ("assets", "icons", "avatars"):
             marker = f"/{static_dir_name}/"
             rel_asset: str | None = None
             if full_path.startswith(f"{static_dir_name}/"):

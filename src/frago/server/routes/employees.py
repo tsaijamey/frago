@@ -86,11 +86,14 @@ class DataEntryRequest(BaseModel):
 
 
 class EmployeeAvatarUpdateRequest(BaseModel):
-    """保存员工内置 DiceBear Micah 头像选定配置。"""
+    """保存员工内置头像选定配置（支持第一套 DiceBear Micah 与内置多套风格预设图）。"""
 
-    seed: str
+    kind: Literal["micah", "preset"] = "micah"
+    seed: str | None = None
     bg_color: str | None = None
     palette_id: str | None = None
+    pack_id: str | None = None
+    avatar_id: str | None = None
 
 
 def _data_summary(data_slots: list[str]) -> dict[str, Any]:
@@ -495,16 +498,28 @@ async def update_employee_avatar_micah(
     member_post_id: str,
     request: EmployeeAvatarUpdateRequest,
 ) -> dict[str, Any]:
-    """保存员工的内置 DiceBear Micah 头像配置（seed + 8 色建筑底色板）。"""
+    """保存员工的内置头像配置（DiceBear Micah 选定或内置风格套预设图）。"""
     service = EmployeeOntologyService()
     try:
-        record, _ = await run_in_threadpool(
-            service.set_avatar_micah,
-            member_post_id,
-            seed=request.seed,
-            bg_color=request.bg_color,
-            palette_id=request.palette_id,
-        )
+        if request.kind == "preset":
+            if not request.pack_id or not request.avatar_id:
+                raise ValueError("内置风格套头像需要同时提供 'pack_id' 与 'avatar_id'。")
+            record, _ = await run_in_threadpool(
+                service.set_avatar_preset,
+                member_post_id,
+                pack_id=request.pack_id,
+                avatar_id=request.avatar_id,
+            )
+        else:
+            if not request.seed or not request.seed.strip():
+                raise ValueError("内置 Micah 头像需要非空的 'seed'。")
+            record, _ = await run_in_threadpool(
+                service.set_avatar_micah,
+                member_post_id,
+                seed=request.seed,
+                bg_color=request.bg_color,
+                palette_id=request.palette_id,
+            )
         return _post_payload(record)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e

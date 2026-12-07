@@ -40,7 +40,73 @@ _PALETTE_BY_HEX: dict[str, dict[str, str]] = {
     p["hex"].lower(): p for p in AVATAR_BG_PALETTE
 }
 
-VALID_AVATAR_KINDS: tuple[str, ...] = ("default", "micah", "upload")
+VALID_AVATAR_KINDS: tuple[str, ...] = ("default", "micah", "preset", "upload")
+
+# Controlled built-in raster avatar preset packs bundled with WebUI static assets (`/avatars/<pack_id>/<avatar_id>.webp`).
+# Adding future packs only requires registering the pack entry here + bundling its static files under
+# `src/frago/client/public/avatars/<pack_id>/`. Existing default Micah avatars (`kind="default"|"micah"`) stay untouched.
+AVATAR_PRESET_PACKS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "cyber-crew",
+        "label_zh": "赛博员工",
+        "label_en": "Cyber Crew",
+        "ext": "webp",
+        "items": tuple(f"cyber-{i:02d}" for i in range(1, 25)),
+    },
+)
+
+_PRESET_PACK_BY_ID: dict[str, dict[str, Any]] = {
+    pack["id"]: pack for pack in AVATAR_PRESET_PACKS
+}
+_PRESET_ITEMS_BY_PACK: dict[str, frozenset[str]] = {
+    pack["id"]: frozenset(pack["items"]) for pack in AVATAR_PRESET_PACKS
+}
+_SAFE_PRESET_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def is_valid_preset_avatar(pack_id: Any, avatar_id: Any) -> bool:
+    """Return True iff ``(pack_id, avatar_id)`` belongs to the controlled built-in preset registry."""
+    if not isinstance(pack_id, str) or not isinstance(avatar_id, str):
+        return False
+    clean_pack = pack_id.strip().lower()
+    clean_avatar = avatar_id.strip().lower()
+    if not _SAFE_PRESET_ID_PATTERN.match(clean_pack) or not _SAFE_PRESET_ID_PATTERN.match(clean_avatar):
+        return False
+    allowed_items = _PRESET_ITEMS_BY_PACK.get(clean_pack)
+    return bool(allowed_items and clean_avatar in allowed_items)
+
+
+def resolve_preset_avatar_url(pack_id: str | None, avatar_id: str | None) -> str | None:
+    """Build the bundled static URL for a registered built-in preset avatar, or ``None`` if invalid."""
+    if not is_valid_preset_avatar(pack_id, avatar_id):
+        return None
+    clean_pack = str(pack_id).strip().lower()
+    clean_avatar = str(avatar_id).strip().lower()
+    ext = str(_PRESET_PACK_BY_ID[clean_pack].get("ext", "webp")).strip().lower()
+    return f"/avatars/{clean_pack}/{clean_avatar}.{ext}"
+
+
+def list_avatar_preset_packs() -> list[dict[str, Any]]:
+    """Return a JSON-serializable catalog of bundled avatar preset packs."""
+    out: list[dict[str, Any]] = []
+    for pack in AVATAR_PRESET_PACKS:
+        pack_id = pack["id"]
+        ext = pack["ext"]
+        out.append(
+            {
+                "id": pack_id,
+                "label_zh": pack["label_zh"],
+                "label_en": pack["label_en"],
+                "items": [
+                    {
+                        "id": item_id,
+                        "url": f"/avatars/{pack_id}/{item_id}.{ext}",
+                    }
+                    for item_id in pack["items"]
+                ],
+            }
+        )
+    return out
 
 ALLOWED_RASTER_MIME_TYPES: dict[str, str] = {
     "image/png": "png",
@@ -126,6 +192,8 @@ def default_avatar_spec(member_post_id: str) -> dict[str, Any]:
         "seed": seed,
         "bg_color": palette["hex"],
         "palette_id": palette["id"],
+        "pack_id": None,
+        "avatar_id": None,
         "file_name": None,
         "mime_type": None,
         "updated_at": "",
@@ -220,8 +288,31 @@ def normalize_avatar_spec(
             "seed": raw_seed,
             "bg_color": bg_color,
             "palette_id": palette_id,
+            "pack_id": None,
+            "avatar_id": None,
             "file_name": None,
             "mime_type": None,
+            "updated_at": updated_at,
+        }
+
+    if kind == "preset":
+        pack_id = str(raw.get("pack_id", "") or "").strip().lower()
+        avatar_id = str(raw.get("avatar_id", "") or "").strip().lower()
+        if not is_valid_preset_avatar(pack_id, avatar_id):
+            if strict:
+                raise ValueError(
+                    f"Invalid preset avatar '{pack_id}/{avatar_id}'; must belong to registered built-in packs."
+                )
+            return default_spec
+        return {
+            "kind": "preset",
+            "seed": default_spec["seed"],
+            "bg_color": bg_color,
+            "palette_id": palette_id,
+            "pack_id": pack_id,
+            "avatar_id": avatar_id,
+            "file_name": None,
+            "mime_type": "image/webp",
             "updated_at": updated_at,
         }
 
@@ -245,6 +336,8 @@ def normalize_avatar_spec(
         "seed": default_spec["seed"],
         "bg_color": bg_color,
         "palette_id": palette_id,
+        "pack_id": None,
+        "avatar_id": None,
         "file_name": str(file_name),
         "mime_type": mime_type,
         "updated_at": updated_at,
@@ -489,6 +582,9 @@ def resolve_avatar_state(
                 "seed": default_spec["seed"],
                 "bg_color": normalized["bg_color"],
                 "palette_id": normalized["palette_id"],
+                "pack_id": None,
+                "avatar_id": None,
+                "preset_url": None,
                 "mime_type": normalized.get("mime_type"),
                 "upload_url": f"/api/employees/{member_post_id}/avatar/file?v={cache_ver}",
                 "fallback_reason": None,
@@ -501,9 +597,49 @@ def resolve_avatar_state(
             "seed": default_spec["seed"],
             "bg_color": default_spec["bg_color"],
             "palette_id": default_spec["palette_id"],
+            "pack_id": None,
+            "avatar_id": None,
+            "preset_url": None,
             "mime_type": None,
             "upload_url": None,
             "fallback_reason": fallback_reason,
+            "updated_at": normalized.get("updated_at", ""),
+        }
+
+    if kind == "preset":
+        pack_id = normalized.get("pack_id")
+        avatar_id = normalized.get("avatar_id")
+        preset_url = resolve_preset_avatar_url(
+            pack_id if isinstance(pack_id, str) else None,
+            avatar_id if isinstance(avatar_id, str) else None,
+        )
+        if preset_url is not None:
+            return {
+                "kind": "preset",
+                "effective_kind": "preset",
+                "seed": default_spec["seed"],
+                "bg_color": normalized["bg_color"],
+                "palette_id": normalized["palette_id"],
+                "pack_id": pack_id,
+                "avatar_id": avatar_id,
+                "preset_url": preset_url,
+                "mime_type": "image/webp",
+                "upload_url": None,
+                "fallback_reason": None,
+                "updated_at": normalized.get("updated_at", ""),
+            }
+        return {
+            "kind": "preset",
+            "effective_kind": "default",
+            "seed": default_spec["seed"],
+            "bg_color": default_spec["bg_color"],
+            "palette_id": default_spec["palette_id"],
+            "pack_id": None,
+            "avatar_id": None,
+            "preset_url": None,
+            "mime_type": None,
+            "upload_url": None,
+            "fallback_reason": "missing",
             "updated_at": normalized.get("updated_at", ""),
         }
 
@@ -514,6 +650,9 @@ def resolve_avatar_state(
             "seed": normalized["seed"],
             "bg_color": normalized["bg_color"],
             "palette_id": normalized["palette_id"],
+            "pack_id": None,
+            "avatar_id": None,
+            "preset_url": None,
             "mime_type": None,
             "upload_url": None,
             "fallback_reason": None,
@@ -526,6 +665,9 @@ def resolve_avatar_state(
         "seed": default_spec["seed"],
         "bg_color": default_spec["bg_color"],
         "palette_id": default_spec["palette_id"],
+        "pack_id": None,
+        "avatar_id": None,
+        "preset_url": None,
         "mime_type": None,
         "upload_url": None,
         "fallback_reason": None,

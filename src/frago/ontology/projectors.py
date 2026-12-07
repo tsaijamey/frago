@@ -2150,9 +2150,9 @@ def project_employee_post_dict(
                 "EmployeePost 'avatar' must be a mapping when provided."
             )
         avatar_kind = str(raw_avatar.get("kind", "default") or "default").strip().lower()
-        if avatar_kind not in ("default", "micah", "upload"):
+        if avatar_kind not in ("default", "micah", "preset", "upload"):
             raise ProjectionValidationError(
-                f"EmployeePost 'avatar.kind' must be one of ('default', 'micah', 'upload'), got '{avatar_kind}'."
+                f"EmployeePost 'avatar.kind' must be one of ('default', 'micah', 'preset', 'upload'), got '{avatar_kind}'."
             )
         raw_bg = raw_avatar.get("bg_color")
         if raw_bg not in (None, ""):
@@ -2170,6 +2170,22 @@ def project_employee_post_dict(
             if not seed_str:
                 raise ProjectionValidationError(
                     "EmployeePost 'avatar.seed' must be non-empty when avatar.kind is 'micah'."
+                )
+        elif avatar_kind == "preset":
+            pack_str = str(raw_avatar.get("pack_id", "") or "").strip().lower()
+            av_str = str(raw_avatar.get("avatar_id", "") or "").strip().lower()
+            if (
+                not pack_str
+                or not av_str
+                or "/" in pack_str
+                or "\\" in pack_str
+                or ".." in pack_str
+                or "/" in av_str
+                or "\\" in av_str
+                or ".." in av_str
+            ):
+                raise ProjectionValidationError(
+                    "EmployeePost 'avatar.pack_id' and 'avatar.avatar_id' must be safe non-empty identifiers when avatar.kind is 'preset'."
                 )
         elif avatar_kind == "upload":
             fname = raw_avatar.get("file_name")

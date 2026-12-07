@@ -317,6 +317,39 @@ class EmployeeOntologyService:
         )
         return record, self.resolve_avatar(record)
 
+    def set_avatar_preset(
+        self,
+        member_post_id: str,
+        *,
+        pack_id: str,
+        avatar_id: str,
+    ) -> tuple[EmployeePostRecord, dict[str, Any]]:
+        """Persist a built-in style-pack preset avatar on ``EmployeePostRecord`` and clean up any old upload."""
+        post_id = validate_post_id(member_post_id)
+        record = get_post(post_id, base_dir=self._base_dir)
+        if record is None:
+            raise KeyError(f"Employee post '{post_id}' does not exist.")
+        old_file = record.avatar.get("file_name") if isinstance(record.avatar, dict) else None
+        from frago.employee.avatar import _now_iso
+
+        record.avatar = normalize_avatar_spec(
+            {
+                "kind": "preset",
+                "pack_id": pack_id,
+                "avatar_id": avatar_id,
+                "updated_at": _now_iso(),
+            },
+            post_id,
+            strict=True,
+        )
+        project_employee_post_dict(record.to_projection_dict(), registry=self._registry)
+        save_post(record, base_dir=self._base_dir)
+        self._cleanup_replaced_avatar(
+            old_file if isinstance(old_file, str) else None,
+            None,
+        )
+        return record, self.resolve_avatar(record)
+
     def upload_avatar(
         self,
         member_post_id: str,

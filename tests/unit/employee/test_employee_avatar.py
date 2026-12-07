@@ -440,3 +440,91 @@ def test_workbench_sessions_include_employee_avatar_resolved(
     assert sessions[0]["employee_avatar"]["effective_kind"] == "micah"
     assert sessions[0]["employee_avatar"]["seed"] == "pm-avatar-seed"
     assert sessions[0]["employee_avatar"]["bg_color"] == "#ece8f5"
+
+
+def test_preset_style_pack_save_persist_validate_and_cleanup(
+    client: TestClient,
+    env_dirs: Path,
+) -> None:
+    from frago.employee import AVATAR_PRESET_PACKS, detect_raster_format, resolve_avatar_state
+
+    # 1. Verify all 24 bundled Cyber Crew WebP assets exist on disk with valid RIFF/WEBP headers.
+    cyber_pack = next(p for p in AVATAR_PRESET_PACKS if p["id"] == "cyber-crew")
+    assert len(cyber_pack["items"]) == 24
+    public_dir = (
+        Path(__file__).resolve().parents[3]
+        / "src"
+        / "frago"
+        / "client"
+        / "public"
+        / "avatars"
+        / "cyber-crew"
+    )
+    for item_id in cyber_pack["items"]:
+        asset_file = public_dir / f"{item_id}.webp"
+        assert asset_file.is_file(), f"Missing preset asset: {asset_file}"
+        detected = detect_raster_format(asset_file.read_bytes())
+        assert detected == ("image/webp", "webp")
+
+    # 2. Create an employee, upload a custom PNG first, then switch to preset pack -> old upload cleaned up.
+    save_post(EmployeePostRecord(member_post_id="cyber-emp", title="赛博测试员"))
+    up_res = client.post(
+        "/api/employees/cyber-emp/avatar/upload",
+        json={
+            "data_url": f"data:image/png;base64,{base64.b64encode(_make_minimal_png()).decode('ascii')}",
+            "filename": "old.png",
+        },
+    )
+    assert up_res.status_code == 200
+    old_file_name = up_res.json()["avatar"]["file_name"]
+    assert (avatars_dir(env_dirs) / old_file_name).is_file()
+
+    preset_res = client.put(
+        "/api/employees/cyber-emp/avatar",
+        json={"kind": "preset", "pack_id": "cyber-crew", "avatar_id": "cyber-07"},
+    )
+    assert preset_res.status_code == 200
+    body = preset_res.json()
+    assert body["avatar"]["kind"] == "preset"
+    assert body["avatar"]["pack_id"] == "cyber-crew"
+    assert body["avatar"]["avatar_id"] == "cyber-07"
+    assert body["avatar_resolved"]["effective_kind"] == "preset"
+    assert body["avatar_resolved"]["preset_url"] == "/avatars/cyber-crew/cyber-07.webp"
+    assert not (avatars_dir(env_dirs) / old_file_name).exists()
+
+    # Reload from disk to verify single-file persistence without sidecars.
+    reloaded = get_post("cyber-emp", base_dir=env_dirs)
+    assert reloaded is not None
+    assert reloaded.avatar["kind"] == "preset"
+    assert reloaded.avatar["pack_id"] == "cyber-crew"
+    assert reloaded.avatar["avatar_id"] == "cyber-07"
+
+    # 3. Invalid / traversal preset IDs are rejected with HTTP 400.
+    bad_res = client.put(
+        "/api/employees/cyber-emp/avatar",
+        json={"kind": "preset", "pack_id": "../etc", "avatar_id": "passwd"},
+    )
+    assert bad_res.status_code == 400
+    unknown_res = client.put(
+        "/api/employees/cyber-emp/avatar",
+        json={"kind": "preset", "pack_id": "cyber-crew", "avatar_id": "cyber-99"},
+    )
+    assert unknown_res.status_code == 400
+
+    # 4. Persisted stale/unknown preset degrades cleanly to deterministic default Micah.
+    degraded = resolve_avatar_state(
+        "cyber-emp",
+        {"kind": "preset", "pack_id": "removed-pack", "avatar_id": "ghost-01"},
+        employees_base_dir=env_dirs,
+    )
+    assert degraded["effective_kind"] == "default"
+    assert degraded["preset_url"] is None
+
+    # 5. Switching back to first-set Micah or resetting to default remains 100% compatible.
+    back_micah = client.put(
+        "/api/employees/cyber-emp/avatar",
+        json={"seed": "keep-micah-seed", "bg_color": "#e6efe9", "palette_id": "sage"},
+    )
+    assert back_micah.status_code == 200
+    assert back_micah.json()["avatar_resolved"]["effective_kind"] == "micah"
+
