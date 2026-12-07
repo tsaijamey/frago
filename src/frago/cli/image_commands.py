@@ -27,6 +27,8 @@ from typing import Any
 import click
 from click import Context
 
+from frago.compat import file_uri_to_path
+
 from .agent_friendly import BusinessError
 
 UI_IMAGE_GRID_MARKER = "image-grid"
@@ -127,11 +129,8 @@ def _resolve_image_source(raw_target: str, index: int) -> dict[str, str]:
         target = path_vals[0].strip()
 
     # 3. file:// 协议地址转本机路径
-    if target.startswith("file://"):
-        parsed = urllib.parse.urlsplit(target)
-        local_raw = urllib.parse.unquote(parsed.path or "")
-        if parsed.netloc and parsed.netloc != "localhost":
-            local_raw = f"//{parsed.netloc}{local_raw}"
+    if target[:7].lower() == "file://":
+        local_raw = file_uri_to_path(target)
         if not local_raw:
             _raise_image_error(
                 f"第 {index} 张图片的 file:// 地址无效（收到 {raw_target!r}）。"

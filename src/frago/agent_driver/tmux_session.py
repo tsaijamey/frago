@@ -32,6 +32,7 @@ from frago.agent_driver.driver import (
     LaunchCtx,
     load_driver,
 )
+from frago.compat import strip_windows_drive_leading_slash
 
 if TYPE_CHECKING:
     from frago.session.models import SessionSource
@@ -443,7 +444,7 @@ class TmuxAgentSession:
         # 这一场跑哪个模型。多数 agent 的模型走环境变量（claude 读 ANTHROPIC_MODEL），
         # 只认启动开关的那一类（``--model``）从这里进 driver。
         self.model = model
-        self.cwd = cwd
+        self.cwd = strip_windows_drive_leading_slash(cwd)
         self.width = width
         self.height = height
         # conv_key 形如 ``feishu:oc_xxx`` 带冒号，原样当会话名会让 new-session 退非零、

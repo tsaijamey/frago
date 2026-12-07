@@ -8,8 +8,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from frago.compat import (
+    file_uri_to_path,
     get_windows_subprocess_kwargs,
     prepare_command_for_windows,
+    strip_windows_drive_leading_slash,
 )
 
 
@@ -130,3 +132,158 @@ class TestGetWindowsSubprocessKwargs:
             # Restore original module
             with patch("platform.system", return_value="Linux"):
                 importlib.reload(frago.compat)
+
+
+class TestStripWindowsDriveLeadingSlash:
+    """Test strip_windows_drive_leading_slash() across Windows/UNC/MSYS/POSIX paths."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("/C:/Users/11744", "C:/Users/11744"),
+            ("/c:/Users/11744", "c:/Users/11744"),
+            (r"/C:\Users\11744", r"C:\Users\11744"),
+            ("/D:", "D:"),
+            # Already valid Windows / UNC / MSYS / POSIX paths stay unchanged
+            (r"C:\Users\11744", r"C:\Users\11744"),
+            ("C:/Users/11744", "C:/Users/11744"),
+            (r"\\host\share\dir", r"\\host\share\dir"),
+            ("//host/share/dir", "//host/share/dir"),
+            ("/c/Users/11744", "/c/Users/11744"),
+            ("/Users/frago/repos/frago", "/Users/frago/repos/frago"),
+            ("/tmp/c:foo", "/tmp/c:foo"),
+            ("", ""),
+        ],
+    )
+    def test_strip_cases(self, raw: str, expected: str):
+        assert strip_windows_drive_leading_slash(raw) == expected
+
+
+class TestFileUriToPath:
+    """Test file_uri_to_path() for RFC 8089 Windows, UNC, MSYS, and POSIX URIs."""
+
+    @pytest.mark.parametrize(
+        ("uri", "expected"),
+        [
+            ("file:///C:/Users/11744", "C:/Users/11744"),
+            ("FILE:///C:/Users/11744", "C:/Users/11744"),
+            ("file:///C%3A/Users/11744", "C:/Users/11744"),
+            ("file://localhost/C:/Users/11744", "C:/Users/11744"),
+            ("file://C:/Users/11744", "C:/Users/11744"),
+            ("file:///C:/Users/My%20Docs/%E4%B8%AD%E6%96%87", "C:/Users/My Docs/中文"),
+            ("file://server/share/dir", "//server/share/dir"),
+            ("file:///Users/frago/repos/frago", "/Users/frago/repos/frago"),
+            ("file:///c/Users/11744", "/c/Users/11744"),
+            # Non-file URIs returned verbatim
+            (r"C:\Users\11744", r"C:\Users\11744"),
+            ("/Users/frago", "/Users/frago"),
+            ("", ""),
+        ],
+    )
+    def test_uri_conversion(self, uri: str, expected: str):
+        assert file_uri_to_path(uri) == expected
+
+
+class TestCrossPlatformPathConsumers:
+    """Verify every integrated consumer handles Windows drive paths without leading slash."""
+
+    def test_agy_workspace_of(self):
+        import json
+
+        from frago.session.agy_store import _workspace_of
+
+        assert _workspace_of(json.dumps(["file:///C:/Users/11744"])) == "C:/Users/11744"
+        assert (
+            _workspace_of(json.dumps(["file:///C%3A/Users/My%20Docs"]))
+            == "C:/Users/My Docs"
+        )
+        assert _workspace_of(json.dumps(["file://host/share/proj"])) == "//host/share/proj"
+        assert _workspace_of(json.dumps(["/C:/Users/11744"])) == "C:/Users/11744"
+        assert _workspace_of(json.dumps(["file:///Users/frago"])) == "/Users/frago"
+        assert _workspace_of(json.dumps(["file:///c/Users/11744"])) == "/c/Users/11744"
+
+    def test_agy_bound_directory_heals_legacy_leading_slash(self, monkeypatch):
+        from frago.session import agy_store
+
+        monkeypatch.setattr(
+            agy_store,
+            "_load_bindings",
+            lambda: {
+                "h1": {
+                    "agy_conversation_id": "conv-win",
+                    "directory": "/C:/Users/11744",
+                }
+            },
+        )
+        assert agy_store.bound_directory("conv-win") == "C:/Users/11744"
+
+    def test_store_normalize_directory_strips_leading_slash(self, monkeypatch):
+        from frago.session import agy_store, codex_store, opencode_store
+
+        seen: list[str] = []
+
+        def fake_realpath(p: str) -> str:
+            seen.append(p)
+            return p
+
+        monkeypatch.setattr("os.path.realpath", fake_realpath)
+        for mod in (agy_store, codex_store, opencode_store):
+            assert mod.normalize_directory("/C:/Users/11744") == "C:/Users/11744"
+            assert mod.normalize_directory("/Users/frago") == "/Users/frago"
+            assert mod.normalize_directory("/c/Users/11744") == "/c/Users/11744"
+        assert "/C:/Users/11744" not in seen
+
+    def test_session_send_fallback_cwd(self):
+        from frago.server.services.session_send import _fallback_cwd
+
+        assert _fallback_cwd("/C:/Users/11744") == "C:/Users/11744"
+        assert _fallback_cwd(None, r"C:\Users\11744") == r"C:\Users\11744"
+        assert _fallback_cwd("/Users/frago") == "/Users/frago"
+
+    def test_tmux_session_windows_cd_strips_leading_slash(self, monkeypatch):
+        from frago.agent_driver import tmux_session as ts
+        from frago.agent_driver.driver import AgentDriver, PaneMatcher
+
+        sent: list[str] = []
+
+        driver = AgentDriver(
+            agent_type="agy",
+            launch_command=lambda ctx: "agy --conversation test-id",
+            ready_signal=PaneMatcher("ready", r"READY"),
+            submit=lambda sess, text: None,
+            done_signal=PaneMatcher("done", r"DONE"),
+            extract=lambda before, after, prompt: after,
+        )
+
+        def fake_runner(argv: list[str]) -> str:
+            if argv[:2] == ["tmux", "send-keys"]:
+                sent.append(" ".join(argv))
+            if argv[:2] == ["tmux", "capture-pane"]:
+                return "READY"
+            return ""
+
+        monkeypatch.setattr(ts, "_WINDOWS", True)
+        monkeypatch.setattr(ts, "_windows_posix_shell", lambda: None)
+        sess = ts.TmuxAgentSession(
+            session_id="test-win",
+            driver=driver,
+            cwd="/C:/Users/11744",
+            runner=fake_runner,
+        )
+        assert sess.cwd == "C:/Users/11744"
+        sess.open(ready_timeout_s=1.0)
+        cd_cmds = [s for s in sent if "cd " in s]
+        assert cd_cmds, f"expected cd command in {sent}"
+        assert "cd C:/Users/11744 &&" in cd_cmds[0]
+        assert "/C:/Users/11744" not in cd_cmds[0]
+
+    def test_image_commands_file_uri_windows_drive(self):
+        from frago.cli.agent_friendly import BusinessError
+        from frago.cli.image_commands import _resolve_image_source
+
+        with pytest.raises(BusinessError) as exc_info:
+            _resolve_image_source("file:///C:/Users/11744/nonexistent.png", 1)
+        msg = str(exc_info.value)
+        # Ensure parsed path was stripped to 'C:/Users/...' (not root '/C:/Users/...')
+        assert "（解析路径：/C:/" not in msg
+        assert "C:/Users/11744/nonexistent.png" in msg

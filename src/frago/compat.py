@@ -1,8 +1,51 @@
 """Cross-platform compatibility utilities"""
 import os
 import platform
+import re
 import shutil
 import sys
+import urllib.parse
+
+# 误带前导斜杠的 Windows 盘符路径（例如从 RFC 8089 的 file:///C:/Users/...
+# 简单切掉 "file://" 得到的 "/C:/Users/..."，或 urlsplit().path 直接返回的 "/C:/..."）。
+# 严格限定为单字母盘符 + 冒号，随后必须紧跟路径分隔符或字符串结束，
+# 绝不误伤 macOS/Linux 绝对路径（/Users/...）、MSYS 路径（/c/Users/...）或 UNC（//host/share）。
+_WIN_DRIVE_LEADING_SLASH_RE = re.compile(r"^/([A-Za-z]:)(?=[\\/]|$)")
+_WIN_DRIVE_NETLOC_RE = re.compile(r"^[A-Za-z]:$")
+
+
+def strip_windows_drive_leading_slash(path: str) -> str:
+    """剥掉误加在 Windows 盘符前的单个前导斜杠（``/C:/foo`` → ``C:/foo``）。
+
+    对合法的 Windows 路径（``C:\\foo``、``C:/foo``）、UNC（``\\\\host\\share`` /
+    ``//host/share``）、MSYS 路径（``/c/foo``）与 POSIX 绝对路径（``/Users/foo``）
+    均保持原样不变。
+    """
+    if not path:
+        return path
+    return _WIN_DRIVE_LEADING_SLASH_RE.sub(r"\1", path, count=1)
+
+
+def file_uri_to_path(uri: str) -> str:
+    """将 ``file://`` URI 无损转换为本机文件系统路径；非 ``file://`` 原样返回。
+
+    兼容：
+    - POSIX 绝对路径：``file:///Users/frago/a%20b`` → ``/Users/frago/a b``
+    - Windows 盘符（含百分号编码）：``file:///C:/Users/11744`` / ``file:///C%3A/Users/11744``
+      / ``file://localhost/C:/Users/11744`` → ``C:/Users/11744``
+    - 非标准双斜杠 Windows 盘符容错：``file://C:/Users/11744`` → ``C:/Users/11744``
+    - Windows UNC 共享路径：``file://host/share/dir`` → ``//host/share/dir``
+    """
+    if not uri or not uri[:7].lower() == "file://":
+        return uri
+    parsed = urllib.parse.urlsplit(uri)
+    netloc = urllib.parse.unquote(parsed.netloc or "")
+    path = urllib.parse.unquote(parsed.path or "")
+    if netloc and netloc.lower() != "localhost":
+        if _WIN_DRIVE_NETLOC_RE.fullmatch(netloc):
+            return f"{netloc}{path}"
+        return f"//{netloc}{path}"
+    return strip_windows_drive_leading_slash(path)
 
 
 def _supports_unicode() -> bool:

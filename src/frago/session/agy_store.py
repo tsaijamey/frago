@@ -42,6 +42,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
+from frago.compat import file_uri_to_path, strip_windows_drive_leading_slash
+
 logger = logging.getLogger(__name__)
 
 # frago 侧的身份映射文件：frago 会话标识 → agy 原生会话编号。设备本地产物，
@@ -294,11 +296,13 @@ def normalize_directory(directory: str) -> str:
 
     与 codex 侧同一个理由：agy 记的是它看到的那个目录，macOS 上 ``/tmp`` 是指向
     ``/private/tmp`` 的软链接，不归一化就会**静默**匹配不上。
+    同时先剥掉 Windows 盘符前多余的前导斜杠（如 ``/C:/Users/...``）。
     """
+    cleaned = strip_windows_drive_leading_slash(directory)
     try:
-        return os.path.realpath(directory)
+        return os.path.realpath(cleaned)
     except OSError:
-        return directory
+        return cleaned
 
 
 def conversation_exists(conversation_id: str) -> bool:
@@ -993,9 +997,11 @@ def _parse_timestamp(raw: Any) -> datetime | None:
 
 
 def _workspace_of(raw: Any) -> str:
-    """``workspace_uris`` 是一段 JSON 数组，形如 ``["file:///Users/frago"]``。
+    """``workspace_uris`` 是一段 JSON 数组，形如 ``["file:///Users/frago"]`` 或
+    Windows 下的 ``["file:///C:/Users/11744"]``。
 
-    取第一个并剥掉 ``file://`` 前缀；剥不掉时原样返回，交给调用方比对。
+    取第一个经统一跨平台 URI 解析转为本机路径（含 URL 解码与 Windows 盘符前导斜杠剥离）；
+    非 URI 字符串也会剥掉可能残留的 ``/C:/...`` 前导斜杠。
     """
     if not isinstance(raw, str) or not raw:
         return ""
@@ -1008,7 +1014,7 @@ def _workspace_of(raw: Any) -> str:
     first = parsed[0]
     if not isinstance(first, str):
         return ""
-    return first[7:] if first.startswith("file://") else first
+    return strip_windows_drive_leading_slash(file_uri_to_path(first))
 
 
 def list_conversations(
@@ -1544,7 +1550,7 @@ def bound_directory(conversation_id: str) -> str | None:
         if entry.get("agy_conversation_id") == conversation_id:
             directory = entry.get("directory")
             if isinstance(directory, str) and directory.strip():
-                return directory.strip()
+                return strip_windows_drive_leading_slash(directory.strip())
     return None
 
 

@@ -38,6 +38,8 @@ import functools
 import json
 import logging
 import os
+
+from frago.compat import strip_windows_drive_leading_slash
 import re
 import sqlite3
 import subprocess
@@ -394,11 +396,13 @@ def normalize_directory(directory: str) -> str:
     ``/private/tmp`` 的软链接，tmux 会话以 ``-c /tmp/x`` 起来时 ``session.cwd``
     还是 ``/tmp/x``，而库里记的是 ``/private/tmp/x``。不归一化就精确匹配，认领
     永远落空，而且是静默落空——没有绑定 → 完成探针永远 None → 悄悄退回读屏。
+    同时先剥掉 Windows 盘符前多余的前导斜杠（如 ``/C:/Users/...``）。
     """
+    cleaned = strip_windows_drive_leading_slash(directory)
     try:
-        return os.path.realpath(directory)
+        return os.path.realpath(cleaned)
     except OSError:
-        return directory
+        return cleaned
 
 
 def _squeeze(text: str) -> str:

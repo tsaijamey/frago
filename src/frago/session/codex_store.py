@@ -34,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from frago.compat import strip_windows_drive_leading_slash
 from frago.session.engine_cli import run_engine_command
 
 logger = logging.getLogger(__name__)
@@ -77,11 +78,13 @@ def normalize_directory(directory: str) -> str:
     ``/private/tmp`` 的软链接，tmux 以 ``-c /tmp/x`` 起来时会话自己看到的 cwd 还是
     ``/tmp/x``。不归一化就精确匹配，认领永远落空，而且是**静默**落空——认不到就
     没有绑定，完成探针全程弃权，本轮悄悄退回读屏。
+    同时先剥掉 Windows 盘符前多余的前导斜杠（如 ``/C:/Users/...``）。
     """
+    cleaned = strip_windows_drive_leading_slash(directory)
     try:
-        return os.path.realpath(directory)
+        return os.path.realpath(cleaned)
     except OSError:
-        return directory
+        return cleaned
 
 
 # ── rollout 文件定位 ────────────────────────────────────────────────

@@ -59,7 +59,10 @@
             rawPath = rawPath.slice("localhost".length);
         }
         if (!rawPath.startsWith("/")) return null;
-        const decodedPath = safeDecodeURIComponent(rawPath);
+        let decodedPath = safeDecodeURIComponent(rawPath);
+        if (/^\/[A-Za-z]:(?:[\\/]|$)/.test(decodedPath)) {
+            decodedPath = decodedPath.slice(1);
+        }
         const lineMatch = fragment.match(/^(L\d+(?:-L?\d+)?)$/i);
         return {
             path: decodedPath,
