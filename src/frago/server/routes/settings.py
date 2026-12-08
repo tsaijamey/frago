@@ -1082,6 +1082,27 @@ class ActivateProfileRequest(BaseModel):
     targets: list[str] | None = None
 
 
+class TestProfileRequest(BaseModel):
+    """Read-only probe request for testing an AI provider before saving."""
+    endpoint_type: str = "deepseek"
+    api_key: str = ""
+    url: str | None = None
+    default_model: str | None = None
+    auth: str | None = None
+
+
+class TestProfileResponse(BaseModel):
+    """Structured diagnostic result of a read-only model connectivity probe."""
+    ok: bool
+    error_code: str | None = None
+    message_zh: str = ""
+    message_en: str = ""
+    detail: str | None = None
+    latency_ms: int | None = None
+    resolved_url: str | None = None
+    resolved_model: str | None = None
+
+
 class CreateProfileRequest(BaseModel):
     """Create profile request"""
     name: str
@@ -1207,6 +1228,24 @@ async def get_profiles() -> ProfileListResponse:
         worker_profile_id=store.worker_profile_id,
         asr_profile_id=store.asr_profile_id,
     )
+
+
+@router.post("/settings/profiles/test", response_model=TestProfileResponse)
+async def test_profile_endpoint(request: TestProfileRequest) -> TestProfileResponse:
+    """Strictly read-only connectivity probe for a candidate AI provider configuration.
+
+    Never writes profiles.json, gui_config.json, or config.json.
+    """
+    from frago.server.services.profile_test_service import test_profile_connection
+
+    result = await test_profile_connection(
+        endpoint_type=request.endpoint_type,
+        api_key=request.api_key,
+        url=_blank_to_none(request.url),
+        default_model=_blank_to_none(request.default_model),
+        auth=_blank_to_none(request.auth),
+    )
+    return TestProfileResponse(**result)
 
 
 @router.post("/settings/profiles", response_model=ApiResponse)
