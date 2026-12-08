@@ -1508,6 +1508,41 @@ export async function getProfiles(): Promise<ProfileListResponse> {
   return fetchApi<ProfileListResponse>('/settings/profiles');
 }
 
+export type ProfileTestErrorCode =
+  | 'invalid_key_format'
+  | 'invalid_api_key'
+  | 'insufficient_balance'
+  | 'invalid_url'
+  | 'model_not_found'
+  | 'network_error';
+
+export interface TestProfileRequest {
+  endpoint_type: string;
+  api_key: string;
+  url?: string | null;
+  default_model?: string | null;
+  auth?: string | null;
+}
+
+export interface TestProfileResponse {
+  ok: boolean;
+  error_code: ProfileTestErrorCode | null;
+  message_zh: string;
+  message_en: string;
+  detail?: string | null;
+  latency_ms?: number | null;
+  resolved_url?: string | null;
+  resolved_model?: string | null;
+}
+
+/** Strictly read-only connectivity probe before persisting a profile. */
+export async function testProfile(data: TestProfileRequest): Promise<TestProfileResponse> {
+  return fetchApi<TestProfileResponse>('/settings/profiles/test', {
+    method: 'POST',
+    body: JSON.stringify(data),
+  });
+}
+
 export async function createProfile(data: CreateProfileRequest): Promise<ApiResponse> {
   return fetchApi<ApiResponse>('/settings/profiles', {
     method: 'POST',

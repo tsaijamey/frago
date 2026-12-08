@@ -3,4 +3,5 @@
  */
 
 export { InitWizardPage } from './InitWizardPage';
+export { UnconfiguredModelBanner } from './UnconfiguredModelBanner';
 

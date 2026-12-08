@@ -18,7 +18,7 @@ import { ToastContainer } from '@/components/ui/Toast';
 import ReconnectOverlay from '@/components/ui/ReconnectOverlay';
 
 // Init wizard
-import { InitWizardPage } from '@/components/init';
+import { InitWizardPage, UnconfiguredModelBanner } from '@/components/init';
 
 function App() {
   const { loadConfig } = useAppStore();
@@ -166,6 +166,7 @@ function App() {
   return (
     <>
       <MainLayout>
+        <UnconfiguredModelBanner onOpenInitWizard={() => setInitCompleted(false)} />
         <PageHost onOpenInitWizard={() => setInitCompleted(false)} />
       </MainLayout>
 
