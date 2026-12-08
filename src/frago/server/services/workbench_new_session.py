@@ -55,6 +55,7 @@ frago 自己的内核，交一件事、跑完就退，没有可挂的 TUI，也�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 import time
@@ -376,6 +377,30 @@ def _run_first_turn(
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
         launch.error = f"{launch.display_name} 没起来：{e}"
         logger.warning("新建会话失败（handle=%s）", launch.handle, exc_info=True)
+        claimed_sid = launch.session_id
+        if not claimed_sid and not native:
+            with contextlib.suppress(Exception):
+                if _adopt_claimed(launch):
+                    claimed_sid = launch.session_id
+        if claimed_sid and claimed_sid != launch.handle:
+            with contextlib.suppress(Exception):
+                import os
+
+                from frago.session.service import get_default_session_service
+                from frago.session.store import DEFAULT_SESSION_STORE_PATH
+
+                onto_svc = get_default_session_service()
+                if (
+                    onto_svc.store.store_path != DEFAULT_SESSION_STORE_PATH
+                    or not os.environ.get("PYTEST_CURRENT_TEST")
+                ):
+                    onto_svc.reconcile_session_lifecycle(
+                        claimed_sid,
+                        agent_kernel_id=launch.agent_type,
+                        origin="web",
+                        is_alive=False,
+                        observed_error=str(e),
+                    )
     finally:
         launch.finished = True
         if not native:

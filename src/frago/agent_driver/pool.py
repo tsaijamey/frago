@@ -113,6 +113,11 @@ class WarmSessionPool:
         ]
         return list(dict.fromkeys([*self._sessions.keys(), *aliases]))
 
+    def aliases_for(self, session_id: str) -> list[str]:
+        """返回指向 ``session_id`` 所属同一池项的全部别名编号（例如认领后的真实会话 ID）。"""
+        key = self._key(session_id)
+        return [alias_id for alias_id, target in self._aliases.items() if target == key]
+
     # ── 核心：取一个活会话（复用 / 重建 / 新建） ──────────────────────
     def acquire(
         self,

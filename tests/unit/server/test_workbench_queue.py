@@ -1045,6 +1045,120 @@ class TestCardAnswerAsyncEnqueue:
         workbench_queue.reset_runtime_state()
 
 
+class TestDeadTerminalNotBlockedByStaleTranscript:
+    """回归（f02b8bd8 假忙碌死锁）：终端已消失时，不得仅凭历史转录里未闭合后台任务锁死队列。"""
+
+    def test_dead_tmux_with_pending_bg_tasks_is_not_busy_and_allows_auto_inject(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        from types import SimpleNamespace
+
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.server.services import ui_session_runner as usr
+        from frago.session import agy_store
+
+        sid = "f02b8bd8-3d51-404d-adc0-9018bd991db5"
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+        monkeypatch.setattr(record_reader, "detect_family", lambda _sid: "agy")
+        monkeypatch.setattr(
+            usr,
+            "get_runner",
+            lambda: SimpleNamespace(_pool=SimpleNamespace(peek=lambda _sid: None)),
+        )
+        # 模拟托管 tmux 终端已消失且本机无该会话存活进程
+        monkeypatch.setattr(tsvc, "find_for_session", lambda _sid: None)
+        monkeypatch.setattr(workbench_queue, "_is_session_physically_dead", lambda _sid: True)
+        # 模拟 agy 转录末尾残留未闭合的异步后台任务
+        monkeypatch.setattr(
+            agy_store,
+            "latest_turn",
+            lambda _sid: SimpleNamespace(
+                turn_id="0",
+                done=False,
+                text="",
+                error=None,
+                pending_bg_tasks=True,
+                canceled=False,
+                turn_outcome="running",
+            ),
+        )
+        # 本体未收口（仍停在 running），验证即使没有本体 error 逃生阀也不会死锁
+        monkeypatch.setattr(
+            workbench_queue, "_get_ontology_error_settled_ts", lambda _sid, **_kw: None
+        )
+        workbench_queue.reset_runtime_state()
+
+        # 1. is_session_busy 必须返回 False
+        assert workbench_queue.is_session_busy(sid) is False
+
+        # 2. 即使末尾只有工具调用记录（无 agent.say），evaluate_queue_state 也必须放行
+        tool_only_records = [
+            {"id": "ag34:tool", "kind": "tool.call", "payload": {"name": "run_command"}}
+        ]
+        state = workbench_queue.evaluate_queue_state(sid, records=tool_only_records)
+        assert state["session_stopped"] is True
+        assert state["can_inject"] is True
+        assert state["block_reason"] is None
+
+        # 3. 队列中的「进度？」必须能顺利出队并触发发送拉起终端
+        sent: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            workbench_queue,
+            "_sender_override",
+            lambda s, prompt, _cwd: sent.append((s, prompt)) or True,
+        )
+        try:
+            workbench_queue.enqueue(
+                sid, text="进度？", prompt="进度？", auto_schedule=False
+            )
+            res = workbench_queue.try_auto_inject(
+                sid, records=tool_only_records, sync=True
+            )
+            assert res["injected"] is True
+            assert sent == [(sid, "进度？")]
+            assert workbench_queue.list_queue(sid) == []
+        finally:
+            workbench_queue.reset_runtime_state()
+
+    def test_external_live_cli_process_without_tmux_stays_busy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """非托管外部终端（无 tmux 但本机仍有活跃 CLI 进程）时，不得误判为空闲。"""
+        from types import SimpleNamespace
+
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.server.services import ui_session_runner as usr
+        from frago.session import agy_store
+
+        sid = "external-live-agy-session"
+        monkeypatch.setattr(record_reader, "detect_family", lambda _sid: "agy")
+        monkeypatch.setattr(
+            usr,
+            "get_runner",
+            lambda: SimpleNamespace(_pool=SimpleNamespace(peek=lambda _sid: None)),
+        )
+        monkeypatch.setattr(tsvc, "find_for_session", lambda _sid: None)
+        monkeypatch.setattr(workbench_queue, "_is_session_physically_dead", lambda _sid: False)
+        monkeypatch.setattr(
+            workbench_queue, "_get_ontology_error_settled_ts", lambda _sid, **_kw: None
+        )
+        monkeypatch.setattr(
+            agy_store,
+            "latest_turn",
+            lambda _sid: SimpleNamespace(
+                turn_id="0",
+                done=False,
+                pending_bg_tasks=True,
+                turn_outcome="running",
+            ),
+        )
+
+        assert workbench_queue.is_session_busy(sid) is True
+
+
+
 
 
 

@@ -165,13 +165,20 @@ class UiSessionRunner:
                     onto_svc.store.store_path != DEFAULT_SESSION_STORE_PATH
                     or not os.environ.get("PYTEST_CURRENT_TEST")
                 ):
-                    onto_svc.reconcile_session_lifecycle(
-                        session_id,
-                        agent_kernel_id=agent_type or self._agent_type,
-                        origin="web",
-                        is_alive=False,
-                        observed_error=detail,
-                    )
+                    target_ids: list[str] = [session_id]
+                    aliases_fn = getattr(self._pool, "aliases_for", None)
+                    if callable(aliases_fn):
+                        for alias_id in aliases_fn(session_id):
+                            if alias_id and alias_id not in target_ids:
+                                target_ids.append(alias_id)
+                    for target_sid in target_ids:
+                        onto_svc.reconcile_session_lifecycle(
+                            target_sid,
+                            agent_kernel_id=agent_type or self._agent_type,
+                            origin="web",
+                            is_alive=False,
+                            observed_error=detail,
+                        )
             raise RuntimeError(detail)
         if timeout_s > 0 and result.status == "timeout":
             logger.warning(

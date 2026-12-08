@@ -1775,6 +1775,95 @@ def clear_wedged_inject_state(session_id: str) -> None:
         _broadcast_queue_update(sid, items)
 
 
+def _has_live_cli_process(session_id: str) -> bool | None:
+    """轻量探测本机是否仍有命令行携带 ``session_id`` 的活跃非 frago CLI 进程。
+
+    返回 ``True`` 表示检测到活进程；``False`` 表示明确未检测到；
+    平台不支持或探测异常时返回 ``None``（调用方保守回退，不做无证据放行）。
+    """
+    sid = (session_id or "").strip()
+    if not sid or os.name != "posix":
+        return None
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        my_pid = os.getpid()
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line or sid not in line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid == my_pid:
+                continue
+            cmd = parts[1].strip()
+            if cmd.startswith("frago ") or " frago " in cmd or cmd == "frago":
+                continue
+            return True
+        return False
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_session_physically_dead(session_id: str) -> bool:
+    """在已确认无托管 tmux 终端的前提下，交叉核验该会话物理上是否已无存活进程。
+
+    1. 若会话本体明确登记 ``origin == "web"``（WebUI 托管会话必须经 tmux 承载），
+       且前序热池与 tmux 探针均确认不存在，直接判定物理已退出；
+    2. 否则回退到本机进程表探测，确认无携带 ``session_id`` 的活跃 CLI 进程。
+    """
+    try:
+        from frago.session.service import get_default_session_service
+
+        rec = get_default_session_service().get_session(session_id)
+        if rec is not None and str(getattr(rec, "origin", "") or "").strip().lower() == "web":
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    live = _has_live_cli_process(session_id)
+    return live is False
+
+
+def _dead_session_stop_anchor(
+    session_id: str,
+    records: Sequence[UnifiedRecord | dict[str, Any]],
+) -> str | None:
+    """若会话物理终端已不存在且记录非空，取末尾非记账记录作为可出队锚点。"""
+    try:
+        from frago.server.services import tmux_sessions_service as tsvc
+
+        if tsvc.find_for_session(session_id) is not None:
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    if not _is_session_physically_dead(session_id):
+        return None
+    for idx in range(len(records) - 1, -1, -1):
+        r = records[idx]
+        if _record_field(r, "agent_path") or []:
+            continue
+        kind = str(_record_field(r, "kind") or "")
+        if kind in _BOOKKEEPING_KINDS:
+            continue
+        rec_id = _record_field(r, "id") or _record_field(r, "record_id") or _record_ts_ms(r) or idx
+        return f"dead-session:{rec_id}"
+    return None
+
+
 def is_session_busy(session_id: str) -> bool:
     """判断这场会话此刻是否正在运行（未 stop）。
 
@@ -1835,14 +1924,22 @@ def is_session_busy(session_id: str) -> bool:
         return False
 
     # 检查 tmux 窗格是否仍在忙碌（包括正在跑 stop hook）
+    link = None
+    tmux_probe_ok = False
     try:
         from frago.server.services import tmux_sessions_service as tsvc
 
         link = tsvc.find_for_session(session_id)
+        tmux_probe_ok = True
         if link is not None and link.busy:
             return True
     except Exception:  # noqa: BLE001
         pass
+
+    # 若托管 tmux 终端明确不存在，且交叉核验确认本机已无该会话的存活进程，
+    # 说明物理终端已经退出，绝不可再被历史转录末尾的未闭合后台任务或未收尾轮次锁死为假忙碌。
+    if tmux_probe_ok and link is None and _is_session_physically_dead(session_id):
+        return False
 
     # 检查各家转录文件的完成度（verdict 为 None 表示无法仅凭转录裁决忙闲，
     # 不抛异常退化，由前序池/窗格忙探针把关真忙态，并交下游读屏信号二次确认）
@@ -1907,6 +2004,10 @@ def evaluate_queue_state(
         error_ts = _get_ontology_error_settled_ts(session_id, records=records)
         if error_ts is not None:
             stop_turn_id = f"error-settled:{int(error_ts * 1000)}"
+        elif records:
+            dead_anchor = _dead_session_stop_anchor(session_id, records)
+            if dead_anchor is not None:
+                stop_turn_id = dead_anchor
     directory = queue_dir(session_id)
     persisted_state = _read_queue_state(directory)
     persisted_turn = persisted_state.get("last_injected_turn")

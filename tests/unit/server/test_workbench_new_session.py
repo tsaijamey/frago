@@ -337,6 +337,43 @@ class TestLaunchBroadcast:
         assert pushed[0]["error"] is None
         assert pushed[0]["employee_id"] == "stock"
 
+    def test_已认领会话首轮中途终端消失时收口真实会话本体为错误态(
+        self, runner, selectable, bindings, monkeypatch, tmp_path
+    ):
+        """回归（f02b8bd8）：首轮中途认领到真编号后若终端消失报错，本体层 MUST 收口真编号为 error。"""
+        from frago.session.service import SessionOntologyService
+        from frago.session.store import SessionOntologyStore
+
+        store = SessionOntologyStore(tmp_path / "ontology.json")
+        svc = SessionOntologyService(store=store)
+        real_sid = "f02b8bd8-3d51-404d-adc0-9018bd991db5"
+        svc.reconcile_session_lifecycle(
+            real_sid, agent_kernel_id="agy", origin="web", is_alive=True
+        )
+        monkeypatch.setattr(
+            "frago.session.service.get_default_session_service", lambda: svc
+        )
+
+        launch = workbench_new_session.start("codex", "/tmp/repo", "干活")
+        runner.started.wait(timeout=5)
+        bindings[launch.handle] = real_sid
+        deadline = threading.Event()
+        for _ in range(40):
+            st = workbench_new_session.status(launch.handle)
+            if st and st.session_id == real_sid:
+                break
+            deadline.wait(0.1)
+        assert workbench_new_session.status(launch.handle).session_id == real_sid
+
+        runner.fail_with = RuntimeError(
+            f"tmux session 'frago-agent-{real_sid}' disappeared mid-turn"
+        )
+        _finish(runner)
+
+        rec = svc.get_session(real_sid)
+        assert rec is not None
+        assert rec.lifecycle_state == "error"
+
     def test_启动失败时推送实时通道失败事件(self, runner, selectable, bindings, monkeypatch):
         pushed: list[dict] = []
         monkeypatch.setattr(
