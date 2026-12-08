@@ -242,6 +242,20 @@ export function removeModalItem(
   return queue.filter((q) => q.id !== itemId);
 }
 
+/** 按会话 ID 移除队列中所有失效条目（无匹配时保持原引用避免多余重渲染）。 */
+export function removeModalItemsBySession(
+  queue: EmployeeModalQueueItem[],
+  sessionId: string
+): EmployeeModalQueueItem[] {
+  if (!queue.some((q) => q.sessionId === sessionId)) return queue;
+  return queue.filter((q) => q.sessionId !== sessionId);
+}
+
+/** 判定一条会话当前是否处于「待人类决策/输入」状态（唯一真源口径）。 */
+export function isSessionWaitingDecision(session: WorkbenchSession): boolean {
+  return Boolean(session.need_decision || session.lifecycle_state === 'awaiting_input');
+}
+
 /** 将指定条目移至队尾并递增 `requeuedCount`。 */
 export function requeueItemToTail(
   queue: EmployeeModalQueueItem[],

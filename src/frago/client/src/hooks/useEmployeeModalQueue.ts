@@ -16,8 +16,10 @@ import {
   enqueueModalItem,
   extractModalTriggerFromRecords,
   hasExhaustedTimeoutRound,
+  isSessionWaitingDecision,
   promoteEmployeeToHead,
   removeModalItem,
+  removeModalItemsBySession,
   requeueItemToTail,
   resolveSessionEmployeeOwner,
   type EmployeeModalQueueItem,
@@ -318,12 +320,96 @@ export function useEmployeeModalQueue({
     };
   }, [stopTimer, clearTransitionTimer]);
 
-  // 按需扫描候选员工会话及关联 Worker 会话，严格按本体触发条件入队
+  /**
+   * 同步清理已被外部（会话内直接回复、其它标签页、CLI 等）解决的会话条目：
+   * - 移出队列并按需将旧条目 ID 记入已处理集合（防竞态回弹）；
+   * - 若当前正打开的浮窗对应已解决会话且尚未在浮窗内标为 `decided`（避免打断浮窗内已决策复核态），
+   *   自动切至队列下一位或收起浮窗并给轻提示。
+   */
+  const evictResolvedSessions = useCallback(
+    (sessionIds: Set<string>, opts?: { markHandled?: boolean; silent?: boolean }) => {
+      if (!sessionIds.size) return;
+      const curQueue = queueRef.current;
+      const removedFromQueue = curQueue.filter((item) => sessionIds.has(item.sessionId));
+      const curActive = activeRef.current;
+      const activeIsStale = Boolean(
+        curActive && !decidedRef.current && sessionIds.has(curActive.sessionId)
+      );
+
+      if (!removedFromQueue.length && !activeIsStale) return;
+
+      if (opts?.markHandled) {
+        for (const item of removedFromQueue) {
+          handledIdsRef.current.add(item.id);
+        }
+        if (activeIsStale && curActive) {
+          handledIdsRef.current.add(curActive.id);
+        }
+      }
+
+      const nextQueue = curQueue.filter((item) => !sessionIds.has(item.sessionId));
+      queueRef.current = nextQueue;
+      setQueue(nextQueue);
+
+      if (!activeIsStale || !curActive) return;
+
+      clearTransitionTimer();
+      stopTimer();
+      const empTitle = titlesRef.current.get(curActive.employeeId) || curActive.employeeId;
+
+      if (nextQueue.length > 0) {
+        openHeadImmediate(
+          nextQueue,
+          opts?.silent ? '' : `「${empTitle}」已在会话中完成决策，已自动移出队列并切换下一位。`,
+          false
+        );
+      } else {
+        setActiveItem(null);
+        activeRef.current = null;
+        setDecided(false);
+        decidedRef.current = false;
+        setTimerPausedState(false);
+        timerPausedRef.current = false;
+        setDecisionSummary('');
+        setDecidedAt('');
+        setNotice('');
+        setTransitionPhase('idle');
+        if (!opts?.silent) {
+          showToast(`「${empTitle}」已在会话中完成决策，已自动移出待拍板队列`);
+        }
+      }
+    },
+    [clearTransitionTimer, openHeadImmediate, showToast, stopTimer]
+  );
+
+  // 按需扫描候选员工会话及关联 Worker 会话，严格按本体触发条件入队并回收已解决条目
   useEffect(() => {
     if (!enabled || !sessions.length) return;
     const byId = new Map<string, WorkbenchSession>();
     for (const s of sessions) {
       byId.set(s.session_id, s);
+    }
+
+    // 1. 先与最新会话真源对账：离开待拍板态或已消失的会话立即从队列回收，避免残留旧卡
+    const staleSessionIds = new Set<string>();
+    for (const item of queueRef.current) {
+      const liveSession = byId.get(item.sessionId);
+      if (!liveSession || !isSessionWaitingDecision(liveSession)) {
+        staleSessionIds.add(item.sessionId);
+      }
+    }
+    const curActive = activeRef.current;
+    if (curActive && !decidedRef.current) {
+      const liveActive = byId.get(curActive.sessionId);
+      if (!liveActive || !isSessionWaitingDecision(liveActive)) {
+        staleSessionIds.add(curActive.sessionId);
+      }
+    }
+    if (staleSessionIds.size > 0) {
+      for (const sid of staleSessionIds) {
+        checkedSignatureRef.current.delete(sid);
+      }
+      evictResolvedSessions(staleSessionIds);
     }
 
     const candidates: Array<{
@@ -334,10 +420,13 @@ export function useEmployeeModalQueue({
 
     for (const s of sessions) {
       // 只检查停驻等待拍板的会话（need_decision / awaiting_input），避免对全量历史会话发风暴请求
-      if (!s.need_decision && s.lifecycle_state !== 'awaiting_input') continue;
+      if (!isSessionWaitingDecision(s)) {
+        checkedSignatureRef.current.delete(s.session_id);
+        continue;
+      }
       const owner = resolveSessionEmployeeOwner(s, byId);
       if (!owner) continue;
-      const sig = `${s.last_reply_at ?? s.last_active_at}::${s.need_decision ? '1' : '0'}::${s.lifecycle_state ?? ''}`;
+      const sig = `${s.last_reply_at ?? ''}::${s.last_active_at ?? ''}::${s.need_decision ? '1' : '0'}::${s.lifecycle_state ?? ''}`;
       if (checkedSignatureRef.current.get(s.session_id) === sig) continue;
       candidates.push({ session: s, owner, sig });
     }
@@ -364,10 +453,20 @@ export function useEmployeeModalQueue({
             records,
             yaml,
           });
-          if (!trigger) continue;
+          if (!trigger) {
+            // 尾部记录已无未决交互卡（例如已被人类回复或被后续对话/工具覆盖）→ 立即回收该会话旧条目
+            evictResolvedSessions(new Set([session.session_id]));
+            continue;
+          }
           if (handledIdsRef.current.has(trigger.id)) continue;
 
-          const nextQueue = enqueueModalItem(queueRef.current, trigger);
+          // 若同会话已有更早的旧卡条目，先替换为最新 stop_card 再入队
+          const baseQueue = queueRef.current.some(
+            (q) => q.sessionId === session.session_id && q.id !== trigger.id
+          )
+            ? removeModalItemsBySession(queueRef.current, session.session_id)
+            : queueRef.current;
+          const nextQueue = enqueueModalItem(baseQueue, trigger);
           if (nextQueue !== queueRef.current) {
             queueRef.current = nextQueue;
             setQueue(nextQueue);
@@ -387,7 +486,17 @@ export function useEmployeeModalQueue({
       cancelled = true;
       controller.abort();
     };
-  }, [enabled, sessions, openHeadImmediate]);
+  }, [enabled, sessions, openHeadImmediate, evictResolvedSessions]);
+
+  /** 供内嵌会话面板在用户直接答复后即时清理对应会话的队列条目 */
+  const clearBySessionId = useCallback(
+    (sessionId: string) => {
+      if (!sessionId) return;
+      checkedSignatureRef.current.delete(sessionId);
+      evictResolvedSessions(new Set([sessionId]), { markHandled: true, silent: true });
+    },
+    [evictResolvedSessions]
+  );
 
   /** 手动注入/入队（供测试或外部事件触发） */
   const enqueue = useCallback(
@@ -554,6 +663,7 @@ export function useEmployeeModalQueue({
     openHead,
     openByEmployeeId,
     markDecided,
+    clearBySessionId,
     closeModal,
     setTimerPaused,
     getQueueIndexForEmployee,

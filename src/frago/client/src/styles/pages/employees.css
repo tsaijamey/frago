@@ -2683,7 +2683,8 @@ button.emp-av:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 24px;
+  height: 26px;
+  flex-shrink: 0;
   margin-bottom: 4px;
   gap: 6px;
 }
@@ -2743,15 +2744,16 @@ button.emp-av:focus-visible {
   align-items: center;
   text-align: center;
   gap: 7px;
-  padding: 2px 4px 12px;
+  padding: 10px 4px 14px;
   flex: 1;
-  justify-content: center;
+  justify-content: flex-start;
   min-width: 0;
 }
 
 .emp-sq-av-wrap {
   position: relative;
   display: inline-flex;
+  flex-shrink: 0;
 }
 
 .emp-sq-card .emp-av-64 {

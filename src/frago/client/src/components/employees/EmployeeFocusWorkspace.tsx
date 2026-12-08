@@ -65,6 +65,7 @@ interface InlineSessionPaneProps {
   onDismissLaunch?: () => void;
   onEditRetryLaunch?: () => void;
   onRecordsReady?: (sessionId: string | null, count: number) => void;
+  onSessionReplied?: (sessionId: string) => void;
 }
 
 /**
@@ -76,6 +77,7 @@ function InlineSessionPane({
   onDismissLaunch,
   onEditRetryLaunch,
   onRecordsReady,
+  onSessionReplied,
 }: InlineSessionPaneProps) {
   const activeSessionId = session?.session_id ?? pendingLaunch?.sessionId ?? null;
   const launchingActive = Boolean(pendingLaunch && pendingLaunch.phase !== 'failed');
@@ -132,9 +134,12 @@ function InlineSessionPane({
   const handleSent = useCallback(
     (outboundId?: string) => {
       settleSent(outboundId);
+      if (activeSessionId) {
+        onSessionReplied?.(activeSessionId);
+      }
       void reload();
     },
-    [settleSent, reload]
+    [settleSent, activeSessionId, onSessionReplied, reload]
   );
 
   const handleShowInStream = useCallback((recordId: string) => {
@@ -252,6 +257,8 @@ export interface EmployeeFocusWorkspaceProps {
   onOpenPendingModal: (employeeId: string) => void;
   /** 在员工聚焦页原地新建会话后触发外层刷新全局列表。 */
   onSessionCreated?: () => void;
+  /** 用户在聚焦页内嵌会话发送回复/答复决策卡后，通知外层即时回收待拍板队列并刷新列表。 */
+  onSessionReplied?: (sessionId: string) => void;
 }
 
 export default function EmployeeFocusWorkspace({
@@ -264,6 +271,7 @@ export default function EmployeeFocusWorkspace({
   onChangeAvatar,
   onOpenPendingModal,
   onSessionCreated,
+  onSessionReplied,
 }: EmployeeFocusWorkspaceProps) {
   const empSessionsState = useEmployeeSessions(employee.member_post_id, 'all');
   const [timeWindow, setTimeWindow] = useState<SessionTimeWindow>('24h');
@@ -675,10 +683,15 @@ export default function EmployeeFocusWorkspace({
               setCreatingNew(true);
             }}
             onRecordsReady={handleRecordsReady}
+            onSessionReplied={onSessionReplied}
           />
         ) : activeSession ? (
           /* key={activeSession.session_id} 保证切换会话彻底隔离请求、定时器与草稿，杜绝跨会话串流 */
-          <InlineSessionPane key={activeSession.session_id} session={activeSession} />
+          <InlineSessionPane
+            key={activeSession.session_id}
+            session={activeSession}
+            onSessionReplied={onSessionReplied}
+          />
         ) : (
           <div className="empf-main">
             <div className="empf-empty-main" data-testid="emp-focus-empty-main">

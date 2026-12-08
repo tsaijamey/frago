@@ -168,6 +168,10 @@ export default function EmployeesPage() {
           onChangeAvatar={(post) => setAvatarFor(post)}
           onOpenPendingModal={(empId) => modalQueue.openByEmployeeId(empId)}
           onSessionCreated={reloadAll}
+          onSessionReplied={(sid) => {
+            modalQueue.clearBySessionId(sid);
+            workbenchState.reload();
+          }}
         />
       ) : (
         <>
