@@ -1,0 +1,13 @@
+Package: frago-desktop
+Version: 1.5.146
+Section: utils
+Priority: optional
+Architecture: amd64
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1
+Recommends: ca-certificates, curl
+Maintainer: Frago Team <support@frago.ai>
+Homepage: https://github.com/frago-ai/frago
+Description: Frago Desktop Cockpit and Bare-Machine Launcher
+ Lightweight Tauri v2 desktop launcher and system tray host for Frago.
+ Bootstraps uv, managed Python 3.13, and frago-cli (with built-in frago-core)
+ without requiring root privileges, Node.js, or external CLI agents.

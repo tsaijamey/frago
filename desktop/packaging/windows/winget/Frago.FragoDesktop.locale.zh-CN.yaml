@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.locale.1.6.0.schema.json
+PackageIdentifier: Frago.FragoDesktop
+PackageVersion: 1.5.146
+PackageLocale: zh-CN
+Publisher: Frago Team
+PublisherUrl: https://github.com/frago-ai/frago
+PackageName: Frago
+PackageUrl: https://github.com/frago-ai/frago
+License: MIT
+ShortDescription: Frago 跨平台桌面驾驶舱与零前置裸机启动器
+Description: >-
+  轻量级 Tauri v2 桌面轻壳与系统托盘宿主：裸机装包后自动完成 uv、托管 Python 3.13 与内置
+  frago-core 底座初始化，关窗最小化到托盘且不中断后台服务。
+ManifestType: locale
+ManifestVersion: 1.6.0

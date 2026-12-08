@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Note: Populate InstallerSha256 from release-desktop.yml checksums before submitting to winget-pkgs.
+# Code signing (SignPath / Authenticode) is strongly recommended to avoid SmartScreen / SAC prompts.
+PackageIdentifier: Frago.FragoDesktop
+PackageVersion: 1.5.146
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.19041.0
+InstallerType: nullsoft
+Scope: user
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/frago-ai/frago/releases/download/desktop-v1.5.146/Frago_1.5.146_x64-setup.exe
+    InstallerSha256: REPLACE_WITH_WINDOWS_X64_NSIS_SHA256
+ManifestType: installer
+ManifestVersion: 1.6.0

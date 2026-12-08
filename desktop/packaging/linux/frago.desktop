@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Frago
+Comment=Frago AI Cockpit and Background Service Launcher
+Exec=frago-desktop %U
+Icon=frago-desktop
+Terminal=false
+Type=Application
+Categories=Utility;Development;
+StartupWMClass=frago-desktop
+StartupNotify=true

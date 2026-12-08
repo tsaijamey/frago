@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Frago.FragoDesktop
+PackageVersion: 1.5.146
+PackageLocale: en-US
+Publisher: Frago Team
+PublisherUrl: https://github.com/frago-ai/frago
+PackageName: Frago
+PackageUrl: https://github.com/frago-ai/frago
+License: MIT
+ShortDescription: Cross-platform desktop cockpit and bare-machine launcher for Frago
+Description: >-
+  Lightweight Tauri v2 desktop launcher and system tray host for Frago.
+  Bootstraps uv, managed Python 3.13, and frago-cli (with built-in frago-core)
+  without requiring administrator privileges, Node.js, or external CLI agents.
+Tags:
+  - ai
+  - agent
+  - productivity
+  - desktop
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Frago</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="brand">
+      <div class="logo-mark" aria-hidden="true">F</div>
+      <div>
+        <h1 id="title">Frago</h1>
+        <p id="subtitle" class="muted">正在准备本地常驻运行环境…</p>
+      </div>
+    </header>
+
+    <section id="steps-card" class="card">
+      <ul class="step-list">
+        <li class="step" data-step="uv">
+          <span class="dot"></span>
+          <div class="step-body">
+            <div class="step-title" data-i18n="step_uv">准备运行时管理器（uv）</div>
+            <div class="step-desc" id="desc-uv">等待检查…</div>
+          </div>
+        </li>
+        <li class="step" data-step="frago">
+          <span class="dot"></span>
+          <div class="step-body">
+            <div class="step-title" data-i18n="step_frago">安装 Python 3.13 与 Frago 核心（frago-core）</div>
+            <div class="step-desc" id="desc-frago">等待检查…</div>
+          </div>
+        </li>
+        <li class="step" data-step="server">
+          <span class="dot"></span>
+          <div class="step-body">
+            <div class="step-title" data-i18n="step_server">启动独立后台服务并进入驾驶舱</div>
+            <div class="step-desc" id="desc-server">等待检查…</div>
+          </div>
+        </li>
+      </ul>
+    </section>
+
+    <section id="doctor-card" class="card hidden">
+      <div class="card-head">
+        <h2 data-i18n="doctor_title">环境体检结果</h2>
+        <span id="doctor-badge" class="badge">checking</span>
+      </div>
+      <div id="doctor-issues" class="issues"></div>
+    </section>
+
+    <details id="log-box" class="logs">
+      <summary data-i18n="toggle_logs">查看详细日志</summary>
+      <pre id="log-output"></pre>
+    </details>
+
+    <footer class="actions">
+      <button id="btn-retry" class="btn primary hidden" data-i18n="btn_retry">重试</button>
+      <button id="btn-doctor" class="btn" data-i18n="btn_doctor">环境体检</button>
+      <button id="btn-logs" class="btn" data-i18n="btn_logs">打开日志目录</button>
+      <button id="btn-enter" class="btn primary hidden" data-i18n="btn_enter">进入驾驶舱</button>
+    </footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>
