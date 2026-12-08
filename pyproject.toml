@@ -118,6 +118,15 @@ exclude = [
     "src/frago/_resources/extension_bundle/keys/private.pem",
 ]
 
+[tool.hatch.build.targets.sdist]
+exclude = [
+    "desktop/src-tauri/target/**",
+    "desktop/src-tauri/gen/**",
+    "src-tauri/**",
+    "src/frago/client/node_modules/**",
+    "src/frago/_resources/extension_bundle/keys/private.pem",
+]
+
 [tool.setuptools]
 exclude = ["examples*"]
 

@@ -92,3 +92,10 @@ pencil-files/
 # ====================
 # 增量编译的中间产物，机器之间不通用，入库只会天天冒出来要求提交。
 *.tsbuildinfo
+
+# ====================
+# Tauri Desktop Build Artifacts
+# ====================
+# 根级忽略确保 hatchling sdist 打包与工具遍历直接跳过 3GB+ Rust 编译缓存
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
