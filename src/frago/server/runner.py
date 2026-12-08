@@ -419,17 +419,34 @@ def run_daemon_server() -> None:
 
     sys.excepthook = _excepthook
 
-    logger.info("Starting Frago server daemon on http://%s:%s", SERVER_HOST, SERVER_PORT)
-
-    run_server(
-        host=SERVER_HOST,
-        port=SERVER_PORT,
-        auto_open=False,  # Don't open browser in daemon mode
-        auto_port=False,  # Fixed port, no auto-find
-        log_level="info",
-        reload=False,  # No reload in daemon mode
-        log_config=log_config,
+    from frago.server.daemon import (
+        clear_server_discovery,
+        get_server_host,
+        get_server_port,
+        read_server_discovery,
+        write_server_discovery,
     )
+
+    daemon_host = get_server_host()
+    daemon_port = get_server_port()
+    logger.info("Starting Frago server daemon on http://%s:%s", daemon_host, daemon_port)
+    with contextlib.suppress(OSError):
+        write_server_discovery(port=daemon_port, pid=os.getpid(), host=daemon_host)
+
+    try:
+        run_server(
+            host=daemon_host,
+            port=daemon_port,
+            auto_open=False,  # Don't open browser in daemon mode
+            auto_port=False,  # Fixed port (drift resolved by start_daemon)
+            log_level="info",
+            reload=False,  # No reload in daemon mode
+            log_config=log_config,
+        )
+    finally:
+        discovery = read_server_discovery()
+        if discovery is None or discovery.get("pid") == os.getpid():
+            clear_server_discovery()
 
 
 if __name__ == "__main__":

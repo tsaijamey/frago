@@ -485,6 +485,9 @@ class DependencyCheckResponse(BaseModel):
     node: DependencyStatusResponse
     claude_code: DependencyStatusResponse
     all_satisfied: bool = False
+    frago_core: DependencyStatusResponse | None = None
+    tmux: DependencyStatusResponse | None = None
+    profiles_configured: bool = False
 
 
 class InstallResultSummary(BaseModel):
@@ -828,3 +831,30 @@ class EnvironmentUpgradeResponse(BaseModel):
     items: dict[str, EnvironmentUpgradeItemState] = Field(default_factory=dict)
     started_at: float | None = None
     finished_at: float | None = None
+
+
+class AutostartStatusResponse(BaseModel):
+    """Response for GET /api/system/autostart"""
+
+    supported: bool = True
+    enabled: bool = False
+    platform: str = ""
+    config_path: str | None = None
+    error: str | None = None
+
+
+class AutostartUpdateRequest(BaseModel):
+    """Request body for PUT /api/system/autostart"""
+
+    enabled: bool = Field(..., description="Whether to enable or disable user-level autostart")
+
+
+class AutostartUpdateResponse(BaseModel):
+    """Response for PUT /api/system/autostart"""
+
+    ok: bool = True
+    supported: bool = True
+    enabled: bool = False
+    platform: str = ""
+    config_path: str | None = None
+    message: str = ""

@@ -6,14 +6,16 @@ and server lifecycle control (start/stop/status).
 
 import contextlib
 import http.client
+import json
 import os
 import platform
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -74,7 +76,9 @@ def _prepare_systemd_service() -> None:
 
 
 def _wait_for_healthy(
-    timeout: int = 30, proc: "subprocess.Popen[bytes] | None" = None
+    timeout: int = 30,
+    proc: "subprocess.Popen[bytes] | None" = None,
+    port: int | None = None,
 ) -> tuple[bool, str]:
     """Poll /api/status until the server answers, or timeout.
 
@@ -94,23 +98,23 @@ def _wait_for_healthy(
     """
     from frago.server.daemon import get_server_port
 
-    port = get_server_port()
+    target_port = port if port is not None else get_server_port()
     deadline = time.time() + timeout
     attempt = 0
     last_error = ""
     while time.time() < deadline:
         attempt += 1
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=3)
             conn.request("GET", "/api/status")
             resp = conn.getresponse()
             if resp.status == 200:
-                return True, f"port={port}, attempts={attempt}"
+                return True, f"port={target_port}, attempts={attempt}"
             if resp.status == 401:
                 # The access gate answered, which means the app is up and its
                 # middleware is installed — stronger evidence than a 200 from a
                 # server with no gate at all.
-                return True, f"port={port}, attempts={attempt}, gated"
+                return True, f"port={target_port}, attempts={attempt}, gated"
             last_error = f"HTTP {resp.status}"
             conn.close()
         except (ConnectionRefusedError, OSError, http.client.HTTPException) as e:
@@ -231,10 +235,11 @@ def get_accessible_urls(host: str = SERVER_HOST, port: int = SERVER_PORT) -> lis
 
     return urls
 
-# PID and log file paths
+# PID, log, and runtime discovery file paths
 FRAGO_DIR = Path.home() / ".frago"
 PID_FILE = FRAGO_DIR / "server.pid"
 LOG_FILE = FRAGO_DIR / "server.log"
+SERVER_DISCOVERY_FILENAME = "server.json"
 
 
 def get_pid_file() -> Path:
@@ -247,6 +252,81 @@ def get_log_file() -> Path:
     """Get the log file path, ensuring parent directory exists."""
     FRAGO_DIR.mkdir(parents=True, exist_ok=True)
     return LOG_FILE
+
+
+def get_server_discovery_file(*, create_dir: bool = True) -> Path:
+    """Return ``~/.frago/run/server.json`` (derived from ``get_pid_file().parent``)."""
+    run_dir = get_pid_file().parent / "run"
+    if create_dir:
+        run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir / SERVER_DISCOVERY_FILENAME
+
+
+def write_server_discovery(
+    port: int,
+    pid: int,
+    *,
+    host: str | None = None,
+    started_at: str | None = None,
+    version: str | None = None,
+) -> Path:
+    """Atomically write ``~/.frago/run/server.json`` as the single discovery source of truth."""
+    from frago import __version__
+
+    target = get_server_discovery_file(create_dir=True)
+    bind_host = host or get_server_host()
+    local_host = "127.0.0.1" if bind_host in ("0.0.0.0", "::", "") else bind_host
+    payload = {
+        "port": int(port),
+        "pid": int(pid),
+        "host": bind_host,
+        "version": version or __version__,
+        "url": f"{get_scheme()}://{local_host}:{int(port)}",
+        "started_at": started_at or datetime.now(timezone.utc).isoformat(),
+    }
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".server.", suffix=".json.tmp", dir=str(target.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                tmp_path.chmod(0o600)
+        os.replace(tmp_path, target)
+    except Exception:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def read_server_discovery() -> dict[str, Any] | None:
+    """Read ``~/.frago/run/server.json`` if present and valid."""
+    target = get_server_discovery_file(create_dir=False)
+    if not target.exists():
+        return None
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if not isinstance(data.get("port"), int) or not isinstance(data.get("pid"), int):
+            return None
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def clear_server_discovery() -> None:
+    """Remove ``~/.frago/run/server.json`` if it exists."""
+    target = get_server_discovery_file(create_dir=False)
+    with contextlib.suppress(OSError):
+        target.unlink(missing_ok=True)
 
 
 def read_pid() -> int | None:
@@ -304,6 +384,7 @@ def cleanup_stale_pid() -> bool:
 
     # Stale PID - clean up
     clear_pid()
+    clear_server_discovery()
     return True
 
 
@@ -447,8 +528,11 @@ def format_uptime(seconds: float) -> str:
         return f"{hours}h {mins}m"
 
 
-def check_port_available() -> tuple[bool, str | None]:
-    """Check if port 8093 is available.
+def check_port_available(
+    port: int | None = None,
+    host: str | None = None,
+) -> tuple[bool, str | None]:
+    """Check if the target port (default 8093) is available.
 
     Uses SO_REUSEADDR to allow binding even if port is in TIME_WAIT state.
     This matches Uvicorn's behavior which also sets SO_REUSEADDR.
@@ -457,13 +541,14 @@ def check_port_available() -> tuple[bool, str | None]:
         Tuple of (is_available, conflicting_process_info).
         conflicting_process_info is None if available.
     """
-    import socket
+    target_port = port if port is not None else get_server_port()
+    target_host = host if host is not None else get_server_host()
 
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.settimeout(1)
-        sock.bind((SERVER_HOST, SERVER_PORT))
+        sock.bind((target_host, target_port))
         sock.close()
         return True, None
     except OSError:
@@ -471,7 +556,7 @@ def check_port_available() -> tuple[bool, str | None]:
         # Note: psutil.net_connections() requires elevated permissions on macOS
         try:
             for conn in psutil.net_connections():
-                if hasattr(conn, 'laddr') and conn.laddr and conn.laddr.port == SERVER_PORT:
+                if hasattr(conn, 'laddr') and conn.laddr and conn.laddr.port == target_port:
                     try:
                         proc = psutil.Process(conn.pid)
                         return False, f"{proc.name()} (PID: {conn.pid})"
@@ -487,6 +572,28 @@ def check_port_available() -> tuple[bool, str | None]:
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     return False, f"Unknown process (PID: {pid})"
         return False, "another process"
+
+
+def find_available_daemon_port(
+    start_port: int,
+    host: str | None = None,
+    max_attempts: int = 20,
+) -> int | None:
+    """Find the first free TCP port starting at ``start_port`` (incremental drift)."""
+    bind_host = host if host is not None else get_server_host()
+    for offset in range(max_attempts):
+        candidate = start_port + offset
+        if candidate > 65535:
+            break
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.settimeout(1)
+                sock.bind((bind_host, candidate))
+                return candidate
+        except OSError:
+            continue
+    return None
 
 
 def start_daemon() -> tuple[bool, str]:
@@ -519,15 +626,30 @@ def start_daemon() -> tuple[bool, str]:
     if running:
         return False, f"Frago server is already running (PID: {existing_pid})"
 
-    # Check port availability
+    # Check port availability; auto-drift upward if a non-Frago process holds the port
+    base_port = get_server_port()
+    bind_host = get_server_host()
+    chosen_port = base_port
+    drifted = False
     port_available, conflict_info = check_port_available()
     if not port_available:
-        return False, f"Port {SERVER_PORT} is in use by {conflict_info}"
+        fallback_port = find_available_daemon_port(base_port + 1, host=bind_host)
+        if fallback_port is None:
+            return False, (
+                f"Port {base_port} is in use by {conflict_info}, "
+                "and no fallback port is available"
+            )
+        chosen_port = fallback_port
+        drifted = True
 
     # Ensure ~/.frago exists so the daemon child can open server.log there.
     get_log_file()
 
     try:
+        spawn_env = sanctioned_spawn_env()
+        if drifted:
+            spawn_env["FRAGO_SERVER_PORT"] = str(chosen_port)
+
         # Platform-specific subprocess creation
         if platform.system() == "Windows":
             # Deliberately keep python.exe (NOT pythonw) and spawn with
@@ -550,7 +672,7 @@ def start_daemon() -> tuple[bool, str]:
                 stdin=subprocess.DEVNULL,  # Critical: close stdin to avoid console
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=sanctioned_spawn_env(),  # Gate 1 token for the daemon child
+                env=spawn_env,  # Gate 1 token for the daemon child
                 **get_windows_subprocess_kwargs(),
             )
         else:
@@ -561,7 +683,7 @@ def start_daemon() -> tuple[bool, str]:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                env=sanctioned_spawn_env(),  # Gate 1 token for the daemon child
+                env=spawn_env,  # Gate 1 token for the daemon child
                 start_new_session=True,
             )
 
@@ -574,14 +696,26 @@ def start_daemon() -> tuple[bool, str]:
         # "started (PID: n)" for a process that no longer exists sends the
         # reader hunting for a server that was never there, with a stale PID
         # file backing up the lie.
-        healthy, detail = _wait_for_healthy(proc=proc)
+        if drifted:
+            healthy, detail = _wait_for_healthy(proc=proc, port=chosen_port)
+        else:
+            healthy, detail = _wait_for_healthy(proc=proc)
         if not healthy:
             clear_pid()
+            clear_server_discovery()
             return False, (
                 f"Server process was spawned but never answered on port "
-                f"{get_server_port()}: {detail}. See {get_log_file()}."
+                f"{chosen_port}: {detail}. See {get_log_file()}."
             )
 
+        write_server_discovery(port=chosen_port, pid=proc.pid, host=bind_host)
+
+        if drifted:
+            urls = ", ".join(get_accessible_urls(host=bind_host, port=chosen_port))
+            return True, (
+                f"Port {base_port} was in use by {conflict_info}; "
+                f"Frago server started on {urls} (PID: {proc.pid})"
+            )
         urls = ", ".join(get_accessible_urls())
         return True, f"Frago server started on {urls} (PID: {proc.pid})"
 
@@ -672,6 +806,7 @@ def stop_daemon() -> tuple[bool, str]:
         result = _systemctl("stop")
         if result.returncode == 0:
             clear_pid()
+            clear_server_discovery()
             return True, "Server stopped via systemd"
         return False, f"systemctl stop failed: {result.stderr.strip()}"
 
@@ -715,13 +850,15 @@ def stop_daemon() -> tuple[bool, str]:
             with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
                 child.kill()
 
-        # Clean up PID file
+        # Clean up PID and runtime discovery files
         clear_pid()
+        clear_server_discovery()
 
         return True, f"Frago server stopped (PID: {pid})"
 
     except psutil.NoSuchProcess:
         clear_pid()
+        clear_server_discovery()
         return True, f"Frago server stopped (PID: {pid})"
     except Exception as e:
         return False, f"Failed to stop server: {e}"
@@ -1025,12 +1162,19 @@ def get_server_status() -> dict:
         }
 
     uptime = get_server_uptime()
+    discovery = read_server_discovery()
+    active_port = get_server_port()
+    active_host = get_server_host()
+    if discovery and discovery.get("pid") == pid:
+        active_port = int(discovery["port"])
+        active_host = str(discovery.get("host") or active_host)
 
     return {
         "status": "running",
         "running": True,
         "pid": pid,
-        "url": f"http://{SERVER_HOST}:{SERVER_PORT}",
+        "port": active_port,
+        "url": f"http://{active_host}:{active_port}",
         "uptime": uptime,
         "uptime_formatted": format_uptime(uptime) if uptime else None,
     }

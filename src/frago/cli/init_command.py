@@ -389,26 +389,32 @@ def _handle_reset() -> None:
 
 def _check_and_install_dependencies(non_interactive: bool = False) -> bool:
     """
-    Check and install dependencies (Claude Code only)
+    Check required runtime (built-in frago-core) and optional external tools
+    (Claude Code, Node.js, tmux).
 
     Args:
         non_interactive: Non-interactive mode
 
     Returns:
-        True if all dependencies are satisfied or user chooses to skip installation
+        True if required bare-machine dependencies are satisfied
     """
-    with spinner_context("Checking dependencies", "Resolved dependencies") as reporter:
+    with spinner_context("Checking dependencies", "Resolved dependencies"):
         results = parallel_dependency_check()
 
-    # Display check results - only show Claude Code, ignore Node.js
     reporter = ProgressReporter()
-    claude_result = results.get("claude-code")
-    if claude_result:
-        if claude_result.installed:
-            version = claude_result.version or "unknown"
-            reporter.item_added("claude-code", version)
+    core_result = results.get("frago-core")
+    if core_result:
+        if core_result.installed:
+            reporter.item_added("frago-core", core_result.version or "built-in")
         else:
-            reporter.item_error("claude-code", "not found")
+            reporter.item_error("frago-core", core_result.error or "not found")
+
+    for opt_name in ("claude-code", "node", "tmux"):
+        opt_result = results.get(opt_name)
+        if opt_result and opt_result.installed:
+            reporter.item_added(opt_name, f"{opt_result.version or 'installed'} (optional)")
+        elif opt_result:
+            click.secho(f"  · {opt_name}: not installed (optional)", dim=True)
 
     click.echo()
 
@@ -419,11 +425,8 @@ def _check_and_install_dependencies(non_interactive: bool = False) -> bool:
         click.secho(app_control_warning, fg="yellow")
         click.echo()
 
-    # Get missing dependencies - only consider Claude Code
-    missing = []
-    if claude_result and claude_result.needs_install():
-        missing.append("claude-code")
-
+    # Only non-optional dependencies (frago-core) gate bare-machine readiness.
+    missing = [name for name, res in results.items() if res.needs_install()]
     if missing:
         _handle_missing_dependencies(results, missing, non_interactive)
 

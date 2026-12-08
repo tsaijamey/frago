@@ -39,6 +39,7 @@ from .context_commands import context_command
 from .daemon_commands import daemon_group
 from .def_commands import def_group
 from .desktop_commands import desktop_group
+from .doctor_command import doctor
 from .employee_commands import employee_group
 from .extension_commands import extension_group
 from .file_commands import cp_command, mv_command, rm_command
@@ -68,7 +69,7 @@ COMMAND_GROUPS = OrderedDict([
     ("Files", ["cp", "mv", "rm"]),
     ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "usage", "reply", "channel", "daemon", "remote"]),
     ("Cloud", ["login", "logout", "whoami", "config", "market", "install"]),
-    ("Environment", ["init", "status", "workspace", "update", "autostart"]),
+    ("Environment", ["init", "doctor", "status", "workspace", "update", "autostart"]),
     ("Developer", ["dev", "init-dirs"]),
 ])
 
@@ -488,6 +489,9 @@ cli.add_command(hook_rules_group)
 
 # Schedule command group - manage scheduled tasks
 cli.add_command(schedule_group, name="schedule")
+
+# Environment diagnostics command - unified read-only health snapshot
+cli.add_command(doctor, name="doctor")
 
 # Cloud commands - frago Cloud authentication, config, and market
 cli.add_command(login_cmd, name="login")

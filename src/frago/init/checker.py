@@ -32,6 +32,8 @@ def _get_subprocess_kwargs() -> Dict[str, Any]:
 # Default version requirements
 DEFAULT_NODE_MIN_VERSION = "20.0.0"
 DEFAULT_CLAUDE_CODE_MIN_VERSION = "1.0.0"
+DEFAULT_FRAGO_CORE_MIN_VERSION = "0.1.0"
+DEFAULT_TMUX_MIN_VERSION = "1.0.0"
 
 
 def compare_versions(current: str, required: str) -> int:
@@ -142,7 +144,7 @@ def check_claude_code(
     min_version: str = DEFAULT_CLAUDE_CODE_MIN_VERSION,
 ) -> DependencyCheckResult:
     """
-    Check Claude Code installation status
+    Check Claude Code installation status (optional external CLI kernel).
 
     Args:
         min_version: Minimum version requirement (default 1.0.0)
@@ -153,13 +155,19 @@ def check_claude_code(
     result = DependencyCheckResult(
         name="claude-code",
         required_version=min_version,
+        # Optional: frago ships with built-in CoreAgent (frago-core), so
+        # external Claude Code CLI is an on-demand optional kernel.
+        optional=True,
     )
 
     # Check if claude command exists
     claude_path = shutil.which("claude")
     if not claude_path:
         result.installed = False
-        result.error = "Claude Code is not installed"
+        result.error = (
+            "Claude Code not found — optional external kernel. "
+            "Frago runs out of the box with built-in frago-core."
+        )
         return result
 
     result.path = claude_path
@@ -197,28 +205,121 @@ def check_claude_code(
     return result
 
 
+def check_frago_core(
+    min_version: str = DEFAULT_FRAGO_CORE_MIN_VERSION,
+) -> DependencyCheckResult:
+    """Check built-in frago-core binary availability (required bare-machine runtime)."""
+    from frago import __version__
+    from frago.init.hook_binary import (
+        get_binary_name,
+        get_bundled_binary_path,
+        get_hook_deploy_path,
+    )
+
+    result = DependencyCheckResult(
+        name="frago-core",
+        required_version=min_version,
+        optional=False,
+    )
+
+    deployed = get_hook_deploy_path() / get_binary_name()
+    if deployed.exists():
+        result.installed = True
+        result.path = str(deployed)
+        result.version = __version__
+        result.version_sufficient = True
+        return result
+
+    try:
+        bundled = get_bundled_binary_path()
+        result.installed = True
+        result.path = str(bundled)
+        result.version = __version__
+        result.version_sufficient = True
+        return result
+    except (FileNotFoundError, RuntimeError) as exc:
+        result.installed = False
+        result.version_sufficient = False
+        result.error = f"Built-in frago-core binary not available: {exc}"
+        return result
+
+
+def check_tmux(
+    min_version: str = DEFAULT_TMUX_MIN_VERSION,
+) -> DependencyCheckResult:
+    """Check tmux installation status (optional — only needed for external CLI kernels / stage)."""
+    result = DependencyCheckResult(
+        name="tmux",
+        required_version=min_version,
+        optional=True,
+    )
+
+    tmux_path = shutil.which("tmux")
+    if not tmux_path:
+        result.installed = False
+        result.error = (
+            "tmux not found — optional. Built-in frago-core runs without tmux; "
+            "tmux is only needed for external CLI kernels or virtual desktop stage."
+        )
+        return result
+
+    result.path = tmux_path
+    try:
+        version_output = subprocess.run(
+            _prepare_command_for_windows(["tmux", "-V"]),
+            **_get_subprocess_kwargs(),
+        )
+        if version_output.returncode == 0:
+            raw = version_output.stdout.strip()
+            parts = raw.split()
+            version = parts[-1] if parts else raw
+            result.installed = True
+            result.version = version
+            result.version_sufficient = True
+        else:
+            result.installed = True
+            result.version = "unknown"
+            result.version_sufficient = True
+    except Exception:
+        result.installed = True
+        result.version = "unknown"
+        result.version_sufficient = True
+
+    return result
+
+
 def parallel_dependency_check() -> Dict[str, DependencyCheckResult]:
     """
-    Check all dependencies in parallel
+    Check runtime and optional dependencies in parallel.
 
-    Uses ThreadPoolExecutor to execute Node.js and Claude Code checks in parallel,
-    reducing total check time.
+    Required bare-machine runtime: frago-core.
+    Optional external capabilities: node, claude-code, tmux.
 
     Returns:
         Dict[str, DependencyCheckResult]: Mapping from dependency name to check result
     """
     results: Dict[str, DependencyCheckResult] = {}
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
+    with ThreadPoolExecutor(max_workers=4) as executor:
         # Submit check tasks
         future_to_name = {
+            executor.submit(check_frago_core): "frago-core",
             executor.submit(check_node): "node",
             executor.submit(check_claude_code): "claude-code",
+            executor.submit(check_tmux): "tmux",
+        }
+
+        default_versions = {
+            "frago-core": (DEFAULT_FRAGO_CORE_MIN_VERSION, False),
+            "node": (DEFAULT_NODE_MIN_VERSION, True),
+            "claude-code": (DEFAULT_CLAUDE_CODE_MIN_VERSION, True),
+            "tmux": (DEFAULT_TMUX_MIN_VERSION, True),
         }
 
         # Collect results
         for future in as_completed(future_to_name):
             name = future_to_name[future]
+            req_ver, is_opt = default_versions[name]
             try:
                 results[name] = future.result()
             except Exception as e:
@@ -227,11 +328,8 @@ def parallel_dependency_check() -> Dict[str, DependencyCheckResult]:
                     name=name,
                     installed=False,
                     error=f"Check failed: {str(e)}",
-                    required_version=(
-                        DEFAULT_NODE_MIN_VERSION
-                        if name == "node"
-                        else DEFAULT_CLAUDE_CODE_MIN_VERSION
-                    ),
+                    required_version=req_ver,
+                    optional=is_opt,
                 )
 
     return results
@@ -263,7 +361,7 @@ def format_check_results(results: Dict[str, DependencyCheckResult]) -> str:
         Formatted string
     """
     lines = ["Dependency check results:", ""]
-    for name in ["node", "claude-code"]:
+    for name in ["frago-core", "node", "claude-code", "tmux"]:
         if name in results:
             lines.append(f"  {results[name].display_status()}")
     return "\n".join(lines)

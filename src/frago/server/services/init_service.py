@@ -15,7 +15,9 @@ from frago import __version__
 from frago.config.config_service import CONFIG_FILE as GUI_CONFIG_PATH
 from frago.init.checker import (
     DEFAULT_CLAUDE_CODE_MIN_VERSION,
+    DEFAULT_FRAGO_CORE_MIN_VERSION,
     DEFAULT_NODE_MIN_VERSION,
+    DEFAULT_TMUX_MIN_VERSION,
     parallel_dependency_check,
 )
 from frago.init.config_manager import CONFIG_PATH, load_config, update_config
@@ -51,8 +53,14 @@ def _dependency_to_dict(result: DependencyCheckResult) -> dict[str, Any]:
     # Get installation guide based on dependency type
     if result.name == "node":
         install_guide = get_platform_node_install_guide()
-    else:
+    elif result.name == "claude-code":
         install_guide = _get_claude_code_install_guide()
+    elif result.name == "frago-core":
+        install_guide = "Bundled with frago-cli. Reinstall with: uv tool install --python 3.13 --force frago-cli"
+    elif result.name == "tmux":
+        install_guide = "Optional: install tmux only if you plan to use external CLI kernels or virtual desktop stage."
+    else:
+        install_guide = ""
 
     return {
         "name": result.name,
@@ -67,6 +75,52 @@ def _dependency_to_dict(result: DependencyCheckResult) -> dict[str, Any]:
         # note rather than as a problem to fix.
         "optional": result.optional,
     }
+
+
+def _has_configured_profile() -> bool:
+    """Read-only check whether ~/.frago/profiles.json has at least one configured profile."""
+    if not PROFILES_PATH.exists():
+        return False
+    try:
+        import json
+
+        data = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
+        profiles = data.get("profiles") if isinstance(data, dict) else None
+        return isinstance(profiles, list) and len(profiles) > 0
+    except Exception:
+        return False
+
+
+def _has_valid_profile_for_autoheal() -> bool:
+    """Strict read-only check for init_completed auto-heal (G1).
+
+    Returns True only when profiles.json exists and contains at least one
+    usable connection (either a non-endpoint profile with a name, or an
+    endpoint profile with a non-empty name and api_key).
+    """
+    if not PROFILES_PATH.exists():
+        return False
+    try:
+        import json
+
+        data = json.loads(PROFILES_PATH.read_text(encoding="utf-8"))
+        profiles = data.get("profiles") if isinstance(data, dict) else None
+        if not isinstance(profiles, list) or len(profiles) == 0:
+            return False
+        for item in profiles:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            kind = str(item.get("kind") or "endpoint")
+            if kind != "endpoint":
+                return True
+            if str(item.get("api_key") or "").strip():
+                return True
+        return False
+    except Exception:
+        return False
 
 
 class InitService:
@@ -90,10 +144,11 @@ class InitService:
         # Load current config
         config = load_config()
 
-        # Auto-heal init_completed when config.json has never been written yet
-        # but user settings files (profiles.json or gui_config.json) already exist
-        # on disk (e.g., created by how-to-install-frago skill or manual profile setup).
-        if not CONFIG_PATH.exists() and (PROFILES_PATH.exists() or GUI_CONFIG_PATH.exists()):
+        # Auto-heal init_completed ONLY when config.json has never been written yet
+        # AND profiles.json already contains at least one valid configured connection.
+        # Never auto-heal solely because gui_config.json exists (switching language
+        # on the first-run wizard must never skip onboarding).
+        if not CONFIG_PATH.exists() and _has_valid_profile_for_autoheal():
             config = update_config({
                 "init_completed": True,
                 "auth_method": config.auth_method or "official",
@@ -109,6 +164,7 @@ class InitService:
         claude_code_status = _dependency_to_dict(dep_results.get("claude-code", DependencyCheckResult(
             name="claude-code",
             required_version=DEFAULT_CLAUDE_CODE_MIN_VERSION,
+            optional=True,
         )))
 
         # Get resource status
@@ -143,16 +199,19 @@ class InitService:
     def check_dependencies() -> dict[str, Any]:
         """Run fresh dependency check.
 
+        Bare-machine first-run truth source:
+        - Required runtime: built-in ``frago-core``.
+        - Optional external capabilities: ``node``, ``claude-code``, ``tmux``.
+
         Returns:
-            Dictionary containing:
-            - node: DependencyStatus dict
-            - claude_code: DependencyStatus dict
-            - all_satisfied: bool
+            Dictionary containing dependency statuses and ``all_satisfied``.
         """
         dep_results = parallel_dependency_check()
 
         node_result = dep_results.get("node")
         claude_code_result = dep_results.get("claude-code")
+        frago_core_result = dep_results.get("frago-core")
+        tmux_result = dep_results.get("tmux")
 
         node_status = _dependency_to_dict(node_result) if node_result else {
             "name": "node",
@@ -175,18 +234,46 @@ class InitService:
             "required_version": DEFAULT_CLAUDE_CODE_MIN_VERSION,
             "error": "Check failed",
             "install_guide": _get_claude_code_install_guide(),
+            "optional": True,
         }
 
-        # All satisfied if Claude Code is installed with sufficient version
-        # Node.js check has been removed - it's a transitive dependency
-        all_satisfied = (
-            claude_code_status.get("installed", False) and
-            claude_code_status.get("version_sufficient", False)
+        frago_core_status = _dependency_to_dict(frago_core_result) if frago_core_result else {
+            "name": "frago-core",
+            "installed": False,
+            "version": None,
+            "path": None,
+            "version_sufficient": False,
+            "required_version": DEFAULT_FRAGO_CORE_MIN_VERSION,
+            "error": "Check failed",
+            "install_guide": "Bundled with frago-cli.",
+            "optional": False,
+        }
+
+        tmux_status = _dependency_to_dict(tmux_result) if tmux_result else {
+            "name": "tmux",
+            "installed": False,
+            "version": None,
+            "path": None,
+            "version_sufficient": False,
+            "required_version": DEFAULT_TMUX_MIN_VERSION,
+            "error": "Check failed",
+            "install_guide": "Optional: install tmux only for external CLI kernels.",
+            "optional": True,
+        }
+
+        # Bare-machine first-run only requires built-in frago-core; Node.js,
+        # Claude Code, and tmux are optional external capabilities.
+        all_satisfied = bool(
+            frago_core_status.get("installed", False)
+            and frago_core_status.get("version_sufficient", False)
         )
 
         return {
             "node": node_status,
             "claude_code": claude_code_status,
+            "frago_core": frago_core_status,
+            "tmux": tmux_status,
+            "profiles_configured": _has_configured_profile(),
             "all_satisfied": all_satisfied,
         }
 

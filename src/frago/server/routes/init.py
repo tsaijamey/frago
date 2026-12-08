@@ -9,8 +9,9 @@ Provides endpoints for:
 - POST /api/init/reset - Reset init status for re-running wizard
 """
 
+import asyncio
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 
@@ -66,8 +67,9 @@ async def get_init_status():
 async def check_dependencies():
     """Trigger fresh dependency check.
 
-    Checks Node.js and Claude Code installation status.
-    Returns whether all dependencies are satisfied.
+    Checks required built-in frago-core plus optional external tools
+    (Node.js, Claude Code, tmux). Returns whether bare-machine first-run
+    requirements are satisfied.
     """
     try:
         result = InitService.check_dependencies()
@@ -76,9 +78,32 @@ async def check_dependencies():
             node=DependencyStatusResponse(**result["node"]),
             claude_code=DependencyStatusResponse(**result["claude_code"]),
             all_satisfied=result["all_satisfied"],
+            frago_core=(
+                DependencyStatusResponse(**result["frago_core"])
+                if result.get("frago_core")
+                else None
+            ),
+            tmux=(
+                DependencyStatusResponse(**result["tmux"])
+                if result.get("tmux")
+                else None
+            ),
+            profiles_configured=bool(result.get("profiles_configured", False)),
         )
     except Exception as e:
         logger.exception("Failed to check dependencies")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/diagnostics")
+async def get_init_diagnostics() -> dict[str, Any]:
+    """Unified read-only bare-machine diagnostics (same source of truth as ``frago doctor --json``)."""
+    from frago.init.doctor import run_diagnostics
+
+    try:
+        return await asyncio.to_thread(run_diagnostics)
+    except Exception as e:
+        logger.exception("Failed to run init diagnostics")
         raise HTTPException(status_code=500, detail=str(e))
 
 

@@ -8,6 +8,9 @@ import asyncio
 from fastapi import APIRouter, Query
 
 from frago.server.models import (
+    AutostartStatusResponse,
+    AutostartUpdateRequest,
+    AutostartUpdateResponse,
     ClaudeUsageResponse,
     CleanupThresholdRequest,
     CloseTmuxSessionsRequest,
@@ -262,3 +265,64 @@ async def get_environment_upgrade_status() -> EnvironmentUpgradeResponse:
 
     service = EnvironmentUpgradeService.get_instance()
     return EnvironmentUpgradeResponse(accepted=True, **service.status())
+
+
+@router.get("/system/autostart", response_model=AutostartStatusResponse)
+async def get_system_autostart() -> AutostartStatusResponse:
+    """Read current user-level autostart status (thin wrapper over ``frago.autostart``)."""
+    from frago.autostart import get_autostart_manager
+
+    def _query() -> AutostartStatusResponse:
+        try:
+            mgr = get_autostart_manager()
+            st = mgr.get_status()
+            return AutostartStatusResponse(
+                supported=True,
+                enabled=st.enabled,
+                platform=st.platform,
+                config_path=str(st.config_path) if st.config_path else None,
+                error=st.error,
+            )
+        except NotImplementedError as exc:
+            return AutostartStatusResponse(
+                supported=False,
+                enabled=False,
+                platform="",
+                config_path=None,
+                error=str(exc),
+            )
+
+    return await asyncio.to_thread(_query)
+
+
+@router.put("/system/autostart", response_model=AutostartUpdateResponse)
+async def set_system_autostart(
+    request: AutostartUpdateRequest,
+) -> AutostartUpdateResponse:
+    """Enable or disable user-level autostart (thin wrapper over ``frago.autostart``)."""
+    from frago.autostart import get_autostart_manager
+
+    def _apply() -> AutostartUpdateResponse:
+        try:
+            mgr = get_autostart_manager()
+            ok, message = mgr.enable() if request.enabled else mgr.disable()
+            st = mgr.get_status()
+            return AutostartUpdateResponse(
+                ok=ok,
+                supported=True,
+                enabled=st.enabled,
+                platform=st.platform,
+                config_path=str(st.config_path) if st.config_path else None,
+                message=message,
+            )
+        except NotImplementedError as exc:
+            return AutostartUpdateResponse(
+                ok=False,
+                supported=False,
+                enabled=False,
+                platform="",
+                config_path=None,
+                message=str(exc),
+            )
+
+    return await asyncio.to_thread(_apply)

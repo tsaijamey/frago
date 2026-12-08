@@ -23,8 +23,8 @@ PRESET_ENDPOINTS = {
     "deepseek": {
         "display_name": "DeepSeek (deepseek-chat)",
         "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
-        "ANTHROPIC_MODEL": "deepseek-reason",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-reason",
+        "ANTHROPIC_MODEL": "deepseek-chat",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-chat",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-chat",
         "API_TIMEOUT_MS": 600000,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1,
@@ -85,6 +85,25 @@ PRESET_ENDPOINTS = {
         "ANTHROPIC_MODEL": "ark-code-latest",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "ark-code-latest",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "ark-code-latest",
+        "API_TIMEOUT_MS": 600000,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1,
+    },
+    "zhipu": {
+        "display_name": "Zhipu BigModel (glm-4.5)",
+        "ANTHROPIC_BASE_URL": "https://open.bigmodel.cn/api/anthropic",
+        "ANTHROPIC_MODEL": "glm-4.5",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "glm-4.5",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "glm-4.5-air",
+        "API_TIMEOUT_MS": 600000,
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1,
+    },
+    "openrouter": {
+        "display_name": "OpenRouter (anthropic/claude-sonnet-4)",
+        "auth": "auth_token",
+        "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+        "ANTHROPIC_MODEL": "anthropic/claude-sonnet-4",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "anthropic/claude-sonnet-4",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "anthropic/claude-3.5-haiku",
         "API_TIMEOUT_MS": 600000,
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": 1,
     },
@@ -153,6 +172,8 @@ ENDPOINT_URL_PATTERNS = {
     "tencent_maas": "tokenhub.tencentmaas.com",
     "tencent_tokenplan": "api.lkeap.cloud.tencent.com",
     "volcengine_plan": "ark.cn-beijing.volces.com/api/plan",
+    "zhipu": "open.bigmodel.cn",
+    "openrouter": "openrouter.ai",
 }
 
 # ~/.claude.json minimal configuration (to skip official login flow)
