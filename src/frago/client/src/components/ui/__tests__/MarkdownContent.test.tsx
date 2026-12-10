@@ -7,7 +7,7 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
 import '@/i18n';
 import MarkdownContent, { FileLinkContext, parseFileUrl } from '../MarkdownContent';
@@ -348,6 +348,101 @@ describe('MarkdownContent — 标准 GFM 脚注句段引用溯源（[^N]）', ()
     const pill = heading?.querySelector('.cite-pill');
     expect(pill).not.toBeNull();
     expect(pill?.textContent).toBe('1');
+  });
+});
+
+describe('MarkdownContent — 统一安全 HTML、XSS 清洗、泛型保护、代码高亮与 basePath 解析', () => {
+  it('安全渲染内嵌排版 HTML（div align/details/summary/sup/img），同时彻底拦截 script 与 onerror', () => {
+    const md = [
+      '<div align="center"><h3>居中标题</h3></div>',
+      '',
+      '<details open><summary>点击展开</summary><p>详细说明<sup>1</sup></p></details>',
+      '',
+      '<script>window.__xss = 1;</script>',
+      '<img src="https://example.com/a.png" alt="ok" onerror="window.__xss = 2" />',
+      '<iframe src="javascript:alert(1)"></iframe>',
+    ].join('\n');
+
+    const { container } = render(<MarkdownContent content={md} />);
+    const divCenter = container.querySelector('div[align="center"]');
+    expect(divCenter).not.toBeNull();
+    expect(divCenter?.querySelector('h3')?.textContent).toBe('居中标题');
+    expect(container.querySelector('details summary')?.textContent).toBe('点击展开');
+    expect(container.querySelector('sup')?.textContent).toBe('1');
+
+    expect(container.querySelector('script')).toBeNull();
+    expect(container.querySelector('iframe')).toBeNull();
+    const img = container.querySelector('img[alt="ok"]');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('onerror')).toBeNull();
+    expect(container.textContent).not.toContain('window.__xss = 1');
+  });
+
+  it('未包裹反引号的泛型与占位符（<T>、List<String>、<主体>）不被 HTML 解析器吞掉', () => {
+    const md = '泛型 List<String> 与 <T> 以及目录 ~/.frago/data/<主体>/<YYYYMMDD>/ 以及行内 `<T>`。';
+    const { container } = render(<MarkdownContent content={md} />);
+    expect(container.textContent).toContain('List<String>');
+    expect(container.textContent).toContain('<T>');
+    expect(container.textContent).toContain('<主体>');
+    expect(container.querySelector('code.inline-code')?.textContent).toBe('<T>');
+  });
+
+  it('支持带尾空格的 mermaid 围栏与带语言标记代码块的异步 highlight.js 着色', async () => {
+    const md = [
+      '```mermaid   ',
+      'flowchart LR',
+      '  A --> B',
+      '```',
+      '',
+      '```python',
+      'def greet(name: str) -> str:',
+      '    return f"hi {name}"',
+      '```',
+    ].join('\n');
+
+    const { container } = render(<MarkdownContent content={md} />);
+    expect(screen.queryByTestId('mermaid-diagram')).not.toBeNull();
+    await waitFor(() => {
+      const highlighted = container.querySelector('pre.code-block code.hljs');
+      expect(highlighted).not.toBeNull();
+      expect(highlighted?.innerHTML).toContain('hljs-keyword');
+    });
+  });
+
+  it('传入 basePath 时自动解析相对路径图片与相对本地链接', () => {
+    const onFileLink = vi.fn();
+    const md = [
+      '![本地图](./images/sample.png)',
+      '',
+      '请看 [同级文档](./linked.md#L10-L20) 与 [子目录](./sub/)。',
+    ].join('\n');
+
+    render(
+      <MarkdownContent
+        content={md}
+        basePath="/Users/frago/demo/sample.md"
+        onFileLinkClick={onFileLink}
+      />
+    );
+
+    const img = screen.getByAltText('本地图');
+    expect(img.getAttribute('src')).toBe(
+      `/api/file?disposition=inline&path=${encodeURIComponent('/Users/frago/demo/images/sample.png')}`
+    );
+
+    const fileLink = screen.getByRole('link', { name: '同级文档' });
+    fireEvent.click(fileLink);
+    expect(onFileLink).toHaveBeenCalledWith({
+      path: '/Users/frago/demo/linked.md',
+      line: 'L10-L20',
+    });
+
+    const dirLink = screen.getByRole('link', { name: '子目录' });
+    expect(dirLink.getAttribute('data-file-dir')).toBe('true');
+    fireEvent.click(dirLink);
+    expect(onFileLink).toHaveBeenCalledWith({
+      path: '/Users/frago/demo/sub/',
+    });
   });
 });
 

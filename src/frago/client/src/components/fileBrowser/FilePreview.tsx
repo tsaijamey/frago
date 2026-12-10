@@ -2,18 +2,12 @@
  * FilePreview — 文件浏览器右半边那一栏：左边选中的那一份摆在这里。
  *
  * **按类分派，不按内容猜。** 图片、音视频、pdf 交给浏览器自己的标签去取（`<img>`、
- * `<video>`、`<iframe>`），它们比任何自绘的查看器都强，也不需要把字节搬进界面；
- * markdown、html 与其它文档交给服务端的 viewer 渲染，代码取回来在页面里染色。
- *
- * **markdown 为什么也交给服务端，而不是在页面里用那个现成的 markdown 组件摆。** 试过
- * 后者：文档里写的相对图片地址（`docs/images/logo.png` 这种）按界面的源去解，一律取不到，
- * 摆出来是一排破图；正文里内嵌的 HTML 也会被当成代码块原样显示。这两样在
- * `frago view` 那条路上都是对的（它把文件旁边的资源目录一起摆，按文件自己的基准解），
- * 所以这里不再自己摆一遍。
+ * `<video>`、`<iframe>`）；html 页面仍交给服务端 viewer 渲染；
+ * markdown 与会话内共享同一套前端公共渲染模块（`MarkdownDocumentView` → `MarkdownContent`），
+ * 原生解析相对路径图片、本地 `file://` 与相对链接、安全内嵌 HTML、GFM 扩展、代码高亮与 Mermaid，
+ * 与主界面明暗双主题实时同步，零临时磁盘拷贝；代码取回来在页面里染色。
  *
  * **取不到就照实说。** 过大、不是文本、服务端不给，各是各的话。NEVER 摆半份当整份。
- *
- * 染色那一段与浮窗共用（`useHighlightedHtml`），不在这一侧再写一遍。
  */
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
@@ -21,7 +15,10 @@ import { useTranslation } from 'react-i18next';
 import { FileQuestion, Loader2 } from 'lucide-react';
 import { absoluteUrl, prepareFileView, rawFileUrl } from '@/api';
 import { langOf } from '@/components/sessionWorkbench/filePaths';
-import { humanSize, useHighlightedHtml } from '@/components/sessionWorkbench/FileViewer';
+import { humanSize } from '@/components/sessionWorkbench/FileViewer';
+import { useHighlightedHtml } from '@/hooks/useHighlightedHtml';
+import MarkdownDocumentView from '@/components/ui/markdown/MarkdownDocumentView';
+import type { FileLinkTarget } from '@/components/ui/MarkdownContent';
 import { kindOf } from './fileKind';
 
 /** 当文本读回来的上限。过了这一档就不摆内容——读回来也没有人一行行看。 */
@@ -33,6 +30,8 @@ export interface FilePreviewProps {
   name: string;
   /** 清单里报的字节数；目录为 null。 */
   size: number | null;
+  /** 点击 Markdown 文档内 `file://` 或相对本地链接时的导航回调。 */
+  onNavigateFile?: (target: FileLinkTarget) => void;
 }
 
 /** 取一份文件的文本。返回 `null` 文本表示这一份不是文本。 */
@@ -83,7 +82,7 @@ function Notice({ icon, title, detail }: { icon: ReactNode; title: string; detai
   );
 }
 
-/** 交给服务端渲染的那几类（markdown、html）：先把这一份准备成 viewer 的一份，再嵌它那个页面。 */
+/** 交给服务端渲染的 HTML 文档：先把这一份准备成 viewer 的一份，再嵌它那个页面。 */
 function ViewerFrame({ path, name }: { path: string; name: string }) {
   const { t } = useTranslation();
   const [url, setUrl] = useState<string | null>(null);
@@ -114,6 +113,51 @@ function ViewerFrame({ path, name }: { path: string; name: string }) {
       </p>
     );
   return <iframe title={name} src={url} className="h-full w-full border-0 bg-bg-base" />;
+}
+
+/** Markdown 文档：与会话内复用同一套公共渲染底座，实时跟随主界面双主题。 */
+function MarkdownPreview({
+  path,
+  onNavigateFile,
+}: {
+  path: string;
+  onNavigateFile?: (target: FileLinkTarget) => void;
+}) {
+  const { t } = useTranslation();
+  const { text, loading, error } = useFileText(path, true);
+
+  if (error)
+    return (
+      <Notice
+        icon={<FileQuestion size={28} strokeWidth={1.4} />}
+        title={t('files.previewFailed')}
+        detail={error}
+      />
+    );
+  if (loading)
+    return (
+      <p className="flex h-full items-center justify-center gap-2 text-[12px] text-text-muted">
+        <Loader2 size={14} className="animate-spin" />
+        {t('files.loadingContent')}
+      </p>
+    );
+  if (text === null)
+    return (
+      <Notice
+        icon={<FileQuestion size={28} strokeWidth={1.4} />}
+        title={t('files.notText')}
+        detail={t('files.binaryHint')}
+      />
+    );
+
+  return (
+    <MarkdownDocumentView
+      testId="files-md-preview"
+      content={text}
+      filePath={path}
+      onFileLinkClick={onNavigateFile}
+    />
+  );
 }
 
 /** 代码与认不出来的那些：取回正文，在页面里摆，跟界面主题走。 */
@@ -155,7 +199,7 @@ function TextPreview({ path, name }: { path: string; name: string }) {
   );
 }
 
-export default function FilePreview({ path, name, size }: FilePreviewProps) {
+export default function FilePreview({ path, name, size, onNavigateFile }: FilePreviewProps) {
   const { t } = useTranslation();
   const kind = useMemo(() => kindOf(name), [name]);
 
@@ -188,8 +232,8 @@ export default function FilePreview({ path, name, size }: FilePreviewProps) {
     return <iframe title={name} src={rawFileUrl(path)} className="h-full w-full border-0 bg-bg-base" />;
   }
 
-  // markdown 与 html 都走服务端那条管线，理由写在文件头上。
-  if (kind === 'html' || kind === 'markdown') return <ViewerFrame path={path} name={name} />;
+  // html 仍走服务端 viewer 管线，保留完整独立页面体验。
+  if (kind === 'html') return <ViewerFrame path={path} name={name} />;
 
   if (kind === 'binary') {
     return (
@@ -208,6 +252,10 @@ export default function FilePreview({ path, name, size }: FilePreviewProps) {
         title={t('files.tooLarge', { size: humanSize(size) })}
       />
     );
+  }
+
+  if (kind === 'markdown') {
+    return <MarkdownPreview path={path} onNavigateFile={onNavigateFile} />;
   }
 
   return <TextPreview path={path} name={name} />;

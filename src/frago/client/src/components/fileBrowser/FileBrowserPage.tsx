@@ -33,6 +33,7 @@ import EmptyState from '@/components/ui/EmptyState';
 import type { FileEntry, FileListing, SystemDirectories } from '@/types/api';
 import { humanSize } from '@/components/sessionWorkbench/FileViewer';
 import { filePinLabel, normalizePinPath, parentDirOf, useFilePins } from '@/stores/filePins';
+import type { FileLinkTarget } from '@/components/ui/MarkdownContent';
 import FilePreview from './FilePreview';
 
 const ICON = { size: 14, strokeWidth: 1.5 } as const;
@@ -221,6 +222,30 @@ export default function FileBrowserPage() {
     setActiveDir(clean);
     setDir(clean);
   }, []);
+
+  const handleNavigateFile = useCallback(
+    (target: FileLinkTarget) => {
+      const raw = target.path.trim();
+      if (!raw) return;
+      if (raw === '/' || raw.endsWith('/') || raw.endsWith('\\')) {
+        go(raw);
+        return;
+      }
+      const clean = normalizePinPath(raw);
+      const parent = parentDirOf(clean);
+      const name = filePinLabel(clean);
+      setExpandedDirs(new Set());
+      setActiveDir(parent);
+      setDir((prev) => (prev === parent ? prev : parent));
+      setSelected({
+        path: clean,
+        name,
+        size: null,
+        modified: '',
+      });
+    },
+    [go]
+  );
 
   useEffect(() => {
     if (!pendingTarget) return;
@@ -731,6 +756,7 @@ export default function FileBrowserPage() {
                   path={selected.path}
                   name={selected.name}
                   size={selected.size}
+                  onNavigateFile={handleNavigateFile}
                 />
               </div>
             </>
