@@ -107,8 +107,8 @@ __all__ = [
 SessionOrigin = Literal["human", "worker", "schedule"]
 
 # 子会话是怎么从父会话里出来的。见模块开头「关系种类」。
-RelationKind = Literal["dispatch", "branch", "handoff"]
-RELATION_KINDS: tuple[str, ...] = ("dispatch", "branch", "handoff")
+RelationKind = Literal["dispatch", "branch", "handoff", "clone"]
+RELATION_KINDS: tuple[str, ...] = ("dispatch", "branch", "handoff", "clone")
 
 # 收口的两种来路：分支会话里「带回主线」，或主线那段原文上手动标记。
 CloseBy = Literal["bring-back", "manual"]
@@ -285,6 +285,9 @@ def record_relation(
     prompt_head: str = "",
     anchor: dict[str, Any] | None = None,
     note: str | None = None,
+    employee_id: str | None = None,
+    clone_depth: int | None = None,
+    label: str | None = None,
 ) -> bool:
     """往关系账里记一条，返回记上没有。
 
@@ -321,6 +324,15 @@ def record_relation(
     }
     if kind == "branch":
         entry.update({"anchor": anchor, "note": note or "", "closed_at": None, "closed_by": None})
+    elif kind == "clone":
+        entry["is_worker"] = False
+        entry["clone_depth"] = max(1, int(clone_depth or 1))
+        if employee_id and str(employee_id).strip():
+            entry["employee_id"] = str(employee_id).strip()
+        if label and str(label).strip():
+            entry["label"] = str(label).strip()
+    elif employee_id and str(employee_id).strip():
+        entry["employee_id"] = str(employee_id).strip()
     written = False
     try:
         with _locked_ledger():
@@ -652,7 +664,7 @@ def _ledger_pairs() -> tuple[
             relations.setdefault(bound_child, rel)
             if kind == "dispatch":
                 workers.add(bound_child)
-        if kind not in ("dispatch", "branch", "handoff"):
+        if kind not in ("dispatch", "branch", "handoff", "clone"):
             continue
         parent = entry["parent"]
         if parent and handle_bindings.get(parent) == child:
@@ -1033,7 +1045,7 @@ class OriginIndex:
         if session_id in self.schedules:
             return "schedule"
         relation = self.relations.get(session_id)
-        if relation is not None and relation.kind in ("branch", "handoff"):
+        if relation is not None and relation.kind in ("branch", "handoff", "clone"):
             return "human"
         if session_id in self.parents:
             return "worker"

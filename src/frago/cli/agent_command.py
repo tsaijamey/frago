@@ -1328,13 +1328,14 @@ def agent_run(
     # 执行职能技术性否决（PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1）：
     # 置于 --resume 解析之前，全量覆盖新开、--resume、--wait/--async、--prompt-file 与 CoreAgent/tmux 模式。
     from frago.employee.service import (
+        CloneRecursionForbiddenError,
         ExecutionRoleDispatchForbiddenError,
         check_execution_role_worker_dispatch_guard,
     )
 
     try:
         check_execution_role_worker_dispatch_guard(callback_session_id)
-    except ExecutionRoleDispatchForbiddenError as exc:
+    except (CloneRecursionForbiddenError, ExecutionRoleDispatchForbiddenError) as exc:
         if json_out:
             click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
         else:

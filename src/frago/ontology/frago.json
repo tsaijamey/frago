@@ -766,7 +766,9 @@
         "rigidity": "+R",
         "temporality": "interval",
         "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
-        "audit_fields": ["turn_seq", "abort_epoch", "queue_suspended", "block_reason"],
+        "allowed_relation_kinds": ["dispatch", "branch", "handoff", "clone"],
+        "max_clone_depth": 1,
+        "audit_fields": ["turn_seq", "abort_epoch", "queue_suspended", "block_reason", "clone_depth"],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
@@ -1671,7 +1673,7 @@
           "AgentSessionProcess is instantiated with the observed kernel, origin and initial lifecycle state, and becomes visible to the session store."
         ],
         "invariants": [
-          "An adopted AgentSessionProcess NEVER acquires a dispatch/branch/handoff relation from this action alone; only an explicitly observed relation may be recorded elsewhere."
+          "An adopted AgentSessionProcess NEVER acquires a dispatch/branch/handoff/clone relation from this action alone; only an explicitly observed relation may be recorded elsewhere."
         ],
         "side_effects": {
           "initiates": "AgentSessionProcess",

@@ -364,13 +364,14 @@ def _stop_kernel_worker(entry: DriveEntry) -> None:
 def drive_start(agent_type: str, name: str | None, use_profile: str | None) -> None:
     """Start a resident session and wait until the driver's ready_signal fires."""
     from frago.employee.service import (
+        CloneRecursionForbiddenError,
         ExecutionRoleDispatchForbiddenError,
         check_execution_role_worker_dispatch_guard,
     )
 
     try:
         check_execution_role_worker_dispatch_guard()
-    except ExecutionRoleDispatchForbiddenError as exc:
+    except (CloneRecursionForbiddenError, ExecutionRoleDispatchForbiddenError) as exc:
         click.echo(exc.message, err=True)
         sys.exit(3)
 
@@ -537,13 +538,14 @@ def drive_send(
         sys.exit(1)
 
     from frago.employee.service import (
+        CloneRecursionForbiddenError,
         ExecutionRoleDispatchForbiddenError,
         check_execution_role_worker_dispatch_guard,
     )
 
     try:
         check_execution_role_worker_dispatch_guard(callback_session_id)
-    except ExecutionRoleDispatchForbiddenError as exc:
+    except (CloneRecursionForbiddenError, ExecutionRoleDispatchForbiddenError) as exc:
         click.echo(exc.message, err=True)
         sys.exit(3)
 

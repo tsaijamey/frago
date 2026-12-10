@@ -619,6 +619,7 @@ def _run_agent_turn_for_employee(
     session_id: str | None = None,
     employee_id: str | None = None,
     model: str | None = None,
+    clone_depth: int = 0,
 ) -> tuple[str, str, str]:
     """驱动目标员工内核执行单轮同步问答，返回 `(real_session_id, turn_status, answer_text)`。"""
     import uuid
@@ -628,6 +629,7 @@ def _run_agent_turn_for_employee(
 
     effective_timeout = float(timeout_s) if timeout_s > 0 else None
     emp_id = (employee_id or os.environ.get("FRAGO_EMPLOYEE_ID") or "").strip()
+    is_clone = int(clone_depth or 0) >= 1
     emp_role_type = None
     if emp_id:
         from frago.employee.service import resolve_employee_role_type
@@ -638,11 +640,17 @@ def _run_agent_turn_for_employee(
         from frago.agent_driver import kernel_backend
 
         sid = session_id or kernel_backend.new_session_id()
-        env = {"FRAGO_AGENT_ROLE": "employee", "FRAGO_SESSION_ID": sid}
+        env = {
+            "FRAGO_AGENT_ROLE": "employee_clone" if is_clone else "employee",
+            "FRAGO_SESSION_ID": sid,
+        }
+        if is_clone:
+            env["FRAGO_CLONE_DEPTH"] = str(max(1, int(clone_depth)))
+            env["FRAGO_ASYNC_DISPATCH_CHILD"] = "1"
         if emp_id:
             env["FRAGO_EMPLOYEE_ID"] = emp_id
-            if emp_role_type:
-                env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
+            if emp_role_type or is_clone:
+                env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type or "execution"
         _inherit_unattended_env(env)
         _register_schedule_origin_if_needed(sid, agent_kernel)
         turn = kernel_backend.run_turn(
@@ -658,11 +666,14 @@ def _run_agent_turn_for_employee(
 
     sid = session_id or str(uuid.uuid4())
     native_flag = bool(session_id and agent_kernel == "claude")
-    env = {"FRAGO_AGENT_ROLE": "employee"}
+    env = {"FRAGO_AGENT_ROLE": "employee_clone" if is_clone else "employee"}
+    if is_clone:
+        env["FRAGO_CLONE_DEPTH"] = str(max(1, int(clone_depth)))
+        env["FRAGO_ASYNC_DISPATCH_CHILD"] = "1"
     if emp_id:
         env["FRAGO_EMPLOYEE_ID"] = emp_id
-        if emp_role_type:
-            env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
+        if emp_role_type or is_clone:
+            env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type or "execution"
     _inherit_unattended_env(env)
     pre_canonical_sid = resolve_canonical_session_id(
         agent_kernel, sid, native_session_id=native_flag
@@ -671,9 +682,13 @@ def _run_agent_turn_for_employee(
     # 时来不及落盘，导致后端只能凭 UUIDv5 形状判为无父 worker。
     _register_schedule_origin_if_needed(pre_canonical_sid, agent_kernel)
     persist_source = (
-        "schedule-employee"
-        if env.get("FRAGO_SESSION_ORIGIN", "").strip().lower() == "schedule"
-        else "employee-invoke"
+        "employee-clone"
+        if is_clone
+        else (
+            "schedule-employee"
+            if env.get("FRAGO_SESSION_ORIGIN", "").strip().lower() == "schedule"
+            else "employee-invoke"
+        )
     )
     effective_model = resolve_harness_effective_model(
         agent_kernel, role=MAIN_ROLE, explicit_model=model
@@ -1030,10 +1045,23 @@ def employee_invoke(
     as_json: bool,
 ) -> None:
     """Invoke a domain employee guarded by the `invoke_domain_employee` kinetic contract."""
+    from frago.employee.service import (
+        CloneRecursionForbiddenError,
+        check_clone_recursion_guard,
+    )
     from frago.session.async_dispatch import (
         resolve_caller_session_id,
         should_dispatch_employee_async,
     )
+
+    try:
+        check_clone_recursion_guard(callback_session_id, action="frago employee invoke")
+    except CloneRecursionForbiddenError as exc:
+        if as_json:
+            click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+        else:
+            click.echo(exc.message, err=True)
+        sys.exit(3)
 
     svc = EmployeeOntologyService()
     in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
@@ -1168,10 +1196,23 @@ def employee_ask(
     as_json: bool,
 ) -> None:
     """向同侪领域员工发起协查提问（在会话内默认非阻塞派发并自动回投结果至当前会话流，加 `--wait` 转为同步等待）。"""
+    from frago.employee.service import (
+        CloneRecursionForbiddenError,
+        check_clone_recursion_guard,
+    )
     from frago.session.async_dispatch import (
         resolve_caller_session_id,
         should_dispatch_employee_async,
     )
+
+    try:
+        check_clone_recursion_guard(callback_session_id, action="frago employee ask")
+    except CloneRecursionForbiddenError as exc:
+        if as_json:
+            click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+        else:
+            click.echo(exc.message, err=True)
+        sys.exit(3)
 
     svc = EmployeeOntologyService()
     caller_sid = resolve_caller_session_id(callback_session_id)
@@ -1233,6 +1274,393 @@ def employee_ask(
     click.echo(f"[{receipt['status']}] {member_post_id} (session={sid_display})")
     click.echo("-" * 72)
     click.echo(receipt.get("text") or receipt["answer_summary"])
+
+
+def _resolve_clone_cwd(record: Any, explicit_cwd: str | None) -> str:
+    """解析同岗分身工作目录：显式 `--cwd` > 当前父会话目录 > 岗位默认 `cwd` > `~/.frago`。"""
+    from pathlib import Path
+
+    raw_cwd = (explicit_cwd or "").strip()
+    if raw_cwd:
+        target = Path(raw_cwd).expanduser()
+        if not target.exists():
+            raise click.ClickException(f"指定的 --cwd 目录不存在：{target}")
+        return str(target.resolve())
+    try:
+        cur = os.getcwd()
+        if cur:
+            return cur
+    except OSError:
+        pass
+    rec_cwd = (getattr(record, "cwd", "") or "").strip()
+    if rec_cwd:
+        return str(Path(rec_cwd).expanduser())
+    fallback = Path.home() / ".frago"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return str(fallback)
+
+
+def _build_employee_clone_prompt(
+    record: Any,
+    task_text: str,
+    *,
+    parent_session_id: str | None,
+    label: str | None = None,
+) -> str:
+    """装配执行岗 1 层同岗分身的精简 `<frago-employee-clone>` 提示词（绝不触发主账本 auto_sync）。"""
+    svc = EmployeeOntologyService()
+    context_block = svc.build_clone_context_block(
+        record.member_post_id,
+        parent_session_id=parent_session_id or "",
+        label=label,
+        record=record,
+    )
+    label_header = f"（标签：{label.strip()}）" if label and label.strip() else ""
+    return (
+        f"{context_block}\n\n"
+        f"【同岗分身子任务卡{label_header}】\n"
+        f"{task_text.strip()}\n\n"
+        "请直接完成本张子任务卡并输出清晰、可核验的交付结论。"
+    )
+
+
+def _verify_clone_resume_target(
+    clone_session_id: str,
+    *,
+    expected_employee_id: str,
+    caller_session_id: str | None,
+) -> tuple[bool, str]:
+    """校验 `--resume` 目标确实是本岗（且属于本父会话）已派出的同岗分身。"""
+    from frago.session.session_origin import find_relation
+    from frago.session.store import get_default_session_store
+
+    clean_sid = clone_session_id.strip()
+    rec = get_default_session_store().get(clean_sid)
+    rel = find_relation(clean_sid)
+
+    is_clone = False
+    rec_emp: str | None = None
+    rec_parent: str | None = None
+    if rec is not None:
+        if rec.relation_kind == "clone" or int(getattr(rec, "clone_depth", 0) or 0) >= 1:
+            is_clone = True
+        rec_emp = rec.employee_id
+        rec_parent = rec.parent_session_id
+    if rel is not None:
+        if rel.get("kind") == "clone" or int(rel.get("clone_depth") or 0) >= 1:
+            is_clone = True
+        rec_emp = rec_emp or (str(rel.get("employee_id") or "").strip() or None)
+        rec_parent = rec_parent or (str(rel.get("parent") or "").strip() or None)
+
+    if not is_clone:
+        return (
+            False,
+            f"【已拒绝：目标会话 `{clean_sid}` 不是同岗分身】`frago employee clone --resume` 仅允许续跑已派出的同岗分身会话。",
+        )
+    if rec_emp and rec_emp != expected_employee_id:
+        return (
+            False,
+            f"【已拒绝：跨岗续跑拦截】目标分身 `{clean_sid}` 归属岗位 `{rec_emp}`，与当前岗位 `{expected_employee_id}` 不一致。",
+        )
+    if caller_session_id and rec_parent and rec_parent != caller_session_id:
+        return (
+            False,
+            f"【已拒绝：非本父会话分身】目标分身 `{clean_sid}` 归属父会话 `{rec_parent}`，仅允许原父会话对其续跑。",
+        )
+    return True, ""
+
+
+def _execute_employee_clone_sync_turn(
+    record: Any,
+    prompt: str,
+    *,
+    task_summary: str,
+    cwd: str,
+    parent_session_id: str | None,
+    resume_session_id: str | None = None,
+    label: str | None = None,
+    timeout_s: float = 0.0,
+) -> dict[str, Any]:
+    """同步执行 1 层同岗分身回合（`--wait`），落盘 clone 关系且绝不写入员工主账本。"""
+    import inspect
+
+    from frago.session.async_dispatch import _can_write_relation_ledger
+    from frago.session.session_origin import record_relation
+
+    turn_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "timeout_s": timeout_s,
+        "session_id": resume_session_id,
+    }
+    sig = inspect.signature(_run_agent_turn_for_employee)
+    if "employee_id" in sig.parameters:
+        turn_kwargs["employee_id"] = record.member_post_id
+    if "clone_depth" in sig.parameters:
+        turn_kwargs["clone_depth"] = 1
+
+    real_sid, turn_status, answer_text = _run_agent_turn_for_employee(
+        record.agent_kernel,
+        prompt,
+        **turn_kwargs,
+    )
+    if real_sid and _can_write_relation_ledger():
+        with contextlib.suppress(Exception):
+            record_relation(
+                kind="clone",
+                child_session_id=real_sid,
+                parent_session_id=parent_session_id,
+                agent_type=record.agent_kernel,
+                cwd=cwd,
+                prompt_head=(label or task_summary)[:120],
+                employee_id=record.member_post_id,
+                clone_depth=1,
+                label=label,
+            )
+
+    norm_status = str(turn_status or "error").strip().lower()
+    clean_ans = str(answer_text or "").strip()
+    mapped_status = "ok" if norm_status == "ok" else ("needs_input" if norm_status == "needs_input" else "error")
+    err = None if mapped_status == "ok" else (
+        None if mapped_status == "needs_input" else (clean_ans or f"Clone turn ended with status '{norm_status}'")
+    )
+    return {
+        "status": mapped_status,
+        "mode": "employee_clone_resume" if resume_session_id else "employee_clone",
+        "employee_id": record.member_post_id,
+        "clone_session_id": real_sid,
+        "session_id": real_sid,
+        "parent_session_id": parent_session_id,
+        "depth": 1,
+        "label": label,
+        "cwd": cwd,
+        "agent": record.agent_kernel,
+        "turn_status": norm_status,
+        "text": answer_text,
+        "error": err,
+    }
+
+
+@employee_group.command(name="clone", cls=AgentFriendlyCommand)
+@click.argument("prompt", required=False, default=None)
+@click.option(
+    "--prompt-file",
+    "prompt_file",
+    type=click.Path(exists=True, dir_okay=False, readable=True),
+    default=None,
+    help="Read sub-task brief from file (recommended for multi-line task briefs)",
+)
+@click.option(
+    "--label",
+    "label",
+    default=None,
+    help="Short label for this clone (e.g. 'APEXP-5143', displayed in workbench session tree)",
+)
+@click.option(
+    "--cwd",
+    "explicit_cwd",
+    default=None,
+    help="Working directory / isolated git worktree for this clone (defaults to caller cwd)",
+)
+@click.option(
+    "--resume",
+    "resume_session_id",
+    default=None,
+    help="Resume an existing depth=1 clone session previously dispatched by this parent session",
+)
+@click.option(
+    "--wait",
+    "wait_for_answer",
+    is_flag=True,
+    help="Synchronously wait for the clone to finish and output its result",
+)
+@click.option(
+    "--async",
+    "force_async",
+    is_flag=True,
+    help="Force non-blocking async dispatch with automatic callback into caller session",
+)
+@click.option(
+    "--callback-session",
+    "callback_session_id",
+    default=None,
+    help="Explicit caller session ID to receive the async completion callback",
+)
+@click.option(
+    "--timeout",
+    "timeout_s",
+    type=float,
+    default=0.0,
+    help="Timeout in seconds (0 = no wall-clock limit)",
+)
+@click.option(
+    "--agent-type",
+    "agent_type",
+    default=None,
+    help="Override AgentKernel for this clone only (never modifies the post config)",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON")
+def employee_clone(
+    prompt: str | None,
+    prompt_file: str | None,
+    label: str | None,
+    explicit_cwd: str | None,
+    resume_session_id: str | None,
+    wait_for_answer: bool,
+    force_async: bool,
+    callback_session_id: str | None,
+    timeout_s: float,
+    agent_type: str | None,
+    as_json: bool,
+) -> None:
+    """执行职能岗位启动 1 层同岗并发分身（自动继承本岗语境与红线，depth=1 封顶禁递归）。"""
+    import uuid
+    from pathlib import Path
+
+    from frago.agent_driver.driver import listed_session_id, runs_on_kernel
+    from frago.employee.service import (
+        CloneCallerNotExecutionError,
+        CloneRecursionForbiddenError,
+        ManagementRoleCloneForbiddenError,
+        check_employee_clone_dispatch_guard,
+    )
+    from frago.init.profile_manager import MAIN_ROLE, resolve_harness_effective_model
+    from frago.session.async_dispatch import (
+        dispatch_employee_clone_async,
+        format_dispatched_receipt,
+        resolve_caller_session_id,
+    )
+
+    if prompt_file and prompt:
+        click.echo("Error: 不能同时传入位置参数 prompt 与 --prompt-file。", err=True)
+        sys.exit(1)
+    if prompt_file:
+        task_text = Path(prompt_file).read_text(encoding="utf-8").strip()
+    elif prompt:
+        task_text = prompt.strip()
+    else:
+        click.echo("Error: 请提供任务内容（位置参数或 --prompt-file）。", err=True)
+        sys.exit(1)
+    if not task_text:
+        click.echo("Error: 任务内容不能为空。", err=True)
+        sys.exit(1)
+
+    # 三道防套娃硬闸（硬闸 1：depth=1 禁递归；硬闸 2：管理岗禁起分身；非执行岗禁起分身）——全部退出码 3
+    try:
+        record = check_employee_clone_dispatch_guard(callback_session_id)
+    except (
+        CloneRecursionForbiddenError,
+        ManagementRoleCloneForbiddenError,
+        CloneCallerNotExecutionError,
+    ) as exc:
+        if as_json:
+            click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+        else:
+            click.echo(exc.message, err=True)
+        sys.exit(3)
+
+    caller_sid = resolve_caller_session_id(callback_session_id)
+    resolved_record = _employee_record_with_resolved_kernel(record, agent_type)
+    clone_cwd = _resolve_clone_cwd(resolved_record, explicit_cwd)
+    clean_resume = (resume_session_id or "").strip() or None
+
+    if clean_resume:
+        ok_resume, reason = _verify_clone_resume_target(
+            clean_resume,
+            expected_employee_id=resolved_record.member_post_id,
+            caller_session_id=caller_sid,
+        )
+        if not ok_resume:
+            if as_json:
+                click.echo(
+                    json.dumps(
+                        {
+                            "status": "error",
+                            "error_code": "CLONE_RESUME_FORBIDDEN",
+                            "message": reason,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                click.echo(reason, err=True)
+            sys.exit(3)
+        full_prompt = task_text
+    else:
+        full_prompt = _build_employee_clone_prompt(
+            resolved_record,
+            task_text,
+            parent_session_id=caller_sid,
+            label=label,
+        )
+
+    use_async = (not wait_for_answer) and (force_async or bool(caller_sid))
+    if use_async:
+        if not caller_sid:
+            click.echo(
+                "Error: 异步派发同岗分身需要可识别的父会话 ID（请传入 --callback-session 或使用 --wait）。",
+                err=True,
+            )
+            sys.exit(1)
+        if clean_resume:
+            target_sid = clean_resume
+        elif runs_on_kernel(resolved_record.agent_kernel):
+            from frago.agent_driver import kernel_backend
+
+            target_sid = kernel_backend.new_session_id()
+        else:
+            raw_sid = str(uuid.uuid4())
+            target_sid = (
+                listed_session_id(resolved_record.agent_kernel, raw_sid, native_session_id=False)
+                or raw_sid
+            )
+        resolved_model = resolve_harness_effective_model(
+            resolved_record.agent_kernel,
+            role=MAIN_ROLE,
+        )
+        mode = "clone_resume" if clean_resume else "clone"
+        job = dispatch_employee_clone_async(
+            mode=mode,
+            caller_session_id=caller_sid,
+            caller_cwd=os.getcwd(),
+            employee_id=resolved_record.member_post_id,
+            target_session_id=target_sid,
+            agent=resolved_record.agent_kernel,
+            cwd=clone_cwd,
+            prompt=full_prompt,
+            task_summary=label or task_text[:200],
+            label=label,
+            resume=clean_resume,
+            model=resolved_model,
+            timeout=int(timeout_s) if timeout_s > 0 else None,
+        )
+        output_fmt = "json" if as_json else "text"
+        click.echo(format_dispatched_receipt(job, output_format=output_fmt))
+        return
+
+    receipt = _execute_employee_clone_sync_turn(
+        resolved_record,
+        full_prompt,
+        task_summary=label or task_text[:200],
+        cwd=clone_cwd,
+        parent_session_id=caller_sid,
+        resume_session_id=clean_resume,
+        label=label,
+        timeout_s=timeout_s,
+    )
+    if receipt.get("error"):
+        if as_json:
+            click.echo(json.dumps(receipt, ensure_ascii=False, indent=2))
+            sys.exit(1)
+        raise click.ClickException(str(receipt["error"]))
+    if as_json:
+        click.echo(json.dumps(receipt, ensure_ascii=False, indent=2))
+        return
+    click.echo(
+        f"[{receipt['status']}] {resolved_record.member_post_id} clone "
+        f"(session={receipt['clone_session_id']}, depth=1)"
+    )
+    click.echo("-" * 72)
+    click.echo(receipt.get("text") or "")
 
 
 @employee_group.command(name="govern", cls=AgentFriendlyCommand)

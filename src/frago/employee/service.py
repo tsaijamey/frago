@@ -879,8 +879,14 @@ class EmployeeOntologyService:
                 "  调度与回投要点：派发通用 Worker 前先对照下方「本岗在管 Worker 会话池」水位（`< 500k` 充裕可 `--resume` 续接，`>= 500k` 严禁硬塞须新开）；`frago employee invoke/ask` 与 `frago agent` 默认秒级返回 `[dispatched]` 并在完成后通过 `<frago-async-callback>` 回投当前会话流，收到回传后在当前你自己的会话里向人类交付完整结果与建议（需人类拍板时调 `frago app ask`，定时/子任务禁发卡）。"
             )
         elif record.role_type == ROLE_TYPE_EXECUTION:
-            # 执行职能首屏做减法：完整摘除旧管理铁律与 Worker 调度段，且不堆砌软提示词禁令（由 CLI 技术性否决兜底）。
-            pass
+            lines.append("【职能定位：执行职能 · 同岗分身并发指引】")
+            lines.append(
+                "你是专业执行岗位，单路任务直接在当前会话亲自完成。"
+                "当需要并行处理本岗位多张独立子任务卡时，使用 `frago employee clone --label \"<短标签>\" [--cwd <独立目录>] --prompt-file <子任务书.md>`"
+                " 启动 1 层同岗分身并发执行（返工续跑用 `frago employee clone --resume <clone_session_id> --prompt-file <说明.md>`；"
+                "同岗分身自动继承本岗知识域、配方、数据槽位与专业红线，但被系统锁死在 depth=1 禁止再派发）。"
+                "向人类汇报并发子任务进展时，统一称呼为「同岗分身」（如：已启动 3 个同岗分身并行处理……），禁止混称为「branch 会话」或「Worker」。"
+            )
         else:
             lines.append("【职能定位：待确认（尚未配置 role_type）】")
             lines.append(
@@ -1117,6 +1123,110 @@ class EmployeeOntologyService:
         )
 
         lines.append("</frago-employee>")
+        return "\n".join(lines)
+
+    def build_clone_context_block(
+        self,
+        member_post_id: str,
+        *,
+        parent_session_id: str,
+        label: str | None = None,
+        record: EmployeePostRecord | None = None,
+    ) -> str:
+        """Render the streamlined `<frago-employee-clone>` context block for a depth=1 same-post clone.
+
+        该继承的完整继承（岗位职责、工作范畴、专项硬规则、知识域、配方、数据槽位清单），
+        该做减法的果断裁剪（不注入管理职能条款、不注入同侪移交协议、不注入 Worker 池与全量历史脉络），
+        且**严禁触发** `auto_sync=True` 扫盘写主账本。
+        """
+        post_id = validate_post_id(member_post_id)
+        if record is None:
+            record = get_post(post_id, base_dir=self._base_dir)
+        if record is None:
+            raise KeyError(f"Employee post '{post_id}' does not exist.")
+
+        clean_parent = str(parent_session_id or "").strip()
+        clean_label = str(label or "").strip()
+        label_attr = f' label="{clean_label}"' if clean_label else ""
+        lines: list[str] = [
+            f'<frago-employee-clone id="{record.member_post_id}" '
+            f'parent_session="{clean_parent}" depth="1" role_type="execution"{label_attr}>'
+        ]
+        lines.append("【同岗分身身份与执行纪律（depth=1 封顶）】")
+        lines.append(
+            f"你是 `{record.member_post_id}`（{record.title}）的 1 层同岗分身（父会话：`{clean_parent or 'unknown'}`），"
+            "完整继承本岗专业职责、红线、知识域、配方与数据槽位："
+        )
+        lines.append(
+            "  1. **专注完成本张子任务卡并清晰回传**：直接在本会话完成指派任务，产出清晰、可核验的结论与落盘文件路径，完成后由系统自动回传父会话统筹收口。"
+        )
+        lines.append(
+            "  2. **depth=1 硬封顶 · 严禁再派发**：严禁再调用 `frago employee clone`、`frago agent`、`frago agent send` 或 `frago employee invoke/ask`；若遇跨岗诉求，请明确写入回传报告，由父会话统筹移交。"
+        )
+        lines.append(
+            "  3. **后台静默执行**：严禁擅自弹窗或向人类发起交互式决策卡，遇阻塞直接把阻塞点与建议方案写回交付报告。"
+        )
+        if record.description:
+            lines.append(f"职责：{record.description}")
+        if record.work_scope:
+            lines.append(f"工作范畴与方法论：{record.work_scope}")
+        lines.append(
+            "职责围栏：严守本岗位专业边界与所有既有红线，不越界改动无关模块、存量配置或外部发布链路。"
+        )
+
+        if record.data_slots:
+            lines.append("")
+            lines.append("【本岗数据槽位清单】")
+            for slot in record.data_slots:
+                lines.append(f"  - {slot}")
+            lines.append(
+                "  新产出按 ~/.frago/data/<主体>/<YYYYMMDD>-<语义-slug>/ 归档到上述槽位内。"
+            )
+
+        is_recipe_author_post = (
+            record.member_post_id == "recipe-builder"
+            or "frago-recipe-ops" in record.knowledge_domains
+        )
+        is_frago_dev_post = (
+            record.member_post_id == "frago-developer"
+            or "frago-dev" in record.knowledge_domains
+        )
+        if (
+            record.knowledge_domains
+            or record.recipes
+            or record.skills
+            or is_recipe_author_post
+            or is_frago_dev_post
+        ):
+            lines.append("")
+            lines.append("【管辖的知识域与配方工具链】")
+            if record.knowledge_domains:
+                lines.append(
+                    f"知识域：{', '.join(record.knowledge_domains)}"
+                    "（需取证核验时直接执行 `frago <domain> find` 查询）"
+                )
+            if record.recipes:
+                lines.append(
+                    f"配方：{', '.join(record.recipes)}"
+                    "（需调用时直接执行 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'`，切勿用 `-p`）"
+                )
+            if record.skills:
+                lines.append(f"默认技能：{', '.join(record.skills)}")
+            if is_recipe_author_post:
+                lines.append(
+                    "配方构建权威章节与边界铁律：编写配方规格与实现前，MUST 先阅读 "
+                    "`frago book recipe-spec-writing`、`frago book recipe-creation`、"
+                    "`frago book interactive-recipe`、`frago book must-recipe-data`；"
+                    "严禁在本机配方开发阶段执行 `frago recipe expose`。"
+                )
+            if is_frago_dev_post:
+                lines.append(
+                    "【frago 本机服务重启与代码生效铁律】改完 `frago` 源码后要在本机 `8093` 端口生效，"
+                    "唯一标准动作是在 `/Users/frago/Repos/frago` 仓库目录执行 `uv run frago server restart`"
+                    "（若改了前端 `src/frago/client` 则先 `npm run build`），严禁手写或推荐 `uv tool install`。"
+                )
+
+        lines.append("</frago-employee-clone>")
         return "\n".join(lines)
 
     def invoke(
@@ -1795,20 +1905,50 @@ def ensure_builtin_desktop_operator_employee(
 
 
 EXECUTION_ROLE_DISPATCH_FORBIDDEN_CODE: str = "EXECUTION_ROLE_DISPATCH_FORBIDDEN"
+CLONE_RECURSION_FORBIDDEN_CODE: str = "CLONE_RECURSION_FORBIDDEN"
+MANAGEMENT_ROLE_CLONE_FORBIDDEN_CODE: str = "MANAGEMENT_ROLE_CLONE_FORBIDDEN"
+CLONE_CALLER_NOT_EXECUTION_CODE: str = "CLONE_CALLER_NOT_EXECUTION"
 
 
 def format_execution_role_dispatch_forbidden_message(member_post_id: str) -> str:
-    """放行单 PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1 锁定的执行职能否决标准报错文案。"""
+    """硬闸 3：执行职能岗位禁止派发裸 Worker，引导并发任务改用 `frago employee clone`。"""
     return (
         f"【已拒绝：当前岗位为「执行职能」，禁止派发 Worker】"
         f"当前岗位（{member_post_id}）的职能类型为「执行职能」，不允许调用 `frago agent` 启动后台 Worker 子会话。"
-        f"请直接在当前会话中亲自完成本岗位的查询、分析、修改与验证任务。"
-        f"如遇到超出本岗位专业边界的问题，仍可正常使用 `frago employee ask` 或 `frago employee invoke` 向对口同侪发起协查或移交。"
+        f"单路任务请直接在当前会话亲自完成；并发处理本岗独立子任务请改用 `frago employee clone` 启动 1 层同岗分身；"
+        f"跨岗专业协查或移交请使用 `frago employee ask` 或 `frago employee invoke`。"
+    )
+
+
+def format_clone_recursion_forbidden_message(
+    employee_id: str | None = None,
+    *,
+    clone_depth: int = 1,
+    action: str = "dispatch",
+) -> str:
+    """硬闸 1：depth=1 同岗分身禁止一切再派发（禁递归起分身、禁派裸 Worker、禁跨岗异步移交）。"""
+    post_hint = f"（所属岗位：{employee_id}）" if employee_id else ""
+    return (
+        f"【已拒绝：1 层同岗分身禁止再派发（depth={max(1, int(clone_depth))} 封顶）】"
+        f"你当前是 1 层同岗分身{post_hint}，本次动作（{action}）已被系统硬闸拦截。"
+        f"同岗分身只负责专注完成本张任务卡并回传结果，严禁再起分身（`frago employee clone`）、"
+        f"严禁派发裸 Worker（`frago agent`）、严禁发起跨岗异步移交（`frago employee invoke/ask`）。"
+        f"若遇跨岗诉求或需进一步拆分，请直接写入回传报告，由父会话统筹调度。"
+    )
+
+
+def format_management_role_clone_forbidden_message(member_post_id: str) -> str:
+    """硬闸 2：管理职能岗位禁止启动同岗分身（防止管理套娃）。"""
+    return (
+        f"【已拒绝：当前岗位为「管理职能」，禁止启动同岗分身】"
+        f"管理职能岗位（{member_post_id}）禁止调用 `frago employee clone` 启动同岗分身（防止管理套娃）。"
+        f"专业事务请使用 `frago employee invoke` 或 `frago employee ask` 移交对口同侪；"
+        f"确认花名册中无对口岗位的通用杂活请使用 `frago agent`。"
     )
 
 
 class ExecutionRoleDispatchForbiddenError(PermissionError):
-    """执行职能岗位尝试派发后台 Worker 时抛出的技术性否决异常。"""
+    """执行职能岗位尝试派发后台 Worker 时抛出的技术性否决异常（硬闸 3）。"""
 
     def __init__(self, employee_id: str, *, title: str = "") -> None:
         self.employee_id = employee_id
@@ -1823,6 +1963,79 @@ class ExecutionRoleDispatchForbiddenError(PermissionError):
             "status": "error",
             "error_code": self.error_code,
             "employee_id": self.employee_id,
+            "role_type": self.role_type,
+            "message": self.message,
+        }
+
+
+class CloneRecursionForbiddenError(PermissionError):
+    """1 层同岗分身尝试再次派发子会话时抛出的技术性否决异常（硬闸 1）。"""
+
+    def __init__(
+        self,
+        employee_id: str | None = None,
+        *,
+        clone_depth: int = 1,
+        action: str = "dispatch",
+    ) -> None:
+        self.employee_id = employee_id or ""
+        self.clone_depth = max(1, int(clone_depth or 1))
+        self.action = action
+        self.error_code = CLONE_RECURSION_FORBIDDEN_CODE
+        self.message = format_clone_recursion_forbidden_message(
+            employee_id,
+            clone_depth=self.clone_depth,
+            action=action,
+        )
+        super().__init__(self.message)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "employee_id": self.employee_id or None,
+            "clone_depth": self.clone_depth,
+            "action": self.action,
+            "message": self.message,
+        }
+
+
+class ManagementRoleCloneForbiddenError(PermissionError):
+    """管理职能岗位尝试启动同岗分身时抛出的技术性否决异常（硬闸 2）。"""
+
+    def __init__(self, employee_id: str, *, title: str = "") -> None:
+        self.employee_id = employee_id
+        self.title = title or employee_id
+        self.role_type = ROLE_TYPE_MANAGEMENT
+        self.error_code = MANAGEMENT_ROLE_CLONE_FORBIDDEN_CODE
+        self.message = format_management_role_clone_forbidden_message(employee_id)
+        super().__init__(self.message)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "employee_id": self.employee_id,
+            "role_type": self.role_type,
+            "message": self.message,
+        }
+
+
+class CloneCallerNotExecutionError(PermissionError):
+    """非执行职能员工会话尝试启动同岗分身时抛出的技术性否决异常。"""
+
+    def __init__(self, message: str, *, employee_id: str | None = None, role_type: str | None = None) -> None:
+        self.employee_id = employee_id or ""
+        self.role_type = role_type
+        self.error_code = CLONE_CALLER_NOT_EXECUTION_CODE
+        self.message = message
+        super().__init__(self.message)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "employee_id": self.employee_id or None,
             "role_type": self.role_type,
             "message": self.message,
         }
@@ -1911,16 +2124,135 @@ def resolve_caller_employee_id_for_guard(
     return emp_id if is_emp and emp_id else None
 
 
+def resolve_caller_clone_depth(
+    callback_session_id: str | None = None,
+) -> int:
+    """双轨解析当前调用方所处的同岗分身深度（>= 1 即表明当前会话本身已是分身）。
+
+    路径 1：环境变量 `FRAGO_CLONE_DEPTH` 或 `FRAGO_AGENT_ROLE == "employee_clone"`；
+    路径 2：本体存储 `SessionOntologyStore` 与关系账 `session_origin.find_relation` 反查。
+    """
+    raw_depth = os.environ.get("FRAGO_CLONE_DEPTH", "").strip()
+    if raw_depth:
+        with contextlib.suppress(ValueError):
+            parsed = int(raw_depth)
+            if parsed >= 1:
+                return parsed
+    if os.environ.get("FRAGO_AGENT_ROLE", "").strip().lower() == "employee_clone":
+        return 1
+
+    from frago.session.async_dispatch import resolve_caller_session_id
+
+    caller_sid = resolve_caller_session_id(callback_session_id)
+    if not caller_sid:
+        from frago.session.self_id import ENV_KEYS
+
+        for env_key in ENV_KEYS:
+            candidate = os.environ.get(env_key, "").strip()
+            if candidate:
+                caller_sid = candidate
+                break
+    if not caller_sid:
+        return 0
+
+    with contextlib.suppress(Exception):
+        from frago.session.store import get_default_session_store
+
+        rec = get_default_session_store().get(caller_sid)
+        if rec is not None and (
+            rec.relation_kind == "clone" or int(getattr(rec, "clone_depth", 0) or 0) >= 1
+        ):
+            return max(1, int(getattr(rec, "clone_depth", 0) or 1))
+
+    with contextlib.suppress(Exception):
+        from frago.session.session_origin import find_relation
+
+        rel = find_relation(caller_sid)
+        if rel is not None and (
+            rel.get("kind") == "clone" or int(rel.get("clone_depth") or 0) >= 1
+        ):
+            return max(1, int(rel.get("clone_depth") or 1))
+
+    return 0
+
+
+def check_clone_recursion_guard(
+    callback_session_id: str | None = None,
+    *,
+    action: str = "dispatch",
+    base_dir: Path | None = None,
+) -> None:
+    """硬闸 1：若当前会话本身已是同岗分身（depth >= 1），拒绝一切再派发。"""
+    depth = resolve_caller_clone_depth(callback_session_id)
+    if depth >= 1:
+        emp_id = resolve_caller_employee_id_for_guard(
+            callback_session_id,
+            base_dir=base_dir,
+        )
+        raise CloneRecursionForbiddenError(
+            emp_id,
+            clone_depth=depth,
+            action=action,
+        )
+
+
+def check_employee_clone_dispatch_guard(
+    callback_session_id: str | None = None,
+    *,
+    base_dir: Path | None = None,
+) -> EmployeePostRecord:
+    """同岗分身启动守卫（硬闸 1 + 硬闸 2 + 仅限执行职能员工）：通过后返回调用方岗位记录。"""
+    check_clone_recursion_guard(
+        callback_session_id,
+        action="frago employee clone",
+        base_dir=base_dir,
+    )
+    emp_id = resolve_caller_employee_id_for_guard(
+        callback_session_id,
+        base_dir=base_dir,
+    )
+    if not emp_id:
+        raise CloneCallerNotExecutionError(
+            "【已拒绝：未识别到当前员工岗位】`frago employee clone` 仅限在「执行职能」员工会话内调用，"
+            "系统将自动识别当前岗位并派生同岗分身。若需在通用终端运行后台任务，请使用 `frago agent`。"
+        )
+    record = get_post(emp_id, base_dir=base_dir)
+    if record is None:
+        raise CloneCallerNotExecutionError(
+            f"【已拒绝：岗位 `{emp_id}` 不存在】无法为其派生同岗分身。",
+            employee_id=emp_id,
+        )
+    if record.role_type == ROLE_TYPE_MANAGEMENT:
+        raise ManagementRoleCloneForbiddenError(
+            record.member_post_id,
+            title=record.title,
+        )
+    if record.role_type != ROLE_TYPE_EXECUTION:
+        raise CloneCallerNotExecutionError(
+            f"【已拒绝：岗位 `{record.member_post_id}` 尚未配置为「执行职能」】"
+            f"当前岗位职能类型为 `{record.role_type or 'unset'}`，仅 `role_type=execution` 岗位允许启动同岗分身。",
+            employee_id=record.member_post_id,
+            role_type=record.role_type,
+        )
+    return record
+
+
 def check_execution_role_worker_dispatch_guard(
     callback_session_id: str | None = None,
     *,
     base_dir: Path | None = None,
 ) -> None:
-    """技术性否决守卫：若当前调用方为「执行职能（execution）」员工，禁止派发后台 Worker。
+    """技术性否决守卫：优先执行硬闸 1（分身禁递归），再执行硬闸 3（执行职能禁止派发裸 Worker）。
 
+    - 当前会话为同岗分身（depth >= 1）-> 立即抛出 `CloneRecursionForbiddenError`；
     - `role_type == "execution"` -> 立即抛出 `ExecutionRoleDispatchForbiddenError`；
     - `role_type == "management"`、`role_type is None`（缺字段过渡态）、非员工会话 -> 放行。
     """
+    check_clone_recursion_guard(
+        callback_session_id,
+        action="frago agent",
+        base_dir=base_dir,
+    )
     emp_id = resolve_caller_employee_id_for_guard(
         callback_session_id,
         base_dir=base_dir,

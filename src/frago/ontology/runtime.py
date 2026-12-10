@@ -199,6 +199,8 @@ SESSION_ORIGIN_ALIASES: Mapping[str, str] = {
     "subtask": "worker",
     "employee-invoke": "worker",
     "employee_invoke": "worker",
+    "employee-clone": "terminal",
+    "employee_clone": "terminal",
     "cron": "schedule",
     "timer": "schedule",
     "schedule-employee": "schedule",

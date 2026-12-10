@@ -47,7 +47,7 @@ LEDGER_LIMIT = 4000
 
 # 老账本只记「关系」。没有关系的普通会话（人自己开的那一场）不该出现在里面——
 # 一旦出现，出身判定就会把它当成派出去的活。
-LEGACY_RELATION_KINDS: frozenset[str] = frozenset({"dispatch", "branch", "handoff"})
+LEGACY_RELATION_KINDS: frozenset[str] = frozenset({"dispatch", "branch", "handoff", "clone"})
 
 
 class StaleTurnSeqError(ValueError):
@@ -68,7 +68,8 @@ class SessionOntologyRecord:
     lifecycle_state: str = "running"
     is_worker: bool = False
     parent_session_id: str | None = None
-    relation_kind: str | None = None  # dispatch | branch | handoff；普通会话为 None
+    relation_kind: str | None = None  # dispatch | branch | handoff | clone；普通会话为 None
+    clone_depth: int = 0
     created_at: int = field(default_factory=lambda: int(time.time()))
     updated_at: int = field(default_factory=lambda: int(time.time()))
     cwd: str = ""
@@ -91,11 +92,19 @@ class SessionOntologyRecord:
         self.lifecycle_state = normalize_session_lifecycle_state(self.lifecycle_state)
         self.turn_seq = max(0, int(self.turn_seq or 0))
         self.abort_epoch = max(0, int(self.abort_epoch or 0))
+        self.clone_depth = max(0, int(self.clone_depth or 0))
         self.queue_suspended = bool(self.queue_suspended)
         self.block_reason = str(self.block_reason).strip() or None if self.block_reason else None
         self.employee_id = str(self.employee_id).strip() or None if self.employee_id else None
-        # 先认 worker 身份：worker 就是 worker，出身一律写 worker。
-        if self.is_worker or self.origin == "worker":
+        # 同岗分身（clone）不是通用后台 Worker：保留岗位归属、origin 不落入 worker、深度至少为 1。
+        if self.relation_kind == "clone":
+            self.is_worker = False
+            if self.origin == "worker":
+                self.origin = "terminal"
+            if self.clone_depth < 1:
+                self.clone_depth = 1
+        elif self.is_worker or self.origin == "worker":
+            # 先认 worker 身份：worker 就是 worker，出身一律写 worker。
             self.is_worker = True
             self.origin = "worker"
         elif self.relation_kind == "dispatch":
@@ -140,6 +149,14 @@ class SessionOntologyRecord:
         if self.relation_kind == "dispatch":
             # 出身判定看这一项：dispatch 一律 worker，哪怕没有父会话。
             legacy["origin"] = "worker"
+        if self.relation_kind == "clone":
+            legacy["origin"] = self.origin if self.origin != "worker" else "terminal"
+            legacy["is_worker"] = False
+            legacy["clone_depth"] = max(1, int(self.clone_depth or 1))
+            if self.employee_id:
+                legacy["employee_id"] = self.employee_id
+            if self.extra.get("label"):
+                legacy["label"] = self.extra["label"]
         if self.relation_kind == "branch":
             legacy.update({
                 "anchor": self.extra.get("anchor"),
@@ -159,15 +176,23 @@ class SessionOntologyRecord:
         # 两边都没有就是没有关系，NEVER 替它补一个「派活」上去。
         raw_rel_kind = d.get("relation_kind") or d.get("kind") or None
         rel_kind = str(raw_rel_kind).strip() or None if raw_rel_kind is not None else None
-        # 「派活」本身就是 worker 的证据，认不出父亲也一样：命令行与定时任务派出去的活
-        # 常常没有上级会话，但它们绝不是人自己开的那一场。
-        is_worker = bool(
-            d.get("is_worker")
-            or rel_kind == "dispatch"
-            or normalize_session_origin(origin) == "worker"
-        )
-        if is_worker:
-            origin = "worker"
+        clone_depth = max(0, int(d.get("clone_depth") or 0))
+        if rel_kind == "clone":
+            is_worker = False
+            if normalize_session_origin(origin) == "worker":
+                origin = "terminal"
+            if clone_depth < 1:
+                clone_depth = 1
+        else:
+            # 「派活」本身就是 worker 的证据，认不出父亲也一样：命令行与定时任务派出去的活
+            # 常常没有上级会话，但它们绝不是人自己开的那一场。
+            is_worker = bool(
+                d.get("is_worker")
+                or rel_kind == "dispatch"
+                or normalize_session_origin(origin) == "worker"
+            )
+            if is_worker:
+                origin = "worker"
         lifecycle = str(d.get("lifecycle_state") or d.get("status") or "running")
         created_at = int(d.get("created_at") or d.get("at") or time.time())
         updated_at = int(d.get("updated_at") or created_at)
@@ -177,7 +202,7 @@ class SessionOntologyRecord:
         # 在本体存储里归 `extra`。读老账本时不并进来，收口信息在这一步就丢了，
         # 后面无论怎么保护都无从判断「这条分支已经收过口」。
         extra = dict(d.get("extra") or {})
-        for key in ("anchor", "note", "closed_at", "closed_by"):
+        for key in ("anchor", "note", "closed_at", "closed_by", "label"):
             if key in d and key not in extra:
                 extra[key] = d[key]
 
@@ -192,6 +217,7 @@ class SessionOntologyRecord:
             is_worker=is_worker,
             parent_session_id=str(parent_id) if parent_id else None,
             relation_kind=rel_kind,
+            clone_depth=clone_depth,
             created_at=created_at,
             updated_at=updated_at,
             cwd=str(d.get("cwd") or ""),
@@ -548,11 +574,28 @@ class SessionOntologyStore:
                 changed = True
             elif (
                 record.relation_kind == "dispatch"
-                and existing.relation_kind not in ("dispatch", "branch", "handoff")
+                and existing.relation_kind not in ("dispatch", "branch", "handoff", "clone")
             ):
                 existing.relation_kind = "dispatch"
                 changed = True
-            if record.is_worker or record.relation_kind == "dispatch":
+            if record.relation_kind == "clone":
+                target_depth = max(1, int(record.clone_depth or 1), int(existing.clone_depth or 0))
+                if existing.relation_kind != "clone":
+                    existing.relation_kind = "clone"
+                    changed = True
+                if existing.clone_depth != target_depth:
+                    existing.clone_depth = target_depth
+                    changed = True
+                if existing.is_worker:
+                    existing.is_worker = False
+                    changed = True
+                if existing.origin == "worker":
+                    existing.origin = "terminal"
+                    changed = True
+                if record.extra.get("label") and not existing.extra.get("label"):
+                    existing.extra["label"] = record.extra["label"]
+                    changed = True
+            elif record.is_worker or record.relation_kind == "dispatch":
                 if not existing.is_worker:
                     existing.is_worker = True
                     changed = True

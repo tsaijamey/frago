@@ -1333,6 +1333,10 @@ _SESSION_EMPLOYEE_BLOCK_RE = re.compile(
     r'<frago-employee\s+id="([^"]+)"[^>]*(?:/>|>[\s\S]*?</frago-employee>)\s*',
     re.IGNORECASE,
 )
+_SESSION_EMPLOYEE_CLONE_BLOCK_RE = re.compile(
+    r'<frago-employee-clone\s+id="([^"]+)"[^>]*(?:/>|>[\s\S]*?</frago-employee-clone>)\s*',
+    re.IGNORECASE,
+)
 _SESSION_SKILL_BLOCK_RE = re.compile(
     r"<must-use-skill\b[^>]*>[\s\S]*?</must-use-skill>\s*",
     re.IGNORECASE,
@@ -1394,6 +1398,10 @@ def strip_injected_session_blocks(text: str) -> tuple[str | None, str]:
     if match:
         emp_id = match.group(1).strip() or None
         cleaned = (cleaned[: match.start()] + cleaned[match.end() :]).strip()
+    clone_match = _SESSION_EMPLOYEE_CLONE_BLOCK_RE.search(cleaned)
+    if clone_match:
+        # 同岗分身首句剥离上下文但不返回主员工 employee_id，避免被主账本增量扫盘混入。
+        cleaned = (cleaned[: clone_match.start()] + cleaned[clone_match.end() :]).strip()
     cleaned = _SESSION_SKILL_BLOCK_RE.sub("", cleaned)
     cleaned = _SESSION_SYSTEM_REMINDER_RE.sub("", cleaned)
     return emp_id, cleaned.strip()
@@ -1602,6 +1610,7 @@ def _inspect_session_dir(
     last_activity = str(meta.get("last_activity", "") or "").strip()
     first_prompt = ""
     emp_id: str | None = None
+    is_clone = False
     latest_conclusion = ""
     context_tokens: int | None = None
     context_window: int | None = None
@@ -1609,8 +1618,10 @@ def _inspect_session_dir(
 
     raw_name = str(meta.get("name", "") or "").strip()
     if raw_name:
+        if _SESSION_EMPLOYEE_CLONE_BLOCK_RE.search(raw_name):
+            is_clone = True
         name_emp, cleaned_name = strip_injected_session_blocks(raw_name)
-        if name_emp and not emp_id:
+        if name_emp and not emp_id and not is_clone:
             emp_id = name_emp
         meta["name"] = cleaned_name
 
@@ -1634,8 +1645,10 @@ def _inspect_session_dir(
                     if stamp and not started_at:
                         started_at = stamp
                     if role == "user" and text and not first_prompt:
+                        if _SESSION_EMPLOYEE_CLONE_BLOCK_RE.search(text):
+                            is_clone = True
                         found_emp, clean_user = strip_injected_session_blocks(text)
-                        if found_emp and not emp_id:
+                        if found_emp and not emp_id and not is_clone:
                             emp_id = found_emp
                         if clean_user:
                             first_prompt = " ".join(clean_user.split())[:400]
@@ -1699,7 +1712,8 @@ def _inspect_session_dir(
     title = _session_title(meta, first_prompt, session_id)
     entry_dict: dict[str, Any] = {
         "session_id": session_id,
-        "employee_id": emp_id,
+        "employee_id": None if is_clone else emp_id,
+        "is_clone": is_clone,
         "started_at": started_at,
         "last_activity": last_activity or started_at,
         "title": title,
@@ -1722,6 +1736,12 @@ def _inspect_session_dir(
             entry_dict["origin"] = ont_rec.origin
             if ont_rec.is_worker:
                 entry_dict["is_worker"] = True
+            if (
+                getattr(ont_rec, "relation_kind", None) == "clone"
+                or int(getattr(ont_rec, "clone_depth", 0) or 0) >= 1
+            ):
+                entry_dict["is_clone"] = True
+                entry_dict["employee_id"] = None
     return entry_dict
 
 
@@ -2198,11 +2218,21 @@ def _collect_bloodline_session_ids(
     """
     import contextlib
 
+    clone_session_ids: set[str] = {
+        rec.session_id
+        for rec in onto_map.values()
+        if getattr(rec, "relation_kind", None) == "clone"
+        or int(getattr(rec, "clone_depth", 0) or 0) >= 1
+    }
     post_id = record.member_post_id
     roots: set[str] = {
-        str(sid).strip() for sid in record.active_session_ids if str(sid or "").strip()
+        str(sid).strip()
+        for sid in record.active_session_ids
+        if str(sid or "").strip() and str(sid).strip() not in clone_session_ids
     }
     for rec in onto_map.values():
+        if rec.session_id in clone_session_ids:
+            continue
         emp = getattr(rec, "employee_id", None) or (getattr(rec, "extra", None) or {}).get("employee_id")
         if emp == post_id and not getattr(rec, "is_worker", False):
             roots.add(rec.session_id)
@@ -2211,7 +2241,7 @@ def _collect_bloodline_session_ids(
         for item in existing_ledger.claimed_resources.get("matched_sessions") or []:
             if isinstance(item, dict) and item.get("bound_to_post"):
                 sid = str(item.get("session_id") or "").strip()
-                if sid:
+                if sid and sid not in clone_session_ids:
                     roots.add(sid)
 
     # Expand non-worker branch/handoff children from SessionOntologyStore & session_origin
@@ -2338,7 +2368,15 @@ def _scan_sessions(
                 watermark = cand_max
 
         for session_id, _stamp, session_dir, raw in candidates[: max(limit, 0)]:
+            onto_rec = onto_map.get(session_id)
+            if onto_rec is not None and (
+                getattr(onto_rec, "relation_kind", None) == "clone"
+                or int(getattr(onto_rec, "clone_depth", 0) or 0) >= 1
+            ):
+                continue
             info = _inspect_session_dir(session_dir, session_id, raw)
+            if info.get("is_clone"):
+                continue
             if info.get("employee_id") == record.member_post_id:
                 bloodline_ids.add(session_id)
 

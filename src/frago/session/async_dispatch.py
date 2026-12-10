@@ -409,8 +409,8 @@ class AsyncDispatchJob:
     """单次异步派发任务记录。"""
 
     job_id: str
-    kind: str  # "employee" | "worker" | "drive_send"
-    mode: str  # "invoke" | "ask" | "new" | "resume" | "send"
+    kind: str  # "employee" | "worker" | "drive_send" | "clone"
+    mode: str  # "invoke" | "ask" | "new" | "resume" | "send" | "clone" | "clone_resume"
     caller_session_id: str
     caller_employee_id: str | None
     caller_cwd: str | None
@@ -426,6 +426,8 @@ class AsyncDispatchJob:
     profile_id: str | None = None
     timeout: int | None = None
     env_list: list[str] = dataclasses.field(default_factory=list)
+    clone_depth: int = 0
+    clone_label: str | None = None
     status: str = "pending"  # "pending" | "running" | "delivering" | "completed" | "failed" | "superseded"
     turn_seq: int = 0
     abort_epoch: int = 0
@@ -2002,6 +2004,7 @@ def sanitize_child_env(
     *,
     target_session_id: str | None = None,
     target_employee_id: str | None = None,
+    clone_depth: int = 0,
 ) -> dict[str, str]:
     """清洗子进程环境，剥离父会话的身份变量，注入子会话自身身份。"""
     env = dict(base_env if base_env is not None else os.environ)
@@ -2011,12 +2014,23 @@ def sanitize_child_env(
         "FRAGO_CALLBACK_SESSION_ID",
         "FRAGO_EMPLOYEE_ID",
         "FRAGO_EMPLOYEE_ROLE_TYPE",
+        "FRAGO_CLONE_DEPTH",
         "FRAGO_LAUNCH_HANDLE",
     ):
         env.pop(extra_k, None)
     if target_session_id:
         env["FRAGO_SESSION_ID"] = target_session_id
-    if target_employee_id:
+    if target_employee_id and int(clone_depth or 0) >= 1:
+        env["FRAGO_EMPLOYEE_ID"] = target_employee_id
+        env["FRAGO_AGENT_ROLE"] = "employee_clone"
+        env["FRAGO_CLONE_DEPTH"] = str(max(1, int(clone_depth)))
+        target_rt = None
+        with contextlib.suppress(Exception):
+            from frago.employee.service import resolve_employee_role_type
+
+            target_rt = resolve_employee_role_type(target_employee_id)
+        env["FRAGO_EMPLOYEE_ROLE_TYPE"] = target_rt or "execution"
+    elif target_employee_id:
         env["FRAGO_EMPLOYEE_ID"] = target_employee_id
         env["FRAGO_AGENT_ROLE"] = "employee"
         with contextlib.suppress(Exception):
@@ -2025,7 +2039,7 @@ def sanitize_child_env(
             target_rt = resolve_employee_role_type(target_employee_id)
             if target_rt:
                 env["FRAGO_EMPLOYEE_ROLE_TYPE"] = target_rt
-    elif env.get("FRAGO_AGENT_ROLE") == "employee":
+    elif env.get("FRAGO_AGENT_ROLE") in {"employee", "employee_clone"}:
         env.pop("FRAGO_AGENT_ROLE", None)
     env["FRAGO_ASYNC_DISPATCH_CHILD"] = "1"
     return env
@@ -2052,7 +2066,26 @@ def format_dispatched_receipt(job: AsyncDispatchJob, *, output_format: str = "te
                 f"{job.caller_session_id} when completed."
             ),
         }
+        if job.kind == "clone":
+            payload["clone_session_id"] = job.target_session_id
+            payload["depth"] = max(1, int(job.clone_depth or 1))
+            if job.clone_label:
+                payload["label"] = job.clone_label
         return json.dumps(payload, ensure_ascii=False, indent=2)
+
+    if job.kind == "clone":
+        depth = max(1, int(job.clone_depth or 1))
+        label_part = f" label={job.clone_label}" if job.clone_label else ""
+        return (
+            f"[dispatched] job_id={job.job_id} mode=employee_{job.mode} "
+            f"employee_id={job.employee_id} depth={depth} "
+            f"clone_session_id={job.target_session_id} "
+            f"caller_session_id={job.caller_session_id}{label_part}\n"
+            f"status: running_in_background\n"
+            f"callback: 同岗分身 {job.employee_id}（会话 {job.target_session_id}，depth={depth}）已在后台处理，"
+            f"最终结论将在完成后自动投递回当前会话（{job.caller_session_id}）的消息流。"
+            f"请先向人类简要同步同岗分身派发状态并结束当前回合，等待回传报文唤醒。"
+        )
 
     if job.kind == "employee":
         return (
@@ -2141,6 +2174,40 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
             f"分页读取：`frago session read {job.target_session_id}`）\n"
         )
 
+    if job.kind == "clone":
+        mode_zh = "分身续跑 (clone_resume)" if job.mode == "clone_resume" else "分身并发 (clone)"
+        depth = max(1, int(job.clone_depth or 1))
+        label_line = f"- 分身标签：{job.clone_label}\n" if job.clone_label else ""
+        safe_label = (job.clone_label or "").replace('"', "'").strip()
+        safe_cwd = (job.cwd or "").replace('"', "'").strip()
+        safe_report = (job.report_file or "").replace('"', "'").strip()
+        extra_attrs = ""
+        if safe_label:
+            extra_attrs += f' clone_label="{safe_label}"'
+        if safe_cwd:
+            extra_attrs += f' cwd="{safe_cwd}"'
+        if safe_report:
+            extra_attrs += f' report_file="{safe_report}"'
+        return (
+            f"<frago-async-callback kind=\"clone\" mode=\"{job.mode}\" "
+            f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
+            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs} "
+            f"status=\"{status_label}\">\n"
+            f"【同岗分身异步回传】来自 `{job.employee_id}` 的 1 层同岗分身（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
+            f"- 派发单号：`{job.job_id}`\n"
+            f"{label_line}"
+            f"- 分派子任务：{job.task_summary}\n"
+            f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+            f"{report_line}\n"
+            f"### 同岗分身交付结果\n"
+            f"{body}\n\n"
+            f"---\n"
+            f"请基于上述同岗分身回传结果汇总验货：\n"
+            f"1. 若结论清晰完整，请整合后在当前会话统一向人类汇报收口；\n"
+            f"2. 若需对该分身补充返工，可使用 `frago employee clone --resume {job.target_session_id} ...` 续跑。\n"
+            f"</frago-async-callback>"
+        )
+
     if job.kind == "employee":
         mode_zh = "任务移交 (invoke)" if job.mode == "invoke" else "协查提问 (ask)"
         return (
@@ -2209,7 +2276,25 @@ def _format_compact_callback_item(
         if job.report_file
         else f"`frago session read {job.target_session_id}`"
     )
-    if job.kind == "employee":
+    if job.kind == "clone":
+        depth = max(1, int(job.clone_depth or 1))
+        safe_label = (job.clone_label or "").replace('"', "'").strip()
+        safe_cwd = (job.cwd or "").replace('"', "'").strip()
+        safe_report = (job.report_file or "").replace('"', "'").strip()
+        extra_attrs = ""
+        if safe_label:
+            extra_attrs += f' clone_label="{safe_label}"'
+        if safe_cwd:
+            extra_attrs += f' cwd="{safe_cwd}"'
+        if safe_report:
+            extra_attrs += f' report_file="{safe_report}"'
+        attrs = (
+            f'kind="clone" mode="{job.mode}" job_id="{job.job_id}" '
+            f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}" '
+            f'clone_depth="{depth}"{extra_attrs} status="{status_label}"'
+        )
+        source_desc = f"同岗分身 `{job.employee_id or job.target_session_id}`"
+    elif job.kind == "employee":
         attrs = (
             f'kind="employee" mode="{job.mode}" job_id="{job.job_id}" '
             f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}" '
@@ -2617,7 +2702,13 @@ def deliver_callback_to_session(
             return False
 
 
-def _spawn_detached_watcher(job_path: Path, *, target_session_id: str, target_employee_id: str | None = None) -> None:
+def _spawn_detached_watcher(
+    job_path: Path,
+    *,
+    target_session_id: str,
+    target_employee_id: str | None = None,
+    clone_depth: int = 0,
+) -> None:
     """拉起脱离父进程会话组的后台 watcher 进程。"""
     if _async_spawner_override is not None:
         _async_spawner_override(job_path)
@@ -2631,6 +2722,7 @@ def _spawn_detached_watcher(job_path: Path, *, target_session_id: str, target_em
         os.environ,
         target_session_id=target_session_id,
         target_employee_id=target_employee_id,
+        clone_depth=clone_depth,
     )
     log_file = dispatch_logs_dir() / f"{job_path.stem}.log"
     with open(log_file, "a", encoding="utf-8") as log_fp:
@@ -2672,6 +2764,9 @@ def dispatch_employee_turn_async(
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
     """登记同侪员工异步派发任务并拉起后台 watcher。"""
+    from frago.employee.service import check_clone_recursion_guard
+
+    check_clone_recursion_guard(caller_session_id, action=f"frago employee {mode}")
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     job = AsyncDispatchJob(
@@ -2719,6 +2814,91 @@ def dispatch_employee_turn_async(
         job_path,
         target_session_id=target_session_id,
         target_employee_id=employee_id,
+    )
+    return job
+
+
+def dispatch_employee_clone_async(
+    *,
+    mode: str,
+    caller_session_id: str,
+    caller_cwd: str | None,
+    employee_id: str,
+    target_session_id: str,
+    agent: str,
+    cwd: str,
+    prompt: str,
+    task_summary: str,
+    label: str | None = None,
+    resume: str | None = None,
+    model: str | None = None,
+    timeout: int | None = None,
+    supersede_key: str | None = None,
+    replace_active: bool = False,
+) -> AsyncDispatchJob:
+    """登记执行岗 1 层同岗分身（clone）异步派发任务并拉起后台 watcher。"""
+    from frago.employee.service import check_employee_clone_dispatch_guard
+    from frago.session.session_origin import record_relation
+
+    check_employee_clone_dispatch_guard(caller_session_id)
+    clean_key = (supersede_key or "").strip() or None
+    clean_label = (label or "").strip() or None
+    job = AsyncDispatchJob(
+        job_id=f"disp-{uuid.uuid4().hex[:12]}",
+        kind="clone",
+        mode=mode,
+        caller_session_id=caller_session_id,
+        caller_employee_id=employee_id,
+        caller_cwd=caller_cwd or os.getcwd(),
+        target_session_id=target_session_id,
+        target_name=clean_label or employee_id,
+        employee_id=employee_id,
+        agent=agent,
+        cwd=cwd,
+        prompt=prompt,
+        task_summary=(clean_label or task_summary)[:240],
+        resume=resume,
+        model=model,
+        timeout=timeout,
+        clone_depth=1,
+        clone_label=clean_label,
+        status="running",
+        turn_seq=_next_turn_seq_for_target(
+            target_session_id,
+            agent_kernel=agent,
+            origin="terminal",
+            employee_id=employee_id,
+        ),
+        abort_epoch=_current_abort_epoch_for_target(target_session_id),
+        supersede_key=clean_key,
+    )
+    job_path = save_dispatch_job(job)
+    with contextlib.suppress(Exception):
+        if _can_write_relation_ledger():
+            record_relation(
+                kind="clone",
+                child_session_id=target_session_id,
+                parent_session_id=caller_session_id,
+                agent_type=agent,
+                cwd=cwd,
+                prompt_head=clean_label or task_summary,
+                employee_id=employee_id,
+                clone_depth=1,
+                label=clean_label,
+            )
+    is_explicit_resume = mode == "clone_resume" and bool(resume)
+    if is_explicit_resume or replace_active or clean_key is not None:
+        supersede_active_jobs_for_target(
+            target_session_id,
+            new_job_id=job.job_id,
+            caller_session_id=caller_session_id,
+            supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
+        )
+    _spawn_detached_watcher(
+        job_path,
+        target_session_id=target_session_id,
+        target_employee_id=employee_id,
+        clone_depth=1,
     )
     return job
 
@@ -3138,6 +3318,167 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     return rc, clean_ans, err
 
 
+def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
+    """在后台 watcher 中执行执行岗 1 层同岗分身回合（严禁写入员工主账本 active_session_ids）。"""
+    import inspect
+
+    import frago.cli.employee_commands as emp_cli
+    from frago.session.session_origin import record_relation
+
+    old_target = job.target_session_id
+    fn = emp_cli._run_agent_turn_for_employee
+    sig = inspect.signature(fn)
+    is_agy = str(job.agent or "").strip().lower() == "agy"
+    pre_baseline_seq = 0 if job.mode != "clone_resume" else current_next_seq(old_target)
+
+    active_target = old_target
+    real_sid: str | None = old_target
+    turn_status = "error"
+    answer_text = ""
+    retries_done = 0
+    last_exc: Exception | None = None
+    exc_detail = ""
+
+    for attempt in range(2):
+        if attempt > 0 and is_job_superseded(job)[0]:
+            break
+        kwargs: dict[str, Any] = {
+            "cwd": job.cwd,
+            "session_id": active_target,
+            "timeout_s": float(job.timeout or 0.0),
+        }
+        if "employee_id" in sig.parameters:
+            kwargs["employee_id"] = job.employee_id
+        if "model" in sig.parameters:
+            kwargs["model"] = job.model
+        if "clone_depth" in sig.parameters:
+            kwargs["clone_depth"] = max(1, int(job.clone_depth or 1))
+
+        last_exc = None
+        exc_detail = ""
+        try:
+            real_sid, turn_status, answer_text = fn(job.agent, job.prompt, **kwargs)
+        except Exception as exc:
+            if not is_agy or (attempt > 0 and retries_done == 0):
+                raise
+            last_exc = exc
+            exc_detail = str(exc).strip()
+            real_sid = active_target
+            turn_status = "error"
+            answer_text = ""
+
+        norm_attempt_status = str(turn_status or "error").strip().lower()
+        resolved_attempt_sid = (
+            (_resolve_bound_session_id(real_sid)[0] if real_sid else None)
+            or _resolve_bound_session_id(active_target)[0]
+            or _resolve_bound_session_id(old_target)[0]
+            or real_sid
+            or active_target
+        )
+        if norm_attempt_status == "ok":
+            turn_status = "ok"
+            break
+        if norm_attempt_status == "needs_input":
+            turn_status = "needs_input"
+            break
+
+        has_substantive = _has_substantive_turn_reply(
+            job.agent,
+            resolved_attempt_sid,
+            baseline_seq=pre_baseline_seq,
+            answer_text=answer_text,
+        )
+        if (
+            attempt == 0
+            and is_agy
+            and not has_substantive
+            and not is_job_superseded(job)[0]
+        ):
+            retries_done = 1
+            if job.mode != "clone_resume":
+                active_target = str(uuid.uuid4())
+            continue
+        if last_exc is not None and retries_done == 0:
+            raise last_exc
+        turn_status = norm_attempt_status
+        break
+
+    resolved_sid = (
+        (_resolve_bound_session_id(real_sid)[0] if real_sid else None)
+        or _resolve_bound_session_id(active_target)[0]
+        or _resolve_bound_session_id(old_target)[0]
+        or real_sid
+        or active_target
+    )
+    if resolved_sid and resolved_sid != old_target:
+        job.target_session_id = resolved_sid
+        save_dispatch_job(job)
+    elif resolved_sid:
+        job.target_session_id = resolved_sid
+
+    norm_status = str(turn_status or "error").strip().lower()
+    ok = norm_status == "ok"
+    clean_ans = str(answer_text or "").strip()
+    unclaimed_agy = (not ok) and _is_unclaimed_agy_placeholder(
+        job.agent,
+        job.target_session_id,
+        old_target,
+        active_target=active_target,
+    )
+
+    if not unclaimed_agy:
+        with contextlib.suppress(Exception):
+            record_relation(
+                kind="clone",
+                child_session_id=job.target_session_id,
+                parent_session_id=job.caller_session_id,
+                agent_type=job.agent,
+                cwd=job.cwd,
+                prompt_head=job.clone_label or job.task_summary,
+                employee_id=job.employee_id,
+                clone_depth=max(1, int(job.clone_depth or 1)),
+                label=job.clone_label,
+            )
+
+    if ok:
+        err = ""
+    elif (
+        is_agy
+        and norm_status != "needs_input"
+        and (retries_done > 0 or _is_driver_empty_error_text(clean_ans))
+        and not _has_substantive_turn_reply(
+            job.agent,
+            job.target_session_id,
+            baseline_seq=pre_baseline_seq,
+            answer_text=clean_ans,
+        )
+    ):
+        detail = exc_detail or (
+            clean_ans if clean_ans and not _is_driver_empty_error_text(clean_ans) else ""
+        )
+        err = _format_agy_empty_exit_error(
+            retries_done=retries_done,
+            detail=detail,
+            turn_status=norm_status,
+        )
+        clean_ans = ""
+    else:
+        err = (
+            f"Employee clone turn ended with status '{norm_status}': {clean_ans}"
+            if clean_ans
+            else f"Employee clone turn ended with status '{norm_status}'"
+        )
+    _closeout_dispatch_target(
+        job,
+        turn_status=norm_status,
+        answer_text=clean_ans,
+        error_text=err,
+        old_target=old_target,
+    )
+    rc = 0 if ok else (2 if norm_status == "needs_input" else 1)
+    return rc, clean_ans, err
+
+
 def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     """在后台 watcher 中执行下属 Worker 回合。"""
     import inspect
@@ -3394,12 +3735,14 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             os.environ,
             target_session_id=job.target_session_id,
             target_employee_id=job.employee_id,
+            clone_depth=max(1, int(job.clone_depth or 1)) if job.kind == "clone" else 0,
         )
         for k in list(os.environ.keys()):
             if k in SESSION_IDENTITY_ENV or k in (
                 "FRAGO_CALLBACK_SESSION_ID",
                 "FRAGO_EMPLOYEE_ID",
                 "FRAGO_EMPLOYEE_ROLE_TYPE",
+                "FRAGO_CLONE_DEPTH",
                 "FRAGO_LAUNCH_HANDLE",
             ):
                 os.environ.pop(k, None)
@@ -3419,7 +3762,9 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
         job_disk_path = dispatch_store_dir() / f"{job.job_id}.json"
 
         try:
-            if job.kind == "employee":
+            if job.kind == "clone":
+                rc, out, err = _execute_clone_job(job)
+            elif job.kind == "employee":
                 rc, out, err = _execute_employee_job(job)
             elif job.kind == "drive_send":
                 rc, out, err = _execute_drive_send_job(job)

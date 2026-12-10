@@ -245,6 +245,8 @@ def _relation_label(
         return f"{prefix}分出分支"
     if relation_kind == "handoff":
         return f"{prefix}交接"
+    if relation_kind == "clone" or dispatch_kind == "clone":
+        return f"{prefix}启动同岗分身"
     if dispatch_kind == "employee":
         return f"{prefix}调用员工"
     return f"{prefix}派发"
@@ -571,6 +573,8 @@ def probe_session_children(sid: str) -> dict[str, Any]:
             lb_label = f"从「{clipped_parent}」分出分支"
         elif own_rel_kind == "handoff":
             lb_label = f"从「{clipped_parent}」交接延续"
+        elif own_rel_kind == "clone" or (inbound_job is not None and inbound_job.kind == "clone"):
+            lb_label = f"由「{clipped_parent}」启动同岗分身"
         elif inbound_job is not None and inbound_job.kind == "employee":
             lb_label = f"由「{clipped_parent}」调用员工启动"
         else:
@@ -593,13 +597,17 @@ def probe_session_children(sid: str) -> dict[str, Any]:
             "session_id": caller_id,
             "title": caller_title,
             "family": caller_card.family if caller_card else None,
-            "relation_kind": "dispatch",
+            "relation_kind": "clone" if inbound_job.kind == "clone" else "dispatch",
             "origin": own_origin,
             "source": "async_dispatch",
             "label": (
-                f"由「{clipped_caller}」调用员工启动"
-                if inbound_job.kind == "employee"
-                else f"由「{clipped_caller}」派发启动"
+                f"由「{clipped_caller}」启动同岗分身"
+                if inbound_job.kind == "clone"
+                else (
+                    f"由「{clipped_caller}」调用员工启动"
+                    if inbound_job.kind == "employee"
+                    else f"由「{clipped_caller}」派发启动"
+                )
             ),
         }
     elif clean_sid in local_ops_ids:
@@ -850,10 +858,23 @@ def probe_session_children(sid: str) -> dict[str, Any]:
                     )
                 ),
                 "relation_kind": rel_kind,
+                "clone_depth": (
+                    max(
+                        1,
+                        int(getattr(latest_job, "clone_depth", 0) or 0) if latest_job else 0,
+                        int((ledger or {}).get("clone_depth") or 0),
+                    )
+                    if rel_kind == "clone" or dispatch_kind == "clone"
+                    else 0
+                ),
+                "clone_label": (
+                    (getattr(latest_job, "clone_label", None) if latest_job else None)
+                    or ((ledger or {}).get("label") if rel_kind == "clone" else None)
+                ),
                 "origin": (
                     card.origin
                     if card is not None
-                    else ("human" if rel_kind == "branch" else "worker")
+                    else ("human" if rel_kind in ("branch", "clone") else "worker")
                 ),
                 "status": effective_status,
                 "lifecycle_state": card_lifecycle or None,
