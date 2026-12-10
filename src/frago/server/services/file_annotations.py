@@ -77,6 +77,9 @@ def normalize_annotation(raw: Any) -> dict[str, Any]:
     if line_start < 1 or line_end < line_start:
         raise MarksError("行号范围不合法（须满足 1 <= line_start <= line_end）")
     created_at = _int(raw.get("created_at", 0), "created_at")
+    raw_sent = raw.get("sent", False)
+    if not isinstance(raw_sent, bool):
+        raise MarksError("sent 必须是布尔值")
     return {
         "id": ann_id,
         "file": file_path,
@@ -85,6 +88,7 @@ def normalize_annotation(raw: Any) -> dict[str, Any]:
         "quote": quote,
         "note": note,
         "created_at": created_at,
+        "sent": raw_sent,
     }
 
 

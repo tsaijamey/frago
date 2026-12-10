@@ -130,8 +130,10 @@ class TestSessionList:
             "origin",
             "parent_session_id",
             "host_session_id",
-            # 作为子会话的种类（派活 / 分支 / 交接）与收口没有。分支算人开的，却也折在原会话下。
+            # 作为子会话的种类（派活 / 分支 / 交接 / 同岗分身）与收口没有。分支算人开的，却也折在原会话下。
             "relation",
+            "clone_depth",
+            "clone_label",
             # 此刻开在 tmux 里没有，左栏据此挂流光。
             "in_tmux",
             # 开着时那个 tmux 会话的名字，「关闭 tmux 会话」弹窗原样摆出来。
@@ -150,6 +152,9 @@ class TestSessionList:
             # 岗位的头像解析态（默认确定性 Micah / 内置选定 / 受控上传图及降级标记），
             # 左栏据此渲染员工头像并与员工页保持一致。
             "employee_avatar",
+            # 跨岗调用（invoke / ask）时的调用方员工标识与名称（供筛选视图渲染「来自 <调用方>」）。
+            "caller_employee_id",
+            "caller_employee_title",
             # 异步派发聚合态：是否有运行中子 Worker、是否有排队/投递中回调、是否真有待拍板事项。
             "has_running_worker",
             "callback_queued",
@@ -1372,6 +1377,132 @@ class TestWorkbenchPruningAndPerfEquivalence:
         assert base_entry[0] == 0.0
 
         wb_route._SESSION_ROWS_CACHE.clear()
+
+
+class TestCrossEmployeeAttributionAndCaller:
+    """跨岗调用（invoke/ask）按实际干活的被调员工归属，并补充调用方员工名称。"""
+
+    def test_cross_employee_ask_overrides_drifted_card_employee_and_attaches_caller(
+        self, client, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from frago.server.routes import workbench as wb_route
+        from frago.session import async_dispatch
+
+        target_sid = "f670164e-d294-423e-9a5f-48a6f844dc96"
+        caller_sid = "7eb37a7c-59ff-467a-9bc0-8c6deea430a7"
+        clone_sid = "f7ed9f91-0000-4000-8000-000000000001"
+        now_ms = int(time.time() * 1000)
+
+        # 模拟 transcript 误扫导致 card.employee_id 偏移到调用方 personal-assistant
+        drifted_card = SessionCard(
+            session_id=target_sid,
+            family="agy",
+            title="跨岗协查软著与资质",
+            directory="/Users/frago/.frago",
+            created_at=now_ms - 60_000,
+            last_active_at=now_ms - 10_000,
+            last_reply_at=now_ms - 10_000,
+            origin="worker",
+            parent_session_id=caller_sid,
+            relation={"kind": "dispatch", "closed": False},
+            employee_id="personal-assistant",
+        )
+        clone_card = SessionCard(
+            session_id=clone_sid,
+            family="agy",
+            title="分身任务",
+            directory="/Users/frago",
+            created_at=now_ms - 50_000,
+            last_active_at=now_ms - 5_000,
+            last_reply_at=now_ms - 5_000,
+            origin="worker",
+            parent_session_id=caller_sid,
+            relation={"kind": "clone", "closed": False},
+            employee_id="lenovo",
+        )
+
+        fake_jobs = [
+            SimpleNamespace(
+                job_id="disp-df5c187a2d88",
+                kind="employee",
+                mode="ask",
+                status="completed",
+                delivery_state="delivered",
+                caller_session_id=caller_sid,
+                caller_employee_id="personal-assistant",
+                target_session_id=target_sid,
+                employee_id="patent-copyright-specialist",
+                created_at="2026-12-09T06:35:22Z",
+                updated_at="2026-12-09T06:52:55Z",
+            ),
+            SimpleNamespace(
+                job_id="disp-clone-001",
+                kind="clone",
+                mode="clone",
+                status="running",
+                delivery_state="pending",
+                caller_session_id=caller_sid,
+                caller_employee_id="lenovo",
+                target_session_id=clone_sid,
+                employee_id="lenovo",
+                clone_depth=1,
+                clone_label="APEXP-5143",
+                created_at="2026-12-10T05:00:00Z",
+                updated_at="2026-12-10T05:05:00Z",
+            ),
+        ]
+        fake_posts = [
+            SimpleNamespace(
+                member_post_id="personal-assistant",
+                title="大助理",
+                color="amber",
+                avatar=None,
+                active_session_ids=[],
+            ),
+            SimpleNamespace(
+                member_post_id="patent-copyright-specialist",
+                title="专利与软著专家",
+                color="ocean",
+                avatar=None,
+                active_session_ids=[],
+            ),
+            SimpleNamespace(
+                member_post_id="lenovo",
+                title="Lenovo 项目专员",
+                color="emerald",
+                avatar=None,
+                active_session_ids=[],
+            ),
+        ]
+
+        monkeypatch.setattr(
+            record_reader, "list_sessions", lambda: [drifted_card, clone_card]
+        )
+        monkeypatch.setattr(
+            async_dispatch, "list_dispatch_jobs", lambda active_only=False: fake_jobs
+        )
+        monkeypatch.setattr(wb_route, "list_posts", lambda: fake_posts)
+
+        rows = client.get("/api/workbench/sessions").json()
+        by_id = {r["session_id"]: r for r in rows}
+
+        # 跨岗调用必须按实际干活的被调员工 patent-copyright-specialist 归属，并带出调用方「大助理」
+        target_row = by_id[target_sid]
+        assert target_row["employee_id"] == "patent-copyright-specialist"
+        assert target_row["employee_title"] == "专利与软著专家"
+        assert target_row["caller_employee_id"] == "personal-assistant"
+        assert target_row["caller_employee_title"] == "大助理"
+
+        # 同岗分身不误挂跨岗 caller_employee_title
+        clone_row = by_id[clone_sid]
+        assert clone_row["employee_id"] == "lenovo"
+        assert clone_row["clone_depth"] == 1
+        assert clone_row["clone_label"] == "APEXP-5143"
+        assert clone_row["caller_employee_id"] is None
+        assert clone_row["caller_employee_title"] is None
+
 
 
 

@@ -66,8 +66,24 @@ class TestFileAnnotationsService:
         )
         assert len(saved["annotations"]) == 1
         assert saved["annotations"][0]["note"] == "改为原子替换"
+        assert saved["annotations"][0]["sent"] is False
         assert (session_dirs / fa.ANNOTATIONS_FILENAME).exists()
         assert fa.load_file_annotations(CC_SID) == saved
+
+    def test_sent_flag_roundtrip_and_legacy_default(self, session_dirs):
+        saved = fa.save_file_annotations(
+            CC_SID,
+            {
+                "version": 1,
+                "annotations": [
+                    annotation(id="ann_sent", sent=True),
+                    annotation(id="ann_legacy"),
+                ],
+            },
+        )
+        assert [a["sent"] for a in saved["annotations"]] == [True, False]
+        reloaded = fa.load_file_annotations(CC_SID)
+        assert [a["sent"] for a in reloaded["annotations"]] == [True, False]
 
     def test_atomic_write_leaves_no_temp_file(self, session_dirs):
         fa.save_file_annotations(CC_SID, {"annotations": [annotation()]})
@@ -87,6 +103,8 @@ class TestFileAnnotationsService:
             {"annotations": [annotation(note="   ")]},
             {"annotations": [annotation(line_start=0)]},
             {"annotations": [annotation(line_start=8, line_end=5)]},
+            {"annotations": [annotation(sent="yes")]},
+            {"annotations": [annotation(sent=1)]},
             {"annotations": [annotation(), annotation()]},
             {"annotations": "not-a-list"},
             [],

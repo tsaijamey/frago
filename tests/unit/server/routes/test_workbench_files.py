@@ -369,16 +369,27 @@ async def test_a_file_with_too_many_lines_is_not_diffed(session_dir, touched, he
 
 
 @pytest.mark.asyncio
-async def test_the_diff_door_only_opens_for_files_on_the_list(session_dir, touched):
-    """对照这一门的白名单与看内容那一门同一套：清单外的读不到。"""
-    secret = session_dir / "secret.py"
-    secret.write_text("token = 'x'\n", encoding="utf-8")
+async def test_the_diff_door_rejects_outside_sandbox_and_sensitive_files(
+    session_dir, touched, tmp_path_factory, monkeypatch
+):
+    """对照这一门按方案 A 放行可写沙箱内文件，沙箱外与敏感文件一律 403。"""
+    frago_home = tmp_path_factory.mktemp("frago-home")
+    monkeypatch.setenv("FRAGO_HOME", str(frago_home))
+    outside = tmp_path_factory.mktemp("outside") / "outside.py"
+    outside.write_text("token = 'x'\n", encoding="utf-8")
     touched([])
 
     with pytest.raises(HTTPException) as err:
-        await workbench_routes.read_session_file_diff("sid-1", str(secret))
+        await workbench_routes.read_session_file_diff("sid-1", str(outside))
 
     assert err.value.status_code == 403
+
+    env_file = session_dir / ".env"
+    env_file.write_text("SECRET=1\n", encoding="utf-8")
+    with pytest.raises(HTTPException) as err_env:
+        await workbench_routes.read_session_file_diff("sid-1", str(env_file))
+
+    assert err_env.value.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -620,19 +631,23 @@ async def test_write_session_file_records_baseline_for_non_git_file_so_changes_s
 
 
 @pytest.mark.asyncio
-async def test_write_session_file_refuses_unlisted_path(session_dir, touched):
-    secret = session_dir / "secret.md"
-    secret.write_text("old\n", encoding="utf-8")
+async def test_write_session_file_refuses_outside_sandbox_path(
+    session_dir, touched, tmp_path_factory, monkeypatch
+):
+    frago_home = tmp_path_factory.mktemp("frago-home")
+    monkeypatch.setenv("FRAGO_HOME", str(frago_home))
+    outside = tmp_path_factory.mktemp("outside") / "secret.md"
+    outside.write_text("old\n", encoding="utf-8")
     touched([])
 
     with pytest.raises(HTTPException) as err:
         await workbench_routes.write_session_file(
             "sid-1",
-            workbench_routes.WriteSessionFileRequest(path=str(secret), text="new\n"),
+            workbench_routes.WriteSessionFileRequest(path=str(outside), text="new\n"),
         )
 
     assert err.value.status_code == 403
-    assert secret.read_text(encoding="utf-8") == "old\n"
+    assert outside.read_text(encoding="utf-8") == "old\n"
 
 
 
@@ -755,7 +770,13 @@ async def test_stat_oserror_reports_unreadable(session_dir, touched, monkeypatch
     monkeypatch.setattr(workbench_routes.Path, "stat", _boom_stat)
 
     body = await workbench_routes.read_session_file("sid-1", str(target))
-    assert body == {"path": str(target), "size": 0, "text": None, "reason": "unreadable"}
+    assert body == {
+        "path": str(target),
+        "size": 0,
+        "text": None,
+        "reason": "unreadable",
+        "writable": False,
+    }
 
 
 @pytest.mark.asyncio
@@ -958,10 +979,130 @@ async def test_cited_scope_handles_404_too_large_and_not_text(
     binary = session_dir / "img.bin"
     binary.write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe")
     bin_body = await workbench_routes.read_session_file("sid-1", str(binary), scope="cited")
-    assert bin_body == {"path": str(binary), "size": 10, "text": None, "reason": "not-text"}
+    assert bin_body == {
+        "path": str(binary),
+        "size": 10,
+        "text": None,
+        "reason": "not-text",
+        "writable": False,
+    }
 
     big = session_dir / "big.txt"
     big.write_text("x" * 32, encoding="utf-8")
     monkeypatch.setattr(workbench_routes, "_PREVIEW_MAX_BYTES", 8)
     big_body = await workbench_routes.read_session_file("sid-1", str(big), scope="cited")
-    assert big_body == {"path": str(big), "size": 32, "text": None, "reason": "too-large"}
+    assert big_body == {
+        "path": str(big),
+        "size": 32,
+        "text": None,
+        "reason": "too-large",
+        "writable": False,
+    }
+
+
+# ---------- PM-RELEASE-20261210-SESSION-FILE-EDIT-GATE-1（方案 A 统一可写边界） ----------
+
+
+@pytest.mark.asyncio
+async def test_plan_a_allows_four_scopes_and_reports_writable(
+    session_dir, tmp_path_factory, monkeypatch, head
+):
+    """方案 A 四类合法写范围：本会话改动、派生子会话改动、会话 cwd、FRAGO_HOME/data/。"""
+    from frago.server.services import file_history as fh
+
+    frago_home = tmp_path_factory.mktemp("frago-home")
+    monkeypatch.setenv("FRAGO_HOME", str(frago_home))
+    head(fh.Before(text=None, reason=fh.NO_BEFORE_NOT_GIT, source=None))
+
+    child_only_dir = tmp_path_factory.mktemp("child-repo")
+    child_doc = child_only_dir / "child-output.md"
+    child_doc.write_text("child v1\n", encoding="utf-8")
+
+    cwd_doc = session_dir / "script-generated.md"
+    cwd_doc.write_text("cwd v1\n", encoding="utf-8")
+
+    data_doc = frago_home / "data" / "wechat-article-writing" / "article-v2.md"
+    data_doc.parent.mkdir(parents=True)
+    data_doc.write_text("data v1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        workbench_routes.session_files,
+        "session_files",
+        lambda sid: [_file(str(child_doc))] if sid == "child-1" else [],
+    )
+    monkeypatch.setattr(
+        workbench_routes,
+        "_descendant_session_ids",
+        lambda sid: ["child-1"] if sid == "sid-1" else [],
+    )
+
+    # 1. cwd 下脚本生成的非 touched 文件可写
+    read_cwd = await workbench_routes.read_session_file("sid-1", str(cwd_doc), scope="cited")
+    assert read_cwd["writable"] is True
+    saved_cwd = await workbench_routes.write_session_file(
+        "sid-1", workbench_routes.WriteSessionFileRequest(path=str(cwd_doc), text="cwd v2\n")
+    )
+    assert saved_cwd["text"] == "cwd v2\n"
+    assert saved_cwd["writable"] is True
+    assert cwd_doc.read_text(encoding="utf-8") == "cwd v2\n"
+
+    # 2. FRAGO_HOME/data/ 下业务产出文件可写，且可看 diff
+    read_data = await workbench_routes.read_session_file("sid-1", str(data_doc), scope="cited")
+    assert read_data["writable"] is True
+    saved_data = await workbench_routes.write_session_file(
+        "sid-1", workbench_routes.WriteSessionFileRequest(path=str(data_doc), text="data v2\n")
+    )
+    assert saved_data["text"] == "data v2\n"
+    assert saved_data["diff"]["source"] == fh.EDIT_BASELINE_SOURCE
+    diff_data = await workbench_routes.read_session_file_diff("sid-1", str(data_doc))
+    assert diff_data["source"] == fh.EDIT_BASELINE_SOURCE
+
+    # 3. 派生子会话改动的沙箱外目录文件可写
+    saved_child = await workbench_routes.write_session_file(
+        "sid-1", workbench_routes.WriteSessionFileRequest(path=str(child_doc), text="child v2\n")
+    )
+    assert saved_child["text"] == "child v2\n"
+    assert child_doc.read_text(encoding="utf-8") == "child v2\n"
+
+
+@pytest.mark.asyncio
+async def test_plan_a_hard_blocks_sensitive_and_internal_frago_home_even_when_cwd_is_frago_home(
+    tmp_path_factory, monkeypatch, touched
+):
+    """硬拦截：即使会话 cwd 就是 FRAGO_HOME，非 data/ 内部配置/账本/敏感文件也必须 403 且 writable=False。"""
+    frago_home = tmp_path_factory.mktemp("frago-home")
+    monkeypatch.setenv("FRAGO_HOME", str(frago_home))
+    monkeypatch.setattr(
+        workbench_routes.record_reader,
+        "get_session_directory",
+        lambda sid: str(frago_home) if sid == "sid-home" else None,
+    )
+    touched([])
+
+    # config.yaml 与 sessions/raw.jsonl 在 FRAGO_HOME 内部非 data/ 下：cited 可读但 writable=False，PUT 必 403
+    config_file = frago_home / "config.yaml"
+    config_file.write_text("version: 1\n", encoding="utf-8")
+    session_raw = frago_home / "sessions" / "agy" / "raw.jsonl"
+    session_raw.parent.mkdir(parents=True)
+    session_raw.write_text("{}\n", encoding="utf-8")
+
+    for internal in (config_file, session_raw):
+        read_res = await workbench_routes.read_session_file("sid-home", str(internal), scope="cited")
+        assert read_res["writable"] is False
+        with pytest.raises(HTTPException) as err:
+            await workbench_routes.write_session_file(
+                "sid-home", workbench_routes.WriteSessionFileRequest(path=str(internal), text="hacked\n")
+            )
+        assert err.value.status_code == 403
+
+    # 即使在 FRAGO_HOME/data/ 下，敏感文件（.env / *.key / secrets.json）依然硬拦截 403
+    for rel in (".env", ".env.prod", "secrets.json", "certs/priv.key"):
+        sec = frago_home / "data" / rel
+        sec.parent.mkdir(parents=True, exist_ok=True)
+        sec.write_text("SECRET=1\n", encoding="utf-8")
+        with pytest.raises(HTTPException) as err_sec:
+            await workbench_routes.write_session_file(
+                "sid-home", workbench_routes.WriteSessionFileRequest(path=str(sec), text="hacked\n")
+            )
+        assert err_sec.value.status_code == 403
+        assert sec.read_text(encoding="utf-8") == "SECRET=1\n"

@@ -281,6 +281,10 @@ def _callback_inbox_summaries_by_caller(
                         "target_session_id": j.target_session_id,
                         "target_name": j.target_name,
                         "employee_id": j.employee_id,
+                        "clone_depth": max(0, int(getattr(j, "clone_depth", 0) or 0)),
+                        "clone_label": getattr(j, "clone_label", None),
+                        "cwd": getattr(j, "cwd", None),
+                        "report_file": getattr(j, "report_file", None),
                         "task_summary": j.task_summary,
                         "exit_code": j.exit_code,
                         "delivery_state": (getattr(j, "delivery_state", "queued") or "queued"),
@@ -652,9 +656,7 @@ async def collect_workbench_session_rows(
 
 
 def _session_rows_cache_enabled() -> bool:
-    if os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS:
-        return False
-    return True
+    return not (os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS)
 
 
 def _session_rows_cache_get(
@@ -753,7 +755,7 @@ def _start_session_rows_task(
                 include_ids=include_ids,
             )
             with _ROUTE_CACHE_LOCK:
-                if _SESSION_TITLE_PATCH_GEN > patch_gen_at_start:
+                if patch_gen_at_start < _SESSION_TITLE_PATCH_GEN:
                     rows = _apply_session_title_patches_locked(
                         rows, min_gen=patch_gen_at_start
                     )
@@ -857,11 +859,6 @@ async def _finalize_workbench_rows(
     cutoff_ms = (
         int(now_ms - window_hours * 3600.0 * 1000.0) if window_hours is not None else None
     )
-    titles = (
-        custom_titles
-        if custom_titles is not None
-        else await asyncio.to_thread(workbench_titles.load)
-    )
     posts_by_id = {post.member_post_id: post for post in employee_posts}
     active_employee_by_sid: dict[str, str] = {
         sid: post.member_post_id
@@ -869,6 +866,32 @@ async def _finalize_workbench_rows(
         for sid in post.active_session_ids
         if sid
     }
+    resolved_dispatch_jobs: Sequence[Any]
+    if dispatch_jobs is not None:
+        resolved_dispatch_jobs = dispatch_jobs
+    else:
+        try:
+            from frago.session.async_dispatch import list_dispatch_jobs
+
+            resolved_dispatch_jobs = await asyncio.to_thread(
+                list_dispatch_jobs, active_only=False
+            )
+        except Exception:  # noqa: BLE001
+            resolved_dispatch_jobs = ()
+
+    emp_job_by_target: dict[str, Any] = {}
+    for _j in resolved_dispatch_jobs or ():
+        if getattr(_j, "kind", None) != "employee":
+            continue
+        _tid = (getattr(_j, "target_session_id", None) or "").strip()
+        if not _tid:
+            continue
+        _prev = emp_job_by_target.get(_tid)
+        if _prev is None or (
+            str(getattr(_j, "updated_at", "") or getattr(_j, "created_at", ""))
+            >= str(getattr(_prev, "updated_at", "") or getattr(_prev, "created_at", ""))
+        ):
+            emp_job_by_target[_tid] = _j
 
     def _evaluate_cards() -> tuple[
         int,
@@ -901,7 +924,11 @@ async def _finalize_workbench_rows(
                 continue
             seen_card_sids.add(sid)
             unique_cards.append(card)
-            parent_map[sid] = card.parent_session_id
+            onto_rec = onto_by_sid.get(sid)
+            parent_map[sid] = (
+                card.parent_session_id
+                or (onto_rec.parent_session_id if onto_rec is not None else None)
+            )
             card_origin = str(getattr(card, "origin", "human") or "human")
             card_rel = getattr(card, "relation", None)
             card_rel_kind = (
@@ -909,9 +936,15 @@ async def _finalize_workbench_rows(
                 if isinstance(card_rel, dict)
                 else getattr(card_rel, "kind", None)
             )
+            if not card_rel_kind and onto_rec is not None:
+                if onto_rec.relation_kind:
+                    card_rel_kind = onto_rec.relation_kind
+                elif int(getattr(onto_rec, "clone_depth", 0) or 0) >= 1:
+                    card_rel_kind = "clone"
+            if card_rel_kind == "clone" and card_origin == "worker":
+                card_origin = "human"
             origin_map[sid] = card_origin
             rel_kind_map[sid] = str(card_rel_kind) if card_rel_kind else None
-            onto_rec = onto_by_sid.get(sid)
             if (
                 card_origin == "worker"
                 and card.parent_session_id
@@ -921,8 +954,15 @@ async def _finalize_workbench_rows(
                 and onto_rec.parent_session_id != card.parent_session_id
             ):
                 dispatch_parent_heals[sid] = card.parent_session_id
+            emp_job = emp_job_by_target.get(sid)
+            dispatched_emp_id = (
+                (getattr(emp_job, "employee_id", None) or "").strip() or None
+                if emp_job is not None
+                else None
+            )
             emp_id = (
-                card.employee_id
+                dispatched_emp_id
+                or card.employee_id
                 or (onto_rec.employee_id if onto_rec is not None else None)
                 or active_employee_by_sid.get(sid)
             )
@@ -950,12 +990,12 @@ async def _finalize_workbench_rows(
                 active_target_ids=prelim_active_targets,
                 caller_last_reply_ms=reply_ms,
                 now_ms=now_ms,
-                jobs=dispatch_jobs,
+                jobs=resolved_dispatch_jobs,
             )
             seed_sids.update(prelim_worker_parents)
             seed_sids.update(prelim_running_callers)
             seed_sids.update(prelim_cb_callers)
-            for job in dispatch_jobs or ():
+            for job in resolved_dispatch_jobs or ():
                 if (job.status or "").strip().lower() == "delivering":
                     cid = (job.caller_session_id or "").strip()
                     if cid:
@@ -1124,20 +1164,36 @@ async def _finalize_workbench_rows(
                 origin = "worker" if onto_parent.is_worker else str(onto_parent.origin or "human")
                 rel_kind = onto_parent.relation_kind
                 next_parent = onto_parent.parent_session_id
-            is_flat_worker = origin == "worker" and rel_kind not in ("branch", "handoff")
+            is_flat_worker = origin == "worker" and rel_kind not in ("branch", "handoff", "clone")
             if not is_flat_worker:
                 return cur
             cur = next_parent
         return None
 
     def _resolve_employee_id(card: Any) -> str | None:
-        direct = direct_employee_by_sid.get(card.session_id)
+        sid = card.session_id
+        direct = direct_employee_by_sid.get(sid)
         if direct:
             return direct
-        if getattr(card, "origin", "human") == "worker":
+        onto_rec = onto_by_sid.get(sid)
+        is_clone = (
+            card_rel_kind_by_sid.get(sid) == "clone"
+            or (
+                onto_rec is not None
+                and (
+                    onto_rec.relation_kind == "clone"
+                    or int(getattr(onto_rec, "clone_depth", 0) or 0) >= 1
+                )
+            )
+        )
+        if getattr(card, "origin", "human") == "worker" and not is_clone:
             return None
-        cur = getattr(card, "parent_session_id", None)
-        visited: set[str] = {card.session_id}
+        cur = (
+            getattr(card, "parent_session_id", None)
+            or parent_by_sid.get(sid)
+            or (onto_rec.parent_session_id if onto_rec is not None else None)
+        )
+        visited: set[str] = {sid}
         for _ in range(8):
             if not cur or cur in visited:
                 break
@@ -1145,18 +1201,16 @@ async def _finalize_workbench_rows(
             found = direct_employee_by_sid.get(cur)
             if found:
                 return found
-            cur = parent_by_sid.get(cur)
+            onto_parent = onto_by_sid.get(cur)
+            if onto_parent is not None and onto_parent.employee_id:
+                return onto_parent.employee_id
+            cur = parent_by_sid.get(cur) or (
+                onto_parent.parent_session_id if onto_parent is not None else None
+            )
         return None
 
     def _build_rows() -> list[dict[str, Any]]:
-        shared_jobs = dispatch_jobs
-        if shared_jobs is None:
-            try:
-                from frago.session.async_dispatch import list_dispatch_jobs
-
-                shared_jobs = list_dispatch_jobs(active_only=False)
-            except Exception:  # noqa: BLE001
-                shared_jobs = ()
+        shared_jobs = resolved_dispatch_jobs
         running_callers, callback_callers = _dispatch_states_by_caller(
             active_target_ids=active_target_ids,
             caller_last_reply_ms=caller_last_reply_ms,
@@ -1164,6 +1218,12 @@ async def _finalize_workbench_rows(
             jobs=shared_jobs,
         )
         callback_inbox_map = _callback_inbox_summaries_by_caller(jobs=shared_jobs)
+        clone_job_by_target: dict[str, Any] = {}
+        for j in shared_jobs or ():
+            if getattr(j, "kind", None) == "clone":
+                tid = (getattr(j, "target_session_id", None) or "").strip()
+                if tid:
+                    clone_job_by_target[tid] = j
         effective_running_parents = running_worker_parents | running_callers
         existing_observer_dirs = (
             _scan_existing_observer_dirs()
@@ -1194,8 +1254,32 @@ async def _finalize_workbench_rows(
             has_running_worker = card.session_id in effective_running_parents
             callback_queued = card.session_id in callback_callers
             onto_rec = onto_by_sid.get(card.session_id)
+            clone_job = clone_job_by_target.get(card.session_id)
             is_local_ops = card.session_id in local_ops_ids
             effective_origin = getattr(card, "origin", "human")
+            rel_kind = card_rel_kind_by_sid.get(card.session_id)
+            onto_clone_depth = int(getattr(onto_rec, "clone_depth", 0) or 0) if onto_rec is not None else 0
+            job_clone_depth = int(getattr(clone_job, "clone_depth", 0) or 0) if clone_job is not None else 0
+            is_clone = (
+                rel_kind == "clone"
+                or onto_clone_depth >= 1
+                or (onto_rec is not None and onto_rec.relation_kind == "clone")
+                or clone_job is not None
+            )
+            effective_clone_depth = (
+                max(1, onto_clone_depth, job_clone_depth) if is_clone else 0
+            )
+            onto_extra = getattr(onto_rec, "extra", None) if onto_rec is not None else None
+            clone_label = (
+                (str(onto_extra.get("label")).strip() if isinstance(onto_extra, dict) and onto_extra.get("label") else None)
+                or (
+                    str(getattr(clone_job, "clone_label", "") or "").strip() or None
+                    if clone_job is not None
+                    else None
+                )
+            )
+            if is_clone and effective_origin == "worker":
+                effective_origin = "human"
             if onto_rec is not None and getattr(onto_rec, "origin", None) == "channel":
                 effective_origin = "channel"
             elif effective_origin != "worker" and (
@@ -1266,9 +1350,47 @@ async def _finalize_workbench_rows(
                 if custom_titles is not None
                 else workbench_titles.get_title(card.session_id, family=card.family)
             )
+            if is_clone:
+                if not card_data.get("relation"):
+                    card_data["relation"] = {
+                        "kind": "clone",
+                        "closed": bool(getattr(onto_rec, "relation_closed_at", None))
+                        if onto_rec is not None
+                        else False,
+                    }
+                if not card_data.get("parent_session_id"):
+                    card_data["parent_session_id"] = (
+                        parent_by_sid.get(card.session_id)
+                        or (onto_rec.parent_session_id if onto_rec is not None else None)
+                        or (getattr(clone_job, "caller_session_id", None) if clone_job is not None else None)
+                    )
+            emp_job = emp_job_by_target.get(card.session_id)
+            caller_employee_id: str | None = None
+            caller_employee_title: str | None = None
+            if emp_job is not None and not is_clone:
+                caller_employee_id = (
+                    (getattr(emp_job, "caller_employee_id", None) or "").strip() or None
+                )
+                if not caller_employee_id:
+                    caller_sid = (getattr(emp_job, "caller_session_id", None) or "").strip()
+                    if caller_sid:
+                        caller_onto = onto_by_sid.get(caller_sid)
+                        caller_employee_id = (
+                            direct_employee_by_sid.get(caller_sid)
+                            or (caller_onto.employee_id if caller_onto is not None else None)
+                            or active_employee_by_sid.get(caller_sid)
+                        )
+                if caller_employee_id:
+                    caller_post = posts_by_id.get(caller_employee_id)
+                    caller_employee_title = (
+                        caller_post.title if caller_post is not None else caller_employee_id
+                    )
+
             row = {
                 **card_data,
                 "origin": effective_origin,
+                "clone_depth": effective_clone_depth,
+                "clone_label": clone_label,
                 "host_session_id": _resolve_host_session_id(card),
                 "status": status,
                 "digest_stuck": card.digest_stuck if status == "error" else None,
@@ -1284,6 +1406,8 @@ async def _finalize_workbench_rows(
                 "employee_title": employee_title,
                 "employee_color": employee_color,
                 "employee_avatar": employee_avatar,
+                "caller_employee_id": caller_employee_id,
+                "caller_employee_title": caller_employee_title,
                 "raw_title": card.title,
                 "custom_title": custom_title,
                 "in_tmux": alive,
@@ -1367,13 +1491,26 @@ async def _collect_employee_session_rows_fast(
             for sid in post.active_session_ids
             if sid
         }
+        emp_job_by_target_fast: dict[str, str] = {}
+        for _j in dispatch_jobs or ():
+            if getattr(_j, "kind", None) != "employee":
+                continue
+            _tid = (getattr(_j, "target_session_id", None) or "").strip()
+            _eid = (getattr(_j, "employee_id", None) or "").strip()
+            if _tid and _eid:
+                emp_job_by_target_fast[_tid] = _eid
+
         direct_emp_prelim: dict[str, str] = {}
         for sid in (
-            hints.emp_by_sid.keys() | onto_by_sid.keys() | active_employee_by_sid.keys()
+            emp_job_by_target_fast.keys()
+            | hints.emp_by_sid.keys()
+            | onto_by_sid.keys()
+            | active_employee_by_sid.keys()
         ):
             onto_rec = onto_by_sid.get(sid)
             emp = (
-                hints.emp_by_sid.get(sid)
+                emp_job_by_target_fast.get(sid)
+                or hints.emp_by_sid.get(sid)
                 or (onto_rec.employee_id if onto_rec is not None else None)
                 or active_employee_by_sid.get(sid)
             )
@@ -1384,6 +1521,12 @@ async def _collect_employee_session_rows_fast(
         for child_sid, parent_sid in origins.parents.items():
             if parent_sid and child_sid and child_sid != parent_sid:
                 children_by_parent.setdefault(parent_sid, []).append(child_sid)
+        for child_sid, rec in onto_by_sid.items():
+            parent_sid = getattr(rec, "parent_session_id", None)
+            if parent_sid and child_sid and child_sid != parent_sid:
+                bucket = children_by_parent.setdefault(parent_sid, [])
+                if child_sid not in bucket:
+                    bucket.append(child_sid)
 
         roots = {
             sid for sid, emp in direct_emp_prelim.items() if emp == filter_employee_id
@@ -1408,9 +1551,15 @@ async def _collect_employee_session_rows_fast(
                     visited.add(child_sid)
                     bfs_parent[child_sid] = parent_sid
                     lineage_all.add(child_sid)
+                    onto_child = onto_by_sid.get(child_sid)
+                    child_is_clone = onto_child is not None and (
+                        onto_child.relation_kind == "clone"
+                        or int(getattr(onto_child, "clone_depth", 0) or 0) >= 1
+                    )
                     if (
                         origins.origin_of(child_sid) != "worker"
                         or child_emp == filter_employee_id
+                        or child_is_clone
                     ):
                         eval_sids.add(child_sid)
                     next_frontier.add(child_sid)
@@ -2476,6 +2625,102 @@ def _frago_home_root() -> Path:
     return base.resolve()
 
 
+def _frago_data_root() -> Path:
+    return (_frago_home_root() / "data").resolve()
+
+
+def _is_internal_frago_non_data_path(target: Path) -> bool:
+    """Reject writing to internal FRAGO_HOME files outside ``FRAGO_HOME/data/``.
+
+    Covers ``config.yaml``, ``sessions/``, ``employees/``, ``dispatches/``,
+    ``hooks/``, ``rules/``, ``secrets/``, etc., even when a session's cwd is
+    ``~/.frago`` itself.
+    """
+    try:
+        frago_home = _frago_home_root()
+        if not (target == frago_home or target.is_relative_to(frago_home)):
+            return False
+        data_root = _frago_data_root()
+        return not (target == data_root or target.is_relative_to(data_root))
+    except OSError:
+        return True
+
+
+def _descendant_session_ids(sid: str, *, max_depth: int = 8) -> list[str]:
+    """通过既有会话血缘真源（session_origin + async_dispatch）解析当前会话的派生后代会话。
+
+    严禁调用 ``record_reader.list_sessions()`` 全量扫盘。
+    """
+    clean_sid = (sid or "").strip()
+    if not clean_sid:
+        return []
+
+    children_by_parent: dict[str, list[str]] = {}
+
+    def _add_edge(parent_id: str | None, child_id: str | None) -> None:
+        p = (parent_id or "").strip()
+        c = (child_id or "").strip()
+        if not p or not c or p == c:
+            return
+        bucket = children_by_parent.setdefault(p, [])
+        if c not in bucket:
+            bucket.append(c)
+
+    try:
+        from frago.session import session_origin
+
+        origin_idx = session_origin.load_origin_index()
+        for child_id, parent_id in origin_idx.parents.items():
+            _add_edge(parent_id, child_id)
+        for raw_item in session_origin._ledger_entries():
+            parsed = session_origin._parse_entry(raw_item)
+            if parsed is not None:
+                _add_edge(parsed.get("parent"), parsed.get("child"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        from frago.session.async_dispatch import list_dispatch_jobs
+
+        for job in list_dispatch_jobs(active_only=False):
+            _add_edge(getattr(job, "caller_session_id", None), getattr(job, "target_session_id", None))
+    except Exception:  # noqa: BLE001
+        pass
+
+    descendants: list[str] = []
+    seen: set[str] = {clean_sid}
+    queue: list[tuple[str, int]] = [(clean_sid, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        if depth >= max_depth:
+            continue
+        for child in children_by_parent.get(cur, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            descendants.append(child)
+            queue.append((child, depth + 1))
+    return descendants
+
+
+def _descendant_touched_paths(sid: str) -> set[str]:
+    """收集当前会话所有派生子会话/跨岗会话改动过的已规范化文件路径。"""
+    allowed: set[str] = set()
+    for child_sid in _descendant_session_ids(sid):
+        try:
+            child_files = session_files.session_files(child_sid)
+        except Exception:  # noqa: BLE001
+            continue
+        if not child_files:
+            continue
+        child_base = _session_root(child_sid)
+        for item in child_files:
+            resolved, _ = _resolve_path(item.path, child_base)
+            if resolved is not None:
+                allowed.add(resolved)
+    return allowed
+
+
 def _is_sensitive_cited_path(target: Path, raw_path: str) -> bool:
     """Reject secret/credential files even inside allowed sandbox roots."""
     candidates = [target]
@@ -2554,6 +2799,75 @@ async def _cited_target(sid: str, path: str) -> Path:
     return target
 
 
+async def _writable_target(sid: str, path: str) -> Path:
+    """统一可写目标判定（PM-RELEASE-20261210-SESSION-FILE-EDIT-GATE-1 · 方案 A）。
+
+    硬拦截（永不可写）：
+    - 敏感凭据/密钥文件（``_is_sensitive_cited_path``）；
+    - ``FRAGO_HOME`` 下除 ``data/`` 外的内部系统配置、账本、规则与会话原始目录。
+
+    放行范围（满足其一且非硬拦截路径即可写）：
+    1. 本会话自身改过的文件；
+    2. 本会话派生子会话/同岗分身/跨岗会话改过的文件（经会话血缘真源解析）；
+    3. 本会话工作目录（``cwd``）内的常规文本文件；
+    4. ``FRAGO_HOME/data/`` 业务产出目录内的常规文本文件。
+    """
+    base = await asyncio.to_thread(_session_root, sid)
+    touched_files = await _touched(sid)
+    resolved, err_reason = _resolve_path(path, base)
+    if resolved is None:
+        raise _path_rejection_error(path, err_reason)
+
+    target = Path(resolved)
+    if _is_sensitive_cited_path(target, path):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused: {path} is a sensitive file (sandbox-denied)",
+        )
+    if _is_internal_frago_non_data_path(target):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused: {path} is inside internal FRAGO_HOME outside data/ (sandbox-denied)",
+        )
+
+    allowed_touched = {
+        n for f in touched_files if (n := _resolve_path(f.path, base)[0]) is not None
+    }
+    in_touched = resolved in allowed_touched
+    in_session_root = base is not None and (
+        resolved == base or target.is_relative_to(Path(base))
+    )
+    try:
+        data_root = _frago_data_root()
+        in_frago_data = target == data_root or target.is_relative_to(data_root)
+    except OSError:
+        in_frago_data = False
+
+    if in_touched or in_session_root or in_frago_data:
+        return target
+
+    descendant_allowed = await asyncio.to_thread(_descendant_touched_paths, sid)
+    if resolved in descendant_allowed:
+        return target
+
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            f"Refused: {path} is outside writable session sandbox "
+            "(not touched by session/descendants, outside session cwd and FRAGO_HOME/data)"
+        ),
+    )
+
+
+async def _is_path_writable(sid: str, path: str) -> bool:
+    """复用 ``_writable_target`` 唯一真源判定当前会话是否可写该路径。"""
+    try:
+        await _writable_target(sid, path)
+        return True
+    except HTTPException:
+        return False
+
+
 class WriteSessionFileRequest(BaseModel):
     """``PUT /workbench/sessions/{sid}/file`` 的请求体：要改的那份文件路径与新正文。"""
 
@@ -2570,12 +2884,15 @@ async def read_session_file(
         description="touched=仅本会话改过的文件（默认）；cited=引用溯源/本地链接沙箱只读预览",
     ),
 ) -> dict[str, Any]:
-    """取文件正文，给浮窗/侧栏预览用。默认走 ``touched`` 严格白名单，``scope=cited`` 走沙箱只读预览。"""
+    """取文件正文，给浮窗/侧栏预览用。默认走 ``touched`` 严格白名单，``scope=cited`` 走沙箱预览，并统一返回 ``writable`` 权威标记。"""
     effective_scope = scope if isinstance(scope, str) else "touched"
     if effective_scope == "cited":
         target = await _cited_target(sid, path)
-        return _read_body(target, path)
-    return await _read_text(sid, path)
+        body = _read_body(target, path)
+    else:
+        body = await _read_text(sid, path)
+    body["writable"] = body.get("text") is not None and await _is_path_writable(sid, path)
+    return body
 
 
 # 对照最多摆这么多行。两列并排，行数再往上没人会一行行看了；而算对齐要两边都在手上，
@@ -2636,7 +2953,7 @@ async def _compute_file_diff(
 @router.put("/workbench/sessions/{sid}/file")
 async def write_session_file(sid: str, request: WriteSessionFileRequest) -> dict[str, Any]:
     """保存人类在 FileViewer Edit 模式中修改的文本文件，并返回最新内容与最新版本比较结果。"""
-    listed = await _listed_target(sid, request.path)
+    listed = await _writable_target(sid, request.path)
     encoded = request.text.encode("utf-8")
     if len(encoded) > _PREVIEW_MAX_BYTES:
         raise HTTPException(
@@ -2656,6 +2973,7 @@ async def write_session_file(sid: str, request: WriteSessionFileRequest) -> dict
         return _read_body(listed, request.path)
 
     current = await asyncio.to_thread(_save_and_read)
+    current["writable"] = current.get("text") is not None
     diff = await _compute_file_diff(sid, listed, current)
     return {
         **current,
@@ -2666,7 +2984,7 @@ async def write_session_file(sid: str, request: WriteSessionFileRequest) -> dict
 @router.get("/workbench/sessions/{sid}/file/diff")
 async def read_session_file_diff(
     sid: str,
-    path: str = Query(..., description="要看改动的那一份文件，必须是本会话改过的其中之一"),
+    path: str = Query(..., description="要看改动的那一份文件（本会话改动或安全可写沙箱内文件）"),
 ) -> dict[str, Any]:
     """这份文件「改动之前」与「现在」对齐好的两列，给浮窗的 Changes 那一档用。
 
@@ -2678,24 +2996,29 @@ async def read_session_file_diff(
     对齐在服务端算：左边那一侧本来就只有这里有。`rows` 每一行是一对格子，左边空着表示那一行
     这一侧没有东西（整行删掉、或整份都是新增）。
 
-    门与 `/file` 是同一套（:func:`_listed_target`）；拿到的是**解析好的绝对路径**，左边那一
-    侧也照它去 git 里取——拿请求里那个相对的原样去取，git 会按服务进程的目录算，摆出来的
-    又是另一个文件的历史。
+    门与 `/file` 写入保持一致（先认本会话改动清单，否则走 :func:`_writable_target`）；拿到的是
+    **解析好的绝对路径**，左边那一侧也照它去 git 里取——拿请求里那个相对的原样去取，git 会按
+    服务进程的目录算，摆出来的又是另一个文件的历史。
     """
-    listed = await _listed_target(sid, path)
+    try:
+        listed = await _listed_target(sid, path)
+    except HTTPException as exc:
+        if exc.status_code != 403:
+            raise
+        listed = await _writable_target(sid, path)
     current = await asyncio.to_thread(_read_body, listed, path)
     return await _compute_file_diff(sid, listed, current)
 
 
 def _inside_frago_data(target: str) -> bool:
-    """产物目录（``~/.frago/data``）下的真实路径。
+    """产物目录（``FRAGO_HOME/data``）下的真实路径。
 
     宪法要求运行时数据与产出物落入 ``~/.frago/data/<project>/``，而图片、PDF、脚本产物等
     往往经由命令或脚本生成、不在 Write/Edit 的结构化工具记录里；在会话详情里点「打开所在目录」
     应当允许直接定位这些产物。
     """
     try:
-        data_root = (Path.home() / ".frago" / "data").resolve()
+        data_root = _frago_data_root()
         return target == str(data_root) or Path(target).is_relative_to(data_root)
     except OSError:
         return False
