@@ -68,6 +68,7 @@
      按「深色下浮起来=更浅」给一层半透明白：同一条规则盖在任何一级表面上都抬同样一档，
      不必逐个表面配值。浅色侧同理压一层半透明黑。 */
   --code-bg: rgba(255, 255, 255, 0.07);
+  --progress-code-text: rgba(255, 255, 255, 0.76);
 
   /* Timeline 条的颜色。与原型同一套：深色下是半透明白，浅色下是半透明黑。
      Tailwind 的 `bg-text-primary/20` 在这套 token 上生成不出来（颜色是整段 var，
@@ -334,6 +335,7 @@
   --bg-elevated: #FFFFFF;
   --bg-overlay: rgba(0, 0, 0, 0.35);
   --code-bg: rgba(0, 0, 0, 0.05);
+  --progress-code-text: rgba(0, 0, 0, 0.72);
 
   /* Timeline 条：浅色下压一层半透明黑，与原型一致。 */
   --timeline-bar: rgba(0, 0, 0, 0.1);
@@ -2982,6 +2984,40 @@ a:not(.btn):not(.nav-tab):not(.sidebar-github-link):hover {
 
 .markdown-content em {
   font-style: italic;
+}
+
+.markdown-content img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.markdown-content details {
+  margin: 0.6em 0;
+  padding: 0.5em 0.85em;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}
+
+.markdown-content summary {
+  cursor: pointer;
+  font-weight: var(--font-weight-medium);
+  color: var(--text-primary);
+}
+
+.markdown-content details[open] > summary {
+  margin-bottom: 0.45em;
+}
+
+.markdown-content kbd {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  padding: 0.1em 0.35em;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
 }
 
 /* === Step Content Formatting === */

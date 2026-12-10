@@ -65,13 +65,11 @@ import {
   withTilde,
 } from './filePaths';
 import { FILE_BADGE } from './fileBadge';
-import MarkdownContent from '@/components/ui/MarkdownContent';
-import { parseLineAnchorRange } from '@/components/ui/citations';
-import {
-  MAX_AUTODETECT_CHARS,
-  MAX_HIGHLIGHT_CHARS,
-  loadHighlighter,
-} from '@/utils/codeHighlight';
+import MarkdownDocumentView from '@/components/ui/markdown/MarkdownDocumentView';
+import { parseLineAnchorRange, type FileLinkTarget } from '@/components/ui/citations';
+import { useHighlightedHtml } from '@/hooks/useHighlightedHtml';
+
+export { useHighlightedHtml };
 
 export interface PackedAnnotationsPayload {
   text: string;
@@ -114,42 +112,6 @@ export function humanSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10240 ? 1 : 0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-/**
- * 把内容染上色。交回的是可以直接塞进 `dangerouslySetInnerHTML` 的 HTML——引擎自己会把
- * 正文里的尖括号转义掉，这一点是它的契约（`highlight()` 的输出永远是转义过的）。
- *
- * 交回 null 表示**不染色**：内容还没到、太大、或引擎取不回来。那边照原样摆纯文本。
- */
-export function useHighlightedHtml(text: string | null, lang: string): string | null {
-  const [html, setHtml] = useState<string | null>(null);
-  useEffect(() => {
-    if (text === null) {
-      setHtml(null);
-      return;
-    }
-    const budget = lang ? MAX_HIGHLIGHT_CHARS : MAX_AUTODETECT_CHARS;
-    if (text.length > budget) {
-      setHtml(null);
-      return;
-    }
-    let alive = true;
-    loadHighlighter()
-      .then((hljs) => {
-        if (!alive) return;
-        if (lang && hljs.getLanguage(lang)) setHtml(hljs.highlight(text, { language: lang }).value);
-        else if (text.length <= MAX_AUTODETECT_CHARS) setHtml(hljs.highlightAuto(text).value);
-        else setHtml(null);
-      })
-      .catch(() => {
-        if (alive) setHtml(null);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [text, lang]);
-  return html;
 }
 
 interface DraftRange {
@@ -448,7 +410,14 @@ export default function FileViewer({
   const { t } = useTranslation();
   const internalAnnotations = useFileAnnotations(externalAnnotations ? null : sessionId);
   const annState = externalAnnotations ?? internalAnnotations;
-  const { annotations, tracePath, addAnnotation, removeAnnotation } = annState;
+  const {
+    annotations,
+    tracePath,
+    addAnnotation,
+    removeAnnotation,
+    markAnnotationsSent,
+    toggleAnnotationSent,
+  } = annState;
   const filePins = useFilePins((s) => s.pins);
   const toggleFilePin = useFilePins((s) => s.togglePin);
 
@@ -459,19 +428,22 @@ export default function FileViewer({
     sourceKey: string;
     activeDir: string | null;
     previewFile: string | null;
+    previewLine?: string;
     returnDir: string | null;
   }>({
     sourceKey,
     activeDir: null,
     previewFile: null,
+    previewLine: undefined,
     returnDir: null,
   });
   const activeDirState =
     dirState.sourceKey === sourceKey
       ? dirState
-      : { sourceKey, activeDir: null, previewFile: null, returnDir: null };
+      : { sourceKey, activeDir: null, previewFile: null, previewLine: undefined, returnDir: null };
   const activeDir = activeDirState.activeDir;
   const previewFileFromDir = activeDirState.previewFile;
+  const previewLineFromDir = activeDirState.previewLine;
   const returnDir = activeDirState.returnDir;
   const isDirectoryView = Boolean(activeDir && !previewFileFromDir);
   const [dirListing, setDirListing] = useState<FileListing | null>(null);
@@ -512,23 +484,30 @@ export default function FileViewer({
     () => (isDirectoryView ? null : mediaKindOf(path)),
     [isDirectoryView, path]
   );
+  const serverWritable = content?.writable;
   const canEdit = useMemo(
-    () => (isDirectoryView ? false : isEditableTextFile(path)),
-    [isDirectoryView, path]
+    () =>
+      isDirectoryView
+        ? false
+        : isEditableTextFile(path) && (serverWritable === undefined ? true : serverWritable),
+    [isDirectoryView, path, serverWritable]
   );
   const fileRawUrl = useCallback(
     (p: string) => `/api/file?disposition=inline&path=${encodeURIComponent(p)}`,
     []
   );
+  const isReferencedFile = file?.action === 'referenced';
   const modeTabs = useMemo(() => {
     const tabs: Array<'preview' | 'file' | 'changes' | 'edit'> = [];
     if (previewKind) tabs.push('preview');
-    tabs.push('file', 'changes');
+    tabs.push('file');
+    if (!isReferencedFile || canEdit) tabs.push('changes');
     if (canEdit) tabs.push('edit');
     return tabs;
-  }, [previewKind, canEdit]);
+  }, [previewKind, isReferencedFile, canEdit]);
 
-  const lineRange = useMemo(() => parseLineAnchorRange(line), [line]);
+  const effectiveLine = previewFileFromDir ? previewLineFromDir : line;
+  const lineRange = useMemo(() => parseLineAnchorRange(effectiveLine), [effectiveLine]);
   const [mode, setMode] = useState<'preview' | 'file' | 'changes' | 'edit'>(() =>
     initialMode ?? (lineRange ? 'file' : previewKindOf(files[index]?.path ?? '') ? 'preview' : 'file')
   );
@@ -762,6 +741,7 @@ export default function FileViewer({
             size: rawText.length,
             text: isBinary ? null : rawText,
             reason: isBinary ? ('not-text' as const) : null,
+            writable: false,
           };
         }
         throw err;
@@ -914,16 +894,37 @@ export default function FileViewer({
   );
 
   const openFileFromDirectory = useCallback(
-    (targetFile: string) => {
+    (targetFile: string, targetLine?: string) => {
       const originDir = activeDir ?? (dirListing?.path ? normalizeDirPath(dirListing.path) : null);
       setDirState({
         sourceKey,
         activeDir: originDir,
         previewFile: targetFile,
+        previewLine: targetLine,
         returnDir: originDir,
       });
     },
     [sourceKey, activeDir, dirListing]
+  );
+
+  const handleMarkdownFileLinkClick = useCallback(
+    (target: FileLinkTarget) => {
+      if (!target.path) return;
+      if (isExplicitDirPath(target.path)) {
+        enterDirectory(target.path);
+        return;
+      }
+      const fallbackDir = effectivePath ? parentDirPath(effectivePath) : parentDirPath(path);
+      const originDir = activeDir ?? fallbackDir;
+      setDirState({
+        sourceKey,
+        activeDir: originDir,
+        previewFile: target.path,
+        previewLine: target.line,
+        returnDir: originDir,
+      });
+    },
+    [sourceKey, activeDir, effectivePath, path, enterDirectory]
   );
 
   const backToDirectory = useCallback(() => {
@@ -1227,18 +1228,24 @@ export default function FileViewer({
     onStep,
   ]);
 
+  const pendingAnnotations = useMemo(
+    () => annotations.filter((a) => !a.sent),
+    [annotations]
+  );
+
   const handlePackToPrompt = useCallback(() => {
-    if (!annotations.length) return;
+    if (!pendingAnnotations.length) return;
     const effectiveTrace =
       tracePath || `~/.frago/sessions/.../${sessionId}/file-annotations.json`;
-    const promptText = formatPackedAnnotationsPrompt(annotations, effectiveTrace);
+    const promptText = formatPackedAnnotationsPrompt(pendingAnnotations, effectiveTrace);
     onPackPrompt?.({
       text: promptText,
-      count: annotations.length,
+      count: pendingAnnotations.length,
       tracePath: effectiveTrace,
     });
+    markAnnotationsSent(pendingAnnotations.map((a) => a.id));
     onClose();
-  }, [annotations, tracePath, sessionId, onPackPrompt, onClose]);
+  }, [pendingAnnotations, tracePath, sessionId, onPackPrompt, markAnnotationsSent, onClose]);
 
   const isEditDirty = text !== null && editText !== text;
 
@@ -1255,6 +1262,7 @@ export default function FileViewer({
         size: typeof res?.size === 'number' ? res.size : new Blob([nextText]).size,
         text: nextText,
         reason: res?.reason ?? null,
+        writable: res?.writable ?? true,
       });
       setEditText(nextText);
       if (res?.diff) {
@@ -1499,27 +1507,31 @@ export default function FileViewer({
           ) : null}
 
           <span className="ml-1 flex shrink-0 items-center gap-0.5">
-            <span className="mr-1 font-mono text-[11px] text-text-muted">
-              {index + 1} / {files.length}
-            </span>
-            <button
-              type="button"
-              data-testid="file-viewer-prev"
-              title={t('workbench.files.prev')}
-              onClick={() => onStep(-1)}
-              className={iconBtn}
-            >
-              <ChevronLeft size={14} />
-            </button>
-            <button
-              type="button"
-              data-testid="file-viewer-next"
-              title={t('workbench.files.next')}
-              onClick={() => onStep(1)}
-              className={iconBtn}
-            >
-              <ChevronRight size={14} />
-            </button>
+            {file.action !== 'referenced' ? (
+              <>
+                <span className="mr-1 font-mono text-[11px] text-text-muted">
+                  {index + 1} / {files.length}
+                </span>
+                <button
+                  type="button"
+                  data-testid="file-viewer-prev"
+                  title={t('workbench.files.prev')}
+                  onClick={() => onStep(-1)}
+                  className={iconBtn}
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <button
+                  type="button"
+                  data-testid="file-viewer-next"
+                  title={t('workbench.files.next')}
+                  onClick={() => onStep(1)}
+                  className={iconBtn}
+                >
+                  <ChevronRight size={14} />
+                </button>
+              </>
+            ) : null}
             <button
               type="button"
               data-testid="file-viewer-pin"
@@ -2023,13 +2035,14 @@ export default function FileViewer({
                 ) : null}
 
                 {previewKind === 'markdown' ? (
-                  <div
-                    data-testid="file-viewer-md-preview"
+                  <MarkdownDocumentView
+                    testId="file-viewer-md-preview"
+                    scrollable={false}
+                    content={text}
+                    filePath={effectivePath ?? path}
                     onMouseUp={handlePreviewMouseUp}
-                    className="mx-auto w-full max-w-[820px] flex-1 px-6 py-5 text-[13px] leading-[1.7] text-text-primary"
-                  >
-                    <MarkdownContent content={text} />
-                  </div>
+                    onFileLinkClick={handleMarkdownFileLinkClick}
+                  />
                 ) : (
                   <iframe
                     ref={htmlIframeRef}
@@ -2267,16 +2280,22 @@ export default function FileViewer({
                         ? `L${ann.line_start}`
                         : `L${ann.line_start}–L${ann.line_end}`;
                     const targetIdx = files.findIndex((f) => f.path === ann.file);
+                    const isSent = Boolean(ann.sent);
                     return (
                       <div
                         key={ann.id}
                         data-testid="file-viewer-annotation-item"
+                        data-sent={isSent ? 'true' : 'false'}
                         onClick={() => {
                           if (targetIdx >= 0 && targetIdx !== index) {
                             onStep(targetIdx - index);
                           }
                         }}
-                        className="cursor-pointer rounded-[8px] border border-border-color bg-bg-primary p-2.5 transition-colors hover:border-border-strong"
+                        className={`group cursor-pointer rounded-[8px] border p-2.5 transition-all hover:border-border-strong ${
+                          isSent
+                            ? 'border-border-color/70 bg-bg-primary/80 opacity-75 hover:opacity-100'
+                            : 'border-border-color bg-bg-primary'
+                        }`}
                       >
                         <div className="mb-1 flex items-center gap-1.5 text-[11px]">
                           <span className="font-mono text-[11px] text-text-dim">#{idx + 1}</span>
@@ -2289,6 +2308,35 @@ export default function FileViewer({
                           <span className="shrink-0 rounded-[4px] bg-accent-warning-10 px-1.5 py-[1px] font-mono text-[10px] font-semibold text-accent-warning">
                             {rangeLabel}
                           </span>
+                          {isSent ? (
+                            <button
+                              type="button"
+                              data-testid={`file-viewer-annotation-toggle-sent-${ann.id}`}
+                              title={t('workbench.files.annotationClickToUnsend')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleAnnotationSent(ann.id);
+                              }}
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-border-color bg-bg-active px-1.5 py-[1px] text-[10px] font-medium text-text-secondary transition-colors hover:border-border-strong hover:bg-bg-hover hover:text-text-primary"
+                            >
+                              <Check size={10} />
+                              <span>{t('workbench.files.annotationSentBadge')}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              data-testid={`file-viewer-annotation-toggle-sent-${ann.id}`}
+                              title={t('workbench.files.annotationMarkSent')}
+                              aria-label={t('workbench.files.annotationMarkSent')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleAnnotationSent(ann.id);
+                              }}
+                              className="inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[4px] text-text-muted opacity-0 transition-opacity hover:bg-bg-hover hover:text-text-primary focus-visible:opacity-100 group-hover:opacity-100"
+                            >
+                              <Check size={11} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             data-testid={`file-viewer-annotation-delete-${ann.id}`}
@@ -2319,12 +2367,16 @@ export default function FileViewer({
                 <button
                   type="button"
                   data-testid="file-viewer-pack-btn"
-                  disabled={annotations.length === 0}
+                  disabled={pendingAnnotations.length === 0}
                   onClick={handlePackToPrompt}
                   className="flex w-full items-center justify-center gap-1.5 rounded-[8px] border border-[var(--sel-border)] bg-[var(--sel-bg)] px-3 py-2 text-[12px] font-semibold text-text-primary transition-colors hover:bg-bg-active disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <Send size={13} />
-                  <span>{t('workbench.files.packToPrompt', { n: annotations.length })}</span>
+                  <span>
+                    {annotations.length > 0 && pendingAnnotations.length === 0
+                      ? t('workbench.files.allAnnotationsSent')
+                      : t('workbench.files.packToPrompt', { n: pendingAnnotations.length })}
+                  </span>
                 </button>
                 <span className="text-center text-[11px] text-text-dim">
                   {t('workbench.files.packFootHint')}

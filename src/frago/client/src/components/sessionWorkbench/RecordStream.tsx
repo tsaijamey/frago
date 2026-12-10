@@ -59,6 +59,7 @@ import RecordCard, {
   formatClock,
   formatDuration,
   previewArgs,
+  type AgentSayProgressState,
   type DeliveryTriadData,
   type DeliveryTriadFile,
   type RecordStreamActions,
@@ -2128,6 +2129,9 @@ export default function RecordStream({
         ((filePath: string) => {
           setPeek({ path: filePath, size: null, mode: 'changes' });
         }),
+      onPreviewFile: (filePath: string) => {
+        setPeek({ path: filePath, size: null, mode: 'preview' });
+      },
       onSelectSession,
     }),
     [onOpenFileDiff, onSelectSession]
@@ -2660,12 +2664,21 @@ export default function RecordStream({
   /** 一条记录连同挂在它下面的进度。只有对得上某份进度的记录才多包一层。 */
   const renderRecord = (record: WorkbenchRecord) => {
     const trail = trailOf.get(record.id);
+    const progressState: AgentSayProgressState | undefined =
+      record.kind === 'agent.say' && record.agent_path.length === 0
+        ? finalAgentSayIds.has(record.id)
+          ? 'final'
+          : sessionRunning && record.id === lastAgentSayId
+            ? 'progress-live'
+            : 'progress'
+        : undefined;
     const bare = (
       <RecordCard
         key={record.id}
         record={record}
         sessionId={sessionId ?? ''}
         streaming={Boolean(sessionRunning && record.id === lastAgentSayId)}
+        progressState={progressState}
       />
     );
     const decisionReveal =
@@ -4839,11 +4852,12 @@ export default function RecordStream({
         (() => {
           const baseList = sessionFiles ?? [];
           const foundIdx = baseList.findIndex((f) => f.path === peek.path);
-          const viewerFiles: SessionFileRow[] =
-            foundIdx >= 0
-              ? baseList
-              : [{ path: peek.path, action: 'modified', count: 1, first_seq: 0 }, ...baseList];
-          const viewerIdx = foundIdx >= 0 ? foundIdx : 0;
+          const isTouchedFile = foundIdx >= 0;
+          const viewerFiles: SessionFileRow[] = isTouchedFile
+            ? baseList
+            : [{ path: peek.path, action: 'referenced', count: 1, first_seq: 0 }];
+          const viewerIdx = isTouchedFile ? foundIdx : 0;
+          const effectiveScope = peek.scope ?? (isTouchedFile ? undefined : 'cited');
           return (
             <FileViewer
               sessionId={sessionId ?? ''}
@@ -4851,9 +4865,10 @@ export default function RecordStream({
               index={viewerIdx}
               line={peek.line}
               initialMode={peek.mode}
-              scope={peek.scope}
+              scope={effectiveScope}
               onClose={() => setPeek(null)}
               onStep={(delta) => {
+                if (!isTouchedFile) return;
                 const total = viewerFiles.length;
                 if (!total) return;
                 const nextIdx = (viewerIdx + delta + total) % total;

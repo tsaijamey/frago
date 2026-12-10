@@ -19,7 +19,7 @@ import {
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
-export type AvatarSize = 16 | 20 | 22 | 24 | 28 | 32 | 40 | 48 | 52 | 64 | 72;
+export type AvatarSize = 16 | 18 | 20 | 22 | 24 | 28 | 32 | 40 | 48 | 52 | 64 | 72;
 
 export type AvatarStatusBadge =
   | 'running'

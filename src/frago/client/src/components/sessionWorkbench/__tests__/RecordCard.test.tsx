@@ -1539,3 +1539,159 @@ describe('Top-2 Stop 守卫纠偏渲染与原型对齐', () => {
     expect(drawer.textContent).toContain('[单选] 这个 skill 装在哪里？');
   });
 });
+
+describe('路线 A 第二阶段：「同岗分身回传」独立原生卡片', () => {
+  it('解析 kind="clone" 回传报文并渲染独立原生卡片（头像、模式徽标、depth=1、分派子任务、cwd、预览报告与打开分身会话）', () => {
+    const onSelectSession = vi.fn();
+    const onPreviewFile = vi.fn();
+    const cloneCallbackText = [
+      '<frago-async-callback kind="clone" mode="clone" job_id="disp-5a574cf2" employee_id="lenovo" session_id="7ade2b88-b85b-5184-b981-e6c0f0a3f6f6" clone_depth="1" clone_label="APEXP-5128 · 回归报错排查" cwd="/Users/frago/Repos/prod-rec-agent-service-wt-5128" report_file="/Users/frago/.frago/data/lenovo/20261209-apexp-5128/report.md" status="completed">',
+      '【同岗分身异步回传】来自 `lenovo` 的 1 层同岗分身（会话 `7ade2b88-b85b-5184-b981-e6c0f0a3f6f6`，模式：分身并发 (clone)）',
+      '- 派发单号：`disp-5a574cf2`',
+      '- 分身标签：APEXP-5128 · 回归报错排查',
+      '- 分派子任务：排查 MasterAgent develop 回归测试报错并落盘诊断报告',
+      '- 执行状态：`completed` (exit_code=0)',
+      '- 交付报告：`/Users/frago/.frago/data/lenovo/20261209-apexp-5128/report.md`（总计 680 字）',
+      '',
+      '### 同岗分身交付结果',
+      '已复现并定位 develop 分支 2 处回归断言失败根因，完整诊断与修复建议已落盘交付报告。',
+      '',
+      '---',
+      '请基于上述同岗分身回传结果汇总验货：',
+      '1. 若结论清晰完整，请整合后在当前会话统一向人类汇报收口；',
+      '</frago-async-callback>',
+    ].join('\n');
+
+    render(
+      <RecordStreamActionsContext.Provider value={{ onSelectSession, onPreviewFile }}>
+        <RecordCard
+          record={makeRecord('user.say', { payload: { text: cloneCallbackText } })}
+          sessionId={SID}
+        />
+      </RecordStreamActionsContext.Provider>
+    );
+
+    const card = screen.getByTestId('clone-callback-card');
+    expect(card.className).toContain('cb-card');
+    expect(card.className).toContain('is-clone');
+    expect(card.getAttribute('data-callback-kind')).toBe('clone');
+    expect(screen.getByTestId('cb-clone-av-lenovo')).toBeTruthy();
+    expect(card.textContent).toContain('同岗分身回传');
+    expect(screen.getByTestId('clone-callback-label').textContent).toContain('APEXP-5128 · 回归报错排查');
+    expect(screen.getByTestId('clone-callback-mode').textContent).toBe('分身并发');
+    expect(screen.getByTestId('clone-callback-depth').textContent).toBe('depth=1');
+    expect(screen.getByTestId('async-callback-exit').textContent).toBe('exit 0');
+    expect(screen.getByTestId('async-callback-summary').textContent).toContain('分派子任务');
+    expect(screen.getByTestId('clone-callback-cwd').textContent).toContain('prod-rec-agent-service-wt-5128');
+    // 尾部样板提示词被剥离，只留交付正文
+    expect(screen.getByTestId('async-callback-body').textContent).toContain('已复现并定位 develop 分支');
+    expect(screen.getByTestId('async-callback-body').textContent).not.toContain('请基于上述同岗分身回传结果汇总验货');
+
+    // 底栏双按钮交互
+    fireEvent.click(screen.getByTestId('clone-cb-report-btn'));
+    expect(onPreviewFile).toHaveBeenCalledWith(
+      '/Users/frago/.frago/data/lenovo/20261209-apexp-5128/report.md'
+    );
+    fireEvent.click(screen.getByTestId('clone-cb-open-btn'));
+    expect(onSelectSession).toHaveBeenCalledWith('7ade2b88-b85b-5184-b981-e6c0f0a3f6f6');
+  });
+
+  it('mode="clone_resume" 时模式徽标显示「分身续跑」', () => {
+    const resumeText = [
+      '<frago-async-callback kind="clone" mode="clone_resume" job_id="disp-resume-01" employee_id="lenovo" session_id="7ade2b88-b85b-5184-b981-e6c0f0a3f6f6" clone_depth="1" status="completed">',
+      '【同岗分身异步回传】来自 `lenovo` 的 1 层同岗分身（会话 `7ade2b88-b85b-5184-b981-e6c0f0a3f6f6`，模式：分身续跑 (clone_resume)）',
+      '- 派发单号：`disp-resume-01`',
+      '- 分派子任务：补充回归日志核验',
+      '- 执行状态：`completed` (exit_code=0)',
+      '',
+      '### 同岗分身交付结果',
+      '已补齐回归日志与边界断言。',
+      '</frago-async-callback>',
+    ].join('\n');
+
+    render(
+      <RecordCard
+        record={makeRecord('user.say', { payload: { text: resumeText } })}
+        sessionId={SID}
+      />
+    );
+    expect(screen.getByTestId('clone-callback-mode').textContent).toBe('分身续跑');
+  });
+});
+
+describe('AgentSay 非 stop 过程消息视觉弱化（progressState）', () => {
+  it('progress 态渲染为「过程」轻头部、紧凑顶距与 wb-say-progress 正文类', () => {
+    const { container } = render(
+      <RecordCard
+        record={makeRecord('agent.say', {
+          payload: { text: '**正在检查** `RecordCard.tsx` 实现。' },
+        })}
+        sessionId={SID}
+        progressState="progress"
+      />
+    );
+    const article = container.querySelector('article[data-kind="agent.say"]');
+    expect(article?.getAttribute('data-say-role')).toBe('progress');
+    expect(article?.className).toContain('pt-1.5');
+    expect(container.querySelector('.wb-record-head')?.textContent).toContain('过程');
+    const md = container.querySelector('.markdown-content');
+    expect(md?.className).toContain('wb-say-progress');
+    expect(md?.className).not.toContain('text-text-primary');
+  });
+
+  it('progress-live 态豁免降级：显示「进行中」与 wb-say-progress-live', () => {
+    const { container } = render(
+      <RecordCard
+        record={makeRecord('agent.say', {
+          payload: { text: '正在执行前端构建与测试...' },
+        })}
+        sessionId={SID}
+        streaming
+        progressState="progress-live"
+      />
+    );
+    const article = container.querySelector('article[data-kind="agent.say"]');
+    expect(article?.getAttribute('data-say-role')).toBe('progress-live');
+    expect(article?.className).toContain('pt-2');
+    expect(container.querySelector('.wb-record-head')?.textContent).toContain('进行中');
+    const md = container.querySelector('.markdown-content');
+    expect(md?.className).toContain('wb-say-progress-live');
+  });
+
+  it('final 态保持「回复」头部、舒展顶距与主正文墨色', () => {
+    const { container } = render(
+      <RecordCard
+        record={makeRecord('agent.say', {
+          payload: { text: '全部测试通过，已交付。' },
+        })}
+        sessionId={SID}
+        progressState="final"
+      />
+    );
+    const article = container.querySelector('article[data-kind="agent.say"]');
+    expect(article?.getAttribute('data-say-role')).toBe('final');
+    expect(article?.className).toContain('pt-3.5');
+    expect(container.querySelector('.wb-record-head')?.textContent).toContain('回复');
+    const md = container.querySelector('.markdown-content');
+    expect(md?.className).toContain('text-text-primary');
+    expect(md?.className).not.toContain('wb-say-progress');
+  });
+
+  it('子轨迹 agent.say 不受过程弱化影响', () => {
+    const { container } = render(
+      <RecordCard
+        record={makeRecord('agent.say', {
+          agent_path: ['sub-agent-1'],
+          payload: { text: '子轨迹输出' },
+        })}
+        sessionId={SID}
+        progressState="progress"
+      />
+    );
+    const article = container.querySelector('article[data-kind="agent.say"]');
+    expect(article?.getAttribute('data-say-role')).toBeNull();
+    expect(container.querySelector('.wb-record-head')?.textContent).toContain('回复');
+    const md = container.querySelector('.markdown-content');
+    expect(md?.className).not.toContain('wb-say-progress');
+  });
+});

@@ -67,7 +67,12 @@ const MIX_ORDER: SessionFileAction[] = ['modified', 'created', 'deleted'];
  * 在没删过的组里根本不出现，不必再维护一句「带删的版本」。
  */
 export function mixLabel(rows: Group['rows'], t: TFunction): string {
-  const n: Record<SessionFileAction, number> = { created: 0, modified: 0, deleted: 0 };
+  const n: Record<SessionFileAction, number> = {
+    created: 0,
+    modified: 0,
+    deleted: 0,
+    referenced: 0,
+  };
   for (const row of rows) n[row.file.action] += 1;
   return MIX_ORDER.filter((action) => n[action] > 0)
     .map((action) => t(`workbench.files.mix.${action}`, { n: n[action] }))

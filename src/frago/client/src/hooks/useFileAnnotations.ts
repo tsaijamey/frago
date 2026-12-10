@@ -31,6 +31,8 @@ export interface FileAnnotationsState {
   loaded: boolean;
   addAnnotation: (input: NewFileAnnotation) => FileAnnotation | null;
   removeAnnotation: (id: string) => void;
+  markAnnotationsSent: (ids: string[]) => void;
+  toggleAnnotationSent: (id: string) => void;
   clearAnnotations: () => void;
 }
 
@@ -191,6 +193,7 @@ export function useFileAnnotations(sessionId: string | null): FileAnnotationsSta
         quote: input.quote,
         note,
         created_at: Date.now(),
+        sent: false,
       };
       commit([...current.current, entry]);
       return entry;
@@ -206,6 +209,38 @@ export function useFileAnnotations(sessionId: string | null): FileAnnotationsSta
     [commit]
   );
 
+  const markAnnotationsSent = useCallback(
+    (ids: string[]) => {
+      if (!ids.length) return;
+      const targetIds = new Set(ids);
+      let changed = false;
+      const next = current.current.map((a) => {
+        if (targetIds.has(a.id) && !a.sent) {
+          changed = true;
+          return { ...a, sent: true };
+        }
+        return a;
+      });
+      if (changed) commit(next);
+    },
+    [commit]
+  );
+
+  const toggleAnnotationSent = useCallback(
+    (id: string) => {
+      let changed = false;
+      const next = current.current.map((a) => {
+        if (a.id === id) {
+          changed = true;
+          return { ...a, sent: !a.sent };
+        }
+        return a;
+      });
+      if (changed) commit(next);
+    },
+    [commit]
+  );
+
   const clearAnnotations = useCallback(() => {
     if (current.current.length > 0) commit([]);
   }, [commit]);
@@ -216,6 +251,8 @@ export function useFileAnnotations(sessionId: string | null): FileAnnotationsSta
     loaded,
     addAnnotation,
     removeAnnotation,
+    markAnnotationsSent,
+    toggleAnnotationSent,
     clearAnnotations,
   };
 }

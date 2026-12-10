@@ -37,4 +37,9 @@ export const FILE_BADGE: Record<SessionFileAction, FileBadge> = {
     label: 'workbench.files.deleted',
     tone: 'bg-accent-error-10 text-accent-error',
   },
+  referenced: {
+    letter: 'R',
+    label: 'workbench.files.referenced',
+    tone: 'bg-bg-hover text-text-secondary',
+  },
 };

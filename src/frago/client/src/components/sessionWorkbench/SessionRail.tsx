@@ -61,7 +61,12 @@ function isScheduledSession(session: WorkbenchSession): boolean {
   return Boolean(session.local_ops) || (session.origin as string) === 'schedule';
 }
 
+function isCloneSession(session: WorkbenchSession): boolean {
+  return session.relation?.kind === 'clone' || (session.clone_depth ?? 0) >= 1;
+}
+
 function isPureWorker(session: WorkbenchSession): boolean {
+  if (isCloneSession(session)) return false;
   return (
     session.origin === 'worker' &&
     session.relation?.kind !== 'branch' &&
@@ -224,6 +229,16 @@ export default function SessionRail({
     return ids;
   }, [sessions]);
 
+  const runningCloneCountByParent = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of sessions) {
+      if (isCloneSession(s) && s.status === 'running' && s.parent_session_id) {
+        counts.set(s.parent_session_id, (counts.get(s.parent_session_id) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [sessions]);
+
   const lifeOf = useCallback(
     (s: WorkbenchSession) =>
       sessionLifecycleOf(s, {
@@ -331,7 +346,11 @@ export default function SessionRail({
     if (selectedId && !byId.has(selectedId) && allById.has(selectedId)) {
       const sel = allById.get(selectedId)!;
       byId.set(sel.session_id, sel);
-      if (sel.relation?.kind === 'branch' || sel.relation?.kind === 'handoff') {
+      if (
+        sel.relation?.kind === 'branch' ||
+        sel.relation?.kind === 'handoff' ||
+        isCloneSession(sel)
+      ) {
         let cur = sel.parent_session_id;
         const seen = new Set<string>([sel.session_id]);
         while (cur && !seen.has(cur)) {
@@ -348,6 +367,7 @@ export default function SessionRail({
       if (s.session_id === selectedId || pins.isPinned(s.session_id) || pickedDirectIds.has(s.session_id)) {
         return false;
       }
+      if (isCloneSession(s)) return true;
       if (isPureWorker(s)) return true;
       if (isScheduledSession(s) && s.status !== 'error') return true;
       return false;
@@ -394,16 +414,53 @@ export default function SessionRail({
     };
   }, [empFilter, sessions]);
 
+  /** 按 Employee 筛选时的独立候选池：与主列表去噪解耦，完整放行该员工 24h 内主会话、同岗分身、跨岗调用与定时任务（运行中/待拍板/选中豁免截断），无岗位通用 Worker 不混入。 */
+  const employeeFilteredBase = useMemo(() => {
+    if (!empFilter) return null;
+    const byId = new Map<string, WorkbenchSession>();
+    for (const s of pinnedRows) {
+      if (s.employee_id === empFilter) byId.set(s.session_id, s);
+    }
+    for (const s of baseSessions) {
+      if (s.employee_id === empFilter) byId.set(s.session_id, s);
+    }
+    if (pickedGroupIds.size > 0) {
+      for (const s of sessions) {
+        if (s.employee_id === empFilter && pickedGroupIds.has(s.session_id)) {
+          byId.set(s.session_id, s);
+        }
+      }
+    }
+    for (const s of sessions) {
+      if (s.employee_id !== empFilter || byId.has(s.session_id)) continue;
+      if (s.session_id === selectedId || s.status === 'running' || isDecisionSession(s)) {
+        byId.set(s.session_id, s);
+      }
+    }
+    const result: WorkbenchSession[] = [];
+    const emitted = new Set<string>();
+    for (const s of sessions) {
+      if (!byId.has(s.session_id)) continue;
+      emitted.add(s.session_id);
+      result.push(s);
+    }
+    for (const s of byId.values()) {
+      if (emitted.has(s.session_id)) continue;
+      result.push(s);
+    }
+    return result;
+  }, [empFilter, pinnedRows, baseSessions, pickedGroupIds, sessions, selectedId, isDecisionSession]);
+
   const filteredPool = useMemo(() => {
-    return visiblePool.filter((s) => {
-      if (empFilter && s.employee_id !== empFilter) return false;
+    const source = employeeFilteredBase ?? visiblePool;
+    return source.filter((s) => {
       if (railFilter === 'decision') return isDecisionSession(s);
       if (railFilter === 'foryou') return isForYouItem(s);
       return true;
     });
-  }, [visiblePool, empFilter, railFilter, isDecisionSession, isForYouItem]);
+  }, [employeeFilteredBase, visiblePool, railFilter, isDecisionSession, isForYouItem]);
 
-  /** 置顶按置顶序排最前，其余主干严格保持上游「按创建时间固定倒序」原序（不按状态或最近活跃重排），交接链按最新交接创建时间占位，分支/交接挂在父卡下轻缩进。 */
+  /** 主视图：置顶按置顶序排最前，主干保持固定倒序，分支/交接轻缩进；按 Employee 筛选视图：按最近活跃时间统一平铺，不做嵌套缩进树。 */
   const { pinnedTop, restTop, branchChildrenOf, handoffChildrenOf } = useMemo(() => {
     const byId = new Map(filteredPool.map((s) => [s.session_id, s]));
     const branches = new Map<string, WorkbenchSession[]>();
@@ -413,6 +470,28 @@ export default function SessionRail({
     const placedRest = new Set<string>();
 
     const pinRank = new Map(pins.pinned.map((id, i) => [id, i]));
+
+    if (empFilter) {
+      for (const s of filteredPool) {
+        if (pinRank.has(s.session_id)) {
+          pinnedList.push(s);
+        } else {
+          restList.push(s);
+        }
+      }
+      pinnedList.sort((a, b) => pinRank.get(a.session_id)! - pinRank.get(b.session_id)!);
+      restList.sort((a, b) => {
+        const actDiff = activityTs(b) - activityTs(a);
+        if (actDiff !== 0) return actDiff;
+        return b.created_at - a.created_at;
+      });
+      return {
+        pinnedTop: pinnedList,
+        restTop: restList,
+        branchChildrenOf: branches,
+        handoffChildrenOf: handoffs,
+      };
+    }
 
     const resolveHandoffRoot = (session: WorkbenchSession): WorkbenchSession => {
       let cur = session;
@@ -483,7 +562,7 @@ export default function SessionRail({
       branchChildrenOf: branches,
       handoffChildrenOf: handoffs,
     };
-  }, [filteredPool, pins.pinned]);
+  }, [filteredPool, pins.pinned, empFilter]);
 
   const natural = useMemo<RailSections>(
     () => ({ pinned: pinnedTop, rest: restTop }),
@@ -524,7 +603,11 @@ export default function SessionRail({
   const rows = useMemo<RailRow[]>(() => {
     const out: RailRow[] = [];
     const seen = new Set<string>();
-    const appendTree = (session: WorkbenchSession, inPinned: boolean, isBranch: boolean) => {
+    const appendTree = (
+      session: WorkbenchSession,
+      inPinned: boolean,
+      isBranch: boolean
+    ) => {
       if (seen.has(session.session_id)) return;
       seen.add(session.session_id);
       for (const h of handoffChildrenOf.get(session.session_id) ?? []) {
@@ -1092,6 +1175,10 @@ export default function SessionRail({
                     pinned={pins.isPinned(session.session_id)}
                     inPinnedGroup={false}
                     isBranch={row.isBranch}
+                    employeeFilterActive={Boolean(empFilter)}
+                    runningCloneCount={
+                      empFilter ? 0 : (runningCloneCountByParent.get(session.session_id) ?? 0)
+                    }
                     forYou={forYou.infoOf(session.session_id)}
                     sending={sendingId === session.session_id}
                     agentOnIt={busyId === session.session_id && sendingId !== session.session_id}

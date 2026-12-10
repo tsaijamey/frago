@@ -72,6 +72,7 @@ import {
 } from '@/utils/asyncCallbackBlocks';
 import { type EmployeeBlockItem } from '@/utils/employeeBlocks';
 import { EmployeeQuotes } from './EmployeeQuote';
+import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import { SkillQuotes } from './SkillQuote';
 import AttachedImages from './AttachedImages';
 import ImageGridCard from './ImageGridCard';
@@ -361,6 +362,7 @@ export interface DeliveryTriadData {
 
 export interface RecordStreamActions {
   onOpenFileDiff?: (filePath: string) => void;
+  onPreviewFile?: (filePath: string) => void;
   onSelectSession?: (sessionId: string) => void;
 }
 
@@ -485,6 +487,8 @@ function CardHead({
  * 面了。现在**每一条记录的字都从同一条线起**，纸色只决定它有没有底，不决定它站在哪儿。
  * 上下内距照旧只给有纸色的：没有底的那几条不需要把字撑开，撑开反而拉散了行距。
  */
+export type AgentSayProgressState = 'final' | 'progress' | 'progress-live';
+
 function TextShell({
   record,
   icon,
@@ -495,6 +499,8 @@ function TextShell({
   tone = '',
   toneOpenOnly = false,
   headSpacing = false,
+  spacingClass,
+  sayRole,
   collapsible = false,
   defaultOpen = true,
   testId,
@@ -517,6 +523,10 @@ function TextShell({
   toneOpenOnly?: boolean;
   /** 无边框回复行（如 Agent 回复）上方多留出明确留白，不靠横向分割线也能切清边界。 */
   headSpacing?: boolean;
+  /** 可选覆盖上下内距类（如过程消息收紧顶距）。 */
+  spacingClass?: string;
+  /** 主会话 agent.say 的视觉角色（final / progress / progress-live）。 */
+  sayRole?: AgentSayProgressState;
   collapsible?: boolean;
   defaultOpen?: boolean;
   testId?: string;
@@ -525,11 +535,13 @@ function TextShell({
   const effectiveTone = toneOpenOnly && !open ? '' : tone;
   // 有纸色的才撑上下；左右一律给，那是全栏共用的那条起字线。
   const padded = effectiveTone && effectiveTone !== 'bg-transparent';
-  const verticalSpacing = padded ? 'py-2' : headSpacing ? 'pb-0.5 pt-3.5' : 'py-0.5';
+  const verticalSpacing =
+    spacingClass ?? (padded ? 'py-2' : headSpacing ? 'pb-0.5 pt-3.5' : 'py-0.5');
   return (
     <article
       data-kind={record.kind}
       data-group={KIND_GROUP[record.kind]}
+      data-say-role={sayRole}
       data-testid={testId}
       className={`min-w-0 rounded-[8px] px-3 ${verticalSpacing} ${effectiveTone}`}
     >
@@ -716,16 +728,25 @@ function Prose({ text }: { text: string }) {
  * 排过版的正文。agent 的回复本来就是 Markdown 写的——标题、清单、表格、代码块，
  * 照字面铺开等于把排版信息当噪音丢掉，一屏井号和星号读起来比什么都累。
  */
-function Rich({ text, streaming = false }: { text: string; streaming?: boolean }) {
+function Rich({
+  text,
+  streaming = false,
+  className = '',
+}: {
+  text: string;
+  streaming?: boolean;
+  className?: string;
+}) {
   const { t } = useTranslation();
   if (!text) {
     return <p className="text-scaled-prose italic text-text-muted">{t('workbench.record.emptyBody')}</p>;
   }
+  const colorClass = className.includes('wb-say-progress') ? '' : 'text-text-primary';
   return (
     <MarkdownContent
       content={text}
       streaming={streaming}
-      className="text-scaled-prose min-w-0 max-w-full break-words [overflow-wrap:anywhere] leading-[1.72] text-text-primary"
+      className={`text-scaled-prose min-w-0 max-w-full break-words [overflow-wrap:anywhere] leading-[1.72] ${colorClass} ${className}`.trim()}
     />
   );
 }
@@ -753,7 +774,17 @@ const ASYNC_CALLBACK_MODE_KEY: Record<string, string> = {
   send: 'workbench.record.asyncCallback.mode.send',
   invoke: 'workbench.record.asyncCallback.mode.invoke',
   ask: 'workbench.record.asyncCallback.mode.ask',
+  clone: 'workbench.record.asyncCallback.mode.clone',
+  clone_resume: 'workbench.record.asyncCallback.mode.cloneResume',
 };
+
+function formatCompactCwd(rawPath: string): string {
+  const cleaned = rawPath.replace(/\/+$/, '');
+  if (!cleaned) return '';
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length <= 2) return cleaned;
+  return `…/${parts.slice(-2).join('/')}`;
+}
 
 /**
  * 下属 Worker 或同侪员工后台跑完后的异步回传卡片。
@@ -788,13 +819,20 @@ function AsyncCallbackCard({
   const [summaryOpen, setSummaryOpen] = useState(false);
 
   const isZh = i18nInst.language?.startsWith('zh');
+  const isClone = callback.kind === 'clone';
   const isEmployee = callback.kind === 'employee';
   const failed = callback.status === 'failed' || (callback.exitCode !== null && callback.exitCode !== 0);
-  const label = isEmployee
-    ? t('workbench.record.asyncCallback.employeeLabel')
-    : t('workbench.record.asyncCallback.workerLabel');
+  const label = isClone
+    ? t('workbench.record.asyncCallback.cloneLabel')
+    : isEmployee
+      ? t('workbench.record.asyncCallback.employeeLabel')
+      : t('workbench.record.asyncCallback.workerLabel');
   const modeKey = ASYNC_CALLBACK_MODE_KEY[callback.mode];
-  const modeLabel = modeKey ? t(modeKey) : callback.mode;
+  const modeLabel = modeKey
+    ? t(modeKey)
+    : isClone
+      ? t('workbench.record.asyncCallback.mode.clone')
+      : callback.mode;
 
   const statusObj = TASK_STATUS[failed ? 'failed' : 'completed'];
   const statusText = statusObj ? t(statusObj.key) : callback.status;
@@ -803,9 +841,11 @@ function AsyncCallbackCard({
       ? `${statusText} · ${t('workbench.record.exitCode', { code: callback.exitCode })}`
       : statusText;
 
-  const summaryLabel = isEmployee
-    ? t('workbench.record.asyncCallback.originalRequest')
-    : t('workbench.record.asyncCallback.taskSummary');
+  const summaryLabel = isClone
+    ? t('workbench.record.asyncCallback.cloneTaskSummary')
+    : isEmployee
+      ? t('workbench.record.asyncCallback.originalRequest')
+      : t('workbench.record.asyncCallback.taskSummary');
   const hasExpandableSummary =
     Boolean(callback.taskSummary) &&
     (callback.taskSummary.includes('\n') || callback.taskSummary.trim() !== callback.taskTitle.trim());
@@ -841,6 +881,236 @@ function AsyncCallbackCard({
   ] as const;
 
   const cardTone = statusObj?.card ?? TASK_CARD_NEUTRAL;
+
+  if (isClone) {
+    const cloneDepth = Math.max(1, callback.cloneDepth ?? 1);
+    const shortSid = callback.targetSessionId ? callback.targetSessionId.slice(0, 8) : '';
+    const cloneHeadingTag = (callback.cloneLabel || '').trim() || callback.taskTitle || shortSid;
+    const exitVal = callback.exitCode ?? (failed ? 1 : 0);
+    const compactCwd = callback.cwd ? formatCompactCwd(callback.cwd) : '';
+    const previewReportFn = actions.onPreviewFile ?? actions.onOpenFileDiff;
+
+    return (
+      <article
+        data-kind={record.kind}
+        data-group={KIND_GROUP[record.kind]}
+        data-testid="clone-callback-card"
+        data-callback-kind="clone"
+        className={`cb-card is-clone min-w-0 ${cardTone}${failed ? ' is-failed' : ''}`}
+      >
+        <header className="cb-hd">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              aria-expanded={open}
+              className={`inline-flex shrink-0 items-center gap-1 hover:opacity-80 ${
+                failed
+                  ? `text-[11px] font-semibold ${ERR_TEXT}`
+                  : 'text-[11px] font-semibold text-text-secondary'
+              }`}
+            >
+              <ChevronRight
+                size={12}
+                className={`transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
+              />
+            </button>
+            <span className="cb-title">
+              {callback.employeeId ? (
+                <EmployeeAvatar
+                  employeeId={callback.employeeId}
+                  size={18}
+                  testId={`cb-clone-av-${callback.employeeId}`}
+                />
+              ) : null}
+              <span className="shrink-0">{label}</span>
+              {cloneHeadingTag ? (
+                <>
+                  <span aria-hidden="true" className="font-normal text-text-dim">
+                    ·
+                  </span>
+                  <span data-testid="clone-callback-label" className="min-w-0 truncate">
+                    {cloneHeadingTag}
+                  </span>
+                </>
+              ) : null}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span data-testid="clone-callback-mode" className="cb-mode-pill">
+              {modeLabel}
+            </span>
+            <span data-testid="clone-callback-depth" className="cb-depth-pill">
+              depth={cloneDepth}
+            </span>
+            <span
+              data-testid="async-callback-exit"
+              className={`cb-exit ${!failed ? 'ok-clone' : ''}`}
+            >
+              exit {exitVal}
+            </span>
+            {dedupeCount > 1 ? (
+              <span data-testid="async-callback-dedupe" className="cb-dedupe">
+                ×{dedupeCount} deduplicated
+              </span>
+            ) : null}
+            {queueChip}
+            <Timestamp ts={record.ts} />
+            <AgentPath path={record.agent_path} />
+          </div>
+        </header>
+
+        <div className="cb-steps" data-testid="async-callback-steps" data-stage={stage}>
+          {stepItems.map((s, i) => (
+            <span key={s.key} className="inline-flex items-center gap-1.5">
+              {i > 0 ? <span className="text-text-dim">›</span> : null}
+              <span className={`cb-step ${s.state}`}>
+                {s.state === 'done' ? (
+                  <Check size={10} />
+                ) : s.state === 'now' ? (
+                  <Clock size={10} />
+                ) : (
+                  <span aria-hidden className="inline-block h-1.5 w-1.5 rounded-full bg-current opacity-40" />
+                )}
+                <span>{s.label}</span>
+              </span>
+            </span>
+          ))}
+          {callback.jobId ? (
+            <span
+              data-testid="async-callback-job"
+              className="ml-auto shrink-0 font-mono text-[10.5px] text-text-dim"
+            >
+              {callback.jobId}
+            </span>
+          ) : null}
+        </div>
+
+        {open ? (
+          <div className="min-w-0">
+            {callback.taskSummary || compactCwd ? (
+              <div data-testid="async-callback-summary" className="cb-summary">
+                {hasExpandableSummary ? (
+                  <button
+                    type="button"
+                    onClick={() => setSummaryOpen((v) => !v)}
+                    aria-expanded={summaryOpen}
+                    data-testid="async-callback-summary-toggle"
+                    className="cb-summary-btn"
+                  >
+                    <ChevronRight
+                      size={11}
+                      className={`shrink-0 text-text-muted transition-transform duration-200 ${
+                        summaryOpen ? 'rotate-90' : ''
+                      }`}
+                    />
+                    <span className="shrink-0 text-[11px] font-medium text-text-muted">
+                      {summaryLabel}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-text-secondary">
+                      {callback.taskTitle}
+                    </span>
+                    {compactCwd ? (
+                      <span
+                        data-testid="clone-callback-cwd"
+                        className="cb-cwd-pill"
+                        title={`${t('workbench.record.asyncCallback.cloneCwdTitle')}: ${callback.cwd}`}
+                      >
+                        {compactCwd}
+                      </span>
+                    ) : null}
+                  </button>
+                ) : (
+                  <div className="cb-summary-static">
+                    <span className="shrink-0 text-[11px] font-medium text-text-muted">
+                      {summaryLabel}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-text-secondary">
+                      {callback.taskTitle || callback.taskSummary}
+                    </span>
+                    {compactCwd ? (
+                      <span
+                        data-testid="clone-callback-cwd"
+                        className="cb-cwd-pill"
+                        title={`${t('workbench.record.asyncCallback.cloneCwdTitle')}: ${callback.cwd}`}
+                      >
+                        {compactCwd}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+                {hasExpandableSummary && summaryOpen ? (
+                  <div data-testid="async-callback-summary-full" className="cb-summary-full">
+                    {callback.taskSummary}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            <div
+              data-testid="async-callback-body"
+              className="cb-body cb-prose max-h-[230px] min-w-0 overflow-auto"
+            >
+              <Rich text={callback.resultBody} />
+            </div>
+
+            {callback.batchNotice ? (
+              <div
+                data-testid="async-callback-batch-notice"
+                className="border-t border-border-color px-[14px] py-1.5 text-[11px] text-text-muted"
+              >
+                {callback.batchNotice}
+              </div>
+            ) : null}
+
+            {reminders?.length ? (
+              <div className="px-[14px] pb-2">
+                <Reminders items={reminders} record={record} />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {callback.targetSessionId || callback.reportFile ? (
+          <div className="cb-foot" data-testid="async-callback-foot">
+            <span className="min-w-0 truncate">
+              {t('workbench.record.asyncCallback.cloneFootPrefix')} ·{' '}
+              <code className="font-mono text-text-secondary" title={callback.targetSessionId}>
+                {shortSid || callback.targetSessionId}
+              </code>
+              {callback.employeeId
+                ? ` · @${callback.employeeId}（${t('workbench.record.asyncCallback.cloneLedgerNote')}）`
+                : ''}
+            </span>
+            <span className="cb-foot-acts">
+              {callback.reportFile && previewReportFn ? (
+                <button
+                  type="button"
+                  data-testid="clone-cb-report-btn"
+                  onClick={() => previewReportFn(callback.reportFile!)}
+                  className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] border border-border-color bg-bg-card px-2 text-[11px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                >
+                  <FileText size={11} />
+                  <span>{t('workbench.record.asyncCallback.previewReport')}</span>
+                </button>
+              ) : null}
+              {callback.targetSessionId && actions.onSelectSession ? (
+                <button
+                  type="button"
+                  data-testid="clone-cb-open-btn"
+                  onClick={() => actions.onSelectSession?.(callback.targetSessionId)}
+                  className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] border border-border-color bg-bg-card px-2 text-[11px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                >
+                  <span>{t('workbench.record.asyncCallback.openCloneSession')}</span>
+                  <ExternalLink size={11} />
+                </button>
+              ) : null}
+            </span>
+          </div>
+        ) : null}
+      </article>
+    );
+  }
 
   return (
     <article
@@ -1434,7 +1704,15 @@ function RectifyStrip({ meta }: { meta: RectifyMeta }) {
  * 只认主会话的回复：子 agent 问的是主控，主控看的是 tmux 会话、看不到页面上的卡片，
  * 画成可点的卡只会让人替主控作答。子 agent 那一块照普通代码块显示。
  */
-function AgentSay({ record, streaming = false }: { record: WorkbenchRecord; streaming?: boolean }) {
+function AgentSay({
+  record,
+  streaming = false,
+  progressState,
+}: {
+  record: WorkbenchRecord;
+  streaming?: boolean;
+  progressState?: AgentSayProgressState;
+}) {
   const { t } = useTranslation();
   const voice = useContext(RecordVoiceContext);
   const p = record.payload;
@@ -1473,31 +1751,72 @@ function AgentSay({ record, streaming = false }: { record: WorkbenchRecord; stre
     ? parseDeliveryTriad(p.delivery_triad)
     : null;
   const rectifyMeta = !record.agent_path.length ? parseRectifyMeta(p.rectify) : null;
+  const isMainAgentSay = record.agent_path.length === 0;
+  const effectiveState: AgentSayProgressState | undefined = isMainAgentSay
+    ? progressState ?? 'final'
+    : undefined;
+  const isProgress = effectiveState === 'progress';
+  const isProgressLive = effectiveState === 'progress-live';
+  const bodyClassName = isProgress
+    ? 'wb-say-progress'
+    : isProgressLive
+      ? 'wb-say-progress-live'
+      : '';
+  const headIcon = isProgress ? (
+    <span
+      aria-hidden="true"
+      className="inline-block h-[5px] w-[5px] shrink-0 rounded-full bg-[var(--text-dim)]"
+    />
+  ) : isProgressLive ? (
+    <span
+      aria-hidden="true"
+      className="inline-block h-[6px] w-[6px] shrink-0 rounded-full bg-[var(--accent-primary)] animate-pulse"
+    />
+  ) : (
+    <Bot size={12} />
+  );
+  const headLabel = isProgress
+    ? t('workbench.record.kind.agentProgress')
+    : isProgressLive
+      ? t('workbench.record.kind.agentProgressLive')
+      : voice?.agent ?? t(KIND_LABEL_KEY['agent.say']);
+  const headLabelTone = isProgress
+    ? 'text-[11px] font-normal text-text-muted'
+    : isProgressLive
+      ? 'text-[11.5px] font-medium text-text-secondary'
+      : 'text-[12px] font-medium text-text-secondary';
+  const spacingClass = isProgress
+    ? 'pb-0.5 pt-1.5'
+    : isProgressLive
+      ? 'pb-0.5 pt-2'
+      : 'pb-0.5 pt-3.5';
   return (
     <TextShell
       record={record}
-      icon={<Bot size={12} />}
-      label={voice?.agent ?? t(KIND_LABEL_KEY['agent.say'])}
+      icon={headIcon}
+      label={headLabel}
       /* 署名不该跟它署的那段话一样黑。正文就在下一行、13px、最深的墨色；头上再压一行
          同色的粗字，两个都想当主角，读到的人先看到的是"回复"两个字而不是回复本身。
          降到次级墨色加中等字重——认得出是发言（实心字），但不跟正文抢。
          模型名不在这里写：每一轮都重写一遍同一个牌子，一场会话几百轮就是几百遍；
          名字常驻在输入框右下那边，一次性说清"现在是谁在答"。 */
-      labelTone="text-[11px] font-medium text-text-secondary"
+      labelTone={headLabelTone}
       tone="bg-transparent"
       headSpacing
+      spacingClass={spacingClass}
+      sayRole={effectiveState}
     >
       {trailing ? (
         <>
           {rectifyMeta ? (
             <>
-              <Rich text={trailing.body} streaming={streaming} />
+              <Rich text={trailing.body} streaming={streaming} className={bodyClassName} />
               <RectifyStrip meta={rectifyMeta} />
               <DecisionReply
                 recordId={record.id}
                 text={bodyWithoutGrid}
                 split={{ ...trailing, body: '' }}
-                rich={(s) => <Rich text={s} streaming={streaming} />}
+                rich={(s) => <Rich text={s} streaming={streaming} className={bodyClassName} />}
               />
             </>
           ) : (
@@ -1505,7 +1824,7 @@ function AgentSay({ record, streaming = false }: { record: WorkbenchRecord; stre
               recordId={record.id}
               text={bodyWithoutGrid}
               split={trailing}
-              rich={(s) => <Rich text={s} streaming={streaming} />}
+              rich={(s) => <Rich text={s} streaming={streaming} className={bodyClassName} />}
             />
           )}
           {deliveryTriad ? <DeliveryTriad data={deliveryTriad} /> : null}
@@ -1515,7 +1834,7 @@ function AgentSay({ record, streaming = false }: { record: WorkbenchRecord; stre
         </>
       ) : (
         <>
-          <Rich text={displayText} streaming={streaming} />
+          <Rich text={displayText} streaming={streaming} className={bodyClassName} />
           {deliveryTriad ? <DeliveryTriad data={deliveryTriad} /> : null}
           {imageGrids.map((grid, idx) => (
             <ImageGridCard key={`grid-${idx}`} block={grid} />
@@ -3081,6 +3400,8 @@ export interface RecordCardProps {
   sessionId: string;
   /** 仅当前会话处于流式输出且为末尾 `agent.say` 时传 `true`。 */
   streaming?: boolean;
+  /** 主会话 `agent.say` 的视觉层级：最终交付 / 历史过程 / 运行态末条过程。 */
+  progressState?: AgentSayProgressState;
 }
 
 /**
@@ -3088,7 +3409,12 @@ export interface RecordCardProps {
  * 重渲染一次整栏；不记忆化的话那两百张全部重跑一遍分发与格式化，追加越密越卡，正是
  * "会话在跑的时候滚动很慢"的那一半原因。记录对象翻出来就不再改动，按引用比就够。
  */
-function RecordCardInner({ record, sessionId, streaming = false }: RecordCardProps) {
+function RecordCardInner({
+  record,
+  sessionId,
+  streaming = false,
+  progressState,
+}: RecordCardProps) {
   const override = useContext(RecordOverrideContext);
   const special = override ? override(record) : null;
   if (special) return <>{special}</>;
@@ -3097,7 +3423,7 @@ function RecordCardInner({ record, sessionId, streaming = false }: RecordCardPro
     case 'user.say':
       return <UserSay record={record} />;
     case 'agent.say':
-      return <AgentSay record={record} streaming={streaming} />;
+      return <AgentSay record={record} streaming={streaming} progressState={progressState} />;
     case 'agent.think':
       return <AgentThink record={record} />;
     case 'context.inject':

@@ -1373,6 +1373,8 @@ export interface FileAnnotation {
   quote: string;
   note: string;
   created_at: number;
+  /** 是否已打包填入对话框（已发送默认不再随下次打包带出，仍可手动切回待发送） */
+  sent?: boolean;
 }
 
 export interface SessionFileAnnotations {
@@ -1436,8 +1438,8 @@ export interface BranchCloseResult {
 // 会话里动过哪些文件
 // ============================================================
 
-/** 这一档的文件是这场会话新增的、改的，还是删掉的。 */
-export type SessionFileAction = 'created' | 'modified' | 'deleted';
+/** 这一档的文件是这场会话新增的、改的、删掉的，还是仅在对话里引用打开预览的。 */
+export type SessionFileAction = 'created' | 'modified' | 'deleted' | 'referenced';
 
 /**
  * 这场会话写、改或删过的一个文件。
@@ -1470,6 +1472,8 @@ export interface SessionFileContent {
   text: string | null;
   /** 没给内容的原因。给了内容时为 null。 */
   reason: 'too-large' | 'not-text' | 'unreadable' | null;
+  /** 服务端权威判定：当前会话是否允许通过编辑接口写入该文件。 */
+  writable?: boolean;
 }
 
 /** 对照里的一格。`null` 表示这一侧这一行没有东西（整行删掉、或整份都是新增）。 */
@@ -1783,11 +1787,15 @@ export type CallbackInboxBlockedReason =
 
 export interface CallbackInboxItem {
   job_id: string;
-  kind: 'worker' | 'employee' | string;
+  kind: 'worker' | 'employee' | 'clone' | string;
   mode: string;
   target_session_id: string;
   target_name: string | null;
   employee_id: string | null;
+  clone_depth?: number;
+  clone_label?: string | null;
+  cwd?: string | null;
+  report_file?: string | null;
   task_summary: string;
   exit_code: number | null;
   delivery_state: 'queued' | 'delivering' | string;

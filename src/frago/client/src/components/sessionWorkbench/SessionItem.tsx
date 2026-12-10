@@ -179,8 +179,8 @@ export function AgentOnItChip() {
   );
 }
 
-/** 6 类会话出身源（与原型 ORIGIN_MAP 1:1 对应）。 */
-export type SessionOriginKey = 'human' | 'employee' | 'worker' | 'schedule' | 'pair' | 'hook';
+/** 7 类会话出身源（与原型 ORIGIN_MAP 1:1 对应，含路线 A 同岗分身 clone）。 */
+export type SessionOriginKey = 'human' | 'employee' | 'clone' | 'worker' | 'schedule' | 'pair' | 'hook';
 
 /** 6 态生命周期（与原型 sessionLifecycleOf 1:1 对应）。 */
 export type SessionLifecycleKey = 'waiting' | 'callback' | 'error' | 'running' | 'idle' | 'completed';
@@ -188,6 +188,7 @@ export type SessionLifecycleKey = 'waiting' | 'callback' | 'error' | 'running' |
 export const ORIGIN_LABEL: Record<SessionOriginKey, string> = {
   human: 'Direct',
   employee: 'Employee',
+  clone: 'Clone',
   worker: 'Worker',
   schedule: 'Cron',
   pair: 'Pair',
@@ -209,6 +210,7 @@ export function sessionOriginOf(session: WorkbenchSession): SessionOriginKey {
   if (origin === 'schedule' || /schedule|定时任务/i.test(title)) return 'schedule';
   if (origin === 'pair' || /paired session/i.test(title)) return 'pair';
   if (origin === 'hook' || (/hook/i.test(title) && origin !== 'human')) return 'hook';
+  if (session.relation?.kind === 'clone' || (session.clone_depth ?? 0) >= 1) return 'clone';
   if (
     origin === 'worker' ||
     Boolean(session.parent_session_id && session.relation?.kind !== 'branch' && session.relation?.kind !== 'handoff')
@@ -356,6 +358,8 @@ export default function SessionItem({
   nested = false,
   branchCard = false,
   isBranch = false,
+  employeeFilterActive = false,
+  runningCloneCount = 0,
   live = false,
   onSelect,
   onCopy,
@@ -389,6 +393,10 @@ export default function SessionItem({
   workersExpanded?: boolean;
   /** #2 平铺分支轻缩进标记（padding-left: 20px）。 */
   isBranch?: boolean;
+  /** 是否处于按单个 Employee 筛选视图（平铺极简形态：去绿框、隐重复员工名、次行显示极简来源文字）。 */
+  employeeFilterActive?: boolean;
+  /** 主视图父卡名下当前正在运行的同岗分身数量（>0 时在次行末尾附纯文字「N 分身在跑」，完成后自动消失）。 */
+  runningCloneCount?: number;
   live?: boolean;
   onSelect: (id: string) => void;
   onCopy: (session: WorkbenchSession) => void;
@@ -402,10 +410,16 @@ export default function SessionItem({
   onDeleted?: (session: WorkbenchSession, result: DeleteSessionResult) => void;
 }) {
   const { t } = useTranslation();
-  const branchRow = isBranch || branchCard || nested;
+  const isCloneSession =
+    session.relation?.kind === 'clone' || (session.clone_depth ?? 0) >= 1;
+  const isScheduled = Boolean(session.local_ops) || (session.origin as string) === 'schedule';
+  const isCrossEmployee =
+    !isCloneSession && !isScheduled && session.origin === 'worker' && Boolean(session.employee_id);
+  const branchRow = !isCloneSession && !employeeFilterActive && (isBranch || branchCard || nested);
   const age = forYou ? forYou.waitingSince : activityTs(session);
   const empId = session.employee_id ?? null;
   const empTitle = session.employee_title || empId || '';
+  const callerName = (session.caller_employee_title || session.caller_employee_id || '').trim();
   const progress = sending ? 'sending' : agentOnIt ? 'agent' : null;
   const stateCls = selected ? SELECTED : 'hover:bg-bg-hover';
 
@@ -450,15 +464,44 @@ export default function SessionItem({
 
   const cleanTitle =
     stripTextQuoteBlocks(stripWebBridgeContext(session.title || '')) || session.title;
-  const showPrefix = Boolean(empId) || branchRow;
-  const showAge =
-    !progress &&
-    life.key !== 'callback' &&
-    life.key !== 'running';
+  const cloneDisplayTitle = (session.clone_label || '').trim() || cleanTitle;
+  const sourceLabel: string | null = isCloneSession
+    ? t('workbench.rail.sourceClone')
+    : isScheduled
+      ? t('workbench.rail.sourceSchedule')
+      : isCrossEmployee
+        ? callerName
+          ? t('workbench.rail.sourceFromEmployee', { name: callerName })
+          : t('workbench.rail.sourceCrossDispatch')
+        : null;
+  const hasStatePart = Boolean(
+    progress ||
+      life.key === 'waiting' ||
+      life.key === 'callback' ||
+      life.key === 'error' ||
+      life.key === 'running' ||
+      isForYou
+  );
+  const showAge = Boolean(
+    age &&
+      !progress &&
+      life.key !== 'callback' &&
+      (employeeFilterActive || life.key !== 'running')
+  );
+  const showRunningClones = !employeeFilterActive && runningCloneCount > 0;
+  const runningClonesText =
+    runningCloneCount === 1
+      ? t('workbench.rail.runningClonesOne')
+      : t('workbench.rail.runningClones', { n: runningCloneCount });
+  const showPrefix = employeeFilterActive
+    ? Boolean(sourceLabel)
+    : Boolean(empId) || branchRow;
+  const hasAfterPrefix = hasStatePart || showAge || showRunningClones;
+  const showLiveBorder = live && !isCloneSession && !employeeFilterActive;
 
   return (
     <div className="relative">
-      <MaybeLiveCard live={live} selected={selected}>
+      <MaybeLiveCard live={showLiveBorder} selected={selected}>
         <div
           role="button"
           tabIndex={0}
@@ -473,9 +516,10 @@ export default function SessionItem({
           data-testid="session-item"
           data-for-you={isForYou ? 'true' : undefined}
           data-pinned={pinned ? 'true' : undefined}
-          data-origin={session.origin}
+          data-origin={isCloneSession ? 'clone' : session.origin}
           data-employee={empId ?? undefined}
           data-branch={branchRow ? 'true' : undefined}
+          data-clone={isCloneSession ? 'true' : undefined}
           className={`si group/session relative z-[1] w-full cursor-pointer rounded-[8px] px-3 pt-2 pb-[7px] text-left transition-colors duration-200 ${
             branchRow ? 'is-branch' : ''
           } ${stateCls}`}
@@ -515,10 +559,10 @@ export default function SessionItem({
               <div className="si-r1 flex min-w-0 items-center gap-1.5">
                 <span
                   data-testid="session-title"
-                  title={cleanTitle}
+                  title={isCloneSession ? cloneDisplayTitle : cleanTitle}
                   className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-[1.35] text-text-primary"
                 >
-                  {cleanTitle}
+                  {isCloneSession ? cloneDisplayTitle : cleanTitle}
                 </span>
                 {pinned && !inPinnedGroup ? (
                   <Pin
@@ -544,41 +588,65 @@ export default function SessionItem({
                 />
               </div>
 
-              {/* #2 第 2 行 .si-r2 + #9 三态分流：员工名/分支 · 最高优先级单一状态 · 时间 */}
+              {/* #2 第 2 行 .si-r2 + #9 三态分流：员工名/分支（或筛选态极简来源） · 最高优先级单一状态 · 时间 · 运行分身计数 */}
               <div
                 data-testid="session-status"
                 className="si-r2 mt-[3px] flex h-[17px] min-w-0 items-center gap-1.5 text-[11px] leading-[17px] text-[var(--card-meta)]"
               >
                 <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
-                  {empId ? (
-                    onToggleEmployeeFilter ? (
-                      <button
-                        type="button"
-                        data-testid={`emp-name-${empId}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleEmployeeFilter(empId);
-                        }}
-                        title={t('workbench.rail.empFilterPrefix', { name: empTitle })}
-                        className="emp-name-link max-w-[110px] shrink-0"
-                      >
-                        {empTitle}
-                      </button>
-                    ) : (
+                  {employeeFilterActive ? (
+                    sourceLabel ? (
                       <span
-                        data-testid={`emp-name-${empId}`}
-                        className="max-w-[110px] shrink-0 truncate text-text-muted"
+                        data-testid="session-source-tag"
+                        className="max-w-[140px] shrink-0 truncate text-text-muted"
                       >
-                        {empTitle}
+                        {sourceLabel}
                       </span>
-                    )
+                    ) : null
+                  ) : empId ? (
+                    <>
+                      {onToggleEmployeeFilter ? (
+                        <button
+                          type="button"
+                          data-testid={`emp-name-${empId}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleEmployeeFilter(empId);
+                          }}
+                          title={t('workbench.rail.empFilterPrefix', { name: empTitle })}
+                          className="emp-name-link max-w-[110px] shrink-0"
+                        >
+                          {empTitle}
+                        </button>
+                      ) : (
+                        <span
+                          data-testid={`emp-name-${empId}`}
+                          className="max-w-[110px] shrink-0 truncate text-text-muted"
+                        >
+                          {empTitle}
+                        </span>
+                      )}
+                      {isCloneSession ? (
+                        <>
+                          <span aria-hidden="true" className="shrink-0 text-text-dim">
+                            ·
+                          </span>
+                          <span
+                            data-testid="session-source-tag"
+                            className="shrink-0 text-text-muted"
+                          >
+                            {t('workbench.rail.sourceClone')}
+                          </span>
+                        </>
+                      ) : null}
+                    </>
                   ) : branchRow ? (
                     <span data-testid="session-branch-tag" className="shrink-0 text-text-muted">
                       {t('workbench.rail.branchShort')}
                     </span>
                   ) : null}
 
-                  {showPrefix ? (
+                  {showPrefix && hasAfterPrefix ? (
                     <span aria-hidden="true" className="shrink-0 text-text-dim">
                       ·
                     </span>
@@ -631,9 +699,15 @@ export default function SessionItem({
                     <span
                       data-testid="session-lifecycle"
                       data-lifecycle="running"
-                      className="st-run shrink-0 whitespace-nowrap font-medium text-accent-primary"
+                      className="st-run inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-medium text-accent-primary"
                     >
-                      {t('workbench.status.running')}
+                      {employeeFilterActive ? (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-accent-primary"
+                        />
+                      ) : null}
+                      <span>{t('workbench.status.running')}</span>
                     </span>
                   ) : isForYou ? (
                     <span data-testid="rail-status-foryou" className="st-fy shrink-0">
@@ -655,7 +729,10 @@ export default function SessionItem({
 
                   {showAge ? (
                     <>
-                      {life.key === 'waiting' || life.key === 'error' || isForYou ? (
+                      {life.key === 'waiting' ||
+                      life.key === 'error' ||
+                      (employeeFilterActive && life.key === 'running') ||
+                      isForYou ? (
                         <span aria-hidden="true" className="shrink-0 text-text-dim">
                           ·
                         </span>
@@ -674,6 +751,22 @@ export default function SessionItem({
                         }
                       >
                         {shortAge(age)}
+                      </span>
+                    </>
+                  ) : null}
+
+                  {showRunningClones ? (
+                    <>
+                      {hasStatePart || showAge ? (
+                        <span aria-hidden="true" className="shrink-0 text-text-dim">
+                          ·
+                        </span>
+                      ) : null}
+                      <span
+                        data-testid="running-clone-count"
+                        className="min-w-0 truncate text-text-muted"
+                      >
+                        {runningClonesText}
                       </span>
                     </>
                   ) : null}

@@ -55,7 +55,7 @@ export type SessionOrigin = 'human' | 'worker';
  * 算人开的）、交接（留位）。收口只对分支有意义。判定在服务端（会话关系账）。
  */
 export interface SessionRelation {
-  kind: 'dispatch' | 'branch' | 'handoff';
+  kind: 'dispatch' | 'branch' | 'handoff' | 'clone';
   closed: boolean;
 }
 
@@ -105,6 +105,10 @@ export interface WorkbenchSession {
    * 所以同样折在原会话下面，但它算人开的，等你时照样挂 For you。旧服务端不给，没给就当 null。
    */
   relation?: SessionRelation | null;
+  /** 同岗并发分身层级（普通会话为 0，1 层同岗分身恒为 1）。 */
+  clone_depth?: number | null;
+  /** 同岗并发分身业务短标签（来自 `--label`）。 */
+  clone_label?: string | null;
   /**
    * 这一场此刻开在某个 tmux 会话里。左栏据此给卡片挂流光。
    *
@@ -150,6 +154,10 @@ export interface WorkbenchSession {
    * 员工当前解析后的头像状态（确定性默认 Micah / 内置 Micah / 安全上传栅格图 + 损坏回退）。
    */
   employee_avatar?: EmployeeAvatarResolved | null;
+  /** 跨岗调用（invoke / ask）时的调用方员工编号（仅跨岗调用会话有值）。 */
+  caller_employee_id?: string | null;
+  /** 跨岗调用（invoke / ask）时的调用方员工展示名称（用于按员工筛选视图渲染「来自 <调用方>」）。 */
+  caller_employee_title?: string | null;
   /** 该会话存在尚未送达或投递中的异步回调（服务端下发）。 */
   callback_queued?: boolean;
   /** 该会话待消化的异步回执收件箱摘要（服务端下发，只读聚合）。 */
@@ -390,7 +398,9 @@ export function withinToday(
   const isFlatWorker = (node: WorkbenchSession | undefined): boolean =>
     node?.origin === 'worker' &&
     node?.relation?.kind !== 'branch' &&
-    node?.relation?.kind !== 'handoff';
+    node?.relation?.kind !== 'handoff' &&
+    node?.relation?.kind !== 'clone' &&
+    !(node?.clone_depth && node.clone_depth >= 1);
 
   const baseKeepIds = new Set<string>();
   for (const s of sessions) {

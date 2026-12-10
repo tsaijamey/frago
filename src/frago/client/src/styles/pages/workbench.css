@@ -2598,6 +2598,84 @@
   flex-wrap: wrap;
 }
 
+/* 5b. 2026-12-09 路线 A · 同岗分身回传原生卡片 (cb-card.is-clone) */
+.cb-card.is-clone {
+  border-color: var(--border-color);
+  background: var(--bg-card);
+}
+
+.cb-card.is-clone .cb-hd {
+  gap: 7px;
+  padding: 9px 14px;
+  background: var(--bg-secondary);
+}
+
+.cb-card.is-clone .cb-title {
+  font-size: 12.5px;
+  gap: 6px;
+}
+
+.cb-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  background: var(--accent-info-10);
+  color: var(--accent-info);
+  border: 1px solid var(--accent-info-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cb-depth-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font: 500 10.5px/16px var(--font-mono);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cb-exit.ok-clone {
+  background: var(--accent-primary-10);
+  color: var(--accent-primary);
+  border: 1px solid var(--accent-primary-border);
+}
+
+.cb-cwd-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font: 400 10.5px/16px var(--font-mono);
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cb-foot-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* 6. #9 三态分流与 #2 左栏 2 行极简卡片样式（对齐原型 #sessions/top1-truth） */
 .si.is-branch {
   padding-left: 20px;
@@ -2611,6 +2689,86 @@
 .si.is-branch[aria-current='true'] [data-testid='session-title'] {
   font-weight: 600;
   color: var(--text-primary);
+}
+
+/* ===== 2026-12-09 路线 A · 同岗分身左栏轻缩进子行与「分身」轻徽标 ===== */
+.si.is-clone-child {
+  padding: 5px 8px 5px 28px;
+  border-radius: 7px;
+}
+
+.si.is-clone-child::before {
+  content: '';
+  position: absolute;
+  left: 16px;
+  top: 4px;
+  bottom: 4px;
+  width: 1px;
+  background: var(--border-color);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.si.is-clone-child[aria-current='true']::before {
+  background: var(--accent-info-border);
+}
+
+.si.is-clone-child .si-r1 {
+  height: 18px;
+  gap: 6px;
+}
+
+.si.is-clone-child [data-testid='session-title'] {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--text-secondary);
+}
+
+.si.is-clone-child[aria-current='true'] [data-testid='session-title'] {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.si.is-clone-child .si-r2 {
+  padding-left: 0;
+  margin-top: 2px;
+  height: 15px;
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.clone-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 14px;
+  letter-spacing: 0.01em;
+  background: var(--accent-info-10);
+  color: var(--accent-info);
+  border: 1px solid var(--accent-info-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.si.is-clone-child .st-clone-done {
+  color: var(--text-muted);
+  font-weight: 400;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.si.is-clone-child .clone-depth-meta {
+  font: 10.5px var(--font-mono);
+  color: var(--text-dim);
+  flex-shrink: 0;
 }
 
 .si-r2 .st-wait {
@@ -7584,6 +7742,93 @@
     animation: none !important;
     transition: none !important;
   }
+}
+
+/* === 非 stop 过程消息视觉弱化（PM-RELEASE-20261210-NONSTOP-DIMMING-1） ===
+   法则 1：仅降正文文字色一档（--text-primary → --text-secondary），严禁对容器施加 opacity < 1，
+          保护行内代码（--progress-code-text）、多行代码块与链接/报错/告警语义色不衰减；
+          过程消息内的全句加粗（strong/b）与标题（h1–h6）同步收至 --text-secondary + 500 字重。
+   法则 2：运行态最后一条过程消息（.wb-say-progress-live）豁免降级，保持 --text-primary。 */
+.wb-say-progress,
+.wb-say-progress.markdown-content {
+  color: var(--text-secondary);
+}
+
+.wb-say-progress strong,
+.wb-say-progress b,
+.wb-say-progress.markdown-content strong,
+.wb-say-progress.markdown-content b {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.wb-say-progress h1,
+.wb-say-progress h2,
+.wb-say-progress h3,
+.wb-say-progress h4,
+.wb-say-progress h5,
+.wb-say-progress h6,
+.wb-say-progress.markdown-content h1,
+.wb-say-progress.markdown-content h2,
+.wb-say-progress.markdown-content h3,
+.wb-say-progress.markdown-content h4,
+.wb-say-progress.markdown-content h5,
+.wb-say-progress.markdown-content h6 {
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.wb-say-progress .inline-code,
+.wb-say-progress :not(pre) > code,
+.wb-say-progress.markdown-content .inline-code {
+  color: var(--progress-code-text);
+  background: var(--code-bg);
+}
+
+.wb-say-progress.markdown-content a.markdown-file-link code.inline-code,
+.wb-say-progress a.markdown-file-link code.inline-code {
+  color: var(--accent-primary);
+}
+
+.wb-say-progress .code-block,
+.wb-say-progress .code-block code,
+.wb-say-progress pre,
+.wb-say-progress pre code,
+.wb-say-progress.markdown-content .code-block code {
+  color: var(--text-primary);
+}
+
+.wb-say-progress .code-block code,
+.wb-say-progress pre code {
+  background: transparent;
+}
+
+.wb-say-progress a,
+.wb-say-progress.markdown-content a {
+  color: var(--accent-primary);
+}
+
+.wb-say-progress .inline-err {
+  color: var(--accent-error);
+  font-weight: 500;
+}
+
+.wb-say-progress .inline-warn {
+  color: var(--accent-warning);
+  font-weight: 500;
+}
+
+.wb-say-progress-live,
+.wb-say-progress-live.markdown-content {
+  color: var(--text-primary);
+}
+
+.wb-say-progress-live strong,
+.wb-say-progress-live b,
+.wb-say-progress-live.markdown-content strong,
+.wb-say-progress-live.markdown-content b {
+  color: var(--text-primary);
+  font-weight: 600;
 }
 
 

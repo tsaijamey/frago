@@ -19,16 +19,24 @@ import { splitEmployeeBlocks } from './employeeBlocks';
 import { splitSkillBlocks } from './skillBlocks';
 
 export interface AsyncCallbackBlockItem {
-  /** 回传来源类型：`worker`（下属 Worker）或 `employee`（同侪员工）。 */
-  kind: 'worker' | 'employee' | string;
-  /** 派发模式：`new` | `resume` | `send` | `invoke` | `ask` 等。 */
+  /** 回传来源类型：`worker`（下属 Worker）、`employee`（同侪员工）或 `clone`（同岗分身）。 */
+  kind: 'worker' | 'employee' | 'clone' | string;
+  /** 派发模式：`new` | `resume` | `send` | `invoke` | `ask` | `clone` | `clone_resume` 等。 */
   mode: string;
   /** 异步派发单号，如 `disp-beaa67f7b8ea`。 */
   jobId: string;
-  /** 目标会话 ID（Worker 的 `worker_session_id` 或同侪员工的 `session_id`）。 */
+  /** 目标会话 ID（Worker 的 `worker_session_id`、同侪员工或同岗分身的 `session_id`）。 */
   targetSessionId: string;
-  /** 同侪员工 ID（仅 `kind === 'employee'` 时有值）。 */
+  /** 员工 ID（`kind === 'employee'` 或 `kind === 'clone'` 时有值）。 */
   employeeId: string;
+  /** 同岗分身层级（仅 `kind === 'clone'` 时有值，路线 A 恒为 1）。 */
+  cloneDepth?: number;
+  /** 同岗分身业务短标签（如 `APEXP-5128`）。 */
+  cloneLabel?: string;
+  /** 同岗分身独立工作目录（如有）。 */
+  cwd?: string;
+  /** 交付报告路径（如有）。 */
+  reportFile?: string;
   /** Worker 执行内核（如 `claude-code`、`coreagent`、`agy`，从正文头解析）。 */
   agentKernel: string;
   /** 执行状态：`completed` | `failed` 等。 */
@@ -58,18 +66,21 @@ const ATTR_PAIR_RE = /([a-zA-Z0-9_-]+)="([^"]*)"/g;
 
 const WORKER_KERNEL_RE = /【下属 Worker 异步回传】[^\r\n]*?内核：`([^`]+)`/;
 const EMPLOYEE_FROM_RE = /【同侪员工异步回传】来自\s*`([^`]+)`/;
+const CLONE_FROM_RE = /【同岗分身异步回传】来自\s*`([^`]+)`/;
+const CLONE_LABEL_LINE_RE = /^-\s*分身标签：([^\r\n]+)/m;
+const REPORT_FILE_LINE_RE = /^-\s*(?:交付报告|完整交付)：`([^`]+)`/m;
 const JOB_ID_LINE_RE = /^-\s*派发单号：`([^`]+)`/m;
 const COMPACT_JOB_ID_RE = /\|\s*派发单号：`([^`]+)`/;
-const COMPACT_SOURCE_RE = /^-\s*来源：(同侪|Worker)\s*`([^`]+)`/m;
+const COMPACT_SOURCE_RE = /^-\s*来源：(同岗分身|同侪|Worker)\s*`([^`]+)`/m;
 const STATUS_LINE_RE = /^-\s*执行状态：`([^`]+)`(?:\s*\(exit_code=(-?\d+)\))?/m;
 const COMPACT_STATUS_RE = /\|\s*状态：`([^`]+)`(?:\s*\(exit_code=(-?\d+)\))?/;
 const SUMMARY_BLOCK_RE =
-  /^-\s*(?:任务摘要|原始诉求)：([\s\S]*?)(?=\r?\n-\s*执行状态：|\r?\n###\s+(?:Worker 交付结果|同侪员工返回结论)|(?![\s\S]))/m;
+  /^-\s*(?:任务摘要|原始诉求|分派子任务)：([\s\S]*?)(?=\r?\n-\s*执行状态：|\r?\n###\s+(?:Worker 交付结果|同侪员工返回结论|同岗分身交付结果)|(?![\s\S]))/m;
 const COMPACT_SUMMARY_RE = /^-\s*诉求：([^\r\n]+)/m;
 const RESULT_SECTION_RE =
-  /(?:^|\r?\n)###\s+(?:Worker 交付结果|同侪员工返回结论)\r?\n([\s\S]*)$/;
+  /(?:^|\r?\n)###\s+(?:Worker 交付结果|同侪员工返回结论|同岗分身交付结果)\r?\n([\s\S]*)$/;
 const TRAILING_MANAGER_PROMPT_RE =
-  /\r?\n---\r?\n请(?:作为管理者（Employee）结合领域知识与执行准则审核上述 Worker 产出|基于上述同侪员工回传结论，结合你掌握的领域背景与事务围栏进行复核)[\s\S]*$/;
+  /\r?\n---\r?\n请(?:作为管理者（Employee）结合领域知识与执行准则审核上述 Worker 产出|基于上述同侪员工回传结论，结合你掌握的领域背景与事务围栏进行复核|基于上述同岗分身回传结果汇总验货)[\s\S]*$/;
 
 const BATCH_PREAMBLE_HITCHHIKE_RE =
   /^【优先主线声明】[\s\S]*?(?=\r?\n\r?\n|$)/;
@@ -371,6 +382,9 @@ function parseCallbackBlock(attrString: string, rawInner: string): AsyncCallback
 
   const kernelMatch = WORKER_KERNEL_RE.exec(bodyWithoutFooter);
   const employeeMatch = EMPLOYEE_FROM_RE.exec(bodyWithoutFooter);
+  const cloneMatch = CLONE_FROM_RE.exec(bodyWithoutFooter);
+  const cloneLabelMatch = CLONE_LABEL_LINE_RE.exec(bodyWithoutFooter);
+  const reportFileMatch = REPORT_FILE_LINE_RE.exec(bodyWithoutFooter);
   const compactSourceMatch = COMPACT_SOURCE_RE.exec(bodyWithoutFooter);
   const jobLineMatch = JOB_ID_LINE_RE.exec(bodyWithoutFooter) ?? COMPACT_JOB_ID_RE.exec(bodyWithoutFooter);
   const statusLineMatch =
@@ -381,7 +395,11 @@ function parseCallbackBlock(attrString: string, rawInner: string): AsyncCallback
 
   const kind =
     attrs.kind ||
-    (employeeMatch || compactSourceMatch?.[1] === '同侪' ? 'employee' : 'worker');
+    (cloneMatch || compactSourceMatch?.[1] === '同岗分身'
+      ? 'clone'
+      : employeeMatch || compactSourceMatch?.[1] === '同侪'
+        ? 'employee'
+        : 'worker');
   const mode = attrs.mode || '';
   const jobId = attrs.job_id || (jobLineMatch ? jobLineMatch[1].trim() : '');
   const targetSessionId =
@@ -391,11 +409,20 @@ function parseCallbackBlock(attrString: string, rawInner: string): AsyncCallback
     (compactSourceMatch?.[1] === 'Worker' ? compactSourceMatch[2].trim() : '');
   const employeeId =
     attrs.employee_id ||
-    (employeeMatch
-      ? employeeMatch[1].trim()
-      : compactSourceMatch?.[1] === '同侪'
-        ? compactSourceMatch[2].trim()
-        : '');
+    (cloneMatch
+      ? cloneMatch[1].trim()
+      : employeeMatch
+        ? employeeMatch[1].trim()
+        : compactSourceMatch?.[1] === '同侪' || compactSourceMatch?.[1] === '同岗分身'
+          ? compactSourceMatch[2].trim()
+          : '');
+  const parsedDepth = attrs.clone_depth ? Number.parseInt(attrs.clone_depth, 10) : NaN;
+  const cloneDepth =
+    kind === 'clone' ? (Number.isFinite(parsedDepth) && parsedDepth >= 1 ? parsedDepth : 1) : undefined;
+  const cloneLabel = attrs.clone_label || (cloneLabelMatch ? cloneLabelMatch[1].trim() : '') || undefined;
+  const cwd = attrs.cwd || undefined;
+  const rawReport = attrs.report_file || (reportFileMatch ? reportFileMatch[1].trim() : '');
+  const reportFile = rawReport && !rawReport.startsWith('frago session read') ? rawReport : undefined;
   const agentKernel = attrs.kernel || (kernelMatch ? kernelMatch[1].trim() : '');
   const status = attrs.status || (statusLineMatch ? statusLineMatch[1].trim() : 'completed');
 
@@ -429,6 +456,10 @@ function parseCallbackBlock(attrString: string, rawInner: string): AsyncCallback
     jobId,
     targetSessionId,
     employeeId,
+    cloneDepth,
+    cloneLabel,
+    cwd,
+    reportFile,
     agentKernel,
     status,
     exitCode,

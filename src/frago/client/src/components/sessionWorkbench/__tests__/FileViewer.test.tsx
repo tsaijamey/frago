@@ -1124,6 +1124,176 @@ describe('FileViewer #L 行号高亮滚动与 scope="cited"', () => {
       Element.prototype.scrollIntoView = origScrollIntoView;
     }
   });
+
+  it('打包填入对话框后自动标记已发送且保留在右侧列表，再次打包不重复发送，并支持手动切回重发', async () => {
+    const onPackPrompt = vi.fn();
+    open({ onPackPrompt });
+
+    await waitFor(() => expect(screen.getByText(/x = 1/)).toBeTruthy());
+
+    // 1. 添加第一条批注并打包
+    fireEvent.click(screen.getByTestId('file-viewer-line-btn-1'));
+    fireEvent.change(screen.getByTestId('file-viewer-inline-input'), {
+      target: { value: '第一条修改意见' },
+    });
+    fireEvent.click(screen.getByTestId('file-viewer-inline-save'));
+    await waitFor(() => expect(putSessionFileAnnotations).toHaveBeenCalledTimes(1));
+
+    const firstId = (
+      putSessionFileAnnotations.mock.calls[0][1] as { annotations: { id: string }[] }
+    ).annotations[0].id;
+
+    fireEvent.click(screen.getByTestId('file-viewer-pack-btn'));
+    expect(onPackPrompt).toHaveBeenCalledTimes(1);
+    expect(onPackPrompt.mock.calls[0][0].count).toBe(1);
+    expect(onPackPrompt.mock.calls[0][0].text).toContain('第一条修改意见');
+
+    // 打包节点立即将第一条标记为 sent=true 并落盘，同时保留在右侧列表
+    await waitFor(() => expect(putSessionFileAnnotations).toHaveBeenCalledTimes(2));
+    const afterPackPayload = putSessionFileAnnotations.mock.calls[1][1] as {
+      annotations: { id: string; sent?: boolean }[];
+    };
+    expect(afterPackPayload.annotations[0].sent).toBe(true);
+
+    const itemsAfterFirstPack = screen.getAllByTestId('file-viewer-annotation-item');
+    expect(itemsAfterFirstPack).toHaveLength(1);
+    expect(itemsAfterFirstPack[0].getAttribute('data-sent')).toBe('true');
+    expect(screen.getByTestId('file-viewer-annotations-count').textContent).toBe('1');
+    const packBtn = screen.getByTestId('file-viewer-pack-btn') as HTMLButtonElement;
+    expect(packBtn.disabled).toBe(true);
+    expect(packBtn.textContent).toContain('全部已发送');
+
+    // 2. 新增第二条批注，仅打包第二条，不重复带入第一条
+    fireEvent.click(screen.getByTestId('file-viewer-line-btn-2'));
+    fireEvent.change(screen.getByTestId('file-viewer-inline-input'), {
+      target: { value: '第二条修改意见' },
+    });
+    fireEvent.click(screen.getByTestId('file-viewer-inline-save'));
+    await waitFor(() => expect(putSessionFileAnnotations).toHaveBeenCalledTimes(3));
+
+    expect(screen.getByTestId('file-viewer-annotations-count').textContent).toBe('2');
+    expect(packBtn.disabled).toBe(false);
+    expect(packBtn.textContent).toContain('1');
+
+    fireEvent.click(packBtn);
+    expect(onPackPrompt).toHaveBeenCalledTimes(2);
+    expect(onPackPrompt.mock.calls[1][0].count).toBe(1);
+    expect(onPackPrompt.mock.calls[1][0].text).toContain('第二条修改意见');
+    expect(onPackPrompt.mock.calls[1][0].text).not.toContain('第一条修改意见');
+    await waitFor(() => expect(putSessionFileAnnotations).toHaveBeenCalledTimes(4));
+    expect(packBtn.disabled).toBe(true);
+
+    // 3. 点击第一条批注的「已发送」标签切回待发送，再打包会重新发出第一条
+    fireEvent.click(screen.getByTestId(`file-viewer-annotation-toggle-sent-${firstId}`));
+    await waitFor(() => expect(putSessionFileAnnotations).toHaveBeenCalledTimes(5));
+    expect(packBtn.disabled).toBe(false);
+    expect(screen.getAllByTestId('file-viewer-annotation-item')[0].getAttribute('data-sent')).toBe(
+      'false'
+    );
+
+    fireEvent.click(packBtn);
+    expect(onPackPrompt).toHaveBeenCalledTimes(3);
+    expect(onPackPrompt.mock.calls[2][0].count).toBe(1);
+    expect(onPackPrompt.mock.calls[2][0].text).toContain('第一条修改意见');
+    expect(onPackPrompt.mock.calls[2][0].text).not.toContain('第二条修改意见');
+  });
 });
+
+describe('FileViewer 引用/预览徽标与服务端 writable 权威门控 (PM-RELEASE-20261210-SESSION-FILE-EDIT-GATE-1)', () => {
+  it('action="referenced" 显示「引用 / 预览」徽标且不显示 1/N 改过翻页器，writable=true 时开放编辑', async () => {
+    const docPath = '/Users/frago/.frago/data/wechat-article-writing/article-v2.md';
+    getSessionFileContent.mockResolvedValueOnce({
+      path: docPath,
+      size: 24,
+      text: '# 标题\n正文',
+      reason: null,
+      writable: true,
+    });
+
+    open({
+      files: [{ path: docPath, action: 'referenced', count: 1, first_seq: 0 }],
+      index: 0,
+      scope: 'cited',
+    });
+
+    await waitFor(() =>
+      expect(getSessionFileContent).toHaveBeenCalledWith('sid-1', docPath, 'cited')
+    );
+
+    expect(screen.getByTestId('file-viewer-badge').textContent).toBe('引用 / 预览');
+    expect(screen.queryByTestId('file-viewer-prev')).toBeNull();
+    expect(screen.queryByTestId('file-viewer-next')).toBeNull();
+    expect(screen.getByTestId('file-viewer-mode-edit')).toBeTruthy();
+    expect(screen.getByTestId('file-viewer-mode-changes')).toBeTruthy();
+  });
+
+  it('服务端返回 writable=false 时隐藏编辑与改动页签，杜绝只读文件露出保存入口', async () => {
+    const roPath = '/Users/frago/.frago/config.yaml';
+    getSessionFileContent.mockResolvedValueOnce({
+      path: roPath,
+      size: 16,
+      text: 'version: 1\n',
+      reason: null,
+      writable: false,
+    });
+
+    open({
+      files: [{ path: roPath, action: 'referenced', count: 1, first_seq: 0 }],
+      index: 0,
+      scope: 'cited',
+    });
+
+    await waitFor(() =>
+      expect(getSessionFileContent).toHaveBeenCalledWith('sid-1', roPath, 'cited')
+    );
+
+    expect(screen.getByTestId('file-viewer-badge').textContent).toBe('引用 / 预览');
+    expect(screen.queryByTestId('file-viewer-mode-edit')).toBeNull();
+    expect(screen.queryByTestId('file-viewer-mode-changes')).toBeNull();
+  });
+
+  it('Markdown 预览自动按当前文档 basePath 解析相对图片，点击相对链接可在浮窗内直接打开目标文件', async () => {
+    const mainPath = '/Users/frago/.frago/data/demo/sample.md';
+    const linkedPath = '/Users/frago/.frago/data/demo/linked.md';
+    getSessionFileContent.mockImplementation(async (_sid: string, targetPath: string) => {
+      if (targetPath === linkedPath) {
+        return {
+          path: linkedPath,
+          size: 30,
+          text: '# 子文档\n来自相对链接',
+          reason: null,
+          writable: false,
+        };
+      }
+      return {
+        path: mainPath,
+        size: 120,
+        text: '# 主文档\n\n![配图](./images/sample.png)\n\n查看 [子文档](./linked.md)',
+        reason: null,
+        writable: false,
+      };
+    });
+
+    open({
+      files: [{ path: mainPath, action: 'referenced', count: 1, first_seq: 0 }],
+      index: 0,
+      scope: 'cited',
+    });
+
+    const img = await screen.findByAltText('配图');
+    expect(img.getAttribute('src')).toBe(
+      `/api/file?disposition=inline&path=${encodeURIComponent('/Users/frago/.frago/data/demo/images/sample.png')}`
+    );
+
+    const link = screen.getByRole('link', { name: '子文档' });
+    fireEvent.click(link);
+
+    await waitFor(() =>
+      expect(getSessionFileContent).toHaveBeenCalledWith('sid-1', linkedPath, 'cited')
+    );
+    expect(await screen.findByText('来自相对链接')).toBeTruthy();
+  });
+});
+
 
 
