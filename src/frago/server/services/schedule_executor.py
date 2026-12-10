@@ -1019,6 +1019,14 @@ def _cleanup_employee_timeout(
                 if job.job_id in seen_job_ids:
                     continue
                 seen_job_ids.add(job.job_id)
+                # Issue #145: 必须先持锁写入 superseded 终态并原子落盘，再强杀子会话，
+                # 避免后台 watcher 在作废标记落盘前被强杀事件抢跑并覆写状态。
+                with contextlib.suppress(Exception):
+                    async_dispatch._mark_job_superseded(
+                        job,
+                        superseded_by=f"schedule_timeout:{timeout}s",
+                        close_stale_agy=False,
+                    )
                 target_sid = str(getattr(job, "target_session_id", "") or "").strip()
                 if target_sid:
                     with contextlib.suppress(Exception):
@@ -1030,11 +1038,6 @@ def _cleanup_employee_timeout(
 
                         tmux_sessions_service.close_sessions([f"frago-agent-{target_sid}"])
                     _terminate_schedule_session(onto_svc, target_sid, ok=False, summary=summary)
-                with contextlib.suppress(Exception):
-                    async_dispatch._mark_job_superseded(
-                        job,
-                        superseded_by=f"schedule_timeout:{timeout}s",
-                    )
 
     _terminate_schedule_session(onto_svc, session_id, ok=False, summary=summary)
 

@@ -2429,6 +2429,35 @@ def _poke_server_callback_drain(port: int, session_id: str) -> dict[str, Any] | 
         return None
 
 
+def _is_disk_job_superseded(disk_job: AsyncDispatchJob | None) -> bool:
+    """判断磁盘上的派发单是否已被标记为作废（``superseded`` 或已写入 ``superseded_by``）。"""
+    return disk_job is not None and (
+        disk_job.status == "superseded" or bool(disk_job.superseded_by)
+    )
+
+
+def _is_terminated_schedule_caller(caller_session_id: str) -> bool:
+    """检查调用方是否为已终态收口的定时任务父会话（防止超时后被失败回执僵尸唤醒）。"""
+    if not caller_session_id:
+        return False
+    with contextlib.suppress(Exception):
+        from frago.session.service import TERMINAL_STATES, get_default_session_service
+
+        onto_svc = get_default_session_service()
+        rec = onto_svc.get_session(caller_session_id)
+        if rec is None:
+            resolved_sid, _ = _resolve_bound_session_id(caller_session_id)
+            if resolved_sid and resolved_sid != caller_session_id:
+                rec = onto_svc.get_session(resolved_sid)
+        if (
+            rec is not None
+            and getattr(rec, "origin", None) == "schedule"
+            and getattr(rec, "lifecycle_state", None) in TERMINAL_STATES
+        ):
+            return True
+    return False
+
+
 def deliver_callback_to_session(
     caller_session_id: str,
     callback_prompt: str,
@@ -2492,25 +2521,38 @@ def deliver_callback_to_session(
             f"workbench_queue import failed ({imp_exc}); callback persisted to disk queue for patrol"
         ) from imp_exc
 
-    job = load_dispatch_job(jid) if jid else None
-    if job is not None:
-        if job.status == "superseded":
-            return False
-        if (job.delivery_state or "").strip().lower() == "delivered":
-            return True
-        dirty = False
-        if job.status in ("pending", "running"):
-            job.status = "delivering"
-            dirty = True
-        if not job.worker_finished_at:
-            job.worker_finished_at = _utc_now()
-            dirty = True
-        if not job.delivery_state:
-            job.delivery_state = "queued"
-            dirty = True
-        if dirty:
-            save_dispatch_job(job)
-        register_active_callback_caller(caller_session_id)
+    if _is_terminated_schedule_caller(caller_session_id):
+        logger.info(
+            "[async_dispatch] skip callback delivery to terminated schedule caller %s (job_id=%s)",
+            caller_session_id,
+            jid,
+        )
+        return False
+
+    job: AsyncDispatchJob | None = None
+    if jid:
+        job_disk_path = dispatch_store_dir() / f"{jid}.json"
+        with locked_file(job_disk_path):
+            job = load_dispatch_job(job_disk_path)
+            if job is not None:
+                if _is_disk_job_superseded(job):
+                    return False
+                if (job.delivery_state or "").strip().lower() == "delivered":
+                    return True
+                dirty = False
+                if job.status in ("pending", "running"):
+                    job.status = "delivering"
+                    dirty = True
+                if not job.worker_finished_at:
+                    job.worker_finished_at = _utc_now()
+                    dirty = True
+                if not job.delivery_state:
+                    job.delivery_state = "queued"
+                    dirty = True
+                if dirty:
+                    save_dispatch_job(job)
+        if job is not None:
+            register_active_callback_caller(caller_session_id)
 
     server_port = _local_server_wakeup_port()
     if server_port is not None:
@@ -3374,6 +3416,8 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             pre_sid = _resolve_bound_session_id(job.target_session_id)[0] or job.target_session_id
             baseline_seq = current_next_seq(pre_sid)
 
+        job_disk_path = dispatch_store_dir() / f"{job.job_id}.json"
+
         try:
             if job.kind == "employee":
                 rc, out, err = _execute_employee_job(job)
@@ -3400,12 +3444,17 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
                 baseline_seq=baseline_seq,
             )
 
-            job.exit_code = int(rc)
-            job.output = full_out
-            job.error = err or ""
-            job.execution_completed_at = job.execution_completed_at or _utc_now()
-            job.status = "running"
-            save_dispatch_job(job)
+            # Issue #145: 持久化执行结果前必须持锁回读磁盘作废标记，防止无锁整文件覆写抹掉 superseded
+            with locked_file(job_disk_path):
+                disk_job = load_dispatch_job(job_disk_path)
+                if _is_disk_job_superseded(disk_job):
+                    return disk_job  # type: ignore[return-value]
+                job.exit_code = int(rc)
+                job.output = full_out
+                job.error = err or ""
+                job.execution_completed_at = job.execution_completed_at or _utc_now()
+                job.status = "running"
+                save_dispatch_job(job)
         except Exception as exc:
             superseded, sup_by = is_job_superseded(job)
             if superseded:
@@ -3415,22 +3464,25 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
                 turn_status="error",
                 error_text=str(exc),
             )
-            job.exit_code = 1
-            job.error = str(exc)
-            job.execution_completed_at = job.execution_completed_at or _utc_now()
-            job.status = "running"
-            save_dispatch_job(job)
+            with locked_file(job_disk_path):
+                disk_job = load_dispatch_job(job_disk_path)
+                if _is_disk_job_superseded(disk_job):
+                    return disk_job  # type: ignore[return-value]
+                job.exit_code = 1
+                job.error = str(exc)
+                job.execution_completed_at = job.execution_completed_at or _utc_now()
+                job.status = "running"
+                save_dispatch_job(job)
 
         superseded, sup_by = is_job_superseded(job)
         if superseded:
             return _mark_job_superseded(job, superseded_by=sup_by)
 
-        # 后台子任务已完成：在文件锁内回读磁盘真态，防止覆盖服务端并发推进的 delivering/delivered
-        job_disk_path = dispatch_store_dir() / f"{job.job_id}.json"
+        # 后台子任务已完成：在文件锁内回读磁盘真态，防止覆盖服务端并发推进的 delivering/delivered 或 superseded
         with locked_file(job_disk_path):
             disk_job = load_dispatch_job(job_disk_path)
-            if disk_job is not None and disk_job.status == "superseded":
-                return disk_job
+            if _is_disk_job_superseded(disk_job):
+                return disk_job  # type: ignore[return-value]
             disk_delivery_state = (
                 (getattr(disk_job, "delivery_state", None) or "").strip().lower()
                 if disk_job is not None
