@@ -51,7 +51,7 @@ def test_wait_for_employee_children_settles_with_child_output_when_callback_stuc
         job_id="disp-1",
         status="completed",
         output="完整调研报告已生成",
-        callback_delivery_status="queued",
+        delivery_state="queued",
     )
 
     with (

@@ -1319,7 +1319,7 @@ def execute_employee(
             stuck = async_dispatch.list_dispatch_jobs(caller_session_id=real_sid, active_only=False)
             if stuck:
                 summary_bits = [
-                    f"{j.job_id}(status={j.status},delivery={getattr(j, 'callback_delivery_status', '?')})"
+                    f"{j.job_id}(status={j.status},delivery={getattr(j, 'delivery_state', None) or '?'})"
                     for j in stuck[:3]
                 ]
                 detail_suffix = "：" + ", ".join(summary_bits)

@@ -1,4 +1,4 @@
-"""Regression tests for #145 (schedule timeout cleanup & watcher race)."""
+"""Regression tests for #145 (schedule timeout cleanup & watcher race) and #146 (delivery_state summary)."""
 
 from __future__ import annotations
 
@@ -201,3 +201,50 @@ def test_deliver_callback_skips_terminated_schedule_caller(tmp_path: Path, monke
         )
 
     assert delivered is False
+
+
+def test_employee_timeout_error_summary_uses_delivery_state(tmp_path: Path) -> None:
+    """Issue #146: timeout error summary must read AsyncDispatchJob.delivery_state, not callback_delivery_status."""
+    stuck_jobs = [
+        _make_job(tmp_path, job_id="disp-q1", status="running", delivery_state="queued"),
+        _make_job(tmp_path, job_id="disp-d1", status="delivering", delivery_state="delivering"),
+        _make_job(tmp_path, job_id="disp-f1", status="failed", delivery_state="failed"),
+    ]
+    fake_post = SimpleNamespace(
+        member_post_id="emp-test",
+        title="Test Employee",
+        kernel="agy",
+        kernel_mode="pinned",
+        cwd=str(tmp_path),
+        skills=[],
+        model=None,
+        profile_id=None,
+        role_type="execution",
+    )
+    fake_turn = SimpleNamespace(status="ok", text="dispatched")
+
+    with (
+        patch("frago.employee.store.get_post", return_value=fake_post),
+        patch("frago.init.agent_core.role_kernel_decision", return_value=SimpleNamespace(kernel="agy")),
+        patch("frago.init.agent_core.enforce_role_kernel", return_value=None),
+        patch.object(ex, "_build_employee_schedule_prompt", return_value="prompt"),
+        patch.object(ex, "_safe_session_service", return_value=None),
+        patch.object(ex, "_set_session_title_safe", return_value=None),
+        patch("frago.agent_driver.driver.runs_on_kernel", return_value=True),
+        patch("frago.agent_driver.kernel_backend.new_session_id", return_value="real-sid-1"),
+        patch("frago.agent_driver.kernel_backend.run_turn", return_value=fake_turn),
+        patch.object(ex, "_wait_for_employee_children", return_value=(False, None)),
+        patch("frago.session.async_dispatch.list_dispatch_jobs", return_value=stuck_jobs),
+        patch.object(ex, "_cleanup_employee_timeout", return_value=None),
+    ):
+        outcome = ex.execute_employee(
+            {"id": "sch-1", "name": "test", "employee_id": "emp-test", "prompt": "run"},
+            timeout=600,
+        )
+
+    assert outcome.ok is False
+    assert outcome.error is not None
+    assert "disp-q1(status=running,delivery=queued)" in outcome.error
+    assert "disp-d1(status=delivering,delivery=delivering)" in outcome.error
+    assert "disp-f1(status=failed,delivery=failed)" in outcome.error
+    assert "delivery=?" not in outcome.error
