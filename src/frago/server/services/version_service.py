@@ -10,6 +10,7 @@ import contextlib
 import logging
 import os
 import random
+import re
 import threading
 from datetime import datetime
 from typing import Any, Optional
@@ -29,6 +30,23 @@ INITIAL_CHECK_DELAY_MAX_SECONDS = 60.0
 PYPI_URL = "https://pypi.org/pypi/frago-cli/json"
 
 
+_FALLBACK_STABLE_VERSION_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:\.post(\d+))?$")
+
+
+def _parse_stable_version_fallback(ver_str: str) -> tuple[tuple[int, ...], int] | None:
+    """Fallback PEP-440 stable version parser when ``packaging`` is unavailable.
+
+    Accepts pure numeric releases (with optional ``.postN``) and rejects
+    prereleases, dev releases, local builds, and malformed strings.
+    """
+    m = _FALLBACK_STABLE_VERSION_RE.match(ver_str.strip())
+    if not m:
+        return None
+    release = tuple(int(part) for part in m.group(1).split("."))
+    post = int(m.group(2)) if m.group(2) is not None else -1
+    return (release, post)
+
+
 def _select_latest_stable_release(data: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     """Select the latest non-prerelease version and its wheel metadata from PyPI JSON.
 
@@ -39,19 +57,29 @@ def _select_latest_stable_release(data: dict[str, Any]) -> tuple[str | None, dic
         Tuple of ``(latest_version, wheel_info)``. ``wheel_info`` may be ``None`` if
         no wheel artifact is listed for that release.
     """
-    from packaging.version import InvalidVersion, Version
+    try:
+        from packaging.version import InvalidVersion, Version
+
+        def _parse_stable(ver_str: str) -> Any | None:
+            try:
+                parsed = Version(ver_str)
+            except InvalidVersion:
+                return None
+            if parsed.is_prerelease or parsed.is_devrelease:
+                return None
+            return parsed
+
+    except ImportError:
+        _parse_stable = _parse_stable_version_fallback
 
     releases = data.get("releases") or {}
-    candidates: list[tuple[Version, str, list[dict[str, Any]]]] = []
+    candidates: list[tuple[Any, str, list[dict[str, Any]]]] = []
 
     for ver_str, files in releases.items():
         if not isinstance(files, list) or not files:
             continue
-        try:
-            parsed = Version(ver_str)
-        except InvalidVersion:
-            continue
-        if parsed.is_prerelease or parsed.is_devrelease:
+        parsed = _parse_stable(ver_str)
+        if parsed is None:
             continue
         # Skip releases where every file is yanked
         non_yanked = [f for f in files if not f.get("yanked", False)]
@@ -68,11 +96,7 @@ def _select_latest_stable_release(data: dict[str, Any]) -> tuple[str | None, dic
     info_ver = data.get("info", {}).get("version")
     if not info_ver:
         return None, None
-    try:
-        parsed = Version(info_ver)
-        if parsed.is_prerelease or parsed.is_devrelease:
-            return None, None
-    except InvalidVersion:
+    if _parse_stable(info_ver) is None:
         return None, None
     urls = data.get("urls") or []
     return info_ver, _extract_wheel_info(urls) if isinstance(urls, list) else None
@@ -347,7 +371,11 @@ class VersionCheckService:
                 return False
             return latest_v > current_v
         except Exception:
-            return latest != current and latest > current
+            latest_fb = _parse_stable_version_fallback(latest)
+            current_fb = _parse_stable_version_fallback(current)
+            if latest_fb is not None and current_fb is not None:
+                return latest_fb > current_fb
+            return False
 
     async def _broadcast_update(self) -> None:
         """Broadcast version info update via WebSocket."""

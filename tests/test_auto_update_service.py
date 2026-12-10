@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import hashlib
+import tomllib
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -103,6 +105,79 @@ class TestVersionSelection:
         assert wheel["filename"] == "frago_cli-1.5.125-py3-none-any.whl"
         assert wheel["size"] == 2048
         assert wheel["sha256"] == "bbb"
+
+    def test_pyproject_declares_packaging_dependency(self):
+        """Issue #143: packaging must be declared in runtime dependencies."""
+        pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        deps = data["project"]["dependencies"]
+        assert any(d.lower().startswith("packaging") for d in deps), (
+            f"packaging missing from pyproject.toml dependencies: {deps}"
+        )
+
+    def test_select_latest_stable_release_fallback_without_packaging(self, monkeypatch):
+        """Issue #143: version selection and comparison still work if packaging is absent."""
+        real_import = builtins.__import__
+
+        def _blocked_import(name, *args, **kwargs):
+            if name == "packaging" or name.startswith("packaging."):
+                raise ModuleNotFoundError("No module named 'packaging'")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _blocked_import)
+
+        payload = {
+            "releases": {
+                "1.5.9": [
+                    {
+                        "packagetype": "bdist_wheel",
+                        "url": "https://files.pythonhosted.org/frago_cli-1.5.9-py3-none-any.whl",
+                        "filename": "frago_cli-1.5.9-py3-none-any.whl",
+                    }
+                ],
+                "1.5.147": [
+                    {
+                        "packagetype": "bdist_wheel",
+                        "url": "https://files.pythonhosted.org/frago_cli-1.5.147-py3-none-any.whl",
+                        "size": 12345,
+                        "digests": {"sha256": "abc123"},
+                        "filename": "frago_cli-1.5.147-py3-none-any.whl",
+                    }
+                ],
+                "1.5.148": [
+                    {
+                        "packagetype": "bdist_wheel",
+                        "url": "https://files.pythonhosted.org/frago_cli-1.5.148-py3-none-any.whl",
+                        "yanked": True,
+                    }
+                ],
+                "1.6.0a1": [
+                    {"packagetype": "bdist_wheel", "url": "https://files.pythonhosted.org/a1.whl"}
+                ],
+                "1.6.0rc1": [
+                    {"packagetype": "bdist_wheel", "url": "https://files.pythonhosted.org/rc1.whl"}
+                ],
+                "1.6.0.dev1": [
+                    {"packagetype": "bdist_wheel", "url": "https://files.pythonhosted.org/dev1.whl"}
+                ],
+                "not-a-version": [
+                    {"packagetype": "bdist_wheel", "url": "https://files.pythonhosted.org/bad.whl"}
+                ],
+            }
+        }
+        ver, wheel = _select_latest_stable_release(payload)
+        assert ver == "1.5.147"
+        assert wheel is not None
+        assert wheel["filename"] == "frago_cli-1.5.147-py3-none-any.whl"
+
+        svc = VersionCheckService()
+        with patch(
+            "frago.server.services.environment_service.frago_install_source",
+            return_value="pypi",
+        ):
+            assert svc._compare_versions("1.5.9", "1.5.10") is True
+            assert svc._compare_versions("1.5.10", "1.5.9") is False
+            assert svc._compare_versions("1.5.147", "1.6.0rc1") is False
 
 
 class TestTwoStageUpdateStateMachine:
