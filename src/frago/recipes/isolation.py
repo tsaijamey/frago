@@ -234,6 +234,55 @@ def _existing(*candidates: str | Path | None) -> list[Path]:
     return found
 
 
+def _resolv_conf_targets(resolv_path: Path = Path("/etc/resolv.conf")) -> list[Path]:
+    """收集 /etc/resolv.conf 符号链接链中落在 /etc 之外的真实目标路径。
+
+    WSL2 默认将 /etc/resolv.conf 生成为指向 /mnt/wsl/resolv.conf 的软链接，
+    部分发行版/容器也会将其指向 /run/NetworkManager/resolv.conf 等 /etc 之外的位置。
+    仅挂载 /etc 时该软链接在 bwrap 视图内会变成悬空链接，导致沙箱内域名解析全部失败。
+    只返回 /etc 之外的目标路径（不重复挂载 /etc/resolv.conf 本身），以遵循最小权限原则。
+    """
+    etc_root = Path("/etc")
+    targets: list[Path] = []
+    seen: set[Path] = set()
+    current = resolv_path
+
+    for _ in range(16):
+        if current in seen:
+            break
+        seen.add(current)
+        try:
+            st = os.lstat(current)
+        except OSError:
+            break
+        if not stat.S_ISLNK(st.st_mode):
+            if (
+                current != resolv_path
+                and not current.is_relative_to(etc_root)
+                and not _is_too_broad_dir(current)
+                and current not in targets
+            ):
+                targets.append(current)
+            break
+        if (
+            current != resolv_path
+            and not current.is_relative_to(etc_root)
+            and not _is_too_broad_dir(current)
+            and current not in targets
+        ):
+            targets.append(current)
+        try:
+            raw = os.readlink(current)
+        except OSError:
+            break
+        next_path = Path(raw)
+        if not next_path.is_absolute():
+            next_path = Path(os.path.normpath(str(current.parent / next_path)))
+        current = next_path
+
+    return targets
+
+
 def _system_readable() -> list[Path]:
     """The parts of the operating system a process needs to be a process.
 
@@ -250,6 +299,7 @@ def _system_readable() -> list[Path]:
     return _existing(
         "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt",
         "/proc", "/sys", "/run/systemd/resolve",
+        *_resolv_conf_targets(),
     )
 
 

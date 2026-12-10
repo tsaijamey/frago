@@ -398,6 +398,32 @@ class TestTheMountsLinuxIsHeldTo:
         assert fake_home not in readable
         assert (fake_home / ".ssh") not in readable
 
+    def test_resolv_conf_symlink_target_outside_etc_is_included(self, tmp_path):
+        """WSL2 将 /etc/resolv.conf 软链到 /mnt/wsl/resolv.conf，必须把 /etc 之外的目标纳入只读视图。"""
+        wsl_dir = tmp_path / "mnt" / "wsl"
+        wsl_dir.mkdir(parents=True)
+        real_resolv = wsl_dir / "resolv.conf"
+        real_resolv.write_text("nameserver 10.255.255.254\n")
+
+        fake_etc = tmp_path / "etc"
+        fake_etc.mkdir()
+        link = fake_etc / "resolv.conf"
+        os.symlink(real_resolv, link)
+
+        targets = isolation._resolv_conf_targets(link)
+        assert targets == [real_resolv]
+        assert link not in targets
+        assert wsl_dir not in targets
+
+    def test_resolv_conf_regular_file_adds_no_extra_mount(self, tmp_path):
+        """/etc/resolv.conf 为普通实体文件时，/etc 本身已挂载，不额外增加挂载项。"""
+        fake_etc = tmp_path / "etc"
+        fake_etc.mkdir()
+        regular = fake_etc / "resolv.conf"
+        regular.write_text("nameserver 127.0.0.53\n")
+
+        assert isolation._resolv_conf_targets(regular) == []
+
 
 class TestAMachineThatCannotConfineARecipe:
     def test_it_refuses_rather_than_running_one_unconfined(self, monkeypatch):
@@ -651,6 +677,30 @@ class TestWhatTheKernelActuallyRefuses:
 
     def test_it_can_write_its_own_landing_spot(self, run):
         assert run()["write_land"] == "allowed"
+
+    def test_it_can_read_resolv_conf_inside_sandbox(self, tmp_path, monkeypatch):
+        """沙箱内必须能读到宿主机的 /etc/resolv.conf（含 WSL2 指向 /mnt/wsl/resolv.conf 的软链）。"""
+        host_resolv = Path("/etc/resolv.conf")
+        if not host_resolv.exists():
+            pytest.skip("/etc/resolv.conf not present on host")
+        expected = host_resolv.read_text(encoding="utf-8")
+
+        home = tmp_path / "home"
+        home.mkdir()
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        monkeypatch.setattr("pathlib.Path.home", lambda: home)
+        monkeypatch.setattr(isolation, "_interpreter_writable", lambda: [scratch])
+
+        view = isolation.view_for("demo", landing_spot=None, recipe_dir=None)
+        cmd, _ = isolation.wrap(
+            [sys.executable, "-c", "from pathlib import Path; print(Path('/etc/resolv.conf').read_text(encoding='utf-8'), end='')"],
+            view,
+            cwd=None,
+        )
+        done = subprocess.run(cmd, capture_output=True, text=True)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout == expected
 
     @pytest.mark.parametrize("exists", [True, False])
     def test_it_cannot_write_the_record_of_what_it_was_allowed(
