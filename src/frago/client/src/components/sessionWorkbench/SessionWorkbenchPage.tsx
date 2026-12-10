@@ -27,6 +27,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { AlertTriangle, ChevronLeft, Crosshair, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -38,6 +39,7 @@ import { useDataStore } from '@/stores/dataStore';
 import SessionRail from './SessionRail';
 import { sessionLifecycleOf } from './SessionItem';
 import RecordStream from './RecordStream';
+import CiteDrawer, { type CiteDrawerTarget } from './CiteDrawer';
 import SessionFiles from './SessionFiles';
 import { SessionTerminal } from './SessionTerminal';
 import FileViewer, { type FileEditSendPayload } from './FileViewer';
@@ -224,6 +226,58 @@ interface BringBack {
  * 会话文件那几处要用同一套缩写，实现搬去了 `./filePaths`（同一个东西两个地方长得一样），
  * 这里照样转出来，这一页自己的用法与外面的引用都不动。
  */
+export const CITE_DRAWER_WIDTH_STORAGE_KEY = 'frago.workbench.citeDrawerWidthPct';
+export const CITE_DRAWER_MIN_PCT = 32;
+export const CITE_DRAWER_MAX_PCT = 64;
+export const CITE_DRAWER_STANDARD_PCT = 46;
+export const CITE_DRAWER_WIDE_PCT = 58;
+export const CITE_DRAWER_WIDE_THRESHOLD_PCT = 54;
+const CITE_DRAWER_MIN_PX = 380;
+const STREAM_COL_MIN_PX = 400;
+
+export function readStoredCiteDrawerWidthPct(): number | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(CITE_DRAWER_WIDTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return null;
+    if (parsed < CITE_DRAWER_MIN_PCT || parsed > CITE_DRAWER_MAX_PCT) return null;
+    return Math.round(parsed * 10) / 10;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStoredCiteDrawerWidthPct(pct: number | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (pct == null) {
+      window.localStorage.removeItem(CITE_DRAWER_WIDTH_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(CITE_DRAWER_WIDTH_STORAGE_KEY, String(pct));
+    }
+  } catch {
+    // 忽略隐私模式或受限环境存储异常
+  }
+}
+
+export function computeResizedCiteDrawerPct(
+  splitRect: Pick<DOMRect, 'right' | 'width'>,
+  clientX: number
+): number | null {
+  if (!splitRect.width || splitRect.width <= 0) return null;
+  const rawW = splitRect.right - clientX;
+  const minW = Math.max(CITE_DRAWER_MIN_PX, splitRect.width * (CITE_DRAWER_MIN_PCT / 100));
+  const maxW = Math.min(
+    splitRect.width * (CITE_DRAWER_MAX_PCT / 100),
+    Math.max(CITE_DRAWER_MIN_PX, splitRect.width - STREAM_COL_MIN_PX)
+  );
+  const effectiveMin = Math.min(minW, maxW);
+  const clampedW = Math.max(effectiveMin, Math.min(maxW, rawW));
+  return Math.round((clampedW / splitRect.width) * 1000) / 10;
+}
+
 export { shortenPathMiddle, withTilde };
 
 export default function SessionWorkbenchPage() {
@@ -657,7 +711,87 @@ export default function SessionWorkbenchPage() {
   });
   const streamNonRail = streamView.nonRail;
   const [streamSbw, setStreamSbw] = useState(0);
-  const mainPaneRef = useRef<HTMLDivElement>(null);
+  const splitBodyRef = useRef<HTMLDivElement>(null);
+  const streamColRef = useRef<HTMLDivElement>(null);
+  const [citeDrawer, setCiteDrawer] = useState<CiteDrawerTarget | null>(null);
+  const [citeDrawerWidthPct, setCiteDrawerWidthPct] = useState<number | null>(() =>
+    readStoredCiteDrawerWidthPct()
+  );
+  const [isResizingCite, setIsResizingCite] = useState(false);
+  const citeResizeCleanupRef = useRef<(() => void) | null>(null);
+  const citePeekSeq = useRef(0);
+  const [citePeekRequest, setCitePeekRequest] = useState<{
+    path: string;
+    line?: string;
+    scope?: 'touched' | 'cited';
+    at: number;
+  } | null>(null);
+  const hasCiteDrawer = Boolean(citeDrawer && selectedId && !creatingNew && !isInboxOpen);
+  const isCiteDrawerWide =
+    citeDrawerWidthPct != null && citeDrawerWidthPct >= CITE_DRAWER_WIDE_THRESHOLD_PCT;
+
+  useEffect(() => {
+    setCiteDrawer(null);
+  }, [selectedId, creatingNew, isInboxOpen]);
+
+  useEffect(
+    () => () => {
+      citeResizeCleanupRef.current?.();
+      citeResizeCleanupRef.current = null;
+    },
+    []
+  );
+
+  const handleToggleCiteWide = useCallback(() => {
+    setCiteDrawerWidthPct((prev) => {
+      const next =
+        prev != null && prev >= CITE_DRAWER_WIDE_THRESHOLD_PCT
+          ? CITE_DRAWER_STANDARD_PCT
+          : CITE_DRAWER_WIDE_PCT;
+      writeStoredCiteDrawerWidthPct(next);
+      return next;
+    });
+  }, []);
+
+  const handleResetCiteWidth = useCallback(() => {
+    setCiteDrawerWidthPct(null);
+    writeStoredCiteDrawerWidthPct(null);
+  }, []);
+
+  const handleCiteResizeStart = useCallback((ev: ReactPointerEvent<HTMLDivElement>) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    const splitEl = splitBodyRef.current;
+    if (!splitEl) return;
+    citeResizeCleanupRef.current?.();
+    setIsResizingCite(true);
+    let latestPct: number | null = null;
+    const onMove = (moveEvent: PointerEvent) => {
+      const rect = splitEl.getBoundingClientRect();
+      const pct = computeResizedCiteDrawerPct(rect, moveEvent.clientX);
+      if (pct == null) return;
+      latestPct = pct;
+      setCiteDrawerWidthPct(pct);
+    };
+    const cleanup = () => {
+      setIsResizingCite(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      citeResizeCleanupRef.current = null;
+    };
+    const onUp = () => {
+      cleanup();
+      if (latestPct != null) {
+        writeStoredCiteDrawerWidthPct(latestPct);
+      }
+    };
+    citeResizeCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
+
   const [paneWidth, setPaneWidth] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1280
@@ -690,7 +824,7 @@ export default function SessionWorkbenchPage() {
     };
   }, []);
   useLayoutEffect(() => {
-    const el = mainPaneRef.current;
+    const el = streamColRef.current;
     if (!el) return undefined;
     const syncWidth = () => {
       const next = el.clientWidth;
@@ -701,7 +835,7 @@ export default function SessionWorkbenchPage() {
     const ro = new ResizeObserver(syncWidth);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [creatingNew, isInboxOpen]);
 
   const detailTrack = useMemo(
     () =>
@@ -1591,7 +1725,6 @@ export default function SessionWorkbenchPage() {
       </div>
 
       <div
-        ref={mainPaneRef}
         style={mainPaneTrackStyle}
         data-testid="detail-main-pane"
         data-detail-tier={detailTrack.tier}
@@ -1968,6 +2101,18 @@ export default function SessionWorkbenchPage() {
           ) : null}
         </header>
 
+        <div
+          ref={splitBodyRef}
+          data-testid="detail-split-body"
+          className={`wb-detail-split relative flex min-h-0 min-w-0 flex-1 flex-row overflow-hidden${
+            hasCiteDrawer ? ' has-cite-drawer' : ''
+          }${isResizingCite ? ' is-resizing' : ''}`}
+        >
+        <div
+          ref={streamColRef}
+          data-testid="detail-stream-col"
+          className="wb-detail-stream-col flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+        >
         {!showLaunch && isToolAborted && selected ? (
           <div
             role="alert"
@@ -2139,6 +2284,10 @@ export default function SessionWorkbenchPage() {
               fileViewerOpen={viewerIndex !== null}
               onCloseStackPopover={closeStackPopover}
               onCloseFileViewer={() => setViewerIndex(null)}
+              citeDrawer={citeDrawer}
+              onCiteDrawerChange={setCiteDrawer}
+              externalCiteDrawer
+              citePeekRequest={citePeekRequest}
             />
             </DecisionCardContext.Provider>
         </div>
@@ -2166,7 +2315,7 @@ export default function SessionWorkbenchPage() {
           onQuotesChange={setComposerQuotes}
           stackCount={activeStackMarks.length}
           quoteCount={quoteMarks.length}
-          showStackPill={streamNonRail || isNarrowViewport}
+          showStackPill={streamNonRail || isNarrowViewport || hasCiteDrawer}
           onOpenStackSummary={handleOpenStackSummaryFromComposer}
           packedPrompt={packedPrompt}
           draftPrefill={draftPrefill}
@@ -2204,6 +2353,40 @@ export default function SessionWorkbenchPage() {
           }}
         />
         )}
+        </div>
+        {hasCiteDrawer && selectedId && citeDrawer ? (
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t('workbench.citations.resizerAria')}
+              data-testid="cite-drawer-resizer"
+              title={t('workbench.citations.resizerHint')}
+              className={`cite-resizer${isResizingCite ? ' is-dragging' : ''}`}
+              onPointerDown={handleCiteResizeStart}
+              onDoubleClick={handleResetCiteWidth}
+            />
+            <CiteDrawer
+              sessionId={selectedId}
+              target={citeDrawer}
+              widthPct={citeDrawerWidthPct}
+              isWide={isCiteDrawerWide}
+              onToggleWide={handleToggleCiteWide}
+              onClose={() => setCiteDrawer(null)}
+              onReveal={onReveal}
+              onOpenFullViewer={(p, line) => {
+                setCiteDrawer(null);
+                setCitePeekRequest({
+                  path: p,
+                  line,
+                  scope: 'cited',
+                  at: (citePeekSeq.current += 1),
+                });
+              }}
+            />
+          </>
+        ) : null}
+        </div>
           </>
         )}
       </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, Copy, FileText, FolderOpen, Maximize2, X } from 'lucide-react';
 import { getSessionFileContent } from '@/api';
@@ -18,6 +18,12 @@ export type CiteDrawerTarget =
 export interface CiteDrawerProps {
   sessionId: string;
   target: CiteDrawerTarget;
+  /** 用户拖拽或快捷切换后的宽度百分比（32–64）；未设置时走默认 clamp(460px, 46%, 920px) */
+  widthPct?: number | null;
+  /** 是否处于加宽档位（>= 54%） */
+  isWide?: boolean;
+  /** 顶栏「加宽 / 标准」一键切换回调；省略时不渲染该按钮 */
+  onToggleWide?: () => void;
   onClose: () => void;
   onReveal: (path: string) => void;
   onOpenFullViewer: (path: string, line?: string) => void;
@@ -40,6 +46,9 @@ function mapFileError(
 export default function CiteDrawer({
   sessionId,
   target,
+  widthPct = null,
+  isWide = false,
+  onToggleWide,
   onClose,
   onReveal,
   onOpenFullViewer,
@@ -163,9 +172,18 @@ export default function CiteDrawer({
     typeof fileContent?.text === 'string';
   const isPreviewView = isMediaPreview || isDocPreview;
 
+  const drawerStyle = useMemo<CSSProperties | undefined>(
+    () =>
+      widthPct != null
+        ? ({ '--cite-drawer-w': `${widthPct}%` } as CSSProperties)
+        : undefined,
+    [widthPct]
+  );
+
   return (
     <aside
       className="cite-drawer open"
+      style={drawerStyle}
       data-testid="cite-preview-drawer"
       data-drawer-mode={target.mode}
       aria-label={t('workbench.citations.drawerAria')}
@@ -184,6 +202,23 @@ export default function CiteDrawer({
           </div>
         </div>
         <div className="cite-drawer-actions">
+          {onToggleWide ? (
+            <button
+              type="button"
+              className={`cite-drawer-btn${isWide ? ' is-active' : ''}`}
+              data-testid="cite-width-toggle"
+              title={
+                isWide
+                  ? t('workbench.citations.standardWidthHint')
+                  : t('workbench.citations.widenHint')
+              }
+              onClick={onToggleWide}
+            >
+              {isWide
+                ? t('workbench.citations.standardWidth')
+                : t('workbench.citations.widen')}
+            </button>
+          ) : null}
           <button
             type="button"
             className="cite-drawer-btn"
@@ -215,7 +250,7 @@ export default function CiteDrawer({
             type="button"
             className="cite-drawer-btn"
             data-testid="close-cite-drawer-btn"
-            title={t('workbench.citations.closeDrawer')}
+            title={t('workbench.citations.closeDrawerHint')}
             aria-label={t('workbench.citations.closeDrawer')}
             onClick={onClose}
           >
@@ -313,7 +348,7 @@ export default function CiteDrawer({
           previewKind === 'markdown' ? (
             <div
               data-testid="cite-drawer-md-preview"
-              className="px-4 py-3.5 text-[13px] leading-[1.7] text-text-primary"
+              className="cite-md-doc"
             >
               <MarkdownContent content={fileContent?.text ?? ''} />
             </div>

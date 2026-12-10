@@ -1650,6 +1650,19 @@ export interface RecordStreamProps {
   onDismissLaunch?: () => void;
   /** 启动失败时回到新建页编辑重发的回调。 */
   onEditRetryLaunch?: () => void;
+  /** 受控的右侧原位文档预览侧栏目标（由 SessionWorkbenchPage 托管通栏分栏时传入）。 */
+  citeDrawer?: CiteDrawerTarget | null;
+  /** 受控更新右侧原位文档预览侧栏目标。 */
+  onCiteDrawerChange?: (target: CiteDrawerTarget | null) => void;
+  /** 为真时由外层容器（SessionWorkbenchPage）托管渲染 CiteDrawer，RecordStream 不在内部重复渲染。 */
+  externalCiteDrawer?: boolean;
+  /** 外层托管的 CiteDrawer 点击「弹窗打开」时发来的全文预览请求。 */
+  citePeekRequest?: {
+    path: string;
+    line?: string;
+    scope?: 'touched' | 'cited';
+    at: number;
+  } | null;
 }
 
 interface WatcherSlice {
@@ -1945,6 +1958,10 @@ export default function RecordStream({
   pendingLaunch = null,
   onDismissLaunch,
   onEditRetryLaunch,
+  citeDrawer: citeDrawerProp,
+  onCiteDrawerChange,
+  externalCiteDrawer = false,
+  citePeekRequest = null,
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
@@ -1989,9 +2006,30 @@ export default function RecordStream({
     def: CiteDefinition;
     anchorRect: DOMRect;
   } | null>(null);
-  const [citeDrawer, setCiteDrawer] = useState<CiteDrawerTarget | null>(null);
+  const [internalCiteDrawer, setInternalCiteDrawer] = useState<CiteDrawerTarget | null>(null);
+  const isCiteDrawerControlled = onCiteDrawerChange !== undefined;
+  const citeDrawer = isCiteDrawerControlled ? (citeDrawerProp ?? null) : internalCiteDrawer;
+  const setCiteDrawer = useCallback(
+    (next: CiteDrawerTarget | null) => {
+      if (onCiteDrawerChange) onCiteDrawerChange(next);
+      else setInternalCiteDrawer(next);
+    },
+    [onCiteDrawerChange]
+  );
   const [citeExtModal, setCiteExtModal] = useState<CiteDefinition | null>(null);
   const citeHoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastCitePeekAtRef = useRef(0);
+
+  useEffect(() => {
+    if (!citePeekRequest || citePeekRequest.at === lastCitePeekAtRef.current) return;
+    lastCitePeekAtRef.current = citePeekRequest.at;
+    setPeek({
+      path: citePeekRequest.path,
+      size: null,
+      line: citePeekRequest.line,
+      scope: citePeekRequest.scope ?? 'cited',
+    });
+  }, [citePeekRequest]);
 
   const clearCiteHoverTimer = useCallback(() => {
     if (citeHoverTimerRef.current !== null) {
@@ -2005,7 +2043,7 @@ export default function RecordStream({
     setCitePopover(null);
     setCiteDrawer(null);
     setCiteExtModal(null);
-  }, [clearCiteHoverTimer]);
+  }, [clearCiteHoverTimer, setCiteDrawer]);
 
   useEffect(() => {
     closeCitations();
@@ -2024,7 +2062,7 @@ export default function RecordStream({
   useEffect(() => {
     if (!citeExtModal && !citeDrawer && !citePopover) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
       if (citeExtModal) {
         setCiteExtModal(null);
       } else if (citeDrawer) {
@@ -2035,7 +2073,7 @@ export default function RecordStream({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [citeExtModal, citeDrawer, citePopover]);
+  }, [citeExtModal, citeDrawer, citePopover, setCiteDrawer]);
 
   const handleCiteHover = useCallback(
     (def: CiteDefinition, anchorEl: HTMLElement) => {
@@ -2073,7 +2111,15 @@ export default function RecordStream({
       onCloseFileViewer?.();
       setCiteDrawer({ mode: 'cite', def });
     },
-    [clearCiteHoverTimer, preview, onFilesOpenChange, onTerminalOpenChange, onCloseStackPopover, onCloseFileViewer]
+    [
+      clearCiteHoverTimer,
+      preview,
+      onFilesOpenChange,
+      onTerminalOpenChange,
+      onCloseStackPopover,
+      onCloseFileViewer,
+      setCiteDrawer,
+    ]
   );
 
   const activeCiteId =
@@ -2119,6 +2165,7 @@ export default function RecordStream({
       onTerminalOpenChange,
       onCloseStackPopover,
       onCloseFileViewer,
+      setCiteDrawer,
     ]
   );
 
@@ -3489,6 +3536,7 @@ export default function RecordStream({
     showMinimap &&
     !filesOpen &&
     !terminalOpen &&
+    !citeDrawer &&
     marks.some((m) => (m.kind === 'stack' && !m.used) || m.kind === 'quote');
   const streamNonRail =
     !sessionId || !showMinimap || filesOpen || terminalOpen;
@@ -4800,7 +4848,7 @@ export default function RecordStream({
         </div>
       ) : null}
       </div>
-      {citeDrawer && sessionId ? (
+      {!externalCiteDrawer && citeDrawer && sessionId ? (
         <CiteDrawer
           sessionId={sessionId}
           target={citeDrawer}

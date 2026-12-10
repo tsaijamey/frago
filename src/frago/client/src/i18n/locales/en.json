@@ -2410,7 +2410,14 @@
       "openPreview": "Preview",
       "openLink": "Open link",
       "revealFolder": "Reveal in folder",
-      "emptyFile": "File is empty"
+      "emptyFile": "File is empty",
+      "widen": "Widen",
+      "standardWidth": "Standard",
+      "widenHint": "Widen document preview (58%)",
+      "standardWidthHint": "Restore standard width (46%)",
+      "resizerAria": "Drag to resize document preview drawer",
+      "resizerHint": "Drag to resize split width · Double-click to reset (46%)",
+      "closeDrawerHint": "Close preview (Esc)"
     },
     "terminal": {
       "lens": "Terminal",

@@ -2410,7 +2410,14 @@
       "openPreview": "展开预览",
       "openLink": "打开外链",
       "revealFolder": "在目录中定位",
-      "emptyFile": "文件内容为空"
+      "emptyFile": "文件内容为空",
+      "widen": "加宽",
+      "standardWidth": "标准",
+      "widenHint": "加宽文档阅读 (58%)",
+      "standardWidthHint": "恢复标准占比 (46%)",
+      "resizerAria": "拖动调节文档预览侧栏宽度",
+      "resizerHint": "拖动调节分栏宽度 · 双击恢复默认占比 (46%)",
+      "closeDrawerHint": "关闭预览 (Esc)"
     },
     "terminal": {
       "lens": "终端",
