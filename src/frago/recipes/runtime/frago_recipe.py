@@ -40,6 +40,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -391,10 +392,20 @@ class Store:
     def write_json(self, value: Any, *parts: str, indent: int = 2) -> Path:
         p = self.path(*parts)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".writing")
-        tmp.write_text(json.dumps(value, ensure_ascii=False, indent=indent, default=str),
-                       encoding="utf-8")
-        tmp.replace(p)
+        payload = json.dumps(value, ensure_ascii=False, indent=indent, default=str)
+        # Each writer owns its staging file; replacing from the same directory
+        # keeps a concurrent reader from seeing partial JSON.
+        tmp = p.parent / f".frago-{uuid.uuid4().hex}.writing"
+        stream = tmp.open("x", encoding="utf-8")
+        try:
+            with stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            tmp.replace(p)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
         return p
 
     def append_jsonl(self, value: Any, *parts: str) -> Path:
