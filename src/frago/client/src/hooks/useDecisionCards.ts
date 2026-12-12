@@ -9,7 +9,7 @@
  * 回了话，卡片同样锁住、不高亮任何项。刷新之后照样判得出。
  *
  * 点了还没在记录里见到那句话的，本地先记一笔「在答」立即锁卡；发送失败就撤掉，卡片重新
- * 可点。认得出是哪一单失败，靠的是出门那一刻把信封编号记到这一笔上。
+ * 可点并显示发送失败。用出门时记下的信封编号识别是哪一单失败。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -72,9 +72,11 @@ export function repliesAfter(records: WorkbenchRecord[]): Map<string, WorkbenchR
 }
 
 interface Pending {
+  sessionId: string | null;
   text: string;
   at: number;
   outboundId?: string;
+  failed?: boolean;
 }
 
 export interface UseDecisionCardsOptions {
@@ -125,14 +127,24 @@ export function useDecisionCards({
         return { kind: isCardAnswer(text) ? 'card' : 'own-words', text, at: r.ts };
       }
       const p = pending[recordId];
-      return p ? { kind: 'pending', text: p.text, at: p.at } : null;
+      return p && p.sessionId === sessionId && !p.failed
+        ? { kind: 'pending', text: p.text, at: p.at }
+        : null;
     },
-    [replies, pending]
+    [replies, pending, sessionId]
+  );
+
+  const deliveryFailed = useCallback(
+    (recordId: string) => {
+      const p = pending[recordId];
+      return Boolean(p?.failed && p.sessionId === sessionId && !replies.has(recordId));
+    },
+    [pending, replies, sessionId]
   );
 
   const answerCard = useCallback(
     (recordId: string, text: string) => {
-      setPending((cur) => ({ ...cur, [recordId]: { text, at: Date.now() } }));
+      setPending((cur) => ({ ...cur, [recordId]: { sessionId, text, at: Date.now() } }));
       seq.current += 1;
       setAnswerState({ sessionId, text, at: seq.current });
     },
@@ -160,16 +172,13 @@ export function useDecisionCards({
     if (!outboundId) return;
     setPending((cur) => {
       const hit = Object.entries(cur).find(([, p]) => p.outboundId === outboundId);
-      if (!hit) return cur;
-      const next = { ...cur };
-      delete next[hit[0]];
-      return next;
+      return hit && !hit[1].failed ? { ...cur, [hit[0]]: { ...hit[1], failed: true } } : cur;
     });
   }, []);
 
   const host = useMemo<DecisionCardHost>(
-    () => ({ canAnswer: !blockedReason, blockedReason, answerOf, answer: answerCard }),
-    [blockedReason, answerOf, answerCard]
+    () => ({ canAnswer: !blockedReason, blockedReason, answerOf, deliveryFailed, answer: answerCard }),
+    [blockedReason, answerOf, deliveryFailed, answerCard]
   );
 
   const answer =
