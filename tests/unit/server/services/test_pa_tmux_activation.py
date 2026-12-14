@@ -10,6 +10,9 @@ rotation 驱逐 resident 会话。
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 import frago.server.services.primary_agent_service as pa_mod
 from frago.agent_driver.tmux_session import TurnResult
@@ -241,6 +244,37 @@ def test_needs_input_delivers_prompt_and_suspends_without_requeue(monkeypatch):
     assert "需要你选" in text
     assert "1. Yes" in text                # 菜单文本带出
     assert "╭" not in text                 # 边框 chrome 抠掉
+
+
+@pytest.mark.parametrize("status", ["error", "timeout"])
+def test_failed_turn_does_not_mark_scheduled_work_dispatched(monkeypatch, caplog, status):
+    svc = _fresh_pa()
+    pool = FakePool()
+    pool.status = status
+    pool.reply_text = "fixture terminal output"
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))
+    scheduler = Mock()
+    svc._scheduler_service = scheduler
+    svc._schedule_msg_map["msg-1"] = "schedule-1"
+    wait_until_idle = AsyncMock()
+    monkeypatch.setattr(svc, "_wait_until_truly_idle", wait_until_idle)
+    group = [{"type": "scheduled_task", "channel": "lark", "prompt": "yo",
+              "msg_id": "msg-1", "thread_id": "thread-A"}]
+
+    with caplog.at_level("INFO"):
+        asyncio.run(svc._dispatch_group_tmux("thread-A", group))
+
+    scheduler.update_schedule_result.assert_called_once_with("schedule-1", "failed")
+    assert "msg-1" not in svc._schedule_msg_map
+    assert svc._total_turns.get("thread-A", 0) == 0
+    assert svc._accumulated_tokens.get("thread-A", 0) == 0
+    wait_until_idle.assert_not_awaited()
+    assert svc._message_queue.empty()
+    assert "thread-A" not in svc._bootstrapping_convs
+    assert f"status={status}" in caplog.text
+    assert "delivery deferred to watcher" not in caplog.text
+    assert "fixture terminal output" not in caplog.text
 
 
 def test_ok_status_clears_suspended(monkeypatch):

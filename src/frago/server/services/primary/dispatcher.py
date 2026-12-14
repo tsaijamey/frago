@@ -347,6 +347,19 @@ async def dispatch_group_tmux(
             await svc._message_queue.put(m)
         return
 
+    if result.status not in {"ok", "needs_input"}:
+        if tid:
+            svc._bootstrapping_convs.discard(tid)
+        # The kernel owns the terminal outcome. Do not record successful dispatch or
+        # requeue a group that the kernel may already have partially processed.
+        logger.warning(
+            "Queue consumer [tmux]: PA turn did not finish (thread=%s, status=%s)",
+            tid,
+            result.status,
+        )
+        writeback_schedules(svc, group, status="failed")
+        return
+
     text = result.text or ""
 
     # Token accounting drives rotation (rough char/4 estimate).
@@ -416,8 +429,8 @@ def set_msg_thread_id(msg: dict, thread_id: str | None) -> None:
         msg["thread_id"] = thread_id
 
 
-def writeback_schedules(svc: Any, group: list[dict]) -> None:
-    """Mark scheduled_task entries in this group as handled after a turn.
+def writeback_schedules(svc: Any, group: list[dict], *, status: str = "dispatched") -> None:
+    """Record the outcome for each scheduled task in this group.
 
     Phase 2: with the JSON decision protocol gone, schedule status no longer
     keys off run/reply actions. A delivered turn that consumed a scheduled_task
@@ -430,7 +443,7 @@ def writeback_schedules(svc: Any, group: list[dict]) -> None:
             continue
         sid = svc._schedule_msg_map.pop(m.get("msg_id", ""), None)
         if sid:
-            svc._scheduler_service.update_schedule_result(sid, "dispatched")
+            svc._scheduler_service.update_schedule_result(sid, status)
 
 
 def format_needs_input_prompt(raw_delta: str) -> str:
