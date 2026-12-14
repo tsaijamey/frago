@@ -228,6 +228,43 @@ class TestCommandExecution:
 # --- 投递落点 ---------------------------------------------------------------
 
 class TestDelivery:
+    @pytest.mark.parametrize("key", ["error", "reason"])
+    def test_channel_failure_preserves_redacted_detail(self, monkeypatch, key):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        secret = "fixture-only-value"
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+        monkeypatch.setattr(
+            TaskLifecycle,
+            "deliver",
+            lambda *_args, **_kwargs: {
+                "status": "error",
+                key: f"HTTP 502 Bad Gateway; token=ignored; api_key={secret}",
+            },
+        )
+
+        result = ex.deliver(sched(notify={"to": "demo"}), "文本")
+
+        assert result["status"] == "error"
+        assert result["target"] == "demo"
+        assert "HTTP 502 Bad Gateway" in result[key]
+        assert secret not in result[key]
+
+    def test_channel_success_does_not_copy_recipe_result(self, monkeypatch):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+        monkeypatch.setattr(
+            TaskLifecycle,
+            "deliver",
+            lambda *_args, **_kwargs: {"status": "ok", "internal_detail": "not for scheduler"},
+        )
+
+        assert ex.deliver(sched(notify={"to": "demo"}), "文本") == {
+            "status": "ok",
+            "target": "demo",
+        }
+
     def test_落点不认识时说清楚有哪些可选(self):
         s = sched(notify={"on": "change", "to": "不存在的落点", "context": {}})
         r = ex.deliver(s, "文本")
