@@ -483,7 +483,7 @@ class TestTheOwnerComesThroughTheSameDoor:
         monkeypatch.delenv("FRAGO_BEHIND_PROXY", raising=False)
         from frago.server.app import create_app
 
-        return TestClient(create_app(), follow_redirects=False, client=("127.0.0.1", 5555))
+        return TestClient(create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 5555))
 
     @pytest.fixture
     def answered(self, monkeypatch):

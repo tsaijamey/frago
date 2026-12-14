@@ -47,6 +47,18 @@ from frago.employee import (
     resolve_session_employee_id,
     save_post,
 )
+from frago.server.path_policy import (
+    frago_data_root as _frago_data_root,
+)
+from frago.server.path_policy import (
+    frago_home_root as _frago_home_root,
+)
+from frago.server.path_policy import (
+    is_internal_frago_non_data_path as _is_internal_frago_non_data_path,
+)
+from frago.server.path_policy import (
+    is_sensitive_credential_path as _is_sensitive_cited_path,
+)
 from frago.server.services import (
     callback_inbox_dispatcher,
     coreagent_runner,
@@ -2595,57 +2607,6 @@ async def _read_text(sid: str, path: str) -> dict[str, Any]:
     return _read_body(await _listed_target(sid, path), path)
 
 
-_SENSITIVE_DIR_NAMES = frozenset(
-    {".ssh", ".gnupg", ".aws", ".kube", ".docker"}
-)
-_SENSITIVE_FILENAMES = frozenset(
-    {
-        ".env",
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        ".git-credentials",
-        "id_rsa",
-        "id_ed25519",
-        "id_ecdsa",
-        "id_dsa",
-        "authorized_keys",
-        "known_hosts",
-        "credentials",
-        "secrets.json",
-        "auth.json",
-    }
-)
-_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks")
-
-
-def _frago_home_root() -> Path:
-    raw = os.environ.get("FRAGO_HOME")
-    base = Path(os.path.expanduser(raw)) if raw else (Path.home() / ".frago")
-    return base.resolve()
-
-
-def _frago_data_root() -> Path:
-    return (_frago_home_root() / "data").resolve()
-
-
-def _is_internal_frago_non_data_path(target: Path) -> bool:
-    """Reject writing to internal FRAGO_HOME files outside ``FRAGO_HOME/data/``.
-
-    Covers ``config.yaml``, ``sessions/``, ``employees/``, ``dispatches/``,
-    ``hooks/``, ``rules/``, ``secrets/``, etc., even when a session's cwd is
-    ``~/.frago`` itself.
-    """
-    try:
-        frago_home = _frago_home_root()
-        if not (target == frago_home or target.is_relative_to(frago_home)):
-            return False
-        data_root = _frago_data_root()
-        return not (target == data_root or target.is_relative_to(data_root))
-    except OSError:
-        return True
-
-
 def _descendant_session_ids(sid: str, *, max_depth: int = 8) -> list[str]:
     """通过既有会话血缘真源（session_origin + async_dispatch）解析当前会话的派生后代会话。
 
@@ -2719,40 +2680,6 @@ def _descendant_touched_paths(sid: str) -> set[str]:
             if resolved is not None:
                 allowed.add(resolved)
     return allowed
-
-
-def _is_sensitive_cited_path(target: Path, raw_path: str) -> bool:
-    """Reject secret/credential files even inside allowed sandbox roots."""
-    candidates = [target]
-    with contextlib.suppress(OSError):
-        candidates.append(Path(os.path.expanduser(raw_path)))
-    for candidate in candidates:
-        parts_lower = [p.lower() for p in candidate.parts]
-        if any(p in _SENSITIVE_DIR_NAMES for p in parts_lower):
-            return True
-        name_lower = candidate.name.lower()
-        if (
-            name_lower in _SENSITIVE_FILENAMES
-            or name_lower.startswith(".env.")
-            or name_lower.endswith(_SENSITIVE_SUFFIXES)
-        ):
-            return True
-    resolved_str = str(target).lower()
-    if resolved_str in {"/etc/shadow", "/etc/gshadow", "/etc/passwd", "/etc/sudoers"}:
-        return True
-    try:
-        frago_home = _frago_home_root()
-        if target.is_relative_to(frago_home):
-            rel_parts = [p.lower() for p in target.relative_to(frago_home).parts]
-            if rel_parts and (
-                rel_parts[0].startswith("secret")
-                or rel_parts[0].startswith("auth")
-                or rel_parts[0].startswith("token")
-            ):
-                return True
-    except OSError:
-        pass
-    return False
 
 
 async def _cited_target(sid: str, path: str) -> Path:

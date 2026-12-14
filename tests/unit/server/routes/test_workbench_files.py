@@ -707,7 +707,7 @@ def test_the_whole_chain_keeps_a_relative_entry_on_the_session(tmp_path, monkeyp
     )
     monkeypatch.chdir(server_cwd)
 
-    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     listed = client.get(f"/api/workbench/sessions/{sid}/files").json()
     # 清单照实列出记录里写了什么，相对路径也是原样——这是它的承诺（下界，不美化）。

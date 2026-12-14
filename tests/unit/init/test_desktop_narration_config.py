@@ -103,7 +103,7 @@ class TestDesktopNarrationEndpoints:
         config_manager.set_desktop_narration_mode("silent")
 
         client = TestClient(
-            create_app(), follow_redirects=False, client=("127.0.0.1", 50000)
+            create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000)
         )
         res = client.get("/app/agent_os/config.json")
         assert res.status_code == 200
@@ -121,7 +121,7 @@ class TestDesktopNarrationEndpoints:
         from frago.server.app import create_app
 
         client = TestClient(
-            create_app(), follow_redirects=False, client=("127.0.0.1", 50000)
+            create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000)
         )
         # 带代理头且无 token 的请求不得绕过服务端鉴权读写配置
         unauth_get = client.get(

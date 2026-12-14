@@ -26,7 +26,7 @@ def build(frontend: Path) -> TestClient:
         application = app_module.create_app()
     finally:
         app_module.get_frontend_path = original
-    return TestClient(application, client=LOCAL)
+    return TestClient(application, base_url="http://127.0.0.1:8093", client=LOCAL)
 
 
 @pytest.fixture

@@ -269,7 +269,7 @@ class TestRoutes:
     def client(self, registry):
         from frago.server.app import create_app
 
-        return TestClient(create_app(), client=("127.0.0.1", 50000))
+        return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     def test_清单接口把挑不了的也回给界面(self, client):
         body = client.get("/api/workbench/agents").json()

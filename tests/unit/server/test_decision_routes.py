@@ -30,7 +30,7 @@ def client(inbox_dir: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(decisions_route, "collect_workbench_session_rows", _empty_rows)
     app = FastAPI()
     app.include_router(decisions_route.router, prefix="/api")
-    return TestClient(app, client=("127.0.0.1", 50000))
+    return TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 class TestDecisionRoutesEmptyAndDualSource:
@@ -171,7 +171,7 @@ class TestDecisionRoutesEmptyAndDualSource:
 
         app = FastAPI()
         app.include_router(decisions_route.router, prefix="/api")
-        client = TestClient(app, client=("127.0.0.1", 50000))
+        client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
         resp = client.get("/api/workbench/decisions")
         assert resp.status_code == 200
@@ -299,7 +299,7 @@ class TestDecisionRoutesActions:
 
         app = FastAPI()
         app.include_router(decisions_route.router, prefix="/api")
-        client = TestClient(app, client=("127.0.0.1", 50000))
+        client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
         # 搁置在线会话后，pending 降为 0、snoozed 升为 1
         r_snz = client.post("/api/workbench/decisions/session:ses-online-9/snooze", json={})
@@ -327,7 +327,7 @@ class TestDecisionRoutesActions:
             return []
 
         monkeypatch.setattr(decisions_route, "collect_workbench_session_rows", _empty_rows)
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         resp = client.get("/api/workbench/decisions")
         assert resp.status_code == 200
         assert "counts" in resp.json()
@@ -380,7 +380,7 @@ class TestDecisionRoutesActions:
 
         app = FastAPI()
         app.include_router(decisions_route.router, prefix="/api")
-        client = TestClient(app, client=("127.0.0.1", 50000))
+        client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
         # 1. 搁置第 1 轮提问
         r_snz = client.post("/api/workbench/decisions/session:ses-cycle-1/snooze", json={})
@@ -515,7 +515,7 @@ class TestDecisionRoutesActions:
 
         app = FastAPI()
         app.include_router(decisions_route.router, prefix="/api")
-        client = TestClient(app, client=("127.0.0.1", 50000))
+        client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
         resp = client.get("/api/workbench/decisions")
         assert resp.status_code == 200
@@ -602,7 +602,7 @@ class TestDecisionRoutesActions:
 
         app = FastAPI()
         app.include_router(decisions_route.router, prefix="/api")
-        client = TestClient(app, client=("127.0.0.1", 50000))
+        client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
         resp = client.get("/api/workbench/decisions")
         assert resp.status_code == 200

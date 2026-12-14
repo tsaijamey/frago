@@ -59,10 +59,41 @@ method-and-path pairs rather than prefixes, so no future endpoint joins the
 anonymous surface by accident. Logging out, changing a password, `GET
 /api/auth/me` and `GET /api/auth/pages` all require a session that exists.
 
-The local zone means two things at once: the peer address is one frago counts
-as home, **and** the request carries no proxy forwarding headers
-(`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, …). That
-second half is what makes the zone survivable on a deployed box — a reverse
+The local zone means three things at once: the peer address is one frago counts
+as home, the request carries no proxy forwarding headers
+(`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, …), **and**
+its `Host` and `Origin` headers match this machine rather than an external web
+origin.
+
+- **`Host` validation (DNS Rebinding defense)**: a single well-formed `Host`
+  header is required. On loopback, the host must be `localhost` or a loopback
+  IP literal (`127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.1]`), unless explicitly
+  listed in `FRAGO_ALLOWED_HOSTS`. When `FRAGO_TRUST_LAN=1` is enabled for a
+  private-network peer, only loopback hosts, local interface private IPv4
+  literals, or `FRAGO_ALLOWED_HOSTS` entries are accepted — arbitrary domain
+  names are rejected so LAN DNS Rebinding cannot reach the local zone.
+- **`Origin` validation (CSWSH / CSRF defense)**: requests without an `Origin`
+  header (CLI, `curl`, recipe callbacks, same-origin subresources) are allowed.
+  When `Origin` is present, `Origin: null`, duplicate `Origin` headers, and
+  cross-site origins are denied; loopback callers must match the target `Host`
+  port (or be listed in `FRAGO_ALLOWED_ORIGINS`), except verified local
+  Chromium extension origins (`chrome-extension://<32 lowercase chars>`,
+  optionally pinned via `FRAGO_ALLOWED_EXTENSION_IDS`). Requests that fail
+  local-zone `Host`/`Origin` checks are logged and downgraded to the remaining
+  zones (`public` -> `identity` -> `token` -> `401` / WebSocket `4401`), so
+  legitimate custom-host requests carrying a valid `Bearer <token>` or hitting
+  a published `/app/<public>/` page keep working.
+- **CORS and `/api/file` write hardening**: CORS only allows loopback origins
+  (`http`/`https` on `localhost`, `127.x.x.x`, `[::1]`) and Chromium extension
+  origins by default (RFC1918 LAN wildcards are removed; use
+  `FRAGO_CORS_ORIGINS` for explicit cross-origin front ends). `POST /api/file`
+  resolves symlinks and refuses writes to shell startup files, credential/key
+  paths, OS autostart directories, `.git/hooks` / `.git/config`, internal
+  `~/.frago/` files outside `data/`, and system directories; set
+  `FRAGO_FILE_WRITE_ROOTS` (pathsep- or comma-separated directories) to enforce
+  a strict write allowlist.
+
+The forwarding-header check is what makes the zone survivable on a deployed box — a reverse
 proxy on the same machine also connects from 127.0.0.1, and without the header
 check everything it forwards from the internet would inherit the owner's
 unconditional trust. The rule only ever moves a caller from trusted to

@@ -29,7 +29,7 @@ def test_spa_session_detail_route_and_nested_assets(tmp_path: Path, monkeypatch)
 
     from frago.server.app import create_app
 
-    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     # 1. 直接访问 /sessions/<session_id> 返回 index.html 且带 no-cache 头
     session_id = "ac80fa5f-03dc-407a-b464-7c29ef5f456e"

@@ -311,7 +311,7 @@ def test_post_workbench_sessions_profile_validation_and_forwarding(
         )
 
     monkeypatch.setattr(workbench_new_session, "start_with_id", fake_start_with_id)
-    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     bad_missing = client.post(
         "/api/workbench/sessions",

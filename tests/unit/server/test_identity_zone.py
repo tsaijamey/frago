@@ -174,7 +174,7 @@ class TestAnonymousPostRate:
         # on its first request, and the owner must be untouched by it.
         monkeypatch.setattr(
             security, "ANON_POST_LIMIT", ident.RateLimiter(1, 60), raising=False)
-        owner = TestClient(anon_app, client=OWNER)
+        owner = TestClient(anon_app, base_url="http://127.0.0.1:8093", client=OWNER)
         codes = [
             owner.post("/app/frago_home/api/submit_request", json={"content": "hi"}).status_code
             for _ in range(5)
@@ -227,7 +227,7 @@ class TestWhatTheZoneDoesGive:
 
 class TestTheOwnerIsUnaffected:
     def test_loopback_still_reaches_everything(self, app):
-        owner = TestClient(app, client=OWNER)
+        owner = TestClient(app, base_url="http://127.0.0.1:8093", client=OWNER)
         assert owner.get("/api/status").status_code == 200
 
 
@@ -253,7 +253,7 @@ class TestPerAccountRequestRate:
         # (loopback, no proxy header) is the local zone, carries no account id,
         # and never touches this bucket.
         monkeypatch.setattr(ident, "VISITOR_REQUEST_LIMIT", ident.RateLimiter(1, 60))
-        owner = TestClient(app, client=OWNER)
+        owner = TestClient(app, base_url="http://127.0.0.1:8093", client=OWNER)
         codes = [owner.get("/api/status").status_code for _ in range(5)]
         assert 429 not in codes, codes
 

@@ -100,7 +100,7 @@ class TestChannelCardActionG2:
         assert resp.status_code == 401
 
         # 伪造 X-Forwarded-For 即使源地址是 127.0.0.1 且无 token -> 401
-        proxied_client = TestClient(app, client=("127.0.0.1", 50000))
+        proxied_client = TestClient(app, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         resp_proxy = proxied_client.post(
             "/api/channels/card-action",
             headers={"X-Forwarded-For": "203.0.113.5"},
@@ -354,7 +354,7 @@ class TestChannelCardActionG2:
             return []
 
         monkeypatch.setattr(decisions_route, "collect_workbench_session_rows", _empty_rows)
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         r_web = client.post(
             f"/api/workbench/decisions/{card2['proposal_id']}/resolve",
             json={"choice": "B", "note": "WebUI 确认"},

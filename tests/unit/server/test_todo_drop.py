@@ -118,7 +118,7 @@ class TestTheEndpoint:
         from frago.server.app import create_app
 
         # 本机席位：事务是机主自己的账本，非本机调用先撞访问带。
-        return TestClient(create_app(), client=("127.0.0.1", 50000))
+        return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     def test_弃置之后整件事务和那条命令都回给界面(self, client, command):
         todo = store.add("drop me")

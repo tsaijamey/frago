@@ -87,7 +87,7 @@ def client(recipe_dir, state_dir):
     # loopback and challenges everything else; these tests are about the owner
     # reading their own page, so they take the local seat. The anonymous-visitor
     # side is covered in test_security.py.
-    return TestClient(create_app(), follow_redirects=False, client=("127.0.0.1", 50000))
+    return TestClient(create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 class TestAddress:

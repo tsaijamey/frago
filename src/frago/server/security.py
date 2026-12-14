@@ -55,12 +55,15 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Starlette's, not FastAPI's: this module is imported by the ASGI gate, which
 # runs before anything FastAPI-shaped exists, and FastAPI's own subclasses this
@@ -323,6 +326,352 @@ def rotate_token() -> str:
 
 def _headers(scope: dict) -> dict[bytes, bytes]:
     return {k.lower(): v for k, v in scope.get("headers") or []}
+
+
+_CHROME_EXT_ORIGIN_RE = re.compile(r"^chrome-extension://([a-z]{32})$")
+_LAN_IPS_TTL_SECONDS = 5.0
+_lan_ips_cache: tuple[float, object, frozenset[str]] | None = None
+
+
+def _header_values(scope: dict, name: bytes) -> list[bytes]:
+    """Return every raw header value matching ``name`` (lowercase bytes)."""
+    return [v for k, v in (scope.get("headers") or []) if k.lower() == name]
+
+
+def _single_header_str(scope: dict, name: bytes) -> str:
+    vals = _header_values(scope, name)
+    if len(vals) != 1:
+        return ""
+    return vals[0].decode("latin-1", "replace").strip()
+
+
+def _header_preview(scope: dict, name: bytes) -> str | None:
+    vals = _header_values(scope, name)
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return vals[0].decode("latin-1", "replace")
+    return ", ".join(v.decode("latin-1", "replace") for v in vals)
+
+
+def _default_port_for_scheme(scheme: str) -> int:
+    return 443 if (scheme or "").lower() in ("https", "wss") else 80
+
+
+def _parse_port(port_str: str) -> int | None:
+    if not port_str or not port_str.isascii() or not port_str.isdigit():
+        return None
+    port = int(port_str)
+    if 1 <= port <= 65535:
+        return port
+    return None
+
+
+def _parse_host_header(raw: bytes) -> tuple[str, int | None] | None:
+    """Strictly parse an HTTP ``Host`` header into ``(hostname, port)``.
+
+    Rejects missing/empty values, embedded whitespace or control characters,
+    userinfo (``@``), path/query separators, invalid ports, and unbracketed
+    IPv6 literals.
+    """
+    text = raw.decode("latin-1").strip()
+    if not text:
+        return None
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or code == 127 or ch in (" ", "\t", "@", "/", "\\", "?", "#"):
+            return None
+
+    if text.startswith("["):
+        close = text.find("]")
+        if close <= 1:
+            return None
+        ipv6_raw = text[1:close]
+        rest = text[close + 1 :]
+        try:
+            ipv6 = ipaddress.IPv6Address(ipv6_raw)
+        except ValueError:
+            return None
+        port: int | None = None
+        if rest:
+            if not rest.startswith(":"):
+                return None
+            port = _parse_port(rest[1:])
+            if port is None:
+                return None
+        return str(ipv6).lower(), port
+
+    if "[" in text or "]" in text:
+        return None
+
+    colon_count = text.count(":")
+    if colon_count > 1:
+        return None
+    if colon_count == 1:
+        host_part, port_str = text.split(":", 1)
+        port = _parse_port(port_str)
+        if port is None:
+            return None
+    else:
+        host_part, port = text, None
+
+    host_part = host_part.lower()
+    if not host_part:
+        return None
+    return host_part, port
+
+
+def _normalize_host_ip(hostname: str) -> str:
+    h = hostname.lower()
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return h
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return str(ip)
+
+
+def _is_loopback_hostname(hostname: str) -> bool:
+    h = hostname.lower()
+    if h == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback)
+
+
+def _allowed_hosts() -> frozenset[str]:
+    raw = os.environ.get("FRAGO_ALLOWED_HOSTS", "").strip()
+    if not raw:
+        return frozenset()
+    result: set[str] = set()
+    for item in raw.split(","):
+        cleaned = item.strip().lower()
+        if not cleaned:
+            continue
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            cleaned = cleaned[1:-1]
+        result.add(cleaned)
+    return frozenset(result)
+
+
+def _host_in_allowlist(host_name: str, host_port: int | None) -> bool:
+    allowed = _allowed_hosts()
+    if not allowed:
+        return False
+    if host_name in allowed:
+        return True
+    if host_port is not None:
+        if ":" in host_name:
+            if f"[{host_name}]:{host_port}" in allowed:
+                return True
+        elif f"{host_name}:{host_port}" in allowed:
+            return True
+    return False
+
+
+def _parse_http_origin(raw_origin: str) -> tuple[str, str, int] | None:
+    """Strictly parse an ``http``/``https`` Origin header into ``(scheme, host, port)``."""
+    text = raw_origin.strip()
+    if not text or text.lower() == "null":
+        return None
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or code == 127 or ch in (" ", "\t"):
+            return None
+    parsed = urlsplit(text)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return None
+    if parsed.path or parsed.query or parsed.fragment:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None
+    host_parsed = _parse_host_header(parsed.netloc.encode("latin-1"))
+    if host_parsed is None:
+        return None
+    host_name, port = host_parsed
+    eff_port = port if port is not None else _default_port_for_scheme(scheme)
+    return scheme, host_name, eff_port
+
+
+def _normalize_origin_str(raw_origin: str) -> str | None:
+    text = raw_origin.strip().rstrip("/")
+    if not text:
+        return None
+    if _CHROME_EXT_ORIGIN_RE.match(text):
+        return text
+    parsed = _parse_http_origin(text)
+    if parsed is None:
+        return None
+    scheme, host_name, eff_port = parsed
+    if ":" in host_name:
+        return f"{scheme}://[{host_name}]:{eff_port}"
+    return f"{scheme}://{host_name}:{eff_port}"
+
+
+def _allowed_origins() -> frozenset[str]:
+    raw = os.environ.get("FRAGO_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        return frozenset()
+    result: set[str] = set()
+    for item in raw.split(","):
+        norm = _normalize_origin_str(item)
+        if norm:
+            result.add(norm)
+    return frozenset(result)
+
+
+def _allowed_extension_ids() -> frozenset[str]:
+    raw = os.environ.get("FRAGO_ALLOWED_EXTENSION_IDS", "").strip()
+    if not raw:
+        return frozenset()
+    return frozenset(item.strip().lower() for item in raw.split(",") if item.strip())
+
+
+def _local_lan_ips() -> frozenset[str]:
+    """Return local interface private IPv4 literals with a short TTL cache."""
+    global _lan_ips_cache
+    from frago.server import daemon
+
+    getter = daemon.get_lan_ipv4s
+    now = time.monotonic()
+    if (
+        _lan_ips_cache is not None
+        and _lan_ips_cache[1] is getter
+        and (now - _lan_ips_cache[0]) < _LAN_IPS_TTL_SECONDS
+    ):
+        return _lan_ips_cache[2]
+
+    ips: set[str] = set()
+    try:
+        for raw_ip in getter():
+            try:
+                ip = ipaddress.ip_address(str(raw_ip))
+            except ValueError:
+                continue
+            if getattr(ip, "ipv4_mapped", None):
+                ip = ip.ipv4_mapped
+            if ip.is_private or ip.is_link_local:
+                ips.add(str(ip))
+    except Exception:
+        logger.debug("could not enumerate local LAN IPs", exc_info=True)
+
+    frozen = frozenset(ips)
+    _lan_ips_cache = (now, getter, frozen)
+    return frozen
+
+
+def _host_is_allowed_for_local(host_name: str, host_port: int | None, peer_zone: str) -> bool:
+    if _is_loopback_hostname(host_name):
+        return True
+    if _host_in_allowlist(host_name, host_port):
+        return True
+    if peer_zone == "private" and lan_is_trusted():
+        try:
+            ip = ipaddress.ip_address(host_name)
+        except ValueError:
+            return False
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return str(ip) in _local_lan_ips()
+    return False
+
+
+def _local_host_and_origin_ok(scope: dict) -> tuple[bool, str | None]:
+    """Enforce Layer 1 ``Host`` and ``Origin`` boundaries for the ``local`` zone.
+
+    Guards against DNS Rebinding, Cross-Site WebSocket Hijacking (CSWSH), and
+    cross-site simple-request CSRF while preserving CLI/non-browser callers,
+    loopback WebUI (including port drift & HTTPS sidecar), Chrome extensions,
+    and same-origin LAN access when ``FRAGO_TRUST_LAN=1``.
+    """
+    host_vals = _header_values(scope, b"host")
+    if not host_vals:
+        return False, "missing host header"
+    if len(host_vals) > 1:
+        return False, "duplicate host header"
+
+    parsed_host = _parse_host_header(host_vals[0])
+    if parsed_host is None:
+        return False, "malformed host header"
+    host_name, host_port = parsed_host
+    peer_zone = _peer_zone(scope)
+
+    if not _host_is_allowed_for_local(host_name, host_port, peer_zone):
+        return False, "untrusted host header"
+
+    origin_vals = _header_values(scope, b"origin")
+    if len(origin_vals) > 1:
+        return False, "duplicate origin header"
+
+    origin_is_chrome_ext = False
+    origin_is_explicitly_allowed = False
+
+    if len(origin_vals) == 1:
+        origin_str = origin_vals[0].decode("latin-1", "replace").strip()
+        if not origin_str or origin_str.lower() == "null":
+            return False, "null or empty origin header"
+
+        ext_match = _CHROME_EXT_ORIGIN_RE.match(origin_str)
+        if ext_match:
+            if peer_zone != "loopback":
+                return False, "chrome extension origin requires loopback peer"
+            allowed_exts = _allowed_extension_ids()
+            if allowed_exts and ext_match.group(1) not in allowed_exts:
+                return False, "chrome extension id not in FRAGO_ALLOWED_EXTENSION_IDS"
+            origin_is_chrome_ext = True
+        else:
+            norm_origin = _normalize_origin_str(origin_str)
+            if norm_origin and norm_origin in _allowed_origins():
+                origin_is_explicitly_allowed = True
+            else:
+                parsed_origin = _parse_http_origin(origin_str)
+                if parsed_origin is None:
+                    return False, "malformed or untrusted origin header"
+                _origin_scheme, origin_host, eff_origin_port = parsed_origin
+                eff_host_port = (
+                    host_port
+                    if host_port is not None
+                    else _default_port_for_scheme(scope.get("scheme") or "http")
+                )
+                norm_origin_host = _normalize_host_ip(origin_host)
+                norm_host_name = _normalize_host_ip(host_name)
+
+                if peer_zone == "loopback":
+                    host_ok = _is_loopback_hostname(origin_host) or (
+                        norm_origin_host == norm_host_name
+                    )
+                    if not host_ok or eff_origin_port != eff_host_port:
+                        return False, "untrusted origin host or port"
+                else:
+                    # peer_zone == "private" with FRAGO_TRUST_LAN=1: require strict
+                    # same-host and same-port origin to block cross-host LAN attacks.
+                    if norm_origin_host != norm_host_name or eff_origin_port != eff_host_port:
+                        return False, "cross-origin LAN request"
+
+    # Secondary defense-in-depth against cross-site subresource/no-cors requests
+    # that omit Origin (e.g. <img src="http://127.0.0.1:8093/api/file/view?...">).
+    # Top-level navigations (Sec-Fetch-Mode: navigate) are never blocked.
+    if not origin_is_chrome_ext and not origin_is_explicitly_allowed:
+        sec_fetch_site = _single_header_str(scope, b"sec-fetch-site").lower()
+        sec_fetch_mode = _single_header_str(scope, b"sec-fetch-mode").lower()
+        if sec_fetch_site == "cross-site" and sec_fetch_mode != "navigate":
+            path = scope.get("path") or ""
+            method = (scope.get("method") or "").upper()
+            if (
+                scope.get("type") == "websocket"
+                or path.startswith("/api/")
+                or method not in ("GET", "HEAD")
+            ):
+                return False, "cross-site non-navigation fetch"
+
+    return True, None
 
 
 def _is_proxied(headers: dict[bytes, bytes]) -> bool:
@@ -1220,11 +1569,23 @@ class AccessZoneMiddleware:
         identity = _resolve_identity(headers)
 
         if _peer_is_trusted(scope) and not proxied and not _locked_out_locally(scope, identity):
-            # The owner's own machine. Their `?key=` still chooses the slot, so
-            # no `frago_slot` is set here on purpose.
-            self._admit(scope, "local", None, identity)
-            await self.app(scope, receive, send)
-            return
+            local_ok, local_reject_reason = _local_host_and_origin_ok(scope)
+            if local_ok:
+                # The owner's own machine. Their `?key=` still chooses the slot, so
+                # no `frago_slot` is set here on purpose.
+                self._admit(scope, "local", None, identity)
+                await self.app(scope, receive, send)
+                return
+            client = scope.get("client")
+            logger.warning(
+                "local zone denied (%s): %s %s from %s (host=%r, origin=%r)",
+                local_reject_reason,
+                scope.get("method") or scope.get("type"),
+                scope.get("path"),
+                f"{client[0]}:{client[1]}" if client else "unknown",
+                _header_preview(scope, b"host"),
+                _header_preview(scope, b"origin"),
+            )
 
         slot = classify_public(scope)
         if slot is not None:

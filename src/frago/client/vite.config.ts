@@ -71,9 +71,40 @@ export default defineConfig({
     // 看不出来——页面拿到的记录仍然由装好的那份翻译。要验 Python 改动，先
     // `uv run frago server restart` 把仓库这份装成系统 frago。
     proxy: {
-      '/api': { target: 'http://127.0.0.1:8093', changeOrigin: true },
-      '/app': { target: 'http://127.0.0.1:8093', changeOrigin: true },
-      '/ws': { target: 'ws://127.0.0.1:8093', ws: true },
+      '/api': {
+        target: 'http://127.0.0.1:8093',
+        changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on('proxyReq', (proxyReq) => {
+            if (proxyReq.getHeader('origin')) {
+              proxyReq.setHeader('origin', 'http://127.0.0.1:8093')
+            }
+          })
+        },
+      },
+      '/app': {
+        target: 'http://127.0.0.1:8093',
+        changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on('proxyReq', (proxyReq) => {
+            if (proxyReq.getHeader('origin')) {
+              proxyReq.setHeader('origin', 'http://127.0.0.1:8093')
+            }
+          })
+        },
+      },
+      '/ws': {
+        target: 'ws://127.0.0.1:8093',
+        changeOrigin: true,
+        ws: true,
+        configure: (proxy) => {
+          proxy.on('proxyReqWs', (proxyReq) => {
+            if (proxyReq.getHeader('origin')) {
+              proxyReq.setHeader('origin', 'http://127.0.0.1:8093')
+            }
+          })
+        },
+      },
     },
   },
 })

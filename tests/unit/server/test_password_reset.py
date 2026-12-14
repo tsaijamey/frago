@@ -205,7 +205,7 @@ class TestTheRouteSaysItAgainForTheOwnersOwnBrowser:
         temporary = ident.issue_temporary_password(ident.find_user_by_email(EMAIL).id)
 
         # 从本机登进来，手里就是一张被锁账号的活会话——这条请求走 local 区。
-        owner = TestClient(site, client=OWNER)
+        owner = TestClient(site, base_url="http://127.0.0.1:8093", client=OWNER)
         _sign_in(owner, temporary)
 
         response = owner.get("/api/auth/pages")
@@ -230,7 +230,7 @@ class TestTheLockHoldsOnTheOwnersOwnPath:
         visitor = TestClient(site, client=VISITOR)
         _sign_in(visitor, FIRST_PASSWORD)
         temporary = ident.issue_temporary_password(ident.find_user_by_email(EMAIL).id)
-        owner = TestClient(site, client=OWNER, follow_redirects=False)
+        owner = TestClient(site, base_url="http://127.0.0.1:8093", client=OWNER, follow_redirects=False)
         _sign_in(owner, temporary)
         return owner, temporary
 
@@ -273,7 +273,7 @@ class TestTheLockHoldsOnTheOwnersOwnPath:
         visitor = TestClient(site, client=VISITOR)
         _sign_in(visitor, FIRST_PASSWORD)
         ident.issue_temporary_password(ident.find_user_by_email(EMAIL).id)
-        bare = TestClient(site, client=OWNER)
+        bare = TestClient(site, base_url="http://127.0.0.1:8093", client=OWNER)
         assert bare.get(f"/app/{MINE}/").status_code == 200
 
 
@@ -284,5 +284,5 @@ class TestTheOwnerIsNotLockedOut:
         client = TestClient(site, client=VISITOR)
         _sign_in(client, FIRST_PASSWORD)
         ident.issue_temporary_password(ident.find_user_by_email(EMAIL).id)
-        owner = TestClient(site, client=OWNER)
+        owner = TestClient(site, base_url="http://127.0.0.1:8093", client=OWNER)
         assert owner.get("/api/status").status_code == 200

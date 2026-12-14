@@ -307,7 +307,7 @@ def test_employee_sessions_fast_path_matches_full_path_100_percent(
 
     from frago.server.app import create_app
 
-    client = TestClient(create_app(), client=("127.0.0.1", 50000))
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     # 1. Fast path response (forbid full list_session_summaries to prove fast path runs
     # while preserving record_reader.list_sessions is _DEFAULT_RECORD_READER_LIST_SESSIONS)

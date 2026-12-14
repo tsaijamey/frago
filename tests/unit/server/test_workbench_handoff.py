@@ -285,7 +285,7 @@ class TestRoute:
                 )
             ],
         )
-        return TestClient(create_app(), client=("127.0.0.1", 50000))
+        return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
     def test_两场各起一个带序号的名字_清单里看得到(self, client, monkeypatch, patched):
         monkeypatch.setattr(

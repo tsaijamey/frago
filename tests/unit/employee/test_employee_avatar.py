@@ -100,7 +100,7 @@ def client(env_dirs: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     from frago.server.app import create_app
 
-    return TestClient(create_app(), client=("127.0.0.1", 50000))
+    return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 def test_ontology_schema_includes_avatar_and_stores_without_sidecar(env_dirs: Path) -> None:
