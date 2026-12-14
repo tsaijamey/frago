@@ -103,6 +103,45 @@ class TestFailureEscalation:
         assert d.should is True
         assert "恢复" in d.text
 
+    @pytest.mark.parametrize("kind", ["employee", "prompt", "command"])
+    @pytest.mark.parametrize("on", ["change", "always"])
+    def test_recovery_includes_task_output(self, kind, on):
+        schedule = sched(kind=kind, notify={"on": on, "to": "desktop"})
+        outcome = ok(kind=kind, digest="new", stdout="本轮任务产出")
+        prev = {"last_digest": "old", "consecutive_failures": 2}
+
+        decision = ex.decide_notification(schedule, outcome, prev)
+
+        assert decision.should
+        assert decision.reason == "recovered"
+        assert decision.text.endswith("恢复正常（此前连续失败 2 次）\n本轮任务产出")
+
+    def test_recovery_prefers_explicit_text_and_limits_excerpt(self):
+        text = "文" * ex.NOTIFY_EXCERPT_LIMIT
+        outcome = ok(kind="command", notify_text=text + "截断标记", stdout="不能取 stdout")
+
+        decision = ex.decide_notification(sched(kind="command"), outcome, {"consecutive_failures": 1})
+
+        assert decision.text.split("\n", 1)[1] == text + "…（已截断，完整结果见任务产出）"
+
+    def test_recovery_omits_recipe_stdout_without_explicit_notify(self):
+        outcome = ok(kind="recipe", stdout="配方内部日志")
+
+        decision = ex.decide_notification(sched(), outcome, {"consecutive_failures": 1})
+
+        assert decision.text.endswith("\n本轮已正常完成")
+
+    @pytest.mark.parametrize("on", ["failure", "never"])
+    def test_recovery_does_not_override_notification_policy(self, on):
+        schedule = sched(kind="command", notify={"on": on, "to": "desktop"})
+
+        decision = ex.decide_notification(
+            schedule, ok(kind="command", stdout="不应通知"), {"consecutive_failures": 1},
+        )
+
+        assert not decision.should
+        assert not decision.text
+
     def test_没失败过就不会报恢复(self):
         d = ex.decide_notification(sched(), ok(notify_text=None), {"consecutive_failures": 0})
         assert d.should is False
