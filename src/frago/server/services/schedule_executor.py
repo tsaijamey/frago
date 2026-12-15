@@ -538,7 +538,11 @@ def decide_notification(
     # --- 从失败恢复：一定说话，否则人不知道什么时候可以停止担心 ---
     if int(prev.get("consecutive_failures", 0)) > 0 and on != "failure":
         prior = prev["consecutive_failures"]
-        tail = outcome.notify_text or "本轮已正常完成"
+        # Recipes opt in through notify_text; their raw output is not a recovery notice.
+        notify_text = (outcome.notify_text or "").strip()
+        stdout_text = (outcome.stdout or "").strip() if outcome.kind != "recipe" else ""
+        body = notify_text or stdout_text
+        tail = _notification_excerpt(body or "本轮已正常完成")
         return NotifyDecision(
             True,
             f"✅ 定时任务「{name}」恢复正常（此前连续失败 {prior} 次）\n{tail}",
@@ -572,10 +576,14 @@ def decide_notification(
 
 def _success_text(name: str, outcome: RunOutcome, *, always: bool) -> str:
     head = f"「{name}」" + ("本轮完成" if always else "输出有变化")
-    body = outcome.notify_text or outcome.stdout or "（无输出）"
+    body = (outcome.notify_text or "").strip() or (outcome.stdout or "").strip() or "（无输出）"
+    return f"{head}\n{_notification_excerpt(body)}"
+
+
+def _notification_excerpt(body: str) -> str:
     if len(body) > NOTIFY_EXCERPT_LIMIT:
-        body = body[:NOTIFY_EXCERPT_LIMIT] + "…（已截断，完整结果见任务产出）"
-    return f"{head}\n{body}"
+        return body[:NOTIFY_EXCERPT_LIMIT] + "…（已截断，完整结果见任务产出）"
+    return body
 
 
 def human_span(delta: timedelta) -> str:
@@ -894,10 +902,7 @@ def _wait_for_employee_children(
     def _all_children_finished_execution(jobs: list[Any]) -> bool:
         if not jobs:
             return False
-        for j in jobs:
-            if getattr(j, "status", None) in ("pending", "running"):
-                return False
-        return True
+        return all(getattr(j, "status", None) not in ("pending", "running") for j in jobs)
 
     idle_streak = 0
     all_done_since: float | None = None
