@@ -15,6 +15,7 @@ VALID_QUEUE_MESSAGE_TYPES = {
     "user_message",
     "agent_completed", "agent_failed", "reply_failed",
     "scheduled_task",
+    "schedule_notice",
     "recovered_failed_task",
     "resume_failed",
     "run_failed",
@@ -36,6 +37,8 @@ NON_DELIVERABLE_CHANNELS = frozenset({
     "resume_failed",
     "run_failed",
     "schedule_failed",
+    "schedule_notice",
+    "schedule",
 })
 
 
@@ -65,6 +68,10 @@ def _validate_queue_message(msg: dict[str, Any]) -> tuple[bool, str]:
         missing = [f for f in ("msg_id", "schedule_id", "prompt") if not msg.get(f)]
         if missing:
             return False, f'scheduled_task missing required fields: {", ".join(missing)}.'
+    elif msg_type == "schedule_notice":
+        missing = [f for f in ("msg_id", "schedule_id", "prompt") if not msg.get(f)]
+        if missing:
+            return False, f'schedule_notice missing required fields: {", ".join(missing)}.'
     elif msg_type == "recovered_failed_task":
         missing = [f for f in ("task_id", "channel", "original_prompt") if not msg.get(f)]
         if missing:

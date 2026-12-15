@@ -186,6 +186,15 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
             if msg.get("msg_id") and msg.get("schedule_id"):
                 svc._schedule_msg_map[msg["msg_id"]] = msg["schedule_id"]
 
+        elif msg_type == "schedule_notice":
+            schedule_id = msg.get("schedule_id", "?")
+            schedule_name = msg.get("schedule_name") or schedule_id
+            notice_text = msg.get("prompt", "")
+            msg_parts.append(
+                f"[定时任务通知] schedule={schedule_name} ({schedule_id})\n"
+                f"{notice_text}"
+            )
+
         elif msg_type in ("reply_failed", "task_failed"):
             if msg.get("content"):
                 msg_parts.append(msg["content"])

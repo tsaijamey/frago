@@ -688,7 +688,7 @@ class SchedulerService:
             text = ex.staleness_text(schedule, overdue, now=now)
             result = ex.deliver(schedule, text, self._pa_enqueue)
             if result.get("status") == "queued":
-                await self._enqueue_notice(schedule, text)
+                result = await self._enqueue_notice(schedule, text)
             try:
                 with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
                     self._load(strict=True)
@@ -859,9 +859,8 @@ class SchedulerService:
         if decision.should:
             notify_result = ex.deliver(schedule, decision.text, self._pa_enqueue)
             if notify_result.get("status") == "queued":
-                await self._enqueue_notice(schedule, decision.text)
-                notify_result = {"status": "ok", "target": "pa"}
-            elif notify_result.get("status") == "error":
+                notify_result = await self._enqueue_notice(schedule, decision.text)
+            if notify_result.get("status") == "error":
                 notify_err = str(
                     notify_result.get("error") or notify_result.get("reason") or "unknown delivery error"
                 )[:300]
@@ -877,13 +876,23 @@ class SchedulerService:
                     prior_nf,
                     notify_err,
                 )
-                if prior_nf in ex.FAILURE_ESCALATION_POINTS and self._pa_enqueue:
+                if (
+                    notify_target != "pa"
+                    and prior_nf in ex.FAILURE_ESCALATION_POINTS
+                    and self._pa_enqueue
+                ):
                     with contextlib.suppress(Exception):
-                        await self._enqueue_notice(
+                        esc = await self._enqueue_notice(
                             schedule,
                             f"⚠️ 定时任务「{schedule.get('name') or schedule_id}」通知推送失败"
                             f"（连续 {prior_nf} 次，目标={notify_target}）：{notify_err}",
                         )
+                        if esc.get("status") != "ok":
+                            logger.error(
+                                "[scheduler] failed to escalate notify failure to PA schedule_id=%s reason=%s",
+                                schedule_id,
+                                esc.get("error") or "unknown",
+                            )
 
         # 状态写回：成功清零失败计数并推进指纹，失败只累加计数、指纹不动
         # （指纹代表「上一次成功的样子」，失败没有样子可言）。
@@ -956,14 +965,39 @@ class SchedulerService:
             outcome.duration_ms, notify_result.get("status"), decision.reason,
         )
 
-    async def _enqueue_notice(self, schedule: dict[str, Any], text: str) -> None:
+    async def _enqueue_notice(self, schedule: dict[str, Any], text: str) -> dict[str, Any]:
         """把一条通知投给 PA 读。agent 在这里是消费者，不是执行链路的一环。"""
         if not self._pa_enqueue:
-            return
-        await self._pa_enqueue({
-            "type": "message",
+            return {
+                "status": "error",
+                "target": "pa",
+                "error": "PA message queue unavailable",
+            }
+        schedule_id = str(schedule.get("id") or "unknown")
+        payload = {
+            "type": "schedule_notice",
             "msg_id": f"schnotice_{uuid.uuid4().hex[:8]}",
+            "schedule_id": schedule_id,
+            "schedule_name": str(schedule.get("name") or schedule_id),
             "channel": schedule.get("reply_channel") or "schedule",
             "prompt": text,
             "reply_context": schedule.get("reply_context", {}),
-        })
+        }
+        try:
+            accepted = await self._pa_enqueue(payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(
+                "[scheduler] enqueue_notice failed schedule_id=%s", schedule_id
+            )
+            return {"status": "error", "target": "pa", "error": str(exc)}
+        if accepted is False:
+            logger.error(
+                "[scheduler] PA queue rejected schedule notice schedule_id=%s",
+                schedule_id,
+            )
+            return {
+                "status": "error",
+                "target": "pa",
+                "error": "PA queue rejected schedule notice",
+            }
+        return {"status": "ok", "target": "pa"}

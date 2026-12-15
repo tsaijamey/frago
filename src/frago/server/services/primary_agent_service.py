@@ -24,10 +24,10 @@ from typing import Any
 
 from frago.server.services.pa_prompts import (
     PA_SYSTEM_PROMPT as PRIMARY_AGENT_SYSTEM_PROMPT,
-    build_pa_system_prompt,
 )
 from frago.server.services.pa_prompts import (
     SUB_AGENT_PROMPT_TEMPLATE,
+    build_pa_system_prompt,
 )
 from frago.server.services.task_lifecycle import TaskLifecycle
 
@@ -342,16 +342,19 @@ class PrimaryAgentService:
             channel = str(route_cache.get("channel") or "").strip() or channel_from_conv_key(conv_key)
             reply_ctx = self._reply_context_cache.get(f"conv:{conv_key}") or {}
             resolved = resolver.resolve(channel, conv_key, reply_ctx)
-            if prev_meta.get("fingerprint") and prev_meta.get("fingerprint") != resolved.fingerprint:
-                if self._is_truly_idle(conv_key):
-                    logger.info(
-                        "Channel route changed for idle conv=%s; evicting old session for rebuild",
-                        conv_key,
-                    )
-                    runner.evict(conv_key)
-                    self._conv_session_meta.pop(conv_key, None)
-                    self._last_delivered_marker.pop(conv_key, None)
-                    self._watch_mtime.pop(conv_key, None)
+            if (
+                prev_meta.get("fingerprint")
+                and prev_meta.get("fingerprint") != resolved.fingerprint
+                and self._is_truly_idle(conv_key)
+            ):
+                logger.info(
+                    "Channel route changed for idle conv=%s; evicting old session for rebuild",
+                    conv_key,
+                )
+                runner.evict(conv_key)
+                self._conv_session_meta.pop(conv_key, None)
+                self._last_delivered_marker.pop(conv_key, None)
+                self._watch_mtime.pop(conv_key, None)
 
     def _build_bootstrap_prompt(self, thread_id: str | None = None, create_reason: str | None = None) -> tuple[str, str]:
         """Build bootstrap context (board view + conversation history + knowledge).
@@ -390,12 +393,12 @@ class PrimaryAgentService:
 
     # -- message queue --
 
-    async def enqueue_message(self, msg: dict[str, Any]) -> None:
-        """Enqueue a message for PA consumption."""
+    async def enqueue_message(self, msg: dict[str, Any]) -> bool:
+        """Enqueue a message for PA consumption. Returns True if accepted, False if rejected."""
         ok, error = _validate_queue_message(msg)
         if not ok:
             logger.warning("Rejected invalid queue message: %s (msg: %s)", error, msg)
-            return
+            return False
 
         # Phase 3: cache the inbound reply_context keyed by conv_key (and by
         # channel, for the by-channel online-notification lookup) so the outbound
@@ -429,6 +432,7 @@ class PrimaryAgentService:
                 "channel": msg.get("channel", ""),
                 "prompt": msg.get("prompt", ""),
             })
+        return True
 
     async def enqueue_worker_done(
         self,
@@ -535,7 +539,6 @@ class PrimaryAgentService:
                 from frago.server.services.routing.channel_route_resolver import (
                     get_channel_route_resolver,
                 )
-
                 from frago.server.services.routing.conv_key import channel_from_conv_key
 
                 route_cache = self._conv_route_cache.get(conv_key) or {}
