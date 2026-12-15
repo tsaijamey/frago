@@ -39,6 +39,16 @@ logger = logging.getLogger(__name__)
 
 RestartPolicy = Literal["always", "on-failure", "never"]
 
+# Exit codes produced by graceful termination signals (e.g. SIGTERM=-15, SIGINT=-2).
+_NORMAL_SHUTDOWN_CODES: frozenset[int] = frozenset(
+    -int(sig)
+    for sig in (
+        getattr(signal, "SIGTERM", None),
+        getattr(signal, "SIGINT", None),
+    )
+    if sig is not None
+)
+
 
 @dataclass
 class SupervisedRecipe:
@@ -132,17 +142,28 @@ class RecipeSupervisor:
                 )
                 backoff = self._spec.initial_backoff  # successful spawn resets backoff
                 await self._pump(proc)
-                logger.warning(
-                    "Daemon %s: recipe %s exited (code=%s)",
-                    label, self._spec.recipe, proc.returncode,
-                )
-                # Off to one side: reading the system log takes seconds, and a
-                # daemon that died must come back now, not after a diagnostic.
-                # Measured: a daemon that had been up overnight took 48s to
-                # restart because the restart waited for this.
-                self._reports.add(task := asyncio.create_task(
-                    self._report_refusals(proc)))
-                task.add_done_callback(self._reports.discard)
+                if self._stop_event.is_set():
+                    logger.info(
+                        "Daemon %s: recipe %s stopped (code=%s)",
+                        label, self._spec.recipe, proc.returncode,
+                    )
+                elif proc.returncode in _NORMAL_SHUTDOWN_CODES:
+                    logger.info(
+                        "Daemon %s: recipe %s exited on termination signal (code=%s)",
+                        label, self._spec.recipe, proc.returncode,
+                    )
+                else:
+                    logger.warning(
+                        "Daemon %s: recipe %s exited (code=%s)",
+                        label, self._spec.recipe, proc.returncode,
+                    )
+                    # Off to one side: reading the system log takes seconds, and a
+                    # daemon that died must come back now, not after a diagnostic.
+                    # Measured: a daemon that had been up overnight took 48s to
+                    # restart because the restart waited for this.
+                    self._reports.add(task := asyncio.create_task(
+                        self._report_refusals(proc)))
+                    task.add_done_callback(self._reports.discard)
             except Exception:
                 logger.exception("Daemon %s: spawn/read failed", label)
             finally:
@@ -266,7 +287,12 @@ class RecipeSupervisor:
         Only the last few minutes of it: what kills a long-lived daemon happens
         just before it dies, and asking for more costs the answer itself.
         """
-        if proc.returncode in (0, None) or not self._marker:
+        if (
+            self._stop_event.is_set()
+            or proc.returncode in (0, None)
+            or proc.returncode in _NORMAL_SHUTDOWN_CODES
+            or not self._marker
+        ):
             return
         from frago.recipes import isolation
         since = max(self._spawned_at, time.time() - self.REFUSAL_LOOKBACK)
