@@ -8,11 +8,94 @@ _queue_consumer_loop / _ensure_conv_worker / _conv_worker_loop 逐字一致（se
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import os
 import re as _re
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# Bounded retry / backoff / eviction guard for PA resident tmux dispatch (#149).
+MAX_DISPATCH_RETRIES = 3
+DISPATCH_RETRY_BASE_BACKOFF_S = 2.0
+DISPATCH_RETRY_MAX_BACKOFF_S = 30.0
+EVICT_AFTER_CONSECUTIVE_SEND_FAILURES = 2
+_DISPATCH_RETRY_KEY = "_dispatch_retry_count"
+_AGY_SPOOL_PREFIXES = ("prompt-", "employee-", "skill-")
+_PREFLIGHT_REJECTION_RE = _re.compile(
+    r"eligibility\s+check\s+failed|not\s+authenticated|authentication\s+failed|session\s+expired|quota\s+exceeded",
+    _re.IGNORECASE,
+)
+
+
+def _agy_spool_dir() -> Path:
+    """Resolve agy prompt spool directory matching drivers/agy.py without modifying agy.py."""
+    try:
+        from frago.agent_driver.drivers.agy import _agy_prompt_spool_dir
+
+        return _agy_prompt_spool_dir()
+    except Exception:
+        override = os.environ.get("FRAGO_AGY_PROMPT_SPOOL_DIR")
+        if override:
+            return Path(override)
+        app_override = os.environ.get("FRAGO_AGY_APP_DIR")
+        if app_override:
+            return Path(app_override) / "frago-prompts"
+        return Path.home() / ".frago" / "prompts" / "agy"
+
+
+def _safe_agy_sid(session_id: str) -> str:
+    return "".join(c if (c.isalnum() or c in "_-") else "_" for c in (session_id or "agy"))
+
+
+def _spool_candidates_for_session(session_ids: set[str]) -> set[Path]:
+    """List current agy prompt spool files belonging to the given session id(s)."""
+    spool = _agy_spool_dir()
+    if not spool.is_dir():
+        return set()
+    prefixes = tuple(
+        f"{p}{_safe_agy_sid(sid)}-"
+        for sid in session_ids
+        if sid
+        for p in _AGY_SPOOL_PREFIXES
+    )
+    if not prefixes:
+        return set()
+    found: set[Path] = set()
+    with contextlib.suppress(OSError):
+        for child in spool.iterdir():
+            name = child.name
+            if name.endswith(".md") and name.startswith(prefixes):
+                found.add(child)
+    return found
+
+
+def _cleanup_new_agy_spool_files(session_ids: set[str], before: set[Path]) -> int:
+    """Delete prompt-*.md spool files created for this session during a failed dispatch."""
+    after = _spool_candidates_for_session(session_ids)
+    removed = 0
+    for path in after - before:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def _is_preflight_rejection(exc: BaseException) -> bool:
+    """Detect fatal preflight/auth rejections in exception text or captured tmux tail."""
+    tail = str(getattr(exc, "tail", "") or "")
+    text = f"{exc}\n{tail}"
+    return bool(_PREFLIGHT_REJECTION_RE.search(text))
+
+
+def _consecutive_failures_map(svc: Any) -> dict[str, int]:
+    failures = getattr(svc, "_dispatch_consecutive_failures", None)
+    if not isinstance(failures, dict):
+        failures = {}
+        svc._dispatch_consecutive_failures = failures
+    return failures
 
 
 async def queue_consumer_loop(svc: Any) -> None:
@@ -299,7 +382,7 @@ async def dispatch_group_tmux(
         len(group), tid, resolved.agent_kernel, resolved.employee_id or "-", len(merged),
     )
 
-    from frago.agent_driver.tmux_session import TmuxStartupError
+    from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
 
     # on_ready：bootstrap 注入后、真实 prompt 提交前锚定转发器 baseline。期间把
     # conv 标记 bootstrapping，转发器跳过该 conv，规避「bootstrap 回复被当新终答
@@ -327,6 +410,18 @@ async def dispatch_group_tmux(
             binding_fingerprint=resolved.fingerprint,
         )
 
+    spool_sids: set[str] = {session_key}
+    live_session = runner.session(session_key) if hasattr(runner, "session") else None
+    live_sid = getattr(live_session, "session_id", None) if live_session is not None else None
+    if isinstance(live_sid, str) and live_sid:
+        spool_sids.add(live_sid)
+    spool_before = (
+        _spool_candidates_for_session(spool_sids)
+        if resolved.agent_kernel == "agy"
+        else set()
+    )
+    failures_map = _consecutive_failures_map(svc)
+
     try:
         result = await asyncio.to_thread(
             runner.run, session_key, merged, **run_kwargs,
@@ -338,14 +433,112 @@ async def dispatch_group_tmux(
         )
         if tid:
             svc._bootstrapping_convs.discard(tid)
+        if resolved.agent_kernel == "agy":
+            _cleanup_new_agy_spool_files(spool_sids, spool_before)
+        failures_map.pop(session_key, None)
         return
-    except Exception:
-        logger.exception("PA tmux run failed (thread=%s), re-enqueueing group", tid)
+    except Exception as exc:
         if tid:
             svc._bootstrapping_convs.discard(tid)
+        if resolved.agent_kernel == "agy":
+            post_session = runner.session(session_key) if hasattr(runner, "session") else None
+            post_sid = getattr(post_session, "session_id", None) if post_session is not None else None
+            if isinstance(post_sid, str) and post_sid:
+                spool_sids.add(post_sid)
+            removed = _cleanup_new_agy_spool_files(spool_sids, spool_before)
+            if removed:
+                logger.debug(
+                    "Cleaned %d failed agy prompt spool file(s) (thread=%s)",
+                    removed, tid,
+                )
+
+        prev_retries = max(
+            (int(m.get(_DISPATCH_RETRY_KEY, 0)) for m in group if isinstance(m, dict)),
+            default=0,
+        )
+        next_retry = prev_retries + 1
+        consec = failures_map.get(session_key, 0) + 1
+        failures_map[session_key] = consec
+
+        is_send_err = isinstance(exc, TmuxSendError)
+        preflight_rejected = _is_preflight_rejection(exc)
+        should_evict = preflight_rejected or consec >= EVICT_AFTER_CONSECUTIVE_SEND_FAILURES
+
+        if should_evict and hasattr(runner, "evict"):
+            logger.warning(
+                "PA tmux dispatch evicting unhealthy session (thread=%s, session_key=%s, "
+                "consecutive_failures=%d, preflight_rejected=%s, error_type=%s): %s",
+                tid, session_key, consec, preflight_rejected, type(exc).__name__, exc,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(runner.evict, session_key)
+            if tid:
+                svc._last_delivered_marker.pop(tid, None)
+                svc._watch_mtime.pop(tid, None)
+
+        if next_retry > MAX_DISPATCH_RETRIES:
+            failures_map.pop(session_key, None)
+            msg_ids = [
+                str(m.get("msg_id") or m.get("task_id") or "")
+                for m in group
+                if isinstance(m, dict)
+            ]
+            logger.error(
+                "PA tmux run failed after %d retries (thread=%s, session_key=%s, "
+                "error_type=%s, msg_ids=%s); circuit-breaking group to prevent infinite loop: %s",
+                MAX_DISPATCH_RETRIES,
+                tid,
+                session_key,
+                type(exc).__name__,
+                msg_ids,
+                exc,
+            )
+            trace_entry(
+                origin="internal",
+                subkind="pa",
+                data_type="error",
+                thread_id=tid,
+                parent_id=None,
+                task_id=None,
+                data={
+                    "session_key": session_key,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc)[:300],
+                    "retries": MAX_DISPATCH_RETRIES,
+                    "msg_ids": msg_ids,
+                },
+                msg_id=msg_ids[0] if msg_ids else None,
+                role="pa",
+                event="PA 投喂失败达到上限已熔断",
+            )
+            return
+
+        backoff = min(
+            DISPATCH_RETRY_BASE_BACKOFF_S * (2 ** (next_retry - 1)),
+            DISPATCH_RETRY_MAX_BACKOFF_S,
+        )
+        log_fn = logger.warning if is_send_err else logger.exception
+        log_fn(
+            "PA tmux run failed (thread=%s, error_type=%s, retry=%d/%d, backoff=%.1fs); "
+            "re-enqueueing group: %s",
+            tid,
+            type(exc).__name__,
+            next_retry,
+            MAX_DISPATCH_RETRIES,
+            backoff,
+            exc,
+        )
+        await asyncio.sleep(backoff)
         for m in group:
+            if isinstance(m, dict):
+                m[_DISPATCH_RETRY_KEY] = next_retry
             await svc._message_queue.put(m)
         return
+
+    failures_map.pop(session_key, None)
+    for m in group:
+        if isinstance(m, dict):
+            m.pop(_DISPATCH_RETRY_KEY, None)
 
     text = result.text or ""
 
