@@ -206,12 +206,22 @@ class IngestionScheduler:
             except TimeoutError:
                 continue
 
+    @staticmethod
+    def _channel_recipe_params(ch: ChannelConfig) -> tuple[dict[str, Any], str | None]:
+        """Build recipe params and normalized secret_profile for a channel instance."""
+        params: dict[str, Any] = {"notify_recipe": ch.notify_recipe}
+        profile = (ch.secret_profile or "").strip() or None
+        if profile:
+            params["secret_profile"] = profile
+        return params, profile
+
     async def _poll_channel(self, ch: ChannelConfig) -> None:
         """Call poll_recipe, parse return value, ingest each message, deliver to PA."""
+        poll_params, profile = self._channel_recipe_params(ch)
         result = await asyncio.to_thread(
             self._runner.run, ch.poll_recipe,
-            params={"notify_recipe": ch.notify_recipe},
-            secret_profile=ch.secret_profile,
+            params=poll_params,
+            secret_profile=profile,
         )
         if not result.get("success"):
             logger.warning(
@@ -353,15 +363,16 @@ class IngestionScheduler:
             SupervisedRecipe,
         )
 
+        stream_params, profile = self._channel_recipe_params(ch)
         spec = SupervisedRecipe(
             recipe=ch.poll_recipe,
-            params={"notify_recipe": ch.notify_recipe},
+            params=stream_params,
             restart_policy="always",
             max_backoff=60,
             initial_backoff=2,
             startup_delay=5.0,
             name=ch.name,
-            secret_profile=ch.secret_profile,
+            secret_profile=profile,
         )
         supervisor = RecipeSupervisor(
             spec,
