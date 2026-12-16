@@ -403,6 +403,69 @@ def test_tool_call_and_result_normalize_into_the_shared_shape():
     ]
 
 
+def test_custom_tool_call_output_supports_list_blocks_and_accurate_error_status():
+    """#173: codex_store 展开 list[dict] 正文，正常 exec 不标错，旧版 apply_patch 失败与非零退出码判错。"""
+    ok_list = _item(
+        "custom_tool_call_output",
+        {
+            "id": "cto_1",
+            "call_id": "c1",
+            "output": [
+                {"type": "input_text", "text": "hello from exec"},
+                {"type": "output_text", "output_text": "done"},
+            ],
+        },
+    )
+    (kind1, p1), = codex_store.record_payloads(ok_list, "s")
+    assert kind1 == codex_store.RECORD_TOOL_RESULT
+    assert p1["tool_results"] == [
+        {"tool_use_id": "c1", "content": "hello from exec\ndone", "is_error": False}
+    ]
+
+    patch_fail = _item(
+        "custom_tool_call_output",
+        {
+            "id": "cto_2",
+            "call_id": "c2",
+            "output": "apply_patch verification failed: context mismatch",
+        },
+    )
+    (_, p2), = codex_store.record_payloads(patch_fail, "s")
+    assert p2["tool_results"][0]["is_error"] is True
+
+    aborted = _item(
+        "custom_tool_call_output",
+        {"id": "cto_3", "call_id": "c3", "output": "aborted by user"},
+    )
+    (_, p3), = codex_store.record_payloads(aborted, "s")
+    assert p3["tool_results"][0]["is_error"] is True
+
+    nonzero_exec = _item(
+        "custom_tool_call_output",
+        {
+            "id": "cto_4",
+            "call_id": "c4",
+            "output": [{"type": "output_text", "text": "Exit code: 127\ncmd not found"}],
+        },
+    )
+    (_, p4), = codex_store.record_payloads(nonzero_exec, "s")
+    assert p4["tool_results"][0]["content"] == "Exit code: 127\ncmd not found"
+    assert p4["tool_results"][0]["is_error"] is True
+
+    fn_list_fail = _item(
+        "function_call_output",
+        {
+            "id": "fco_5",
+            "call_id": "c5",
+            "success": False,
+            "output": [{"type": "text", "text": "permission denied"}],
+        },
+    )
+    (_, p5), = codex_store.record_payloads(fn_list_fail, "s")
+    assert p5["tool_results"][0]["content"] == "permission denied"
+    assert p5["tool_results"][0]["is_error"] is True
+
+
 def test_reasoning_and_bookkeeping_records_are_dropped():
     for record in (
         _item("reasoning", {"id": "r1", "content": [{"type": "reasoning_text",

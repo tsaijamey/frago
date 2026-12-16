@@ -423,7 +423,7 @@ def _drafts_for(
 
     if inner == "custom_tool_call_output":
         call_id = _str_or_none(payload.get("call_id")) or rid
-        output = payload.get("output") if isinstance(payload.get("output"), str) else ""
+        output = codex_store.extract_tool_output_text(payload.get("output"))
         return (
             draft(
                 "tool.result",
@@ -431,7 +431,7 @@ def _drafts_for(
                     "call_id": call_id,
                     "tool_name": None,
                     "tool_family": "other",
-                    "status": _custom_output_status(output),
+                    "status": _custom_output_status(output, payload),
                     "body": output,
                     "truncation": "none",
                     "truncation_ref": None,
@@ -442,7 +442,7 @@ def _drafts_for(
 
     if inner == "function_call_output":
         call_id = _str_or_none(payload.get("call_id")) or rid
-        output = payload.get("output")
+        output = codex_store.extract_tool_output_text(payload.get("output"))
         return (
             draft(
                 "tool.result",
@@ -450,8 +450,8 @@ def _drafts_for(
                     "call_id": call_id,
                     "tool_name": None,
                     "tool_family": "other",
-                    "status": "error" if payload.get("success") is False else "ok",
-                    "body": output if isinstance(output, str) else "",
+                    "status": "error" if codex_store.is_tool_output_error(payload, output) else "ok",
+                    "body": output,
                     "truncation": "none",
                     "truncation_ref": None,
                 },
@@ -462,16 +462,14 @@ def _drafts_for(
     return _unrecognized(record, payload, line, ts, turn), turn
 
 
-def _custom_output_status(output: str) -> str:
-    """这一类回执的成败。
+def _custom_output_status(output: Any, payload: dict[str, Any] | None = None) -> str:
+    """这一类回执的成败（与 ``codex_store.is_tool_output_error`` 共用同一口径）。
 
-    它不像 ``function_call_output`` 那样带一个 ``success`` 字段，只有一段人话文本；本机实测
-    成功的那一份第一行是 ``Exit code: 0``，失败的是 ``apply_patch verification failed: …``
-    或 ``aborted by user``。**第一行不是那个成功标记就按失败算**：把一次没打上的补丁摆成成功，
-    比把一次成功摆成失败坏得多——前者会让人以为文件已经改了。
+    显式失败信号（``success=False``、非零 ``Exit code``、``apply_patch verification failed``、
+    ``aborted by user`` 等）判 ``"error"``；避免把新版 Codex ``exec`` 正常输出或空输出一律标错。
     """
-    first = output.strip().split("\n", 1)[0].strip()
-    return "ok" if first.startswith("Exit code: 0") else "error"
+    text = output if isinstance(output, str) else codex_store.extract_tool_output_text(output)
+    return "error" if codex_store.is_tool_output_error(payload, text) else "ok"
 
 
 def _usage_payload(payload: dict[str, Any]) -> dict[str, Any] | None:

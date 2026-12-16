@@ -317,17 +317,62 @@ def test_custom_call_and_its_output_pair_up_on_the_call_id(rollout):
     ("output", "status"),
     [
         ("Exit code: 0\nSuccess. Updated!", "ok"),
-        # 第一行不是那个成功标记就按失败算——把没打上的补丁摆成成功，人会以为文件已经改了。
+        ("Script completed\nhello world", "ok"),
+        ("Success. Updated the following files:\nM src/a.py", "ok"),
+        ("Chunk ID: c1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nExit code: 1", "ok"),
+        ("plain stdout from exec without exit prefix", "ok"),
+        ("", "ok"),
+        # 显式失败信号必须判 error（含旧版 apply_patch 失败与用户中止）
         ("apply_patch verification failed: Failed to find expected lines in src/a.py", "error"),
         ("aborted by user", "error"),
         ("Exit code: 1\nsomething went wrong", "error"),
-        ("", "error"),
+        ("Chunk ID: c2\nProcess exited with code 2\nOutput:\nfailed", "error"),
+        ('{"output": "boom", "metadata": {"exit_code": 1}}', "error"),
+        ('{"output": "ok", "metadata": {"exit_code": 0}}', "ok"),
     ],
 )
 def test_custom_output_status_comes_from_the_first_line(output, status):
     from frago.session.adapters.codex_records import _custom_output_status
 
     assert _custom_output_status(output) == status
+
+
+def test_custom_tool_call_output_list_of_dicts_expands_and_preserves_ok_status(rollout):
+    """新版 Codex list[dict] 形态的 custom_tool_call_output 展开正文且正常 exec 不误标错（#173）。"""
+    sid, write = rollout
+    write(
+        [
+            _meta(sid),
+            _item(
+                "custom_tool_call_output",
+                {
+                    "id": "cto_list_ok",
+                    "call_id": "call_list_ok",
+                    "output": [
+                        {"type": "input_text", "text": "line 1"},
+                        {"type": "output_text", "output_text": "line 2"},
+                    ],
+                },
+            ),
+            _item(
+                "custom_tool_call_output",
+                {
+                    "id": "cto_list_err",
+                    "call_id": "call_list_err",
+                    "output": [
+                        {"type": "output_text", "text": "apply_patch verification failed: bad hunk"},
+                    ],
+                },
+            ),
+        ]
+    )
+
+    results = [r for r in translate_session(sid) if r.kind == "tool.result"]
+    by_call = {r.payload["call_id"]: r.payload for r in results}
+    assert by_call["call_list_ok"]["body"] == "line 1\nline 2"
+    assert by_call["call_list_ok"]["status"] == "ok"
+    assert by_call["call_list_err"]["body"] == "apply_patch verification failed: bad hunk"
+    assert by_call["call_list_err"]["status"] == "error"
 
 
 def test_custom_output_status_reaches_the_record(rollout):
