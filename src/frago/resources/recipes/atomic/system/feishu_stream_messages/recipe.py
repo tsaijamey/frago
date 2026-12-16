@@ -23,6 +23,8 @@
 凭证只走 FRAGO_SECRETS 这一条路，由平台注入。
 """
 
+# ruff: noqa: UP017
+import contextlib
 import json
 import os
 import re
@@ -31,7 +33,6 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
 
 from frago_recipe import BusUnavailable, Recipe, RecipeFailed, export
 
@@ -248,6 +249,19 @@ class FeishuStreamMessages(Recipe):
 
     default_mode = "stream"
 
+    #: 仅用于历史查询模式（read_group_messages）的参数；未传 mode 时若携带则拦截，
+    #: 避免误落入常驻 stream 长连接拖死调用并抢占飞书事件流（#171）。
+    _QUERY_ONLY_PARAMS = (
+        "chat_id",
+        "days",
+        "max_pages_per_chat",
+        "page_size",
+        "save_snapshot",
+        "limit",
+        "sort_type",
+        "max_pages",
+    )
+
     #: 只读读取控制台策略（底座未就绪或控制台未运行时自动降级默认策略）。
     imports = {
         "feishu_console": ("status",),
@@ -265,6 +279,19 @@ class FeishuStreamMessages(Recipe):
 
     def mode_stream(self) -> dict:
         """订阅 im.message.receive_v1 与 card.action.trigger，进程常驻。"""
+        raw_mode = str(self.params.get("mode") or "").strip()
+        if not raw_mode:
+            matched_query_params = [
+                k
+                for k in self._QUERY_ONLY_PARAMS
+                if k in self.params and self.params[k] not in (None, "")
+            ]
+            if matched_query_params:
+                raise self.fail(
+                    f"未指定 mode 但传入了历史查询参数 {', '.join(matched_query_params)}，"
+                    '已拦截以避免误启动常驻 stream 长连接；请显式指定 "mode": "read_group_messages"。'
+                )
+
         landing = self.data_dir
 
         app_id, app_secret = self._load_credentials()
@@ -622,10 +649,8 @@ class FeishuStreamMessages(Recipe):
                     body = json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as http_err:
                 detail = ""
-                try:
+                with contextlib.suppress(Exception):
                     detail = http_err.read().decode("utf-8", errors="ignore")[:300]
-                except Exception:
-                    pass
                 raise RuntimeError(
                     f"HTTP {http_err.code} 读取群消息失败（请确认应用已开通 im:message.group_msg 权限）：{detail}"
                 ) from http_err
@@ -847,10 +872,8 @@ class FeishuStreamMessages(Recipe):
         if app_id and prev_app_id and prev_app_id != app_id:
             # 检测到应用切换，先备份旧账本再从空账本记录新组织会话
             ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            try:
+            with contextlib.suppress(RecipeFailed, OSError):
                 self.store.write_json(book, f"directory.legacy.{ts}.json")
-            except (RecipeFailed, OSError):
-                pass
             book = {"app_id": app_id, "chats": [], "senders": []}
 
         chats: dict[str, dict] = {}
@@ -1200,11 +1223,9 @@ class FeishuStreamMessages(Recipe):
 
     def _group_allowed(self, chat_id: str) -> bool:
         binding = self._chat_bindings.get(chat_id) if chat_id else None
-        if isinstance(binding, dict) and binding.get("whitelisted") is False:
-            return False
-        return True
+        return not (isinstance(binding, dict) and binding.get("whitelisted") is False)
 
-    def _p2p_allowed(self, chat_id: str, sender_id: str) -> bool:
+    def _p2p_allowed(self, chat_id: str, sender_id: str) -> bool:  # noqa: ARG002
         if not self._p2p_policy.get("enabled", True):
             return False
         wl_mode = self._p2p_policy.get("whitelist_mode", "open")
@@ -1277,10 +1298,11 @@ class FeishuStreamMessages(Recipe):
         bot_mentioned = self._bot_mentioned(mentions)
         frago_keyword_hit = bool(body_text and re.search(r"frago", body_text, re.IGNORECASE))
         bare_frago_mention = bool(body_text and re.search(r"@frago", body_text, re.IGNORECASE))
-        if self._needs_keyword(chat_type, chat_id, sender_id):
-            if not (bot_mentioned or frago_keyword_hit):
-                self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递")
-                return
+        if self._needs_keyword(chat_type, chat_id, sender_id) and not (
+            bot_mentioned or frago_keyword_hit
+        ):
+            self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递")
+            return
 
         # J5｜不是 system、不是撤回提示；仅有 @ 没正文时不能丢弃，交给 Agent 结合本群上下文回复。
         if msg_type == "system":

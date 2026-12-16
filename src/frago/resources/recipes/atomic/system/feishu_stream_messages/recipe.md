@@ -85,10 +85,13 @@ outputs:
 
 ## 它做什么
 
-| mode | 输入 | 输出 | 只读？ |
+| mode | 输入参数 | 输出 | 只读？ |
 |---|---|---|---|
-| `stream`（默认） | `notify_recipe`（服务端固定参数）、`p2p_require_keyword`（可选覆盖） | **不返回 result**。每条命中的消息一行 JSON 打到真 stdout，进程常驻 | 否——触网、下附件、打 reaction、写名录 |
-| `directory` | — | `{chats, senders, chat_count, sender_count}` | 是——只读落点里的 `directory.json`，不触网 |
+| `stream`（默认） | `notify_recipe`（服务端固定参数）、`p2p_require_keyword`（可选覆盖）、`secret_profile`（可选） | **不返回 result**。每条命中的消息一行 JSON 打到真 stdout，进程常驻 | 否——触网、下附件、打 reaction、写名录 |
+| `directory` | `secret_profile`（可选） | `{chats, senders, chat_count, sender_count, app_id, source, live_chat_count, pruned_legacy_count, backup_file}` | 否——实时拉取当前应用群列表并更新名录（断网时降级读本地缓存） |
+| `read_group_messages` | `chat_id`（可选单群）、`days`（可选最近 N 天或 `max`）、`max_pages_per_chat`（默认 10，上限 40）、`page_size`（1–50，默认 50）、`save_snapshot`（默认 `true`）、`secret_profile`（可选） | `{source, app_id, window, fetched_at, group_count, total_messages, groups, errors, snapshot_file?}` | 取决于 `save_snapshot`（默认写入群消息快照；`save_snapshot=false` 时不落盘） |
+
+> **防误入长连接保护**：调用历史群消息查询时**必须显式传 `"mode": "read_group_messages"`**。若未传 `mode` 却携带 `chat_id` / `days` / `max_pages_per_chat` / `page_size` / `save_snapshot` / `limit` / `sort_type` / `max_pages` 任一查询参数，配方会在建连前立即失败并提示显式指定 `mode`，不会误起常驻 WebSocket 长连接。
 
 ### 群聊与 1v1 私聊（`p2p`）门禁规则
 
