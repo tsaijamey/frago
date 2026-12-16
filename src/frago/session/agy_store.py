@@ -821,11 +821,11 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         return AgyTurn(
             turn_id=marker,
             done=False,
-            text="",
-            error=None if has_pending else terminal_error,
+            text=final_text or "",
+            error=terminal_error,
             pending_bg_tasks=has_pending,
             canceled=False,
-            turn_outcome="error" if (not has_pending and terminal_error) else "running",
+            turn_outcome="error" if terminal_error else "running",
         )
     return AgyTurn(
         turn_id=marker,

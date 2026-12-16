@@ -185,6 +185,7 @@ class WarmSessionPool:
             if session.has_live_agent() is True:
                 self._adopt(session)
                 self._sessions[session_id] = session
+                self._register_bound_alias(session, session_id)
                 self._sessions.move_to_end(session_id)
                 self._evict_if_needed(protect=session_id)
                 return session
@@ -193,9 +194,16 @@ class WarmSessionPool:
         if resume_hook is not None:
             resume_hook(session)
         self._sessions[session_id] = session
+        self._register_bound_alias(session, session_id)
         self._sessions.move_to_end(session_id)
         self._evict_if_needed(protect=session_id)
         return session
+
+    def _register_bound_alias(self, session: TmuxAgentSession, session_id: str) -> None:
+        """若会话已绑定真实原生编号，补齐热池别名映射，使按真编号与业务键均可命中同一句柄。"""
+        bound_id = session.bound_native_session_id()
+        if bound_id and bound_id != session_id:
+            self._aliases[bound_id] = session_id
 
     def run(
         self,

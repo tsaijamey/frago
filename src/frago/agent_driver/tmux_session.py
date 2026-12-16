@@ -454,7 +454,17 @@ class TmuxAgentSession:
         # 派生。认领到真编号之后窗口会被改名（见 rename_tmux），名字自此与 session_id 分家；
         # 下一个进程要重新绑上它，只能靠先前记下的那个名字。与 borrow 语义的 tmux_target
         # 分开：这一个不改变"会话归谁所有"，close() 照旧收得走。
-        self.tmux_name = tmux_name or (tmux_target or tmux_name_for(session_id))
+        #
+        # 统一身份归位：若调用方未显式指定 tmux_name / tmux_target，且 driver 侧已绑定
+        # 真实原生会话编号（如 agy / codex / opencode 渠道老会话续接），直接以该真实编号
+        # 派生 tmux_name（``frago-agent-<真编号>``），与首次认领后的 rename_tmux 保持同一形状，
+        # 避免窗口名与真实编号分家导致巡检失配或重启后重复拉窗。
+        bound_native_id = (
+            None if (tmux_name or tmux_target) else self.bound_native_session_id()
+        )
+        self.tmux_name = tmux_name or (
+            tmux_target or tmux_name_for(bound_native_id or session_id)
+        )
         self._run = runner or _default_runner
         # 是否真在驱动本机那个 tmux 客户端二进制。只有这种时候才需要迁就客户端自己的
         # 毛病（如 win32 移植版按 ANSI 代码页收窄 argv）；调用方塞了 fake runner 的
@@ -487,6 +497,26 @@ class TmuxAgentSession:
         # Windows 冷态钉 default-shell 时撑住 server 用的一次性引导会话名；
         # None = 没建过（server 本来就在 / 已拆 / 非 Windows）。open() 建起真会话后拆。
         self._boot_session: str | None = None
+
+    # ── 身份归位辅助 ─────────────────────────────────────────────────
+    def bound_native_session_id(self) -> str | None:
+        """通过 driver 公共契约只读查询已绑定的真实原生会话编号；未绑定或不支持时返回 None。"""
+        if self.native_session_id:
+            return self.session_id
+        source_factory = getattr(self.driver, "transcript_source", None)
+        if not callable(source_factory):
+            return None
+        try:
+            source = source_factory(self)
+        except Exception:  # noqa: BLE001 — 探测失败静默回退，不阻断会话构造
+            return None
+        if source is None:
+            return None
+        try:
+            native_id = getattr(source, "native_session_id", None)
+        except Exception:  # noqa: BLE001
+            return None
+        return native_id if isinstance(native_id, str) and native_id.strip() else None
 
     # ── tmux 三件套 ────────────────────────────────────────────────
     def _tmux(self, *args: str) -> str:

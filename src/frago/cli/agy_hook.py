@@ -26,9 +26,11 @@ JSON，凭 ``hook_event_name`` 判事件，把结论打成 ``hookSpecificOutput`
    [{"ephemeralMessage":…}]}``（每轮一次性，理由见 :func:`translate_output`）；PreToolUse
    的 ``permissionDecision``/``permissionDecisionReason`` → ``{"decision":…,"reason":…}``；
    PostToolUse、Stop 与一切不认识的事件 → ``{}``。
-   **PreToolUse 是个例外：它必须给一个 decision，哪怕引擎没意见。** agy 的 PreToolUse
-   契约里 ``decision`` 是必填，缺了它 agy 按拒绝处理——引擎没意见时垫片回 ``ask``，把决定
-   权交回 agy 自己的权限流程（细节见 :func:`translate_output`）。
+   **PreToolUse 无规则命中时交还默认权限（空 stdout + exit 0）。** 2026-12-11 在 agy v1.5.29
+   实机核验：``{}`` 会被 agy 按无理由硬拒绝处理；``{"decision":"ask"}`` 在 v1.5.27+ 会导致
+   无静态权限资源工具（如 ``update_steps``）在无头 ``-p``/自主模式下被 ``custom(tool:...)``
+   误拒；``{"decision":"allow"}`` 会绕过 agy 自身权限系统；唯有空 stdout + ``exit 0`` 会真正
+   将决定权交还 agy 默认权限流程（不误拒，且保留显式 ``deny``/``ask`` 规则拦截）。
 
 ## 认识的有五路
 
@@ -249,11 +251,13 @@ def translate_input(payload: dict[str, Any], event: str) -> dict[str, Any]:
 def translate_output(event: str, engine_response: dict[str, Any]) -> dict[str, Any]:
     """引擎的出参 → agy 的出参。
 
-    **PreToolUse 必须给一个 decision，哪怕引擎没意见。** agy 的 PreToolUse 契约里
-    ``decision`` 是必填；缺了它 agy 按**拒绝**处理（2026-10-14 实测：垫片回 ``{}``，
-    一条无害的 ``echo`` 也被挡下，拒绝理由是空的）。所以引擎没有意见时回 ``ask``——
-    把决定权交回 agy 自己的权限流程（该弹窗弹窗、``--dangerously-skip-permissions``
-    下照旧自动放行）。回 ``allow`` 是不行的：那等于静默关掉 agy 自己的权限系统。
+    PreToolUse 仅在引擎给出显式 ``permissionDecision``（``deny`` / ``ask`` / ``defer`` / ``allow``）
+    时输出 ``{"decision": ..., "reason": ...}``；当引擎无意见（无命中规则）时返回 ``{}``，
+    由 :func:`run` 以空 stdout + ``exit 0`` 交还 agy 自身默认权限流程：
+    - 不能输出 ``{}`` JSON：agy v1.5.29 仍将缺 ``decision`` 的 JSON 对象按硬拒绝处理；
+    - 不能无差别回 ``{"decision": "ask"}``：agy v1.5.27+ 对无静态权限资源工具（如 ``update_steps``）
+      收到 ``ask`` 会强制要求 ``custom(tool:...)`` 审批，导致无头 ``-p``/自主运行误拒；
+    - 不能回 ``{"decision": "allow"}``：那会覆盖并静默关掉 agy 自己的权限系统。
     """
     specific = (engine_response or {}).get("hookSpecificOutput") or {}
 
@@ -275,9 +279,6 @@ def translate_output(event: str, engine_response: dict[str, Any]) -> dict[str, A
 
     if event == "PreToolUse":
         decision = specific.get("permissionDecision")
-        out: dict[str, Any] = {
-            "decision": DECISION_MAP.get(decision, decision) if decision else "ask"
-        }
         # 引擎把"为什么"放在 permissionDecisionReason，把规则全文放在 additionalContext；
         # agy 的 PreToolUse 只有一个 reason 栏，两者都并进它。
         reason = "\n\n".join(
@@ -288,6 +289,11 @@ def translate_output(event: str, engine_response: dict[str, Any]) -> dict[str, A
             )
             if part
         )
+        if not decision and not reason:
+            return {}
+        out: dict[str, Any] = {
+            "decision": DECISION_MAP.get(decision, decision) if decision else "ask",
+        }
         if reason:
             out["reason"] = reason
         return out
@@ -524,14 +530,16 @@ def run(event: str) -> int:
         with contextlib.suppress(Exception):  # 记账失败不该挡住 hook 的答复
             _record_launch_relation(payload)
 
-    # 读不出事件或被单轮门控拦截（translate_input 返回 {}）就按"没有意见"答复，且答复仍要
-    # **按事件分形状**——PreToolUse 缺 decision 会被 agy 当拒绝（见 translate_output），所以
-    # 这里也得走它，不能直接吐 {}。
+    # 读不出事件或引擎无意见时：PreToolUse 不向 stdout 打印 `{}`（agy v1.5.29 将 `{}`
+    # 视为无理由硬拒绝，而空 stdout + exit 0 才会将决定权交还 agy 默认权限流程）。
     engine_payload = translate_input(payload, event) if payload else None
     engine_response = _call_engine(engine_payload) if engine_payload else {}
     if event == "PreInvocation" and engine_payload:
         engine_response = _hitchhike_callback_inbox(engine_payload, engine_response)
-    click.echo(json.dumps(translate_output(event, engine_response), ensure_ascii=False))
+    out = translate_output(event, engine_response)
+    if event == "PreToolUse" and not out:
+        return 0
+    click.echo(json.dumps(out, ensure_ascii=False))
     return 0
 
 

@@ -527,8 +527,21 @@
       "source": "builtin",
       "event": "PreToolUse",
       "match": {
-        "type": "tool_name_eq",
-        "value": "Agent"
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "tool_name_eq",
+            "value": "Agent"
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "tool_input_regex",
+              "key": "TypeName",
+              "pattern": "^image-generator$"
+            }
+          }
+        ]
       },
       "action": {
         "type": "deny_tool_call",
@@ -536,7 +549,7 @@
       },
       "dedup_scope": "always",
       "priority": 290,
-      "description": "why: 会话内派子代理不经 Worker 配置，内置 Explore 更会按 Anthropic opus 档发请求、被第三方端点接成自家旗舰（2026-09-11 实测：Explore 子代理按 deepseek-v4-pro 计费，用户设的 flash 被绕过），与 frago 的 worker 路由并行成两套；how: 命中即否决，统一收敛到 frago agent，worker 会话内不递归。",
+      "description": "why: 会话内派子代理不经 Worker 配置，内置 Explore 更会按 Anthropic opus 档发请求、被第三方端点接成自家旗舰（2026-09-11 实测：Explore 子代理按 deepseek-v4-pro 计费，用户设的 flash 被绕过），与 frago 的 worker 路由并行成两套；how: 命中即否决，统一收敛到 frago agent，worker 会话内不递归。2026-12-16 白名单放行 agy 内建生图子代理 TypeName=image-generator。",
       "created_at": "2026-09-12T00:00:00"
     },
     {
@@ -551,8 +564,21 @@
             "value": "run_workflow"
           },
           {
-            "type": "tool_name_eq",
-            "value": "invoke_subagent"
+            "type": "all_of",
+            "clauses": [
+              {
+                "type": "tool_name_eq",
+                "value": "invoke_subagent"
+              },
+              {
+                "type": "not",
+                "clause": {
+                  "type": "tool_input_regex",
+                  "key": "TypeName",
+                  "pattern": "^image-generator$"
+                }
+              }
+            ]
           },
           {
             "type": "tool_name_eq",
@@ -571,7 +597,7 @@
       "dedup_scope": "always",
       "priority": 290,
       "created_at": "2026-12-03T00:00:00",
-      "description": "why: 2026-12-03 实测普通 agy 会话调用内置 run_workflow 批量生成 13+ 条原生子代理会话，完全绕过 Frago 派发记账并在工作台左栏顶层刷屏泄漏（02-rca-report.md）。how: 在 PreToolUse 层按精确工具名硬拦截 run_workflow / invoke_subagent / define_subagent / swarm（invoke_subagent 同时由 agy_hook.py 映射为 Agent 命中 builtin-tool-agent-deny，此处一并兜底），统一引导改用 frago agent --prompt-file 或 frago employee invoke。"
+      "description": "why: 2026-12-03 实测普通 agy 会话调用内置 run_workflow 批量生成 13+ 条原生子代理会话，完全绕过 Frago 派发记账并在工作台左栏顶层刷屏泄漏（02-rca-report.md）。how: 在 PreToolUse 层按精确工具名硬拦截 run_workflow / invoke_subagent / define_subagent / swarm（invoke_subagent 同时由 agy_hook.py 映射为 Agent 命中 builtin-tool-agent-deny，此处一并兜底），统一引导改用 frago agent --prompt-file 或 frago employee invoke。2026-12-16 白名单放行 agy 内建生图子代理 invoke_subagent(TypeName=image-generator)。"
     },
     {
       "id": "builtin-bash-git-discard-worktree-deny",

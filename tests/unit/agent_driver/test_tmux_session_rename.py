@@ -138,3 +138,101 @@ def test_created_at_gives_up_quietly():
         return "不知道"
 
     assert _session(garbage).created_at() is None
+
+
+def test_bound_channel_session_uses_native_id_for_initial_tmux_name():
+    """渠道老会话续接时，若 driver 已绑定真实编号，初始 tmux 名直接归位为 frago-agent-<真编号>。"""
+    feishu_key = "feishu:cli_aa86cd97a4b81ccb:oc_a7de795d1657848f036bdc3dbb33c267"
+
+    class _BoundSource:
+        native_session_id = _CLAIMED
+
+    class _BoundDriver:
+        @staticmethod
+        def transcript_source(_session):
+            return _BoundSource()
+
+    runner = _FakeTmux()
+    session = ts.TmuxAgentSession(
+        session_id=feishu_key,
+        driver=_BoundDriver(),
+        cwd="/repo",
+        runner=runner,
+        poll_interval_s=0.0,
+        sleep=lambda _s: None,
+    )
+
+    assert session.tmux_name == f"frago-agent-{_CLAIMED}"
+    # 业务键本身不变，确保 driver binding 查找与常驻池索引一致
+    assert session.session_id == feishu_key
+
+
+def test_explicit_tmux_name_or_target_wins_over_bound_native_id():
+    """调用方显式指定 tmux_name 或借住 tmux_target 时，不被 bound_native_session_id 覆盖。"""
+    feishu_key = "feishu:oc_test"
+
+    class _BoundSource:
+        native_session_id = _CLAIMED
+
+    class _BoundDriver:
+        @staticmethod
+        def transcript_source(_session):
+            return _BoundSource()
+
+    runner = _FakeTmux()
+    s_explicit = ts.TmuxAgentSession(
+        session_id=feishu_key,
+        driver=_BoundDriver(),
+        cwd="/repo",
+        tmux_name="frago-agent-custom",
+        runner=runner,
+        poll_interval_s=0.0,
+        sleep=lambda _s: None,
+    )
+    assert s_explicit.tmux_name == "frago-agent-custom"
+
+    s_borrowed = ts.TmuxAgentSession(
+        session_id=feishu_key,
+        driver=_BoundDriver(),
+        cwd="/repo",
+        tmux_target="host-terminal",
+        runner=runner,
+        poll_interval_s=0.0,
+        sleep=lambda _s: None,
+    )
+    assert s_borrowed.tmux_name == "host-terminal"
+
+
+def test_warm_pool_acquire_registers_bound_native_alias(monkeypatch):
+    """常驻池续接已绑定渠道会话时，接管/新建用真编号窗口名，且自动登记真编号别名。"""
+    from types import SimpleNamespace
+
+    from frago.agent_driver import pool as pool_mod
+
+    feishu_key = "feishu:cli_demo:oc_demo"
+
+    class _BoundSource:
+        native_session_id = _CLAIMED
+
+    fake_driver = SimpleNamespace(
+        transcript_source=lambda _s: _BoundSource(),
+    )
+    monkeypatch.setattr(pool_mod, "load_driver", lambda _agent_type: fake_driver)
+
+    opened_names: list[str] = []
+
+    def _fake_open(self):
+        opened_names.append(self.tmux_name)
+        self.status = "idle"
+
+    monkeypatch.setattr(ts.TmuxAgentSession, "is_alive", lambda _self: False)
+    monkeypatch.setattr(ts.TmuxAgentSession, "open", _fake_open)
+
+    p = pool_mod.WarmSessionPool(runner=_FakeTmux())
+    session = p.acquire("agy", feishu_key, cwd="/repo")
+
+    assert session.tmux_name == f"frago-agent-{_CLAIMED}"
+    assert opened_names == [f"frago-agent-{_CLAIMED}"]
+    assert p.has(feishu_key) is True
+    assert p.has(_CLAIMED) is True
+    assert p.peek(_CLAIMED) is session

@@ -939,11 +939,14 @@ def test_agy_native_subagent_workflow_deny_rule_and_polished_agent_deny_structur
     assert "FRAGO_AGENT_ROLE=worker" in reason
 
     assert new_rule["match"]["type"] == "any_of"
-    matched_tools = {
-        c["value"]
-        for c in new_rule["match"]["clauses"]
-        if c.get("type") == "tool_name_eq"
-    }
+    matched_tools = set()
+    for c in new_rule["match"]["clauses"]:
+        if c.get("type") == "tool_name_eq":
+            matched_tools.add(c["value"])
+        elif c.get("type") == "all_of":
+            for sub in c.get("clauses", []):
+                if sub.get("type") == "tool_name_eq":
+                    matched_tools.add(sub["value"])
     assert matched_tools == {"run_workflow", "invoke_subagent", "define_subagent", "swarm"}
 
     agent_rule = _get_rule("builtin-tool-agent-deny")
@@ -959,9 +962,13 @@ def test_agy_native_subagent_workflow_deny_rule_and_polished_agent_deny_structur
     [
         ("run_workflow", {"Script": "print(1)", "Description": "test"}),
         ("invoke_subagent", {"TypeName": "research", "Role": "Test", "Prompt": "hi"}),
+        ("invoke_subagent", {"TypeName": "self", "Role": "Test", "Prompt": "hi"}),
+        ("invoke_subagent", {"TypeName": "image-generator-extra", "Role": "Test", "Prompt": "hi"}),
         ("define_subagent", {"Name": "tmp", "Description": "d", "SystemPrompt": "s"}),
         ("swarm", {"action": "add", "name": "w1", "brief": "b"}),
         ("Agent", {"prompt": "hi", "subagent_type": "Explore"}),
+        ("Agent", {"TypeName": "research", "Role": "Test", "Prompt": "hi"}),
+        ("Agent", {"TypeName": "my-image-generator", "Role": "Test", "Prompt": "hi"}),
     ],
 )
 def test_agy_native_subagent_workflow_deny_blocks_all_target_tools_via_engine(
@@ -980,6 +987,28 @@ def test_agy_native_subagent_workflow_deny_blocks_all_target_tools_via_engine(
     reason = hook_out.get("permissionDecisionReason", "")
     assert "frago agent --prompt-file" in reason
     assert "frago employee invoke" in reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        ("Agent", {"TypeName": "image-generator", "Role": "Illustrator", "Prompt": "draw a cat"}),
+        ("invoke_subagent", {"TypeName": "image-generator", "Role": "Illustrator", "Prompt": "draw a cat"}),
+    ],
+)
+def test_agy_image_generator_subagent_whitelisted_via_engine(
+    tmp_path: Path, tool_name: str, tool_input: dict
+) -> None:
+    out = _run_tool_event_via_frago_core_engine(
+        tmp_path,
+        event="PreToolUse",
+        tool_name=tool_name,
+        tool_input=tool_input,
+        session_id=f"agy-allow-img-{tool_name}-{uuid.uuid4().hex[:8]}",
+        env_overrides={"FRAGO_HARNESS": "agy"},
+    )
+    hook_out = out.get("hookSpecificOutput", {})
+    assert hook_out.get("permissionDecision") != "deny", f"Expected image-generator whitelist for {tool_name}, got {out!r}"
 
 
 @pytest.mark.parametrize(

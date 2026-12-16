@@ -771,8 +771,33 @@ _STARTUP_EMPTY_EXIT_NOTE = (
     "agy 启动期/早期无声退出且未产出任何有效文本回复（可能登录态失效、模型不可用或进程异常退出）。"
 )
 _STARTUP_NEEDS_INPUT_NOTE = "agy 在进入就绪前等待人工确认或认证输入。"
+_PENDING_BG_IDLE_TIMEOUT_NOTE = (
+    "agy 后台任务挂账未销账且终端长期处于空闲就绪态、转录无进展，已触发安全兜底收口。"
+)
 _IDLE_UNFINISHED_POLL_THRESHOLD = 3
+_PENDING_BG_IDLE_TIMEOUT_S = 600.0
 _IDLE_UNFINISHED_POLLS: MutableMapping[TmuxAgentSession, tuple[str | None, int]] = WeakKeyDictionary()
+_PENDING_BG_IDLE_SINCE: MutableMapping[
+    TmuxAgentSession, tuple[str | None, tuple[int, int] | None, float]
+] = WeakKeyDictionary()
+
+
+def _pending_bg_idle_timeout_s() -> float:
+    raw = os.environ.get("FRAGO_AGY_PENDING_BG_IDLE_TIMEOUT_S", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = float(raw)
+            if val > 0:
+                return val
+    return _PENDING_BG_IDLE_TIMEOUT_S
+
+
+def _transcript_stat_sig(sid: str) -> tuple[int, int] | None:
+    try:
+        st = agy_store.transcript_path(sid).stat()
+        return (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
 
 
 def _capture_pane_safe(session: Any) -> str:
@@ -799,6 +824,30 @@ def _has_live_agent_safe(session: Any) -> bool | None:
 def _reset_idle_streak(session: Any) -> None:
     with contextlib.suppress(TypeError):
         _IDLE_UNFINISHED_POLLS.pop(session, None)
+    with contextlib.suppress(TypeError):
+        _PENDING_BG_IDLE_SINCE.pop(session, None)
+
+
+def _reset_pending_bg_idle(session: Any) -> None:
+    with contextlib.suppress(TypeError):
+        _PENDING_BG_IDLE_SINCE.pop(session, None)
+
+
+def _elapsed_pending_bg_idle_s(
+    session: Any,
+    marker: str | None,
+    transcript_sig: tuple[int, int] | None,
+) -> float:
+    """追踪 pending_bg_tasks=True 且屏幕空闲就绪、transcript 冻结无变化的持续静默秒数。"""
+    now = time.monotonic()
+    try:
+        prev = _PENDING_BG_IDLE_SINCE.get(session)
+        if prev is None or prev[0] != marker or prev[1] != transcript_sig:
+            _PENDING_BG_IDLE_SINCE[session] = (marker, transcript_sig, now)
+            return 0.0
+        return max(0.0, now - prev[2])
+    except TypeError:
+        return 0.0
 
 
 def _bump_idle_streak(session: Any, marker: str | None) -> int:
@@ -901,6 +950,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             and _READY.matches(pane_now)
             and not is_terminal_busy(pane_now)
         ):
+            _reset_pending_bg_idle(session)
             threshold = (
                 _IDLE_UNFINISHED_POLL_THRESHOLD
                 if hasattr(session, "_poll_interval_s")
@@ -918,6 +968,51 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                     done=True,
                     text=turn.error or _STARTUP_EMPTY_EXIT_NOTE,
                     marker=f"{turn.turn_id or '0'}:idle-empty-exit",
+                    status="error",
+                )
+        elif (
+            turn.pending_bg_tasks
+            and pane_now
+            and _READY.matches(pane_now)
+            and not is_terminal_busy(pane_now)
+        ):
+            with contextlib.suppress(TypeError):
+                _IDLE_UNFINISHED_POLLS.pop(session, None)
+            idle_s = _elapsed_pending_bg_idle_s(
+                session,
+                turn.turn_id,
+                _transcript_stat_sig(sid),
+            )
+            limit_s = _pending_bg_idle_timeout_s()
+            if idle_s >= limit_s:
+                _reset_idle_streak(session)
+                if turn.text.strip():
+                    logger.warning(
+                        "agy turn had stale pending_bg_tasks but already produced reply and "
+                        "remained idle with frozen transcript for %.1fs; finalizing ok "
+                        "(session=%s, turn=%s)",
+                        idle_s,
+                        sid,
+                        turn.turn_id,
+                    )
+                    return CompletionVerdict(
+                        done=True,
+                        text=turn.text,
+                        marker=f"{turn.turn_id or '0'}:pending-bg-idle-complete",
+                        status="ok",
+                    )
+                logger.warning(
+                    "agy turn had stale pending_bg_tasks and remained idle with frozen "
+                    "transcript for %.1fs without reply; finalizing error "
+                    "(session=%s, turn=%s)",
+                    idle_s,
+                    sid,
+                    turn.turn_id,
+                )
+                return CompletionVerdict(
+                    done=True,
+                    text=_PENDING_BG_IDLE_TIMEOUT_NOTE,
+                    marker=f"{turn.turn_id or '0'}:pending-bg-idle-timeout",
                     status="error",
                 )
         else:
