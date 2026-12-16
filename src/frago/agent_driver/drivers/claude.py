@@ -20,7 +20,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from frago.agent_driver.driver import (
     AgentDriver,
@@ -170,9 +170,12 @@ _CHROME_LINE = re.compile(
 # expires in N days · run /login to renew``，横幅还在屏上时任何 send 都会被
 # 裸 ``/login`` 当帧误判成认证墙、提前以 needs_input 返回（20260717 live 排查：
 # send 返回的"答案"是横幅期 pane 里的 Tip 行）。只认带明确失败语义的组合。
+_NEEDS_INPUT_TAIL_LINES = 15
 _AUTH_WALL_PAT = (
     r"invalid api key|api key.*(?:invalid|expired)|please run\s*/login"
-    r"|not\s+logged\s+in|unauthorized|authentication\s+failed"
+    r"|not\s+logged\s+in"
+    r"|(?:(?:http|api|status|error)[\s:(-]*401\b|\b401\s+unauthorized\b|\berror\s*[:：]\s*unauthorized\b)"
+    r"|authentication\s+failed"
     r"|credit balance is too low|sign\s+in\s+to\s+continue"
 )
 _SELECT_MENU_PAT = r"^\s*│?\s*❯\s+\d+[.)]\s"
@@ -182,10 +185,48 @@ _SELECT_MENU_PAT = r"^\s*│?\s*❯\s+\d+[.)]\s"
 _FATAL_STARTUP_PAT = (
     r"no conversation found with session id|session id\s+\S+\s+is already in use"
 )
-_NEEDS_INPUT = PaneMatcher(
-    name="claude-needs-input",
-    pattern=rf"(?i:{_AUTH_WALL_PAT}|{_FATAL_STARTUP_PAT})|{_SELECT_MENU_PAT}",
+_NEEDS_INPUT_PATTERN = re.compile(
+    rf"(?i:{_AUTH_WALL_PAT}|{_FATAL_STARTUP_PAT})|{_SELECT_MENU_PAT}",
+    re.MULTILINE,
 )
+# 助手正文 / 工具调用 / 思考输出 / Read 行号输出行，绝不作为人工阻断信号（#174）。
+_NEEDS_INPUT_NON_DIALOG_LINE = re.compile(
+    r"^\s*(?:⏺|⎿|●|○\s+Thought\b|\d+\s*[│|→])"
+)
+
+
+def _control_tail(text: str, lines: int = _NEEDS_INPUT_TAIL_LINES) -> str:
+    """截取去除尾部空行后的底部控制区窗口，避免上方滚屏代码/日志误触发阻断门。"""
+    raw_lines = text.splitlines()
+    while raw_lines and not raw_lines[-1].strip():
+        raw_lines.pop()
+    if not raw_lines:
+        return ""
+    return "\n".join(raw_lines[-lines:])
+
+
+class _ClaudeNeedsInput:
+    """受控人工阻塞信号：忙碌态抑制 + 底部控制区切片 + 过滤思考/工具输出行（#174）。"""
+
+    name = "claude-needs-input"
+
+    def matches(self, text: str) -> bool:
+        if not text:
+            return False
+        if is_terminal_busy(text):
+            return False
+        tail = _control_tail(text, lines=_NEEDS_INPUT_TAIL_LINES)
+        if not tail:
+            return False
+        candidate_lines = [
+            ln for ln in tail.splitlines() if not _NEEDS_INPUT_NON_DIALOG_LINE.match(ln)
+        ]
+        if not candidate_lines:
+            return False
+        return bool(_NEEDS_INPUT_PATTERN.search("\n".join(candidate_lines)))
+
+
+_NEEDS_INPUT = _ClaudeNeedsInput()
 
 # 真空闲判定（spec 20260627 Phase 6）用到的两个独立结构信号——与 ``_BUSY`` 互补：
 #   ① spinner/工作转轮：claude 干活时在输入框上方独立成行渲染 spinner 字形 +
