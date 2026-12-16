@@ -102,4 +102,55 @@ describe('useDecisionCards', () => {
     rerender({ sid: 'session-b' });
     expect(result.current.answer).toBeNull();
   });
+
+  it('浮窗提交的【answer】在队列排队中时，立即锁定尾部未决交互卡为 pending，撤销队列后恢复可点', () => {
+    const oldCard = rec('agent.say', { text: '历史旧卡' });
+    const oldReply = rec('user.say', { text: '【answer】B · 旧选项' });
+    const askResult = rec('tool.result', {
+      status: 'ok',
+      body: '{"frago_ui_component":"decision-card","question":"选哪条？"}',
+    });
+    const tailSay = rec('agent.say', { text: '请拍板确认。' });
+    const records = [oldCard, oldReply, askResult, tailSay];
+
+    const { result, rerender } = renderHook(
+      ({ queuedItems }) =>
+        useDecisionCards({
+          sessionId: 's',
+          records,
+          blockedReason: null,
+          queuedItems,
+          onSendStart: () => undefined,
+        }),
+      {
+        initialProps: {
+          queuedItems: [
+            { text: '【answer】A · 先打样 —— 只做 1 镜', created_at: 99_000 },
+          ] as Array<{ text?: string; created_at?: number }>,
+        },
+      }
+    );
+
+    // 历史旧卡保持原 card 状态不受影响
+    expect(result.current.host.answerOf(oldCard.id)).toEqual({
+      kind: 'card',
+      text: '【answer】B · 旧选项',
+      at: oldReply.ts,
+    });
+    // 尾部未决卡片（含 tool.result 与随后的说明正文）均同步进入 pending 锁态
+    expect(result.current.host.answerOf(askResult.id)).toEqual({
+      kind: 'pending',
+      text: '【answer】A · 先打样 —— 只做 1 镜',
+      at: 99_000,
+    });
+    expect(result.current.host.answerOf(tailSay.id)).toEqual({
+      kind: 'pending',
+      text: '【answer】A · 先打样 —— 只做 1 镜',
+      at: 99_000,
+    });
+
+    // 若用户撤销了队列中的【answer】，卡片立即解锁恢复可点
+    rerender({ queuedItems: [] });
+    expect(result.current.host.answerOf(askResult.id)).toBeNull();
+  });
 });

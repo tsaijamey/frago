@@ -977,10 +977,13 @@ def build_session_send_runtime_hooks(
             prepend=is_card_answer,
         )
         items = workbench_queue.list_queue(session_id)
+        ctrl = workbench_queue.get_queue_control_state(session_id)
         return {
             "status": "queued",
             "queue_position": len(items),
             "items": items,
+            "queue_rev": int(ctrl.get("queue_rev") or 0),
+            "abort_epoch": int(ctrl.get("abort_epoch") or 0),
             "block_reason": block_reason,
             "queue_suspended": queue_suspended,
         }

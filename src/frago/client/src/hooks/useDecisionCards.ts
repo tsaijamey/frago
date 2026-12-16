@@ -15,6 +15,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { DecisionAnswer, DecisionCardHost } from '@/components/sessionWorkbench/DecisionCard';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 import { isCardAnswer } from '@/utils/decisionBlock';
 
@@ -75,6 +76,7 @@ interface Pending {
   text: string;
   at: number;
   outboundId?: string;
+  intentId?: string;
 }
 
 export interface UseDecisionCardsOptions {
@@ -82,6 +84,8 @@ export interface UseDecisionCardsOptions {
   records: WorkbenchRecord[];
   /** 输入区发不出去的原因（词表键）。卡片照写同一句。 */
   blockedReason: string | null;
+  /** 当前会话排队中的人类消息：用于识别浮窗等入口已提交但尚未落盘的【answer】答复，及时锁住对应未决卡片。 */
+  queuedItems?: ReadonlyArray<{ text?: string; created_at?: number }>;
   onSendStart: (text: string, attachments: number) => string | void;
   onSendFailed?: (outboundId?: string) => void;
 }
@@ -98,10 +102,13 @@ export function useDecisionCards({
   sessionId,
   records,
   blockedReason,
+  queuedItems,
   onSendStart,
   onSendFailed,
 }: UseDecisionCardsOptions): DecisionCardsState {
   const [pending, setPending] = useState<Record<string, Pending>>({});
+  const pendingRef = useRef<Record<string, Pending>>({});
+  pendingRef.current = pending;
   const [answerState, setAnswerState] = useState<{
     sessionId: string | null;
     text: string;
@@ -117,6 +124,41 @@ export function useDecisionCards({
 
   const replies = useMemo(() => repliesAfter(records), [records]);
 
+  const ledgerEntry = useSessionLedgerStore((state) =>
+    sessionId ? state.sessionsById[sessionId] : undefined
+  );
+
+  const ledgerOptimisticAnswer = useMemo(() => {
+    const opt = ledgerEntry?.optimistic.find((it) => it.kind === 'decision_answer');
+    if (!opt) return null;
+    return { text: opt.text.trimStart(), at: opt.createdAt };
+  }, [ledgerEntry]);
+
+  const effectiveQueuedItems =
+    queuedItems !== undefined ? queuedItems : ledgerEntry?.queue.items;
+
+  const queuedCardAnswer = useMemo(() => {
+    if (!effectiveQueuedItems?.length) return null;
+    for (const item of effectiveQueuedItems) {
+      if (typeof item.text === 'string' && isCardAnswer(item.text.trimStart())) {
+        return { text: item.text.trimStart(), at: item.created_at || Date.now() };
+      }
+    }
+    return null;
+  }, [effectiveQueuedItems]);
+
+  const unansweredHostIds = useMemo(() => {
+    const waiting = new Set<string>();
+    for (const r of records) {
+      if (canHostDecisionCard(r)) {
+        waiting.add(r.id);
+      } else if (waiting.size && humanReplyText(r) !== null) {
+        waiting.clear();
+      }
+    }
+    return waiting;
+  }, [records]);
+
   const answerOf = useCallback(
     (recordId: string): DecisionAnswer | null => {
       const r = replies.get(recordId);
@@ -125,15 +167,39 @@ export function useDecisionCards({
         return { kind: isCardAnswer(text) ? 'card' : 'own-words', text, at: r.ts };
       }
       const p = pending[recordId];
-      return p ? { kind: 'pending', text: p.text, at: p.at } : null;
+      if (p) return { kind: 'pending', text: p.text, at: p.at };
+      if (ledgerOptimisticAnswer && unansweredHostIds.has(recordId)) {
+        return {
+          kind: 'pending',
+          text: ledgerOptimisticAnswer.text,
+          at: ledgerOptimisticAnswer.at,
+        };
+      }
+      if (queuedCardAnswer && unansweredHostIds.has(recordId)) {
+        return { kind: 'pending', text: queuedCardAnswer.text, at: queuedCardAnswer.at };
+      }
+      return null;
     },
-    [replies, pending]
+    [replies, pending, ledgerOptimisticAnswer, queuedCardAnswer, unansweredHostIds]
   );
 
   const answerCard = useCallback(
     (recordId: string, text: string) => {
-      setPending((cur) => ({ ...cur, [recordId]: { text, at: Date.now() } }));
+      const now = Date.now();
       seq.current += 1;
+      const intentId = `card-decision-${recordId}-${seq.current}`;
+      setPending((cur) => ({ ...cur, [recordId]: { text, at: now, intentId } }));
+      if (sessionId) {
+        useSessionLedgerStore.getState().addOptimisticIntent({
+          clientIntentId: intentId,
+          sessionId,
+          kind: 'decision_answer',
+          text,
+          recordId,
+          source: 'card',
+          createdAt: now,
+        });
+      }
       setAnswerState({ sessionId, text, at: seq.current });
     },
     [sessionId]
@@ -153,11 +219,17 @@ export function useDecisionCards({
     return id;
   }, []);
 
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   const failedRef = useRef(onSendFailed);
   failedRef.current = onSendFailed;
   const wrappedFailed = useCallback((outboundId?: string) => {
     failedRef.current?.(outboundId);
     if (!outboundId) return;
+    const hitEntry = Object.entries(pendingRef.current).find(([, p]) => p.outboundId === outboundId);
+    if (sessionIdRef.current && hitEntry?.[1].intentId) {
+      useSessionLedgerStore.getState().ackOptimisticIntent(sessionIdRef.current, hitEntry[1].intentId);
+    }
     setPending((cur) => {
       const hit = Object.entries(cur).find(([, p]) => p.outboundId === outboundId);
       if (!hit) return cur;

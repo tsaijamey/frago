@@ -115,7 +115,7 @@ _ALLOW_SESSION_ROWS_CACHE_IN_TESTS = False
 _SESSION_TITLE_PATCH_GEN = 0
 _SESSION_TITLE_PATCHES: dict[str, tuple[int, str]] = {}
 _SESSION_TITLE_PATCHES_MAX = 256
-_DISPATCH_JOBS_CACHE: tuple[float, int, int, list[Any]] | None = None
+_DISPATCH_JOBS_CACHE: tuple[float, int, tuple[int, int, int], list[Any]] | None = None
 _DISPATCH_JOBS_CACHE_TTL_S = 5.0
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
 _DISPATCH_STARTUP_GRACE_MS = 60_000
@@ -185,40 +185,70 @@ async def stop_session_rows_warmer() -> None:
             await task
 
 
-def _list_dispatch_jobs_cached() -> list[Any]:
-    """带目录 mtime 与短 TTL 的异步派发单缓存，避免同一轮清单计算重复全扫数千份派发文件。"""
+def _dispatch_dir_freshness_stamp(root: Path, revs_dir: Path | None = None) -> tuple[int, int, int]:
+    """只读计算派发账本目录与 ``callback_inbox_revs`` 的复合时间戳，确保跨进程新写盘或递增水标立即令缓存失效。"""
+    main_mtime = 0
+    revs_mtime = 0
+    revs_max_file_mtime = 0
+    with contextlib.suppress(OSError):
+        if root.is_dir():
+            main_mtime = root.stat().st_mtime_ns
+    target_revs = revs_dir if revs_dir is not None else (root.parent / "callback_inbox_revs")
+    with contextlib.suppress(OSError):
+        if target_revs.is_dir():
+            revs_mtime = target_revs.stat().st_mtime_ns
+            with os.scandir(target_revs) as it:
+                for entry in it:
+                    with contextlib.suppress(OSError):
+                        st = entry.stat()
+                        if st.st_mtime_ns > revs_max_file_mtime:
+                            revs_max_file_mtime = st.st_mtime_ns
+    return (main_mtime, revs_mtime, revs_max_file_mtime)
+
+
+def _list_dispatch_jobs_cached(
+    *,
+    force_refresh: bool = False,
+    reconcile_superseded: bool = True,
+) -> list[Any]:
+    """带真实目录 mtime 与 ``callback_inbox_revs`` 复合印记的异步派发单缓存（杜绝跨进程新水标配旧缓存撕裂）。"""
     global _DISPATCH_JOBS_CACHE
     from frago.session import async_dispatch
 
     list_fn = async_dispatch.list_dispatch_jobs
     fn_id = id(list_fn)
-    if os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS:
-        return list_fn(active_only=False)
+    root = async_dispatch.dispatch_store_dir_readonly()
+    revs_dir = async_dispatch.inbox_revs_dir_readonly()
+    if not root.is_dir() and not os.environ.get("PYTEST_CURRENT_TEST"):
+        return []
 
-    dir_mtime_ns = 0
-    with contextlib.suppress(Exception):
-        dispatch_dir = getattr(async_dispatch, "get_dispatch_dir", None)
-        if callable(dispatch_dir):
-            dir_mtime_ns = Path(dispatch_dir()).stat().st_mtime_ns
-        else:
-            root = Path.home() / ".frago" / "logs" / "async_dispatches"
-            if root.exists():
-                dir_mtime_ns = root.stat().st_mtime_ns
+    if (
+        force_refresh
+        or not reconcile_superseded
+        or (os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS)
+    ):
+        jobs = list_fn(active_only=False, _reconcile=reconcile_superseded)
+        if reconcile_superseded:
+            stamp = _dispatch_dir_freshness_stamp(root, revs_dir)
+            with _ROUTE_CACHE_LOCK:
+                _DISPATCH_JOBS_CACHE = (time.monotonic(), fn_id, stamp, jobs)
+        return jobs
 
+    dir_stamp = _dispatch_dir_freshness_stamp(root, revs_dir)
     now_mono = time.monotonic()
     with _ROUTE_CACHE_LOCK:
         cached = _DISPATCH_JOBS_CACHE
         if (
             cached is not None
             and cached[1] == fn_id
-            and cached[2] == dir_mtime_ns
+            and cached[2] == dir_stamp
             and (now_mono - cached[0]) < _DISPATCH_JOBS_CACHE_TTL_S
         ):
             return cached[3]
 
     jobs = list_fn(active_only=False)
     with _ROUTE_CACHE_LOCK:
-        _DISPATCH_JOBS_CACHE = (now_mono, fn_id, dir_mtime_ns, jobs)
+        _DISPATCH_JOBS_CACHE = (now_mono, fn_id, dir_stamp, jobs)
     return jobs
 
 
@@ -254,11 +284,16 @@ logger = logging.getLogger(__name__)
 def _callback_inbox_summaries_by_caller(
     *,
     jobs: Sequence[Any] | None = None,
+    force_refresh: bool = False,
+    readonly: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """构建每个存在待消化异步回执的发起方会话 ``CallbackInbox`` 只读摘要映射。"""
     try:
         if jobs is None:
-            jobs = _list_dispatch_jobs_cached()
+            jobs = _list_dispatch_jobs_cached(
+                force_refresh=force_refresh,
+                reconcile_superseded=not readonly,
+            )
         grouped: dict[str, list[Any]] = {}
         for job in jobs:
             if (job.status or "").strip().lower() != "delivering":
@@ -281,10 +316,18 @@ def _callback_inbox_summaries_by_caller(
             )
             blocked_reason = None
             with contextlib.suppress(Exception):
-                blocked_reason = callback_inbox_dispatcher.callback_inbox_blocked_reason(cid)
+                blocked_reason = callback_inbox_dispatcher.callback_inbox_blocked_reason(
+                    cid, readonly=readonly
+                )
+            inbox_rev = 0
+            with contextlib.suppress(Exception):
+                from frago.session import async_dispatch as _ad
+
+                inbox_rev = _ad.get_caller_inbox_rev(cid)
             summaries[cid] = {
                 "count": len(items),
                 "blocked_reason": blocked_reason,
+                "inbox_rev": inbox_rev,
                 "items": [
                     {
                         "job_id": j.job_id,
@@ -3477,6 +3520,8 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             "text": "",
             "queue_position": res.get("queue_position", 0),
             "items": res.get("items", []),
+            "queue_rev": int(res.get("queue_rev") or 0),
+            "abort_epoch": int(res.get("abort_epoch") or 0),
             "block_reason": res.get("block_reason"),
             "queue_suspended": bool(res.get("queue_suspended", False)),
         }
@@ -3485,6 +3530,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         "status": res.get("status", "activating"),
         "text": res.get("text", ""),
         "items": res.get("items", []),
+        "queue_rev": int(res.get("queue_rev") or 0),
         "block_reason": res.get("block_reason"),
         "queue_suspended": bool(res.get("queue_suspended", False)),
     }
@@ -3656,6 +3702,8 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         "sid": sid,
         "item": item,
         "items": items,
+        "queue_rev": int(ctrl.get("queue_rev") or 0),
+        "abort_epoch": int(ctrl.get("abort_epoch") or 0),
         "queue_suspended": ctrl["queue_suspended"],
         "block_reason": ctrl["block_reason"],
     }
@@ -3666,9 +3714,15 @@ async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[st
     """从会话自有消息队列中删除指定的一条消息。"""
     try:
         items = await asyncio.to_thread(workbench_queue.remove_item, sid, item_id)
+        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    return {"sid": sid, "items": items}
+    return {
+        "sid": sid,
+        "items": items,
+        "queue_rev": int(ctrl.get("queue_rev") or 0),
+        "abort_epoch": int(ctrl.get("abort_epoch") or 0),
+    }
 
 
 @router.put("/workbench/sessions/{sid}/queue")
@@ -3678,9 +3732,15 @@ async def reorder_workbench_session_queue(
     """重排或批量更新会话自有消息队列中的条目顺序。"""
     try:
         items = await asyncio.to_thread(workbench_queue.reorder_queue, sid, request.item_ids)
+        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    return {"sid": sid, "items": items}
+    return {
+        "sid": sid,
+        "items": items,
+        "queue_rev": int(ctrl.get("queue_rev") or 0),
+        "abort_epoch": int(ctrl.get("abort_epoch") or 0),
+    }
 
 
 @router.post("/workbench/sessions/{sid}/queue/drain")
@@ -3689,24 +3749,33 @@ async def drain_workbench_session_queue(sid: str) -> dict[str, Any]:
     try:
         outcome = await asyncio.to_thread(workbench_queue.try_auto_inject, sid, sync=True)
         items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     return {
         "sid": sid,
         "items": items,
         **outcome,
+        "queue_rev": int(ctrl.get("queue_rev") or 0),
+        "abort_epoch": int(ctrl.get("abort_epoch") or 0),
     }
 
 
 @router.get("/workbench/sessions/{sid}/callback-inbox")
 async def get_workbench_session_callback_inbox(sid: str) -> dict[str, Any]:
     """只读返回会话当前 ``CallbackInbox`` 待消化回执摘要与门控阻塞状态。"""
+    from frago.session import async_dispatch
+
     try:
         await asyncio.to_thread(record_reader.detect_family, sid)
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    summary = await asyncio.to_thread(lambda: _callback_inbox_summaries_by_caller().get(sid))
-    payload = summary or {"count": 0, "blocked_reason": None, "items": []}
+    summary = await asyncio.to_thread(
+        lambda: _callback_inbox_summaries_by_caller(force_refresh=True, readonly=True).get(sid)
+    )
+    inbox_rev = await asyncio.to_thread(async_dispatch.get_caller_inbox_rev, sid)
+    payload = summary or {"count": 0, "blocked_reason": None, "items": [], "inbox_rev": inbox_rev}
+    payload.setdefault("inbox_rev", inbox_rev)
     return {"sid": sid, **payload}
 
 
@@ -3740,12 +3809,217 @@ async def drain_workbench_session_callback_inbox(
             debounce_ms=effective_debounce_ms,
         )
         outcome = {**outcome, "scheduled_retry_ms": scheduled_ms}
-    summary = await asyncio.to_thread(lambda: _callback_inbox_summaries_by_caller().get(sid))
+    summary = await asyncio.to_thread(
+        lambda: _callback_inbox_summaries_by_caller(force_refresh=True).get(sid)
+    )
+    inbox_rev = await asyncio.to_thread(async_dispatch.get_caller_inbox_rev, sid)
+    payload = summary or {"count": 0, "blocked_reason": None, "items": [], "inbox_rev": inbox_rev}
+    payload.setdefault("inbox_rev", inbox_rev)
     return {
         "sid": sid,
-        **(summary or {"count": 0, "blocked_reason": None, "items": []}),
+        **payload,
         **outcome,
     }
+
+
+class SessionWatermarkItem(BaseModel):
+    """前端单场会话同步水标（用于 ``POST /workbench/sessions/reconcile`` 只读对账）。"""
+
+    session_id: str
+    record_max_seq: int = 0
+    queue_rev: int = 0
+    inbox_rev: int = 0
+    turn_seq: int = 0
+    abort_epoch: int = 0
+
+
+class SessionReconcileRequest(BaseModel):
+    """批量增量对账请求体（PM-RELEASE-20261216-SESSION-LEDGER-2）。"""
+
+    client_boot_id: str | None = None
+    sessions: list[SessionWatermarkItem] = []
+
+
+def _reconcile_sessions_sync(
+    *,
+    client_boot_id: str | None,
+    watermarks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """严格只读的批量增量对账实现，经本体契约 ``reconcile_session_projections`` 护栏调用。"""
+    from frago.ontology import (
+        build_reconcile_session_projections_contract,
+        ontological_action,
+    )
+    from frago.server.websocket import get_server_boot_id
+    from frago.session import async_dispatch
+
+    contract = build_reconcile_session_projections_contract()
+
+    @ontological_action(contract)
+    def _exec(
+        *,
+        client_boot_id: str | None,
+        watermarks: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        boot_id = get_server_boot_id()
+        same_boot = bool(client_boot_id and client_boot_id == boot_id)
+        now_ms = int(time.time() * 1000)
+        inbox_map = _callback_inbox_summaries_by_caller(force_refresh=True, readonly=True)
+        results: dict[str, dict[str, Any]] = {}
+
+        for wm in watermarks:
+            sid = str(wm["session_id"]).strip()
+            try:
+                record_reader.detect_family(sid)
+            except UnknownSessionFamily:
+                results[sid] = {"missing": True}
+                continue
+
+            has_session_file = record_reader.locate_session_file(sid) is not None
+            q_items = workbench_queue.list_queue_readonly(sid)
+            inbox_rev = async_dispatch.get_caller_inbox_rev(sid)
+            cur_queue_rev_probe = workbench_queue.current_queue_rev(sid)
+            inbox_raw = inbox_map.get(sid)
+            inbox_payload = (
+                {
+                    "count": int(inbox_raw.get("count", 0)),
+                    "blocked_reason": inbox_raw.get("blocked_reason"),
+                    "items": list(inbox_raw.get("items") or []),
+                    "inbox_rev": inbox_rev,
+                }
+                if inbox_raw is not None
+                else {
+                    "count": 0,
+                    "blocked_reason": None,
+                    "items": [],
+                    "inbox_rev": inbox_rev,
+                }
+            )
+
+            # 先行判定不存在会话，严格零写盘直接返回 missing
+            if (
+                not has_session_file
+                and not q_items
+                and inbox_payload["count"] == 0
+                and cur_queue_rev_probe == 0
+                and inbox_rev == 0
+            ):
+                results[sid] = {"missing": True}
+                continue
+
+            try:
+                records = record_reader.read_records(sid, tail=True, limit=200)
+            except Exception:  # noqa: BLE001
+                records = []
+
+            if (
+                not has_session_file
+                and not records
+                and not q_items
+                and inbox_payload["count"] == 0
+                and cur_queue_rev_probe == 0
+            ):
+                results[sid] = {"missing": True}
+                continue
+
+            q_state = workbench_queue.evaluate_queue_state(sid, records=records, readonly=True)
+
+            cur_record_max_seq = max((int(r.seq) for r in records), default=0)
+            cur_tail_id = records[-1].id if records else None
+            cur_queue_rev = int(q_state.get("queue_rev") or 0)
+            cur_abort_epoch = int(q_state.get("abort_epoch") or 0)
+            cur_turn_seq = workbench_queue.current_turn_seq(sid)
+
+            req_record_max_seq = int(wm.get("record_max_seq") or 0)
+            req_queue_rev = int(wm.get("queue_rev") or 0)
+            req_inbox_rev = int(wm.get("inbox_rev") or 0)
+            req_turn_seq = int(wm.get("turn_seq") or 0)
+            req_abort_epoch = int(wm.get("abort_epoch") or 0)
+
+            if (
+                same_boot
+                and cur_record_max_seq == req_record_max_seq
+                and cur_queue_rev == req_queue_rev
+                and inbox_rev == req_inbox_rev
+                and cur_turn_seq == req_turn_seq
+                and cur_abort_epoch == req_abort_epoch
+            ):
+                results[sid] = {"unchanged": True}
+                continue
+
+            entry: dict[str, Any] = {
+                "watermark": {
+                    "server_boot_id": boot_id,
+                    "turn_seq": cur_turn_seq,
+                    "abort_epoch": cur_abort_epoch,
+                    "record_max_seq": cur_record_max_seq,
+                    "record_tail_id": cur_tail_id,
+                    "queue_rev": cur_queue_rev,
+                    "inbox_rev": inbox_rev,
+                },
+                "runtime": {
+                    "session_id": sid,
+                    "session_stopped": bool(q_state.get("session_stopped")),
+                    "stop_turn_id": q_state.get("stop_turn_id"),
+                    "blocked_by_card": bool(q_state.get("blocked_by_card")),
+                    "effective_blocked_by_card": bool(q_state.get("effective_blocked_by_card")),
+                    "queue_suspended": bool(q_state.get("queue_suspended")),
+                    "block_reason": q_state.get("block_reason"),
+                    "turn_seq": cur_turn_seq,
+                    "abort_epoch": cur_abort_epoch,
+                },
+            }
+
+            if (not same_boot) or (cur_queue_rev != req_queue_rev) or (cur_abort_epoch != req_abort_epoch):
+                entry["queue"] = {
+                    "items": q_items,
+                    "queue_rev": cur_queue_rev,
+                    "abort_epoch": cur_abort_epoch,
+                    "queue_suspended": bool(q_state.get("queue_suspended")),
+                    "block_reason": q_state.get("block_reason"),
+                    "blocked_by_card": bool(q_state.get("blocked_by_card")),
+                    "effective_blocked_by_card": bool(q_state.get("effective_blocked_by_card")),
+                    "head_is_card_answer": bool(q_state.get("head_is_card_answer")),
+                    "can_inject": bool(q_state.get("can_inject")),
+                    "session_stopped": bool(q_state.get("session_stopped")),
+                    "stop_turn_id": q_state.get("stop_turn_id"),
+                }
+
+            if (not same_boot) or (inbox_rev != req_inbox_rev):
+                entry["inbox"] = inbox_payload
+
+            if (not same_boot) or (cur_record_max_seq != req_record_max_seq):
+                if req_record_max_seq > cur_record_max_seq or (not same_boot and req_record_max_seq == 0):
+                    entry["records_reset"] = True
+                    entry["records_delta"] = [asdict(r) for r in records]
+                else:
+                    entry["records_delta"] = [asdict(r) for r in records if int(r.seq) > req_record_max_seq]
+
+            results[sid] = entry
+
+        return {
+            "server_boot_id": boot_id,
+            "server_time_ms": now_ms,
+            "results": results,
+        }
+
+    return _exec(client_boot_id=client_boot_id, watermarks=watermarks)
+
+
+@router.post("/workbench/sessions/reconcile")
+async def reconcile_workbench_sessions(request: SessionReconcileRequest) -> dict[str, Any]:
+    """只读批量增量对账接口（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 1）。"""
+    from frago.ontology import ActionContractError
+
+    watermarks = [item.model_dump() for item in request.sessions]
+    try:
+        return await asyncio.to_thread(
+            _reconcile_sessions_sync,
+            client_boot_id=request.client_boot_id,
+            watermarks=watermarks,
+        )
+    except ActionContractError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/workbench/uploads/{folder}/{name}")
@@ -4144,7 +4418,7 @@ def _keep_watching_only(session_ids: set[str]) -> None:
 
 
 class DesktopVoiceTranscribeRequest(BaseModel):
-    """桌面右下角花瓣麦克风监听器提交的语音转写与投喂请求。"""
+    """桌面语音前厅提交的语音转写与投喂请求（支持 Tier 1 云端 / Tier 0 本地离线 / 浏览器降级）。"""
 
     audio_base64: str
     mime_type: str = "audio/webm"
@@ -4154,6 +4428,7 @@ class DesktopVoiceTranscribeRequest(BaseModel):
     auto_send: bool = True
     cwd: str | None = None
     agent: str | None = None
+    intent_mode: Literal["auto", "queue", "interrupt", "abort"] = "auto"
 
 
 class DesktopVoiceDispatchRequest(BaseModel):
@@ -4163,6 +4438,20 @@ class DesktopVoiceDispatchRequest(BaseModel):
     session_id: str | None = None
     cwd: str | None = None
     agent: str | None = None
+    intent_mode: Literal["auto", "queue", "interrupt", "abort"] = "auto"
+    check_echo: bool = True
+
+
+class DesktopVoiceInterruptRequest(BaseModel):
+    """虚拟桌面亚秒级急停与四守卫打断请求（绝不销毁终端与浏览器现场）。"""
+
+    session_id: str | None = None
+    reason: str = "voice_emergency_stop"
+    abort_batch: bool = True
+    stop_speech: bool = True
+    interrupt_session: bool = True
+    follow_up_text: str | None = None
+    cwd: str | None = None
 
 
 class DesktopVoiceSummarizeRequest(BaseModel):
@@ -4187,9 +4476,40 @@ class DesktopNarrationModeResponse(BaseModel):
     narration_mode: Literal["broadcast", "mute_audio", "silent"]
 
 
+@router.get("/workbench/desktop-voice/capabilities")
+async def get_desktop_voice_capabilities() -> dict[str, Any]:
+    """查询虚拟桌面三档自适应语音前厅能力（Tier 0 零密钥离线/浏览器 + Tier 1 连接档 + TTS 冗余状态）。"""
+    from frago.server.services import stage_orchestrator
+
+    return await asyncio.to_thread(stage_orchestrator.probe_desktop_voice_capabilities)
+
+
+@router.post("/workbench/desktop-voice/interrupt")
+async def interrupt_desktop_voice_execution(
+    request: DesktopVoiceInterruptRequest,
+) -> dict[str, Any]:
+    """亚秒级桌面急停与四守卫打断：并行掐停 broker 批次、静音语音队列并温和停轮，保留终端与浏览器现场。"""
+    from frago.server.services import stage_orchestrator
+
+    res = await asyncio.to_thread(
+        stage_orchestrator.interrupt_desktop_execution_now,
+        request.session_id,
+        reason=request.reason,
+        abort_batch=request.abort_batch,
+        stop_speech=request.stop_speech,
+        interrupt_session=request.interrupt_session,
+        follow_up_text=request.follow_up_text,
+        cwd=request.cwd,
+    )
+    sid = res.get("session_id")
+    if isinstance(sid, str) and sid.strip():
+        _ensure_watching(sid.strip())
+    return res
+
+
 @router.post("/workbench/desktop-voice/transcribe")
 async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> dict[str, Any]:
-    """接收花瓣监听器录制的音频，经 Groq Whisper 转写后自动投喂给 desktop-operator 员工。"""
+    """接收桌面语音音频，按 Tier 1 → Tier 0 本地离线 → 浏览器流式听写自适应转写，并执行回声过滤与意图分流。"""
     import base64
 
     from frago.server.services import stage_orchestrator
@@ -4215,7 +4535,7 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
 
     try:
         asr_res = await asyncio.to_thread(
-            stage_orchestrator.transcribe_audio_with_groq,
+            stage_orchestrator.transcribe_desktop_audio,
             audio_bytes,
             filename=request.filename,
             mime_type=request.mime_type,
@@ -4226,6 +4546,20 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e)) from e
 
+    if asr_res.get("fallback_to_browser_stt"):
+        return {
+            "text": "",
+            "language": asr_res.get("language"),
+            "model": asr_res.get("model"),
+            "tier": asr_res.get("tier"),
+            "stt_backend": asr_res.get("stt_backend"),
+            "fallback_to_browser_stt": True,
+            "install_hint": asr_res.get("install_hint"),
+            "dispatched": False,
+            "session_id": request.session_id,
+            "reason": asr_res.get("reason") or "no_server_stt_use_browser_speech",
+        }
+
     raw_text = str(asr_res.get("text") or "").strip()
     text = stage_orchestrator.clean_whisper_transcription(raw_text)
     if not text or not request.auto_send:
@@ -4233,6 +4567,8 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
             "text": text,
             "language": asr_res.get("language"),
             "model": asr_res.get("model"),
+            "tier": asr_res.get("tier"),
+            "stt_backend": asr_res.get("stt_backend"),
             "dispatched": False,
             "session_id": request.session_id,
         }
@@ -4243,30 +4579,51 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
     from frago.server.services import workbench_agents
 
     try:
+        dispatch_kwargs: dict[str, Any] = {
+            "session_id": request.session_id,
+            "cwd": request.cwd,
+            "agent": request.agent,
+        }
+        if request.intent_mode != "auto":
+            dispatch_kwargs["intent_mode"] = request.intent_mode
         dispatch_res = await asyncio.to_thread(
             stage_orchestrator.dispatch_desktop_voice_command,
             text,
-            session_id=request.session_id,
-            cwd=request.cwd,
-            agent=request.agent,
+            **dispatch_kwargs,
         )
     except workbench_agents.AgentUnavailable as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"投喂给 desktop-operator 失败：{e}") from e
 
+    if dispatch_res.get("status") == "echo_filtered":
+        return {
+            "text": "",
+            "raw_text": text,
+            "language": asr_res.get("language"),
+            "model": asr_res.get("model"),
+            "tier": asr_res.get("tier"),
+            "stt_backend": asr_res.get("stt_backend"),
+            "dispatched": False,
+            "session_id": request.session_id,
+            "reason": "echo_filtered",
+        }
+
     if dispatch_res.get("session_id"):
         _ensure_watching(dispatch_res["session_id"])
     return {
-        "text": text,
+        "text": dispatch_res.get("text", text),
         "language": asr_res.get("language"),
         "model": asr_res.get("model"),
+        "tier": asr_res.get("tier"),
+        "stt_backend": asr_res.get("stt_backend"),
         "dispatched": True,
         "session_id": dispatch_res.get("session_id"),
         "handle": dispatch_res.get("handle"),
         "agent": dispatch_res.get("agent"),
         "employee": dispatch_res["employee"],
         "status": dispatch_res["status"],
+        **({"interrupt": dispatch_res["interrupt"]} if "interrupt" in dispatch_res else {}),
     }
 
 
@@ -4288,18 +4645,25 @@ async def get_active_desktop_voice_session(agent: str | None = None) -> dict[str
 
 @router.post("/workbench/desktop-voice/dispatch")
 async def dispatch_desktop_voice_text(request: DesktopVoiceDispatchRequest) -> dict[str, Any]:
-    """将文本请求直接派发给 desktop-operator 员工，并确保旁路语音总结器在线。"""
+    """将文本请求直接派发给 desktop-operator 员工，并确保旁路语音总结器在线（支持回声过滤与急停/打断模式）。"""
     from frago.server.services import stage_orchestrator, workbench_agents
 
     if not request.text.strip():
         raise HTTPException(status_code=400, detail="发送内容不能为空。")
     try:
+        dispatch_kwargs: dict[str, Any] = {
+            "session_id": request.session_id,
+            "cwd": request.cwd,
+            "agent": request.agent,
+        }
+        if request.intent_mode != "auto":
+            dispatch_kwargs["intent_mode"] = request.intent_mode
+        if request.check_echo is False:
+            dispatch_kwargs["check_echo"] = False
         res = await asyncio.to_thread(
             stage_orchestrator.dispatch_desktop_voice_command,
             request.text,
-            session_id=request.session_id,
-            cwd=request.cwd,
-            agent=request.agent,
+            **dispatch_kwargs,
         )
     except workbench_agents.AgentUnavailable as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

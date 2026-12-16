@@ -75,7 +75,25 @@ _callback_sender_override: Callable[[str, str, str | None], bool] | None = None
 CALLBACK_DELIVERY_MAX_ATTEMPTS = 8
 CALLBACK_DELIVERY_BACKOFF_SECONDS: tuple[int, ...] = (5, 15, 30, 60, 120, 300, 600, 900)
 RECOVERABLE_FAILED_WINDOW_SECONDS = 24 * 60 * 60
+DEFAULT_ASYNC_DISPATCH_MAX_WALL_S = 6 * 3600.0
 _LIGHTWEIGHT_QUEUE_MAX_TEXT = 100_000
+
+
+def _resolve_effective_dispatch_timeout(job: AsyncDispatchJob) -> float:
+    """解析派发单生效的墙钟超时上限（秒）。
+
+    - 调用方显式传入 ``job.timeout > 0`` 时以显式值为准；
+    - 否则应用宽松的全局安全网墙钟上限（默认 6h，可通过 ``FRAGO_ASYNC_DISPATCH_MAX_WALL_S`` 覆盖，
+      设为 ``<= 0`` 可显式关闭），防止任何驱动完成探针异常导致 watcher 永久空转卡死。
+    """
+    if job.timeout and job.timeout > 0:
+        return float(job.timeout)
+    raw = os.environ.get("FRAGO_ASYNC_DISPATCH_MAX_WALL_S", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = float(raw)
+            return val if val > 0 else 0.0
+    return DEFAULT_ASYNC_DISPATCH_MAX_WALL_S
 
 _LIGHTWEIGHT_FAMILY_DIRS: tuple[str, ...] = (
     "claude",
@@ -390,9 +408,14 @@ def _lightweight_local_server_port() -> int | None:
     return None
 
 
+def dispatch_store_dir_readonly() -> Path:
+    """只读返回异步派发任务账本目录路径（绝不创建目录）。"""
+    return frago_home() / "sessions" / "async_dispatches"
+
+
 def dispatch_store_dir() -> Path:
     """异步派发任务账本目录：``~/.frago/sessions/async_dispatches``。"""
-    d = frago_home() / "sessions" / "async_dispatches"
+    d = dispatch_store_dir_readonly()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -727,6 +750,45 @@ def _evict_stale_dispatch_buckets() -> int:
         return evicted
 
 
+def inbox_revs_dir_readonly() -> Path:
+    """只读返回 CallbackInbox 单调版本号独立目录（与 ``async_dispatches`` 与 ``workbench-queue.json`` 双重物理隔离，绝不向派发账本目录写入 sidecar）。"""
+    return dispatch_store_dir_readonly().parent / "callback_inbox_revs"
+
+
+def _inbox_rev_path(caller_session_id: str, *, readonly: bool = False) -> Path:
+    """返回发起方会话独立的 ``CallbackInbox`` 单调版本号文件路径（与人工队列与派发账本目录双重物理隔离）。"""
+    safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", caller_session_id.strip())
+    base = inbox_revs_dir_readonly()
+    return base / f"{safe_sid}.rev"
+
+
+def get_caller_inbox_rev(caller_session_id: str) -> int:
+    """只读返回发起方会话 ``CallbackInbox`` 的单调版本号 ``inbox_rev``（未写入过时为 0，绝不写盘）。"""
+    clean_cid = str(caller_session_id or "").strip()
+    if not clean_cid:
+        return 0
+    path = _inbox_rev_path(clean_cid, readonly=True)
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return max(0, int(raw))
+    except (OSError, ValueError):
+        return 0
+
+
+def bump_caller_inbox_rev(caller_session_id: str) -> int:
+    """原子递增发起方会话 ``CallbackInbox`` 的单调版本号 ``inbox_rev``。"""
+    clean_cid = str(caller_session_id or "").strip()
+    if not clean_cid:
+        return 0
+    path = _inbox_rev_path(clean_cid)
+    with _DISPATCH_INDEX_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cur = get_caller_inbox_rev(clean_cid)
+        next_rev = cur + 1
+        atomic_write_text(path, f"{next_rev}\n", save_lkg=False)
+        return next_rev
+
+
 def save_dispatch_job(job: AsyncDispatchJob) -> Path:
     """持久化异步派发任务单（fsync 原子写盘并写通内存快照）。"""
     job.updated_at = _utc_now()
@@ -736,6 +798,9 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
         json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
         save_lkg=False,
     )
+    if (job.caller_session_id or "").strip():
+        with contextlib.suppress(Exception):
+            bump_caller_inbox_rev(job.caller_session_id)
     try:
         st = os.stat(path)
     except OSError:
@@ -1581,8 +1646,10 @@ def list_dispatch_jobs(
     active_only: bool = False,
     _reconcile: bool = True,
 ) -> list[AsyncDispatchJob]:
-    """按条件检索异步派发任务单。"""
-    root = dispatch_store_dir()
+    """按条件检索异步派发任务单（目录尚未建立时零副作用直接返回空列表）。"""
+    root = dispatch_store_dir_readonly()
+    if not root.is_dir():
+        return []
     jobs: list[AsyncDispatchJob] = []
     for raw_job in _refresh_dispatch_bucket(root):
         if (
@@ -3157,7 +3224,7 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             break
         kwargs: dict[str, Any] = {
             "cwd": job.cwd,
-            "timeout_s": float(job.timeout or 0.0),
+            "timeout_s": _resolve_effective_dispatch_timeout(job),
         }
         if "session_id" in sig.parameters:
             kwargs["session_id"] = active_target
@@ -3345,7 +3412,7 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         kwargs: dict[str, Any] = {
             "cwd": job.cwd,
             "session_id": active_target,
-            "timeout_s": float(job.timeout or 0.0),
+            "timeout_s": _resolve_effective_dispatch_timeout(job),
         }
         if "employee_id" in sig.parameters:
             kwargs["employee_id"] = job.employee_id
@@ -3672,9 +3739,10 @@ def _execute_drive_send_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             err_msg = f"Session {name!r} is not ready for input"
             _closeout_dispatch_target(job, turn_status="error", error_text=err_msg)
             return 1, "", err_msg
+        _eff_timeout = _resolve_effective_dispatch_timeout(job)
         result = session.send(
             job.prompt,
-            timeout_s=float(job.timeout) if job.timeout and job.timeout > 0 else None,
+            timeout_s=_eff_timeout if _eff_timeout > 0 else None,
         )
         _refresh_tmux_name(entry, session)
         norm_status = str(result.status or "ok").strip().lower()

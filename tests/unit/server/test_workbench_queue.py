@@ -1044,6 +1044,76 @@ class TestCardAnswerAsyncEnqueue:
         assert scheduled == [sid]
         workbench_queue.reset_runtime_state()
 
+    def test_try_auto_inject_returns_not_stopped_when_head_is_card_answer_and_session_busy(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """队首为【answer】且会话尚未停稳时，不得错报 blocked_by_card 截断重试链；停稳后立即注入。"""
+        sid = "00a02979-7eb4-5c70-94ae-867c8281e3f9"
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+        workbench_queue.reset_runtime_state()
+
+        busy_flag = {"busy": True}
+        sent: list[str] = []
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: busy_flag["busy"])
+        monkeypatch.setattr(
+            workbench_queue,
+            "_sender_override",
+            lambda _sid, prompt, _cwd: sent.append(prompt) or True,
+        )
+
+        card_records = [
+            _rec(1, "user.say", {"text": "做一下 Phase B 方案"}),
+            _rec(
+                2,
+                "tool.result",
+                {
+                    "status": "ok",
+                    "body": (
+                        '{"frago_ui_component":"decision-card","kind":"single-choice",'
+                        '"question":"选哪条推进路线？","options":[{"key":"A","label":"先打样","will":"只做 1 镜"}]}'
+                    ),
+                },
+                group_id="g-card",
+            ),
+            _rec(3, "agent.say", {"text": "请拍板选择路线。"}, group_id="g-card"),
+        ]
+
+        # 1. 对照组：队首是普通任务时，仍返回 blocked_by_card
+        workbench_queue.enqueue(sid, text="普通排队任务", prompt="普通排队任务", auto_schedule=False)
+        res_normal = workbench_queue.try_auto_inject(sid, records=card_records, sync=True)
+        assert res_normal["injected"] is False
+        assert res_normal["reason"] == "blocked_by_card"
+        assert res_normal["effective_blocked_by_card"] is True
+        assert res_normal["head_is_card_answer"] is False
+
+        # 2. 浮窗插入【answer】至队首：会话尚忙时必须报 not_stopped，不能报 blocked_by_card
+        workbench_queue.enqueue(
+            sid,
+            text="【answer】A · 先打样 —— 只做 1 镜",
+            prompt="【answer】A · 先打样 —— 只做 1 镜",
+            auto_schedule=False,
+            prepend=True,
+        )
+        res_busy = workbench_queue.try_auto_inject(sid, records=card_records, sync=True)
+        assert res_busy["injected"] is False
+        assert res_busy["reason"] == "not_stopped"
+        assert res_busy["blocked_by_card"] is True
+        assert res_busy["head_is_card_answer"] is True
+        assert res_busy["effective_blocked_by_card"] is False
+        assert res_busy["block_reason"] == "running"
+        assert sent == []
+
+        # 3. 会话停稳后，立即弹出并注入队首【answer】
+        busy_flag["busy"] = False
+        res_ready = workbench_queue.try_auto_inject(sid, records=card_records, sync=True)
+        assert res_ready["injected"] is True
+        assert res_ready["reason"] == "ok"
+        assert sent == ["【answer】A · 先打样 —— 只做 1 镜"]
+        assert [it["text"] for it in workbench_queue.list_queue(sid)] == ["普通排队任务"]
+        workbench_queue.reset_runtime_state()
+
 
 class TestDeadTerminalNotBlockedByStaleTranscript:
     """回归（f02b8bd8 假忙碌死锁）：终端已消失时，不得仅凭历史转录里未闭合后台任务锁死队列。"""

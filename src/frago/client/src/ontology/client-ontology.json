@@ -1,0 +1,137 @@
+{
+  "ontology_id": "frago-client-session-ledger",
+  "ontology_version": "1.0.0",
+  "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-2",
+  "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、在途乐观意图与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
+  "isolation_boundary": {
+    "forbidden_imports": [
+      "react",
+      "zustand",
+      "@/stores",
+      "@/hooks",
+      "@/components",
+      "@/api"
+    ],
+    "forbidden_globals": [
+      "indexedDB",
+      "window",
+      "document",
+      "fetch"
+    ]
+  },
+  "cross_layer_bridge": {
+    "watermark_fields": [
+      "server_boot_id",
+      "turn_seq",
+      "abort_epoch",
+      "record_max_seq",
+      "queue_rev",
+      "inbox_rev"
+    ]
+  },
+  "domain_classes": {
+    "RigidEntity": [
+      {
+        "class_id": "SessionProjection",
+        "rigidity": "+R",
+        "identity": "session_id",
+        "description": "锚定后端 AgentSessionProcess(session_id) 的浏览器端只读本地投影镜像，按水标与后端对齐，绝不反向篡改后端真源。"
+      },
+      {
+        "class_id": "OptimisticIntent",
+        "rigidity": "+R",
+        "identity": "client_intent_id",
+        "description": "用户在浏览器发起但尚未被后端权威水标或记录流确认的在途操作意图（发送气泡、入队占位、撤销墓碑、卡片/浮窗作答）。"
+      },
+      {
+        "class_id": "BrowserLedgerStore",
+        "rigidity": "+R",
+        "identity": "scope_key",
+        "description": "绑定账号/实例作用域键隔离的受控浏览器持久化账本，仅存热集且任何时刻可无损重建。"
+      }
+    ],
+    "QualityState": [
+      {
+        "class_id": "ProjectionSyncState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "hydrated",
+          "syncing",
+          "synced",
+          "stale",
+          "degraded_memory_only"
+        ],
+        "description": "单场会话本地投影相对于后端权威真源的同步健康态；日常流转与降级纯内存一律静默。"
+      },
+      {
+        "class_id": "CacheRetentionState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "pinned_active",
+          "today_hot",
+          "viewed_today",
+          "evictable"
+        ],
+        "description": "单场会话在浏览器账本中的保留档位；pinned_active 覆盖运行中、待拍板(need_decision)、有队列/回执及当前激活或有草稿/在途乐观操作。"
+      }
+    ]
+  },
+  "kinetic_action_contracts": [
+    {
+      "action_id": "apply_authoritative_delta",
+      "target_range": "SessionProjection",
+      "preconditions": [
+        "Incoming authoritative slices MUST carry valid non-negative integer revisions when updating queue or inbox."
+      ],
+      "postconditions": [
+        "Under the same server_boot_id, incoming revisions older than current watermark are rejected without overwriting newer state.",
+        "When server_boot_id changes, prior watermarks reset cleanly and incoming authoritative snapshot is accepted."
+      ],
+      "invariants": [
+        "Authoritative slices NEVER regress under the same server_boot_id.",
+        "Human queue items NEVER contain <frago-async-callback> payloads."
+      ]
+    },
+    {
+      "action_id": "submit_optimistic_intent",
+      "target_range": "OptimisticIntent",
+      "preconditions": [
+        "Every optimistic intent MUST carry a non-empty client_intent_id, session_id, kind, and created_at timestamp."
+      ],
+      "postconditions": [
+        "Intent is isolated from authoritative slices and reconciled or rolled back explicitly on timeout (5s) without losing user input."
+      ],
+      "invariants": [
+        "Optimistic layer NEVER mutates authoritative watermarks directly."
+      ]
+    },
+    {
+      "action_id": "reconcile_causal_invariant",
+      "target_range": "SessionProjection",
+      "preconditions": [
+        "Records, queue items, and optimistic intents belong to the same session_id."
+      ],
+      "postconditions": [
+        "New user.say records appearing while queue is non-empty flag immediate queue reconciliation.",
+        "Decision card lock state and effective card block are derived from one unified truth across inline cards, modals, and queue bar."
+      ],
+      "invariants": [
+        "Head 【answer】 item is NEVER blocked by the pending card it answers."
+      ]
+    },
+    {
+      "action_id": "evict_ledger_gc",
+      "target_range": "BrowserLedgerStore",
+      "preconditions": [
+        "today_key MUST be a valid YYYY-MM-DD local day string."
+      ],
+      "postconditions": [
+        "All pinned_active entries are exempted from daily rollover and LRU eviction.",
+        "Sessions cap (200), record tails cap (40), total bytes cap (30MB), and 32KB tool-result-only truncation are strictly enforced."
+      ],
+      "invariants": [
+        "Human user.say, assistant agent.say, and pending stop_card payloads are NEVER truncated."
+      ]
+    }
+  ]
+}

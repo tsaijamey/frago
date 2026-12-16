@@ -790,12 +790,17 @@ def create_app(
         """
         await manager.connect(websocket)
         try:
-            # Send welcome message
+            # Send welcome message (carry server_boot_id for frontend ledger reconciliation)
+            from frago.server.websocket import get_server_boot_id
+
             await manager.send_personal(
                 websocket,
                 create_message(
                     MessageType.CONNECTED,
-                    {"message": "Connected to Frago Web Service"},
+                    {
+                        "message": "Connected to Frago Web Service",
+                        "server_boot_id": get_server_boot_id(),
+                    },
                 ),
             )
 

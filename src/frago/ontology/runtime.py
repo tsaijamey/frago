@@ -1046,6 +1046,76 @@ class RoleKernelDefaultRuntime:
 # ============================================================================
 
 
+DESKTOP_VOICE_CHANNEL_STATES: frozenset[str] = frozenset(
+    {
+        "idle",
+        "listening_ptt",
+        "listening_continuous",
+        "speaking",
+        "ducked",
+        "muted",
+        "silent",
+    }
+)
+
+DESKTOP_VOICE_CAPABILITY_TIERS: tuple[str, ...] = (
+    "tier0_local_or_browser",
+    "tier1_profile_asr_tts",
+    "tier2_realtime_duplex",
+)
+
+
+def build_interrupt_desktop_execution_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `interrupt_desktop_execution` contract enforcing sub-second safe desktop abort."""
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "interrupt_desktop_execution",
+        preconditions=(
+            ConditionCheck(
+                description="Target Resource MUST be a VirtualDesktopStage matching instance_id.",
+                predicate=lambda args: (
+                    isinstance(args.get("target"), Resource)
+                    and args["target"].resource_kind == "VirtualDesktopStage"
+                    and bool(str(args.get("instance_id") or "").strip())
+                    and args["target"].ontological_id().endswith(
+                        f"#{compute_desktop_content_id(str(args.get('instance_id', '')))}"
+                    )
+                ),
+            ),
+            ConditionCheck(
+                description="At least one of abort_batch, stop_speech, or interrupt_session MUST be True.",
+                predicate=lambda args: bool(
+                    args.get("abort_batch")
+                    or args.get("stop_speech")
+                    or args.get("interrupt_session")
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Emergency abort NEVER destroys virtual terminal tmux session or browser scene.",
+                predicate=lambda args: not bool(args.get("destroy_stage_scene", False)),
+            ),
+            ConditionCheck(
+                description="Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+                predicate=lambda args: not (
+                    bool(args.get("is_borrowed_harness", False))
+                    and bool(args.get("kill_tmux_session", False))
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Execution returns structured dict reporting abort/speech/session outcome.",
+                predicate=lambda ctx: isinstance(ctx.get("result"), Mapping)
+                and bool(ctx["result"].get("ok", False)),
+            ),
+        ),
+    )
+
+
 def compute_desktop_content_id(instance_id: str) -> str:
     """Compute the deterministic 12-char SHA-256 `content_id` solely from `instance_id`."""
     return hashlib.sha256(instance_id.encode("utf-8")).hexdigest()[:12]
@@ -1078,6 +1148,9 @@ class DesktopStageLifecycleRuntime:
         )
         self._graph = graph if graph is not None else OntologyGraph()
         self._contract = self._build_control_contract()
+        self._interrupt_contract = build_interrupt_desktop_execution_contract(
+            self._introspector
+        )
 
     @property
     def graph(self) -> OntologyGraph:
@@ -1086,6 +1159,28 @@ class DesktopStageLifecycleRuntime:
     @property
     def contract(self) -> OntologicalActionContract:
         return self._contract
+
+    @property
+    def interrupt_contract(self) -> OntologicalActionContract:
+        return self._interrupt_contract
+
+    def set_voice_channel_state(
+        self,
+        stage: Resource,
+        value: str,
+        *,
+        context_id: str = "voice:channel",
+    ) -> QualityState:
+        """Bind or transition functional `DesktopVoiceChannelState` on `VirtualDesktopStage`."""
+        state_entity = self._registry.create(
+            "DesktopVoiceChannelState",
+            bearer_id=stage.ontological_id(),
+            context_id=context_id,
+            value=value,
+        )
+        assert isinstance(state_entity, QualityState)
+        self._graph.link(stage, "exhibits_state", state_entity, replace_functional=True)
+        return state_entity
 
     def register_stage(
         self,
@@ -2868,6 +2963,104 @@ def build_transition_decision_inbox_item_contract(
             ),
         ),
     )
+
+
+RECONCILE_MAX_BATCH_SESSIONS: int = 30
+_WATERMARK_INT_FIELDS: tuple[str, ...] = (
+    "record_max_seq",
+    "queue_rev",
+    "inbox_rev",
+    "turn_seq",
+    "abort_epoch",
+)
+
+
+_SAFE_RECONCILE_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def _valid_reconcile_watermarks(args: Mapping[str, Any]) -> bool:
+    watermarks = args.get("watermarks")
+    if not isinstance(watermarks, (list, tuple)) or not (1 <= len(watermarks) <= RECONCILE_MAX_BATCH_SESSIONS):
+        return False
+    seen: set[str] = set()
+    for item in watermarks:
+        if not isinstance(item, Mapping):
+            return False
+        sid = str(item.get("session_id") or "").strip()
+        if not sid or sid in seen or ".." in sid or not _SAFE_RECONCILE_SID_RE.match(sid):
+            return False
+        seen.add(sid)
+        for field in _WATERMARK_INT_FIELDS:
+            if field in item and item[field] is not None:
+                val = item[field]
+                if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                    return False
+    return True
+
+
+def _reconcile_result_isolated_and_complete(ctx: Mapping[str, Any]) -> bool:
+    res = ctx.get("result")
+    if not isinstance(res, Mapping):
+        return False
+    if not str(res.get("server_boot_id") or "").strip():
+        return False
+    if not isinstance(res.get("server_time_ms"), (int, float)) or isinstance(res.get("server_time_ms"), bool):
+        return False
+    results = res.get("results")
+    if not isinstance(results, Mapping):
+        return False
+    watermarks = ctx.get("watermarks") or ()
+    for item in watermarks:
+        sid = str(item.get("session_id") or "").strip()
+        if sid not in results:
+            return False
+        entry = results[sid]
+        if not isinstance(entry, Mapping):
+            return False
+        q_slice = entry.get("queue")
+        if isinstance(q_slice, Mapping):
+            for q_it in q_slice.get("items") or ():
+                if isinstance(q_it, Mapping):
+                    txt = str(q_it.get("text") or "")
+                    if "<frago-async-callback" in txt or "<frago-async-callbacks" in txt:
+                        return False
+    return True
+
+
+def build_reconcile_session_projections_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the read-only `reconcile_session_projections` contract (PM-RELEASE-20261216-SESSION-LEDGER-2)."""
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "reconcile_session_projections",
+        preconditions=(
+            ConditionCheck(
+                description=(
+                    f"watermarks MUST be a non-empty list of 1..{RECONCILE_MAX_BATCH_SESSIONS} unique "
+                    "non-empty session_id entries with non-negative integer watermarks."
+                ),
+                predicate=_valid_reconcile_watermarks,
+            ),
+            ConditionCheck(
+                description="client_boot_id (when supplied) MUST be a string.",
+                predicate=lambda args: args.get("client_boot_id") is None or isinstance(args.get("client_boot_id"), str),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Action MUST remain strictly read-only with zero disk or queue mutation.",
+                predicate=lambda args: args.get("mutated") is not True,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST expose server_boot_id, server_time_ms, complete per-session results, and physical queue/inbox isolation.",
+                predicate=_reconcile_result_isolated_and_complete,
+            ),
+        ),
+    )
+
 
 
 

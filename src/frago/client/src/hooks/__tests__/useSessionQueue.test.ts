@@ -657,4 +657,72 @@ describe('useSessionQueue 自动注入联动', () => {
       await Promise.resolve();
     });
   });
+
+  it('末尾存在待确认交互卡时，队首为【answer】不判 blockedByCard 且停稳后自动 drain；队首为普通消息仍阻断', async () => {
+    const queueItems = [
+      { id: 'q-ans', text: '【answer】A · 立即迁移 —— 执行数据库迁移脚本', skills: [], attachments: 0, created_at: 1000 },
+      { id: 'q-norm', text: '顺便再检查一下日志', skills: [], attachments: 0, created_at: 2000 },
+    ];
+    let drainCalls = 0;
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/queue') && (!init || !init.method || init.method === 'GET')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ sid: SID, items: [...queueItems] }),
+        } as unknown as Response;
+      }
+      if (url.endsWith('/queue/drain') && init?.method === 'POST') {
+        drainCalls += 1;
+        const popped = queueItems.shift() ?? null;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sid: SID,
+            injected: Boolean(popped),
+            reason: 'ok',
+            item: popped,
+            items: [...queueItems],
+          }),
+        } as unknown as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onInjected = vi.fn();
+    const cardRecords: WorkbenchRecord[] = [
+      makeRecord(1, 'user.say', { text: '开始部署' }),
+      makeRecord(2, 'agent.say', { text: FENCE_CARD }, 'g-card'),
+    ];
+
+    const { result, rerender } = renderHook(
+      ({ running }) =>
+        useSessionQueue(SID, {
+          records: cardRecords,
+          recordsSessionId: SID,
+          running,
+          onInjected,
+        }),
+      { initialProps: { running: true } }
+    );
+
+    await waitFor(() => expect(result.current.items).toHaveLength(2));
+    // 队首是【answer】：即使会话末尾有待确认卡片，也不得误判 blockedByCard
+    expect(result.current.blockedByCard).toBe(false);
+
+    // 会话停稳后立即自动 drain 队首【answer】
+    rerender({ running: false });
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    await waitFor(() => expect(onInjected).toHaveBeenCalledTimes(1));
+    expect(drainCalls).toBe(1);
+    expect(onInjected.mock.calls[0][0].id).toBe('q-ans');
+
+    // 【answer】出队后，队首变为普通消息且记录流中卡片尚未落盘答复，此时恢复 blockedByCard=true 阻断普通任务
+    expect(result.current.items.map((it) => it.id)).toEqual(['q-norm']);
+    expect(result.current.blockedByCard).toBe(true);
+  });
 });

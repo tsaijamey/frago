@@ -24,9 +24,23 @@ import {
   computeCountdownRing,
   type EmployeeModalQueueItem,
 } from '@/utils/employeeModalQueue';
+import { useSessionLedgerStore, type LedgerQueuedItem } from '@/stores/sessionLedgerStore';
 import EmployeeAvatar from './EmployeeAvatar';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
+
+const MODAL_SUBMIT_FALLBACK_ERROR = '提交未送达，已保留你的选择与备注，请稍后重试';
+const MODAL_SUBMIT_TECH_ERROR_RE =
+  /\bHTTP\s*\d{3}\b|Failed to fetch|NetworkError|TypeError|SyntaxError|AbortError|ECONN|ETIMEDOUT|queue_rev|inbox_rev|boot_id|ontology|status\s*\d{3}/i;
+
+/** 将底层异常或状态码映射为用户可懂的大白话，严禁向界面暴露 HTTP 状态码或工程术语（C-3）。 */
+export function humanizeModalSubmitError(err: unknown): string {
+  const raw = err instanceof Error ? err.message.trim() : typeof err === 'string' ? err.trim() : '';
+  if (!raw || MODAL_SUBMIT_TECH_ERROR_RE.test(raw)) {
+    return MODAL_SUBMIT_FALLBACK_ERROR;
+  }
+  return raw;
+}
 
 async function sendDecisionToSession(sessionId: string, text: string): Promise<void> {
   const res = await fetch(
@@ -42,11 +56,34 @@ async function sendDecisionToSession(sessionId: string, text: string): Promise<v
     let detail = '';
     try {
       const body = (await res.json()) as { detail?: string };
-      detail = body.detail ?? '';
+      detail = typeof body.detail === 'string' ? body.detail.trim() : '';
     } catch {
       detail = '';
     }
-    throw new Error(detail || `HTTP ${res.status}`);
+    throw new Error(humanizeModalSubmitError(detail));
+  }
+  try {
+    const body = (await res.json()) as {
+      items?: LedgerQueuedItem[];
+      queue_rev?: number;
+      abort_epoch?: number;
+      queue_suspended?: boolean;
+      block_reason?: string | null;
+      server_boot_id?: string;
+    };
+    if (body && Array.isArray(body.items)) {
+      useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
+        items: body.items,
+        queueRev: typeof body.queue_rev === 'number' ? body.queue_rev : undefined,
+        abortEpoch: typeof body.abort_epoch === 'number' ? body.abort_epoch : undefined,
+        queueSuspended: body.queue_suspended,
+        blockReason: body.block_reason,
+        serverBootId: body.server_boot_id ?? null,
+        allowUnversioned: typeof body.queue_rev !== 'number',
+      });
+    }
+  } catch {
+    /* 允许空体或非 JSON 成功响应 */
   }
 }
 
@@ -188,16 +225,28 @@ export default function EmployeeInteractiveModal({
         : trimmedNote;
 
     const targetItemId = activeItem.id;
+    const targetSessionId = activeItem.sessionId;
+    const modalIntentId = `modal-decision-${targetItemId}-${Date.now()}`;
     setSubmitting(true);
     onSubmittingChange?.(true);
     setSubmitError(null);
+    // 同源立即入账在途乐观意图，确保浮窗点击当帧即锁住会话页内嵌 DecisionCard（修复案例 B）
+    useSessionLedgerStore.getState().addOptimisticIntent({
+      clientIntentId: modalIntentId,
+      sessionId: targetSessionId,
+      kind: 'decision_answer',
+      text: answerText,
+      source: 'modal',
+      createdAt: Date.now(),
+    });
     try {
       const sender = onSendDecision ?? sendDecisionToSession;
-      await sender(activeItem.sessionId, answerText);
+      await sender(targetSessionId, answerText);
       onDecided(`已选择 ${summaryText}`, targetItemId);
     } catch (err) {
+      useSessionLedgerStore.getState().ackOptimisticIntent(targetSessionId, modalIntentId);
       if (activeItemIdRef.current === targetItemId) {
-        setSubmitError(err instanceof Error ? err.message : '提交失败，请重试');
+        setSubmitError(humanizeModalSubmitError(err));
       }
     } finally {
       if (activeItemIdRef.current === targetItemId) {

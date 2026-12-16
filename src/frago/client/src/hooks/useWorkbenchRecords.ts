@@ -37,6 +37,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '../api/websocket';
 import i18n from '@/i18n';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
@@ -56,12 +57,23 @@ export interface WorkbenchRecordsCacheEntry {
 const recordsCache = new Map<string, WorkbenchRecordsCacheEntry>();
 
 function peekCachedRecords(sessionId: string): WorkbenchRecordsCacheEntry | undefined {
-  return recordsCache.get(sessionId);
+  const hit = recordsCache.get(sessionId);
+  if (hit) return hit;
+  // L1 统一会话状态层兜底：当模块级 LRU 未命中而对账引擎已预热记录切片时直接复用
+  const ledgerEntry = useSessionLedgerStore.getState().sessionsById[sessionId];
+  if (ledgerEntry?.records.loaded && ledgerEntry.records.items.length > 0) {
+    return {
+      records: ledgerEntry.records.items,
+      hasOlder: (ledgerEntry.records.items[0]?.seq ?? 0) > 0,
+      updatedAt: ledgerEntry.lastViewedAt,
+    };
+  }
+  return undefined;
 }
 
 function getCachedRecords(sessionId: string): WorkbenchRecordsCacheEntry | undefined {
   const entry = recordsCache.get(sessionId);
-  if (!entry) return undefined;
+  if (!entry) return peekCachedRecords(sessionId);
   recordsCache.delete(sessionId);
   recordsCache.set(sessionId, entry);
   return entry;
@@ -84,12 +96,17 @@ function setCachedRecords(
     const oldestKey = recordsCache.keys().next().value;
     if (oldestKey === undefined) break;
     recordsCache.delete(oldestKey);
+    // 同步驱逐 L1 统一状态层中对应会话的记录窗口，防止 LRU 淘汰后被 peekCachedRecords 复活（R2-01）
+    useSessionLedgerStore.getState().evictRecordsWindow(oldestKey);
   }
+  // 写通 L1 统一会话状态层（Gate 4 记录流通道切流）
+  useSessionLedgerStore.getState().applyRecordsSnapshot(sessionId, records);
 }
 
-/** 清空前端会话记录模块级 LRU 缓存（供测试隔离使用）。 */
+/** 清空前端会话记录模块级 LRU 缓存与 L1 统一账本缓存（供测试隔离使用）。 */
 export function clearWorkbenchRecordsCache(): void {
   recordsCache.clear();
+  useSessionLedgerStore.getState().reset();
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1421,9 +1438,35 @@ export function useWorkbenchRecords(
     const unsub1 = client.on(MessageType.SESSION_RECORDS_APPEND, onRecordsAppend);
     const unsub2 = client.on(MessageType.SESSION_TURN_DONE, onTurnDone);
 
+    // 订阅 L1 统一账本对账下发的记录增量（当五道对账引擎补齐断连漏帧时立即并入记录流）
+    const unsubLedger = useSessionLedgerStore.subscribe((state) => {
+      const targetSid = sidRef.current;
+      const entry = state.sessionsById[targetSid];
+      if (!entry?.records.loaded || !entry.records.items.length) return;
+      const localMaxSeq =
+        recordsRef.current.length > 0
+          ? recordsRef.current[recordsRef.current.length - 1].seq
+          : -1;
+      const ledgerMaxSeq = entry.records.items[entry.records.items.length - 1]?.seq ?? -1;
+      if (ledgerMaxSeq <= localMaxSeq) return;
+      setRecords((prev) => {
+        const next = mergePushed(prev, entry.records.items);
+        if (next === prev) return prev;
+        recordsRef.current = next;
+        recordsCache.set(targetSid, {
+          records: next,
+          hasOlder: hasOlderRef.current,
+          updatedAt: Date.now(),
+        });
+        return next;
+      });
+      setRecordsSessionId(targetSid);
+    });
+
     return () => {
       unsub1();
       unsub2();
+      unsubLedger();
     };
   }, [sessionId]);
 

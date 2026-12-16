@@ -84,6 +84,7 @@ def callback_inbox_blocked_reason(
     *,
     records: Sequence[Any] | None = None,
     check_inject_lock: bool = True,
+    readonly: bool = False,
 ) -> str | None:
     """评估此刻 ``CallbackInbox`` 是否被高优先级门禁阻塞。
 
@@ -105,11 +106,14 @@ def callback_inbox_blocked_reason(
     ):
         return "blocked_by_card"
 
+    q_items = (
+        workbench_queue.list_queue_readonly(sid) if readonly else workbench_queue.list_queue(sid)
+    )
     if len(
         async_dispatch.filter_human_next_task_items(
             sid,
-            workbench_queue.list_queue(sid),
-            strip_disk=True,
+            q_items,
+            strip_disk=not readonly,
         )
     ) > 0:
         return "human_queue_pending"

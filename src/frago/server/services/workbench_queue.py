@@ -467,8 +467,42 @@ def unregister_active_queue_session(session_id: str) -> None:
         logger.debug("Failed to unregister active queue session %s", session_id, exc_info=True)
 
 
+def _probe_inject_lock_readonly(session_id: str) -> bool:
+    """纯只读探测跨进程注入排他锁是否正被其他进程持有（绝不创建目录或 ``.lock`` 文件）。"""
+    if fcntl is None:
+        return False
+    from frago.session.record_reader import UnknownSessionFamily
+
+    fd: int | None = None
+    try:
+        lock_path = queue_dir(session_id) / INJECT_LOCK_FILENAME
+        if not lock_path.is_file():
+            return False
+        fd = os.open(str(lock_path), os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            import errno
+
+            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return True
+            return False
+        else:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+    except (OSError, UnknownSessionFamily):
+        return False
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def _is_cross_process_injecting(session_id: str, state_data: dict[str, Any] | None = None) -> bool:
-    """检查是否有本进程或其他存活子进程正在向 ``session_id`` 投喂消息。"""
+    """检查是否有本进程或其他存活子进程正在向 ``session_id`` 投喂消息（纯只读探测，绝不建目录/锁文件）。"""
     if session_id in _injecting_sessions:
         return True
     cur_ident = threading.get_ident()
@@ -478,10 +512,8 @@ def _is_cross_process_injecting(session_id: str, state_data: dict[str, Any] | No
     if guard_holder is not None and guard_holder != cur_ident:
         return True
     if composite_holder is None or composite_holder[0] != cur_ident:
-        probe_fd = _try_acquire_inject_lock(session_id)
-        if probe_fd is None:
+        if _probe_inject_lock_readonly(session_id):
             return True
-        _release_inject_lock(probe_fd)
     if state_data is None:
         from frago.session.record_reader import UnknownSessionFamily
 
@@ -678,16 +710,47 @@ def sync_abort_epoch(session_id: str, epoch: int) -> int:
     return cur
 
 
-def get_queue_control_state(session_id: str) -> dict[str, Any]:
-    """读取会话队列的挂起状态、阻断原因与 ``abort_epoch``。"""
+def _bump_queue_rev_locked(directory: Path, st: dict[str, Any] | None = None) -> int:
+    """在已持有 ``_lock_for(session_id)`` 时原子递增并返回持久化的单调 ``queue_rev``。"""
+    state = dict(st) if st is not None else _read_queue_state(directory)
+    try:
+        cur = max(0, int(state.get("queue_rev") or 0))
+    except (TypeError, ValueError):
+        cur = 0
+    next_rev = cur + 1
+    state["queue_rev"] = next_rev
+    _write_queue_state(directory, state)
+    if st is not None:
+        st["queue_rev"] = next_rev
+    return next_rev
+
+
+def current_queue_rev(session_id: str) -> int:
+    """只读返回会话队列当前单调版本号 ``queue_rev``（未初始化时为 0）。"""
     clean_sid = str(session_id or "").strip()
     if not clean_sid:
-        return {"queue_suspended": False, "abort_epoch": 0, "block_reason": None}
+        return 0
+    persisted = _read_queue_state(queue_dir(clean_sid))
+    try:
+        return max(0, int(persisted.get("queue_rev") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def get_queue_control_state(session_id: str) -> dict[str, Any]:
+    """读取会话队列的挂起状态、阻断原因、``abort_epoch`` 与单调 ``queue_rev``。"""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid:
+        return {"queue_suspended": False, "abort_epoch": 0, "queue_rev": 0, "block_reason": None}
     persisted = _read_queue_state(queue_dir(clean_sid))
     try:
         disk_epoch = int(persisted.get("abort_epoch") or 0)
     except (TypeError, ValueError):
         disk_epoch = 0
+    try:
+        queue_rev = max(0, int(persisted.get("queue_rev") or 0))
+    except (TypeError, ValueError):
+        queue_rev = 0
     with _locks_guard:
         mem_epoch = _active_abort_epoch.get(clean_sid, 0)
         epoch = max(mem_epoch, disk_epoch)
@@ -700,6 +763,7 @@ def get_queue_control_state(session_id: str) -> dict[str, Any]:
     return {
         "queue_suspended": queue_suspended,
         "abort_epoch": epoch,
+        "queue_rev": queue_rev,
         "block_reason": block_reason if isinstance(block_reason, str) else None,
     }
 
@@ -731,12 +795,13 @@ def suspend_queue(
         st["abort_epoch"] = next_epoch
         st["block_reason"] = block_reason or "queue_suspended"
         st["suspended_at_ms"] = int(time.time() * 1000)
-        _write_queue_state(directory, st)
+        queue_rev = _bump_queue_rev_locked(directory, st)
         items = list(read_queue(directory)["items"])
     _broadcast_queue_update(clean_sid, items)
     return {
         "queue_suspended": True,
         "abort_epoch": next_epoch,
+        "queue_rev": queue_rev,
         "block_reason": st["block_reason"],
     }
 
@@ -769,12 +834,13 @@ def resume_queue(
             st["block_reason"] = block_reason
         else:
             st.pop("block_reason", None)
-        _write_queue_state(directory, st)
+        queue_rev = _bump_queue_rev_locked(directory, st)
         items = list(read_queue(directory)["items"])
     _broadcast_queue_update(clean_sid, items)
     return {
         "queue_suspended": False,
         "abort_epoch": epoch,
+        "queue_rev": queue_rev,
         "block_reason": block_reason,
     }
 
@@ -783,7 +849,7 @@ def _broadcast_queue_update(session_id: str, items: list[dict[str, Any]]) -> Non
     """通过 WebSocket 广播队列变更，让会话工作台实时刷新队列条。"""
     try:
         from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
-        from frago.server.websocket import create_message, manager
+        from frago.server.websocket import create_message, get_server_boot_id, manager
 
         bridge = WorkbenchStreamBridge.get_instance()
         loop = bridge._loop
@@ -798,13 +864,36 @@ def _broadcast_queue_update(session_id: str, items: list[dict[str, Any]]) -> Non
             {
                 "session_id": session_id,
                 "items": [_public_item(it) for it in items],
+                "queue_rev": int(ctrl.get("queue_rev") or 0),
+                "abort_epoch": int(ctrl.get("abort_epoch") or 0),
                 "queue_suspended": ctrl["queue_suspended"],
                 "block_reason": ctrl["block_reason"],
+                "server_boot_id": get_server_boot_id(),
             },
         )
         asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
     except Exception:  # noqa: BLE001 — 广播失败不影响落盘数据
         logger.debug("广播消息队列更新失败（session=%s）", session_id, exc_info=True)
+
+
+def list_queue_readonly(session_id: str) -> list[dict[str, Any]]:
+    """纯只读读取会话当前的排队消息列表（绝不创建目录或 ``.lock`` 文件，供对账接口使用）。"""
+    d = queue_dir(session_id)
+    if not (d / QUEUE_FILENAME).is_file():
+        return []
+    with _thread_lock_for(session_id):
+        data = read_queue(d)
+        return [_public_item(it) for it in data["items"]]
+
+
+def list_raw_queue_readonly(session_id: str) -> list[dict[str, Any]]:
+    """纯只读读取包含完整 ``prompt`` 的内部队列列表（绝不创建目录或 ``.lock`` 文件）。"""
+    d = queue_dir(session_id)
+    if not (d / QUEUE_FILENAME).is_file():
+        return []
+    with _thread_lock_for(session_id):
+        data = read_queue(d)
+        return list(data["items"])
 
 
 def list_queue(session_id: str) -> list[dict[str, Any]]:
@@ -877,12 +966,17 @@ def enqueue(
         else:
             data["items"].append(item)
         write_queue(directory, data)
+        _bump_queue_rev_locked(directory)
         items = list(data["items"])
         ctrl = get_queue_control_state(session_id)
     register_active_queue_session(session_id)
     _broadcast_queue_update(session_id, items)
     if auto_schedule and _sender_override is None and not ctrl["queue_suspended"]:
-        schedule_auto_inject_after_settle(session_id, delay_s=0.3)
+        is_card_answer = prepend and text.lstrip().startswith("【answer】")
+        schedule_auto_inject_after_settle(
+            session_id,
+            delay_s=0.05 if is_card_answer else 0.3,
+        )
     return _public_item(item)
 
 
@@ -900,7 +994,7 @@ def remove_item(session_id: str, item_id: str) -> list[dict[str, Any]]:
             rem_list = list(st.get("removed_item_ids") or [])
             rem_list.extend(removed_ids)
             st["removed_item_ids"] = rem_list[-50:]
-            _write_queue_state(directory, st)
+            _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
     if not items:
         directory = queue_dir(session_id)
@@ -927,12 +1021,12 @@ def reorder_queue(session_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
         dropped_ids = [it["id"] for it in data["items"] if it["id"] not in seen]
         data["items"] = next_items
         write_queue(directory, data)
+        st = _read_queue_state(directory)
         if dropped_ids:
-            st = _read_queue_state(directory)
             rem_list = list(st.get("removed_item_ids") or [])
             rem_list.extend(dropped_ids)
             st["removed_item_ids"] = rem_list[-50:]
-            _write_queue_state(directory, st)
+        _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
     if not items:
         directory = queue_dir(session_id)
@@ -957,6 +1051,7 @@ def pop_earliest(session_id: str) -> dict[str, Any] | None:
             return None
         earliest = data["items"].pop(0)
         write_queue(directory, data)
+        _bump_queue_rev_locked(directory)
         items = list(data["items"])
     if not items:
         directory = queue_dir(session_id)
@@ -975,6 +1070,7 @@ def prepend_item(session_id: str, item: dict[str, Any]) -> None:
         if not any(it["id"] == item["id"] for it in data["items"]):
             data["items"].insert(0, _normalize_item(item))
             write_queue(directory, data)
+            _bump_queue_rev_locked(directory)
         items = list(data["items"])
     register_active_queue_session(session_id)
     _broadcast_queue_update(session_id, items)
@@ -1981,6 +2077,8 @@ def is_session_busy(session_id: str) -> bool:
 def evaluate_queue_state(
     session_id: str,
     records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
+    *,
+    readonly: bool = False,
 ) -> dict[str, Any]:
     """评估当前会话是否满足队列自动注入条件。
 
@@ -2020,7 +2118,9 @@ def evaluate_queue_state(
     head_is_card_answer = False
     if blocked_by_card:
         try:
-            raw_items = list_raw_queue(session_id)
+            raw_items = (
+                list_raw_queue_readonly(session_id) if readonly else list_raw_queue(session_id)
+            )
             if raw_items:
                 head_text = str(raw_items[0].get("text") or "")
                 head_is_card_answer = head_text.lstrip().startswith("【answer】")
@@ -2053,11 +2153,14 @@ def evaluate_queue_state(
         "session_stopped": session_stopped,
         "stop_turn_id": stop_turn_id,
         "blocked_by_card": blocked_by_card,
+        "effective_blocked_by_card": effective_blocked_by_card,
+        "head_is_card_answer": head_is_card_answer,
         "can_inject": can_inject,
         "has_records": bool(records),
         "injecting": cross_injecting,
         "queue_suspended": queue_suspended,
         "abort_epoch": abort_epoch,
+        "queue_rev": int(ctrl.get("queue_rev") or 0),
         "block_reason": block_reason,
     }
 
@@ -2311,9 +2414,12 @@ def try_auto_inject(
                 **state,
             }
         if not state["can_inject"]:
+            eff_card_blocked = bool(
+                state.get("effective_blocked_by_card", state["blocked_by_card"])
+            )
             reason = (
                 "blocked_by_card"
-                if state["blocked_by_card"]
+                if eff_card_blocked
                 else "already_injected_for_turn"
                 if (
                     state["stop_turn_id"] is not None

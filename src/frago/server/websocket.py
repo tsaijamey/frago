@@ -8,10 +8,19 @@ Provides WebSocket broadcast capability for:
 
 import asyncio
 import json
+import uuid
 from datetime import datetime
 from typing import Any
 
 from fastapi import WebSocket
+
+# 服务端进程级启动实例 ID：每次重启刷新，供前端精准识别 8093 重启并触发全量重对账。
+SERVER_BOOT_ID: str = uuid.uuid4().hex[:16]
+
+
+def get_server_boot_id() -> str:
+    """返回当前服务进程实例标识（单进程生命周期内恒定，重启后变更）。"""
+    return SERVER_BOOT_ID
 
 
 class ConnectionManager:
@@ -110,6 +119,7 @@ class MessageType:
     # Workbench session streaming (replaces 5s record polling)
     SESSION_RECORDS_APPEND = "session_records_append"
     SESSION_TURN_DONE = "session_turn_done"
+    SESSION_QUEUE_UPDATE = "session_queue_update"
     # 新建会话把手认领到真编号或启动失败：毫秒级推送给前端，消除轮询空等
     SESSION_LAUNCH_RESOLVED = "session_launch_resolved"
     # 会话页右栏：旁路 AI 改完了一场会话的槽位

@@ -721,6 +721,7 @@ export default function SessionWorkbenchPage() {
   const citeResizeCleanupRef = useRef<(() => void) | null>(null);
   const citePeekSeq = useRef(0);
   const [citePeekRequest, setCitePeekRequest] = useState<{
+    sessionId: string;
     path: string;
     line?: string;
     scope?: 'touched' | 'cited';
@@ -732,6 +733,7 @@ export default function SessionWorkbenchPage() {
 
   useEffect(() => {
     setCiteDrawer(null);
+    setCitePeekRequest(null);
   }, [selectedId, creatingNew, isInboxOpen]);
 
   useEffect(
@@ -998,6 +1000,7 @@ export default function SessionWorkbenchPage() {
     sessionId: selectedId,
     records: recordsSessionId === selectedId ? records : [],
     blockedReason: blockReason(selectedId),
+    queuedItems: sessionQueue.items,
     onSendStart,
     onSendFailed,
   });
@@ -1412,8 +1415,26 @@ export default function SessionWorkbenchPage() {
     [selectedId, showToast, t]
   );
 
+  // 5 秒乐观超时回滚时自动把未确认排队草稿回填输入框，严守 C-3 绝不丢字红线
+  const lastAppliedRollbackDraftAtRef = useRef<number>(0);
+  useEffect(() => {
+    const rb = sessionQueue.rollbackDraft;
+    if (!rb || !rb.text.trim() || rb.at === lastAppliedRollbackDraftAtRef.current) return;
+    lastAppliedRollbackDraftAtRef.current = rb.at;
+    setDraftPrefill({ text: rb.text, at: (draftPrefillSeq.current += 1) });
+  }, [sessionQueue.rollbackDraft]);
+
   const composerNotice = useMemo<ComposerNotice | null>(() => {
-    if (!branchNotice || branchNotice.parent !== selectedId) return null;
+    if (!branchNotice || branchNotice.parent !== selectedId) {
+      if (sessionQueue.rollbackNotice) {
+        return {
+          text: sessionQueue.rollbackNotice,
+          tone: 'error',
+          onDismiss: sessionQueue.clearRollbackNotice,
+        };
+      }
+      return null;
+    }
     const dismiss = () => setBranchNotice(null);
     const child = branchNotice.child;
     const open = child
@@ -1444,7 +1465,7 @@ export default function SessionWorkbenchPage() {
           onDismiss: dismiss,
         };
     }
-  }, [branchNotice, selectedId, t, openSession]);
+  }, [branchNotice, selectedId, t, openSession, sessionQueue.rollbackNotice, sessionQueue.clearRollbackNotice]);
 
   /**
    * 带回主线：分支会话里点了，切回原会话，把分支最后一段代理回复按引用格式落进输入框，
@@ -2287,7 +2308,9 @@ export default function SessionWorkbenchPage() {
               citeDrawer={citeDrawer}
               onCiteDrawerChange={setCiteDrawer}
               externalCiteDrawer
-              citePeekRequest={citePeekRequest}
+              citePeekRequest={
+                selectedId && citePeekRequest?.sessionId === selectedId ? citePeekRequest : null
+              }
             />
             </DecisionCardContext.Provider>
         </div>
@@ -2377,6 +2400,7 @@ export default function SessionWorkbenchPage() {
               onOpenFullViewer={(p, line) => {
                 setCiteDrawer(null);
                 setCitePeekRequest({
+                  sessionId: selectedId,
                   path: p,
                   line,
                   scope: 'cited',

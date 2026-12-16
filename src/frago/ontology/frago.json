@@ -320,9 +320,10 @@
         "identity": "composite(instance_id, content_id) — 与动态端口及 pid 运行态彻底分离",
         "current_code_locations": [
           "src/frago/desktop/",
-          "src/frago/cli/desktop_commands.py"
+          "src/frago/cli/desktop_commands.py",
+          "src/frago/server/services/stage_orchestrator.py"
         ],
-        "description": "可脚本驱动、可录屏、可配音的虚拟桌面舞台独立资源（agent_os）：身份层跨启停恒定，运行态层由 DesktopInstanceRuntimeState 承载。"
+        "description": "可脚本驱动、可录屏、可配音、可实时语音指挥的虚拟桌面舞台独立资源（agent_os）：身份层跨启停恒定，运行态层由 DesktopInstanceRuntimeState 与 DesktopVoiceChannelState 承载，并在 broker 运行态统一收口 active_batch_id、active_overlays 与 voice_channel_state。"
       },
       {
         "class_id": "BuiltinDeliveryApp",
@@ -350,11 +351,12 @@
         "pillar": "人面与跨层底座",
         "rigidity": "+R",
         "identity": "profile_id",
+        "voice_capability_tags": ["stt", "tts", "realtime_duplex"],
         "current_code_locations": [
           "src/frago/init/profile_manager.py",
           "src/frago/cli/profile_commands.py"
         ],
-        "description": "模型供应商连接凭据与端点配置实体（~/.frago/profiles.json）。"
+        "description": "模型供应商连接凭据与端点配置实体（~/.frago/profiles.json），统一承载通用模型及语音能力标签（stt / tts / realtime_duplex），严禁将密钥落入配方配置或前端存储。"
       },
       {
         "class_id": "MachineRuntimeConfig",
@@ -577,6 +579,30 @@
           "src/frago/hotkey/"
         ],
         "description": "桌面端全局快捷键唤醒能力切面。"
+      },
+      {
+        "class_id": "DesktopVoiceCapability",
+        "pillar": "2. 手和眼 / 人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "VirtualDesktopStage | ApiProfile",
+        "levels": [
+          "tier0_local_or_browser",
+          "tier1_profile_asr_tts",
+          "tier2_realtime_duplex"
+        ],
+        "orthogonal_facets": [
+          "stt_backend",
+          "tts_backend",
+          "echo_gating",
+          "barge_in",
+          "streaming_captions"
+        ],
+        "current_code_locations": [
+          "src/frago/server/services/stage_orchestrator.py",
+          "src/frago/desktop/voice.py",
+          "src/frago/desktop/assets/app.js"
+        ],
+        "description": "虚拟桌面实时语音前厅可插拔能力切面：按三档自适应降级（tier0_local_or_browser 零密钥开箱 / tier1_profile_asr_tts 连接档高清 / tier2_realtime_duplex 进阶全双工），与回声门控、瞬时打断及 TTS 降级兜底解耦声明。"
       }
     ],
     "Continuant.DependentContinuant.QualityState": [
@@ -642,6 +668,27 @@
           "src/frago/cli/desktop_commands.py"
         ],
         "description": "虚拟桌面实例（agent_os）的运行态属性层（含 pid、port、status、heartbeat_at），随每次启动覆写、随退出置为 stopped，绝不抹除宿主资源身份。"
+      },
+      {
+        "class_id": "DesktopVoiceChannelState",
+        "pillar": "2. 手和眼",
+        "rigidity": "~R",
+        "bearer_type": "VirtualDesktopStage",
+        "allowed_values": [
+          "idle",
+          "listening_ptt",
+          "listening_continuous",
+          "speaking",
+          "ducked",
+          "muted",
+          "silent"
+        ],
+        "current_code_locations": [
+          "src/frago/desktop/broker.py",
+          "src/frago/desktop/assets/app.js",
+          "src/frago/client/src/components/desktop/DesktopPage.tsx"
+        ],
+        "description": "虚拟桌面实时语音通道的唯一互斥运行态属性层，通过 exhibits_state 挂载于 VirtualDesktopStage，单源驱动顶部语音指挥控件、花瓣监听态、回声门控与成本状态展示。"
       },
       {
         "class_id": "CallbackDeliveryState",
@@ -768,7 +815,7 @@
         "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
         "allowed_relation_kinds": ["dispatch", "branch", "handoff", "clone"],
         "max_clone_depth": 1,
-        "audit_fields": ["turn_seq", "abort_epoch", "queue_suspended", "block_reason", "clone_depth"],
+        "audit_fields": ["turn_seq", "abort_epoch", "queue_rev", "inbox_rev", "queue_suspended", "block_reason", "clone_depth"],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
@@ -778,7 +825,7 @@
           "src/frago/server/services/workbench_queue.py",
           "src/frago/server/services/session_send.py"
         ],
-        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件；内部维护单调递增 turn_seq / abort_epoch、queue_suspended 队列暂挂状态与结构化 block_reason。"
+        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件；内部维护单调递增 turn_seq / abort_epoch / queue_rev / inbox_rev、queue_suspended 队列暂挂状态与结构化 block_reason。"
       },
       {
         "class_id": "HarnessTurnProcess",
@@ -903,6 +950,37 @@
           "src/frago/ontology/projectors.py#project_decision_inbox_item_dict"
         ],
         "description": "待人类拍板的异步提案或在线等待过程：由定时任务、子任务或受限代理通过 frago app propose 发起，经由统一决策收件箱展示上下文、风险与建议项，由人类或 TTL 超期策略推进至终态并产出 HumanDecisionReceipt。"
+      },
+      {
+        "class_id": "DesktopVoiceTurnProcess",
+        "pillar": "2. 手和眼",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": [
+          "listening",
+          "transcribing",
+          "routing",
+          "fast_executing",
+          "operator_dispatched",
+          "aborted",
+          "completed"
+        ],
+        "current_code_locations": [
+          "src/frago/server/routes/workbench.py",
+          "src/frago/server/services/stage_orchestrator.py"
+        ],
+        "description": "单次虚拟桌面语音指令回合过程：跟踪从开口聆听、零配置/云端转写、意图分流到急停中止或派发主操作员的完整状态流转，杜绝孤立旁路状态。"
+      },
+      {
+        "class_id": "DesktopBatchExecutionProcess",
+        "pillar": "2. 手和眼",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": ["running", "cancelling", "aborted", "completed"],
+        "current_code_locations": [
+          "src/frago/desktop/broker.py"
+        ],
+        "description": "虚拟桌面 broker 单次 /control 批处理执行过程：登记活动 batch_id 并在每步及异步等待中检查取消信号，被急停后跳余下步骤但仍执行 ALWAYS_OPS（如 record.stop）收尾，绝不毁坏终端与浏览器现场。"
       }
     ],
     "Occurrent.Event": [
@@ -1446,7 +1524,8 @@
           "Stopping the broker transitions DesktopInstanceRuntimeState to 'stopped' while preserving the instance registry file intact."
         ],
         "invariants": [
-          "VirtualDesktopStage identity fields (id, content_id, desktop_url, tmux_session, created_at) remain immutable across broker restarts."
+          "VirtualDesktopStage identity fields (id, content_id, desktop_url, tmux_session, created_at) remain immutable across broker restarts.",
+          "Ambient companion voice channel MUST stay strictly isolated from recording narration track whenever recorder.recording is True."
         ],
         "side_effects": {
           "mutates": ["VirtualDesktopStage"],
@@ -2141,6 +2220,99 @@
           "mutates": ["AgentSessionProcess", "AgentHarness"],
           "emits": ["SessionStepEvent"],
           "produces": ["SessionTranscriptArtifact"]
+        }
+      }
+    },
+    {
+      "action_id": "interrupt_desktop_execution",
+      "parameters": [
+        "instance_id",
+        "reason",
+        "abort_batch",
+        "stop_speech",
+        "interrupt_session",
+        "is_borrowed_harness"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | AgentKernel",
+        "target_range": "VirtualDesktopStage",
+        "input_types": {
+          "instance_id": "str",
+          "reason": "str",
+          "abort_batch": "bool",
+          "stop_speech": "bool",
+          "interrupt_session": "bool",
+          "is_borrowed_harness": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "StageNotRunningError",
+          "HarnessReclaimForbiddenError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "instance_id MUST be a non-empty string identifying target VirtualDesktopStage.",
+          "At least one of abort_batch, stop_speech, or interrupt_session MUST be True."
+        ],
+        "postconditions": [
+          "When abort_batch is True, active DesktopBatchExecutionProcess enters cancelling/aborted while ALWAYS_OPS teardown (e.g. record.stop) still completes safely.",
+          "When stop_speech is True, active playback and queued ambient/narration speech are silenced immediately.",
+          "When interrupt_session is True, active desktop-operator turn interruption delegates to interrupt_and_restart_send four-guard protocol."
+        ],
+        "invariants": [
+          "Emergency abort NEVER destroys the virtual terminal tmux session or live browser scene (strictly distinct from stage.reset).",
+          "Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+          "Ambient companion voice channel remains strictly isolated from recording narration track."
+        ],
+        "side_effects": {
+          "mutates": [
+            "VirtualDesktopStage",
+            "DesktopBatchExecutionProcess",
+            "DesktopVoiceTurnProcess"
+          ],
+          "emits": ["SessionStepEvent"]
+        }
+      }
+    },
+    {
+      "action_id": "reconcile_session_projections",
+      "parameters": [
+        "client_boot_id",
+        "watermarks"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | ContentViewerSurface",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "client_boot_id": "str | None",
+          "watermarks": "list[dict]"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "watermarks MUST be a non-empty list with at most 30 unique session entries.",
+          "Every entry in watermarks MUST carry a non-empty unique session_id and non-negative integer watermarks (record_max_seq, queue_rev, inbox_rev, turn_seq, abort_epoch).",
+          "Action MUST execute strictly read-only without mutating disk state, queue contents, or triggering auto-injection."
+        ],
+        "postconditions": [
+          "Result MUST return current server_boot_id, server_time_ms, and per-session results mapping covering every requested session_id.",
+          "When client_boot_id matches server_boot_id and all watermarks match current authoritative state, entry returns unchanged=True.",
+          "When any slice lags behind authoritative state (or boot_id changed), only lagging slices and updated authoritative watermark are returned; absent sessions return missing=True."
+        ],
+        "invariants": [
+          "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, turn_seq, abort_epoch) NEVER regress.",
+          "Returned queue slice NEVER contains <frago-async-callback payloads and returned inbox slice NEVER mixes human Next Task entries.",
+          "Action is strictly read-only with zero side effects."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
         }
       }
     }

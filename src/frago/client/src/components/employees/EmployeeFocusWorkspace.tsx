@@ -122,11 +122,23 @@ function InlineSessionPane({
     },
   });
   const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
+  const inlineNotice = useMemo(
+    () =>
+      sessionQueue.rollbackNotice
+        ? {
+            text: sessionQueue.rollbackNotice,
+            tone: 'error' as const,
+            onDismiss: sessionQueue.clearRollbackNotice,
+          }
+        : null,
+    [sessionQueue.rollbackNotice, sessionQueue.clearRollbackNotice]
+  );
 
   const cards = useDecisionCards({
     sessionId: activeSessionId,
     records: scopedRecords,
     blockedReason: null,
+    queuedItems: sessionQueue.items,
     onSendStart: markSent,
     onSendFailed: clearSent,
   });
@@ -221,6 +233,8 @@ function InlineSessionPane({
               trails={trails}
               onShowInStream={handleShowInStream}
               answer={cards.answer}
+              draftPrefill={sessionQueue.rollbackDraft}
+              notice={inlineNotice}
               queueItems={sessionQueue.items}
               queueBlockedByCard={sessionQueue.blockedByCard}
               queueSuspended={sessionQueue.queueSuspended}

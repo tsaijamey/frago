@@ -1807,6 +1807,7 @@ export interface CallbackInboxSummary {
   count: number;
   blocked_reason: CallbackInboxBlockedReason;
   items: CallbackInboxItem[];
+  inbox_rev?: number;
 }
 
 export interface CallbackInboxResponse extends CallbackInboxSummary {

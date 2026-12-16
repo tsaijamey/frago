@@ -8,6 +8,7 @@ import { useHashRoute } from '@/hooks/useHashRoute';
 import { useRecipeAppOpen } from '@/hooks/useRecipeAppOpen';
 import { FILE_PINS_SYNC_TICK_KEY, useFilePins } from '@/stores/filePins';
 import { RECIPE_APP_PINS_SYNC_TICK_KEY, useRecipeAppPins } from '@/stores/recipeAppPins';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 
 // Layout - New admin panel layout with sidebar
 import MainLayout from '@/components/layout/MainLayout';
@@ -39,6 +40,16 @@ function App() {
 
   // Subscribe to WebSocket data push for real-time updates
   useDataSync();
+
+  // 启动前端五道确定性会话状态对账同步引擎（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 2）
+  useEffect(() => {
+    if (getApiMode() !== 'http') return;
+    const engine = getSessionSyncEngine();
+    engine.start();
+    return () => {
+      engine.stop();
+    };
+  }, []);
 
   // 地址栏 ↔ 当前页面双向对齐：刷新停在原处，后退键退得回去，链接发得出去。
   useHashRoute();
