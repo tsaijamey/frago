@@ -412,6 +412,7 @@ def _dispatch_extension_safe(name: str, kwargs: dict) -> None:
     import json
 
     from ..browser.backends.extension import ExtensionBackendError
+    from ..browser.extension.protocol import RPC_ERROR_CODES
     try:
         return _dispatch_extension(name, kwargs)
     except ExtensionBackendError as e:
@@ -429,12 +430,16 @@ def _dispatch_extension_safe(name: str, kwargs: dict) -> None:
             err["data"] = data
             if data.get("remedies"):
                 err["hint"] = data["remedies"]
-        if "hint" not in err and not (data or {}).get("code"):
+        if (
+            "hint" not in err
+            and not (data or {}).get("code")
+            and e.code == RPC_ERROR_CODES["EXTENSION_NOT_READY"]
+        ):
             # Restarting is the right advice for exactly one situation:
-            # nothing answered. A *named* error means the extension did
-            # answer and refused on purpose — telling an agent to restart
-            # the browser because a tab was in the wrong group would tear
-            # down every other group's pages to fix nothing.
+            # the extension itself is not ready (-32003). A *named* error or
+            # command-level failure (-32004 COMMAND_FAILED / -32005 TIMEOUT)
+            # means the extension is up — telling an agent to restart the
+            # browser would tear down every other group's pages to fix nothing.
             err["hint"] = _START_HINT
     except ExecJsScriptError as e:
         err = {
