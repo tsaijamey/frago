@@ -1249,17 +1249,19 @@ class RecipeRunner:
         # say — so the more carefully a recipe explains itself, the less anyone
         # sees. Every recipe written against the new contract was affected.
         result, trail = _read_messages(stdout)
+        progress_note = ""
         if result is not None:
             err = result.get("error") or {}
             if isinstance(err, dict) and err.get("message"):
                 return str(err["message"])
         elif trail:
-            last = trail[-1]
-            note = last.get("note")
-            if note:
-                return f"跑到「{note}」就没下文了（收到 {len(trail)} 条过程消息，没有结果）"
+            for item in reversed(trail):
+                note = item.get("note")
+                if isinstance(note, str) and note.strip():
+                    progress_note = note.strip()
+                    break
 
-        if stdout:
+        if stdout and not trail:
             try:
                 data = json.loads(stdout)
             except (json.JSONDecodeError, ValueError):
@@ -1271,7 +1273,16 @@ class RecipeRunner:
         if stderr and stderr.strip():
             lines = [ln for ln in stderr.strip().splitlines() if ln.strip()]
             if lines:
-                return lines[-1].strip()
+                from frago.session.ask import redact_secrets
+
+                redacted_tail = redact_secrets(lines[-1].strip())
+                if progress_note:
+                    return f"跑到「{progress_note}」时异常退出：{redacted_tail}"
+                return redacted_tail
+        if progress_note:
+            return f"跑到「{progress_note}」就没下文了（收到 {len(trail)} 条过程消息，没有结果）"
+        if trail:
+            return f"收到 {len(trail)} 条过程消息，没有结果"
         return ""
 
     def _run_python(
