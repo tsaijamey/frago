@@ -74,6 +74,7 @@ import type { OutboundMessage, SendTrail } from '@/hooks/useWorkbenchRecords';
 import type { CallbackInboxSummary } from '@/types/api';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 import {
+  extractPairedQuotesFromText,
   parseTextQuoteBlocks,
   serializeQuotesWithPrompt,
   stripTextQuoteBlocks,
@@ -391,6 +392,10 @@ export default function Composer({
   const [interruptConfirmOpen, setInterruptConfirmOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [armedForReady, setArmedForReady] = useState(false);
+  const [focusQuoteSignal, setFocusQuoteSignal] = useState<{ id: string; seq: number } | null>(
+    null
+  );
+  const focusQuoteSeqRef = useRef(0);
   const humanQueueItems = useMemo(
     () =>
       queueItems.filter((item) => {
@@ -420,6 +425,7 @@ export default function Composer({
     removeEmployee,
     quotes,
     addQuote,
+    updateQuoteNote,
     removeQuote,
     removeQuoteByMarkId: removeQuoteItemByMarkId,
     clearQuotes,
@@ -497,6 +503,7 @@ export default function Composer({
     setQueueError(null);
     setPackedBanner(null);
     setText('');
+    textRef.current = '';
     clearQuotes();
     for (const sk of draftSkills) removeSkill(sk.name);
     for (const emp of draftEmployees) removeEmployee(emp.member_post_id);
@@ -524,7 +531,12 @@ export default function Composer({
       if (!textRef.current.trim()) {
         setText(rawDraftText);
       }
-      for (const q of draftQuotes) addQuote(q.text, q.sourceMarkId);
+      for (const q of draftQuotes) {
+        addQuote(q.text, q.sourceMarkId, {
+          ...(q.note !== undefined ? { note: q.note } : {}),
+          ...(q.sourceFile ? { sourceFile: q.sourceFile } : {}),
+        });
+      }
       for (const sk of draftSkills) addSkill(sk);
       for (const emp of draftEmployees) addEmployee(emp);
       restoreAttachments(draftImages, draftDocs);
@@ -669,8 +681,6 @@ export default function Composer({
     lastQuoteAt.current = 0;
     lastRemoveMarkAt.current = 0;
   }, [sessionId]);
-  const quotesRef = useRef(quotes);
-  quotesRef.current = quotes;
   const quoteAt = quote?.at ?? 0;
   const quoteText = quote?.text ?? '';
   const quoteNote = quote?.note ?? '';
@@ -679,21 +689,22 @@ export default function Composer({
     // 时刻为 0 表示这一场还没有人引用过任何东西。
     if (!quoteText || !quoteAt || lastQuoteAt.current === quoteAt) return;
     lastQuoteAt.current = quoteAt;
-    const alreadyExists = Boolean(
-      quoteSourceMarkId && quotesRef.current.some((q) => q.sourceMarkId === quoteSourceMarkId)
-    );
-    addQuote(quoteText, quoteSourceMarkId);
     const trimmedNote = quoteNote.trim();
-    if (trimmedNote && !alreadyExists) {
-      const prev = textRef.current;
-      const lead = prev && !prev.endsWith('\n') ? '\n' : '';
-      const next = `${prev}${lead}${trimmedNote}`;
-      caretTo.current = next.length;
-      setText(next);
-    } else {
-      caretTo.current = textRef.current.length;
+    const addedId = addQuote(
+      quoteText,
+      quoteSourceMarkId,
+      trimmedNote ? { note: trimmedNote } : undefined
+    );
+    if (addedId) {
+      setFocusQuoteSignal({ id: addedId, seq: (focusQuoteSeqRef.current += 1) });
     }
-  }, [quoteAt, quoteText, quoteNote, quoteSourceMarkId, addQuote, setText]);
+  }, [quoteAt, quoteText, quoteNote, quoteSourceMarkId, addQuote]);
+
+  useEffect(() => {
+    if (quotes.length === 0) {
+      setFocusQuoteSignal(null);
+    }
+  }, [quotes.length]);
 
   const removeMarkId = removeQuoteByMarkId?.markId ?? '';
   const removeMarkNote = removeQuoteByMarkId?.note ?? '';
@@ -727,12 +738,15 @@ export default function Composer({
   useEffect(() => {
     if (!packedText || !packedAt || lastPackedAt.current === packedAt) return;
     lastPackedAt.current = packedAt;
-    const parsed = parseTextQuoteBlocks(packedText);
-    if (parsed.hasQuotes) {
-      for (const q of parsed.quotes) {
-        addQuote(q.text);
+    const extracted = extractPairedQuotesFromText(packedText);
+    if (extracted.hasQuotes) {
+      for (const q of extracted.quotes) {
+        addQuote(q.text, undefined, {
+          ...(q.note ? { note: q.note } : {}),
+          ...(q.sourceFile ? { sourceFile: q.sourceFile } : {}),
+        });
       }
-      const remaining = parsed.userPrompt;
+      const remaining = extracted.summary;
       caretTo.current = remaining.length;
       setText(remaining);
     } else {
@@ -1081,7 +1095,7 @@ export default function Composer({
                     ) : null}
                   </div>
                   {parsedOutbound?.hasQuotes ? (
-                    <TextQuoteBlocksView parsed={parsedOutbound} hideProse />
+                    <TextQuoteBlocksView parsed={parsedOutbound} />
                   ) : null}
                   <p className="text-[11px] text-text-muted">
                     {t(
@@ -1255,7 +1269,10 @@ export default function Composer({
           onRemoveEmployee={removeEmployee}
           quotes={quotes}
           onAddQuote={addQuote}
+          onUpdateQuoteNote={updateQuoteNote}
           onRemoveQuote={removeQuote}
+          onClearQuotes={clearQuotes}
+          focusQuoteId={focusQuoteSignal}
           onAddFiles={takeFiles}
           attachCount={attachCount}
           canSubmit={primaryCanSubmit}

@@ -263,5 +263,50 @@ describe('CiteDrawer 顶栏加宽/标准切换与受控外部托管模式', () =
     );
 
     expect(await screen.findByTestId('file-viewer')).toBeTruthy();
+
+    // 切换到其他会话时，原有文件预览弹窗必须自动关闭，不得串入新会话
+    rerender(
+      <RecordStream
+        sessionId="sid-other-session"
+        records={[]}
+        loading={false}
+        loadingOlder={false}
+        hasOlder={false}
+        error={null}
+        onLoadOlder={() => {}}
+        citeDrawer={null}
+        onCiteDrawerChange={onCiteDrawerChange}
+        externalCiteDrawer
+        citePeekRequest={null}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('file-viewer')).toBeNull();
+    });
+  });
+
+  it('新建会话尚未拿到 sessionId 时，即使存在残留 citePeekRequest 也绝不弹出 FileViewer', async () => {
+    render(
+      <RecordStream
+        sessionId={null}
+        records={[]}
+        loading={false}
+        loadingOlder={false}
+        hasOlder={false}
+        error={null}
+        onLoadOlder={() => {}}
+        citeDrawer={null}
+        onCiteDrawerChange={() => {}}
+        externalCiteDrawer
+        citePeekRequest={{ path: MD_PATH, line: 'L17-L21', scope: 'cited', at: 9 }}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('file-viewer')).toBeNull();
+    });
+    expect(getSessionFileContent).not.toHaveBeenCalled();
+    expect(getSessionFileAnnotations).not.toHaveBeenCalled();
   });
 });

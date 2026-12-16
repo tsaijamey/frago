@@ -1993,6 +1993,7 @@ export default function RecordStream({
     setInspectOpen(false);
     setAnchorExpanded(false);
     setStateExpanded(false);
+    setPeek(null);
   }, [sessionId]);
   /** 圈中的那段是一条真文件、或点中回复里的本地文件链接时，就地浮开的那一份。 */
   const [peek, setPeek] = useState<{
@@ -2021,7 +2022,7 @@ export default function RecordStream({
   const lastCitePeekAtRef = useRef(0);
 
   useEffect(() => {
-    if (!citePeekRequest || citePeekRequest.at === lastCitePeekAtRef.current) return;
+    if (!sessionId || !citePeekRequest || citePeekRequest.at === lastCitePeekAtRef.current) return;
     lastCitePeekAtRef.current = citePeekRequest.at;
     setPeek({
       path: citePeekRequest.path,
@@ -2029,7 +2030,7 @@ export default function RecordStream({
       line: citePeekRequest.line,
       scope: citePeekRequest.scope ?? 'cited',
     });
-  }, [citePeekRequest]);
+  }, [sessionId, citePeekRequest]);
 
   const clearCiteHoverTimer = useCallback(() => {
     if (citeHoverTimerRef.current !== null) {
@@ -4896,7 +4897,7 @@ export default function RecordStream({
       ) : null}
 
       {/* 浮开的那一份统一走 FileViewer（固定比例大视野、预览/内容/改动切换、行级批注与打包回填）。 */}
-      {peek ? (
+      {sessionId && peek ? (
         (() => {
           const baseList = sessionFiles ?? [];
           const foundIdx = baseList.findIndex((f) => f.path === peek.path);
@@ -4908,7 +4909,7 @@ export default function RecordStream({
           const effectiveScope = peek.scope ?? (isTouchedFile ? undefined : 'cited');
           return (
             <FileViewer
-              sessionId={sessionId ?? ''}
+              sessionId={sessionId}
               files={viewerFiles}
               index={viewerIdx}
               line={peek.line}

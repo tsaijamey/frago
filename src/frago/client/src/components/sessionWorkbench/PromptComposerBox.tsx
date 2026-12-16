@@ -26,7 +26,11 @@ import { ArrowUp, Loader2, Paperclip, Plus, SendHorizontal } from 'lucide-react'
 import { MAX_ATTACHMENTS } from '@/hooks/useAttachments';
 import { useDataStore } from '@/stores/dataStore';
 import type { EmployeeItem, SkillItem } from '@/types/api';
-import { parseTextQuoteBlocks, type ComposerQuoteItem } from '@/utils/textQuoteBlocks';
+import {
+  extractPairedQuotesFromText,
+  parseTextQuoteBlocks,
+  type ComposerQuoteItem,
+} from '@/utils/textQuoteBlocks';
 import DirectiveMenu, {
   directiveQuery,
   filterEmployees,
@@ -79,8 +83,16 @@ export interface PromptComposerBoxProps {
   onRemoveEmployee?: (id: string) => void;
   employeesCatalog?: EmployeeItem[];
   quotes?: ComposerQuoteItem[];
-  onAddQuote?: (quoteText: string, sourceMarkId?: string) => void;
+  onAddQuote?: (
+    quoteText: string,
+    sourceMarkId?: string,
+    options?: { note?: string; sourceFile?: string }
+  ) => string | null | void;
+  onUpdateQuoteNote?: (id: string, note: string) => void;
   onRemoveQuote?: (id: string) => void;
+  onClearQuotes?: () => void;
+  /** 外部新增或需要聚焦指定引用卡批注输入位时传入的信号。 */
+  focusQuoteId?: { id: string; seq: number } | null;
   onAddFiles: (files: FileList | File[]) => void | Promise<void>;
   attachCount: number;
   canSubmit: boolean;
@@ -156,7 +168,10 @@ export default function PromptComposerBox({
   employeesCatalog,
   quotes = [],
   onAddQuote,
+  onUpdateQuoteNote,
   onRemoveQuote,
+  onClearQuotes,
+  focusQuoteId,
   onAddFiles,
   attachCount,
   canSubmit,
@@ -376,6 +391,25 @@ export default function PromptComposerBox({
       if (!onAddQuote) return;
       const pasted = e.clipboardData?.getData('text/plain') ?? '';
       if (!pasted.includes('"""')) return;
+      if (onUpdateQuoteNote) {
+        const extracted = extractPairedQuotesFromText(pasted);
+        if (!extracted.hasQuotes) return;
+        e.preventDefault();
+        for (const q of extracted.quotes) {
+          onAddQuote(q.text, undefined, {
+            ...(q.note ? { note: q.note } : {}),
+            ...(q.sourceFile ? { sourceFile: q.sourceFile } : {}),
+          });
+        }
+        const el = box.current;
+        const start = el?.selectionStart ?? text.length;
+        const end = el?.selectionEnd ?? text.length;
+        const inserted = extracted.summary;
+        const nextText = text.slice(0, start) + inserted + text.slice(end);
+        caretTo.current = start + inserted.length;
+        onChangeText(nextText);
+        return;
+      }
       const parsed = parseTextQuoteBlocks(pasted);
       if (!parsed.hasQuotes) return;
       e.preventDefault();
@@ -390,7 +424,7 @@ export default function PromptComposerBox({
       caretTo.current = start + inserted.length;
       onChangeText(nextText);
     },
-    [takeFiles, onAddQuote, text, onChangeText, caretTo]
+    [takeFiles, onAddQuote, onUpdateQuoteNote, text, onChangeText, caretTo]
   );
 
   const handleKeyDown = useCallback(
@@ -415,6 +449,19 @@ export default function PromptComposerBox({
           }
         }
       }
+      if (e.key === 'Tab' && e.shiftKey && !e.nativeEvent.isComposing && onUpdateQuoteNote && hasQuotes) {
+        const shellEl = box.current?.closest('[data-testid$="-shell"]') ?? box.current?.parentElement;
+        const noteInputs = shellEl
+          ? Array.from(shellEl.querySelectorAll<HTMLTextAreaElement>('[data-testid="pq-note-input"]'))
+          : [];
+        if (noteInputs.length > 0) {
+          e.preventDefault();
+          const lastInput = noteInputs[noteInputs.length - 1];
+          lastInput.focus();
+          lastInput.setSelectionRange(lastInput.value.length, lastInput.value.length);
+          return;
+        }
+      }
       if (e.key === 'Escape' && onCancel && !e.nativeEvent.isComposing) {
         e.preventDefault();
         onCancel();
@@ -434,6 +481,8 @@ export default function PromptComposerBox({
       menuActive,
       directiveId,
       pickDirectiveEntry,
+      onUpdateQuoteNote,
+      hasQuotes,
     ]
   );
 
@@ -491,7 +540,28 @@ export default function PromptComposerBox({
   ) : null;
 
   const quotesBlock = hasQuotes ? (
-    <ComposerTextQuotes quotes={quotes} onRemove={onRemoveQuote} idPrefix={idPrefix} />
+    <ComposerTextQuotes
+      quotes={quotes}
+      onRemove={onRemoveQuote}
+      onUpdateNote={onUpdateQuoteNote}
+      onClearAll={onClearQuotes}
+      onSubmit={
+        canSubmit
+          ? () => {
+              void onSubmit();
+            }
+          : undefined
+      }
+      onCancel={onCancel}
+      onFocusMainInput={() => {
+        const el = box.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(el.value.length, el.value.length);
+      }}
+      focusQuoteId={focusQuoteId}
+      idPrefix={idPrefix}
+    />
   ) : null;
 
   if (isCompact) {
