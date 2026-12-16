@@ -667,10 +667,26 @@ def deliver(
                 reply_params={"text": text},
                 reply_context=context,
             )
-            return {"status": r.get("status", "ok"), "target": target}
+            if not isinstance(r, dict):
+                return {
+                    "status": "error",
+                    "target": target,
+                    "error": f"invalid channel delivery response ({type(r).__name__})",
+                }
+            result = {"status": r.get("status", "ok"), "target": target}
+            if result["status"] != "ok":
+                from frago.session.ask import redact_secrets
+
+                for key in ("error", "reason"):
+                    detail = r.get(key)
+                    if isinstance(detail, str) and detail.strip():
+                        result[key] = redact_secrets(detail)
+            return result
         except Exception as e:  # noqa: BLE001
             logger.exception("[schedule] deliver via channel %s failed", target)
-            return {"status": "error", "target": target, "error": str(e)}
+            from frago.session.ask import redact_secrets
+
+            return {"status": "error", "target": target, "error": redact_secrets(str(e))}
 
     return {
         "status": "error",
