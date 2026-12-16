@@ -1924,6 +1924,7 @@
       "typePlaceholder": "打字作答",
       "writeOwn": "或者自己写",
       "answer": "作答",
+      "deliveryFailed": "未能确认答复已送达。重试前请先查看会话。",
       "answerPicked": "按选中的 {{count}} 项作答",
       "pickAtLeastOne": "至少选一项",
       "suggested": "建议",
