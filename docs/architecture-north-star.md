@@ -1,102 +1,163 @@
-# 架构北极星图
+# Architecture North Star
 
-> **本文件描述的是 _目标态_，不是当前态。**
-> 当前 `src/frago/` 与下述结构存在偏差，偏差量由 `.importlinter` 契约违规数量化，作为 report-only 债务基线持续跟踪。
-> 目标：通过渐进式架构重构清偿既有依赖债务，让契约违规数单调降到 0。
+English · [简体中文](architecture-north-star.zh-CN.md) · [Back to README](../README.md)
 
-## 设计目标
+This page has two parts. The upper half maps the Agent OS as it exists in v1.5.154. The lower half defines the target layering, dependency rules, the twelve active `.importlinter` contracts, and the PR checklist for contributors.
 
-让任何贡献者或 AI 代理在 5 分钟内能回答：
+## System Architecture Overview
 
-1. 这段代码该放在哪一层？
-2. 这一层允许 import 什么、禁止 import 什么？
-3. 哪些是"业务核心"（`domains/`）、哪些是"外部接缝"（`adapters/`）、哪些是"运行时编排"（`runtime/`）？
-
-当前 `src/frago/` 把这三类全混在一个扁平目录里，贡献者或 AI 代理只能靠经验与记忆判断模块归属。北极星图把它们显式分层。
-
-## 分层模型
-
+```mermaid
+flowchart TB
+    subgraph L1["Layer 1 · Entry and Presentation"]
+        CLI["cli/"]
+        SRV["server/"]
+        CLIENT["client/ (WebUI)"]
+        VIEWER["viewer/"]
+        CLI --> SRV
+        CLIENT --> SRV
+        VIEWER --> SRV
+    end
+    subgraph L2["Layer 2 · Domain Services"]
+        EMP["employee/"]
+        DOM["recipes/ · session/ · team/ · decision_inbox/"]
+        SRV --> EMP
+        SRV --> DOM
+    end
+    subgraph L3["Layer 3 · Operating Ontology Core"]
+        ONT["ontology/ · frago.json"]
+        EMP --> ONT
+        DOM --> ONT
+    end
+    subgraph L4["Layer 4 · Workspaces and Kernel Adapters"]
+        DRV["agent_driver/ · 5 kernels"]
+        BRW["browser/"]
+        DESK["desktop/"]
+        EMP --> DRV
+        DRV --> BRW
+        DRV --> DESK
+    end
+    subgraph L5["Layer 5 · Cross-Layer Foundation"]
+        INIT["init/ · config/ · autostart/"]
+        FILES["files/ · watcher/ · compat"]
+    end
 ```
-┌────────────────────────────────────────────────────────────┐
-│  cli/         — 用户/agent 入口（click 命令、参数解析）       │
-├────────────────────────────────────────────────────────────┤
-│  server/      — 长进程编排（FastAPI + WebSocket + daemon）   │
-│  client/      — 桌面/Web 前端（独立进程，HTTP/WS 通信）       │
-├────────────────────────────────────────────────────────────┤
-│  domains/     — 业务核心（无外部依赖、无 IO、纯逻辑）          │
-│    sync/      — 同步策略与冲突裁决                            │
-│    recipes/   — Recipe 解析、合法性、调度                     │
-│    sessions/  — 会话语义、消息流转                            │
-│    runs/      — Run 生命周期、insights 聚合                  │
-│    workspace/ — 部署计划生成（DeploymentPlanner 归属地）      │
-├────────────────────────────────────────────────────────────┤
-│  adapters/    — 外部世界接缝（一切 IO 在此）                   │
-│    llm/       — Claude Code 进程、Codex 进程（外部代理进程）   │
-│    chrome/    — 浏览器自动化（cdp + extension 双后端）         │
-│    fs/        — 文件系统、git、~/.frago 仓库                  │
-│    net/       — HTTP、WebSocket 客户端                        │
-├────────────────────────────────────────────────────────────┤
-│  core/        — 跨层基础（错误类、类型别名、compat、logging）  │
-└────────────────────────────────────────────────────────────┘
-```
 
-> 补充说明：`src/frago/ontology/` 为独立操作型本体核心层，承载领域本体定义、自省与运行时治理契约，与 `cli / server / domains / adapters / core` 共同受架构分层依赖契约约束。
+Arrows show allowed dependency direction. The ontology core is one-way and zero-intrusion: domain modules depend on its contracts, while the meta-model imports no business module. Foundation modules sit under every layer.
 
-## 依赖矩阵（目标态）
+### Core Modules and Invariants
 
-行=源，列=目标；✅ 允许 import，❌ 禁止。
-
-|              | cli | server | client | domains | adapters | core |
-|--------------|-----|--------|--------|---------|----------|------|
-| **cli**      | —   | ✅      | ❌      | ✅       | ✅        | ✅    |
-| **server**   | ❌   | —      | ❌      | ✅       | ✅        | ✅    |
-| **client**   | ❌   | ❌      | —      | ❌       | ❌        | ❌    |
-| **domains**  | ❌   | ❌      | ❌      | ✅       | ❌        | ✅    |
-| **adapters** | ❌   | ❌      | ❌      | ❌       | ✅        | ✅    |
-| **core**     | ❌   | ❌      | ❌      | ❌       | ❌        | —    |
-
-关键不变量：
-
-- `domains/` 必须可在没有 chrome、没有网络、没有 server 的情况下被纯函数测试。
-- `adapters/` 是唯一允许 IO 的层；任何 `subprocess.run` / `requests.get` / 文件系统改写必须在此发生。
-- `client/` 与 Python 后端零代码共享，仅通过 HTTP/WS 接口耦合。
-- `core/` 不依赖任何上层；其它层都可以依赖 `core/`。
-
-## 演进映射与债务基线说明
-
-下表为现有模块及历史迁移路径向目标态分层的演进对照，配合 `.importlinter` 的 report-only 债务基线使用（部分旧路径为历史迁移映射示例）：
-
-| 现行 / 历史位置 | 目标位置 | 演进目标与基线说明 |
+| Module | Role | Key invariant |
 |---|---|---|
-| `tools/sync_repo.py`（历史路径；现家目录同步能力归属 `cloud/`） | 拆为 `domains/sync/` + `adapters/fs/git.py` | 历史迁移映射示例：分离冲突裁决逻辑与 Git/文件 IO |
-| `tools/deployment_planner.py` | `domains/workspace/planner.py` | 归入工作区纯规划领域逻辑 |
-| `tools/workspace.py` | 拆为 `domains/workspace/` + `adapters/fs/` | 分离工作区规则与文件系统操作 |
-| `browser/cdp/`, `browser/extension/`, `browser/backends/`（历史路径 `chrome/cdp/`, `chrome/extension/`, `chrome/backends/` 及顶层 `cdp/`） | `adapters/chrome/`（浏览器自动化外部接缝） | 历史迁移映射示例：现行代码已统一收拢至 `browser/`，目标态归入 `adapters/` |
-| `recipes/` | 拆为 `domains/recipes/`（解析、合法性）+ `runtime/recipes/`（执行编排） | 分离配方契约校验与运行期编排，清偿对 `server/` 的反向依赖 |
-| `session/` | 拆为 `domains/sessions/` + `adapters/fs/sessions_store.py` | 分离会话语义模型与本地持久化存储 |
-| `run/` | 拆为 `domains/runs/` + `adapters/fs/runs_store.py` | 分离 Run 生命周期逻辑与落盘存储 |
-| `server/services/agent_service.py` | `adapters/llm/claude_code_process.py` | 将外部代理进程封装下沉至 LLM 适配层 |
-| `server/services/primary_agent_service.py` | 拆为 `domains/sessions/pa.py` + `adapters/llm/` | 分离主控会话领域语义与外部代理调用 |
-| `server/services/*` 其余 | 大多保留在 `server/services/`，重写为薄编排层 | 收敛为薄编排层，下沉领域逻辑与外部 IO |
-| `init/`, `compat.py`, `client_manager.py` | `core/` | 归入零上层依赖的跨层基础层 |
-| `cli/*_commands.py` | 拆分巨石（`commands.py`），保留在 `cli/` | 按子命令域拆解入口层 |
-| `src/frago/ontology/` | 独立操作型本体核心层 | 承载领域本体模型、自省与运行时治理契约，受分层边界契约约束 |
+| `ontology/` | Operating ontology core; single source [`frago.json`](../src/frago/ontology/frago.json) holds 80 domain classes in 11 groups and 25 kinetic action contracts | One-way and zero-intrusion: the meta-model imports no `cli/`, `server/`, or `client/`; runtime uses shadow projection |
+| `employee/` | Digital employee posts, role bindings, ledger, clone dispatch | Never imports `server/` or `cli/`; clone cap is `depth=1` |
+| `agent_driver/` | Driver contract, pool, transcript sync; 5 active kernels and 7 orthogonal capability facets | Never imports `server/` or `cli/`; missing default kernel exits with code 3 |
+| `browser/` | Extension bridge and CDP tracks; `cdp/`, `extension/`, and `backends/` subpackages | Four contracts guard the subpackage edges |
+| `desktop/` | Virtual desktop stage, recording, voice, slides, and caption straps | CDP ports are limited to 9222 and 9223 |
+| `team/` | Cross-machine vibe teaming sessions | Separate from local employee handoffs |
+| `decision_inbox/` | Non-blocking decision proposals | Scheduled sessions never emit interactive cards |
+| `viewer/` | Server-backed feature layer | May import `server/`, never `cli/` |
+| `client/` | Web UI in `src/frago/client/` | No Python imports; HTTP and WebSocket only |
+| `recipes/` | Recipe registry, validation, sandboxed execution | Never imports `server/`, `cli/`, or `browser/` except one tolerated lazy call |
+| `session/` | Session records, search, sync across kernels | Lower layer; never imports `server/` or `cli/` |
+| `init/` | First-run setup, profile targets, autostart | Never imports `server/` or `cli/` |
 
-## 命名规范（与北极星图绑定）
+The five active kernels are `CoreAgent` (built-in), `Claude Code`, `Codex`, `OpenCode`, and `Antigravity` (`agy`). The seven orthogonal capability facets are `identity_probe`, `lifecycle_action`, `transcript_sync`, `awaiting_input_probe`, `busy_probe`, `context_watermark`, and `hook_injection`.
 
-- "Agent" 一词专指 _AI agent_（Claude Code、Codex 等外部进程），不可用作纯逻辑类名。
-  - 正例：`DeploymentPlanner`、`ClaudeCodeProcess`
-  - 反例：`DeploymentAgent`（纯逻辑规划类不应带 Agent 后缀）、`AgentService`（外部进程封装应直接具名为具体进程类）
-- "Service" 一词限定为 `server/services/` 下的薄编排层；纯业务逻辑不带 Service 后缀。
-- "Manager" 一词谨慎使用，优先具名职责（如 `TabGroupManager` 可接受，`SessionManager` 应拆分为更具体的职责类）。
+## Target-State Layering and Dependency Matrix
 
-## 守护机制
+Rows are source modules; columns are target modules. `allow` means an import is permitted, `forbid` means it is blocked, and `—` marks the diagonal.
 
-- `.importlinter` 配置以本文件为契约源，违规数量化架构技术债务基线。
-- 当前以 report-only 模式持续观测债务收敛趋势，待存量循环依赖清偿完毕后切换为 CI 阻断门禁。
-- 贡献者或 AI 代理在新增模块前 MUST 对照本文件确认归属层；不确定时，先在 PR 描述写明候选位置 + 一个反例（"为什么不放在 X"）。
+| Source | cli | server | client | viewer | domain | ontology | drivers | foundation |
+|---|---|---|---|---|---|---|---|---|
+| **cli** | — | allow | forbid | forbid | allow | allow | allow | allow |
+| **server** | forbid | — | forbid | allow | allow | allow | allow | allow |
+| **client** | forbid | forbid | — | forbid | forbid | forbid | forbid | forbid |
+| **viewer** | forbid | allow | forbid | — | allow | allow | forbid | allow |
+| **domain** | forbid | forbid | forbid | forbid | allow | allow | allow | allow |
+| **ontology** | forbid | forbid | forbid | forbid | forbid | allow | forbid | allow |
+| **drivers** | forbid | forbid | forbid | forbid | forbid | allow | allow | allow |
+| **foundation** | forbid | forbid | forbid | forbid | forbid | forbid | forbid | — |
 
-## 修订记录
+Key invariants:
 
-- 2026-05-06：v0 初版，确立目标态分层契约与架构守护基线。
-- 2026-11-28：完成公开化修订并迁入 `docs/` 目录，供开源贡献者与架构契约测试共用。
+- Domain services are testable without `server/`, a browser, or a network; IO sits in adapters or foundation.
+- `ontology/` is the single source of contracts; business modules depend on it, never the reverse.
+- `client/` shares no code with Python and talks only over HTTP and WebSocket.
+- Foundation modules depend on no upper layer.
+- Workspace adapters (`agent_driver/`, `browser/`, `desktop/`) never import `server/` or `cli/`.
+
+## Active `.importlinter` Contracts
+
+`.importlinter` encodes twelve contracts. `scripts/check_arch.sh` runs `lint-imports` in report-only mode. The current violation count is a debt baseline, not a CI gate; a later phase will make it blocking.
+
+| # | Contract | Rule |
+|---|---|---|
+| 1 | `browser-root` | `frago.browser` never imports `frago.server`, `frago.cli`, or `frago.recipes` |
+| 2 | `browser-cdp` | `frago.browser.cdp` never imports `server/`, `cli/`, `recipes/`, or `browser/extension/` |
+| 3 | `browser-extension` | `frago.browser.extension` never imports `server/`, `cli/`, `browser/cdp/`, or `browser/backends/` |
+| 4 | `browser-backends` | `frago.browser.backends` never imports `server/`, `cli/`, or `recipes/` |
+| 5 | `recipes-server` | `frago.recipes` never imports `server/` or `cli/` |
+| 6 | `recipes-browser` | `frago.recipes` never imports `browser/` (one permanent tolerated lazy exception for `open_url`) |
+| 7 | `agent_driver` | `frago.agent_driver` never imports `server/` or `cli/` |
+| 8 | `viewer` | `frago.viewer` never imports `cli/`; `viewer/` to `server/` is legal |
+| 9 | `session` | `frago.session` never imports `server/` or `cli/` |
+| 10 | `init` | `frago.init` never imports `server/` or `cli/` |
+| 11 | `employee` | `frago.employee` never imports `server/` or `cli/` |
+| 12 | `layers` | `frago.cli` sits above `frago.server`; `cli/` may import `server/`, the reverse is forbidden |
+
+<details>
+<summary>Historical debt migration map (9 legacy paths)</summary>
+
+| Current or historical location | Target location | Migration goal |
+|---|---|---|
+| `tools/sync_repo.py` (historical; sync now lives in `cloud/`) | `domains/sync/` + `adapters/fs/git.py` | Separate conflict rules from Git and file IO |
+| `tools/deployment_planner.py` | `domains/workspace/planner.py` | Move pure workspace planning into a domain module |
+| `tools/workspace.py` | `domains/workspace/` + `adapters/fs/` | Separate workspace rules from file operations |
+| `browser/cdp/`, `browser/extension/`, `browser/backends/` (historical `chrome/` and top-level `cdp/`) | `adapters/chrome/` | Current code already sits under `browser/`; target state groups it as an adapter |
+| `recipes/` | `domains/recipes/` + `runtime/recipes/` | Separate contract checks from execution orchestration and remove the reverse import to `server/` |
+| `session/` | `domains/sessions/` + `adapters/fs/sessions_store.py` | Separate session semantics from local persistence |
+| `run/` | `domains/runs/` + `adapters/fs/runs_store.py` | Separate Run lifecycle logic from storage |
+| `server/services/agent_service.py` | `adapters/llm/claude_code_process.py` | Move external process wrapping down to the adapter layer |
+| `init/`, `compat.py`, `client_manager.py` | `core/` | Move cross-layer basics into a zero-dependency foundation |
+
+</details>
+
+### Contract Verification
+
+Run these checks after changing imports or adding a module:
+
+```bash
+uv run lint-imports                                           # Full contract report
+scripts/check_arch.sh                                         # Report-only debt baseline
+uv run --no-sync pytest --no-cov tests/arch/test_import_contracts.py
+```
+
+A new module must land in one layer of the matrix. Add an `.importlinter` contract in the same PR when it introduces a new boundary.
+
+## Naming Conventions and PR Checklist
+
+### Naming Conventions
+
+- "Agent" refers only to an AI agent such as Claude Code or Codex, never to a pure logic class.
+  - Good: `DeploymentPlanner`, `ClaudeCodeProcess`
+  - Avoid: `DeploymentAgent`, `AgentService`
+- "Service" is reserved for thin orchestration under `server/services/`. Pure business logic carries no `Service` suffix.
+- "Manager" is used sparingly. Prefer a named responsibility such as `TabGroupManager`; split `SessionManager` into narrower classes.
+
+### PR Ownership Checklist
+
+- [ ] Identify the owning layer in the matrix above before writing code.
+- [ ] Confirm the import direction against the twelve contracts.
+- [ ] Run `uv run lint-imports` or `scripts/check_arch.sh` and record the violation delta.
+- [ ] Run `uv run --no-sync pytest --no-cov tests/arch/test_import_contracts.py`.
+- [ ] If the change touches `ontology/`, pass the ontology admission gates and add a kinetic action contract when needed.
+- [ ] If a new module is added, update this page and `.importlinter`.
+- [ ] In the PR description, name the candidate layer and one counterexample ("why not layer X").
+
+## Revision History
+
+- 2026-05-06: v0 target-state layering and contract baseline.
+- 2026-11-28: public release under `docs/`, shared by contributors and contract tests.
+- 2026-12-17: v1.5.154 update adds the five-layer Agent OS map, ontology figures, kernel facets, and the twelve active contracts.
+
+**Next**: [Concepts](concepts.md) · [Developer Guide](developer.md) · [Design Principles](../DESIGN_PRINCIPLE.md) · [Back to README](../README.md)

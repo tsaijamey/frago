@@ -1,1043 +1,455 @@
-[简体中文](recipes.zh-CN.md)
+[简体中文](recipes.zh-CN.md) · [README](../README.md)
 
-# Recipe System Guide (AI-First)
+# Recipes: Zero-Token Deterministic Assets
 
-## Overview
+**Explore once with an agent. Run a thousand times with zero tokens.**
 
-This guide demonstrates how **Claude Code AI Agent** uses the new Recipe system. Design philosophy: AI is the primary user, humans can execute manually (secondary scenario).
+A recipe turns a workflow you explored once into a deterministic asset. The agent reads a page, finds the right selectors, fixes the parameters, and writes down the steps. From then on, `frago recipe run` repeats the work without a model call.
 
-**AI Core Capabilities**:
-1. Discover and select appropriate Recipes through metadata
-2. Choose output destinations based on task requirements (stdout/file/clipboard)
-3. Generate orchestrated Workflow Recipes via `frago recipe plan` / `frago recipe create`
-4. Understand structured errors and adopt response strategies
+What a recipe gives you:
 
----
+- **Deterministic output.** The same inputs produce the same result, with no model drift between runs.
+- **Zero token cost.** Routine runs call local code, not a language model.
+- **Readable files.** Every recipe is a `recipe.md` plus a script under `~/.frago/recipes/`.
 
-## AI Usage Scenarios Quick Start
+## Four Core Capabilities
 
-### Scenario 1: AI Discovers and Executes Recipe
+### Deterministic Execution
 
-**User Intent**: "Help me extract subtitles from this YouTube video and save as a file"
-
-**AI Execution Flow**:
-
-#### Step 1: Query Available Recipes (JSON Format)
+A recipe run has a fixed contract. stdout carries pure data only. stderr carries progress, warnings, and a one-line summary. On failure, stdout stays empty, the exit code is non-zero, and stderr ends with a single `Error:` line. Read the full log with `frago recipe executions --format json`.
 
 ```bash
-# AI invokes Bash tool
-frago recipe list --format json
+# Run a recipe with JSON parameters
+frago recipe run feishu_send_message --params '{"chat_id": "oc_xxx", "text": "hello"}'
+
+# Read the full log of an execution
+frago recipe executions --format json
 ```
 
-**JSON Response Received by AI**:
-```json
-[
-  {
-    "name": "youtube_extract_video_transcript",
-    "type": "atomic",
-    "runtime": "chrome-js",
-    "description": "Extract complete subtitle content from YouTube video page",
-    "use_cases": [
-      "Get subtitles for translation",
-      "Create subtitle files",
-      "Analyze video content"
-    ],
-    "tags": ["web-scraping", "youtube", "transcript"],
-    "output_targets": ["stdout", "file"],
-    "version": "1.2.0",
-    "source": "Community"
-  },
-  {
-    "name": "arxiv_search_papers",
-    "type": "atomic",
-    "runtime": "python",
-    "description": "Search arXiv for papers matching a query",
-    "use_cases": [
-      "Find the latest computer science papers",
-      "Build a literature-review source list"
-    ],
-    "tags": ["academic-search", "arxiv"],
-    "output_targets": ["stdout", "file"],
-    "version": "1.0.0",
-    "source": "Community"
-  }
-]
-```
+Modern Python recipes inherit the `Recipe` base class from `frago_recipe`. Each `mode_*` method returns one object, and `Recipe.main()` wraps it into the standard result message. The base class provides `self.params`, `self.data_dir`, `self.store`, `self.fail`, `self.require`, `self.publish`, `self.open_page`, `self.ask`, `self.ask_frago`, and `self.ask_ai`.
 
-#### Step 2: AI Analyzes and Selects Recipe
+### Interactive Pages and Expose
 
-AI thinking process:
-1. User needs to extract YouTube subtitles → Matches `youtube_extract_video_transcript`
-2. Check `use_cases`: Contains "Get subtitles for translation" ✓
-3. Check `output_targets`: Supports `file` ✓
-4. Decision: Use this Recipe, output to file
-
-#### Step 3: AI Executes Recipe
+A recipe can ship a web page at `/app/<recipe>/`. Put `index.html`, `app.js`, and `app.css` under the recipe's `assets/` directory. The recipe calls `self.publish(state)` or `frago recipe publish <name>` to publish what the page shows; the page address never changes.
 
 ```bash
-# AI invokes Bash tool
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}' \
-  --output-file transcript.json
+# Publish page state from stdin and print the page URL
+echo '{"rows": 3}' | frago recipe publish my_board
+
+# Publish state from a file to a named slot
+frago recipe publish my_board --slot weekly --state-file state.json
+
+# Open a recipe page in the WebUI
+frago recipe open my_board
+
+# Inspect or revoke an exposure
+frago recipe exposed
+frago recipe unexpose my_board
 ```
 
-**Successful Execution Response**:
-```json
-{
-  "success": true,
-  "data": {
-    "title": "Rick Astley - Never Gonna Give You Up",
-    "transcript": "We're no strangers to love...",
-    "language": "en",
-    "duration": 213
-  },
-  "execution_time": 3.21,
-  "recipe_name": "youtube_extract_video_transcript",
-  "runtime": "chrome-js"
-}
-```
+`publish` accepts state on stdin or through `--state-file`, and stores it under `~/.frago/app-state/<recipe>/<slot>.json`. `frago recipe open <name|url> [--slot <name>]` opens the page for a person inside the WebUI. A local page works without `expose`.
 
-**File Also Saved**: `transcript.json`
+Page access has three levels, set on the method itself:
 
----
+| Mark | Who can call it | Allowed work |
+|---|---|---|
+| `@export` | Other recipes through the bus, and the recipe's own page | Read-only |
+| `@action` | Only the recipe's own page | Writes allowed |
+| No mark | Owner only | Writes allowed |
 
-### Scenario 2: AI Handles Errors and Retries
+`@action` is a permission, not a button style. Anyone who can open the page can trigger it on the owner's machine with the owner's credentials. Never mark a mode `@action` when it spends money or acts outward as the owner. A mode marked `@action` must read `self.store` or `self.data_dir`, or `validate` fails.
 
-**Failed Execution Response**:
-```json
-{
-  "success": false,
-  "error": {
-    "type": "RecipeExecutionError",
-    "message": "Recipe 'youtube_extract_video_transcript' execution failed",
-    "recipe_name": "youtube_extract_video_transcript",
-    "runtime": "chrome-js",
-    "exit_code": 1,
-    "stdout": "Navigated to https://youtube.com/watch?v=...",
-    "stderr": "Error: Element not found: .transcript-button"
-  },
-  "execution_time": 1.5,
-  "recipe_name": "youtube_extract_video_transcript",
-  "runtime": "chrome-js"
-}
-```
+`frago recipe expose` is for a multi-account server that serves pages to external readers. It sets two independent axes:
 
-**AI Analyzes Error**:
-1. `error.type`: RecipeExecutionError → Execution failed
-2. `error.stderr`: "Element not found: .transcript-button" → Page structure changed or no subtitles
-3. **AI Strategy**: Report to user "This video may not have subtitles or YouTube page structure has been updated"
-
----
-
-### Scenario 3: AI Automatically Generates Workflow Recipe
-
-**User Intent**: "Batch search 10 research topics on arXiv and save the results as a JSON file"
-
-**AI Execution Flow**:
-
-#### Step 1: AI Drafts the Spec, Then Creates the Recipe
+- **Who can open the page:** `--public`, `--signed-in`, or `--allow <account>` (repeatable).
+- **Whose data they see:** `--each-their-own` (default) gives each signed-in reader a separate slot and directory. `--shared` lets the named readers see the recipe's own slot, read-only.
 
 ```bash
-# Both steps block on a worker and MUST be started in the background
-frago recipe plan arxiv_batch_search \
-  --prompt "Batch search arXiv for 10 topics and save as JSON" \
-  --type workflow --runtime python
+# Open a page to any signed-in account, one data slot per reader
+frago recipe expose my_board --signed-in
 
-# Review spec.md (its per-mode access levels above all), then generate the template
-frago recipe create arxiv_batch_search
-
-# Fill the business logic into the generated template, then check it
-frago recipe validate ~/.frago/recipes/workflows/arxiv_batch_search
+# Share one read-only result with two named accounts
+frago recipe expose my_board --allow a@example.com --allow b@example.com --shared
 ```
 
-#### Step 2: AI Fills the Generated Script
+`--runnable` is retired and fails with an explanation. Whether a page has buttons follows the recipe's `@action` marks on every machine. Changing an existing exposure with `--allow`, `--deny`, or `--only` edits only the named accounts.
 
-Generated file: `~/.frago/recipes/workflows/arxiv_batch_search/recipe.py`
+### OS File Sandbox and Shared Data
+
+Recipe scripts run inside a kernel-level file sandbox. Linux uses `bwrap`; macOS uses `sandbox-exec`. The default mode is `enforce`, and Windows warns and passes through. A script can write only its run landing directory and `~/.frago/recipe-data/<recipe>/`. Everything else in the home directory is outside the view.
+
+A recipe cannot `import frago` inside the sandbox. Only the `frago_recipe` base class is on `PYTHONPATH`. Call another recipe through its CLI command and declare the dependency:
 
 ```python
-#!/usr/bin/env python3
-"""
-Workflow: Batch Search arXiv
-Auto-generated by Claude Code
-"""
-import sys, json
-from frago.recipes import RecipeRunner
-
-def main():
-    params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-    queries = params.get('queries', [])
-
-    if not queries:
-        print(json.dumps({"error": "Missing 'queries' parameter"}), file=sys.stderr)
-        sys.exit(1)
-
-    runner = RecipeRunner()
-    results = []
-
-    for i, query in enumerate(queries[:10], 1):
-        try:
-            print(f"Searching topic {i}/10...", file=sys.stderr)
-            result = runner.run('arxiv_search_papers', {'query': query})
-            results.append({"query": query, "papers": result['data']})
-        except Exception as e:
-            results.append({"query": query, "error": str(e)})
-
-    print(json.dumps({"success": True, "results": results}, ensure_ascii=False))
-
-if __name__ == '__main__':
-    main()
-```
-
-#### Step 3: The Metadata the Template Carries
-
-`~/.frago/recipes/workflows/arxiv_batch_search/recipe.md`:
-
-```yaml
----
-name: arxiv_batch_search
-type: workflow
-runtime: python
-description: "Batch search arXiv for multiple topics and save the results as JSON"
-use_cases:
-  - "Batch literature search"
-  - "Build a reading list across topics"
-tags:
-  - arxiv
-  - batch-processing
-output_targets:
-  - stdout
-  - file
-dependencies:
-  - arxiv_search_papers
-version: 1.0.0
----
-```
-
-#### Step 4: AI Executes Workflow
-
-```bash
-frago recipe run arxiv_batch_search \
-  --params '{"queries": ["multi-agent systems", "diffusion models", "..."]}' \
-  --output-file papers.json
-```
-
----
-
-## Manual Human Usage (Secondary Scenario)
-
-### Scenario: Create a Simple Clipboard Read Recipe
-
-#### 1. Create Script File
-
-```bash
-# Create Python script
-mkdir -p ~/.frago/recipes/atomic/system/clipboard_read
-cat > ~/.frago/recipes/atomic/system/clipboard_read/recipe.py <<'EOF'
-#!/usr/bin/env python3
-import sys
-import json
 import subprocess
 
-# Read input from command line arguments
-params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-
-# Read clipboard content (using xclip)
-result = subprocess.run(['xclip', '-selection', 'clipboard', '-o'],
-                        capture_output=True, text=True, check=True)
-
-# Output JSON result to stdout
-output = {
-    "content": result.stdout,
-    "length": len(result.stdout)
-}
-print(json.dumps(output, ensure_ascii=False))
-EOF
-
-# Add execution permission (not mandatory for Python scripts, but recommended)
-chmod +x ~/.frago/recipes/atomic/system/clipboard_read/recipe.py
+completed = subprocess.run(
+    ["frago", "recipe", "run", "feishu_send_message", "--params", payload],
+    capture_output=True,
+    text=True,
+    timeout=120,
+)
 ```
 
-#### 2. Create Metadata File
+A script that calls `frago` must declare `uses_frago_cli: true` in `recipe.md`. `validate` rejects the recipe when the declaration is missing. `self.ask_frago([...])` is the other route for calling frago commands; the bus returns `code`, `stdout`, and `stderr`.
 
-```bash
-cat > ~/.frago/recipes/atomic/system/clipboard_read/recipe.md <<'EOF'
----
-name: clipboard_read
-type: atomic
-runtime: python
-inputs: {}
-outputs:
-  content: string
-  length: number
-version: 1.0.0
-dependencies: []
-description: "Read system clipboard content"
----
+Scripts that call external commands such as `gh` or `ffmpeg` declare names only:
 
-# Clipboard Read Recipe
-
-## Function Description
-
-Read current content from Linux system clipboard (using xclip tool).
-
-## Prerequisites
-
-- Install xclip: `sudo apt install xclip`
-- Running in X11 environment (Wayland needs adjustment)
-
-## Usage
-
-```bash
-frago recipe run clipboard_read
+```yaml
+uses_commands: [gh, ffmpeg]
 ```
 
-## Expected Output
+On the first run on each machine, CoreAgent audits the command: where it is installed, which directories it reads, and whether the recipe may read them. The result is stored in `~/.frago/recipe-data/<recipe>/grants.json`, which the recipe can read but cannot edit. Later runs reuse the grant. Editing the recipe code triggers a new audit. A resident server start does not audit; run `frago recipe run` once by hand on a new machine.
 
-```json
-{
-  "success": true,
-  "data": {
-    "content": "Copied text content",
-    "length": 10
-  }
-}
+Recipes share read-only data through two declarations. The producer writes `shares: share/common` to expose one subpath. The consumer writes `reads_common: [producer_name]` to read it. `frago recipe reads` lists both sides and reports missing declarations.
+
+```yaml
+# Producer
+shares: share/common
+
+# Consumer
+reads_common:
+  - producer_name
 ```
 
-## Notes
+`validate` fails when a `reads_common` entry names a recipe that does not exist on this machine or does not declare `shares`. `self.common_dir` is read-only; `self.seed_dir` is copied once and then owned by the consumer. A recipe's folder on the WebUI grid is stored in `~/.frago/recipes/folders.json`, never in `recipe.md`.
 
-- If clipboard is empty, `content` will be an empty string
-- Only supports text content, not binary data like images
-EOF
-```
+### Secrets and Credentials
 
-#### 3. Verify and Execute
+Declare credentials in the `secrets:` block of `recipe.md`. Values live in `~/.frago/recipes.local.json` with mode `0600`. The runner filters them by the schema and injects them as a JSON object in the `FRAGO_SECRETS` environment variable.
 
-```bash
-# View Recipe information
-frago recipe info clipboard_read
-
-# Execute Recipe
-frago recipe run clipboard_read
-```
-
----
-
-## Creating Orchestrated Recipes (Workflow)
-
-### Scenario: Batch Extract Multiple YouTube Video Subtitles
-
-#### 1. Create Workflow Script
-
-```bash
-mkdir -p ~/.frago/recipes/workflows/youtube_batch_extract
-cat > ~/.frago/recipes/workflows/youtube_batch_extract/recipe.py <<'EOF'
-#!/usr/bin/env python3
-import sys
+```python
 import json
-from pathlib import Path
+import os
 
-# Import RecipeRunner (assuming implemented)
-# from frago.recipes import RecipeRunner
-
-def main():
-    # Read input from command line arguments
-    params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-    video_urls = params.get('urls', [])
-
-    if not video_urls:
-        print(json.dumps({"error": "Missing 'urls' parameter"}), file=sys.stderr)
-        sys.exit(1)
-
-    # Initialize RecipeRunner
-    # runner = RecipeRunner()
-
-    results = []
-    for url in video_urls:
-        try:
-            # Call atomic Recipe
-            # result = runner.run('youtube_extract_video_transcript', {'url': url})
-            # results.append(result)
-
-            # Temporary simulation (remove after actual implementation)
-            results.append({
-                "url": url,
-                "title": f"Video from {url}",
-                "transcript": "..."
-            })
-        except Exception as e:
-            results.append({
-                "url": url,
-                "error": str(e)
-            })
-
-    # Output JSON result
-    output = {
-        "success": True,
-        "videos": results,
-        "total": len(video_urls),
-        "success_count": sum(1 for r in results if 'error' not in r)
-    }
-    print(json.dumps(output, ensure_ascii=False))
-
-if __name__ == '__main__':
-    main()
-EOF
-
-chmod +x ~/.frago/recipes/workflows/youtube_batch_extract/recipe.py
+secrets = json.loads(os.environ.get("FRAGO_SECRETS", "{}"))
+api_key = secrets.get("digest_api_key", "")
 ```
 
-#### 2. Create Metadata File
+Write a secret through stdin only. Command-line arguments leak into shell history and process lists, so `set-secret` rejects a terminal stdin with an error:
 
 ```bash
-cat > ~/.frago/recipes/workflows/youtube_batch_extract/recipe.md <<'EOF'
+# Safe write through stdin
+printf '%s' "$TOKEN" | frago recipe set-secret digest_api_key --recipe daily_digest
+
+# Equivalent group form
+printf '%s' "$TOKEN" | frago recipe secret set digest_api_key --recipe daily_digest
+```
+
+`secrets:` supports several credential slots for one recipe. Pass `secret_profile` in params or in a channel setting; the runner reads the key `<recipe>:<profile>` from `recipes.local.json`. The bundled Feishu recipes use this to serve several bots from one recipe.
+
+A recipe that declares `secrets:` must reference `FRAGO_SECRETS` in its script, or `validate` fails. Reading `*_API_KEY`, `*_TOKEN`, `*_SECRET`, or `*_PASSWORD` from `os.environ` is also an error. Store only non-secret configuration in `.env` files.
+
+## Recipe File Layout
+
+Every recipe lives in one directory with a fixed name.
+
+```text
+~/.frago/recipes/
+├── atomic/
+│   ├── system/            # Single-purpose recipes and browser recipes
+│   └── chrome/            # Browser-driven atomic recipes
+├── workflows/             # Multi-step recipes with a flow block
+└── folders.json           # WebUI folder membership
+
+~/.frago/recipes.local.json   # Secret values, mode 0600
+```
+
+Inside one recipe directory:
+
+```text
+daily_digest/
+├── recipe.md              # Metadata, inputs, outputs, flow
+├── recipe.py              # Business logic for runtime: python
+└── assets/                # Optional page files: index.html, app.js, app.css
+```
+
+Recipe data lives outside the recipe directory, under `~/.frago/recipe-data/<recipe>/`. The data directory is writable inside the sandbox. A recipe may read its own directory and its data directory; everything else in the home directory stays outside the view.
+
+## Two-Minute Quick Start
+
+Run a bundled recipe first. Three official Feishu recipes ship with frago: `feishu_console`, `feishu_send_message`, and `feishu_stream_messages`.
+
+```bash
+# List recipes from every source
+frago recipe list
+
+# Inspect the bundled sender
+frago recipe info feishu_send_message
+
+# Run it with parameters
+frago recipe run feishu_send_message --params '{"chat_id": "oc_xxx", "text": "hello"}'
+```
+
+Build your own recipe with the standard four-step flow:
+
+```bash
+# 1. Write a specification (agent callers run this in the background)
+frago recipe plan daily_digest --prompt "Send a short digest to a Feishu chat"
+
+# 2. Generate the template from the specification
+frago recipe create daily_digest
+
+# 3. Fill in the business logic, then validate
+frago recipe validate ~/.frago/recipes/workflows/daily_digest
+
+# 4. Run it
+frago recipe run daily_digest --params '{"chat_id": "oc_xxx", "material": "today"}'
+```
+
+`plan` and `create` block while a worker writes the files. Agent callers must start them in the background. The `--prompt` form of `create` still writes a specification first; it does not skip the spec.
+
+### Example: A Modern Workflow Recipe
+
+This example passes `frago recipe validate` on v1.5.154. It declares a workflow with `flow:`, calls the bundled `feishu_send_message` recipe through `subprocess`, sets `uses_frago_cli: true`, and reads a declared secret from `FRAGO_SECRETS`.
+
+`~/.frago/recipes/workflows/daily_digest/recipe.md`:
+
+```yaml
 ---
-name: youtube_batch_extract
+name: daily_digest
 type: workflow
 runtime: python
-inputs:
-  urls:
-    type: array
-    required: true
-    description: "List of YouTube video URLs"
-outputs:
-  videos: array
-  total: number
-  success_count: number
-version: 1.0.0
-dependencies:
-  - youtube_extract_video_transcript
-description: "Batch extract subtitles from multiple YouTube videos"
----
-
-# YouTube Batch Extract Workflow
-
-## Function Description
-
-Batch call `youtube_extract_video_transcript` Recipe to extract subtitles from multiple YouTube videos.
-
-## Usage
-
-```bash
-frago recipe run youtube_batch_extract \
-  --params '{"urls": ["https://youtube.com/watch?v=...", "..."]}'
-```
-
-## Expected Output
-
-```json
-{
-  "success": true,
-  "videos": [
-    {"url": "...", "title": "...", "transcript": "..."},
-    {"url": "...", "title": "...", "transcript": "..."}
-  ],
-  "total": 2,
-  "success_count": 2
-}
-```
-EOF
-```
-
-#### 3. Execute Workflow
-
-```bash
-frago recipe run youtube_batch_extract \
-  --params '{
-    "urls": [
-      "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-      "https://www.youtube.com/watch?v=oHg5SJYRHA0"
-    ]
-  }'
-```
-
----
-
-## Common Tasks
-
-### View Recipe Detailed Information
-
-```bash
-frago recipe info <recipe_name>
-```
-
-### Use Parameter File
-
-```bash
-# Create parameter file
-cat > params.json <<EOF
-{
-  "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-}
-EOF
-
-# Use parameter file
-frago recipe run youtube_extract_video_transcript \
-  --params-file params.json
-```
-
-### Save Result to File
-
-```bash
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "..."}' \
-  --output-file result.json
-```
-
-### Debug Recipe Execution
-
-```bash
-# Enable debug mode
-frago --debug recipe run <recipe_name> --params '{...}'
-```
-
-**Output**:
-```text
-[DEBUG] RecipeRegistry: Scanning path /home/user/.frago/recipes
-[DEBUG] RecipeRegistry: Found 5 Recipes
-[DEBUG] RecipeRunner: Selected executor ChromeJSExecutor
-[DEBUG] ChromeJSExecutor: Executing command: frago browser exec-js ...
-[DEBUG] ChromeJSExecutor: Exit code: 0
-{
-  "success": true,
-  "data": { ... }
-}
-```
-
----
-
-## Recipe Command Reference
-
-The full command surface (details with `frago recipe <command> --help`):
-
-| Command | Purpose |
-|---------|---------|
-| `plan` | Generate a recipe spec via agent (`--prompt`, `--prompt-file`, `--type`, `--runtime`) |
-| `create` | Create a recipe from a spec or prompt (`--prompt`, `--prompt-file`, `--spec`) |
-| `list` | List recipes (`--source user\|community\|all`, `--type atomic\|workflow\|all`, `--format table\|json\|names`) |
-| `info` | Show metadata, parameters and env definitions (`--format text\|json\|yaml`) |
-| `run` | Execute (`--params`, `--params-file`, `--env`, `--output-file`, `--output-clipboard`, `--timeout`, `--async`) |
-| `schedule` | Run on an interval (`--interval 30s/10m/2h`, `--max-runs`, `--start-at/--stop-at`) |
-| `executions` / `execution` | List / inspect past executions |
-| `cancel` | Cancel a running execution |
-| `publish` | Publish the state a recipe's page should show, then print the page URL |
-| `open` | Open a recipe's page by name or URL |
-| `validate` | Validate a recipe directory or its `recipe.md` (`--format text\|json`) |
-| `install` / `update` / `uninstall` | Manage community recipes |
-| `search` | Search the community recipe repository (`--format table\|json`) |
-| `share` | Share a recipe to the community repository via GitHub PR |
-| `expose` / `unexpose` / `exposed` | Decide who may open a recipe's page, take it back, list what is reachable |
-| `reads` | Show which recipes read which other recipes' data |
-| `folder` | Arrange recipes into folders in the WebUI |
-| `data-migrate` | Move recipe data onto the current layout |
-
-### Where Recipes Live
-
-```
-~/.frago/recipes/                  # user (highest priority)
-├── atomic/system/<name>/          # Python / shell
-├── atomic/chrome/<name>/          # Chrome-js
-└── workflows/<name>/              # workflows
-~/.frago/community-recipes/        # installed community recipes
-   ├── atomic/system/<name>/
-   └── workflows/<name>/
-```
-
-The registry scans those three subdirectories under both roots, so a recipe
-placed anywhere else is invisible to `frago recipe list` no matter what its
-`recipe.md` says. `atomic/chrome` is where JavaScript recipes go — the runtime
-is `chrome-js`, and only `atomic/chrome`, `atomic/system` and `workflows` are
-looked at.
-
-Each recipe is a directory holding `recipe.md` (YAML frontmatter metadata) and
-its execution script; a `spec.md` design document is optional. Community
-recipes install into `~/.frago/community-recipes/` with
-`frago recipe install community:<name>`; they are fetched from
-[frago-recipe-community](https://github.com/tsaijamey/frago-recipe-community).
-
-The frago package itself ships no recipes. Everything you can run is either
-yours or installed — there is no third, invisible tier that a fresh machine
-silently has and another does not.
-
-### Sandbox Isolation
-
-Every run happens inside a file-level view: the run's own data directory and
-`~/.frago/recipe-data/<name>/` are writable, other recipes' declared `shares`
-are readable, the interpreters and the recipe's own source are read-only, and
-everything else does not exist — reaching outside fails right there. The
-isolation covers files only; microphone, camera, GPU, system services and
-screen windows are not intercepted, and the OS's own permission prompts still
-decide those.
-
-Two consequences worth knowing before writing a recipe:
-
-- **External commands must be declared.** A recipe calling `gh`, `ffmpeg`,
-  `yt-dlp` or similar MUST list them in `uses_commands: [gh]`. Undeclared, the
-  command usually still starts but cannot read its own config or login state in
-  your home directory, and fails on its first line with `operation not
-  permitted` or `No such file or directory`. Once declared, the first run on
-  each machine has a CoreAgent inspect where the command lives and which
-  directories it needs; the verdict is recorded in
-  `~/.frago/recipe-data/<name>/grants.json` and every later run follows it. A
-  resident server start performs no audit — run the recipe once by hand on a
-  new machine.
-- **The backend is the platform's, not the recipe's.** macOS uses the bundled
-  `sandbox-exec`; Linux uses `bwrap`, and refuses to start a recipe when
-  bubblewrap is missing (`apt install bubblewrap`). Turning isolation off MUST
-  be spelled out as `"recipe": {"isolation": "off"}` in `~/.frago/config.json`.
-
-## Best Practices
-
-### 1. Recipe Naming Conventions
-
-- Use lowercase letters, numbers, underscores, hyphens
-- Atomic Recipe: `<platform>_<action>` (e.g., `youtube_extract_transcript`)
-- Workflow Recipe: `<platform>_batch_<action>` or `<workflow_name>`
-
-### 2. Parameter Validation
-
-Validate required parameters in Recipe scripts:
-
-```python
-import sys, json
-
-params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-
-# Validate required parameters
-if 'url' not in params:
-    error = {"error": "Missing required parameter: url"}
-    print(json.dumps(error), file=sys.stderr)
-    sys.exit(1)
-```
-
-### 3. Error Handling
-
-Unified error output format:
-
-```python
-try:
-    # Recipe logic
-    result = do_something()
-    print(json.dumps({"success": True, "data": result}))
-except Exception as e:
-    error = {
-        "success": False,
-        "error": {
-            "type": type(e).__name__,
-            "message": str(e)
-        }
-    }
-    print(json.dumps(error), file=sys.stderr)
-    sys.exit(1)
-```
-
-### 4. Version Management
-
-Use semantic versioning in metadata:
-
-```yaml
-version: "1.0.0"  # major.minor.patch
-```
-
-- Major version: Incompatible API changes
-- Minor version: New features (backward compatible)
-- Patch: Bug fixes
-
-### 5. Dependency Declaration
-
-Declare dependencies in Workflow metadata:
-
-```yaml
-dependencies:
-  - youtube_extract_video_transcript
-  - clipboard_read
-```
-
-System will check dependency existence before execution.
-
----
-
-## Environment Variables Support
-
-The Recipe system supports environment variables for managing API keys, runtime configurations, and other sensitive or mutable information.
-
-### Design Principles
-
-- **Full System Environment Inheritance**: Recipes inherit all system environment variables (PATH, HOME, etc.) during execution
-- **Three-Level Configuration Priority**: Project > User > System Environment
-- **Declarative Definition**: Declare required environment variables in Recipe metadata
-- **Workflow Context Sharing**: Share environment variables across multiple Recipes
-
-### Declaring Environment Variables in Recipe
-
-Declare required environment variables in the metadata `env` field:
-
-```yaml
----
-name: openai_chat
-type: atomic
-runtime: python
-description: "Call OpenAI API for conversation"
+version: "1.0.0"
+description: "Send a short digest message through feishu_send_message"
+title:
+  zh-CN: "每日摘要"
+  en: "Daily Digest"
 use_cases:
-  - "AI conversation generation"
-  - "Text processing"
+  - "Send a short digest to a Feishu chat on a schedule"
 output_targets:
   - stdout
-env:
-  OPENAI_API_KEY:
+inputs:
+  chat_id:
+    type: string
     required: true
-    description: "OpenAI API key"
-  MODEL_NAME:
-    required: false
-    default: "gpt-4o"
-    description: "Model name to use"
-  MAX_TOKENS:
-    required: false
-    default: "1000"
-    description: "Maximum token count"
-version: "1.0.0"
+    description: "Target Feishu chat_id"
+  material:
+    type: string
+    required: true
+    description: "Text to summarize and send"
+outputs:
+  message_id:
+    type: string
+    description: "Message ID returned by feishu_send_message"
+dependencies:
+  - feishu_send_message
+secrets:
+  digest_api_key:
+    type: string
+    required: true
+    description: "API key used by the digest script"
+uses_frago_cli: true
+flow:
+  - step: 1
+    action: "validate_input"
+    description: "Check that chat_id and material are present"
+    inputs:
+      - source: "params.chat_id"
+      - source: "params.material"
+  - step: 2
+    action: "send_digest"
+    description: "Call feishu_send_message with the composed digest"
+    recipe: "feishu_send_message"
+    inputs:
+      - source: "params.chat_id"
+      - source: "params.material"
+    outputs:
+      - name: "message_id"
+        type: "string"
 ---
 ```
 
-**Field Description**:
+`~/.frago/recipes/workflows/daily_digest/recipe.py`:
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `required` | boolean | Whether required (error if missing) |
-| `default` | string | Default value (used when not provided) |
-| `description` | string | Environment variable description |
-
-### Configuring Environment Variables
-
-#### Method 1: Configuration Files (Recommended)
-
-Create `.env` files to store environment variables:
-
-**User-level configuration** (applies to all projects):
-```bash
-# ~/.frago/.env
-OPENAI_API_KEY=sk-your-api-key
-DEEPSEEK_API_KEY=sk-your-deepseek-key
-DEFAULT_MODEL=gpt-4o
-```
-
-**Project-level configuration** (current project only):
-```bash
-# .frago/.env
-MODEL_NAME=gpt-4o-mini
-MAX_TOKENS=2000
-DEBUG=true
-```
-
-#### Method 2: CLI Parameter Override
-
-Use `--env` or `-e` parameter to override at execution time:
-
-```bash
-# Single environment variable
-frago recipe run openai_chat \
-  --params '{"prompt": "Hello"}' \
-  -e OPENAI_API_KEY=sk-xxx
-
-# Multiple environment variables
-frago recipe run openai_chat \
-  --params '{"prompt": "Hello"}' \
-  -e OPENAI_API_KEY=sk-xxx \
-  -e MODEL_NAME=gpt-4 \
-  -e MAX_TOKENS=500
-```
-
-#### Method 3: System Environment Variables
-
-Export directly in shell:
-
-```bash
-export OPENAI_API_KEY=sk-your-api-key
-frago recipe run openai_chat --params '{"prompt": "Hello"}'
-```
-
-### Priority Rules
-
-Environment variables are resolved in the following priority (high to low):
-
-![Environment Variable Priority](images/frago-env-priority.jpg)
-
-### Using Environment Variables in Scripts
-
-**Python Recipe**:
 ```python
-#!/usr/bin/env python3
+# frago-recipe/1
+# Generated by `frago recipe create`. Built on the `Recipe` base class:
+# data paths, messaging, sub-recipe calls, and page publishing all go through the base class. Spec: `frago book recipe-creation`.
+from __future__ import annotations
+
+import json
 import os
-import sys
-import json
+import subprocess
 
-# Environment variables are auto-injected, use os.environ directly
-api_key = os.environ.get('OPENAI_API_KEY')
-model = os.environ.get('MODEL_NAME', 'gpt-4o')
+from frago_recipe import Recipe
 
-if not api_key:
-    print(json.dumps({"error": "OPENAI_API_KEY not set"}), file=sys.stderr)
-    sys.exit(1)
 
-# Use environment variables...
-result = {"model": model, "status": "ready"}
-print(json.dumps(result))
-```
+class DailyDigest(Recipe):
+    name = "daily_digest"
+    version = "1.0.0"
+    default_mode = "run"
 
-**Shell Recipe**:
-```bash
-#!/bin/bash
-# Environment variables are auto-injected, use directly
-echo "Using model: $MODEL_NAME"
-echo "API Key present: $([ -n \"$OPENAI_API_KEY\" ] && echo 'yes' || echo 'no')"
-
-# Output JSON
-cat <<EOF
-{
-  "model": "$MODEL_NAME",
-  "configured": true
-}
-EOF
-```
-
-### Workflow Context Sharing
-
-In Workflows, multiple Recipes can share environment variables:
-
-```python
-#!/usr/bin/env python3
-"""Workflow: Batch Processing Task"""
-import sys
-import json
-from frago.recipes import RecipeRunner, WorkflowContext
-
-def main():
-    params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-
-    # Create shared context
-    context = WorkflowContext()
-
-    # Set shared environment variables
-    context.set("BATCH_ID", "batch_001")
-    context.set("TOTAL_ITEMS", str(len(params.get('items', []))))
-
-    runner = RecipeRunner()
-    results = []
-
-    for i, item in enumerate(params.get('items', [])):
-        # Update current progress
-        context.set("CURRENT_INDEX", str(i + 1))
-
-        # Execute Recipe with shared context
-        result = runner.run(
-            'process_item',
-            params={'item': item},
-            workflow_context=context
+    def mode_run(self) -> dict:
+        self.require("chat_id", "material")
+        secrets = json.loads(os.environ.get("FRAGO_SECRETS", "{}"))
+        api_key = secrets.get("digest_api_key", "")
+        if not api_key:
+            raise self.fail("digest_api_key is missing from FRAGO_SECRETS")
+        digest = f"[daily digest] {self.params['material']}"
+        payload = json.dumps({
+            "chat_id": self.params["chat_id"],
+            "text": digest,
+        })
+        completed = subprocess.run(
+            ["frago", "recipe", "run", "feishu_send_message", "--params", payload],
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
-        results.append(result['data'])
+        if completed.returncode != 0:
+            raise self.fail(completed.stderr.strip() or "feishu_send_message failed")
+        result = json.loads(completed.stdout)
+        return {"message_id": result.get("message_id", "")}
 
-    print(json.dumps({"success": True, "results": results}))
 
-if __name__ == '__main__':
-    main()
+DailyDigest.main()
 ```
 
-Called Recipes can access shared variables via `os.environ`:
+The `# frago-recipe/1` header stays in the first twelve lines. `validate` reads it, then checks that the class inherits `Recipe`, that `name` matches the directory, that at least one `mode_*` method exists, and that `<Class>.main()` appears at the bottom of the file.
 
-```python
-#!/usr/bin/env python3
-"""Atomic Recipe: Process Single Item"""
-import os
-import sys
-import json
+## Three-Tier Lookup and Validation
 
-# Get Workflow shared context
-batch_id = os.environ.get('BATCH_ID', 'unknown')
-current = os.environ.get('CURRENT_INDEX', '0')
-total = os.environ.get('TOTAL_ITEMS', '0')
+Recipes resolve in a fixed source order:
 
-params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-item = params.get('item')
+| Priority | Source | Location | Contents |
+|---|---|---|---|
+| 1 | User | `~/.frago/recipes/` | Recipes you create or install locally |
+| 2 | Community | `~/.frago/community-recipes/` | Recipes installed from the community repository |
+| 3 | Official | `src/frago/resources/recipes/` | Bundled `feishu_console`, `feishu_send_message`, `feishu_stream_messages` |
 
-print(f"Processing {current}/{total} in batch {batch_id}", file=sys.stderr)
+When two sources hold the same name, the higher-priority source wins. `frago recipe list --source` accepts `user`, `community`, or `all`. The default `all` includes Official recipes. There is no `official` value for `--source`. The `info`, `run`, `schedule`, and `uninstall` commands accept only `user` or `community`.
 
-result = {"item": item, "batch_id": batch_id, "processed": True}
-print(json.dumps(result))
+### What Validate Checks
+
+| Check | Failure condition |
+|---|---|
+| Frontmatter | YAML cannot be parsed or a required field is missing |
+| Name and version | `name` has invalid characters; `version` is not `1.0` or `1.0.0` |
+| Script file | The script for the declared runtime does not exist or has a syntax error |
+| Dependencies | A workflow dependency is not registered on this machine |
+| Flow | A workflow lacks `flow`, or a step lacks `step`, `action`, or `description` |
+| Secrets | A hardcoded credential read appears, or `secrets:` is declared without `FRAGO_SECRETS` |
+| Data location | The script builds a data path itself or writes into a platform directory |
+| Module contract | A marked file lacks `Recipe`, a matching `name`, a mode, or `<Class>.main()` |
+| Shared reads | `reads_common` names a recipe with no `shares` declaration |
+| Isolation | A written path falls outside the view, or `frago` is called without `uses_frago_cli` |
+| Page audit | A warning for absolute paths or home-derived write locations |
+
+`validate` reports blocking findings as errors and exits non-zero. Page audit findings are warnings on a local machine; `frago recipe expose` blocks on them when a page opens to other readers.
+
+## Command Reference
+
+All 25 `frago recipe` subcommands, grouped by lifecycle. Run `frago recipe <command> --help` for the full flag list.
+
+### Create and Validate
+
+| Command | Purpose |
+|---|---|
+| `plan <name> --prompt\|--prompt-file` | Generate `spec.md` through a worker |
+| `create <name> [--prompt\|--spec]` | Generate the recipe template from the spec |
+| `validate <path> [--format json]` | Check fields, contract, secrets, and isolation |
+
+### Discover and Run
+
+| Command | Purpose |
+|---|---|
+| `list [--source user\|community\|all]` | List recipes by source and type |
+| `info <name> [--source user\|community]` | Show metadata, inputs, and outputs |
+| `run <name> --params <json>` | Execute a recipe; supports `--env`, `--timeout`, `--async` |
+| `schedule <name> --interval <duration>` | Schedule recurring runs with optional `--max-runs` |
+| `executions [--recipe <name>] [--format json]` | List recent executions |
+| `execution <id>` | Show one execution record and its data |
+| `cancel <id>` | Cancel a running execution |
+
+### Pages and Sharing
+
+| Command | Purpose |
+|---|---|
+| `publish <name>` | Publish page state from stdin or `--state-file` |
+| `open <name\|url> [--slot <name>]` | Open a recipe page in the WebUI |
+| `expose <name>` | Set who may open a page and whose data they see |
+| `unexpose <name>` | Take a page back off the public internet |
+| `exposed` | List exposed pages and their access settings |
+| `folder` | Manage WebUI folders: `list`, `add`, `rename`, `icon`, `move`, `rm`, `put`, `take` |
+
+### Secrets and Data
+
+| Command | Purpose |
+|---|---|
+| `secret set <key> [--recipe <name>]` | Write a secret through stdin |
+| `set-secret <key> [--recipe <name>]` | Top-level form of the same stdin write |
+| `reads` | Show `shares` and `reads_common` declarations and problems |
+| `data-migrate [--apply] [--audit]` | Audit or copy old data onto the current layout |
+
+### Community
+
+| Command | Purpose |
+|---|---|
+| `install <source>` | Install `community:<name>` or a local directory |
+| `uninstall <name>` | Remove a User or Community recipe after dependency checks |
+| `update <name> \| --all` | Re-fetch installed recipes from their source |
+| `search [query]` | Search the community repository |
+| `share <name>` | Open a pull request against the community repository |
+
+## Environment Variables and Secrets
+
+![Environment variable priority](images/frago-env-priority.jpg)
+
+Environment variables resolve from high to low priority:
+
+1. `--env KEY=VALUE` on the command line
+2. Workflow shared variables
+3. Project-level `.frago/.env`
+4. User-level `~/.frago/.env`
+5. System environment
+6. Defaults declared in `recipe.md`
+
+The `env:` block declares expected variables and defaults:
+
+```yaml
+env:
+  REPORT_TZ:
+    required: false
+    default: "Asia/Shanghai"
+    description: "Timezone used in report headings"
 ```
 
-### Viewing Recipe Environment Variable Definitions
+Credentials do not travel through `.env` or `--env`. They use the `secrets:` schema, `recipes.local.json`, and `FRAGO_SECRETS` as a separate channel. The runner injects `FRAGO_SECRETS` after merging the environment, so a `.env` file cannot override it.
 
-```bash
-# View Recipe details including env definitions
-frago recipe info openai_chat
-
-# JSON format output (includes env field)
-frago recipe info openai_chat --format json
-```
-
-**Output Example**:
-```
-Recipe: openai_chat
-==================================================
-
-Basic Info
-──────────────────────────────────────────────────
-Name:     openai_chat
-Type:     atomic
-Runtime:  python
-Version:  1.0.0
-Source:   User
-
-Environment Variables
-──────────────────────────────────────────────────
-• OPENAI_API_KEY (required): OpenAI API key
-• MODEL_NAME (optional, default: gpt-4o): Model name to use
-• MAX_TOKENS (optional, default: 1000): Maximum token count
-
-Dependencies
-──────────────────────────────────────────────────
-None
-```
-
-### Security Best Practices
-
-1. **Don't hardcode sensitive information**: Store API keys in `.env` files
-2. **Add `.env` to `.gitignore`**: Avoid committing sensitive info to version control
-3. **Use `required: true`**: Ensure critical environment variables exist
-4. **Provide reasonable defaults**: Use `default` field for non-sensitive configs
-
-```bash
-# .gitignore
-.frago/.env
-```
-
----
-
-## Migrating Existing Recipes
-
-### Migrating from Old Method to New System
-
-#### Old Method (Direct `exec-js` Call)
-
-```bash
-frago browser exec-js src/frago/recipes/youtube_extract_video_transcript.js
-```
-
-#### New Method
-
-1. **Move script to new location**:
-   ```bash
-   # Metadata and script live in one directory:
-   #   ~/.frago/recipes/atomic/chrome/<name>/recipe.md
-   #   ~/.frago/recipes/atomic/chrome/<name>/recipe.js
-   ```
-
-2. **Use new command**:
-   ```bash
-   frago recipe run youtube_extract_video_transcript \
-     --params '{"url": "..."}'
-   ```
-
-### Old vs New Method Comparison
-
-| Feature | Old Method (`exec-js`) | New Method (`recipe run`) |
-|---------|----------------------|------------------------|
-| Parameter Passing | Command line arguments | JSON format (unified) |
-| Metadata | None | YAML frontmatter |
-| Search Path | Fixed path | Two-level lookup (user, then community) |
-| Error Handling | Raw output | Structured JSON errors |
-| Dependency Management | None | Automatic dependency checking |
-| Orchestration Capability | None | Workflow support |
-
----
+For workflow recipes, shared variables set by one step are visible to later steps. Use `--env` for a single run override and `env:` for a documented default. Keep `.env` files for non-secret settings such as timezone, locale, or feature flags.
 
 ## Troubleshooting
 
-### Recipe Not Found
+| Symptom | Cause | Fix |
+|---|---|---|
+| `validate` says `uses_frago_cli` is missing | The script calls `frago` without the declaration | Add `uses_frago_cli: true` to `recipe.md` |
+| `validate` says `FRAGO_SECRETS` is never referenced | `secrets:` is declared but the script ignores it | Read the JSON from `FRAGO_SECRETS` |
+| `validate` says a dependent recipe does not exist | The workflow names a recipe absent on this machine | Install the dependency or fix its name |
+| `validate` rejects `reads_common` | The producer does not exist or lacks `shares` | Add `shares: <subpath>` to the producer |
+| A recipe cannot import `frago` | The sandbox keeps frago out of the view | Call a sub-recipe through `subprocess` and declare `uses_frago_cli` |
+| A library fails to write a cache | The cache path sits outside the sandbox view | Point its cache variable into `self.data_dir` before import |
+| A declared command fails on a new machine | No audit grant exists yet | Run `frago recipe run` once by hand to trigger the audit |
+| A page opens blank | The recipe has never published state | Run the recipe or `frago recipe publish` first |
+| `expose` refuses a page | The page audit found a blocking path | Remove absolute paths and home-derived writes |
+| `list --source official` fails | Only `user`, `community`, and `all` are valid | Use `--source all` and filter by source in the output |
 
-**Problem**: `Error: Recipe 'xxx' not found`
-
-**Solution**:
-1. Check Recipe name spelling
-2. Run `frago recipe list` to view available Recipes
-3. Confirm metadata file `.md` exists
-
-### Parameter Format Error
-
-**Problem**: `Error: Invalid parameter format`
-
-**Solution**:
-- Use double quotes (JSON standard): `{"url": "..."}` not `{'url': '...'}`
-- Escape special characters: `"{\"key\": \"value\"}"`
-- Or use parameter file: `--params-file params.json`
-
-### Dependency Recipe Not Found
-
-**Problem**: Workflow execution failed, prompts missing dependency
-
-**Solution**:
-```bash
-# Install from community or create the dependent Recipe manually
-frago recipe list
-```
-
-### Recipe Execution Timeout
-
-**Problem**: `Error: Recipe execution timeout`
-
-**Solution**:
-- Increase timeout: `--timeout 600`
-- Check for infinite loops in Recipe script
-- Check network connection (Chrome CDP operations)
-
----
-
----
+`frago book` carries the detailed authoring rules: `recipe-creation`, `recipe-fields`, `recipe-authoring`, `interactive-recipe`, `recipe-expose`, and `must-recipe-data`.
 
 ## AI-First Design Summary
 
-### Core Flow for AI Using Recipe System
+Recipes are designed for agents to create and operate:
 
-```text
-1. User proposes task
-   ↓
-2. AI invokes: frago recipe list --format json
-   ↓
-3. AI analyzes metadata:
-   - description: Quick understand functionality
-   - use_cases: Determine if applicable to current task
-   - output_targets: Choose output method (stdout/file/clipboard)
-   ↓
-4. AI decision:
-   - Use existing Recipe → Execute
-   - No suitable Recipe → `frago recipe plan` then `frago recipe create`
-   ↓
-5. AI executes: frago recipe run <name> --params '{...}' [--output-file/--output-clipboard]
-   ↓
-6. AI processes result:
-   - success: true → Report to user
-   - success: false → Analyze error.stderr, adopt strategy (retry/report)
-```
+- **One contract for every recipe.** The same metadata fields, the same base class, and the same output shape across all recipes.
+- **Validation before execution.** `validate` catches field errors, missing declarations, secret leaks, and sandbox violations.
+- **Plain files on disk.** Recipes, state, and logs are readable JSON, YAML, and Python files.
+- **Explicit boundaries.** The sandbox limits file paths, `secrets:` limits credentials, and `@export` limits cross-recipe calls.
+- **Deterministic reruns.** The agent explores once; scheduled runs spend zero tokens.
 
-### Key Design Principles
+## Related
 
-1. **Metadata-Driven**: AI understands Recipe capabilities through semantic fields without reading script code
-2. **Structured Output**: Metadata commands (`list`, `info`, `validate`, `executions`, `install`) take `--format json` for AI parsing; `run` has no format flag because its answer is already JSON
-3. **Output Format Declaration**: Recipe explicitly declares supported output destinations, AI can plan based on task
-4. **AI Generates Workflow**: `frago recipe plan` / `frago recipe create` enable AI to create orchestrated Recipes (agent-assisted)
-5. **Understandable Errors**: Structured errors allow AI to analyze failure reasons and automatically respond
-
-### AI vs Human Usage Comparison
-
-| Feature | AI Usage | Human Usage |
-|---------|----------|-------------|
-| **Discover Recipe** | `recipe list --format json` + semantic analysis | `recipe list` (table) or `recipe info` |
-| **Create Recipe** | `recipe plan` + `recipe create` generate spec and template | Manually write script and metadata |
-| **Execute Recipe** | Bash tool invocation, auto-select output method | Manually type command, manually specify --output-file |
-| **Error Handling** | Parse JSON error, automatic response strategy | Read error message, manually troubleshoot |
-| **Task Orchestration** | Auto-generate Workflow Python script | Manually combine multiple Recipes |
-
----
-
-## Feedback
-
-Encountered problems or have improvement suggestions? Please submit an Issue in the project repository.
+- [Concepts](concepts.md) — digital employees, shared context, and guardrails
+- [User Guide](user-guide.md) — daily commands and cockpit navigation
+- [Browser Support](browser-support.md) — the signed-in browser and virtual desktop stage
+- [Developer Guide](developer.md) — source map and driver contract
+- [Server Deployment](server-deployment.md) — multi-account pages and production hosting
