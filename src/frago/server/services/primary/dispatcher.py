@@ -436,6 +436,7 @@ async def dispatch_group_tmux(
         if resolved.agent_kernel == "agy":
             _cleanup_new_agy_spool_files(spool_sids, spool_before)
         failures_map.pop(session_key, None)
+        _writeback_schedules_for(svc, group, status="failed")
         return
     except Exception as exc:
         if tid:
@@ -511,6 +512,7 @@ async def dispatch_group_tmux(
                 role="pa",
                 event="PA 投喂失败达到上限已熔断",
             )
+            _writeback_schedules_for(svc, group, status="failed")
             return
 
         backoff = min(
@@ -533,6 +535,74 @@ async def dispatch_group_tmux(
             if isinstance(m, dict):
                 m[_DISPATCH_RETRY_KEY] = next_retry
             await svc._message_queue.put(m)
+        return
+
+    if result.status not in {"ok", "needs_input"}:
+        if tid:
+            svc._bootstrapping_convs.discard(tid)
+        for m in group:
+            if isinstance(m, dict):
+                m.pop(_DISPATCH_RETRY_KEY, None)
+
+        consec = failures_map.get(session_key, 0) + 1
+        failures_map[session_key] = consec
+
+        from frago.session.ask import redact_secrets
+
+        raw_detail = (result.text or result.raw_delta or "").strip()
+        redacted_detail = redact_secrets(raw_detail)[:200] if raw_detail else ""
+        msg_ids = [
+            str(m.get("msg_id") or m.get("task_id") or "")
+            for m in group
+            if isinstance(m, dict)
+        ]
+
+        # The kernel owns the terminal outcome. Do not record successful dispatch or
+        # requeue a group that the kernel may already have partially processed.
+        logger.warning(
+            "Queue consumer [tmux]: PA turn did not finish "
+            "(thread=%s, status=%s, consecutive_failures=%d, detail=%s)",
+            tid,
+            result.status,
+            consec,
+            redacted_detail or "<empty>",
+        )
+        trace_entry(
+            origin="internal",
+            subkind="pa",
+            data_type="error",
+            thread_id=tid,
+            parent_id=None,
+            task_id=None,
+            data={
+                "session_key": session_key,
+                "status": result.status,
+                "consecutive_failures": consec,
+                "detail": redacted_detail,
+                "msg_ids": msg_ids,
+            },
+            msg_id=msg_ids[0] if msg_ids else None,
+            role="pa",
+            event="PA 回合未正常完成",
+        )
+
+        if consec >= EVICT_AFTER_CONSECUTIVE_SEND_FAILURES and hasattr(runner, "evict"):
+            logger.warning(
+                "PA tmux dispatch evicting unhealthy session after %d non-ok turn(s) "
+                "(thread=%s, session_key=%s, status=%s)",
+                consec,
+                tid,
+                session_key,
+                result.status,
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(runner.evict, session_key)
+            failures_map.pop(session_key, None)
+            if tid:
+                svc._last_delivered_marker.pop(tid, None)
+                svc._watch_mtime.pop(tid, None)
+
+        _writeback_schedules_for(svc, group, status="failed")
         return
 
     failures_map.pop(session_key, None)
@@ -568,7 +638,7 @@ async def dispatch_group_tmux(
         "Queue consumer [tmux]: turn fed; delivery deferred to watcher "
         "(first-end_turn %d chars, thread=%s)", runner_text_logged, tid,
     )
-    svc._writeback_schedules(group)
+    _writeback_schedules_for(svc, group, status="dispatched")
 
     # 等到真空闲再收尾：确保本轮（含异步续干）全部落定、转发器已投，再考虑轮换。
     await svc._wait_until_truly_idle(session_key)
@@ -609,12 +679,30 @@ def set_msg_thread_id(msg: dict, thread_id: str | None) -> None:
         msg["thread_id"] = thread_id
 
 
-def writeback_schedules(svc: Any, group: list[dict]) -> None:
-    """Mark scheduled_task entries in this group as handled after a turn.
+def _writeback_schedules_for(
+    svc: Any, group: list[dict], *, status: str = "dispatched"
+) -> None:
+    """Invoke svc._writeback_schedules uniformly while staying compatible with 1-arg mocks."""
+    fn = getattr(svc, "_writeback_schedules", None)
+    if callable(fn):
+        if status == "dispatched":
+            fn(group)
+            return
+        try:
+            fn(group, status=status)
+            return
+        except TypeError:
+            pass
+    writeback_schedules(svc, group, status=status)
+
+
+def writeback_schedules(svc: Any, group: list[dict], *, status: str = "dispatched") -> None:
+    """Record the outcome for each scheduled task in this group.
 
     Phase 2: with the JSON decision protocol gone, schedule status no longer
     keys off run/reply actions. A delivered turn that consumed a scheduled_task
-    marks that schedule ``dispatched`` so the scheduler doesn't see it as stuck.
+    marks that schedule ``dispatched`` (or ``failed`` when the turn did not
+    finish) so the scheduler doesn't see it as stuck.
     """
     if not svc._scheduler_service:
         return
@@ -623,7 +711,7 @@ def writeback_schedules(svc: Any, group: list[dict]) -> None:
             continue
         sid = svc._schedule_msg_map.pop(m.get("msg_id", ""), None)
         if sid:
-            svc._scheduler_service.update_schedule_result(sid, "dispatched")
+            svc._scheduler_service.update_schedule_result(sid, status)
 
 
 def format_needs_input_prompt(raw_delta: str) -> str:

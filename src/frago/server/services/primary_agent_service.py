@@ -649,9 +649,11 @@ class PrimaryAgentService:
         """Push agent text back to source channel (delegates to delivery)."""
         await pa_delivery.deliver(self, text, route)
 
-    def _writeback_schedules(self, group: list[dict]) -> None:
-        """Mark scheduled_task entries handled (delegates to dispatcher)."""
-        pa_dispatcher.writeback_schedules(self, group)
+    def _writeback_schedules(
+        self, group: list[dict], *, status: str = "dispatched"
+    ) -> None:
+        """Record scheduled_task outcomes for this group (delegates to dispatcher)."""
+        pa_dispatcher.writeback_schedules(self, group, status=status)
 
 
     # -- helpers --
