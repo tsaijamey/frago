@@ -1,109 +1,131 @@
-# 设计原则
+# Frago Design Principles
 
-## 1. 设计理念
-- **简洁高效**：界面元素精简，突出核心功能
-- **一致性**：保持组件、交互和视觉风格的一致性
-- **可访问性**：确保所有用户都能无障碍使用
-- **响应式**：适配不同设备尺寸
-- **暗黑模式**：提供完整的暗黑主题支持
+English · [简体中文](DESIGN_PRINCIPLE.zh-CN.md)
 
-## 2. 色彩系统
-### 颜色变量使用规范
-- 所有页面所使用的样式类，凡是涉及颜色的，仅允许使用`web/src/styles/globals.css`中预定义的颜色变量
-- 禁止硬编码颜色值(如`#FFFFFF`、`rgb(255,255,255)`等)
-- 禁止使用Tailwind预定义的颜色类(如`bg-red-500`、`text-blue-400`等)
+frago is an operating system for AI agents. Models change often. The files, rules, and records a team builds should not have to change with them.
 
-### 主色系
-- 前景色: `var(--foreground)` (文本)
-- 背景色: `var(--background)` (背景)
-- 强调色: `var(--accent)` (主按钮hover状态)
+These seven principles govern how frago is built: from how a digital employee keeps its role when the kernel changes to why a working run becomes deterministic code.
 
-### 辅助色
-- 代码块背景: `var(--code-bg)`
-- 边框色: `var(--border)`
-- 次按钮hover背景: `var(--secondary-hover)`
+---
 
-## 3. 排版系统
-### 字体
-- 主字体: Geist Sans (--font-geist-sans)
-- 代码/辅助文本: Geist Mono (--font-geist-mono)
+## 1. Build the Operating System, Not the Model
 
-### 字号
-- 正文: 14px/1.5 (移动端), 16px/1.5 (桌面端)
-- 小文本: 12px/1.5
-- 标题: 根据层级使用相应比例
+frago does not train models. It gives models a place to work: roles, files, rules, browser tabs, a desktop, and schedules that outlive any one session.
 
-## 4. 间距系统
-- 基础单位: 4px
-- 常用间距:
-  - 小: 8px
-  - 中: 16px
-  - 大: 24px
-  - 超大: 32px
+The built-in `CoreAgent` runs directly on your own API key, so a fresh install works without another CLI. `Claude Code`, `Codex`, `OpenCode`, and `Antigravity` (`agy`) plug in through the same driver contract. No kernel is privileged, including ours.
 
-## 5. 组件设计规范
-### 按钮
-- 主按钮:
-  - 圆角: 9999px (完全圆形)
-  - 内边距: 水平16px/垂直10px (移动端), 水平20px/垂直12px (桌面端)
-  - 交互状态: 背景色变化 + 平滑过渡
+If the configured default kernel is unavailable, frago exits with code `3`. It never switches kernels without telling you.
 
-### 链接
-- 下划线: hover时显示，偏移4px
-- 图标间距: 8px
+The ontology defines seven capability facets that every kernel implements: `identity_probe`, `lifecycle_action`, `transcript_sync`, `awaiting_input_probe`, `busy_probe`, `context_watermark`, and `hook_injection`.
 
-### 列表
-- 列表项: 左边距16px，项目符号为数字
-- 行间距: 6px
+A kernel is a driver, not a host. It reads the same post, data folder, and rules as any other kernel.
 
-## 6. 交互状态
-- hover: 背景/颜色变化，持续时间200ms
-- focus: 清晰可见的轮廓
-- active: 适度的按压效果
+---
 
-## 7. 滚动条
-- 宽度: 2px（超细）
-- 颜色: 使用反差色
-  - 深色模式: 滑块 `var(--text-muted)`，轨道透明
-  - 浅色模式: 滑块 `var(--border-color)`，轨道透明
-- hover: 宽度扩展至 6px
-- 圆角: 1px
+## 2. Separate Durable Posts (+R) from Swappable Kernels (~R)
 
-## 8. 响应式策略
-- 断点: sm (640px), md (768px), lg (1024px)
-- 布局变化:
-  - 移动端: 垂直堆叠
-  - 桌面端: 水平排列
-- 字体大小: 根据视口调整
+A digital employee is a post (`+R`): duties, boundaries, data folders, knowledge domains, recipes, and a ledger. A kernel binding (`~R`) is which model drives that post today.
 
-## 9. 图标系统
-- **图标库**: Lucide React（唯一允许）
-- **风格**: 扁平线条图标，禁止彩色图标和 emoji
-- **尺寸**: 16px / 20px / 24px 三种标准尺寸
-- **颜色**: 仅继承父级文本颜色（currentColor）
-- **粗细**: strokeWidth 默认 2，可调整为 1.5
+Posts are durable. Kernels are replaceable. Swap the kernel and the post keeps its rules, memory, and work history.
 
-## 10. 开发实施
-1. **样式方案**:
-   - 使用TailwindCSS工具类优先
-   - 复杂组件可使用CSS模块
-   - 全局样式定义在`/web/src/styles/globals.css`
+This split lives in the ontology, the single source of truth at `src/frago/ontology/frago.json`. The model defines 80 domain classes in 11 groups and 25 action contracts. Every employee action, guardrail, and projection reads from that model.
 
-2. **设计标记**:
-```tsx
-// 按钮示例
-<a className="rounded-full border border-solid border-transparent 
-  transition-colors flex items-center justify-center 
-  bg-foreground text-background gap-2 
-  hover:bg-[#383838]
-  font-medium text-sm sm:text-base 
-  h-10 sm:h-12 px-4 sm:px-5 sm:w-auto">
-  <Image className="dark:invert" />
-  按钮文本
-</a>
-```
+No feature adds a parallel state file or bypasses the model. When a new requirement cannot be expressed in the current model, the model changes first, through its admission gates, before business code does.
 
-3. **设计资源**:
-- Figma设计稿链接: [待补充]
-- 图标库: 项目内`/public`目录
-- 字体: 通过CSS变量引入
+---
+
+## 3. Give Agents the Local Environment
+
+Most agent tools choose between locked-down sandboxes that block actual work and permission prompts on every command. frago uses explicit boundaries instead.
+
+- **Files have a home.** Artifacts land under `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/`.
+- **Roles have boundaries.** A post declares what it owns and what it hands off.
+- **Rules run before delivery.** Static rules, hooks, and `LightAgent` review work at defined checkpoints.
+- **The browser is already signed in.** `frago browser` reuses your session in color-coded tab groups.
+- **The desktop is a stage.** `frago desktop` runs GUI work and recordings on a background virtual screen.
+
+The goal is to let agents work on the same machine and files you use, without stealing your mouse or hiding what they do.
+
+---
+
+## 4. Externalize Memory into Four Searchable Layers
+
+A stateless model has no memory between sessions. frago keeps memory outside the model in four plain, inspectable layers:
+
+1. **Data folders** (`~/.frago/data`): reports, scripts, and artifacts.
+2. **Domain knowledge** (`frago def`): constraints and lessons saved by domain.
+3. **Session memory** (`frago session`): searchable transcripts from past runs.
+4. **Todos** (`frago todo`): work handed between sessions and employees.
+
+Memory lives in files you can read, grep, back up, and move. It does not require a hosted vector database or a vendor account.
+
+When an employee starts a new session, it reads the folders and records it needs instead of asking you to repeat the brief.
+
+The four layers are independent. You can delete one, back it up, or move it without touching the others.
+
+---
+
+## 5. Explore Once, Solidify into Zero-Token Code
+
+An agent is good at finding a path through a new task. It is a poor choice for repeating the same task every day.
+
+Once an employee works out a flow, `frago recipe` freezes it into code. Later runs execute deterministically at zero token cost. Recipes declare their secrets, request only the permissions they need, and run inside kernel-level path isolation (`bwrap` on Linux, `sandbox-exec` on macOS).
+
+The agent explores. The recipe repeats. Each run makes the next one cheaper and more predictable.
+
+Recipes are ordinary files under `~/.frago/recipes/`. You can inspect, version, share, or delete them like any other code.
+
+---
+
+## 6. Parallel Work with Human Judgment at Forks
+
+Work should run in parallel without turning into a swarm. An execution-role employee can start isolated same-role clones with `frago employee clone`, each in its own working directory such as a `git worktree`. Clones inherit the post's rules and report back when done.
+
+Clones cannot spawn their own clones (`depth=1`). The number stays bounded, and the work tree stays readable.
+
+Humans are asked only where judgment matters. When a decision is ready, an employee hands over a decision card (`frago app ask`). Non-blocking items go to the decision inbox (`frago app propose`); command-by-command permission popups are not the default.
+
+Clones are visible in the cockpit task tree, so parallel work stays easy to inspect.
+
+---
+
+## 7. Local-First and Zero Prior Configuration
+
+A new user on a clean machine should not need to know the directory layout, install a second CLI, or edit config files before the first task.
+
+The one-line installer adds the CLI and the built-in `CoreAgent`, starts the local service, and opens the cockpit at `http://127.0.0.1:8093`. The `#setup` wizard sets language, model provider, API key, runs a read-only connectivity test, and reviews hooks.
+
+All data, ledgers, recipes, and sessions stay on your machine under `~/.frago/`. Nothing requires a frago cloud account.
+
+When a default fails, frago reports the failure and the next step. It does not silently switch kernels, skip a missing dependency, or rely on a developer's local setup.
+
+Nothing in the default path asks for a cloud login, a Node.js install, or a manual config edit.
+
+---
+
+## How These Principles Fit Together
+
+The kernel layer is replaceable, the post layer is durable, and the memory layer is plain files. The execution layer is deterministic code plus two workspaces, and the guardrail layer reviews work and asks you only at key forks.
+
+When a proposed feature conflicts with one of these principles, the principle wins. If a feature needs a new exception, change the model and document the trade-off first.
+
+---
+
+## Anti-Goals
+
+frago deliberately does not build the following:
+
+- **A cloud multi-tenant black box.** A frago server serves one owner or one trusted team. It is not a public SaaS platform.
+- **A drag-and-drop workflow graph.** Workflows are written by agents exploring the local environment, then frozen into code. You do not draw the graph up front.
+- **Unbounded recursive clones.** Clones are capped at `depth=1`. No infinite recursion and no runaway swarm.
+- **A kernel lock-in layer.** The built-in `CoreAgent` is a default, not a requirement. Any supported kernel can drive any post.
+- **A hidden memory store.** Memory stays in plain local files that you can inspect and export.
+
+---
+
+## Further Reading
+
+- [Core Concepts](docs/concepts.md)
+- [Architecture North Star](docs/architecture-north-star.md)
+- [README](README.md)
+- [Contributing](CONTRIBUTING.md)
