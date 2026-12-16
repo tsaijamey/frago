@@ -123,8 +123,12 @@ class _Session:
     pending: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=QUEUE_MAX))
     #: 最近一轮的结论，供 ``send`` 在等到的情形下直接交出。
     last_result: dict[str, object] = field(default_factory=dict)
-    #: 最近一次有动静的时刻，空闲回收据此判。
+    #: 最近一次有动静的时刻（入队、投喂、收到 stdout 进展或 result、状态切换），供外部观测与活跃锚点读取。
     touched_at: float = field(default_factory=time.time)
+    #: 当前忙碌轮次最近一次真实进展的时刻（入队/投喂/收到 stdout 事件时刷新），静默超时据此判定。
+    last_progress_at: float = field(default_factory=time.time)
+    #: 进入 ``idle`` 状态的独立起始时刻，与 ``touched_at`` / ``last_progress_at`` 解耦，空闲回收据此判定。
+    idle_since: float | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
     feeder: threading.Thread | None = None
     reader: threading.Thread | None = None
@@ -580,8 +584,12 @@ def _spawn(sess: _Session) -> None:
             env=env,
             bufsize=1,  # 行缓冲：一轮的 result 立刻读得到，不等它攒满
         )
+    now = time.time()
     sess.proc = proc
     sess.state = "starting"
+    sess.touched_at = now
+    sess.last_progress_at = now
+    sess.idle_since = None
     sess.turn_done.clear()
     sess.reader = threading.Thread(
         target=_read_loop, args=(sess,), name=f"coreagent-read-{sess.session_id[:16]}", daemon=True
@@ -617,6 +625,7 @@ def _reclaim(sess: _Session) -> None:
     proc = sess.proc
     sess.proc = None
     sess.state = "absent"
+    sess.idle_since = None
     if proc is None:
         return
     _let_it_go(proc, _REAP_GRACE_S, "空闲回收")
@@ -674,9 +683,79 @@ def _let_it_go(proc: subprocess.Popen, grace: float, what: str) -> None:
                 cleanup()
 
 
+def _proc_has_exited(proc: subprocess.Popen | None) -> bool:
+    """安全探测底层进程是否已退出（兼容缺少 ``poll()`` 的 ``TmuxCoreProcess`` 与测试替身）。"""
+    if proc is None:
+        return True
+    poll_fn = getattr(proc, "poll", None)
+    if callable(poll_fn):
+        return poll_fn() is not None
+    return False
+
+
+def _reconcile_ontology_on_interrupt(
+    sess: _Session,
+    *,
+    reason: str,
+    is_alive: bool,
+    onto_turn_seq: int | None = None,
+) -> None:
+    """在锁外将仍滞留于 ``running`` / ``queued`` 的本体会话状态收口为可追溯的 ``error``。"""
+    with contextlib.suppress(Exception):
+        from frago.session.service import can_write_ontology_store, get_default_session_service
+
+        onto_svc = get_default_session_service()
+        if not can_write_ontology_store(onto_svc):
+            return
+        rec = onto_svc.get_session(sess.session_id)
+        if rec is None or rec.lifecycle_state not in ("running", "queued"):
+            return
+        onto_svc.reconcile_session_lifecycle(
+            sess.session_id,
+            agent_kernel_id="coreagent",
+            origin=_resolve_coreagent_origin(sess, onto_svc),
+            is_alive=is_alive,
+            observed_error=reason,
+            turn_seq=onto_turn_seq,
+        )
+
+
+def _note_turn_timeout(session_id: str, cwd: str, silent_s: float) -> None:
+    """往会话记录里补一行：本轮因连续无进展而触发静默超时。"""
+    from frago.session import coreagent_store
+
+    try:
+        path = coreagent_store.find_session_file(session_id)
+        if path is None:
+            return
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        mins = max(1, int(round(silent_s / 60.0)))
+        row = {
+            "type": "system",
+            "subtype": "informational",
+            "level": "warning",
+            "isMeta": True,
+            "content": (
+                f"本轮已连续约 {mins} 分钟无任何进展输出，调度器在 {when} 按静默超时释放忙碌锁"
+                "（未立即强杀进程，你可查看进展、发送后续指令或手动结束运行）。"
+            ),
+            "sessionId": session_id,
+            "cwd": cwd,
+            "timestamp": when,
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        logger.warning("往会话记录里写「静默超时」提示行失败（session=%s）", session_id, exc_info=True)
+
+
 def _read_loop(sess: _Session) -> None:
     """读常驻进程的 stdout：逐行判，每读到一条 ``result`` 就是一轮结论到了。"""
-    from frago.server.services.coreagent_output import is_interjection_line, result_from_line
+    from frago.server.services.coreagent_output import (
+        is_interjection_line,
+        is_progress_line,
+        result_from_line,
+    )
 
     proc = sess.proc
     if proc is None or proc.stdout is None:
@@ -690,8 +769,27 @@ def _read_loop(sess: _Session) -> None:
                         # 中途插话被内核并入当前轮次：消费 1 条已投喂计数，但当前轮次仍在跑，至少保留 1
                         if sess.in_flight > 1:
                             sess.in_flight -= 1
-                        sess.touched_at = time.time()
-                continue  # system / assistant / hook 回执那些行：与本轮结论无关
+                        now = time.time()
+                        sess.touched_at = now
+                        sess.last_progress_at = now
+                        if sess.state == "idle":
+                            sess.idle_since = now
+                elif is_progress_line(line):
+                    with sess.lock:
+                        # 内核持续输出工具调用/结果/思考等进展行：刷新活跃与进展锚点，防止长程活跃任务被误判超时
+                        now = time.time()
+                        sess.touched_at = now
+                        sess.last_progress_at = now
+                        if sess.state == "starting":
+                            sess.state = (
+                                "busy" if (sess.in_flight > 0 or sess.pending.qsize() > 0) else "idle"
+                            )
+                            if sess.state == "idle":
+                                sess.idle_since = now
+                        elif sess.state == "idle":
+                            # 若此前因静默超时释放到 idle 后进程又恢复输出，顺延 idle_since 避免中途被误回收
+                            sess.idle_since = now
+                continue
             with sess.lock:
                 completed_seq = (
                     sess.in_flight_turns.pop(0) if sess.in_flight_turns else sess.turn_seq
@@ -707,16 +805,20 @@ def _read_loop(sess: _Session) -> None:
                     continue
                 sess.last_result.clear()
                 sess.last_result.update(found)
-                sess.touched_at = time.time()
+                now = time.time()
+                sess.touched_at = now
+                sess.last_progress_at = now
                 still_running = sess.in_flight > 0 or sess.pending.qsize() > 0
                 if still_running:
                     # 管道或队列里还有后续已投喂/排队轮次：保持 busy，防止协调器误判 idle 强杀
                     sess.state = "busy"
+                    sess.idle_since = None
                 elif sess.reload_on_idle:
                     sess.reload_on_idle = False
                     _reclaim(sess)
                 elif sess.state in ("busy", "starting"):
                     sess.state = "idle"
+                    sess.idle_since = now
             if not still_running:
                 with contextlib.suppress(Exception):
                     import os
@@ -820,11 +922,26 @@ def _read_loop(sess: _Session) -> None:
         logger.warning("读 coreagent stdout 时出错（session=%s）", sess.session_id, exc_info=True)
     finally:
         # 进程没了（自己退的、被杀的、收掉的）。把这一场退回 absent，下一句话重新起。
+        was_busy_unclosed = False
+        exit_onto_turn_seq: int | None = None
         with sess.lock:
             if sess.proc is proc:
+                was_busy_unclosed = sess.state in ("busy", "starting") and not sess.closed
+                if was_busy_unclosed:
+                    exit_onto_turn_seq = sess.onto_turn_seqs.pop(sess.turn_seq, None)
                 sess.proc = None
                 sess.state = "absent"
+                sess.idle_since = None
+                sess.in_flight = 0
+                sess.in_flight_turns.clear()
         sess.turn_done.set()  # 别让正在等的人一直等下去
+        if was_busy_unclosed:
+            _reconcile_ontology_on_interrupt(
+                sess,
+                reason="coreagent_process_exited",
+                is_alive=False,
+                onto_turn_seq=exit_onto_turn_seq,
+            )
         logger.info("coreagent 进程结束了（session=%s）", sess.session_id)
 
 
@@ -873,44 +990,83 @@ def _wake_feeder(sess: _Session) -> None:
 
 
 def _sweep(sess: _Session) -> None:
-    """闲着的时候过一遍：卡住的那一轮放开，闲够了的进程回收。
+    """闲着的时候过一遍：真正无进展卡住的一轮放开，闲够了的进程回收。
 
-    从前这两件事都挂在喂料线程「等 queue 超时」上——一轮跑完才轮到看一眼，卡住的那一轮
-    要等满 ``TURN_TIMEOUT_S`` 才被发现。现在归看护线程按固定的间隔看，投喂那条路只负责
-    有话就写。
+    - ``busy`` 态以 ``last_progress_at`` 判静默超时：只要内核仍在持续产出工具调用/结果等
+      stdout 进展事件，长程任务不受 ``TURN_TIMEOUT_S`` 一刀切中断；
+    - 触发静默超时释放到 ``idle`` 时，显式将 ``idle_since`` 与 ``touched_at`` 重置为 ``now``，
+      彻底解耦超时兜底与空闲回收，杜绝次秒误杀活跃/刚超时的进程；
+    - ``idle`` 态仅按独立的 ``idle_since``（缺省回退 ``touched_at``）满 ``IDLE_EVICT_S``
+      后回收，确保真正僵死无响应且长期无人理会的进程仍能兜底收口。
     """
     now = time.time()
     timed_out_starting_sid: str | None = None
+    timed_out_busy_info: tuple[int | None, float, str] | None = None
+    dead_busy_onto_seq: int | None = None
+    dead_busy = False
+    evicted_idle_onto_seq: int | None = None
+    evicted_idle = False
     with sess.lock:
         if sess.pending.qsize() > 0 or sess.pending_turns:
             return  # 刚有新话：马上就去取，不在这儿动状态
         if sess.state == "starting":
-            if sess.proc is None or sess.proc.poll() is not None:
+            if _proc_has_exited(sess.proc):
                 _reclaim(sess)
                 return
             if now - sess.touched_at <= 60.0:
                 return
             if sess.in_flight > 0:
                 sess.state = "busy"
+                sess.touched_at = now
+                sess.last_progress_at = now
+                sess.idle_since = None
                 return
             logger.warning("coreagent 启动超时未就绪，回收窗格（session=%s）", sess.session_id)
             _reclaim(sess)
             sess.turn_done.set()
             timed_out_starting_sid = sess.session_id
         elif sess.state == "busy":
-            if now - sess.touched_at <= TURN_TIMEOUT_S:
+            if _proc_has_exited(sess.proc):
+                dead_busy_onto_seq = sess.onto_turn_seqs.pop(sess.turn_seq, None)
+                sess.in_flight = 0
+                sess.in_flight_turns.clear()
+                _reclaim(sess)
+                sess.turn_done.set()
+                dead_busy = True
+            else:
+                silent_s = now - sess.last_progress_at
+                if silent_s <= TURN_TIMEOUT_S:
+                    return
+                # 连续 TURN_TIMEOUT_S 没有任何进展输出：释放忙碌锁、解耦 idle_since，让下一句可介入，
+                # 同时保留进程满 IDLE_EVICT_S 后再兜底回收。
+                logger.warning(
+                    "这一轮连续 %.0fs 无任何进展，按静默超时处理（session=%s turn_seq=%s）",
+                    silent_s,
+                    sess.session_id,
+                    sess.turn_seq,
+                )
+                onto_tseq = sess.onto_turn_seqs.pop(sess.turn_seq, None)
+                timed_out_busy_info = (onto_tseq, silent_s, sess.cwd)
+                sess.state = "idle"
+                sess.idle_since = now
+                sess.touched_at = now
+                sess.in_flight = 0
+                sess.in_flight_turns.clear()
+                sess.turn_done.set()
+        elif sess.state == "idle":
+            idle_anchor = sess.idle_since if sess.idle_since is not None else sess.touched_at
+            if now - idle_anchor <= IDLE_EVICT_S:
                 return
-            # 一轮跑得太久还没交卷：别把这一场锁死，让下一句还能发。
-            logger.warning("这一轮等不到结论，按超时处理（session=%s turn_seq=%s）", sess.session_id, sess.turn_seq)
-            sess.state = "idle"
-            sess.turn_done.set()
-            return
-        elif sess.state != "idle" or now - sess.touched_at <= IDLE_EVICT_S:
-            return
-        else:
             # 闲够久了：把进程收掉，这一场退回 absent。下次来话重新起、重放一次历史。
-            logger.info("coreagent 空闲回收（session=%s）", sess.session_id)
+            logger.info(
+                "coreagent 空闲回收（session=%s idle_s=%.0f）",
+                sess.session_id,
+                now - idle_anchor,
+            )
+            evicted_idle_onto_seq = sess.onto_turn_seqs.get(sess.turn_seq)
             _reclaim(sess)
+            evicted_idle = True
+        else:
             return
 
     if timed_out_starting_sid:
@@ -924,6 +1080,29 @@ def _sweep(sess: _Session) -> None:
                     onto_svc.store.batch_reconcile_states(
                         [(timed_out_starting_sid, "error", "coreagent_startup_timeout")]
                     )
+    elif dead_busy:
+        _reconcile_ontology_on_interrupt(
+            sess,
+            reason="coreagent_process_exited",
+            is_alive=False,
+            onto_turn_seq=dead_busy_onto_seq,
+        )
+    elif timed_out_busy_info is not None:
+        onto_tseq, silent_s, cwd = timed_out_busy_info
+        _note_turn_timeout(sess.session_id, cwd, silent_s)
+        _reconcile_ontology_on_interrupt(
+            sess,
+            reason="coreagent_turn_silence_timeout",
+            is_alive=True,
+            onto_turn_seq=onto_tseq,
+        )
+    elif evicted_idle:
+        _reconcile_ontology_on_interrupt(
+            sess,
+            reason="coreagent_idle_evicted",
+            is_alive=False,
+            onto_turn_seq=evicted_idle_onto_seq,
+        )
 
 
 def _feed_one(sess: _Session, prompt: str) -> None:
@@ -938,13 +1117,16 @@ def _feed_one(sess: _Session, prompt: str) -> None:
             sess.pending.put(prompt)
             time.sleep(1.0)
             return
+        now = time.time()
         if sess.state != "busy":
             # 这一场正闲着：这一句开新一轮，状态与交卷标志都归它。已经忙着的就只是往里
             # 递一句——那一轮的交卷标志照旧归它自己，别被人递话这件事清掉。
             sess.state = "busy"
+            sess.idle_since = None
             sess.last_result.clear()
             sess.turn_done.clear()
-        sess.touched_at = time.time()
+        sess.touched_at = now
+        sess.last_progress_at = now
         seq = sess.pending_turns.pop(0) if sess.pending_turns else sess.turn_seq
         if seq <= 0:
             sess.turn_seq += 1
@@ -1039,7 +1221,10 @@ def _enqueue(sess: _Session, prompt: str) -> None:
                 f"这一场排了 {QUEUE_MAX} 句还没轮到，等它答完再说（排满时当场拒绝，"
                 "不丢你已经发出去的话）"
             ) from None
-        sess.touched_at = time.time()
+        now = time.time()
+        sess.touched_at = now
+        sess.last_progress_at = now
+        sess.idle_since = None
         sess.turn_seq += 1
         enqueued_turn_seq = sess.turn_seq
         sess.pending_turns.append(enqueued_turn_seq)

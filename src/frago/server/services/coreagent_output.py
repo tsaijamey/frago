@@ -41,6 +41,29 @@ def result_from_line(line: str) -> dict[str, Any] | None:
     return None
 
 
+_PROGRESS_EVENT_TYPES = frozenset(
+    {"assistant", "user", "system", "thinking", "tool", "result", "done", "error", "final"}
+)
+
+
+def is_progress_line(line: str) -> bool:
+    """判断单行 stdout 是否为内核发出的有效进展事件（思考、工具调用、工具回执、系统/hook 事件等）。
+
+    用于常驻调度器刷新 ``last_progress_at`` / ``touched_at``，区分「持续活跃的长程任务」与
+    「真正无输出卡死」。空行或非 JSON 噪音不刷新活跃时间戳。
+    """
+    line = line.strip()
+    if not line.startswith("{"):
+        return False
+    try:
+        obj = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    return obj.get("type") in _PROGRESS_EVENT_TYPES
+
+
 def is_interjection_line(line: str) -> bool:
     """判断单行 stdout 是否为内核在当前轮次中途消费插话（``KernelEvent::Interjection``）发出的 user 文本事件。"""
     line = line.strip()
