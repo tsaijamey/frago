@@ -225,6 +225,8 @@ class WebuiSessionsConfig(BaseModel):
     wedged_grace_secs: int = 1800
     # 确认真死锁前连续观测到终端窗格文本哈希不变的最少巡检次数，默认 3 次
     wedged_min_unchanged_scans: int = 3
+    # 卡死取证现场（frago-wedged-*）最长保留时长（秒），默认 86400 秒（24 小时）；<=0 表示不自动清理
+    wedged_forensic_ttl_secs: int = 86400
 
 
 class HookReviewConfig(BaseModel):

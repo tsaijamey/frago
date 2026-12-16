@@ -2363,6 +2363,67 @@ export async function setDesktopNarrationMode(
   });
 }
 
+export interface DesktopVoiceCapabilities {
+  active_tier: 'tier0_local_or_browser' | 'tier1_profile_asr_tts' | 'tier2_realtime_duplex';
+  stt_backend: string;
+  tier1_profile_configured: boolean;
+  tier1_model?: string;
+  local_stt: {
+    available: boolean;
+    backend: string;
+    model?: string;
+    model_cached?: boolean;
+    cache_dir?: string;
+  };
+  browser_speech_fallback: boolean;
+  tts_primary: string;
+  tts_local_fallback: {
+    available: boolean;
+    backend: string;
+    reason?: string;
+  };
+  echo_window_sec: number;
+  barge_in_supported: boolean;
+  streaming_captions_supported: boolean;
+  cache_dir?: string;
+}
+
+/** 查询虚拟桌面三档自适应语音前厅能力（Tier 0 零密钥离线/浏览器 + Tier 1 连接档）。 */
+export async function getDesktopVoiceCapabilities(): Promise<DesktopVoiceCapabilities> {
+  return fetchApi<DesktopVoiceCapabilities>('/workbench/desktop-voice/capabilities');
+}
+
+export interface DesktopVoiceInterruptResult {
+  ok: boolean;
+  session_id?: string | null;
+  elapsed_ms?: number;
+  scene_preserved?: boolean;
+  broker?: Record<string, unknown>;
+  session?: Record<string, unknown>;
+}
+
+/** 亚秒级急停桌面活动批处理、静音语音队列并温和停轮（绝不销毁终端与浏览器现场）。 */
+export async function interruptDesktopExecution(params?: {
+  session_id?: string | null;
+  reason?: string;
+  abort_batch?: boolean;
+  stop_speech?: boolean;
+  interrupt_session?: boolean;
+  follow_up_text?: string | null;
+}): Promise<DesktopVoiceInterruptResult> {
+  return fetchApi<DesktopVoiceInterruptResult>('/workbench/desktop-voice/interrupt', {
+    method: 'POST',
+    body: JSON.stringify({
+      session_id: params?.session_id ?? null,
+      reason: params?.reason ?? 'toolbar_emergency_stop',
+      abort_batch: params?.abort_batch ?? true,
+      stop_speech: params?.stop_speech ?? true,
+      interrupt_session: params?.interrupt_session ?? true,
+      follow_up_text: params?.follow_up_text ?? null,
+    }),
+  });
+}
+
 
 
 

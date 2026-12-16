@@ -110,10 +110,15 @@ export interface SendToSessionState {
   addEmployee: (employee: EmployeeItem) => void;
   removeEmployee: (id: string) => void;
   /**
-   * 人通过 Quote 引用进输入框的原文片段，发出去时按 `"""\n...\n"""\n>>> ` 拼入消息。
+   * 人通过 Quote 引用进输入框的原文片段，每条可自带专属批注 `note`，发出去时按成对交错格式序列化。
    */
   quotes: ComposerQuoteItem[];
-  addQuote: (text: string, sourceMarkId?: string) => void;
+  addQuote: (
+    text: string,
+    sourceMarkId?: string,
+    options?: { note?: string; sourceFile?: string }
+  ) => string | null;
+  updateQuoteNote: (id: string, note: string) => void;
   removeQuote: (id: string) => void;
   removeQuoteByMarkId: (markId: string) => void;
   clearQuotes: () => void;
@@ -411,14 +416,46 @@ export function useSendToSession(
   const removeEmployee = useCallback((id: string) => {
     setEmployees((prev) => prev.filter((e) => e.member_post_id !== id));
   }, []);
-  const addQuote = useCallback((rawQuote: string, sourceMarkId?: string) => {
-    const trimmed = rawQuote.trim();
-    if (!trimmed) return;
-    const id = `q_${Date.now()}_${(quoteIdSeq.current += 1)}`;
-    setQuotes((prev) => {
-      if (sourceMarkId && prev.some((q) => q.sourceMarkId === sourceMarkId)) return prev;
-      return [...prev, sourceMarkId ? { id, text: trimmed, sourceMarkId } : { id, text: trimmed }];
-    });
+  const addQuote = useCallback(
+    (
+      rawQuote: string,
+      sourceMarkId?: string,
+      options?: { note?: string; sourceFile?: string }
+    ): string | null => {
+      const trimmed = rawQuote.trim();
+      if (!trimmed) return null;
+      const normalizedNote = options?.note !== undefined ? options.note : undefined;
+      const normalizedSourceFile = options?.sourceFile?.trim() || undefined;
+      const newId = `q_${Date.now()}_${(quoteIdSeq.current += 1)}`;
+      let resolvedId = newId;
+      setQuotes((prev) => {
+        if (sourceMarkId) {
+          const existing = prev.find((q) => q.sourceMarkId === sourceMarkId);
+          if (existing) {
+            resolvedId = existing.id;
+            if (normalizedNote && !existing.note?.trim()) {
+              return prev.map((q) =>
+                q.id === existing.id ? { ...q, note: normalizedNote } : q
+              );
+            }
+            return prev;
+          }
+        }
+        const nextItem: ComposerQuoteItem = {
+          id: newId,
+          text: trimmed,
+          ...(normalizedNote !== undefined ? { note: normalizedNote } : {}),
+          ...(sourceMarkId ? { sourceMarkId } : {}),
+          ...(normalizedSourceFile ? { sourceFile: normalizedSourceFile } : {}),
+        };
+        return [...prev, nextItem];
+      });
+      return resolvedId;
+    },
+    []
+  );
+  const updateQuoteNote = useCallback((id: string, note: string) => {
+    setQuotes((prev) => prev.map((q) => (q.id === id ? { ...q, note } : q)));
   }, []);
   const removeQuote = useCallback((id: string) => {
     setQuotes((prev) => prev.filter((q) => q.id !== id));
@@ -809,6 +846,7 @@ export function useSendToSession(
     removeEmployee,
     quotes,
     addQuote,
+    updateQuoteNote,
     removeQuote,
     removeQuoteByMarkId,
     clearQuotes,

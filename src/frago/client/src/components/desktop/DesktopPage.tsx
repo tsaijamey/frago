@@ -11,11 +11,12 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Monitor, Moon, RefreshCw, SlidersHorizontal, Volume2, VolumeX, X } from 'lucide-react';
+import { Mic, Monitor, Moon, RefreshCw, SlidersHorizontal, Square, Volume2, VolumeX, X } from 'lucide-react';
 import {
   desktopAppUrl,
   getActiveDesktopSession,
   getDesktopNarrationMode,
+  interruptDesktopExecution,
   setDesktopNarrationMode,
   type DesktopNarrationMode,
 } from '@/api/client';
@@ -125,6 +126,18 @@ export default function DesktopPage() {
   const [soundUnlocked, setSoundUnlocked] = useState<boolean>(false);
   const [activeApp, setActiveApp] = useState<VirtualAppKey>('all');
   const [selectedAgent, setSelectedAgent] = useState<string>('');
+  const [voiceListenMode, setVoiceListenMode] = useState<'idle' | 'ptt' | 'continuous'>('idle');
+  const [voiceSpeaking, setVoiceSpeaking] = useState<boolean>(false);
+  const [voiceTranscribing, setVoiceTranscribing] = useState<boolean>(false);
+  const [voiceExecuting, setVoiceExecuting] = useState<boolean>(false);
+  const [voiceTranscript, setVoiceTranscript] = useState<string>('');
+  const [voiceTranscriptFinal, setVoiceTranscriptFinal] = useState<boolean>(true);
+  const [voiceNotice, setVoiceNotice] = useState<string>('');
+  const voiceHoldTimerRef = useRef<number | null>(null);
+  const voicePttTriggeredRef = useRef<boolean>(false);
+  const voiceCaptionClearTimerRef = useRef<number | null>(null);
+  const voiceNoticeClearTimerRef = useRef<number | null>(null);
+  const lastEscPressRef = useRef<number>(0);
   const configRef = useRef({
     resolution: RESOLUTIONS[0] as string,
     fps: FPS_OPTIONS[0] as string,
@@ -264,6 +277,40 @@ export default function DesktopPage() {
         if (typeof data.agent === 'string' && data.agent.trim() && !userPickedAgentRef.current) {
           setSelectedAgent(data.agent.trim());
         }
+        if (data.voiceListenMode === 'idle' || data.voiceListenMode === 'ptt' || data.voiceListenMode === 'continuous') {
+          setVoiceListenMode(data.voiceListenMode);
+        }
+        if (typeof data.voiceSpeaking === 'boolean') {
+          setVoiceSpeaking(data.voiceSpeaking);
+        }
+        if (typeof data.voiceTranscribing === 'boolean') {
+          setVoiceTranscribing(data.voiceTranscribing);
+        }
+        if (typeof data.voiceExecuting === 'boolean') {
+          setVoiceExecuting(data.voiceExecuting);
+        }
+        if (typeof data.voiceTranscript === 'string' && data.voiceTranscript.trim()) {
+          setVoiceTranscript(data.voiceTranscript.trim());
+          setVoiceTranscriptFinal(data.voiceFinal !== false);
+          if (voiceCaptionClearTimerRef.current !== null) {
+            window.clearTimeout(voiceCaptionClearTimerRef.current);
+          }
+          if (data.voiceFinal !== false) {
+            voiceCaptionClearTimerRef.current = window.setTimeout(() => {
+              setVoiceTranscript('');
+            }, 4600);
+          }
+        }
+        if (typeof data.voiceNotice === 'string' && data.voiceNotice.trim()) {
+          const nextNotice = data.voiceNotice.trim();
+          setVoiceNotice(nextNotice);
+          if (voiceNoticeClearTimerRef.current !== null) {
+            window.clearTimeout(voiceNoticeClearTimerRef.current);
+          }
+          voiceNoticeClearTimerRef.current = window.setTimeout(() => {
+            setVoiceNotice((cur) => (cur === nextNotice ? '' : cur));
+          }, 2600);
+        }
       }
     };
     window.addEventListener('message', onMessage);
@@ -320,10 +367,24 @@ export default function DesktopPage() {
   }, [isActive, postToStage]);
 
   useEffect(() => {
+    return () => {
+      if (voiceHoldTimerRef.current !== null) window.clearTimeout(voiceHoldTimerRef.current);
+      if (voiceCaptionClearTimerRef.current !== null) window.clearTimeout(voiceCaptionClearTimerRef.current);
+      if (voiceNoticeClearTimerRef.current !== null) window.clearTimeout(voiceNoticeClearTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isActive) return;
 
-    const postHotkey = (action: 'alt-right-down' | 'alt-right-up' | 'ctrl-right-down') => {
+    const postHotkey = (action: 'alt-right-down' | 'alt-right-up' | 'ctrl-right-down' | 'esc-double') => {
       postToStage({ type: 'frago:desktop-hotkey', action });
+    };
+
+    const isEditableElement = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -332,6 +393,18 @@ export default function DesktopPage() {
         if (!e.repeat) postHotkey('alt-right-down');
       } else if (e.code === 'ControlRight' && !e.repeat) {
         postHotkey('ctrl-right-down');
+      } else if (e.altKey && e.code === 'Space' && !e.repeat && !isEditableElement(e.target)) {
+        // 友好通用快捷键：Alt + Space 切换持续语音指挥（兼容无右 Alt / 右 Ctrl 的紧凑键盘）
+        e.preventDefault();
+        postToStage({ type: 'frago:desktop-voice-cmd', action: 'toggle-continuous' });
+      } else if (e.code === 'Escape' && !e.repeat && !isEditableElement(e.target)) {
+        const now = Date.now();
+        if (now - lastEscPressRef.current <= 600) {
+          lastEscPressRef.current = 0;
+          postHotkey('esc-double');
+        } else {
+          lastEscPressRef.current = now;
+        }
       }
     };
 
@@ -455,6 +528,75 @@ export default function DesktopPage() {
     setSelectedAgent(nextAgent);
     postToStage({ type: 'frago:desktop-agent', agent: nextAgent });
   };
+
+  // 顶部语音指挥控件：单击切换持续监听，长按 (>220ms) 触发按住对讲（PTT），松手即发
+  const handleVoicePointerDown = () => {
+    voicePttTriggeredRef.current = false;
+    if (voiceHoldTimerRef.current !== null) {
+      window.clearTimeout(voiceHoldTimerRef.current);
+    }
+    voiceHoldTimerRef.current = window.setTimeout(() => {
+      voiceHoldTimerRef.current = null;
+      voicePttTriggeredRef.current = true;
+      setVoiceListenMode('ptt');
+      postToStage({ type: 'frago:desktop-voice-cmd', action: 'ptt-start' });
+    }, 220);
+  };
+
+  const handleVoicePointerUp = () => {
+    if (voiceHoldTimerRef.current !== null) {
+      window.clearTimeout(voiceHoldTimerRef.current);
+      voiceHoldTimerRef.current = null;
+    }
+    if (voicePttTriggeredRef.current) {
+      voicePttTriggeredRef.current = false;
+      setVoiceListenMode('idle');
+      postToStage({ type: 'frago:desktop-voice-cmd', action: 'ptt-stop' });
+      return;
+    }
+    postToStage({ type: 'frago:desktop-voice-cmd', action: 'toggle-continuous' });
+  };
+
+  const handleVoicePointerCancel = () => {
+    if (voiceHoldTimerRef.current !== null) {
+      window.clearTimeout(voiceHoldTimerRef.current);
+      voiceHoldTimerRef.current = null;
+    }
+    if (voicePttTriggeredRef.current) {
+      voicePttTriggeredRef.current = false;
+      setVoiceListenMode('idle');
+      postToStage({ type: 'frago:desktop-voice-cmd', action: 'ptt-stop' });
+    }
+  };
+
+  const handleVoiceStop = () => {
+    if (voiceListenMode !== 'idle') {
+      setVoiceListenMode('idle');
+      postToStage({ type: 'frago:desktop-voice-cmd', action: 'stop-listening' });
+    }
+    setVoiceSpeaking(false);
+    setVoiceExecuting(false);
+    postToStage({ type: 'frago:desktop-voice-cmd', action: 'emergency-stop' });
+    if (frameState !== 'ready') {
+      interruptDesktopExecution({ session_id: sessionId, reason: 'toolbar_emergency_stop' }).catch(() => {});
+    }
+  };
+
+  const isVoiceBusy =
+    voiceListenMode !== 'idle' || voiceTranscribing || voiceSpeaking || voiceExecuting;
+  const showVoiceFloat = isVoiceBusy || Boolean(voiceTranscript) || Boolean(voiceNotice);
+  const voiceCaptionText =
+    voiceTranscript ||
+    voiceNotice ||
+    (voiceListenMode === 'ptt'
+      ? '说话中…'
+      : voiceListenMode === 'continuous'
+        ? '聆听中，请直接说话'
+        : voiceTranscribing
+          ? '识别中…'
+          : voiceSpeaking
+            ? '播报中…'
+            : '正在执行…');
 
   const selectedAgentObj = orderedAgents.find((a) => a.agent_type === selectedAgent);
 
@@ -646,7 +788,40 @@ export default function DesktopPage() {
             </button>
           ))}
         </div>
-        <div className="dt-agent-selector ml-auto flex items-center gap-1.5" data-testid="desktop-agent-selector">
+
+        <div className="dt-agent-selector ml-auto flex items-center gap-2" data-testid="desktop-agent-selector">
+          <button
+            type="button"
+            className={`dt-voice-mic-btn ${
+              voiceListenMode === 'continuous'
+                ? 'is-listening'
+                : voiceListenMode === 'ptt'
+                  ? 'is-speaking'
+                  : ''
+            }`}
+            data-testid="desktop-voice-trigger"
+            data-listen-mode={voiceListenMode}
+            onPointerDown={handleVoicePointerDown}
+            onPointerUp={handleVoicePointerUp}
+            onPointerLeave={handleVoicePointerCancel}
+            onPointerCancel={handleVoicePointerCancel}
+            title="单击开启聆听，长按说话（快捷键：Alt+Space）"
+            aria-pressed={voiceListenMode !== 'idle'}
+          >
+            {voiceListenMode !== 'idle' ? (
+              <span className="dt-voice-pulse-dot" aria-hidden="true" />
+            ) : null}
+            <Mic size={12} />
+            <span>
+              {voiceListenMode === 'continuous'
+                ? '聆听中'
+                : voiceListenMode === 'ptt'
+                  ? '说话中'
+                  : voiceTranscribing
+                    ? '识别中…'
+                    : '语音指挥'}
+            </span>
+          </button>
           <span className="text-[11px] font-medium text-text-muted">
             {t('desktop.agentLabel', { defaultValue: 'Agent' })}
           </span>
@@ -784,6 +959,38 @@ export default function DesktopPage() {
             }}
             onError={() => setFrameState('error')}
           />
+
+          {showVoiceFloat ? (
+            <div
+              className={`dt-voice-float ${voiceTranscript && !voiceTranscriptFinal ? 'is-interim' : ''}`}
+              data-testid="desktop-voice-float"
+              role="status"
+              aria-live="polite"
+            >
+              <span
+                className={`dt-voice-float-dot ${voiceListenMode !== 'idle' ? 'is-pulsing' : ''}`}
+                aria-hidden="true"
+              />
+              <span
+                className="dt-voice-float-text"
+                data-testid="desktop-voice-caption-bubble"
+              >
+                {voiceCaptionText}
+              </span>
+              {isVoiceBusy ? (
+                <button
+                  type="button"
+                  className="dt-voice-float-stop"
+                  data-testid="desktop-voice-stop"
+                  onClick={handleVoiceStop}
+                  title="停止当前操作并静音（双击 Esc）"
+                >
+                  <Square size={9} fill="currentColor" />
+                  <span>停止</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           {!showCanvas && (
             <div className="dt-placeholder">

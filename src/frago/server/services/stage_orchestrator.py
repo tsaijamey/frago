@@ -753,6 +753,185 @@ def orchestrate_stage_session(
 GROQ_TRANSCRIPTION_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_WHISPER_MODEL = "whisper-large-v3-turbo"
 DESKTOP_OPERATOR_POST_ID = "desktop-operator"
+ASR_CACHE_DIR: Path = Path.home() / ".frago" / "cache" / "asr"
+DEFAULT_LOCAL_STT_MODEL = "mlx-community/whisper-tiny"
+ECHO_WINDOW_DEFAULT_SEC = 8.0
+
+#: 明确急停/中止短语（精准整句/短语匹配，避免误杀「帮我写个停止按钮」等普通需求）
+_EMERGENCY_STOP_EXACT_PHRASES: frozenset[str] = frozenset(
+    {
+        "停",
+        "停下",
+        "停一下",
+        "先停",
+        "先停下",
+        "先停一下",
+        "停止",
+        "别动",
+        "别做了",
+        "别点了",
+        "别跑了",
+        "别运行了",
+        "住手",
+        "等一下",
+        "等等",
+        "稍等",
+        "暂停",
+        "暂停一下",
+        "取消",
+        "取消操作",
+        "取消执行",
+        "中止",
+        "终止",
+        "算了",
+        "打住",
+        "急停",
+        "stop",
+        "stop it",
+        "stop now",
+        "halt",
+        "abort",
+        "cancel",
+        "pause",
+        "wait",
+        "hold on",
+        "freeze",
+        "never mind",
+        "nevermind",
+    }
+)
+
+_EMERGENCY_STOP_PREFIX_RE = re.compile(
+    r"^(?:先?停一下|先?停下|停一停|别动|住手|等一下|等等|暂停一下|暂停|打住|急停|取消执行|stop(?:\s+now|\s+it)?|hold\s+on|abort|cancel|pause)[，,。.!！?？\s]+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def _normalize_compare_text(text: str) -> str:
+    """去除标点与多余空白并小写化，用于回声比对与急停短语判定。"""
+    raw = str(text or "").strip().lower()
+    raw = re.sub(r"[\s,，.。!！?？;；:：…\-—~～'\"“”‘’()（）\[\]【】]+", " ", raw)
+    return raw.strip()
+
+
+def _compact_alnum_cjk(text: str) -> str:
+    """保留中英文及数字字符的紧凑串，消除中英文分词/空格差异。"""
+    return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]+", "", str(text or "").lower())
+
+
+def parse_desktop_voice_intent(text: str) -> dict[str, Any]:
+    """判定语音文本是否属于急停/打断意图。
+
+    返回 ``{"kind": "abort" | "interrupt" | "normal", "follow_up": str}``：
+    - 纯急停短语（如「停下」「别动」「stop」）→ ``kind="abort"``（急停当前批次与语音，不发新任务）
+    - 急停前缀 + 改向指令（如「停一下，改成查日志」）→ ``kind="interrupt", follow_up="改成查日志"``
+    - 其余正常需求（如「帮我给页面加个停止按钮」）→ ``kind="normal"``
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return {"kind": "normal", "follow_up": ""}
+    norm = _normalize_compare_text(raw)
+    if norm in _EMERGENCY_STOP_EXACT_PHRASES:
+        return {"kind": "abort", "follow_up": ""}
+    m = _EMERGENCY_STOP_PREFIX_RE.match(raw)
+    if m:
+        follow = m.group(1).strip()
+        if follow:
+            return {"kind": "interrupt", "follow_up": follow}
+        return {"kind": "abort", "follow_up": ""}
+    return {"kind": "normal", "follow_up": ""}
+
+
+def is_desktop_emergency_stop_intent(text: str) -> bool:
+    """便捷判定：文本是否为纯急停或急停改向意图（急停意图永不被回声窗口误拦截）。"""
+    return parse_desktop_voice_intent(text)["kind"] in ("abort", "interrupt")
+
+
+class EchoSuppressionWindow:
+    """后端短窗（默认 8 秒）AI 播报回声文本相似度过滤器。
+
+    与前端播报期动态回声门控构成双保险：外放扬声器残余回声即便越过浏览器 AEC
+    进入转写，也会在 8 秒滑动窗内被拦截，杜绝「AI 录进自己声音 → 自激死循环」。
+    """
+
+    def __init__(self, window_sec: float = ECHO_WINDOW_DEFAULT_SEC, max_items: int = 16) -> None:
+        self._window_sec = float(window_sec)
+        self._max_items = int(max_items)
+        self._lock = threading.Lock()
+        self._entries: list[tuple[float, str, str]] = []  # (ts, raw, compact)
+
+    def record_ai_speech(self, text: str, *, now: float | None = None) -> None:
+        raw = str(text or "").strip()
+        compact = _compact_alnum_cjk(raw)
+        if not compact:
+            return
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            self._entries.append((ts, raw, compact))
+            if len(self._entries) > self._max_items:
+                self._entries = self._entries[-self._max_items :]
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def _prune_locked(self, now_ts: float) -> None:
+        cutoff = now_ts - self._window_sec
+        self._entries = [item for item in self._entries if item[0] >= cutoff]
+
+    def is_likely_echo(self, candidate_text: str, *, now: float | None = None) -> bool:
+        """判断识别文本是否高度疑似近期 AI 外放回声。急停意图 100% 豁免。"""
+        from collections import Counter
+        from difflib import SequenceMatcher
+
+        raw = str(candidate_text or "").strip()
+        if not raw or is_desktop_emergency_stop_intent(raw):
+            return False
+        cand = _compact_alnum_cjk(raw)
+        if not cand:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            snapshot = list(self._entries)
+
+        if not snapshot:
+            return False
+
+        cand_counter = Counter(cand)
+        cand_len = len(cand)
+        for _entry_ts, _entry_raw, spoken in snapshot:
+            if not spoken:
+                continue
+            if cand == spoken:
+                return True
+            if cand_len >= 4 and cand in spoken:
+                return True
+            if len(spoken) >= 4 and spoken in cand and (len(spoken) / max(1, cand_len)) >= 0.7:
+                return True
+            # 字符多集覆盖率（处理外放截断前半句/后半句）
+            if cand_len >= 4:
+                spoken_counter = Counter(spoken)
+                overlap = sum((cand_counter & spoken_counter).values())
+                if (overlap / cand_len) >= 0.78 and abs(cand_len - len(spoken)) <= max(
+                    12, len(spoken)
+                ):
+                    seq_ratio = SequenceMatcher(None, cand, spoken).quick_ratio()
+                    if seq_ratio >= 0.62:
+                        return True
+            if SequenceMatcher(None, cand, spoken).ratio() >= 0.72:
+                return True
+        return False
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        ts = time.monotonic()
+        with self._lock:
+            self._prune_locked(ts)
+            return [{"text": raw, "age_sec": round(ts - ets, 2)} for ets, raw, _ in self._entries]
+
+
+desktop_echo_window = EchoSuppressionWindow()
 
 #: Whisper 在静音、呼吸尾音或环境底噪切片上高频产生的经典幻觉词（小写归一化后整句/分句匹配）
 WHISPER_HALLUCINATION_PHRASES: frozenset[str] = frozenset(
@@ -970,6 +1149,324 @@ def resolve_groq_whisper_api_key() -> str:
     """从 ~/.frago/profiles.json 的 ASR Profile 读取 API Key（兼容旧函数签名，绝不读取 recipes.local.json）。"""
     api_key, _, _ = resolve_asr_connection()
     return api_key
+
+
+def _detect_cached_local_stt_model() -> tuple[str | None, bool]:
+    """检查本地缓存目录（~/.frago/cache/asr 与 HuggingFace 本地缓存）中已就绪的离线 Whisper 模型。"""
+    # 1. Frago 专属离线 ASR 缓存目录
+    if ASR_CACHE_DIR.is_dir():
+        for cand in ASR_CACHE_DIR.iterdir():
+            if cand.is_dir() or cand.suffix in (".bin", ".gguf", ".onnx", ".safetensors"):
+                return str(cand), True
+
+    # 2. 本机 HuggingFace 缓存（优先 tiny / turbo，避免联网）
+    hf_hub = Path.home() / ".cache" / "huggingface" / "hub"
+    if hf_hub.is_dir():
+        preferred_dirs = [
+            ("models--mlx-community--whisper-tiny", "mlx-community/whisper-tiny"),
+            ("models--mlx-community--whisper-base", "mlx-community/whisper-base"),
+            (
+                "models--mlx-community--whisper-large-v3-turbo",
+                "mlx-community/whisper-large-v3-turbo",
+            ),
+        ]
+        for dirname, model_id in preferred_dirs:
+            d = hf_hub / dirname / "snapshots"
+            if d.is_dir() and any(d.iterdir()):
+                return model_id, True
+    return None, False
+
+
+def probe_local_stt_backend() -> dict[str, Any]:
+    """零先验配置探测本机离线轻量 STT 引擎与缓存状态。"""
+    import importlib.util
+    import shutil
+
+    model_id, cached = _detect_cached_local_stt_model()
+    mlx_bin = shutil.which("mlx_whisper") or (
+        str(Path.home() / ".local" / "bin" / "mlx_whisper")
+        if (Path.home() / ".local" / "bin" / "mlx_whisper").is_file()
+        else None
+    )
+    if mlx_bin:
+        return {
+            "available": True,
+            "backend": "mlx_whisper",
+            "binary": mlx_bin,
+            "model": model_id or DEFAULT_LOCAL_STT_MODEL,
+            "model_cached": cached,
+            "cache_dir": str(ASR_CACHE_DIR),
+        }
+
+    whisper_cli = shutil.which("whisper-cli") or shutil.which("whisper-cpp")
+    if whisper_cli:
+        return {
+            "available": True,
+            "backend": "whisper_cpp",
+            "binary": whisper_cli,
+            "model": model_id or "",
+            "model_cached": cached,
+            "cache_dir": str(ASR_CACHE_DIR),
+        }
+
+    if importlib.util.find_spec("faster_whisper") is not None:
+        return {
+            "available": True,
+            "backend": "faster_whisper",
+            "binary": None,
+            "model": model_id or "tiny",
+            "model_cached": cached,
+            "cache_dir": str(ASR_CACHE_DIR),
+        }
+
+    return {
+        "available": False,
+        "backend": "none",
+        "binary": None,
+        "model": DEFAULT_LOCAL_STT_MODEL,
+        "model_cached": False,
+        "cache_dir": str(ASR_CACHE_DIR),
+    }
+
+
+def probe_desktop_voice_capabilities() -> dict[str, Any]:
+    """输出符合 `DesktopVoiceCapability` 本体的三档语音前厅能力投影。"""
+    from frago.desktop import voice
+
+    tier1_ok = False
+    tier1_model = ""
+    try:
+        _k, _u, m = resolve_asr_connection()
+        tier1_ok = True
+        tier1_model = m
+    except ValueError:
+        tier1_ok = False
+
+    local_stt = probe_local_stt_backend()
+    local_tts = voice.probe_local_tts_backend()
+
+    if tier1_ok:
+        active_tier = "tier1_profile_asr_tts"
+        stt_backend = "profile_whisper"
+    elif local_stt.get("available"):
+        active_tier = "tier0_local_or_browser"
+        stt_backend = str(local_stt.get("backend") or "local_stt")
+    else:
+        active_tier = "tier0_local_or_browser"
+        stt_backend = "browser_speech"
+
+    return {
+        "active_tier": active_tier,
+        "stt_backend": stt_backend,
+        "tier1_profile_configured": tier1_ok,
+        "tier1_model": tier1_model,
+        "local_stt": local_stt,
+        "browser_speech_fallback": True,
+        "tts_primary": voice.ENGINE,
+        "tts_local_fallback": local_tts,
+        "echo_window_sec": ECHO_WINDOW_DEFAULT_SEC,
+        "barge_in_supported": True,
+        "streaming_captions_supported": True,
+        "cache_dir": str(ASR_CACHE_DIR),
+    }
+
+
+def transcribe_audio_with_local_stt(
+    audio_bytes: bytes,
+    *,
+    filename: str = "speech.webm",
+    language: str | None = None,
+    timeout: float = 35.0,
+) -> dict[str, Any]:
+    """Tier 0 零密钥本地离线 STT 转写（支持 mlx_whisper / whisper-cli / faster_whisper）。"""
+    import shutil
+    import subprocess
+    import tempfile
+
+    if not audio_bytes:
+        raise ValueError("音频内容为空，无法转写。")
+
+    probe = probe_local_stt_backend()
+    if not probe.get("available"):
+        raise RuntimeError("本机未安装本地离线 STT 引擎")
+
+    backend = str(probe.get("backend"))
+    model = str(probe.get("model") or DEFAULT_LOCAL_STT_MODEL)
+
+    with tempfile.TemporaryDirectory(prefix="frago-local-stt-") as tmpdir:
+        tmp = Path(tmpdir)
+        suffix = Path(filename or "speech.webm").suffix or ".webm"
+        raw_audio = tmp / f"input{suffix}"
+        raw_audio.write_bytes(audio_bytes)
+
+        # 若有 ffmpeg，统一转 16kHz 单声道 WAV 以消除浏览器 webm/opus 解码兼容性问题
+        target_audio = raw_audio
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and suffix.lower() != ".wav":
+            wav_path = tmp / "input.wav"
+            conv = subprocess.run(
+                [ffmpeg, "-y", "-i", str(raw_audio), "-ar", "16000", "-ac", "1", str(wav_path)],
+                capture_output=True,
+                timeout=15,
+            )
+            if conv.returncode == 0 and wav_path.is_file():
+                target_audio = wav_path
+
+        raw_text = ""
+        detected_lang = language
+        segments = None
+
+        if backend == "mlx_whisper":
+            out_dir = tmp / "out"
+            out_dir.mkdir(exist_ok=True)
+            cmd = [
+                str(probe["binary"]),
+                str(target_audio),
+                "--model",
+                model,
+                "--output-format",
+                "json",
+                "--output-dir",
+                str(out_dir),
+                "--temperature",
+                "0",
+            ]
+            if language and language.strip():
+                cmd.extend(["--language", language.strip()])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            if proc.returncode != 0:
+                raise RuntimeError(f"mlx_whisper 转写失败: {(proc.stderr or proc.stdout)[:240]}")
+            json_files = list(out_dir.glob("*.json"))
+            if json_files:
+                payload = json.loads(json_files[0].read_text(encoding="utf-8"))
+                raw_text = str(payload.get("text") or "").strip()
+                detected_lang = payload.get("language") or detected_lang
+                if isinstance(payload.get("segments"), list):
+                    segments = payload["segments"]
+            else:
+                raw_text = (proc.stdout or "").strip()
+        elif backend == "whisper_cpp":
+            cmd = [str(probe["binary"]), "-f", str(target_audio), "-nt"]
+            if model:
+                cmd.extend(["-m", model])
+            if language and language.strip():
+                cmd.extend(["-l", language.strip()])
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            if proc.returncode != 0:
+                raise RuntimeError(f"whisper-cli 转写失败: {(proc.stderr or proc.stdout)[:240]}")
+            raw_text = (proc.stdout or "").strip()
+        elif backend == "faster_whisper":
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+
+            ASR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            fw = WhisperModel(model, device="cpu", compute_type="int8", download_root=str(ASR_CACHE_DIR))
+            segs_iter, info = fw.transcribe(
+                str(target_audio),
+                language=(language.strip() if language and language.strip() else None),
+                temperature=0.0,
+            )
+            seg_list = list(segs_iter)
+            raw_text = "".join(getattr(s, "text", "") for s in seg_list).strip()
+            detected_lang = getattr(info, "language", None) or detected_lang
+            segments = [
+                {
+                    "no_speech_prob": getattr(s, "no_speech_prob", 0.0),
+                    "avg_logprob": getattr(s, "avg_logprob", 0.0),
+                }
+                for s in seg_list
+            ]
+        else:
+            raise RuntimeError(f"不支持的本地 STT 后端: {backend}")
+
+    text = clean_whisper_transcription(raw_text, segments=segments)
+    return {
+        "text": text,
+        "raw_text": raw_text,
+        "hallucination_filtered": bool(raw_text and not text),
+        "model": model,
+        "language": detected_lang,
+        "tier": "tier0_local_or_browser",
+        "stt_backend": backend,
+    }
+
+
+def transcribe_desktop_audio(
+    audio_bytes: bytes,
+    *,
+    filename: str = "speech.webm",
+    mime_type: str = "audio/webm",
+    language: str | None = None,
+    prompt: str | None = None,
+    timeout: float = 25.0,
+) -> dict[str, Any]:
+    """统一桌面语音前厅转写：Tier 1 Profile Whisper 优先 → Tier 0 本地离线 STT → 浏览器流式听写友好降级。
+
+    对零先验配置普通用户绝不因未配云端 Key 抛 400 阻断错误。
+    """
+    if not audio_bytes:
+        raise ValueError("音频内容为空，无法转写。")
+
+    # 1. Tier 1: 若已配置 ApiProfile / GROQ_API_KEY，优先走高清云端转写
+    has_tier1 = False
+    try:
+        resolve_asr_connection()
+        has_tier1 = True
+    except ValueError:
+        has_tier1 = False
+
+    if has_tier1:
+        try:
+            res = transcribe_audio_with_groq(
+                audio_bytes,
+                filename=filename,
+                mime_type=mime_type,
+                language=language,
+                prompt=prompt,
+                timeout=timeout,
+            )
+            res.setdefault("tier", "tier1_profile_asr_tts")
+            res.setdefault("stt_backend", "profile_whisper")
+            return res
+        except Exception as cloud_exc:
+            # 云端抖动时若本机有离线 STT，自动无缝接管
+            if probe_local_stt_backend().get("available"):
+                logger.warning("Tier 1 云端 ASR 不可用，自动降级至本地离线 STT: %s", cloud_exc)
+                local_res = transcribe_audio_with_local_stt(
+                    audio_bytes,
+                    filename=filename,
+                    language=language,
+                    timeout=max(timeout, 35.0),
+                )
+                local_res["fallback_from"] = "profile_whisper"
+                return local_res
+            raise
+
+    # 2. Tier 0 本地离线轻量 STT（零密钥、不出本机）
+    local_probe = probe_local_stt_backend()
+    if local_probe.get("available"):
+        return transcribe_audio_with_local_stt(
+            audio_bytes,
+            filename=filename,
+            language=language,
+            timeout=max(timeout, 35.0),
+        )
+
+    # 3. Tier 0 浏览器原生流式听写兜底信号（绝不返回 400 报错，由前端无缝接管）
+    return {
+        "text": "",
+        "raw_text": "",
+        "hallucination_filtered": False,
+        "model": "browser_web_speech",
+        "language": language,
+        "tier": "tier0_local_or_browser",
+        "stt_backend": "browser_speech",
+        "fallback_to_browser_stt": True,
+        "reason": "no_server_stt_use_browser_speech",
+        "install_hint": (
+            f"当前处于零密钥模式：可直接用浏览器实时语音听写；"
+            f"也可在顶部语音菜单一键准备本机离线模型（缓存于 {ASR_CACHE_DIR}）或在设置中绑定语音连接。"
+        ),
+    }
 
 
 def transcribe_audio_with_groq(
@@ -1712,18 +2209,21 @@ class SpeechSummarizerDaemon:
         if effective_asr:
             self.last_warmed_asr = effective_asr
 
-        try:
-            spoken = summarize_operator_for_speech(
-                self.session_id,
-                self.previous_summary,
-                human_asr=effective_asr,
-                spoken_history=self.spoken_history,
-                max_turns=self.max_turns,
-                cwd=self.cwd,
-            )
-        except Exception:
-            logger.warning("LightAgent 语音总结提炼失败 (%s)", self.session_id, exc_info=True)
-            return ""
+        if is_warmup:
+            spoken = _build_fast_warmup_phrase(effective_asr)
+        else:
+            try:
+                spoken = summarize_operator_for_speech(
+                    self.session_id,
+                    self.previous_summary,
+                    human_asr=effective_asr,
+                    spoken_history=self.spoken_history,
+                    max_turns=self.max_turns,
+                    cwd=self.cwd,
+                )
+            except Exception:
+                logger.warning("LightAgent 语音总结提炼失败 (%s)", self.session_id, exc_info=True)
+                return ""
 
         if not spoken:
             return ""
@@ -1753,6 +2253,7 @@ class SpeechSummarizerDaemon:
             rec = registry.read_instance("default")
             if not rec or rec.get("status") != "running":
                 return False
+            desktop_echo_window.record_ai_speech(spoken_text)
             steps: list[dict[str, Any]] = [
                 {
                     "op": "say",
@@ -1763,6 +2264,7 @@ class SpeechSummarizerDaemon:
                     "voice": chosen_voice,
                     "out": "page",
                     "channel": "ambient",
+                    "fallback_tts": True,
                 }
             ]
             out = aos.post(rec, steps, timeout=8.0)
@@ -2133,14 +2635,237 @@ def _watch_claimed_desktop_operator_speech(
         time.sleep(0.5)
 
 
+def _build_fast_warmup_phrase(human_asr: str) -> str:
+    """首句暖场极速生成器（零 LLM 往返、零 /screen 等待，高命中 Edge TTS SHA-256 缓存）。
+
+    严守第一人称与不猜步骤、不编造结果的暖场准则，把首声响应从 3-6 秒压至 < 1 秒。
+    """
+    from frago.desktop import voice
+
+    raw = str(human_asr or "").strip()
+    if not raw or is_desktop_emergency_stop_intent(raw):
+        return ""
+    lang = voice.detect_language(raw)
+    if lang == "en":
+        return "Got it, I'm on it right now."
+    return "好的，我马上来看看。"
+
+
+def abort_broker_batch(
+    *,
+    reason: str = "voice_emergency_stop",
+    stop_speech: bool = True,
+    port: int | None = None,
+    timeout: float = 1.5,
+) -> dict[str, Any]:
+    """向虚拟桌面 broker 发送 POST /control/abort：中止活动批次后续步骤并立即掐停语音，绝不毁坏现场。"""
+    import urllib.request
+
+    from frago.desktop import registry
+
+    target_port = port
+    if target_port is None:
+        with contextlib.suppress(Exception):
+            rec = registry.read_instance(registry.DEFAULT_ID)
+            if rec and rec.get("status") == "running" and rec.get("port"):
+                target_port = int(rec["port"])
+    if not target_port:
+        return {"ok": False, "aborted_batches": [], "speech_stopped": False, "reason": "stage_not_running"}
+
+    payload = json.dumps(
+        {
+            "reason": str(reason or "voice_emergency_stop"),
+            "stop_speech": bool(stop_speech),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{int(target_port)}/control/abort",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            if isinstance(data, dict):
+                return data
+            return {"ok": True, "aborted_batches": [], "speech_stopped": bool(stop_speech)}
+    except Exception as exc:
+        logger.debug("调用 broker /control/abort 失败: %s", exc)
+        return {"ok": False, "aborted_batches": [], "speech_stopped": False, "error": str(exc)}
+
+
+def interrupt_desktop_execution_now(
+    session_id: str | None = None,
+    *,
+    reason: str = "voice_emergency_stop",
+    abort_batch: bool = True,
+    stop_speech: bool = True,
+    interrupt_session: bool = True,
+    follow_up_text: str | None = None,
+    cwd: str | None = None,
+    instance_id: str = "default",
+) -> dict[str, Any]:
+    """亚秒级桌面急停与四守卫打断执行器（严格遵循 `interrupt_desktop_execution` 本体契约）。
+
+    并行执行：
+    1. 掐停 broker 活动批处理（保留 ALWAYS_OPS 收尾）并立即静音语音队列；
+    2. 如提供 follow_up_text 且存在活跃会话，通过 `SessionOntologyService.interrupt_and_restart_send`
+       四守卫协议安全打断当前轮并原地续接新指令；
+    3. 如仅急停无新指令，温和停止当前轮次，绝不执行 stage.reset、绝不销毁 tmux 终端与浏览器现场。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from frago.ontology import (
+        DesktopStageLifecycleRuntime,
+        DomainClassRegistry,
+        ontological_action,
+    )
+
+    t0 = time.monotonic()
+    rt = DesktopStageLifecycleRuntime()
+    snap = rt.register_stage(instance_id)
+    initiator = DomainClassRegistry().create("HumanPrincipal", uid="human:desktop-voice")
+
+    sid = str(session_id or "").strip()
+    if not sid:
+        with contextlib.suppress(Exception):
+            active = resolve_active_desktop_operator_session(ensure_summarizer=False)
+            if isinstance(active, dict) and active.get("session_id"):
+                sid = str(active["session_id"]).strip()
+
+    follow_clean = clean_whisper_transcription(str(follow_up_text or "")) if follow_up_text else ""
+
+    @ontological_action(rt.interrupt_contract)
+    def _execute(
+        initiator: Any,  # noqa: ARG001
+        target: Any,  # noqa: ARG001
+        instance_id: str,
+        reason: str,
+        abort_batch: bool,
+        stop_speech: bool,
+        interrupt_session: bool,
+        is_borrowed_harness: bool,
+    ) -> dict[str, Any]:
+        broker_result: dict[str, Any] = {"ok": True, "skipped": True}
+        session_result: dict[str, Any] = {"skipped": True}
+
+        def _do_broker() -> dict[str, Any]:
+            if not (abort_batch or stop_speech):
+                return {"ok": True, "skipped": True}
+            return abort_broker_batch(reason=reason, stop_speech=stop_speech)
+
+        def _do_session() -> dict[str, Any]:
+            if not interrupt_session or not sid:
+                return {"skipped": True, "reason": "no_active_session"}
+            if follow_clean:
+                # 完整走工作台四守卫 interrupt_and_restart_send（单调 abort_epoch、保留队列、同会话续接）
+                from frago.server.services import session_send
+                from frago.session.service import get_default_session_service
+
+                onto_svc = get_default_session_service()
+                hooks = session_send.build_session_send_runtime_hooks(
+                    prompt_override=follow_clean,
+                    raw_text=follow_clean,
+                    cwd_hint=cwd,
+                    wait=False,
+                )
+                try:
+                    res = onto_svc.interrupt_and_restart_send(
+                        session_id=sid,
+                        message=follow_clean,
+                        source="web",
+                        attachments=[],
+                        skills=[],
+                        employees=[],
+                        runtime_ops=hooks,
+                    )
+                    daemon = ensure_speech_summarizer(sid, cwd=cwd)
+                    daemon.notify_human_asr(follow_clean)
+                    return {"ok": True, "mode": "interrupted_and_dispatched", **dict(res)}
+                except Exception as exc:
+                    return {"ok": False, "mode": "interrupt_failed", "error": str(exc)}
+            # 纯急停：仅温和取消活跃 CoreAgent / CLI 轮次，绝不执行 stage.reset 或销毁 tmux
+            stopped = False
+            mode = "no_running_turn"
+            with contextlib.suppress(Exception):
+                from frago.server.services import coreagent_runner
+
+                if sid.startswith("core_") and coreagent_runner.is_running(sid):
+                    coreagent_runner.cancel_session(sid)
+                    stopped = True
+                    mode = "coreagent_cancelled"
+            if not stopped:
+                with contextlib.suppress(Exception):
+                    from frago.server.services import ui_session_runner
+
+                    runner = getattr(ui_session_runner, "_runner", None)
+                    if runner is not None and runner._pool.has(sid):
+                        if not is_borrowed_harness:
+                            runner.send_interrupt(sid)
+                            stopped = True
+                            mode = "cli_ctrl_c_sent"
+            return {"ok": True, "stopped": stopped, "mode": mode}
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_broker = pool.submit(_do_broker)
+            f_session = pool.submit(_do_session)
+            broker_result = f_broker.result()
+            session_result = f_session.result()
+
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "instance_id": instance_id,
+            "session_id": sid or None,
+            "reason": reason,
+            "elapsed_ms": elapsed_ms,
+            "broker": broker_result,
+            "session": session_result,
+            "follow_up_text": follow_clean or None,
+            "scene_preserved": True,
+        }
+
+    # 判定是否为借住终端（Guard 2：借住终端绝不执行 tmux kill-session）
+    borrowed = False
+    if sid:
+        with contextlib.suppress(Exception):
+            from frago.session.store import SessionStore
+
+            rec = SessionStore().get(sid)
+            if rec is not None:
+                borrowed = bool(getattr(rec, "is_borrowed_harness", False))
+
+    return _execute(
+        initiator,
+        snap.stage,
+        instance_id=instance_id,
+        reason=reason,
+        abort_batch=abort_batch,
+        stop_speech=stop_speech,
+        interrupt_session=interrupt_session,
+        is_borrowed_harness=borrowed,
+    )
+
+
 def dispatch_desktop_voice_command(
     text: str,
     session_id: str | None = None,
     *,
     cwd: str | None = None,
     agent: str | None = None,
+    intent_mode: str = "auto",
+    check_echo: bool = True,
 ) -> dict[str, Any]:
-    """将识别到的文本投喂给专职员工 desktop-operator，并激活旁路 LightAgent 语音提炼器。"""
+    """将识别到的文本投喂给专职员工 desktop-operator，并激活旁路 LightAgent 语音提炼器。
+
+    支持：
+    - 后端短窗回声过滤（check_echo=True，急停意图 100% 豁免）；
+    - 急停/打断意图识别（intent_mode="auto" | "queue" | "interrupt" | "abort"）：
+      纯急停直通亚秒级 interrupt_desktop_execution_now；急停+改向或显式 interrupt 走四守卫打断续接。
+    """
     import uuid
 
     from frago.employee import (
@@ -2154,6 +2879,47 @@ def dispatch_desktop_voice_command(
     cleaned_text = clean_whisper_transcription(str(text or ""))
     if not cleaned_text:
         raise ValueError("识别到的语音文本为空或属于静音噪音幻觉，已忽略。")
+
+    normalized_mode = str(intent_mode or "auto").strip().lower()
+    parsed_intent = parse_desktop_voice_intent(cleaned_text)
+
+    # 0. 短窗回声文本过滤（急停短语已内置豁免）
+    if check_echo and normalized_mode != "abort" and desktop_echo_window.is_likely_echo(cleaned_text):
+        return {
+            "session_id": session_id,
+            "employee": DESKTOP_OPERATOR_POST_ID,
+            "agent": agent,
+            "text": cleaned_text,
+            "status": "echo_filtered",
+            "dispatched": False,
+            "reason": "echo_filtered",
+        }
+
+    # 0.5 亚秒急停车道：纯急停指令直接中止舞台批次 + 掐停语音 + 温和停轮，绝不排进慢队列
+    if normalized_mode == "abort" or (normalized_mode == "auto" and parsed_intent["kind"] == "abort"):
+        abort_res = interrupt_desktop_execution_now(
+            session_id=session_id,
+            reason=f"voice_abort:{cleaned_text}",
+            abort_batch=True,
+            stop_speech=True,
+            interrupt_session=True,
+            cwd=cwd,
+        )
+        return {
+            "session_id": abort_res.get("session_id") or session_id,
+            "employee": DESKTOP_OPERATOR_POST_ID,
+            "agent": agent,
+            "text": cleaned_text,
+            "status": "aborted",
+            "dispatched": True,
+            "interrupt": abort_res,
+        }
+
+    effective_interrupt = normalized_mode == "interrupt" or (
+        normalized_mode == "auto" and parsed_intent["kind"] == "interrupt"
+    )
+    if effective_interrupt and parsed_intent["kind"] == "interrupt" and parsed_intent["follow_up"]:
+        cleaned_text = parsed_intent["follow_up"]
 
     # 1. 确保 desktop-operator 员工岗位已存在
     post = ensure_builtin_desktop_operator_employee()
@@ -2216,7 +2982,7 @@ def dispatch_desktop_voice_command(
         _reset_excluded_sids.discard(sid)
     effective_cwd = (cwd or post.cwd or str(Path.home())).strip() or str(Path.home())
 
-    # 3. 存量会话（或调用方显式指定了 core_ 编号且未要求其他内核）直接走 session_send.send_queued
+    # 3. 存量会话（或调用方显式指定了 core_ 编号且未要求其他内核）
     if is_existing or (sid and sid.startswith("core_") and requested_agent in (None, "coreagent")):
         full_prompt = cleaned_text
         if not is_existing:
@@ -2226,6 +2992,28 @@ def dispatch_desktop_voice_command(
                     full_prompt = f"{ctx_block}\n\n{cleaned_text}"
         with contextlib.suppress(Exception):
             emp_service.register_session(DESKTOP_OPERATOR_POST_ID, sid)
+
+        if effective_interrupt and is_existing:
+            intr_res = interrupt_desktop_execution_now(
+                session_id=sid,
+                reason=f"voice_interrupt:{cleaned_text[:40]}",
+                abort_batch=True,
+                stop_speech=True,
+                interrupt_session=True,
+                follow_up_text=cleaned_text,
+                cwd=effective_cwd,
+            )
+            sess_info = intr_res.get("session") or {}
+            if sess_info.get("ok"):
+                return {
+                    "session_id": sid,
+                    "employee": DESKTOP_OPERATOR_POST_ID,
+                    "agent": sid_agent or requested_agent or "coreagent",
+                    "text": cleaned_text,
+                    "status": "interrupted_and_dispatched",
+                    "interrupt": intr_res,
+                }
+            # 若四守卫校验会话并未忙碌或无法中断，已刹停舞台批次与语音后安全退回常规派发
 
         daemon = ensure_speech_summarizer(sid, cwd=effective_cwd)
         daemon.notify_human_asr(cleaned_text)

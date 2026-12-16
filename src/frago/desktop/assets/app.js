@@ -947,7 +947,78 @@
 
      浏览器不放没有用户手势的有声播放。被拦下时露出「启用声音」按钮，人点一下
      之后这张页面上的播放就都放行了（浏览器记的是这张页面被人碰过）。 */
-  var speechState = { audio: null, id: null, startedAt: 0, ms: 0 };
+  var speechState = { audio: null, id: null, startedAt: 0, ms: 0, browserSpeaking: false, lastEndedAt: 0 };
+  var desktopExecuting = false;
+  var desktopExecutingTimer = null;
+
+  function markDesktopExecuting(durationMs) {
+    var ms = typeof durationMs === "number" && durationMs > 0 ? durationMs : 8000;
+    if (desktopExecutingTimer) {
+      clearTimeout(desktopExecutingTimer);
+      desktopExecutingTimer = null;
+    }
+    if (!desktopExecuting) {
+      desktopExecuting = true;
+      notifyParentState({ voiceExecuting: true });
+    }
+    desktopExecutingTimer = setTimeout(function () {
+      desktopExecutingTimer = null;
+      if (desktopExecuting) {
+        desktopExecuting = false;
+        notifyParentState({ voiceExecuting: false });
+      }
+    }, ms);
+  }
+
+  function clearDesktopExecuting() {
+    if (desktopExecutingTimer) {
+      clearTimeout(desktopExecutingTimer);
+      desktopExecutingTimer = null;
+    }
+    if (desktopExecuting) {
+      desktopExecuting = false;
+      notifyParentState({ voiceExecuting: false });
+    }
+  }
+
+  function isAiSpeakingNow() {
+    return !!(speechState.id || speechState.browserSpeaking);
+  }
+
+  function playBrowserFallbackTts(text, lang) {
+    if (ROLE === "camera" || state.narratorMuted) return false;
+    var clean = String(text || "").trim();
+    if (!clean || typeof window.speechSynthesis === "undefined" || typeof SpeechSynthesisUtterance === "undefined") {
+      return false;
+    }
+    try {
+      window.speechSynthesis.cancel();
+      var utter = new SpeechSynthesisUtterance(clean);
+      utter.lang = (lang === "en") ? "en-US" : "zh-CN";
+      utter.rate = 1.05;
+      utter.onstart = function () {
+        speechState.browserSpeaking = true;
+        notifyParentState({ voiceSpeaking: true });
+      };
+      utter.onend = function () {
+        speechState.browserSpeaking = false;
+        speechState.lastEndedAt = Date.now();
+        notifyParentState({ voiceSpeaking: isAiSpeakingNow() });
+      };
+      utter.onerror = function () {
+        speechState.browserSpeaking = false;
+        speechState.lastEndedAt = Date.now();
+        notifyParentState({ voiceSpeaking: isAiSpeakingNow() });
+      };
+      speechState.browserSpeaking = true;
+      notifyParentState({ voiceSpeaking: true });
+      window.speechSynthesis.speak(utter);
+      return true;
+    } catch (e) {
+      speechState.browserSpeaking = false;
+      return false;
+    }
+  }
 
   function speechAudio() {
     if (speechState.audio) return speechState.audio;
@@ -956,11 +1027,16 @@
     a.addEventListener("ended", function () {
       if (speechState.id) send({ t: "speech", id: speechState.id, event: "ended" });
       speechState.id = null;
+      speechState.lastEndedAt = Date.now();
+      notifyParentState({ voiceSpeaking: isAiSpeakingNow() });
     });
     a.addEventListener("error", function () {
       if (!speechState.id) return;
       send({ t: "speech", id: speechState.id, event: "error",
              error: "media error " + (a.error ? a.error.code : "?") });
+      speechState.id = null;
+      speechState.lastEndedAt = Date.now();
+      notifyParentState({ voiceSpeaking: isAiSpeakingNow() });
     });
     speechState.audio = a;
     return a;
@@ -1002,6 +1078,7 @@
       try { a.pause(); } catch (e) {}
       return;
     }
+    notifyParentState({ voiceSpeaking: true });
     startSpeechAudio(speechState.id, false);
   }
 
@@ -1072,12 +1149,22 @@
   }
 
   function stopSpeech(id) {
+    if (!id && speechState.browserSpeaking && typeof window.speechSynthesis !== "undefined") {
+      try { window.speechSynthesis.cancel(); } catch (e) {}
+      speechState.browserSpeaking = false;
+      speechState.lastEndedAt = Date.now();
+    }
     var a = speechState.audio;
-    if (!a || (id && speechState.id !== String(id))) return;
+    if (!a || (id && speechState.id !== String(id))) {
+      notifyParentState({ voiceSpeaking: isAiSpeakingNow() });
+      return;
+    }
     speechState.id = null;
+    speechState.lastEndedAt = Date.now();
     a.pause();
     a.removeAttribute("src");
     a.load();
+    notifyParentState({ voiceSpeaking: isAiSpeakingNow() });
   }
 
   function showSoundUnlock() {
@@ -1301,9 +1388,11 @@
         applyTermFontSize(msg.px);
         break;
       case "cursor":
+        markDesktopExecuting(6500);
         moveCursor(msg.x, msg.y, msg.ms, msg.ease);
         break;
       case "click":
+        markDesktopExecuting(6500);
         clickEffect(msg.phase);
         break;
       case "focus":
@@ -1356,6 +1445,14 @@
         break;
       case "say":
         showCaption(msg.text, msg.ms, !!msg.speech);
+        if (msg.browser_tts && !msg.speech) {
+          playBrowserFallbackTts(msg.text, msg.lang);
+        }
+        break;
+      case "batch.aborted":
+        clearDesktopExecuting();
+        showToast("已停止当前操作", { ms: 2000 });
+        notifyParentState({ voiceNotice: "已停止" });
         break;
       case "speech.play":
         playSpeech(msg);
@@ -1364,6 +1461,7 @@
         stopSpeech(msg.id);
         break;
       case "overlay":
+        markDesktopExecuting(8000);
         showOverlay(msg);
         break;
       case "overlay.clear":
@@ -1373,6 +1471,7 @@
         applyBrowserMode(msg);
         break;
       case "stage.reset":
+        clearDesktopExecuting();
         if (els.onStageReset) els.onStageReset(msg);
         break;
     }
@@ -2496,6 +2595,10 @@
     var VAD_SILENCE_HOLD_MS = 880;
     var VAD_MAX_SPEECH_MS = 14000;
     var VAD_IDLE_ROLL_MS = 5000;
+    var VAD_CONTINUOUS_IDLE_SLEEP_MS = 120000; // 连续静音 120 秒自动退回待命，防后台空转
+    var VAD_ECHO_COOLDOWN_MS = 650;            // AI 停播后 650ms 残响保护窗
+    var VAD_ECHO_ONSET_MIN_FRAMES = 5;         // AI 播报期需更强近场连续起音才允许打断
+    var VAD_ECHO_PEAK_BARGE_IN_MIN = 0.115;    // AI 播报期强近场人声打断阈值
     var PTT_MIN_DURATION_MS = 300;
     var MIN_AUDIO_BLOB_BYTES = 1200;
 
@@ -2512,7 +2615,19 @@
     var vadVoiceRmsSum = 0;
     var vadPeakRms = 0;
     var vadSampleCount = 0;
+    var vadTriggeredDuringAiSpeech = false;
     var discardNextStop = false;
+    var continuousLastActivityAt = 0;
+    var lastEscDownAt = 0;
+
+    function isEchoGatingActive(nowMs) {
+      var ts = nowMs || Date.now();
+      var speaking = (typeof isAiSpeakingNow === "function") ? isAiSpeakingNow() : false;
+      var lastEnd = (typeof speechState !== "undefined" && speechState && speechState.lastEndedAt)
+        ? speechState.lastEndedAt
+        : 0;
+      return speaking || (lastEnd > 0 && (ts - lastEnd) <= VAD_ECHO_COOLDOWN_MS);
+    }
 
     var WHISPER_HALLUCINATION_SET = {
       "thank you": 1,
@@ -2557,7 +2672,12 @@
     };
 
     function getSpeechRmsThreshold() {
-      return Math.max(VAD_SPEECH_RMS_MIN, Math.min(0.045, noiseFloorRms * VAD_NOISE_MULTIPLIER));
+      var base = Math.max(VAD_SPEECH_RMS_MIN, Math.min(0.045, noiseFloorRms * VAD_NOISE_MULTIPLIER));
+      var isContinuous = (typeof listenMode !== "undefined" && listenMode === "continuous");
+      if (isContinuous && isEchoGatingActive(Date.now())) {
+        return Math.max(base * 2.6, 0.095);
+      }
+      return base;
     }
 
     function resetVadSegmentStats(nowMs) {
@@ -2573,12 +2693,16 @@
       vadVoiceRmsSum = 0;
       vadPeakRms = 0;
       vadSampleCount = 0;
+      vadTriggeredDuringAiSpeech = false;
     }
 
     function hasValidSpeechSegment() {
       var actualSpeechSpan = Math.max(0, vadLastVoiceAt - vadSpeechStartedAt);
       var avgVoiceRms = vadVoiceFrames > 0 ? (vadVoiceRmsSum / vadVoiceFrames) : 0;
       var dynThreshold = getSpeechRmsThreshold();
+      if (vadTriggeredDuringAiSpeech && vadPeakRms < VAD_ECHO_PEAK_BARGE_IN_MIN) {
+        return false;
+      }
       return (
         vadSpeaking &&
         vadVoiceFrames >= VAD_MIN_VOICE_FRAMES &&
@@ -2590,7 +2714,10 @@
     }
 
     function updateVadStats(rms, nowMs, frameDtMs) {
+      var isContinuous = (typeof listenMode !== "undefined" && listenMode === "continuous");
+      var echoGated = (isContinuous && isEchoGatingActive(nowMs));
       var dynThreshold = getSpeechRmsThreshold();
+      var requiredOnset = echoGated ? VAD_ECHO_ONSET_MIN_FRAMES : VAD_ONSET_MIN_FRAMES;
       vadSampleCount++;
       if (rms > vadPeakRms) vadPeakRms = rms;
       if (rms >= dynThreshold) {
@@ -2602,15 +2729,26 @@
           if (vadOnsetFrames === 1) {
             vadCandidateStartedAt = nowMs;
           }
-          if (vadOnsetFrames >= VAD_ONSET_MIN_FRAMES) {
+          if (vadOnsetFrames >= requiredOnset) {
             vadSpeaking = true;
             vadSpeechStartedAt = vadCandidateStartedAt || nowMs;
+            continuousLastActivityAt = nowMs;
+            if (echoGated) {
+              vadTriggeredDuringAiSpeech = true;
+            }
+            // 人开口确认起音且 AI 正在播音时，触发瞬时 barge-in 静音
+            var aiSpeaking = (typeof isAiSpeakingNow === "function") ? isAiSpeakingNow() : false;
+            if (aiSpeaking && (!echoGated || rms >= VAD_ECHO_PEAK_BARGE_IN_MIN)) {
+              if (typeof triggerLocalBargeIn === "function") {
+                triggerLocalBargeIn("continuous_voice_barge_in");
+              }
+            }
           }
         }
         vadLastVoiceAt = nowMs;
       } else {
         vadOnsetFrames = 0;
-        if (!vadSpeaking && rms < VAD_SPEECH_RMS_MIN) {
+        if (!vadSpeaking && !echoGated && rms < VAD_SPEECH_RMS_MIN) {
           noiseFloorRms = Math.max(0.003, Math.min(0.020, noiseFloorRms * 0.95 + rms * 0.05));
         }
       }
@@ -2650,6 +2788,94 @@
     }
 
     // 花瓣动画状态（6 片花瓣围绕内部偏心锚点保持等比形态，以平滑相位呼吸 + 轻柔音量包络律动）
+    // 三档自适应语音能力（默认零密钥 Tier 0，挂载后由 /api/workbench/desktop-voice/capabilities 更新）
+    var voiceCapabilities = {
+      active_tier: "tier0_local_or_browser",
+      stt_backend: "browser_speech",
+      tier1_profile_configured: false,
+      browser_speech_fallback: true
+    };
+    var browserRecognition = null;
+    var browserRecognitionActive = false;
+    var useBrowserSttPrimary = false;
+    var liveInterimText = "";
+
+    function getSpeechRecognitionCtor() {
+      return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+    }
+
+    function reportVoiceChannelState(overrideState) {
+      var channelState = overrideState || (
+        listenMode === "ptt"
+          ? "listening_ptt"
+          : (listenMode === "continuous"
+              ? (isAiSpeakingNow() ? "ducked" : "listening_continuous")
+              : (isAiSpeakingNow() ? "speaking" : (state.narrationMode === "silent" ? "silent" : (state.narratorMuted ? "muted" : "idle"))))
+      );
+      send({ t: "human.voice.state", state: channelState });
+      notifyParentState({
+        voiceListenMode: listenMode,
+        voiceChannelState: channelState,
+        voiceTranscribing: transcribingCount > 0,
+        voiceSpeaking: isAiSpeakingNow(),
+        voiceTier: voiceCapabilities.active_tier,
+        voiceSttBackend: useBrowserSttPrimary ? "browser_speech" : voiceCapabilities.stt_backend
+      });
+    }
+
+    function triggerLocalBargeIn(reason) {
+      var wasSpeaking = isAiSpeakingNow();
+      stopSpeech();
+      send({ t: "human.barge_in", reason: reason || "human.barge_in" });
+      if (wasSpeaking) {
+        notifyParentState({ voiceNotice: "正在听您说" });
+      }
+      reportVoiceChannelState();
+    }
+
+    function triggerEmergencyStop(reason) {
+      var stopReason = reason || "desktop_emergency_stop";
+      stopSpeech();
+      clearDesktopExecuting();
+      send({ t: "human.abort", reason: stopReason, stop_speech: true });
+      notifyParentState({ voiceNotice: "正在停止…" });
+      fetch("/api/workbench/desktop-voice/interrupt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sid || null,
+          reason: stopReason,
+          abort_batch: true,
+          stop_speech: true,
+          interrupt_session: true
+        })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; });
+      }).then(function () {
+        showToast("已停止当前操作", { ms: 2200 });
+        notifyParentState({ voiceNotice: "已停止" });
+      }).catch(function () {
+        showToast("已停止", { ms: 2000 });
+        notifyParentState({ voiceNotice: "已停止" });
+      });
+    }
+
+    function fetchVoiceCapabilities() {
+      fetch("/api/workbench/desktop-voice/capabilities")
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (cap) {
+          if (!cap || typeof cap !== "object") return;
+          voiceCapabilities = cap;
+          useBrowserSttPrimary = (cap.stt_backend === "browser_speech" && !!getSpeechRecognitionCtor());
+          notifyParentState({
+            voiceCapabilities: cap,
+            voiceTier: cap.active_tier || "tier0_local_or_browser",
+            voiceSttBackend: useBrowserSttPrimary ? "browser_speech" : (cap.stt_backend || "browser_speech")
+          });
+        })
+        .catch(function () {});
+    }
+    fetchVoiceCapabilities();
     var rotorAngle = 0;
     var smoothRms = 0;
     var petalAnimStates = [];
@@ -2664,12 +2890,135 @@
       var st = stateAttr || (transcribingCount > 0 && listenMode === "idle" ? "transcribing" : listenMode);
       if (petalListener) petalListener.setAttribute("data-listen-state", st);
       if (petalDockRow) petalDockRow.setAttribute("data-listen-state", st);
+      reportVoiceChannelState();
     }
 
-    function showTranscribedText(recognizedText) {
+    function showTranscribedText(recognizedText, isFinal) {
       var clean = String(recognizedText || "").trim();
       if (!clean) return;
-      showToast(clean, { ms: 4200, voice: true });
+      if (isFinal !== false) {
+        showToast(clean, { ms: 4200, voice: true });
+      }
+      notifyParentState({
+        voiceTranscript: clean,
+        voiceFinal: isFinal !== false
+      });
+    }
+
+    function dispatchRecognizedTextDirectly(recognizedText) {
+      var clean = cleanRecognizedSpeechText(recognizedText);
+      if (!clean) return;
+      transcribingCount++;
+      setPetalListenState(listenMode);
+      fetch("/api/workbench/desktop-voice/dispatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: clean,
+          session_id: sid || null,
+          agent: state.selectedAgent || null,
+          intent_mode: "auto",
+          check_echo: true
+        })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (body) {
+          if (!r.ok) throw new Error(body.detail || ("HTTP " + r.status));
+          return body;
+        });
+      }).then(function (res) {
+        if (res && res.status === "echo_filtered") {
+          return;
+        }
+        if (res && res.agent) state.selectedAgent = res.agent;
+        if (res && res.session_id) {
+          applyBoundSession(res.session_id, { agent: (res && res.agent) || state.selectedAgent });
+        } else if (res && res.handle) {
+          pollPendingHandle(res.handle, (res && res.agent) || state.selectedAgent);
+        }
+        userSentThisLoad = true;
+        skillSent = true;
+        hasRestoredSession = true;
+        setSessionActive(true);
+        if (res && res.status !== "aborted") {
+          markDesktopExecuting(10000);
+        } else {
+          clearDesktopExecuting();
+        }
+        syncSessionRecords();
+        showTranscribedText(clean, true);
+      }).catch(function (err) {
+        showToast((err && err.message) ? err.message : "发送语音指令失败，请稍后重试", { bad: true });
+      }).then(function () {
+        transcribingCount = Math.max(0, transcribingCount - 1);
+        setPetalListenState(listenMode);
+      });
+    }
+
+    function stopBrowserSpeechRecognition() {
+      browserRecognitionActive = false;
+      liveInterimText = "";
+      if (browserRecognition) {
+        try { browserRecognition.onend = null; browserRecognition.stop(); } catch (e) {}
+        browserRecognition = null;
+      }
+    }
+
+    function startBrowserSpeechRecognition(mode, dispatchFinal) {
+      var Ctor = getSpeechRecognitionCtor();
+      if (!Ctor) return false;
+      stopBrowserSpeechRecognition();
+      try {
+        var rec = new Ctor();
+        rec.continuous = (mode === "continuous");
+        rec.interimResults = true;
+        rec.lang = (navigator.language && navigator.language.toLowerCase().indexOf("en") === 0) ? "en-US" : "zh-CN";
+        rec.onresult = function (ev) {
+          var interim = "";
+          var finalText = "";
+          for (var i = ev.resultIndex; i < ev.results.length; i++) {
+            var seg = ev.results[i];
+            var chunk = seg && seg[0] ? String(seg[0].transcript || "") : "";
+            if (seg.isFinal) finalText += chunk;
+            else interim += chunk;
+          }
+          if (interim.trim()) {
+            liveInterimText = interim.trim();
+            continuousLastActivityAt = Date.now();
+            // 浏览器流式预览实时推送至顶部字幕气泡
+            showTranscribedText(liveInterimText, false);
+            if (isAiSpeakingNow() && !isEchoGatingActive(Date.now())) {
+              triggerLocalBargeIn("browser_stt_barge_in");
+            }
+          }
+          if (finalText.trim()) {
+            var finalClean = cleanRecognizedSpeechText(finalText.trim());
+            liveInterimText = "";
+            continuousLastActivityAt = Date.now();
+            if (finalClean && dispatchFinal) {
+              dispatchRecognizedTextDirectly(finalClean);
+            }
+          }
+        };
+        rec.onerror = function (ev) {
+          var code = ev && ev.error ? String(ev.error) : "";
+          if (code === "network" && dispatchFinal) {
+            showToast("当前无法使用语音识别，请检查网络或稍后再试", { bad: true });
+          }
+        };
+        rec.onend = function () {
+          if (browserRecognitionActive && listenMode === "continuous") {
+            try { rec.start(); } catch (e) {}
+          }
+        };
+        browserRecognition = rec;
+        browserRecognitionActive = true;
+        rec.start();
+        return true;
+      } catch (e) {
+        browserRecognition = null;
+        browserRecognitionActive = false;
+        return false;
+      }
     }
 
     function sampleAudioLevel() {
@@ -2721,6 +3070,20 @@
             "rotate(" + st.baseAngle + "deg) scale(" + s + ", " + s + ")";
         }
 
+        // 持续监听超时自动休眠（默认 120s 无有效说话，自动退回待命释放麦克风）
+        if (listenMode === "continuous") {
+          var idleNowMs = Date.now();
+          if (continuousLastActivityAt > 0 && (idleNowMs - continuousLastActivityAt) >= VAD_CONTINUOUS_IDLE_SLEEP_MS) {
+            listenMode = "idle";
+            stopBrowserSpeechRecognition();
+            discardNextStop = true;
+            releaseMicStream();
+            setPetalListenState("idle");
+            showToast("长时间未说话，已暂停聆听", { ms: 2600 });
+            notifyParentState({ voiceNotice: "已暂停聆听" });
+          }
+        }
+
         // 持续监听与 PTT 模式下的语音活动检测 (VAD) 与能量预检
         if (active && mediaRecorder && mediaRecorder.state === "recording") {
           var nowMs = Date.now();
@@ -2767,7 +3130,11 @@
         return Promise.resolve(mediaStream);
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        return Promise.reject(new Error("当前浏览器环境不支持麦克风采集"));
+        var hint = (window.isSecureContext === false)
+          ? "当前网页无法开启麦克风，请通过本机地址或安全链接打开"
+          : "当前浏览器暂不支持麦克风录音";
+        showToast(hint, { bad: true });
+        return Promise.reject(new Error(hint));
       }
       return navigator.mediaDevices.getUserMedia({
         audio: {
@@ -2833,7 +3200,8 @@
             filename: "speech.webm",
             session_id: sid || null,
             agent: state.selectedAgent || null,
-            auto_send: true
+            auto_send: true,
+            intent_mode: "auto"
           })
         }).then(function (r) {
           return r.json().catch(function () { return {}; }).then(function (body) {
@@ -2841,6 +3209,20 @@
             return body;
           });
         }).then(function (res) {
+          if (res && res.fallback_to_browser_stt) {
+            // 零密钥且无本地离线二进制时，静默切至浏览器原生流式听写，绝不弹出工程配置黑话
+            useBrowserSttPrimary = !!getSpeechRecognitionCtor();
+            if (useBrowserSttPrimary && listenMode === "continuous") {
+              startBrowserSpeechRecognition("continuous", true);
+            }
+            if (!useBrowserSttPrimary) {
+              showToast("当前浏览器暂不支持直接语音识别，请在设置中配置语音服务后重试", { bad: true });
+            }
+            return;
+          }
+          if (res && res.reason === "echo_filtered") {
+            return;
+          }
           var recognized = (res && res.text) ? cleanRecognizedSpeechText(res.text) : "";
           if (res && res.agent) {
             state.selectedAgent = res.agent;
@@ -2855,18 +3237,18 @@
             skillSent = true;
             hasRestoredSession = true;
             setSessionActive(true);
+            if (res && res.status !== "aborted") {
+              markDesktopExecuting(10000);
+            } else {
+              clearDesktopExecuting();
+            }
             syncSessionRecords();
-            showTranscribedText(recognized);
+            showTranscribedText(recognized, true);
           }
           setPetalListenState(listenMode);
         }).catch(function (err) {
           var rawMsg = (err && err.message) ? String(err.message).trim() : "";
-          var fallbackHint = (petalListener && petalListener.getAttribute("data-asr-missing-hint")) ||
-            "未找到桌面语音识别连接：请前往 WebUI「设置 → 常规设置 → 旁路与轻量 AI」配置桌面语音识别连接";
-          var errHint = (!rawMsg || /ASR|asr_profile_id|Groq|Whisper|未找到|未配置/i.test(rawMsg))
-            ? (rawMsg.indexOf("常规设置 → 旁路与轻量 AI") >= 0 ? rawMsg : fallbackHint)
-            : rawMsg;
-          showToast(errHint, { bad: true });
+          showToast(rawMsg || "语音识别暂时不可用，请稍后重试", { bad: true });
           setPetalListenState(listenMode);
         }).then(function () {
           transcribingCount = Math.max(0, transcribingCount - 1);
@@ -2904,7 +3286,7 @@
             shouldDiscard = true;
           }
         }
-        if (!shouldDiscard && chunks.length > 0) {
+        if (!shouldDiscard && !useBrowserSttPrimary && chunks.length > 0) {
           var blob = new Blob(chunks, { type: rec.mimeType || "audio/webm" });
           uploadAudioBlob(blob);
         }
@@ -2929,8 +3311,16 @@
     function startPttListening() {
       if (listenMode === "continuous") return;
       if (listenMode === "ptt") return;
+      // 按下麦键毫秒级触发 barge-in 静音当前 AI 播报
+      triggerLocalBargeIn("ptt_barge_in");
       listenMode = "ptt";
       setPetalListenState("ptt");
+      if (useBrowserSttPrimary) {
+        startBrowserSpeechRecognition("ptt", true);
+      } else if (getSpeechRecognitionCtor()) {
+        // 辅助实时字幕预览（不重复派发，最终以服务端转写为准）
+        startBrowserSpeechRecognition("ptt", false);
+      }
       ensureMicStream().then(function (stream) {
         if (listenMode !== "ptt") {
           releaseMicStream();
@@ -2939,6 +3329,7 @@
         mediaRecorder = spawnRecorder(stream);
         mediaRecorder.start(120);
       }).catch(function () {
+        stopBrowserSpeechRecognition();
         listenMode = "idle";
         setPetalListenState("idle");
       });
@@ -2947,8 +3338,14 @@
     function stopPttListening() {
       if (listenMode !== "ptt") return;
       listenMode = "idle";
+      if (!useBrowserSttPrimary) {
+        stopBrowserSpeechRecognition();
+      } else if (browserRecognition) {
+        try { browserRecognition.stop(); } catch (e) {}
+        browserRecognitionActive = false;
+      }
       if (mediaRecorder && mediaRecorder.state === "recording") {
-        discardNextStop = false;
+        discardNextStop = useBrowserSttPrimary;
         try { mediaRecorder.stop(); } catch (e) {}
       }
       setPetalListenState(transcribingCount > 0 ? "transcribing" : "idle");
@@ -2957,16 +3354,32 @@
       }, 180);
     }
 
+    function stopAllListening() {
+      if (listenMode === "idle") return;
+      listenMode = "idle";
+      stopBrowserSpeechRecognition();
+      discardNextStop = true;
+      releaseMicStream();
+      setPetalListenState("idle");
+    }
+
     function toggleContinuousListening() {
       if (listenMode === "continuous") {
         listenMode = "idle";
-        discardNextStop = !hasValidSpeechSegment();
+        stopBrowserSpeechRecognition();
+        discardNextStop = !hasValidSpeechSegment() || useBrowserSttPrimary;
         releaseMicStream();
         setPetalListenState("idle");
         return;
       }
       listenMode = "continuous";
+      continuousLastActivityAt = Date.now();
       setPetalListenState("continuous");
+      if (useBrowserSttPrimary) {
+        startBrowserSpeechRecognition("continuous", true);
+      } else if (getSpeechRecognitionCtor()) {
+        startBrowserSpeechRecognition("continuous", false);
+      }
       ensureMicStream().then(function (stream) {
         if (listenMode !== "continuous") {
           releaseMicStream();
@@ -2975,6 +3388,7 @@
         mediaRecorder = spawnRecorder(stream);
         mediaRecorder.start(150);
       }).catch(function () {
+        stopBrowserSpeechRecognition();
         listenMode = "idle";
         setPetalListenState("idle");
       });
@@ -3002,12 +3416,24 @@
       }
     }
 
+    function handleEscapeDoublePress() {
+      var now = Date.now();
+      if (now - lastEscDownAt <= 600) {
+        lastEscDownAt = 0;
+        triggerEmergencyStop("double_esc_emergency_stop");
+      } else {
+        lastEscDownAt = now;
+      }
+    }
+
     window.addEventListener("keydown", function (e) {
       if (e.code === "AltRight") {
         e.preventDefault();
         if (!e.repeat) handleAltRightDown();
       } else if (e.code === "ControlRight") {
         if (!e.repeat) handleCtrlRightDown();
+      } else if (e.code === "Escape" && !e.repeat) {
+        handleEscapeDoublePress();
       }
     }, true);
 
@@ -3031,6 +3457,18 @@
       if (d.action === "alt-right-down") handleAltRightDown();
       else if (d.action === "alt-right-up") handleAltRightUp();
       else if (d.action === "ctrl-right-down") handleCtrlRightDown();
+      else if (d.action === "esc-double") triggerEmergencyStop("parent_double_esc_emergency_stop");
+    });
+
+    window.addEventListener("message", function (e) {
+      var d = e && e.data;
+      if (!d || d.type !== "frago:desktop-voice-cmd") return;
+      if (d.action === "toggle-continuous") toggleContinuousListening();
+      else if (d.action === "ptt-start") startPttListening();
+      else if (d.action === "ptt-stop") stopPttListening();
+      else if (d.action === "stop-listening") stopAllListening();
+      else if (d.action === "barge-in") triggerLocalBargeIn("toolbar_barge_in");
+      else if (d.action === "emergency-stop") triggerEmergencyStop("toolbar_emergency_stop");
     });
 
     if (petalListener) {
