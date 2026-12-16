@@ -1,9 +1,11 @@
 """Recipe executor"""
+import contextlib
 import json
 import logging
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -37,6 +39,61 @@ def _frago_argv() -> list[str]:
 # Enables cancel() from any runner instance (e.g., a different request handler).
 _active_processes: dict[str, subprocess.Popen[bytes]] = {}
 _process_lock = threading.Lock()
+
+
+def _normalize_timeout(timeout: int | None) -> int | None:
+    """Map timeout <= 0 to None (no limit), preserving positive timeouts."""
+    if timeout is None or timeout <= 0:
+        return None
+    return timeout
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen[bytes], *, force: bool = False, grace_seconds: float = 3.0
+) -> None:
+    """Terminate a child process (and its POSIX process group when isolated)."""
+    if proc.poll() is not None:
+        return
+
+    use_pgroup = os.name != "nt" and hasattr(os, "killpg")
+    if force:
+        if use_pgroup:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        else:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        return
+
+    if use_pgroup:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        if use_pgroup:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        else:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
 
 #: 参数超过这么多字节，就不放命令行，改走标准输入。
 #:
@@ -577,12 +634,14 @@ class RecipeRunner:
             )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
+        effective_timeout = _normalize_timeout(timeout)
+
         # Register Execution
         execution = self.store.create(
             recipe_name=name,
             params=params,
             source=source,
-            timeout_seconds=timeout,
+            timeout_seconds=effective_timeout,
             workflow_id=getattr(workflow_context, 'execution_id', None) if workflow_context else None,
             step_index=step_index,
         )
@@ -593,7 +652,7 @@ class RecipeRunner:
             recipe=recipe,
             params=params,
             resolved_env=resolved_env,
-            timeout=timeout,
+            timeout=effective_timeout,
             ctx=ctx,
             show_page=show_page,
         )
@@ -605,6 +664,7 @@ class RecipeRunner:
         source: str | None = None,
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
+        secret_profile: str | None = None,
     ) -> str:
         """Execute recipe asynchronously, return execution_id immediately.
 
@@ -644,12 +704,14 @@ class RecipeRunner:
             )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
+        effective_timeout = _normalize_timeout(timeout)
+
         # Pre-register Execution (PENDING state)
         execution = self.store.create(
             recipe_name=name,
             params=params,
             source=source,
-            timeout_seconds=timeout,
+            timeout_seconds=effective_timeout,
         )
 
         def _run_in_background() -> None:
@@ -660,7 +722,7 @@ class RecipeRunner:
                     recipe=recipe,
                     params=params,
                     resolved_env=resolved_env,
-                    timeout=timeout,
+                    timeout=effective_timeout,
                     ctx=ctx,
                 )
             except Exception:
@@ -681,7 +743,6 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
-        secret_profile: str | None = None,
     ) -> dict[str, Any]:
         """Run it, and drop the note about whose run it was when it ends.
 
@@ -710,7 +771,6 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
-        secret_profile: str | None = None,
     ) -> dict[str, Any]:
         """Core execution logic after find/validate/resolve/create.
 
@@ -767,6 +827,20 @@ class RecipeRunner:
                 run_id = None
             resolved_env["FRAGO_CURRENT_RUN"] = run_id or execution_id
 
+        prev_sigterm = None
+        installed_sigterm = False
+        if (
+            hasattr(signal, "SIGTERM")
+            and threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        ):
+            def _handle_sigterm(signum: int, _frame: object) -> None:
+                raise SystemExit(128 + signum)
+
+            prev_sigterm = signal.SIG_DFL
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+
         try:
             # Nothing starts without the contract header. This is the choke
             # point on purpose: `frago recipe validate` is a command a person
@@ -775,8 +849,8 @@ class RecipeRunner:
             # validate refused cookbook_dashboard and it ran anyway.
             _refuse_unconverted(name, recipe)
 
-            # Resolve effective timeout (explicit > None = no limit for backward compat)
-            effective_timeout = timeout
+            # Resolve effective timeout (0 or negative -> None = no limit)
+            effective_timeout = _normalize_timeout(timeout)
 
             # Execute Recipe based on runtime type
             if recipe.metadata.runtime == 'chrome-js':
@@ -870,6 +944,35 @@ class RecipeRunner:
                 exit_code=-1,
                 stderr=str(e)
             ) from e
+        except BaseException as e:
+            execution_time = time.time() - start_time
+            if isinstance(e, KeyboardInterrupt):
+                cancel_exit_code = -2
+                cancel_msg = "Execution interrupted (KeyboardInterrupt)"
+            elif isinstance(e, SystemExit) and isinstance(e.code, int) and e.code > 128:
+                sig = e.code - 128
+                cancel_exit_code = -sig
+                cancel_msg = f"Execution terminated by signal ({sig})"
+            else:
+                cancel_exit_code = -15
+                cancel_msg = f"Execution cancelled ({type(e).__name__})"
+            try:
+                self.store.complete(
+                    execution_id,
+                    status=ExecutionStatus.CANCELLED,
+                    error={"code": "CANCELLED", "message": cancel_msg},
+                    exit_code=cancel_exit_code,
+                    duration_ms=int(execution_time * 1000),
+                    runtime=recipe.metadata.runtime,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to mark recipe execution %s as CANCELLED", execution_id, exc_info=True
+                )
+            raise
+        finally:
+            if installed_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     @staticmethod
     def _with_refusals(
@@ -935,12 +1038,7 @@ class RecipeRunner:
         if proc is None or proc.poll() is not None:
             return False
 
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+        _terminate_process_tree(proc, force=False, grace_seconds=5.0)
 
         self.store.complete(
             execution_id,
@@ -1032,6 +1130,10 @@ class RecipeRunner:
         Raises:
             subprocess.TimeoutExpired: If the process exceeds timeout.
         """
+        popen_kwargs: dict[str, Any] = dict(get_windows_subprocess_kwargs())
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE if stdin_text is not None else None,
@@ -1039,7 +1141,7 @@ class RecipeRunner:
             stderr=subprocess.PIPE,
             env=env,
             cwd=cwd,
-            **get_windows_subprocess_kwargs(),
+            **popen_kwargs,
         )
         with _process_lock:
             _active_processes[execution_id] = proc
@@ -1056,8 +1158,14 @@ class RecipeRunner:
                 stderr=stderr_bytes.decode("utf-8", errors="replace"),
             )
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate(timeout=5)
+            _terminate_process_tree(proc, force=True)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=5)
+            raise
+        except BaseException:
+            _terminate_process_tree(proc, force=False)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=2)
             raise
         finally:
             with _process_lock:
