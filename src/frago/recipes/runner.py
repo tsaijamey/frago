@@ -48,14 +48,26 @@ def _normalize_timeout(timeout: int | None) -> int | None:
     return timeout
 
 
+def _is_process_exited(proc: Any) -> bool:
+    """Return True only when proc.poll() reports an actual integer exit code."""
+    rc = proc.poll()
+    return isinstance(rc, int) and not isinstance(rc, bool)
+
+
+def _has_safe_pgid(proc: Any) -> bool:
+    """Return True only when proc.pid is a real integer > 1 safe for os.killpg."""
+    pid = getattr(proc, "pid", None)
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1
+
+
 def _terminate_process_tree(
     proc: subprocess.Popen[bytes], *, force: bool = False, grace_seconds: float = 3.0
 ) -> None:
     """Terminate a child process (and its POSIX process group when isolated)."""
-    if proc.poll() is not None:
+    if _is_process_exited(proc):
         return
 
-    use_pgroup = os.name != "nt" and hasattr(os, "killpg")
+    use_pgroup = os.name != "nt" and hasattr(os, "killpg") and _has_safe_pgid(proc)
     if force:
         if use_pgroup:
             try:

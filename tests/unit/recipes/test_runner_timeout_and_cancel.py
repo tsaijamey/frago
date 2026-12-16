@@ -15,7 +15,7 @@ from click.testing import CliRunner
 
 from frago.cli.recipe_commands import recipe_group
 from frago.recipes.execution import ExecutionStatus
-from frago.recipes.runner import RecipeRunner
+from frago.recipes.runner import RecipeRunner, _terminate_process_tree
 
 
 def _make_runner(tmp_path, monkeypatch) -> RecipeRunner:
@@ -228,3 +228,85 @@ class TestCancellationAndProcessGroupCleanup:
                     break
                 time.sleep(0.05)
             assert not alive, f"grandchild process {grandchild_pid} survived timeout cleanup"
+
+
+class TestTerminateProcessTreeSafety:
+    @pytest.mark.parametrize(
+        "unsafe_pid",
+        [MagicMock(), None, "12345", True, False, 0, 1, -1, -42],
+    )
+    def test_unsafe_pid_never_calls_killpg_on_force_kill(self, unsafe_pid):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.pid = unsafe_pid
+
+        with patch("os.killpg", create=True) as mock_killpg:
+            _terminate_process_tree(proc, force=True)
+
+        mock_killpg.assert_not_called()
+        proc.kill.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "unsafe_pid",
+        [MagicMock(), None, "12345", True, False, 0, 1, -1, -42],
+    )
+    def test_unsafe_pid_never_calls_killpg_on_graceful_and_escalation(self, unsafe_pid):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.pid = unsafe_pid
+        proc.wait.side_effect = [subprocess.TimeoutExpired("cmd", 3), 0]
+
+        with patch("os.killpg", create=True) as mock_killpg:
+            _terminate_process_tree(proc, force=False, grace_seconds=0.1)
+
+        mock_killpg.assert_not_called()
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX process group signal test")
+    def test_valid_int_pid_gt_1_uses_killpg_on_posix(self):
+        proc_force = MagicMock()
+        proc_force.poll.return_value = None
+        proc_force.pid = 42424
+
+        with patch("os.killpg") as mock_killpg:
+            _terminate_process_tree(proc_force, force=True)
+
+        mock_killpg.assert_called_once_with(42424, signal.SIGKILL)
+        proc_force.kill.assert_not_called()
+
+        proc_graceful = MagicMock()
+        proc_graceful.poll.return_value = None
+        proc_graceful.pid = 42425
+        proc_graceful.wait.side_effect = [subprocess.TimeoutExpired("cmd", 0.1), 0]
+
+        with patch("os.killpg") as mock_killpg:
+            _terminate_process_tree(proc_graceful, force=False, grace_seconds=0.1)
+
+        assert mock_killpg.call_args_list == [
+            ((42425, signal.SIGTERM),),
+            ((42425, signal.SIGKILL),),
+        ]
+        proc_graceful.terminate.assert_not_called()
+        proc_graceful.kill.assert_not_called()
+
+    @pytest.mark.parametrize("exit_code", [0, 1, -15])
+    def test_already_exited_int_returncode_skips_signals(self, exit_code):
+        proc = MagicMock()
+        proc.poll.return_value = exit_code
+        proc.pid = 42426
+
+        with patch("os.killpg", create=True) as mock_killpg:
+            _terminate_process_tree(proc, force=True)
+
+        mock_killpg.assert_not_called()
+        proc.kill.assert_not_called()
+        proc.terminate.assert_not_called()
+
+    def test_unconfigured_mock_poll_does_not_skip_force_kill(self):
+        proc = MagicMock()
+        with patch("os.killpg", create=True) as mock_killpg:
+            _terminate_process_tree(proc, force=True)
+
+        mock_killpg.assert_not_called()
+        proc.kill.assert_called_once()
