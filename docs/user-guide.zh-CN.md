@@ -1,236 +1,241 @@
 # 使用指南
 
-[English](user-guide.md)
+简体中文 · [English](user-guide.md) · [返回 README](../README.zh-CN.md)
 
-## 浏览器命令
+本指南从驾驶舱讲起，再进入日常工作。前 5 分钟只用浏览器界面，不需要命令行。后面的命令用于可重复执行的任务，逐项参数说明放在各专题页。
 
-所有浏览器控制通过 `frago browser <command>`：
+## 你的前 5 分钟
 
-```bash
-# 导航
-frago browser navigate <url>
-frago browser status
+第一次上手不需要打开终端。安装脚本启动服务并打开 `http://127.0.0.1:8093` 后，按下面三步走。
 
-# 交互
-frago browser click <selector>
-frago browser scroll <distance>
-frago browser wait <seconds>
+### 第 1 步：打开驾驶舱并完成设置
 
-# JavaScript
-frago browser exec-js <expression> --return-value
+1. 在浏览器打开 `http://127.0.0.1:8093`。安装脚本会自动打开它。
+2. 首次进入会看到 `#setup` 向导，依次选择语言、模型服务商并填写 API Key。点一下只读连通测试，确认通过。钩子复核开关按需要打开或关闭。
+3. 完成向导，进入驾驶舱。
 
-# 截图
-frago browser screenshot <output_file>
+`#setup` 只负责语言、模型服务商与密钥、连通测试和钩子复核。飞书渠道、Chrome for Testing 预下载和开机自启，见[安装指南](installation.zh-CN.md)。
 
-# 视觉效果
-frago browser spotlight <selector> --life-time 3
-frago browser highlight <selector> --color "#FF6B6B"
-frago browser annotate <selector> "text" --position top
-```
+### 第 2 步：交给员工一件小事
 
-每条页面命令都作用于一个**标签组**：显式传 `--group <name>`，或让它默认取
-`$FRAGO_CURRENT_RUN`。组是浏览器里真实的标签组——`navigate` 默认替换组内
-当前标签，`--new` 才是新开一页的唯一方式。
+1. 打开侧栏的「员工」。
+2. 点 `personal-assistant` 或 `hr`，会带着该岗位的语境打开一场新会话。
+3. 用自然语言交代一件小事，例如「把这周零散的待办理成一份带优先级的清单，存成文件」。
+4. 看任务时间线。需要你拍板时，员工会递出一张决策卡；选一项，任务继续。
 
-有两个后端。默认 **extension** 后端驱动浏览器自己的真实 profile，不需要任何
-flag——浏览器是 Chrome for Testing，frago 自己取，取不到才退回你装过的那个。
-扩展没连上时的正确动作是 `frago browser start`，不是换后端：这时候弹出一个浏览器
-窗口是预期行为。**CDP** 后端（`-b cdp`）只留给虚拟桌面舞台和它的录制机位——一个
-真无头的舞台浏览器、一个独立的录制实例——不是常规页面操作的备用方案，详见
-[浏览器支持](browser-support.zh-CN.md)。
+### 第 3 步：在「数据」页查看文件
 
-### 代理配置
+打开侧栏的「数据」，找到刚生成的目录。产出统一写在 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/` 下。可以在驾驶舱里预览文件，也可以从「文件」页打开这个目录。
 
-```bash
-# 环境变量
-export HTTP_PROXY=http://proxy.example.com:8080
-export HTTPS_PROXY=http://proxy.example.com:8080
+看到一条任务时间线、至多一张决策卡、以及 `~/.frago/data/` 下的一个文件，第一轮流程就走完了。
 
-# CLI 参数（全局标志放在子命令之前）
-frago --proxy-host proxy.example.com --proxy-port 8080 browser navigate https://example.com
-frago --no-proxy browser navigate https://example.com
-```
+## 驾驶舱导览
 
-## Recipe 管理
+### 侧栏十项导航
 
-```bash
-# 发现
-frago recipe list                    # 列出所有配方
-frago recipe list --format json      # JSON 格式（供 AI 使用）
-frago recipe list --source user      # 按来源过滤
-frago recipe list --type atomic      # 按类型过滤
+| 导航项 | 显示什么 | 常用动作 |
+|---|---|---|
+| 任务 | 会话、时间线、分身任务树 | 发起或查看智能体任务 |
+| 桌面 | 虚拟桌面舞台 | 观看或录制舞台演示 |
+| 结对 | 并排的配对会话 | 在身旁查看对方会话 |
+| 员工 | 数字员工岗位 | 打开会话或管理岗位 |
+| 配方 | 本地、社区与官方配方 | 浏览、查看、运行 |
+| 事务 | 本地待办清单 | 记录后续事项 |
+| 定时任务 | 按时间运行的配方、提示词与命令 | 启用、手动运行、查看历史 |
+| 数据 | `~/.frago/data` 目录与产出物 | 查看或定位结果 |
+| 文件 | 本机文件树 | 浏览项目文件 |
+| 设置 | AI 服务商、Harness 工具、旁路与轻量 AI、资源包、外观 | 配置密钥与内核 |
 
-# 信息
-frago recipe info <name>             # 查看详情
-frago recipe info <name> --format json
+### 决策卡与决策收件箱
 
-# 执行
-frago recipe run <name> --params '{"url": "..."}'
-frago recipe run <name> --params-file params.json
-frago recipe run <name> --output-file result.txt
-frago recipe run <name> --output-clipboard
-frago recipe run <name> --timeout 300
-```
+决策卡会让正在运行的会话暂停，等你做出选择。卡片有四种形态：单选、多选、纯文本、选项加文本。每个选项都包含短标识、名称和选择后的后果，员工至多标出一个推荐项。
 
-### Recipe 优先级
+决策收件箱里的条目是非阻塞的。无人值守或定时任务用收件箱提交提案，这类会话不能发出交互式决策卡。驾驶舱会列出待处理的条目，方便你稍后查看。
 
-```
-1. User (~/.frago/recipes/)                 ← 较高（个人写的）
-2. Community (~/.frago/community-recipes/)  ← 较低（装来的）
-```
+## 与数字员工协作
 
-### 配方从哪来
+### 两位预置员工
 
-**安装包一个都不带。** 刚装完的 frago 跑不了任何配方，要先自己写一个或装一个——
-这是有意的：这台机器能干什么，看得见地写在「谁往上面放了什么」里，
-而不是藏在安装包里。
+`hr` 负责定义新岗位，`personal-assistant` 负责日常统筹。两位员工在首次启动时就位，都能在「员工」页打开。在终端里可以用 `frago employee list` 查看全部岗位。
 
-公开配方（YouTube、Bilibili、arXiv、飞书/Lark、微信、TTS、视觉识别……）
-住在 [frago-recipe-community](https://github.com/tsaijamey/frago-recipe-community)，按需安装：
+### 招新岗与换内核
+
+可以请 `hr` 帮你设计岗位，也可以在终端创建：
 
 ```bash
-frago recipe search <关键词>
-frago recipe install community:<recipe-name>
-frago recipe list --source community
+frago employee hire researcher \
+  --title "Researcher" --role-type execution --kernel-mode follow_main \
+  --description "Collect and summarize sources" --scope "Read-only research"
 ```
 
-自己写的配方想让别人也能用，`frago recipe share <name>` 会替你把 PR 提过去。
-
-recipe 命令组还有 `plan`、`create`、`schedule`、`publish`、`search`、
-`update`、`uninstall` 等子命令，见 [Recipe 系统指南](recipes.zh-CN.md)。
-
-## 产出落盘与经验沉淀
-
-> 旧的 Run 系统（`run init` / `set-context` / `archive` / `insights`）已退役，
-> `~/.frago/projects/` 现在是 frago 自己的会话账本，agent 不写。
+每个岗位绑定一个执行内核。更换内核不会改动岗位定义：
 
 ```bash
-# 先找现成落点，别另起炉灶
-frago context data:<关键词>
-
-# 经验当场存进知识域
-frago def list                       # 有哪些域
-frago <域名> find                    # 域里已有什么
-frago <域名> save --name=<文档名> \
-  --data='{"tags":["..."]}' --content='[...]'
-
-# 想翻从前干过的事
-frago session search "<一句话>"      # 按意思搜，跨 Claude Code、codex、opencode
+frago employee bind researcher --kernel codex   # 把该岗位切换到 Codex
 ```
 
-### 产出目录结构
+`--kernel-mode` 只在创建岗位时指定。`follow_main` 跟随全局主内核，`pinned` 固定使用指定的内核。完整内核名单与适配矩阵见 [Agent 内核](agent-cores.zh-CN.md)。
 
-产出一律落在 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/`，两层缺一不可：
-
-```
-~/.frago/data/research/20260812-youtube-transcript/
-├── scripts/                  # 已验证的脚本
-├── outputs/                  # 结果文件
-└── screenshots/              # 带时间戳的截图
-```
-
-## 会话监控
+### 跨岗交接
 
 ```bash
-frago session list                   # 列出会话（全部 agent 类型）
-frago session list --status running  # 按状态过滤
-frago session list --agent-type opencode  # 按 agent 过滤（claude|opencode|coreagent|cursor|cline）
-frago session show <session_id>      # 显示详情
-frago session search "关键字"        # 搜索会话记录
-frago session watch                  # 监控最新会话
-frago session watch <session_id>     # 监控指定会话
-frago session sync --all             # 同步全部项目的 Claude Code / opencode 会话
-frago session clean                  # 清理过期记录
-frago session delete <session_id>    # 删除一个会话
+frago employee discover --domain research            # 找到负责该知识域的岗位
+frago employee invoke writer "Draft release notes"   # 受守卫约束的跨岗移交
+frago employee ask researcher "Confirm this figure"  # 异步向同侪提问
 ```
 
-来自多种 agent 运行时（Claude Code、codex、opencode、Cursor、Cline）的会话会被
-统一规整到 `~/.frago/sessions/`；frago 自己跑起来的 agent 会话也落在那里，标为
-`coreagent`。
+在交互会话里，`invoke` 和 `ask` 默认异步返回，结果自动回到发起方。加 `--wait` 会等待答复。`~/.frago/data` 下的共享文件和会话历史承担上下文交接。
 
-## Web 服务
+### 同岗分身
+
+执行岗可以在自己的会话内，把并行任务拆给多个同岗分身。分身继承本岗语境与规矩，在独立目录里工作，完成后把结果交回父会话。上限是 `depth=1`：分身不能再分身，管理岗也不能发起分身。
 
 ```bash
-frago start             # 启动服务并在浏览器里打开界面
-frago server start      # 在端口 8093 启动
-frago server stop       # 停止服务
-frago server status     # 检查状态
-frago server --debug    # 前台运行带日志
+frago employee clone --label "tests-a" --cwd ../wt-a "Add API tests"  # 在执行岗员工会话内发起（depth=1）
+frago employee clone --label "tests-b" --async "Add UI tests"         # 异步分身，完成后自动回调
 ```
 
-访问：`http://127.0.0.1:8093`
+## 日常能力
 
-### 功能
+### 真机浏览器
 
-- **会话**：agent 会话与其记录的实时时间线
-- **桌面**：agent 驱动录制与演示用的虚拟桌面舞台
-- **结对**：两个人的会话并排摆着
-- **配方**：浏览本地与社区配方、查看参数、一键运行
-- **事务**：本地待办清单，一条一个 JSON 文件
-- **定时任务**：由 frago 服务按排定时间运行配方、命令或一段自然语言
-- **数据**：把 `~/.frago` 备份到你自己的 git 远端
-- **文件**：浏览本机的目录树
-- **任务**：发起一个新 agent 任务并观看执行
-- **技能**：管理已安装技能（配方页上的「技能」标签）
-- **工作空间**：发现的项目，以及从项目里收集上来的 agent 资源
-- **指南**：内置文档
-- **设置**：提示能力（静态规则 + LightAgent）、模型 profile、CLI 客户端、任务通道、官方资源同步（命令与技能）、外观、关于
-
-## 资源与同步
-
-配方和技能通过三条独立路径在设备间流转。
-
-### 项目资源（workspace）
+`frago browser` 默认走扩展桥，驱动已登录的 Chrome for Testing 配置目录。页面按彩色标签组管理，后台滚动不抢焦点。扩展没连上时，运行 `frago browser start`，报错 `-32003` 就是提示。全部参数与视觉工具见[浏览器支持](browser-support.zh-CN.md)。
 
 ```bash
-frago workspace set-scan-roots ~/repos/ ~/work/   # 指定扫描哪些目录
-frago workspace list                              # 列出发现的项目
-frago workspace collect --dry-run                 # 预览将要收集的内容
-frago workspace pending                           # 等待从其他设备部署的变更
+frago browser start                                      # 启动扩展桥浏览器
+frago browser navigate https://example.com --group work  # 打开或替换组内当前标签
+frago browser screenshot ~/.frago/data/research/20261217-page/page.png --group work
 ```
 
-`workspace` 从扫描根目录收集 agent 资源——技能、`CLAUDE.md`、项目记忆。
+### 虚拟桌面
 
-### 会话记录
+`frago desktop` 运行一块可脚本控制的舞台，里面有 tmux 终端、浏览器窗口、图片、视频、幻灯片、字幕条和语音。演示与录制用它，不会占用你的桌面。
 
 ```bash
-frago session sync           # 把 Claude Code / opencode 会话同步进 ~/.frago/sessions/
-frago session sync --all     # 同步全部项目
-frago session sync --force   # 已存在的会话也重新同步
+frago desktop status      # 查看舞台是否在运行
+frago desktop up          # 启动舞台
+frago desktop play '["rec start --name demo", "browser open https://example.com", "rec stop"]'
 ```
 
-### 官方资源
+舞台的完整指令见 `frago book desktop-usage` 和[浏览器支持](browser-support.zh-CN.md)。
 
-**设置 → 官方资源** 可开启官方命令与技能的定时同步。配方不在其中——配方来自社区
-仓库，什么时候更新由你自己敲 `frago recipe update` 决定。密钥（Secrets）在任何
-路径下都不会被同步。
+### 零 Token 配方
+
+配方把一次跑通的探索写成代码，之后不再调用模型。安装包自带三个 Official 飞书配方：`feishu_console`、`feishu_send_message` 和 `feishu_stream_messages`。查找顺序是 User > Community > Official。
+
+```bash
+frago recipe list                          # 列出全部来源的配方
+frago recipe list --source user            # 只看自己的配方（user|community|all）
+frago recipe info feishu_console           # 查看元数据与参数
+frago recipe run feishu_console --params '{"action":"status"}'
+```
+
+创建或修改配方：
+
+```bash
+frago recipe plan my_report --prompt "Build a weekly summary from local files"
+frago recipe create my_report
+frago recipe validate ~/.frago/recipes/atomic/system/my_report
+```
+
+配方运行在内核级路径隔离中（`bwrap` 或 `sandbox-exec`）。凭据和出站网络不在隔离范围内。完整的 workflow 语法与密钥处理见[配方系统](recipes.zh-CN.md)。
+
+### 定时任务
+
+定时任务按间隔或 cron 表达式运行配方、自然语言提示词或 shell 命令。
+
+```bash
+frago schedule add my_report --cron "0 8 * * *" --employee analyst --notify-on change
+frago schedule list          # 列出全部定时任务
+frago schedule run <id>      # 立即触发一次，不改动周期
+frago schedule history <id>  # 查看历史运行记录
+```
+
+### 记忆、数据与知识域
+
+跨会话记忆放在四个地方：
+
+- 数据目录：`~/.frago/data/<主体>/<YYYYMMDD>-<slug>/`；用 `frago context data:<关键词>` 先找现成落点。
+- 知识域：`frago def list`、`frago <域名> find` 和 `frago <域名> save`。
+- 会话记忆：`frago session list`、`frago session search` 和 `frago session ask`。
+- 待办：`frago todo list`、`frago todo add` 和 `frago todo done <id>`。
+
+`frago session list --agent-type` 接受 `claude|opencode|codex|coreagent|agy|all`。`session search` 扫描 Claude Code、OpenCode、Codex 三个会话库。
+
+```bash
+frago context data:weekly-report
+frago session list --agent-type claude
+frago session search "pricing table decision" --days 30 --top 5
+```
+
+### 跨机结对与远程控制
+
+跨机结对把两台机器上两个人的会话配成一对。远程控制用于向另一台 frago 实例（例如部署在服务器上的那台）发送任务。
+
+```bash
+frago team open                         # 发起结对并打印连接码
+frago team join --team-code <code>      # 在另一台机器加入
+frago team send --team-code <code> "Check the staging logs"
+frago remote add prod --url <url> --token <token>
+frago remote send prod "Run the nightly report"
+```
+
+### 用量与项目资源
+
+`frago usage report` 合并三个来源的每日 Token 用量。`frago workspace` 从扫描根目录收集技能、记忆和项目文件，存入 `~/.frago/workspaces/`。
+
+```bash
+frago usage report                        # Daily token usage
+frago workspace set-scan-roots ~/repos/   # Choose directories to scan
+frago workspace list                      # List discovered projects
+frago workspace collect --dry-run         # Preview what would be collected
+```
+
+## 按任务分组的命令速查
+
+| 任务 | 命令 | 详情 |
+|---|---|---|
+| 日常启动 | `frago start`、`frago server status`、`frago doctor` | [安装指南](installation.zh-CN.md) |
+| 数字员工 | `frago employee list/show/hire/bind/invoke/ask/clone` | [Agent 内核](agent-cores.zh-CN.md) |
+| 浏览器 | `frago browser start/navigate/screenshot/stop` | [浏览器支持](browser-support.zh-CN.md) |
+| 虚拟桌面 | `frago desktop status/up/play/slide/strap/say` | [浏览器支持](browser-support.zh-CN.md) |
+| 配方 | `frago recipe list/info/run/plan/create/validate` | [配方系统](recipes.zh-CN.md) |
+| 定时任务 | `frago schedule add/list/toggle/run/history/remove` | 本页 |
+| 记忆 | `frago context data:`、`frago def list`、`frago session search/ask` | [关键概念](concepts.zh-CN.md) |
+| 结对与远程 | `frago team open/join/read/send/verify`、`frago remote add/send/chat` | [服务端部署](server-deployment.zh-CN.md) |
+| 实战剧本 | 端到端剧本 | [实战示例](examples.zh-CN.md) |
+| 用量与项目资源 | `frago usage report`、`frago workspace collect` | 本页 |
+| 健康检查 | `frago doctor`、`frago doctor --json` | 本页 |
 
 ## 故障排除
 
-### CDP 连接
-
-CDP 后端服务的是虚拟桌面舞台和它的录制机位：frago 管理的浏览器实例，永远不要
-自己手起 Chrome。常规页面操作留在默认的 extension 后端。
+### 先用 frago doctor 体检
 
 ```bash
-frago browser -b cdp start --headless   # 独立无头实例（端口 9222）
-frago browser status                    # 健康检查
-frago browser -b cdp stop               # 拆除实例
+frago doctor           # 检查 uv、Python、CoreAgent、模型配置、8093 端口、浏览器、自启
+frago doctor --json    # 供脚本读取的 JSON 输出
 ```
 
-- 端口是白名单制：**9222**（默认）与 **9223**（agent_os 录制机位）。传别的值会被拒绝。
-- 虚拟桌面舞台在跑时，它的演员常驻在 **9222** 上——`-b cdp start` 会顶掉该端口已有实例，所以先 `frago desktop status` 确认舞台没在跑。
-- 永远不要用裸 `--remote-debugging-port` 手起浏览器；常规页面操作由 extension 后端覆盖，舞台要的无头与独立实例由 `-b cdp` 覆盖。
+排查任何问题都先跑 `frago doctor`。它会指出哪项检查失败，以及修复用的命令。
 
-### 常见问题
+### 常见问题修复
 
-| 问题 | 解决方案 |
-|------|----------|
-| CDP 超时 | 确认 CDP 实例在运行：`frago browser -b cdp start`（舞台在跑时先 `frago desktop status`） |
-| Recipe 未找到 | 用 `frago recipe list` 检查名称拼写 |
-| 截图失败 | 使用绝对路径，确保目录存在 |
-| Node.js 版本 | 使用 nvm：`nvm install 20 && nvm use 20` |
+| 问题 | 修复办法 |
+|---|---|
+| 8093 端口被占用 | 运行 `frago server status`，再执行 `frago server stop` 和 `frago start` |
+| 缺少模型服务商配置 | 打开 `#setup` 或「设置 → AI 服务商」，填写密钥，运行连通测试 |
+| 浏览器扩展桥未就绪 | 运行 `frago browser start`，检查是否报错 `-32003` |
+| 找不到配方 | 运行 `frago recipe list` 和 `frago recipe list --source all`，核对名称拼写 |
+| 「数据」页看不到产出 | 确认 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/` 存在，刷新「数据」页 |
+| 定时任务没有触发 | 运行 `frago schedule history <id>` 和 `frago schedule list`，检查开关状态 |
+| 内核不可用 | 运行 `frago profile targets`；默认内核缺失时退出码为 3 |
+| 用量报表为空 | 运行 `frago usage report --day <YYYY-MM-DD>`，检查三个来源会话库 |
+| 项目资源缺失 | 运行 `frago workspace list`；用 `frago workspace set-scan-roots` 设置扫描根目录 |
 
----
+## 下一步
 
-**下一步**：[概念](concepts.zh-CN.md) · [Recipe 系统](recipes.zh-CN.md)
+- 理解整体模型：[关键概念](concepts.zh-CN.md)
+- 对比各家内核：[Agent 内核](agent-cores.zh-CN.md)
+- 跟做端到端剧本：[实战示例](examples.zh-CN.md)
+- 部署到服务器：[服务端部署](server-deployment.zh-CN.md)
+- 返回 [README](../README.zh-CN.md)
