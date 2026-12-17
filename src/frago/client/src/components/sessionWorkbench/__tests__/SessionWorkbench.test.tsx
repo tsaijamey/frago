@@ -219,15 +219,21 @@ describe('RecordStream 中栏', () => {
   ];
 
   function streamProps(over: Partial<Parameters<typeof RecordStream>[0]> = {}) {
+    const sid = over.sessionId === undefined ? SID : over.sessionId;
+    const rawRecords = over.records ?? twoInAGroup;
+    const records =
+      sid && sid !== SID
+        ? rawRecords.map((r) => (r.session_id === SID ? { ...r, session_id: sid } : r))
+        : rawRecords;
     return {
-      sessionId: SID,
-      records: twoInAGroup,
+      sessionId: sid,
       loading: false,
       loadingOlder: false,
       hasOlder: false,
       error: null,
       onLoadOlder: NOOP,
       ...over,
+      records,
     };
   }
 
@@ -3020,15 +3026,21 @@ describe('DeliveryTriad — Codex apply_patch 识别', () => {
 
 describe('切换会话滚动定位：视觉末条为 stop 时顶对齐', () => {
   function baseProps(over: Partial<Parameters<typeof RecordStream>[0]> = {}) {
+    const sid = over.sessionId === undefined ? 'ses-init' : over.sessionId;
+    const rawRecords = over.records ?? [];
+    const records =
+      sid && sid !== SID
+        ? rawRecords.map((r) => (r.session_id === SID ? { ...r, session_id: sid } : r))
+        : rawRecords;
     return {
-      sessionId: 'ses-init',
-      records: [] as WorkbenchRecord[],
+      sessionId: sid,
       loading: false,
       loadingOlder: false,
       hasOlder: false,
       error: null,
       onLoadOlder: () => {},
       ...over,
+      records,
     };
   }
 

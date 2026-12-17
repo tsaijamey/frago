@@ -13,7 +13,7 @@ import {
   type RejectDecisionRequest,
   type ResolveDecisionRequest,
 } from '@/api';
-import { getWebSocketClient, MessageType } from '@/api/websocket';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
 export type DecisionInboxTab = 'pending' | 'schedule' | 'session' | 'snoozed';
 
@@ -93,22 +93,19 @@ export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
     }
   }, []);
 
+  const decisionInboxVersion = useSessionLedgerStore((state) => state.decisionInboxVersion);
+  const lastInboxVersionRef = useRef(decisionInboxVersion);
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
+  // 全局 WS（DECISION_INBOX_UPDATE / SESSION_TURN_DONE）已收口至 L2 SessionSyncEngine，此处仅响应账本版本信号
   useEffect(() => {
-    const client = getWebSocketClient();
-    const onInboxUpdate = () => {
-      void refresh();
-    };
-    const unsubInbox = client.on(MessageType.DECISION_INBOX_UPDATE, onInboxUpdate);
-    const unsubTurnDone = client.on(MessageType.SESSION_TURN_DONE, onInboxUpdate);
-    return () => {
-      unsubInbox();
-      unsubTurnDone();
-    };
-  }, [refresh]);
+    if (decisionInboxVersion === lastInboxVersionRef.current) return;
+    lastInboxVersionRef.current = decisionInboxVersion;
+    void refresh();
+  }, [decisionInboxVersion, refresh]);
 
   const applyMutation = useCallback(
     async (

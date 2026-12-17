@@ -78,8 +78,12 @@ import { useSessionObserver } from '@/hooks/useSessionObserver';
 import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
+import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
+import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import { prefetchEmployeePicker } from '@/hooks/useEmployees';
 import { fetchPending, handoffSession, waitForSession } from '@/hooks/useAgentClients';
 import {
@@ -469,10 +473,6 @@ export default function SessionWorkbenchPage() {
     awaitingAgent,
     outbound,
     deliveredAt,
-    markSent,
-    clearSent,
-    markQueued,
-    settleSent,
     trails,
   } = useWorkbenchRecords(selectedId, { live: selectedAlive });
 
@@ -611,10 +611,6 @@ export default function SessionWorkbenchPage() {
     [selected, sessionRunning, isToolAborted, selectedForYou, sendingId, busyId, cardQuestion]
   );
 
-  const [draftPrefill, setDraftPrefill] = useState<{ text: string; at: number } | null>(null);
-  const draftPrefillSeq = useRef(0);
-  useEffect(() => setDraftPrefill(null), [selectedId]);
-
   const handleLocateAbort = useCallback(() => {
     setAbortLocateSeq((n) => n + 1);
     if (abortedToolInfo?.id) {
@@ -623,13 +619,14 @@ export default function SessionWorkbenchPage() {
   }, [abortedToolInfo?.id]);
 
   const handleResumeFromAbort = useCallback(() => {
+    if (!selectedId) return;
     const draft = abortedToolInfo?.name
       ? t('workbench.abort.resumeDraft', { tool: abortedToolInfo.name })
       : t('workbench.abort.resumeDraftGeneric');
-    setDraftPrefill({ text: draft, at: (draftPrefillSeq.current += 1) });
+    useSessionLedgerStore.getState().queueDraftPrefill(selectedId, draft, 'replace');
     document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
     showToast(t('workbench.abort.resumeReady'), 'info');
-  }, [abortedToolInfo?.name, showToast, t]);
+  }, [selectedId, abortedToolInfo?.name, showToast, t]);
 
   const headStatus = useMemo(() => {
     // 原型里这一串是「For you 标签 + 正文」：标签单独一枚（见下面渲染），正文只说 waiting / answered，
@@ -940,40 +937,42 @@ export default function SessionWorkbenchPage() {
    * 发出那一刻这一场离开 For you——这是它唯一由人触发的出口。左栏那张卡原位不动，状态行
    * 换成 Sending → Agent on it，切走才归位。
    */
-  const onSendStart = useCallback(
-    (text: string, attachments: number, skills?: string[]) => {
-      if (selectedId) {
-        forYou.suppress(selectedId);
-        setHoldId(selectedId);
-      }
-      const id = markSent(text, attachments, skills);
+  const registerRidingForIntent = useCallback(
+    (id: string, text: string) => {
+      if (!selectedId) return;
+      forYou.suppress(selectedId);
+      setHoldId(selectedId);
       const aboard = marksAboard(text, Array.from(inDraftMarkIdsRef.current), marksRef.current);
-      if (id && selectedId && aboard.length) {
+      if (aboard.length) {
         riding.current.set(id, { sid: selectedId, ids: aboard });
       }
       const quoted = quotesAboard(text, pendingQuotesRef.current);
-      if (id && selectedId && quoted.length) {
+      if (quoted.length) {
         ridingQuotes.current.set(id, { sid: selectedId, anchors: quoted });
         setPendingQuotes((prev) => prev.filter((q) => !quoted.includes(q)));
       }
-      // 带回主线的那段回复还在这句话里，这一单发出成功就收口。
       const back = pendingCloseRef.current;
-      if (id && back && back.parent === selectedId && squeeze(text).includes(squeeze(back.text))) {
+      if (back && back.parent === selectedId && squeeze(text).includes(squeeze(back.text))) {
         ridingBranch.current.set(id, back);
         setPendingClose(null);
       }
-      return id;
     },
-    [selectedId, forYou, markSent]
+    [selectedId, forYou]
   );
 
-  /** 没发出去：这一单带着的暂存从 riding 退回，草稿引用的 sourceMarkId 由 Composer 自动回滚保留。 */
+  const onSendStart = useCallback(() => {
+    if (selectedId) {
+      forYou.suppress(selectedId);
+      setHoldId(selectedId);
+    }
+    return undefined;
+  }, [selectedId, forYou]);
+
   const onSendFailed = useCallback(
     (outboundId?: string) => {
       if (outboundId) {
         riding.current.delete(outboundId);
       }
-      // 带出去的引用也退回待发出。
       const quoted = outboundId ? ridingQuotes.current.get(outboundId) : undefined;
       if (outboundId && quoted) {
         ridingQuotes.current.delete(outboundId);
@@ -981,28 +980,27 @@ export default function SessionWorkbenchPage() {
           setPendingQuotes((prev) => [...prev, ...quoted.anchors.filter((q) => !prev.includes(q))]);
         }
       }
-      // 带回主线的那一单没发出去：退回待收口，重试发出照样收。
       const back = outboundId ? ridingBranch.current.get(outboundId) : undefined;
       if (outboundId && back) {
         ridingBranch.current.delete(outboundId);
         if (back.parent === selectedId) setPendingClose(back);
       }
-      clearSent(outboundId);
     },
-    [clearSent, selectedId]
+    [selectedId]
   );
 
-  /**
-   * 决定卡片：答过没有按记录判；点了就把那句答复交给输入区，跟「发送」走同一条路。
-   * 包过的出门、失败两处要替代原来那两处接给输入区——卡片凭它们认出是哪一单发失败了。
-   */
   const cards = useDecisionCards({
     sessionId: selectedId,
     records: recordsSessionId === selectedId ? records : [],
     blockedReason: blockReason(selectedId),
     queuedItems: sessionQueue.items,
+    directSubmit: true,
     onSendStart,
     onSendFailed,
+    onAnswerSubmitted: () => {
+      void reload();
+      void sessions.reload();
+    },
   });
 
   /**
@@ -1415,26 +1413,50 @@ export default function SessionWorkbenchPage() {
     [selectedId, showToast, t]
   );
 
-  // 5 秒乐观超时回滚时自动把未确认排队草稿回填输入框，严守 C-3 绝不丢字红线
-  const lastAppliedRollbackDraftAtRef = useRef<number>(0);
-  useEffect(() => {
-    const rb = sessionQueue.rollbackDraft;
-    if (!rb || !rb.text.trim() || rb.at === lastAppliedRollbackDraftAtRef.current) return;
-    lastAppliedRollbackDraftAtRef.current = rb.at;
-    setDraftPrefill({ text: rb.text, at: (draftPrefillSeq.current += 1) });
-  }, [sessionQueue.rollbackDraft]);
+  // L4 六级互斥提示仲裁（Stability Gate 稳定引用 + R3-C1/R3-C2/R3-C5）
+  const activeLedgerEntry = useSessionLedgerStore((state) =>
+    selectedId ? state.sessionsById[selectedId] : undefined
+  );
+  const wsConnected = useSessionLedgerStore((state) => state.wsConnected);
+  const wsReconciling = useSessionLedgerStore((state) => state.wsReconciling);
+  const reconcileOffline = useSessionLedgerStore((state) => state.reconcileOffline);
+  const stableNoticeSelector = useMemo(() => createStableWorkbenchNoticeSelector(), []);
+  const noticeDecision = stableNoticeSelector({
+    entry: activeLedgerEntry,
+    wsConnected,
+    wsReconciling,
+    reconcileOffline,
+    effectiveBlockedByCard: sessionQueue.blockedByCard && sessionQueue.items.length > 0,
+  });
 
-  const composerNotice = useMemo<ComposerNotice | null>(() => {
-    if (!branchNotice || branchNotice.parent !== selectedId) {
-      if (sessionQueue.rollbackNotice) {
-        return {
-          text: sessionQueue.rollbackNotice,
-          tone: 'error',
-          onDismiss: sessionQueue.clearRollbackNotice,
-        };
-      }
-      return null;
+  // P1-1 修复：绝不将 decision_answer/queue_delete 倒灌进普通输入框；
+  // 仅为 ComposerNotice 失败态提供精准按意图类型分派的一键重试出口。
+  const latestFailed = useMemo(
+    () => selectLatestFailedIntent(activeLedgerEntry),
+    [activeLedgerEntry]
+  );
+  const handleRetryFailedIntent = useCallback(() => {
+    if (!selectedId || !latestFailed) return;
+    if (latestFailed.kind === 'queue_add' && latestFailed.text.trim()) {
+      void sessionQueue.enqueue(latestFailed.text);
+      return;
     }
+    if (latestFailed.kind === 'decision_answer' && latestFailed.text.trim()) {
+      void submitDecisionCard({
+        sessionId: selectedId,
+        text: latestFailed.text,
+        source: 'card',
+        recordId: latestFailed.recordId,
+      });
+      return;
+    }
+    if (latestFailed.kind === 'queue_delete' && latestFailed.targetItemId) {
+      void sessionQueue.remove(latestFailed.targetItemId);
+    }
+  }, [selectedId, latestFailed, sessionQueue]);
+
+  const branchComposerNotice = useMemo<ComposerNotice | null>(() => {
+    if (!branchNotice || branchNotice.parent !== selectedId) return null;
     const dismiss = () => setBranchNotice(null);
     const child = branchNotice.child;
     const open = child
@@ -1465,7 +1487,31 @@ export default function SessionWorkbenchPage() {
           onDismiss: dismiss,
         };
     }
-  }, [branchNotice, selectedId, t, openSession, sessionQueue.rollbackNotice, sessionQueue.clearRollbackNotice]);
+  }, [branchNotice, selectedId, t, openSession]);
+
+  const composerNotice = useMemo<ComposerNotice | null>(
+    () =>
+      resolveComposerNotice({
+        decision: noticeDecision,
+        branchNotice: branchComposerNotice,
+        t,
+        onCheckStalled: selectedId
+          ? () => {
+              void checkStalledIntents(selectedId);
+            }
+          : undefined,
+        onDismissFailed: selectedId
+          ? () => {
+              useSessionLedgerStore.getState().dismissFailedIntent(selectedId);
+            }
+          : undefined,
+        onRetryFailed:
+          selectedId && latestFailed && latestFailed.kind !== 'outbound'
+            ? handleRetryFailedIntent
+            : undefined,
+      }),
+    [noticeDecision, branchComposerNotice, t, selectedId, latestFailed, handleRetryFailedIntent]
+  );
 
   /**
    * 带回主线：分支会话里点了，切回原会话，把分支最后一段代理回复按引用格式落进输入框，
@@ -2325,8 +2371,8 @@ export default function SessionWorkbenchPage() {
           // 他就在线上踱步；两样都落下他才坐下。
           running={sessionRunning || Boolean(showLaunch && launch && launch.phase !== 'failed')}
           onSendStart={cards.onSendStart}
+          onIntentCreated={registerRidingForIntent}
           onSendFailed={cards.onSendFailed}
-          onQueued={markQueued}
           answer={cards.answer}
           directSend={directSend}
           deliveredAt={deliveredAt}
@@ -2341,7 +2387,6 @@ export default function SessionWorkbenchPage() {
           showStackPill={streamNonRail || isNarrowViewport || hasCiteDrawer}
           onOpenStackSummary={handleOpenStackSummaryFromComposer}
           packedPrompt={packedPrompt}
-          draftPrefill={draftPrefill}
           notice={composerNotice}
           onBringBack={canBringBack ? bringBack : undefined}
           queueItems={sessionQueue.items}
@@ -2368,11 +2413,7 @@ export default function SessionWorkbenchPage() {
             void reload();
             void sessions.reload();
             void callbackInbox.reload();
-            // 兜底：进度里没认出落地（比如人早切走了），接口回来这一刻照样落。
             if (outboundId) landOutbound(outboundId);
-            // 接口回来了就说明这一轮已经说完，那句话必定在会话里了：信封该收，
-            // 不必等记录流认出它长什么样。
-            settleSent(outboundId);
           }}
         />
         )}

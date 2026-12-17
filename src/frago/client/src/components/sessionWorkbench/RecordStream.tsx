@@ -128,9 +128,14 @@ import {
 import { parseAllImageGridOutputs } from '@/utils/imageGridBlock';
 import { cleanGoalText, extractGoalSummary, isLongLedgerText } from '@/utils/goalAnchor';
 import { isCompletedWatcherTask, partitionTasksForOverview } from '@/utils/tasksOverview';
-import { computeProgressBadge, matchActorToChildSession } from '@/utils/sessionChildrenTree';
+import {
+  aggregateChildProcesses,
+  computeProgressBadge,
+  matchActorToChildSession,
+} from '@/utils/sessionChildrenTree';
 import { ProgressDelegationSection, ProgressOriginStrip } from './ProgressChildrenSection';
 import { parseTextQuoteBlocks } from '@/utils/textQuoteBlocks';
+import { filterRecordsForSession } from '@/ontology/runtime';
 import { parseWebBridgeContext } from '@/utils/webBridgeContext';
 import { scrollBehavior } from '@/utils/reducedMotion';
 import type { ObserverTail, ObserverTaskItem, SessionObserverView } from '@/hooks/useSessionObserver';
@@ -1904,7 +1909,7 @@ const NO_MARKS: WorkbenchMark[] = [];
 
 export default function RecordStream({
   sessionId,
-  records,
+  records: rawRecords,
   loading,
   loadingOlder,
   hasOlder,
@@ -1965,6 +1970,11 @@ export default function RecordStream({
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
+  // 视图层最后一道归属护栏：拒绝渲染任何明确属于其它会话的记录，防止跨会话串台进入 DOM。
+  const records = useMemo(
+    () => (sessionId ? filterRecordsForSession(rawRecords, sessionId) : rawRecords),
+    [rawRecords, sessionId]
+  );
   const decisionCardHost = useContext(DecisionCardContext);
   // 打开就落在**对话**上。整场记录里对话只占几十分之一，默认铺开全部等于让人自己
   // 在工具与记账里翻对话；要看全部，顶上那排镜头点一下就是。
@@ -2720,9 +2730,10 @@ export default function RecordStream({
             ? 'progress-live'
             : 'progress'
         : undefined;
+    const recordKey = `${sessionId ?? ''}:${record.id}`;
     const bare = (
       <RecordCard
-        key={record.id}
+        key={recordKey}
         record={record}
         sessionId={sessionId ?? ''}
         streaming={Boolean(sessionRunning && record.id === lastAgentSayId)}
@@ -2738,7 +2749,7 @@ export default function RecordStream({
     // （输入区「Show」认它），这一层套在里面，只包卡、不包进度。
     const card = isBodyRecord(record) ? (
       <div
-        key={record.id}
+        key={recordKey}
         data-record-id={record.id}
         data-record-kind={isPureAsyncCallbackRecord(record) ? 'async.callback' : record.kind}
         data-decision-reveal={decisionReveal ? 'true' : undefined}
@@ -2758,7 +2769,7 @@ export default function RecordStream({
     const fresh =
       !trail.midTurn && trail.steps.picked_up === undefined && !trailSettled(trail);
     return (
-      <div key={record.id} data-record-id={record.id} className="flex min-w-0 flex-col gap-1">
+      <div key={recordKey} data-record-id={record.id} className="flex min-w-0 flex-col gap-1">
         <div
           data-testid="trail-bubble"
           data-fresh={fresh ? 'true' : undefined}
@@ -2792,7 +2803,7 @@ export default function RecordStream({
       }
       return (
         <div
-          key={seg.key}
+          key={`${sessionId ?? ''}:${seg.key}`}
           data-testid="talk-pre-response-agg"
           className="talk-agg"
         >
@@ -2811,7 +2822,7 @@ export default function RecordStream({
     if (seg.kind === 'tools') {
       return (
         <ToolRun
-          key={seg.key}
+          key={`${sessionId ?? ''}:${seg.key}`}
           rows={seg.rows}
           extras={seg.extras}
           sessionId={sessionId ?? ''}
@@ -2822,7 +2833,7 @@ export default function RecordStream({
         />
       );
     }
-    return <SystemRun key={seg.key} records={seg.records} sessionId={sessionId ?? ''} />;
+    return <SystemRun key={`${sessionId ?? ''}:${seg.key}`} records={seg.records} sessionId={sessionId ?? ''} />;
   };
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -3939,7 +3950,7 @@ export default function RecordStream({
                           : t('workbench.children.emptyHistorySummary', {
                               count:
                                 scopedChildrenData.child_sessions.length +
-                                scopedChildrenData.child_processes.length,
+                                aggregateChildProcesses(scopedChildrenData.child_processes).length,
                             })}
                     </span>
                     <button
@@ -4747,7 +4758,7 @@ export default function RecordStream({
               if (group.segments.length === 1) return renderSegment(group.segments[0]);
               return (
                 <section
-                  key={`${group.groupId ?? 'loose'}-${index}`}
+                  key={`${sessionId ?? ''}:${group.groupId ?? 'loose'}-${index}`}
                   data-testid="record-group"
                   className="flex min-w-0 flex-col gap-1"
                 >

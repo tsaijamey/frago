@@ -73,6 +73,7 @@ import { useWorkbenchLabels, type SessionFamily } from '@/hooks/useWorkbenchSess
 import type { OutboundMessage, SendTrail } from '@/hooks/useWorkbenchRecords';
 import type { CallbackInboxSummary } from '@/types/api';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import {
   extractPairedQuotesFromText,
   parseTextQuoteBlocks,
@@ -99,7 +100,9 @@ export interface ComposerProps {
    * 请求**出门那一刻**调它。发送这条接口要等整整一轮才回来（上限 180 秒），"在跑"
    * 这件事必须挂在出门那一刻，挂在回来那一刻等于整轮之内界面一动不动。交回信封编号。
    */
-  onSendStart?: (text: string, attachments: number) => string | void;
+  onSendStart?: (text: string, attachments: number, skills?: string[]) => string | void;
+  /** 意图入账后回调真实 L2 clientIntentId，供页面把 riding/quote/branch 绑定至同一单号（P1-5）。 */
+  onIntentCreated?: (clientIntentId: string, text: string) => void;
   /** 发送成功后重拉记录，并把这一单的信封编号交回去让页面收掉它。 */
   onSent: (outboundId?: string) => void | Promise<void>;
   /** 没发出去。页面据此撤掉这一单的信封与"在等 agent 开口"。 */
@@ -151,11 +154,6 @@ export interface ComposerProps {
    * 直接填入输入框并展示关联存档路径提示条，供人检视后按 Send 发送。
    */
   packedPrompt?: { text: string; count: number; tracePath: string; at: number } | null;
-  /**
-   * 外部按钮（如异常中断警示条「从断点续跑」）预填到输入框的纯文本草稿。
-   * 不产生引用胶囊，也不静默发送，交由用户检视编辑后自行发送。
-   */
-  draftPrefill?: { text: string; at: number } | null;
   /**
    * 人在决定卡片上点出来的那一句答复，等着整句投出。
    *
@@ -350,6 +348,7 @@ export default function Composer({
   family,
   running = false,
   onSendStart,
+  onIntentCreated,
   onSent,
   onSendFailed,
   onQueued,
@@ -365,7 +364,6 @@ export default function Composer({
   showStackPill = false,
   onOpenStackSummary,
   packedPrompt = null,
-  draftPrefill = null,
   answer = null,
   directSend = null,
   notice = null,
@@ -441,6 +439,7 @@ export default function Composer({
   } = useSendToSession(sessionId, {
       enabled: !blocked,
       onSendStart,
+      onIntentCreated,
       onSent,
       onSendFailed,
       onQueued,
@@ -526,8 +525,8 @@ export default function Composer({
           draftSkills.map((s) => s.name)
         );
       }
-    } catch (e) {
-      setQueueError(e instanceof Error ? e.message : String(e));
+    } catch {
+      // P0-3 修复：排队失败已写入 L3 账本并由单一 ComposerNotice 走双语大白话展示，此处仅无损恢复草稿/附件/引用
       if (!textRef.current.trim()) {
         setText(rawDraftText);
       }
@@ -756,15 +755,18 @@ export default function Composer({
     setPackedBanner({ count: packedCount, tracePath: packedTrace });
   }, [packedAt, packedText, packedCount, packedTrace, addQuote, setText]);
 
-  const lastPrefillAt = useRef(0);
-  const prefillAt = draftPrefill?.at ?? 0;
-  const prefillText = draftPrefill?.text ?? '';
+  // L3 账本结构化草稿预填出口（P1-1：if_empty 模式严禁覆盖用户正在输入的草稿）
+  const pendingPrefillSeq = useSessionLedgerStore((state) =>
+    sessionId ? state.sessionsById[sessionId]?.pendingDraftPrefill?.seq ?? 0 : 0
+  );
   useEffect(() => {
-    if (!prefillText || !prefillAt || lastPrefillAt.current === prefillAt) return;
-    lastPrefillAt.current = prefillAt;
-    caretTo.current = prefillText.length;
-    setText(prefillText);
-  }, [prefillAt, prefillText, setText]);
+    if (!sessionId || !pendingPrefillSeq) return;
+    const prefill = useSessionLedgerStore.getState().consumeDraftPrefill(sessionId);
+    if (!prefill || !prefill.text) return;
+    if (prefill.mode === 'if_empty' && textRef.current.trim()) return;
+    caretTo.current = prefill.text.length;
+    setText(prefill.text);
+  }, [sessionId, pendingPrefillSeq, setText]);
 
   // 卡片答复整句投出。时刻为 0 表示这一场还没点过卡片；记下已消费的序号，防止重挂载或同帧重渲染重复投出。
   const lastAnswerAt = useRef(0);
@@ -1142,9 +1144,8 @@ export default function Composer({
           </p>
         ) : null}
 
-        {/* 起分支之后的原地提示：页面不跳走，人在这一行上看见分支去了哪、点「打开」才过去。
-            与上面「moved up」那一行同一种写法——都是「刚才那件事去了哪」。 */}
-        {notice ? (
+        {/* 单一提示槽位（R3-C1 / P0-3）：若上方已有直发或停止错误条，严禁叠出第二条 error 态 ComposerNotice */}
+        {notice && !((error || queueError) && notice.tone === 'error') ? (
           <p
             data-testid="composer-notice"
             data-tone={notice.tone ?? 'plain'}
@@ -1154,14 +1155,15 @@ export default function Composer({
           >
             <GitBranch size={12} className="shrink-0" />
             <span className="min-w-0 truncate">{notice.text}</span>
-            {notice.actionLabel && notice.onAction ? (
+            {notice.actionLabel ? (
               <>
                 <span aria-hidden>·</span>
                 <button
                   type="button"
                   data-testid="composer-notice-action"
+                  disabled={!notice.onAction}
                   onClick={notice.onAction}
-                  className="shrink-0 text-text-secondary underline-offset-2 hover:text-text-primary hover:underline"
+                  className="shrink-0 text-text-secondary underline-offset-2 hover:text-text-primary hover:underline disabled:cursor-default disabled:opacity-60 disabled:no-underline"
                 >
                   {notice.actionLabel}
                 </button>

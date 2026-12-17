@@ -9,7 +9,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef } from 'react';
-import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
+import {
+  enqueueSessionMessageCommand,
+  removeSessionQueueItemCommand,
+  reorderSessionQueueCommand,
+} from '@/commands/sessionCommands';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 import {
@@ -782,13 +786,6 @@ export function useSessionQueue(
   const queueSuspended = entry?.queue.queueSuspended ?? false;
   const blockReason = entry?.queue.blockReason ?? null;
   const abortEpoch = entry?.watermark.abortEpoch ?? 0;
-  const rollbackNotice = entry?.rollbackNotice ?? null;
-  const rollbackDraft = entry?.rollbackDraft ?? null;
-
-  const clearRollbackNotice = useCallback(() => {
-    if (!sessionId) return;
-    useSessionLedgerStore.getState().clearRollbackNotice(sessionId);
-  }, [sessionId]);
 
   const activeSessionRef = useRef<string | null>(sessionId);
   activeSessionRef.current = sessionId;
@@ -798,8 +795,6 @@ export function useSessionQueue(
   onInjectedRef.current = onInjected;
   const drainingRef = useRef(false);
   const lastDrainedTurnRef = useRef<string | null>(null);
-  const optimisticSeqRef = useRef(0);
-  const lastVisibilityReloadRef = useRef(0);
 
   const reload = useCallback(async (sid: string | null = activeSessionRef.current) => {
     if (!sid) return;
@@ -854,72 +849,7 @@ export function useSessionQueue(
     useSessionLedgerStore.getState().applyRuntimeSnapshot(sessionId, { running });
   }, [sessionId, running]);
 
-  // T1/T2/T3：订阅 WS 队列与轮次事件、断线重连 onConnect、以及切回前台 visibilitychange
-  useEffect(() => {
-    if (!sessionId) return;
-    const sid = sessionId;
-    const client = getWebSocketClient();
-
-    const onQueueUpdate = (msg: WebSocketMessage) => {
-      const data = msg.data as
-        | {
-            session_id?: string;
-            items?: QueuedMessageItem[];
-            queue_rev?: number;
-            queue_suspended?: boolean;
-            block_reason?: string | null;
-            abort_epoch?: number;
-            server_boot_id?: string;
-          }
-        | undefined;
-      if (!data || data.session_id !== sid) return;
-      if (!Array.isArray(data.items)) return;
-      useSessionLedgerStore.getState().applyQueueSnapshot(sid, {
-        items: data.items,
-        queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
-        abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
-        queueSuspended: data.queue_suspended,
-        blockReason: data.block_reason,
-        serverBootId: data.server_boot_id ?? null,
-        allowUnversioned: typeof data.queue_rev !== 'number',
-      });
-    };
-
-    const onTurnDone = (msg: WebSocketMessage) => {
-      const data = msg.data as { session_id?: string; done?: boolean } | undefined;
-      if (!data || data.session_id !== sid || !data.done) return;
-      void reload(sid);
-    };
-
-    const unsubs: Array<() => void> = [
-      client.on(MessageType.SESSION_QUEUE_UPDATE, onQueueUpdate),
-      client.on(MessageType.SESSION_TURN_DONE, onTurnDone),
-    ];
-
-    if (typeof client.onConnect === 'function') {
-      unsubs.push(
-        client.onConnect(() => {
-          void reload(sid);
-        })
-      );
-    }
-
-    if (typeof document !== 'undefined') {
-      const onVisibility = () => {
-        if (document.visibilityState !== 'visible') return;
-        const now = Date.now();
-        if (now - lastVisibilityReloadRef.current < 2_000) return;
-        lastVisibilityReloadRef.current = now;
-        void reload(sid);
-      };
-      document.addEventListener('visibilitychange', onVisibility);
-      unsubs.push(() => document.removeEventListener('visibilitychange', onVisibility));
-    }
-
-    return () => {
-      for (const unsub of unsubs) unsub();
-    };
-  }, [sessionId, reload]);
+  // WS 队列与轮次推送、断线重连与前台恢复已统一收口至全局 L2 SessionSyncEngine（Gate 4A 物理清退 Hook 内独立 WS 监听）
 
   const hasPendingCard = useMemo(
     () => (recordsMatchSession ? hasInteractiveCardInTailTurns(records, TAIL_TURN_WINDOW) : false),
@@ -947,46 +877,14 @@ export function useSessionQueue(
       employees: string[] = []
     ) => {
       if (!sessionId) return null;
-      const targetSid = sessionId;
-      optimisticSeqRef.current += 1;
-      const tempId = `optimistic-${Date.now()}-${optimisticSeqRef.current}`;
-      const store = useSessionLedgerStore.getState();
-      store.addOptimisticIntent({
-        clientIntentId: tempId,
-        sessionId: targetSid,
-        kind: 'queue_add',
-        text: text.trim(),
-        source: 'composer',
-        skills: [...skills],
-        ...(employees.length ? { employees: [...employees] } : {}),
-        attachments: images.length + documents.length,
-        createdAt: Date.now(),
+      return enqueueSessionMessageCommand({
+        sessionId,
+        text,
+        images,
+        documents,
+        skills,
+        employees,
       });
-      try {
-        const res = await enqueueSessionMessage(
-          targetSid,
-          text,
-          images,
-          documents,
-          skills,
-          employees
-        );
-        const latest = useSessionLedgerStore.getState();
-        latest.ackOptimisticIntent(targetSid, tempId);
-        latest.applyQueueSnapshot(targetSid, {
-          items: res.items ?? [],
-          queueRev: typeof res.queue_rev === 'number' ? res.queue_rev : undefined,
-          abortEpoch: typeof res.abort_epoch === 'number' ? res.abort_epoch : undefined,
-          queueSuspended: res.queue_suspended,
-          blockReason: res.block_reason,
-          serverBootId: res.server_boot_id ?? null,
-          allowUnversioned: typeof res.queue_rev !== 'number',
-        });
-        return res.item;
-      } catch (err) {
-        useSessionLedgerStore.getState().ackOptimisticIntent(targetSid, tempId);
-        throw err;
-      }
     },
     [sessionId]
   );
@@ -994,33 +892,9 @@ export function useSessionQueue(
   const remove = useCallback(
     async (itemId: string) => {
       if (!sessionId) return;
-      if (itemId.startsWith('optimistic-')) return;
-      const targetSid = sessionId;
-      optimisticSeqRef.current += 1;
-      const delIntentId = `optimistic-del-${Date.now()}-${optimisticSeqRef.current}`;
-      useSessionLedgerStore.getState().addOptimisticIntent({
-        clientIntentId: delIntentId,
-        sessionId: targetSid,
-        kind: 'queue_delete',
-        text: '',
-        targetItemId: itemId,
-        source: 'composer',
-        createdAt: Date.now(),
-      });
-      try {
-        const data = await deleteSessionQueueItemRaw(targetSid, itemId);
-        const latest = useSessionLedgerStore.getState();
-        latest.ackOptimisticIntent(targetSid, delIntentId);
-        latest.applyQueueSnapshot(targetSid, {
-          items: data.items ?? [],
-          queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
-          abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
-          serverBootId: data.server_boot_id ?? null,
-          allowUnversioned: typeof data.queue_rev !== 'number',
-        });
-      } catch {
-        useSessionLedgerStore.getState().ackOptimisticIntent(targetSid, delIntentId);
-        void reload(targetSid);
+      const ok = await removeSessionQueueItemCommand(sessionId, itemId);
+      if (!ok) {
+        void reload(sessionId);
       }
     },
     [sessionId, reload]
@@ -1030,7 +904,6 @@ export function useSessionQueue(
     async (itemId: string, direction: 'up' | 'down') => {
       if (!sessionId) return;
       if (itemId.startsWith('optimistic-')) return;
-      const targetSid = sessionId;
       const idx = serverItems.findIndex((it) => it.id === itemId);
       if (idx < 0) return;
       const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
@@ -1038,24 +911,9 @@ export function useSessionQueue(
       const next = [...serverItems];
       const [moved] = next.splice(idx, 1);
       next.splice(targetIdx, 0, moved);
-      useSessionLedgerStore.getState().applyQueueSnapshot(targetSid, {
-        items: next,
-        allowUnversioned: true,
-      });
-      try {
-        const data = await reorderSessionQueueRaw(
-          targetSid,
-          next.map((it) => it.id)
-        );
-        useSessionLedgerStore.getState().applyQueueSnapshot(targetSid, {
-          items: data.items ?? [],
-          queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
-          abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
-          serverBootId: data.server_boot_id ?? null,
-          allowUnversioned: typeof data.queue_rev !== 'number',
-        });
-      } catch {
-        void reload(targetSid);
+      const ok = await reorderSessionQueueCommand(sessionId, next);
+      if (!ok) {
+        void reload(sessionId);
       }
     },
     [sessionId, serverItems, reload]
@@ -1126,9 +984,6 @@ export function useSessionQueue(
     queueSuspended,
     blockReason,
     abortEpoch,
-    rollbackNotice,
-    rollbackDraft,
-    clearRollbackNotice,
     enqueue,
     remove,
     move,

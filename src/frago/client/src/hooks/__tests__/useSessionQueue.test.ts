@@ -14,6 +14,7 @@ import {
   segmentMainTurns,
   useSessionQueue,
 } from '@/hooks/useSessionQueue';
+import { getSessionSyncEngine, resetSessionSyncEngine } from '@/services/sessionSyncEngine';
 import { loadYaml } from '@/utils/decisionBlock';
 
 const SID = '00a02979-7eb4-5c70-94ae-867c8281e3f6';
@@ -505,6 +506,8 @@ describe('useSessionQueue 自动注入联动', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     try {
+      resetSessionSyncEngine();
+      getSessionSyncEngine().start();
       const { result } = renderHook(() =>
         useSessionQueue('sess-opt', {
           records: [],
@@ -581,6 +584,7 @@ describe('useSessionQueue 自动注入联动', () => {
       expect(result.current.items).toHaveLength(1);
       expect(result.current.items[0].id).toBe('q-srv-1');
     } finally {
+      resetSessionSyncEngine();
       onSpy.mockRestore();
     }
   });

@@ -1,17 +1,13 @@
 /**
- * useCallbackInbox — 异步回执只读收件箱状态（CallbackInbox）。
+ * useCallbackInbox — 异步回执只读收件箱状态（CallbackInbox · Gate 4B WS 收口版）。
  *
- * 与人类 Next Task 队列物理分轨：拉取 `GET /api/workbench/sessions/{sid}/callback-inbox`，
- * 并在 WebSocket 推来会话更新/轮次结束/队列变更时自动刷新；必要时也可显式调用 `drain()`
- * 触发后端受控汇总。
- *
- * 测试或离线场景下如果后端接口尚未被 mock 或请求失败，静默回退到服务端列表行附带的
- * `initialSummary`（或空态 `{ count: 0, blocked_reason: null, items: [] }`），不打断主输入区。
+ * 与人类 Next Task 队列物理分轨：
+ * - 物理移除 Hook 内独立 WebSocket 订阅（全局 WS 推送由 L2 SessionSyncEngine 统一消费）；
+ * - 当账本中当前会话的记录水标、队列水标或回执版本号推进时自动校准刷新。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchSessionCallbackInbox, drainSessionCallbackInbox } from '@/api/client';
-import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type { CallbackInboxSummary, DrainCallbackInboxResponse } from '@/types/api';
 
@@ -45,11 +41,11 @@ export function useCallbackInbox(
   const entry = useSessionLedgerStore((state) =>
     sessionId ? state.sessionsById[sessionId] : undefined
   );
+  const decisionInboxVersion = useSessionLedgerStore((state) => state.decisionInboxVersion);
   const [syncedSid, setSyncedSid] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const activeSidRef = useRef<string | null>(sessionId);
   activeSidRef.current = sessionId;
-  const lastVisibilityReloadRef = useRef(0);
 
   const fallback = useMemo(() => normalizeSummary(initialSummary), [initialSummary]);
 
@@ -75,7 +71,7 @@ export function useCallbackInbox(
         }
       }
     } catch {
-      // 保留 initialSummary 或空态回退，避免在无 mock 测试环境报错
+      // 静默回退到 initialSummary 或空态
     } finally {
       if (activeSidRef.current === sid) {
         setLoading(false);
@@ -89,49 +85,21 @@ export function useCallbackInbox(
     void reload(sessionId);
   }, [sessionId, reload]);
 
+  // 当全局 L2 SessionSyncEngine 收到本会话记录/队列/轮次推进时，静默刷新只读异步回执收件箱
+  const recordMaxSeq = entry?.watermark.recordMaxSeq ?? 0;
+  const queueRev = entry?.watermark.queueRev ?? 0;
+  const prevSignalRef = useRef<string>('');
   useEffect(() => {
     if (!sessionId) return;
-    const sid = sessionId;
-    const client = getWebSocketClient();
-
-    const handleSessionEvent = (msg: WebSocketMessage) => {
-      const data = msg.data as { session_id?: string; sid?: string } | undefined;
-      const eventSid = data?.session_id ?? data?.sid;
-      if (eventSid && eventSid !== sid) return;
-      void reload(sid);
-    };
-
-    const unsubs: Array<() => void> = [
-      client.on(MessageType.SESSION_TURN_DONE, handleSessionEvent),
-      client.on(MessageType.SESSION_QUEUE_UPDATE, handleSessionEvent),
-      client.on(MessageType.SESSION_UPDATED, handleSessionEvent),
-      client.on(MessageType.SESSION_RECORDS_APPEND, handleSessionEvent),
-    ];
-
-    if (typeof client.onConnect === 'function') {
-      unsubs.push(
-        client.onConnect(() => {
-          void reload(sid);
-        })
-      );
+    const sig = `${sessionId}:${recordMaxSeq}:${queueRev}:${decisionInboxVersion}`;
+    if (!prevSignalRef.current || !prevSignalRef.current.startsWith(`${sessionId}:`)) {
+      prevSignalRef.current = sig;
+      return;
     }
-
-    if (typeof document !== 'undefined') {
-      const onVisibility = () => {
-        if (document.visibilityState !== 'visible') return;
-        const now = Date.now();
-        if (now - lastVisibilityReloadRef.current < 2_000) return;
-        lastVisibilityReloadRef.current = now;
-        void reload(sid);
-      };
-      document.addEventListener('visibilitychange', onVisibility);
-      unsubs.push(() => document.removeEventListener('visibilitychange', onVisibility));
-    }
-
-    return () => {
-      for (const unsub of unsubs) unsub();
-    };
-  }, [sessionId, reload]);
+    if (prevSignalRef.current === sig) return;
+    prevSignalRef.current = sig;
+    void reload(sessionId);
+  }, [sessionId, recordMaxSeq, queueRev, decisionInboxVersion, reload]);
 
   const drain = useCallback(async () => {
     const sid = activeSidRef.current;
