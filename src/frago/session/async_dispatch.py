@@ -79,6 +79,104 @@ DEFAULT_ASYNC_DISPATCH_MAX_WALL_S = 6 * 3600.0
 _LIGHTWEIGHT_QUEUE_MAX_TEXT = 100_000
 
 
+class TargetSessionBusyError(ActionContractError):
+    """目标会话正由其他调用方执行中，拒绝跨调用方并发续接或抢占（#161）。"""
+
+    def __init__(
+        self,
+        target_session_id: str,
+        *,
+        active_job_id: str,
+        active_caller_session_id: str,
+        requested_caller_session_id: str,
+        message: str | None = None,
+    ) -> None:
+        self.target_session_id = target_session_id
+        self.active_job_id = active_job_id
+        self.active_caller_session_id = active_caller_session_id
+        self.requested_caller_session_id = requested_caller_session_id
+        detail = message or (
+            f"目标会话 {target_session_id} 正在被另一调用方（caller={active_caller_session_id}，"
+            f"job={active_job_id}）执行中，拒绝由 caller={requested_caller_session_id} 并发续接"
+            "（禁止提前递进 turn_seq 以避免 tmux 撞名及丢失运行中回合完成事件）。"
+        )
+        super().__init__(detail)
+
+
+def _canonical_target_session_id(target_session_id: str) -> str:
+    """将目标会话 ID 归一化为真实绑定会话 ID（若存在认领映射），确保锁键唯一。"""
+    clean_sid = str(target_session_id or "").strip()
+    if not clean_sid:
+        return ""
+    with contextlib.suppress(Exception):
+        resolved, _ = _resolve_bound_session_id(clean_sid)
+        if resolved and resolved.strip():
+            return resolved.strip()
+    return clean_sid
+
+
+def _target_dispatch_lock_path(target_session_id: str) -> Path:
+    """目标会话跨调用方派发互斥锁路径（与 ``locked_file`` 协同提供进程内+跨进程排他锁）。"""
+    canonical = _canonical_target_session_id(target_session_id) or "unknown"
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", canonical)[:120] or "unknown"
+    return dispatch_store_dir() / "locks" / f"target-{safe}.lock"
+
+
+def _find_cross_caller_active_job(
+    target_session_id: str,
+    *,
+    caller_session_id: str,
+) -> AsyncDispatchJob | None:
+    """检查目标会话当前是否已被其他调用方持有运行中回合（#161）。"""
+    clean_sid = str(target_session_id or "").strip()
+    if not clean_sid:
+        return None
+    canonical_sid = _canonical_target_session_id(clean_sid)
+    target_ids = {clean_sid, canonical_sid}
+    req_caller = str(caller_session_id or "").strip()
+
+    for existing in list_dispatch_jobs(active_only=True, _reconcile=False):
+        if existing.status != "running":
+            continue
+        if getattr(existing, "execution_completed_at", None):
+            continue
+        if getattr(existing, "superseded_by", None):
+            continue
+        existing_sid = str(existing.target_session_id or "").strip()
+        if not existing_sid:
+            continue
+        existing_canonical = _canonical_target_session_id(existing_sid)
+        if existing_sid not in target_ids and existing_canonical not in target_ids:
+            continue
+        existing_caller = str(existing.caller_session_id or "").strip()
+        if existing_caller == req_caller:
+            continue
+        watcher_pid = getattr(existing, "watcher_pid", None)
+        if isinstance(watcher_pid, int) and watcher_pid > 0 and not _is_pid_alive(watcher_pid):
+            continue
+        return existing
+    return None
+
+
+def _assert_target_session_available_for_caller(
+    target_session_id: str,
+    *,
+    caller_session_id: str,
+) -> None:
+    """在递进 ``turn_seq`` 或落盘新派发单前，校验目标会话未被其他调用方并发占用。"""
+    conflict = _find_cross_caller_active_job(
+        target_session_id,
+        caller_session_id=caller_session_id,
+    )
+    if conflict is not None:
+        raise TargetSessionBusyError(
+            str(target_session_id or "").strip(),
+            active_job_id=conflict.job_id,
+            active_caller_session_id=str(conflict.caller_session_id or "").strip(),
+            requested_caller_session_id=str(caller_session_id or "").strip(),
+        )
+
+
 def _resolve_effective_dispatch_timeout(job: AsyncDispatchJob) -> float:
     """解析派发单生效的墙钟超时上限（秒）。
 
@@ -755,7 +853,7 @@ def inbox_revs_dir_readonly() -> Path:
     return dispatch_store_dir_readonly().parent / "callback_inbox_revs"
 
 
-def _inbox_rev_path(caller_session_id: str, *, readonly: bool = False) -> Path:
+def _inbox_rev_path(caller_session_id: str, *, readonly: bool = False) -> Path:  # noqa: ARG001
     """返回发起方会话独立的 ``CallbackInbox`` 单调版本号文件路径（与人工队列与派发账本目录双重物理隔离）。"""
     safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", caller_session_id.strip())
     base = inbox_revs_dir_readonly()
@@ -2836,47 +2934,52 @@ def dispatch_employee_turn_async(
     check_clone_recursion_guard(caller_session_id, action=f"frago employee {mode}")
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="employee",
-        mode=mode,
-        caller_session_id=caller_session_id,
-        caller_employee_id=caller_emp_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=employee_id,
-        employee_id=employee_id,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=task_summary[:240],
-        resume=resume,
-        model=model,
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="worker",
-            employee_id=employee_id,
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    _record_dispatch_relation_best_effort(
-        child_session_id=target_session_id,
-        parent_session_id=caller_session_id,
-        agent_type=agent,
-        cwd=cwd,
-        prompt_head=task_summary,
-    )
-    if replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if replace_active else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="employee",
+            mode=mode,
+            caller_session_id=caller_session_id,
+            caller_employee_id=caller_emp_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=employee_id,
+            employee_id=employee_id,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=task_summary[:240],
+            resume=resume,
+            model=model,
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="worker",
+                employee_id=employee_id,
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        _record_dispatch_relation_best_effort(
+            child_session_id=target_session_id,
+            parent_session_id=caller_session_id,
+            agent_type=agent,
+            cwd=cwd,
+            prompt_head=task_summary,
+        )
+        if replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if replace_active else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -2910,57 +3013,62 @@ def dispatch_employee_clone_async(
     check_employee_clone_dispatch_guard(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     clean_label = (label or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="clone",
-        mode=mode,
-        caller_session_id=caller_session_id,
-        caller_employee_id=employee_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=clean_label or employee_id,
-        employee_id=employee_id,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=(clean_label or task_summary)[:240],
-        resume=resume,
-        model=model,
-        timeout=timeout,
-        clone_depth=1,
-        clone_label=clean_label,
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="terminal",
-            employee_id=employee_id,
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    with contextlib.suppress(Exception):
-        if _can_write_relation_ledger():
-            record_relation(
-                kind="clone",
-                child_session_id=target_session_id,
-                parent_session_id=caller_session_id,
-                agent_type=agent,
-                cwd=cwd,
-                prompt_head=clean_label or task_summary,
-                employee_id=employee_id,
-                clone_depth=1,
-                label=clean_label,
-            )
-    is_explicit_resume = mode == "clone_resume" and bool(resume)
-    if is_explicit_resume or replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="clone",
+            mode=mode,
+            caller_session_id=caller_session_id,
+            caller_employee_id=employee_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=clean_label or employee_id,
+            employee_id=employee_id,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=(clean_label or task_summary)[:240],
+            resume=resume,
+            model=model,
+            timeout=timeout,
+            clone_depth=1,
+            clone_label=clean_label,
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="terminal",
+                employee_id=employee_id,
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        with contextlib.suppress(Exception):
+            if _can_write_relation_ledger():
+                record_relation(
+                    kind="clone",
+                    child_session_id=target_session_id,
+                    parent_session_id=caller_session_id,
+                    agent_type=agent,
+                    cwd=cwd,
+                    prompt_head=clean_label or task_summary,
+                    employee_id=employee_id,
+                    clone_depth=1,
+                    label=clean_label,
+                )
+        is_explicit_resume = mode == "clone_resume" and bool(resume)
+        if is_explicit_resume or replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -2994,50 +3102,55 @@ def dispatch_worker_turn_async(
     check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="worker",
-        mode=mode,
-        caller_session_id=caller_session_id,
-        caller_employee_id=caller_emp_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=target_session_id,
-        employee_id=None,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=task_summary[:240],
-        resume=resume,
-        model=model,
-        profile_id=profile_id,
-        timeout=timeout,
-        env_list=list(env_list or []),
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="worker",
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    _record_dispatch_relation_best_effort(
-        child_session_id=target_session_id,
-        parent_session_id=caller_session_id,
-        agent_type=agent,
-        cwd=cwd,
-        prompt_head=task_summary,
-    )
-    is_explicit_resume = mode == "resume" and bool(resume)
-    if is_explicit_resume or replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="worker",
+            mode=mode,
+            caller_session_id=caller_session_id,
+            caller_employee_id=caller_emp_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=target_session_id,
+            employee_id=None,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=task_summary[:240],
+            resume=resume,
+            model=model,
+            profile_id=profile_id,
+            timeout=timeout,
+            env_list=list(env_list or []),
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="worker",
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        _record_dispatch_relation_best_effort(
+            child_session_id=target_session_id,
+            parent_session_id=caller_session_id,
+            agent_type=agent,
+            cwd=cwd,
+            prompt_head=task_summary,
+        )
+        is_explicit_resume = mode == "resume" and bool(resume)
+        if is_explicit_resume or replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -3065,38 +3178,43 @@ def dispatch_drive_send_async(
     check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="drive_send",
-        mode="send",
-        caller_session_id=caller_session_id,
-        caller_employee_id=caller_emp_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=target_name,
-        employee_id=None,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=prompt[:240],
-        timeout=int(timeout),
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="terminal",
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    if replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if replace_active else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="drive_send",
+            mode="send",
+            caller_session_id=caller_session_id,
+            caller_employee_id=caller_emp_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=target_name,
+            employee_id=None,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=prompt[:240],
+            timeout=int(timeout),
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="terminal",
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        if replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if replace_active else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,

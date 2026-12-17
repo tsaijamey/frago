@@ -1618,21 +1618,27 @@ def employee_clone(
             role=MAIN_ROLE,
         )
         mode = "clone_resume" if clean_resume else "clone"
-        job = dispatch_employee_clone_async(
-            mode=mode,
-            caller_session_id=caller_sid,
-            caller_cwd=os.getcwd(),
-            employee_id=resolved_record.member_post_id,
-            target_session_id=target_sid,
-            agent=resolved_record.agent_kernel,
-            cwd=clone_cwd,
-            prompt=full_prompt,
-            task_summary=label or task_text[:200],
-            label=label,
-            resume=clean_resume,
-            model=resolved_model,
-            timeout=int(timeout_s) if timeout_s > 0 else None,
-        )
+        from frago.session.async_dispatch import TargetSessionBusyError
+
+        try:
+            job = dispatch_employee_clone_async(
+                mode=mode,
+                caller_session_id=caller_sid,
+                caller_cwd=os.getcwd(),
+                employee_id=resolved_record.member_post_id,
+                target_session_id=target_sid,
+                agent=resolved_record.agent_kernel,
+                cwd=clone_cwd,
+                prompt=full_prompt,
+                task_summary=label or task_text[:200],
+                label=label,
+                resume=clean_resume,
+                model=resolved_model,
+                timeout=int(timeout_s) if timeout_s > 0 else None,
+            )
+        except TargetSessionBusyError as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
         output_fmt = "json" if as_json else "text"
         click.echo(format_dispatched_receipt(job, output_format=output_fmt))
         return
