@@ -193,8 +193,9 @@ export interface AgentsResponse {
   availability?: Record<string, string>;
 }
 
-export async function fetchAgents(): Promise<AgentsResponse> {
-  const res = await fetch(`${API_BASE_URL}/api/workbench/agents`);
+export async function fetchAgents(options?: { refresh?: boolean }): Promise<AgentsResponse> {
+  const query = options?.refresh ? '?refresh=1' : '';
+  const res = await fetch(`${API_BASE_URL}/api/workbench/agents${query}`);
   if (!res.ok) {
     throw new Error(i18n.t('workbench.errors.agentsFetchFailed', { status: res.status }));
   }
@@ -319,56 +320,211 @@ export async function waitForSession(
   throw new Error(i18n.t('workbench.errors.waitTimeout'));
 }
 
-let _cachedAgentClients: AgentsResponse | null = null;
+const AGENT_CLIENTS_STORAGE_KEY = 'frago-workbench-agent-clients-v1';
+const AGENT_CLIENTS_STORAGE_TTL_MS = 24 * 60 * 60 * 1000;
+const AGENT_CLIENTS_FRESH_MS = 15_000;
 
-/** 重置模块级客户端缓存（设置页变更默认内核后及单测隔离使用）。 */
+interface PersistedAgentClientsSnapshot {
+  savedAt: number;
+  payload: AgentsResponse;
+}
+
+let _cachedAgentClients: AgentsResponse | null = null;
+let _cachedAt = 0;
+let _inflightFetch: Promise<AgentsResponse> | null = null;
+const _agentClientsListeners = new Set<() => void>();
+
+function notifyAgentClientsListeners(): void {
+  for (const listener of _agentClientsListeners) {
+    try {
+      listener();
+    } catch {
+      /* ignore subscriber errors */
+    }
+  }
+}
+
+function readPersistedAgentClients(): AgentsResponse | null {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(AGENT_CLIENTS_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedAgentClientsSnapshot>;
+    if (
+      !parsed ||
+      typeof parsed.savedAt !== 'number' ||
+      !parsed.payload ||
+      !Array.isArray(parsed.payload.agents) ||
+      parsed.payload.agents.length === 0
+    ) {
+      return null;
+    }
+    if (Date.now() - parsed.savedAt > AGENT_CLIENTS_STORAGE_TTL_MS) {
+      return null;
+    }
+    return parsed.payload;
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedAgentClients(payload: AgentsResponse): void {
+  if (typeof window === 'undefined' || typeof window.localStorage === 'undefined') return;
+  if (!Array.isArray(payload.agents) || payload.agents.length === 0) return;
+  try {
+    const snapshot: PersistedAgentClientsSnapshot = {
+      savedAt: Date.now(),
+      payload,
+    };
+    window.localStorage.setItem(AGENT_CLIENTS_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    /* 隐私模式或容量满时静默降级为纯内存态 */
+  }
+}
+
+function getWarmAgentClients(): AgentsResponse | null {
+  if (_cachedAgentClients && _cachedAgentClients.agents.length > 0) {
+    return _cachedAgentClients;
+  }
+  const persisted = readPersistedAgentClients();
+  if (persisted) {
+    _cachedAgentClients = persisted;
+    return persisted;
+  }
+  return null;
+}
+
+/** 合并并发在途请求并写通内存与 localStorage 快照，供预热与多视图复用。 */
+function loadAgentClients(options?: { refresh?: boolean }): Promise<AgentsResponse> {
+  const forceRefresh = Boolean(options?.refresh);
+  if (!forceRefresh && _inflightFetch) {
+    return _inflightFetch;
+  }
+  const promise = fetchAgents(forceRefresh ? { refresh: true } : undefined)
+    .then((body) => {
+      _cachedAgentClients = body;
+      _cachedAt = Date.now();
+      writePersistedAgentClients(body);
+      notifyAgentClientsListeners();
+      return body;
+    })
+    .finally(() => {
+      if (_inflightFetch === promise) {
+        _inflightFetch = null;
+      }
+    });
+  _inflightFetch = promise;
+  return promise;
+}
+
+/** 启动期空闲预热本机客户端清单（合并在途请求，失败静默不打扰首屏）。 */
+export async function warmupAgentClients(options?: {
+  refresh?: boolean;
+}): Promise<AgentsResponse | null> {
+  const forceRefresh = Boolean(options?.refresh);
+  if (
+    !forceRefresh &&
+    _cachedAgentClients &&
+    _cachedAgentClients.agents.length > 0 &&
+    _cachedAt > 0 &&
+    Date.now() - _cachedAt < AGENT_CLIENTS_FRESH_MS
+  ) {
+    return _cachedAgentClients;
+  }
+  try {
+    return await loadAgentClients(forceRefresh ? { refresh: true } : undefined);
+  } catch {
+    return getWarmAgentClients();
+  }
+}
+
+/** 重置客户端内存与持久化快照缓存（设置页变更默认内核/连接后及单测隔离使用）。 */
 export function resetAgentClientsCache(): void {
   _cachedAgentClients = null;
+  _cachedAt = 0;
+  _inflightFetch = null;
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
+    try {
+      window.localStorage.removeItem(AGENT_CLIENTS_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }
+  notifyAgentClientsListeners();
 }
 
 /**
- * 清单只在对话框打开时取一次，并复用进程内内存缓存 + 后台 SWR 静默刷新。
- *
- * 装没装是台面下的事实，不会在对话框开着的这十几秒里变；定时重取只会让一个静止的
- * 列表反复闪。`enabled` 关掉时不发请求——对话框没开就去问一遍，纯属白花。
+ * 统一本机客户端清单 Hook：
+ * - 首帧直接从内存或 `localStorage` 轻量快照水合（0ms 亮出可用内核，刷新后首次打开弹窗也不闪「正在看本机装了哪几家…」）；
+ * - 并发调用自动合并为单条在途 HTTP 请求；
+ * - 15 秒内已向服务端核验过的热缓存直接免请求复用，超过窗口则在后台静默校准。
  */
 export function useAgentClients(enabled: boolean): AgentClientsState {
-  const [agents, setAgents] = useState<AgentClient[]>(() => _cachedAgentClients?.agents ?? []);
+  const initialWarm = getWarmAgentClients();
+  const [agents, setAgents] = useState<AgentClient[]>(() => initialWarm?.agents ?? []);
   const [fallbackDefault, setFallbackDefault] = useState<string | null>(
-    () => _cachedAgentClients?.default ?? null
+    () => initialWarm?.default ?? null
   );
   const [mainDefault, setMainDefault] = useState<RoleKernelDefault | null>(
-    () => _cachedAgentClients?.main_default ?? null
+    () => initialWarm?.main_default ?? null
   );
   const [workerDefault, setWorkerDefault] = useState<RoleKernelDefault | null>(
-    () => _cachedAgentClients?.worker_default ?? null
+    () => initialWarm?.worker_default ?? null
   );
   const [availability, setAvailability] = useState<Record<string, string>>(
-    () => _cachedAgentClients?.availability ?? {}
+    () => initialWarm?.availability ?? {}
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    const syncFromCache = () => {
+      const snap = _cachedAgentClients;
+      if (!snap) return;
+      setAgents(snap.agents ?? []);
+      setFallbackDefault(snap.default ?? null);
+      setMainDefault(snap.main_default ?? null);
+      setWorkerDefault(snap.worker_default ?? null);
+      setAvailability(snap.availability ?? {});
+      setLoading(false);
+      setError(null);
+    };
+    _agentClientsListeners.add(syncFromCache);
+    return () => {
+      _agentClientsListeners.delete(syncFromCache);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!enabled) return;
     let alive = true;
-    const hasWarmCache = _cachedAgentClients !== null && _cachedAgentClients.agents.length > 0;
-    if (hasWarmCache && _cachedAgentClients) {
-      setAgents(_cachedAgentClients.agents);
-      setFallbackDefault(_cachedAgentClients.default ?? null);
-      setMainDefault(_cachedAgentClients.main_default ?? null);
-      setWorkerDefault(_cachedAgentClients.worker_default ?? null);
-      setAvailability(_cachedAgentClients.availability ?? {});
+    const warm = getWarmAgentClients();
+    const hasWarmCache = warm !== null && warm.agents.length > 0;
+    if (hasWarmCache && warm) {
+      setAgents(warm.agents);
+      setFallbackDefault(warm.default ?? null);
+      setMainDefault(warm.main_default ?? null);
+      setWorkerDefault(warm.worker_default ?? null);
+      setAvailability(warm.availability ?? {});
       setLoading(false);
     } else {
       setLoading(true);
     }
     setError(null);
-    fetchAgents()
+
+    const isTestEnv = import.meta.env.MODE === 'test';
+    const isFreshInTab =
+      !isTestEnv && hasWarmCache && _cachedAt > 0 && Date.now() - _cachedAt < AGENT_CLIENTS_FRESH_MS;
+    if (isFreshInTab) {
+      return () => {
+        alive = false;
+      };
+    }
+
+    loadAgentClients()
       .then((body) => {
         if (!alive) return;
         const nextAgents = body.agents ?? [];
-        _cachedAgentClients = body;
         setAgents(nextAgents);
         setFallbackDefault(body.default ?? null);
         setMainDefault(body.main_default ?? null);

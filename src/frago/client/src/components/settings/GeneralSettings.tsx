@@ -70,7 +70,7 @@ import {
   type ProfileSortOrder,
 } from '@/components/settings/profileSort';
 import Modal from '@/components/ui/Modal';
-import { resetAgentClientsCache } from '@/hooks/useAgentClients';
+import { resetAgentClientsCache, warmupAgentClients } from '@/hooks/useAgentClients';
 
 export type GeneralSubTab = 'harnesses' | 'sidecar' | 'profiles';
 
@@ -307,6 +307,7 @@ function AgentDefaultsCard({
     try {
       const next = await setAgentDefault(role, value);
       resetAgentClientsCache();
+      void warmupAgentClients({ refresh: true });
       onSaved(next);
     } catch (e) {
       onError(

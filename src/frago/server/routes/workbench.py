@@ -1768,7 +1768,7 @@ async def _collect_workbench_session_rows_impl(
 
 
 @router.get("/workbench/agents")
-async def list_workbench_agents() -> dict[str, Any]:
+async def list_workbench_agents(refresh: bool = False) -> dict[str, Any]:
     """新建会话时能挑哪几家 CLI，各是什么状况。
 
     **挑不了的也回。** 藏起来等于告诉人"frago 不支持 codex"，而真相往往只是没装；
@@ -1776,26 +1776,13 @@ async def list_workbench_agents() -> dict[str, Any]:
     :mod:`~frago.server.services.workbench_agents`，本模块一个字都不推导——
     前端再写一张 agent 名单，接新家的人改完 driver 会发现界面上它根本不出现。
 
-    ``default`` 是这台机器上该默认挑哪一家；一家都挑不了时为 null。
-
-    ``main_default`` / ``worker_default`` 是设置里两个默认槽位此刻的实况，
-    另附 ``availability``（每一家的可用性，供界面把用不了的项置灰）。
-    界面要靠它们分得清两件不同的事：**配的就是这一家**（保持清爽），与
-    **配的那家后来没了**（回显失效值、亮警示条、给修复出口）。
-    把这两件事压成一个 ``default`` 字段，界面就只能猜。
+    单次请求内共享一份探测结果（消除 4 次重复扫描），并复用服务端短 TTL 缓存；
+    配置文件变更或显式传 ``?refresh=1`` 时立即重新探测。
     """
-    from frago.init.agent_core import kernel_availability_map
-
-    agents = await asyncio.to_thread(workbench_agents.list_agents)
-    main_default = await asyncio.to_thread(workbench_agents.main_default_decision)
-    worker_default = await asyncio.to_thread(workbench_agents.worker_default_decision)
-    return {
-        "agents": [asdict(agent) for agent in agents],
-        "default": workbench_agents.default_agent(agents),
-        "main_default": asdict(main_default),
-        "worker_default": asdict(worker_default),
-        "availability": await asyncio.to_thread(kernel_availability_map),
-    }
+    return await asyncio.to_thread(
+        workbench_agents.get_workbench_agents_payload,
+        force_refresh=refresh,
+    )
 
 
 class Document(BaseModel):

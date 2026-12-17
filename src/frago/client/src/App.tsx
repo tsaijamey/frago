@@ -8,6 +8,7 @@ import { useHashRoute } from '@/hooks/useHashRoute';
 import { useRecipeAppOpen } from '@/hooks/useRecipeAppOpen';
 import { FILE_PINS_SYNC_TICK_KEY, useFilePins } from '@/stores/filePins';
 import { RECIPE_APP_PINS_SYNC_TICK_KEY, useRecipeAppPins } from '@/stores/recipeAppPins';
+import { warmupAgentClients } from '@/hooks/useAgentClients';
 import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 
 // Layout - New admin panel layout with sidebar
@@ -64,6 +65,15 @@ function App() {
       await loadConfig();
       void useFilePins.getState().load();
       void useRecipeAppPins.getState().load();
+      // 启动期空闲静默预热本机客户端清单，确保首次打开新建任务弹窗即 0ms 亮出可用内核
+      const scheduleWarmup = () => {
+        void warmupAgentClients();
+      };
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(scheduleWarmup, { timeout: 1500 });
+      } else {
+        setTimeout(scheduleWarmup, 120);
+      }
 
       // Check init status after API is ready
       try {

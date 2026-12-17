@@ -1323,6 +1323,9 @@ async def delete_profile_endpoint(profile_id: str) -> ApiResponse:
 
     try:
         delete_profile(profile_id)
+        from frago.server.services.workbench_agents import invalidate_agents_cache
+
+        invalidate_agents_cache()
         return ApiResponse(status="ok", message="Profile deleted")
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -2117,18 +2120,21 @@ async def put_agent_defaults(
     from frago.init.config_manager import set_role_agent_kernel
     from frago.ontology import ActionContractError
     from frago.ontology.runtime import FOLLOW_MAIN_SENTINEL
+    from frago.server.services.workbench_agents import invalidate_agents_cache
 
+    avail = kernel_availability_map()
     try:
         set_role_agent_kernel(
-            payload.role, payload.agent_kernel, available=kernel_availability_map()
+            payload.role, payload.agent_kernel, available=avail
         )
     except ActionContractError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    invalidate_agents_cache()
     return AgentDefaultsResponse(
         main=_role_kernel_view("main"),
         worker=_role_kernel_view("worker"),
-        availability=kernel_availability_map(),
+        availability=avail,
         follow_main_value=FOLLOW_MAIN_SENTINEL,
     )
 

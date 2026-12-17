@@ -48,14 +48,34 @@ claude 接受 ``--session-id``：页面先 mint 一个编号，会话编号当�
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import copy
 import logging
-from dataclasses import dataclass, field
+import os
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
 
 from frago.agent_driver.driver import registered_drivers
 from frago.ontology.projectors import get_agent_kernel_metadata
 from frago.server.services.session_send import AGENT_TYPE_BY_FAMILY, COREAGENT_AGENT
 
 logger = logging.getLogger(__name__)
+
+#: ``GET /api/workbench/agents`` 服务端短 TTL 内存缓存有效期（秒）。
+#: 本机已安装 CLI 清单属于极低频变化的环境事实；配置/连接文件变动或显式 ``?refresh=1`` 会立即绕过缓存。
+AGENTS_CACHE_TTL_S = 30.0
+_AGENTS_SNAPSHOT_LOCK = threading.RLock()
+_AGENTS_SNAPSHOT_CACHE: tuple[float, tuple[tuple[int, int, int], tuple[int, int, int]], dict[str, Any]] | None = None
+_ALLOW_AGENTS_CACHE_IN_TESTS = False
+_SCOPED_AVAILABILITY: contextvars.ContextVar[Mapping[str, str] | None] = contextvars.ContextVar(
+    "_workbench_agents_scoped_availability",
+    default=None,
+)
 
 #: agent_type → 工作台里的家族名。由 ``session_send`` 那份反过来算，NEVER 另写一份：
 #: 两张表一分岔，就会出现"新建时能挑，建完读不回来"这种只有用户撞得上的错配。
@@ -338,7 +358,7 @@ def _role_default(role: str) -> RoleKernelDefault:
     from frago.init.agent_core import role_kernel_decision
     from frago.init.config_manager import get_worker_agent_kernel
 
-    decision = role_kernel_decision(role)
+    decision = role_kernel_decision(role, availability=_SCOPED_AVAILABILITY.get())
     follows_main = False
     if role == "worker":
         try:
@@ -364,6 +384,131 @@ def main_default_decision() -> RoleKernelDefault:
 def worker_default_decision() -> RoleKernelDefault:
     """默认 Worker 这一档此刻的实况。"""
     return _role_default("worker")
+
+
+def _file_sig(path: Path) -> tuple[int, int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return (0, 0, 0)
+
+
+def _config_files_stamp() -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    """只读提取 ``config.json`` 与 ``profiles.json`` 的文件指纹，跨进程改配置时自动令缓存失效。"""
+    from frago.init import config_manager, profile_manager
+
+    return (
+        _file_sig(Path(config_manager.CONFIG_PATH)),
+        _file_sig(Path(profile_manager.PROFILES_PATH)),
+    )
+
+
+def invalidate_agents_cache() -> None:
+    """立即清空服务端本机客户端探测缓存（供设置变更或单测调用）。"""
+    global _AGENTS_SNAPSHOT_CACHE
+    with _AGENTS_SNAPSHOT_LOCK:
+        _AGENTS_SNAPSHOT_CACHE = None
+
+
+def derive_availability_from_agents(agents: list[WorkbenchAgent]) -> dict[str, str]:
+    """从单次 ``list_agents()`` 探测结果直接派生全内核可用性映射，消除单次请求内重复 ``locate()`` 扫描。"""
+    from frago.init.agent_core import built_in_core, core_installed, coreagent_connection_missing
+    from frago.init.models import known_agent_cores
+    from frago.ontology.runtime import (
+        KERNEL_NO_CONNECTION,
+        KERNEL_NOT_INSTALLED,
+        KERNEL_READY,
+    )
+
+    builtin = built_in_core()
+    by_type = {agent.agent_type: agent for agent in agents}
+    availability: dict[str, str] = {}
+
+    for kernel in sorted(known_agent_cores()):
+        probed = by_type.get(kernel)
+        if probed is not None:
+            if probed.installed is True:
+                if kernel == builtin and (
+                    probed.reason == REASON_NO_CONNECTION or coreagent_connection_missing()
+                ):
+                    availability[kernel] = KERNEL_NO_CONNECTION
+                else:
+                    availability[kernel] = KERNEL_READY
+                continue
+            if probed.installed is False:
+                if kernel == "opencode":
+                    # 保留 opencode 配置目录兜底语义与 core_installed 严格同构
+                    try:
+                        from frago.init.opencode_plugin import is_opencode_present
+
+                        if is_opencode_present():
+                            availability[kernel] = KERNEL_READY
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                availability[kernel] = KERNEL_NOT_INSTALLED
+                continue
+
+        # 仅对未在 list_agents() 覆盖或 installed is None 的条目回退单项探测
+        if not core_installed(kernel):
+            availability[kernel] = KERNEL_NOT_INSTALLED
+        elif kernel == builtin and coreagent_connection_missing():
+            availability[kernel] = KERNEL_NO_CONNECTION
+        else:
+            availability[kernel] = KERNEL_READY
+
+    return availability
+
+
+def get_workbench_agents_payload(*, force_refresh: bool = False) -> dict[str, Any]:
+    """构建 ``GET /api/workbench/agents`` 响应体：单次请求内共享一次探测结果 + 30 秒短 TTL 缓存。
+
+    以下任意条件满足时自动跳过缓存并重新探测：
+    - 显式传入 ``force_refresh=True``（对应接口 ``?refresh=1``）；
+    - ``~/.frago/config.json`` 或 ``~/.frago/profiles.json`` 的 ``(mtime_ns, size, ino)`` 发生变化；
+    - 距上次探测超过 ``AGENTS_CACHE_TTL_S``（30 秒）；
+    - ``pytest`` 环境下且未显式开启 ``_ALLOW_AGENTS_CACHE_IN_TESTS``（避免跨单测污染）。
+    """
+    global _AGENTS_SNAPSHOT_CACHE
+
+    cache_enabled = (not os.environ.get("PYTEST_CURRENT_TEST")) or _ALLOW_AGENTS_CACHE_IN_TESTS
+    stamp = _config_files_stamp()
+    now_mono = time.monotonic()
+
+    if cache_enabled and not force_refresh:
+        with _AGENTS_SNAPSHOT_LOCK:
+            cached = _AGENTS_SNAPSHOT_CACHE
+            if (
+                cached is not None
+                and cached[1] == stamp
+                and (now_mono - cached[0]) < AGENTS_CACHE_TTL_S
+            ):
+                return copy.deepcopy(cached[2])
+
+    agents = list_agents()
+    availability = derive_availability_from_agents(agents)
+    token = _SCOPED_AVAILABILITY.set(availability)
+    try:
+        main_default = main_default_decision()
+        worker_default = worker_default_decision()
+    finally:
+        _SCOPED_AVAILABILITY.reset(token)
+    payload: dict[str, Any] = {
+        "agents": [asdict(agent) for agent in agents],
+        "default": default_agent(agents),
+        "main_default": asdict(main_default),
+        "worker_default": asdict(worker_default),
+        "availability": availability,
+    }
+
+    if cache_enabled:
+        with contextlib.suppress(Exception):
+            fresh_stamp = _config_files_stamp()
+            with _AGENTS_SNAPSHOT_LOCK:
+                _AGENTS_SNAPSHOT_CACHE = (time.monotonic(), fresh_stamp, copy.deepcopy(payload))
+
+    return payload
 
 
 def require_selectable(agent_type: str) -> WorkbenchAgent:
