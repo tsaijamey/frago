@@ -2,15 +2,19 @@
  * SessionRecipeOverlay — 会话内留背影保活配方模态浮层（PM-RELEASE-20261217-SESSION-RECIPE-OVERLAY-1）。
  *
  * 严格遵循双层同构本体与 06b 返修铁律：
- * - 全部显隐、折叠与交互状态均归 L1 会话作用域瞬态，不膨胀前端本体；
- * - 尺寸约 90vw × 88vh，复用全站 `.ui-modal-backdrop` 与 `.ui-modal-frame` 双层微边令牌，
- *   保留原会话背影；点背影执行保活收起（不卸载 iframe），点关闭钮才真正卸载；
- * - 常态 100% 纯净、零固定输入框，发问与语音由阶段 3 / 阶段 4 按需瞬时唤起。
+ * - 全部显隐、选区快照、截图内存附件与瞬时输入框状态均归 L1 会话作用域瞬态，不膨胀前端本体；
+ * - 尺寸约 90vw × 88vh，复用全站 `.ui-modal-backdrop` 与 `.ui-modal-frame` 双层微边令牌；
+ * - 常态 100% 纯净、零固定输入框；按需浮出 100% 真复用的 `PromptComposerBox` 两头圆胶囊输入盒
+ *   + 正上方独立托盘（对称 1px 细边框、无左侧粗竖线、无独立标题顶栏与底栏杂项）；
+ * - 发问一律经 L2 `sendSessionMessage(source: 'recipe_overlay')` 归属锁死的 `boundSessionId`，
+ *   失败时内存无损回弹草稿与截图，截图 dataUrl 绝不落入 IndexedDB；
+ * - 监听 L2 `RECIPE_STATE_CHANGED` 执行脏态探测：只读态保滚动原地安全刷新，编辑脏态非阻塞提示不丢字。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Check,
   Layers,
   MessageSquarePlus,
   Mic,
@@ -20,6 +24,18 @@ import {
   X,
 } from 'lucide-react';
 import { recipeAppUrl } from '@/api/client';
+import { sendSessionMessage } from '@/commands/sessionCommands';
+import { useAttachments, type AttachedDoc, type AttachedImage } from '@/hooks/useAttachments';
+import { selectSessionSending } from '@/selectors/sessionWorkbenchSelectors';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import {
+  buildRecipeOverlayPrompt,
+  isEditableElement,
+  isIframeDirty,
+  RECIPE_OVERLAY_FIRST_TIP_KEY,
+} from '@/utils/recipeOverlayBridge';
+import PromptComposerBox, { extractClipboardFiles } from './PromptComposerBox';
 
 export interface SessionRecipeOverlayRecord {
   sessionId: string;
@@ -32,7 +48,7 @@ export interface SessionRecipeOverlayRecord {
 }
 
 export interface SessionRecipeOverlayProps {
-  /** 不可变绑定归属会话 ID（所有操作死锁在该会话，绝不跨会话串台）。 */
+  /** 不可变绑定归属会话 ID（所有发送与交互死锁在该会话，绝不跨会话串台）。 */
   boundSessionId: string;
   record: SessionRecipeOverlayRecord;
   /** 仅当所在会话是当前激活会话且未保活收起时可见与响应快捷键。 */
@@ -41,6 +57,12 @@ export interface SessionRecipeOverlayProps {
   onMinimize: (sessionId: string) => void;
   onClose: (sessionId: string) => void;
   onUpgradeToDesktop?: (recipeName: string, slot: string) => void;
+  onSent?: () => void | Promise<void>;
+}
+
+interface OverlayQuoteItem {
+  id: string;
+  text: string;
 }
 
 export default function SessionRecipeOverlay({
@@ -51,16 +73,295 @@ export default function SessionRecipeOverlay({
   onMinimize,
   onClose,
   onUpgradeToDesktop,
+  onSent,
 }: SessionRecipeOverlayProps) {
   const { t } = useTranslation();
   const [reloadKey, setReloadKey] = useState(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+
+  // ── L1 纯瞬态：瞬时输入盒、草稿、选区快照、内存图片附件（绝不写 IndexedDB） ──
+  const [askOpen, setAskOpen] = useState(false);
+  const [askText, setAskText] = useState('');
+  const [askQuotes, setAskQuotes] = useState<OverlayQuoteItem[]>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const {
+    images,
+    documents,
+    addFiles,
+    removeImage,
+    removeDocument,
+    clear: clearAttachments,
+    restore: restoreAttachments,
+  } = useAttachments();
+
+  const quoteSeqRef = useRef(0);
+  const frozenSelectionRef = useRef<string>('');
+  const lastEditAtRef = useRef<number>(0);
+  const pendingScrollRestoreRef = useRef<{ x: number; y: number } | null>(null);
+  const iframeCleanupRef = useRef<(() => void) | null>(null);
+
+  // ── 脏态保护刷新与温和同步反馈 ──
+  const [dirtyRefreshPending, setDirtyRefreshPending] = useState(false);
+  const [justSynced, setJustSynced] = useState(false);
+  const syncedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // ── 首次打开 4 秒自动淡出一次性轻提示（仅 localStorage 记已读，严禁进 L3 账本） ──
+  const [showFirstTip, setShowFirstTip] = useState(false);
+
+  const ledgerEntry = useSessionLedgerStore((state) => state.sessionsById[boundSessionId]);
+  const ledgerSending = useMemo(() => selectSessionSending(ledgerEntry), [ledgerEntry]);
+  const isBusy = sessionRunning || ledgerSending || submitting;
 
   const src = recipeAppUrl(record.recipeName, record.slot === 'default' ? null : record.slot);
   const displayName =
     record.recipeTitle && record.recipeTitle !== record.recipeName
       ? record.recipeTitle
       : record.recipeName.replace(/_/g, ' ');
+
+  useEffect(() => {
+    if (!visible) return;
+    let alreadySeen = false;
+    try {
+      alreadySeen = window.localStorage.getItem(RECIPE_OVERLAY_FIRST_TIP_KEY) === '1';
+    } catch {
+      alreadySeen = true;
+    }
+    if (alreadySeen) return;
+    setShowFirstTip(true);
+    try {
+      window.localStorage.setItem(RECIPE_OVERLAY_FIRST_TIP_KEY, '1');
+    } catch {
+      /* ignore storage errors */
+    }
+    const timer = setTimeout(() => {
+      setShowFirstTip(false);
+    }, 4000);
+    return () => clearTimeout(timer);
+  }, [visible]);
+
+  useEffect(() => {
+    return () => {
+      if (syncedTimerRef.current) clearTimeout(syncedTimerRef.current);
+      iframeCleanupRef.current?.();
+    };
+  }, []);
+
+  const flashSyncedBadge = useCallback(() => {
+    setJustSynced(true);
+    if (syncedTimerRef.current) clearTimeout(syncedTimerRef.current);
+    syncedTimerRef.current = setTimeout(() => {
+      setJustSynced(false);
+    }, 2000);
+  }, []);
+
+  const appendFrozenSelectionIfAny = useCallback(() => {
+    const sel = frozenSelectionRef.current.trim();
+    if (sel.length < 2) return;
+    setAskQuotes((prev) => {
+      if (prev.some((q) => q.text === sel)) return prev;
+      return [...prev, { id: `rq_${(quoteSeqRef.current += 1)}`, text: sel }];
+    });
+  }, []);
+
+  const openAskComposer = useCallback(
+    (options?: { withFrozenSelection?: boolean }) => {
+      if (options?.withFrozenSelection !== false) {
+        appendFrozenSelectionIfAny();
+      }
+      setShowFirstTip(false);
+      setAskOpen(true);
+    },
+    [appendFrozenSelectionIfAny]
+  );
+
+  const handleSafeReload = useCallback(() => {
+    setDirtyRefreshPending(false);
+    try {
+      const win = iframeRef.current?.contentWindow;
+      if (win) {
+        pendingScrollRestoreRef.current = { x: win.scrollX || 0, y: win.scrollY || 0 };
+      }
+    } catch {
+      pendingScrollRestoreRef.current = null;
+    }
+    setReloadKey((k) => k + 1);
+  }, []);
+
+  // ── 监听 L2 全局唯一同步引擎的 RECIPE_STATE_CHANGED，执行脏态保护刷新 ──
+  useEffect(() => {
+    const engine = getSessionSyncEngine();
+    return engine.onRecipeStateChanged((ev) => {
+      if (ev.recipe !== record.recipeName) return;
+      if ((ev.slot || 'default') !== (record.slot || 'default')) return;
+
+      let doc: Document | null = null;
+      try {
+        doc = iframeRef.current?.contentDocument ?? null;
+      } catch {
+        doc = null;
+      }
+
+      if (isIframeDirty(doc, lastEditAtRef.current)) {
+        // 严禁强刷抹平用户正在进行的直接编辑
+        setDirtyRefreshPending(true);
+        return;
+      }
+
+      handleSafeReload();
+      flashSyncedBadge();
+    });
+  }, [record.recipeName, record.slot, handleSafeReload, flashSyncedBadge]);
+
+  // ── 同源 iframe 捕获阶段事件绑定：选区冻结、非编辑态 ⌘V 贴图、⌘J 唤起、脏态跟踪、四层 Esc ──
+  const bindSameOriginIframeListeners = useCallback(() => {
+    iframeCleanupRef.current?.();
+    iframeCleanupRef.current = null;
+
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+    let doc: Document | null = null;
+    let win: Window | null = null;
+    try {
+      win = iframe.contentWindow;
+      doc = iframe.contentDocument;
+    } catch {
+      return;
+    }
+    if (!doc || !win) return;
+
+    // 原地安全刷新后恢复先前滚动位置
+    if (pendingScrollRestoreRef.current) {
+      const { x, y } = pendingScrollRestoreRef.current;
+      pendingScrollRestoreRef.current = null;
+      try {
+        win.scrollTo(x, y);
+      } catch {
+        /* ignore scroll restore errors */
+      }
+    }
+
+    const captureSelection = () => {
+      if (!visible) return;
+      try {
+        const raw = win?.getSelection?.()?.toString()?.trim() ?? '';
+        if (raw.length >= 2) {
+          frozenSelectionRef.current = raw;
+        }
+      } catch {
+        /* ignore selection errors */
+      }
+    };
+
+    const onIframeEdit = () => {
+      lastEditAtRef.current = Date.now();
+    };
+
+    const onIframePaste = (e: ClipboardEvent) => {
+      if (!visible) return;
+      const activeEl = doc?.activeElement ?? null;
+      // 焦点在配方自身可编辑元素内时，100% 放行给配方自己插图/粘字
+      if (isEditableElement(e.target) || isEditableElement(activeEl)) {
+        lastEditAtRef.current = Date.now();
+        return;
+      }
+      const files = extractClipboardFiles(e.clipboardData);
+      const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+      if (imageFiles.length === 0) return;
+      e.preventDefault();
+      void addFiles(imageFiles);
+      openAskComposer({ withFrozenSelection: false });
+    };
+
+    const onIframeKeyDown = (e: KeyboardEvent) => {
+      if (!visible) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        openAskComposer({ withFrozenSelection: true });
+        return;
+      }
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        // 第 2 层：瞬时输入框开着时优先仅关输入框
+        if (askOpen) {
+          e.preventDefault();
+          setAskOpen(false);
+          return;
+        }
+        // 第 3 层：若配方内部有可编辑焦点，交由配方处理
+        if (isEditableElement(doc?.activeElement ?? null)) {
+          return;
+        }
+        e.preventDefault();
+        onMinimize(boundSessionId);
+      }
+    };
+
+    doc.addEventListener('selectionchange', captureSelection);
+    doc.addEventListener('mouseup', captureSelection);
+    doc.addEventListener('keyup', captureSelection);
+    doc.addEventListener('input', onIframeEdit, true);
+    doc.addEventListener('compositionstart', onIframeEdit, true);
+    doc.addEventListener('paste', onIframePaste, true);
+    doc.addEventListener('keydown', onIframeKeyDown, true);
+
+    iframeCleanupRef.current = () => {
+      try {
+        doc?.removeEventListener('selectionchange', captureSelection);
+        doc?.removeEventListener('mouseup', captureSelection);
+        doc?.removeEventListener('keyup', captureSelection);
+        doc?.removeEventListener('input', onIframeEdit, true);
+        doc?.removeEventListener('compositionstart', onIframeEdit, true);
+        doc?.removeEventListener('paste', onIframePaste, true);
+        doc?.removeEventListener('keydown', onIframeKeyDown, true);
+      } catch {
+        /* ignore detached iframe cleanup */
+      }
+    };
+  }, [visible, askOpen, addFiles, openAskComposer, onMinimize, boundSessionId]);
+
+  // 当可见态或 askOpen 变化时重新同步绑定闭包引用
+  useEffect(() => {
+    bindSameOriginIframeListeners();
+  }, [bindSameOriginIframeListeners]);
+
+  // ── 宿主窗口快捷键与非编辑态 ⌘V 贴图监听（仅在前台可见时激活） ──
+  useEffect(() => {
+    if (!visible) return;
+
+    const onHostKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j' && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        openAskComposer({ withFrozenSelection: true });
+        return;
+      }
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        if (askOpen) {
+          e.preventDefault();
+          setAskOpen(false);
+          return;
+        }
+        e.preventDefault();
+        onMinimize(boundSessionId);
+      }
+    };
+
+    const onHostPaste = (e: ClipboardEvent) => {
+      if (askOpen) return;
+      if (isEditableElement(e.target) || isEditableElement(document.activeElement)) return;
+      const files = extractClipboardFiles(e.clipboardData);
+      const imageFiles = files.filter((f) => f.type.startsWith('image/'));
+      if (imageFiles.length === 0) return;
+      e.preventDefault();
+      void addFiles(imageFiles);
+      openAskComposer({ withFrozenSelection: false });
+    };
+
+    window.addEventListener('keydown', onHostKeyDown);
+    window.addEventListener('paste', onHostPaste);
+    return () => {
+      window.removeEventListener('keydown', onHostKeyDown);
+      window.removeEventListener('paste', onHostPaste);
+    };
+  }, [visible, askOpen, boundSessionId, onMinimize, addFiles, openAskComposer]);
 
   const handleBackdropClick = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
@@ -71,18 +372,95 @@ export default function SessionRecipeOverlay({
     [boundSessionId, onMinimize]
   );
 
-  // 仅当本会话浮层处于前台可见时响应顶层 Esc 保活收起
-  useEffect(() => {
-    if (!visible) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault();
-        onMinimize(boundSessionId);
+  // ── L2 统一发送（严禁平行发送通道；发完即隐输入盒；失败内存无损回弹） ──
+  const canAskSubmit =
+    !submitting &&
+    (askText.trim().length > 0 ||
+      askQuotes.length > 0 ||
+      images.length > 0 ||
+      documents.length > 0);
+
+  const handleSubmitAsk = useCallback(async () => {
+    if (!canAskSubmit) return;
+    // 发送前硬断言归属锁死当前会话，杜绝跨会话串台
+    if (boundSessionId !== record.sessionId) return;
+
+    const draftText = askText;
+    const draftQuotes = [...askQuotes];
+    const draftImages: AttachedImage[] = [...images];
+    const draftDocs: AttachedDoc[] = [...documents];
+
+    let pagePath: string | undefined;
+    try {
+      const loc = iframeRef.current?.contentWindow?.location;
+      if (loc) pagePath = `${loc.pathname}${loc.search}${loc.hash}`;
+    } catch {
+      pagePath = undefined;
+    }
+
+    const prompt = buildRecipeOverlayPrompt({
+      recipeName: record.recipeName,
+      slot: record.slot,
+      pagePath,
+      resourceId: record.resourceId,
+      quotes: draftQuotes.map((q) => q.text),
+      imageCount: draftImages.length,
+      userText: draftText,
+    });
+
+    // 发完立刻隐去输入盒、清空当前草稿并保留浮层纯净态
+    setSubmitting(true);
+    setAskOpen(false);
+    setAskText('');
+    setAskQuotes([]);
+    frozenSelectionRef.current = '';
+    clearAttachments();
+
+    try {
+      const result = await sendSessionMessage({
+        sessionId: boundSessionId,
+        text: prompt,
+        images: draftImages.map((im) => im.dataUrl),
+        documents: draftDocs.map((d) => ({ name: d.name, data: d.dataUrl })),
+        source: 'recipe_overlay',
+        wait: false,
+      });
+
+      if (result.outcome === 'failed') {
+        // 发送失败内存无损回弹草稿、截图与原文引用并重现圆胶囊输入框
+        setAskText(draftText);
+        setAskQuotes(draftQuotes);
+        restoreAttachments(draftImages, draftDocs);
+        setAskOpen(true);
+        return;
       }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [visible, boundSessionId, onMinimize]);
+
+      await onSent?.();
+    } catch {
+      setAskText(draftText);
+      setAskQuotes(draftQuotes);
+      restoreAttachments(draftImages, draftDocs);
+      setAskOpen(true);
+    } finally {
+      setSubmitting(false);
+    }
+  }, [
+    canAskSubmit,
+    boundSessionId,
+    record.sessionId,
+    record.recipeName,
+    record.slot,
+    record.resourceId,
+    askText,
+    askQuotes,
+    images,
+    documents,
+    clearAttachments,
+    restoreAttachments,
+    onSent,
+  ]);
+
+  const hasTrayItems = askQuotes.length > 0 || images.length > 0 || documents.length > 0;
 
   return (
     <div
@@ -112,16 +490,37 @@ export default function SessionRecipeOverlay({
               <span className="ro-topbar-slot">{record.slot}</span>
             ) : null}
             <span
-              className={`ro-status-chip ${sessionRunning ? 'is-busy' : 'is-bound'}`}
+              className={`ro-status-chip ${isBusy ? 'is-busy' : 'is-bound'}`}
               data-testid="session-recipe-overlay-status"
             >
               <span className="ro-status-dot" aria-hidden="true" />
               <span>
-                {sessionRunning
+                {isBusy
                   ? t('workbench.recipeOverlay.statusBusy')
-                  : t('workbench.recipeOverlay.statusBound')}
+                  : justSynced
+                    ? t('workbench.recipeOverlay.statusUpdated')
+                    : t('workbench.recipeOverlay.statusBound')}
               </span>
+              {justSynced && !isBusy ? <Check size={11} strokeWidth={2.2} aria-hidden="true" /> : null}
             </span>
+
+            {dirtyRefreshPending ? (
+              <div
+                className="ro-dirty-banner"
+                data-testid="session-recipe-overlay-dirty-banner"
+                role="status"
+              >
+                <span>{t('workbench.recipeOverlay.dirtyRefreshHint')}</span>
+                <button
+                  type="button"
+                  className="ro-dirty-refresh-btn"
+                  data-testid="session-recipe-overlay-dirty-refresh-btn"
+                  onClick={handleSafeReload}
+                >
+                  {t('workbench.recipeOverlay.dirtyRefreshBtn')}
+                </button>
+              </div>
+            ) : null}
           </div>
 
           <div className="ro-topbar-right">
@@ -131,11 +530,18 @@ export default function SessionRecipeOverlay({
 
             <button
               type="button"
-              className="ro-icon-btn"
+              className={`ro-icon-btn ${askOpen ? 'is-active' : ''}`}
               data-testid="session-recipe-overlay-ask-btn"
               title={t('workbench.recipeOverlay.askTitle')}
               aria-label={t('workbench.recipeOverlay.askTitle')}
-              disabled
+              aria-pressed={askOpen}
+              onClick={() => {
+                if (askOpen) {
+                  setAskOpen(false);
+                } else {
+                  openAskComposer({ withFrozenSelection: true });
+                }
+              }}
             >
               <MessageSquarePlus size={14} strokeWidth={1.7} />
             </button>
@@ -170,7 +576,7 @@ export default function SessionRecipeOverlay({
               data-testid="session-recipe-overlay-reload-btn"
               title={t('recipes.app.reload')}
               aria-label={t('recipes.app.reload')}
-              onClick={() => setReloadKey((k) => k + 1)}
+              onClick={handleSafeReload}
             >
               <RotateCw size={14} strokeWidth={1.6} />
             </button>
@@ -207,7 +613,128 @@ export default function SessionRecipeOverlay({
             title={displayName}
             className="ro-iframe"
             data-testid="session-recipe-overlay-iframe"
+            onLoad={bindSameOriginIframeListeners}
           />
+
+          {/* 首次打开 4 秒自动淡出一次性轻提示（常态零教学大横幅） */}
+          {showFirstTip && !askOpen ? (
+            <div
+              className="ro-first-tip"
+              data-testid="session-recipe-overlay-first-tip"
+              role="status"
+            >
+              {t('workbench.recipeOverlay.firstTip')}
+            </div>
+          ) : null}
+
+          {/* 06b 返修铁律：常态零固定输入框；按需浮出正上方独立托盘 + 100% 真复用 PromptComposerBox 两头圆胶囊 */}
+          {askOpen ? (
+            <div
+              className="ro-float-composer-wrap"
+              data-testid="ro-float-composer-wrap"
+            >
+              {hasTrayItems ? (
+                <div className="ro-float-tray" data-testid="ro-float-tray">
+                  {askQuotes.map((q) => (
+                    <div
+                      key={q.id}
+                      className="ro-float-card"
+                      data-testid="ro-float-quote-card"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="ro-float-quote-text">{q.text}</div>
+                        <span className="ro-float-src-tag" data-testid="ro-float-src-tag">
+                          {t('workbench.recipeOverlay.askFrom', { name: record.recipeName })}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ro-icon-btn"
+                        aria-label={t('common.remove', 'Remove')}
+                        onClick={() =>
+                          setAskQuotes((prev) => prev.filter((item) => item.id !== q.id))
+                        }
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                  {images.map((im) => (
+                    <div
+                      key={im.id}
+                      className="ro-float-card"
+                      data-testid="ro-float-image-card"
+                    >
+                      <img src={im.dataUrl} alt={im.name} className="ro-float-thumb" />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12px] text-text-primary">{im.name}</div>
+                        <span className="ro-float-src-tag" data-testid="ro-float-src-tag">
+                          {t('workbench.recipeOverlay.askFrom', { name: record.recipeName })}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ro-icon-btn"
+                        aria-label={t('common.remove', 'Remove')}
+                        onClick={() => removeImage(im.id)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                  {documents.map((doc) => (
+                    <div
+                      key={doc.id}
+                      className="ro-float-card"
+                      data-testid="ro-float-doc-card"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12px] text-text-primary">{doc.name}</div>
+                        <span className="ro-float-src-tag">
+                          {t('workbench.recipeOverlay.askFrom', { name: record.recipeName })}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="ro-icon-btn"
+                        aria-label={t('common.remove', 'Remove')}
+                        onClick={() => removeDocument(doc.id)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              <PromptComposerBox
+                variant="compact"
+                minLines={1}
+                maxLines={6}
+                hasExtraContent={false}
+                showSubmitTextInPill
+                autoFocus
+                className="ro-float-pill-shadow"
+                text={askText}
+                onChangeText={setAskText}
+                skills={[]}
+                onAddSkill={() => {}}
+                onRemoveSkill={() => {}}
+                onAddFiles={addFiles}
+                attachCount={images.length + documents.length}
+                canSubmit={canAskSubmit}
+                submitting={submitting}
+                onSubmit={handleSubmitAsk}
+                onCancel={() => setAskOpen(false)}
+                placeholder={t('workbench.recipeOverlay.askPlaceholder')}
+                idPrefix="ro-ask"
+                menuPlacement="above"
+                submitLabel={t('workbench.composer.send')}
+                submittingLabel={t('workbench.composer.sending')}
+                submitTestId="ro-ask-send"
+              />
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

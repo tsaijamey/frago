@@ -2711,6 +2711,10 @@ export default function SessionWorkbenchPage() {
           onMinimize={minimizeSessionRecipeOverlay}
           onClose={closeSessionRecipeOverlay}
           onUpgradeToDesktop={handleUpgradeOverlayToDesktop}
+          onSent={() => {
+            void reload();
+            void sessions.reload();
+          }}
         />
       ))}
     </div>
