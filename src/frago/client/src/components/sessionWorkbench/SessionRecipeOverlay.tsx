@@ -40,7 +40,13 @@ import {
   buildRecipeOverlayPrompt,
   isEditableElement,
   isIframeDirty,
+  isRecipeBridgeMessage,
+  RECIPE_BRIDGE_PROTOCOL,
+  RECIPE_BRIDGE_VERSION,
   RECIPE_OVERLAY_FIRST_TIP_KEY,
+  type HostStateChangedBridgeMessage,
+  type RecipeBridgeCapabilities,
+  type RecipeBridgeContext,
 } from '@/utils/recipeOverlayBridge';
 import PromptComposerBox, { extractClipboardFiles } from './PromptComposerBox';
 
@@ -106,6 +112,9 @@ export default function SessionRecipeOverlay({
   const lastEditAtRef = useRef<number>(0);
   const pendingScrollRestoreRef = useRef<{ x: number; y: number } | null>(null);
   const iframeCleanupRef = useRef<(() => void) | null>(null);
+  // 阶段 5：frago-recipe-bridge v1 握手能力与对象/段落上下文锚点（纯 L1 瞬态）
+  const bridgeCapsRef = useRef<RecipeBridgeCapabilities>({});
+  const bridgeContextRef = useRef<RecipeBridgeContext>({});
 
   // ── 脏态保护刷新与温和同步反馈 ──
   const [dirtyRefreshPending, setDirtyRefreshPending] = useState(false);
@@ -281,12 +290,60 @@ export default function SessionRecipeOverlay({
     setReloadKey((k) => k + 1);
   }, []);
 
-  // ── 监听 L2 全局唯一同步引擎的 RECIPE_STATE_CHANGED，执行脏态保护刷新 ──
+  // ── 阶段 5：监听同源配方 iframe 通过 frago-recipe-bridge v1 上报的 ready 与 context ──
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (e.origin && typeof window !== 'undefined' && window.location?.origin && e.origin !== window.location.origin) {
+        return;
+      }
+      const win = iframeRef.current?.contentWindow;
+      if (win && e.source && e.source !== win) return;
+      if (!isRecipeBridgeMessage(e.data)) return;
+
+      if (e.data.type === 'frago:recipe:ready') {
+        bridgeCapsRef.current = { ...(e.data.capabilities ?? {}) };
+      } else if (e.data.type === 'frago:recipe:context') {
+        bridgeContextRef.current = {
+          resourceId: e.data.resourceId ?? bridgeContextRef.current.resourceId,
+          anchorText: e.data.anchorText ?? bridgeContextRef.current.anchorText,
+          rev: typeof e.data.rev === 'number' ? e.data.rev : bridgeContextRef.current.rev,
+          dirty: typeof e.data.dirty === 'boolean' ? e.data.dirty : bridgeContextRef.current.dirty,
+        };
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, []);
+
+  // ── 监听 L2 全局唯一同步引擎的 RECIPE_STATE_CHANGED：优先走协议级无闪烁热更新，存量配方回退脏态保护刷新 ──
   useEffect(() => {
     const engine = getSessionSyncEngine();
     return engine.onRecipeStateChanged((ev) => {
       if (ev.recipe !== record.recipeName) return;
       if ((ev.slot || 'default') !== (record.slot || 'default')) return;
+
+      // 阶段 5：已握手声明 hotReload 的标杆配方走 postMessage 原地增量热更（零整页重载、零闪烁）
+      if (bridgeCapsRef.current.hotReload && iframeRef.current?.contentWindow) {
+        const bridgeMsg: HostStateChangedBridgeMessage = {
+          protocol: RECIPE_BRIDGE_PROTOCOL,
+          version: RECIPE_BRIDGE_VERSION,
+          type: 'frago:host:state-changed',
+          recipe: ev.recipe,
+          slot: ev.slot,
+          recipeRev: ev.recipeRev,
+          mode: ev.mode,
+          resourceId: ev.resourceId,
+          sourceSessionId: ev.sourceSessionId,
+        };
+        try {
+          iframeRef.current.contentWindow.postMessage(bridgeMsg, window.location.origin || '*');
+          setDirtyRefreshPending(false);
+          flashSyncedBadge();
+          return;
+        } catch {
+          // postMessage 异常时平滑降级到阶段 3 脏态保护刷新
+        }
+      }
 
       let doc: Document | null = null;
       try {
@@ -295,7 +352,7 @@ export default function SessionRecipeOverlay({
         doc = null;
       }
 
-      if (isIframeDirty(doc, lastEditAtRef.current)) {
+      if (isIframeDirty(doc, lastEditAtRef.current) || bridgeContextRef.current.dirty === true) {
         // 严禁强刷抹平用户正在进行的直接编辑
         setDirtyRefreshPending(true);
         return;
@@ -496,7 +553,8 @@ export default function SessionRecipeOverlay({
       recipeName: record.recipeName,
       slot: record.slot,
       pagePath,
-      resourceId: record.resourceId,
+      resourceId: bridgeContextRef.current.resourceId ?? record.resourceId,
+      anchorText: bridgeContextRef.current.anchorText,
       quotes: draftQuotes.map((q) => q.text),
       imageCount: draftImages.length,
       userText: draftText,

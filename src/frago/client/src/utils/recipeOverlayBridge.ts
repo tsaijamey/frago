@@ -6,6 +6,62 @@
 
 export const RECIPE_OVERLAY_FIRST_TIP_KEY = 'frago_ro_first_tip_seen_v1';
 export const DIRTY_EDIT_WINDOW_MS = 5_000;
+export const RECIPE_BRIDGE_PROTOCOL = 'frago-recipe-bridge';
+export const RECIPE_BRIDGE_VERSION = 1;
+
+export interface RecipeBridgeCapabilities {
+  hotReload?: boolean;
+  contextAnchor?: boolean;
+}
+
+export interface RecipeBridgeContext {
+  resourceId?: string;
+  anchorText?: string;
+  rev?: number;
+  dirty?: boolean;
+}
+
+export interface RecipeBridgeReadyMessage {
+  protocol: typeof RECIPE_BRIDGE_PROTOCOL;
+  version: typeof RECIPE_BRIDGE_VERSION;
+  type: 'frago:recipe:ready';
+  recipe?: string;
+  capabilities?: RecipeBridgeCapabilities;
+}
+
+export interface RecipeBridgeContextMessage {
+  protocol: typeof RECIPE_BRIDGE_PROTOCOL;
+  version: typeof RECIPE_BRIDGE_VERSION;
+  type: 'frago:recipe:context';
+  resourceId?: string;
+  anchorText?: string;
+  rev?: number;
+  dirty?: boolean;
+}
+
+export interface HostStateChangedBridgeMessage {
+  protocol: typeof RECIPE_BRIDGE_PROTOCOL;
+  version: typeof RECIPE_BRIDGE_VERSION;
+  type: 'frago:host:state-changed';
+  recipe: string;
+  slot: string;
+  recipeRev: number;
+  mode?: string;
+  resourceId?: string;
+  sourceSessionId?: string;
+}
+
+export function isRecipeBridgeMessage(
+  data: unknown
+): data is RecipeBridgeReadyMessage | RecipeBridgeContextMessage {
+  if (!data || typeof data !== 'object') return false;
+  const msg = data as Record<string, unknown>;
+  return (
+    msg.protocol === RECIPE_BRIDGE_PROTOCOL &&
+    msg.version === RECIPE_BRIDGE_VERSION &&
+    (msg.type === 'frago:recipe:ready' || msg.type === 'frago:recipe:context')
+  );
+}
 
 /**
  * 判定目标元素是否处于可编辑态（INPUT / TEXTAREA / SELECT / contenteditable）。
