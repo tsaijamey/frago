@@ -824,6 +824,58 @@ _STARTUP_NEEDS_INPUT_NOTE = "agy 在进入就绪前等待人工确认或认证�
 _PENDING_BG_IDLE_TIMEOUT_NOTE = (
     "agy 后台任务挂账未销账且终端长期处于空闲就绪态、转录无进展，已触发安全兜底收口。"
 )
+_FATAL_NETWORK_ERROR_RE = re.compile(
+    r"(?i:"
+    r"connection\s+(?:refused|reset|closed|timed\s*out|lost|aborted|error)"
+    r"|network\s+(?:error|unreachable|is\s+down|disconnected)"
+    r"|no\s+internet(?:\s+connection)?"
+    r"|dial\s+tcp\b"
+    r"|no\s+such\s+host"
+    r"|dns\s+(?:error|lookup|resolution)"
+    r"|tls\s+handshake(?:\s+timeout|\s+failed)?"
+    r"|\b(?:econnrefused|econnreset|enotfound|enetunreach|etimedout|ehostunreach)\b"
+    r"|socket\s+hang\s+up"
+    r"|fetch\s+failed"
+    r"|the\s+stream\s+was\s+interrupted"
+    r"|unexpected\s+eof"
+    r"|failed\s+to\s+connect"
+    r"|unable\s+to\s+(?:connect|reach)"
+    r"|\b(?:unavailable|unauthenticated|deadline_exceeded)\b"
+    r")"
+)
+_FATAL_BANNER_LINE_PREFIX_RE = re.compile(
+    r"^\s*(?:[⚠✕✗⎿]|(?:error|api\s+error|fatal|connection\s+error|network\s+error)\s*[:：\-]?)",
+    re.IGNORECASE,
+)
+
+
+def _has_live_spinner(pane: str) -> bool:
+    """判断底部控制区是否正处于活跃生成转轮态（``Generating...``）。"""
+    tail = _control_tail(pane)
+    return bool(tail and _LIVE_SPINNER.search(tail))
+
+
+def _is_fatal_system_error(error_text: str | None) -> bool:
+    """判断 ``SYSTEM ERROR_MESSAGE`` 文本是否属于断网/上游致命连接错误（#160）。"""
+    return bool(error_text and _FATAL_NETWORK_ERROR_RE.search(error_text))
+
+
+def _extract_fatal_pane_banner(pane: str) -> str | None:
+    """从底部控制/横幅区抽取结构化致命断网/上游报错行（避免正文散文误触发）。"""
+    if not pane or _has_live_spinner(pane):
+        return None
+    if not _READY.matches(pane) and is_terminal_busy(pane):
+        return None
+    tail = _control_tail(pane, lines=_NEEDS_INPUT_TAIL_LINES)
+    if not tail:
+        return None
+    for raw_line in reversed(tail.splitlines()):
+        line = raw_line.strip()
+        if not line or _NEEDS_INPUT_NON_DIALOG_LINE.match(raw_line):
+            continue
+        if _FATAL_BANNER_LINE_PREFIX_RE.match(line) and _FATAL_NETWORK_ERROR_RE.search(line):
+            return line
+    return None
 _IDLE_UNFINISHED_POLL_THRESHOLD = 3
 _PENDING_BG_IDLE_TIMEOUT_S = 600.0
 _IDLE_UNFINISHED_POLLS: MutableMapping[TmuxAgentSession, tuple[str | None, int]] = WeakKeyDictionary()
@@ -983,12 +1035,30 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker=f"{turn.turn_id or '0'}:shell-exited",
                 status="error",
             )
-        if turn.error and pane_now and _READY.matches(pane_now):
+        if turn.error and (
+            (pane_now and _READY.matches(pane_now))
+            or (_is_fatal_system_error(turn.error) and not _has_live_spinner(pane_now))
+        ):
             _reset_idle_streak(session)
             return CompletionVerdict(
                 done=True,
                 text=turn.error,
                 marker=turn.turn_id,
+                status="error",
+            )
+        fatal_banner = _extract_fatal_pane_banner(pane_now)
+        if fatal_banner:
+            _reset_idle_streak(session)
+            logger.warning(
+                "agy fatal error banner detected on pane; failing fast (session=%s, turn=%s): %s",
+                sid,
+                turn.turn_id,
+                fatal_banner,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=fatal_banner,
+                marker=f"{turn.turn_id or '0'}:fatal-pane-error",
                 status="error",
             )
         if pane_now and _NEEDS_INPUT.matches(pane_now):

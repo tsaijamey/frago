@@ -35,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
@@ -445,6 +446,9 @@ class AgyTurn:
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
 _BG_TASK_TIMER_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Timer:", re.IGNORECASE)
+_BG_TASK_DAEMON_DESC_RE = re.compile(
+    r"(?im)(?:^\s*Task Description:\s*Daemon:|\"?is_?daemon\"?\s*[:=]\s*true\b)"
+)
 _BG_TASK_DONE_RE = re.compile(
     r'Task id "([^"]+)" (?:finished with result:|was canceled with result:|failed with)'
 )
@@ -504,6 +508,59 @@ def _is_recurring_bg_task_start(content: str) -> bool:
     同时不影响一次性 ``Timer``（``Task Description: Timer: ...``）与普通后台 shell 命令。
     """
     return bool(_BG_TASK_CRON_DESC_RE.search(content))
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
+
+
+def _extract_tool_call_args(tool_call: Any) -> dict[str, Any]:
+    if not isinstance(tool_call, dict):
+        return {}
+    for key in ("args", "arguments", "input", "parameters"):
+        raw = tool_call.get(key)
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except (ValueError, TypeError):
+                continue
+    return {}
+
+
+def _is_daemon_tool_call(tool_call: Any) -> bool:
+    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否声明了 ``IsDaemon=true``。"""
+    if not isinstance(tool_call, dict):
+        return False
+    if _is_truthy_flag(tool_call.get("IsDaemon")) or _is_truthy_flag(tool_call.get("is_daemon")):
+        return True
+    args = _extract_tool_call_args(tool_call)
+    return _is_truthy_flag(args.get("IsDaemon")) or _is_truthy_flag(args.get("is_daemon"))
+
+
+def _is_daemon_bg_task_start(record: dict[str, Any], content: str) -> bool:
+    """判断 ``status == RUNNING`` 的后台任务启动记录是否属于 ``IsDaemon=true`` 常驻进程（#160）。
+
+    常驻后台服务（如 dev server / file watcher / tunnel）预期持续运行直至会话结束，
+    不会在当前轮次内自行退出销账；将其从 ``pending_bg_tasks`` 豁免，避免拖死轮次判定。
+    """
+    if _is_truthy_flag(record.get("IsDaemon")) or _is_truthy_flag(record.get("is_daemon")):
+        return True
+    for container_key in ("args", "arguments", "metadata", "tool_call", "command"):
+        container = record.get(container_key)
+        if isinstance(container, dict) and (
+            _is_truthy_flag(container.get("IsDaemon"))
+            or _is_truthy_flag(container.get("is_daemon"))
+        ):
+            return True
+    return bool(_BG_TASK_DAEMON_DESC_RE.search(content))
 
 
 def _is_timer_bg_task_start(content: str) -> bool:
@@ -588,13 +645,16 @@ def _update_pending_bg_tasks(
     *,
     pending_timers: set[str] | None = None,
     cron_task_ids: set[str] | None = None,
+    daemon_task_ids: set[str] | None = None,
+    is_daemon_hint: bool = False,
 ) -> bool:
     """按单条记录推进本轮后台任务与一次性 Timer 集合，并返回是否收到非终态运行中心跳提醒。
 
     入集分流：
     - 周期型 ``Cron:``：仅登记到 ``cron_task_ids``（不阻塞轮次）；
+    - 常驻后台命令 ``IsDaemon=true``：仅登记到 ``daemon_task_ids``（不阻塞轮次，#160）；
     - 一次性轮询 ``Timer:``：登记到 ``pending_timers``（若传入；否则退回 ``pending``）；
-      当任一真实后台任务收到 ``TERMINAL_RESULT`` 或非 Cron 触发器唤醒模型时，
+      当任一真实后台任务收到 ``TERMINAL_RESULT`` 或非 Cron/Daemon 触发器唤醒模型时，
       此前排队的孤儿轮询 Timer 随唤醒一并作废清空（若模型还需继续等，会在下一拍重建新 Timer）；
     - 普通一次性后台命令 / 子代理：登记到 ``pending``，仅在其自身 ``TERMINAL_RESULT`` /
       显式完结或 ``STOPPED_ALL`` 时销账，严禁因其他任务完结或心跳提醒而被误清。
@@ -603,8 +663,8 @@ def _update_pending_bg_tasks(
     - ``RUNNING_HEARTBEAT``：严禁销账，保持任务留在 ``pending`` / ``pending_timers`` 中，
       并返回 ``True`` 以指示上层清空此前缓存的过渡播报文本；
     - ``TERMINAL_RESULT``：按语义执行 ``pending.discard``，同时清空失效的 ``pending_timers``；
-    - ``TIMER_OR_TRIGGER``：按语义执行 ``discard``；若并非纯周期 ``Cron:`` 触发，一并清空
-      早先遗留的 ``pending_timers``；
+    - ``TIMER_OR_TRIGGER``：按语义执行 ``discard``；若并非纯周期 ``Cron:`` / ``Daemon`` 触发，
+      一并清空早先遗留的 ``pending_timers``；
     - ``STOPPED_ALL``：清空全部挂起后台任务与 ``pending_timers``。
     """
     record_type = record.get("type")
@@ -615,6 +675,8 @@ def _update_pending_bg_tasks(
             pending_timers.clear()
         if cron_task_ids is not None:
             cron_task_ids.clear()
+        if daemon_task_ids is not None:
+            daemon_task_ids.clear()
         return False
 
     content = record.get("content")
@@ -627,6 +689,9 @@ def _update_pending_bg_tasks(
             if _is_recurring_bg_task_start(content):
                 if cron_task_ids is not None:
                     cron_task_ids.add(tid)
+            elif is_daemon_hint or _is_daemon_bg_task_start(record, content):
+                if daemon_task_ids is not None:
+                    daemon_task_ids.add(tid)
             elif pending_timers is not None and _is_timer_bg_task_start(content):
                 pending_timers.add(tid)
             else:
@@ -651,6 +716,8 @@ def _update_pending_bg_tasks(
                     pending.discard(task_id)
                     if pending_timers is not None:
                         pending_timers.discard(task_id)
+                    if daemon_task_ids is not None:
+                        daemon_task_ids.discard(task_id)
                 if pending_timers is not None and pending_timers:
                     # 被盯梢的后台任务已终结并唤醒模型；此前为轮询而设的 Timer 已成孤儿，随唤醒一并作废。
                     pending_timers.clear()
@@ -660,12 +727,13 @@ def _update_pending_bg_tasks(
                     if pending_timers is not None:
                         pending_timers.discard(task_id)
                 if pending_timers is not None and pending_timers:
-                    is_pure_cron_trigger = bool(
-                        cron_task_ids
+                    exempt_ids = set(cron_task_ids or ()) | set(daemon_task_ids or ())
+                    is_pure_exempt_trigger = bool(
+                        exempt_ids
                         and event.task_ids
-                        and all(tid in cron_task_ids for tid in event.task_ids)
+                        and all(tid in exempt_ids for tid in event.task_ids)
                     )
-                    if not is_pure_cron_trigger:
+                    if not is_pure_exempt_trigger:
                         pending_timers.clear()
         return saw_heartbeat
     if _BG_TASK_STOPPED_ALL in content:
@@ -678,11 +746,74 @@ def _update_pending_bg_tasks(
         pending.discard(tid)
         if pending_timers is not None:
             pending_timers.discard(tid)
+        if daemon_task_ids is not None:
+            daemon_task_ids.discard(tid)
     for match in _BG_TASK_CANCEL_RE.finditer(content):
         tid = match.group(1)
         pending.discard(tid)
         if pending_timers is not None:
             pending_timers.discard(tid)
+        if daemon_task_ids is not None:
+            daemon_task_ids.discard(tid)
+    return False
+
+
+_POLL_CACHE_MAX_ENTRIES = 256
+_poll_cache_lock = threading.Lock()
+_LATEST_TURN_CACHE: OrderedDict[str, tuple[tuple[int, int, int], AgyTurn | None]] = OrderedDict()
+_SESSION_MODEL_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], str | None]] = (
+    OrderedDict()
+)
+
+
+def clear_poll_caches() -> None:
+    """清空 transcript / protobuf 轮询缓存（供测试或显式刷新使用）。"""
+    with _poll_cache_lock:
+        _LATEST_TURN_CACHE.clear()
+        _SESSION_MODEL_CACHE.clear()
+
+
+def _cache_get(cache: OrderedDict[str, tuple[Any, Any]], key: str, sig: Any) -> tuple[bool, Any]:
+    with _poll_cache_lock:
+        entry = cache.get(key)
+        if entry is None or entry[0] != sig:
+            return False, None
+        cache.move_to_end(key)
+        return True, entry[1]
+
+
+def _cache_put(cache: OrderedDict[str, tuple[Any, Any]], key: str, sig: Any, value: Any) -> None:
+    with _poll_cache_lock:
+        cache[key] = (sig, value)
+        cache.move_to_end(key)
+        while len(cache) > _POLL_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
+
+
+def _record_tool_call_id(record: dict[str, Any]) -> str:
+    for key in ("tool_call_id", "call_id", "toolCallId"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _is_daemon_from_planner_context(
+    record: dict[str, Any],
+    *,
+    daemon_call_ids: set[str],
+    pending_cmd_daemon_flags: list[bool],
+) -> bool:
+    """结合紧邻前序 ``PLANNER_RESPONSE.tool_calls`` 判断当前后台工具步是否 ``IsDaemon=true``。"""
+    call_id = _record_tool_call_id(record)
+    if call_id:
+        if call_id in daemon_call_ids:
+            return True
+        if pending_cmd_daemon_flags:
+            pending_cmd_daemon_flags.pop(0)
+        return False
+    if pending_cmd_daemon_flags:
+        return pending_cmd_daemon_flags.pop(0)
     return False
 
 
@@ -695,19 +826,30 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
        模型先输出一条不带 ``tool_calls`` 的过渡播报并结束当前小拍、挂起等待后台完成回调；
        若本轮仍有未收到完成通知的后台任务，或者是后台任务刚回调、模型还没给出回调后的新回复，
        本轮都尚未完结。
+    3. 轻量元数据缓存（#160）：按 ``(mtime_ns, size, ino)`` 缓存解析结果，长等待轮询期间文件
+       无变化时 O(1) 返回，消除重复全量 JSON 解析带来的高 CPU 占用。
     回读窗口先走 ``_TAIL_BYTES``（256KB）快速路径；若单轮长输出将最后一条 ``USER_INPUT``
     挤出初始窗口，则按倍增窗口（512KB → 1MB → … → 整文件）向上扩读重试，直至找到最近一条
     用户输入，或确认全文件确无用户输入记录后再返回 None（下游在未确定态下退回读屏信号）。
     """
     path = transcript_path(conversation_id)
-    if not path.exists():
-        return None
+    cache_key = str(path)
     try:
-        file_size = path.stat().st_size
+        st = path.stat()
     except OSError:
+        with _poll_cache_lock:
+            _LATEST_TURN_CACHE.pop(cache_key, None)
         return None
+    file_size = int(st.st_size)
     if file_size <= 0:
+        with _poll_cache_lock:
+            _LATEST_TURN_CACHE.pop(cache_key, None)
         return None
+
+    stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
+    hit, cached_turn = _cache_get(_LATEST_TURN_CACHE, cache_key, stat_sig)
+    if hit:
+        return cached_turn
 
     window = _TAIL_BYTES
     records: list[dict[str, Any]] = []
@@ -725,10 +867,13 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if last_user_pos is not None:
             break
         if exhausted:
+            _cache_put(_LATEST_TURN_CACHE, cache_key, stat_sig, None)
             return None
         window *= 2
         try:
-            file_size = path.stat().st_size
+            st = path.stat()
+            file_size = int(st.st_size)
+            stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
         except OSError:
             return None
 
@@ -740,7 +885,42 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     pending_bg_tasks: set[str] = set()
     pending_timers: set[str] = set()
     cron_task_ids: set[str] = set()
+    daemon_task_ids: set[str] = set()
+    daemon_call_ids: set[str] = set()
+    pending_cmd_daemon_flags: list[bool] = []
     for record in records[last_user_pos + 1 :]:
+        record_type = record.get("type")
+        is_daemon_hint = False
+        if record_type == RECORD_PLANNER and isinstance(record.get("tool_calls"), list):
+            pending_cmd_daemon_flags = []
+            for tc in record["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tc_is_daemon = _is_daemon_tool_call(tc)
+                tc_id = str(tc.get("id") or tc.get("call_id") or "").strip()
+                if tc_is_daemon and tc_id:
+                    daemon_call_ids.add(tc_id)
+                tc_name = str(tc.get("name") or "").lower()
+                if "run_command" in tc_name or "schedule" in tc_name or tc_is_daemon:
+                    pending_cmd_daemon_flags.append(tc_is_daemon)
+        elif record.get("status") == "RUNNING" and isinstance(record.get("content"), str):
+            if _BG_TASK_START_RE.search(record["content"]):
+                is_daemon_hint = _is_daemon_from_planner_context(
+                    record,
+                    daemon_call_ids=daemon_call_ids,
+                    pending_cmd_daemon_flags=pending_cmd_daemon_flags,
+                )
+        elif record_type not in (
+            RECORD_PLANNER,
+            RECORD_SYSTEM_MESSAGE,
+            RECORD_EPHEMERAL_MESSAGE,
+            RECORD_ERROR_MESSAGE,
+            RECORD_CONVERSATION_HISTORY,
+        ):
+            # 同步结束的工具步（非 RUNNING）也消费一个队头标记，避免错位到后续命令
+            if pending_cmd_daemon_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
+                pending_cmd_daemon_flags.pop(0)
+
         before_pending = set(pending_bg_tasks)
         before_timers = set(pending_timers)
         saw_running_heartbeat = _update_pending_bg_tasks(
@@ -748,6 +928,8 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             pending_bg_tasks,
             pending_timers=pending_timers,
             cron_task_ids=cron_task_ids,
+            daemon_task_ids=daemon_task_ids,
+            is_daemon_hint=is_daemon_hint,
         )
         if (
             saw_running_heartbeat
@@ -759,7 +941,6 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             final_text = None
             terminal_error = None
             canceled = False
-        record_type = record.get("type")
         rec_status = str(record.get("status") or "").strip().upper()
         if record_type == RECORD_PLANNER and rec_status in STATUS_CANCELED_SET:
             # 思考/生成中途被取消或中断（如 PLANNER_RESPONSE status=CANCELED）：
@@ -807,7 +988,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             canceled = False
     marker = str(last_user_step) if last_user_step is not None else None
     if canceled:
-        return AgyTurn(
+        result = AgyTurn(
             turn_id=marker,
             done=True,
             text="",
@@ -816,26 +997,30 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             canceled=True,
             turn_outcome="canceled",
         )
-    has_pending = bool(pending_bg_tasks or pending_timers)
-    if final_text is None or has_pending:
-        return AgyTurn(
-            turn_id=marker,
-            done=False,
-            text=final_text or "",
-            error=terminal_error,
-            pending_bg_tasks=has_pending,
-            canceled=False,
-            turn_outcome="error" if terminal_error else "running",
-        )
-    return AgyTurn(
-        turn_id=marker,
-        done=True,
-        text=final_text,
-        error=None,
-        pending_bg_tasks=False,
-        canceled=False,
-        turn_outcome="completed",
-    )
+    else:
+        has_pending = bool(pending_bg_tasks or pending_timers)
+        if final_text is None or has_pending:
+            result = AgyTurn(
+                turn_id=marker,
+                done=False,
+                text=final_text or "",
+                error=terminal_error,
+                pending_bg_tasks=has_pending,
+                canceled=False,
+                turn_outcome="error" if terminal_error else "running",
+            )
+        else:
+            result = AgyTurn(
+                turn_id=marker,
+                done=True,
+                text=final_text,
+                error=None,
+                pending_bg_tasks=False,
+                canceled=False,
+                turn_outcome="completed",
+            )
+    _cache_put(_LATEST_TURN_CACHE, cache_key, stat_sig, result)
+    return result
 
 
 # ── 模型名 ──────────────────────────────────────────────────────────
@@ -877,13 +1062,31 @@ def session_model(conversation_id: str) -> str | None:
     一律返回 None。
     """
     path = conversation_db_path(conversation_id)
-    if not path.exists():
+    cache_key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        with _poll_cache_lock:
+            _SESSION_MODEL_CACHE.pop(cache_key, None)
         return None
+    wal_mtime_ns = 0
+    wal_size = 0
+    try:
+        wal_st = Path(f"{path}-wal").stat()
+        wal_mtime_ns = int(wal_st.st_mtime_ns)
+        wal_size = int(wal_st.st_size)
+    except OSError:
+        pass
+    stat_sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino), wal_mtime_ns, wal_size)
+    hit, cached_model = _cache_get(_SESSION_MODEL_CACHE, cache_key, stat_sig)
+    if hit:
+        return cached_model
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
     except sqlite3.Error as exc:
         logger.debug("agy conversation db open failed for %s: %s", conversation_id, exc)
         return None
+    found_model: str | None = None
     try:
         # ``gen_metadata`` 是每一次模型调用的生成元数据，``executor_metadata`` 是执行器
         # 那份。先问前者（它一定带 slug），前者空再退到后者。
@@ -898,10 +1101,14 @@ def session_model(conversation_id: str) -> str | None:
                 cleaned = _SUBAGENT_TIER_BLOCK_RE.sub(b" ", bytes(blob))
                 found = _MODEL_SLUG_RE.search(cleaned)
                 if found is not None:
-                    return found.group(0).decode("ascii", errors="replace")
+                    found_model = found.group(0).decode("ascii", errors="replace")
+                    break
+            if found_model is not None:
+                break
     finally:
         conn.close()
-    return None
+    _cache_put(_SESSION_MODEL_CACHE, cache_key, stat_sig, found_model)
+    return found_model
 
 
 # ── 会话元数据与认领 ────────────────────────────────────────────────
