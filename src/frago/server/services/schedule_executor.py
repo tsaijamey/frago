@@ -1175,6 +1175,7 @@ def execute_employee(
     real_sid = ""
     turn_status = "error"
     answer_text = ""
+    turn_raw_delta = ""
 
     base_env = {
         "FRAGO_SESSION_ORIGIN": "schedule",
@@ -1223,6 +1224,7 @@ def execute_employee(
             )
             turn_status = str(turn.status or "ok")
             answer_text = str(turn.text or "").strip()
+            turn_raw_delta = str(getattr(turn, "raw_delta", "") or "").strip()
         else:
             raw_sid = str(uuid.uuid4())
             # 启动前即显式分离「底层 tmux 句柄名」与「对外唯一规范会话编号」，确保异常/超时
@@ -1273,6 +1275,7 @@ def execute_employee(
             _set_session_title_safe(real_sid, session_title, agent_kernel)
             turn_status = str(res.status or "ok")
             answer_text = str(res.text or "").strip()
+            turn_raw_delta = str(getattr(res, "raw_delta", "") or "").strip()
     except Exception as exc:  # noqa: BLE001
         err_msg = f"数字员工 @{employee_id} 执行异常：{exc}"[:NOTIFY_EXCERPT_LIMIT]
         if real_sid:
@@ -1312,6 +1315,41 @@ def execute_employee(
             error=err_msg,
             duration_ms=int((time.monotonic() - started) * 1000),
             payload={"error_code": "SCHEDULE_TIMEOUT", "employee_id": employee_id, "session_id": real_sid},
+            session_id=real_sid,
+            session_title=session_title,
+        )
+
+    if turn_status == "needs_input":
+        from frago.agent_driver.tmux_session import kernel_error_excerpt
+        from frago.session.ask import redact_secrets
+
+        raw_reason = answer_text
+        if not raw_reason and turn_raw_delta:
+            raw_reason = kernel_error_excerpt(turn_raw_delta)
+            if not raw_reason:
+                tail_lines = [ln.strip() for ln in turn_raw_delta.splitlines() if ln.strip()]
+                raw_reason = " | ".join(tail_lines[-2:])[:200]
+        clean_reason = redact_secrets(raw_reason).strip() if raw_reason else ""
+        reason_part = f"：{clean_reason}" if clean_reason else ""
+        sid_part = f" [session={real_sid}]" if real_sid else ""
+        err_msg = (
+            f"数字员工 @{employee_id} 等待人工介入（可能触发登录失效、鉴权失败或交互确认）"
+            f"{reason_part}{sid_part}"
+        )[:NOTIFY_EXCERPT_LIMIT]
+        _terminate_schedule_session(onto_svc, real_sid, ok=False, summary=err_msg)
+        return RunOutcome(
+            ok=False,
+            kind="employee",
+            exit_code=2,
+            error=err_msg,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            payload={
+                "error_code": "EMPLOYEE_NEEDS_INPUT",
+                "employee_id": employee_id,
+                "status": "needs_input",
+                "session_id": real_sid,
+                "reason": clean_reason,
+            },
             session_id=real_sid,
             session_title=session_title,
         )

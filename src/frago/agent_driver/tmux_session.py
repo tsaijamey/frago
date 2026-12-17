@@ -70,6 +70,8 @@ _KERNEL_ERROR_LINE_RE = re.compile(
     r"connection\s+reset|timed?\s*out)\b"
 )
 DEFAULT_TURN_NO_WORK_GRACE_S = 180.0
+DEFAULT_NEEDS_INPUT_CONFIRM_POLLS = 3
+DEFAULT_NEEDS_INPUT_TRANSCRIPT_QUIET_S = 1.5
 
 
 def _turn_no_work_grace_s() -> float:
@@ -82,6 +84,30 @@ def _turn_no_work_grace_s() -> float:
         except ValueError:
             pass
     return DEFAULT_TURN_NO_WORK_GRACE_S
+
+
+def _needs_input_confirm_polls() -> int:
+    raw = os.environ.get("FRAGO_NEEDS_INPUT_CONFIRM_POLLS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_NEEDS_INPUT_CONFIRM_POLLS
+
+
+def _needs_input_transcript_quiet_s() -> float:
+    raw = os.environ.get("FRAGO_NEEDS_INPUT_TRANSCRIPT_QUIET_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_NEEDS_INPUT_TRANSCRIPT_QUIET_S
 
 
 def kernel_error_excerpt(pane: str, *, max_lines: int = 2, max_chars: int = 240) -> str:
@@ -1184,12 +1210,34 @@ class TmuxAgentSession:
         saw_work = False
         no_work_grace_s = _turn_no_work_grace_s() if self.driver.work_before_done else 0.0
 
+        # 跨驱动通用 needs_input 多帧防抖与活跃 transcript 跨源抑制（#150 / #174）：
+        # 提交后即锚定 transcript 进度基线；只要 transcript 仍在活跃增长或处于静默冷却窗内，
+        # 以及终端处于忙碌态时，一律抑制 needs_input 并清零连击；真实阻断须连续命中 N 帧。
+        ts_progress_probe = self._build_transcript_progress_probe()
+        last_ts_token = ts_progress_probe()
+        last_probe_marker = baseline_marker
+        last_transcript_progress_at: float | None = None
+        needs_input_streak = 0
+        confirm_polls = _needs_input_confirm_polls()
+        transcript_quiet_s = _needs_input_transcript_quiet_s()
+
+        def _check_transcript_progress() -> bool:
+            nonlocal last_ts_token, last_transcript_progress_at, needs_input_streak
+            token = ts_progress_probe()
+            if token is not None and token != last_ts_token:
+                last_ts_token = token
+                last_transcript_progress_at = self._clock()
+                needs_input_streak = 0
+                return True
+            return False
+
         def _ok(pane: str) -> bool:
-            nonlocal saw_work
+            nonlocal saw_work, last_probe_marker, last_transcript_progress_at, needs_input_streak
             if self.driver.is_busy is not None:
                 with contextlib.suppress(Exception):
                     if self.driver.is_busy(pane):
                         saw_work = True
+                        needs_input_streak = 0
             if probe is None:
                 return self.driver.done_signal.matches(pane)
             try:
@@ -1199,23 +1247,52 @@ class TmuxAgentSession:
             if verdict is None:
                 if not self.driver.done_signal.matches(pane):
                     return False
-                if self.driver.work_before_done and not saw_work:
-                    # 内核尚未开工（可能前置校验失败停在就绪屏）：有界观察窗口内继续等，
-                    # 避免把拒收误判为瞬间答完，窗口用尽后按空答收口绝不永挂。
-                    if (self._clock() - start) < no_work_grace_s:
-                        return False
-                return True
+                # 内核尚未开工（可能前置校验失败停在就绪屏）：有界观察窗口内继续等，
+                # 避免把拒收误判为瞬间答完，窗口用尽后按空答收口绝不永挂。
+                return not (
+                    self.driver.work_before_done
+                    and not saw_work
+                    and (self._clock() - start) < no_work_grace_s
+                )
             if verdict.marker != baseline_marker:
                 saw_work = True
+            if verdict.marker is not None and verdict.marker != last_probe_marker:
+                last_probe_marker = verdict.marker
+                last_transcript_progress_at = self._clock()
+                needs_input_streak = 0
             if verdict.done and verdict.marker != baseline_marker:
                 probe_box["verdict"] = verdict
                 return True
             return False
 
+        def _needs_input_debounced(pane: str) -> bool:
+            nonlocal needs_input_streak
+            assert needs_input is not None
+            if self.driver.is_busy is not None:
+                busy_now = False
+                with contextlib.suppress(Exception):
+                    busy_now = bool(self.driver.is_busy(pane))
+                if busy_now:
+                    needs_input_streak = 0
+                    return False
+            if _check_transcript_progress():
+                return False
+            if (
+                last_transcript_progress_at is not None
+                and (self._clock() - last_transcript_progress_at) < transcript_quiet_s
+            ):
+                needs_input_streak = 0
+                return False
+            if not needs_input.matches(pane):
+                needs_input_streak = 0
+                return False
+            needs_input_streak += 1
+            return needs_input_streak >= confirm_polls
+
         outcome = self._wait_for_any(
             {
                 "ok": _ok,
-                **({"needs_input": needs_input.matches} if needs_input else {}),
+                **({"needs_input": _needs_input_debounced} if needs_input else {}),
             },
             timeout_s,
         )
@@ -1294,6 +1371,63 @@ class TmuxAgentSession:
             canonical_session_id=self.canonical_session_id(),
             tmux_name=self.tmux_name,
         )
+
+    def _build_transcript_progress_probe(self) -> Callable[[], tuple[object, ...] | None]:
+        """构建跨驱动通用的 transcript 活跃进度探针（零 agent 分支，#150 / #174）。
+
+        优先通过 ``transcript_source`` 暴露的文件路径做 O(1) ``stat``（``st_size`` + ``st_mtime_ns``）；
+        对无单一路径的非文件来源（如 SQLite 来源）回退到轻量 ``poll_once()`` 增量计数。
+        """
+        source_factory = getattr(self.driver, "transcript_source", None)
+        if not callable(source_factory):
+            return lambda: None
+        try:
+            source = source_factory(self)
+        except Exception:  # noqa: BLE001 — 探测失败静默降级，不阻断主轮询
+            return lambda: None
+        if source is None:
+            return lambda: None
+
+        resolve_fn = getattr(source, "_resolve_path", None)
+        has_path_attr = callable(resolve_fn) or hasattr(source, "path")
+        if has_path_attr:
+
+            def _file_token() -> tuple[object, ...] | None:
+                try:
+                    p = resolve_fn() if callable(resolve_fn) else getattr(source, "path", None)
+                except Exception:  # noqa: BLE001
+                    return None
+                if not isinstance(p, Path):
+                    return None
+                try:
+                    st = p.stat()
+                except OSError:
+                    return None
+                return ("file", str(p), int(st.st_size), int(st.st_mtime_ns))
+
+            return _file_token
+
+        poll_once = getattr(source, "poll_once", None)
+        if callable(poll_once):
+            seek_to_end = getattr(source, "seek_to_end", None)
+            if callable(seek_to_end):
+                with contextlib.suppress(Exception):
+                    seek_to_end()
+            polled_count = 0
+
+            def _poll_token() -> tuple[object, ...] | None:
+                nonlocal polled_count
+                try:
+                    items = poll_once()
+                except Exception:  # noqa: BLE001
+                    return None
+                if items:
+                    polled_count += len(items)
+                return ("poll", polled_count) if polled_count > 0 else None
+
+            return _poll_token
+
+        return lambda: None
 
     # ── 轮询辅助 ───────────────────────────────────────────────────
     def _wait_for(

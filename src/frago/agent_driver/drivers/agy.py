@@ -172,19 +172,29 @@ _DONE = _AgyDone()
 _NEEDS_INPUT_TAIL_LINES = 12
 _NEEDS_INPUT_PATTERN = re.compile(
     r"(?i:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-    r"|invalid\s+api\s+key|api\s+key.*(?:invalid|expired)"
-    r"|not\s+logged\s+in|unauthorized|unauthenticated|authentication\s+failed"
+    r"|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
+    r"|not\s+logged\s+in"
+    r"|(?:(?:http|api|status|error|code)[\s:(-]*401\b"
+    r"|\b401\s+(?:unauthorized|unauthenticated)\b"
+    r"|(?:api\s+error|error|fatal)(?:\s*\([^)]*\))?\s*[:：\-]\s*(?:unauthorized|unauthenticated)\b)"
+    r"|authentication\s+failed"
     r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
     r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
 )
-_NEEDS_INPUT_NON_DIALOG_LINE = re.compile(r"^\s*(?:○\s+Thought\b|\||[├└│┌┐╯╰─])")
+_NEEDS_INPUT_BLOCK_START_LINE = re.compile(
+    r"^\s*(?:○\s+Thought\b|Thought\s+for\s+\d+|[●⏺]\s|⎿)"
+)
+_NEEDS_INPUT_BORDER_RESET_LINE = re.compile(r"^\s*[╭╮╯╰┌┐└┘├┤┬┴┼─━]+\s*$")
+_NEEDS_INPUT_NON_DIALOG_LINE = re.compile(
+    r"^\s*(?:○\s+Thought\b|Thought\s+for\s+\d+|[●⏺]\s|⎿|\||[├└│┌┐╯╰╭╮─━]|\d+\s*[│|→])"
+)
 _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
     r"^\s*(?:"
     r"(?:error|api\s+error|authentication|warning|fatal)(?:\s*\([^)]*\))?\s*[:：\-]"
     r"|(?:http\s*)?(?:401|403|429)\b"
     r"|(?:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|unauthorized|authentication\s+failed"
+    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|authentication\s+failed"
     r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
     r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
@@ -193,8 +203,53 @@ _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
 )
 
 
+def _filter_dialog_tail_lines(text: str, *, tail_lines: int = _NEEDS_INPUT_TAIL_LINES) -> list[str]:
+    """整屏块感知过滤后再取底部窗口：跳过多行折行思考块、助手正文块与工具输出块（#150）。
+
+    先在完整屏面上追踪块起止状态，避免底部切片裁掉 ``○ Thought`` / ``●`` / ``⎿`` 块头导致
+    无符号续行逃逸；同时仅从原屏最后 ``tail_lines`` 个非空行中提取候选，防止滚屏顶部的
+    历史报错被拉回底部控制区。
+    """
+    if not text:
+        return []
+    annotated_non_empty: list[tuple[str, bool]] = []
+    in_non_dialog_block = False
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            in_non_dialog_block = False
+            continue
+        if (
+            _INPUT_BOX.match(raw_line)
+            or _FOOTER_READY.matches(raw_line)
+            or _ESC_CANCEL.search(raw_line)
+        ):
+            in_non_dialog_block = False
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if _NEEDS_INPUT_BORDER_RESET_LINE.match(raw_line):
+            in_non_dialog_block = False
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if _NEEDS_INPUT_BLOCK_START_LINE.match(raw_line):
+            in_non_dialog_block = True
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if _NEEDS_INPUT_NON_DIALOG_LINE.match(raw_line):
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if in_non_dialog_block:
+            annotated_non_empty.append((raw_line, False))
+            continue
+        annotated_non_empty.append((raw_line, True))
+
+    if not annotated_non_empty:
+        return []
+    window = annotated_non_empty[-tail_lines:]
+    return [ln for ln, is_candidate in window if is_candidate]
+
+
 class _AgyNeedsInput:
-    """受控人工阻塞信号：收敛到底部控制/弹窗区域，阻断正文散文与折叠思考块误触发。"""
+    """受控人工阻塞信号：整屏块感知过滤 + 底部控制/弹窗窗口，阻断折行思考与正文误触发。"""
 
     name = "agy-needs-input"
 
@@ -203,12 +258,7 @@ class _AgyNeedsInput:
             return False
         if is_terminal_busy(text):
             return False
-        tail = _control_tail(text, lines=_NEEDS_INPUT_TAIL_LINES)
-        if not tail:
-            return False
-        candidate_lines = [
-            ln for ln in tail.splitlines() if not _NEEDS_INPUT_NON_DIALOG_LINE.match(ln)
-        ]
+        candidate_lines = _filter_dialog_tail_lines(text, tail_lines=_NEEDS_INPUT_TAIL_LINES)
         if not candidate_lines:
             return False
         filtered = "\n".join(candidate_lines)

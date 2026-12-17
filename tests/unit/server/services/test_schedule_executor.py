@@ -612,6 +612,9 @@ class TestEmployeeScheduleExecution:
         dispatch_root = tmp_path / "dispatches"
         dispatch_root.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr("frago.session.async_dispatch.dispatch_store_dir", lambda: dispatch_root)
+        monkeypatch.setattr(
+            "frago.session.async_dispatch.dispatch_store_dir_readonly", lambda: dispatch_root
+        )
 
         return {"record": rec, "store": store, "svc": svc, "cwd": emp_cwd, "tmp_path": tmp_path}
 
@@ -1170,6 +1173,9 @@ class TestScheduleDecisionInboxLoop:
         dispatch_root = tmp_path / "dispatches"
         dispatch_root.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr("frago.session.async_dispatch.dispatch_store_dir", lambda: dispatch_root)
+        monkeypatch.setattr(
+            "frago.session.async_dispatch.dispatch_store_dir_readonly", lambda: dispatch_root
+        )
 
         monkeypatch.setattr(driver_mod, "runs_on_kernel", lambda k: k == "coreagent")
         monkeypatch.setattr(kb_mod, "new_session_id", lambda: "core_emp_inbox_loop_01")
