@@ -101,7 +101,10 @@ outputs:
   - `chat_type == "p2p"`（1v1 私聊）：读取 `feishu_console` 的 `p2p_policy`（不可达时按 `enabled=true, require_keyword=false, whitelist_mode="open"` 安全降级）；当 `whitelist_mode == "whitelist_only"` 时校验 `sender_id in whitelist_open_ids`。
 - **记名录**：在 J2 之后记录 `chat_id`、`chat_name`、`chat_type` 与 `open_id`（私聊），供 `feishu_console`、`feishu_send_message` 等消费。
 - **J3**：
-  - **群聊**：必须 `@机器人` 或正文包含 `frago`（忽略大小写），语义与老版本完全一致。
+  - **群聊（三档互斥优先级）**：
+    1. 显式 `@本机器人`（`mentions` 命中本通道 `open_id`）→ 无条件放行；
+    2. 未 `@本机器人`，但存在指向其他机器人、群内成员或 `@所有人`（`@_all`）的有效显式 `@` → 严格拦截，放弃 `frago` 关键词唤醒，不投递、不打表情；
+    3. 无任何有效显式 `@`，且正文包含 `frago`（忽略大小写，含纯文本 `@frago`）→ 关键词兜底放行；其余跳过不投递。
   - **1v1 私聊（`p2p`）**：默认**豁免** `@机器人` / `frago` 硬门禁，直接放行；仅当显式开启 `p2p_require_keyword=true` 时才要求触发词。
 
 ### 交互卡片回调（`card.action.trigger`）

@@ -1122,12 +1122,40 @@ class FeishuStreamMessages(Recipe):
         if not (mentions and self._bot_open_id):
             return False
         for m in mentions:
+            if not isinstance(m, dict):
+                continue
             mid = m.get("id", {})
             if isinstance(mid, dict):
-                if mid.get("open_id") == self._bot_open_id:
+                if _safe_str(mid.get("open_id")) == self._bot_open_id:
                     return True
-            elif mid == self._bot_open_id:
+            elif _safe_str(mid) == self._bot_open_id:
                 return True
+        return False
+
+    @staticmethod
+    def _is_valid_explicit_mention(mention: object) -> bool:
+        """判断单条飞书 mention 是否构成有效显式提及（含 @其他机器人、@成员、@所有人）。"""
+        if not isinstance(mention, dict):
+            return False
+        if _safe_str(mention.get("key")) == "@_all":
+            return True
+        mid = mention.get("id")
+        if isinstance(mid, dict):
+            return any(_safe_str(mid.get(field)) for field in ("open_id", "user_id", "union_id"))
+        return bool(_safe_str(mid))
+
+    def _has_other_explicit_mention(self, mentions: list) -> bool:
+        """检查是否存在指向非本机器人的有效显式提及（不含空占位对象）。"""
+        if not mentions:
+            return False
+        for m in mentions:
+            if not self._is_valid_explicit_mention(m):
+                continue
+            mid = m.get("id")
+            open_id = _safe_str(mid.get("open_id")) if isinstance(mid, dict) else _safe_str(mid)
+            if self._bot_open_id and open_id == self._bot_open_id:
+                continue
+            return True
         return False
 
     def _strip_mentions(self, text: str, mentions: list) -> str:
@@ -1288,19 +1316,33 @@ class FeishuStreamMessages(Recipe):
             open_id=sender_id if chat_type == "p2p" else "",
         )
 
+        mentions = self._mentions_of(msg)
+        needs_keyword = self._needs_keyword(chat_type, chat_id, sender_id)
+        bot_mentioned = self._bot_mentioned(mentions)
+
+        # J3（P2 前置排他拦截）｜群聊显式 @ 了非本机器人（含 @其他机器人、@群成员、@所有人）
+        # 且未 @ 本通道时，严格拦截，放弃 frago 关键词唤醒，不下载附件、不投递、不打表情（#175）。
+        if (
+            needs_keyword
+            and chat_type != "p2p"
+            and not bot_mentioned
+            and self._has_other_explicit_mention(mentions)
+        ):
+            self.log(
+                f"{msg_id} 显式 @ 非本机器人（未命中本通道 {self._bot_open_id}），"
+                "放弃 frago 关键词唤醒，不投递、不打表情"
+            )
+            return
+
         # 正文和附件。
         body_text, placeholder, attachments = self._extract(
             msg_type, msg.content or "{}", msg_id
         )
-        mentions = self._mentions_of(msg)
 
-        # J3｜群聊必须 @机器人 或出现 frago；1v1 私聊默认直接放行（除非配置了 require_keyword）。
-        bot_mentioned = self._bot_mentioned(mentions)
+        # J3（P1/P3/P4）｜群聊按三档互斥优先级判定；1v1 私聊默认直接放行（除非配置了 require_keyword）。
         frago_keyword_hit = bool(body_text and re.search(r"frago", body_text, re.IGNORECASE))
         bare_frago_mention = bool(body_text and re.search(r"@frago", body_text, re.IGNORECASE))
-        if self._needs_keyword(chat_type, chat_id, sender_id) and not (
-            bot_mentioned or frago_keyword_hit
-        ):
+        if needs_keyword and not (bot_mentioned or frago_keyword_hit):
             self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递")
             return
 
