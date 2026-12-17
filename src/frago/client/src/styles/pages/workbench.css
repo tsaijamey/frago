@@ -4140,6 +4140,39 @@
   color: var(--text-primary);
 }
 
+.w-proc-tech-subs {
+  margin-top: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.w-proc-tech-subs-hd {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.w-proc-tech-sub-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-left: 6px;
+  min-width: 0;
+}
+
+.w-proc-tech-sub-meta {
+  color: var(--text-muted);
+}
+
+.w-proc-tech-sub-cmd {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
 .w-actor-link {
   display: inline-flex;
   align-items: center;

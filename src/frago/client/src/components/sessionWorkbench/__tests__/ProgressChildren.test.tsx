@@ -725,4 +725,103 @@ describe('Progress 面板内的派生来历与执行实况（修订版方案 A�
     );
     expect(screen.getByTestId('lens-watcher').textContent).toBe('进展');
   });
+
+  it('单条前端测试命令派生多工作进程与 esbuild 时，进展角标与后台命令列表仅显示 1 项并可展开子进程明细', () => {
+    const vitestGrouped = makeChildrenResp({
+      session_id: 'ses-vitest',
+      summary: {
+        total_children: 0,
+        running_children: 0,
+        delivering_children: 0,
+        total_processes: 1,
+        running_processes: 1,
+        has_running: true,
+        host_alive: true,
+        host_mode: 'managed_tmux',
+        external_host_alive: false,
+      },
+      child_processes: [
+        {
+          pid: 8100,
+          ppid: 7001,
+          comm: 'zsh',
+          command: 'zsh -c "npx vitest run src/hooks/__tests__/useWorkbenchRecords.test.ts"',
+          elapsed: '00:25',
+          state: 'S',
+          is_running: true,
+          kind: 'subshell',
+          source: 'tmux_pane',
+          tmux_name: 'frago-agent-ses-vitest',
+          host_session_id: 'ses-vitest',
+          launched_by_pid: 7001,
+          launched_by_comm: 'agy',
+          launched_by_session_id: 'ses-vitest',
+          launched_by_label: '由当前会话主进程 (agy · PID 7001) 启动',
+          linked_session_id: null,
+          subprocess_count: 9,
+          subprocesses: [
+            {
+              pid: 8101,
+              ppid: 8100,
+              comm: 'node',
+              command: 'node ./node_modules/.bin/vitest run',
+              elapsed: '00:24',
+              state: 'S',
+              kind: 'command',
+              linked_session_id: null,
+            },
+            {
+              pid: 8102,
+              ppid: 8101,
+              comm: 'esbuild',
+              command: '/path/esbuild --service=0.25.0',
+              elapsed: '00:07',
+              state: 'S',
+              kind: 'command',
+              linked_session_id: null,
+            },
+            ...Array.from({ length: 7 }, (_, idx) => ({
+              pid: 8103 + idx,
+              ppid: 8101,
+              comm: 'node',
+              command: `node vitest-worker-${idx}`,
+              elapsed: `00:0${idx}`,
+              state: 'R',
+              kind: 'command',
+              linked_session_id: null,
+            })),
+          ],
+        },
+      ],
+    });
+
+    render(
+      <RecordStream
+        {...baseProps({
+          sessionId: 'ses-vitest',
+          records: [makeRecord({ id: 'v1', session_id: 'ses-vitest', seq: 0, payload: { text: '跑测试' } })],
+          childrenData: vitestGrouped,
+        })}
+      />
+    );
+
+    // 顶栏「进展」角标为 1，不再虚高为 9+
+    expect(screen.getByTestId('lens-watcher-badge').textContent).toBe('1');
+    fireEvent.click(screen.getByTestId('lens-watcher'));
+
+    // 后台命令进程分组计数为 1，列表仅 1 行，副标题注明「含 9 个子进程」
+    const procSection = screen.getByTestId('progress-child-processes');
+    expect(procSection.querySelector('.w-delegation-count')?.textContent).toBe('1');
+    const procRows = screen.getAllByTestId('child-process-row');
+    expect(procRows).toHaveLength(1);
+    expect(procRows[0].textContent).toContain('执行前端测试');
+    expect(procRows[0].textContent).toContain('含 9 个子进程');
+
+    // 点击展开技术明细后可见折叠的 esbuild 与子进程明细
+    fireEvent.click(screen.getByTestId('process-details-toggle-8100'));
+    const tech = screen.getByTestId('process-technical-details-8100');
+    expect(tech.textContent).toContain('PID 8100');
+    expect(tech.textContent).toContain('子进程明细（9）');
+    expect(tech.textContent).toContain('PID 8102 · esbuild');
+  });
 });

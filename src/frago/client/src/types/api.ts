@@ -1634,7 +1634,19 @@ export interface SessionChildSession {
   last_active_at: number | null;
 }
 
-/** 在本机 tmux 窗格或 claude --resume 进程树下探测到的活跃子进程。 */
+/** 折叠归并在顶层后台命令进程下的单个派生子进程明细。 */
+export interface SessionChildSubprocess {
+  pid: number;
+  ppid: number;
+  comm: string;
+  command: string;
+  elapsed: string;
+  state: string;
+  kind: 'agent_cli' | 'subshell' | 'command' | string;
+  linked_session_id?: string | null;
+}
+
+/** 在本机 tmux 窗格或 claude --resume 进程树下探测到的活跃子进程（按顶层命令归并）。 */
 export interface SessionChildProcess {
   pid: number;
   ppid: number;
@@ -1652,6 +1664,8 @@ export interface SessionChildProcess {
   launched_by_session_id: string;
   launched_by_label: string;
   linked_session_id: string | null;
+  subprocess_count?: number;
+  subprocesses?: SessionChildSubprocess[];
 }
 
 export interface SessionChildrenSummary {
