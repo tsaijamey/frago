@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import platform
 import re
@@ -79,7 +80,7 @@ def _turn_no_work_grace_s() -> float:
     if raw:
         try:
             val = float(raw)
-            if val >= 0:
+            if math.isfinite(val) and val >= 0:
                 return val
         except ValueError:
             pass
@@ -103,7 +104,7 @@ def _needs_input_transcript_quiet_s() -> float:
     if raw:
         try:
             val = float(raw)
-            if val >= 0:
+            if math.isfinite(val) and val >= 0:
                 return val
         except ValueError:
             pass

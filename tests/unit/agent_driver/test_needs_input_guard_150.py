@@ -49,7 +49,7 @@ def test_t01_agy_needs_input_rejects_bare_word_and_code_identifiers() -> None:
         assert agy_driver._NEEDS_INPUT.matches(pane) is False, f"unexpected match: {pane!r}"
 
 
-# T-02 · Issue #150 原文折行思考块复现（非就绪与就绪双态）
+# T-02 · Issue #150 原文折行思考块复现（非就绪与就绪双态）+ 含显式错误短语的折行思考块
 def test_t02_agy_needs_input_issue_150_wrapped_thought_block() -> None:
     issue_pane = (
         "○ Thought for 4s · Checking safety policy to prevent any\n"
@@ -60,6 +60,15 @@ def test_t02_agy_needs_input_issue_150_wrapped_thought_block() -> None:
     )
     assert agy_driver._NEEDS_INPUT.matches(issue_pane) is False
     assert agy_driver._NEEDS_INPUT.matches(issue_pane + READY_FOOTER) is False
+
+    wrapped_thought_with_explicit_phrases = (
+        "○ Thought for 18s · I should inspect the auth handler test suite where\n"
+        "Error: invalid api key or 401 Unauthorized and Please run /login\n"
+        "Authentication failed might appear in fixtures before patching the regex.\n"
+        "\n"
+        + READY_FOOTER
+    )
+    assert agy_driver._NEEDS_INPUT.matches(wrapped_thought_with_explicit_phrases) is False
 
 
 # T-03 · 超长折行思考块（>12 行，块头滚出窗口）
@@ -506,3 +515,75 @@ def test_t12_schedule_executor_handles_coreagent_employee_needs_input(
     rec = store.get("core_ni_sid_002")
     assert rec is not None
     assert rec.lifecycle_state == "error"
+
+
+# T-13 · 静默冷却窗与无进展宽限环境变量非有限值防御（inf / nan / 负数）
+def test_t13_needs_input_quiet_env_rejects_non_finite_values(monkeypatch) -> None:
+    from frago.agent_driver import tmux_session as ts_mod
+
+    for bad in ("inf", "-inf", "nan", "NaN", "-0.5", "not-a-number"):
+        monkeypatch.setenv("FRAGO_NEEDS_INPUT_TRANSCRIPT_QUIET_S", bad)
+        assert ts_mod._needs_input_transcript_quiet_s() == ts_mod.DEFAULT_NEEDS_INPUT_TRANSCRIPT_QUIET_S
+
+    monkeypatch.setenv("FRAGO_NEEDS_INPUT_TRANSCRIPT_QUIET_S", "2.5")
+    assert ts_mod._needs_input_transcript_quiet_s() == 2.5
+
+    for bad in ("inf", "nan", "-1"):
+        monkeypatch.setenv("FRAGO_TURN_NO_WORK_GRACE_S", bad)
+        assert ts_mod._turn_no_work_grace_s() == ts_mod.DEFAULT_TURN_NO_WORK_GRACE_S
+
+
+# T-14 · coreagent 员工 needs_input 空正文时回退 raw_delta 并脱敏
+def test_t14_schedule_executor_coreagent_needs_input_falls_back_to_raw_delta(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from frago.agent_driver import driver as driver_mod
+    from frago.agent_driver import kernel_backend as kb_mod
+    from frago.employee.store import EmployeePostRecord, save_post
+
+    monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(tmp_path / "employees"))
+    emp_cwd = tmp_path / "emp-cwd-core-delta"
+    emp_cwd.mkdir(parents=True, exist_ok=True)
+    save_post(
+        EmployeePostRecord(
+            member_post_id="core-ni-delta-emp",
+            title="内核兜底专员",
+            description="测试内核 raw_delta 兜底提取",
+            agent_kernel="coreagent",
+            kernel_mode="pinned",
+            cwd=str(emp_cwd),
+        )
+    )
+
+    _patch_ontology_store(tmp_path, monkeypatch)
+    monkeypatch.setattr("frago.init.agent_core.enforce_role_kernel", lambda _d: "coreagent")
+    monkeypatch.setattr(driver_mod, "runs_on_kernel", lambda k: k == "coreagent")
+    monkeypatch.setattr(kb_mod, "new_session_id", lambda: "core_ni_delta_003")
+    secret = "sk-core-delta-secret-55555"
+    monkeypatch.setattr(
+        kb_mod,
+        "run_turn",
+        lambda _p, **_kw: SimpleNamespace(
+            status="needs_input",
+            text="",
+            raw_delta=f"Error: Authentication failed token={secret}\n",
+        ),
+    )
+
+    s = {
+        "id": "sch_ni_3",
+        "name": "内核兜底巡检",
+        "kind": "employee",
+        "employee_id": "core-ni-delta-emp",
+        "prompt": "跑巡检",
+    }
+    out = ex.execute_employee(s, timeout=60, triggered_at=datetime(2026, 12, 17, 9, 0, 0))
+    assert out.ok is False
+    assert out.exit_code == 2
+    assert out.payload.get("error_code") == "EMPLOYEE_NEEDS_INPUT"
+    assert out.payload.get("reason")
+    assert secret not in str(out.payload.get("reason"))
+    assert secret not in out.error
+    assert "session=core_ni_delta_003" in out.error
+    assert "status=" not in out.error
+    assert "exit_code" not in out.error
