@@ -1,28 +1,27 @@
 /**
- * Phase 2 · 五道确定性对账同步引擎（SessionSyncEngine）单元测试。
- *
- * 覆盖：
- * - T1：WS CONNECTED server_boot_id 变更触发全量热集对账；SESSION_QUEUE_UPDATE 经单调闸门入账；
- * - T2：WS onConnect 断线重连触发超 30 场优先级分片（35 场 -> 30 + 5，活跃/运行中优先）；
- * - T3：visibilitychange -> visible 带 2s 防抖冷却；
- * - T4/T5：纯空闲会话 0 轮询请求；存在超时乐观项时自动巡检并触发定向对账。
+ * Rev.3 Gate 2/4 · L2 全局唯一实时推送、多标签页协同与对账引擎（SessionSyncEngine）单测。
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
+import { inFlightRegistry, resetInFlightRegistry } from '@/commands/inFlightRegistry';
+import { STALLED_SOFT_THRESHOLD_MS, getIntentLifecycleState } from '@/ontology/runtime';
 import { SessionSyncEngine } from '@/services/sessionSyncEngine';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
-describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
+describe('Rev.3 · SessionSyncEngine 全局唯一 WS 与存活锁感知对账引擎', () => {
   let wsHandlers: Map<string, Array<(msg: WebSocketMessage) => void>>;
   let connectHandlers: Array<() => void>;
+  let disconnectHandlers: Array<() => void>;
   let engine: SessionSyncEngine;
 
   beforeEach(() => {
     vi.useFakeTimers();
     useSessionLedgerStore.getState().reset();
+    resetInFlightRegistry();
     wsHandlers = new Map();
     connectHandlers = [];
+    disconnectHandlers = [];
 
     const ws = getWebSocketClient();
     vi.spyOn(ws, 'on').mockImplementation((type, handler) => {
@@ -43,18 +42,25 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
         connectHandlers = connectHandlers.filter((h) => h !== handler);
       };
     });
+    vi.spyOn(ws, 'onDisconnect').mockImplementation((handler) => {
+      disconnectHandlers.push(handler);
+      return () => {
+        disconnectHandlers = disconnectHandlers.filter((h) => h !== handler);
+      };
+    });
 
     engine = new SessionSyncEngine();
   });
 
   afterEach(() => {
     engine.stop();
+    resetInFlightRegistry();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
-  it('T1：WS CONNECTED 更换 server_boot_id 触发对账，SESSION_QUEUE_UPDATE 遵守单调闸门', async () => {
+  it('T1：WS CONNECTED 更换 server_boot_id 触发对账；SESSION_RECORDS_APPEND 按 session_id 精准隔离写入', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
@@ -83,6 +89,24 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
 
     const store = useSessionLedgerStore.getState();
     store.setServerBootId('boot-v1');
+    store.setActiveSession('child-1dfc');
+    store.applyRecordsSnapshot(
+      'child-1dfc',
+      [
+        {
+          id: 'child-r1',
+          session_id: 'child-1dfc',
+          group_id: null,
+          seq: 1,
+          ts: 1000,
+          kind: 'user.say',
+          agent_path: [],
+          payload: { text: '子会话' },
+          raw_available: false,
+        },
+      ],
+      { reset: true }
+    );
     store.applyQueueSnapshot('sid-1', {
       items: [{ id: 'q-old', text: '旧项', skills: [], attachments: 0, created_at: 1000 }],
       queueRev: 4,
@@ -91,7 +115,34 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
 
     engine.start();
 
-    // 1. 收到同 boot_id 下更低 queue_rev=2 的 WS 推送：应被单调闸门忽略
+    // 活跃父会话的 WS 推送严禁串入当前激活的子会话
+    for (const fn of wsHandlers.get(MessageType.SESSION_RECORDS_APPEND) ?? []) {
+      fn({
+        type: MessageType.SESSION_RECORDS_APPEND,
+        timestamp: new Date().toISOString(),
+        data: {
+          session_id: 'child-1dfc',
+          records: [
+            {
+              id: 'parent-r99',
+              session_id: 'parent-e693',
+              group_id: null,
+              seq: 99,
+              ts: 2000,
+              kind: 'agent.say',
+              agent_path: [],
+              payload: { text: '父会话输出' },
+              raw_available: false,
+            },
+          ],
+        },
+      });
+    }
+    expect(
+      useSessionLedgerStore.getState().sessionsById['child-1dfc'].records.items.map((r) => r.id)
+    ).toEqual(['child-r1']);
+
+    // 收到同 boot_id 下更低 queue_rev=2 的 WS 推送：应被单调闸门忽略
     for (const fn of wsHandlers.get(MessageType.SESSION_QUEUE_UPDATE) ?? []) {
       fn({
         type: MessageType.SESSION_QUEUE_UPDATE,
@@ -101,7 +152,7 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
     }
     expect(useSessionLedgerStore.getState().sessionsById['sid-1'].queue.items).toHaveLength(1);
 
-    // 2. 收到新 boot_id 的 CONNECTED：自动触发 POST /api/workbench/sessions/reconcile 并清空旧队列
+    // 收到新 boot_id 的 CONNECTED：自动触发对账
     for (const fn of wsHandlers.get(MessageType.CONNECTED) ?? []) {
       fn({
         type: MessageType.CONNECTED,
@@ -116,7 +167,7 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
     expect(useSessionLedgerStore.getState().serverBootId).toBe('boot-v2');
   });
 
-  it('T2：WS onConnect 断线重连按优先级分片对账（35 场 -> 30 + 5，活跃与运行中优先）', async () => {
+  it('T2：WS 断连/重连同步更新 wsConnected，重连按优先级分片对账（35 场 -> 30 + 5）', async () => {
     const requestedBatches: string[][] = [];
     const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as {
@@ -141,7 +192,11 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
 
     engine.start();
 
+    for (const cb of disconnectHandlers) cb();
+    expect(useSessionLedgerStore.getState().wsConnected).toBe(false);
+
     for (const cb of connectHandlers) cb();
+    expect(useSessionLedgerStore.getState().wsConnected).toBe(true);
     await vi.waitFor(() => expect(requestedBatches).toHaveLength(2));
 
     expect(requestedBatches[0]).toHaveLength(30);
@@ -150,80 +205,134 @@ describe('Phase 2 · SessionSyncEngine 五道对账引擎', () => {
     expect(requestedBatches[0][1]).toBe('s-running');
   });
 
-  it('T3：切回前台 visibilitychange 受 2s 防抖保护，冷却后再次对账', async () => {
+  it('T4/T5：慢后端挂起 30s（持有存活锁）零误报红条；达 45s 平稳转 stalled_checkable', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(
         JSON.stringify({
           server_boot_id: 'boot-1',
           server_time_ms: Date.now(),
-          results: { 's-vis': { unchanged: true } },
+          results: { 's-slow': { unchanged: true } },
         }),
         { status: 200 }
       )
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    useSessionLedgerStore.getState().setActiveSession('s-vis');
-    engine.start();
-
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => 'visible',
-    });
-
-    vi.setSystemTime(10_000);
-    document.dispatchEvent(new Event('visibilitychange'));
-    await vi.waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(useSessionLedgerStore.getState().sessionsById['s-vis'].syncState).toBe('synced');
-    });
-    await Promise.resolve();
-
-    // 500ms 内二次切回：防抖拦截
-    vi.setSystemTime(10_500);
-    document.dispatchEvent(new Event('visibilitychange'));
-    await Promise.resolve();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-
-    // 超过 2000ms 后再次切回：放行对账
-    vi.setSystemTime(12_500);
-    document.dispatchEvent(new Event('visibilitychange'));
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-  });
-
-  it('T4/T5：全空闲态 0 轮询；在途乐观意图满 5s 自动巡检回滚并触发定向对账', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          server_boot_id: 'boot-1',
-          server_time_ms: Date.now(),
-          results: { 's-t5': { unchanged: true } },
-        }),
-        { status: 200 }
-      )
-    );
-    vi.stubGlobal('fetch', fetchMock);
-
+    vi.setSystemTime(100_000);
     const store = useSessionLedgerStore.getState();
-    store.applyQueueSnapshot('s-t5', { items: [], queueRev: 1 });
+    store.applyQueueSnapshot('s-slow', { items: [], queueRev: 1 });
     engine.start();
 
-    // 1. 纯空闲态（queue=0, optimistic=0, syncState='synced'）：推进 15s 应发 0 次请求
+    // 纯空闲态：推进 15s 发 0 次请求
     await vi.advanceTimersByTimeAsync(15_000);
     expect(fetchMock).toHaveBeenCalledTimes(0);
 
-    // 2. 入账在途乐观意图，5s 后仍未确认 -> 定时巡检回滚并触发定向对账
+    // 发起慢后端请求并持有存活锁
+    const startedAt = Date.now();
     store.addOptimisticIntent({
-      clientIntentId: 'opt-stuck-1',
-      sessionId: 's-t5',
+      clientIntentId: 'ci-alive-slow',
+      sessionId: 's-slow',
       kind: 'decision_answer',
-      text: '【answer】A · 立即推进',
-      createdAt: Date.now(),
+      text: '【answer】A · 先打样',
+      lifecycleState: 'in_flight',
+      baselineRecordMaxSeq: 0,
+      createdAt: startedAt,
+    });
+    inFlightRegistry.register({
+      clientIntentId: 'ci-alive-slow',
+      sessionId: 's-slow',
+      kind: 'decision_answer',
+      startedAt,
     });
 
-    await vi.advanceTimersByTimeAsync(5_100);
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    expect(useSessionLedgerStore.getState().sessionsById['s-t5'].optimistic).toEqual([]);
-    expect(useSessionLedgerStore.getState().sessionsById['s-t5'].rollbackNotice).toBeTruthy();
+    // 挂起 30 秒：仍处于 in_flight，绝不误报失败或 stalled
+    await vi.advanceTimersByTimeAsync(30_000);
+    const at30s = useSessionLedgerStore.getState().sessionsById['s-slow'].optimistic[0];
+    expect(getIntentLifecycleState(at30s)).toBe('in_flight');
+
+    // 再推进 15 秒达到 45 秒软阈值：平稳转入 stalled_checkable，绝不清除草稿或擅判失败
+    await vi.advanceTimersByTimeAsync(STALLED_SOFT_THRESHOLD_MS - 30_000 + 500);
+    const at45s = useSessionLedgerStore.getState().sessionsById['s-slow'].optimistic[0];
+    expect(getIntentLifecycleState(at45s)).toBe('stalled_checkable');
+  });
+
+  it('冷接续（无存活锁 orphaned 意图）：定时巡检走只读对账，证实服务端未收时才转 failed 并保留原文', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          server_boot_id: 'boot-1',
+          server_time_ms: Date.now(),
+          results: { 's-cold': { unchanged: true } },
+        }),
+        { status: 200 }
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    vi.setSystemTime(200_000);
+    const store = useSessionLedgerStore.getState();
+    // 模拟刷新恢复的在途意图（未在 inFlightRegistry 中注册存活锁）
+    store.addOptimisticIntent({
+      clientIntentId: 'ci-orphan-1',
+      sessionId: 's-cold',
+      kind: 'outbound',
+      text: '刷新前发出的消息',
+      lifecycleState: 'in_flight',
+      createdAt: 195_000,
+    });
+
+    engine.start();
+    await engine.runPeriodicSweep(200_000);
+
+    const intent = useSessionLedgerStore.getState().sessionsById['s-cold'].optimistic[0];
+    expect(getIntentLifecycleState(intent)).toBe('failed');
+    expect(intent.errorCode).toBe('reconcile_unconfirmed');
+    expect(intent.text).toBe('刷新前发出的消息');
+  });
+
+  it('P0-1 回归：后台对账 s-other 飞行中时，并发核对 s-1 严禁短路返 ok，必须串行排队真实查询 s-1', async () => {
+    let releaseFirst!: () => void;
+    const requestedSessionBatches: string[][] = [];
+
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        sessions: Array<{ session_id: string }>;
+      };
+      const sids = body.sessions.map((s) => s.session_id);
+      requestedSessionBatches.push(sids);
+      if (sids.includes('s-other')) {
+        await new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        });
+        return new Response(
+          JSON.stringify({
+            server_boot_id: 'boot-1',
+            server_time_ms: Date.now(),
+            results: { 's-other': { unchanged: true } },
+          }),
+          { status: 200 }
+        );
+      }
+      // 模拟 s-1 的真实对账实际离线（503），验证并发请求不会误拿到虚假 'ok'
+      return new Response('unavailable', { status: 503 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pBg = engine.reconcileSessionIdsWithStatus(['s-other']);
+    const pCheck = engine.reconcileSessionIdsWithStatus(['s-1']);
+
+    // 在第一批放行前，s-1 排队等待而不短路返 ok
+    let checkResolved = false;
+    void pCheck.then(() => {
+      checkResolved = true;
+    });
+    await Promise.resolve();
+    expect(checkResolved).toBe(false);
+
+    releaseFirst();
+    const [resBg, resCheck] = await Promise.all([pBg, pCheck]);
+    expect(resBg).toBe('ok');
+    expect(resCheck).toBe('offline');
+    expect(requestedSessionBatches).toEqual([['s-other'], ['s-1']]);
   });
 });

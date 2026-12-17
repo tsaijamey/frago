@@ -2150,6 +2150,8 @@
       "expandAllFinished": "{{count}} more finished · Show all",
       "collapseFinished": "Collapse finished",
       "nestedCount": "{{count}} nested",
+      "subprocessCount": "{{count}} subprocess(es)",
+      "subprocessesLabel": "Subprocesses ({{count}})",
       "processDetailsToggle": "Process & command details",
       "processDetailsHide": "Hide details",
       "sessionsSection": "Derived child sessions",
@@ -3116,7 +3118,28 @@
       "waitTimeout": "Waited too long and still no session id",
       "launchFailed": "This one didn't start",
       "imageUnreadable": "Couldn't read the image",
-      "sendFailed": "The message didn't go out (HTTP {{status}})"
+      "sendFailed": "That message didn't go through — your text is kept so you can retry"
+    },
+    "notice": {
+      "offlineReconciling": "Live connection dropped — reconnecting and syncing latest progress…",
+      "decisionBlocked": "There is a decision card waiting above — please respond to it first",
+      "stalledCheckable": "Taking longer than usual to deliver — you can check its status",
+      "stalledChecking": "Checking delivery status…",
+      "checkStatusAction": "Check status",
+      "checkingStatusAction": "Checking…",
+      "retryAction": "Retry",
+      "errors": {
+        "send_rejected": "That message didn't go through — your text is kept so you can retry",
+        "session_not_found": "Couldn't find this task — please refresh and try again",
+        "session_conflict": "This task can't accept messages right now — your text is kept to retry",
+        "server_unavailable": "The service didn't respond — your text is kept so you can retry",
+        "network_error": "Connection dropped — your text is kept so you can retry",
+        "reconcile_unconfirmed": "Checked — that message hasn't arrived yet. Your text is kept to retry",
+        "queue_add_failed": "Couldn't add that queued message — your text is kept so you can retry",
+        "queue_delete_failed": "Couldn't remove that queued message — please try again",
+        "decision_submit_failed": "Your choice didn't go through — please confirm again",
+        "unknown_error": "That action didn't go through — your text is kept so you can retry"
+      }
     },
     "launch": {
       "title": "Starting a {{name}} task",

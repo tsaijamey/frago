@@ -1,25 +1,33 @@
 /**
- * useSessionLedgerStore — 前端 L1 统一会话状态源（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 2）。
+ * useSessionLedgerStore — L3 前端统一结构化投影账本（PM-RELEASE-20261216-SESSION-LEDGER-3）。
  *
- * 严格落实双层同构本体 Gate 3 同心圆护栏：
- * - 所有权威切片写入（queue / inbox / records / runtime）强制经前端本体 `applyAuthoritativeDelta` 单调版本闸门；
- * - 所有在途乐观意图（发送、入队、撤销、浮窗/卡片作答）强制经 `submitOptimisticIntent` 隔离管理；
- * - 所有跨切片因果校验（记录流核销队列、浮窗与会话选项卡同源锁态）强制经 `reconcileCausalInvariant` 纯函数派生；
- * - 日常同步状态流转与降级完全静默（仅乐观操作超时 5s 确认回滚时提供克制人话提示，绝不丢字）。
+ * 严格落实 Rev.3 Gate 3 护栏：
+ * - 所有权威切片写入（queue / inbox / records / runtime）强制经前端本体 `applyAuthoritativeDelta` 单调版本闸门与跨会话归属隔离；
+ * - 所有在途意图严格遵循 7 态单调生命周期与终态不可逆（`submitOptimisticIntent`）；
+ * - 所有跨切片因果核销严格经 `reconcileCausalInvariant`（含 R3-C3 `record.seq > baselineRecordMaxSeq` + FIFO 一对一核销）；
+ * - 严格遵守 R3-C5：本模块及持久化模型彻底清零一切面向用户的中文/英文 UI 提示文案字符串，仅存结构化枚举与错误码。
  */
 
 import { create } from 'zustand';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { CallbackInboxSummary } from '@/types/api';
 import {
-  OPTIMISTIC_TIMEOUT_MS,
+  MAX_LIVE_MEMORY_RECORDS,
+  STALLED_SOFT_THRESHOLD_MS,
   applyAuthoritativeDelta,
+  applyReadOnlyReconcileCheckOutcome,
   emptyWatermark,
+  filterRecordsForSession,
+  getIntentLifecycleState,
+  isIntentActive,
   reconcileCausalInvariant,
   submitOptimisticIntent,
   type CausalReconcileResult,
+  type IntentErrorCode,
+  type IntentLifecycleState,
   type OptimisticIntent,
   type ProjectionSyncState,
+  type ReadOnlyReconcileCheckResult,
   type SessionWatermark,
 } from '@/ontology/runtime';
 
@@ -58,6 +66,7 @@ export interface SessionLedgerEntry {
   runtime: LedgerRuntimeSlice;
   records: {
     items: WorkbenchRecord[];
+    hasOlder: boolean;
     loaded: boolean;
   };
   queue: {
@@ -74,9 +83,12 @@ export interface SessionLedgerEntry {
   };
   optimistic: OptimisticIntent[];
   lastObservedUserSeq: number;
-  rollbackNotice: string | null;
-  rollbackDraft: { text: string; at: number } | null;
+  checkingStalled: boolean;
+  hasDraft: boolean;
+  pendingDraftPrefill: { text: string; seq: number; mode: 'replace' | 'if_empty' } | null;
 }
+
+export type PersistenceMode = 'indexeddb' | 'degraded_memory_only';
 
 export function localDayKey(ts = Date.now()): string {
   const d = new Date(ts);
@@ -86,7 +98,11 @@ export function localDayKey(ts = Date.now()): string {
   return `${y}-${m}-${day}`;
 }
 
-function createEmptyEntry(sessionId: string, serverBootId: string | null, now = Date.now()): SessionLedgerEntry {
+export function createEmptyLedgerEntry(
+  sessionId: string,
+  serverBootId: string | null,
+  now = Date.now()
+): SessionLedgerEntry {
   return {
     sessionId,
     dayKey: localDayKey(now),
@@ -98,7 +114,7 @@ function createEmptyEntry(sessionId: string, serverBootId: string | null, now = 
       serverBootId,
     },
     runtime: { sessionId },
-    records: { items: [], loaded: false },
+    records: { items: [], hasOlder: false, loaded: false },
     queue: {
       items: [],
       queueSuspended: false,
@@ -116,20 +132,70 @@ function createEmptyEntry(sessionId: string, serverBootId: string | null, now = 
     },
     optimistic: [],
     lastObservedUserSeq: 0,
-    rollbackNotice: null,
-    rollbackDraft: null,
+    checkingStalled: false,
+    hasDraft: false,
+    pendingDraftPrefill: null,
   };
 }
 
 const MAX_MEMORY_RECORD_SESSIONS = 20;
+let draftPrefillCounter = 0;
+
+function settleAndPruneIntents(
+  intents: readonly OptimisticIntent[],
+  matchedIds: readonly string[],
+  supersededIds: readonly string[],
+  matchedRecordByIntentId: Record<string, { id: string; seq: number; ts: number }>,
+  nowMs: number
+): OptimisticIntent[] {
+  let next = [...intents];
+  for (const id of matchedIds) {
+    next = submitOptimisticIntent(next, {
+      type: 'transition',
+      clientIntentId: id,
+      to: 'settled',
+      nowMs,
+      recordId: matchedRecordByIntentId[id]?.id,
+    }).intents;
+  }
+  for (const id of supersededIds) {
+    next = submitOptimisticIntent(next, {
+      type: 'transition',
+      clientIntentId: id,
+      to: 'superseded_or_aborted',
+      nowMs,
+    }).intents;
+  }
+  if (matchedIds.length > 0 || supersededIds.length > 0) {
+    next = submitOptimisticIntent(next, {
+      type: 'prune_terminal',
+      maxRetained: 24,
+      nowMs,
+    }).intents;
+  }
+  return next;
+}
 
 export interface SessionLedgerState {
   serverBootId: string | null;
   activeSessionId: string | null;
   sessionsById: Record<string, SessionLedgerEntry>;
+  wsConnected: boolean;
+  wsReconciling: boolean;
+  reconcileOffline: boolean;
+  persistenceMode: PersistenceMode;
+  decisionInboxVersion: number;
+  callbackInboxVersion: number;
 
   setActiveSession: (sessionId: string | null) => void;
   setServerBootId: (bootId: string) => boolean;
+  setTransportConnectivity: (patch: {
+    wsConnected?: boolean;
+    wsReconciling?: boolean;
+    reconcileOffline?: boolean;
+  }) => void;
+  setPersistenceMode: (mode: PersistenceMode) => void;
+  bumpDecisionInboxVersion: () => void;
   markSessionSyncState: (sessionId: string, syncState: ProjectionSyncState) => void;
   markSessionMissing: (sessionId: string) => void;
 
@@ -144,7 +210,6 @@ export interface SessionLedgerState {
       effectiveBlockedByCard?: boolean;
       headIsCardAnswer?: boolean;
       serverBootId?: string | null;
-      /** 兼容未返回 queue_rev 的单测 mock 响应：仅在服务端未传 queueRev 时按当前水标直接采纳。 */
       allowUnversioned?: boolean;
     }
   ) => { accepted: boolean; bootReset: boolean };
@@ -161,8 +226,20 @@ export interface SessionLedgerState {
   applyRecordsSnapshot: (
     sessionId: string,
     records: WorkbenchRecord[],
-    options?: { reset?: boolean; serverBootId?: string | null }
+    options?: { reset?: boolean; hasOlder?: boolean; serverBootId?: string | null }
   ) => { accepted: boolean; needsQueueReconcile: boolean };
+
+  appendPushedRecords: (
+    sessionId: string,
+    records: WorkbenchRecord[],
+    serverBootId?: string | null
+  ) => { accepted: boolean; needsQueueReconcile: boolean; rejectedForeignCount: number };
+
+  prependOlderRecords: (
+    sessionId: string,
+    olderRecords: WorkbenchRecord[],
+    hasOlder: boolean
+  ) => { accepted: boolean };
 
   applyRuntimeSnapshot: (
     sessionId: string,
@@ -171,16 +248,51 @@ export interface SessionLedgerState {
   ) => void;
 
   addOptimisticIntent: (intent: OptimisticIntent) => void;
+  transitionOptimisticIntent: (
+    sessionId: string,
+    clientIntentId: string,
+    to: IntentLifecycleState,
+    options?: {
+      acceptedQueueItemId?: string;
+      errorCode?: IntentErrorCode | null;
+      recordId?: string;
+      nowMs?: number;
+    }
+  ) => { accepted: boolean };
   ackOptimisticIntent: (sessionId: string, clientIntentId: string) => void;
   ackOptimisticByTarget: (
     sessionId: string,
     kind: OptimisticIntent['kind'],
     targetItemId: string
   ) => void;
-  sweepExpiredOptimistic: (nowMs?: number) => OptimisticIntent[];
-  setRollbackNotice: (sessionId: string, notice: string | null) => void;
-  clearRollbackNotice: (sessionId: string) => void;
+  dismissFailedIntent: (sessionId: string, clientIntentId?: string) => void;
+  sweepStalledIntents: (
+    aliveIntentIds: ReadonlySet<string> | readonly string[],
+    nowMs?: number,
+    stallThresholdMs?: number
+  ) => { stalled: OptimisticIntent[]; orphaned: OptimisticIntent[] };
+  applyReconcileCheckResult: (
+    sessionId: string,
+    clientIntentIds: readonly string[],
+    result: ReadOnlyReconcileCheckResult,
+    nowMs?: number
+  ) => void;
+  supersedeDecisionAnswers: (
+    sessionId: string,
+    excludeClientIntentId?: string,
+    nowMs?: number
+  ) => void;
+  setCheckingStalled: (sessionId: string, checking: boolean) => void;
+  setSessionHasDraft: (sessionId: string, hasDraft: boolean) => void;
+  queueDraftPrefill: (sessionId: string, text: string, mode?: 'replace' | 'if_empty') => void;
+  consumeDraftPrefill: (
+    sessionId: string
+  ) => { text: string; mode: 'replace' | 'if_empty' } | null;
   evictRecordsWindow: (sessionId: string) => void;
+  hydrateFromPersistence: (
+    entries: readonly SessionLedgerEntry[],
+    serverBootId?: string | null
+  ) => void;
   applySessionListSummaries: (
     sessions: ReadonlyArray<{
       session_id: string;
@@ -201,7 +313,14 @@ function trimMemoryRecordWindows(
   const withRecords = Object.values(sessionsById).filter((e) => e.records.items.length > 0);
   if (withRecords.length <= MAX_MEMORY_RECORD_SESSIONS) return sessionsById;
   const victims = withRecords
-    .filter((e) => e.sessionId !== activeSessionId && !e.runtime.running && e.queue.items.length === 0)
+    .filter(
+      (e) =>
+        e.sessionId !== activeSessionId &&
+        !e.runtime.running &&
+        !e.runtime.needDecision &&
+        e.queue.items.length === 0 &&
+        !e.optimistic.some(isIntentActive)
+    )
     .sort((a, b) => a.lastViewedAt - b.lastViewedAt);
   let excess = withRecords.length - MAX_MEMORY_RECORD_SESSIONS;
   if (excess <= 0 || victims.length === 0) return sessionsById;
@@ -210,7 +329,7 @@ function trimMemoryRecordWindows(
     if (excess <= 0) break;
     next[v.sessionId] = {
       ...v,
-      records: { items: [], loaded: false },
+      records: { items: [], hasOlder: false, loaded: false },
     };
     excess -= 1;
   }
@@ -221,6 +340,12 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
   serverBootId: null,
   activeSessionId: null,
   sessionsById: {},
+  wsConnected: true,
+  wsReconciling: false,
+  reconcileOffline: false,
+  persistenceMode: 'indexeddb',
+  decisionInboxVersion: 0,
+  callbackInboxVersion: 0,
 
   setActiveSession: (sessionId) => {
     const now = Date.now();
@@ -229,7 +354,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       if (!sessionId) {
         return { activeSessionId: null };
       }
-      const existing = state.sessionsById[sessionId] ?? createEmptyEntry(sessionId, state.serverBootId, now);
+      const existing =
+        state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
       const updated: SessionLedgerEntry = {
         ...existing,
         viewedDayKey: today,
@@ -267,6 +393,34 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     return changed;
   },
 
+  setTransportConnectivity: (patch) => {
+    set((state) => {
+      const nextConnected = patch.wsConnected ?? state.wsConnected;
+      const nextReconciling = patch.wsReconciling ?? state.wsReconciling;
+      const nextOffline = patch.reconcileOffline ?? state.reconcileOffline;
+      if (
+        nextConnected === state.wsConnected &&
+        nextReconciling === state.wsReconciling &&
+        nextOffline === state.reconcileOffline
+      ) {
+        return state;
+      }
+      return {
+        wsConnected: nextConnected,
+        wsReconciling: nextReconciling,
+        reconcileOffline: nextOffline,
+      };
+    });
+  },
+
+  setPersistenceMode: (mode) => {
+    set((state) => (state.persistenceMode === mode ? state : { persistenceMode: mode }));
+  },
+
+  bumpDecisionInboxVersion: () => {
+    set((state) => ({ decisionInboxVersion: state.decisionInboxVersion + 1 }));
+  },
+
   markSessionSyncState: (sessionId, syncState) => {
     if (!sessionId) return;
     set((state) => {
@@ -298,7 +452,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     let bootReset = false;
 
     set((state) => {
-      const entry = state.sessionsById[sessionId] ?? createEmptyEntry(sessionId, state.serverBootId, now);
+      const entry =
+        state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
       const effectiveBootId = payload.serverBootId ?? state.serverBootId;
       const incomingQueueRev =
         typeof payload.queueRev === 'number'
@@ -311,6 +466,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         entry.watermark,
         entry.records.items,
         {
+          targetSessionId: sessionId,
           serverBootId: effectiveBootId,
           nowMs: now,
           queue: {
@@ -322,7 +478,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
             effectiveBlockedByCard: payload.effectiveBlockedByCard,
             headIsCardAnswer: payload.headIsCardAnswer,
           },
-        }
+        },
+        MAX_LIVE_MEMORY_RECORDS
       );
 
       bootReset = outcome.bootReset;
@@ -332,20 +489,24 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       }
       accepted = true;
 
-      // 当权威队列已接收新快照时，自动核销匹配的新增占位/决策答复与已不存在的撤销墓碑
-      const liveIds = new Set(outcome.queue.items.map((it) => it.id));
-      const nextOptimistic = entry.optimistic.filter((opt) => {
-        if (opt.kind === 'queue_delete' && opt.targetItemId && !liveIds.has(opt.targetItemId)) {
-          return false;
-        }
-        if (opt.kind === 'decision_answer') {
-          const matchedInQueue = outcome.queue!.items.some(
-            (q) => q.text.trim() === opt.text.trim()
-          );
-          if (matchedInQueue) return false;
-        }
-        return true;
+      const causal = reconcileCausalInvariant({
+        records: entry.records.items,
+        queueItems: outcome.queue.items,
+        optimisticIntents: entry.optimistic,
+        hasPendingCard: entry.runtime.blockedByCard ?? false,
+        lastObservedUserSeq: entry.lastObservedUserSeq,
+        serverBootId: outcome.watermark.serverBootId,
+        abortEpoch: outcome.watermark.abortEpoch,
+        queueLoaded: true,
       });
+
+      const nextOptimistic = settleAndPruneIntents(
+        entry.optimistic,
+        causal.matchedIntentIds,
+        causal.supersededIntentIds,
+        causal.matchedRecordByIntentId,
+        now
+      );
 
       const nextEntry: SessionLedgerEntry = {
         ...entry,
@@ -373,8 +534,6 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           loaded: true,
         },
         optimistic: nextOptimistic,
-        // 被动只读 GET /queue 或 reconcile 对账快照不得抹除尚未被用户读完的超时回滚提示（R2-02）
-        rollbackNotice: entry.rollbackNotice,
       };
 
       return {
@@ -396,7 +555,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     let bootReset = false;
 
     set((state) => {
-      const entry = state.sessionsById[sessionId] ?? createEmptyEntry(sessionId, state.serverBootId, now);
+      const entry =
+        state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
       const incomingRev =
         typeof payload.inboxRev === 'number'
           ? payload.inboxRev
@@ -408,6 +568,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         entry.watermark,
         entry.records.items,
         {
+          targetSessionId: sessionId,
           serverBootId: payload.serverBootId ?? state.serverBootId,
           nowMs: now,
           inbox: {
@@ -416,7 +577,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
             items: payload.items,
             inboxRev: incomingRev,
           },
-        }
+        },
+        MAX_LIVE_MEMORY_RECORDS
       );
 
       bootReset = outcome.bootReset;
@@ -428,6 +590,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
 
       return {
         serverBootId: outcome.watermark.serverBootId ?? state.serverBootId,
+        callbackInboxVersion: state.callbackInboxVersion + 1,
         sessionsById: {
           ...state.sessionsById,
           [sessionId]: {
@@ -450,21 +613,32 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
 
   applyRecordsSnapshot: (sessionId, records, options) => {
     if (!sessionId) return { accepted: false, needsQueueReconcile: false };
+    const scopedIncoming = filterRecordsForSession(records, sessionId);
+    if (records.length > 0 && scopedIncoming.length === 0 && !options?.reset) {
+      return { accepted: false, needsQueueReconcile: false };
+    }
     const now = Date.now();
     let accepted = false;
     let needsQueueReconcile = false;
 
     set((state) => {
-      const entry = state.sessionsById[sessionId] ?? createEmptyEntry(sessionId, state.serverBootId, now);
-      const prevItems = entry.records.items;
-      const incomingTail = records[records.length - 1];
+      const entry =
+        state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
+      const prevItems = filterRecordsForSession(entry.records.items, sessionId);
+      const incomingTail = scopedIncoming[scopedIncoming.length - 1];
       const prevTail = prevItems[prevItems.length - 1];
+      const nextHasOlder =
+        options?.hasOlder !== undefined ? options.hasOlder : entry.records.hasOlder;
+      const prevHasTruncated = prevItems.some((r) => Boolean(r.payload?._cache_truncated));
       const sameWindow =
         !options?.reset &&
+        !prevHasTruncated &&
         entry.records.loaded &&
-        records.length === prevItems.length &&
-        (records.length === 0 ||
-          (records[0]?.id === prevItems[0]?.id &&
+        nextHasOlder === entry.records.hasOlder &&
+        prevItems.length === entry.records.items.length &&
+        scopedIncoming.length === prevItems.length &&
+        (scopedIncoming.length === 0 ||
+          (scopedIncoming[0]?.id === prevItems[0]?.id &&
             incomingTail?.id === prevTail?.id &&
             incomingTail?.seq === prevTail?.seq));
       if (sameWindow) {
@@ -474,23 +648,46 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           optimisticIntents: entry.optimistic,
           hasPendingCard: entry.runtime.blockedByCard ?? false,
           lastObservedUserSeq: entry.lastObservedUserSeq,
+          serverBootId: entry.watermark.serverBootId,
+          abortEpoch: entry.watermark.abortEpoch,
+          queueLoaded: entry.queue.loaded,
         });
         needsQueueReconcile = causalCheck.needsQueueReconcile;
         accepted = true;
-        return state;
+        if (
+          causalCheck.matchedIntentIds.length === 0 &&
+          causalCheck.supersededIntentIds.length === 0
+        ) {
+          return state;
+        }
+        const nextOptimistic = settleAndPruneIntents(
+          entry.optimistic,
+          causalCheck.matchedIntentIds,
+          causalCheck.supersededIntentIds,
+          causalCheck.matchedRecordByIntentId,
+          now
+        );
+        return {
+          sessionsById: {
+            ...state.sessionsById,
+            [sessionId]: { ...entry, optimistic: nextOptimistic },
+          },
+        };
       }
 
       const outcome = applyAuthoritativeDelta(
         entry.watermark,
-        entry.records.items,
+        prevItems,
         {
+          targetSessionId: sessionId,
           serverBootId: options?.serverBootId ?? state.serverBootId,
           nowMs: now,
           records: {
-            items: records,
+            items: scopedIncoming,
             reset: options?.reset ?? false,
           },
-        }
+        },
+        MAX_LIVE_MEMORY_RECORDS
       );
 
       if (!outcome.records) {
@@ -505,14 +702,19 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         optimisticIntents: entry.optimistic,
         hasPendingCard: entry.runtime.blockedByCard ?? false,
         lastObservedUserSeq: entry.lastObservedUserSeq,
+        serverBootId: outcome.watermark.serverBootId,
+        abortEpoch: outcome.watermark.abortEpoch,
+        queueLoaded: entry.queue.loaded,
       });
       needsQueueReconcile = causal.needsQueueReconcile;
 
-      // 若在途 decision_answer 已真正落进记录流，立即核销乐观锁
-      const nextOptimistic = entry.optimistic.filter((opt) => {
-        if (opt.kind !== 'decision_answer') return true;
-        return causal.unansweredHostIds.length > 0;
-      });
+      const nextOptimistic = settleAndPruneIntents(
+        entry.optimistic,
+        causal.matchedIntentIds,
+        causal.supersededIntentIds,
+        causal.matchedRecordByIntentId,
+        now
+      );
 
       const nextEntry: SessionLedgerEntry = {
         ...entry,
@@ -520,7 +722,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         syncState: causal.needsQueueReconcile ? 'stale' : entry.syncState,
         watermark: outcome.watermark,
         records: {
-          items: outcome.records,
+          items: outcome.records as WorkbenchRecord[],
+          hasOlder: nextHasOlder,
           loaded: true,
         },
         optimistic: nextOptimistic,
@@ -541,11 +744,77 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     return { accepted, needsQueueReconcile };
   },
 
+  appendPushedRecords: (sessionId, records, serverBootId) => {
+    if (!sessionId || records.length === 0) {
+      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount: 0 };
+    }
+    const scoped = filterRecordsForSession(records, sessionId);
+    const rejectedForeignCount = records.length - scoped.length;
+    if (scoped.length === 0) {
+      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount };
+    }
+    const existing = get().sessionsById[sessionId];
+    // 未加载过首屏窗口的会话不直接把零散 WS 碎片当作完整窗口，交由下次切换首拉或对账补齐，
+    // 但仍允许已加载窗口或活跃会话即时合并实时推送。
+    if (!existing?.records.loaded && get().activeSessionId !== sessionId) {
+      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount };
+    }
+    // 窗口下界护栏：当当前会话已有尾部窗口时，丢弃比窗口首条 seq 更早的整场历史重推帧，严禁旧历史倒灌窗尾
+    const prevItems = existing ? filterRecordsForSession(existing.records.items, sessionId) : [];
+    const windowStart = prevItems.length > 0 ? prevItems[0].seq : Number.NEGATIVE_INFINITY;
+    const held = new Set(prevItems.map((r) => r.id));
+    const inWindow = scoped.filter((r) => !held.has(r.id) && r.seq >= windowStart);
+    if (inWindow.length === 0) {
+      return { accepted: false, needsQueueReconcile: false, rejectedForeignCount };
+    }
+    const res = get().applyRecordsSnapshot(sessionId, inWindow, {
+      reset: false,
+      serverBootId: serverBootId ?? null,
+    });
+    return { ...res, rejectedForeignCount };
+  },
+
+  prependOlderRecords: (sessionId, olderRecords, hasOlder) => {
+    if (!sessionId) return { accepted: false };
+    const scoped = filterRecordsForSession(olderRecords, sessionId);
+    let accepted = false;
+    set((state) => {
+      const entry = state.sessionsById[sessionId];
+      if (!entry) return state;
+      const byId = new Map<string, WorkbenchRecord>();
+      for (const r of scoped) byId.set(r.id, r);
+      for (const r of filterRecordsForSession(entry.records.items, sessionId)) {
+        byId.set(r.id, r);
+      }
+      const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
+      const trimmed =
+        merged.length > MAX_LIVE_MEMORY_RECORDS
+          ? merged.slice(-MAX_LIVE_MEMORY_RECORDS)
+          : merged;
+      accepted = true;
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: {
+            ...entry,
+            records: {
+              items: trimmed,
+              hasOlder,
+              loaded: true,
+            },
+          },
+        },
+      };
+    });
+    return { accepted };
+  },
+
   applyRuntimeSnapshot: (sessionId, runtime, options) => {
     if (!sessionId) return;
     const now = Date.now();
     set((state) => {
-      const entry = state.sessionsById[sessionId] ?? createEmptyEntry(sessionId, state.serverBootId, now);
+      const entry =
+        state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
       const existingRuntime = entry.runtime;
       const hasRuntimeChange = Object.entries(runtime).some(
         ([k, v]) => existingRuntime[k as keyof LedgerRuntimeSlice] !== v
@@ -558,18 +827,32 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       ) {
         return state;
       }
+      const prevAbortEpoch = entry.watermark.abortEpoch;
       const outcome = applyAuthoritativeDelta(
         entry.watermark,
         entry.records.items,
         {
+          targetSessionId: sessionId,
           serverBootId: options?.serverBootId ?? state.serverBootId,
           nowMs: now,
           turnSeq: options?.turnSeq,
           abortEpoch: options?.abortEpoch,
           runtime: { ...entry.runtime, ...runtime, sessionId },
-        }
+        },
+        MAX_LIVE_MEMORY_RECORDS
       );
       if (!outcome.runtime) return state;
+
+      let nextOptimistic = entry.optimistic;
+      if (outcome.watermark.abortEpoch > prevAbortEpoch && entry.optimistic.length > 0) {
+        nextOptimistic = submitOptimisticIntent(entry.optimistic, {
+          type: 'abort_epoch_advanced',
+          sessionId,
+          abortEpoch: outcome.watermark.abortEpoch,
+          nowMs: now,
+        }).intents;
+      }
+
       return {
         serverBootId: outcome.watermark.serverBootId ?? state.serverBootId,
         sessionsById: {
@@ -578,6 +861,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
             ...entry,
             watermark: outcome.watermark,
             runtime: outcome.runtime,
+            optimistic: nextOptimistic,
           },
         },
       };
@@ -589,29 +873,79 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     set((state) => {
       const entry =
         state.sessionsById[intent.sessionId] ??
-        createEmptyEntry(intent.sessionId, state.serverBootId, now);
-      const { intents } = submitOptimisticIntent(entry.optimistic, { type: 'add', intent });
+        createEmptyLedgerEntry(intent.sessionId, state.serverBootId, now);
+      // 发起新提交时清理同会话已读失败旧意图，避免 P1 失败态与新发送叠撞
+      const cleaned = submitOptimisticIntent(entry.optimistic, {
+        type: 'dismiss_failed',
+        sessionId: intent.sessionId,
+      }).intents;
+      const { intents } = submitOptimisticIntent(cleaned, { type: 'add', intent });
       return {
         sessionsById: {
           ...state.sessionsById,
           [intent.sessionId]: {
             ...entry,
             optimistic: intents,
-            rollbackNotice: null,
           },
         },
       };
     });
   },
 
+  transitionOptimisticIntent: (sessionId, clientIntentId, to, options) => {
+    let accepted = false;
+    const nowMs = options?.nowMs ?? Date.now();
+    set((state) => {
+      const entry = state.sessionsById[sessionId];
+      if (!entry) return state;
+      const res = submitOptimisticIntent(entry.optimistic, {
+        type: 'transition',
+        clientIntentId,
+        to,
+        nowMs,
+        acceptedQueueItemId: options?.acceptedQueueItemId,
+        errorCode: options?.errorCode,
+        recordId: options?.recordId,
+      });
+      if (res.rejectedClientIntentIds.includes(clientIntentId)) {
+        accepted = false;
+        return state;
+      }
+      accepted = true;
+      const pruned =
+        to === 'settled' || to === 'superseded_or_aborted'
+          ? submitOptimisticIntent(res.intents, {
+              type: 'prune_terminal',
+              maxRetained: 24,
+              nowMs,
+            }).intents
+          : res.intents;
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: { ...entry, optimistic: pruned },
+        },
+      };
+    });
+    return { accepted };
+  },
+
   ackOptimisticIntent: (sessionId, clientIntentId) => {
     set((state) => {
       const entry = state.sessionsById[sessionId];
       if (!entry) return state;
-      const { intents } = submitOptimisticIntent(entry.optimistic, {
-        type: 'ack',
+      const nowMs = Date.now();
+      const res = submitOptimisticIntent(entry.optimistic, {
+        type: 'transition',
         clientIntentId,
+        to: 'settled',
+        nowMs,
       });
+      const intents = submitOptimisticIntent(res.intents, {
+        type: 'prune_terminal',
+        maxRetained: 24,
+        nowMs,
+      }).intents;
       return {
         sessionsById: {
           ...state.sessionsById,
@@ -639,65 +973,172 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     });
   },
 
-  sweepExpiredOptimistic: (nowMs = Date.now()) => {
-    const allExpired: OptimisticIntent[] = [];
+  dismissFailedIntent: (sessionId, clientIntentId) => {
+    if (!sessionId) return;
+    set((state) => {
+      const entry = state.sessionsById[sessionId];
+      if (!entry) return state;
+      const { intents } = submitOptimisticIntent(entry.optimistic, {
+        type: 'dismiss_failed',
+        sessionId,
+        clientIntentId,
+      });
+      if (intents.length === entry.optimistic.length) return state;
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: { ...entry, optimistic: intents },
+        },
+      };
+    });
+  },
+
+  sweepStalledIntents: (
+    aliveIntentIds,
+    nowMs = Date.now(),
+    stallThresholdMs = STALLED_SOFT_THRESHOLD_MS
+  ) => {
+    const allStalled: OptimisticIntent[] = [];
+    const allOrphaned: OptimisticIntent[] = [];
     set((state) => {
       let changed = false;
       const nextMap = { ...state.sessionsById };
       for (const [sid, entry] of Object.entries(state.sessionsById)) {
-        if (!entry.optimistic.length) continue;
-        const { intents, timedOut } = submitOptimisticIntent(entry.optimistic, {
-          type: 'sweep_timeouts',
+        if (!entry.optimistic.some(isIntentActive)) continue;
+        const res = submitOptimisticIntent(entry.optimistic, {
+          type: 'sweep_stalled',
           nowMs,
-          timeoutMs: OPTIMISTIC_TIMEOUT_MS,
+          aliveIntentIds,
+          stallThresholdMs,
         });
-        if (timedOut.length > 0) {
+        if (res.stalled.length > 0) {
           changed = true;
-          allExpired.push(...timedOut);
-          const timedOutText = timedOut.find(
-            (it) => (it.kind === 'queue_add' || it.kind === 'outbound') && it.text.trim()
-          )?.text.trim();
+          allStalled.push(...res.stalled);
           nextMap[sid] = {
             ...entry,
-            optimistic: intents,
-            syncState: 'stale',
-            rollbackNotice: '刚才的提交尚未确认，已保留内容可重试',
-            rollbackDraft: timedOutText
-              ? { text: timedOutText, at: nowMs }
-              : entry.rollbackDraft,
+            optimistic: res.intents,
           };
+        }
+        if (res.orphaned.length > 0) {
+          allOrphaned.push(...res.orphaned);
         }
       }
       return changed ? { sessionsById: nextMap } : state;
     });
-    return allExpired;
+    return { stalled: allStalled, orphaned: allOrphaned };
   },
 
-  setRollbackNotice: (sessionId, notice) => {
+  applyReconcileCheckResult: (sessionId, clientIntentIds, result, nowMs = Date.now()) => {
+    if (!sessionId || clientIntentIds.length === 0) return;
     set((state) => {
       const entry = state.sessionsById[sessionId];
       if (!entry) return state;
+      const outcome = applyReadOnlyReconcileCheckOutcome(
+        entry.optimistic,
+        clientIntentIds,
+        result,
+        nowMs
+      );
       return {
+        reconcileOffline: outcome.escalateOfflineReconciling ? true : state.reconcileOffline,
         sessionsById: {
           ...state.sessionsById,
-          [sessionId]: { ...entry, rollbackNotice: notice },
+          [sessionId]: {
+            ...entry,
+            optimistic: outcome.intents,
+            checkingStalled: false,
+          },
         },
       };
     });
   },
 
-  clearRollbackNotice: (sessionId) => {
+  supersedeDecisionAnswers: (sessionId, excludeClientIntentId, nowMs = Date.now()) => {
     if (!sessionId) return;
     set((state) => {
       const entry = state.sessionsById[sessionId];
-      if (!entry || (entry.rollbackNotice === null && entry.rollbackDraft === null)) return state;
+      if (!entry) return state;
+      const res = submitOptimisticIntent(entry.optimistic, {
+        type: 'supersede_decision_answers',
+        sessionId,
+        nowMs,
+        excludeClientIntentId,
+      });
+      if (res.superseded.length === 0) return state;
       return {
         sessionsById: {
           ...state.sessionsById,
-          [sessionId]: { ...entry, rollbackNotice: null, rollbackDraft: null },
+          [sessionId]: { ...entry, optimistic: res.intents },
         },
       };
     });
+  },
+
+  setCheckingStalled: (sessionId, checking) => {
+    if (!sessionId) return;
+    set((state) => {
+      const entry = state.sessionsById[sessionId];
+      if (!entry || entry.checkingStalled === checking) return state;
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: { ...entry, checkingStalled: checking },
+        },
+      };
+    });
+  },
+
+  setSessionHasDraft: (sessionId, hasDraft) => {
+    if (!sessionId) return;
+    set((state) => {
+      const existing = state.sessionsById[sessionId];
+      if (!existing && !hasDraft) return state;
+      const entry = existing ?? createEmptyLedgerEntry(sessionId, state.serverBootId, Date.now());
+      if (entry.hasDraft === hasDraft) return state;
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: { ...entry, hasDraft },
+        },
+      };
+    });
+  },
+
+  queueDraftPrefill: (sessionId, text, mode = 'if_empty') => {
+    if (!sessionId || !text.trim()) return;
+    draftPrefillCounter += 1;
+    const seq = draftPrefillCounter;
+    set((state) => {
+      const entry =
+        state.sessionsById[sessionId] ??
+        createEmptyLedgerEntry(sessionId, state.serverBootId, Date.now());
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: {
+            ...entry,
+            pendingDraftPrefill: { text, seq, mode },
+          },
+        },
+      };
+    });
+  },
+
+  consumeDraftPrefill: (sessionId) => {
+    if (!sessionId) return null;
+    const current = get().sessionsById[sessionId]?.pendingDraftPrefill;
+    if (!current) return null;
+    set((state) => {
+      const entry = state.sessionsById[sessionId];
+      if (!entry || !entry.pendingDraftPrefill) return state;
+      return {
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: { ...entry, pendingDraftPrefill: null },
+        },
+      };
+    });
+    return { text: current.text, mode: current.mode };
   },
 
   evictRecordsWindow: (sessionId) => {
@@ -710,9 +1151,39 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           ...state.sessionsById,
           [sessionId]: {
             ...entry,
-            records: { items: [], loaded: false },
+            records: { items: [], hasOlder: false, loaded: false },
           },
         },
+      };
+    });
+  },
+
+  hydrateFromPersistence: (entries, serverBootId) => {
+    if (!entries.length) return;
+    set((state) => {
+      const nextMap = { ...state.sessionsById };
+      for (const persisted of entries) {
+        if (!persisted?.sessionId) continue;
+        // 内存中若已收到更高水标的实时快照，绝不用持久化冷快照倒盖
+        const live = nextMap[persisted.sessionId];
+        if (live && live.watermark.lastSyncedAt > persisted.watermark.lastSyncedAt) {
+          continue;
+        }
+        nextMap[persisted.sessionId] = {
+          ...persisted,
+          syncState: 'hydrated',
+          checkingStalled: false,
+          pendingDraftPrefill: null,
+          records: {
+            items: filterRecordsForSession(persisted.records.items, persisted.sessionId),
+            hasOlder: Boolean(persisted.records.hasOlder),
+            loaded: persisted.records.items.length > 0,
+          },
+        };
+      }
+      return {
+        serverBootId: state.serverBootId ?? serverBootId ?? null,
+        sessionsById: nextMap,
       };
     });
   },
@@ -733,7 +1204,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         const cb = s.callback_inbox;
 
         if (!existing) {
-          const fresh = createEmptyEntry(sid, state.serverBootId, now);
+          const fresh = createEmptyLedgerEntry(sid, state.serverBootId, now);
           fresh.runtime = {
             ...fresh.runtime,
             running,
@@ -762,9 +1233,15 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           existing.runtime.needDecision !== needDecision ||
           existing.runtime.hasRunningWorker !== hasRunningWorker;
         const incomingRev = typeof cb?.inbox_rev === 'number' ? cb.inbox_rev : null;
+        const bootChanged = Boolean(
+          state.serverBootId &&
+            existing.watermark.serverBootId &&
+            state.serverBootId !== existing.watermark.serverBootId
+        );
         const shouldAdoptInbox =
           Boolean(cb && typeof cb.count === 'number') &&
           (!existing.inbox.loaded ||
+            bootChanged ||
             (incomingRev !== null && incomingRev > existing.watermark.inboxRev));
 
         if (!runtimeChanged && !shouldAdoptInbox) continue;
@@ -782,20 +1259,35 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           };
         }
         if (shouldAdoptInbox && cb) {
-          nextEntry = {
-            ...nextEntry,
-            watermark:
-              incomingRev !== null && incomingRev > nextEntry.watermark.inboxRev
-                ? { ...nextEntry.watermark, inboxRev: incomingRev }
-                : nextEntry.watermark,
-            inbox: {
-              count: cb.count,
-              blocked_reason: cb.blocked_reason ?? null,
-              items: Array.isArray(cb.items) ? cb.items : [],
-              inboxRev: incomingRev ?? nextEntry.watermark.inboxRev,
-              loaded: true,
+          const delta = applyAuthoritativeDelta(
+            nextEntry.watermark,
+            nextEntry.records.items,
+            {
+              targetSessionId: sid,
+              serverBootId: state.serverBootId,
+              nowMs: now,
+              inbox: {
+                count: cb.count,
+                blocked_reason: cb.blocked_reason ?? null,
+                items: Array.isArray(cb.items) ? cb.items : [],
+                inboxRev: incomingRev ?? nextEntry.watermark.inboxRev,
+              },
             },
-          };
+            MAX_LIVE_MEMORY_RECORDS
+          );
+          if (delta.inbox) {
+            nextEntry = {
+              ...nextEntry,
+              watermark: delta.watermark,
+              inbox: {
+                count: delta.inbox.count,
+                blocked_reason: delta.inbox.blocked_reason,
+                items: delta.inbox.items,
+                inboxRev: delta.watermark.inboxRev,
+                loaded: true,
+              },
+            };
+          }
         }
         nextMap[sid] = nextEntry;
         changed = true;
@@ -804,17 +1296,28 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     });
   },
 
-  reset: () => set({ serverBootId: null, activeSessionId: null, sessionsById: {} }),
+  reset: () =>
+    set({
+      serverBootId: null,
+      activeSessionId: null,
+      sessionsById: {},
+      wsConnected: true,
+      wsReconciling: false,
+      reconcileOffline: false,
+      persistenceMode: 'indexeddb',
+      decisionInboxVersion: 0,
+      callbackInboxVersion: 0,
+    }),
 }));
 
 /**
- * 纯派生 Selector：仅返回已落盘的服务端权威队列项（扣除在途撤销墓碑），供自动 drain 闸门使用。
+ * 纯派生 Selector：仅返回已落盘的服务端权威队列项（扣除在途活跃撤销墓碑），供自动 drain 闸门使用。
  */
 export function selectServerQueueItems(entry: SessionLedgerEntry | undefined): LedgerQueuedItem[] {
   if (!entry || entry.queue.items.length === 0) return [];
   const deleteIds = new Set(
     entry.optimistic
-      .filter((o) => o.kind === 'queue_delete' && o.targetItemId)
+      .filter((o) => o.kind === 'queue_delete' && isIntentActive(o) && o.targetItemId)
       .map((o) => o.targetItemId as string)
   );
   if (deleteIds.size === 0) return entry.queue.items;
@@ -822,7 +1325,7 @@ export function selectServerQueueItems(entry: SessionLedgerEntry | undefined): L
 }
 
 /**
- * 纯派生 Selector：合并权威队列与在途乐观项，扣除撤销墓碑与已在记录流中确认落盘的幽灵项。
+ * 纯派生 Selector：合并权威队列与活跃在途入队意图，扣除活跃撤销墓碑与已在记录流落盘的幽灵项。
  */
 export function selectEffectiveQueueItems(
   entry: SessionLedgerEntry | undefined,
@@ -834,12 +1337,13 @@ export function selectEffectiveQueueItems(
   const optimisticAdds: LedgerQueuedItem[] = [];
   const matchedIdx = new Set<number>();
   for (const opt of entry.optimistic) {
-    if (opt.kind !== 'queue_add') continue;
+    if (opt.kind !== 'queue_add' || !isIntentActive(opt)) continue;
     const optText = opt.text.trim();
     const optSkills = (opt.skills || []).join('\0');
     const optAttachments = opt.attachments ?? 0;
     const idx = baseServer.findIndex((srv, i) => {
       if (matchedIdx.has(i)) return false;
+      if (opt.acceptedQueueItemId && srv.id === opt.acceptedQueueItemId) return true;
       if (srv.created_at + 5_000 < opt.createdAt) return false;
       return (
         srv.text.trim() === optText &&
@@ -863,7 +1367,8 @@ export function selectEffectiveQueueItems(
   }
 
   const combined = optimisticAdds.length > 0 ? [...baseServer, ...optimisticAdds] : baseServer;
-  const records = externalRecords && externalRecords.length > 0 ? externalRecords : entry.records.items;
+  const records =
+    externalRecords && externalRecords.length > 0 ? externalRecords : entry.records.items;
   if (combined.length === 0 || records.length === 0) return combined;
 
   const causal = reconcileCausalInvariant({
@@ -872,6 +1377,8 @@ export function selectEffectiveQueueItems(
     optimisticIntents: entry.optimistic,
     hasPendingCard: false,
     lastObservedUserSeq: entry.lastObservedUserSeq,
+    serverBootId: entry.watermark.serverBootId,
+    abortEpoch: entry.watermark.abortEpoch,
   });
   if (causal.matchedQueueItemIds.length === 0) return combined;
   const landedSet = new Set(causal.matchedQueueItemIds);
@@ -890,5 +1397,20 @@ export function selectSessionCausalState(
     optimisticIntents: entry?.optimistic ?? [],
     hasPendingCard,
     lastObservedUserSeq: entry?.lastObservedUserSeq ?? 0,
+    serverBootId: entry?.watermark.serverBootId ?? null,
+    abortEpoch: entry?.watermark.abortEpoch ?? 0,
+  });
+}
+
+export function selectHasActiveIntents(entry: SessionLedgerEntry | undefined): boolean {
+  if (!entry || entry.optimistic.length === 0) return false;
+  return entry.optimistic.some((it) => {
+    const st = getIntentLifecycleState(it);
+    return (
+      st === 'queued_local' ||
+      st === 'in_flight' ||
+      st === 'accepted_queued' ||
+      st === 'stalled_checkable'
+    );
   });
 }

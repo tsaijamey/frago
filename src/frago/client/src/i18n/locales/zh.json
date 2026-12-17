@@ -2150,6 +2150,8 @@
       "expandAllFinished": "还有 {{count}} 项已结束子会话 · 展开全部",
       "collapseFinished": "收起多余已结束项",
       "nestedCount": "含 {{count}} 个下级",
+      "subprocessCount": "含 {{count}} 个子进程",
+      "subprocessesLabel": "子进程明细（{{count}}）",
       "processDetailsToggle": "查看进程与命令行明细",
       "processDetailsHide": "收起进程明细",
       "sessionsSection": "派生子会话",
@@ -3116,7 +3118,28 @@
       "waitTimeout": "等太久了，还是没等到会话编号",
       "launchFailed": "这一场没起来",
       "imageUnreadable": "图片读不出来",
-      "sendFailed": "发送没成功（HTTP {{status}}）"
+      "sendFailed": "发送没成功，已保留内容可重试"
+    },
+    "notice": {
+      "offlineReconciling": "实时连接已断开，正在恢复并同步最新进展…",
+      "decisionBlocked": "上方还有一张待拍板卡片，请先完成选择",
+      "stalledCheckable": "送达耗时较长，可点击核对状态",
+      "stalledChecking": "正在核对送达状态…",
+      "checkStatusAction": "核对状态",
+      "checkingStatusAction": "核对中…",
+      "retryAction": "重试",
+      "errors": {
+        "send_rejected": "刚才的消息没发出去，已保留内容可重试",
+        "session_not_found": "找不到这项任务，请刷新后再试",
+        "session_conflict": "任务当前暂时无法接收，已保留内容可稍后重试",
+        "server_unavailable": "服务暂时没有回应，已保留内容可稍后重试",
+        "network_error": "网络连接暂时中断，已保留内容可稍后重试",
+        "reconcile_unconfirmed": "已核对，刚才的内容尚未送达，已保留内容可重试",
+        "queue_add_failed": "刚才的排队消息未能加入，已保留内容可重试",
+        "queue_delete_failed": "未能取消该排队消息，请稍后重试",
+        "decision_submit_failed": "刚才的选择未能送达，请重新确认",
+        "unknown_error": "刚才的操作未能送达，已保留内容可重试"
+      }
     },
     "launch": {
       "title": "正在启动 {{name}} 的任务",

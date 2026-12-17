@@ -1,19 +1,22 @@
 /**
- * Phase 2 Gate 2-4 · L1 统一会话状态层（useSessionLedgerStore）核心场景单测。
+ * Rev.3 Gate 3 · L3 统一结构化账本（useSessionLedgerStore）核心场景单测。
  *
- * 覆盖放行单 PM-RELEASE-20261216-SESSION-LEDGER-2 全部核心验收红线：
- * 1. 案例 A（慢 HTTP 晚到 vs 快 WS）：queue_rev 单调闸门拦截旧回包，绝不倒盖已清空的队列；
- * 2. 案例 A（WS 丢帧）：记录流落盘 user.say 触发 T4 因果核销，即时隐去幽灵排队项并标记待对账；
- * 3. 案例 B（浮窗 ↔ 会话选项卡同源）：浮窗入账 decision_answer 乐观意图后，useDecisionCards 同帧锁卡；失败即撤；
- * 4. 5s 乐观超时巡检：克制人话回滚提示（零工程术语）且标记 stale；
- * 5. server_boot_id 服务端重启重置与 inbox_rev 单调闸门。
+ * 覆盖 PM-RELEASE-20261216-SESSION-LEDGER-3 全部核心验收红线：
+ * 1. R3-C5 静态检索：L3 账本源码零 UI 提示文案字符串（无 rollbackNotice、无中文提示字面量）；
+ * 2. 案例 A（慢 HTTP 晚到 vs 快 WS）：queue_rev 单调闸门拦截旧回包，绝不倒盖已清空的队列；
+ * 3. 案例 A（WS 丢帧）：记录流落盘 user.say 触发 T4 因果核销，即时隐去幽灵排队项并标记待对账；
+ * 4. 案例 B（浮窗 ↔ 会话选项卡同源）：浮窗入账 decision_answer 乐观意图后，useDecisionCards 同帧锁卡；失败即解锁；
+ * 5. R3-C2 慢后端 30s 存活锁零误报 + 45s 软阈值转 stalled_checkable + 一键只读核对三态落点；
+ * 6. server_boot_id 服务端重启重置、inbox_rev 物理分轨单调闸门与跨会话记录归属隔离。
  */
 
 import { beforeEach, describe, expect, it } from 'vitest';
 import { act, renderHook } from '@testing-library/react';
+import storeSource from '../sessionLedgerStore.ts?raw';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import { humanizeModalSubmitError } from '@/components/employees/EmployeeInteractiveModal';
+import { STALLED_SOFT_THRESHOLD_MS, getIntentLifecycleState } from '@/ontology/runtime';
 import {
   selectEffectiveQueueItems,
   selectServerQueueItems,
@@ -28,7 +31,7 @@ function makeRecord(
   ts: number
 ): WorkbenchRecord {
   return {
-    id: `rec-${seq}`,
+    id: `${sid}-rec-${seq}`,
     session_id: sid,
     group_id: null,
     seq,
@@ -40,16 +43,27 @@ function makeRecord(
   };
 }
 
-describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
+describe('Rev.3 Gate 3 · useSessionLedgerStore 纯结构化账本与同心圆护栏', () => {
   beforeEach(() => {
     useSessionLedgerStore.getState().reset();
+  });
+
+  it('R3-C5 静态检查：sessionLedgerStore.ts 彻底物理清零 rollbackNotice 及一切中文/英文 UI 提示字符串', () => {
+    expect(storeSource).not.toMatch(/\brollbackNotice\b/);
+    expect(storeSource).not.toMatch(/\bsetRollbackNotice\b/);
+    expect(storeSource).not.toMatch(/\bsweepExpiredOptimistic\b/);
+    expect(storeSource).not.toContain('刚才的提交尚未确认');
+    // 剔除注释后，代码中严禁出现任何面向用户的中文字符串字面量
+    const codeOnly = storeSource
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/.*$/gm, '');
+    expect(codeOnly).not.toMatch(/['"`][^'"`]*[\u4e00-\u9fff][^'"`]*['"`]/);
   });
 
   it('案例 A（慢 HTTP 晚到）：WS 推进至 queue_rev=2 清空队列后，晚到的 HTTP queue_rev=1 被严格拦截', () => {
     const sid = 'case-a-stale-http';
     const store = useSessionLedgerStore.getState();
 
-    // 快 WS 先到：消息已出队投递，queue_rev=2, items=[]
     const wsRes = store.applyQueueSnapshot(sid, {
       items: [],
       queueRev: 2,
@@ -59,7 +73,6 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
     expect(useSessionLedgerStore.getState().sessionsById[sid].watermark.queueRev).toBe(2);
     expect(selectEffectiveQueueItems(useSessionLedgerStore.getState().sessionsById[sid])).toEqual([]);
 
-    // 慢 POST /queue HTTP 回包晚到：携带旧 queue_rev=1 与已出队的幽灵消息 #1
     const staleHttp = store.applyQueueSnapshot(sid, {
       items: [
         {
@@ -96,7 +109,6 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
       serverBootId: 'boot-1',
     });
 
-    // WS 丢了出队广播，但记录流里已经落盘了 0.97s 后发出的 user.say
     const records: WorkbenchRecord[] = [
       makeRecord(sid, 1, 'user.say', { text: '停止监控，立即汇报' }, 100_970),
       makeRecord(sid, 2, 'agent.say', { text: '已停止监控，汇总如下。' }, 102_000),
@@ -108,7 +120,6 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
 
     const entry = useSessionLedgerStore.getState().sessionsById[sid];
     expect(entry.syncState).toBe('stale');
-    // 纯派生队列视图即时隐藏幽灵项，用户不再看到"已发出但还排 #1"的假象
     expect(selectEffectiveQueueItems(entry, records)).toEqual([]);
   });
 
@@ -140,13 +151,14 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
 
     expect(result.current.host.answerOf(cardRecord.id)).toBeNull();
 
-    // 浮窗点击“确认拍板”当帧写入统一账本
     act(() => {
       useSessionLedgerStore.getState().addOptimisticIntent({
         clientIntentId: 'modal-int-1',
         sessionId: sid,
         kind: 'decision_answer',
         text: '【answer】A · 立即执行',
+        lifecycleState: 'in_flight',
+        baselineRecordMaxSeq: 2,
         source: 'modal',
         createdAt: 51_000,
       });
@@ -158,55 +170,96 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
       at: 51_000,
     });
 
-    // 若浮窗发送失败回滚，卡片立即恢复可点
     act(() => {
-      useSessionLedgerStore.getState().ackOptimisticIntent(sid, 'modal-int-1');
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sid, 'modal-int-1', 'failed', {
+          errorCode: 'decision_submit_failed',
+        });
     });
     expect(result.current.host.answerOf(cardRecord.id)).toBeNull();
   });
 
-  it('乐观撤销墓碑（queue_delete）隔离生效，且 5s 超时巡检产生克制人话提示（无工程术语）', () => {
-    const sid = 'sess-opt-timeout';
+  it('R3-C2 慢后端 30s 存活锁零误报；45s 转 stalled_checkable 且不解锁卡片；确认缺失才转 failed 并保留原文', () => {
+    const sid = 'sess-slow-backend';
     const store = useSessionLedgerStore.getState();
 
     store.applyQueueSnapshot(sid, {
-      items: [
-        { id: 'q-1', text: '排队消息 1', skills: [], attachments: 0, created_at: 1_000 },
-      ],
+      items: [{ id: 'q-1', text: '排队消息 1', skills: [], attachments: 0, created_at: 1_000 }],
       queueRev: 1,
     });
 
+    store.addOptimisticIntent({
+      clientIntentId: 'slow-1',
+      sessionId: sid,
+      kind: 'outbound',
+      text: '执行长耗时任务',
+      lifecycleState: 'in_flight',
+      baselineRecordMaxSeq: 1,
+      createdAt: 10_000,
+    });
+
+    // 30 秒仍持有存活锁：绝不误判失败、不转 stalled
+    const at30s = store.sweepStalledIntents(new Set(['slow-1']), 40_000);
+    expect(at30s.stalled).toHaveLength(0);
+    expect(at30s.orphaned).toHaveLength(0);
+    expect(
+      getIntentLifecycleState(useSessionLedgerStore.getState().sessionsById[sid].optimistic[0])
+    ).toBe('in_flight');
+
+    // 45 秒软阈值：平稳转 stalled_checkable
+    const at45s = store.sweepStalledIntents(new Set(['slow-1']), 10_000 + STALLED_SOFT_THRESHOLD_MS);
+    expect(at45s.stalled).toHaveLength(1);
+    expect(
+      getIntentLifecycleState(useSessionLedgerStore.getState().sessionsById[sid].optimistic[0])
+    ).toBe('stalled_checkable');
+
+    // 只读对账证实未收到：转 failed 且保留结构化 errorCode 与原文
+    store.applyReconcileCheckResult(sid, ['slow-1'], 'confirmed_missing', 60_000);
+    const failedIntent = useSessionLedgerStore.getState().sessionsById[sid].optimistic[0];
+    expect(getIntentLifecycleState(failedIntent)).toBe('failed');
+    expect(failedIntent.errorCode).toBe('reconcile_unconfirmed');
+    expect(failedIntent.text).toBe('执行长耗时任务');
+
+    // 撤销墓碑在活跃态隐藏 q-1，失败后 q-1 恢复可见
     store.addOptimisticIntent({
       clientIntentId: 'del-1',
       sessionId: sid,
       kind: 'queue_delete',
       text: '',
       targetItemId: 'q-1',
-      createdAt: 2_000,
+      lifecycleState: 'in_flight',
+      createdAt: 61_000,
     });
-
-    // 墓碑立刻隐藏 q-1，但不篡改底层权威 items
-    const midEntry = useSessionLedgerStore.getState().sessionsById[sid];
-    expect(midEntry.queue.items).toHaveLength(1);
-    expect(selectServerQueueItems(midEntry)).toEqual([]);
-    expect(selectEffectiveQueueItems(midEntry)).toEqual([]);
-
-    // 超过 5000ms 未获服务端确认：自动超时回滚并给出克制人话提示
-    const expired = store.sweepExpiredOptimistic(7_100);
-    expect(expired).toHaveLength(1);
-    const afterEntry = useSessionLedgerStore.getState().sessionsById[sid];
-    expect(afterEntry.syncState).toBe('stale');
-    expect(afterEntry.rollbackNotice).toBeTruthy();
-    expect(afterEntry.rollbackNotice).not.toMatch(/queue_rev|HTTP|ontology|boot_id/i);
-    // 撤销墓碑回滚后，真实队列项重新可见
-    expect(selectEffectiveQueueItems(afterEntry).map((i) => i.id)).toEqual(['q-1']);
+    expect(selectServerQueueItems(useSessionLedgerStore.getState().sessionsById[sid])).toEqual([]);
+    store.transitionOptimisticIntent(sid, 'del-1', 'failed', { errorCode: 'queue_delete_failed' });
+    expect(
+      selectEffectiveQueueItems(useSessionLedgerStore.getState().sessionsById[sid]).map((i) => i.id)
+    ).toEqual(['q-1']);
   });
 
-  it('服务端重启（server_boot_id 变化）重置旧水标，并校验 inbox_rev 单调闸门', () => {
+  it('服务端重启（server_boot_id 变化）重置旧水标，并校验 inbox_rev 与 queue_rev 物理分轨单调闸门', () => {
     const sid = 'sess-boot-reset';
     const store = useSessionLedgerStore.getState();
 
-    store.applyQueueSnapshot(sid, { items: [], queueRev: 9, serverBootId: 'boot-old' });
+    store.applyQueueSnapshot(sid, {
+      items: [
+        { id: 'q-ok', text: '正常人工排队', skills: [], attachments: 0, created_at: 1_000 },
+        {
+          id: 'q-poison',
+          text: '<frago-async-callback>不应混入人工队列</frago-async-callback>',
+          skills: [],
+          attachments: 0,
+          created_at: 1_100,
+        },
+      ],
+      queueRev: 9,
+      serverBootId: 'boot-old',
+    });
+    expect(
+      useSessionLedgerStore.getState().sessionsById[sid].queue.items.map((it) => it.id)
+    ).toEqual(['q-ok']);
+
     store.applyInboxSnapshot(sid, {
       count: 0,
       blocked_reason: null,
@@ -215,7 +268,6 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
       serverBootId: 'boot-old',
     });
 
-    // 同 boot_id 下旧 inbox_rev=3 必须被丢弃
     const staleInbox = store.applyInboxSnapshot(sid, {
       count: 2,
       blocked_reason: null,
@@ -226,7 +278,6 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
     expect(staleInbox.accepted).toBe(false);
     expect(useSessionLedgerStore.getState().sessionsById[sid].inbox.count).toBe(0);
 
-    // 服务端重启更换 boot_id：标记 stale，且允许更小的 queueRev=1 重置采纳
     const changed = store.setServerBootId('boot-new');
     expect(changed).toBe(true);
     expect(useSessionLedgerStore.getState().sessionsById[sid].syncState).toBe('stale');
@@ -260,58 +311,29 @@ describe('Phase 2 · useSessionLedgerStore 统一账本与单调闸门', () => {
     );
   });
 
-  it('F-04：5s 乐观排队超时保留草稿回填与提示并可清除；全局会话列表批量写入运行态与回执摘要', () => {
-    const sid = 'sess-f04-rollback';
+  it('跨会话归属校验：applyRecordsSnapshot 与 appendPushedRecords 拦截父会话异源记录写入子会话投影', () => {
+    const parentSid = 'e6930012-a8b6-4679-a236-0488ede1914f';
+    const childSid = '1dfc716f-1a74-42cc-a77c-ea030ca8e533';
     const store = useSessionLedgerStore.getState();
 
-    store.addOptimisticIntent({
-      clientIntentId: 'opt-q-add-1',
-      sessionId: sid,
-      kind: 'queue_add',
-      text: '千万别丢这条排队草稿',
-      source: 'composer',
-      createdAt: 10_000,
-    });
+    const childSeed = [
+      makeRecord(childSid, 1, 'user.say', { text: '子会话原始任务' }, 10_000),
+      makeRecord(childSid, 2, 'agent.say', { text: '子会话已完成交付' }, 11_000),
+    ];
+    store.applyRecordsSnapshot(childSid, childSeed, { reset: true });
 
-    const expired = store.sweepExpiredOptimistic(15_500);
-    expect(expired).toHaveLength(1);
-    const entry = useSessionLedgerStore.getState().sessionsById[sid];
-    expect(entry.rollbackNotice).toBe('刚才的提交尚未确认，已保留内容可重试');
-    expect(entry.rollbackDraft).toEqual({ text: '千万别丢这条排队草稿', at: 15_500 });
+    const parentLivePush = [
+      makeRecord(parentSid, 99, 'agent.say', { text: '父会话活跃实时输出' }, 20_000),
+    ];
 
-    // R2-02：被动只读 GET /queue 或 reconcile 快照不得过早抹除超时回滚提示
-    store.applyQueueSnapshot(sid, { items: [], queueRev: 1 });
-    expect(useSessionLedgerStore.getState().sessionsById[sid].rollbackNotice).toBe(
-      '刚才的提交尚未确认，已保留内容可重试'
-    );
+    const rejectedSnap = store.applyRecordsSnapshot(childSid, parentLivePush, { reset: false });
+    expect(rejectedSnap.accepted).toBe(false);
 
-    // 仅在用户主动关闭（clearRollbackNotice）或发起新提交时清空
-    store.clearRollbackNotice(sid);
-    expect(useSessionLedgerStore.getState().sessionsById[sid].rollbackNotice).toBeNull();
-    expect(useSessionLedgerStore.getState().sessionsById[sid].rollbackDraft).toBeNull();
+    const rejectedPush = store.appendPushedRecords(childSid, parentLivePush);
+    expect(rejectedPush.accepted).toBe(false);
+    expect(rejectedPush.rejectedForeignCount).toBe(1);
 
-    // R2-01：evictRecordsWindow 同步清理记录窗口
-    store.applyRecordsSnapshot(sid, [makeRecord(sid, 1, 'user.say', { text: 'hi' }, 1000)]);
-    expect(useSessionLedgerStore.getState().sessionsById[sid].records.loaded).toBe(true);
-    store.evictRecordsWindow(sid);
-    expect(useSessionLedgerStore.getState().sessionsById[sid].records.loaded).toBe(false);
-    expect(useSessionLedgerStore.getState().sessionsById[sid].records.items).toEqual([]);
-
-    // 全局会话列表切流写入 L1 状态层
-    store.applySessionListSummaries([
-      {
-        session_id: 's-list-1',
-        status: 'running',
-        need_decision: true,
-        has_running_worker: true,
-        callback_inbox: { count: 1, blocked_reason: null, items: [], inbox_rev: 2 },
-      },
-    ]);
-    const listEntry = useSessionLedgerStore.getState().sessionsById['s-list-1'];
-    expect(listEntry.runtime.running).toBe(true);
-    expect(listEntry.runtime.needDecision).toBe(true);
-    expect(listEntry.runtime.hasRunningWorker).toBe(true);
-    expect(listEntry.inbox.count).toBe(1);
-    expect(listEntry.watermark.inboxRev).toBe(2);
+    const childItems = useSessionLedgerStore.getState().sessionsById[childSid].records.items;
+    expect(childItems.map((r) => r.id)).toEqual([`${childSid}-rec-1`, `${childSid}-rec-2`]);
   });
 });

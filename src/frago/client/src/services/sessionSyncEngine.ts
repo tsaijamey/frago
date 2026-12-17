@@ -1,18 +1,22 @@
 /**
- * SessionSyncEngine — 前端五道确定性对账同步引擎（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 2）。
+ * SessionSyncEngine — L2 全局唯一实时推送、多标签页协同与确定性对账同步引擎（PM-RELEASE-20261216-SESSION-LEDGER-3）。
  *
- * - T1：统一消费 WebSocket 事件（CONNECTED server_boot_id / SESSION_QUEUE_UPDATE / SESSION_TURN_DONE）；
- * - T2：WebSocket 断线重连（onConnect）批量分片对账；
+ * 职责：
+ * - T1：全局唯一消费 WebSocket 事件（CONNECTED server_boot_id / SESSION_RECORDS_APPEND / SESSION_QUEUE_UPDATE / SESSION_TURN_DONE / DECISION_INBOX_UPDATE）；
+ * - T2：WebSocket 断线（onDisconnect）与重连（onConnect）自动更新连接态并触发热集对账；
  * - T3：切回前台（visibilitychange -> visible）与网络恢复（online）2s 防抖批量对账；
- * - T4：跨切片因果核销（记录流新出现 user.say 且队列非空，或乐观意图 5s 超时）；
- * - T5：活跃态低频 5s 兜底（仅在存在非空队列或在途乐观项时激活，全空立刻停表）。
+ * - T4/T5：存活锁感知巡检（正常慢后端 < 45s 绝不误报失败；>= 45s 转 stalled_checkable；冷接续 orphaned 走只读对账裁决）；
+ * - 多标签页协同（BroadcastChannel）：同浏览器多页签已答复决策卡时即时替代本地在途拍板意图（R3-C4 边界 ④）。
  */
 
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
+import { inFlightRegistry } from '@/commands/inFlightRegistry';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import {
   RECONCILE_MAX_BATCH_SESSIONS,
+  STALLED_SOFT_THRESHOLD_MS,
   buildReconcileBatches,
+  isIntentActive,
   type ReconcileBatchCandidate,
 } from '@/ontology/runtime';
 import {
@@ -25,6 +29,20 @@ import type { CallbackInboxSummary } from '@/types/api';
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 const VISIBILITY_COOLDOWN_MS = 2_000;
 const ACTIVE_POLL_INTERVAL_MS = 5_000;
+const MULTITAB_CHANNEL_NAME = 'frago_session_ledger_sync_v1';
+
+export type MultiTabLedgerEvent =
+  | {
+      type: 'decision_answered';
+      sessionId: string;
+      excludeClientIntentId?: string;
+      senderTabId: string;
+    }
+  | {
+      type: 'queue_updated' | 'records_settled';
+      sessionId: string;
+      senderTabId: string;
+    };
 
 export interface ReconcileSessionDelta {
   unchanged?: boolean;
@@ -69,12 +87,23 @@ export interface ReconcileApiResponse {
   results: Record<string, ReconcileSessionDelta>;
 }
 
+const TAB_ID = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
 export class SessionSyncEngine {
   private started = false;
   private unsubscribers: Array<() => void> = [];
   private activeTimer: ReturnType<typeof setInterval> | null = null;
   private lastVisibilitySyncAt = 0;
-  private inflightReconcile = false;
+  private activeReconcile: {
+    sessionIds: Set<string>;
+    promise: Promise<{ status: 'ok' | 'offline'; coveredIds: Set<string> }>;
+  } | null = null;
+  private reconcileChain: Promise<void> = Promise.resolve();
+  private broadcastChannel: BroadcastChannel | null = null;
+
+  isStarted(): boolean {
+    return this.started;
+  }
 
   start(): void {
     if (this.started) return;
@@ -82,15 +111,36 @@ export class SessionSyncEngine {
 
     const ws = getWebSocketClient();
 
-    // T1: 统一 WS 事件消费
+    // T1: 全局唯一 WS 事件消费
     this.unsubscribers.push(
       ws.on(MessageType.CONNECTED, (msg: WebSocketMessage) => {
+        const store = useSessionLedgerStore.getState();
+        store.setTransportConnectivity({ wsConnected: true, reconcileOffline: false });
         const bootId = typeof msg.data?.server_boot_id === 'string' ? msg.data.server_boot_id : '';
         if (bootId) {
-          const changed = useSessionLedgerStore.getState().setServerBootId(bootId);
+          const changed = store.setServerBootId(bootId);
           if (changed) {
             void this.reconcileHotSessions();
           }
+        }
+      })
+    );
+
+    this.unsubscribers.push(
+      ws.on(MessageType.SESSION_RECORDS_APPEND, (msg: WebSocketMessage) => {
+        const data = msg.data as
+          | {
+              session_id?: string;
+              records?: WorkbenchRecord[];
+              server_boot_id?: string;
+            }
+          | undefined;
+        if (!data?.session_id || !Array.isArray(data.records) || data.records.length === 0) return;
+        const res = useSessionLedgerStore
+          .getState()
+          .appendPushedRecords(data.session_id, data.records, data.server_boot_id ?? null);
+        if (res.needsQueueReconcile) {
+          void this.reconcileSessionIds([data.session_id]);
         }
       })
     );
@@ -124,16 +174,37 @@ export class SessionSyncEngine {
     this.unsubscribers.push(
       ws.on(MessageType.SESSION_TURN_DONE, (msg: WebSocketMessage) => {
         const data = msg.data as { session_id?: string; done?: boolean } | undefined;
+        useSessionLedgerStore.getState().bumpDecisionInboxVersion();
         if (!data?.session_id || !data.done) return;
         void this.reconcileSessionIds([data.session_id]);
       })
     );
 
-    // T2: WebSocket 断线重连全量热集对账
+    this.unsubscribers.push(
+      ws.on(MessageType.DECISION_INBOX_UPDATE, () => {
+        useSessionLedgerStore.getState().bumpDecisionInboxVersion();
+      })
+    );
+
+    // T2: WebSocket 断线与重连通知
     if (typeof ws.onConnect === 'function') {
       this.unsubscribers.push(
         ws.onConnect(() => {
+          useSessionLedgerStore.getState().setTransportConnectivity({
+            wsConnected: true,
+            reconcileOffline: false,
+          });
           void this.reconcileHotSessions();
+        })
+      );
+    }
+
+    if (typeof ws.onDisconnect === 'function') {
+      this.unsubscribers.push(
+        ws.onDisconnect(() => {
+          useSessionLedgerStore.getState().setTransportConnectivity({
+            wsConnected: false,
+          });
         })
       );
     }
@@ -153,6 +224,9 @@ export class SessionSyncEngine {
 
     if (typeof window !== 'undefined') {
       const onOnline = () => {
+        useSessionLedgerStore.getState().setTransportConnectivity({
+          reconcileOffline: false,
+        });
         const now = Date.now();
         if (now - this.lastVisibilitySyncAt < VISIBILITY_COOLDOWN_MS) return;
         this.lastVisibilitySyncAt = now;
@@ -162,19 +236,37 @@ export class SessionSyncEngine {
       this.unsubscribers.push(() => window.removeEventListener('online', onOnline));
     }
 
-    // T4/T5: 活跃会话低频兜底 + 5s 乐观超时巡检（无活跃队列/在途意图时不发网络请求）
+    // 多标签页协同（R3-C4 边界 ④）
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const channel = new BroadcastChannel(MULTITAB_CHANNEL_NAME);
+        channel.onmessage = (ev: MessageEvent<MultiTabLedgerEvent>) => {
+          const msg = ev.data;
+          if (!msg || msg.senderTabId === TAB_ID || !msg.sessionId) return;
+          if (msg.type === 'decision_answered') {
+            useSessionLedgerStore
+              .getState()
+              .supersedeDecisionAnswers(msg.sessionId, msg.excludeClientIntentId);
+          }
+          void this.reconcileSessionIds([msg.sessionId]);
+        };
+        this.broadcastChannel = channel;
+        this.unsubscribers.push(() => {
+          try {
+            channel.close();
+          } catch {
+            /* ignore close errors */
+          }
+          this.broadcastChannel = null;
+        });
+      } catch {
+        /* BroadcastChannel unavailable in restricted contexts */
+      }
+    }
+
+    // T4/T5: 存活锁感知巡检（绝不误杀正常慢后端；45s 软阈值转 stalled_checkable；冷接续 orphaned 走只读对账）
     this.activeTimer = setInterval(() => {
-      const store = useSessionLedgerStore.getState();
-      const expired = store.sweepExpiredOptimistic(Date.now());
-      const urgentSids = new Set<string>(expired.map((it) => it.sessionId));
-      for (const entry of Object.values(store.sessionsById)) {
-        if (entry.queue.items.length > 0 || entry.optimistic.length > 0 || entry.syncState === 'stale') {
-          urgentSids.add(entry.sessionId);
-        }
-      }
-      if (urgentSids.size > 0) {
-        void this.reconcileSessionIds([...urgentSids]);
-      }
+      void this.runPeriodicSweep(Date.now());
     }, ACTIVE_POLL_INTERVAL_MS);
   }
 
@@ -193,12 +285,82 @@ export class SessionSyncEngine {
       clearInterval(this.activeTimer);
       this.activeTimer = null;
     }
+    this.activeReconcile = null;
+    this.reconcileChain = Promise.resolve();
   }
 
-  async reconcileHotSessions(): Promise<void> {
+  broadcastEvent(
+    event:
+      | { type: 'decision_answered'; sessionId: string; excludeClientIntentId?: string }
+      | { type: 'queue_updated' | 'records_settled'; sessionId: string }
+  ): void {
+    if (!this.broadcastChannel) return;
+    try {
+      this.broadcastChannel.postMessage({
+        ...event,
+        senderTabId: TAB_ID,
+      } satisfies MultiTabLedgerEvent);
+    } catch {
+      /* ignore broadcast errors */
+    }
+  }
+
+  async runPeriodicSweep(
+    nowMs = Date.now(),
+    stallThresholdMs = STALLED_SOFT_THRESHOLD_MS
+  ): Promise<void> {
+    const store = useSessionLedgerStore.getState();
+    const aliveIds = inFlightRegistry.getAliveIntentIds();
+    const { stalled, orphaned } = store.sweepStalledIntents(aliveIds, nowMs, stallThresholdMs);
+
+    const urgentSids = new Set<string>();
+    for (const it of stalled) urgentSids.add(it.sessionId);
+    for (const it of orphaned) urgentSids.add(it.sessionId);
+
+    for (const entry of Object.values(store.sessionsById)) {
+      if (
+        entry.queue.items.length > 0 ||
+        entry.optimistic.some(isIntentActive) ||
+        entry.syncState === 'stale'
+      ) {
+        urgentSids.add(entry.sessionId);
+      }
+    }
+    if (urgentSids.size === 0) return;
+
+    const status = await this.reconcileSessionIdsWithStatus([...urgentSids]);
+
+    // 针对页面刷新冷接续（存活锁已丢失的 orphaned 意图）完成 R3-C2 三态裁决
+    if (orphaned.length > 0) {
+      const orphanedBySession = new Map<string, string[]>();
+      for (const it of orphaned) {
+        const list = orphanedBySession.get(it.sessionId) ?? [];
+        list.push(it.clientIntentId);
+        orphanedBySession.set(it.sessionId, list);
+      }
+      const latest = useSessionLedgerStore.getState();
+      for (const [sid, ids] of orphanedBySession.entries()) {
+        const entry = latest.sessionsById[sid];
+        if (!entry) continue;
+        const stillActive = ids.filter((id) => {
+          const found = entry.optimistic.find((it) => it.clientIntentId === id);
+          return Boolean(found && isIntentActive(found));
+        });
+        if (stillActive.length === 0) continue;
+        latest.applyReconcileCheckResult(
+          sid,
+          stillActive,
+          status === 'ok' ? 'confirmed_missing' : 'reconcile_offline',
+          Date.now()
+        );
+      }
+    }
+  }
+
+  async reconcileHotSessions(): Promise<'ok' | 'offline'> {
     const store = useSessionLedgerStore.getState();
     const entries = Object.values(store.sessionsById);
-    if (entries.length === 0) return;
+    if (entries.length === 0) return 'ok';
     const candidates: ReconcileBatchCandidate[] = entries.map((e) => ({
       sessionId: e.sessionId,
       isActiveSession: e.sessionId === store.activeSessionId,
@@ -207,26 +369,74 @@ export class SessionSyncEngine {
       needDecision: Boolean(e.runtime.needDecision),
       queueCount: e.queue.items.length,
       inboxCount: e.inbox.count,
-      hasOptimistic: e.optimistic.length > 0,
+      hasOptimistic: e.optimistic.some(isIntentActive),
       lastViewedAt: e.lastViewedAt,
     }));
     const batches = buildReconcileBatches(candidates, RECONCILE_MAX_BATCH_SESSIONS);
+    let overall: 'ok' | 'offline' = 'ok';
     for (const batch of batches) {
-      await this.reconcileBatch(batch);
+      const res = await this.reconcileBatch(batch);
+      if (res === 'offline') overall = 'offline';
     }
+    return overall;
   }
 
   async reconcileSessionIds(sessionIds: string[]): Promise<void> {
-    const unique = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
-    if (unique.length === 0) return;
-    for (let i = 0; i < unique.length; i += RECONCILE_MAX_BATCH_SESSIONS) {
-      await this.reconcileBatch(unique.slice(i, i + RECONCILE_MAX_BATCH_SESSIONS));
-    }
+    await this.reconcileSessionIdsWithStatus(sessionIds);
   }
 
-  private async reconcileBatch(sessionIds: string[]): Promise<void> {
-    if (sessionIds.length === 0 || this.inflightReconcile) return;
-    this.inflightReconcile = true;
+  async reconcileSessionIdsWithStatus(sessionIds: string[]): Promise<'ok' | 'offline'> {
+    const unique = [...new Set(sessionIds.map((s) => s.trim()).filter(Boolean))];
+    if (unique.length === 0) return 'ok';
+    let overall: 'ok' | 'offline' = 'ok';
+    for (let i = 0; i < unique.length; i += RECONCILE_MAX_BATCH_SESSIONS) {
+      const res = await this.reconcileBatch(unique.slice(i, i + RECONCILE_MAX_BATCH_SESSIONS));
+      if (res === 'offline') overall = 'offline';
+    }
+    return overall;
+  }
+
+  /**
+   * P0-1 修复：废除丢弃式布尔锁，改为请求合并 + 串行排队：
+   * - 若当前在飞对账已覆盖全部目标 sessionIds，直接复用同一在飞 Promise 并核验覆盖率；
+   * - 若未覆盖，串行排队并在上一批结束后真正发起一次 /reconcile，严禁未查服务端就短路返回 'ok'！
+   */
+  private async reconcileBatch(sessionIds: string[]): Promise<'ok' | 'offline'> {
+    if (sessionIds.length === 0) return 'ok';
+
+    const active = this.activeReconcile;
+    if (active && sessionIds.every((id) => active.sessionIds.has(id))) {
+      const shared = await active.promise;
+      if (shared.status !== 'ok') return 'offline';
+      return sessionIds.every((id) => shared.coveredIds.has(id)) ? 'ok' : 'offline';
+    }
+
+    let result: 'ok' | 'offline' = 'offline';
+    const nextRun = this.reconcileChain.then(async () => {
+      const batchSet = new Set(sessionIds);
+      const execPromise = this.executeReconcileRequest(sessionIds);
+      this.activeReconcile = { sessionIds: batchSet, promise: execPromise };
+      try {
+        const outcome = await execPromise;
+        result =
+          outcome.status === 'ok' && sessionIds.every((id) => outcome.coveredIds.has(id))
+            ? 'ok'
+            : 'offline';
+      } finally {
+        if (this.activeReconcile?.promise === execPromise) {
+          this.activeReconcile = null;
+        }
+      }
+    });
+    this.reconcileChain = nextRun.catch(() => {});
+    await nextRun;
+    return result;
+  }
+
+  private async executeReconcileRequest(
+    sessionIds: string[]
+  ): Promise<{ status: 'ok' | 'offline'; coveredIds: Set<string> }> {
+    const coveredIds = new Set<string>();
     const store = useSessionLedgerStore.getState();
     const sessionsPayload = sessionIds.map((sid) => {
       const entry: SessionLedgerEntry | undefined = store.sessionsById[sid];
@@ -250,17 +460,21 @@ export class SessionSyncEngine {
           sessions: sessionsPayload,
         }),
       });
-      if (!res.ok) return;
+      if (!res.ok) return { status: 'offline', coveredIds };
       const body = (await res.json()) as ReconcileApiResponse;
-      if (!body || typeof body !== 'object' || !body.results) return;
+      if (!body || typeof body !== 'object' || !body.results) {
+        return { status: 'offline', coveredIds };
+      }
 
       const latestStore = useSessionLedgerStore.getState();
+      latestStore.setTransportConnectivity({ reconcileOffline: false });
       if (body.server_boot_id) {
         latestStore.setServerBootId(body.server_boot_id);
       }
 
       for (const [sid, delta] of Object.entries(body.results)) {
         if (!delta) continue;
+        coveredIds.add(sid);
         if (delta.missing) {
           latestStore.markSessionMissing(sid);
           continue;
@@ -317,10 +531,9 @@ export class SessionSyncEngine {
           });
         }
       }
+      return { status: 'ok', coveredIds };
     } catch {
-      /* 静默降级：对账失败不弹窗不打扰用户（PM-RELEASE-20261216-SESSION-LEDGER-2 C-3） */
-    } finally {
-      this.inflightReconcile = false;
+      return { status: 'offline', coveredIds };
     }
   }
 }
@@ -332,4 +545,11 @@ export function getSessionSyncEngine(): SessionSyncEngine {
     singletonEngine = new SessionSyncEngine();
   }
   return singletonEngine;
+}
+
+export function resetSessionSyncEngine(): void {
+  if (singletonEngine) {
+    singletonEngine.stop();
+    singletonEngine = null;
+  }
 }

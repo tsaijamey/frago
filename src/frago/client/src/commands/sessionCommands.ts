@@ -1,0 +1,770 @@
+/**
+ * SessionCommands — L2 指令与传输网关层（纯 TypeScript，脱离 React 组件生命周期）。
+ *
+ * 职责：
+ * - 统一托管会话发送、打断发送、决策卡作答、人工队列增删改序、一键只读核对与主动中断；
+ * - 发起时自动采集 baselineRecordMaxSeq / baselineAbortEpoch / baselineServerBootId 并登记存活锁（inFlightRegistry）；
+ * - 严禁返回或写入面向用户的 UI 文案字符串，仅写入结构化 IntentLifecycleState 与 IntentErrorCode（R3-C5）。
+ */
+
+import { inFlightRegistry } from '@/commands/inFlightRegistry';
+import {
+  getIntentLifecycleState,
+  isIntentActive,
+  type IntentErrorCode,
+  type OptimisticIntentKind,
+} from '@/ontology/runtime';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
+import { useSessionLedgerStore, type LedgerQueuedItem } from '@/stores/sessionLedgerStore';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || '';
+let intentSeq = 0;
+
+function nextClientIntentId(prefix: string): string {
+  intentSeq += 1;
+  return `${prefix}-${Date.now()}-${intentSeq}`;
+}
+
+export function classifyHttpErrorCode(
+  status: number,
+  kind: OptimisticIntentKind
+): IntentErrorCode {
+  if (status === 404) return 'session_not_found';
+  if (status === 409) return 'session_conflict';
+  if (status >= 500) return 'server_unavailable';
+  if (kind === 'queue_add') return 'queue_add_failed';
+  if (kind === 'queue_delete') return 'queue_delete_failed';
+  if (kind === 'decision_answer') return 'decision_submit_failed';
+  return 'send_rejected';
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
+
+export interface SendCommandParams {
+  sessionId: string;
+  text: string;
+  images?: string[];
+  documents?: { name: string; data: string }[];
+  skills?: string[];
+  employees?: string[];
+  wait?: boolean;
+  kind?: 'outbound' | 'decision_answer';
+  source?: 'composer' | 'card' | 'modal';
+  recordId?: string;
+  /** 意图入账后同步回调真实 clientIntentId，供页面把 riding / quote / branch 绑定至同一单号（P1-5）。 */
+  onIntentCreated?: (clientIntentId: string) => void;
+}
+
+export interface SendCommandResult {
+  clientIntentId: string;
+  outcome: 'settled' | 'accepted_queued' | 'superseded_or_aborted' | 'failed' | 'reconcile_offline';
+  errorCode?: IntentErrorCode;
+  blockReason?: string | null;
+  queueSuspended?: boolean;
+  abortEpoch?: number;
+}
+
+/**
+ * 统一发送指令（直发消息与决策卡作答共享本网关，确保存活锁、基线序号与终态不可逆严格一致）。
+ */
+export async function sendSessionMessage(params: SendCommandParams): Promise<SendCommandResult> {
+  const {
+    sessionId,
+    text,
+    images = [],
+    documents = [],
+    skills = [],
+    employees = [],
+    wait,
+    kind = 'outbound',
+    source = 'composer',
+    recordId,
+    onIntentCreated,
+  } = params;
+
+  const store = useSessionLedgerStore.getState();
+  const existing = store.sessionsById[sessionId];
+  const now = Date.now();
+  const clientIntentId = nextClientIntentId(kind === 'decision_answer' ? 'dec' : 'out');
+
+  const baselineRecordMaxSeq =
+    existing?.records.items.length
+      ? Math.max(
+          existing.watermark.recordMaxSeq,
+          existing.records.items[existing.records.items.length - 1]?.seq ?? 0
+        )
+      : existing?.watermark.recordMaxSeq ?? 0;
+
+  store.addOptimisticIntent({
+    clientIntentId,
+    sessionId,
+    kind,
+    text: text.trim(),
+    lifecycleState: 'queued_local',
+    baselineRecordMaxSeq,
+    baselineAbortEpoch: existing?.watermark.abortEpoch ?? 0,
+    baselineServerBootId: existing?.watermark.serverBootId ?? store.serverBootId,
+    source,
+    recordId,
+    skills: skills.length ? [...skills] : undefined,
+    employees: employees.length ? [...employees] : undefined,
+    attachments: images.length + documents.length,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  const lock = inFlightRegistry.register({
+    clientIntentId,
+    sessionId,
+    kind,
+    startedAt: now,
+  });
+  store.transitionOptimisticIntent(sessionId, clientIntentId, 'in_flight', { nowMs: now });
+  onIntentCreated?.(clientIntentId);
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/send`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: lock.controller.signal,
+        body: JSON.stringify({
+          text,
+          images,
+          documents,
+          skills,
+          ...(employees.length ? { employees } : {}),
+          ...(wait === false ? { wait: false } : {}),
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      let blockReason: string | null = null;
+      try {
+        const errBody = (await res.json()) as { block_reason?: string | null };
+        if (typeof errBody?.block_reason === 'string') blockReason = errBody.block_reason;
+      } catch {
+        /* non-JSON error body */
+      }
+      const errorCode = classifyHttpErrorCode(res.status, kind);
+      const latest = useSessionLedgerStore.getState();
+      const { accepted } = latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode,
+      });
+      if (!accepted) {
+        // 已被记录流或主动中止置为终态，严格遵守终态不可逆
+        const current = latest.sessionsById[sessionId]?.optimistic.find(
+          (it) => it.clientIntentId === clientIntentId
+        );
+        const st = current ? getIntentLifecycleState(current) : 'settled';
+        return {
+          clientIntentId,
+          outcome: st === 'superseded_or_aborted' ? 'superseded_or_aborted' : 'settled',
+        };
+      }
+      return { clientIntentId, outcome: 'failed', errorCode, blockReason };
+    }
+
+    const body = (await res.json()) as {
+      status?: string;
+      block_reason?: string | null;
+      queue_suspended?: boolean;
+      abort_epoch?: number;
+      item_id?: string;
+      items?: LedgerQueuedItem[];
+      queue_rev?: number;
+      server_boot_id?: string;
+    };
+
+    const latest = useSessionLedgerStore.getState();
+    if (Array.isArray(body.items)) {
+      latest.applyQueueSnapshot(sessionId, {
+        items: body.items,
+        queueRev: typeof body.queue_rev === 'number' ? body.queue_rev : undefined,
+        abortEpoch: typeof body.abort_epoch === 'number' ? body.abort_epoch : undefined,
+        queueSuspended: body.queue_suspended,
+        blockReason: body.block_reason,
+        serverBootId: body.server_boot_id ?? null,
+        allowUnversioned: typeof body.queue_rev !== 'number',
+      });
+    }
+    if (
+      typeof body.abort_epoch === 'number' ||
+      typeof body.queue_suspended === 'boolean' ||
+      body.block_reason !== undefined
+    ) {
+      latest.applyRuntimeSnapshot(
+        sessionId,
+        {
+          queueSuspended: body.queue_suspended,
+          blockReason: body.block_reason,
+          abortEpoch: body.abort_epoch,
+        },
+        { abortEpoch: body.abort_epoch }
+      );
+    }
+
+    const engine = getSessionSyncEngine();
+    if (body.status === 'queued') {
+      latest.transitionOptimisticIntent(sessionId, clientIntentId, 'accepted_queued', {
+        acceptedQueueItemId: body.item_id,
+      });
+      if (kind === 'decision_answer') {
+        engine.broadcastEvent({
+          type: 'decision_answered',
+          sessionId,
+          excludeClientIntentId: clientIntentId,
+        });
+      }
+      if (engine.isStarted()) {
+        void engine.reconcileSessionIds([sessionId]);
+      }
+      return {
+        clientIntentId,
+        outcome: 'accepted_queued',
+        blockReason: body.block_reason ?? null,
+        queueSuspended: body.queue_suspended,
+        abortEpoch: body.abort_epoch,
+      };
+    }
+
+    latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled');
+    if (kind === 'decision_answer') {
+      engine.broadcastEvent({
+        type: 'decision_answered',
+        sessionId,
+        excludeClientIntentId: clientIntentId,
+      });
+    } else {
+      engine.broadcastEvent({ type: 'records_settled', sessionId });
+    }
+    if (engine.isStarted()) {
+      void engine.reconcileSessionIds([sessionId]);
+    }
+    return {
+      clientIntentId,
+      outcome: 'settled',
+      blockReason: body.block_reason ?? null,
+      queueSuspended: body.queue_suspended,
+      abortEpoch: body.abort_epoch,
+    };
+  } catch (err) {
+    const latest = useSessionLedgerStore.getState();
+    if (isAbortError(err)) {
+      const { accepted } = latest.transitionOptimisticIntent(
+        sessionId,
+        clientIntentId,
+        'superseded_or_aborted'
+      );
+      if (!accepted) {
+        const current = latest.sessionsById[sessionId]?.optimistic.find(
+          (it) => it.clientIntentId === clientIntentId
+        );
+        const st = current ? getIntentLifecycleState(current) : 'superseded_or_aborted';
+        if (st === 'failed') {
+          return {
+            clientIntentId,
+            outcome: 'failed',
+            errorCode: current?.errorCode ?? 'reconcile_unconfirmed',
+          };
+        }
+        if (st === 'settled') {
+          return { clientIntentId, outcome: 'settled' };
+        }
+      }
+      return { clientIntentId, outcome: 'superseded_or_aborted' };
+    }
+
+    // 连接中途断开（如服务端重启/网络瞬断）：释放存活锁后执行只读对账判明三态，绝不武断谎报失败
+    inFlightRegistry.release(clientIntentId);
+    const engine = getSessionSyncEngine();
+    if (engine.isStarted()) {
+      const reconStatus = await engine.reconcileSessionIdsWithStatus([sessionId]);
+      const postEntry = useSessionLedgerStore.getState().sessionsById[sessionId];
+      const postIntent = postEntry?.optimistic.find((it) => it.clientIntentId === clientIntentId);
+      if (!postIntent) {
+        return { clientIntentId, outcome: 'settled' };
+      }
+      if (!isIntentActive(postIntent)) {
+        const st = getIntentLifecycleState(postIntent);
+        if (st === 'failed') {
+          return {
+            clientIntentId,
+            outcome: 'failed',
+            errorCode: postIntent.errorCode ?? 'reconcile_unconfirmed',
+          };
+        }
+        if (st === 'superseded_or_aborted') {
+          return { clientIntentId, outcome: 'superseded_or_aborted' };
+        }
+        return { clientIntentId, outcome: 'settled' };
+      }
+      if (reconStatus === 'offline') {
+        useSessionLedgerStore
+          .getState()
+          .applyReconcileCheckResult(sessionId, [clientIntentId], 'reconcile_offline');
+        return { clientIntentId, outcome: 'reconcile_offline' };
+      }
+      useSessionLedgerStore
+        .getState()
+        .applyReconcileCheckResult(sessionId, [clientIntentId], 'confirmed_missing');
+      return { clientIntentId, outcome: 'failed', errorCode: 'reconcile_unconfirmed' };
+    }
+
+    // 同步引擎未启动（例如隔离单测环境）：按网络错误收口，但严格尊重终态不可逆（若已 settled 则绝不误返 failed）
+    const { accepted } = latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+      errorCode: 'network_error',
+    });
+    if (!accepted) {
+      const current = latest.sessionsById[sessionId]?.optimistic.find(
+        (it) => it.clientIntentId === clientIntentId
+      );
+      const st = current ? getIntentLifecycleState(current) : 'settled';
+      return {
+        clientIntentId,
+        outcome: st === 'superseded_or_aborted' ? 'superseded_or_aborted' : 'settled',
+      };
+    }
+    return { clientIntentId, outcome: 'failed', errorCode: 'network_error' };
+  } finally {
+    inFlightRegistry.release(clientIntentId);
+  }
+}
+
+export async function submitDecisionCard(params: {
+  sessionId: string;
+  text: string;
+  source: 'card' | 'modal';
+  recordId?: string;
+  wait?: boolean;
+}): Promise<SendCommandResult> {
+  return sendSessionMessage({
+    sessionId: params.sessionId,
+    text: params.text,
+    kind: 'decision_answer',
+    source: params.source,
+    recordId: params.recordId,
+    wait: params.wait,
+  });
+}
+
+export async function interruptSendSessionMessage(params: {
+  sessionId: string;
+  text: string;
+  images?: string[];
+  documents?: { name: string; data: string }[];
+  skills?: string[];
+  employees?: string[];
+}): Promise<{
+  ok: boolean;
+  abortEpoch?: number;
+  queueSuspended?: boolean;
+  blockReason?: string | null;
+  errorCode?: IntentErrorCode;
+}> {
+  const { sessionId, text, images = [], documents = [], skills = [], employees = [] } = params;
+  // 先中止当前会话本地在途发送，防止旧请求后发覆盖
+  abortSessionActiveIntents(sessionId);
+
+  const store = useSessionLedgerStore.getState();
+  const existing = store.sessionsById[sessionId];
+  const now = Date.now();
+  const clientIntentId = nextClientIntentId('int');
+  const baselineRecordMaxSeq = existing?.watermark.recordMaxSeq ?? 0;
+
+  store.addOptimisticIntent({
+    clientIntentId,
+    sessionId,
+    kind: 'outbound',
+    text: text.trim(),
+    lifecycleState: 'queued_local',
+    baselineRecordMaxSeq,
+    baselineAbortEpoch: existing?.watermark.abortEpoch ?? 0,
+    baselineServerBootId: existing?.watermark.serverBootId ?? store.serverBootId,
+    source: 'composer',
+    skills: skills.length ? [...skills] : undefined,
+    employees: employees.length ? [...employees] : undefined,
+    attachments: images.length + documents.length,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const lock = inFlightRegistry.register({
+    clientIntentId,
+    sessionId,
+    kind: 'outbound',
+    startedAt: now,
+  });
+  store.transitionOptimisticIntent(sessionId, clientIntentId, 'in_flight', { nowMs: now });
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/interrupt-send`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: lock.controller.signal,
+        body: JSON.stringify({
+          text,
+          images,
+          documents,
+          skills,
+          ...(employees.length ? { employees } : {}),
+        }),
+      }
+    );
+    if (!res.ok) {
+      const errorCode = classifyHttpErrorCode(res.status, 'outbound');
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', { errorCode });
+      return { ok: false, errorCode };
+    }
+    const body = (await res.json()) as {
+      abort_epoch?: number;
+      queue_suspended?: boolean;
+      block_reason?: string | null;
+    };
+    const latest = useSessionLedgerStore.getState();
+    latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled');
+    latest.applyRuntimeSnapshot(
+      sessionId,
+      {
+        abortEpoch: body.abort_epoch,
+        queueSuspended: body.queue_suspended,
+        blockReason: body.block_reason ?? null,
+      },
+      { abortEpoch: body.abort_epoch }
+    );
+    const engine = getSessionSyncEngine();
+    if (engine.isStarted()) {
+      void engine.reconcileSessionIds([sessionId]);
+    }
+    return {
+      ok: true,
+      abortEpoch: body.abort_epoch,
+      queueSuspended: body.queue_suspended,
+      blockReason: body.block_reason ?? null,
+    };
+  } catch (err) {
+    if (isAbortError(err)) {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'superseded_or_aborted');
+      return { ok: false };
+    }
+    // P2-1：打断发送中途断连时同样走只读三态核对，避免网络瞬断谎报失败
+    inFlightRegistry.release(clientIntentId);
+    const engine = getSessionSyncEngine();
+    if (engine.isStarted()) {
+      const reconStatus = await engine.reconcileSessionIdsWithStatus([sessionId]);
+      const postEntry = useSessionLedgerStore.getState().sessionsById[sessionId];
+      const postIntent = postEntry?.optimistic.find((it) => it.clientIntentId === clientIntentId);
+      if (!postIntent || getIntentLifecycleState(postIntent) === 'settled') {
+        return { ok: true };
+      }
+      if (reconStatus === 'offline') {
+        useSessionLedgerStore
+          .getState()
+          .applyReconcileCheckResult(sessionId, [clientIntentId], 'reconcile_offline');
+        return { ok: false };
+      }
+      useSessionLedgerStore
+        .getState()
+        .applyReconcileCheckResult(sessionId, [clientIntentId], 'confirmed_missing');
+      return { ok: false, errorCode: 'reconcile_unconfirmed' };
+    }
+    useSessionLedgerStore
+      .getState()
+      .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode: 'network_error',
+      });
+    return { ok: false, errorCode: 'network_error' };
+  } finally {
+    inFlightRegistry.release(clientIntentId);
+  }
+}
+
+export async function enqueueSessionMessageCommand(params: {
+  sessionId: string;
+  text: string;
+  images?: string[];
+  documents?: { name: string; data: string }[];
+  skills?: string[];
+  employees?: string[];
+}): Promise<LedgerQueuedItem | null> {
+  const { sessionId, text, images = [], documents = [], skills = [], employees = [] } = params;
+  const now = Date.now();
+  const clientIntentId = nextClientIntentId('optimistic');
+  const store = useSessionLedgerStore.getState();
+
+  store.addOptimisticIntent({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_add',
+    text: text.trim(),
+    lifecycleState: 'queued_local',
+    source: 'composer',
+    skills: [...skills],
+    ...(employees.length ? { employees: [...employees] } : {}),
+    attachments: images.length + documents.length,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const lock = inFlightRegistry.register({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_add',
+    startedAt: now,
+  });
+  store.transitionOptimisticIntent(sessionId, clientIntentId, 'in_flight', { nowMs: now });
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: lock.controller.signal,
+        body: JSON.stringify({
+          text,
+          images,
+          documents,
+          skills,
+          ...(employees.length ? { employees } : {}),
+        }),
+      }
+    );
+    if (!res.ok) {
+      const errorCode = classifyHttpErrorCode(res.status, 'queue_add');
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', { errorCode });
+      throw new Error(errorCode);
+    }
+    const data = (await res.json()) as {
+      item: LedgerQueuedItem;
+      items?: LedgerQueuedItem[];
+      queue_rev?: number;
+      abort_epoch?: number;
+      queue_suspended?: boolean;
+      block_reason?: string | null;
+      server_boot_id?: string;
+    };
+    const latest = useSessionLedgerStore.getState();
+    latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled', {
+      acceptedQueueItemId: data.item?.id,
+    });
+    latest.applyQueueSnapshot(sessionId, {
+      items: data.items ?? [],
+      queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
+      abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+      queueSuspended: data.queue_suspended,
+      blockReason: data.block_reason,
+      serverBootId: data.server_boot_id ?? null,
+      allowUnversioned: typeof data.queue_rev !== 'number',
+    });
+    getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
+    return data.item ?? null;
+  } catch (err) {
+    const latest = useSessionLedgerStore.getState();
+    const existing = latest.sessionsById[sessionId]?.optimistic.find(
+      (it) => it.clientIntentId === clientIntentId
+    );
+    if (existing && isIntentActive(existing)) {
+      latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode: 'queue_add_failed',
+      });
+    }
+    throw err;
+  } finally {
+    inFlightRegistry.release(clientIntentId);
+  }
+}
+
+export async function removeSessionQueueItemCommand(
+  sessionId: string,
+  itemId: string
+): Promise<boolean> {
+  if (!sessionId || !itemId || itemId.startsWith('optimistic-')) return false;
+  const now = Date.now();
+  const clientIntentId = nextClientIntentId('optimistic-del');
+  const store = useSessionLedgerStore.getState();
+
+  store.addOptimisticIntent({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_delete',
+    text: '',
+    lifecycleState: 'queued_local',
+    targetItemId: itemId,
+    source: 'composer',
+    createdAt: now,
+    updatedAt: now,
+  });
+  const lock = inFlightRegistry.register({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_delete',
+    startedAt: now,
+  });
+  store.transitionOptimisticIntent(sessionId, clientIntentId, 'in_flight', { nowMs: now });
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE', signal: lock.controller.signal }
+    );
+    if (!res.ok) {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+          errorCode: 'queue_delete_failed',
+        });
+      return false;
+    }
+    const data = (await res.json()) as {
+      items?: LedgerQueuedItem[];
+      queue_rev?: number;
+      abort_epoch?: number;
+      server_boot_id?: string;
+    };
+    const latest = useSessionLedgerStore.getState();
+    latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled');
+    latest.applyQueueSnapshot(sessionId, {
+      items: data.items ?? [],
+      queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
+      abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+      serverBootId: data.server_boot_id ?? null,
+      allowUnversioned: typeof data.queue_rev !== 'number',
+    });
+    getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
+    return true;
+  } catch {
+    useSessionLedgerStore
+      .getState()
+      .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode: 'queue_delete_failed',
+      });
+    return false;
+  } finally {
+    inFlightRegistry.release(clientIntentId);
+  }
+}
+
+export async function reorderSessionQueueCommand(
+  sessionId: string,
+  orderedItems: LedgerQueuedItem[]
+): Promise<boolean> {
+  if (!sessionId) return false;
+  useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
+    items: orderedItems,
+    allowUnversioned: true,
+  });
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item_ids: orderedItems.map((it) => it.id) }),
+      }
+    );
+    if (!res.ok) return false;
+    const data = (await res.json()) as {
+      items?: LedgerQueuedItem[];
+      queue_rev?: number;
+      abort_epoch?: number;
+      server_boot_id?: string;
+    };
+    useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
+      items: data.items ?? [],
+      queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
+      abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+      serverBootId: data.server_boot_id ?? null,
+      allowUnversioned: typeof data.queue_rev !== 'number',
+    });
+    getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * R3-C2 一键只读核对出口（含防重入锁）：
+ * 1. 对账后记录流或队列已匹配 -> 自动转 settled 静默收口；
+ * 2. 只读对账 200 成功但服务端仍未出现 -> 转 failed（reconcile_unconfirmed），保留草稿/解锁拍板卡；
+ * 3. 只读对账本身断连/超时 -> 升格 P2 offline_reconciling，严禁谎报失败。
+ */
+export async function checkStalledIntents(
+  sessionId: string
+): Promise<'settled' | 'confirmed_missing' | 'reconcile_offline' | 'noop'> {
+  const store = useSessionLedgerStore.getState();
+  const entry = store.sessionsById[sessionId];
+  if (!entry || entry.checkingStalled) return 'noop';
+
+  const stalledIds = entry.optimistic
+    .filter((it) => getIntentLifecycleState(it) === 'stalled_checkable')
+    .map((it) => it.clientIntentId);
+  if (stalledIds.length === 0) return 'noop';
+
+  store.setCheckingStalled(sessionId, true);
+  try {
+    const status = await getSessionSyncEngine().reconcileSessionIdsWithStatus([sessionId]);
+    const latest = useSessionLedgerStore.getState();
+    const postEntry = latest.sessionsById[sessionId];
+    if (!postEntry) return 'settled';
+
+    const remainingIds = stalledIds.filter((id) => {
+      const found = postEntry.optimistic.find((it) => it.clientIntentId === id);
+      return Boolean(found && isIntentActive(found));
+    });
+
+    if (remainingIds.length === 0) {
+      latest.setCheckingStalled(sessionId, false);
+      return 'settled';
+    }
+
+    if (status === 'offline') {
+      latest.applyReconcileCheckResult(sessionId, remainingIds, 'reconcile_offline');
+      return 'reconcile_offline';
+    }
+
+    // 只读对账明确成功，但服务端既无落盘记录也无排队条目 -> 中止旧连接并证实未收到（P0-2）
+    for (const id of remainingIds) {
+      try {
+        inFlightRegistry.get(id)?.controller.abort();
+      } catch {
+        /* ignore abort errors */
+      }
+      inFlightRegistry.release(id);
+    }
+    latest.applyReconcileCheckResult(sessionId, remainingIds, 'confirmed_missing');
+    return 'confirmed_missing';
+  } finally {
+    useSessionLedgerStore.getState().setCheckingStalled(sessionId, false);
+  }
+}
+
+/**
+ * 用户点击“停止”或主动中止会话时，统一中止本地存活锁并将直发/拍板意图收口为 superseded_or_aborted。
+ */
+export function abortSessionActiveIntents(sessionId: string): void {
+  if (!sessionId) return;
+  inFlightRegistry.abortSession(sessionId);
+  const store = useSessionLedgerStore.getState();
+  const entry = store.sessionsById[sessionId];
+  if (!entry) return;
+  const now = Date.now();
+  for (const it of entry.optimistic) {
+    if (!isIntentActive(it)) continue;
+    if (it.kind !== 'outbound' && it.kind !== 'decision_answer') continue;
+    store.transitionOptimisticIntent(sessionId, it.clientIntentId, 'superseded_or_aborted', {
+      nowMs: now,
+    });
+  }
+}

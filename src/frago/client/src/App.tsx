@@ -9,6 +9,7 @@ import { useRecipeAppOpen } from '@/hooks/useRecipeAppOpen';
 import { FILE_PINS_SYNC_TICK_KEY, useFilePins } from '@/stores/filePins';
 import { RECIPE_APP_PINS_SYNC_TICK_KEY, useRecipeAppPins } from '@/stores/recipeAppPins';
 import { warmupAgentClients } from '@/hooks/useAgentClients';
+import { getSessionLedgerPersistence } from '@/services/sessionLedgerDb';
 import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 
 // Layout - New admin panel layout with sidebar
@@ -42,12 +43,20 @@ function App() {
   // Subscribe to WebSocket data push for real-time updates
   useDataSync();
 
-  // 启动前端五道确定性会话状态对账同步引擎（PM-RELEASE-20261216-SESSION-LEDGER-2 Phase 2）
+  // 启动 L3 受控浏览器持久化账本（冷启动秒回填 + 四道 GC）与 L2 全局唯一实时同步引擎（PM-RELEASE-20261216-SESSION-LEDGER-3）
   useEffect(() => {
     if (getApiMode() !== 'http') return;
+    const persistence = getSessionLedgerPersistence();
     const engine = getSessionSyncEngine();
     engine.start();
+    persistence.start();
+    void persistence.hydrate().then(({ hydratedCount }) => {
+      if (hydratedCount > 0) {
+        void engine.reconcileHotSessions();
+      }
+    });
     return () => {
+      persistence.stop();
       engine.stop();
     };
   }, []);
