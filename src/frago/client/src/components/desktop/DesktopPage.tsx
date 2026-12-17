@@ -37,6 +37,10 @@ import {
 import { usePageStore } from '@/stores/pageStore';
 import { useWebSocket } from '@/hooks/useWebSocket';
 import EmptyState from '@/components/ui/EmptyState';
+import VirtualPointerOverlay, {
+  type SpotlightRectState,
+  type VirtualCursorState,
+} from '@/components/shared/VirtualPointerOverlay';
 import './desktop.css';
 
 type FrameState = 'loading' | 'ready' | 'error';
@@ -63,9 +67,12 @@ export default function DesktopPage() {
   const sessionId = usePageStore((s) => s.desktopSessionId);
   const explicitSessionId = usePageStore((s) => s.desktopExplicitSessionId);
   const setDesktopSessionId = usePageStore((s) => s.setDesktopSessionId);
+  const pendingDesktopUrl = usePageStore((s) => s.pendingDesktopUrl);
+  const consumePendingDesktopUrl = usePageStore((s) => s.consumePendingDesktopUrl);
   const currentPage = usePageStore((s) => s.currentPage);
   const isActive = currentPage === 'desktop';
-
+  const [sharedCursor, setSharedCursor] = useState<VirtualCursorState>({ visible: false, x: 0, y: 0 });
+  const [sharedSpotlight, setSharedSpotlight] = useState<SpotlightRectState | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const userPickedNarrationRef = useRef(false);
   const narrationReqSeqRef = useRef(0);
@@ -339,6 +346,28 @@ export default function DesktopPage() {
       cancelled = true;
     };
   }, [explicitSessionId, sessionId, setDesktopSessionId]);
+
+  // 承接从会话配方浮层「转入完整虚拟桌面」平滑交接过来的配方地址
+  useEffect(() => {
+    if (!isActive || frameState !== 'ready' || !pendingDesktopUrl) return;
+    const url = consumePendingDesktopUrl();
+    if (!url) return;
+    postToStage({ type: 'frago:desktop-open-url', url });
+  }, [isActive, frameState, pendingDesktopUrl, consumePendingDesktopUrl, postToStage]);
+
+  // 允许虚拟桌面舞台按需驱动宿主级共享光标/聚光灯标注（与配方浮层共用 VirtualPointerOverlay）
+  useEffect(() => {
+    const onSharedPointer = (e: MessageEvent) => {
+      const data = e.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'frago:shared-pointer') {
+        if (data.cursor) setSharedCursor(data.cursor as VirtualCursorState);
+        if ('spotlight' in data) setSharedSpotlight((data.spotlight as SpotlightRectState | null) ?? null);
+      }
+    };
+    window.addEventListener('message', onSharedPointer);
+    return () => window.removeEventListener('message', onSharedPointer);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -691,6 +720,11 @@ export default function DesktopPage() {
               />
             </div>
           )}
+          <VirtualPointerOverlay
+            cursor={sharedCursor}
+            spotlight={sharedSpotlight}
+            testIdPrefix="desktop-vp"
+          />
         </div>
       </div>
     </div>

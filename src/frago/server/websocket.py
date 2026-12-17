@@ -137,6 +137,8 @@ class MessageType:
     RECIPE_APP_OPEN = "recipe_app_open"
     # 配方经总线发布或非只读模式执行完结后推送状态变更，驱动会话浮层原地同步
     RECIPE_STATE_CHANGED = "recipe_state_changed"
+    # 同源配方页面轻量 DOM 自动化动作桥（复用 aos 动词：cursor / click / scroll / type / overlay / abort）
+    RECIPE_UI_ACTION = "recipe_ui_action"
 
     # Agent session events (unified streaming)
     AGENT_TEXT_DELTA = "agent_text_delta"
@@ -298,5 +300,30 @@ async def broadcast_recipe_state_changed(
     if resource_id:
         payload["resource_id"] = resource_id
     message = create_message(MessageType.RECIPE_STATE_CHANGED, payload)
+    await manager.broadcast(message)
+    return payload
+
+
+async def broadcast_recipe_ui_action(
+    recipe: str,
+    actions: list[dict[str, Any]],
+    *,
+    slot: str = "default",
+    session_id: str | None = None,
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    """广播同源配方轻量自动化动作批次，由前端 L2 SessionSyncEngine 单口分发至对应会话浮层。"""
+    norm_slot = (slot or "default").strip() or "default"
+    bid = (batch_id or "").strip() or uuid.uuid4().hex[:12]
+    payload: dict[str, Any] = {
+        "recipe": recipe,
+        "slot": norm_slot,
+        "batch_id": bid,
+        "actions": actions,
+        "server_boot_id": get_server_boot_id(),
+    }
+    if session_id:
+        payload["session_id"] = session_id
+    message = create_message(MessageType.RECIPE_UI_ACTION, payload)
     await manager.broadcast(message)
     return payload

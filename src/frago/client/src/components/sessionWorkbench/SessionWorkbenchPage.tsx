@@ -96,6 +96,7 @@ import {
   startBranch,
   updateSessionTitle,
 } from '@/api';
+import { recipeAppUrl } from '@/api/client';
 import { useSessionFiles } from '@/hooks/useSessionFiles';
 import { stripTextQuoteBlocks, type ComposerQuoteItem } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
@@ -1114,8 +1115,15 @@ export default function SessionWorkbenchPage() {
     [selectedId, i18n.language, openSessionRecipeOverlay]
   );
 
-  const handleUpgradeOverlayToDesktop = useCallback((_recipeName: string, _slot: string) => {
-    usePageStore.getState().switchPage('desktop');
+  const handleUpgradeOverlayToDesktop = useCallback((recipeName: string, slot: string) => {
+    const path = recipeAppUrl(recipeName, slot === 'default' ? null : slot);
+    const fullUrl =
+      typeof window !== 'undefined' && path.startsWith('/')
+        ? `${window.location.origin}${path}`
+        : path;
+    const pageStore = usePageStore.getState();
+    pageStore.setPendingDesktopUrl(fullUrl);
+    pageStore.switchPage('desktop');
   }, []);
 
   // 订阅 L2 全局同步引擎的 RECIPE_APP_OPEN：携带 source_session_id 时原位拉起该会话留背影浮层

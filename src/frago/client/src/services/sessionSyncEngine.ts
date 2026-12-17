@@ -105,8 +105,31 @@ export interface RecipeStateChangedEvent {
   updatedAt?: string;
 }
 
+export interface RecipeUiActionStep {
+  op: 'cursor' | 'click' | 'scroll' | 'type' | 'overlay' | 'abort';
+  selector?: string;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  text?: string;
+  label?: string;
+  clear?: boolean;
+  delayMs?: number;
+}
+
+export interface RecipeUiActionEvent {
+  recipe: string;
+  slot: string;
+  sessionId?: string;
+  batchId: string;
+  actions: RecipeUiActionStep[];
+  serverBootId: string | null;
+}
+
 export type RecipeAppOpenHandler = (event: RecipeAppOpenEvent) => boolean | void;
 export type RecipeStateChangedHandler = (event: RecipeStateChangedEvent) => void;
+export type RecipeUiActionHandler = (event: RecipeUiActionEvent) => void;
 
 export interface ReconcileApiResponse {
   server_boot_id: string;
@@ -129,6 +152,7 @@ export class SessionSyncEngine {
   private broadcastChannel: BroadcastChannel | null = null;
   private recipeAppOpenListeners = new Set<RecipeAppOpenHandler>();
   private recipeStateChangedListeners = new Set<RecipeStateChangedHandler>();
+  private recipeUiActionListeners = new Set<RecipeUiActionHandler>();
   private recipeRevWatermarks = new Map<string, { serverBootId: string | null; rev: number }>();
 
   onRecipeAppOpen(handler: RecipeAppOpenHandler): () => void {
@@ -142,6 +166,13 @@ export class SessionSyncEngine {
     this.recipeStateChangedListeners.add(handler);
     return () => {
       this.recipeStateChangedListeners.delete(handler);
+    };
+  }
+
+  onRecipeUiAction(handler: RecipeUiActionHandler): () => void {
+    this.recipeUiActionListeners.add(handler);
+    return () => {
+      this.recipeUiActionListeners.delete(handler);
     };
   }
 
@@ -341,6 +372,48 @@ export class SessionSyncEngine {
         };
 
         for (const listener of this.recipeStateChangedListeners) {
+          try {
+            listener(event);
+          } catch {
+            /* ignore handler errors */
+          }
+        }
+      })
+    );
+
+    // 阶段 4 单口收口：统一消费 RECIPE_UI_ACTION 动作批次，严禁在浮层私建 WS 订阅
+    this.unsubscribers.push(
+      ws.on(MessageType.RECIPE_UI_ACTION, (msg: WebSocketMessage) => {
+        const data = msg.data as
+          | {
+              recipe?: string;
+              slot?: string | null;
+              session_id?: string;
+              batch_id?: string;
+              actions?: RecipeUiActionStep[];
+              server_boot_id?: string;
+            }
+          | undefined;
+        const recipe = typeof data?.recipe === 'string' ? data.recipe.trim() : '';
+        if (!recipe || !Array.isArray(data?.actions) || data.actions.length === 0) return;
+        const event: RecipeUiActionEvent = {
+          recipe,
+          slot: (typeof data?.slot === 'string' ? data.slot.trim() : '') || 'default',
+          sessionId:
+            typeof data?.session_id === 'string' && data.session_id.trim()
+              ? data.session_id.trim()
+              : undefined,
+          batchId:
+            typeof data?.batch_id === 'string' && data.batch_id.trim()
+              ? data.batch_id.trim()
+              : `batch-${Date.now()}`,
+          actions: data.actions,
+          serverBootId:
+            typeof data?.server_boot_id === 'string' && data.server_boot_id.trim()
+              ? data.server_boot_id.trim()
+              : null,
+        };
+        for (const listener of this.recipeUiActionListeners) {
           try {
             listener(event);
           } catch {

@@ -46,6 +46,8 @@ export const MessageType = {
   RECIPE_APP_OPEN: 'recipe_app_open',
   // 配方经总线发布或非只读模式执行完结后推送状态变更
   RECIPE_STATE_CHANGED: 'recipe_state_changed',
+  // 同源配方页面轻量自动化动作桥（cursor / click / scroll / type / overlay / abort）
+  RECIPE_UI_ACTION: 'recipe_ui_action',
 
   // PA events (Primary Agent lifecycle)
   PA_INGESTION: 'pa_ingestion',

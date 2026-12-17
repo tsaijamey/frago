@@ -60,6 +60,8 @@ export interface PageSlice {
    * 避免整页刷新时凭空生成随机 session 覆盖并丢失正在进行的桌面会话。
    */
   desktopExplicitSessionId: string | null;
+  /** 从会话配方浮层「转入完整虚拟桌面」一键交接的目标同源配方 URL。 */
+  pendingDesktopUrl: string | null;
   /**
    * 会话页上正选着哪一场。
    *
@@ -85,6 +87,8 @@ export interface PageSlice {
   setWorkbenchSessionId: (id: string | null) => void;
   promoteSessionToToday: (sessionId: string) => void;
   setDesktopSessionId: (id: string | null, opts?: { clearExplicit?: boolean }) => void;
+  setPendingDesktopUrl: (url: string | null) => void;
+  consumePendingDesktopUrl: () => string | null;
   launchWorkbenchSession: (launch: PendingLaunch, text: string) => void;
   consumePendingWorkbenchLaunch: () => { launch: PendingLaunch; text: string } | null;
 }
@@ -144,6 +148,7 @@ export const usePageStore = create<PageSlice>((set, get) => ({
   ...idFields(initial.page, initial.id),
   desktopSessionId: null,
   desktopExplicitSessionId: null,
+  pendingDesktopUrl: null,
   workbenchSessionId: initial.page === 'session_workbench' ? initial.id : null,
   pendingWorkbenchLaunch: null,
   promotedTodayIds:
@@ -217,6 +222,14 @@ export const usePageStore = create<PageSlice>((set, get) => ({
       desktopSessionId: id,
       desktopExplicitSessionId: opts?.clearExplicit ? null : state.desktopExplicitSessionId,
     })),
+
+  setPendingDesktopUrl: (url) => set({ pendingDesktopUrl: url }),
+
+  consumePendingDesktopUrl: () => {
+    const url = get().pendingDesktopUrl;
+    if (url) set({ pendingDesktopUrl: null });
+    return url;
+  },
 
   launchWorkbenchSession: (launch, text) => {
     const nextSessionId = launch.session_id ?? null;

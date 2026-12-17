@@ -21,14 +21,21 @@ import {
   Minimize2,
   Monitor,
   RotateCw,
+  Square,
   X,
 } from 'lucide-react';
 import { recipeAppUrl } from '@/api/client';
 import { sendSessionMessage } from '@/commands/sessionCommands';
 import { useAttachments, type AttachedDoc, type AttachedImage } from '@/hooks/useAttachments';
+import { useVoiceCommandController } from '@/hooks/useVoiceCommandController';
 import { selectSessionSending } from '@/selectors/sessionWorkbenchSelectors';
 import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import VirtualPointerOverlay, {
+  type SpotlightRectState,
+  type VirtualCursorState,
+} from '@/components/shared/VirtualPointerOverlay';
+import { executeRecipeDomActionBatch } from '@/utils/recipeDomActionBridge';
 import {
   buildRecipeOverlayPrompt,
   isEditableElement,
@@ -108,9 +115,96 @@ export default function SessionRecipeOverlay({
   // ── 首次打开 4 秒自动淡出一次性轻提示（仅 localStorage 记已读，严禁进 L3 账本） ──
   const [showFirstTip, setShowFirstTip] = useState(false);
 
+  // ── 阶段 4：共享虚拟光标、聚光灯标注与同源动作批取消令牌 ──
+  const [virtualCursor, setVirtualCursor] = useState<VirtualCursorState>({
+    visible: false,
+    x: 0,
+    y: 0,
+  });
+  const [spotlight, setSpotlight] = useState<SpotlightRectState | null>(null);
+  const [actionBatchRunning, setActionBatchRunning] = useState(false);
+  const actionAbortRef = useRef<AbortController | null>(null);
+
+  const abortActiveDomActions = useCallback(() => {
+    if (actionAbortRef.current) {
+      actionAbortRef.current.abort();
+      actionAbortRef.current = null;
+    }
+    setActionBatchRunning(false);
+    setVirtualCursor({ visible: false, x: 0, y: 0 });
+    setSpotlight(null);
+  }, []);
+
+  // ── 阶段 4：会话解耦实时语音指挥（复用三档零密钥前厅 auto_send=false，走 L2 统一发送，零 desktop-operator 污染） ──
+  const handleVoiceTranscript = useCallback(
+    async (spokenText: string) => {
+      if (boundSessionId !== record.sessionId) return;
+      const prompt = buildRecipeOverlayPrompt({
+        recipeName: record.recipeName,
+        slot: record.slot,
+        resourceId: record.resourceId,
+        userText: spokenText,
+      });
+      await sendSessionMessage({
+        sessionId: boundSessionId,
+        text: prompt,
+        source: 'recipe_overlay',
+        wait: false,
+      });
+      await onSent?.();
+    },
+    [boundSessionId, record.sessionId, record.recipeName, record.slot, record.resourceId, onSent]
+  );
+
+  const voice = useVoiceCommandController({
+    active: visible,
+    sessionId: boundSessionId,
+    onTranscript: handleVoiceTranscript,
+    hasRunningWork: actionBatchRunning,
+    onEmergencyAbort: abortActiveDomActions,
+  });
+
+  // ── 订阅 L2 全局唯一同步引擎的 RECIPE_UI_ACTION 动作批次 ──
+  useEffect(() => {
+    const engine = getSessionSyncEngine();
+    return engine.onRecipeUiAction((ev) => {
+      if (ev.recipe !== record.recipeName) return;
+      if ((ev.slot || 'default') !== (record.slot || 'default')) return;
+      if (ev.sessionId && ev.sessionId !== boundSessionId) return;
+
+      if (ev.actions.some((a) => a.op === 'abort')) {
+        abortActiveDomActions();
+        return;
+      }
+
+      if (actionAbortRef.current) {
+        actionAbortRef.current.abort();
+      }
+      const controller = new AbortController();
+      actionAbortRef.current = controller;
+      void executeRecipeDomActionBatch(iframeRef.current, ev.actions, controller.signal, {
+        setCursor: setVirtualCursor,
+        setSpotlight,
+        onRunningChange: setActionBatchRunning,
+      });
+    });
+  }, [record.recipeName, record.slot, boundSessionId, abortActiveDomActions]);
+
+  useEffect(() => {
+    if (!visible) {
+      abortActiveDomActions();
+    }
+  }, [visible, abortActiveDomActions]);
+
+  useEffect(() => {
+    return () => {
+      abortActiveDomActions();
+    };
+  }, [abortActiveDomActions]);
+
   const ledgerEntry = useSessionLedgerStore((state) => state.sessionsById[boundSessionId]);
   const ledgerSending = useMemo(() => selectSessionSending(ledgerEntry), [ledgerEntry]);
-  const isBusy = sessionRunning || ledgerSending || submitting;
+  const isBusy = sessionRunning || ledgerSending || submitting || actionBatchRunning;
 
   const src = recipeAppUrl(record.recipeName, record.slot === 'default' ? null : record.slot);
   const displayName =
@@ -548,11 +642,12 @@ export default function SessionRecipeOverlay({
 
             <button
               type="button"
-              className="ro-icon-btn"
+              className={`ro-icon-btn ${voice.listening ? 'is-active' : ''}`}
               data-testid="session-recipe-overlay-mic-btn"
               title={t('workbench.recipeOverlay.micTitle')}
               aria-label={t('workbench.recipeOverlay.micTitle')}
-              disabled
+              aria-pressed={voice.listening}
+              onClick={voice.toggleListening}
             >
               <Mic size={14} strokeWidth={1.7} />
             </button>
@@ -615,6 +710,44 @@ export default function SessionRecipeOverlay({
             data-testid="session-recipe-overlay-iframe"
             onLoad={bindSameOriginIframeListeners}
           />
+
+          {/* 阶段 4：与虚拟桌面共享同一套虚拟光标、点击涟漪与聚光灯标注层 */}
+          <VirtualPointerOverlay
+            cursor={virtualCursor}
+            spotlight={spotlight}
+            testIdPrefix="ro-vp"
+          />
+
+          {/* 阶段 4：Rev 2 极简语音字幕与亚秒急停条（常态隐形，仅聆听/转写/执行/急停反馈时浮出） */}
+          {(voice.listening || voice.transcribing || voice.transcript || actionBatchRunning || voice.abortedFlash) && !askOpen ? (
+            <div
+              className="ro-voice-bar"
+              data-testid="session-recipe-overlay-voice-bar"
+              role="status"
+            >
+              <span className={`ro-voice-dot ${voice.listening ? 'is-live' : ''}`} aria-hidden="true" />
+              <span className="ro-voice-text" data-testid="session-recipe-overlay-voice-text">
+                {voice.abortedFlash
+                  ? t('workbench.recipeOverlay.voiceStopped')
+                  : voice.transcript
+                    ? voice.transcript
+                    : voice.transcribing
+                      ? t('workbench.recipeOverlay.voiceTranscribing')
+                      : t('workbench.recipeOverlay.voiceListening')}
+              </span>
+              {(voice.listening || voice.transcribing || actionBatchRunning) ? (
+                <button
+                  type="button"
+                  className="ro-voice-stop-btn"
+                  data-testid="session-recipe-overlay-voice-stop-btn"
+                  onClick={voice.emergencyAbort}
+                >
+                  <Square size={10} fill="currentColor" strokeWidth={0} aria-hidden="true" />
+                  <span>{t('workbench.recipeOverlay.stopAction')}</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* 首次打开 4 秒自动淡出一次性轻提示（常态零教学大横幅） */}
           {showFirstTip && !askOpen ? (

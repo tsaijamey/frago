@@ -152,6 +152,17 @@ class RecipeChangedRequest(BaseModel):
     updated_at: str | None = None
 
 
+_ALLOWED_RECIPE_UI_OPS = frozenset({"cursor", "click", "scroll", "type", "overlay", "abort"})
+
+
+class RecipeUiActionRequest(BaseModel):
+    recipe: str = Field(..., min_length=1)
+    slot: str = "default"
+    session_id: str | None = None
+    batch_id: str | None = None
+    actions: list[dict[str, Any]] = Field(..., min_length=1, max_length=64)
+
+
 #: How long an unremarkable repeat is folded into a count before it is written
 #: down again. A page polling a module for progress crosses the hub every two
 #: seconds; two days of that produced 49366 records saying the same 56 things,
@@ -747,6 +758,42 @@ async def bus_recipe_changed(req: RecipeChangedRequest, request: Request):
         updated_at=req.updated_at,
     )
     return {"ok": True, **payload}
+
+
+@router.post("/recipe-ui-action")
+async def bus_recipe_ui_action(req: RecipeUiActionRequest, request: Request):
+    """下发同源配方页面轻量自动化动作批（复用 aos 动词：cursor/click/scroll/type/overlay/abort）。"""
+    from frago.recipes.app_state import DEFAULT_SLOT, InvalidSlotName
+    from frago.recipes.app_state import _validate as validate_names
+    from frago.server.websocket import broadcast_recipe_ui_action
+
+    slot = (req.slot or DEFAULT_SLOT).strip() or DEFAULT_SLOT
+    try:
+        validate_names(req.recipe, slot)
+    except InvalidSlotName as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    for idx, act in enumerate(req.actions):
+        op = str(act.get("op") or "").strip().lower()
+        if op not in _ALLOWED_RECIPE_UI_OPS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"actions[{idx}].op '{op}' is not allowed; expected one of {sorted(_ALLOWED_RECIPE_UI_OPS)}",
+            )
+
+    session_id = (
+        (req.session_id or "").strip()
+        or (request.headers.get("X-Frago-Session-Id") or "").strip()
+        or None
+    )
+    payload = await broadcast_recipe_ui_action(
+        req.recipe,
+        req.actions,
+        slot=slot,
+        session_id=session_id,
+        batch_id=req.batch_id,
+    )
+    return {"ok": True, "count": len(req.actions), **payload}
 
 
 @router.post("/open")
