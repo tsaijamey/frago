@@ -340,11 +340,13 @@
         "pillar": "2. 手和眼",
         "rigidity": "+R",
         "identity": "viewer_content_id",
+        "optional_attributes": ["source_session_id", "resource_id"],
         "current_code_locations": [
           "src/frago/viewer/",
-          "src/frago/cli/view_command.py"
+          "src/frago/cli/view_command.py",
+          "src/frago/server/routes/recipes.py#show_recipe_app"
         ],
-        "description": "内容查看器资源（frago view）：负责将 Markdown、PDF、代码与配方内容按双世界标识（本地文件 vs. 配方产物）渲染成可读视图。"
+        "description": "内容查看器与配方交互呈现面（frago view / 会话内配方留背影浮层）：负责将 Markdown、PDF、代码与带界面配方按双世界标识渲染成可读视图，并允许声明可选归属会话（source_session_id）与对象定位符（resource_id），不切走顶层会话上下文。"
       },
       {
         "class_id": "ApiProfile",
@@ -1057,6 +1059,20 @@
           "src/frago/telemetry/"
         ],
         "description": "系统运行期采集的遥测与性能指标瞬时事件。"
+      },
+      {
+        "class_id": "RecipeStateChangedEvent",
+        "pillar": "4. 配方",
+        "rigidity": "+R",
+        "temporality": "instant",
+        "mutability": "append_only_immutable",
+        "event_types": ["RECIPE_STATE_CHANGED"],
+        "current_code_locations": [
+          "src/frago/server/routes/bus.py#bus_recipe_changed",
+          "src/frago/server/websocket.py#broadcast_recipe_state_changed",
+          "src/frago/recipes/runner.py#_notify_recipe_state_changed"
+        ],
+        "description": "配方经总线发布或非只读模式执行完结后发出的状态变更瞬时事件，携带按 (recipe, slot) 单调递增的 recipe_rev 与服务端实例标识 server_boot_id，驱动前端 L2 全局同步引擎按单调水标原地增量热更新或脏态安全刷新。"
       }
     ],
     "NormativeEntity.RulePolicy": [

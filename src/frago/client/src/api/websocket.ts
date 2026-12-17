@@ -44,6 +44,8 @@ export const MessageType = {
   RECIPE_COMPLETED: 'recipe_completed',
   // 服务端请界面在右侧打开某个配方的页面（配方跑完、或 frago recipe open）
   RECIPE_APP_OPEN: 'recipe_app_open',
+  // 配方经总线发布或非只读模式执行完结后推送状态变更
+  RECIPE_STATE_CHANGED: 'recipe_state_changed',
 
   // PA events (Primary Agent lifecycle)
   PA_INGESTION: 'pa_ingestion',

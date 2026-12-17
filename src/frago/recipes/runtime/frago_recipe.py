@@ -238,6 +238,8 @@ class Bus:
                 # the dependency shows up on the other module's side too.
                 "X-Frago-Recipe": self.recipe.name or "",
                 "X-Frago-Execution": (os.environ.get(EXECUTION_ENV) or "").strip(),
+                **({"X-Frago-Session-Id": _sid}
+                   if (_sid := (os.environ.get("FRAGO_SESSION_ID") or "").strip()) else {}),
                 **({"Authorization": f"Bearer {_token}"}
                    if (_token := (os.environ.get(BUS_TOKEN_ENV) or "").strip()) else {}),
             },

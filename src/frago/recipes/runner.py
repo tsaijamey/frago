@@ -898,9 +898,32 @@ class RecipeRunner:
 
             # Handle open_url directive from recipe output
             data = result_data.get("data")
+            source_session_id = (
+                resolved_env.get("FRAGO_SESSION_ID")
+                or os.environ.get("FRAGO_SESSION_ID")
+                or ""
+            ).strip() or None
+            resource_id = _extract_resource_id(params, data)
             url = page_to_open(name, data, ctx=ctx, show_page=show_page)
             if url:
-                self._handle_open_url(url)
+                self._handle_open_url(
+                    url,
+                    source_session_id=source_session_id,
+                    resource_id=resource_id,
+                )
+
+            # 非只读写模式完结时异步非阻塞上报配方状态变更（失败静默降级，绝不阻断 CLI 执行）
+            if not _is_readonly_recipe_mode(recipe, params):
+                _notify_recipe_state_changed(
+                    recipe_name=name,
+                    slot=_extract_slot_name(params, ctx),
+                    mode=_extract_mode_name(params),
+                    execution_id=execution_id,
+                    source_session_id=source_session_id,
+                    resource_id=resource_id,
+                    bus_url=resolved_env.get(context.BUS_ENV),
+                    bus_token=resolved_env.get("FRAGO_BUS_TOKEN"),
+                )
 
             # Complete Execution
             self.store.complete(
@@ -1017,7 +1040,13 @@ class RecipeRunner:
         told.__cause__ = err
         return told
 
-    def _handle_open_url(self, url: str) -> None:
+    def _handle_open_url(
+        self,
+        url: str,
+        *,
+        source_session_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> None:
         """Show a URL to the person, through the one seam every page opener uses.
 
         Called when recipe output contains open_url. A recipe page opens inside
@@ -1028,7 +1057,11 @@ class RecipeRunner:
         try:
             from frago.viewer.browser import open_url
 
-            if open_url(url):
+            if open_url(
+                url,
+                source_session_id=source_session_id,
+                resource_id=resource_id,
+            ):
                 logger.info("Opened URL for the user: %s", url)
             else:
                 logger.warning("No browser took URL: %s", url)
@@ -1606,3 +1639,118 @@ class RecipeRunner:
                 exit_code=-1,
                 stderr=f"Execution timeout ({timeout}s)" if timeout else "Execution timeout"
             ) from e
+
+
+def _extract_mode_name(params: dict[str, Any] | None) -> str | None:
+    if not isinstance(params, dict):
+        return None
+    raw = params.get("mode")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _extract_slot_name(
+    params: dict[str, Any] | None,
+    ctx: "context.InvocationContext | None",
+) -> str:
+    if ctx is not None and ctx.is_visitor and ctx.slot:
+        return "default"
+    if isinstance(params, dict):
+        for key in ("slot", "key"):
+            raw = params.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    if ctx is not None and ctx.slot:
+        return ctx.slot
+    return "default"
+
+
+def _extract_resource_id(params: dict[str, Any] | None, data: Any) -> str | None:
+    for container in (data, params):
+        if not isinstance(container, dict):
+            continue
+        for key in ("resource_id", "doc_id", "id"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _is_readonly_recipe_mode(recipe: Any, params: dict[str, Any] | None) -> bool:
+    """判定本次配方调用是否为只读模式：@export 标记的方法按契约只读，不触发写回变更广播。"""
+    if isinstance(params, dict) and params.get("readonly") is True:
+        return True
+    mode = _extract_mode_name(params)
+    script = getattr(recipe, "script_path", None)
+    if not script:
+        return False
+    try:
+        from frago.recipes.contract import read_source
+
+        src = Path(script).read_text(encoding="utf-8", errors="ignore")
+        surface = read_source(src)
+        if surface is None:
+            return False
+        effective_mode = mode or surface.default
+        if effective_mode and effective_mode in surface.exports:
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _notify_recipe_state_changed(
+    *,
+    recipe_name: str,
+    slot: str = "default",
+    mode: str | None = None,
+    execution_id: str | None = None,
+    source_session_id: str | None = None,
+    resource_id: str | None = None,
+    bus_url: str | None = None,
+    bus_token: str | None = None,
+) -> None:
+    """异步非阻塞上报配方状态变更至本机总线 /api/bus/recipe-changed，失败静默降级绝不阻断执行。"""
+    base_url = (bus_url or _bus_url() or "").rstrip("/")
+    if not base_url:
+        return
+    token = bus_token if bus_token is not None else _bus_token()
+    payload: dict[str, Any] = {
+        "recipe": recipe_name,
+        "slot": slot or "default",
+    }
+    if mode:
+        payload["mode"] = mode
+    if execution_id:
+        payload["execution_id"] = execution_id
+    if source_session_id:
+        payload["source_session_id"] = source_session_id
+    if resource_id:
+        payload["resource_id"] = resource_id
+
+    def _post() -> None:
+        import urllib.request
+
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/api/bus/recipe-changed",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            if token:
+                req.add_header("X-Frago-Token", token)
+                req.add_header("Authorization", f"Bearer {token}")
+            if execution_id:
+                req.add_header("X-Frago-Execution", execution_id)
+            if source_session_id:
+                req.add_header("X-Frago-Session-Id", source_session_id)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                resp.read()
+        except Exception as err:
+            logger.debug("recipe-changed notify ignored for %s: %s", recipe_name, err)
+
+    t = threading.Thread(target=_post, name=f"recipe-changed-{recipe_name}", daemon=True)
+    t.start()

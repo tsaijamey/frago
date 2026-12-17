@@ -5,7 +5,6 @@ import { getInitStatus } from '@/api/client';
 import { RECONNECTED_EVENT, useConnectionStore } from '@/api/connection';
 import { useDataSync } from '@/hooks/useDataSync';
 import { useHashRoute } from '@/hooks/useHashRoute';
-import { useRecipeAppOpen } from '@/hooks/useRecipeAppOpen';
 import { FILE_PINS_SYNC_TICK_KEY, useFilePins } from '@/stores/filePins';
 import { RECIPE_APP_PINS_SYNC_TICK_KEY, useRecipeAppPins } from '@/stores/recipeAppPins';
 import { warmupAgentClients } from '@/hooks/useAgentClients';
@@ -63,9 +62,6 @@ function App() {
 
   // 地址栏 ↔ 当前页面双向对齐：刷新停在原处，后退键退得回去，链接发得出去。
   useHashRoute();
-
-  // 配方跑完要给人看页面时，开在右侧、pin 在 recipes 下面，不再另开浏览器标签。
-  useRecipeAppOpen();
 
   const bootstrapHttpApp = useCallback(async () => {
     try {

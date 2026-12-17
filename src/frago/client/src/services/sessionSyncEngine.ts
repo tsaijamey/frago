@@ -9,6 +9,7 @@
  * - 多标签页协同（BroadcastChannel）：同浏览器多页签已答复决策卡时即时替代本地在途拍板意图（R3-C4 边界 ④）。
  */
 
+import { ackRecipeAppShow } from '@/api/client';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
 import { inFlightRegistry } from '@/commands/inFlightRegistry';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
@@ -19,6 +20,8 @@ import {
   isIntentActive,
   type ReconcileBatchCandidate,
 } from '@/ontology/runtime';
+import { usePageStore } from '@/stores/pageStore';
+import { recipeAppId, useRecipeAppPins } from '@/stores/recipeAppPins';
 import {
   useSessionLedgerStore,
   type LedgerQueuedItem,
@@ -81,6 +84,30 @@ export interface ReconcileSessionDelta {
   records_reset?: boolean;
 }
 
+export interface RecipeAppOpenEvent {
+  name: string;
+  slot: string;
+  requestId?: string;
+  sourceSessionId?: string;
+  resourceId?: string;
+  serverBootId?: string;
+}
+
+export interface RecipeStateChangedEvent {
+  recipe: string;
+  slot: string;
+  recipeRev: number;
+  serverBootId: string | null;
+  mode?: string;
+  executionId?: string;
+  sourceSessionId?: string;
+  resourceId?: string;
+  updatedAt?: string;
+}
+
+export type RecipeAppOpenHandler = (event: RecipeAppOpenEvent) => boolean | void;
+export type RecipeStateChangedHandler = (event: RecipeStateChangedEvent) => void;
+
 export interface ReconcileApiResponse {
   server_boot_id: string;
   server_time_ms: number;
@@ -100,6 +127,23 @@ export class SessionSyncEngine {
   } | null = null;
   private reconcileChain: Promise<void> = Promise.resolve();
   private broadcastChannel: BroadcastChannel | null = null;
+  private recipeAppOpenListeners = new Set<RecipeAppOpenHandler>();
+  private recipeStateChangedListeners = new Set<RecipeStateChangedHandler>();
+  private recipeRevWatermarks = new Map<string, { serverBootId: string | null; rev: number }>();
+
+  onRecipeAppOpen(handler: RecipeAppOpenHandler): () => void {
+    this.recipeAppOpenListeners.add(handler);
+    return () => {
+      this.recipeAppOpenListeners.delete(handler);
+    };
+  }
+
+  onRecipeStateChanged(handler: RecipeStateChangedHandler): () => void {
+    this.recipeStateChangedListeners.add(handler);
+    return () => {
+      this.recipeStateChangedListeners.delete(handler);
+    };
+  }
 
   isStarted(): boolean {
     return this.started;
@@ -183,6 +227,126 @@ export class SessionSyncEngine {
     this.unsubscribers.push(
       ws.on(MessageType.DECISION_INBOX_UPDATE, () => {
         useSessionLedgerStore.getState().bumpDecisionInboxVersion();
+      })
+    );
+
+    // 阶段 1 单口收口：统一消费 RECIPE_APP_OPEN（清退 useRecipeAppOpen.ts 独立 WS 订阅）
+    this.unsubscribers.push(
+      ws.on(MessageType.RECIPE_APP_OPEN, (msg: WebSocketMessage) => {
+        const data = msg.data as
+          | {
+              name?: string;
+              slot?: string | null;
+              request_id?: string;
+              source_session_id?: string;
+              resource_id?: string;
+              server_boot_id?: string;
+            }
+          | undefined;
+        if (!data?.name) return;
+
+        const slot = (data.slot || 'default').trim() || 'default';
+        const event: RecipeAppOpenEvent = {
+          name: data.name,
+          slot,
+          requestId: data.request_id,
+          sourceSessionId:
+            typeof data.source_session_id === 'string' && data.source_session_id.trim()
+              ? data.source_session_id.trim()
+              : undefined,
+          resourceId:
+            typeof data.resource_id === 'string' && data.resource_id.trim()
+              ? data.resource_id.trim()
+              : undefined,
+          serverBootId:
+            typeof data.server_boot_id === 'string' && data.server_boot_id.trim()
+              ? data.server_boot_id.trim()
+              : undefined,
+        };
+
+        if (event.name === 'agent_os') {
+          usePageStore.getState().switchPage('desktop');
+        } else {
+          let handledBySessionOverlay = false;
+          for (const listener of this.recipeAppOpenListeners) {
+            try {
+              if (listener(event) === true) {
+                handledBySessionOverlay = true;
+              }
+            } catch {
+              /* ignore handler errors */
+            }
+          }
+          if (!handledBySessionOverlay) {
+            const id = useRecipeAppPins.getState().pin(recipeAppId(event.name, data.slot));
+            usePageStore.getState().switchPage('recipe_app', id);
+          }
+        }
+
+        if (event.requestId) {
+          ackRecipeAppShow(event.requestId).catch(() => {
+            // 回话丢了，服务端会再开一个浏览器标签——多一个标签，不丢页面
+          });
+        }
+      })
+    );
+
+    // 阶段 1 单口收口：统一消费 RECIPE_STATE_CHANGED 并执行单调 recipe_rev 乱序门禁
+    this.unsubscribers.push(
+      ws.on(MessageType.RECIPE_STATE_CHANGED, (msg: WebSocketMessage) => {
+        const data = msg.data as
+          | {
+              recipe?: string;
+              slot?: string | null;
+              recipe_rev?: number;
+              server_boot_id?: string;
+              mode?: string;
+              execution_id?: string;
+              source_session_id?: string;
+              resource_id?: string;
+              updated_at?: string;
+            }
+          | undefined;
+        const recipe = typeof data?.recipe === 'string' ? data.recipe.trim() : '';
+        if (!recipe) return;
+        const slot = (typeof data?.slot === 'string' ? data.slot.trim() : '') || 'default';
+        const rev = typeof data?.recipe_rev === 'number' && Number.isFinite(data.recipe_rev)
+          ? data.recipe_rev
+          : 0;
+        const bootId =
+          typeof data?.server_boot_id === 'string' && data.server_boot_id.trim()
+            ? data.server_boot_id.trim()
+            : null;
+
+        const key = `${recipe}::${slot}`;
+        const prev = this.recipeRevWatermarks.get(key);
+        if (rev > 0 && prev && prev.serverBootId === bootId && rev <= prev.rev) {
+          return;
+        }
+        if (rev > 0) {
+          this.recipeRevWatermarks.set(key, { serverBootId: bootId, rev });
+        }
+
+        const event: RecipeStateChangedEvent = {
+          recipe,
+          slot,
+          recipeRev: rev,
+          serverBootId: bootId,
+          mode: typeof data?.mode === 'string' ? data.mode : undefined,
+          executionId: typeof data?.execution_id === 'string' ? data.execution_id : undefined,
+          sourceSessionId:
+            typeof data?.source_session_id === 'string' ? data.source_session_id : undefined,
+          resourceId: typeof data?.resource_id === 'string' ? data.resource_id : undefined,
+          updatedAt: typeof data?.updated_at === 'string' ? data.updated_at : undefined,
+        };
+
+        for (const listener of this.recipeStateChangedListeners) {
+          try {
+            listener(event);
+          } catch {
+            /* ignore handler errors */
+          }
+        }
       })
     );
 
@@ -287,6 +451,7 @@ export class SessionSyncEngine {
     }
     this.activeReconcile = null;
     this.reconcileChain = Promise.resolve();
+    this.recipeRevWatermarks.clear();
   }
 
   broadcastEvent(

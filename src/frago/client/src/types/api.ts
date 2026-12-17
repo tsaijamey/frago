@@ -42,6 +42,7 @@ export interface RecipeItem {
   path: string | null;
   source: string | null;
   runtime: string | null;
+  has_page?: boolean;
 }
 
 /**

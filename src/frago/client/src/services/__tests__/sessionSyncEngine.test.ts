@@ -335,4 +335,68 @@ describe('Rev.3 · SessionSyncEngine 全局唯一 WS 与存活锁感知对账引
     expect(resCheck).toBe('offline');
     expect(requestedSessionBatches).toEqual([['s-other'], ['s-1']]);
   });
+
+  it('阶段 1 · RECIPE_STATE_CHANGED 单调 recipe_rev 门禁过滤乱序事件，换 boot_id 后重置水标', () => {
+    const received: Array<{ recipe: string; rev: number; boot: string | null }> = [];
+    const unsub = engine.onRecipeStateChanged((ev) => {
+      received.push({ recipe: ev.recipe, rev: ev.recipeRev, boot: ev.serverBootId });
+    });
+    engine.start();
+
+    const emit = (payload: Record<string, unknown>) => {
+      for (const fn of wsHandlers.get(MessageType.RECIPE_STATE_CHANGED) ?? []) {
+        fn({
+          type: MessageType.RECIPE_STATE_CHANGED,
+          timestamp: new Date().toISOString(),
+          data: payload,
+        });
+      }
+    };
+
+    emit({ recipe: 'frago_text_studio', slot: 'default', recipe_rev: 2, server_boot_id: 'boot-a' });
+    // 同 boot_id 下更低/相同版本号必须被单调门禁丢弃
+    emit({ recipe: 'frago_text_studio', slot: 'default', recipe_rev: 1, server_boot_id: 'boot-a' });
+    emit({ recipe: 'frago_text_studio', slot: 'default', recipe_rev: 2, server_boot_id: 'boot-a' });
+    // 同 boot_id 下更高版本号放行
+    emit({ recipe: 'frago_text_studio', slot: 'default', recipe_rev: 3, server_boot_id: 'boot-a' });
+    // 重启更换 server_boot_id 后水标重置，recipe_rev=1 应放行
+    emit({ recipe: 'frago_text_studio', slot: 'default', recipe_rev: 1, server_boot_id: 'boot-b' });
+
+    unsub();
+    expect(received).toEqual([
+      { recipe: 'frago_text_studio', rev: 2, boot: 'boot-a' },
+      { recipe: 'frago_text_studio', rev: 3, boot: 'boot-a' },
+      { recipe: 'frago_text_studio', rev: 1, boot: 'boot-b' },
+    ]);
+  });
+
+  it('阶段 1 · RECIPE_APP_OPEN 优先交由会话浮层消费，未被消费时回退顶层配方页', () => {
+    const handled: Array<{ name: string; sid?: string; resourceId?: string }> = [];
+    const unsub = engine.onRecipeAppOpen((ev) => {
+      if (ev.sourceSessionId) {
+        handled.push({ name: ev.name, sid: ev.sourceSessionId, resourceId: ev.resourceId });
+        return true;
+      }
+      return false;
+    });
+    engine.start();
+
+    for (const fn of wsHandlers.get(MessageType.RECIPE_APP_OPEN) ?? []) {
+      fn({
+        type: MessageType.RECIPE_APP_OPEN,
+        timestamp: new Date().toISOString(),
+        data: {
+          name: 'frago_text_studio',
+          slot: 'default',
+          source_session_id: 'sess-overlay-1',
+          resource_id: 'doc-7',
+        },
+      });
+    }
+
+    unsub();
+    expect(handled).toEqual([
+      { name: 'frago_text_studio', sid: 'sess-overlay-1', resourceId: 'doc-7' },
+    ]);
+  });
 });

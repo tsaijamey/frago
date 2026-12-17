@@ -67,6 +67,7 @@ async def list_recipes() -> List[RecipeItemResponse]:
                 path=r.path,
                 source=r.source,
                 runtime=r.runtime,
+                has_page=has_page(r.name),
             )
             for r in recipes
         ]
@@ -86,6 +87,7 @@ async def list_recipes() -> List[RecipeItemResponse]:
             path=r.get("path"),
             source=r.get("source"),
             runtime=r.get("runtime"),
+            has_page=has_page(r.get("name", "")) if r.get("name") else False,
         )
         for r in recipes
     ]
@@ -405,6 +407,10 @@ class RecipeAppShowRequest(BaseModel):
     """``POST /recipe-apps/{name}/show`` 的请求体。``slot`` 不给就是默认那一份。"""
 
     slot: str | None = None
+    #: 可选归属会话 ID：来自某会话内代理触发的打开请求，供前端在当前会话展开留背影浮层而不切走顶层路由。
+    source_session_id: str | None = None
+    #: 可选目标对象定位符（如文档 ID、段落锚点等）。
+    resource_id: str | None = None
 
 
 #: 发出去、还在等界面回话的「打开页面」请求：请求编号 → 收到回话时置位的事件。
@@ -432,9 +438,15 @@ async def show_recipe_app(name: str, request: RecipeAppShowRequest | None = None
 
     from frago.recipes.app_state import DEFAULT_SLOT, InvalidSlotName
     from frago.recipes.app_state import _validate as validate_names
-    from frago.server.websocket import MessageType, create_message, manager
+    from frago.server.websocket import MessageType, create_message, get_server_boot_id, manager
 
     slot = (request.slot if request else None) or DEFAULT_SLOT
+    source_session_id = (
+        (request.source_session_id or "").strip() if request and request.source_session_id else None
+    )
+    resource_id = (
+        (request.resource_id or "").strip() if request and request.resource_id else None
+    )
     try:
         validate_names(name, slot)
     except InvalidSlotName as err:
@@ -449,10 +461,20 @@ async def show_recipe_app(name: str, request: RecipeAppShowRequest | None = None
     request_id = secrets.token_hex(8)
     event = asyncio.Event()
     _pending_shows[request_id] = event
+    payload: dict[str, object] = {
+        "name": name,
+        "slot": slot,
+        "request_id": request_id,
+        "server_boot_id": get_server_boot_id(),
+    }
+    if source_session_id:
+        payload["source_session_id"] = source_session_id
+    if resource_id:
+        payload["resource_id"] = resource_id
     try:
         await manager.broadcast(create_message(
             MessageType.RECIPE_APP_OPEN,
-            {"name": name, "slot": slot, "request_id": request_id},
+            payload,
         ))
         try:
             await asyncio.wait_for(event.wait(), timeout=_SHOW_ACK_TIMEOUT)

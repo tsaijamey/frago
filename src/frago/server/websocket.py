@@ -8,6 +8,7 @@ Provides WebSocket broadcast capability for:
 
 import asyncio
 import json
+import threading
 import uuid
 from datetime import datetime
 from typing import Any
@@ -134,6 +135,8 @@ class MessageType:
     RECIPE_COMPLETED = "recipe_completed"
     # 请开着的界面在右侧打开某个配方的页面（见 routes/recipes.py show_recipe_app）
     RECIPE_APP_OPEN = "recipe_app_open"
+    # 配方经总线发布或非只读模式执行完结后推送状态变更，驱动会话浮层原地同步
+    RECIPE_STATE_CHANGED = "recipe_state_changed"
 
     # Agent session events (unified streaming)
     AGENT_TEXT_DELTA = "agent_text_delta"
@@ -245,3 +248,55 @@ async def broadcast_decision_inbox_update(
         payload["proposal_id"] = proposal_id
     message = create_message(MessageType.DECISION_INBOX_UPDATE, payload)
     await manager.broadcast(message)
+
+
+_recipe_rev_lock = threading.Lock()
+_recipe_revs: dict[tuple[str, str], int] = {}
+
+
+def next_recipe_rev(recipe: str, slot: str = "default") -> int:
+    """按 (recipe, slot) 分配单调递增的配方状态版本号（同进程生命周期内严禁回退）。"""
+    key = ((recipe or "").strip(), (slot or "default").strip() or "default")
+    with _recipe_rev_lock:
+        rev = _recipe_revs.get(key, 0) + 1
+        _recipe_revs[key] = rev
+        return rev
+
+
+def reset_recipe_revs() -> None:
+    """测试辅助：清空内存中的配方版本水标表。"""
+    with _recipe_rev_lock:
+        _recipe_revs.clear()
+
+
+async def broadcast_recipe_state_changed(
+    recipe: str,
+    *,
+    slot: str = "default",
+    mode: str | None = None,
+    execution_id: str | None = None,
+    source_session_id: str | None = None,
+    resource_id: str | None = None,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """广播带单调 recipe_rev 与 server_boot_id 的配方状态变更事件。"""
+    norm_slot = (slot or "default").strip() or "default"
+    rev = next_recipe_rev(recipe, norm_slot)
+    payload: dict[str, Any] = {
+        "recipe": recipe,
+        "slot": norm_slot,
+        "recipe_rev": rev,
+        "server_boot_id": get_server_boot_id(),
+        "updated_at": updated_at or datetime.now().isoformat(),
+    }
+    if mode:
+        payload["mode"] = mode
+    if execution_id:
+        payload["execution_id"] = execution_id
+    if source_session_id:
+        payload["source_session_id"] = source_session_id
+    if resource_id:
+        payload["resource_id"] = resource_id
+    message = create_message(MessageType.RECIPE_STATE_CHANGED, payload)
+    await manager.broadcast(message)
+    return payload

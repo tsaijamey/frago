@@ -422,7 +422,7 @@ export interface OptimisticIntent {
   errorCode?: IntentErrorCode | null;
   targetItemId?: string;
   recordId?: string;
-  source?: 'card' | 'modal' | 'composer';
+  source?: 'card' | 'modal' | 'composer' | 'recipe_overlay';
   skills?: string[];
   employees?: string[];
   attachments?: number;

@@ -22,14 +22,16 @@ class StateLoader:
     def load_recipes() -> List[Recipe]:
         """Load recipes from storage."""
         try:
+            from frago.server.routes.app_pages import has_page
             from frago.server.services.recipe_service import RecipeService
 
             raw_recipes = RecipeService.get_recipes(force_reload=True)
             recipes = []
             for r in raw_recipes:
+                rname = r.get("name", "")
                 recipes.append(
                     Recipe(
-                        name=r.get("name", ""),
+                        name=rname,
                         description=r.get("description"),
                         title=r.get("title") or {},
                         category=r.get("category", "atomic"),
@@ -38,6 +40,7 @@ class StateLoader:
                         path=r.get("path"),
                         source=r.get("source"),
                         runtime=r.get("runtime"),
+                        has_page=has_page(rname) if rname else False,
                     )
                 )
             return recipes

@@ -123,6 +123,7 @@ export interface RecipeItem {
   path: string | null;
   source: RecipeSource | null;
   runtime: RecipeRuntime | null;
+  has_page?: boolean;
 }
 
 export interface RecipeInput {

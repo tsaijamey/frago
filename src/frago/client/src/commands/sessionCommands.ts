@@ -51,7 +51,7 @@ export interface SendCommandParams {
   employees?: string[];
   wait?: boolean;
   kind?: 'outbound' | 'decision_answer';
-  source?: 'composer' | 'card' | 'modal';
+  source?: 'composer' | 'card' | 'modal' | 'recipe_overlay';
   recordId?: string;
   /** 拍板卡原始归属会话编号：与 sessionId 不一致时前端网关直接拒发并透传给后端双端校验。 */
   cardSessionId?: string | null;
