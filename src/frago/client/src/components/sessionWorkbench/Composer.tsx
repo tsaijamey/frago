@@ -64,14 +64,19 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useSendToSession } from '@/hooks/useSendToSession';
+import { prependRecipeReferences, useSendToSession } from '@/hooks/useSendToSession';
 import { useStopSessionRun } from '@/hooks/useStopSessionRun';
 import type { QueuedMessageItem } from '@/hooks/useSessionQueue';
 import AttachmentStrip from '@/components/ui/AttachmentStrip';
-import PromptComposerBox, { directiveQuery, mentionQuery, slashQuery } from './PromptComposerBox';
+import PromptComposerBox, {
+  directiveQuery,
+  mentionQuery,
+  recipeQuery,
+  slashQuery,
+} from './PromptComposerBox';
 import { useWorkbenchLabels, type SessionFamily } from '@/hooks/useWorkbenchSessions';
 import type { OutboundMessage, SendTrail } from '@/hooks/useWorkbenchRecords';
-import type { CallbackInboxSummary } from '@/types/api';
+import type { CallbackInboxSummary, RecipeItem } from '@/types/api';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import {
@@ -85,7 +90,7 @@ import CallbackInboxSlot from './CallbackInboxSlot';
 import SendProgress, { resolveStepLabel } from './SendProgress';
 import { TextQuoteBlocksView } from './TextQuote';
 
-export { directiveQuery, mentionQuery, slashQuery };
+export { directiveQuery, mentionQuery, recipeQuery, slashQuery };
 
 export interface ComposerProps {
   sessionId: string | null;
@@ -217,6 +222,8 @@ export interface ComposerProps {
   layout?: 'floating' | 'embedded';
   /** 新建会话提交后的 1–3s 准备空窗期（sessionId 尚为 null）：保持真实输入框可打字草拟，就绪后自动放行。 */
   launchPending?: boolean;
+  /** 空输入框选中带界面配方时原地展开留背影保活浮层。 */
+  onOpenRecipeOverlay?: (recipe: RecipeItem) => void;
 }
 
 /** 输入框上方那一行原地提示。 */
@@ -381,6 +388,7 @@ export default function Composer({
   callbackHolding = false,
   layout = 'floating',
   launchPending = false,
+  onOpenRecipeOverlay,
 }: ComposerProps) {
   const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
@@ -421,6 +429,9 @@ export default function Composer({
     employees: pickedEmployees,
     addEmployee,
     removeEmployee,
+    recipes: pickedRecipes,
+    addRecipe,
+    removeRecipe,
     quotes,
     addQuote,
     updateQuoteNote,
@@ -461,7 +472,8 @@ export default function Composer({
       images.length > 0 ||
       documents.length > 0 ||
       picked.length > 0 ||
-      pickedEmployees.length > 0
+      pickedEmployees.length > 0 ||
+      pickedRecipes.length > 0
   );
 
   useEffect(() => {
@@ -494,7 +506,11 @@ export default function Composer({
     if (!sessionId || !onEnqueue || !hasDraft) return;
     const rawDraftText = text.trim();
     const draftQuotes = [...quotes];
-    const draftText = serializeQuotesWithPrompt(draftQuotes, rawDraftText);
+    const draftRecipes = [...pickedRecipes];
+    const draftText = prependRecipeReferences(
+      serializeQuotesWithPrompt(draftQuotes, rawDraftText),
+      draftRecipes
+    );
     const draftImages = [...images];
     const draftDocs = [...documents];
     const draftSkills = [...picked];
@@ -506,6 +522,7 @@ export default function Composer({
     clearQuotes();
     for (const sk of draftSkills) removeSkill(sk.name);
     for (const emp of draftEmployees) removeEmployee(emp.member_post_id);
+    for (const rec of draftRecipes) removeRecipe(rec.name);
     for (const im of draftImages) removeImage(im.id);
     for (const doc of draftDocs) removeDocument(doc.id);
     try {
@@ -538,6 +555,7 @@ export default function Composer({
       }
       for (const sk of draftSkills) addSkill(sk);
       for (const emp of draftEmployees) addEmployee(emp);
+      for (const rec of draftRecipes) addRecipe(rec);
       restoreAttachments(draftImages, draftDocs);
     }
   }, [
@@ -550,16 +568,19 @@ export default function Composer({
     documents,
     picked,
     pickedEmployees,
+    pickedRecipes,
     setText,
     clearQuotes,
     addQuote,
     removeSkill,
     removeEmployee,
+    removeRecipe,
     removeImage,
     removeDocument,
     restoreAttachments,
     addSkill,
     addEmployee,
+    addRecipe,
   ]);
 
   const handlePrimarySubmit = useCallback(async () => {
@@ -1273,6 +1294,10 @@ export default function Composer({
           employees={pickedEmployees}
           onAddEmployee={addEmployee}
           onRemoveEmployee={removeEmployee}
+          recipes={pickedRecipes}
+          onAddRecipe={addRecipe}
+          onRemoveRecipe={removeRecipe}
+          onOpenRecipeOverlay={onOpenRecipeOverlay}
           quotes={quotes}
           onAddQuote={addQuote}
           onUpdateQuoteNote={updateQuoteNote}

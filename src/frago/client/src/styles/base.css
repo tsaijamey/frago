@@ -5645,6 +5645,375 @@ button.au-rail-card {
   gap: 10px;
 }
 
+/* === 会话内留背影配方浮层与 `+` 双入口菜单（PM-RELEASE-20261217-SESSION-RECIPE-OVERLAY-1） === */
+.wb-plus-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 30;
+  min-width: 176px;
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.22));
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.wb-plus-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.wb-plus-menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.wb-plus-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.wb-plus-menu-kbd {
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-family: var(--font-mono, monospace);
+  font-size: 10.5px;
+}
+
+.wb-return-recipe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 220px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-accent);
+  background: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  color: var(--accent-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, filter 120ms ease;
+}
+
+.wb-return-recipe-pill:hover {
+  background: color-mix(in srgb, var(--accent-primary) 16%, transparent);
+}
+
+.wb-return-recipe-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ro-backdrop {
+  z-index: 1120;
+  padding: 20px;
+}
+
+.ro-backdrop[hidden] {
+  display: none !important;
+}
+
+.ro-frame {
+  width: 90vw;
+  max-width: 90vw;
+  height: 88vh;
+  max-height: 88vh;
+  position: relative;
+}
+
+.ro-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-secondary);
+  flex-shrink: 0;
+}
+
+.ro-topbar-left,
+.ro-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ro-topbar-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.ro-topbar-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.ro-topbar-slot {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+}
+
+.ro-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.ro-status-chip.is-busy {
+  color: var(--accent-primary);
+  border-color: color-mix(in srgb, var(--accent-primary) 38%, transparent);
+}
+
+.ro-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.ro-status-chip.is-busy .ro-status-dot {
+  background: var(--accent-primary);
+}
+
+.ro-kbd-hint {
+  font-size: 11px;
+  color: var(--text-dim, var(--text-muted));
+  white-space: nowrap;
+  user-select: none;
+  margin-right: 4px;
+}
+
+@media (max-width: 1080px) {
+  .ro-kbd-hint {
+    display: none;
+  }
+}
+
+.ro-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.ro-icon-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ro-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.ro-icon-btn.is-active {
+  color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent-primary) 40%, transparent);
+}
+
+.ro-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ro-text-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ro-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg-primary);
+  overflow: hidden;
+}
+
+.ro-iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: var(--bg-primary);
+}
+
+/* 06b 返修铁律：瞬时圆胶囊输入层 + 正上方独立托盘（8px 净空、1px 对称细边框、无左侧粗竖线） */
+.ro-float-composer-wrap {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  width: min(680px, calc(100% - 48px));
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.ro-float-composer-wrap > * {
+  pointer-events: auto;
+}
+
+.ro-float-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  max-width: 100%;
+}
+
+.ro-float-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-elevated, var(--bg-primary));
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.2));
+}
+
+.ro-float-quote-text {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.ro-float-src-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ro-float-thumb {
+  width: 44px;
+  height: 44px;
+  border-radius: 7px;
+  object-fit: cover;
+  border: 1px solid var(--border-color);
+  flex-shrink: 0;
+}
+
+.ro-float-pill-shadow {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24), var(--shadow-md, 0 4px 12px rgba(0, 0, 0, 0.14));
+}
+
+.ro-first-tip {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 35;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-elevated, var(--bg-primary));
+  color: var(--text-secondary);
+  font-size: 12px;
+  box-shadow: var(--shadow-md, 0 6px 18px rgba(0, 0, 0, 0.18));
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.ro-dirty-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent-warning, #eab308) 45%, transparent);
+  background: color-mix(in srgb, var(--accent-warning, #eab308) 12%, transparent);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ro-dirty-refresh-btn {
+  border: none;
+  background: transparent;
+  color: var(--accent-primary);
+  font-weight: 600;
+  font-size: 11.5px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.ro-dirty-refresh-btn:hover {
+  text-decoration: underline;
+}
+
 /* === 减弱动态效果（prefers-reduced-motion: reduce）=====================
    系统打开「减弱动态效果」的人，多半是前庭功能敏感——旋转与呼吸脉冲对他们是真实困扰，
    不是审美偏好。此前全站只有两条针对性规则（composer-walker-sprite、live-border），

@@ -18,14 +18,14 @@ export function shortDirectiveDesc(text: string, max = DIRECTIVE_QUOTE_DESC_CHAR
 }
 
 export interface DirectiveQuoteProps {
-  prefix: '/' | '@';
+  prefix: '/' | '@' | '#';
   name: string;
   title?: string | null;
   badge?: string | null;
   description?: string | null;
   variant?: 'default' | 'accent';
   testId: string;
-  dataAttrKey: 'data-skill' | 'data-employee';
+  dataAttrKey: 'data-skill' | 'data-employee' | 'data-recipe';
   removeTestId?: string;
   removeAriaLabel?: string;
   onRemove?: () => void;

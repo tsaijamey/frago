@@ -29,7 +29,7 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { AlertTriangle, ChevronLeft, Crosshair, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, Crosshair, Layers, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import EmployeeAvatarModal, {
@@ -47,6 +47,9 @@ import { shortenPathMiddle, withTilde } from './filePaths';
 import { marksAboard, quotesAboard, type LocateState } from './StackPanel';
 import StackPopover, { type StackPopoverState } from './StackPopover';
 import Composer, { blockReason, type ComposerNotice, type ComposerUsage } from './Composer';
+import SessionRecipeOverlay, { type SessionRecipeOverlayRecord } from './SessionRecipeOverlay';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
+import type { RecipeItem } from '@/types/api';
 import { squeeze, type BranchExtras, type MarkAnchor } from './SelectionQuote';
 import { DecisionCardContext } from './DecisionCard';
 import DecisionInboxView from './DecisionInboxView';
@@ -298,7 +301,7 @@ export default function SessionWorkbenchPage() {
   }, [selectedId]);
   const pendingWorkbenchLaunch = usePageStore((s) => s.pendingWorkbenchLaunch);
   const consumePendingWorkbenchLaunch = usePageStore((s) => s.consumePendingWorkbenchLaunch);
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
   const showToast = useAppStore((s) => s.showToast);
   /**
@@ -1033,6 +1036,112 @@ export default function SessionWorkbenchPage() {
   const [directSend, setDirectSend] = useState<{ text: string; at: number } | null>(null);
   const directSendSeq = useRef(0);
   useEffect(() => setDirectSend(null), [selectedId]);
+
+  /**
+   * 阶段 2 · 会话内留背影保活配方浮层表（纯 L1 会话作用域瞬态，按 sessionId 严格隔离）：
+   * - 切会话时原会话浮层保活隐藏不卸载；
+   * - 点外露背影或顶栏收起钮置 minimized=true，顶栏露出「回到配方」轻胶囊一键还原；
+   * - 点关闭钮才从表里移除真正卸载。
+   */
+  const [overlaysBySession, setOverlaysBySession] = useState<
+    Record<string, SessionRecipeOverlayRecord>
+  >({});
+
+  const openSessionRecipeOverlay = useCallback(
+    (
+      targetSessionId: string,
+      recipe: { name: string; title?: string | null; slot?: string | null; resourceId?: string }
+    ) => {
+      const sid = targetSessionId.trim();
+      const name = recipe.name.trim();
+      if (!sid || !name) return;
+      const slot = (recipe.slot || 'default').trim() || 'default';
+      setOverlaysBySession((prev) => ({
+        ...prev,
+        [sid]: {
+          sessionId: sid,
+          recipeName: name,
+          recipeTitle: recipe.title ?? prev[sid]?.recipeTitle ?? null,
+          slot,
+          resourceId: recipe.resourceId,
+          minimized: false,
+          openedAt: Date.now(),
+        },
+      }));
+    },
+    []
+  );
+
+  const minimizeSessionRecipeOverlay = useCallback((targetSessionId: string) => {
+    setOverlaysBySession((prev) => {
+      const cur = prev[targetSessionId];
+      if (!cur || cur.minimized) return prev;
+      return { ...prev, [targetSessionId]: { ...cur, minimized: true } };
+    });
+  }, []);
+
+  const restoreSessionRecipeOverlay = useCallback((targetSessionId: string) => {
+    setOverlaysBySession((prev) => {
+      const cur = prev[targetSessionId];
+      if (!cur || !cur.minimized) return prev;
+      return { ...prev, [targetSessionId]: { ...cur, minimized: false } };
+    });
+  }, []);
+
+  const closeSessionRecipeOverlay = useCallback((targetSessionId: string) => {
+    setOverlaysBySession((prev) => {
+      if (!(targetSessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetSessionId];
+      return next;
+    });
+  }, []);
+
+  const handleComposerOpenRecipeOverlay = useCallback(
+    (recipe: RecipeItem) => {
+      if (!selectedId) return;
+      const titles = recipe.title || {};
+      const lang = (i18n.language || '').toLowerCase();
+      const title = lang.startsWith('zh')
+        ? titles['zh-CN'] || titles.zh || titles.en || null
+        : titles.en || titles['zh-CN'] || titles.zh || null;
+      openSessionRecipeOverlay(selectedId, {
+        name: recipe.name,
+        title,
+        slot: 'default',
+      });
+    },
+    [selectedId, i18n.language, openSessionRecipeOverlay]
+  );
+
+  const handleUpgradeOverlayToDesktop = useCallback((_recipeName: string, _slot: string) => {
+    usePageStore.getState().switchPage('desktop');
+  }, []);
+
+  // 订阅 L2 全局同步引擎的 RECIPE_APP_OPEN：携带 source_session_id 时原位拉起该会话留背影浮层
+  useEffect(() => {
+    const engine = getSessionSyncEngine();
+    return engine.onRecipeAppOpen((ev) => {
+      if (!ev.sourceSessionId) return false;
+      const targetSid = ev.sourceSessionId;
+      const recipesList = useDataStore.getState().recipes;
+      const matched = recipesList.find((r) => r.name === ev.name);
+      const titles = matched?.title || {};
+      const lang = (i18n.language || '').toLowerCase();
+      const title = lang.startsWith('zh')
+        ? titles['zh-CN'] || titles.zh || titles.en || null
+        : titles.en || titles['zh-CN'] || titles.zh || null;
+      openSessionRecipeOverlay(targetSid, {
+        name: ev.name,
+        title,
+        slot: ev.slot,
+        resourceId: ev.resourceId,
+      });
+      return true;
+    });
+  }, [i18n.language, openSessionRecipeOverlay]);
+
+  const activeSessionOverlay = selectedId ? overlaysBySession[selectedId] ?? null : null;
 
   /** 暂存条目「填入输入框」：带 sourceMarkId 落进 Composer 草稿，并自动关闭单条浮层。 */
   const fillFromStack = useCallback((mark: WorkbenchMark) => {
@@ -2137,6 +2246,24 @@ export default function SessionWorkbenchPage() {
               Close tmux session（只在开在 tmux 里时出现，在干活先确认）｜ Delete session（先确认）。
               关掉之后清单重取；删掉之后中栏退回清单态——再停在那一场上，记录流对着一个已经
               不存在的编号接着问。 */}
+          {selected && activeSessionOverlay && activeSessionOverlay.minimized ? (
+            <button
+              type="button"
+              data-testid="head-return-recipe-pill"
+              className="wb-return-recipe-pill"
+              title={t('workbench.recipeOverlay.returnPillTitle')}
+              onClick={() => restoreSessionRecipeOverlay(selected.session_id)}
+            >
+              <Layers size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>
+                {t('workbench.recipeOverlay.returnPill', {
+                  name:
+                    activeSessionOverlay.recipeTitle ||
+                    activeSessionOverlay.recipeName.replace(/_/g, ' '),
+                })}
+              </span>
+            </button>
+          ) : null}
           {selected ? (
             <SessionMenu
               session={selected}
@@ -2410,6 +2537,7 @@ export default function SessionWorkbenchPage() {
           onMoveQueueItem={sessionQueue.move}
           callbackInbox={callbackInbox.inbox}
           callbackHolding={callbackHolding}
+          onOpenRecipeOverlay={selectedId ? handleComposerOpenRecipeOverlay : undefined}
           onSent={(outboundId) => {
             void reload();
             void sessions.reload();
@@ -2571,6 +2699,20 @@ export default function SessionWorkbenchPage() {
           void sessions.reload();
         }}
       />
+
+      {/* 会话内留背影保活配方模态浮层：按 sessionId 隔离挂载，切会话保活隐藏绝不串台 */}
+      {Object.values(overlaysBySession).map((rec) => (
+        <SessionRecipeOverlay
+          key={rec.sessionId}
+          boundSessionId={rec.sessionId}
+          record={rec}
+          visible={selectedId === rec.sessionId && !rec.minimized}
+          sessionRunning={selectedId === rec.sessionId ? sessionRunning : false}
+          onMinimize={minimizeSessionRecipeOverlay}
+          onClose={closeSessionRecipeOverlay}
+          onUpgradeToDesktop={handleUpgradeOverlayToDesktop}
+        />
+      ))}
     </div>
   );
 }

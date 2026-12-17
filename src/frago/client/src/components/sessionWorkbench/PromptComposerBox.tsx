@@ -22,10 +22,10 @@ import {
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowUp, Loader2, Paperclip, Plus, SendHorizontal } from 'lucide-react';
+import { ArrowUp, Layers, Loader2, Paperclip, Plus, SendHorizontal } from 'lucide-react';
 import { MAX_ATTACHMENTS } from '@/hooks/useAttachments';
 import { useDataStore } from '@/stores/dataStore';
-import type { EmployeeItem, SkillItem } from '@/types/api';
+import type { EmployeeItem, RecipeItem, SkillItem } from '@/types/api';
 import {
   extractPairedQuotesFromText,
   parseTextQuoteBlocks,
@@ -34,18 +34,21 @@ import {
 import DirectiveMenu, {
   directiveQuery,
   filterEmployees,
+  filterRecipes,
   filterSkills,
   mentionQuery,
+  recipeQuery,
   slashQuery,
   type DirectiveMenuEntry,
 } from './DirectiveMenu';
 import { EmployeeQuote } from './EmployeeQuote';
+import { RecipeQuote } from './RecipeQuote';
 import { SkillQuote } from './SkillQuote';
 import { ComposerTextQuotes } from './TextQuote';
 
 const LINE_PX = 24;
 
-export { directiveQuery, mentionQuery, slashQuery };
+export { directiveQuery, mentionQuery, recipeQuery, slashQuery };
 
 /**
  * 从剪贴板事件数据中提取文件列表：优先读取 `files`，若为空则回退遍历 `items`（`kind === 'file'`），
@@ -82,6 +85,13 @@ export interface PromptComposerBoxProps {
   onAddEmployee?: (employee: EmployeeItem) => void;
   onRemoveEmployee?: (id: string) => void;
   employeesCatalog?: EmployeeItem[];
+  /** 已挂载的 `#` 配方引用签（句中或纯脚本配方自动挂签随消息发给代理）。 */
+  recipes?: RecipeItem[];
+  onAddRecipe?: (recipe: RecipeItem) => void;
+  onRemoveRecipe?: (name: string) => void;
+  /** 空输入框选择带交互界面的配方时，直接原地展开留背影浮层而不发消息。 */
+  onOpenRecipeOverlay?: (recipe: RecipeItem) => void;
+  recipesCatalog?: RecipeItem[];
   quotes?: ComposerQuoteItem[];
   onAddQuote?: (
     quoteText: string,
@@ -166,6 +176,11 @@ export default function PromptComposerBox({
   onAddEmployee,
   onRemoveEmployee,
   employeesCatalog,
+  recipes = [],
+  onAddRecipe,
+  onRemoveRecipe,
+  onOpenRecipeOverlay,
+  recipesCatalog,
   quotes = [],
   onAddQuote,
   onUpdateQuoteNote,
@@ -209,17 +224,20 @@ export default function PromptComposerBox({
   renderLeftActions,
   topEdgeOverlay,
 }: PromptComposerBoxProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const box = useRef<HTMLTextAreaElement>(null);
   const internalCaretTo = useRef<number | null>(null);
   const caretTo = caretToRef ?? internalCaretTo;
   const filePicker = useRef<HTMLInputElement>(null);
+  const plusMenuRef = useRef<HTMLDivElement>(null);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [focused, setFocused] = useState(autoFocus);
   const isComposingRef = useRef(false);
   const [imeTick, setImeTick] = useState(0);
   const [latchedExpanded, setLatchedExpanded] = useState(false);
 
-  const hasDirectives = employees.length > 0 || skills.length > 0;
+  const supportsRecipes = Boolean(onOpenRecipeOverlay || onAddRecipe);
+  const hasDirectives = employees.length > 0 || skills.length > 0 || recipes.length > 0;
   const hasQuotes = quotes.length > 0;
   const isCompact = variant === 'compact';
   const hasTopSlot = Boolean(headerSlot || hasDirectives || hasQuotes || bannerSlot);
@@ -245,38 +263,83 @@ export default function PromptComposerBox({
     if (autoFocus) box.current?.focus();
   }, [autoFocus]);
 
-  // ── 敲 `/` 挑 skill 与敲 `@` 挑员工（统一走 DirectiveMenu） ──
+  // ── 敲 `/` 挑 skill、敲 `@` 挑员工、敲 `#` 挑配方（统一走 DirectiveMenu） ──
   const allSkills = useDataStore((s) => s.skills);
   const loadSkills = useDataStore((s) => s.loadSkills);
   const storeEmployees = useDataStore((s) => s.employees);
   const loadEmployees = useDataStore((s) => s.loadEmployees);
+  const storeRecipes = useDataStore((s) => s.recipes);
+  const loadRecipes = useDataStore((s) => s.loadRecipes);
 
   const allEmployees = useMemo(
     () => (employeesCatalog && employeesCatalog.length > 0 ? employeesCatalog : storeEmployees),
     [employeesCatalog, storeEmployees]
   );
 
+  const allRecipes = useMemo<RecipeItem[]>(() => {
+    if (recipesCatalog && recipesCatalog.length > 0) return recipesCatalog;
+    return storeRecipes.map((r) => ({
+      name: r.name,
+      title: r.title || {},
+      folder: r.folder ?? null,
+      description: r.description,
+      category: r.category,
+      icon: r.icon,
+      tags: r.tags || [],
+      path: r.path,
+      source: r.source,
+      runtime: r.runtime,
+      has_page: Boolean(r.has_page),
+    }));
+  }, [recipesCatalog, storeRecipes]);
+
+  const resolveRecipeTitle = useCallback(
+    (item: RecipeItem): string | undefined => {
+      const titles = item.title || {};
+      const lang = (i18n.language || '').toLowerCase();
+      const hit = lang.startsWith('zh')
+        ? titles['zh-CN'] || titles.zh || titles.en
+        : titles.en || titles['zh-CN'] || titles.zh;
+      return hit && hit.trim() && hit.trim() !== item.name ? hit.trim() : undefined;
+    },
+    [i18n.language]
+  );
+
   const [caret, setCaret] = useState(0);
   const [menuActive, setMenuActive] = useState(0);
-  // Esc 关掉的是"这一个 `/` 或 `@`"：记下它的位置，光标还停在它后面就不再弹；换一个位置照弹。
+  // Esc 关掉的是"这一个 `/`、`@` 或 `#`"：记下它的位置，光标还停在它后面就不再弹；换一个位置照弹。
   const [dismissedAt, setDismissedAt] = useState<string | null>(null);
 
   const rawDirective = focused && !disabled ? directiveQuery(text, caret) : null;
   const directive =
-    rawDirective && (rawDirective.trigger === '/' || Boolean(onAddEmployee))
+    rawDirective &&
+    (rawDirective.trigger === '/' ||
+      (rawDirective.trigger === '@' && Boolean(onAddEmployee)) ||
+      (rawDirective.trigger === '#' && supportsRecipes))
       ? rawDirective
       : null;
   const directiveId = directive ? `${directive.trigger}:${directive.start}` : null;
   const menuOpen = directive !== null && directiveId !== dismissedAt;
   const menuQuery = directive?.query ?? '';
 
-  const menuEntries = useMemo<DirectiveMenuEntry<SkillItem | EmployeeItem>[]>(() => {
+  const menuEntries = useMemo<DirectiveMenuEntry<SkillItem | EmployeeItem | RecipeItem>[]>(() => {
     if (!menuOpen || !directive) return [];
     if (directive.trigger === '/') {
       return filterSkills(allSkills, menuQuery).map((item) => ({
         key: item.name,
         trigger: '/',
         name: item.name,
+        description: item.description,
+        raw: item,
+      }));
+    }
+    if (directive.trigger === '#') {
+      return filterRecipes(allRecipes, menuQuery).map((item) => ({
+        key: item.name,
+        trigger: '#',
+        name: item.name,
+        title: resolveRecipeTitle(item),
+        badge: item.has_page ? t('workbench.recipes.badgeUi') : t('workbench.recipes.badgeCli'),
         description: item.description,
         raw: item,
       }));
@@ -290,7 +353,7 @@ export default function PromptComposerBox({
       description: item.work_scope || item.description,
       raw: item,
     }));
-  }, [menuOpen, directive, allSkills, allEmployees, menuQuery]);
+  }, [menuOpen, directive, allSkills, allEmployees, allRecipes, menuQuery, resolveRecipeTitle, t]);
 
   useEffect(() => setMenuActive(0), [directive?.trigger, menuQuery]);
 
@@ -313,12 +376,82 @@ export default function PromptComposerBox({
     if (employeesWanted) void loadEmployees();
   }, [employeesWanted, loadEmployees]);
 
+  const recipesWanted =
+    menuOpen && directive?.trigger === '#' && supportsRecipes && allRecipes.length === 0;
+  useEffect(() => {
+    if (recipesWanted) void loadRecipes();
+  }, [recipesWanted, loadRecipes]);
+
+  useEffect(() => {
+    if (!plusMenuOpen) return;
+    const onDocPointerDown = (ev: MouseEvent) => {
+      if (plusMenuRef.current && !plusMenuRef.current.contains(ev.target as Node)) {
+        setPlusMenuOpen(false);
+      }
+    };
+    const onDocKeyDown = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setPlusMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocPointerDown);
+    document.addEventListener('keydown', onDocKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocPointerDown);
+      document.removeEventListener('keydown', onDocKeyDown);
+    };
+  }, [plusMenuOpen]);
+
+  const triggerRecipeDirective = useCallback(() => {
+    setPlusMenuOpen(false);
+    const el = box.current;
+    const pos = el?.selectionStart ?? text.length;
+    const end = el?.selectionEnd ?? text.length;
+    const before = text.slice(0, pos);
+    const after = text.slice(end);
+    const needsSpace = before.length > 0 && !/\s$/.test(before);
+    const inserted = needsSpace ? ' #' : '#';
+    const nextText = before + inserted + after;
+    const nextCaret = before.length + inserted.length;
+    caretTo.current = nextCaret;
+    setFocused(true);
+    setCaret(nextCaret);
+    setDismissedAt(null);
+    onChangeText(nextText);
+    if (allRecipes.length === 0) {
+      void loadRecipes();
+    }
+    requestAnimationFrame(() => {
+      const target = box.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
+  }, [text, caretTo, onChangeText, allRecipes.length, loadRecipes]);
+
   const pickDirectiveEntry = useCallback(
-    (entry: DirectiveMenuEntry<SkillItem | EmployeeItem>) => {
+    (entry: DirectiveMenuEntry<SkillItem | EmployeeItem | RecipeItem>) => {
       if (!directive) return;
       const next = text.slice(0, directive.start) + text.slice(caret);
       if (entry.trigger === '/') {
         onAddSkill(entry.raw as SkillItem);
+      } else if (entry.trigger === '#') {
+        const pickedRecipe = entry.raw as RecipeItem;
+        const isEmptyInput =
+          next.trim().length === 0 &&
+          quotes.length === 0 &&
+          skills.length === 0 &&
+          employees.length === 0 &&
+          recipes.length === 0 &&
+          attachCount === 0;
+        if (pickedRecipe.has_page && isEmptyInput && onOpenRecipeOverlay) {
+          onOpenRecipeOverlay(pickedRecipe);
+        } else if (onAddRecipe) {
+          onAddRecipe(pickedRecipe);
+        } else if (pickedRecipe.has_page && onOpenRecipeOverlay) {
+          onOpenRecipeOverlay(pickedRecipe);
+        }
       } else if (onAddEmployee) {
         onAddEmployee(entry.raw as EmployeeItem);
       }
@@ -326,7 +459,22 @@ export default function PromptComposerBox({
       setCaret(directive.start);
       onChangeText(next);
     },
-    [directive, text, caret, onAddSkill, onAddEmployee, onChangeText, caretTo]
+    [
+      directive,
+      text,
+      caret,
+      quotes.length,
+      skills.length,
+      employees.length,
+      recipes.length,
+      attachCount,
+      onAddSkill,
+      onAddEmployee,
+      onAddRecipe,
+      onOpenRecipeOverlay,
+      onChangeText,
+      caretTo,
+    ]
   );
 
   useLayoutEffect(() => {
@@ -496,15 +644,37 @@ export default function PromptComposerBox({
         titleText={
           directive.trigger === '@'
             ? t('workbench.employees.menuTitle')
-            : t('workbench.skills.menuTitle')
+            : directive.trigger === '#'
+              ? t('workbench.recipes.menuTitle')
+              : t('workbench.skills.menuTitle')
         }
-        testId={directive.trigger === '@' ? 'employee-menu' : 'skill-menu'}
-        itemTestId={directive.trigger === '@' ? 'employee-menu-item' : 'skill-menu-item'}
-        emptyTestId={directive.trigger === '@' ? 'employee-menu-empty' : 'skill-menu-empty'}
+        testId={
+          directive.trigger === '@'
+            ? 'employee-menu'
+            : directive.trigger === '#'
+              ? 'recipe-menu'
+              : 'skill-menu'
+        }
+        itemTestId={
+          directive.trigger === '@'
+            ? 'employee-menu-item'
+            : directive.trigger === '#'
+              ? 'recipe-menu-item'
+              : 'skill-menu-item'
+        }
+        emptyTestId={
+          directive.trigger === '@'
+            ? 'employee-menu-empty'
+            : directive.trigger === '#'
+              ? 'recipe-menu-empty'
+              : 'skill-menu-empty'
+        }
         emptyText={
           directive.trigger === '@'
             ? t('workbench.employees.noMatch')
-            : t('workbench.skills.noMatch')
+            : directive.trigger === '#'
+              ? t('workbench.recipes.noMatch')
+              : t('workbench.skills.noMatch')
         }
         onSelect={pickDirectiveEntry}
         onHover={setMenuActive}
@@ -516,6 +686,7 @@ export default function PromptComposerBox({
       data-testid={`${idPrefix}-skills`}
       data-has-employees={employees.length > 0 ? 'yes' : 'no'}
       data-has-skills={skills.length > 0 ? 'yes' : 'no'}
+      data-has-recipes={recipes.length > 0 ? 'yes' : 'no'}
       className="mb-1.5 flex flex-wrap gap-1.5"
     >
       {employees.map((emp) => (
@@ -534,6 +705,16 @@ export default function PromptComposerBox({
           name={skill.name}
           description={skill.description}
           onRemove={() => onRemoveSkill(skill.name)}
+        />
+      ))}
+      {recipes.map((rec) => (
+        <RecipeQuote
+          key={rec.name}
+          name={rec.name}
+          title={resolveRecipeTitle(rec)}
+          hasPage={Boolean(rec.has_page)}
+          description={rec.description}
+          onRemove={onRemoveRecipe ? () => onRemoveRecipe(rec.name) : undefined}
         />
       ))}
     </div>
@@ -655,6 +836,55 @@ export default function PromptComposerBox({
                 <Paperclip size={13} strokeWidth={1.5} />
                 {attachButtonLabel}
               </button>
+            ) : supportsRecipes ? (
+              <div ref={plusMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-testid={`${idPrefix}-pick`}
+                  aria-label={t('workbench.composer.plusMenuAria')}
+                  aria-haspopup="menu"
+                  aria-expanded={plusMenuOpen}
+                  title={t('workbench.composer.plusMenuTitle')}
+                  disabled={disabled}
+                  onClick={() => setPlusMenuOpen((prev) => !prev)}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"
+                >
+                  <Plus size={17} strokeWidth={1.6} />
+                </button>
+                {plusMenuOpen ? (
+                  <div
+                    role="menu"
+                    data-testid={`${idPrefix}-plus-menu`}
+                    className="wb-plus-menu"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid={`${idPrefix}-plus-open-recipe`}
+                      onClick={triggerRecipeDirective}
+                      className="wb-plus-menu-item"
+                    >
+                      <Layers size={14} strokeWidth={1.6} />
+                      <span>{t('workbench.recipes.openFromPlus')}</span>
+                      <kbd className="wb-plus-menu-kbd">#</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid={`${idPrefix}-plus-attach`}
+                      disabled={attachCount >= MAX_ATTACHMENTS}
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        filePicker.current?.click();
+                      }}
+                      className="wb-plus-menu-item"
+                    >
+                      <Paperclip size={14} strokeWidth={1.6} />
+                      <span>{t('workbench.composer.addAttachment')}</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
             ) : (
               <button
                 type="button"

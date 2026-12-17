@@ -26,7 +26,7 @@ import {
   selectSessionSending,
 } from '@/selectors/sessionWorkbenchSelectors';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
-import type { EmployeeItem, SkillItem } from '@/types/api';
+import type { EmployeeItem, RecipeItem, SkillItem } from '@/types/api';
 import {
   serializeQuotesWithPrompt,
   type ComposerQuoteItem,
@@ -73,6 +73,9 @@ export interface SendToSessionState {
   employees: EmployeeItem[];
   addEmployee: (employee: EmployeeItem) => void;
   removeEmployee: (id: string) => void;
+  recipes: RecipeItem[];
+  addRecipe: (recipe: RecipeItem) => void;
+  removeRecipe: (name: string) => void;
   quotes: ComposerQuoteItem[];
   addQuote: (
     text: string,
@@ -102,6 +105,16 @@ interface OutboundPayload {
   documents: AttachedDoc[];
   skills: SkillItem[];
   employees: EmployeeItem[];
+  recipes: RecipeItem[];
+}
+
+export function prependRecipeReferences(text: string, recipes: RecipeItem[]): string {
+  if (!recipes.length) return text;
+  const refs = recipes
+    .map((r) => `#${r.name}${r.has_page ? ' (UI)' : ''}`)
+    .join(', ');
+  const header = `[frago-recipe-ref: ${refs}]`;
+  return text ? `${header}\n${text}` : header;
 }
 
 export async function sendToSession(
@@ -189,6 +202,7 @@ export function useSendToSession(
   const [text, setText] = useState('');
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [employees, setEmployees] = useState<EmployeeItem[]>([]);
+  const [recipes, setRecipes] = useState<RecipeItem[]>([]);
   const [quotes, setQuotes] = useState<ComposerQuoteItem[]>([]);
   const quoteIdSeq = useRef(0);
   const { images, documents, addFiles, removeImage, removeDocument, clear, restore } =
@@ -230,7 +244,8 @@ export function useSendToSession(
     images.length === 0 &&
     documents.length === 0 &&
     skills.length === 0 &&
-    employees.length === 0;
+    employees.length === 0 &&
+    recipes.length === 0;
 
   const mounted = useRef(true);
   const onSentRef = useRef(onSent);
@@ -260,7 +275,8 @@ export function useSendToSession(
       images.length > 0 ||
       documents.length > 0 ||
       skills.length > 0 ||
-      employees.length > 0
+      employees.length > 0 ||
+      recipes.length > 0
   );
   useEffect(() => {
     if (!sessionId) return;
@@ -278,6 +294,7 @@ export function useSendToSession(
       setText('');
       setSkills([]);
       setEmployees([]);
+      setRecipes([]);
       setQuotes([]);
       clear();
     }
@@ -322,6 +339,7 @@ export function useSendToSession(
       documents: [],
       skills: [],
       employees: [],
+      recipes: [],
     };
     if (boxEmpty.current) {
       setText(failedText);
@@ -354,6 +372,12 @@ export function useSendToSession(
   }, []);
   const removeEmployee = useCallback((id: string) => {
     setEmployees((prev) => prev.filter((e) => e.member_post_id !== id));
+  }, []);
+  const addRecipe = useCallback((recipe: RecipeItem) => {
+    setRecipes((prev) => (prev.some((r) => r.name === recipe.name) ? prev : [...prev, recipe]));
+  }, []);
+  const removeRecipe = useCallback((name: string) => {
+    setRecipes((prev) => prev.filter((r) => r.name !== name));
   }, []);
   const addQuote = useCallback(
     (
@@ -416,6 +440,7 @@ export function useSendToSession(
       documents.length > 0 ||
       skills.length > 0 ||
       employees.length > 0 ||
+      recipes.length > 0 ||
       heldPayload !== null);
 
   const giveBack = useCallback(
@@ -435,6 +460,7 @@ export function useSendToSession(
         setQuotes(payload.quotes);
         setSkills(payload.skills);
         setEmployees(payload.employees);
+        setRecipes(payload.recipes);
         restore(payload.images, payload.documents);
         setFailedState({ sessionId: targetSessionId, intentId, payload, restoredToBox: true });
       } else {
@@ -504,7 +530,10 @@ export function useSendToSession(
     async (options?: { wait?: boolean }) => {
       if (!enabled || !sessionId || sending) return;
       const rawText = text.trim();
-      const serializedText = serializeQuotesWithPrompt(quotes, rawText);
+      const serializedText = prependRecipeReferences(
+        serializeQuotesWithPrompt(quotes, rawText),
+        recipes
+      );
       const payload: OutboundPayload = {
         text: serializedText,
         rawText,
@@ -513,6 +542,7 @@ export function useSendToSession(
         documents,
         skills,
         employees,
+        recipes,
       };
       const hasContent =
         Boolean(payload.text) ||
@@ -520,7 +550,8 @@ export function useSendToSession(
         payload.images.length > 0 ||
         payload.documents.length > 0 ||
         payload.skills.length > 0 ||
-        payload.employees.length > 0;
+        payload.employees.length > 0 ||
+        payload.recipes.length > 0;
       if (!hasContent) {
         if (heldPayload) {
           const retryPayload = heldPayload;
@@ -533,6 +564,7 @@ export function useSendToSession(
       setQuotes([]);
       setSkills([]);
       setEmployees([]);
+      setRecipes([]);
       clear();
       boxEmpty.current = true;
       await dispatch(payload, options);
@@ -548,6 +580,7 @@ export function useSendToSession(
       documents,
       skills,
       employees,
+      recipes,
       clear,
       dispatch,
     ]
@@ -556,7 +589,10 @@ export function useSendToSession(
   const interruptSend = useCallback(async (): Promise<boolean> => {
     if (!enabled || !sessionId || sending) return false;
     const rawText = text.trim();
-    const serializedText = serializeQuotesWithPrompt(quotes, rawText);
+    const serializedText = prependRecipeReferences(
+      serializeQuotesWithPrompt(quotes, rawText),
+      recipes
+    );
     const payload: OutboundPayload = {
       text: serializedText,
       rawText,
@@ -565,6 +601,7 @@ export function useSendToSession(
       documents,
       skills,
       employees,
+      recipes,
     };
     const hasContent =
       Boolean(payload.text) ||
@@ -572,7 +609,8 @@ export function useSendToSession(
       payload.images.length > 0 ||
       payload.documents.length > 0 ||
       payload.skills.length > 0 ||
-      payload.employees.length > 0;
+      payload.employees.length > 0 ||
+      payload.recipes.length > 0;
     if (!hasContent) return false;
 
     const targetSessionId = sessionId;
@@ -588,6 +626,7 @@ export function useSendToSession(
     setQuotes([]);
     setSkills([]);
     setEmployees([]);
+    setRecipes([]);
     clear();
     boxEmpty.current = true;
 
@@ -620,6 +659,7 @@ export function useSendToSession(
     documents,
     skills,
     employees,
+    recipes,
     clear,
     giveBack,
   ]);
@@ -647,6 +687,7 @@ export function useSendToSession(
         documents: [],
         skills: [],
         employees: [],
+        recipes: [],
       });
     },
     [enabled, sessionId, dispatch]
@@ -667,6 +708,9 @@ export function useSendToSession(
     employees,
     addEmployee,
     removeEmployee,
+    recipes,
+    addRecipe,
+    removeRecipe,
     quotes,
     addQuote,
     updateQuoteNote,
