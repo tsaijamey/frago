@@ -1165,21 +1165,31 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
     return out
 
 
+def _load_last_conversations_map() -> dict[str, str]:
+    """读取 ``cache/last_conversations.json``，返回 ``{workspace: conversation_id}``。"""
+    path = last_conversations_path()
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        key: value
+        for key, value in parsed.items()
+        if isinstance(key, str) and key and isinstance(value, str) and value
+    }
+
+
 def _last_conversation_for(directory: str) -> str | None:
     """``cache/last_conversations.json`` 里这个目录对应的会话编号。
 
     键是 agy 自己记下的目录原值，可能带软链接差异，故两侧都比一次。
     """
-    path = last_conversations_path()
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
+    parsed = _load_last_conversations_map()
     for key in (directory, normalize_directory(directory)):
         value = parsed.get(key)
-        if isinstance(value, str) and value:
+        if value:
             return value
     return None
 
@@ -1267,21 +1277,89 @@ def _recent_history_entries(since_s: float) -> list[tuple[str, str]]:
     return entries
 
 
+_SPOOL_HANDLE_RE = re.compile(
+    r"(?:employee|skill|prompt)-([A-Za-z0-9_-]{6,})-\d+-\d+\.md"
+)
+
+
+def _ws_in_candidates(workspace: str, candidates: set[str]) -> bool:
+    if not workspace:
+        return False
+    return workspace in candidates or normalize_directory(workspace) in candidates
+
+
+def _history_entry_matches_tail(entry_text: str, squeezed_tail: str) -> bool:
+    """判断单条压缩后的 history 文本是否与 ``squeezed_tail`` 匹配。
+
+    避免 1~2 字符短历史（如 ``ok`` / ``y``）经反向包含误命中任意长提示词。
+    """
+    if not entry_text or not squeezed_tail:
+        return False
+    if squeezed_tail in entry_text or entry_text == squeezed_tail:
+        return True
+    tail_slice = entry_text[-32:]
+    return len(tail_slice) >= 8 and tail_slice in squeezed_tail
+
+
+def _history_workspace_status(
+    candidates: set[str],
+    since_s: float,
+    squeezed_tail: str,
+    *,
+    entries: list[tuple[str, str]] | None = None,
+) -> Literal["none", "target_only", "other_only", "ambiguous"]:
+    """核对 ``history.jsonl`` 中命中 ``squeezed_tail`` 的记录归属目录分布。
+
+    - ``other_only``：仅落在其他目录，明确与目标目录冲突；
+    - ``ambiguous``：目标目录与其他目录均有同尾缀输入，未确认目录归属的会话不可凭尾缀认领；
+    - ``target_only``：仅在目标目录出现；
+    - ``none``：历史记录中无命中。
+    """
+    recent = _recent_history_entries(since_s) if entries is None else entries
+    if not recent:
+        return "none"
+    matched_workspaces = [
+        ws for ws, text in recent if _history_entry_matches_tail(text, squeezed_tail)
+    ]
+    if not matched_workspaces:
+        return "none"
+    in_target = any(_ws_in_candidates(ws, candidates) for ws in matched_workspaces)
+    in_other = any(not _ws_in_candidates(ws, candidates) for ws in matched_workspaces)
+    if in_other and not in_target:
+        return "other_only"
+    if in_other and in_target:
+        return "ambiguous"
+    return "target_only"
+
+
 def _history_contradicts_workspace(
     candidates: set[str], since_s: float, squeezed_tail: str
 ) -> bool:
     """若 ``history.jsonl`` 存在且记下了含 ``squeezed_tail`` 的近期输入，核对是否全落在别的目录。"""
-    entries = _recent_history_entries(since_s)
-    if not entries:
+    return _history_workspace_status(candidates, since_s, squeezed_tail) == "other_only"
+
+
+def _embedded_spool_handles(content: str) -> set[str]:
+    """提取 ``USER_INPUT`` 正文中嵌入的 frago 提示词载体把手集合。"""
+    if not content:
+        return set()
+    return set(_SPOOL_HANDLE_RE.findall(content))
+
+
+def _content_contradicts_claim(
+    first_content: str,
+    *,
+    safe_handle: str,
+    squeezed_tail: str,
+) -> bool:
+    """判断候选会话的首条 ``USER_INPUT`` 是否与本次认领线索明确矛盾。"""
+    if not first_content:
         return False
-    matched_workspaces = [
-        ws for ws, text in entries if squeezed_tail in text or text[-32:] in squeezed_tail
-    ]
-    if not matched_workspaces:
-        return False
-    return not any(
-        ws in candidates or normalize_directory(ws) in candidates for ws in matched_workspaces
-    )
+    if len(safe_handle) >= 6:
+        embedded = _embedded_spool_handles(first_content)
+        if embedded and safe_handle not in embedded:
+            return True
+    return bool(squeezed_tail and squeezed_tail not in _squeeze(first_content))
 
 
 def _iter_fresh_unclaimed_transcripts(
@@ -1289,6 +1367,9 @@ def _iter_fresh_unclaimed_transcripts(
     taken: set[str],
     conversations: dict[str, AgyConversation],
     matches_workspace: Any,
+    *,
+    last_conv_by_cid: dict[str, set[str]] | None = None,
+    candidates: set[str] | None = None,
 ) -> list[tuple[float, str, str]]:
     """枚举 ``brain/`` 下未认领、修改时刻不早于 ``since_s`` 且首条用户输入不早于 ``since_s`` 的转录。
 
@@ -1312,6 +1393,14 @@ def _iter_fresh_unclaimed_transcripts(
             continue
         conv = conversations.get(cid)
         if conv is not None and conv.workspace and not matches_workspace(conv):
+            continue
+        if (
+            (conv is None or not conv.workspace)
+            and last_conv_by_cid
+            and candidates
+            and cid in last_conv_by_cid
+            and not (last_conv_by_cid[cid] & candidates)
+        ):
             continue
         t_path = transcript_path(cid)
         try:
@@ -1339,17 +1428,17 @@ def claim_conversation(
 ) -> str | None:
     """认领会话编号：取工作目录匹配、在 ``since_ms`` 之后动过、且还没被认过的那个。
 
-    四个来源依次试：
+    四个来源依次试（所有路径均强制工作目录一致性校验与线索矛盾过滤，严禁跨目录抢绑）：
 
     1. **实时转录精确因果认领**（``brain/<id>/.system_generated/logs/transcript.jsonl``）——
-       agy 在按下回车后 2~4 秒内即写下第 0 步 ``USER_INPUT``，而 ``conversation_summaries.db``
-       在首轮连续调工具时可能滞后 60~95 秒才写入。若调用方给出了本次把手 ``handle``（落在
-       载体文件路径中）或提示词尾段 ``prompt_tail``，直接与新转录首条用户输入比对，秒级命中。
-    2. ``cache/last_conversations.json`` —— 目录最近一场会话线索。摘要库已有行时核对摘要库时刻；
-       摘要库尚未刷新时直接核对该会话转录文件的首条记录时刻。
-    3. 摘要库按时刻筛 —— 工作目录匹配、最后修改晚于锚点、且未被认过的那些里取**最早**起的那个。
-    4. ``history.jsonl`` + 新转录兜底 —— 跨进程未传 ``prompt_tail`` 且摘要库滞后时，用
-       ``history.jsonl`` 里记录的同目录近期输入文本配对新转录的首条 ``USER_INPUT``。
+       若调用方给出了本次把手 ``handle``（落在载体文件路径中）或提示词尾段 ``prompt_tail``，
+       先核验工作目录归属与 ``history.jsonl`` 跨目录歧义，再与新转录首条用户输入比对。
+    2. ``cache/last_conversations.json`` —— 目录最近一场会话线索。须核对目录归属与首条输入
+       不与本次 ``handle`` / ``prompt_tail`` 矛盾。
+    3. 摘要库按时刻筛 —— 工作目录匹配、最后修改晚于锚点、未被认过且不与线索矛盾；
+       同目录并发多候选且携带 ``handle`` 时禁止盲猜。
+    4. ``history.jsonl`` + 新转录兜底 —— 仅在调用方未提供 ``prompt_tail`` 且摘要库滞后时启用，
+       须确保尾缀非跨目录歧义且候选唯一。
 
     找不到返回 None，NEVER 抛。
     """
@@ -1379,50 +1468,99 @@ def claim_conversation(
         taken.update(s.strip() for s in exclude_ids if isinstance(s, str) and s.strip())
 
     def _matches(conv: AgyConversation) -> bool:
-        return conv.workspace in candidates or normalize_directory(conv.workspace) in candidates
+        return _ws_in_candidates(conv.workspace, candidates)
+
+    last_conv_by_cid: dict[str, set[str]] = {}
+    for ws, mapped_cid in _load_last_conversations_map().items():
+        last_conv_by_cid.setdefault(mapped_cid, set()).update({ws, normalize_directory(ws)})
+
+    def _workspace_verdict(cid: str) -> Literal["match", "mismatch", "unknown"]:
+        conv = conversations.get(cid)
+        if conv is not None and conv.workspace:
+            return "match" if _matches(conv) else "mismatch"
+        ws_set = last_conv_by_cid.get(cid)
+        if ws_set:
+            return "match" if bool(ws_set & candidates) else "mismatch"
+        return "unknown"
 
     safe_handle = (
         "".join(c if (c.isalnum() or c in "_-") else "_" for c in handle) if handle else ""
     )
     squeezed_tail = _squeeze(prompt_tail or "")
     fresh_transcripts: list[tuple[float, str, str]] | None = None
+    recent_history: list[tuple[str, str]] | None = None
+
+    def _get_recent_history() -> list[tuple[str, str]]:
+        nonlocal recent_history
+        if recent_history is None:
+            recent_history = _recent_history_entries(since_s)
+        return recent_history
+
+    def _get_fresh_transcripts() -> list[tuple[float, str, str]]:
+        nonlocal fresh_transcripts
+        if fresh_transcripts is None:
+            raw_fresh = _iter_fresh_unclaimed_transcripts(
+                since_s, taken, conversations, _matches
+            )
+            fresh_transcripts = [
+                (moment, cid, first_content)
+                for moment, cid, first_content in raw_fresh
+                if cid not in taken and _workspace_verdict(cid) != "mismatch"
+            ]
+        return fresh_transcripts
 
     if (len(safe_handle) >= 6) or squeezed_tail:
-        fresh_transcripts = _iter_fresh_unclaimed_transcripts(
-            since_s, taken, conversations, _matches
-        )
+        eligible_fresh = _get_fresh_transcripts()
         if len(safe_handle) >= 6:
             handle_hits = [
                 cid
-                for _moment, cid, first_content in fresh_transcripts
+                for _moment, cid, first_content in eligible_fresh
                 if first_content and safe_handle in first_content
             ]
             if len(handle_hits) == 1:
                 return handle_hits[0]
             if len(handle_hits) > 1:
                 return None
-        if squeezed_tail and not _history_contradicts_workspace(
-            candidates, since_s, squeezed_tail
-        ):
-            tail_hits = [
-                cid
-                for _moment, cid, first_content in fresh_transcripts
-                if first_content and squeezed_tail in _squeeze(first_content)
-            ]
-            if len(tail_hits) == 1:
-                return tail_hits[0]
-            if len(tail_hits) > 1:
-                return None
+        if squeezed_tail:
+            hist_status = _history_workspace_status(
+                candidates, since_s, squeezed_tail, entries=_get_recent_history()
+            )
+            if hist_status != "other_only":
+                require_confirmed_ws = hist_status == "ambiguous"
+                tail_hits = [
+                    cid
+                    for _moment, cid, first_content in eligible_fresh
+                    if first_content
+                    and squeezed_tail in _squeeze(first_content)
+                    and not _content_contradicts_claim(
+                        first_content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
+                    )
+                    and (not require_confirmed_ws or _workspace_verdict(cid) == "match")
+                ]
+                if len(tail_hits) == 1:
+                    return tail_hits[0]
+                if len(tail_hits) > 1:
+                    return None
         # 同目录并发歧义保护（#123）：存在多个未认领新鲜会话且有 handle 时，
         # 禁止落入启发式盲猜，宁可留待下一拍也不把甲认成乙。
-        if handle and len(fresh_transcripts) > 1:
+        if handle and len(eligible_fresh) > 1:
             return None
 
+    def _transcript_contradicts(cid: str) -> bool:
+        if not squeezed_tail and len(safe_handle) < 6:
+            return False
+        _ts, content = _first_user_input_from_transcript(transcript_path(cid))
+        return _content_contradicts_claim(
+            content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
+        )
+
     hinted = _last_conversation_for(directory)
-    if hinted and hinted not in taken:
+    if hinted and hinted not in taken and _workspace_verdict(hinted) != "mismatch":
         conv = conversations.get(hinted)
         if conv is not None:
-            if conv.last_modified >= since_s and _matches(conv):
+            if conv.last_modified >= since_s and _matches(conv) and not _transcript_contradicts(
+                hinted
+            ):
                 return hinted
         else:
             t_path = transcript_path(hinted)
@@ -1431,38 +1569,61 @@ def claim_conversation(
             except OSError:
                 st = None
             if st is not None and st.st_mtime + 1.0 >= since_s:
-                first_ts, _ = _first_user_input_from_transcript(t_path)
+                first_ts, first_content = _first_user_input_from_transcript(t_path)
                 moment = first_ts if first_ts is not None else st.st_mtime
-                if moment + 1.0 >= since_s:
+                if moment + 1.0 >= since_s and not _content_contradicts_claim(
+                    first_content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
+                ):
                     return hinted
 
-    best: tuple[float, str] | None = None
+    matching_convs: list[tuple[float, str]] = []
     for conv in conversations.values():
         if conv.conversation_id in taken or not _matches(conv):
             continue
         if conv.last_modified < since_s:
             continue
-        if best is None or conv.last_modified < best[0]:
-            best = (conv.last_modified, conv.conversation_id)
-    if best is not None:
-        return best[1]
+        if _transcript_contradicts(conv.conversation_id):
+            continue
+        matching_convs.append((conv.last_modified, conv.conversation_id))
+    if matching_convs:
+        if handle and len(matching_convs) > 1:
+            return None
+        matching_convs.sort(key=lambda item: (item[0], item[1]))
+        return matching_convs[0][1]
 
-    history_tails = [
-        text[-32:]
-        for ws, text in _recent_history_entries(since_s)
-        if (ws in candidates or normalize_directory(ws) in candidates) and text
-    ]
-    if history_tails:
-        if fresh_transcripts is None:
-            fresh_transcripts = _iter_fresh_unclaimed_transcripts(
-                since_s, taken, conversations, _matches
-            )
-        for _moment, cid, first_content in fresh_transcripts:
-            if not first_content:
-                continue
-            squeezed_content = _squeeze(first_content)
-            if any(ht in squeezed_content for ht in history_tails):
-                return cid
+    # 调用方已提供精确线索（prompt_tail）但未命中任何候选时，不再退回 history.jsonl
+    # 盲捞同目录其他并发会话的历史尾缀（#123）。
+    if not squeezed_tail:
+        recent = _get_recent_history()
+        history_tails = [
+            text[-32:]
+            for ws, text in recent
+            if _ws_in_candidates(ws, candidates) and text
+        ]
+        if history_tails:
+            eligible_fresh = _get_fresh_transcripts()
+            history_hits: list[str] = []
+            for _moment, cid, first_content in eligible_fresh:
+                if not first_content or _content_contradicts_claim(
+                    first_content, safe_handle=safe_handle, squeezed_tail=""
+                ):
+                    continue
+                squeezed_content = _squeeze(first_content)
+                verdict = _workspace_verdict(cid)
+                for ht in history_tails:
+                    if ht not in squeezed_content:
+                        continue
+                    ht_status = _history_workspace_status(
+                        candidates, since_s, ht, entries=recent
+                    )
+                    if ht_status == "other_only":
+                        continue
+                    if ht_status == "ambiguous" and verdict != "match":
+                        continue
+                    history_hits.append(cid)
+                    break
+            if len(history_hits) == 1:
+                return history_hits[0]
 
     return None
 
