@@ -77,7 +77,7 @@ def posts(monkeypatch):
 def client(monkeypatch):
     # 员工语境块是另一条路的事，这里换成一句占位，用例只盯目录。
     class _FakeService:
-        def build_business_context_block(self, _post_id):
+        def build_business_context_block(self, _post_id, **_kw):
             return "<frago-employee id='stock'>…</frago-employee>"
 
     monkeypatch.setattr("frago.server.routes.workbench.EmployeeOntologyService", _FakeService)
@@ -553,7 +553,7 @@ class TestEmployeeSession:
         )
 
         class _MultiEmpService:
-            def build_business_context_block(self, post_id: str) -> str:
+            def build_business_context_block(self, post_id: str, **_kw) -> str:
                 return f"<frago-employee id='{post_id}'>…</frago-employee>"
 
         monkeypatch.setattr(
