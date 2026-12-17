@@ -563,6 +563,76 @@ def _is_daemon_bg_task_start(record: dict[str, Any], content: str) -> bool:
     return bool(_BG_TASK_DAEMON_DESC_RE.search(content))
 
 
+DEFAULT_TIMER_EXPIRY_GRACE_S = 30.0
+_TIMER_DESC_VALUE_RE = re.compile(r"(?im)^\s*Task Description:\s*Timer:\s*([^,\n]+)")
+_TIMER_DURATION_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b",
+    re.IGNORECASE,
+)
+_CREATED_AT_LINE_RE = re.compile(r"(?im)^\s*Created At:\s*(.+)$")
+
+
+def _timer_expiry_grace_s() -> float:
+    raw = os.environ.get("FRAGO_AGY_TIMER_EXPIRY_GRACE_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TIMER_EXPIRY_GRACE_S
+
+
+def _parse_timer_duration_seconds(
+    content: str,
+    *,
+    planner_duration_s: float | None = None,
+) -> float | None:
+    """解析一次性 ``Timer:`` 后台任务的定时时长（秒）。支持 ``45s`` / ``3m`` / ``1m30s`` 等格式。"""
+    match = _TIMER_DESC_VALUE_RE.search(content or "")
+    if match:
+        spec = match.group(1).strip()
+        total = 0.0
+        matched_any = False
+        for num_raw, unit_raw in _TIMER_DURATION_TOKEN_RE.findall(spec):
+            matched_any = True
+            val = float(num_raw)
+            unit = unit_raw.lower()
+            if unit.startswith("h"):
+                total += val * 3600.0
+            elif unit.startswith("m"):
+                total += val * 60.0
+            else:
+                total += val
+        if matched_any and total > 0:
+            return total
+    if planner_duration_s is not None and planner_duration_s > 0:
+        return float(planner_duration_s)
+    return None
+
+
+def _extract_planner_timer_duration(tool_call: Any) -> float | None:
+    args = _extract_tool_call_args(tool_call)
+    for key in ("DurationSeconds", "duration_seconds", "seconds"):
+        val = args.get(key)
+        if isinstance(val, int | float) and val > 0:
+            return float(val)
+    return None
+
+
+def _extract_record_created_ts(record: dict[str, Any], content: str) -> float | None:
+    dt = _parse_timestamp(record.get("created_at"))
+    if dt is not None:
+        return dt.timestamp()
+    match = _CREATED_AT_LINE_RE.search(content or "")
+    if match:
+        dt2 = _parse_timestamp(match.group(1).strip())
+        if dt2 is not None:
+            return dt2.timestamp()
+    return None
+
+
 def _is_timer_bg_task_start(content: str) -> bool:
     """判断 ``status == RUNNING`` 的后台任务启动记录是否属于一次性轮询 ``Timer:``。"""
     return bool(_BG_TASK_TIMER_DESC_RE.search(content))
@@ -760,7 +830,9 @@ def _update_pending_bg_tasks(
 
 _POLL_CACHE_MAX_ENTRIES = 256
 _poll_cache_lock = threading.Lock()
-_LATEST_TURN_CACHE: OrderedDict[str, tuple[tuple[int, int, int], AgyTurn | None]] = OrderedDict()
+_LATEST_TURN_CACHE: OrderedDict[
+    str, tuple[tuple[int, int, int], float | None, AgyTurn | None]
+] = OrderedDict()
 _SESSION_MODEL_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], str | None]] = (
     OrderedDict()
 )
@@ -788,6 +860,31 @@ def _cache_put(cache: OrderedDict[str, tuple[Any, Any]], key: str, sig: Any, val
         cache.move_to_end(key)
         while len(cache) > _POLL_CACHE_MAX_ENTRIES:
             cache.popitem(last=False)
+
+
+def _latest_turn_cache_get(key: str, sig: tuple[int, int, int]) -> tuple[bool, AgyTurn | None]:
+    with _poll_cache_lock:
+        entry = _LATEST_TURN_CACHE.get(key)
+        if entry is None or entry[0] != sig:
+            return False, None
+        next_expiry = entry[1]
+        if next_expiry is not None and time.time() >= next_expiry:
+            return False, None
+        _LATEST_TURN_CACHE.move_to_end(key)
+        return True, entry[2]
+
+
+def _latest_turn_cache_put(
+    key: str,
+    sig: tuple[int, int, int],
+    next_expiry: float | None,
+    value: AgyTurn | None,
+) -> None:
+    with _poll_cache_lock:
+        _LATEST_TURN_CACHE[key] = (sig, next_expiry, value)
+        _LATEST_TURN_CACHE.move_to_end(key)
+        while len(_LATEST_TURN_CACHE) > _POLL_CACHE_MAX_ENTRIES:
+            _LATEST_TURN_CACHE.popitem(last=False)
 
 
 def _record_tool_call_id(record: dict[str, Any]) -> str:
@@ -847,7 +944,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         return None
 
     stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
-    hit, cached_turn = _cache_get(_LATEST_TURN_CACHE, cache_key, stat_sig)
+    hit, cached_turn = _latest_turn_cache_get(cache_key, stat_sig)
     if hit:
         return cached_turn
 
@@ -867,7 +964,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if last_user_pos is not None:
             break
         if exhausted:
-            _cache_put(_LATEST_TURN_CACHE, cache_key, stat_sig, None)
+            _latest_turn_cache_put(cache_key, stat_sig, None, None)
             return None
         window *= 2
         try:
@@ -884,15 +981,20 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     canceled = False
     pending_bg_tasks: set[str] = set()
     pending_timers: set[str] = set()
+    pending_timer_deadlines: dict[str, float | None] = {}
     cron_task_ids: set[str] = set()
     daemon_task_ids: set[str] = set()
     daemon_call_ids: set[str] = set()
     pending_cmd_daemon_flags: list[bool] = []
+    planner_timer_durations: list[float] = []
+    timer_grace_s = _timer_expiry_grace_s()
     for record in records[last_user_pos + 1 :]:
         record_type = record.get("type")
         is_daemon_hint = False
+        planner_duration_hint: float | None = None
         if record_type == RECORD_PLANNER and isinstance(record.get("tool_calls"), list):
             pending_cmd_daemon_flags = []
+            planner_timer_durations = []
             for tc in record["tool_calls"]:
                 if not isinstance(tc, dict):
                     continue
@@ -903,6 +1005,9 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 tc_name = str(tc.get("name") or "").lower()
                 if "run_command" in tc_name or "schedule" in tc_name or tc_is_daemon:
                     pending_cmd_daemon_flags.append(tc_is_daemon)
+                dur = _extract_planner_timer_duration(tc)
+                if dur is not None:
+                    planner_timer_durations.append(dur)
         elif record.get("status") == "RUNNING" and isinstance(record.get("content"), str):
             if _BG_TASK_START_RE.search(record["content"]):
                 is_daemon_hint = _is_daemon_from_planner_context(
@@ -910,6 +1015,8 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                     daemon_call_ids=daemon_call_ids,
                     pending_cmd_daemon_flags=pending_cmd_daemon_flags,
                 )
+                if _is_timer_bg_task_start(record["content"]) and planner_timer_durations:
+                    planner_duration_hint = planner_timer_durations.pop(0)
         elif record_type not in (
             RECORD_PLANNER,
             RECORD_SYSTEM_MESSAGE,
@@ -931,6 +1038,24 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             daemon_task_ids=daemon_task_ids,
             is_daemon_hint=is_daemon_hint,
         )
+        added_timers = pending_timers - before_timers
+        if added_timers:
+            raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+            start_ts = _extract_record_created_ts(record, raw_content)
+            dur_s = _parse_timer_duration_seconds(
+                raw_content,
+                planner_duration_s=planner_duration_hint,
+            )
+            deadline = (
+                (start_ts + dur_s + timer_grace_s)
+                if (start_ts is not None and dur_s is not None)
+                else None
+            )
+            for tid in added_timers:
+                pending_timer_deadlines[tid] = deadline
+        removed_timers = before_timers - pending_timers
+        for tid in removed_timers:
+            pending_timer_deadlines.pop(tid, None)
         if (
             saw_running_heartbeat
             or (before_pending - pending_bg_tasks)
@@ -986,6 +1111,26 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         elif record_type not in (RECORD_CONVERSATION_HISTORY, RECORD_SYSTEM_MESSAGE):
             terminal_error = None
             canceled = False
+    # 一次性 Timer 到期自动核销（#134）：超过「创建时间 + 定时时长 + 宽限」仍无终态通知的
+    # 孤儿 Timer 自动移出 pending_timers，避免会话已答完后仍白等 10 分钟或 6 小时。
+    next_timer_expiry: float | None = None
+    if pending_timers:
+        now_ts = time.time()
+        expired_timers: list[str] = []
+        future_deadlines: list[float] = []
+        for tid in list(pending_timers):
+            deadline = pending_timer_deadlines.get(tid)
+            if deadline is not None:
+                if now_ts >= deadline:
+                    expired_timers.append(tid)
+                else:
+                    future_deadlines.append(deadline)
+        for tid in expired_timers:
+            pending_timers.discard(tid)
+            pending_timer_deadlines.pop(tid, None)
+        if future_deadlines:
+            next_timer_expiry = min(future_deadlines)
+
     marker = str(last_user_step) if last_user_step is not None else None
     if canceled:
         result = AgyTurn(
@@ -1019,7 +1164,7 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 canceled=False,
                 turn_outcome="completed",
             )
-    _cache_put(_LATEST_TURN_CACHE, cache_key, stat_sig, result)
+    _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
     return result
 
 

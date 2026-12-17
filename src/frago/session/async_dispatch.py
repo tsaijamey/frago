@@ -586,6 +586,8 @@ class AsyncDispatchJob:
     prior_wait_disposition: str | None = None
     elapsed_since_update_s: float | None = None
     grace_s: float | None = None
+    blocked_reason: str | None = None
+    blocked_hint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -1976,6 +1978,9 @@ def _closeout_dispatch_target(
         if norm_status == "needs_input":
             target_state = "awaiting_input"
             waiting_reason = "needs_input"
+        elif getattr(job, "blocked_reason", None) == "decision_card":
+            target_state = "awaiting_input"
+            waiting_reason = "pending_decision_card"
         elif norm_status in ("error", "timeout"):
             target_state = "error"
             summary = (
@@ -2317,9 +2322,144 @@ def summarize_callback_body(
     )
 
 
+def _detect_target_decision_card(
+    session_id: str,
+    *,
+    output_text: str = "",
+) -> dict[str, Any] | None:
+    """检测目标会话当前是否停在未作答的人类决策卡，并返回卡片详情（#134）。
+
+    优先从目标会话转录记录（``record_reader`` + ``records_have_unanswered_interactive_card``）
+    做权威判定；若转录尚不可读但本轮 ``output_text`` 直接包含决策卡区块，则降级解析 ``output_text``。
+    """
+    from frago.decision_inbox.card_parser import (
+        extract_decision_card_detail,
+        records_have_unanswered_interactive_card,
+    )
+
+    resolved_sid = _canonical_target_session_id(session_id)
+    records: Sequence[Any] = ()
+    if resolved_sid:
+        with contextlib.suppress(Exception):
+            from frago.session import record_reader
+
+            try:
+                records = record_reader.read_records(resolved_sid, tail=True, limit=200) or ()
+            except TypeError:
+                records = record_reader.read_records(resolved_sid) or ()
+
+    if records:
+        if not records_have_unanswered_interactive_card(records):
+            return None
+        for rec in reversed(records):
+            kind = getattr(rec, "kind", None) if not isinstance(rec, dict) else rec.get("kind")
+            payload = (
+                getattr(rec, "payload", None) if not isinstance(rec, dict) else rec.get("payload")
+            )
+            if not isinstance(payload, dict):
+                continue
+            text = ""
+            if kind == "agent.say":
+                text = str(payload.get("text") or "")
+            elif kind == "tool.result":
+                text = str(
+                    payload.get("body")
+                    or payload.get("output")
+                    or payload.get("content")
+                    or payload.get("result")
+                    or ""
+                )
+            if text:
+                detail = extract_decision_card_detail(text)
+                if detail is not None:
+                    return detail
+        return {
+            "action_type": "single-choice",
+            "question": "目标会话存在未作答的人类决策卡",
+            "options": [],
+            "recommended": None,
+        }
+
+    if output_text and output_text.strip():
+        return extract_decision_card_detail(output_text)
+    return None
+
+
+def _format_decision_card_blocked_hint(
+    target_session_id: str,
+    card: Mapping[str, Any],
+    *,
+    employee_id: str | None = None,
+) -> str:
+    """拼装清晰的「被决策卡阻塞」卡点提示与跳转上下文（#134）。"""
+    question = " ".join(str(card.get("question") or "").split())[:160]
+    raw_opts = card.get("options") or []
+    opt_labels: list[str] = []
+    for opt in raw_opts:
+        if isinstance(opt, dict):
+            key = str(opt.get("key") or "").strip()
+            label = str(opt.get("label") or "").strip()
+            if key and label and label != key:
+                opt_labels.append(f"{key}:{label}")
+            elif label or key:
+                opt_labels.append(label or key)
+        elif isinstance(opt, str) and opt.strip():
+            opt_labels.append(opt.strip())
+    emp_tag = f"（@{employee_id}）" if employee_id else ""
+    q_part = f"：「{question}」" if question else ""
+    opt_part = f"（选项：{' / '.join(opt_labels[:5])}）" if opt_labels else ""
+    return (
+        f"目标会话 `{target_session_id}`{emp_tag} 正停在决策卡等待人类拍板{q_part}{opt_part}；"
+        "请提示人类前往该会话完成决策卡选择后再继续推进。"
+    )
+
+
+def _mark_job_blocked_by_decision_card(
+    job: AsyncDispatchJob,
+    card: Mapping[str, Any],
+) -> str:
+    """在派发单与目标会话本体中显式登记「被决策卡阻塞」卡点状态（#134）。"""
+    hint = _format_decision_card_blocked_hint(
+        job.target_session_id,
+        card,
+        employee_id=job.employee_id,
+    )
+    job.blocked_reason = "decision_card"
+    job.blocked_hint = hint
+    job.wait_disposition = "blocked_by_card"
+    with contextlib.suppress(Exception):
+        from frago.session.service import get_default_session_service
+
+        svc = get_default_session_service()
+        clean_sid = str(job.target_session_id or "").strip()
+        if clean_sid and _can_write_ontology(svc):
+            svc.ensure_managed_session(
+                clean_sid,
+                agent_kernel_id=job.agent or "claude",
+                origin="worker" if job.kind == "worker" else "terminal",
+                initial_state="running",
+            )
+            svc.complete_turn_if_current(
+                clean_sid,
+                turn_seq=int(getattr(job, "turn_seq", 0) or 1),
+                target_state="awaiting_input",
+                waiting_reason="pending_decision_card",
+                summary=hint[:500],
+            )
+    return hint
+
+
 def format_callback_prompt(job: AsyncDispatchJob) -> str:
     """将子任务（同侪员工或下属 Worker）的最终产出封装为回投给父会话的结构化报文。"""
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
+    is_card_blocked = getattr(job, "blocked_reason", None) == "decision_card"
+    blocked_attr = ' blocked="decision_card"' if is_card_blocked else ""
+    blocked_lines = ""
+    if is_card_blocked:
+        hint_text = (getattr(job, "blocked_hint", None) or "").strip()
+        blocked_lines = "- 卡点状态：被决策卡阻塞（等待人类拍板）\n"
+        if hint_text:
+            blocked_lines += f"- 阻塞提示：{hint_text}\n"
     body = (job.output or "").strip()
     if not body and job.error:
         body = f"[执行异常] {job.error.strip()}"
@@ -2356,13 +2496,14 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         return (
             f"<frago-async-callback kind=\"clone\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs} "
+            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs}{blocked_attr} "
             f"status=\"{status_label}\">\n"
             f"【同岗分身异步回传】来自 `{job.employee_id}` 的 1 层同岗分身（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
             f"{label_line}"
             f"- 分派子任务：{job.task_summary}\n"
             f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+            f"{blocked_lines}"
             f"{report_line}\n"
             f"### 同岗分身交付结果\n"
             f"{body}\n\n"
@@ -2378,11 +2519,12 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         return (
             f"<frago-async-callback kind=\"employee\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\" status=\"{status_label}\">\n"
+            f"session_id=\"{job.target_session_id}\"{blocked_attr} status=\"{status_label}\">\n"
             f"【同侪员工异步回传】来自 `{job.employee_id}`（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
             f"- 原始诉求：{job.task_summary}\n"
             f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+            f"{blocked_lines}"
             f"{report_line}\n"
             f"### 同侪员工返回结论\n"
             f"{body}\n\n"
@@ -2400,12 +2542,13 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
     }.get(job.mode, job.mode)
     return (
         f"<frago-async-callback kind=\"worker\" mode=\"{job.mode}\" "
-        f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\" "
+        f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\"{blocked_attr} "
         f"status=\"{status_label}\">\n"
         f"【下属 Worker 异步回传】来自 Worker 会话 `{job.target_session_id}`（模式：{mode_zh}，内核：`{job.agent}`）\n"
         f"- 派发单号：`{job.job_id}`\n"
         f"- 任务摘要：{job.task_summary}\n"
         f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+        f"{blocked_lines}"
         f"{report_line}\n"
         f"### Worker 交付结果\n"
         f"{body}\n\n"
@@ -2426,6 +2569,12 @@ def _format_compact_callback_item(
 ) -> str:
     """将单条派发单压成保留结构化元数据的紧凑 ``<frago-async-callback>`` 摘要。"""
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
+    is_card_blocked = getattr(job, "blocked_reason", None) == "decision_card"
+    blocked_attr = ' blocked="decision_card"' if is_card_blocked else ""
+    blocked_line = ""
+    if is_card_blocked:
+        hint_compact = " ".join((getattr(job, "blocked_hint", None) or "").split())[:160]
+        blocked_line = f"- 卡点：被决策卡阻塞（{hint_compact or '等待人类拍板'}）\n"
     summary = " ".join((job.task_summary or "").split())
     if len(summary) > summary_limit:
         summary = summary[: max(1, summary_limit - 1)] + "…"
@@ -2456,26 +2605,27 @@ def _format_compact_callback_item(
         attrs = (
             f'kind="clone" mode="{job.mode}" job_id="{job.job_id}" '
             f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}" '
-            f'clone_depth="{depth}"{extra_attrs} status="{status_label}"'
+            f'clone_depth="{depth}"{extra_attrs}{blocked_attr} status="{status_label}"'
         )
         source_desc = f"同岗分身 `{job.employee_id or job.target_session_id}`"
     elif job.kind == "employee":
         attrs = (
             f'kind="employee" mode="{job.mode}" job_id="{job.job_id}" '
-            f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}" '
-            f'status="{status_label}"'
+            f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}"'
+            f'{blocked_attr} status="{status_label}"'
         )
         source_desc = f"同侪 `{job.employee_id or job.target_session_id}`"
     else:
         attrs = (
             f'kind="worker" mode="{job.mode}" job_id="{job.job_id}" '
-            f'worker_session_id="{job.target_session_id}" status="{status_label}"'
+            f'worker_session_id="{job.target_session_id}"{blocked_attr} status="{status_label}"'
         )
         source_desc = f"Worker `{job.target_session_id}`"
     return (
         f"<frago-async-callback {attrs}>\n"
         f"- 来源：{source_desc} | 派发单号：`{job.job_id}` | 状态：`{status_label}` (exit_code={job.exit_code})\n"
         f"- 诉求：{summary}\n"
+        f"{blocked_line}"
         f"{snippet_line}"
         f"- 完整交付：{report_ref}\n"
         f"</frago-async-callback>"
@@ -2587,9 +2737,13 @@ def wait_for_pending_child_dispatches(
     *,
     timeout_s: float = 1800.0,
     poll_interval_s: float = 0.5,
+    job: AsyncDispatchJob | None = None,
 ) -> str | None:
     """若目标会话在执行过程中又发起了子异步派发（如 Employee B -> Worker W），
     等待所有子派发完成回投且目标会话自身回合再次收口后，返回其最新结论。
+
+    若目标会话停在未作答的人类决策卡导致队列被 ``pending_decision_card`` 阻断，
+    立即登记「被决策卡阻塞」卡点提示并提前退出空等，避免永久滞留运行中（#134）。
     """
     bound_sid = _resolve_bound_session_id(target_session_id)[0]
     if bound_sid:
@@ -2613,6 +2767,19 @@ def wait_for_pending_child_dispatches(
         busy = False
         with contextlib.suppress(Exception):
             busy = workbench_queue.is_session_busy(target_session_id)
+        if not pending_children and not busy:
+            card = _detect_target_decision_card(target_session_id)
+            if card is not None:
+                if job is not None:
+                    _mark_job_blocked_by_decision_card(job, card)
+                    with contextlib.suppress(Exception):
+                        save_dispatch_job(job)
+                logger.info(
+                    "Target session %s is blocked on an unanswered human decision card; "
+                    "exiting cascade wait to surface blocker to caller",
+                    target_session_id,
+                )
+                break
         if not pending_children and not queued_items and not busy:
             idle_streak += 1
             if idle_streak >= 2:
@@ -3965,6 +4132,7 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             cascaded_out = wait_for_pending_child_dispatches(
                 job.target_session_id,
                 timeout_s=float(job.timeout or 1800.0),
+                job=job,
             )
             if cascaded_out:
                 out = cascaded_out
@@ -3974,6 +4142,14 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
                 out or "",
                 baseline_seq=baseline_seq,
             )
+
+            # #134：若目标会话停在未作答的人类决策卡，主动登记阻塞卡点并向调用方透出上下文
+            decision_card = _detect_target_decision_card(
+                job.target_session_id,
+                output_text=full_out,
+            )
+            if decision_card is not None:
+                _mark_job_blocked_by_decision_card(job, decision_card)
 
             # Issue #145: 持久化执行结果前必须持锁回读磁盘作废标记，防止无锁整文件覆写抹掉 superseded
             with locked_file(job_disk_path):
