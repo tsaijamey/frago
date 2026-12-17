@@ -1,10 +1,11 @@
 /**
- * Frago Client Session Ledger Ontology Runtime (PM-RELEASE-20261216-SESSION-LEDGER-2).
+ * Frago Client Session Ledger Ontology Runtime (PM-RELEASE-20261216-SESSION-LEDGER-3).
  *
  * 严格遵守单向零侵入红线：
  * - 仅依赖纯 TypeScript 与 client-ontology.json；
  * - 严禁导入 react / zustand / IndexedDB / fetch / window / document / @/stores / @/hooks / @/components / @/api；
- * - 全部 4 条动力学契约均为纯函数，所需状态由调用方显式参数注入。
+ * - 严禁在本模块内硬编码面向用户的中文/英文 UI 提示文案（仅返回结构化状态枚举与错误码）；
+ * - 全部动力学契约与六级互斥仲裁均为纯函数，所需状态由调用方显式参数注入。
  */
 
 import clientOntologySchema from './client-ontology.json';
@@ -28,17 +29,117 @@ export const CACHE_RETENTION_STATES = [
 ] as const;
 export type CacheRetentionState = (typeof CACHE_RETENTION_STATES)[number];
 
+export const INTENT_LIFECYCLE_STATES = [
+  'queued_local',
+  'in_flight',
+  'accepted_queued',
+  'stalled_checkable',
+  'settled',
+  'superseded_or_aborted',
+  'failed',
+] as const;
+export type IntentLifecycleState = (typeof INTENT_LIFECYCLE_STATES)[number];
+
+export const TERMINAL_INTENT_LIFECYCLE_STATES: ReadonlySet<IntentLifecycleState> = new Set([
+  'settled',
+  'superseded_or_aborted',
+  'failed',
+]);
+
+export const NOTICE_ARBITRATION_STATES = [
+  'failed',
+  'offline_reconciling',
+  'decision_blocked',
+  'stalled_checkable',
+  'delivering',
+  'idle',
+] as const;
+export type NoticeArbitrationState = (typeof NOTICE_ARBITRATION_STATES)[number];
+
+export type IntentErrorCode =
+  | 'send_rejected'
+  | 'session_not_found'
+  | 'session_conflict'
+  | 'server_unavailable'
+  | 'network_error'
+  | 'reconcile_unconfirmed'
+  | 'queue_add_failed'
+  | 'queue_delete_failed'
+  | 'decision_submit_failed'
+  | 'unknown_error';
+
 export const RECONCILE_MAX_BATCH_SESSIONS = 30;
 export const LEDGER_MAX_SESSIONS = 200;
 export const LEDGER_MAX_RECORD_TAILS = 40;
 export const LEDGER_MAX_TAIL_RECORDS = 120;
+export const MAX_LIVE_MEMORY_RECORDS = 5_000;
 export const LEDGER_MAX_BYTES = 30 * 1024 * 1024;
 export const LEDGER_TOOL_RESULT_MAX_BYTES = 32 * 1024;
-export const OPTIMISTIC_TIMEOUT_MS = 5_000;
+/** 假死连接软阈值（45s）：正常慢后端 5–30s 期间持有存活锁恒定温和展示发送中，超过 45s 开放一键只读核对。 */
+export const STALLED_SOFT_THRESHOLD_MS = 45_000;
 
 export const ANSWER_PREFIX = '【answer】';
 const ASYNC_CALLBACK_MARKER = '<frago-async-callback';
 const RELAY_PREFIX = '【frago team】';
+
+const ALLOWED_INTENT_TRANSITIONS: Record<
+  IntentLifecycleState,
+  ReadonlySet<IntentLifecycleState>
+> = {
+  queued_local: new Set([
+    'in_flight',
+    'accepted_queued',
+    'stalled_checkable',
+    'settled',
+    'superseded_or_aborted',
+    'failed',
+  ]),
+  in_flight: new Set([
+    'accepted_queued',
+    'stalled_checkable',
+    'settled',
+    'superseded_or_aborted',
+    'failed',
+  ]),
+  accepted_queued: new Set([
+    'stalled_checkable',
+    'settled',
+    'superseded_or_aborted',
+    'failed',
+  ]),
+  stalled_checkable: new Set([
+    'accepted_queued',
+    'settled',
+    'superseded_or_aborted',
+    'failed',
+  ]),
+  settled: new Set(),
+  superseded_or_aborted: new Set(),
+  failed: new Set(),
+};
+
+export function canTransitionIntentLifecycle(
+  from: IntentLifecycleState,
+  to: IntentLifecycleState
+): boolean {
+  return ALLOWED_INTENT_TRANSITIONS[from].has(to);
+}
+
+export function getIntentLifecycleState(intent: OptimisticIntent): IntentLifecycleState {
+  return intent.lifecycleState ?? 'queued_local';
+}
+
+export function isIntentTerminal(intent: OptimisticIntent): boolean {
+  return TERMINAL_INTENT_LIFECYCLE_STATES.has(getIntentLifecycleState(intent));
+}
+
+export function isIntentActive(intent: OptimisticIntent): boolean {
+  return !isIntentTerminal(intent);
+}
+
+export function normalizeIntentText(text: string): string {
+  return text.replace(/\r\n/g, '\n').trim();
+}
 
 export interface SessionWatermark {
   serverBootId: string | null;
@@ -53,6 +154,7 @@ export interface SessionWatermark {
 
 export interface MinimalRecordLike {
   id: string;
+  session_id?: string;
   seq: number;
   ts: number;
   kind: string;
@@ -80,6 +182,8 @@ export interface AuthoritativeDeltaInput<
   TInbox extends MinimalInboxLike = MinimalInboxLike,
   TRuntime = Record<string, unknown>,
 > {
+  targetSessionId?: string;
+  sessionId?: string;
   serverBootId?: string | null;
   nowMs?: number;
   turnSeq?: number;
@@ -111,6 +215,8 @@ export interface ApplyDeltaOutcome<
   bootReset: boolean;
   acceptedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'>;
   rejectedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'>;
+  rejectedForeignRecordCount: number;
+  rejectedForeignRecordIds: string[];
   queue?: {
     items: TQueueItem[];
     queueSuspended?: boolean;
@@ -144,9 +250,28 @@ function isAsyncCallbackText(text: string): boolean {
   return text.includes(ASYNC_CALLBACK_MARKER);
 }
 
+function isForeignRecord(record: MinimalRecordLike, targetSessionId?: string): boolean {
+  if (!targetSessionId) return false;
+  if (typeof record.session_id !== 'string') return false;
+  const recSid = record.session_id.trim();
+  return recSid.length > 0 && recSid !== targetSessionId;
+}
+
+/**
+ * 跨会话记录归属隔离纯函数：拒绝任何携带了其它 session_id 的记录进入目标会话窗口或 DOM。
+ */
+export function filterRecordsForSession<T extends MinimalRecordLike>(
+  records: readonly T[],
+  targetSessionId?: string | null
+): T[] {
+  const sid = typeof targetSessionId === 'string' ? targetSessionId.trim() : '';
+  if (!sid) return [...records];
+  return records.filter((r) => !isForeignRecord(r, sid));
+}
+
 /**
  * 契约 1：apply_authoritative_delta
- * 单调版本闸门与服务端重启重置门禁（纯函数，绝不让旧 HTTP 回包倒盖新 WS 推送）。
+ * 单调版本闸门、跨会话记录归属隔离硬不变量与服务端重启重置门禁（纯函数，绝不让旧 HTTP 回包或异会话增量污染当前投影）。
  */
 export function applyAuthoritativeDelta<
   TRecord extends MinimalRecordLike,
@@ -157,12 +282,13 @@ export function applyAuthoritativeDelta<
   currentWatermark: SessionWatermark,
   currentRecords: readonly TRecord[],
   incoming: AuthoritativeDeltaInput<TRecord, TQueueItem, TInbox, TRuntime>,
-  maxMemoryRecords = 200
+  maxMemoryRecords = MAX_LIVE_MEMORY_RECORDS
 ): ApplyDeltaOutcome<TRecord, TQueueItem, TInbox, TRuntime> {
   const incomingBoot = incoming.serverBootId ?? null;
   const bootReset = Boolean(
     incomingBoot && currentWatermark.serverBootId && incomingBoot !== currentWatermark.serverBootId
   );
+  const targetSid = (incoming.targetSessionId ?? incoming.sessionId)?.trim() || undefined;
 
   const nextWm: SessionWatermark = bootReset
     ? {
@@ -178,11 +304,15 @@ export function applyAuthoritativeDelta<
 
   const acceptedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'> = [];
   const rejectedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'> = [];
+  const rejectedForeignRecordIds: string[] = [];
+
   const out: ApplyDeltaOutcome<TRecord, TQueueItem, TInbox, TRuntime> = {
     watermark: nextWm,
     bootReset,
     acceptedSlices,
     rejectedSlices,
+    rejectedForeignRecordCount: 0,
+    rejectedForeignRecordIds,
   };
 
   if (incoming.queue) {
@@ -220,21 +350,44 @@ export function applyAuthoritativeDelta<
   }
 
   if (incoming.records) {
-    const base = bootReset || incoming.records.reset ? [] : [...currentRecords];
-    const byId = new Map<string, TRecord>();
-    for (const r of base) byId.set(r.id, r);
-    for (const r of incoming.records.items) byId.set(r.id, r);
-    const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
-    const trimmed = merged.length > maxMemoryRecords ? merged.slice(-maxMemoryRecords) : merged;
-    const maxSeq = trimmed.length > 0 ? trimmed[trimmed.length - 1].seq : 0;
-    const tailId = trimmed.length > 0 ? trimmed[trimmed.length - 1].id : null;
-    if (!bootReset && !incoming.records.reset && maxSeq < nextWm.recordMaxSeq) {
+    const validIncoming: TRecord[] = [];
+    for (const r of incoming.records.items) {
+      if (isForeignRecord(r, targetSid)) {
+        rejectedForeignRecordIds.push(r.id);
+      } else {
+        validIncoming.push(r);
+      }
+    }
+    out.rejectedForeignRecordCount = rejectedForeignRecordIds.length;
+
+    const allIncomingRejectedAsForeign =
+      incoming.records.items.length > 0 && validIncoming.length === 0;
+
+    if (allIncomingRejectedAsForeign && !incoming.records.reset && !bootReset) {
       rejectedSlices.push('records');
     } else {
-      nextWm.recordMaxSeq = maxSeq;
-      nextWm.recordTailId = tailId;
-      out.records = trimmed;
-      acceptedSlices.push('records');
+      const rawBase = bootReset || incoming.records.reset ? [] : currentRecords;
+      const byId = new Map<string, TRecord>();
+      for (const r of rawBase) {
+        if (!isForeignRecord(r, targetSid)) {
+          byId.set(r.id, r);
+        }
+      }
+      for (const r of validIncoming) {
+        byId.set(r.id, r);
+      }
+      const merged = [...byId.values()].sort((a, b) => a.seq - b.seq);
+      const trimmed = merged.length > maxMemoryRecords ? merged.slice(-maxMemoryRecords) : merged;
+      const maxSeq = trimmed.length > 0 ? trimmed[trimmed.length - 1].seq : 0;
+      const tailId = trimmed.length > 0 ? trimmed[trimmed.length - 1].id : null;
+      if (!bootReset && !incoming.records.reset && maxSeq < nextWm.recordMaxSeq) {
+        rejectedSlices.push('records');
+      } else {
+        nextWm.recordMaxSeq = maxSeq;
+        nextWm.recordTailId = tailId;
+        out.records = trimmed;
+        acceptedSlices.push('records');
+      }
     }
   }
 
@@ -261,6 +414,12 @@ export interface OptimisticIntent {
   sessionId: string;
   kind: OptimisticIntentKind;
   text: string;
+  lifecycleState?: IntentLifecycleState;
+  baselineRecordMaxSeq?: number;
+  baselineAbortEpoch?: number;
+  baselineServerBootId?: string | null;
+  acceptedQueueItemId?: string;
+  errorCode?: IntentErrorCode | null;
   targetItemId?: string;
   recordId?: string;
   source?: 'card' | 'modal' | 'composer';
@@ -268,23 +427,67 @@ export interface OptimisticIntent {
   employees?: string[];
   attachments?: number;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export type OptimisticIntentAction =
   | { type: 'add'; intent: OptimisticIntent }
-  | { type: 'ack'; clientIntentId: string }
-  | { type: 'ack_by_target'; kind: OptimisticIntentKind; targetItemId: string }
+  | {
+      type: 'transition';
+      clientIntentId: string;
+      to: IntentLifecycleState;
+      nowMs: number;
+      acceptedQueueItemId?: string;
+      errorCode?: IntentErrorCode | null;
+      recordId?: string;
+    }
+  | { type: 'ack'; clientIntentId: string; nowMs?: number }
+  | { type: 'ack_by_target'; kind: OptimisticIntentKind; targetItemId: string; nowMs?: number }
+  | { type: 'dismiss_failed'; sessionId?: string; clientIntentId?: string }
+  | { type: 'prune_terminal'; maxRetained?: number; olderThanMs?: number; nowMs?: number }
   | { type: 'clear_session'; sessionId: string }
-  | { type: 'sweep_timeouts'; nowMs: number; timeoutMs?: number };
+  | {
+      type: 'sweep_stalled';
+      nowMs: number;
+      aliveIntentIds: ReadonlySet<string> | readonly string[];
+      stallThresholdMs?: number;
+    }
+  | {
+      type: 'abort_epoch_advanced';
+      sessionId: string;
+      abortEpoch: number;
+      nowMs: number;
+    }
+  | {
+      type: 'supersede_decision_answers';
+      sessionId: string;
+      nowMs: number;
+      excludeClientIntentId?: string;
+    };
 
 export interface OptimisticIntentOutcome {
   intents: OptimisticIntent[];
   timedOut: OptimisticIntent[];
+  stalled: OptimisticIntent[];
+  orphaned: OptimisticIntent[];
+  superseded: OptimisticIntent[];
+  rejectedClientIntentIds: string[];
+}
+
+function emptyIntentOutcome(intents: OptimisticIntent[]): OptimisticIntentOutcome {
+  return {
+    intents,
+    timedOut: [],
+    stalled: [],
+    orphaned: [],
+    superseded: [],
+    rejectedClientIntentIds: [],
+  };
 }
 
 /**
  * 契约 2：submit_optimistic_intent
- * 隔离管理浏览器在途意图（入账、核销、5s 超时识别），绝不直接篡改后端权威水标。
+ * 隔离管理慢后端在途意图单调生命周期（终态严格不可逆、存活锁保护慢后端、45s 软阈值、主动中断、刷新冷接续、多标签页替代）。
  */
 export function submitOptimisticIntent(
   current: readonly OptimisticIntent[],
@@ -292,43 +495,286 @@ export function submitOptimisticIntent(
 ): OptimisticIntentOutcome {
   if (action.type === 'add') {
     const { intent } = action;
-    if (!intent.clientIntentId.trim() || !intent.sessionId.trim() || !Number.isFinite(intent.createdAt)) {
-      throw new Error('Invalid OptimisticIntent: clientIntentId, sessionId, and createdAt are required.');
+    if (
+      !intent.clientIntentId.trim() ||
+      !intent.sessionId.trim() ||
+      !Number.isFinite(intent.createdAt)
+    ) {
+      throw new Error(
+        'Invalid OptimisticIntent: clientIntentId, sessionId, and createdAt are required.'
+      );
     }
+    const existing = current.find((it) => it.clientIntentId === intent.clientIntentId);
+    if (existing && isIntentTerminal(existing)) {
+      return {
+        ...emptyIntentOutcome([...current]),
+        rejectedClientIntentIds: [intent.clientIntentId],
+      };
+    }
+    const normalized: OptimisticIntent = {
+      ...intent,
+      lifecycleState: intent.lifecycleState ?? 'queued_local',
+      updatedAt: intent.updatedAt ?? intent.createdAt,
+    };
     const filtered = current.filter((it) => it.clientIntentId !== intent.clientIntentId);
-    return { intents: [...filtered, intent], timedOut: [] };
+    return emptyIntentOutcome([...filtered, normalized]);
   }
-  if (action.type === 'ack') {
-    return {
-      intents: current.filter((it) => it.clientIntentId !== action.clientIntentId),
-      timedOut: [],
-    };
-  }
-  if (action.type === 'ack_by_target') {
-    return {
-      intents: current.filter(
-        (it) => !(it.kind === action.kind && it.targetItemId === action.targetItemId)
-      ),
-      timedOut: [],
-    };
-  }
-  if (action.type === 'clear_session') {
-    return {
-      intents: current.filter((it) => it.sessionId !== action.sessionId),
-      timedOut: [],
-    };
-  }
-  const threshold = action.timeoutMs ?? OPTIMISTIC_TIMEOUT_MS;
-  const kept: OptimisticIntent[] = [];
-  const timedOut: OptimisticIntent[] = [];
-  for (const it of current) {
-    if (action.nowMs - it.createdAt >= threshold) {
-      timedOut.push(it);
-    } else {
-      kept.push(it);
+
+  if (action.type === 'transition') {
+    const idx = current.findIndex((it) => it.clientIntentId === action.clientIntentId);
+    if (idx < 0) {
+      return {
+        ...emptyIntentOutcome([...current]),
+        rejectedClientIntentIds: [action.clientIntentId],
+      };
     }
+    const target = current[idx];
+    const from = getIntentLifecycleState(target);
+    if (from === action.to) {
+      return emptyIntentOutcome([...current]);
+    }
+    if (!canTransitionIntentLifecycle(from, action.to)) {
+      return {
+        ...emptyIntentOutcome([...current]),
+        rejectedClientIntentIds: [action.clientIntentId],
+      };
+    }
+    const updated: OptimisticIntent = {
+      ...target,
+      lifecycleState: action.to,
+      updatedAt: action.nowMs,
+      acceptedQueueItemId: action.acceptedQueueItemId ?? target.acceptedQueueItemId,
+      recordId: action.recordId ?? target.recordId,
+      errorCode:
+        action.to === 'failed'
+          ? (action.errorCode ?? target.errorCode ?? 'unknown_error')
+          : action.errorCode !== undefined
+            ? action.errorCode
+            : target.errorCode,
+    };
+    const next = [...current];
+    next[idx] = updated;
+    const outcome = emptyIntentOutcome(next);
+    if (action.to === 'stalled_checkable') outcome.stalled.push(updated);
+    if (action.to === 'superseded_or_aborted') outcome.superseded.push(updated);
+    return outcome;
   }
-  return { intents: kept, timedOut };
+
+  if (action.type === 'ack') {
+    return emptyIntentOutcome(
+      current.filter((it) => it.clientIntentId !== action.clientIntentId)
+    );
+  }
+
+  if (action.type === 'ack_by_target') {
+    return emptyIntentOutcome(
+      current.filter(
+        (it) => !(it.kind === action.kind && it.targetItemId === action.targetItemId)
+      )
+    );
+  }
+
+  if (action.type === 'dismiss_failed') {
+    return emptyIntentOutcome(
+      current.filter((it) => {
+        if (getIntentLifecycleState(it) !== 'failed') return true;
+        if (action.clientIntentId && it.clientIntentId !== action.clientIntentId) return true;
+        if (action.sessionId && it.sessionId !== action.sessionId) return true;
+        return false;
+      })
+    );
+  }
+
+  if (action.type === 'prune_terminal') {
+    const maxRetained = Math.max(0, action.maxRetained ?? 24);
+    const nowMs = action.nowMs ?? 0;
+    const olderThanMs = action.olderThanMs ?? Number.POSITIVE_INFINITY;
+    const activeOrFailed: OptimisticIntent[] = [];
+    const settledOrSuperseded: OptimisticIntent[] = [];
+    for (const it of current) {
+      const state = getIntentLifecycleState(it);
+      if (state === 'settled' || state === 'superseded_or_aborted') {
+        const updated = it.updatedAt ?? it.createdAt;
+        if (nowMs > 0 && nowMs - updated > olderThanMs) continue;
+        settledOrSuperseded.push(it);
+      } else {
+        activeOrFailed.push(it);
+      }
+    }
+    const keptTombstones =
+      settledOrSuperseded.length > maxRetained
+        ? settledOrSuperseded.slice(-maxRetained)
+        : settledOrSuperseded;
+    return emptyIntentOutcome([...activeOrFailed, ...keptTombstones]);
+  }
+
+  if (action.type === 'clear_session') {
+    return emptyIntentOutcome(current.filter((it) => it.sessionId !== action.sessionId));
+  }
+
+  if (action.type === 'sweep_stalled') {
+    const threshold = action.stallThresholdMs ?? STALLED_SOFT_THRESHOLD_MS;
+    const aliveSet =
+      action.aliveIntentIds instanceof Set
+        ? action.aliveIntentIds
+        : new Set(action.aliveIntentIds);
+    const next: OptimisticIntent[] = [];
+    const stalled: OptimisticIntent[] = [];
+    const orphaned: OptimisticIntent[] = [];
+
+    for (const it of current) {
+      const state = getIntentLifecycleState(it);
+      if (TERMINAL_INTENT_LIFECYCLE_STATES.has(state)) {
+        next.push(it);
+        continue;
+      }
+      // 已明确进入服务端人工队列的意图不再按 HTTP 假死处理，由 queue_rev 与记录流驱动核销
+      if (state === 'accepted_queued') {
+        next.push(it);
+        continue;
+      }
+      const alive = aliveSet.has(it.clientIntentId);
+      if (!alive) {
+        orphaned.push(it);
+        next.push(it);
+        continue;
+      }
+      if (action.nowMs - it.createdAt >= threshold && state !== 'stalled_checkable') {
+        const updated: OptimisticIntent = {
+          ...it,
+          lifecycleState: 'stalled_checkable',
+          updatedAt: action.nowMs,
+        };
+        stalled.push(updated);
+        next.push(updated);
+      } else {
+        next.push(it);
+      }
+    }
+    return {
+      intents: next,
+      timedOut: [],
+      stalled,
+      orphaned,
+      superseded: [],
+      rejectedClientIntentIds: [],
+    };
+  }
+
+  if (action.type === 'abort_epoch_advanced') {
+    const next: OptimisticIntent[] = [];
+    const superseded: OptimisticIntent[] = [];
+    for (const it of current) {
+      const state = getIntentLifecycleState(it);
+      const shouldAbort =
+        it.sessionId === action.sessionId &&
+        !TERMINAL_INTENT_LIFECYCLE_STATES.has(state) &&
+        (it.kind === 'outbound' || it.kind === 'decision_answer') &&
+        (it.baselineAbortEpoch ?? 0) < action.abortEpoch;
+      if (shouldAbort) {
+        const updated: OptimisticIntent = {
+          ...it,
+          lifecycleState: 'superseded_or_aborted',
+          updatedAt: action.nowMs,
+        };
+        superseded.push(updated);
+        next.push(updated);
+      } else {
+        next.push(it);
+      }
+    }
+    return {
+      intents: next,
+      timedOut: [],
+      stalled: [],
+      orphaned: [],
+      superseded,
+      rejectedClientIntentIds: [],
+    };
+  }
+
+  if (action.type === 'supersede_decision_answers') {
+    const next: OptimisticIntent[] = [];
+    const superseded: OptimisticIntent[] = [];
+    for (const it of current) {
+      const state = getIntentLifecycleState(it);
+      const shouldSupersede =
+        it.sessionId === action.sessionId &&
+        it.kind === 'decision_answer' &&
+        !TERMINAL_INTENT_LIFECYCLE_STATES.has(state) &&
+        it.clientIntentId !== action.excludeClientIntentId;
+      if (shouldSupersede) {
+        const updated: OptimisticIntent = {
+          ...it,
+          lifecycleState: 'superseded_or_aborted',
+          updatedAt: action.nowMs,
+        };
+        superseded.push(updated);
+        next.push(updated);
+      } else {
+        next.push(it);
+      }
+    }
+    return {
+      intents: next,
+      timedOut: [],
+      stalled: [],
+      orphaned: [],
+      superseded,
+      rejectedClientIntentIds: [],
+    };
+  }
+
+  return emptyIntentOutcome([...current]);
+}
+
+export type ReadOnlyReconcileCheckResult =
+  | 'settled'
+  | 'confirmed_missing'
+  | 'reconcile_offline';
+
+/**
+ * R3-C2 一键只读核对三态落点纯函数：
+ * 1. settled -> 转终态 settled 静默收口；
+ * 2. confirmed_missing -> 转终态 failed (reconcile_unconfirmed)，保留草稿/解锁拍板卡；
+ * 3. reconcile_offline -> 严禁谎报失败，维持当前态并由调用方升格 P2 offline_reconciling。
+ */
+export function applyReadOnlyReconcileCheckOutcome(
+  current: readonly OptimisticIntent[],
+  clientIntentIds: readonly string[],
+  result: ReadOnlyReconcileCheckResult,
+  nowMs: number
+): {
+  intents: OptimisticIntent[];
+  escalateOfflineReconciling: boolean;
+  rejectedClientIntentIds: string[];
+} {
+  if (result === 'reconcile_offline') {
+    return {
+      intents: [...current],
+      escalateOfflineReconciling: true,
+      rejectedClientIntentIds: [],
+    };
+  }
+  let intents = [...current];
+  const rejectedClientIntentIds: string[] = [];
+  const targetState: IntentLifecycleState = result === 'settled' ? 'settled' : 'failed';
+  for (const id of clientIntentIds) {
+    const step = submitOptimisticIntent(intents, {
+      type: 'transition',
+      clientIntentId: id,
+      to: targetState,
+      nowMs,
+      errorCode: result === 'confirmed_missing' ? 'reconcile_unconfirmed' : undefined,
+    });
+    intents = step.intents;
+    rejectedClientIntentIds.push(...step.rejectedClientIntentIds);
+  }
+  return {
+    intents,
+    escalateOfflineReconciling: false,
+    rejectedClientIntentIds,
+  };
 }
 
 function extractHumanReplyText(record: MinimalRecordLike): string | null {
@@ -344,10 +790,24 @@ function extractHumanReplyText(record: MinimalRecordLike): string | null {
   if (typeof text !== 'string' || !text.trim()) return null;
   const trimmed = text.trimStart();
   if (trimmed.startsWith(RELAY_PREFIX)) return null;
-  if (trimmed.startsWith(ASYNC_CALLBACK_MARKER) && !trimmed.replace(/<frago-async-callbacks?[\s\S]*?<\/frago-async-callbacks?>/g, '').trim()) {
+  if (
+    trimmed.startsWith(ASYNC_CALLBACK_MARKER) &&
+    !trimmed.replace(/<frago-async-callbacks?[\s\S]*?<\/frago-async-callbacks?>/g, '').trim()
+  ) {
     return null;
   }
   return text;
+}
+
+function extractSlashCommandText(record: MinimalRecordLike): string | null {
+  if (record.agent_path.length > 0) return null;
+  if (record.kind === 'user.say' && typeof record.payload.command === 'string' && record.payload.command) {
+    const raw = typeof record.payload.text === 'string' && record.payload.text.trim()
+      ? record.payload.text
+      : record.payload.command;
+    return raw;
+  }
+  return null;
 }
 
 function canHostDecisionCard(record: MinimalRecordLike): boolean {
@@ -360,12 +820,41 @@ function canHostDecisionCard(record: MinimalRecordLike): boolean {
   return false;
 }
 
+function directIntentMatchesRecordText(intent: OptimisticIntent, recordText: string): boolean {
+  const recNorm = normalizeIntentText(recordText);
+  const intentNorm = normalizeIntentText(intent.text);
+  if (!intentNorm) {
+    // 纯附件消息：记录文本可能含附件占位块，只要存在附件标记即视作候选
+    return Boolean(intent.attachments && intent.attachments > 0 && recNorm.length > 0);
+  }
+  if (recNorm === intentNorm) return true;
+  if (intent.kind === 'decision_answer') {
+    const strippedIntent = intentNorm.startsWith(ANSWER_PREFIX)
+      ? intentNorm
+      : `${ANSWER_PREFIX}${intentNorm}`;
+    if (recNorm === strippedIntent) return true;
+  }
+  // 附带附件或 skill 注入前缀时，记录流正文仍包含规范化原句
+  if (
+    (intent.attachments && intent.attachments > 0) ||
+    (intent.skills && intent.skills.length > 0) ||
+    (intent.employees && intent.employees.length > 0)
+  ) {
+    return recNorm.includes(intentNorm);
+  }
+  return false;
+}
+
 export interface CausalReconcileInput {
   records: readonly MinimalRecordLike[];
   queueItems: readonly MinimalQueueItemLike[];
   optimisticIntents: readonly OptimisticIntent[];
   hasPendingCard: boolean;
   lastObservedUserSeq: number;
+  serverBootId?: string | null;
+  abortEpoch?: number;
+  /** 权威队列是否已至少同步加载过一次：用于识别直发转排队（accepted_queued）条目被人工撤销后的清理。 */
+  queueLoaded?: boolean;
 }
 
 export interface CausalReconcileResult {
@@ -374,6 +863,10 @@ export interface CausalReconcileResult {
   needsQueueReconcile: boolean;
   latestUserSeq: number;
   matchedQueueItemIds: string[];
+  matchedIntentIds: string[];
+  matchedRecordByIntentId: Record<string, { id: string; seq: number; ts: number }>;
+  supersededIntentIds: string[];
+  needsReconcileIntentIds: string[];
   unansweredHostIds: string[];
   pendingDecisionAnswer: { text: string; at: number } | null;
 }
@@ -381,25 +874,41 @@ export interface CausalReconcileResult {
 /**
  * 契约 3：reconcile_causal_invariant
  * 跨切片因果核销纯函数：
- * 1. 记录流新落盘 user.say 且本地队列非空 → 触发即时队列对账，并标出文本匹配的幽灵队列项；
- * 2. 队列队首为【answer】→ 放行卡片阻塞（effectiveBlockedByCard = false）；
- * 3. 单源派生未决卡片锁态（乐观 pending > 队列中【answer】），消除浮窗与会话选项卡分裂。
+ * 1. 人工队列通道：以服务端 item_id + 单调 queue_rev 精确核销；
+ * 2. 直发与拍板通道（R3-C3）：必须满足 record.seq > intent.baselineRecordMaxSeq 且同文 FIFO 一对一核销；
+ * 3. 识别 abort_epoch 推进或他处已答导致的 supersededIntentIds，以及 server_boot_id 变更导致的重对账候选；
+ * 4. 队列队首为【answer】放行卡片阻塞，并单源派生未决卡片锁态。
  */
 export function reconcileCausalInvariant(input: CausalReconcileInput): CausalReconcileResult {
-  const { records, queueItems, optimisticIntents, hasPendingCard, lastObservedUserSeq } = input;
+  const {
+    records,
+    queueItems,
+    optimisticIntents,
+    hasPendingCard,
+    lastObservedUserSeq,
+    serverBootId,
+    abortEpoch,
+    queueLoaded = false,
+  } = input;
 
   let latestUserSeq = 0;
-  const recentHumanReplies: Array<{ seq: number; ts: number; text: string }> = [];
+  const allHumanReplies: Array<{ id: string; seq: number; ts: number; text: string }> = [];
+  const allSlashReplies: Array<{ id: string; seq: number; ts: number; text: string }> = [];
   const waitingHosts = new Set<string>();
 
   for (const r of records) {
     if (canHostDecisionCard(r)) {
       waitingHosts.add(r.id);
     } else {
+      const slash = extractSlashCommandText(r);
+      if (slash !== null) {
+        allSlashReplies.push({ id: r.id, seq: r.seq, ts: r.ts, text: slash });
+        continue;
+      }
       const reply = extractHumanReplyText(r);
       if (reply !== null) {
         if (r.seq > latestUserSeq) latestUserSeq = r.seq;
-        recentHumanReplies.push({ seq: r.seq, ts: r.ts, text: reply.trim() });
+        allHumanReplies.push({ id: r.id, seq: r.seq, ts: r.ts, text: reply.trim() });
         waitingHosts.clear();
       }
     }
@@ -412,10 +921,10 @@ export function reconcileCausalInvariant(input: CausalReconcileInput): CausalRec
   const effectiveBlockedByCard = hasPendingCard && !headIsCardAnswer;
 
   const matchedQueueItemIds: string[] = [];
-  if (queueItems.length > 0 && recentHumanReplies.length > 0) {
-    const tailReplies = recentHumanReplies.slice(-6);
+  if (queueItems.length > 0 && allHumanReplies.length > 0) {
+    const tailReplies = allHumanReplies.slice(-6);
     for (const q of queueItems) {
-      const qNorm = q.text.trim();
+      const qNorm = normalizeIntentText(q.text);
       if (!qNorm) continue;
       const matched = tailReplies.some((rep) => {
         const tsMatches = q.optimistic
@@ -431,8 +940,129 @@ export function reconcileCausalInvariant(input: CausalReconcileInput): CausalRec
     queueItems.length > 0 &&
     (latestUserSeq > lastObservedUserSeq || matchedQueueItemIds.length > 0);
 
+  // 分通道意图核销（严格 FIFO 一对一）
+  const activeIntents = optimisticIntents
+    .filter(isIntentActive)
+    .slice()
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  const matchedIntentIds: string[] = [];
+  const matchedRecordByIntentId: Record<string, { id: string; seq: number; ts: number }> = {};
+  const supersededIntentIds: string[] = [];
+  const needsReconcileIntentIds: string[] = [];
+
+  const consumedRecordSeqs = new Set<number>();
+  const consumedQueueIds = new Set<string>();
+  const authoritativeQueueItems = queueItems.filter((q) => !q.optimistic);
+  const authoritativeQueueIdSet = new Set(authoritativeQueueItems.map((q) => q.id));
+
+  const candidateDirectReplies = [...allHumanReplies, ...allSlashReplies].sort(
+    (a, b) => a.seq - b.seq
+  );
+
+  for (const intent of activeIntents) {
+    // 边界 2：用户主动中断（abort_epoch 推进）
+    if (
+      typeof abortEpoch === 'number' &&
+      (intent.kind === 'outbound' || intent.kind === 'decision_answer') &&
+      abortEpoch > (intent.baselineAbortEpoch ?? 0)
+    ) {
+      supersededIntentIds.push(intent.clientIntentId);
+      continue;
+    }
+
+    // 边界 5：服务实例重启（server_boot_id 变更）需触发只读重对账
+    if (
+      serverBootId &&
+      intent.baselineServerBootId &&
+      intent.baselineServerBootId !== serverBootId
+    ) {
+      needsReconcileIntentIds.push(intent.clientIntentId);
+    }
+
+    if (intent.kind === 'queue_add') {
+      const exactId = intent.acceptedQueueItemId ?? intent.targetItemId;
+      if (exactId && authoritativeQueueIdSet.has(exactId) && !consumedQueueIds.has(exactId)) {
+        consumedQueueIds.add(exactId);
+        matchedIntentIds.push(intent.clientIntentId);
+        continue;
+      }
+      const norm = normalizeIntentText(intent.text);
+      const qMatch = authoritativeQueueItems.find(
+        (q) =>
+          !consumedQueueIds.has(q.id) &&
+          normalizeIntentText(q.text) === norm &&
+          q.created_at + 5_000 >= intent.createdAt
+      );
+      if (qMatch) {
+        consumedQueueIds.add(qMatch.id);
+        matchedIntentIds.push(intent.clientIntentId);
+      }
+      continue;
+    }
+
+    if (intent.kind === 'queue_delete') {
+      if (intent.targetItemId && !authoritativeQueueIdSet.has(intent.targetItemId)) {
+        matchedIntentIds.push(intent.clientIntentId);
+      }
+      continue;
+    }
+
+    // 直发与拍板通道：R3-C3 强制 record.seq > baselineRecordMaxSeq 且 FIFO 一对一核销
+    const baselineSeq = intent.baselineRecordMaxSeq ?? 0;
+    const hit = candidateDirectReplies.find(
+      (rep) =>
+        !consumedRecordSeqs.has(rep.seq) &&
+        rep.seq > baselineSeq &&
+        directIntentMatchesRecordText(intent, rep.text)
+    );
+    if (hit) {
+      consumedRecordSeqs.add(hit.seq);
+      matchedIntentIds.push(intent.clientIntentId);
+      matchedRecordByIntentId[intent.clientIntentId] = {
+        id: hit.id,
+        seq: hit.seq,
+        ts: hit.ts,
+      };
+      continue;
+    }
+
+    // 直发转排队（accepted_queued）：若权威队列已加载且绑定的 acceptedQueueItemId 已被人工撤销移除，
+    // 则自动收口为 superseded_or_aborted，杜绝永久残留僵尸信封与无限对账（P1-5）。
+    if (
+      intent.kind === 'outbound' &&
+      getIntentLifecycleState(intent) === 'accepted_queued' &&
+      intent.acceptedQueueItemId &&
+      queueLoaded &&
+      !authoritativeQueueIdSet.has(intent.acceptedQueueItemId)
+    ) {
+      supersededIntentIds.push(intent.clientIntentId);
+      continue;
+    }
+
+    // 拍板答复被后端转入队列（队首或队中已出现对应 item_id 或同文【answer】）
+    if (intent.kind === 'decision_answer') {
+      const exactQueueId = intent.acceptedQueueItemId;
+      if (exactQueueId && authoritativeQueueIdSet.has(exactQueueId)) {
+        matchedIntentIds.push(intent.clientIntentId);
+        continue;
+      }
+      // 边界 4：卡片已在他处/另一标签页答复关闭且未匹配到本意图自身记录
+      if (!hasPendingCard && waitingHosts.size === 0 && latestUserSeq > baselineSeq) {
+        supersededIntentIds.push(intent.clientIntentId);
+      }
+    }
+  }
+
   let pendingDecisionAnswer: { text: string; at: number } | null = null;
-  const optAnswer = optimisticIntents.find((it) => it.kind === 'decision_answer');
+  const matchedSet = new Set(matchedIntentIds);
+  const supersededSet = new Set(supersededIntentIds);
+  const optAnswer = activeIntents.find(
+    (it) =>
+      it.kind === 'decision_answer' &&
+      !matchedSet.has(it.clientIntentId) &&
+      !supersededSet.has(it.clientIntentId)
+  );
   if (optAnswer) {
     pendingDecisionAnswer = { text: optAnswer.text, at: optAnswer.createdAt };
   } else {
@@ -453,8 +1083,149 @@ export function reconcileCausalInvariant(input: CausalReconcileInput): CausalRec
     needsQueueReconcile,
     latestUserSeq,
     matchedQueueItemIds,
+    matchedIntentIds,
+    matchedRecordByIntentId,
+    supersededIntentIds,
+    needsReconcileIntentIds,
     unansweredHostIds: [...waitingHosts],
     pendingDecisionAnswer,
+  };
+}
+
+export interface NoticeArbitrationInput {
+  intents: readonly OptimisticIntent[];
+  wsConnected: boolean;
+  wsReconciling: boolean;
+  reconcileOffline?: boolean;
+  effectiveBlockedByCard: boolean;
+  hasActiveDecisionAnswer: boolean;
+  checkingStalled: boolean;
+}
+
+export interface NoticeArbitrationDecision {
+  state: NoticeArbitrationState;
+  /** ComposerNotice 渲染档位：P5 delivering 与 P6 idle 严禁占 ComposerNotice 槽位（R3-C1）。 */
+  composerSlot: 'error' | 'plain' | 'none';
+  /** 是否压过输入区既有分支会话通知（branchNotice）：仅 P1 failed 与 P2 offline_reconciling 为 true（R3-C1）。 */
+  overridesBranchNotice: boolean;
+  failedIntentId: string | null;
+  failedIntentKind: OptimisticIntentKind | null;
+  errorCode: IntentErrorCode | null;
+  stalledIntentIds: string[];
+  checkingStalled: boolean;
+  deliveringCount: number;
+}
+
+/**
+ * 六级互斥提示仲裁纯函数（arbitrate_workbench_notice · R3-C1 / R3-C2 / R3-C5）：
+ * P1 failed > P2 offline_reconciling > P3 decision_blocked > P4 stalled_checkable > P5 delivering > P6 idle。
+ * 严禁返回任何 UI 文案字符串；仅输出结构化裁决枚举与元数据，由展示边界做双语大白话映射。
+ */
+export function arbitrateWorkbenchNotice(
+  input: NoticeArbitrationInput
+): NoticeArbitrationDecision {
+  const failedIntents: OptimisticIntent[] = [];
+  const stalledIntents: OptimisticIntent[] = [];
+  const deliveringIntents: OptimisticIntent[] = [];
+
+  for (const it of input.intents) {
+    const state = getIntentLifecycleState(it);
+    if (state === 'failed') {
+      failedIntents.push(it);
+    } else if (state === 'stalled_checkable') {
+      stalledIntents.push(it);
+    } else if (state === 'queued_local' || state === 'in_flight') {
+      deliveringIntents.push(it);
+    }
+  }
+
+  // P1: 明确失败
+  if (failedIntents.length > 0) {
+    const latest = failedIntents[failedIntents.length - 1];
+    return {
+      state: 'failed',
+      composerSlot: 'error',
+      overridesBranchNotice: true,
+      failedIntentId: latest.clientIntentId,
+      failedIntentKind: latest.kind,
+      errorCode: latest.errorCode ?? 'unknown_error',
+      stalledIntentIds: [],
+      checkingStalled: false,
+      deliveringCount: deliveringIntents.length,
+    };
+  }
+
+  // P2: 断线重连或只读核对断连
+  if (!input.wsConnected || input.wsReconciling || input.reconcileOffline) {
+    return {
+      state: 'offline_reconciling',
+      composerSlot: 'plain',
+      overridesBranchNotice: true,
+      failedIntentId: null,
+      failedIntentKind: null,
+      errorCode: null,
+      stalledIntentIds: [],
+      checkingStalled: false,
+      deliveringCount: deliveringIntents.length,
+    };
+  }
+
+  // P3: 待拍板阻塞（存在未作答决策卡且无在途拍板答复）
+  if (input.effectiveBlockedByCard && !input.hasActiveDecisionAnswer) {
+    return {
+      state: 'decision_blocked',
+      composerSlot: 'plain',
+      overridesBranchNotice: false,
+      failedIntentId: null,
+      failedIntentKind: null,
+      errorCode: null,
+      stalledIntentIds: [],
+      checkingStalled: false,
+      deliveringCount: deliveringIntents.length,
+    };
+  }
+
+  // P4: 长耗时可核对（>= 45s 未落盘，开放只读核对出口）
+  if (stalledIntents.length > 0) {
+    return {
+      state: 'stalled_checkable',
+      composerSlot: 'plain',
+      overridesBranchNotice: false,
+      failedIntentId: null,
+      failedIntentKind: null,
+      errorCode: null,
+      stalledIntentIds: stalledIntents.map((it) => it.clientIntentId),
+      checkingStalled: input.checkingStalled,
+      deliveringCount: deliveringIntents.length,
+    };
+  }
+
+  // P5: 正常投递中（仅走既有发送信封容器，严禁在 ComposerNotice 叠出第二条文案）
+  if (deliveringIntents.length > 0) {
+    return {
+      state: 'delivering',
+      composerSlot: 'none',
+      overridesBranchNotice: false,
+      failedIntentId: null,
+      failedIntentKind: null,
+      errorCode: null,
+      stalledIntentIds: [],
+      checkingStalled: false,
+      deliveringCount: deliveringIntents.length,
+    };
+  }
+
+  // P6: 静默空闲
+  return {
+    state: 'idle',
+    composerSlot: 'none',
+    overridesBranchNotice: false,
+    failedIntentId: null,
+    failedIntentKind: null,
+    errorCode: null,
+    stalledIntentIds: [],
+    checkingStalled: false,
+    deliveringCount: 0,
   };
 }
 
@@ -539,7 +1310,6 @@ export function evictLedgerGc(
     }
   }
 
-  // 会话头硬上限（默认 200）：优先淘汰非 pinned_active 中最旧查看的条目
   if (surviving.length > maxSessions) {
     const evictableNonPinned = surviving
       .filter((c) => retentionBySession[c.sessionId] !== 'pinned_active')

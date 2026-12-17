@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "1.0.0",
-  "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-2",
-  "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、在途乐观意图与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
+  "ontology_version": "2.0.0",
+  "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
+  "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
       "react",
@@ -41,7 +41,7 @@
         "class_id": "OptimisticIntent",
         "rigidity": "+R",
         "identity": "client_intent_id",
-        "description": "用户在浏览器发起但尚未被后端权威水标或记录流确认的在途操作意图（发送气泡、入队占位、撤销墓碑、卡片/浮窗作答）。"
+        "description": "用户在浏览器发起但尚未被后端权威水标或记录流确认的在途操作意图（发送气泡、入队占位、撤销墓碑、卡片/浮窗作答），仅存结构化状态枚举与错误码，严禁存放 UI 提示文案字符串。"
       },
       {
         "class_id": "BrowserLedgerStore",
@@ -73,6 +73,33 @@
           "evictable"
         ],
         "description": "单场会话在浏览器账本中的保留档位；pinned_active 覆盖运行中、待拍板(need_decision)、有队列/回执及当前激活或有草稿/在途乐观操作。"
+      },
+      {
+        "class_id": "IntentLifecycleState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "queued_local",
+          "in_flight",
+          "accepted_queued",
+          "stalled_checkable",
+          "settled",
+          "superseded_or_aborted",
+          "failed"
+        ],
+        "description": "依附于 OptimisticIntent 的慢后端单调生命周期态；settled、superseded_or_aborted、failed 为严格不可逆终态，严禁被迟到回包或错误倒盖。"
+      },
+      {
+        "class_id": "NoticeArbitrationState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "failed",
+          "offline_reconciling",
+          "decision_blocked",
+          "stalled_checkable",
+          "delivering",
+          "idle"
+        ],
+        "description": "依附于 SessionProjection 的输入区六级互斥提示裁决态（failed > offline_reconciling > decision_blocked > stalled_checkable > delivering > idle）；delivering 仅归既有发送信封容器，严禁在 ComposerNotice 中叠出重复文案。"
       }
     ]
   },
@@ -81,7 +108,8 @@
       "action_id": "apply_authoritative_delta",
       "target_range": "SessionProjection",
       "preconditions": [
-        "Incoming authoritative slices MUST carry valid non-negative integer revisions when updating queue or inbox."
+        "Incoming authoritative slices MUST carry valid non-negative integer revisions when updating queue or inbox.",
+        "When target_session_id is specified, incoming records carrying a mismatched session_id MUST be rejected before merging."
       ],
       "postconditions": [
         "Under the same server_boot_id, incoming revisions older than current watermark are rejected without overwriting newer state.",
@@ -89,20 +117,25 @@
       ],
       "invariants": [
         "Authoritative slices NEVER regress under the same server_boot_id.",
-        "Human queue items NEVER contain <frago-async-callback> payloads."
+        "Human queue items NEVER contain <frago-async-callback> payloads.",
+        "Cross-session record identity isolation: records whose session_id differs from target_session_id NEVER enter SessionProjection(session_id)."
       ]
     },
     {
       "action_id": "submit_optimistic_intent",
       "target_range": "OptimisticIntent",
       "preconditions": [
-        "Every optimistic intent MUST carry a non-empty client_intent_id, session_id, kind, and created_at timestamp."
+        "Every optimistic intent MUST carry a non-empty client_intent_id, session_id, kind, and created_at timestamp.",
+        "Lifecycle transitions MUST follow monotonic IntentLifecycleState rules; terminal states (settled, superseded_or_aborted, failed) are strictly irreversible."
       ],
       "postconditions": [
-        "Intent is isolated from authoritative slices and reconciled or rolled back explicitly on timeout (5s) without losing user input."
+        "Alive in-flight requests are protected from false rollback during normal slow-backend delivery (< 45s).",
+        "Alive requests exceeding the 45s soft stall threshold transition to stalled_checkable without dropping user draft or unlocking pending decision cards; one-click read-only reconcile resolves cleanly to settled, failed (confirmed missing), or offline_reconciling.",
+        "Covers all five operational boundaries: 45s soft stall check, user abort_epoch advance, page reload cold resume (missing alive lock), multi-tab/elsewhere answer superseding, and server_boot_id restart."
       ],
       "invariants": [
-        "Optimistic layer NEVER mutates authoritative watermarks directly."
+        "Optimistic layer NEVER mutates authoritative watermarks directly.",
+        "Ledger optimistic state stores ONLY structured enums and error codes, NEVER localized UI copy strings."
       ]
     },
     {
@@ -112,11 +145,15 @@
         "Records, queue items, and optimistic intents belong to the same session_id."
       ],
       "postconditions": [
+        "Queue channel intents reconcile via authoritative item_id and monotonic queue_rev.",
+        "Direct send and decision card intents reconcile strictly when record.seq > intent.baselineRecordMaxSeq using FIFO 1-to-1 normalized content matching.",
         "New user.say records appearing while queue is non-empty flag immediate queue reconciliation.",
-        "Decision card lock state and effective card block are derived from one unified truth across inline cards, modals, and queue bar."
+        "Decision card lock state, effective card block, and single 6-level NoticeArbitrationState (arbitrate_workbench_notice) are derived purely from one unified truth."
       ],
       "invariants": [
-        "Head 【answer】 item is NEVER blocked by the pending card it answers."
+        "Head 【answer】 item is NEVER blocked by the pending card it answers.",
+        "A single landed record NEVER settles multiple pending intents simultaneously.",
+        "P5 delivering NEVER renders a duplicate banner inside ComposerNotice."
       ]
     },
     {
