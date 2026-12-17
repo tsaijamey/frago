@@ -51,6 +51,7 @@ driver **不代替用户按键**：菜单若还是弹出来（预写没生效）
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -843,6 +844,12 @@ _FATAL_NETWORK_ERROR_RE = re.compile(
     r"|\b(?:unavailable|unauthenticated|deadline_exceeded)\b"
     r")"
 )
+_ELIGIBILITY_FATAL_RE = re.compile(
+    r"(?i:eligibility\s+check(?:\s+failed)?|failed\s+eligibility\s+check)"
+)
+_RETRYING_HINT_RE = re.compile(
+    r"(?i:\bretrying\b|\bretry\s+in\s+\d|attempt\s+\d+\s*/\s*\d+\s*\.{2,3})"
+)
 _FATAL_BANNER_LINE_PREFIX_RE = re.compile(
     r"^\s*(?:[⚠✕✗⎿]|(?:error|api\s+error|fatal|connection\s+error|network\s+error)\s*[:：\-]?)",
     re.IGNORECASE,
@@ -856,23 +863,72 @@ def _has_live_spinner(pane: str) -> bool:
 
 
 def _is_fatal_system_error(error_text: str | None) -> bool:
-    """判断 ``SYSTEM ERROR_MESSAGE`` 文本是否属于断网/上游致命连接错误（#160）。"""
-    return bool(error_text and _FATAL_NETWORK_ERROR_RE.search(error_text))
+    """判断 ``SYSTEM ERROR_MESSAGE`` 文本是否属于断网/上游致命连接或资格校验错误（#160 / #126）。"""
+    return bool(
+        error_text
+        and (
+            _FATAL_NETWORK_ERROR_RE.search(error_text)
+            or _ELIGIBILITY_FATAL_RE.search(error_text)
+        )
+    )
+
+
+def _banner_marker_digest(banner: str) -> str:
+    return hashlib.sha1(banner.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
 def _extract_fatal_pane_banner(pane: str) -> str | None:
-    """从底部控制/横幅区抽取结构化致命断网/上游报错行（避免正文散文误触发）。"""
+    """从底部控制/横幅区抽取结构化致命断网/上游资格校验报错行（避免正文散文与折行思考块误触发）。
+
+    - 断网致命横幅（#160）：非活跃转轮、非忙态且无重试倒计时提示时抽取带前缀的致命网络报错行；
+    - 上游资格校验失败横幅（#126，`⚠ Eligibility Check` / `Eligibility check failed`）：
+      仅在确认重试已耗尽（无 retrying 提示）且终端停回就绪屏（`_READY`）时触发即时快败，
+      避免命中上游 EOF 后每次白等 180 秒。
+    """
     if not pane or _has_live_spinner(pane):
         return None
-    if not _READY.matches(pane) and is_terminal_busy(pane):
+    is_ready = _READY.matches(pane)
+    if not is_ready and is_terminal_busy(pane):
         return None
-    tail = _control_tail(pane, lines=_NEEDS_INPUT_TAIL_LINES)
-    if not tail:
+    candidate_lines = [
+        ln.strip()
+        for ln in _filter_dialog_tail_lines(pane, tail_lines=_NEEDS_INPUT_TAIL_LINES)
+        if ln.strip()
+    ]
+    if not candidate_lines:
         return None
-    for raw_line in reversed(tail.splitlines()):
-        line = raw_line.strip()
-        if not line or _NEEDS_INPUT_NON_DIALOG_LINE.match(raw_line):
-            continue
+
+    # 存在重试倒计时/尝试提示时抑制早退（覆盖资格校验与瞬态断网重试，避免误杀）
+    if any(_RETRYING_HINT_RE.search(ln) for ln in candidate_lines):
+        return None
+
+    # 1) 上游资格校验失败横幅（#126）：确认已停回就绪屏且不在重试中
+    if is_ready:
+        elig_indices = [
+            idx
+            for idx, ln in enumerate(candidate_lines)
+            if _ELIGIBILITY_FATAL_RE.search(ln)
+            and (
+                _FATAL_BANNER_LINE_PREFIX_RE.match(ln)
+                or ln.lower().startswith(("eligibility check", "failed eligibility check"))
+            )
+        ]
+        if elig_indices:
+            first_idx = elig_indices[0]
+            parts: list[str] = [candidate_lines[first_idx]]
+            for next_ln in candidate_lines[first_idx + 1 : first_idx + 3]:
+                if next_ln in parts:
+                    continue
+                if (
+                    _ELIGIBILITY_FATAL_RE.search(next_ln)
+                    or _FATAL_NETWORK_ERROR_RE.search(next_ln)
+                    or "eof" in next_ln.lower()
+                ):
+                    parts.append(next_ln)
+            return " — ".join(parts)
+
+    # 2) 致命断网/上游连接报错横幅（#160）
+    for line in reversed(candidate_lines):
         if _FATAL_BANNER_LINE_PREFIX_RE.match(line) and _FATAL_NETWORK_ERROR_RE.search(line):
             return line
     return None
@@ -990,6 +1046,21 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker="shell-exited-unclaimed",
                 status="error",
             )
+        pane_now = _capture_pane_safe(session)
+        fatal_banner = _extract_fatal_pane_banner(pane_now)
+        if fatal_banner:
+            _reset_idle_streak(session)
+            logger.warning(
+                "agy fatal error banner detected before session claim; failing fast (session=%s): %s",
+                getattr(session, "session_id", ""),
+                fatal_banner,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=fatal_banner,
+                marker=f"unclaimed:fatal-pane-error:{_banner_marker_digest(fatal_banner)}",
+                status="error",
+            )
         return None
     turn = agy_store.latest_turn(sid)
     if turn is None:
@@ -1010,6 +1081,21 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 done=True,
                 text=_STARTUP_EMPTY_EXIT_NOTE,
                 marker=f"{sid}:shell-exited-no-turn",
+                status="error",
+            )
+        pane_now = _capture_pane_safe(session)
+        fatal_banner = _extract_fatal_pane_banner(pane_now)
+        if fatal_banner:
+            _reset_idle_streak(session)
+            logger.warning(
+                "agy fatal error banner detected with no transcript turn; failing fast (session=%s): %s",
+                sid,
+                fatal_banner,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=fatal_banner,
+                marker=f"{sid}:fatal-pane-error:{_banner_marker_digest(fatal_banner)}",
                 status="error",
             )
         return None
