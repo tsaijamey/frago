@@ -821,6 +821,11 @@ async def bus_open(req: OpenRequest, request: Request):
         or (request.headers.get("X-Frago-Session-Id") or "").strip()
         or None
     )
+    open_kwargs: dict[str, str] = {}
+    if source_session_id:
+        open_kwargs["source_session_id"] = source_session_id
+    if req.resource_id:
+        open_kwargs["resource_id"] = req.resource_id
     try:
         # Off the loop: a recipe page is shown by asking the open WebUI, which is
         # an HTTP call back into this same server.
@@ -829,8 +834,7 @@ async def bus_open(req: OpenRequest, request: Request):
                 await asyncio.to_thread(
                     open_url,
                     req.url,
-                    source_session_id=source_session_id,
-                    resource_id=req.resource_id,
+                    **open_kwargs,
                 )
             )
         }
