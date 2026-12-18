@@ -31,6 +31,7 @@ import type {
   CommunityRecipeInstallResponse,
 } from '@/types/pywebview';
 import { localISOString } from '@/utils/time';
+import { normalizeRecipeItem } from './recipeNormalizer';
 
 // ============================================================
 // Mode Detection
@@ -105,19 +106,7 @@ export const startAgentTask = withMode(
 export const getRecipes = withMode(
   async (): Promise<RecipeItem[]> => {
     const recipes = await httpApi.getRecipes();
-    return recipes.map((r) => ({
-      name: r.name,
-      title: r.title ?? {},
-      folder: r.folder ?? null,
-      description: r.description,
-      category: r.category as RecipeItem['category'],
-      icon: r.icon,
-      tags: r.tags,
-      path: r.path,
-      source: r.source as RecipeItem['source'],
-      runtime: r.runtime as RecipeItem['runtime'],
-      has_page: Boolean(r.has_page),
-    }));
+    return recipes.map(normalizeRecipeItem);
   },
   (): Promise<RecipeItem[]> => pywebviewApi.getRecipes(),
 );
@@ -133,16 +122,19 @@ export const getRecipeDetail = withMode(
     // HTTP API returns extended recipe data
     const recipe = await httpApi.getRecipe(name) as unknown as Record<string, unknown>;
     return {
-      name: recipe.name as string,
-      title: (recipe.title as Record<string, string>) ?? {},
-      folder: (recipe.folder as string | null) ?? null,
-      description: recipe.description as string | null,
-      category: ((recipe.type || recipe.category) as RecipeDetail['category']) || 'atomic',
-      icon: (recipe.icon as string) || null,
-      tags: (recipe.tags as string[]) || [],
-      path: (recipe.path || recipe.script_path) as string | null,
-      source: recipe.source as RecipeDetail['source'],
-      runtime: recipe.runtime as RecipeDetail['runtime'],
+      ...normalizeRecipeItem({
+        name: recipe.name as string,
+        title: recipe.title as Record<string, string> | null | undefined,
+        folder: recipe.folder as string | null | undefined,
+        description: recipe.description as string | null | undefined,
+        category: ((recipe.type || recipe.category) as string | null | undefined) || 'atomic',
+        icon: (recipe.icon as string) || null,
+        tags: recipe.tags as string[] | null | undefined,
+        path: (recipe.path || recipe.script_path) as string | null | undefined,
+        source: recipe.source as string | null | undefined,
+        runtime: recipe.runtime as string | null | undefined,
+        has_page: recipe.has_page as boolean | null | undefined,
+      }),
       metadata_content: null,
       recipe_dir: (recipe.base_dir as string) || null,
       // Rich metadata fields
@@ -158,7 +150,6 @@ export const getRecipeDetail = withMode(
       env: recipe.env as Record<string, unknown> | undefined,
       source_code: recipe.source_code as string | undefined,
       flow: recipe.flow as RecipeDetail['flow'],
-      has_page: Boolean(recipe.has_page),
     };
   },
   (name: string): Promise<RecipeDetail> => pywebviewApi.getRecipeDetail(name),
