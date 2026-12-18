@@ -517,6 +517,11 @@ class TmuxAgentSession:
         # 这一场是被接管来的（tmux 里本来就活着），而不是本进程冷启动出来的。调用方
         # 据此如实报告"这一轮到底有没有付冷启动的代价"，NEVER 把接管说成冷启动。
         self.adopted = False
+        # 本承载是否刚由本进程经 open() 冷启动就绪（非池复用、非 adopted），且尚未投递首条消息。
+        # 跨进程冷启动的新承载物理上不可能继承前序已死亡进程的后台任务；
+        # 首次投递或转录相对冷启动基线增长后即刻清零（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）。
+        self._cold_start_pending_first_turn: bool = False
+        self._cold_start_transcript_size: int | None = None
         # 该活会话在「本池实例」里自己的最后活动时间（wall clock）。open() 与每轮 send()
         # 结束时刷新。空闲回收据此算 idle 时长——NEVER 用 transcript 时间戳：--resume 一个
         # 旧 transcript 时它的最后记录可能是几小时前，会让刚预热的会话被秒判「闲了几小时」回收。
@@ -950,6 +955,46 @@ class TmuxAgentSession:
         self.status = "ready"
         self.adopted = False
         self.last_active_at = datetime.now(UTC)
+        self._mark_fresh_cold_start()
+
+    def _current_transcript_size(self) -> int | None:
+        """查询当前会话转录文件大小（字节），用于检测冷启动后是否已发生外部/并发写入。"""
+        family = getattr(self.driver, "agent_type", None)
+        if not family:
+            return None
+        try:
+            from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+            adapter = get_kernel_session_adapter(family)
+            sid = self.bound_native_session_id() or self.session_id
+            transcript = adapter.locate_transcript(sid)
+            if transcript is None or not transcript.is_file():
+                return 0
+            return int(transcript.stat().st_size)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _mark_fresh_cold_start(self) -> None:
+        """标记本次刚完成冷启动 open()、尚未投递首条消息，并记录转录基线大小。"""
+        self._cold_start_pending_first_turn = True
+        self._cold_start_transcript_size = self._current_transcript_size()
+
+    def consume_cold_start_exemption(self) -> None:
+        """一次性消费并清零冷启动首拍豁免标记，确保绝不泄露给后续回合。"""
+        self._cold_start_pending_first_turn = False
+        self._cold_start_transcript_size = None
+
+    def is_cold_start_pending_first_turn(self) -> bool:
+        """判断是否仍处于刚冷启动且尚未写入新轮次的首拍窗口。"""
+        if not self._cold_start_pending_first_turn or self.adopted:
+            return False
+        baseline = self._cold_start_transcript_size
+        if baseline is not None:
+            cur_size = self._current_transcript_size()
+            if cur_size is not None and cur_size > baseline:
+                self.consume_cold_start_exemption()
+                return False
+        return True
 
     def _enter_target(self, ctx: LaunchCtx, env: dict[str, str]) -> None:
         """借住模式的起步：确认会话在、前台空闲，再把启动命令打进那个 shell。"""
@@ -1194,6 +1239,7 @@ class TmuxAgentSession:
 
         try:
             with self._submit_lock:
+                self.consume_cold_start_exemption()
                 self.driver.submit(self, prompt)
         except subprocess.CalledProcessError:
             # 投喂本身退非零：会话若已消失，与轮询期消失同等处理；仍活着说明是别的

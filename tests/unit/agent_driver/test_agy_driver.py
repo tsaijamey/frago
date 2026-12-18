@@ -1457,15 +1457,17 @@ def test_pending_bg_tasks_does_not_mask_terminal_system_error_and_probe_finalize
 def test_pending_bg_tasks_long_idle_frozen_transcript_finalizes_with_reply_or_error(
     app_dir, monkeypatch
 ):
-    """P0-1 复现（cc08669f + 无回复死锁）：
-    1) 挂账 + 已有收尾回复 + 终端长期空闲且 transcript 冻结 -> 超过静默窗口后以 ok 收口并保留正文；
+    """P0-1 复现（cc08669f + 无回复死锁，收归 AgySessionAdapter 双静默唯一真源）：
+    1) 挂账 + 已有收尾回复（形态 B 纯过渡播报）+ 终端长期空闲且双静默超窗 -> 以 ok 收口并保留正文；
     2) 挂账 + 无回复 + transcript 有新写入时重置静默计时 -> 真正冻结超窗后以 error 收口。"""
+    import os
+
     monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: CONVERSATION_ID)
     monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: CONVERSATION_ID)
     monkeypatch.setenv("FRAGO_AGY_PENDING_BG_IDLE_TIMEOUT_S", "120")
 
-    clock = [1000.0]
-    monkeypatch.setattr(agy_driver.time, "monotonic", lambda: clock[0])
+    now_box = [1000.0]
+    monkeypatch.setattr(agy_store.time, "time", lambda: now_box[0])
 
     class _IdleReadySession:
         session_id = CONVERSATION_ID
@@ -1479,8 +1481,8 @@ def test_pending_bg_tasks_long_idle_frozen_transcript_finalizes_with_reply_or_er
         def has_live_agent(self) -> bool:
             return True
 
-    # 1) 挂账但模型已输出完整交付报告
-    _write_transcript(
+    # 1) 挂账但模型已输出完整交付报告（中间无其他工具 -> 形态 B）
+    tpath = _write_transcript(
         app_dir,
         [
             {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>ship</USER_REQUEST>"},
@@ -1499,15 +1501,16 @@ def test_pending_bg_tasks_long_idle_frozen_transcript_finalizes_with_reply_or_er
             },
         ],
     )
+    os.utime(tpath, (1000.0, 1000.0))
     sess_with_reply = _IdleReadySession()
     v0 = agy_driver._completion_probe(sess_with_reply)
     assert v0 is not None and v0.done is False
 
-    clock[0] = 1060.0  # 60s < 120s，不提前收口
+    now_box[0] = 1060.0  # 60s < 120s，形态 B 不提前收口
     v1 = agy_driver._completion_probe(sess_with_reply)
     assert v1 is not None and v1.done is False
 
-    clock[0] = 1125.0  # 125s >= 120s，强制安全收口且保留已生成正文
+    now_box[0] = 1125.0  # 125s >= 120s，强制安全收口且保留已生成正文
     v2 = agy_driver._completion_probe(sess_with_reply)
     assert v2 is not None
     assert v2.done is True
@@ -1526,13 +1529,14 @@ def test_pending_bg_tasks_long_idle_frozen_transcript_finalizes_with_reply_or_er
             "content": f"Tool is running as a background task with task id: {CONVERSATION_ID}/task-30\n",
         },
     ]
-    _write_transcript(app_dir, base_records)
+    tpath = _write_transcript(app_dir, base_records)
+    os.utime(tpath, (2000.0, 2000.0))
     sess_no_reply = _IdleReadySession()
-    clock[0] = 2000.0
+    now_box[0] = 2000.0
     assert agy_driver._completion_probe(sess_no_reply).done is False
 
-    clock[0] = 2100.0  # 100s 时 transcript 有新心跳落盘 -> 签名变化，静默计时重置
-    _write_transcript(
+    now_box[0] = 2100.0  # 100s 时 transcript 有新心跳落盘 -> mtime 推进，静默计时重置
+    tpath = _write_transcript(
         app_dir,
         base_records
         + [
@@ -1544,12 +1548,13 @@ def test_pending_bg_tasks_long_idle_frozen_transcript_finalizes_with_reply_or_er
             }
         ],
     )
+    os.utime(tpath, (2100.0, 2100.0))
     assert agy_driver._completion_probe(sess_no_reply).done is False
 
-    clock[0] = 2150.0  # 距离 2100.0 仅 50s < 120s，不能收口
+    now_box[0] = 2150.0  # 距离 2100.0 仅 50s < 120s，不能收口
     assert agy_driver._completion_probe(sess_no_reply).done is False
 
-    clock[0] = 2225.0  # 距离 2100.0 已 125s >= 120s，收口为 error
+    now_box[0] = 2225.0  # 距离 2100.0 已 125s >= 120s，收口为 error
     v_timeout = agy_driver._completion_probe(sess_no_reply)
     assert v_timeout is not None
     assert v_timeout.done is True

@@ -2063,8 +2063,10 @@ def is_session_busy(session_id: str) -> bool:
             elif not verdict.done:
                 return True
         elif family == "agy":
-            verdict = agy_store.latest_turn(session_id)
-            if verdict is None:
+            from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+            verdict = get_kernel_session_adapter("agy").probe_turn_completion(session_id)
+            if verdict is None or getattr(verdict, "unknown", False):
                 logger.debug("转录完成态未确定（session=%s, family=%s）", session_id, family)
             elif not verdict.done:
                 return True

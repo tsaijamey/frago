@@ -313,6 +313,9 @@ class WarmSessionPool:
         """
         session.status = "idle"
         session.adopted = True
+        consume_cold_start = getattr(session, "consume_cold_start_exemption", None)
+        if callable(consume_cold_start):
+            consume_cold_start()
         session.last_active_at = datetime.now(UTC)
 
         # 先看一眼输入框：空的就什么都不用做。清空动作本身要发键、打探针字符、再轮询

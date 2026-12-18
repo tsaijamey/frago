@@ -1702,10 +1702,10 @@ def _maybe_terminate_superseded_agy_session(job: AsyncDispatchJob) -> bool:
             if workbench_queue.is_session_busy(target_sid):
                 return False
 
-        from frago.session.agy_store import latest_turn
+        from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-        turn = latest_turn(target_sid)
-        if turn is None or not turn.done:
+        verdict = get_kernel_session_adapter("agy").probe_turn_completion(target_sid)
+        if verdict is None or getattr(verdict, "unknown", False) or not verdict.done:
             return False
 
         onto_svc.terminate_agent_session(
@@ -3423,10 +3423,15 @@ def _has_substantive_turn_reply(
         return False
     if str(agent or "").strip().lower() == "agy":
         with contextlib.suppress(Exception):
-            from frago.session import agy_store
+            from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-            turn = agy_store.latest_turn(clean_sid)
-            if turn is not None and turn.done and str(turn.text or "").strip():
+            verdict = get_kernel_session_adapter("agy").probe_turn_completion(clean_sid)
+            if (
+                verdict is not None
+                and not getattr(verdict, "unknown", False)
+                and verdict.done
+                and str(verdict.final_text or "").strip()
+            ):
                 return True
     with contextlib.suppress(Exception):
         report = extract_task_interval_report(

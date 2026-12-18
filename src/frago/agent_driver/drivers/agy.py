@@ -933,29 +933,7 @@ def _extract_fatal_pane_banner(pane: str) -> str | None:
             return line
     return None
 _IDLE_UNFINISHED_POLL_THRESHOLD = 3
-_PENDING_BG_IDLE_TIMEOUT_S = 600.0
 _IDLE_UNFINISHED_POLLS: MutableMapping[TmuxAgentSession, tuple[str | None, int]] = WeakKeyDictionary()
-_PENDING_BG_IDLE_SINCE: MutableMapping[
-    TmuxAgentSession, tuple[str | None, tuple[int, int] | None, float]
-] = WeakKeyDictionary()
-
-
-def _pending_bg_idle_timeout_s() -> float:
-    raw = os.environ.get("FRAGO_AGY_PENDING_BG_IDLE_TIMEOUT_S", "").strip()
-    if raw:
-        with contextlib.suppress(ValueError):
-            val = float(raw)
-            if val > 0:
-                return val
-    return _PENDING_BG_IDLE_TIMEOUT_S
-
-
-def _transcript_stat_sig(sid: str) -> tuple[int, int] | None:
-    try:
-        st = agy_store.transcript_path(sid).stat()
-        return (int(st.st_size), int(st.st_mtime_ns))
-    except OSError:
-        return None
 
 
 def _capture_pane_safe(session: Any) -> str:
@@ -982,30 +960,6 @@ def _has_live_agent_safe(session: Any) -> bool | None:
 def _reset_idle_streak(session: Any) -> None:
     with contextlib.suppress(TypeError):
         _IDLE_UNFINISHED_POLLS.pop(session, None)
-    with contextlib.suppress(TypeError):
-        _PENDING_BG_IDLE_SINCE.pop(session, None)
-
-
-def _reset_pending_bg_idle(session: Any) -> None:
-    with contextlib.suppress(TypeError):
-        _PENDING_BG_IDLE_SINCE.pop(session, None)
-
-
-def _elapsed_pending_bg_idle_s(
-    session: Any,
-    marker: str | None,
-    transcript_sig: tuple[int, int] | None,
-) -> float:
-    """追踪 pending_bg_tasks=True 且屏幕空闲就绪、transcript 冻结无变化的持续静默秒数。"""
-    now = time.monotonic()
-    try:
-        prev = _PENDING_BG_IDLE_SINCE.get(session)
-        if prev is None or prev[0] != marker or prev[1] != transcript_sig:
-            _PENDING_BG_IDLE_SINCE[session] = (marker, transcript_sig, now)
-            return 0.0
-        return max(0.0, now - prev[2])
-    except TypeError:
-        return 0.0
 
 
 def _bump_idle_streak(session: Any, marker: str | None) -> int:
@@ -1062,10 +1016,14 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 status="error",
             )
         return None
-    turn = agy_store.latest_turn(sid)
-    if turn is None:
+    from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+    pane_now = _capture_pane_safe(session)
+    turn = get_kernel_session_adapter("agy").probe_turn_completion(
+        sid, pane_text=pane_now or None
+    )
+    if turn is None or turn.unknown:
         if _has_live_agent_safe(session) is False:
-            pane_now = _capture_pane_safe(session)
             if pane_now and _NEEDS_INPUT.matches(pane_now):
                 return CompletionVerdict(
                     done=True,
@@ -1083,7 +1041,6 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker=f"{sid}:shell-exited-no-turn",
                 status="error",
             )
-        pane_now = _capture_pane_safe(session)
         fatal_banner = _extract_fatal_pane_banner(pane_now)
         if fatal_banner:
             _reset_idle_streak(session)
@@ -1100,7 +1057,6 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             )
         return None
     if not turn.done:
-        pane_now = _capture_pane_safe(session)
         if _has_live_agent_safe(session) is False:
             _reset_idle_streak(session)
             if pane_now and _NEEDS_INPUT.matches(pane_now):
@@ -1156,7 +1112,6 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             and _READY.matches(pane_now)
             and not is_terminal_busy(pane_now)
         ):
-            _reset_pending_bg_idle(session)
             threshold = (
                 _IDLE_UNFINISHED_POLL_THRESHOLD
                 if hasattr(session, "_poll_interval_s")
@@ -1176,55 +1131,37 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                     marker=f"{turn.turn_id or '0'}:idle-empty-exit",
                     status="error",
                 )
-        elif (
-            turn.pending_bg_tasks
-            and pane_now
-            and _READY.matches(pane_now)
-            and not is_terminal_busy(pane_now)
-        ):
-            with contextlib.suppress(TypeError):
-                _IDLE_UNFINISHED_POLLS.pop(session, None)
-            idle_s = _elapsed_pending_bg_idle_s(
-                session,
-                turn.turn_id,
-                _transcript_stat_sig(sid),
-            )
-            limit_s = _pending_bg_idle_timeout_s()
-            if idle_s >= limit_s:
-                _reset_idle_streak(session)
-                if turn.text.strip():
-                    logger.warning(
-                        "agy turn had stale pending_bg_tasks but already produced reply and "
-                        "remained idle with frozen transcript for %.1fs; finalizing ok "
-                        "(session=%s, turn=%s)",
-                        idle_s,
-                        sid,
-                        turn.turn_id,
-                    )
-                    return CompletionVerdict(
-                        done=True,
-                        text=turn.text,
-                        marker=f"{turn.turn_id or '0'}:pending-bg-idle-complete",
-                        status="ok",
-                    )
-                logger.warning(
-                    "agy turn had stale pending_bg_tasks and remained idle with frozen "
-                    "transcript for %.1fs without reply; finalizing error "
-                    "(session=%s, turn=%s)",
-                    idle_s,
-                    sid,
-                    turn.turn_id,
-                )
-                return CompletionVerdict(
-                    done=True,
-                    text=_PENDING_BG_IDLE_TIMEOUT_NOTE,
-                    marker=f"{turn.turn_id or '0'}:pending-bg-idle-timeout",
-                    status="error",
-                )
         else:
             _reset_idle_streak(session)
         return CompletionVerdict(done=False, text=None, marker=turn.turn_id)
     _reset_idle_streak(session)
+    if turn.stale_bg_converged:
+        if turn.stop_reason == "stale_bg_idle_timeout" or turn.error:
+            logger.warning(
+                "agy turn had stale pending_bg_tasks and remained dual-quiet without reply; "
+                "finalizing error via adapter (session=%s, turn=%s)",
+                sid,
+                turn.turn_id,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=turn.error or _PENDING_BG_IDLE_TIMEOUT_NOTE,
+                marker=f"{turn.turn_id or '0'}:pending-bg-idle-timeout",
+                status="error",
+            )
+        logger.warning(
+            "agy turn had stale pending_bg_tasks and converged via adapter (%s); "
+            "finalizing ok (session=%s, turn=%s)",
+            turn.stop_reason,
+            sid,
+            turn.turn_id,
+        )
+        return CompletionVerdict(
+            done=True,
+            text=turn.final_text,
+            marker=f"{turn.turn_id or '0'}:pending-bg-idle-complete",
+            status="ok",
+        )
     if turn.canceled or turn.turn_outcome == "canceled":
         logger.warning(
             "agy turn canceled mid-thinking (session=%s, turn=%s): %s",
@@ -1251,8 +1188,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             marker=turn.turn_id,
             status="error",
         )
-    if not turn.text.strip():
-        pane_now = _capture_pane_safe(session)
+    if not turn.final_text.strip():
         if pane_now and _NEEDS_INPUT.matches(pane_now):
             return CompletionVerdict(
                 done=True,
@@ -1269,7 +1205,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             marker=turn.turn_id,
             status="error",
         )
-    return CompletionVerdict(done=True, text=turn.text, marker=turn.turn_id)
+    return CompletionVerdict(done=True, text=turn.final_text, marker=turn.turn_id)
 
 
 # ── 流式来源 ────────────────────────────────────────────────────────

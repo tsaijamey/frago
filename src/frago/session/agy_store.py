@@ -25,6 +25,7 @@ directory）下，与 frago 相关的有三处：
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -36,7 +37,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -442,6 +443,18 @@ class AgyTurn:
     turn_outcome: Literal["running", "completed", "canceled", "error"] = "running"
     """本轮结构化终态枚举：running / completed / canceled / error。"""
 
+    pending_bg_task_ids: tuple[str, ...] = ()
+    """本轮尚未收到终态通知的后台任务 ID 列表（供适配器检查任务日志双静默）。"""
+
+    pending_bg_has_collab: bool = False
+    """未销账后台任务中是否包含子代理（invoke_subagent）或工作流（run_workflow）等协作任务。"""
+
+    has_pending_timers: bool = False
+    """本轮是否仍有尚未到期的一次性 Timer。"""
+
+    post_bg_tool_calls: bool = False
+    """最近一次未销账普通后台任务启动后，模型是否已继续完成至少 1 次其他工具调用。"""
+
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
@@ -449,6 +462,80 @@ _BG_TASK_TIMER_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Timer:", re.IG
 _BG_TASK_DAEMON_DESC_RE = re.compile(
     r"(?im)(?:^\s*Task Description:\s*Daemon:|\"?is_?daemon\"?\s*[:=]\s*true\b)"
 )
+_BG_TASK_COLLAB_DESC_RE = re.compile(
+    r"(?im)(?:^\s*Task Description:\s*(?:Subagent|Workflow):|\b(?:invoke_subagent|run_workflow|subagent-\S+)\b)"
+)
+_BG_POLL_ONLY_TOOLS = frozenset({"schedule", "manage_task", "command_status"})
+
+DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S = 60.0
+DEFAULT_PENDING_BG_IDLE_TIMEOUT_S = 600.0
+PENDING_BG_IDLE_TIMEOUT_NOTE = (
+    "agy 后台任务长时间未收到完成通知且终端已持续空闲、转录停止更新，"
+    "已按安全上限结束本轮等待。请检查该后台命令是否已挂起或异常退出。"
+)
+
+
+def abandoned_bg_idle_timeout_s() -> float:
+    """形态 A（已继续推进并交卷型）普通后台命令的双静默收敛宽限（默认 60s）。"""
+    raw = os.environ.get("FRAGO_AGY_ABANDONED_BG_IDLE_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S
+
+
+def pending_bg_idle_timeout_s() -> float:
+    """形态 B（纯过渡播报等待型 / 子代理与工作流等待型）保守双静默兜底上限（默认 600s）。"""
+    raw = os.environ.get("FRAGO_AGY_PENDING_BG_IDLE_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_PENDING_BG_IDLE_TIMEOUT_S
+
+
+def pending_bg_task_log_path(conversation_id: str, task_id: str) -> Path:
+    """返回指定后台任务 ID 对应的 agy 任务日志路径（不判断存在与否）。"""
+    short_id = str(task_id or "").strip().rsplit("/", 1)[-1]
+    return brain_dir(conversation_id) / ".system_generated" / "tasks" / f"{short_id}.log"
+
+
+def pending_bg_dual_quiet_seconds(
+    conversation_id: str,
+    pending_task_ids: Sequence[str],
+    *,
+    transcript_file: Path | None = None,
+    now_s: float | None = None,
+) -> float | None:
+    """计算「主转录文件」与「所有未销账后台任务日志」的双静默持续秒数。
+
+    只要主转录或任意一个未销账任务日志有新写入，最新修改时间就会刷新、静默秒数归零，
+    确保绝不掐断仍在活跃输出日志的正常后台构建、全量测试或长耗时任务。
+    主转录不可读时返回 None。
+    """
+    tpath = transcript_file if transcript_file is not None else transcript_path(conversation_id)
+    try:
+        latest_mtime = float(tpath.stat().st_mtime)
+    except OSError:
+        return None
+    for tid in pending_task_ids:
+        if not tid:
+            continue
+        log_path = pending_bg_task_log_path(conversation_id, tid)
+        with contextlib.suppress(OSError):
+            if log_path.is_file():
+                log_mtime = float(log_path.stat().st_mtime)
+                if log_mtime > latest_mtime:
+                    latest_mtime = log_mtime
+    now_val = time.time() if now_s is None else float(now_s)
+    return max(0.0, now_val - latest_mtime)
 _BG_TASK_DONE_RE = re.compile(
     r'Task id "([^"]+)" (?:finished with result:|was canceled with result:|failed with)'
 )
@@ -543,6 +630,24 @@ def _is_daemon_tool_call(tool_call: Any) -> bool:
         return True
     args = _extract_tool_call_args(tool_call)
     return _is_truthy_flag(args.get("IsDaemon")) or _is_truthy_flag(args.get("is_daemon"))
+
+
+def _is_collab_tool_call(tool_call: Any) -> bool:
+    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否属于子代理或工作流协作任务。"""
+    if not isinstance(tool_call, dict):
+        return False
+    name = str(tool_call.get("name") or "").strip().lower()
+    return ("subagent" in name) or ("workflow" in name)
+
+
+def _is_collab_bg_task_start(record: dict[str, Any], content: str, task_id: str = "") -> bool:
+    """判断后台任务启动记录是否属于子代理（invoke_subagent）或工作流（run_workflow）。"""
+    rtype = str(record.get("type") or "").strip().upper()
+    if "SUBAGENT" in rtype or "WORKFLOW" in rtype:
+        return True
+    if "/subagent-" in task_id or "workflow" in task_id.lower():
+        return True
+    return bool(_BG_TASK_COLLAB_DESC_RE.search(content or ""))
 
 
 def _is_daemon_bg_task_start(record: dict[str, Any], content: str) -> bool:
@@ -980,40 +1085,65 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     terminal_error: str | None = None
     canceled = False
     pending_bg_tasks: set[str] = set()
+    pending_collab_ids: set[str] = set()
     pending_timers: set[str] = set()
     pending_timer_deadlines: dict[str, float | None] = {}
     cron_task_ids: set[str] = set()
     daemon_task_ids: set[str] = set()
     daemon_call_ids: set[str] = set()
+    collab_call_ids: set[str] = set()
     pending_cmd_daemon_flags: list[bool] = []
+    pending_cmd_collab_flags: list[bool] = []
     planner_timer_durations: list[float] = []
+    post_bg_tool_calls = False
     timer_grace_s = _timer_expiry_grace_s()
     for record in records[last_user_pos + 1 :]:
         record_type = record.get("type")
         is_daemon_hint = False
+        is_collab_hint = False
         planner_duration_hint: float | None = None
         if record_type == RECORD_PLANNER and isinstance(record.get("tool_calls"), list):
             pending_cmd_daemon_flags = []
+            pending_cmd_collab_flags = []
             planner_timer_durations = []
+            has_non_poll_tool = False
             for tc in record["tool_calls"]:
                 if not isinstance(tc, dict):
                     continue
                 tc_is_daemon = _is_daemon_tool_call(tc)
+                tc_is_collab = _is_collab_tool_call(tc)
                 tc_id = str(tc.get("id") or tc.get("call_id") or "").strip()
                 if tc_is_daemon and tc_id:
                     daemon_call_ids.add(tc_id)
-                tc_name = str(tc.get("name") or "").lower()
-                if "run_command" in tc_name or "schedule" in tc_name or tc_is_daemon:
+                if tc_is_collab and tc_id:
+                    collab_call_ids.add(tc_id)
+                tc_name = str(tc.get("name") or "").strip().lower()
+                if tc_name and tc_name not in _BG_POLL_ONLY_TOOLS:
+                    has_non_poll_tool = True
+                if (
+                    "run_command" in tc_name
+                    or "schedule" in tc_name
+                    or tc_is_daemon
+                    or tc_is_collab
+                ):
                     pending_cmd_daemon_flags.append(tc_is_daemon)
+                    pending_cmd_collab_flags.append(tc_is_collab)
                 dur = _extract_planner_timer_duration(tc)
                 if dur is not None:
                     planner_timer_durations.append(dur)
+            if pending_bg_tasks and has_non_poll_tool:
+                post_bg_tool_calls = True
         elif record.get("status") == "RUNNING" and isinstance(record.get("content"), str):
             if _BG_TASK_START_RE.search(record["content"]):
                 is_daemon_hint = _is_daemon_from_planner_context(
                     record,
                     daemon_call_ids=daemon_call_ids,
                     pending_cmd_daemon_flags=pending_cmd_daemon_flags,
+                )
+                is_collab_hint = _is_daemon_from_planner_context(
+                    record,
+                    daemon_call_ids=collab_call_ids,
+                    pending_cmd_daemon_flags=pending_cmd_collab_flags,
                 )
                 if _is_timer_bg_task_start(record["content"]) and planner_timer_durations:
                     planner_duration_hint = planner_timer_durations.pop(0)
@@ -1027,6 +1157,10 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             # 同步结束的工具步（非 RUNNING）也消费一个队头标记，避免错位到后续命令
             if pending_cmd_daemon_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
                 pending_cmd_daemon_flags.pop(0)
+            if pending_cmd_collab_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
+                pending_cmd_collab_flags.pop(0)
+            if pending_bg_tasks and record_type not in ("SCHEDULE",):
+                post_bg_tool_calls = True
 
         before_pending = set(pending_bg_tasks)
         before_timers = set(pending_timers)
@@ -1038,6 +1172,20 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             daemon_task_ids=daemon_task_ids,
             is_daemon_hint=is_daemon_hint,
         )
+        added_bg = pending_bg_tasks - before_pending
+        if added_bg:
+            post_bg_tool_calls = False
+            raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+            for tid in added_bg:
+                if is_collab_hint or _is_collab_bg_task_start(record, raw_content, tid):
+                    pending_collab_ids.add(tid)
+        removed_bg = before_pending - pending_bg_tasks
+        if removed_bg:
+            for tid in removed_bg:
+                pending_collab_ids.discard(tid)
+        if not pending_bg_tasks:
+            pending_collab_ids.clear()
+            post_bg_tool_calls = False
         added_timers = pending_timers - before_timers
         if added_timers:
             raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
@@ -1153,6 +1301,10 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_bg_tasks=has_pending,
                 canceled=False,
                 turn_outcome="error" if terminal_error else "running",
+                pending_bg_task_ids=tuple(sorted(pending_bg_tasks)),
+                pending_bg_has_collab=bool(pending_bg_tasks & pending_collab_ids),
+                has_pending_timers=bool(pending_timers),
+                post_bg_tool_calls=bool(post_bg_tool_calls and pending_bg_tasks),
             )
         else:
             result = AgyTurn(

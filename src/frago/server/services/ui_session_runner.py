@@ -237,23 +237,31 @@ class UiSessionRunner:
             cwd or self._cwd,
             **acquire_kwargs,
         )
-        if not reconcile_pooled_session_idle(session):
-            return "not_now"
-        try:
-            with session._submit_lock:
+        # 四重防竞态闸门（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）：
+        # 将最终空闲复核、一次性冷启动首拍豁免消费与 submit() 纳入同一 _submit_lock 临界区，
+        # 杜绝并行直接发送刚落键尚未切忙的竞态，并防止冷启动新承载被已死旧进程的遗留后台任务死锁。
+        with session._submit_lock:
+            if not reconcile_pooled_session_idle(
+                session, allow_cold_start_exemption=True
+            ):
+                return "not_now"
+            consume_cold_start = getattr(session, "consume_cold_start_exemption", None)
+            if callable(consume_cold_start):
+                consume_cold_start()
+            try:
                 session.driver.submit(session, text)
-        except TmuxSendError as exc:
-            logger.warning(
-                "ui session submit_when_idle aborted: submit unconfirmed (session=%s, agent=%s): %s",
-                session_id,
-                agent_type or self._agent_type,
-                exc,
-            )
-            clear = session.driver.clear_input
-            if clear is not None:
-                with session._submit_lock, contextlib.suppress(Exception):
-                    clear(session)
-            raise
+            except TmuxSendError as exc:
+                logger.warning(
+                    "ui session submit_when_idle aborted: submit unconfirmed (session=%s, agent=%s): %s",
+                    session_id,
+                    agent_type or self._agent_type,
+                    exc,
+                )
+                clear = session.driver.clear_input
+                if clear is not None:
+                    with contextlib.suppress(Exception):
+                        clear(session)
+                raise
         session.last_active_at = datetime.now(UTC)
 
         deadline = clock() + confirm_s
@@ -321,7 +329,11 @@ def is_session_actively_driven(session: object) -> bool:
     return getattr(session, "status", None) == "busy"
 
 
-def reconcile_pooled_session_idle(session: TmuxAgentSession) -> bool:
+def reconcile_pooled_session_idle(
+    session: TmuxAgentSession,
+    *,
+    allow_cold_start_exemption: bool = False,
+) -> bool:
     """结合「是否活跃驱动中」与「权威适配器真实完成/空闲探针」判定会话是否可安全视作空闲。
 
     若上一轮同步发送超时退出后 ``session.status`` 滞留在 ``"busy"`` / ``"timed_out"``，
@@ -330,7 +342,12 @@ def reconcile_pooled_session_idle(session: TmuxAgentSession) -> bool:
     """
     if is_session_actively_driven(session):
         return False
-    if not _turn_finished(session):
+    finished = (
+        _turn_finished(session, allow_cold_start_exemption=allow_cold_start_exemption)
+        if allow_cold_start_exemption and _accepts_kw(_turn_finished, "allow_cold_start_exemption")
+        else _turn_finished(session)
+    )
+    if not finished:
         return False
     prev_status = getattr(session, "status", None)
     if prev_status in ("busy", "timed_out"):
@@ -398,7 +415,11 @@ def _is_ontology_error_settled(session: TmuxAgentSession, resolved_sid: str) -> 
     return False
 
 
-def _turn_finished(session: TmuxAgentSession) -> bool:
+def _turn_finished(
+    session: TmuxAgentSession,
+    *,
+    allow_cold_start_exemption: bool = False,
+) -> bool:
     """这场会话最新一轮确已终结且承载处于安全空闲态吗——统一委托 KernelSessionAdapter 契约。
 
     问会话所属适配器（probe_turn_completion + probe_harness_idle），彻底拔除末端 if/elif 特判。
@@ -426,16 +447,6 @@ def _turn_finished(session: TmuxAgentSession) -> bool:
 
             sid = opencode_store.get_binding(sid) or sid
 
-        completion = adapter.probe_turn_completion(sid)
-        error_settled = False
-        if not completion.done and not getattr(completion, "unknown", False):
-            # 若协调器选项 A 已将死锁旧轮次收口为本体 error 且其后无新轮次写入，
-            # 允许在「重命名保全旧现场并新起 --resume 继承会话」后凭真实空闲窗格放行；
-            # 若仍卡在旧死锁窗格上（无 ready 提示符或仍忙碌），绝不放行。
-            error_settled = _is_ontology_error_settled(session, sid)
-            if not error_settled:
-                return False
-
         pane = ""
         capture = getattr(session, "capture_pane", None)
         if callable(capture):
@@ -444,13 +455,31 @@ def _turn_finished(session: TmuxAgentSession) -> bool:
             except Exception:
                 pane = ""
 
+        if _accepts_kw(adapter.probe_turn_completion, "pane_text"):
+            completion = adapter.probe_turn_completion(sid, pane_text=pane or None)
+        else:
+            completion = adapter.probe_turn_completion(sid)
+        error_settled = False
+        cold_start_exempt = False
+        if not completion.done and not getattr(completion, "unknown", False):
+            # 若协调器选项 A 已将死锁旧轮次收口为本体 error 且其后无新轮次写入，
+            # 允许在「重命名保全旧现场并新起 --resume 继承会话」后凭真实空闲窗格放行；
+            # 若仍卡在旧死锁窗格上（无 ready 提示符或仍忙碌），绝不放行。
+            error_settled = _is_ontology_error_settled(session, sid)
+            if not error_settled and allow_cold_start_exemption and not getattr(session, "adopted", False):
+                is_fresh_fn = getattr(session, "is_cold_start_pending_first_turn", None)
+                if callable(is_fresh_fn) and bool(is_fresh_fn()):
+                    cold_start_exempt = True
+            if not error_settled and not cold_start_exempt:
+                return False
+
         if not completion.done:
             if not pane.strip():
                 return False
             ready_matcher = getattr(driver, "ready_signal", None)
             if ready_matcher is not None and not ready_matcher.matches(pane):
                 return False
-            if error_settled:
+            if error_settled or cold_start_exempt:
                 is_busy_fn = getattr(driver, "is_busy", None)
                 if callable(is_busy_fn) and is_busy_fn(pane):
                     return False
