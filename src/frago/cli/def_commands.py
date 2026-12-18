@@ -53,6 +53,10 @@ def def_group(ctx):
     click.echo(f"  frago {first} schema                        Show queryable fields")
     click.echo("  frago def add <name> --purpose \"...\" --schema '{\"fields\": [...]}'")
     click.echo("  frago def remove <name>                     Unregister (keeps files)")
+    click.echo("  frago def search \"<query>\" [--json]         Search across all/selected domains")
+    click.echo("  frago def pack -d <domain> [-q \"<query>\"]   Volume-aware deterministic evidence pack")
+    click.echo("  frago def recall \"<query>\" [--json]         3-layer concurrent fan-out (def+data+book)")
+    click.echo("  frago def ask \"<query>\" [--json]            4-form gate + <=0.2s ack + single-turn fast answer")
 
 
 @def_group.command(name="add", cls=AgentFriendlyCommand)
@@ -133,6 +137,294 @@ def def_remove(name: str):
     click.echo(f"Unregistered domain '{name}'. Files in ~/.frago/books/{name}/ are kept.")
 
 
+@def_group.command(name="search", cls=AgentFriendlyCommand)
+@click.argument("query")
+@click.option(
+    "-d",
+    "--domain",
+    "domains",
+    multiple=True,
+    help="Limit search to specific domain(s) (repeatable or comma-separated)",
+)
+@click.option("--limit", type=int, default=20, show_default=True, help="Max hits to return")
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON")
+def def_search(query: str, domains: tuple[str, ...], limit: int, as_json: bool):
+    """Cross-domain deterministic full-text & metadata search (read-only)."""
+    from frago.def_.fast_query import search_domains
+    from frago.ontology.contracts import ActionContractError
+
+    expanded_domains: list[str] = []
+    for item in domains:
+        expanded_domains.extend(d.strip() for d in item.split(",") if d.strip())
+
+    try:
+        result = search_domains(
+            query,
+            domains=expanded_domains or None,
+            limit=limit,
+        )
+    except (ActionContractError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return
+
+    hits = result["hits"]
+    if not hits:
+        click.echo(
+            f"No matching documents across {result['total_domains_searched']} domains "
+            f"({result['total_docs_scanned']} docs scanned in {result['duration_ms']}ms)."
+        )
+        return
+
+    click.echo(
+        f"Found {result['total_hits']} hits across {result['total_domains_searched']} domains "
+        f"(showing {result['shown_hits']}, {result['duration_ms']}ms):\n"
+    )
+    for idx, h in enumerate(hits, start=1):
+        fields_str = ",".join(h["matched_fields"])
+        click.echo(
+            f"{idx:>2d}. [{h['domain']}/{h['name']}]({h['file_uri']}) "
+            f"score={h['score']} (~{h['estimated_tokens']} tok, matched={fields_str})"
+        )
+        if h["snippet"]:
+            click.echo(f"    {h['snippet']}")
+
+
+@def_group.command(name="pack", cls=AgentFriendlyCommand)
+@click.option(
+    "-d",
+    "--domain",
+    "domains",
+    multiple=True,
+    help="Domain(s) to pack (repeatable or comma-separated)",
+)
+@click.option("-q", "--query", default="", help="Optional query for routing and relevance filtering")
+@click.option("--max-tokens", type=int, default=None, help="Conservative Tok/1.5 upper budget")
+@click.option(
+    "--cache-reuse",
+    is_flag=True,
+    help="Allow full concatenation for medium domains (30k-50k) in cache-warm sessions (never overrides >50k cap)",
+)
+@click.option(
+    "--data-slot",
+    "data_slots",
+    multiple=True,
+    help="Include bounded slices from a data slot directory (hard-capped <=25k tokens)",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON")
+def def_pack(
+    domains: tuple[str, ...],
+    query: str,
+    max_tokens: int | None,
+    cache_reuse: bool,
+    data_slots: tuple[str, ...],
+    as_json: bool,
+):
+    """Volume-aware deterministic evidence packer (Tok/1.5, hard-capped for >50k & data slots)."""
+    from frago.def_.fast_query import pack_evidence
+    from frago.ontology.contracts import ActionContractError
+
+    expanded_domains: list[str] = []
+    for item in domains:
+        expanded_domains.extend(d.strip() for d in item.split(",") if d.strip())
+
+    try:
+        result = pack_evidence(
+            domains=expanded_domains or None,
+            query=query,
+            max_tokens=max_tokens,
+            cache_reuse=cache_reuse,
+            data_slots=list(data_slots) or None,
+        )
+    except (ActionContractError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return
+
+    click.echo(
+        f"[pack] tier={result['tier']} packed={result['packed_tokens']:,}/{result['budget_tokens']:,} "
+        f"Tok/1.5 (raw={result['raw_tokens']:,}, docs={result['included_docs']}/{result['total_docs']}, "
+        f"{result['duration_ms']}ms)"
+    )
+    if result["truncated_notice"]:
+        click.echo(f"[notice] {result['truncated_notice']}")
+    if result["bundle_text"]:
+        click.echo("")
+        click.echo(result["bundle_text"])
+
+
+@def_group.command(name="recall", cls=AgentFriendlyCommand)
+@click.argument("query")
+@click.option(
+    "-d",
+    "--domain",
+    "domains",
+    multiple=True,
+    help="Optional domain filter for the conclusion layer",
+)
+@click.option(
+    "--include-sessions",
+    is_flag=True,
+    help="Also fan out to deterministic `session search --no-expand`",
+)
+@click.option(
+    "--max-tokens",
+    type=int,
+    default=25_000,
+    show_default=True,
+    help="Token budget cap (Tok/1.5, hard-locked <= 25,000)",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON")
+def def_recall(
+    query: str,
+    domains: tuple[str, ...],
+    include_sessions: bool,
+    max_tokens: int,
+    as_json: bool,
+):
+    """3-layer concurrent local fan-out recall (def + context data: + book [+ session --no-expand])."""
+    from frago.def_.fast_query import recall_multilayer
+    from frago.ontology.contracts import ActionContractError
+
+    expanded_domains: list[str] = []
+    for item in domains:
+        expanded_domains.extend(d.strip() for d in item.split(",") if d.strip())
+
+    try:
+        result = recall_multilayer(
+            query,
+            domains=expanded_domains or None,
+            include_sessions=include_sessions,
+            max_tokens=max_tokens,
+        )
+    except (ActionContractError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return
+
+    layers = result["layers"]
+    click.echo(
+        f"[recall] candidates={result['total_candidates']} packed={result['packed_tokens']:,}/"
+        f"{result['budget_tokens']:,} Tok/1.5 ({result['duration_ms']}ms) | "
+        f"def={layers['def']['hits']} data={layers['data']['hits']} "
+        f"book={layers['book']['hits']} session={layers['session']['hits']}"
+    )
+    if result["truncated_notice"]:
+        click.echo(f"[notice] {result['truncated_notice']}")
+    for idx, c in enumerate(result["citations"][:20], start=1):
+        click.echo(f"{idx:>2d}. [{c['layer']}:{c['domain']}/{c['name']}]({c['file_uri']})")
+
+
+@def_group.command(name="ask", cls=AgentFriendlyCommand)
+@click.argument("prompt")
+@click.option(
+    "-d",
+    "--domain",
+    "domains",
+    multiple=True,
+    help="Optional domain(s) to target",
+)
+@click.option(
+    "--include-sessions",
+    is_flag=True,
+    help="Include deterministic session search (--no-expand) in fan-out",
+)
+@click.option(
+    "--max-tokens",
+    type=int,
+    default=25_000,
+    show_default=True,
+    help="Evidence token budget (Tok/1.5)",
+)
+@click.option(
+    "--timeout",
+    "timeout_s",
+    type=float,
+    default=25.0,
+    show_default=True,
+    help="Total time budget in seconds (<= 60)",
+)
+@click.option(
+    "--no-llm",
+    is_flag=True,
+    help="Return deterministic packed citations without invoking lightagent",
+)
+@click.option("--cache-reuse", is_flag=True, help="Allow 30k-50k cache-warm full concatenation")
+@click.option(
+    "--data-slot",
+    "data_slots",
+    multiple=True,
+    help="Optional data slot path(s) to include under <=25k cap",
+)
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON")
+def def_ask(
+    prompt: str,
+    domains: tuple[str, ...],
+    include_sessions: bool,
+    max_tokens: int,
+    timeout_s: float,
+    no_llm: bool,
+    cache_reuse: bool,
+    data_slots: tuple[str, ...],
+    as_json: bool,
+):
+    """4-form gate + <=0.2s orchestrator ack + read-only single-turn fast answer."""
+    from frago.def_.fast_response import AckReceipt, run_fast_response
+    from frago.ontology.contracts import ActionContractError
+
+    expanded_domains: list[str] = []
+    for item in domains:
+        expanded_domains.extend(d.strip() for d in item.split(",") if d.strip())
+
+    def _emit_ack(ack: AckReceipt) -> None:
+        if not as_json:
+            click.echo(ack.message, err=True)
+
+    try:
+        result = run_fast_response(
+            prompt,
+            domains=expanded_domains or None,
+            include_sessions=include_sessions,
+            max_tokens=max_tokens,
+            timeout_s=timeout_s,
+            use_llm=not no_llm,
+            cache_reuse=cache_reuse,
+            data_slots=list(data_slots) or None,
+            on_ack=_emit_ack,
+        )
+    except (ActionContractError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from None
+
+    if as_json:
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return
+
+    gate = result["gate"]
+    if gate["route_tier"] != "tier2_fast_readonly":
+        click.echo(
+            f"[gate] form={gate['detected_form']} -> route={gate['route_tier']} "
+            f"(allow_write={gate['allow_write']}): {gate['reason']}"
+        )
+        return
+
+    click.echo(result["answer"])
+    if result["relay_decision"] == "stop_for_confirmation" and result.get("confirmation_card"):
+        card = result["confirmation_card"]
+        click.echo(f"\n[两段接力 · 待确认] {card['question']}（原因：{card['why']}）")
+    elif result["relay_decision"] == "hot_handoff_ready" and result.get("hot_handoff_payload"):
+        hp = result["hot_handoff_payload"]
+        click.echo(
+            f"\n[两段接力 · 热传递就绪] 前段证据已打包（{hp['packed_tokens']} tok，"
+            f"{len(hp['citations'])} 处出处，skip_full_retrieval=True），可直接启动后段：{hp['action_segment']}"
+        )
+
+
 # ── Dynamic domain command group builder ───────────────────────────────
 
 
@@ -188,17 +480,35 @@ def build_command_group(domain_name: str, definition: dict) -> click.Group:
     @click.option("--count", is_flag=True, help="Only show count")
     @click.option("--full", is_flag=True,
                   help="Print columns at full width instead of capping them")
+    @click.option("-q", "--query", default=None, help="Full-text/metadata substring search within this domain")
+    @click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON with entries")
     @click.argument("filters", nargs=-1)
     @click.pass_context
-    def find_cmd(ctx, fields, sort_by, desc, limit, count, full, filters):
+    def find_cmd(ctx, fields, sort_by, desc, limit, count, full, query, as_json, filters):
         """Query documents in this domain."""
-        from frago.def_.query_engine import find
+        from frago.def_.query_engine import find, find_structured
         from frago.def_.registry import get_domain_dir
 
         domain_dir = get_domain_dir(domain_name)
 
         # Parse filters from --key=value style args
         filter_dict = _parse_filters(filters, ctx)
+
+        if as_json:
+            payload = find_structured(
+                domain_dir=domain_dir,
+                schema=schema,
+                filters=filter_dict if filter_dict else None,
+                query=query,
+                sort_by=sort_by,
+                desc=desc,
+                limit=limit,
+            )
+            if count:
+                click.echo(json.dumps({"domain": domain_name, "total": payload["total"]}, ensure_ascii=False, default=str))
+            else:
+                click.echo(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            return
 
         fields_list = [f.strip() for f in fields.split(",")] if fields else None
 
@@ -212,6 +522,7 @@ def build_command_group(domain_name: str, definition: dict) -> click.Group:
             limit=limit,
             count_only=count,
             full=full,
+            query=query,
         )
         click.echo(result)
 

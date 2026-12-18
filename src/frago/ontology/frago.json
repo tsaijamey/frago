@@ -380,9 +380,12 @@
         "identity": "domain_name",
         "current_code_locations": [
           "src/frago/def_/registry.py",
+          "src/frago/def_/query_engine.py",
+          "src/frago/def_/fast_query.py",
+          "src/frago/def_/fast_response.py",
           "src/frago/cli/def_commands.py"
         ],
-        "description": "frago def 注册的结构化知识域（~/.frago/books/<domain>/）。"
+        "description": "frago def 注册的结构化知识域（~/.frago/books/<domain>/），支持跨多域确定性全文检索、体量感知拼包与三层合一有界只读快查。"
       },
       {
         "class_id": "CommunicationChannel",
@@ -2325,6 +2328,157 @@
           "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, turn_seq, abort_epoch) NEVER regress.",
           "Returned queue slice NEVER contains <frago-async-callback payloads and returned inbox slice NEVER mixes human Next Task entries.",
           "Action is strictly read-only with zero side effects."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "search_knowledge_domains",
+      "parameters": [
+        "initiator",
+        "query",
+        "domains",
+        "limit",
+        "books_dir"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel | DomainEmployeeRole",
+        "target_range": "KnowledgeDomain",
+        "input_types": {
+          "query": "str",
+          "domains": "list[str] | None",
+          "limit": "int",
+          "books_dir": "Path | None"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SignatureViolationError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "query MUST be a non-empty string.",
+          "limit MUST be a positive integer between 1 and 500."
+        ],
+        "postconditions": [
+          "Returns deterministic ranked hits covering NAME, SUMMARY, TAGS, and entries body across all or specified KnowledgeDomains.",
+          "Hit count NEVER exceeds limit and result includes searched_domains audit metadata and file:// citations."
+        ],
+        "invariants": [
+          "Action is strictly read-only with zero filesystem, ledger, or config mutations.",
+          "Does NOT create any parallel knowledge store or sidecar cache file."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "pack_knowledge_evidence",
+      "parameters": [
+        "initiator",
+        "domains",
+        "query",
+        "max_tokens",
+        "cache_reuse",
+        "data_slots",
+        "books_dir"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel | DomainEmployeeRole",
+        "target_range": "KnowledgeDomain | DataSlot",
+        "input_types": {
+          "domains": "list[str] | None",
+          "query": "str",
+          "max_tokens": "int | None",
+          "cache_reuse": "bool",
+          "data_slots": "list[str] | None",
+          "books_dir": "Path | None"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SignatureViolationError",
+          "PreconditionViolationError",
+          "PostconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "At least one of domains, query, or data_slots MUST be provided.",
+          "max_tokens, when supplied, MUST be a positive integer."
+        ],
+        "postconditions": [
+          "Token estimation MUST use conservative Tok/1.5 (ceil(chars / 1.5)) and packed_tokens MUST NOT exceed budget_tokens.",
+          "Domains > 50k tokens and all DataSlots MUST reject full concatenation and enforce packed_tokens <= 25,000.",
+          "Any excluded documents MUST be disclosed via non-empty truncated_notice (zero silent truncation)."
+        ],
+        "invariants": [
+          "Action is strictly read-only with zero filesystem mutations.",
+          "Small domains (<30k) concatenate in deterministic sorted order for prompt cache stability."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "recall_multilayer_fast_query",
+      "parameters": [
+        "initiator",
+        "prompt",
+        "domains",
+        "include_sessions",
+        "max_tokens",
+        "timeout_s",
+        "use_llm",
+        "cache_reuse",
+        "data_slots",
+        "books_dir",
+        "data_root",
+        "book_dir",
+        "on_ack",
+        "llm_caller"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel | DomainEmployeeRole",
+        "target_range": "KnowledgeDomain | DataSlot | KnowledgeArtifact",
+        "input_types": {
+          "prompt": "str",
+          "domains": "list[str] | None",
+          "include_sessions": "bool",
+          "max_tokens": "int",
+          "timeout_s": "float",
+          "use_llm": "bool",
+          "cache_reuse": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SignatureViolationError",
+          "PreconditionViolationError",
+          "PostconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "prompt MUST be a non-empty string.",
+          "max_tokens MUST be between 1 and 50,000 and timeout_s MUST be positive and <= 60 seconds."
+        ],
+        "postconditions": [
+          "Result MUST carry four-form prompt gate decision, readonly_enforced=True, and at most 1 stateless LLM call (zero multi-turn LLM chaining).",
+          "Tier-2 fast lookup emits orchestrator ack <= 0.2s with zero LLM call and enforces compound-sentence relay (high-risk/ambiguous stops for confirmation; clear low-risk reversible produces hot_handoff_payload)."
+        ],
+        "invariants": [
+          "Fast response channel is physically read-only with zero side effects and NEVER mutates files, ledgers, configs, or session transcripts.",
+          "Reuses existing def / context data: / book / session search --no-expand layers without direct raw.jsonl reads or parallel stores."
         ],
         "side_effects": {
           "mutates": [],

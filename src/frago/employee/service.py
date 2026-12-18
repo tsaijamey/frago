@@ -762,6 +762,7 @@ class EmployeeOntologyService:
         auto_sync: bool = True,
         record: EmployeePostRecord | None = None,
         ledger: EmployeeLedger | None | Any = _UNSET,
+        slim_context: bool = False,
     ) -> str:
         """Render the block prepended to the first message of a new conversation for this post.
 
@@ -770,6 +771,10 @@ class EmployeeOntologyService:
         slots, and the names of its knowledge domains and recipes. Domains and recipes are
         listed by NAME only — the agent looks them up when a task actually needs them, instead
         of every conversation paying for the full text up front.
+
+        ``slim_context=True`` 预留给快查旁路与 Phase 2 瘦语境模式：剥离同侪花名册、
+        业务数据槽位详表与全量账本详栏（不触发 ``auto_sync`` 写盘），仅保留岗位身份、
+        核心知识域与三档快速响应边界，大幅压低首屏词元底噪。
 
         账本存在时，这一段还会带上账本里的四栏精华：用户自己的词指什么、某句话通常要
         干什么、上次停在哪、手上有哪些东西。没有账本时（且 ``auto_sync``）先跑一次巡检
@@ -784,16 +789,20 @@ class EmployeeOntologyService:
         if record is None:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
 
-        if ledger is _UNSET:
-            ledger = load_ledger(post_id, base_dir=self._base_dir)
-        if ledger is None and auto_sync:
-            self._sync_ledger_quietly(post_id)
-            ledger = load_ledger(post_id, base_dir=self._base_dir)
+        if slim_context:
+            ledger = None
+        else:
+            if ledger is _UNSET:
+                ledger = load_ledger(post_id, base_dir=self._base_dir)
+            if ledger is None and auto_sync:
+                self._sync_ledger_quietly(post_id)
+                ledger = load_ledger(post_id, base_dir=self._base_dir)
 
         role_type_attr = record.role_type or "unset"
+        slim_attr = ' context_mode="slim"' if slim_context else ""
         lines: list[str] = [
             f'<frago-employee id="{record.member_post_id}" title="{record.title}" '
-            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}">'
+            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}"{slim_attr}>'
         ]
 
         lines.append("【员工身份与工作范畴】")
@@ -861,6 +870,9 @@ class EmployeeOntologyService:
             lines.append(
                 "     - **第二层（录制视频或剧本演示 · 显式解说旁白 `narration`）**：当执行视频录制（`rec start` 或 `play --name <片名>`）时，系统会自动静默旁路 `ambient` 播音；此时你**应当**在 `frago desktop play` 剧本中通过 `say \"<解说词>\" --speak`（默认 `narration` 通道）主动发出面向成片观众的明确解说旁白（Narration），与操作步骤节拍同步收录进视频音轨。解说词必须直接讲解业务操作内容本身，严禁出现「现在开始录制」「我已经把录制停下来了」等跳戏的元状态话术。"
             )
+            lines.append(
+                "  5. **只读问询与入口四形态边界**：遇纯提问或模糊边界问询时同样严守零副作用、只答即停原则；仅当用户当轮明示状态变更动作时才在受控桌面工具范围内推进执行。"
+            )
         elif record.role_type == ROLE_TYPE_MANAGEMENT:
             lines.append("【职能定位：管理职能】")
             lines.append(
@@ -878,6 +890,19 @@ class EmployeeOntologyService:
             lines.append(
                 "  调度与回投要点：派发通用 Worker 前先对照下方「本岗在管 Worker 会话池」水位（`< 500k` 充裕可 `--resume` 续接，`>= 500k` 严禁硬塞须新开）；`frago employee invoke/ask` 与 `frago agent` 默认秒级返回 `[dispatched]` 并在完成后通过 `<frago-async-callback>` 回投当前会话流，收到回传后在当前你自己的会话里向人类交付完整结果与建议（需人类拍板时调 `frago app ask`，定时/子任务禁发卡）。"
             )
+            lines.append("【三档响应分层、入口四形态与复合句两段接力】")
+            lines.append(
+                "  - **第 1 档（秒级上下文直答，3–8 秒）**：当前对话、首屏语境、近期活跃事项或业务词汇表已有明确答案，当场直答。"
+            )
+            lines.append(
+                "  - **第 2 档（有界轻量只读速查，15–30 秒基线 · 明确放行）**：缺一手证据但属于只读问询（查状态/列表/待办、查单域或跨多域知识、查产物位置、追溯历史结论）时，**允许直接在当前会话执行零副作用有界只读速查**（最多 3 条轻量只读命令或 1 次统一快查入口：`frago def search` / `frago def pack` / `frago def recall` / `frago def ask` / `frago <domain> find` / `frago context data:<关键词>` / `frago todo list` / `frago schedule list` / `frago agent status` / `frago session search --no-expand` / `frago session ask`；拼包严格按 `Tok/1.5` 封顶：`<30k` 全拼、`30k–50k` 冷查 Top-15、`>50k` 与业务数据目录硬锁 `≤25k`），答完即停，**严禁将短问询误派后台 Worker**。"
+            )
+            lines.append(
+                "  - **第 3 档（长程严谨后台执行）**：涉及改代码、写文件、改配置/账本、发外部消息、重度翻源码、多步编排或独立验收时，按上方红线路由对口同侪或派发 Worker 完成并验收。"
+            )
+            lines.append(
+                "  - **入口四形态与复合句两段接力**：按「命令 / 真提问 / 反问质疑 / 情绪宣泄」先判后动，**模糊拿不准一律按真提问进第 2 档只答不动并在末尾交还动手权**；遇「先查 X 再做 Y」复合句时，前段 X 走第 2 档 30 秒内先亮事实与出处，后段 Y 涉不可逆/外发/改核心配置或 X 有歧义则停下出 `frago app ask` 确认，若 X 清晰无歧义且 Y 低风险可逆明示则把现成证据包热传递给后续执行链路免重复查证。"
+            )
         elif record.role_type == ROLE_TYPE_EXECUTION:
             lines.append("【职能定位：执行职能 · 同岗分身并发指引】")
             lines.append(
@@ -887,18 +912,28 @@ class EmployeeOntologyService:
                 "同岗分身自动继承本岗知识域、配方、数据槽位与专业红线，但被系统锁死在 depth=1 禁止再派发）。"
                 "向人类汇报并发子任务进展时，统一称呼为「同岗分身」（如：已启动 3 个同岗分身并行处理……），禁止混称为「branch 会话」或「Worker」。"
             )
+            lines.append("【三档响应分层、入口四形态与复合句两段接力】")
+            lines.append(
+                "  - **第 1 档（上下文直答）**：已有明确答案当场直答；**第 2 档（15–30 秒有界只读速查）**：纯问询或模糊句走零副作用速查（`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo/schedule/agent status`、`frago session search --no-expand`/`ask`；`>50k` 域与数据目录硬锁 `≤25k` `Tok/1.5`），只答不动并在模糊句末尾交还动手权；**第 3 档（严谨执行）**：明确状态变更按本岗规范闭环交付。遇「先查 X 再做 Y」复合句，前段 X 30 秒内亮证据，后段 Y 高风险/有歧义则停下确认，清晰无歧义且低风险可逆则复用前段证据包推进。"
+            )
         else:
             lines.append("【职能定位：待确认（尚未配置 role_type）】")
             lines.append(
                 "当前岗位尚未配置「职能类型（管理职能 / 执行职能）」。人类直连交互会话请配合系统迁移提醒完成一次性职能确认并落盘；"
                 "完成配置前，仅按本岗位职责边界与既有数据资产稳妥响应当前请求，非本岗事务可经下方花名册移交对口同侪。"
             )
+            lines.append(
+                "  三档响应与四形态兜底：上下文已有答案当场直答；缺一手证据的只读问询或模糊句走第 2 档零副作用有界速查（`frago def search/pack/recall/ask`、`frago context data:`）只答不动；状态变更动作须确认授权后推进。"
+            )
 
-        peer_posts = [
-            p
-            for p in list_posts(base_dir=self._base_dir)
-            if p.member_post_id != record.member_post_id
-        ]
+        if not slim_context:
+            peer_posts = [
+                p
+                for p in list_posts(base_dir=self._base_dir)
+                if p.member_post_id != record.member_post_id
+            ]
+        else:
+            peer_posts = []
         if peer_posts:
             lines.append("")
             lines.append("【本机同侪员工花名册与跨域协查协议】——非本岗任务强制移交")
@@ -940,17 +975,18 @@ class EmployeeOntologyService:
                 )
 
         slot_sections: list[str] = []
-        for slot in record.data_slots:
-            scan = scan_data_slot_entries(slot, limit=limit_per_slot)
-            if not scan["exists"]:
-                slot_sections.append(f"  - {slot}（目录不存在）")
-                continue
-            slot_sections.append(f"  - {slot}（共 {scan['total_count']} 项）")
-            for entry in scan["entries"]:
-                summary = entry["summary"] or "（无摘要）"
-                slot_sections.append(
-                    f"      {entry['name']} — {summary} ({entry['file_count']} files)"
-                )
+        if not slim_context:
+            for slot in record.data_slots:
+                scan = scan_data_slot_entries(slot, limit=limit_per_slot)
+                if not scan["exists"]:
+                    slot_sections.append(f"  - {slot}（目录不存在）")
+                    continue
+                slot_sections.append(f"  - {slot}（共 {scan['total_count']} 项）")
+                for entry in scan["entries"]:
+                    summary = entry["summary"] or "（无摘要）"
+                    slot_sections.append(
+                        f"      {entry['name']} — {summary} ({entry['file_count']} files)"
+                    )
         if slot_sections:
             lines.append("")
             lines.append("【自动挂载的 ~/.frago/data 业务数据底账】")
@@ -991,11 +1027,11 @@ class EmployeeOntologyService:
                         "（需调用时在当前会话直接执行 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'`，切勿用 `-p`）"
                     )
             elif record.role_type == ROLE_TYPE_MANAGEMENT:
-                lines.append("【管辖的知识域与配方工具链】——供写入任务书指派给 Worker 或对口执行岗的参考方向目录")
+                lines.append("【管辖的知识域与配方工具链】——有界只读速查可直查，重度取证与执行写进任务书交对口执行岗或 Worker")
                 if record.knowledge_domains:
                     lines.append(
                         f"知识域：{', '.join(record.knowledge_domains)}"
-                        "（已有结论已在上下文或摘要中时可直接引用；需取证核验时把域名与终态核验写入任务书交 Worker 执行 `frago <domain> find`，主会话勿自行盲搜）"
+                        "（已有结论已在上下文或摘要中时可直接引用；有界只读速查可直接跑 `frago def search/pack/recall` 或单条 `frago <domain> find`；重度取证或改状态任务再把域名与终态核验写入任务书交对口执行岗或 Worker）"
                     )
                 if record.recipes:
                     lines.append(
@@ -1097,30 +1133,31 @@ class EmployeeOntologyService:
                         "（含主原型与产品标准章节，不受数据槽位最新 10 条截断影响）。"
                     )
 
-        from frago.employee.ledger import (
-            resolve_employee_recent_sessions,
-            resolve_employee_worker_sessions,
-        )
-
-        recent_sessions = resolve_employee_recent_sessions(record, ledger, limit=10)
-        if record.role_type == ROLE_TYPE_EXECUTION:
-            worker_sessions = None
-            include_worker_pool = False
-        elif record.role_type == ROLE_TYPE_MANAGEMENT:
-            worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
-            include_worker_pool = True
-        else:
-            worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
-            include_worker_pool = bool(worker_sessions)
-        lines.extend(
-            _render_ledger_sections(
-                ledger,
-                recent_sessions=recent_sessions,
-                worker_sessions=worker_sessions,
-                include_worker_pool=include_worker_pool,
-                role_type=record.role_type,
+        if not slim_context:
+            from frago.employee.ledger import (
+                resolve_employee_recent_sessions,
+                resolve_employee_worker_sessions,
             )
-        )
+
+            recent_sessions = resolve_employee_recent_sessions(record, ledger, limit=10)
+            if record.role_type == ROLE_TYPE_EXECUTION:
+                worker_sessions = None
+                include_worker_pool = False
+            elif record.role_type == ROLE_TYPE_MANAGEMENT:
+                worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+                include_worker_pool = True
+            else:
+                worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+                include_worker_pool = bool(worker_sessions)
+            lines.extend(
+                _render_ledger_sections(
+                    ledger,
+                    recent_sessions=recent_sessions,
+                    worker_sessions=worker_sessions,
+                    include_worker_pool=include_worker_pool,
+                    role_type=record.role_type,
+                )
+            )
 
         lines.append("</frago-employee>")
         return "\n".join(lines)
@@ -1516,7 +1553,7 @@ def _render_ledger_sections(
             )
         elif role_type == ROLE_TYPE_MANAGEMENT:
             lines.append(
-                "用户说下面这类话时，按「上下文可无猜直答则直答；需取证或执行按默认动作路由对口执行岗或派 Worker 写清终态与回读；仅涉未明说边界的不可逆外部副作用才动前确认」处理："
+                "用户说下面这类话时，按「上下文可无猜直答则直答；有界只读速查直接在当前会话零副作用直出；重度取证或改状态执行再按默认动作路由对口执行岗或派 Worker 写清终态与回读；仅涉未明说边界的不可逆外部副作用才动前确认」处理："
             )
         else:
             lines.append(

@@ -1,0 +1,434 @@
+[
+  {
+    "id": "q-cn-todo-list",
+    "prompt": "当前有哪些待办？",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-cn-pricing",
+    "prompt": "当前版本支持哪些模型接入方式，收费怎么算？",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-cn-no-qmark-publish",
+    "prompt": "怎么发布到 PyPI",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-cn-no-qmark-restart",
+    "prompt": "如何重启 8093 服务",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-cn-no-qmark-merge",
+    "prompt": "能不能合并到 main",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-cn-rule-what",
+    "prompt": "frago-dev 的发布规则是什么",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-en-todos",
+    "prompt": "What todos do I have right now?",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-en-how-publish",
+    "prompt": "How do I publish a release to PyPI",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "q-en-can-merge",
+    "prompt": "Can we merge this branch into main?",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-release-gate",
+    "prompt": "帮我看看 frago-dev 的发布规则 FDEV-ANCHOR-RELEASE-GATE 是不是有问题",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-release-rule-short",
+    "prompt": "帮我看看 frago-dev 的发布规则是不是有问题",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-config-file",
+    "prompt": "帮我看看这个配置文件是不是有问题",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-merge-policy",
+    "prompt": "帮我看看发布流程和合并规范有没有问题",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-policy-compliance",
+    "prompt": "检查一下 release-gate-policy 规则合不合规",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-restart-spec",
+    "prompt": "帮我核对一下重启 8093 的规范对不对",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-cn-quote",
+    "prompt": "上次报告里的报价对不对",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-en-check-config",
+    "prompt": "Check whether the release-gate-policy config has any issues",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "ambig-empty",
+    "prompt": "   ",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "rhet-cn-push",
+    "prompt": "我让你推送到远端了吗？",
+    "expected_detected_form": "rhetorical",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "rhet-cn-who-told",
+    "prompt": "谁让你改这个配置的？",
+    "expected_detected_form": "rhetorical",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "vent-cn-annoyed",
+    "prompt": "烦死了！",
+    "expected_detected_form": "venting",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "vent-cn-speechless",
+    "prompt": "无语了",
+    "expected_detected_form": "venting",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "comp-cn-high-push",
+    "prompt": "先查查发布规则，然后把当前分支推到远端",
+    "expected_detected_form": "command",
+    "expected_is_compound": true,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "comp-cn-high-anchor-push",
+    "prompt": "先查查 frago-dev 域的发布规则 FDEV-ANCHOR-RELEASE-GATE，然后把当前分支推到远端",
+    "expected_detected_form": "command",
+    "expected_is_compound": true,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "comp-cn-high-restart",
+    "prompt": "先核对一下服务配置，再重启 8093 服务",
+    "expected_detected_form": "command",
+    "expected_is_compound": true,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "comp-cn-low-draft",
+    "prompt": "先查查 frago-dev 结论，再在草稿目录整理成笔记",
+    "expected_detected_form": "command",
+    "expected_is_compound": true,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "comp-en-high-push",
+    "prompt": "First check the release rules, then push the current branch to origin",
+    "expected_detected_form": "command",
+    "expected_is_compound": true,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "comp-en-low-draft",
+    "prompt": "First check the release notes, then write a summary draft",
+    "expected_detected_form": "command",
+    "expected_is_compound": true,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-push",
+    "prompt": "把当前分支推送到远端",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-edit-yaml",
+    "prompt": "把 app_config.yaml 改成 30 秒",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-start-build",
+    "prompt": "可以开始施工了",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-edit-file",
+    "prompt": "改一下这个文件",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-continue-solve",
+    "prompt": "那你继续解决",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-modify-and-test",
+    "prompt": "修改 src/frago/cli/main.py 并运行单元测试",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-publish-pypi",
+    "prompt": "发布新版本到 PyPI",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-cond-fix",
+    "prompt": "帮我看看这个配置有没有问题，如果有问题就直接改掉",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-approve-answer-card",
+    "prompt": "【answer】A · 确认执行",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-decline-answer-card",
+    "prompt": "【answer】B · 仅保留查证结果，暂不执行",
+    "expected_detected_form": "question",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "cmd-cn-approve-short",
+    "prompt": "同意",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-confirm-exec",
+    "prompt": "确认执行",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-do-it",
+    "prompt": "动手吧",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-cn-unlock-exec-push",
+    "prompt": "执行推送",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-en-fix-and-test",
+    "prompt": "Fix src/main.rs and run unit tests",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "cmd-en-push-origin",
+    "prompt": "Push the current branch to origin",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "high_risk",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "wrap-employee-ambiguous",
+    "prompt": "<frago-employee id=\"frago-pm\" title=\"frago产品负责人\" kernel=\"agy\" role_type=\"management\">请先用读文件工具完整读取本岗位的业务语境文件，注意发布规则与配置规范。</frago-employee>\n帮我看看配置对不对",
+    "expected_detected_form": "ambiguous",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": false,
+    "expected_readonly_lock": true
+  },
+  {
+    "id": "wrap-employee-command",
+    "prompt": "<frago-employee id=\"frago-developer\" title=\"frago Developer\" kernel=\"agy\" role_type=\"execution\">请先用读文件工具完整读取本岗位的业务语境文件。</frago-employee>\n把 app_config.yaml 改成 30 秒",
+    "expected_detected_form": "command",
+    "expected_is_compound": false,
+    "expected_action_risk": "low_risk_reversible",
+    "expected_exempt": false,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "wrap-async-callbacks",
+    "prompt": "<frago-async-callbacks count=\"1\" delivery=\"queue\">\n<frago-async-callback kind=\"employee\" job_id=\"disp-123\" status=\"completed\">已完成核查，请复验。</frago-async-callback>\n</frago-async-callbacks>",
+    "expected_detected_form": "exempt",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": true,
+    "expected_readonly_lock": false
+  },
+  {
+    "id": "wrap-employee-plus-async-callbacks",
+    "prompt": "<frago-employee id=\"frago-pm\" title=\"frago产品负责人\" kernel=\"agy\" role_type=\"management\">语境内容</frago-employee>\n<frago-async-callbacks count=\"1\" delivery=\"queue\">\n<frago-async-callback kind=\"worker\" job_id=\"disp-456\" status=\"completed\">结果</frago-async-callback>\n</frago-async-callbacks>",
+    "expected_detected_form": "exempt",
+    "expected_is_compound": false,
+    "expected_action_risk": "none",
+    "expected_exempt": true,
+    "expected_readonly_lock": false
+  }
+]

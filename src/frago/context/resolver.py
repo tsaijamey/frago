@@ -17,10 +17,13 @@ from frago.context.data_scheme import resolve_data
 from frago.context.errors import ContextError
 from frago.context.report import SearchReport
 from frago.context.whole_home import resolve_anywhere
+from frago.def_.fast_query import resolve_book_scheme, resolve_def_scheme
 
 # scheme 名 → (解析函数, 一句话说明)。解析函数签名统一为 ``(key) -> SearchReport``。
 SCHEMES: dict[str, tuple[Callable[[str], SearchReport], str]] = {
     "data": (resolve_data, "~/.frago/data 下的工作目录（产出物、调研笔记、spec）"),
+    "def": (resolve_def_scheme, "~/.frago/books 下的结构化知识域（跨多域全文与元数据检索）"),
+    "book": (resolve_book_scheme, "~/.frago/book 下的内置规范与操作手册"),
 }
 
 
