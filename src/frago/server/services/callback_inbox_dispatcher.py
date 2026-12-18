@@ -281,6 +281,7 @@ def try_deliver_callback_inbox(
         if sent:
             cancel_debounced_callback_drain(sid)
             async_dispatch.finalize_claimed_callbacks(sid, to_send, success=True)
+            broadcast_callback_inbox_updated(sid, reason="callback_inbox_delivered")
             return {
                 "delivered": True,
                 "reason": "delivered",
@@ -294,6 +295,7 @@ def try_deliver_callback_inbox(
             success=False,
             reason=send_err or "Target session did not accept callback batch",
         )
+        broadcast_callback_inbox_updated(sid, reason="callback_inbox_retry")
         return {
             "delivered": False,
             "reason": "send_failed",
@@ -301,6 +303,81 @@ def try_deliver_callback_inbox(
             "delivered_job_ids": [j.job_id for j in already_delivered],
             "count": 0,
         }
+
+
+def _build_callback_inbox_ws_message(
+    caller_session_id: str,
+    *,
+    reason: str = "callback_inbox",
+    inbox_rev: int | None = None,
+) -> dict[str, Any]:
+    from frago.server.websocket import MessageType, create_message, get_server_boot_id
+
+    sid = (caller_session_id or "").strip()
+    resolved_rev = (
+        int(inbox_rev)
+        if inbox_rev is not None
+        else int(async_dispatch.get_caller_inbox_rev(sid))
+    )
+    return create_message(
+        MessageType.SESSION_UPDATED,
+        {
+            "session_id": sid,
+            "reason": reason,
+            "inbox_rev": resolved_rev,
+            "server_boot_id": get_server_boot_id(),
+        },
+    )
+
+
+async def broadcast_callback_inbox_updated_async(
+    caller_session_id: str,
+    *,
+    reason: str = "callback_inbox",
+    inbox_rev: int | None = None,
+) -> None:
+    """在异步协程上下文中广播发起方 ``CallbackInbox`` 变更（供前端 ``useCallbackInbox`` 即时刷新）。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return
+    try:
+        from frago.server.websocket import manager
+
+        msg = _build_callback_inbox_ws_message(sid, reason=reason, inbox_rev=inbox_rev)
+        await manager.broadcast(msg)
+    except Exception:  # noqa: BLE001
+        logger.debug("广播 CallbackInbox 变更失败（session=%s）", sid, exc_info=True)
+
+
+def broadcast_callback_inbox_updated(
+    caller_session_id: str,
+    *,
+    reason: str = "callback_inbox",
+    inbox_rev: int | None = None,
+) -> None:
+    """跨线程安全广播发起方 ``CallbackInbox`` 变更，无活跃事件循环时静默跳过。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return
+    try:
+        import asyncio
+
+        from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
+        from frago.server.websocket import manager
+
+        bridge = WorkbenchStreamBridge.get_instance()
+        loop = bridge._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        if loop.is_closed():
+            return
+        msg = _build_callback_inbox_ws_message(sid, reason=reason, inbox_rev=inbox_rev)
+        asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
+    except Exception:  # noqa: BLE001
+        logger.debug("跨线程广播 CallbackInbox 变更失败（session=%s）", sid, exc_info=True)
 
 
 def cancel_debounced_callback_drain(caller_session_id: str) -> None:

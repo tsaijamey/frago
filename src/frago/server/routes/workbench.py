@@ -115,8 +115,11 @@ _ALLOW_SESSION_ROWS_CACHE_IN_TESTS = False
 _SESSION_TITLE_PATCH_GEN = 0
 _SESSION_TITLE_PATCHES: dict[str, tuple[int, str]] = {}
 _SESSION_TITLE_PATCHES_MAX = 256
-_DISPATCH_JOBS_CACHE: tuple[float, int, tuple[int, int, int], list[Any]] | None = None
+_DISPATCH_JOBS_CACHE: (
+    dict[tuple[str, bool, bool], tuple[float, int, tuple[int, int, int], tuple[Any, ...]]] | None
+) = None
 _DISPATCH_JOBS_CACHE_TTL_S = 5.0
+_DISPATCH_REFRESH_LOCK = threading.Lock()
 _RECENT_DECISION_WINDOW_MS = 24 * 60 * 60 * 1000
 _DISPATCH_STARTUP_GRACE_MS = 60_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
@@ -210,8 +213,9 @@ def _list_dispatch_jobs_cached(
     *,
     force_refresh: bool = False,
     reconcile_superseded: bool = True,
+    active_only: bool = False,
 ) -> list[Any]:
-    """带真实目录 mtime 与 ``callback_inbox_revs`` 复合印记的异步派发单缓存（杜绝跨进程新水标配旧缓存撕裂）。"""
+    """带真实目录 mtime 与 ``callback_inbox_revs`` 复合印记的异步派发单缓存（支持只读与单飞合并，杜绝跨进程新水标配旧缓存撕裂）。"""
     global _DISPATCH_JOBS_CACHE
     from frago.session import async_dispatch
 
@@ -222,34 +226,55 @@ def _list_dispatch_jobs_cached(
     if not root.is_dir() and not os.environ.get("PYTEST_CURRENT_TEST"):
         return []
 
-    if (
-        force_refresh
-        or not reconcile_superseded
-        or (os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS)
-    ):
-        jobs = list_fn(active_only=False, _reconcile=reconcile_superseded)
+    cache_key = (os.path.abspath(root), bool(reconcile_superseded), bool(active_only))
+
+    def _invoke_list() -> list[Any]:
         if reconcile_superseded:
-            stamp = _dispatch_dir_freshness_stamp(root, revs_dir)
+            return list_fn(active_only=active_only)
+        return list_fn(active_only=active_only, _reconcile=False)
+
+    if os.environ.get("PYTEST_CURRENT_TEST") and not _ALLOW_SESSION_ROWS_CACHE_IN_TESTS:
+        return list(_invoke_list())
+
+    if not force_refresh:
+        dir_stamp = _dispatch_dir_freshness_stamp(root, revs_dir)
+        now_mono = time.monotonic()
+        with _ROUTE_CACHE_LOCK:
+            cache_map = _DISPATCH_JOBS_CACHE
+            cached = cache_map.get(cache_key) if isinstance(cache_map, dict) else None
+            if (
+                cached is not None
+                and cached[1] == fn_id
+                and cached[2] == dir_stamp
+                and (now_mono - cached[0]) < _DISPATCH_JOBS_CACHE_TTL_S
+            ):
+                return list(cached[3])
+
+    with _DISPATCH_REFRESH_LOCK:
+        if not force_refresh:
+            dir_stamp = _dispatch_dir_freshness_stamp(root, revs_dir)
+            now_mono = time.monotonic()
             with _ROUTE_CACHE_LOCK:
-                _DISPATCH_JOBS_CACHE = (time.monotonic(), fn_id, stamp, jobs)
-        return jobs
+                cache_map = _DISPATCH_JOBS_CACHE
+                cached = cache_map.get(cache_key) if isinstance(cache_map, dict) else None
+                if (
+                    cached is not None
+                    and cached[1] == fn_id
+                    and cached[2] == dir_stamp
+                    and (now_mono - cached[0]) < _DISPATCH_JOBS_CACHE_TTL_S
+                ):
+                    return list(cached[3])
 
-    dir_stamp = _dispatch_dir_freshness_stamp(root, revs_dir)
-    now_mono = time.monotonic()
-    with _ROUTE_CACHE_LOCK:
-        cached = _DISPATCH_JOBS_CACHE
-        if (
-            cached is not None
-            and cached[1] == fn_id
-            and cached[2] == dir_stamp
-            and (now_mono - cached[0]) < _DISPATCH_JOBS_CACHE_TTL_S
-        ):
-            return cached[3]
-
-    jobs = list_fn(active_only=False)
-    with _ROUTE_CACHE_LOCK:
-        _DISPATCH_JOBS_CACHE = (now_mono, fn_id, dir_stamp, jobs)
-    return jobs
+        stamp_before = _dispatch_dir_freshness_stamp(root, revs_dir)
+        jobs = tuple(_invoke_list())
+        stamp_after = _dispatch_dir_freshness_stamp(root, revs_dir)
+        if stamp_before == stamp_after:
+            refreshed_mono = time.monotonic()
+            with _ROUTE_CACHE_LOCK:
+                if not isinstance(_DISPATCH_JOBS_CACHE, dict):
+                    _DISPATCH_JOBS_CACHE = {}
+                _DISPATCH_JOBS_CACHE[cache_key] = (refreshed_mono, fn_id, stamp_after, jobs)
+        return list(jobs)
 
 
 def _lru_cache_get(cache: OrderedDict[str, Any], key: str) -> Any:
@@ -293,6 +318,7 @@ def _callback_inbox_summaries_by_caller(
             jobs = _list_dispatch_jobs_cached(
                 force_refresh=force_refresh,
                 reconcile_superseded=not readonly,
+                active_only=True,
             )
         grouped: dict[str, list[Any]] = {}
         for job in jobs:
@@ -3861,7 +3887,7 @@ async def get_workbench_session_callback_inbox(sid: str) -> dict[str, Any]:
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     summary = await asyncio.to_thread(
-        lambda: _callback_inbox_summaries_by_caller(force_refresh=True, readonly=True).get(sid)
+        lambda: _callback_inbox_summaries_by_caller(force_refresh=False, readonly=True).get(sid)
     )
     inbox_rev = await asyncio.to_thread(async_dispatch.get_caller_inbox_rev, sid)
     payload = summary or {"count": 0, "blocked_reason": None, "items": [], "inbox_rev": inbox_rev}
@@ -3905,6 +3931,11 @@ async def drain_workbench_session_callback_inbox(
     inbox_rev = await asyncio.to_thread(async_dispatch.get_caller_inbox_rev, sid)
     payload = summary or {"count": 0, "blocked_reason": None, "items": [], "inbox_rev": inbox_rev}
     payload.setdefault("inbox_rev", inbox_rev)
+    await callback_inbox_dispatcher.broadcast_callback_inbox_updated_async(
+        sid,
+        reason="callback_inbox",
+        inbox_rev=inbox_rev,
+    )
     return {
         "sid": sid,
         **payload,
@@ -3954,7 +3985,7 @@ def _reconcile_sessions_sync(
         boot_id = get_server_boot_id()
         same_boot = bool(client_boot_id and client_boot_id == boot_id)
         now_ms = int(time.time() * 1000)
-        inbox_map = _callback_inbox_summaries_by_caller(force_refresh=True, readonly=True)
+        inbox_map = _callback_inbox_summaries_by_caller(force_refresh=False, readonly=True)
         results: dict[str, dict[str, Any]] = {}
 
         for wm in watermarks:

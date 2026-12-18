@@ -15,7 +15,6 @@ from frago.server.websocket import get_server_boot_id
 from frago.session import async_dispatch, record_reader
 from frago.session.unified_record import UnifiedRecord
 
-
 SID = "e633fe4e-7114-4d3c-aba0-5e9287460717"
 MISSING_SID = "11111111-2222-4333-8444-555555555555"
 
@@ -370,3 +369,219 @@ def test_reconcile_inbox_cache_consistency_within_ttl(
     )
     assert r2.status_code == 200
     assert r2.json()["results"][SID] == {"unchanged": True}
+
+
+def test_readonly_callback_inbox_and_reconcile_reuse_cache_and_invalidate_on_write(
+    isolated_phase1, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1 回归验证：readonly 对账与 callback-inbox 命中复合印记只读缓存、避免全盘穿透，且跨进程写盘立即失效。"""
+    client, _records_store, _tmp = isolated_phase1
+    boot_id = get_server_boot_id()
+
+    monkeypatch.setattr(wb_routes, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+    monkeypatch.setattr(wb_routes, "_DISPATCH_JOBS_CACHE", None)
+
+    real_list = async_dispatch.list_dispatch_jobs
+    calls: list[tuple[bool, bool]] = []
+
+    def _counting_list(*, active_only: bool = False, _reconcile: bool = True, **kwargs):
+        calls.append((bool(active_only), bool(_reconcile)))
+        return real_list(active_only=active_only, _reconcile=_reconcile, **kwargs)
+
+    monkeypatch.setattr(async_dispatch, "list_dispatch_jobs", _counting_list)
+
+    # 先写一条已完成历史派发单确保目录存在
+    done_job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-hist-done-001",
+        kind="worker",
+        mode="new",
+        caller_session_id=SID,
+        caller_employee_id="frago-developer",
+        caller_cwd="/tmp",
+        target_session_id="worker-done",
+        target_name="worker-done",
+        employee_id=None,
+        agent="coreagent",
+        cwd="/tmp",
+        prompt="done",
+        task_summary="done",
+        status="completed",
+        delivery_state="delivered",
+    )
+    async_dispatch.save_dispatch_job(done_job)
+    calls.clear()
+
+    # 连续多次调用 callback-inbox 与 reconcile（目录与 revs 均未变化）：只应扫描一次且 active_only=True, _reconcile=False
+    for _ in range(3):
+        resp = client.get(f"/api/workbench/sessions/{SID}/callback-inbox")
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 0
+
+    for _ in range(2):
+        resp = client.post(
+            "/api/workbench/sessions/reconcile",
+            json={
+                "client_boot_id": boot_id,
+                "sessions": [{"session_id": SID, "record_max_seq": 2, "queue_rev": 0, "inbox_rev": 1}],
+            },
+        )
+        assert resp.status_code == 200
+
+    assert calls == [(True, False)], f"同印记只读热路径应仅穿透 1 次并走 active_only=True/_reconcile=False，实得：{calls}"
+
+    # 模拟新回执落盘：复合印记立即变更，缓存必须立即失效并返回新回执
+    delivering_job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-live-delivering-002",
+        kind="worker",
+        mode="new",
+        caller_session_id=SID,
+        caller_employee_id="frago-developer",
+        caller_cwd="/tmp",
+        target_session_id="worker-live",
+        target_name="worker-live",
+        employee_id=None,
+        agent="coreagent",
+        cwd="/tmp",
+        prompt="live",
+        task_summary="live summary",
+        status="delivering",
+        delivery_state="queued",
+    )
+    async_dispatch.save_dispatch_job(delivering_job)
+
+    resp_after = client.get(f"/api/workbench/sessions/{SID}/callback-inbox")
+    assert resp_after.status_code == 200
+    body = resp_after.json()
+    assert body["count"] == 1
+    assert body["items"][0]["job_id"] == "disp-live-delivering-002"
+    assert len(calls) == 2
+
+
+def test_dispatch_jobs_cached_single_flight_under_concurrency(
+    isolated_phase1, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1 回归验证：冷缓存并发请求通过单飞锁合并为 1 次底层扫描，避免线程池惊群。"""
+    import threading
+    import time
+
+    _client, _records_store, _tmp = isolated_phase1
+    monkeypatch.setattr(wb_routes, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+    monkeypatch.setattr(wb_routes, "_DISPATCH_JOBS_CACHE", None)
+
+    # 创建派发目录使缓存路径生效
+    async_dispatch.dispatch_store_dir().mkdir(parents=True, exist_ok=True)
+
+    scan_count = 0
+    scan_lock = threading.Lock()
+    barrier = threading.Barrier(6)
+
+    def _slow_list(*, active_only: bool = False, _reconcile: bool = True, **kwargs):
+        nonlocal scan_count
+        time.sleep(0.05)
+        with scan_lock:
+            scan_count += 1
+        return []
+
+    monkeypatch.setattr(async_dispatch, "list_dispatch_jobs", _slow_list)
+
+    errors: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait(timeout=3.0)
+            wb_routes._list_dispatch_jobs_cached(
+                force_refresh=False,
+                reconcile_superseded=False,
+                active_only=True,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert not errors
+    assert scan_count == 1, f"6 路并发冷缓存请求应合并为 1 次扫描，实得：{scan_count}"
+
+
+def test_callback_inbox_drain_broadcasts_session_updated_and_cache_defensive_copy(
+    isolated_phase1, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HIGH-3 + LOW-1 回归验证：callback-inbox/drain 广播 SESSION_UPDATED，且派发单缓存隔离目录并返回防御副本。"""
+    from frago.server.websocket import MessageType, manager
+
+    client, _records_store, tmp = isolated_phase1
+    monkeypatch.setattr(wb_routes, "_ALLOW_SESSION_ROWS_CACHE_IN_TESTS", True)
+    monkeypatch.setattr(wb_routes, "_DISPATCH_JOBS_CACHE", None)
+
+    broadcasts: list[dict[str, Any]] = []
+
+    async def _fake_broadcast(msg: dict[str, Any]) -> None:
+        broadcasts.append(msg)
+
+    monkeypatch.setattr(manager, "broadcast", _fake_broadcast)
+
+    job = async_dispatch.AsyncDispatchJob(
+        job_id="disp-high3-001",
+        kind="worker",
+        mode="new",
+        caller_session_id=SID,
+        caller_employee_id="frago-developer",
+        caller_cwd="/tmp",
+        target_session_id="worker-high3",
+        target_name="worker-high3",
+        employee_id=None,
+        agent="coreagent",
+        cwd="/tmp",
+        prompt="high3",
+        task_summary="high3 summary",
+        status="delivering",
+        delivery_state="queued",
+    )
+    async_dispatch.save_dispatch_job(job)
+
+    # 1. 验证 LOW-1：缓存返回副本，调用方篡改返回列表不会污染缓存
+    first_copy = wb_routes._list_dispatch_jobs_cached(
+        force_refresh=False,
+        reconcile_superseded=False,
+        active_only=True,
+    )
+    assert len(first_copy) == 1
+    first_copy.clear()
+    second_copy = wb_routes._list_dispatch_jobs_cached(
+        force_refresh=False,
+        reconcile_superseded=False,
+        active_only=True,
+    )
+    assert len(second_copy) == 1 and second_copy[0].job_id == "disp-high3-001"
+
+    # 切换不同派发目录时按绝对路径隔离缓存桶（即便 mtime 相同也不串桶）
+    alt_dir = tmp / "alt-dispatches"
+    alt_dir.mkdir(parents=True, exist_ok=True)
+    orig_dir_fn = async_dispatch.dispatch_store_dir_readonly
+    monkeypatch.setattr(async_dispatch, "dispatch_store_dir_readonly", lambda: alt_dir)
+    assert (
+        wb_routes._list_dispatch_jobs_cached(
+            force_refresh=False,
+            reconcile_superseded=False,
+            active_only=True,
+        )
+        == []
+    )
+    monkeypatch.setattr(async_dispatch, "dispatch_store_dir_readonly", orig_dir_fn)
+
+    # 2. 验证 HIGH-3：POST /callback-inbox/drain 触发 SESSION_UPDATED 广播
+    resp = client.post(f"/api/workbench/sessions/{SID}/callback-inbox/drain")
+    assert resp.status_code == 200
+    matched = [
+        m
+        for m in broadcasts
+        if m.get("type") == MessageType.SESSION_UPDATED
+        and (m.get("data") or {}).get("session_id") == SID
+        and (m.get("data") or {}).get("reason") == "callback_inbox"
+    ]
+    assert len(matched) == 1, f"期望广播 1 条 SESSION_UPDATED，实得：{broadcasts}"
+    assert matched[0]["data"]["inbox_rev"] >= 1

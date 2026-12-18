@@ -718,15 +718,25 @@ def _record_dispatch_relation_best_effort(
 class _DispatchSnapshotEntry:
     sig: tuple[int, int, int]  # (st_mtime_ns, st_size, st_ino)
     job: AsyncDispatchJob
+    written_gen: int = 0
 
 
 @dataclasses.dataclass(slots=True)
 class _DispatchDirBucket:
     initialized: bool = False
     entries: dict[str, _DispatchSnapshotEntry] = dataclasses.field(default_factory=dict)
+    deleted_gen: dict[str, int] = dataclasses.field(default_factory=dict)
+    scan_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
 
 
+_DISPATCH_WRITE_GEN: int = 0
 _DISPATCH_INDEX_BUCKETS: OrderedDict[str, _DispatchDirBucket] = OrderedDict()
+
+
+def _next_dispatch_write_gen_locked() -> int:
+    global _DISPATCH_WRITE_GEN
+    _DISPATCH_WRITE_GEN += 1
+    return _DISPATCH_WRITE_GEN
 _DISPATCH_CACHE_STATS: dict[str, int] = {
     "hits": 0,
     "misses": 0,
@@ -769,17 +779,26 @@ def _read_dispatch_job_file(path: Path) -> AsyncDispatchJob | None:
 
 
 def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
-    """进程内纯内存增量快照刷新：仅重读 ``(mtime_ns, size, ino)`` 变更的文件，零磁盘旁路。"""
+    """进程内纯内存增量快照刷新：按目录单飞扫描 + 全局单调代数 MVCC 合并，既避免并发双扫描旧盖新，又不阻塞单条写通与读取。"""
+    key = os.path.abspath(root)
     if not root.is_dir():
         with _DISPATCH_INDEX_LOCK:
-            _DISPATCH_INDEX_BUCKETS.pop(os.path.abspath(root), None)
+            _DISPATCH_INDEX_BUCKETS.pop(key, None)
         return []
 
     with _DISPATCH_INDEX_LOCK:
-        bucket = _get_dispatch_bucket(root, create=True)
-        assert bucket is not None
-        prev_entries = bucket.entries
+        orig_bucket = _get_dispatch_bucket(root, create=True)
+        assert orig_bucket is not None
+
+    with orig_bucket.scan_lock:
+        with _DISPATCH_INDEX_LOCK:
+            prev_entries = dict(orig_bucket.entries)
+            scan_gen = _DISPATCH_WRITE_GEN
+
         new_entries: dict[str, _DispatchSnapshotEntry] = {}
+        hits = 0
+        reloads = 0
+        misses = 0
         try:
             with os.scandir(root) as it:
                 for entry in it:
@@ -796,22 +815,40 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
                     cached = prev_entries.get(name)
                     if cached is not None and cached.sig == sig:
                         new_entries[name] = cached
-                        _DISPATCH_CACHE_STATS["hits"] += 1
+                        hits += 1
                         continue
                     job = _read_dispatch_job_file(Path(entry.path))
                     if job is None:
                         continue
-                    new_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job)
+                    new_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job, written_gen=0)
                     if cached is not None:
-                        _DISPATCH_CACHE_STATS["reloads"] += 1
+                        reloads += 1
                     else:
-                        _DISPATCH_CACHE_STATS["misses"] += 1
+                        misses += 1
         except OSError:
             return []
 
-        bucket.entries = new_entries
-        bucket.initialized = True
-        return [new_entries[name].job for name in sorted(new_entries)]
+        with _DISPATCH_INDEX_LOCK:
+            _DISPATCH_CACHE_STATS["hits"] += hits
+            _DISPATCH_CACHE_STATS["reloads"] += reloads
+            _DISPATCH_CACHE_STATS["misses"] += misses
+            # 若扫描期间发生 clear_dispatch_cache() 或 LRU 淘汰，放弃写回避免旧快照覆盖新桶
+            if _DISPATCH_INDEX_BUCKETS.get(key) is not orig_bucket:
+                return [new_entries[name].job for name in sorted(new_entries)]
+            if scan_gen != _DISPATCH_WRITE_GEN:
+                for del_name, del_g in list(orig_bucket.deleted_gen.items()):
+                    if del_g > scan_gen:
+                        new_entries.pop(del_name, None)
+                    else:
+                        orig_bucket.deleted_gen.pop(del_name, None)
+                for name, live_entry in orig_bucket.entries.items():
+                    if live_entry.written_gen > scan_gen:
+                        new_entries[name] = live_entry
+            elif orig_bucket.deleted_gen:
+                orig_bucket.deleted_gen.clear()
+            orig_bucket.entries = new_entries
+            orig_bucket.initialized = True
+            return [new_entries[name].job for name in sorted(new_entries)]
 
 
 def clear_dispatch_cache() -> int:
@@ -910,9 +947,12 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
         with _DISPATCH_INDEX_LOCK:
             bucket = _get_dispatch_bucket(path.parent, create=True)
             assert bucket is not None
+            gen = _next_dispatch_write_gen_locked()
+            bucket.deleted_gen.pop(path.name, None)
             bucket.entries[path.name] = _DispatchSnapshotEntry(
                 sig=sig,
                 job=_clone_dispatch_job(job),
+                written_gen=gen,
             )
             _DISPATCH_CACHE_STATS["write_throughs"] += 1
     return path
@@ -932,15 +972,19 @@ def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
             with _DISPATCH_INDEX_LOCK:
                 bucket = _get_dispatch_bucket(path.parent, create=False)
                 if bucket is not None:
+                    gen = _next_dispatch_write_gen_locked()
                     bucket.entries.pop(path.name, None)
+                    bucket.deleted_gen[path.name] = gen
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
 
     cacheable = not path.name.startswith(".") and path.name.endswith(".json")
     sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    read_gen = 0
     if cacheable:
         with _DISPATCH_INDEX_LOCK:
+            read_gen = _DISPATCH_WRITE_GEN
             bucket = _get_dispatch_bucket(path.parent, create=False)
             if bucket is not None:
                 cached = bucket.entries.get(path.name)
@@ -955,9 +999,18 @@ def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
         with _DISPATCH_INDEX_LOCK:
             bucket = _get_dispatch_bucket(path.parent, create=True)
             assert bucket is not None
-            existed = path.name in bucket.entries
-            bucket.entries[path.name] = _DispatchSnapshotEntry(sig=sig, job=job)
-            if existed:
+            existing = bucket.entries.get(path.name)
+            newer_write = existing is not None and existing.written_gen > read_gen
+            newer_delete = bucket.deleted_gen.get(path.name, 0) > read_gen
+            if not newer_write and not newer_delete:
+                gen = _next_dispatch_write_gen_locked()
+                bucket.deleted_gen.pop(path.name, None)
+                bucket.entries[path.name] = _DispatchSnapshotEntry(
+                    sig=sig,
+                    job=job,
+                    written_gen=gen,
+                )
+            if existing is not None:
                 _DISPATCH_CACHE_STATS["reloads"] += 1
             else:
                 _DISPATCH_CACHE_STATS["misses"] += 1
@@ -1141,6 +1194,7 @@ def list_callback_inbox_jobs(
     caller_session_id: str,
     *,
     states: tuple[str, ...] = ("queued",),
+    readonly: bool = False,
 ) -> list[AsyncDispatchJob]:
     """``CallbackInbox`` 权威视图投影：直接由 ``AsyncDispatchJob`` 账本投影，零影子状态机。
 
@@ -1153,7 +1207,11 @@ def list_callback_inbox_jobs(
         return []
     allowed = {s.strip().lower() for s in states}
     matched: list[AsyncDispatchJob] = []
-    for job in list_dispatch_jobs(caller_session_id=sid, active_only=False):
+    for job in list_dispatch_jobs(
+        caller_session_id=sid,
+        active_only=True,
+        _reconcile=not readonly,
+    ):
         st = (job.status or "").strip().lower()
         if st != "delivering":
             continue
@@ -4653,14 +4711,14 @@ def _extract_callback_job_id_from_queue_item(item: Mapping[str, Any]) -> str | N
     return None
 
 
-def callback_inbox_owned_job_ids(caller_session_id: str) -> set[str]:
+def callback_inbox_owned_job_ids(caller_session_id: str, *, readonly: bool = False) -> set[str]:
     """返回发起方当前由 ``CallbackInbox`` 接管（``delivering`` 且 ``queued/delivering``）的 ``job_id`` 集合。"""
     sid = (caller_session_id or "").strip()
     if not sid:
         return set()
     return {
         j.job_id
-        for j in list_callback_inbox_jobs(sid, states=("queued", "delivering"))
+        for j in list_callback_inbox_jobs(sid, states=("queued", "delivering"), readonly=readonly)
         if j.job_id
     }
 
@@ -4738,18 +4796,22 @@ def filter_human_next_task_items(
     strip_disk: bool = True,
 ) -> list[dict[str, Any]]:
     """过滤掉 ``workbench-queue.json`` 中同 ``job_id`` 的 ``CallbackInbox`` 自阻塞项，仅保留真实人类 Next Task。"""
+    if not items:
+        return []
     sid = (caller_session_id or "").strip()
     if not sid:
         return [dict(it) for it in items]
-    owned_ids = callback_inbox_owned_job_ids(sid)
+    item_jids = [_extract_callback_job_id_from_queue_item(it) for it in items]
+    if not any(item_jids):
+        return [dict(it) for it in items]
+    owned_ids = callback_inbox_owned_job_ids(sid, readonly=not strip_disk)
     if not owned_ids:
         return [dict(it) for it in items]
     if strip_disk:
         with contextlib.suppress(Exception):
             strip_callback_inbox_owned_queue_items(sid, inbox_job_ids=owned_ids)
     filtered: list[dict[str, Any]] = []
-    for it in items:
-        jid = _extract_callback_job_id_from_queue_item(it)
+    for it, jid in zip(items, item_jids, strict=True):
         if jid and jid in owned_ids:
             continue
         filtered.append(dict(it))

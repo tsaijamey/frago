@@ -11,8 +11,8 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-# Sync interval in seconds (30s is sufficient)
-SYNC_INTERVAL_SECONDS = 30
+# Sync interval in seconds (120s balances CLI search freshness and background CPU/I/O)
+SYNC_INTERVAL_SECONDS = 120
 
 
 class SyncService:
@@ -26,6 +26,7 @@ class SyncService:
         self._task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self._last_result: dict[str, Any] | None = None
+        self._sync_lock = threading.Lock()
 
         # mtime cache: session_id -> last-seen mtime (float)
         # Persists across sync cycles so unchanged sessions skip read_metadata entirely
@@ -121,8 +122,12 @@ class SyncService:
                 # Timeout means continue to next sync
                 continue
 
+    def sync_incremental(self) -> dict[str, Any]:
+        """Run one thread-safe incremental sync cycle using this singleton's mtime caches."""
+        return self._do_sync()
+
     def _do_sync(self) -> dict[str, Any]:
-        """Perform synchronization (runs in thread pool).
+        """Perform synchronization (runs in thread pool, serialized by ``_sync_lock``).
 
         Covers every core; one failing NEVER stops the others.
 
@@ -131,27 +136,28 @@ class SyncService:
         """
         from frago.session.sync import sync_all_projects
 
-        totals = {"synced": 0, "updated": 0, "skipped": 0, "errors": []}
+        with self._sync_lock:
+            totals = {"synced": 0, "updated": 0, "skipped": 0, "errors": []}
 
-        for label, run in (
-            ("claude", lambda: sync_all_projects(mtime_cache=self._session_mtimes)),
-            ("opencode", self._sync_opencode),
-            ("codex", self._sync_codex),
-            ("coreagent", self._sync_coreagent),
-            ("agy", self._sync_agy),
-        ):
-            try:
-                result = run()
-            except Exception as e:
-                logger.warning(f"{label} session sync failed: {e}")
-                totals["errors"].append(f"{label}: {e}")
-                continue
-            totals["synced"] += result.synced
-            totals["updated"] += result.updated
-            totals["skipped"] += result.skipped
-            totals["errors"].extend(result.errors)
+            for label, run in (
+                ("claude", lambda: sync_all_projects(mtime_cache=self._session_mtimes)),
+                ("opencode", self._sync_opencode),
+                ("codex", self._sync_codex),
+                ("coreagent", self._sync_coreagent),
+                ("agy", self._sync_agy),
+            ):
+                try:
+                    result = run()
+                except Exception as e:
+                    logger.warning(f"{label} session sync failed: {e}")
+                    totals["errors"].append(f"{label}: {e}")
+                    continue
+                totals["synced"] += result.synced
+                totals["updated"] += result.updated
+                totals["skipped"] += result.skipped
+                totals["errors"].extend(result.errors)
 
-        return totals
+            return totals
 
     def _sync_opencode(self) -> Any:
         """Archive opencode sessions from its SQLite log (spec 20260725 Phase 3)."""
