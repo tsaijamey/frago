@@ -3,11 +3,20 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, renderHook } from '@testing-library/react';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
 import { inFlightRegistry, resetInFlightRegistry } from '@/commands/inFlightRegistry';
+import {
+  CALLBACK_INBOX_RELOAD_DEBOUNCE_MS,
+  useCallbackInbox,
+} from '@/hooks/useCallbackInbox';
 import { STALLED_SOFT_THRESHOLD_MS, getIntentLifecycleState } from '@/ontology/runtime';
 import { SessionSyncEngine } from '@/services/sessionSyncEngine';
-import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import {
+  createEmptyLedgerEntry,
+  localDayKey,
+  useSessionLedgerStore,
+} from '@/stores/sessionLedgerStore';
 
 describe('Rev.3 · SessionSyncEngine 全局唯一 WS 与存活锁感知对账引擎', () => {
   let wsHandlers: Map<string, Array<(msg: WebSocketMessage) => void>>;
@@ -398,5 +407,407 @@ describe('Rev.3 · SessionSyncEngine 全局唯一 WS 与存活锁感知对账引
     expect(handled).toEqual([
       { name: 'frago_text_studio', sid: 'sess-overlay-1', resourceId: 'doc-7' },
     ]);
+  });
+
+  it('P0-1 热集收口：reconcileHotSessions 仅对热集会话发 POST /reconcile，彻底跳过 evictable 历史冷会话', async () => {
+    const requestedSids: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        sessions: Array<{ session_id: string }>;
+      };
+      const results: Record<string, { unchanged: boolean }> = {};
+      for (const s of body.sessions) {
+        requestedSids.push(s.session_id);
+        results[s.session_id] = { unchanged: true };
+      }
+      return new Response(
+        JSON.stringify({ server_boot_id: 'boot-1', server_time_ms: Date.now(), results }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const now = new Date('2026-12-18T12:00:00+08:00').getTime();
+    vi.setSystemTime(now);
+    const yesterdayKey = localDayKey(now - 24 * 60 * 60 * 1000);
+    const todayKey = localDayKey(now);
+
+    // 模拟冷历史条目残留在 sessionsById（如跨日冷恢复）+ 热集条目
+    const coldEntries = Array.from({ length: 80 }, (_, i) => {
+      const entry = createEmptyLedgerEntry(`s-cold-${i}`, 'boot-1', now - 48 * 60 * 60 * 1000);
+      entry.dayKey = yesterdayKey;
+      entry.viewedDayKey = null;
+      return entry;
+    });
+    const viewedCold = createEmptyLedgerEntry('s-viewed-today', 'boot-1', now - 48 * 60 * 60 * 1000);
+    viewedCold.dayKey = yesterdayKey;
+    viewedCold.viewedDayKey = todayKey;
+    viewedCold.lastViewedAt = now - 10_000;
+
+    const pinnedCold = createEmptyLedgerEntry('s-pinned-cold', 'boot-1', now - 72 * 60 * 60 * 1000);
+    pinnedCold.dayKey = yesterdayKey;
+    pinnedCold.runtime.needDecision = true;
+
+    const todayEntry = createEmptyLedgerEntry('s-today-hot', 'boot-1', now);
+    todayEntry.dayKey = todayKey;
+
+    const store = useSessionLedgerStore.getState();
+    store.hydrateFromPersistence([...coldEntries, viewedCold, pinnedCold, todayEntry], 'boot-1');
+    store.setActiveSession('s-active-now');
+
+    await engine.reconcileHotSessions();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(requestedSids.sort()).toEqual(
+      ['s-active-now', 's-pinned-cold', 's-today-hot', 's-viewed-today'].sort()
+    );
+    expect(requestedSids.some((id) => id.startsWith('s-cold-'))).toBe(false);
+  });
+
+  it('P0-1 事件节流：未建账冷会话 SESSION_TURN_DONE 不发 /reconcile；连续 SESSION_RECORDS_APPEND 因果核销防抖合并为单次', async () => {
+    const requestedBatches: string[][] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        sessions: Array<{ session_id: string }>;
+      };
+      const sids = body.sessions.map((s) => s.session_id);
+      requestedBatches.push(sids);
+      const results: Record<string, { unchanged: boolean }> = {};
+      for (const id of sids) results[id] = { unchanged: true };
+      return new Response(
+        JSON.stringify({ server_boot_id: 'boot-1', server_time_ms: Date.now(), results }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const store = useSessionLedgerStore.getState();
+    store.setActiveSession('s-tracked');
+    store.applyQueueSnapshot('s-tracked', {
+      items: [{ id: 'q-1', text: '继续执行', skills: [], attachments: 0, created_at: 1000 }],
+      queueRev: 1,
+    });
+    store.applyRecordsSnapshot(
+      's-tracked',
+      [
+        {
+          id: 'r-1',
+          session_id: 's-tracked',
+          group_id: null,
+          seq: 1,
+          ts: 1200,
+          kind: 'user.say',
+          agent_path: [],
+          payload: { text: '继续执行' },
+          raw_available: false,
+        },
+      ],
+      { reset: true }
+    );
+
+    engine.start();
+
+    // 未建账冷会话收到 SESSION_TURN_DONE：仅递增 decisionInboxVersion，不发 POST /reconcile
+    const beforeInboxVer = useSessionLedgerStore.getState().decisionInboxVersion;
+    for (const fn of wsHandlers.get(MessageType.SESSION_TURN_DONE) ?? []) {
+      fn({
+        type: MessageType.SESSION_TURN_DONE,
+        timestamp: new Date().toISOString(),
+        data: { session_id: 's-untracked-cold', done: true },
+      });
+    }
+    expect(useSessionLedgerStore.getState().decisionInboxVersion).toBe(beforeInboxVer + 1);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // 活跃会话收到 SESSION_UPDATED：递增本会话 callbackSignalBySession
+    for (const fn of wsHandlers.get(MessageType.SESSION_UPDATED) ?? []) {
+      fn({
+        type: MessageType.SESSION_UPDATED,
+        timestamp: new Date().toISOString(),
+        data: { session_id: 's-tracked' },
+      });
+    }
+    expect(useSessionLedgerStore.getState().callbackSignalBySession['s-tracked']).toBe(1);
+
+    // 流式输出连续追加 5 块记录且队列仍命中因果核销：在 250ms 窗口内防抖合并为仅 1 次 POST /reconcile
+    for (let seq = 2; seq <= 6; seq += 1) {
+      for (const fn of wsHandlers.get(MessageType.SESSION_RECORDS_APPEND) ?? []) {
+        fn({
+          type: MessageType.SESSION_RECORDS_APPEND,
+          timestamp: new Date().toISOString(),
+          data: {
+            session_id: 's-tracked',
+            records: [
+              {
+                id: `r-${seq}`,
+                session_id: 's-tracked',
+                group_id: null,
+                seq,
+                ts: 1200 + seq * 20,
+                kind: 'agent.say',
+                agent_path: [],
+                payload: { text: `流式块 ${seq}` },
+                raw_available: false,
+              },
+            ],
+          },
+        });
+      }
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(requestedBatches).toEqual([['s-tracked']]);
+  });
+
+  it('HIGH-3 回归：子会话完结后后端广播 SESSION_UPDATED(caller_sid) 驱动主会话 useCallbackInbox 刷新（兼容 session_id 与 sid）', async () => {
+    const callerSid = 'sess-main-caller';
+    const workerSid = 'sess-worker-child';
+    let inboxCall = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes(`/api/workbench/sessions/${callerSid}/callback-inbox`)) {
+        inboxCall += 1;
+        if (inboxCall === 1) {
+          return new Response(
+            JSON.stringify({
+              sid: callerSid,
+              count: 0,
+              blocked_reason: null,
+              items: [],
+              inbox_rev: 1,
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sid: callerSid,
+            count: inboxCall - 1,
+            blocked_reason: 'blocked_by_card',
+            items: [
+              {
+                job_id: `disp-${inboxCall}`,
+                kind: 'worker',
+                mode: 'new',
+                target_session_id: workerSid,
+                target_name: 'worker-audit',
+                employee_id: null,
+                task_summary: '子会话已完结入箱',
+                exit_code: 0,
+                delivery_state: 'queued',
+                worker_finished_at: '2026-12-18T10:00:00Z',
+                updated_at: '2026-12-18T10:00:00Z',
+              },
+            ],
+            inbox_rev: inboxCall,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({ server_boot_id: 'boot-1', server_time_ms: Date.now(), results: {} }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    useSessionLedgerStore.getState().setActiveSession(callerSid);
+    engine.start();
+
+    const { result } = renderHook(() => useCallbackInbox(callerSid));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(inboxCall).toBe(1);
+    expect(result.current.inbox.count).toBe(0);
+
+    // 子会话完结仅广播 SESSION_TURN_DONE(workerSid)：主会话不因无关子会话盲目拉取
+    act(() => {
+      for (const fn of wsHandlers.get(MessageType.SESSION_TURN_DONE) ?? []) {
+        fn({
+          type: MessageType.SESSION_TURN_DONE,
+          timestamp: new Date().toISOString(),
+          data: { session_id: workerSid, done: true },
+        });
+      }
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS + 50);
+    });
+    expect(inboxCall).toBe(1);
+
+    // 后端在回执入箱 / drain 路径广播 SESSION_UPDATED(callerSid) -> 递增主会话信号并刷新收件箱
+    act(() => {
+      for (const fn of wsHandlers.get(MessageType.SESSION_UPDATED) ?? []) {
+        fn({
+          type: MessageType.SESSION_UPDATED,
+          timestamp: new Date().toISOString(),
+          data: {
+            session_id: callerSid,
+            reason: 'callback_inbox',
+            inbox_rev: 2,
+            server_boot_id: 'boot-1',
+          },
+        });
+      }
+    });
+    expect(useSessionLedgerStore.getState().callbackSignalBySession[callerSid]).toBe(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS + 50);
+    });
+    expect(inboxCall).toBe(2);
+    expect(result.current.inbox.count).toBe(1);
+    expect(result.current.inbox.blocked_reason).toBe('blocked_by_card');
+    expect(result.current.inbox.inbox_rev).toBe(2);
+
+    // 兼容 sid 字段回退（当 session_id 为空白串时仍可靠解析）
+    act(() => {
+      for (const fn of wsHandlers.get(MessageType.SESSION_UPDATED) ?? []) {
+        fn({
+          type: MessageType.SESSION_UPDATED,
+          timestamp: new Date().toISOString(),
+          data: {
+            session_id: '   ',
+            sid: callerSid,
+            reason: 'callback_inbox',
+            inbox_rev: 3,
+            server_boot_id: 'boot-1',
+          },
+        });
+      }
+    });
+    expect(useSessionLedgerStore.getState().callbackSignalBySession[callerSid]).toBe(2);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS + 50);
+    });
+    expect(inboxCall).toBe(3);
+    expect(result.current.inbox.count).toBe(2);
+  });
+
+  it('MED-1 回归：服务端重启换 boot_id 后裁剪 evictable 冷条目，且 runPeriodicSweep 跳过历史 stale 冷会话', async () => {
+    const requestedSids: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        sessions: Array<{ session_id: string }>;
+      };
+      const results: Record<string, { unchanged: boolean }> = {};
+      for (const s of body.sessions) {
+        requestedSids.push(s.session_id);
+        results[s.session_id] = { unchanged: true };
+      }
+      return new Response(
+        JSON.stringify({ server_boot_id: 'boot-v2', server_time_ms: Date.now(), results }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const now = new Date('2026-12-18T12:00:00+08:00').getTime();
+    vi.setSystemTime(now);
+    const yesterdayKey = localDayKey(now - 24 * 60 * 60 * 1000);
+    const todayKey = localDayKey(now);
+
+    const coldEntries = Array.from({ length: 40 }, (_, i) => {
+      const entry = createEmptyLedgerEntry(`s-cold-${i}`, 'boot-v1', now - 48 * 60 * 60 * 1000);
+      entry.dayKey = yesterdayKey;
+      entry.viewedDayKey = null;
+      return entry;
+    });
+    const todayEntry = createEmptyLedgerEntry('s-today-hot', 'boot-v1', now);
+    todayEntry.dayKey = todayKey;
+
+    const store = useSessionLedgerStore.getState();
+    store.setServerBootId('boot-v1');
+    store.hydrateFromPersistence([...coldEntries, todayEntry], 'boot-v1');
+    store.setActiveSession('s-active-now');
+
+    engine.start();
+
+    // 模拟后端重启，WS CONNECTED 下发新 server_boot_id
+    for (const fn of wsHandlers.get(MessageType.CONNECTED) ?? []) {
+      fn({
+        type: MessageType.CONNECTED,
+        timestamp: new Date().toISOString(),
+        data: { server_boot_id: 'boot-v2' },
+      });
+    }
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    // 冷条目在 setServerBootId 阶段已被裁剪出内存，不会滞留成 stale
+    const afterBootIds = Object.keys(useSessionLedgerStore.getState().sessionsById);
+    expect(afterBootIds.some((id) => id.startsWith('s-cold-'))).toBe(false);
+    expect(requestedSids.sort()).toEqual(['s-active-now', 's-today-hot']);
+
+    // 额外模拟跨午夜后原本标为 stale 的历史冷条目滞留内存：runPeriodicSweep 必须通过 classifyRetentionState 跳过
+    const staleCold = createEmptyLedgerEntry('s-stale-midnight-cold', 'boot-v2', now - 48 * 60 * 60 * 1000);
+    staleCold.dayKey = yesterdayKey;
+    staleCold.viewedDayKey = null;
+    useSessionLedgerStore.setState((state) => ({
+      sessionsById: {
+        ...state.sessionsById,
+        's-stale-midnight-cold': { ...staleCold, syncState: 'stale' },
+      },
+    }));
+
+    requestedSids.length = 0;
+    fetchMock.mockClear();
+
+    await engine.runPeriodicSweep(now);
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+    expect(requestedSids).toEqual([]);
+  });
+
+  it('MED-2 回归：凭 queue_count > 0 准入且未加载队列的历史会话，在 reconcileHotSessions 中保活并参与对账', async () => {
+    const requestedSids: string[] = [];
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        sessions: Array<{ session_id: string }>;
+      };
+      const results: Record<string, unknown> = {};
+      for (const s of body.sessions) {
+        requestedSids.push(s.session_id);
+        results[s.session_id] = {
+          unchanged: false,
+          queue: { items: [], queue_rev: 1 },
+        };
+      }
+      return new Response(
+        JSON.stringify({ server_boot_id: 'boot-1', server_time_ms: Date.now(), results }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const now = new Date('2026-12-18T12:00:00+08:00').getTime();
+    vi.setSystemTime(now);
+    const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+
+    const store = useSessionLedgerStore.getState();
+    store.applySessionListSummaries([
+      {
+        session_id: 's-old-queued',
+        status: 'idle',
+        queue_count: 2,
+        last_active_at: twoDaysAgo,
+      },
+    ]);
+
+    const admitted = useSessionLedgerStore.getState().sessionsById['s-old-queued'];
+    expect(admitted).toBeDefined();
+    expect(admitted.queue.loaded).toBe(false);
+    expect(admitted.runtime.queueCountHint).toBe(2);
+
+    // 首次热集对账必须识别 queueCountHint > 0 为 pinned_active 并发起对账
+    await engine.reconcileHotSessions();
+    expect(requestedSids).toEqual(['s-old-queued']);
+
+    // 对账回写权威空队列（queue.loaded === true）后，不再被旧 hint 误保活
+    const afterReconcile = useSessionLedgerStore.getState().sessionsById['s-old-queued'];
+    expect(afterReconcile.queue.loaded).toBe(true);
+    expect(afterReconcile.runtime.queueCountHint).toBeUndefined();
+    expect(afterReconcile.queue.items).toEqual([]);
   });
 });

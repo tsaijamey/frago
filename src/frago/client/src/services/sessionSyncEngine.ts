@@ -14,15 +14,20 @@ import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/we
 import { inFlightRegistry } from '@/commands/inFlightRegistry';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import {
+  LEDGER_MAX_SESSIONS,
   RECONCILE_MAX_BATCH_SESSIONS,
   STALLED_SOFT_THRESHOLD_MS,
   buildReconcileBatches,
+  classifyRetentionState,
   isIntentActive,
   type ReconcileBatchCandidate,
 } from '@/ontology/runtime';
 import { usePageStore } from '@/stores/pageStore';
 import { recipeAppId, useRecipeAppPins } from '@/stores/recipeAppPins';
 import {
+  classifyLedgerEntryRetention,
+  getEffectiveLedgerQueueCount,
+  localDayKey,
   useSessionLedgerStore,
   type LedgerQueuedItem,
   type SessionLedgerEntry,
@@ -32,6 +37,7 @@ import type { CallbackInboxSummary } from '@/types/api';
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 const VISIBILITY_COOLDOWN_MS = 2_000;
 const ACTIVE_POLL_INTERVAL_MS = 5_000;
+const QUEUE_RECONCILE_COALESCE_MS = 250;
 const MULTITAB_CHANNEL_NAME = 'frago_session_ledger_sync_v1';
 
 export type MultiTabLedgerEvent =
@@ -149,6 +155,7 @@ export class SessionSyncEngine {
     promise: Promise<{ status: 'ok' | 'offline'; coveredIds: Set<string> }>;
   } | null = null;
   private reconcileChain: Promise<void> = Promise.resolve();
+  private queueReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private broadcastChannel: BroadcastChannel | null = null;
   private recipeAppOpenListeners = new Set<RecipeAppOpenHandler>();
   private recipeStateChangedListeners = new Set<RecipeStateChangedHandler>();
@@ -215,7 +222,7 @@ export class SessionSyncEngine {
           .getState()
           .appendPushedRecords(data.session_id, data.records, data.server_boot_id ?? null);
         if (res.needsQueueReconcile) {
-          void this.reconcileSessionIds([data.session_id]);
+          this.scheduleQueueReconcile(data.session_id);
         }
       })
     );
@@ -249,9 +256,42 @@ export class SessionSyncEngine {
     this.unsubscribers.push(
       ws.on(MessageType.SESSION_TURN_DONE, (msg: WebSocketMessage) => {
         const data = msg.data as { session_id?: string; done?: boolean } | undefined;
-        useSessionLedgerStore.getState().bumpDecisionInboxVersion();
-        if (!data?.session_id || !data.done) return;
-        void this.reconcileSessionIds([data.session_id]);
+        const store = useSessionLedgerStore.getState();
+        store.bumpDecisionInboxVersion();
+        const sid = typeof data?.session_id === 'string' ? data.session_id.trim() : '';
+        if (!sid) return;
+        const isTracked = sid === store.activeSessionId || Boolean(store.sessionsById[sid]);
+        if (isTracked) {
+          store.bumpSessionCallbackSignal(sid);
+        }
+        if (!data?.done || !isTracked) return;
+        void this.reconcileSessionIds([sid]);
+      })
+    );
+
+    this.unsubscribers.push(
+      ws.on(MessageType.SESSION_UPDATED, (msg: WebSocketMessage) => {
+        const data = msg.data as
+          | {
+              session_id?: string;
+              sid?: string;
+              reason?: string;
+              inbox_rev?: number;
+              server_boot_id?: string;
+            }
+          | undefined;
+        const rawSid =
+          typeof data?.session_id === 'string' && data.session_id.trim()
+            ? data.session_id
+            : typeof data?.sid === 'string'
+              ? data.sid
+              : '';
+        const sid = rawSid.trim();
+        if (!sid) return;
+        const store = useSessionLedgerStore.getState();
+        if (sid === store.activeSessionId || Boolean(store.sessionsById[sid])) {
+          store.bumpSessionCallbackSignal(sid);
+        }
       })
     );
 
@@ -522,6 +562,10 @@ export class SessionSyncEngine {
       clearInterval(this.activeTimer);
       this.activeTimer = null;
     }
+    for (const timer of this.queueReconcileTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.queueReconcileTimers.clear();
     this.activeReconcile = null;
     this.reconcileChain = Promise.resolve();
     this.recipeRevWatermarks.clear();
@@ -555,12 +599,16 @@ export class SessionSyncEngine {
     for (const it of stalled) urgentSids.add(it.sessionId);
     for (const it of orphaned) urgentSids.add(it.sessionId);
 
+    const today = localDayKey(nowMs);
     for (const entry of Object.values(store.sessionsById)) {
-      if (
-        entry.queue.items.length > 0 ||
-        entry.optimistic.some(isIntentActive) ||
-        entry.syncState === 'stale'
-      ) {
+      if (entry.queue.items.length > 0 || entry.optimistic.some(isIntentActive)) {
+        urgentSids.add(entry.sessionId);
+        continue;
+      }
+      if (entry.syncState === 'stale') {
+        if (classifyLedgerEntryRetention(entry, store.activeSessionId, today) === 'evictable') {
+          continue;
+        }
         urgentSids.add(entry.sessionId);
       }
     }
@@ -595,21 +643,82 @@ export class SessionSyncEngine {
     }
   }
 
+  private scheduleQueueReconcile(sessionId: string): void {
+    const sid = sessionId.trim();
+    if (!sid || this.queueReconcileTimers.has(sid)) return;
+    const timer = setTimeout(() => {
+      this.queueReconcileTimers.delete(sid);
+      if (!this.started) return;
+      void this.reconcileSessionIds([sid]);
+    }, QUEUE_RECONCILE_COALESCE_MS);
+    this.queueReconcileTimers.set(sid, timer);
+  }
+
   async reconcileHotSessions(): Promise<'ok' | 'offline'> {
     const store = useSessionLedgerStore.getState();
     const entries = Object.values(store.sessionsById);
     if (entries.length === 0) return 'ok';
-    const candidates: ReconcileBatchCandidate[] = entries.map((e) => ({
-      sessionId: e.sessionId,
-      isActiveSession: e.sessionId === store.activeSessionId,
-      running: Boolean(e.runtime.running),
-      hasRunningWorker: Boolean(e.runtime.hasRunningWorker),
-      needDecision: Boolean(e.runtime.needDecision),
-      queueCount: e.queue.items.length,
-      inboxCount: e.inbox.count,
-      hasOptimistic: e.optimistic.some(isIntentActive),
-      lastViewedAt: e.lastViewedAt,
-    }));
+    const today = localDayKey(Date.now());
+    const pinnedCandidates: ReconcileBatchCandidate[] = [];
+    const hotNormalCandidates: ReconcileBatchCandidate[] = [];
+
+    for (const e of entries) {
+      const isActiveSession = e.sessionId === store.activeSessionId;
+      const running = Boolean(e.runtime.running);
+      const hasRunningWorker = Boolean(e.runtime.hasRunningWorker);
+      const needDecision = Boolean(e.runtime.needDecision);
+      const queueCount = getEffectiveLedgerQueueCount(e);
+      const inboxCount = e.inbox.count > 0 ? e.inbox.count : e.runtime.callbackQueued ? 1 : 0;
+      const hasOptimistic = e.optimistic.some(isIntentActive);
+      const retention = classifyRetentionState(
+        {
+          sessionId: e.sessionId,
+          dayKey: e.dayKey,
+          viewedDayKey: e.viewedDayKey,
+          lastViewedAt: e.lastViewedAt,
+          running,
+          hasRunningWorker,
+          needDecision,
+          queueCount,
+          inboxCount,
+          hasDraftOrOptimistic: Boolean(e.hasDraft || hasOptimistic),
+          isActiveSession,
+          hasRecordTail: e.records.items.length > 0,
+          tailBytes: 0,
+        },
+        today
+      );
+      // 严禁对历史冷会话（evictable）发出全量 POST /reconcile
+      if (retention === 'evictable') continue;
+      const candidate: ReconcileBatchCandidate = {
+        sessionId: e.sessionId,
+        isActiveSession,
+        running,
+        hasRunningWorker,
+        needDecision,
+        queueCount,
+        inboxCount,
+        hasOptimistic,
+        lastViewedAt: e.lastViewedAt,
+      };
+      if (retention === 'pinned_active') {
+        pinnedCandidates.push(candidate);
+      } else {
+        hotNormalCandidates.push(candidate);
+      }
+    }
+
+    const remainingQuota = Math.max(0, LEDGER_MAX_SESSIONS - pinnedCandidates.length);
+    const boundedNormal =
+      hotNormalCandidates.length > remainingQuota
+        ? hotNormalCandidates
+            .slice()
+            .sort((a, b) => b.lastViewedAt - a.lastViewedAt)
+            .slice(0, remainingQuota)
+        : hotNormalCandidates;
+    const candidates = [...pinnedCandidates, ...boundedNormal];
+    if (candidates.length === 0) return 'ok';
+
     const batches = buildReconcileBatches(candidates, RECONCILE_MAX_BATCH_SESSIONS);
     let overall: 'ok' | 'offline' = 'ok';
     for (const batch of batches) {

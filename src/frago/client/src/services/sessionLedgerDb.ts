@@ -23,6 +23,7 @@ import {
   type LedgerGcCandidate,
 } from '@/ontology/runtime';
 import {
+  getEffectiveLedgerQueueCount,
   localDayKey,
   useSessionLedgerStore,
   type SessionLedgerEntry,
@@ -152,8 +153,8 @@ export function buildControlledPersistenceSnapshot(
       running: Boolean(entry.runtime.running),
       hasRunningWorker: Boolean(entry.runtime.hasRunningWorker),
       needDecision: Boolean(entry.runtime.needDecision),
-      queueCount: entry.queue.items.length,
-      inboxCount: entry.inbox.count,
+      queueCount: getEffectiveLedgerQueueCount(entry),
+      inboxCount: entry.inbox.count > 0 ? entry.inbox.count : entry.runtime.callbackQueued ? 1 : 0,
       hasDraftOrOptimistic: Boolean(entry.hasDraft || entry.optimistic.some(isIntentActive)),
       isActiveSession: entry.sessionId === options.activeSessionId,
       hasRecordTail,

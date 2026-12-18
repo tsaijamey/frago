@@ -12,10 +12,12 @@ import { create } from 'zustand';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { CallbackInboxSummary } from '@/types/api';
 import {
+  LEDGER_MAX_SESSIONS,
   MAX_LIVE_MEMORY_RECORDS,
   STALLED_SOFT_THRESHOLD_MS,
   applyAuthoritativeDelta,
   applyReadOnlyReconcileCheckOutcome,
+  classifyRetentionState,
   emptyWatermark,
   filterRecordsForSession,
   getIntentLifecycleState,
@@ -23,6 +25,7 @@ import {
   reconcileCausalInvariant,
   submitOptimisticIntent,
   type CausalReconcileResult,
+  type CacheRetentionState,
   type IntentErrorCode,
   type IntentLifecycleState,
   type OptimisticIntent,
@@ -48,6 +51,8 @@ export interface LedgerRuntimeSlice {
   running?: boolean;
   hasRunningWorker?: boolean;
   needDecision?: boolean;
+  callbackQueued?: boolean;
+  queueCountHint?: number;
   queueSuspended?: boolean;
   blockReason?: string | null;
   blockedByCard?: boolean;
@@ -96,6 +101,67 @@ export function localDayKey(ts = Date.now()): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+/**
+ * 仅在权威队列尚未加载（queue.loaded === false）时，以列表汇总的 queueCountHint 兜底，
+ * 确保凭 queue_count > 0 准入的历史会话在二次保留判定中保持一致。
+ */
+export function getEffectiveLedgerQueueCount(entry: SessionLedgerEntry): number {
+  if (entry.queue.loaded) return entry.queue.items.length;
+  return Math.max(entry.queue.items.length, entry.runtime.queueCountHint ?? 0);
+}
+
+/**
+ * 复用前端本体纯函数 classifyRetentionState 对内存账本条目执行统一留存分层判定。
+ */
+export function classifyLedgerEntryRetention(
+  entry: SessionLedgerEntry,
+  activeSessionId: string | null,
+  todayKey: string
+): CacheRetentionState {
+  return classifyRetentionState(
+    {
+      sessionId: entry.sessionId,
+      dayKey: entry.dayKey,
+      viewedDayKey: entry.viewedDayKey,
+      lastViewedAt: entry.lastViewedAt,
+      running: Boolean(entry.runtime.running),
+      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker),
+      needDecision: Boolean(entry.runtime.needDecision),
+      queueCount: getEffectiveLedgerQueueCount(entry),
+      inboxCount: entry.inbox.count > 0 ? entry.inbox.count : entry.runtime.callbackQueued ? 1 : 0,
+      hasDraftOrOptimistic: Boolean(entry.hasDraft || entry.optimistic.some(isIntentActive)),
+      isActiveSession: entry.sessionId === activeSessionId,
+      hasRecordTail: entry.records.items.length > 0,
+      tailBytes: 0,
+    },
+    todayKey
+  );
+}
+
+function pruneCallbackSignals(
+  signals: Record<string, number>,
+  sessionsById: Record<string, SessionLedgerEntry>,
+  activeSessionId: string | null
+): Record<string, number> {
+  const keys = Object.keys(signals);
+  if (keys.length === 0) return signals;
+  let hasStale = false;
+  for (const sid of keys) {
+    if (sid !== activeSessionId && !sessionsById[sid]) {
+      hasStale = true;
+      break;
+    }
+  }
+  if (!hasStale) return signals;
+  const next: Record<string, number> = {};
+  for (const sid of keys) {
+    if (sid === activeSessionId || Boolean(sessionsById[sid])) {
+      next[sid] = signals[sid];
+    }
+  }
+  return next;
 }
 
 export function createEmptyLedgerEntry(
@@ -186,6 +252,7 @@ export interface SessionLedgerState {
   persistenceMode: PersistenceMode;
   decisionInboxVersion: number;
   callbackInboxVersion: number;
+  callbackSignalBySession: Record<string, number>;
 
   setActiveSession: (sessionId: string | null) => void;
   setServerBootId: (bootId: string) => boolean;
@@ -196,6 +263,7 @@ export interface SessionLedgerState {
   }) => void;
   setPersistenceMode: (mode: PersistenceMode) => void;
   bumpDecisionInboxVersion: () => void;
+  bumpSessionCallbackSignal: (sessionId: string) => void;
   markSessionSyncState: (sessionId: string, syncState: ProjectionSyncState) => void;
   markSessionMissing: (sessionId: string) => void;
 
@@ -297,10 +365,17 @@ export interface SessionLedgerState {
     sessions: ReadonlyArray<{
       session_id: string;
       status?: string;
+      lifecycle_state?: string | null;
       alive?: boolean;
       need_decision?: boolean;
       has_running_worker?: boolean;
+      queue_count?: number;
+      callback_queued?: boolean;
       callback_inbox?: CallbackInboxSummary | null;
+      created_at?: number;
+      last_active_at?: number;
+      last_reply_at?: number | null;
+      updated_at?: number;
     }>
   ) => void;
   reset: () => void;
@@ -346,13 +421,21 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
   persistenceMode: 'indexeddb',
   decisionInboxVersion: 0,
   callbackInboxVersion: 0,
+  callbackSignalBySession: {},
 
   setActiveSession: (sessionId) => {
     const now = Date.now();
     const today = localDayKey(now);
     set((state) => {
       if (!sessionId) {
-        return { activeSessionId: null };
+        const nextSignals = pruneCallbackSignals(
+          state.callbackSignalBySession,
+          state.sessionsById,
+          null
+        );
+        return nextSignals === state.callbackSignalBySession
+          ? { activeSessionId: null }
+          : { activeSessionId: null, callbackSignalBySession: nextSignals };
       }
       const existing =
         state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
@@ -365,10 +448,17 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         { ...state.sessionsById, [sessionId]: updated },
         sessionId
       );
-      return {
-        activeSessionId: sessionId,
-        sessionsById: nextMap,
-      };
+      const nextSignals = pruneCallbackSignals(state.callbackSignalBySession, nextMap, sessionId);
+      return nextSignals === state.callbackSignalBySession
+        ? {
+            activeSessionId: sessionId,
+            sessionsById: nextMap,
+          }
+        : {
+            activeSessionId: sessionId,
+            sessionsById: nextMap,
+            callbackSignalBySession: nextSignals,
+          };
     });
   },
 
@@ -377,18 +467,32 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     if (!clean) return false;
     const prev = get().serverBootId;
     const changed = Boolean(prev && prev !== clean);
+    const today = localDayKey(Date.now());
     set((state) => {
       if (!changed) {
         return prev === clean ? state : { serverBootId: clean };
       }
       const nextMap: Record<string, SessionLedgerEntry> = {};
       for (const [sid, entry] of Object.entries(state.sessionsById)) {
+        // 服务端重启时直接裁剪滞留的 evictable 冷条目，仅将热集条目标记为 stale
+        if (classifyLedgerEntryRetention(entry, state.activeSessionId, today) === 'evictable') {
+          continue;
+        }
         nextMap[sid] = {
           ...entry,
           syncState: 'stale',
         };
       }
-      return { serverBootId: clean, sessionsById: nextMap };
+      const nextSignals = pruneCallbackSignals(
+        state.callbackSignalBySession,
+        nextMap,
+        state.activeSessionId
+      );
+      return {
+        serverBootId: clean,
+        sessionsById: nextMap,
+        callbackSignalBySession: nextSignals,
+      };
     });
     return changed;
   },
@@ -421,6 +525,29 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     set((state) => ({ decisionInboxVersion: state.decisionInboxVersion + 1 }));
   },
 
+  bumpSessionCallbackSignal: (sessionId) => {
+    const sid = sessionId.trim();
+    if (!sid) return;
+    set((state) => {
+      const pruned = pruneCallbackSignals(
+        state.callbackSignalBySession,
+        state.sessionsById,
+        state.activeSessionId
+      );
+      if (state.activeSessionId !== sid && !state.sessionsById[sid]) {
+        return pruned === state.callbackSignalBySession
+          ? state
+          : { callbackSignalBySession: pruned };
+      }
+      return {
+        callbackSignalBySession: {
+          ...pruned,
+          [sid]: (pruned[sid] ?? 0) + 1,
+        },
+      };
+    });
+  },
+
   markSessionSyncState: (sessionId, syncState) => {
     if (!sessionId) return;
     set((state) => {
@@ -438,10 +565,16 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
   markSessionMissing: (sessionId) => {
     if (!sessionId) return;
     set((state) => {
-      if (!state.sessionsById[sessionId]) return state;
-      const next = { ...state.sessionsById };
-      delete next[sessionId];
-      return { sessionsById: next };
+      const hasSession = Boolean(state.sessionsById[sessionId]);
+      const hasSignal = sessionId in state.callbackSignalBySession;
+      if (!hasSession && !hasSignal) return state;
+      const next = hasSession ? { ...state.sessionsById } : state.sessionsById;
+      if (hasSession) delete next[sessionId];
+      const nextSignals = hasSignal
+        ? { ...state.callbackSignalBySession }
+        : state.callbackSignalBySession;
+      if (hasSignal) delete nextSignals[sessionId];
+      return { sessionsById: next, callbackSignalBySession: nextSignals };
     });
   },
 
@@ -508,11 +641,17 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         now
       );
 
+      const nextRuntime =
+        entry.runtime.queueCountHint !== undefined
+          ? { ...entry.runtime, queueCountHint: undefined }
+          : entry.runtime;
+
       const nextEntry: SessionLedgerEntry = {
         ...entry,
         dayKey: localDayKey(now),
         syncState: 'synced',
         watermark: outcome.watermark,
+        runtime: nextRuntime,
         queue: {
           items: outcome.queue.items,
           queueSuspended:
@@ -1191,47 +1330,163 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
   applySessionListSummaries: (sessions) => {
     if (!sessions.length) return;
     const now = Date.now();
+    const today = localDayKey(now);
     set((state) => {
       let changed = false;
       const nextMap = { ...state.sessionsById };
+      const pendingTodayAdds: Array<{
+        sid: string;
+        latestTs: number;
+        summaryDayKey: string;
+        running: boolean;
+        needDecision: boolean;
+        hasRunningWorker: boolean;
+        queueCount: number;
+        callbackQueued: boolean;
+        cb: CallbackInboxSummary | null | undefined;
+      }> = [];
+
+      const createAdmittedEntry = (params: {
+        sid: string;
+        latestTs: number | null;
+        summaryDayKey: string;
+        running: boolean;
+        needDecision: boolean;
+        hasRunningWorker: boolean;
+        queueCount: number;
+        callbackQueued: boolean;
+        cb: CallbackInboxSummary | null | undefined;
+      }): SessionLedgerEntry => {
+        const fresh = createEmptyLedgerEntry(params.sid, state.serverBootId, now);
+        fresh.dayKey = params.summaryDayKey || today;
+        fresh.viewedDayKey = params.sid === state.activeSessionId ? today : null;
+        fresh.lastViewedAt = params.latestTs ?? now;
+        fresh.runtime = {
+          ...fresh.runtime,
+          running: params.running,
+          needDecision: params.needDecision,
+          hasRunningWorker: params.hasRunningWorker,
+          callbackQueued: params.callbackQueued,
+          ...(params.queueCount > 0 ? { queueCountHint: params.queueCount } : {}),
+        };
+        if (params.cb && typeof params.cb.count === 'number') {
+          const incomingRev = typeof params.cb.inbox_rev === 'number' ? params.cb.inbox_rev : 0;
+          const delta = applyAuthoritativeDelta(
+            fresh.watermark,
+            fresh.records.items,
+            {
+              targetSessionId: params.sid,
+              serverBootId: state.serverBootId,
+              nowMs: now,
+              inbox: {
+                count: params.cb.count,
+                blocked_reason: params.cb.blocked_reason ?? null,
+                items: Array.isArray(params.cb.items) ? params.cb.items : [],
+                inboxRev: incomingRev,
+              },
+            },
+            MAX_LIVE_MEMORY_RECORDS
+          );
+          if (delta.inbox) {
+            fresh.watermark = delta.watermark;
+            fresh.inbox = {
+              count: delta.inbox.count,
+              blocked_reason: delta.inbox.blocked_reason,
+              items: delta.inbox.items,
+              inboxRev: delta.watermark.inboxRev,
+              loaded: true,
+            };
+          }
+        }
+        return fresh;
+      };
+
       for (const s of sessions) {
         const sid = s.session_id;
         if (!sid) continue;
         const existing = nextMap[sid];
-        const running = s.status === 'running';
+        const running = s.status === 'running' || s.lifecycle_state === 'running';
         const needDecision = Boolean(s.need_decision);
         const hasRunningWorker = Boolean(s.has_running_worker);
+        const queueCount =
+          typeof s.queue_count === 'number' && Number.isFinite(s.queue_count) ? s.queue_count : 0;
+        const callbackQueued = Boolean(s.callback_queued);
         const cb = s.callback_inbox;
+        const inboxCount =
+          typeof cb?.count === 'number' && Number.isFinite(cb.count) ? cb.count : 0;
+
+        const tsCandidates = [s.last_active_at, s.last_reply_at, s.created_at, s.updated_at].filter(
+          (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+        );
+        const latestTs = tsCandidates.length > 0 ? Math.max(...tsCandidates) : null;
+        const summaryDayKey = latestTs !== null ? localDayKey(latestTs) : '';
 
         if (!existing) {
-          const fresh = createEmptyLedgerEntry(sid, state.serverBootId, now);
-          fresh.runtime = {
-            ...fresh.runtime,
-            running,
-            needDecision,
-            hasRunningWorker,
-          };
-          if (cb && typeof cb.count === 'number') {
-            fresh.inbox = {
-              count: cb.count,
-              blocked_reason: cb.blocked_reason ?? null,
-              items: Array.isArray(cb.items) ? cb.items : [],
-              inboxRev: typeof cb.inbox_rev === 'number' ? cb.inbox_rev : 0,
-              loaded: true,
-            };
-            if (typeof cb.inbox_rev === 'number' && cb.inbox_rev > fresh.watermark.inboxRev) {
-              fresh.watermark = { ...fresh.watermark, inboxRev: cb.inbox_rev };
-            }
+          // 严格对齐前端本体 CacheRetentionState 与 design.md §4.3 热集准入规则：
+          // 仅收纳 (a) 已在 sessionsById 中的条目、(b) 当前激活会话、(c) 保活活跃会话、(d) 当天活跃/创建的会话；
+          // 绝不将历史冷会话灌入 sessionsById。
+          const retention = classifyRetentionState(
+            {
+              sessionId: sid,
+              dayKey: summaryDayKey,
+              viewedDayKey: null,
+              lastViewedAt: latestTs ?? now,
+              running,
+              hasRunningWorker,
+              needDecision,
+              queueCount,
+              inboxCount: inboxCount > 0 ? inboxCount : callbackQueued ? 1 : 0,
+              hasDraftOrOptimistic: false,
+              isActiveSession: sid === state.activeSessionId,
+              hasRecordTail: false,
+              tailBytes: 0,
+            },
+            today
+          );
+          if (retention === 'evictable') {
+            continue;
           }
-          nextMap[sid] = fresh;
-          changed = true;
+          if (retention === 'pinned_active') {
+            nextMap[sid] = createAdmittedEntry({
+              sid,
+              latestTs,
+              summaryDayKey,
+              running,
+              needDecision,
+              hasRunningWorker,
+              queueCount,
+              callbackQueued,
+              cb,
+            });
+            changed = true;
+          } else {
+            pendingTodayAdds.push({
+              sid,
+              latestTs: latestTs ?? now,
+              summaryDayKey,
+              running,
+              needDecision,
+              hasRunningWorker,
+              queueCount,
+              callbackQueued,
+              cb,
+            });
+          }
           continue;
         }
 
+        const nextQueueCountHint = !existing.queue.loaded
+          ? queueCount > 0
+            ? queueCount
+            : undefined
+          : existing.runtime.queueCountHint;
         const runtimeChanged =
           existing.runtime.running !== running ||
           existing.runtime.needDecision !== needDecision ||
-          existing.runtime.hasRunningWorker !== hasRunningWorker;
+          existing.runtime.hasRunningWorker !== hasRunningWorker ||
+          Boolean(existing.runtime.callbackQueued) !== callbackQueued ||
+          (!existing.queue.loaded && existing.runtime.queueCountHint !== nextQueueCountHint);
+        const dayKeyAdvanced = Boolean(summaryDayKey && summaryDayKey > existing.dayKey);
         const incomingRev = typeof cb?.inbox_rev === 'number' ? cb.inbox_rev : null;
         const bootChanged = Boolean(
           state.serverBootId &&
@@ -1244,9 +1499,15 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
             bootChanged ||
             (incomingRev !== null && incomingRev > existing.watermark.inboxRev));
 
-        if (!runtimeChanged && !shouldAdoptInbox) continue;
+        if (!runtimeChanged && !dayKeyAdvanced && !shouldAdoptInbox) continue;
 
         let nextEntry = existing;
+        if (dayKeyAdvanced) {
+          nextEntry = {
+            ...nextEntry,
+            dayKey: summaryDayKey,
+          };
+        }
         if (runtimeChanged) {
           nextEntry = {
             ...nextEntry,
@@ -1255,6 +1516,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
               running,
               needDecision,
               hasRunningWorker,
+              callbackQueued,
+              ...(!existing.queue.loaded ? { queueCountHint: nextQueueCountHint } : {}),
             },
           };
         }
@@ -1292,7 +1555,49 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         nextMap[sid] = nextEntry;
         changed = true;
       }
-      return changed ? { sessionsById: nextMap } : state;
+
+      // 跨日内存热集清仓：统计配额前先从内存 nextMap 淘汰 evictable 历史冷会话，
+      // 防止跨午夜滞留冷会话占满 LEDGER_MAX_SESSIONS 配额而拒收当天新会话。
+      for (const [sid, entry] of Object.entries(nextMap)) {
+        if (classifyLedgerEntryRetention(entry, state.activeSessionId, today) === 'evictable') {
+          delete nextMap[sid];
+          changed = true;
+        }
+      }
+
+      if (pendingTodayAdds.length > 0) {
+        const currentCount = Object.keys(nextMap).length;
+        const remainingQuota = Math.max(0, LEDGER_MAX_SESSIONS - currentCount);
+        if (remainingQuota > 0) {
+          const orderedAdds =
+            pendingTodayAdds.length > remainingQuota
+              ? pendingTodayAdds
+                  .slice()
+                  .sort((a, b) => b.latestTs - a.latestTs)
+                  .slice(0, remainingQuota)
+              : pendingTodayAdds;
+          for (const item of orderedAdds) {
+            if (nextMap[item.sid]) continue;
+            nextMap[item.sid] = createAdmittedEntry(item);
+            changed = true;
+          }
+        }
+      }
+
+      const nextSignals = pruneCallbackSignals(
+        state.callbackSignalBySession,
+        nextMap,
+        state.activeSessionId
+      );
+      if (!changed && nextSignals === state.callbackSignalBySession) {
+        return state;
+      }
+      return {
+        ...(changed ? { sessionsById: nextMap } : {}),
+        ...(nextSignals !== state.callbackSignalBySession
+          ? { callbackSignalBySession: nextSignals }
+          : {}),
+      };
     });
   },
 
@@ -1307,6 +1612,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       persistenceMode: 'indexeddb',
       decisionInboxVersion: 0,
       callbackInboxVersion: 0,
+      callbackSignalBySession: {},
     }),
 }));
 

@@ -16,8 +16,15 @@ import storeSource from '../sessionLedgerStore.ts?raw';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import { humanizeModalSubmitError } from '@/components/employees/EmployeeInteractiveModal';
-import { STALLED_SOFT_THRESHOLD_MS, getIntentLifecycleState } from '@/ontology/runtime';
 import {
+  LEDGER_MAX_SESSIONS,
+  STALLED_SOFT_THRESHOLD_MS,
+  getIntentLifecycleState,
+} from '@/ontology/runtime';
+import {
+  createEmptyLedgerEntry,
+  getEffectiveLedgerQueueCount,
+  localDayKey,
   selectEffectiveQueueItems,
   selectServerQueueItems,
   useSessionLedgerStore,
@@ -335,5 +342,279 @@ describe('Rev.3 Gate 3 · useSessionLedgerStore 纯结构化账本与同心圆�
 
     const childItems = useSessionLedgerStore.getState().sessionsById[childSid].records.items;
     expect(childItems.map((r) => r.id)).toEqual([`${childSid}-rec-1`, `${childSid}-rec-2`]);
+  });
+
+  it('P0-1 热集准入过滤：冷历史列表绝不写入 sessionsById，仅收纳已有/激活/保活活跃/当天会话，且支持点击冷会话建账', () => {
+    const store = useSessionLedgerStore.getState();
+    const now = Date.now();
+    const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+
+    // (a) 已在 sessionsById 中的条目（哪怕是历史冷会话，也允许就地更新）
+    store.applyRuntimeSnapshot('s-existing', { running: false });
+    // (b) 当前激活会话
+    store.setActiveSession('s-active-cold');
+
+    const coldBatch = Array.from({ length: 50 }, (_, i) => ({
+      session_id: `s-cold-${i}`,
+      status: 'done',
+      need_decision: false,
+      has_running_worker: false,
+      queue_count: 0,
+      callback_queued: false,
+      callback_inbox: { count: 0, blocked_reason: null, items: [] },
+      created_at: twoDaysAgo - i * 1000,
+      last_active_at: twoDaysAgo - i * 1000,
+    }));
+
+    store.applySessionListSummaries([
+      ...coldBatch,
+      {
+        session_id: 's-existing',
+        status: 'done',
+        need_decision: true,
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-active-cold',
+        status: 'done',
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-running',
+        status: 'running',
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-lifecycle-running',
+        status: 'idle',
+        lifecycle_state: 'running',
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-worker',
+        status: 'idle',
+        has_running_worker: true,
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-need-decision',
+        status: 'idle',
+        need_decision: true,
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-queue-nonempty',
+        status: 'idle',
+        queue_count: 2,
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-cb-queued',
+        status: 'idle',
+        callback_queued: true,
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-cb-inbox',
+        status: 'idle',
+        callback_inbox: { count: 1, blocked_reason: null, items: [], inbox_rev: 3 },
+        last_active_at: twoDaysAgo,
+      },
+      {
+        session_id: 's-today-active',
+        status: 'done',
+        created_at: twoDaysAgo,
+        last_active_at: now,
+      },
+      {
+        session_id: 's-today-created',
+        status: 'idle',
+        created_at: now,
+        last_active_at: now,
+      },
+      {
+        session_id: 's-no-ts-idle',
+        status: 'idle',
+      },
+    ]);
+
+    const byId = useSessionLedgerStore.getState().sessionsById;
+    const keys = Object.keys(byId).sort();
+    expect(keys).toEqual(
+      [
+        's-active-cold',
+        's-cb-inbox',
+        's-cb-queued',
+        's-existing',
+        's-lifecycle-running',
+        's-need-decision',
+        's-queue-nonempty',
+        's-running',
+        's-today-active',
+        's-today-created',
+        's-worker',
+      ].sort()
+    );
+    expect(byId['s-cold-0']).toBeUndefined();
+    expect(byId['s-cold-49']).toBeUndefined();
+    expect(byId['s-no-ts-idle']).toBeUndefined();
+    expect(byId['s-existing'].runtime.needDecision).toBe(true);
+    expect(byId['s-cb-queued'].runtime.callbackQueued).toBe(true);
+    expect(byId['s-cb-inbox'].inbox.count).toBe(1);
+    expect(byId['s-cb-inbox'].watermark.inboxRev).toBe(3);
+    expect(byId['s-today-active'].dayKey).toBe(localDayKey(now));
+    // 历史保活会话保留其真实业务日期键，待其解除保活后可被跨日清仓正常回收
+    expect(byId['s-need-decision'].dayKey).toBe(localDayKey(twoDaysAgo));
+
+    // 用户点击任意冷历史会话切入详情页时，仍可正常建账并拉取记录、队列与回执
+    store.setActiveSession('s-cold-0');
+    const recRes = store.applyRecordsSnapshot(
+      's-cold-0',
+      [makeRecord('s-cold-0', 1, 'user.say', { text: '打开历史会话' }, twoDaysAgo)],
+      { reset: true }
+    );
+    const qRes = store.applyQueueSnapshot('s-cold-0', { items: [], queueRev: 1 });
+    const inbRes = store.applyInboxSnapshot('s-cold-0', {
+      count: 0,
+      blocked_reason: null,
+      items: [],
+      inboxRev: 1,
+    });
+    expect(recRes.accepted).toBe(true);
+    expect(qRes.accepted).toBe(true);
+    expect(inbRes.accepted).toBe(true);
+    expect(useSessionLedgerStore.getState().sessionsById['s-cold-0'].records.items).toHaveLength(1);
+    expect(useSessionLedgerStore.getState().sessionsById['s-cold-0'].viewedDayKey).toBe(
+      localDayKey(now)
+    );
+  });
+
+  it('P0-1 热集容量护栏：大量当天普通空闲会话受 LEDGER_MAX_SESSIONS 上限保护且不挤出保活活跃会话', () => {
+    const store = useSessionLedgerStore.getState();
+    const now = Date.now();
+    const summaries = [
+      ...Array.from({ length: LEDGER_MAX_SESSIONS + 40 }, (_, i) => ({
+        session_id: `s-today-idle-${i}`,
+        status: 'done',
+        last_active_at: now - (LEDGER_MAX_SESSIONS + 40 - i) * 100,
+      })),
+      {
+        session_id: 's-pinned-important',
+        status: 'running',
+        last_active_at: now - 3 * 24 * 60 * 60 * 1000,
+      },
+    ];
+    store.applySessionListSummaries(summaries);
+    const byId = useSessionLedgerStore.getState().sessionsById;
+    expect(Object.keys(byId).length).toBeLessThanOrEqual(LEDGER_MAX_SESSIONS);
+    expect(byId['s-pinned-important']).toBeDefined();
+    // 优先保留最新活跃的当天会话
+    expect(byId[`s-today-idle-${LEDGER_MAX_SESSIONS + 39}`]).toBeDefined();
+  });
+
+  it('MED-2 回归：跨日滞留的 200 条 evictable 冷会话在配额统计前先淘汰，绝不挤占当天新会话；queueCountHint 随列表回落可正常清仓', () => {
+    const store = useSessionLedgerStore.getState();
+    const now = Date.now();
+    const yesterday = now - 24 * 60 * 60 * 1000;
+    const yesterdayKey = localDayKey(yesterday);
+
+    // 预填充 200 条昨天建账的普通会话（今天已变 evictable）
+    const yesterdayEntries = Array.from({ length: LEDGER_MAX_SESSIONS }, (_, i) => {
+      const entry = createEmptyLedgerEntry(`s-yest-${i}`, 'boot-1', yesterday);
+      entry.dayKey = yesterdayKey;
+      entry.viewedDayKey = null;
+      return entry;
+    });
+    store.hydrateFromPersistence(yesterdayEntries, 'boot-1');
+    expect(Object.keys(useSessionLedgerStore.getState().sessionsById)).toHaveLength(
+      LEDGER_MAX_SESSIONS
+    );
+
+    // 今天产生 10 条新会话 + 1 条带 queue_count=3 的历史会话
+    const todaySummaries = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        session_id: `s-today-new-${i}`,
+        status: 'done',
+        last_active_at: now - i * 1000,
+      })),
+      {
+        session_id: 's-hist-queued',
+        status: 'idle',
+        queue_count: 3,
+        last_active_at: yesterday,
+      },
+    ];
+    store.applySessionListSummaries(todaySummaries);
+
+    const byId = useSessionLedgerStore.getState().sessionsById;
+    expect(byId['s-yest-0']).toBeUndefined();
+    expect(byId[`s-yest-${LEDGER_MAX_SESSIONS - 1}`]).toBeUndefined();
+    for (let i = 0; i < 10; i += 1) {
+      expect(byId[`s-today-new-${i}`]).toBeDefined();
+    }
+    expect(byId['s-hist-queued']).toBeDefined();
+    expect(byId['s-hist-queued'].runtime.queueCountHint).toBe(3);
+    expect(getEffectiveLedgerQueueCount(byId['s-hist-queued'])).toBe(3);
+
+    // 当服务端列表后续回报 queue_count=0（尚未加载 queue.loaded）时，解除 hint 保活并可被正常清仓
+    store.applySessionListSummaries([
+      {
+        session_id: 's-hist-queued',
+        status: 'idle',
+        queue_count: 0,
+        last_active_at: yesterday,
+      },
+    ]);
+    expect(useSessionLedgerStore.getState().sessionsById['s-hist-queued']).toBeUndefined();
+  });
+
+  it('MED-3 回归：callbackSignalBySession 随热集淘汰同步回收，并在 bumpSessionCallbackSignal 时执行集合对齐裁剪', () => {
+    const store = useSessionLedgerStore.getState();
+    const now = Date.now();
+    const yesterday = now - 24 * 60 * 60 * 1000;
+    const yesterdayKey = localDayKey(yesterday);
+
+    const coldEntries = Array.from({ length: 25 }, (_, i) => {
+      const entry = createEmptyLedgerEntry(`s-old-sig-${i}`, 'boot-1', yesterday);
+      entry.dayKey = yesterdayKey;
+      entry.viewedDayKey = null;
+      return entry;
+    });
+    const todayEntry = createEmptyLedgerEntry('s-today-keep', 'boot-1', now);
+    store.hydrateFromPersistence([...coldEntries, todayEntry], 'boot-1');
+    store.setActiveSession('s-active-keep');
+
+    for (let i = 0; i < 25; i += 1) {
+      store.bumpSessionCallbackSignal(`s-old-sig-${i}`);
+    }
+    store.bumpSessionCallbackSignal('s-today-keep');
+    store.bumpSessionCallbackSignal('s-active-keep');
+    expect(Object.keys(useSessionLedgerStore.getState().callbackSignalBySession)).toHaveLength(27);
+
+    // 列表汇总触发跨日淘汰：所有已淘汰冷会话对应的 callbackSignal 键同步清空
+    store.applySessionListSummaries([
+      {
+        session_id: 's-today-keep',
+        status: 'done',
+        last_active_at: now,
+      },
+    ]);
+    const signalsAfterEvict = useSessionLedgerStore.getState().callbackSignalBySession;
+    expect(Object.keys(signalsAfterEvict).sort()).toEqual(['s-active-keep', 's-today-keep']);
+
+    // 兜底对齐裁剪：即使存在游离旧键，bumpSessionCallbackSignal 也按热集集合裁剪干净
+    useSessionLedgerStore.setState((state) => ({
+      callbackSignalBySession: {
+        ...state.callbackSignalBySession,
+        's-orphan-leaked-1': 9,
+        's-orphan-leaked-2': 4,
+      },
+    }));
+    store.bumpSessionCallbackSignal('s-today-keep');
+    const signalsAfterBump = useSessionLedgerStore.getState().callbackSignalBySession;
+    expect(signalsAfterBump['s-orphan-leaked-1']).toBeUndefined();
+    expect(signalsAfterBump['s-orphan-leaked-2']).toBeUndefined();
+    expect(signalsAfterBump['s-today-keep']).toBe(2);
+    expect(signalsAfterBump['s-active-keep']).toBe(1);
   });
 });

@@ -152,4 +152,34 @@ describe('Rev.3 Gate 4C · 受控浏览器持久化账本（frago_session_ledger
     // 超过 40 个存量尾部时，最早查看的 5 个（s-0..s-4）必须被逐出尾部
     expect(snap.evictTailSessionIds).toEqual(['s-0', 's-1', 's-2', 's-3', 's-4']);
   });
+
+  it('MED-2 回归：queue.loaded === false 时采用 queueCountHint 兜底保活，queue.loaded === true 时以权威空队列为准', () => {
+    const oldHintEntry = {
+      ...createEmptyLedgerEntry('s-old-queue-hint', 'boot-1', 1000),
+      dayKey: '2026-12-16',
+      runtime: { sessionId: 's-old-queue-hint', queueCountHint: 2 },
+    };
+    const oldLoadedEmptyEntry = {
+      ...createEmptyLedgerEntry('s-old-queue-loaded-empty', 'boot-1', 1000),
+      dayKey: '2026-12-16',
+      runtime: { sessionId: 's-old-queue-loaded-empty', queueCountHint: 2 },
+      queue: {
+        items: [],
+        queueSuspended: false,
+        blockReason: null,
+        effectiveBlockedByCard: false,
+        headIsCardAnswer: false,
+        loaded: true,
+      },
+    };
+
+    const snap = buildControlledPersistenceSnapshot([oldHintEntry, oldLoadedEmptyEntry], {
+      scopeKey: 'origin:http://127.0.0.1:8093',
+      activeSessionId: null,
+      todayKey: '2026-12-17',
+    });
+
+    expect(snap.heads.map((h) => h.session_id)).toEqual(['s-old-queue-hint']);
+    expect(snap.deleteSessionIds).toEqual(['s-old-queue-loaded-empty']);
+  });
 });
