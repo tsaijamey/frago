@@ -369,7 +369,7 @@
           "src/frago/init/config_manager.py",
           "src/frago/server/routes/settings.py"
         ],
-        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言等设备本地状态）。角色默认内核（main_agent_kernel / worker_agent_kernel）不内嵌为本实体的嵌套字段，而是作为反刚性子本体 RoleKernelDefaultState 随本机而生灭；本实体只承载「哪台机器」这一刚性身份。"
+        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言及桌面偏好段 desktop：默认声音模式、持续聆听、分辨率、帧率与可选桌面默认操作员覆盖；桌面操作员留空表示直接跟随全局主操作员，绝不落第二份副本）。角色默认内核（main_agent_kernel / worker_agent_kernel）不内嵌为本实体的嵌套字段，而是作为反刚性子本体 RoleKernelDefaultState 随本机而生灭；本实体只承载「哪台机器」这一刚性身份。"
       },
       {
         "class_id": "KnowledgeDomain",
@@ -688,7 +688,7 @@
           "src/frago/desktop/assets/app.js",
           "src/frago/client/src/components/desktop/DesktopPage.tsx"
         ],
-        "description": "虚拟桌面实时语音通道的唯一互斥运行态属性层，通过 exhibits_state 挂载于 VirtualDesktopStage，单源驱动顶部语音指挥控件、花瓣监听态、回声门控与成本状态展示。"
+        "description": "虚拟桌面实时语音通道的唯一互斥运行态属性层，通过 exhibits_state 挂载于 VirtualDesktopStage，单源驱动右下角花瓣监听态、按需浮出字幕与停止控件及回声门控。"
       },
       {
         "class_id": "CallbackDeliveryState",

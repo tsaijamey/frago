@@ -294,6 +294,61 @@ def _persist_role_kernel(role_id: str, kernel_id: str) -> None:
         save_config(config)
 
 
+def get_desktop_settings() -> DesktopConfig:
+    """读取虚拟桌面全部持久化配置（声音模式、持续聆听、分辨率、帧率、默认操作员）。
+
+    服务端 config.json 为唯一事实源；读失败时落回 DesktopConfig 默认值。
+    """
+    try:
+        return load_config().desktop.model_copy()
+    except Exception:
+        return DesktopConfig()
+
+
+def update_desktop_settings(updates: dict[str, Any]) -> DesktopConfig:
+    """部分校验并原子持久化虚拟桌面配置，声音模式变更时通知旁路守护同步游标。"""
+    allowed_fields = {
+        "narration_mode",
+        "continuous_listening",
+        "resolution",
+        "fps",
+        "operator_agent",
+    }
+    clean_updates = {k: v for k, v in updates.items() if k in allowed_fields}
+    if not clean_updates:
+        return get_desktop_settings()
+
+    if "narration_mode" in clean_updates:
+        mode = clean_updates["narration_mode"]
+        if not isinstance(mode, str) or mode not in DESKTOP_NARRATION_MODES:
+            raise ValueError(
+                f"Invalid narration_mode {mode!r}; expected one of {DESKTOP_NARRATION_MODES}"
+            )
+    if "continuous_listening" in clean_updates and not isinstance(
+        clean_updates["continuous_listening"], bool
+    ):
+        raise ValueError(
+            f"Invalid continuous_listening {clean_updates['continuous_listening']!r}; expected bool"
+        )
+
+    with locked_file(CONFIG_PATH, exclusive=True):
+        config = load_config(raise_on_error=True)
+        prev_mode = config.desktop.narration_mode
+        merged = config.desktop.model_dump()
+        merged.update(clean_updates)
+        next_desktop = DesktopConfig.model_validate(merged)
+        config.desktop = next_desktop
+        save_config(config)
+
+    if prev_mode != next_desktop.narration_mode:
+        with contextlib.suppress(Exception):
+            from frago.server.services import stage_orchestrator
+
+            stage_orchestrator.on_narration_mode_changed(prev_mode, next_desktop.narration_mode)
+
+    return next_desktop
+
+
 def get_desktop_narration_mode() -> NarrationMode:
     """读取虚拟桌面旁路播报模式（broadcast / mute_audio / silent）。
 
@@ -314,21 +369,8 @@ def set_desktop_narration_mode(mode: str) -> NarrationMode:
         raise ValueError(
             f"Invalid narration_mode {mode!r}; expected one of {DESKTOP_NARRATION_MODES}"
         )
-
-    typed_mode: NarrationMode = mode  # type: ignore[assignment]
-    with locked_file(CONFIG_PATH, exclusive=True):
-        config = load_config(raise_on_error=True)
-        prev_mode = config.desktop.narration_mode
-        config.desktop = config.desktop.model_copy(update={"narration_mode": typed_mode})
-        save_config(config)
-
-    if prev_mode != typed_mode:
-        with contextlib.suppress(Exception):
-            from frago.server.services import stage_orchestrator
-
-            stage_orchestrator.on_narration_mode_changed(prev_mode, typed_mode)
-
-    return typed_mode
+    updated = update_desktop_settings({"narration_mode": mode})
+    return updated.narration_mode
 
 
 def save_config(config: Config) -> None:

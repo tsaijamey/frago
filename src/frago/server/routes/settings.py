@@ -2286,6 +2286,67 @@ async def put_opencode_service_setting(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class DesktopSettingsResponse(BaseModel):
+    narration_mode: Literal["broadcast", "mute_audio", "silent"]
+    continuous_listening: bool
+    resolution: Literal["1920×1080", "1440×900", "1280×720"]
+    fps: Literal[15, 30, 60]
+    operator_agent: str | None = None
+
+
+class DesktopSettingsUpdateRequest(BaseModel):
+    narration_mode: str | None = None
+    continuous_listening: bool | None = None
+    resolution: str | None = None
+    fps: int | str | None = None
+    operator_agent: str | None = None
+
+
+@router.get("/settings/desktop", response_model=DesktopSettingsResponse)
+async def get_desktop_settings_route() -> DesktopSettingsResponse:
+    """Read persisted virtual desktop preferences (sound mode, listening, display, operator)."""
+    from frago.init.config_manager import get_desktop_settings
+
+    cfg = get_desktop_settings()
+    return DesktopSettingsResponse(
+        narration_mode=cfg.narration_mode,
+        continuous_listening=cfg.continuous_listening,
+        resolution=cfg.resolution,
+        fps=cfg.fps,
+        operator_agent=cfg.operator_agent,
+    )
+
+
+@router.put("/settings/desktop", response_model=DesktopSettingsResponse)
+async def update_desktop_settings_route(
+    payload: DesktopSettingsUpdateRequest,
+) -> DesktopSettingsResponse:
+    """Partially update and persist virtual desktop preferences."""
+    import contextlib
+
+    from pydantic import ValidationError
+
+    from frago.init.config_manager import update_desktop_settings
+    from frago.server.state import StateManager
+
+    raw_updates = payload.model_dump(exclude_unset=True)
+    try:
+        updated = update_desktop_settings(raw_updates)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    with contextlib.suppress(Exception):
+        await StateManager.get_instance().refresh_config(broadcast=True)
+
+    return DesktopSettingsResponse(
+        narration_mode=updated.narration_mode,
+        continuous_listening=updated.continuous_listening,
+        resolution=updated.resolution,
+        fps=updated.fps,
+        operator_agent=updated.operator_agent,
+    )
+
+
 class RestartImpactResponse(BaseModel):
     can_restart: bool
     has_blocking_tasks: bool

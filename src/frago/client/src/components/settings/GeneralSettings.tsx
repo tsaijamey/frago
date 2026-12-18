@@ -81,6 +81,8 @@ interface GeneralSettingsProps {
    * the provider modal.
    */
   openProfilesSignal?: number;
+  /** Optional cross-tab signal (e.g. from Settings → Desktop) to focus a specific sub-tab. */
+  subTabSignal?: { tab: GeneralSubTab; seq: number } | null;
 }
 
 const DEFAULT_HARNESSES: HarnessBinding[] = [
@@ -406,10 +408,19 @@ function AgentDefaultsCard({
   );
 }
 
-export default function GeneralSettings({ openProfilesSignal = 0 }: GeneralSettingsProps = {}) {
+export default function GeneralSettings({
+  openProfilesSignal = 0,
+  subTabSignal = null,
+}: GeneralSettingsProps = {}) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
-  const [subTab, setSubTab] = useState<GeneralSubTab>('harnesses');
+  const [subTab, setSubTab] = useState<GeneralSubTab>(() => subTabSignal?.tab ?? 'harnesses');
+
+  useEffect(() => {
+    if (subTabSignal?.tab) {
+      setSubTab(subTabSignal.tab);
+    }
+  }, [subTabSignal]);
   const [config, setConfig] = useState<MainConfig | null>(null);
   const [profiles, setProfiles] = useState<ProfileItem[]>([]);
   const [bindings, setBindings] = useState<RoleBinding[]>([]);

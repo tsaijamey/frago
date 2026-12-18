@@ -16,7 +16,7 @@
 
     <div id="stage-narration-badge" class="stage-status-badge" data-testid="stage-narration-badge" data-mode="broadcast" hidden>
       <span class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
-      <span id="stage-narration-badge-text">播报中 · 旁白与语音正常</span>
+      <span id="stage-narration-badge-text">声音 + 字幕</span>
     </div>
 
     <div id="menubar">
@@ -205,46 +205,58 @@
         <span id="stage-caption-hint" class="aos-caption-hint"></span>
       </div>
       <div id="stage-caption-silent-bar" class="caption-silent-bar" data-testid="stage-caption-silent-bar" hidden>
-        <div class="caption-silent-msg"><strong>完全静默模式</strong> · 旁白与语音已暂停，零 Token 消耗</div>
-        <button type="button" id="stage-restore-broadcast" class="restore-btn-inline" data-testid="stage-restore-broadcast">一键恢复播报</button>
+        <div class="caption-silent-msg"><strong>安静模式</strong> · 声音和字幕已关闭</div>
+        <button type="button" id="stage-restore-broadcast" class="restore-btn-inline" data-testid="stage-restore-broadcast">恢复声音与字幕</button>
       </div>
     </div>
 
-    <!-- 右下角「透明区域输入框 + 小花朵」（#human-input）。
-         始终位于虚拟桌面右下角（录制机位 ROLE==="camera" 除外）：
-         - 输入区采用通透轻盈的悬浮透明胶囊输入框，不遮挡虚拟桌面画面；
-         - 右侧保留标志性彩色偏心花朵图标（#petal-listener）：点击可展开/收起透明输入框，
-           光晕与圆点实时体现活跃会话呼吸态，同时保留右Alt按住说话 / 双击右Ctrl持续监听语音能力。
-         人打的字**不进桌面终端**——直接排进桌面主控（desktop-operator）会话队列。 -->
-    <div id="human-input" class="hi-dock" data-mode="open" data-session-active="false">
+    <!-- 右下角弱化普通文字输入入口 + 6 瓣彩色花瓣语音入口（#human-input）。
+         常态收起文字输入区，仅轻呈「输入」按钮与 6 瓣彩色花瓣（唯一语音入口）；
+         点击「输入」展开轻克制文字输入框，点击花瓣开始或停止语音输入。录制机位（ROLE==="camera"）恒隐藏。 -->
+    <div id="human-input" class="hi-dock" data-mode="collapsed" data-session-active="false">
       <div class="hi-toast" id="hi-toast" role="status" aria-live="polite" hidden>
         <span class="hi-toast-dot" id="hi-toast-dot"></span>
         <span class="hi-toast-text" id="hi-toast-text"></span>
       </div>
-      <div class="petal-dock-row" id="petal-dock-row">
-        <div class="hi-transparent-bar" id="hi-input-bar" role="region" aria-label="桌面指令输入框">
-          <div class="hi-bar-meta">
-            <span class="hi-session-chip" id="hi-session-chip" title="当前绑定的桌面会话">
-              <span class="hi-head-dot idle" id="hi-dot"></span>
-              <span class="hi-sid" id="hi-session-tag">new</span>
-            </span>
-            <button type="button" class="hi-reset-chip" id="hi-reset" title="重置虚拟桌面舞台与当前对话" aria-label="重置舞台">
-              <svg viewBox="0 0 16 16" width="11.5" height="11.5" aria-hidden="true">
+      <div class="hi-transparent-bar" id="hi-input-bar" role="dialog" aria-label="文字输入" aria-hidden="true">
+        <div class="hi-bar-meta">
+          <span class="hi-bar-title">
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <rect x="1.5" y="3.5" width="13" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/>
+              <path d="M4.2 6.5h1.2M7.4 6.5h1.2M10.6 6.5h1.2M4.8 9.6h6.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+            </svg>
+            <span id="hi-panel-title">文字输入</span>
+          </span>
+          <div class="hi-bar-actions">
+            <button type="button" class="hi-reset-chip" id="hi-reset" title="重置当前桌面与对话" aria-label="重置桌面">
+              <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true">
                 <path d="M2.5 8a5.5 5.5 0 1 1 1.3 3.55M2.5 4.2v3.6h3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
               <span id="hi-reset-label">重置</span>
             </button>
-          </div>
-          <div class="hi-bar-input-row">
-            <textarea id="hi-text" class="hi-ta" rows="1" placeholder="输入补充指令，回车发送…"></textarea>
-            <button type="button" id="hi-send" class="hi-send" title="发送指令" aria-label="发送" disabled>
-              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                <path d="M3 8h9.5M8.5 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            <button type="button" class="hi-collapse-btn" id="hi-collapse" title="收起输入框" aria-label="收起输入框">
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M4 6.2L8 10.2L12 6.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
               </svg>
             </button>
           </div>
         </div>
-        <div id="petal-listener" class="petal-listener" data-listen-state="idle" data-asr-missing-hint="未找到桌面语音识别连接：请前往 WebUI「设置 → 常规设置 → 旁路与轻量 AI」配置桌面语音识别连接" role="button" tabindex="0" aria-expanded="true" aria-label="小花朵开关与语音监听器（点击展开/收起输入框；按住右Alt说话，双击右Ctrl持续监听）" title="点击展开/收起输入框 · 按住右Alt说话 · 双击右Ctrl持续监听（未配置语音识别时请前往 WebUI「设置 → 常规设置 → 旁路与轻量 AI」配置）">
+        <div class="hi-bar-input-row">
+          <textarea id="hi-text" class="hi-ta" rows="1" placeholder="说一句话…"></textarea>
+          <button type="button" id="hi-send" class="hi-send" title="发送" aria-label="发送" disabled>
+            <span id="hi-send-label">发送</span>
+          </button>
+        </div>
+      </div>
+      <div class="petal-dock-row" id="petal-dock-row">
+        <button type="button" class="hi-fab" id="hi-trigger" data-testid="desktop-text-input" aria-label="打开文字输入" aria-expanded="false" title="文字输入">
+          <svg viewBox="0 0 16 16" width="13.5" height="13.5" aria-hidden="true">
+            <rect x="1.5" y="3.5" width="13" height="9" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/>
+            <path d="M4.2 6.5h1.2M7.4 6.5h1.2M10.6 6.5h1.2M4.8 9.6h6.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+          </svg>
+          <span id="hi-trigger-label">输入</span>
+        </button>
+        <div id="petal-listener" class="petal-listener" data-testid="desktop-voice-petal" data-listen-state="idle" data-asr-missing-hint="未找到语音识别连接：请前往 WebUI「设置 → 常规」配置语音识别连接" role="button" tabindex="0" aria-pressed="false" aria-label="点击开口说话" title="点击开口说话 · 长按对讲 · 双击 Esc 停止">
           <div class="petal-aura" id="petal-aura"></div>
           <div class="petal-rotor" id="petal-rotor">
             <span class="petal p0" data-petal-index="0"></span>

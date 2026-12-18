@@ -1106,9 +1106,9 @@
   }
 
   var NARRATION_STAGE_TEXT = {
-    broadcast: "播报中 · 旁白与语音正常",
-    mute_audio: "仅闭声 · 字幕实时生成中",
-    silent: "完全静默 · 零 Token 消耗"
+    broadcast: "声音 + 字幕",
+    mute_audio: "只看字幕",
+    silent: "安静模式 · 声音和字幕已关闭"
   };
 
   function normalizeNarrationMode(raw) {
@@ -1135,8 +1135,8 @@
       if (els.captionModeMeta) {
         els.captionModeMeta.hidden = (mode !== "mute_audio");
         if (mode === "mute_audio") {
-          if (els.captionTag) els.captionTag.textContent = "静音字幕 · 仅闭扬声器";
-          if (els.captionHint) els.captionHint.textContent = "声音已关，后台仍消耗旁白总结额度";
+          if (els.captionTag) els.captionTag.textContent = "实时字幕";
+          if (els.captionHint) els.captionHint.textContent = "已静音";
         }
       }
       if (mode === "silent") {
@@ -1558,6 +1558,10 @@
         // 「启用声音」按钮同理：浏览器只认人真的点过一下才肯放声音。
         if (els.soundUnlock && !els.soundUnlock.hidden &&
             e.target && els.soundUnlock.contains(e.target)) return;
+        // 静默折叠条（「恢复声音与字幕」按钮）：安静模式下放行点击，一键恢复播报并同步外层顶栏。
+        if (els.captionSilentBar && !els.captionSilentBar.hidden &&
+            ROLE !== "camera" &&
+            e.target && els.captionSilentBar.contains(e.target)) return;
         // 浏览器工具栏上的「人工接管」与「弹出真窗过检」按钮：始终放行点击。
         if (els.browserHumanControls && !els.browserHumanControls.hidden &&
             e.target && els.browserHumanControls.contains(e.target)) return;
@@ -1965,48 +1969,60 @@
 
   var HI_I18N = {
     zh: {
-      barAria: "桌面指令输入框",
-      sessionTitle: "当前绑定的桌面会话",
-      standbyTag: "待命",
+      barAria: "文字输入",
+      panelTitle: "文字输入",
+      triggerLabel: "输入",
+      triggerOpenAria: "打开文字输入",
+      triggerCloseAria: "收起文字输入",
+      triggerOpenTitle: "文字输入",
+      triggerCloseTitle: "收起文字输入",
+      collapseTitle: "收起输入框",
       resetLabel: "重置",
       resetConfirm: "确认重置？",
       resetDoing: "重置中…",
-      resetTitle: "重置虚拟桌面舞台与当前对话",
-      resetConfirmTitle: "再次点击立即重置舞台（3 秒后自动取消）",
-      resetAria: "重置舞台",
-      readonlyTag: "只读",
-      placeholderActive: "输入补充指令，回车发送（Shift+回车换行）…",
-      placeholderReadonly: "未连接桌面会话",
-      sendTitle: "发送指令",
+      resetTitle: "重置当前桌面与对话",
+      resetConfirmTitle: "再次点击立即重置桌面（3 秒后自动取消）",
+      resetAria: "重置桌面",
+      placeholderActive: "说一句话…（回车发送，Shift+回车换行）",
+      placeholderReadonly: "只读状态，暂不可输入",
+      sendLabel: "发送",
+      sendTitle: "发送",
       sendAria: "发送",
       sendQueueing: "发送中…",
-      statusQueued: "已投递给桌面助手",
-      statusResetDone: "舞台已重置，新会话已就绪",
+      statusQueued: "已发送，正在按你的补充继续处理",
+      statusResetDone: "桌面已重置，新会话已就绪",
       statusFailedPrefix: "发送失败：",
-      flowerAria: "小花朵开关与语音监听器（点击展开/收起输入框；按住右Alt说话，双击右Ctrl持续监听）",
-      flowerTitle: "点击展开/收起输入框 · 按住右Alt说话 · 双击右Ctrl持续监听（未配置语音识别时请前往 WebUI「设置 → 常规设置 → 旁路与轻量 AI」配置）"
+      flowerAria: "点击开口说话",
+      flowerTitle: "点击开口说话 · 长按对讲 · 双击 Esc 停止",
+      voiceMissingHint: "未找到语音识别连接：请前往 WebUI「设置 → 常规」配置语音识别连接"
     },
     en: {
-      barAria: "Desktop command input",
-      sessionTitle: "Bound desktop session",
-      standbyTag: "ready",
+      barAria: "Text input",
+      panelTitle: "Text input",
+      triggerLabel: "Type",
+      triggerOpenAria: "Open text input",
+      triggerCloseAria: "Hide text input",
+      triggerOpenTitle: "Text input",
+      triggerCloseTitle: "Hide text input",
+      collapseTitle: "Collapse input",
       resetLabel: "Reset",
       resetConfirm: "Confirm?",
       resetDoing: "Resetting…",
-      resetTitle: "Reset virtual desktop stage and start a new session",
-      resetConfirmTitle: "Click again within 3s to confirm stage reset",
-      resetAria: "Reset stage",
-      readonlyTag: "Read-only",
-      placeholderActive: "Message desktop agent, Enter to send (Shift+Enter for newline)…",
-      placeholderReadonly: "No desktop session connected",
-      sendTitle: "Send instruction",
+      resetTitle: "Reset desktop and start a new session",
+      resetConfirmTitle: "Click again within 3s to confirm reset",
+      resetAria: "Reset desktop",
+      placeholderActive: "Say something… (Enter to send, Shift+Enter for newline)",
+      placeholderReadonly: "Read-only view",
+      sendLabel: "Send",
+      sendTitle: "Send",
       sendAria: "Send",
       sendQueueing: "Sending…",
-      statusQueued: "Delivered to desktop agent",
-      statusResetDone: "Stage reset · new session ready",
+      statusQueued: "Sent — continuing with your update",
+      statusResetDone: "Desktop reset · ready",
       statusFailedPrefix: "Failed to send: ",
-      flowerAria: "Toggle input & voice listener (click to expand/collapse input; hold Right Alt to talk, double-tap Right Ctrl for continuous listening)",
-      flowerTitle: "Click to expand/collapse input · Hold Right Alt to talk · Double-tap Right Ctrl for continuous listening (configure ASR in WebUI Settings → General → Sidecar & Lightweight AI)"
+      flowerAria: "Click to speak",
+      flowerTitle: "Click to speak · Hold to talk · Double-tap Esc to stop",
+      voiceMissingHint: "Speech recognition not configured: open Settings → General to set it up"
     }
   };
 
@@ -2045,13 +2061,15 @@
     box.hidden = false;
 
     var inputBar = $("hi-input-bar"),
-        sessionChip = $("hi-session-chip"),
+        panelTitle = $("hi-panel-title"),
+        triggerBtn = $("hi-trigger"),
+        triggerLabel = $("hi-trigger-label"),
+        collapseBtn = $("hi-collapse"),
         resetBtn = $("hi-reset"),
         resetLabel = $("hi-reset-label"),
-        dot = $("hi-dot"),
-        sidTag = $("hi-session-tag"),
         text = $("hi-text"),
         sendBtn = $("hi-send"),
+        sendLabel = $("hi-send-label"),
         toast = $("hi-toast"),
         toastText = $("hi-toast-text"),
         petalListener = $("petal-listener");
@@ -2061,7 +2079,7 @@
     var hasExplicitSession = /[?&]session=([^&]+)/.test(q);
     var hasRestoredSession = false;
     var userSentThisLoad = false;
-    var isInputOpen = !!inputAllowed;
+    var isInputOpen = false;
     var isSending = false;
     var isComposing = false;
     var compositionEndTimer = null;
@@ -2083,18 +2101,10 @@
     function setSessionActive(active) {
       var on = !!active && !!sid;
       box.dataset.sessionActive = on ? "true" : "false";
-      if (dot) dot.classList.toggle("idle", !on);
     }
 
     function renderSessionTag() {
-      if (!sidTag) return;
-      if (!inputAllowed) {
-        sidTag.textContent = tr("readonlyTag");
-      } else if (sid) {
-        sidTag.textContent = sid.slice(0, 8);
-      } else {
-        sidTag.textContent = state.selectedAgent || tr("standbyTag");
-      }
+      // 方案 A 弱化普通输入面板：不再在右下角展示绿点与 8 位工程会话编号
     }
 
     function showToast(message, opts) {
@@ -2182,6 +2192,7 @@
       sendBtn.disabled = !inputAllowed || isSending || !hasContent;
       sendBtn.title = isSending ? tr("sendQueueing") : tr("sendTitle");
       sendBtn.setAttribute("aria-label", isSending ? tr("sendQueueing") : tr("sendAria"));
+      if (sendLabel) sendLabel.textContent = isSending ? tr("sendQueueing") : tr("sendLabel");
     }
 
     var MAX_TA_HEIGHT = 108;
@@ -2206,9 +2217,13 @@
       isInputOpen = !!open;
       box.dataset.mode = isInputOpen ? "open" : "collapsed";
       if (inputBar) inputBar.setAttribute("aria-hidden", isInputOpen ? "false" : "true");
-      if (petalListener) petalListener.setAttribute("aria-expanded", isInputOpen ? "true" : "false");
+      if (triggerBtn) {
+        triggerBtn.classList.toggle("is-open", isInputOpen);
+        triggerBtn.setAttribute("aria-expanded", isInputOpen ? "true" : "false");
+        triggerBtn.setAttribute("aria-label", isInputOpen ? tr("triggerCloseAria") : tr("triggerOpenAria"));
+        triggerBtn.title = isInputOpen ? tr("triggerCloseTitle") : tr("triggerOpenTitle");
+      }
       if (isInputOpen) autoGrowInput();
-      // 仅在用户主动操作且桌面页当前可见时才聚焦输入框，避免后台页槽位抢焦点。
       if (focusInput && isInputOpen && inputAllowed && text && !text.disabled &&
           !document.hidden && window.innerWidth > 0 && window.innerHeight > 0) {
         text.focus();
@@ -2219,10 +2234,20 @@
       currentLang = resolveUiLang();
       document.documentElement.lang = currentLang;
       if (inputBar) inputBar.setAttribute("aria-label", tr("barAria"));
-      if (sessionChip) sessionChip.title = tr("sessionTitle");
+      if (panelTitle) panelTitle.textContent = tr("panelTitle");
+      if (triggerLabel) triggerLabel.textContent = tr("triggerLabel");
+      if (triggerBtn) {
+        triggerBtn.setAttribute("aria-label", isInputOpen ? tr("triggerCloseAria") : tr("triggerOpenAria"));
+        triggerBtn.title = isInputOpen ? tr("triggerCloseTitle") : tr("triggerOpenTitle");
+      }
+      if (collapseBtn) {
+        collapseBtn.title = tr("collapseTitle");
+        collapseBtn.setAttribute("aria-label", tr("collapseTitle"));
+      }
       if (petalListener) {
         petalListener.setAttribute("aria-label", tr("flowerAria"));
         petalListener.title = tr("flowerTitle");
+        petalListener.setAttribute("data-asr-missing-hint", tr("voiceMissingHint"));
       }
       renderSessionTag();
       if (!inputAllowed) {
@@ -2381,7 +2406,23 @@
     if (text) text.disabled = false;
     autoGrowInput();
     applyHumanInputLang();
-    setExpanded(true);
+    setExpanded(false);
+
+    if (triggerBtn) {
+      triggerBtn.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!inputAllowed) return;
+        setExpanded(!isInputOpen, true);
+      });
+    }
+    if (collapseBtn) {
+      collapseBtn.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        setExpanded(false, false);
+      });
+    }
 
     function syncSessionRecords() {
       if (!isStageVisible()) return;
@@ -2888,7 +2929,10 @@
 
     function setPetalListenState(stateAttr) {
       var st = stateAttr || (transcribingCount > 0 && listenMode === "idle" ? "transcribing" : listenMode);
-      if (petalListener) petalListener.setAttribute("data-listen-state", st);
+      if (petalListener) {
+        petalListener.setAttribute("data-listen-state", st);
+        petalListener.setAttribute("aria-pressed", st !== "idle" ? "true" : "false");
+      }
       if (petalDockRow) petalDockRow.setAttribute("data-listen-state", st);
       reportVoiceChannelState();
     }
@@ -3471,19 +3515,79 @@
       else if (d.action === "emergency-stop") triggerEmergencyStop("toolbar_emergency_stop");
     });
 
+    els.applyContinuousListeningPref = function (enabled) {
+      var want = !!enabled;
+      var prev = state.continuousListeningPref;
+      state.continuousListeningPref = want;
+      if (ROLE === "camera" || !inputAllowed) return;
+      if (want && prev === false && listenMode === "idle" && isStageVisible()) {
+        toggleContinuousListening();
+      } else if (!want && listenMode === "continuous") {
+        stopAllListening();
+      }
+    };
+
+    var petalHoldTimer = null;
+    var petalPttTriggered = false;
+    var petalSkipNextClick = false;
     if (petalListener) {
+      petalListener.addEventListener("pointerdown", function (e) {
+        if (!inputAllowed || e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        petalPttTriggered = false;
+        if (petalHoldTimer) {
+          clearTimeout(petalHoldTimer);
+          petalHoldTimer = null;
+        }
+        petalHoldTimer = setTimeout(function () {
+          petalHoldTimer = null;
+          petalPttTriggered = true;
+          petalSkipNextClick = true;
+          startPttListening();
+        }, 220);
+      });
+      var finishPetalPointer = function (isCancel) {
+        if (petalHoldTimer) {
+          clearTimeout(petalHoldTimer);
+          petalHoldTimer = null;
+        }
+        if (petalPttTriggered) {
+          petalPttTriggered = false;
+          stopPttListening();
+          return;
+        }
+        if (isCancel) return;
+      };
+      petalListener.addEventListener("pointerup", function () { finishPetalPointer(false); });
+      petalListener.addEventListener("pointercancel", function () { finishPetalPointer(true); });
+      petalListener.addEventListener("pointerleave", function () {
+        if (petalPttTriggered || petalHoldTimer) finishPetalPointer(true);
+      });
       petalListener.addEventListener("click", function (e) {
         e.preventDefault();
         e.stopPropagation();
         if (!inputAllowed) return;
-        setExpanded(!isInputOpen, true);
+        if (petalSkipNextClick) {
+          petalSkipNextClick = false;
+          return;
+        }
+        if (listenMode !== "idle") {
+          stopAllListening();
+        } else {
+          toggleContinuousListening();
+        }
       });
       petalListener.addEventListener("keydown", function (e) {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
           e.stopPropagation();
           if (!inputAllowed) return;
-          setExpanded(!isInputOpen, true);
+          if (listenMode !== "idle") {
+            stopAllListening();
+          } else {
+            toggleContinuousListening();
+          }
         }
       });
     }
@@ -3785,6 +3889,13 @@
       state.narrationFromParent = true;
       setNarrationMode(d.narrator ? "broadcast" : "mute_audio", { silentParent: true });
     }
+    if (typeof d.continuousListening === "boolean") {
+      if (typeof els.applyContinuousListeningPref === "function") {
+        els.applyContinuousListeningPref(d.continuousListening);
+      } else {
+        state.continuousListeningPref = d.continuousListening;
+      }
+    }
     if ((d.mode === "takeover" || d.mode === "observe") && ROLE !== "camera") {
       var wantTakeover = d.mode === "takeover";
       if (!!state.takeover !== wantTakeover && typeof els.setTakeover === "function") {
@@ -3999,6 +4110,15 @@
         if (cfg.contentId) CONFIG.contentId = cfg.contentId;
         if (cfg.instanceId) CONFIG.instanceId = cfg.instanceId;
         if (cfg.desktop) { CONFIG.desktop = cfg.desktop; fitStage(); }
+        if (typeof cfg.resolution === "string" && !state.customResolution) {
+          applyDesktopConfig({ resolution: cfg.resolution });
+        }
+        if (typeof cfg.fps === "number" && cfg.fps > 0) {
+          applyDesktopConfig({ fps: cfg.fps });
+        }
+        if (typeof cfg.continuousListening === "boolean") {
+          state.continuousListeningPref = cfg.continuousListening;
+        }
         if (!state.narrationFromParent && typeof cfg.narrationMode === "string") {
           setNarrationMode(cfg.narrationMode, { silentParent: true });
         }

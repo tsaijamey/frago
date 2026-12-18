@@ -2348,6 +2348,43 @@ export async function drainSessionCallbackInbox(
   );
 }
 
+export type DesktopResolution = '1920×1080' | '1440×900' | '1280×720';
+export type DesktopFps = 15 | 30 | 60;
+
+export interface DesktopSettings {
+  narration_mode: DesktopNarrationMode;
+  continuous_listening: boolean;
+  resolution: DesktopResolution;
+  fps: DesktopFps;
+  operator_agent: string | null;
+}
+
+export type DesktopSettingsPatch = Partial<DesktopSettings>;
+
+export const DESKTOP_SETTINGS_UPDATED_EVENT = 'frago:desktop-settings-updated';
+
+export function emitDesktopSettingsUpdated(settings: DesktopSettings): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent<DesktopSettings>(DESKTOP_SETTINGS_UPDATED_EVENT, { detail: settings }));
+}
+
+/** 读取全局「设置 → 桌面」持久化配置。 */
+export async function getDesktopSettings(): Promise<DesktopSettings> {
+  return fetchApi<DesktopSettings>('/settings/desktop');
+}
+
+/** 更新并持久化全局「设置 → 桌面」配置，同步广播给保活的桌面页。 */
+export async function updateDesktopSettings(
+  patch: DesktopSettingsPatch
+): Promise<DesktopSettings> {
+  const updated = await fetchApi<DesktopSettings>('/settings/desktop', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  emitDesktopSettingsUpdated(updated);
+  return updated;
+}
+
 /** 读取虚拟桌面旁白播报模式（broadcast / mute_audio / silent）。 */
 export async function getDesktopNarrationMode(): Promise<DesktopNarrationModeResponse> {
   return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode');

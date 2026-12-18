@@ -74,6 +74,10 @@ def test_tier0_zero_key_falls_back_to_browser_stt_without_400(monkeypatch) -> No
     assert body["fallback_to_browser_stt"] is True
     assert body["tier"] == "tier0_local_or_browser"
     assert body["reason"] == "no_server_stt_use_browser_speech"
+    install_hint = body.get("install_hint") or ""
+    assert "顶部语音菜单" not in install_hint
+    assert "设置 → 常规" in install_hint
+    assert "设置 → 桌面" in install_hint
 
 
 def test_tier0_zero_key_uses_local_offline_stt_and_completes_e2e_loop(monkeypatch) -> None:
@@ -514,18 +518,27 @@ def test_frontend_assets_contain_echo_gating_barge_in_and_minimal_voice_ui() -> 
         encoding="utf-8"
     )
     for token in (
-        "desktop-voice-trigger",
+        "desktop-header",
+        "desktop-status-pill",
+        "desktop-narration-mode",
+        "desktop-reload-btn",
+        "desktop-settings-btn",
         "desktop-voice-float",
         "desktop-voice-caption-bubble",
         "desktop-voice-stop",
         "interruptDesktopExecution",
         "showVoiceFloat",
-        "desktop-settings-drawer",
     ):
         assert token in desktop_tsx, f"Missing {token} in DesktopPage.tsx"
 
-    # 零新增工具条、零档位徽标、零常驻急停按钮、零工程术语
+    # 方案 A 极简终态：彻底删除二行工具栏、右侧抽屉、顶栏重复语音钮、消耗药丸、常驻解锁、旧称呼与工程黑话
     for forbidden_ui in (
+        "desktop-voice-trigger",
+        "desktop-settings-drawer",
+        "desktop-compact-toolbar",
+        "desktop-cost-meter",
+        "desktop-drawer-toggle",
+        "desktop-audio-unlock",
         "desktop-voice-command-bar",
         "dt-voice-cmd-bar",
         "desktop-voice-tier-chip",
@@ -537,6 +550,13 @@ def test_frontend_assets_contain_echo_gating_barge_in_and_minimal_voice_ui() -> 
         "ApiProfile",
         "AEC",
         "150ms",
+        "导演",
+        "消耗设置",
+        "消耗明细",
+        "后台链路",
+        "Token",
+        "LLM",
+        "TTS",
     ):
         assert forbidden_ui not in desktop_tsx, f"Forbidden UI token in DesktopPage.tsx: {forbidden_ui}"
         assert forbidden_ui not in desktop_css, f"Forbidden CSS token in desktop.css: {forbidden_ui}"

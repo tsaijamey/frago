@@ -2516,9 +2516,9 @@ def test_desktop_director_chat_supports_zh_and_en_i18n():
     assert 'localStorage.getItem("language")' in js
     assert 'window.addEventListener("storage"' in js
     for required_en in (
-        "Message desktop agent, Enter to send (Shift+Enter for newline)…",
-        "Delivered to desktop agent",
-        "Stage reset · new session ready",
+        "Say something… (Enter to send, Shift+Enter for newline)",
+        "Sent — continuing with your update",
+        "Desktop reset · ready",
         "Reset",
         "Send",
     ):

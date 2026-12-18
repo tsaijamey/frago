@@ -54,37 +54,44 @@ def test_ui_version_covers_every_asset():
 
 
 def test_human_input_is_a_bottom_right_support_widget():
-    """#human-input 常驻右下角：采用「透明区域输入框（#hi-input-bar）+ 小花朵（#petal-listener）」形态，无具象 Chat 卡片面板。"""
+    """#human-input 常驻右下角：方案 A 弱化普通文字输入入口（#hi-trigger + 收起态 #hi-input-bar）+ 6 瓣彩色花瓣唯一语音入口（#petal-listener）。"""
     assets = files("frago.desktop").joinpath("assets")
     index = assets.joinpath("index.html").read_text(encoding="utf-8")
     css = assets.joinpath("style.css").read_text(encoding="utf-8")
     js = assets.joinpath("app.js").read_text(encoding="utf-8")
 
-    # 1. DOM 结构：容器位于右下角，保留透明输入条、小花朵、会话标签与重置按钮；移除具象化 Chat 面板与重复胶囊按钮
-    assert 'id="human-input" class="hi-dock"' in index
+    # 1. DOM 结构：容器位于右下角，常态收起文字输入区，保留弱化「输入」触发钮与花瓣唯一语音入口，剥离绿点与 8 位工程编号
+    assert 'id="human-input" class="hi-dock" data-mode="collapsed"' in index
     assert 'id="hi-input-bar"' in index and 'id="petal-listener"' in index
-    for required_id in ("hi-toast", "hi-session-chip", "hi-session-tag", "hi-reset", "hi-text", "hi-send"):
+    assert 'data-testid="desktop-text-input"' in index
+    assert 'data-testid="desktop-voice-petal"' in index
+    for required_id in ("hi-toast", "hi-trigger", "hi-collapse", "hi-panel-title", "hi-reset", "hi-text", "hi-send"):
         assert f'id="{required_id}"' in index, required_id
-    for removed_id in ("hi-panel", "hi-log", "hi-trigger", "hi-close"):
-        assert f'id="{removed_id}"' not in index, f"不应再保留具象化 Chat 面板元素 {removed_id}"
+    for removed_id in ("hi-panel", "hi-log", "hi-session-chip", "hi-session-tag", "hi-dot"):
+        assert f'id="{removed_id}"' not in index, f"不应保留厚重或工程化元素 {removed_id}"
 
-    # 2. CSS 定位在右下角（right + bottom），采用通透玻璃输入条
+    # 2. CSS 定位在右下角（right + bottom），弱化胶囊与通透输入区
     hi_block = css.split("#human-input {", 1)[1].split("}", 1)[0]
     assert "right:" in hi_block and "bottom:" in hi_block
     assert "top:" not in hi_block
+    assert ".hi-fab" in css
     assert ".hi-transparent-bar" in css
     assert "backdrop-filter:" in css
 
-    # 3. JS 行为：普通荧幕恒显容器，点击小花朵展开/收起透明输入框，录制机位隐藏，双向同步外层页头会话
+    # 3. JS 行为：普通荧幕默认收起文字输入，点击 #hi-trigger 展开/收起，花瓣负责唯一语音入口，录制机位隐藏
     assert 'if (ROLE === "camera")' in js
     assert "setExpanded(false);" in js
-    assert "setExpanded(true);" in js
     assert "setExpanded(!isInputOpen, true);" in js
     assert "notifyParentSession(" in js
     assert "/api/workbench/sessions/" in js
-    # 4. 透明输入条文本发送与语音交互走同一执行路径（/api/workbench/desktop-voice/dispatch）
+    assert "els.applyContinuousListeningPref" in js
+    # 4. 文本发送与语音交互走同一执行路径（/api/workbench/desktop-voice/dispatch）
     assert '"/api/workbench/desktop-voice/dispatch"' in js
     assert '"how-frago-agent-runs-an-agent-os"' not in js
+    # 5. 画布用户可见文案彻底清零「导演」与工程消耗黑话
+    for forbidden in ("导演", "零 Token 消耗", "仍消耗旁白总结额度"):
+        assert forbidden not in index, f"index.html 存在残留旧称呼/黑话: {forbidden}"
+        assert forbidden not in js, f"app.js 存在残留旧称呼/黑话: {forbidden}"
 
 
 def test_desktop_stage_suspends_loops_and_polling_when_hidden_or_disconnected():
@@ -124,10 +131,10 @@ def test_petal_listener_ui_and_hotkey_wiring():
     assert '"/api/workbench/desktop-voice/transcribe"' in js
     assert 'd.type !== "frago:desktop-hotkey"' in js
 
-    # 4. 转写过程不暴露为文字，仅在转写完成后显示纯转写文本；缺配置时引导前往 WebUI「设置 → 常规设置 → 旁路与轻量 AI」
+    # 4. 转写过程不暴露为文字，仅在转写完成后显示纯转写文本；缺配置时白话引导前往 WebUI「设置 → 常规」
     assert "function showTranscribedText(" in js
-    assert "常规设置 → 旁路与轻量 AI" in index
-    assert "常规设置 → 旁路与轻量 AI" in js
+    assert "设置 → 常规" in index
+    assert "设置 → 常规" in js
     assert "Groq Whisper 识别中" not in js
     assert "正在聆听…" not in js
     assert "正在转写上一句" not in js
@@ -252,6 +259,172 @@ def test_stage_assets_support_three_state_narration_mode_and_silent_collapse():
     assert "state.narrationMode" in js
     assert 'n.classList.contains("caption-line")' in js
     assert "/api/workbench/desktop-voice/narration-mode" in js
+
+
+def test_silent_mode_restore_button_bypasses_block_input_and_notifies_parent():
+    """回归锁死 D-01：安静模式下 blockInput() 必须放行 #stage-caption-silent-bar，
+    点击 #stage-restore-broadcast 可正常切回 broadcast 并通过 postMessage 同步外层顶栏与持久化接口。"""
+    import shutil
+    import subprocess
+
+    assets = files("frago.desktop").joinpath("assets")
+    js = assets.joinpath("app.js").read_text(encoding="utf-8")
+
+    # 1. 静态白名单契约：blockInput() 明确放行静默折叠条容器
+    block_fn = js.split("function blockInput()", 1)[1].split("function syncTakeoverUI()", 1)[0]
+    assert "els.captionSilentBar" in block_fn
+    assert "!els.captionSilentBar.hidden" in block_fn
+    assert "els.captionSilentBar.contains(e.target)" in block_fn
+
+    # 2. 若环境有 node，直接实跑 app.js 中 blockInput + setNarrationMode + restoreBroadcast 完整事件捕获链路
+    node_bin = shutil.which("node")
+    if node_bin:
+        # 抽取真实的 notifyParentState / setNarratorEnabled / setNarrationMode / blockInput 源码
+        notify_fn = "function notifyParentState" + js.split("function notifyParentState", 1)[1].split("function $(id)", 1)[0]
+        narration_fn = "var NARRATION_STAGE_TEXT" + js.split("var NARRATION_STAGE_TEXT", 1)[1].split("function stopSpeech(id)", 1)[0]
+        harness = (
+            """
+var ROLE = "screen";
+var parentMessages = [];
+var fetchCalls = [];
+var windowCaptureListeners = {};
+var window = {
+  parent: {
+    postMessage: function (payload, targetOrigin) {
+      parentMessages.push({ payload: payload, targetOrigin: targetOrigin });
+    }
+  },
+  addEventListener: function (type, fn, opts) {
+    if (!windowCaptureListeners[type]) windowCaptureListeners[type] = [];
+    windowCaptureListeners[type].push({ fn: fn, capture: !!(opts && opts.capture) });
+  }
+};
+function fetch(url, opts) {
+  fetchCalls.push({ url: url, opts: opts });
+  return Promise.resolve({ ok: true });
+}
+function makeEl(id) {
+  var listeners = {};
+  var el = {
+    id: id,
+    hidden: false,
+    dataset: {},
+    textContent: "",
+    children: [],
+    contains: function (node) {
+      if (node === el) return true;
+      for (var i = 0; i < el.children.length; i++) {
+        if (el.children[i].contains && el.children[i].contains(node)) return true;
+      }
+      return false;
+    },
+    addEventListener: function (type, fn) {
+      if (!listeners[type]) listeners[type] = [];
+      listeners[type].push(fn);
+    },
+    _emit: function (type, evt) {
+      (listeners[type] || []).forEach(function (fn) { fn(evt); });
+    }
+  };
+  return el;
+}
+function dispatchMouseEvent(type, target) {
+  var stopped = false;
+  var prevented = false;
+  var evt = {
+    type: type,
+    target: target,
+    stopPropagation: function () { stopped = true; },
+    preventDefault: function () { prevented = true; }
+  };
+  (windowCaptureListeners[type] || []).forEach(function (item) {
+    if (item.capture) item.fn(evt);
+  });
+  if (!stopped) {
+    target._emit(type, evt);
+  }
+  return { stopped: stopped, prevented: prevented };
+}
+var state = { narrationMode: "broadcast", narratorMuted: false, takeover: false };
+var els = {
+  stage: makeEl("stage"),
+  caption: makeEl("caption"),
+  narrationBadge: makeEl("stage-narration-badge"),
+  narrationBadgeText: makeEl("stage-narration-badge-text"),
+  captionModeMeta: makeEl("stage-caption-mode-meta"),
+  captionTag: makeEl("stage-caption-tag"),
+  captionHint: makeEl("stage-caption-hint"),
+  captionSilentBar: makeEl("stage-caption-silent-bar"),
+  restoreBroadcast: makeEl("stage-restore-broadcast"),
+  menubar: makeEl("menubar")
+};
+els.captionSilentBar.children.push(els.restoreBroadcast);
+function liveCaptions() { return []; }
+function dropCaption() {}
+function setNarratorEnabled(on) { state.narratorMuted = !on; }
+"""
+            + notify_fn
+            + "\n"
+            + narration_fn
+            + "\nfunction blockInput()"
+            + block_fn
+            + """
+// 按 app.js boot() 相同方式绑定恢复按钮并启用全局输入拦截
+els.restoreBroadcast.addEventListener("click", function (e) {
+  e.preventDefault();
+  e.stopPropagation();
+  setNarrationMode("broadcast");
+  fetch("/api/workbench/desktop-voice/narration-mode", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ narration_mode: "broadcast" })
+  }).catch(function () {});
+});
+blockInput();
+
+// 1. 切到安静模式：静默折叠条显示
+setNarrationMode("silent", { silentParent: true });
+if (els.stage.dataset.narration !== "silent") throw new Error("Expected silent mode");
+if (els.captionSilentBar.hidden !== false) throw new Error("Expected silent bar visible");
+
+// 2. 反向校验：普通画布区域（如 menubar）仍应被 blockInput 拦截
+var blockedRes = dispatchMouseEvent("click", els.menubar);
+if (!blockedRes.stopped || !blockedRes.prevented) {
+  throw new Error("Non-whitelisted stage click should still be blocked");
+}
+
+// 3. 点击底部「恢复声音与字幕」按钮：必须放行、恢复 broadcast、隐藏折叠条并通知外层顶栏与后端
+dispatchMouseEvent("mousedown", els.restoreBroadcast);
+dispatchMouseEvent("mouseup", els.restoreBroadcast);
+dispatchMouseEvent("click", els.restoreBroadcast);
+
+if (els.stage.dataset.narration !== "broadcast") {
+  throw new Error("Restore button failed to switch narrationMode back to broadcast");
+}
+if (els.captionSilentBar.hidden !== true) {
+  throw new Error("Silent bar should be hidden after restore");
+}
+if (state.narratorMuted !== false) {
+  throw new Error("Narrator should be unmuted after restore");
+}
+var syncMsg = parentMessages.find(function (m) {
+  return m.payload && m.payload.type === "frago:desktop-state" && m.payload.narrationMode === "broadcast";
+});
+if (!syncMsg || syncMsg.payload.narrator !== true) {
+  throw new Error("Parent frame was not notified of broadcast restore: " + JSON.stringify(parentMessages));
+}
+if (fetchCalls.length !== 1 || fetchCalls[0].url !== "/api/workbench/desktop-voice/narration-mode") {
+  throw new Error("Narration mode persistence PUT was not called");
+}
+console.log("SILENT_RESTORE_OK");
+"""
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", harness], capture_output=True, text=True, timeout=10
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "SILENT_RESTORE_OK" in proc.stdout
+
 
 
 

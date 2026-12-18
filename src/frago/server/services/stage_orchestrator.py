@@ -1463,8 +1463,8 @@ def transcribe_desktop_audio(
         "fallback_to_browser_stt": True,
         "reason": "no_server_stt_use_browser_speech",
         "install_hint": (
-            f"当前处于零密钥模式：可直接用浏览器实时语音听写；"
-            f"也可在顶部语音菜单一键准备本机离线模型（缓存于 {ASR_CACHE_DIR}）或在设置中绑定语音连接。"
+            "当前处于零密钥模式：可直接用浏览器实时语音听写；"
+            "如需使用云端语音识别或调整语音设置，请前往「设置 → 常规」配置语音识别连接，或在「设置 → 桌面」调整声音与语音选项。"
         ),
     }
 
@@ -2401,6 +2401,17 @@ def resolve_desktop_operator_agent(
     pref = str(preferred_agent or "").strip().lower()
     if pref and pref in by_type and bool(getattr(by_type[pref], "selectable", False)):
         return by_type[pref].agent_type, ordered
+
+    if not pref:
+        with contextlib.suppress(Exception):
+            from frago.init.config_manager import get_desktop_settings, load_config
+
+            dt_op = str(get_desktop_settings().operator_agent or "").strip().lower()
+            if dt_op and dt_op in by_type and bool(getattr(by_type[dt_op], "selectable", False)):
+                return by_type[dt_op].agent_type, ordered
+            main_op = str(load_config().main_agent_kernel or "").strip().lower()
+            if main_op and main_op in by_type and bool(getattr(by_type[main_op], "selectable", False)):
+                return by_type[main_op].agent_type, ordered
 
     for candidate in DESKTOP_OPERATOR_AGENT_PRIORITY:
         entry = by_type.get(candidate)

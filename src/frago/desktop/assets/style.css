@@ -999,45 +999,36 @@ html, body {
 }
 
 .hi-transparent-bar {
-  width: 410px;
-  padding: 8px 10px 8px 13px;
-  border-radius: 20px;
-  background: rgba(12, 15, 24, 0.16);
-  backdrop-filter: blur(14px) saturate(140%);
-  -webkit-backdrop-filter: blur(14px) saturate(140%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  width: 332px;
+  padding: 9px 11px 10px 12px;
+  border-radius: 14px;
+  background: rgba(16, 19, 25, 0.84);
+  backdrop-filter: blur(16px) saturate(135%);
+  -webkit-backdrop-filter: blur(16px) saturate(135%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 8px 28px rgba(0, 0, 0, 0.20);
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 12px 30px rgba(0, 0, 0, 0.36);
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
   pointer-events: auto;
-  transform-origin: right center;
+  transform-origin: bottom right;
   transition:
-    opacity 0.2s ease,
-    transform 0.2s cubic-bezier(.4, 0, .2, 1),
-    background 0.18s ease,
-    border-color 0.18s ease,
-    box-shadow 0.18s ease;
+    opacity 0.18s ease,
+    transform 0.18s cubic-bezier(.4, 0, .2, 1),
+    border-color 0.16s ease;
 }
 .hi-transparent-bar:focus-within,
 #human-input.has-text .hi-transparent-bar {
-  background: rgba(12, 15, 24, 0.28);
-  border-color: rgba(139, 124, 255, 0.52);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.10),
-    0 10px 32px rgba(0, 0, 0, 0.28),
-    0 0 0 2px rgba(139, 124, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
 }
 #human-input[data-mode="collapsed"] .hi-transparent-bar {
   opacity: 0;
-  transform: translateX(14px) scale(0.95);
+  transform: translateY(6px) scale(0.97);
   pointer-events: none;
   visibility: hidden;
-  position: absolute;
-  right: 90px;
-  bottom: 0;
+  display: none;
 }
 
 .hi-bar-meta {
@@ -1047,44 +1038,44 @@ html, body {
   gap: 8px;
   user-select: none;
 }
-.hi-session-chip {
+.hi-bar-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-}
-#human-input .hi-head-dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  background: var(--status-online);
-  box-shadow: 0 0 0 2.5px rgba(16, 185, 129, 0.18), 0 0 8px rgba(16, 185, 129, 0.6);
-  flex-shrink: 0;
-  transition: background 0.2s ease, box-shadow 0.2s ease;
-}
-#human-input .hi-head-dot.idle {
-  background: rgba(148, 163, 184, 0.48);
-  box-shadow: none;
-}
-#human-input .hi-sid {
-  font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 500;
-  letter-spacing: -0.01em;
-  color: rgba(226, 232, 240, 0.86);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  color: rgba(226, 232, 240, 0.78);
+}
+.hi-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.hi-collapse-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(203, 213, 225, 0.65);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.hi-collapse-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(248, 250, 252, 0.92);
 }
 .hi-reset-chip {
   height: 20px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(226, 232, 240, 0.78);
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: rgba(203, 213, 225, 0.62);
   font-family: var(--font-sans);
   font-size: 10.5px;
   font-weight: 500;
@@ -1097,9 +1088,9 @@ html, body {
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 .hi-reset-chip:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-  border-color: rgba(255, 255, 255, 0.20);
-  color: #ffffff;
+  background: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: rgba(248, 250, 252, 0.92);
 }
 .hi-reset-chip.confirming {
   background: rgba(244, 63, 94, 0.22);
@@ -1132,14 +1123,12 @@ html, body {
   background: transparent;
   color: #f8fafc;
   font: 13px/1.45 var(--font-sans);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
   outline: none;
   overflow-y: hidden;
   transition: height 0.08s ease;
 }
 #human-input textarea::placeholder {
-  color: rgba(226, 232, 240, 0.54);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.40);
+  color: rgba(203, 213, 225, 0.48);
 }
 #human-input textarea:disabled {
   opacity: 0.5;
@@ -1159,44 +1148,75 @@ html, body {
 
 #human-input .hi-send {
   flex: none;
-  width: 28px;
   height: 28px;
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(241, 245, 249, 0.85);
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.09);
+  color: rgba(241, 245, 249, 0.88);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, transform 0.12s ease;
+  white-space: nowrap;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
 }
 #human-input.has-text .hi-send:not(:disabled),
 #human-input .hi-send:hover:not(:disabled) {
-  background: linear-gradient(180deg, #8b7cff 0%, #6d5ce8 100%);
-  border-color: rgba(186, 179, 255, 0.55);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.28);
   color: #ffffff;
-  box-shadow: 0 2px 12px rgba(139, 124, 255, 0.42);
-}
-#human-input .hi-send:hover:not(:disabled) {
-  transform: translateY(-0.5px);
 }
 #human-input .hi-send:disabled {
   opacity: 0.36;
   cursor: default;
 }
 
-/* ── 右下角彩色偏心花瓣开关与语音监听器 (#petal-listener) ──────────────────
+/* 弱化后的右下角普通文字输入胶囊（低对比、无绿点、无数字徽章，视觉退居彩色花瓣次位） */
+.hi-fab {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(16, 19, 25, 0.56);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  color: rgba(255, 255, 255, 0.68);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.hi-fab:hover {
+  background: rgba(22, 26, 35, 0.72);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: rgba(255, 255, 255, 0.90);
+}
+.hi-fab.is-open {
+  background: rgba(24, 29, 40, 0.80);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: rgba(255, 255, 255, 0.94);
+}
+
+/* ── 右下角彩色偏心花瓣唯一语音入口 (#petal-listener) ──────────────────
    视觉特征：
    1. 6 片不同配色的半透明水滴状花瓣围绕同一个公共圆心排布；
    2. 圆心位于每片花瓣的内部且偏心（transform-origin: 34% 68%），使各片花瓣在圆心处交叠、向外偏心散开；
-   3. 活跃会话时花瓣外环呈现柔和呼吸光晕；监听时（右 Alt 按住说话 / 双击右 Ctrl 持续监听）按音量律动并加速旋转。 */
+   3. 活跃会话时花瓣外环呈现柔和呼吸光晕；监听时（点击/长按花瓣、右 Alt 对讲、双击右 Ctrl 持续监听）按音量律动并加速旋转。 */
 .petal-dock-row {
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   justify-content: flex-end;
-  gap: 12px;
+  gap: 10px;
   pointer-events: auto;
   position: relative;
 }
