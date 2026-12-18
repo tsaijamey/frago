@@ -116,6 +116,7 @@ export const getRecipes = withMode(
       path: r.path,
       source: r.source as RecipeItem['source'],
       runtime: r.runtime as RecipeItem['runtime'],
+      has_page: Boolean(r.has_page),
     }));
   },
   (): Promise<RecipeItem[]> => pywebviewApi.getRecipes(),
