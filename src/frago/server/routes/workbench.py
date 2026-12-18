@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from frago.agent_driver.tmux_session import TmuxSendError
@@ -3342,6 +3342,9 @@ class SendRequest(BaseModel):
     employees: list[str] = []
     cwd: str | None = None
     wait: bool = True
+    card_record_id: str | None = None
+    card_session_id: str | None = None
+    client_intent_id: str | None = None
 
 
 def _apply_employees_and_skills(
@@ -3410,17 +3413,48 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     ):
         raise HTTPException(status_code=400, detail="要发的话和附件不能都是空的")
 
+    from frago.server.services import decision_send_guard
+
+    decision_claim: decision_send_guard.DecisionClaimToken | None = None
+    try:
+        decision_claim = await asyncio.to_thread(
+            decision_send_guard.validate_and_claim_decision_answer,
+            sid,
+            request.text,
+            card_record_id=request.card_record_id,
+            card_session_id=request.card_session_id,
+            client_intent_id=request.client_intent_id,
+        )
+    except decision_send_guard.DecisionCardSendRejected as e:
+        logger.warning(
+            "workbench send rejected decision answer (sid=%s, reason=%s, card_sid=%s, card_rid=%s): %s",
+            sid,
+            e.block_reason,
+            request.card_session_id,
+            request.card_record_id,
+            e.detail,
+        )
+        return JSONResponse(
+            status_code=409,
+            content={"detail": e.detail, "block_reason": e.block_reason},
+        )
+
     try:
         image_paths = save_uploaded_images(request.images, sid)
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
-    prompt, effective_skills = _apply_employees_and_skills(
-        build_prompt_with_attachments(request.text, image_paths, doc_paths),
-        request.text,
-        request.skills,
-        request.employees,
-    )
+    try:
+        prompt, effective_skills = _apply_employees_and_skills(
+            build_prompt_with_attachments(request.text, image_paths, doc_paths),
+            request.text,
+            request.skills,
+            request.employees,
+        )
+    except Exception:
+        decision_send_guard.release_claim(decision_claim)
+        raise
     attachments_payload = [
         {"kind": "image", "path": p} for p in image_paths
     ] + [
@@ -3472,6 +3506,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             runtime_ops=hooks,
         )
     except UnknownSessionFamily as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=404, detail=str(e)) from e
     except (
         session_send.SessionGone,
@@ -3483,6 +3518,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         workbench_queue.QueueError,
         ActionContractError,
     ) as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(
             status_code=409,
             detail=session_send.sanitize_user_facing_error(str(e)),
@@ -3490,13 +3526,16 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     except coreagent_runner.CoreAgentUnavailable as e:
         # 内核不在、或者 CoreAgent 还没配连接：这一轮在会话记录里一行都没留下，
         # 页面上除了这句话没有别的线索，所以理由必须原样带出去。
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=503, detail=str(e)) from e
     except TmuxSendError as e:
         # 驱动层确认投喂未落地（重试耗尽仍未写入会话记录）：立即向页面显式报错，
         # 绝不静默假装已发送或落入完成轮询空等超时。
+        decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench send TmuxSendError (sid=%s): %s", sid, e)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
     except Exception as e:  # noqa: BLE001 — 驱动失败照实交代，NEVER 吞成"发出去了"
+        decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
 
@@ -3537,18 +3576,47 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
     ):
         raise HTTPException(status_code=400, detail="要发的话和附件不能都是空的")
 
+    from frago.server.services import decision_send_guard
+
+    decision_claim: decision_send_guard.DecisionClaimToken | None = None
+    try:
+        decision_claim = await asyncio.to_thread(
+            decision_send_guard.validate_and_claim_decision_answer,
+            sid,
+            request.text,
+            card_record_id=request.card_record_id,
+            card_session_id=request.card_session_id,
+            client_intent_id=request.client_intent_id,
+        )
+    except decision_send_guard.DecisionCardSendRejected as e:
+        logger.warning(
+            "workbench interrupt-send rejected decision answer (sid=%s, reason=%s): %s",
+            sid,
+            e.block_reason,
+            e.detail,
+        )
+        return JSONResponse(
+            status_code=409,
+            content={"detail": e.detail, "block_reason": e.block_reason},
+        )
+
     try:
         image_paths = save_uploaded_images(request.images, sid)
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
 
-    prompt, effective_skills = _apply_employees_and_skills(
-        build_prompt_with_attachments(request.text, image_paths, doc_paths),
-        request.text,
-        request.skills,
-        request.employees,
-    )
+    try:
+        prompt, effective_skills = _apply_employees_and_skills(
+            build_prompt_with_attachments(request.text, image_paths, doc_paths),
+            request.text,
+            request.skills,
+            request.employees,
+        )
+    except Exception:
+        decision_send_guard.release_claim(decision_claim)
+        raise
     attachments_payload = [
         {"kind": "image", "path": p} for p in image_paths
     ] + [
@@ -3578,6 +3646,7 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         )
         items = await asyncio.to_thread(workbench_queue.list_queue, sid)
     except UnknownSessionFamily as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=404, detail=str(e)) from e
     except (
         session_send.SessionGone,
@@ -3587,16 +3656,20 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         workbench_queue.QueueError,
         ActionContractError,
     ) as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(
             status_code=409,
             detail=session_send.sanitize_user_facing_error(str(e)),
         ) from e
     except coreagent_runner.CoreAgentUnavailable as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=503, detail=str(e)) from e
     except TmuxSendError as e:
+        decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench interrupt-send TmuxSendError (sid=%s): %s", sid, e)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
     except Exception as e:  # noqa: BLE001
+        decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
 
@@ -3656,18 +3729,47 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
     except UnknownSessionFamily as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
 
+    from frago.server.services import decision_send_guard
+
+    decision_claim: decision_send_guard.DecisionClaimToken | None = None
+    try:
+        decision_claim = await asyncio.to_thread(
+            decision_send_guard.validate_and_claim_decision_answer,
+            sid,
+            request.text,
+            card_record_id=request.card_record_id,
+            card_session_id=request.card_session_id,
+            client_intent_id=request.client_intent_id,
+        )
+    except decision_send_guard.DecisionCardSendRejected as e:
+        logger.warning(
+            "workbench queue rejected decision answer (sid=%s, reason=%s): %s",
+            sid,
+            e.block_reason,
+            e.detail,
+        )
+        return JSONResponse(
+            status_code=409,
+            content={"detail": e.detail, "block_reason": e.block_reason},
+        )
+
     try:
         image_paths = save_uploaded_images(request.images, sid)
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
 
-    prompt, effective_skills = _apply_employees_and_skills(
-        build_prompt_with_attachments(request.text, image_paths, doc_paths),
-        request.text,
-        request.skills,
-        request.employees,
-    )
+    try:
+        prompt, effective_skills = _apply_employees_and_skills(
+            build_prompt_with_attachments(request.text, image_paths, doc_paths),
+            request.text,
+            request.skills,
+            request.employees,
+        )
+    except Exception:
+        decision_send_guard.release_claim(decision_claim)
+        raise
 
     try:
         item = await asyncio.to_thread(
@@ -3683,6 +3785,7 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         items = await asyncio.to_thread(workbench_queue.list_queue, sid)
         ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except workbench_queue.QueueError as e:
+        decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     return {

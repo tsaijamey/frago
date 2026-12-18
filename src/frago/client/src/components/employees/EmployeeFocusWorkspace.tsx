@@ -152,6 +152,7 @@ function InlineSessionPane({
         text: latestFailed.text,
         source: 'card',
         recordId: latestFailed.recordId,
+        cardSessionId: activeSessionId,
       });
       return;
     }

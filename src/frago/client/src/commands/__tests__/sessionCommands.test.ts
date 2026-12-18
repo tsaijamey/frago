@@ -268,4 +268,45 @@ describe('Rev.3 · L2 sessionCommands 与 inFlightRegistry 存活锁网关', () 
     expect(classifyHttpErrorCode(400, 'queue_add')).toBe('queue_add_failed');
     expect(classifyHttpErrorCode(400, 'decision_answer')).toBe('decision_submit_failed');
   });
+
+  it('submitDecisionCard 强制校验来源会话并上报 card_record_id / card_session_id / client_intent_id', async () => {
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      return new Response(
+        JSON.stringify({ status: 'activating', received: JSON.parse(String(init?.body ?? '{}')) }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. 卡片来源会话与目标会话不一致：前端网关当场拦截，零网络请求、零账本写入
+    const blocked = await submitDecisionCard({
+      sessionId: '845e782b-77e9-4f0c-a7c6-c29fb0872b01',
+      cardSessionId: '63bc056f-1732-41bb-8fb8-0866f6cc1103',
+      recordId: 'ag990',
+      text: '【answer】A · 验收通过，合入并重拼全片',
+      source: 'card',
+    });
+    expect(blocked.outcome).toBe('failed');
+    expect(blocked.errorCode).toBe('session_conflict');
+    expect(blocked.blockReason).toBe('card_session_mismatch');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // 2. 来源会话与目标会话一致：完整上报 card_record_id、card_session_id 与 client_intent_id
+    const ok = await submitDecisionCard({
+      sessionId: '63bc056f-1732-41bb-8fb8-0866f6cc1103',
+      cardSessionId: '63bc056f-1732-41bb-8fb8-0866f6cc1103',
+      recordId: 'ag990',
+      text: '【answer】A · 验收通过，合入并重拼全片',
+      source: 'card',
+    });
+    expect(ok.outcome).toBe('settled');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const sentBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body ?? '{}'));
+    expect(sentBody).toMatchObject({
+      text: '【answer】A · 验收通过，合入并重拼全片',
+      card_record_id: 'ag990',
+      card_session_id: '63bc056f-1732-41bb-8fb8-0866f6cc1103',
+      client_intent_id: ok.clientIntentId,
+    });
+  });
 });

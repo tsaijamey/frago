@@ -189,9 +189,25 @@ export function useDecisionCards({
   const startRef = useRef(onSendStart);
   startRef.current = onSendStart;
 
+  const recordOwnerById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of records) {
+      if (r.id && r.session_id) {
+        map.set(r.id, r.session_id);
+      }
+    }
+    return map;
+  }, [records]);
+
   const answerCard = useCallback(
-    (recordId: string, text: string) => {
+    (recordId: string, text: string, recordSessionId?: string | null) => {
       if (!sessionId) return;
+      const declaredSid = (recordSessionId ?? '').trim() || recordOwnerById.get(recordId) || null;
+      // 跨会话硬校验：卡片来源会话与当前目标会话不一致时立即拦截，绝不投递到错误会话
+      if (declaredSid && declaredSid !== sessionId) {
+        return;
+      }
+      const boundCardSessionId = declaredSid ?? sessionId;
       if (directSubmit) {
         startRef.current?.(text, 0);
         void submitDecisionCard({
@@ -199,6 +215,7 @@ export function useDecisionCards({
           text,
           source: 'card',
           recordId,
+          cardSessionId: boundCardSessionId,
         }).then((res) => {
           onAnswerSubmittedRef.current?.(sessionId, res.outcome);
         });
@@ -224,7 +241,7 @@ export function useDecisionCards({
       });
       setAnswerState({ sessionId, text, at: seq.current });
     },
-    [sessionId, directSubmit]
+    [sessionId, directSubmit, recordOwnerById]
   );
 
   const wrappedStart = useCallback(

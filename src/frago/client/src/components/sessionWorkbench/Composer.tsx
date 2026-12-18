@@ -770,6 +770,11 @@ export default function Composer({
 
   // 卡片答复整句投出。时刻为 0 表示这一场还没点过卡片；记下已消费的序号，防止重挂载或同帧重渲染重复投出。
   const lastAnswerAt = useRef(0);
+  const lastDirectSendAt = useRef(0);
+  useEffect(() => {
+    lastAnswerAt.current = 0;
+    lastDirectSendAt.current = 0;
+  }, [sessionId]);
   const answerAt = answer?.at ?? 0;
   const answerText = answer?.text ?? '';
   useEffect(() => {
@@ -780,7 +785,6 @@ export default function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [answerAt, answerText]);
 
-  const lastDirectSendAt = useRef(0);
   const directSendAt = directSend?.at ?? 0;
   const directSendText = directSend?.text ?? '';
   useEffect(() => {

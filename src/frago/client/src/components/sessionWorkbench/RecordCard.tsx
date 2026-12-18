@@ -1814,6 +1814,7 @@ function AgentSay({
               <RectifyStrip meta={rectifyMeta} />
               <DecisionReply
                 recordId={record.id}
+                recordSessionId={record.session_id}
                 text={bodyWithoutGrid}
                 split={{ ...trailing, body: '' }}
                 rich={(s) => <Rich text={s} streaming={streaming} className={bodyClassName} />}
@@ -1822,6 +1823,7 @@ function AgentSay({
           ) : (
             <DecisionReply
               recordId={record.id}
+              recordSessionId={record.session_id}
               text={bodyWithoutGrid}
               split={trailing}
               rich={(s) => <Rich text={s} streaming={streaming} className={bodyClassName} />}
@@ -1845,6 +1847,7 @@ function AgentSay({
               <DecisionCard
                 block={uiComponent.block}
                 recordId={record.id}
+                recordSessionId={record.session_id}
                 reveal={p.ui_component_reveal === true}
               />
             ) : (
@@ -3144,6 +3147,7 @@ function ToolRunLine({
             <DecisionCard
               block={uiComponent.block}
               recordId={row.result.id}
+              recordSessionId={row.result.session_id}
               reveal={result.ui_component_reveal === true}
             />
           ) : (

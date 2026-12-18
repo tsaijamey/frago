@@ -1447,6 +1447,7 @@ export default function SessionWorkbenchPage() {
         text: latestFailed.text,
         source: 'card',
         recordId: latestFailed.recordId,
+        cardSessionId: selectedId,
       });
       return;
     }

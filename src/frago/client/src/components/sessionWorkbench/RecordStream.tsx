@@ -1047,9 +1047,9 @@ export function buildTalkSegments(
 export function extractSliceDecisionCards(
   records: WorkbenchRecord[],
   options?: TurnDecisionCardOptions
-): { recordId: string; block: DecisionBlock; reveal?: boolean }[] {
+): { recordId: string; recordSessionId: string; block: DecisionBlock; reveal?: boolean }[] {
   const normalized = withTurnDecisionCards(records, options);
-  const cards: { recordId: string; block: DecisionBlock; reveal?: boolean }[] = [];
+  const cards: { recordId: string; recordSessionId: string; block: DecisionBlock; reveal?: boolean }[] = [];
   for (const r of normalized) {
     if (r.agent_path.length > 0) continue;
     const reveal = r.payload.ui_component_reveal === true ? true : undefined;
@@ -1057,14 +1057,14 @@ export function extractSliceDecisionCards(
       const text = typeof r.payload.text === 'string' ? r.payload.text : '';
       const trailing = text ? trailingDecision(text) : null;
       if (trailing && trailing.result.ok) {
-        cards.push({ recordId: r.id, block: trailing.result.block, reveal });
+        cards.push({ recordId: r.id, recordSessionId: r.session_id, block: trailing.result.block, reveal });
         continue;
       }
       const delegatedUi =
         typeof r.payload.ui_component === 'string' ? r.payload.ui_component : '';
       const uiCard = parseUiComponentOutput(delegatedUi || text);
       if (uiCard && uiCard.ok) {
-        cards.push({ recordId: r.id, block: uiCard.block, reveal });
+        cards.push({ recordId: r.id, recordSessionId: r.session_id, block: uiCard.block, reveal });
       }
     } else if (
       r.kind === 'tool.result' &&
@@ -1074,7 +1074,7 @@ export function extractSliceDecisionCards(
       const body = typeof r.payload.body === 'string' ? r.payload.body : '';
       const uiCard = body ? parseUiComponentOutput(body) : null;
       if (uiCard && uiCard.ok) {
-        cards.push({ recordId: r.id, block: uiCard.block, reveal });
+        cards.push({ recordId: r.id, recordSessionId: r.session_id, block: uiCard.block, reveal });
       }
     }
   }
@@ -1684,7 +1684,7 @@ interface WatcherSlice {
   decision: string | null;
   summary: string;
   records: WorkbenchRecord[];
-  decisionCards: { recordId: string; block: DecisionBlock; reveal?: boolean }[];
+  decisionCards: { recordId: string; recordSessionId: string; block: DecisionBlock; reveal?: boolean }[];
 }
 
 function formatHm(ms: number | null | undefined): string {
@@ -4724,9 +4724,10 @@ export default function RecordStream({
                                           >
                                             {sliceDecisionCards.map((dc) => (
                                               <DecisionCard
-                                                key={dc.recordId}
+                                                key={`${sessionId ?? ''}:${dc.recordId}`}
                                                 block={dc.block}
                                                 recordId={dc.recordId}
+                                                recordSessionId={dc.recordSessionId}
                                                 reveal={dc.reveal}
                                               />
                                             ))}

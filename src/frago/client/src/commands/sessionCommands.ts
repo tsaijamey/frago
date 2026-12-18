@@ -53,6 +53,8 @@ export interface SendCommandParams {
   kind?: 'outbound' | 'decision_answer';
   source?: 'composer' | 'card' | 'modal';
   recordId?: string;
+  /** 拍板卡原始归属会话编号：与 sessionId 不一致时前端网关直接拒发并透传给后端双端校验。 */
+  cardSessionId?: string | null;
   /** 意图入账后同步回调真实 clientIntentId，供页面把 riding / quote / branch 绑定至同一单号（P1-5）。 */
   onIntentCreated?: (clientIntentId: string) => void;
 }
@@ -81,13 +83,24 @@ export async function sendSessionMessage(params: SendCommandParams): Promise<Sen
     kind = 'outbound',
     source = 'composer',
     recordId,
+    cardSessionId,
     onIntentCreated,
   } = params;
+
+  const clientIntentId = nextClientIntentId(kind === 'decision_answer' ? 'dec' : 'out');
+  const normalizedCardSid = (cardSessionId ?? '').trim() || null;
+  if (normalizedCardSid && normalizedCardSid !== sessionId) {
+    return {
+      clientIntentId,
+      outcome: 'failed',
+      errorCode: 'session_conflict',
+      blockReason: 'card_session_mismatch',
+    };
+  }
 
   const store = useSessionLedgerStore.getState();
   const existing = store.sessionsById[sessionId];
   const now = Date.now();
-  const clientIntentId = nextClientIntentId(kind === 'decision_answer' ? 'dec' : 'out');
 
   const baselineRecordMaxSeq =
     existing?.records.items.length
@@ -138,6 +151,11 @@ export async function sendSessionMessage(params: SendCommandParams): Promise<Sen
           skills,
           ...(employees.length ? { employees } : {}),
           ...(wait === false ? { wait: false } : {}),
+          ...(recordId ? { card_record_id: recordId } : {}),
+          ...(normalizedCardSid ? { card_session_id: normalizedCardSid } : {}),
+          ...(kind === 'decision_answer' && (recordId || normalizedCardSid)
+            ? { client_intent_id: clientIntentId }
+            : {}),
         }),
       }
     );
@@ -340,6 +358,7 @@ export async function submitDecisionCard(params: {
   text: string;
   source: 'card' | 'modal';
   recordId?: string;
+  cardSessionId?: string | null;
   wait?: boolean;
 }): Promise<SendCommandResult> {
   return sendSessionMessage({
@@ -348,6 +367,7 @@ export async function submitDecisionCard(params: {
     kind: 'decision_answer',
     source: params.source,
     recordId: params.recordId,
+    cardSessionId: params.cardSessionId,
     wait: params.wait,
   });
 }

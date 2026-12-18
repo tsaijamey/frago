@@ -213,11 +213,13 @@ export default function EmployeeInteractiveModal({
           throw err;
         }
       } else {
-        // 统一走 L2 submitDecisionCard（wait: false 异步入队调度 + 存活锁 + 多标签页广播）
+        // 统一走 L2 submitDecisionCard（wait: false 异步入队调度 + 存活锁 + 卡片归属上报 + 多标签页广播）
         const res = await submitDecisionCard({
           sessionId: targetSessionId,
           text: answerText,
           source: 'modal',
+          recordId: activeItem.recordId,
+          cardSessionId: targetSessionId,
           wait: false,
         });
         // P1-2 修复：仅当服务端确认 settled 或 accepted_queued 才标记已决策；
