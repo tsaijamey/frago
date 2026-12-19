@@ -415,6 +415,49 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     primary_agent.set_scheduler_service(scheduler)
     await scheduler.start()
 
+    # Idempotently register daily 05:30 zero-token model ranking schedule, and warm up
+    # asynchronously after 15s if latest.json is missing or stale (>24h).
+    model_ranking_warmup_task: asyncio.Task | None = None
+    try:
+        from frago.ranking import (
+            ensure_model_ranking_schedule,
+            is_snapshot_stale,
+            load_latest_snapshot,
+            refresh_model_ranking,
+        )
+        from frago.server.websocket import (
+            broadcast_harness_subscriptions_updated,
+            broadcast_model_ranking_updated,
+        )
+
+        sched_res = ensure_model_ranking_schedule(
+            add_schedule=scheduler.add_schedule,
+            list_schedules=scheduler.list_schedules,
+        )
+        logger.info("model-ranking daily schedule ready: %s", sched_res)
+
+        if is_snapshot_stale(load_latest_snapshot()):
+            async def _delayed_model_ranking_warmup() -> None:
+                try:
+                    await asyncio.sleep(15.0)
+                    snap = await asyncio.to_thread(
+                        refresh_model_ranking,
+                        trigger_source="schedule",
+                        include_endpoint_probe=True,
+                    )
+                    await broadcast_harness_subscriptions_updated(snap)
+                    await broadcast_model_ranking_updated(snap)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as warm_exc:
+                    logger.debug("model-ranking cold-start warmup skipped/failed: %s", warm_exc)
+
+            model_ranking_warmup_task = asyncio.create_task(
+                _delayed_model_ranking_warmup()
+            )
+    except Exception as e:
+        logger.warning("Failed to wire daily model-ranking schedule: %s", e)
+
     # Initialize workbench stream bridge (lazy — starts watching when a
     # session is first viewed, pushes record deltas via WebSocket).
     from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
@@ -446,6 +489,10 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     yield
 
     # Shutdown
+    if model_ranking_warmup_task is not None and not model_ranking_warmup_task.done():
+        model_ranking_warmup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await model_ranking_warmup_task
     await workbench_routes.stop_session_rows_warmer()
     if daemon_service is not None:
         await daemon_service.stop()

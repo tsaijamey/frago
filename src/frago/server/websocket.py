@@ -162,6 +162,8 @@ class MessageType:
     DATA_COMMUNITY_RECIPES = "data_community_recipes"  # Community recipes updated
     DATA_VERSION = "data_version"       # Version info updated
     DATA_UPDATE_STATUS = "data_update_status"  # Self-update status
+    DATA_MODEL_RANKING_UPDATED = "data_model_ranking_updated"
+    DATA_HARNESS_SUBSCRIPTIONS_UPDATED = "data_harness_subscriptions_updated"
 
     # PA event stream (real-time PA decision visibility for Timeline)
     PA_INGESTION = "pa_ingestion"
@@ -325,5 +327,39 @@ async def broadcast_recipe_ui_action(
     if session_id:
         payload["session_id"] = session_id
     message = create_message(MessageType.RECIPE_UI_ACTION, payload)
+    await manager.broadcast(message)
+    return payload
+
+
+async def broadcast_model_ranking_updated(
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播每日模型能力排名快照更新事件（含单调 ranking_rev 与 server_boot_id）。"""
+    snap = snapshot or {}
+    payload: dict[str, Any] = {
+        "server_boot_id": get_server_boot_id(),
+        "ranking_rev": int(snap.get("ranking_rev") or 0),
+        "probe_rev": int(snap.get("probe_rev") or 0),
+        "snapshot_date": snap.get("snapshot_date"),
+        "generated_at": snap.get("generated_at"),
+        "status": snap.get("status") or "completed",
+    }
+    message = create_message(MessageType.DATA_MODEL_RANKING_UPDATED, payload)
+    await manager.broadcast(message)
+    return payload
+
+
+async def broadcast_harness_subscriptions_updated(
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播本机 Harness 官方订阅探测更新事件（含单调 probe_rev 与 server_boot_id）。"""
+    snap = snapshot or {}
+    payload: dict[str, Any] = {
+        "server_boot_id": get_server_boot_id(),
+        "probe_rev": int(snap.get("probe_rev") or 0),
+        "snapshot_at": snap.get("snapshot_at") or snap.get("generated_at"),
+        "status": snap.get("status") or "completed",
+    }
+    message = create_message(MessageType.DATA_HARNESS_SUBSCRIPTIONS_UPDATED, payload)
     await manager.broadcast(message)
     return payload

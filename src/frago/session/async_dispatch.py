@@ -3150,6 +3150,7 @@ def dispatch_employee_turn_async(
     task_summary: str,
     resume: str | None,
     model: str | None,
+    profile_id: str | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
@@ -3180,6 +3181,7 @@ def dispatch_employee_turn_async(
             task_summary=task_summary[:240],
             resume=resume,
             model=model,
+            profile_id=profile_id,
             status="running",
             turn_seq=_next_turn_seq_for_target(
                 target_session_id,
@@ -3227,6 +3229,7 @@ def dispatch_employee_clone_async(
     label: str | None = None,
     resume: str | None = None,
     model: str | None = None,
+    profile_id: str | None = None,
     timeout: int | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
@@ -3259,6 +3262,7 @@ def dispatch_employee_clone_async(
             task_summary=(clean_label or task_summary)[:240],
             resume=resume,
             model=model,
+            profile_id=profile_id,
             timeout=timeout,
             clone_depth=1,
             clone_label=clean_label,
@@ -3580,6 +3584,8 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             kwargs["employee_id"] = job.employee_id
         if "model" in sig.parameters and job.model:
             kwargs["model"] = job.model
+        if "profile_id" in sig.parameters and job.profile_id:
+            kwargs["profile_id"] = job.profile_id
 
         last_exc = None
         exc_detail = ""
@@ -3766,6 +3772,8 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             kwargs["employee_id"] = job.employee_id
         if "model" in sig.parameters:
             kwargs["model"] = job.model
+        if "profile_id" in sig.parameters:
+            kwargs["profile_id"] = job.profile_id
         if "clone_depth" in sig.parameters:
             kwargs["clone_depth"] = max(1, int(job.clone_depth or 1))
 

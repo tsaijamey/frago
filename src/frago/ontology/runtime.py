@@ -30,6 +30,7 @@ Layer: pure ontology runtime (imports only `frago.ontology.*` and Python stdlib)
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import time
@@ -3060,6 +3061,202 @@ def build_reconcile_session_projections_contract(
             ),
         ),
     )
+
+
+# ============================================================================
+# Harness Subscription Probe, Model Ranking & Clone Routing Contracts (v1.3.0)
+# ============================================================================
+
+
+def build_probe_harness_subscription_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `probe_harness_subscription` kinetic action contract (v1.3.0 Gate 3)."""
+    from frago.ontology.projectors import HARNESS_SUBSCRIPTION_STATES
+
+    def _coreagent_and_exit_code_invariants(args: Mapping[str, Any]) -> bool:
+        kernel = str(args.get("agent_kernel_id") or "").strip().lower()
+        parsed_state = str(args.get("parsed_state") or "").strip().lower()
+        exit_code = args.get("exit_code")
+        if kernel == "coreagent" and parsed_state not in {"probe_unsupported", "not_installed"}:
+            return False
+        if parsed_state == "subscribed" and exit_code != 0:
+            return False
+        return True
+
+    def _post_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        parsed_state = str(ctx.get("parsed_state") or "").strip().lower()
+        if res.get("subscription_status") != parsed_state:
+            return False
+        if bool(res.get("has_official_subscription")) != (parsed_state == "subscribed"):
+            return False
+        serialized = json.dumps(res, ensure_ascii=False, default=str)
+        return not bool(_SECRET_LEAK_PATTERN.search(serialized))
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "probe_harness_subscription",
+        preconditions=(
+            ConditionCheck(
+                description="agent_kernel_id MUST belong to the active AgentKernel closed set.",
+                predicate=lambda args: str(args.get("agent_kernel_id") or "").strip().lower() in SESSION_VALID_KERNELS,
+            ),
+            ConditionCheck(
+                description="clean_env_verified MUST be True.",
+                predicate=lambda args: args.get("clean_env_verified") is True,
+            ),
+            ConditionCheck(
+                description="timeout_ms MUST be an integer within [1000, 30000].",
+                predicate=lambda args: (
+                    isinstance(args.get("timeout_ms"), int)
+                    and not isinstance(args.get("timeout_ms"), bool)
+                    and 1000 <= int(args["timeout_ms"]) <= 30000
+                ),
+            ),
+            ConditionCheck(
+                description="parsed_state MUST belong to HarnessSubscriptionState.allowed_values.",
+                predicate=lambda args: str(args.get("parsed_state") or "").strip().lower() in HARNESS_SUBSCRIPTION_STATES,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="coreagent MUST NOT be 'subscribed'; exit_code != 0 MUST NEVER yield 'subscribed'.",
+                predicate=_coreagent_and_exit_code_invariants,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns sanitized HarnessSubscriptionState dict with consistent has_official_subscription and zero secret leaks.",
+                predicate=_post_ok,
+            ),
+        ),
+    )
+
+
+def build_refresh_model_ranking_snapshot_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `refresh_model_ranking_snapshot` kinetic action contract (v1.3.0 Gate 3)."""
+    from frago.ontology.projectors import MODEL_RANKING_TRIGGER_SOURCES
+
+    def _post_snapshot_sanitized(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if not str(res.get("snapshot_date") or "").strip():
+            return False
+        if not isinstance(res.get("items"), list) or not isinstance(res.get("unavailable_items"), list):
+            return False
+        serialized = json.dumps(res, ensure_ascii=False, default=str)
+        return not bool(_SECRET_LEAK_PATTERN.search(serialized))
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "refresh_model_ranking_snapshot",
+        preconditions=(
+            ConditionCheck(
+                description="run_id MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("run_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="trigger_source MUST be one of {'schedule', 'manual_webui', 'manual_cli'}.",
+                predicate=lambda args: str(args.get("trigger_source") or "").strip() in MODEL_RANKING_TRIGGER_SOURCES,
+            ),
+            ConditionCheck(
+                description="active_run_exists MUST be False.",
+                predicate=lambda args: args.get("active_run_exists") is False,
+            ),
+            ConditionCheck(
+                description="probe_budget_max_tokens MUST be within [0, 64].",
+                predicate=lambda args: (
+                    isinstance(args.get("probe_budget_max_tokens"), int)
+                    and not isinstance(args.get("probe_budget_max_tokens"), bool)
+                    and 0 <= int(args["probe_budget_max_tokens"]) <= 64
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Refresh NEVER mutates profiles.json or CLI config files.",
+                predicate=lambda args: args.get("mutates_profiles") is not True,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Produces sanitized ModelRankingSnapshot with snapshot_date, items, unavailable_items, and zero plaintext secrets.",
+                predicate=_post_snapshot_sanitized,
+            ),
+        ),
+    )
+
+
+def build_dispatch_employee_clone_with_routing_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `dispatch_employee_clone_with_routing` kinetic action contract (v1.3.0 Gate 3)."""
+
+    def _official_and_channel_ok(args: Mapping[str, Any]) -> bool:
+        harness = str(args.get("target_harness") or "").strip().lower()
+        profile_id = args.get("target_profile_id")
+        sub_state = str(args.get("harness_subscription_state") or "").strip().lower()
+        channel_ok = bool(args.get("profile_channel_compatible"))
+        if profile_id == "official":
+            if harness == "coreagent":
+                return False
+            if sub_state != "subscribed":
+                return False
+        elif profile_id is not None and str(profile_id).strip():
+            if not channel_ok:
+                return False
+        return True
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "dispatch_employee_clone_with_routing",
+        preconditions=(
+            ConditionCheck(
+                description="caller_session_id and employee_id MUST be non-empty strings.",
+                predicate=lambda args: (
+                    bool(str(args.get("caller_session_id") or "").strip())
+                    and bool(str(args.get("employee_id") or "").strip())
+                ),
+            ),
+            ConditionCheck(
+                description="caller_role_type MUST be 'execution' and caller_clone_depth MUST be 0.",
+                predicate=lambda args: (
+                    str(args.get("caller_role_type") or "").strip().lower() == ROLE_TYPE_EXECUTION
+                    and int(args.get("caller_clone_depth") or 0) == 0
+                ),
+            ),
+            ConditionCheck(
+                description="target_harness MUST belong to active AgentKernel closed set.",
+                predicate=lambda args: str(args.get("target_harness") or "").strip().lower() in SESSION_VALID_KERNELS,
+            ),
+            ConditionCheck(
+                description="Official routing requires non-coreagent subscribed harness; API profile routing requires channel compatibility.",
+                predicate=_official_and_channel_ok,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Clone routing NEVER mutates persistent profiles.json or CLI config files.",
+                predicate=lambda args: args.get("mutates_global_config") is not True,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns validated session-scoped routing plan dict.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and ctx["result"].get("routing_validated") is True
+                ),
+            ),
+        ),
+    )
+
 
 
 

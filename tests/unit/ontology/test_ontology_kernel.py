@@ -507,7 +507,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 80
+        assert len(base_reg.classes) == 85
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -720,7 +720,11 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 80
+        assert len(reg.classes) == 85
+        assert "HarnessSubscriptionState" in reg.classes
+        assert "ModelCandidateEvaluation" in reg.classes
+        assert "ModelRankingRefreshProcess" in reg.classes
+        assert "ModelRankingSnapshot" in reg.classes
         assert "DesktopVoiceCapability" in reg.classes
         assert "DesktopVoiceChannelState" in reg.classes
         assert "DesktopVoiceTurnProcess" in reg.classes
@@ -3687,6 +3691,7 @@ class TestAgentKernelOntologyAndProjector:
             "busy_probe",
             "context_watermark",
             "hook_injection",
+            "subscription_probe",
         }
 
     def test_agent_capability_matrix_and_query_helper(self) -> None:
@@ -3739,9 +3744,9 @@ class TestAgentKernelOntologyAndProjector:
         assert proj.capabilities["awaiting_input_probe"] == "fallback"
         assert proj.capabilities["busy_probe"] == "adapted"
 
-        # Capabilities linked in graph
+        # Capabilities linked in graph (8 orthogonal facets as of v1.3.0)
         caps = proj.graph.query_targets(proj.kernel.ontological_id(), "has_capability")
-        assert len(caps) == 7
+        assert len(caps) == 8
         cap_types = {c.dependent_type for c in caps if isinstance(c, Capability)}
         assert "awaiting_input_probe" in cap_types
         assert "busy_probe" in cap_types

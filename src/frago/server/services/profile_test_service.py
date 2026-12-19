@@ -402,3 +402,227 @@ async def test_profile_connection(
         "resolved_url": base_url,
         "resolved_model": resolved_model,
     }
+
+
+ERR_RATE_LIMITED = "rate_limited"
+_STREAM_PROBE_MAX_TOKENS_CAP = 32
+
+
+async def probe_endpoint_streaming_latency(
+    *,
+    endpoint_type: str,
+    api_key: str,
+    url: str | None = None,
+    default_model: str | None = None,
+    auth: str | None = None,
+    max_tokens: int = 32,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    """Read-only lightweight streaming latency probe measuring TTFT (ms) and TPS (tok/s).
+
+    Caps ``max_tokens`` to 32 to avoid unnecessary spend and isolates rate-limit
+    (HTTP 429 -> ``degraded``) from unreachable failures (``unreachable``).
+    """
+    import json
+
+    clean_key = (api_key or "").strip()
+    if not _validate_api_key_format(clean_key):
+        return {
+            "health_status": "unreachable",
+            "ttft_ms": None,
+            "tps": None,
+            "error_code": ERR_INVALID_KEY_FORMAT,
+            "error_message": "API key format invalid or empty",
+        }
+
+    base_url, probe_url, resolved_model = _resolve_probe_target(
+        endpoint_type=endpoint_type,
+        url=url,
+        default_model=default_model,
+    )
+    if not probe_url:
+        return {
+            "health_status": "unreachable",
+            "ttft_ms": None,
+            "tps": None,
+            "error_code": ERR_INVALID_URL,
+            "error_message": "Invalid or missing API base URL",
+        }
+    if not resolved_model:
+        return {
+            "health_status": "unreachable",
+            "ttft_ms": None,
+            "tps": None,
+            "error_code": ERR_MODEL_NOT_FOUND,
+            "error_message": "Model name is required",
+        }
+
+    auth_style = resolve_auth_style(
+        endpoint_type, auth=auth, api_key=clean_key, url=base_url
+    )
+    headers = {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+    }
+    if auth_style == AUTH_STYLE_AUTH_TOKEN:
+        headers["authorization"] = f"Bearer {clean_key}"
+    else:
+        headers["x-api-key"] = clean_key
+
+    capped_tokens = max(1, min(int(max_tokens), _STREAM_PROBE_MAX_TOKENS_CAP))
+    payload = {
+        "model": resolved_model,
+        "max_tokens": capped_tokens,
+        "stream": True,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Reply with 1 to 20 separated by spaces.",
+            }
+        ],
+    }
+
+    started = time.monotonic()
+    first_token_at: float | None = None
+    output_tokens = 0
+    text_chars = 0
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async with client.stream(
+                "POST", probe_url, headers=headers, json=payload
+            ) as response:
+                content_type = response.headers.get("content-type", "")
+                if response.status_code == 429:
+                    raw_body = (await response.aread()).decode("utf-8", errors="replace")
+                    lower = raw_body.lower()
+                    if any(k in lower for k in _BALANCE_KEYWORDS):
+                        return {
+                            "health_status": "unreachable",
+                            "ttft_ms": None,
+                            "tps": None,
+                            "error_code": ERR_INSUFFICIENT_BALANCE,
+                            "error_message": "HTTP 429 insufficient balance/quota",
+                        }
+                    return {
+                        "health_status": "degraded",
+                        "ttft_ms": int((time.monotonic() - started) * 1000),
+                        "tps": None,
+                        "error_code": ERR_RATE_LIMITED,
+                        "error_message": "HTTP 429 rate limited",
+                    }
+
+                if not (200 <= response.status_code < 300):
+                    raw_body = (await response.aread()).decode("utf-8", errors="replace")
+                    err_code = _classify_http_response(
+                        response.status_code, content_type, raw_body, raw_body[:200]
+                    )
+                    return {
+                        "health_status": "unreachable",
+                        "ttft_ms": None,
+                        "tps": None,
+                        "error_code": err_code or ERR_NETWORK_ERROR,
+                        "error_message": f"HTTP {response.status_code}",
+                    }
+
+                if _is_html_response(content_type, ""):
+                    return {
+                        "health_status": "unreachable",
+                        "ttft_ms": None,
+                        "tps": None,
+                        "error_code": ERR_INVALID_URL,
+                        "error_message": "Endpoint returned HTML instead of API stream",
+                    }
+
+                async for line in response.aiter_lines():
+                    stripped = (line or "").strip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith("data:"):
+                        data_str = stripped[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            evt = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(evt, dict):
+                            continue
+                        delta = evt.get("delta")
+                        if isinstance(delta, dict):
+                            piece = delta.get("text") or delta.get("thinking") or ""
+                            if piece:
+                                if first_token_at is None:
+                                    first_token_at = time.monotonic()
+                                text_chars += len(str(piece))
+                        # OpenAI-style fallback if an adapter emits choices[].delta
+                        choices = evt.get("choices")
+                        if isinstance(choices, list) and choices:
+                            c0 = choices[0]
+                            if isinstance(c0, dict):
+                                d0 = c0.get("delta")
+                                if isinstance(d0, dict):
+                                    piece = d0.get("content") or ""
+                                    if piece:
+                                        if first_token_at is None:
+                                            first_token_at = time.monotonic()
+                                        text_chars += len(str(piece))
+                        usage = evt.get("usage")
+                        if isinstance(usage, dict):
+                            out_t = usage.get("output_tokens") or usage.get("completion_tokens")
+                            if isinstance(out_t, int) and out_t > output_tokens:
+                                output_tokens = out_t
+                    elif first_token_at is None and stripped.startswith("{"):
+                        # Non-streaming JSON response returned despite stream=True
+                        first_token_at = time.monotonic()
+                        try:
+                            payload_obj = json.loads(stripped)
+                            if isinstance(payload_obj, dict):
+                                usage = payload_obj.get("usage")
+                                if isinstance(usage, dict):
+                                    out_t = usage.get("output_tokens") or usage.get("completion_tokens")
+                                    if isinstance(out_t, int) and out_t > 0:
+                                        output_tokens = out_t
+                        except json.JSONDecodeError:
+                            pass
+
+        ended = time.monotonic()
+        if first_token_at is None:
+            first_token_at = ended
+        ttft_ms = max(1, int((first_token_at - started) * 1000))
+        if output_tokens <= 0:
+            output_tokens = max(1, int(round(text_chars / 3.2))) if text_chars > 0 else 16
+        gen_s = max(ended - first_token_at, 0.05)
+        tps = round(min(output_tokens / gen_s, 500.0), 1)
+        return {
+            "health_status": "verified",
+            "ttft_ms": ttft_ms,
+            "tps": tps,
+            "error_code": None,
+            "error_message": None,
+        }
+    except httpx.TimeoutException as exc:
+        return {
+            "health_status": "unreachable",
+            "ttft_ms": None,
+            "tps": None,
+            "error_code": ERR_NETWORK_ERROR,
+            "error_message": f"Probe timed out: {exc}",
+        }
+    except httpx.HTTPError as exc:
+        code = ERR_INVALID_URL if _is_dns_error(exc) else ERR_NETWORK_ERROR
+        return {
+            "health_status": "unreachable",
+            "ttft_ms": None,
+            "tps": None,
+            "error_code": code,
+            "error_message": str(exc)[:180],
+        }
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        return {
+            "health_status": "unreachable",
+            "ttft_ms": None,
+            "tps": None,
+            "error_code": ERR_NETWORK_ERROR,
+            "error_message": str(exc)[:180],
+        }

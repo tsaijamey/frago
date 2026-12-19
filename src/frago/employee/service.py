@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1159,6 +1159,14 @@ class EmployeeOntologyService:
                 )
             )
 
+        ranking_block = render_model_ranking_context_block(
+            slim_context=slim_context,
+            role_type=record.role_type,
+        )
+        if ranking_block:
+            lines.append("")
+            lines.append(ranking_block)
+
         lines.append("</frago-employee>")
         return "\n".join(lines)
 
@@ -1169,6 +1177,9 @@ class EmployeeOntologyService:
         parent_session_id: str,
         label: str | None = None,
         record: EmployeePostRecord | None = None,
+        harness: str | None = None,
+        profile: str | None = None,
+        model: str | None = None,
     ) -> str:
         """Render the streamlined `<frago-employee-clone>` context block for a depth=1 same-post clone.
 
@@ -1185,9 +1196,14 @@ class EmployeeOntologyService:
         clean_parent = str(parent_session_id or "").strip()
         clean_label = str(label or "").strip()
         label_attr = f' label="{clean_label}"' if clean_label else ""
+        eff_harness = (harness or "").strip()
+        harness_attr = f' harness="{eff_harness}"' if eff_harness else ""
+        profile_attr = f' profile="{profile.strip()}"' if profile and profile.strip() else ""
+        model_attr = f' model="{model.strip()}"' if model and model.strip() else ""
         lines: list[str] = [
             f'<frago-employee-clone id="{record.member_post_id}" '
-            f'parent_session="{clean_parent}" depth="1" role_type="execution"{label_attr}>'
+            f'parent_session="{clean_parent}" depth="1" role_type="execution"'
+            f"{label_attr}{harness_attr}{profile_attr}{model_attr}>"
         ]
         lines.append("【同岗分身身份与执行纪律（depth=1 封顶）】")
         lines.append(
@@ -2302,4 +2318,416 @@ def check_execution_role_worker_dispatch_guard(
             record.member_post_id,
             title=record.title,
         )
+
+
+# ============================================================================
+# Employee 首屏 Harness/模型效能比速览注入（<= 550 tokens 硬预算）与分身路由守卫
+# ============================================================================
+
+EMPLOYEE_RANKING_CONTEXT_MAX_TOKENS = 550
+
+
+def estimate_ranking_context_tokens(text: str) -> int:
+    """Conservative token estimator (ceil(chars / 1.5), aligned with Tok/1.5 discipline)."""
+    import math
+
+    if not text:
+        return 0
+    return math.ceil(len(text) / 1.5)
+
+
+def render_model_ranking_context_block(
+    *,
+    slim_context: bool = False,
+    role_type: str | None = None,
+    max_tokens: int = EMPLOYEE_RANKING_CONTEXT_MAX_TOKENS,
+) -> str:
+    """Render a compact, zero-secret, disk-only Harness & daily model ranking summary
+    strictly bounded within ``max_tokens`` (default 550 tokens).
+
+    NEVER spawns subprocesses or makes network requests.
+    """
+    try:
+        from frago.init.profile_manager import (
+            OFFICIAL_ID,
+            get_harness_main_binding,
+            load_profiles,
+        )
+        from frago.init.profile_targets import HARNESS_TARGETS
+        from frago.ranking import (
+            get_harness_subscription_status_map,
+            load_latest_snapshot,
+        )
+    except Exception:
+        return ""
+
+    try:
+        snap = load_latest_snapshot()
+    except Exception:
+        snap = None
+
+    if slim_context:
+        if not snap:
+            return (
+                "【本机模型效能比】尚未生成快照，按需运行 `frago model-ranking list` / `refresh`。"
+            )
+        recs = snap.get("recommendations") or {}
+        by_key = {
+            str(it.get("candidate_key") or ""): it
+            for it in (snap.get("items") or ())
+            if isinstance(it, Mapping)
+        }
+        best = by_key.get(str(recs.get("best_efficiency") or ""))
+        best_desc = (
+            f"{best.get('primary_harness')}+{best.get('profile_id')}/{best.get('model_id')}"
+            if best
+            else "待刷新"
+        )
+        text = (
+            f"【本机模型效能比】快照 {snap.get('snapshot_date')}｜首选 `{best_desc}`"
+            "（详查 `frago model-ranking list`）。"
+        )
+        return text
+
+    try:
+        store = load_profiles()
+    except Exception:
+        store = None
+    by_profile_id = {p.id: p.name for p in store.profiles} if store is not None else {}
+    sub_map = get_harness_subscription_status_map(snap)
+
+    snap_label = (
+        f"{snap.get('snapshot_date')} {str(snap.get('generated_at') or '')[11:16]}"
+        if snap and snap.get("snapshot_date")
+        else "未生成"
+    ).strip()
+    lines: list[str] = [
+        f"【本机 Harness 与当日模型效能比速览】（快照：{snap_label}，脱敏只读）"
+    ]
+
+    # 1. Compact Harness subscription & binding line(s)
+    status_zh = {
+        "subscribed": "已订阅",
+        "unsubscribed": "未订阅",
+        "api_key_only": "仅APIKey",
+        "not_installed": "未装",
+        "probe_timeout": "超时",
+        "probe_unsupported": "内置",
+        "probe_error": "异常",
+    }
+    h_parts: list[str] = []
+    for h in HARNESS_TARGETS:
+        sub = sub_map.get(h)
+        st_code = str(sub.get("subscription_status") or ("probe_unsupported" if h == "coreagent" else "unsubscribed")) if sub else ("probe_unsupported" if h == "coreagent" else "未探")
+        st_lbl = status_zh.get(st_code, st_code)
+        bound_id = get_harness_main_binding(store, h) if store is not None else OFFICIAL_ID
+        bound_lbl = "official" if bound_id == OFFICIAL_ID else (by_profile_id.get(bound_id) or bound_id)[:18]
+        quota_hint = ""
+        if sub and h == "agy" and sub.get("quota_groups"):
+            q_bits = []
+            for g in (sub.get("quota_groups") or [])[:2]:
+                wp = g.get("weekly_remaining_pct")
+                if wp is not None:
+                    gn = str(g.get("group_name") or "").split()[0]
+                    q_bits.append(f"{gn}{wp}%")
+            if q_bits:
+                quota_hint = f"({'/'.join(q_bits)})"
+        h_parts.append(f"`{h}`:{st_lbl}{quota_hint}→{bound_lbl}")
+    lines.append("1. 底座：" + "；".join(h_parts))
+
+    # 2. Top recommendations
+    if snap and (snap.get("items") or []):
+        by_key = {
+            str(it.get("candidate_key") or ""): it
+            for it in (snap.get("items") or ())
+            if isinstance(it, Mapping)
+        }
+        recs = snap.get("recommendations") or {}
+        slot_labels = (
+            ("best_efficiency", "综合"),
+            ("fastest_lookup", "极速"),
+            ("strongest_reasoning", "攻坚"),
+            ("long_context", "长文"),
+        )
+        pick_bits: list[str] = []
+        seen_picks: set[str] = set()
+        for slot_key, slot_zh in slot_labels:
+            ck = str(recs.get(slot_key) or "")
+            it = by_key.get(ck)
+            if not it or ck in seen_picks:
+                continue
+            seen_picks.add(ck)
+            h_name = it.get("primary_harness") or "coreagent"
+            p_id = it.get("profile_id") or OFFICIAL_ID
+            m_id = it.get("model_id") or ""
+            eff = it.get("efficiency_score")
+            vis = "图" if it.get("supports_vision") else "文"
+            pick_bits.append(f"[{slot_zh}]`{h_name}`+`{p_id}`/`{m_id}`(效{eff},{vis})")
+        if pick_bits:
+            lines.append("2. 推荐：" + "；".join(pick_bits))
+    else:
+        lines.append("2. 推荐：暂无日榜快照（可跑 `frago model-ranking refresh`）。")
+
+    # 3. Dispatch routing discipline
+    if role_type == ROLE_TYPE_EXECUTION:
+        lines.append(
+            "3. 分身路由：`frago employee clone --label <签> --harness <h> --profile <official|id> --model <m> --prompt-file <单>`。"
+            "主理人显式指定模型最高优先；轻查选极速、攻坚选强推理、读图避开纯文本、agy余量<20%切API；全榜 `frago model-ranking list`。"
+        )
+    else:
+        lines.append(
+            "3. 选型参考：详查 `frago model-ranking list` / `recommend --tier T1..T4`；主理人显式指定模型最高优先，读图任务避开纯文本模型。"
+        )
+
+    # Hard token budget clamp (<= max_tokens under conservative Tok/1.5)
+    max_chars = int(max_tokens * 1.5)
+    rendered = "\n".join(lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 1].rstrip() + "…"
+    return rendered
+
+
+class CloneRoutingError(ValueError):
+    """Raised when `frago employee clone` routing violates subscription, channel, or vision guards."""
+
+    def __init__(self, message: str, *, error_code: str = "CLONE_ROUTING_INVALID") -> None:
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "message": self.message,
+        }
+
+
+_DISPATCH_CLONE_ROUTING_CONTRACT = None
+
+
+def _get_dispatch_clone_routing_contract():
+    global _DISPATCH_CLONE_ROUTING_CONTRACT
+    if _DISPATCH_CLONE_ROUTING_CONTRACT is None:
+        from frago.ontology.runtime import (
+            build_dispatch_employee_clone_with_routing_contract,
+        )
+
+        _DISPATCH_CLONE_ROUTING_CONTRACT = (
+            build_dispatch_employee_clone_with_routing_contract()
+        )
+    return _DISPATCH_CLONE_ROUTING_CONTRACT
+
+
+def _validate_clone_routing_via_contract(
+    *,
+    caller_session_id: str,
+    employee_id: str,
+    caller_role_type: str,
+    caller_clone_depth: int,
+    target_harness: str,
+    target_profile_id: str | None,
+    target_model: str | None,
+    harness_subscription_state: str | None,
+    profile_channel_compatible: bool,
+) -> dict[str, Any]:
+    from frago.ontology.contracts import ontological_action
+
+    @ontological_action(_get_dispatch_clone_routing_contract())
+    def _exec(
+        *,
+        caller_session_id: str,
+        employee_id: str,
+        caller_role_type: str,
+        caller_clone_depth: int,
+        target_harness: str,
+        target_profile_id: str | None,
+        target_model: str | None,
+        harness_subscription_state: str | None,
+        profile_channel_compatible: bool,
+    ) -> dict[str, Any]:
+        return {
+            "routing_validated": True,
+            "target_harness": target_harness,
+            "target_profile_id": target_profile_id,
+            "target_model": target_model,
+        }
+
+    return _exec(
+        caller_session_id=caller_session_id,
+        employee_id=employee_id,
+        caller_role_type=caller_role_type,
+        caller_clone_depth=caller_clone_depth,
+        target_harness=target_harness,
+        target_profile_id=target_profile_id,
+        target_model=target_model,
+        harness_subscription_state=harness_subscription_state,
+        profile_channel_compatible=profile_channel_compatible,
+    )
+
+
+def resolve_and_validate_clone_routing(
+    *,
+    caller_session_id: str,
+    employee_id: str,
+    caller_role_type: str,
+    caller_clone_depth: int,
+    target_harness: str,
+    requested_profile: str | None = None,
+    explicit_model: str | None = None,
+    requires_vision: bool = False,
+    store: Any | None = None,
+    ranking_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve and Fail-Fast validate session-scoped routing for `frago employee clone`.
+
+    Rules enforced:
+    1. ``coreagent`` + ``--profile official`` -> rejected (no official subscription).
+    2. ``--profile official`` on any harness whose verified subscription state != ``subscribed`` -> rejected.
+    3. ``--profile <id|name>`` on a harness missing the required channel (e.g. codex lacking responses) -> rejected.
+    4. Retired ``workbuddy`` profile -> rejected.
+    5. When ``requires_vision=True`` and resolved model has ``supports_vision == False`` -> rejected with vision-capable alternatives.
+    6. When ``requested_profile`` is None -> defaults to ``WORKER_ROLE`` binding (never hardcoded ``MAIN_ROLE``).
+    7. ``explicit_model`` always takes highest priority (respects explicit human/caller model choice).
+    """
+    from frago.init.profile_manager import (
+        KIND_WORKBUDDY,
+        OFFICIAL_ID,
+        WORKER_ROLE,
+        load_profiles,
+        resolve_harness_effective_model,
+        resolve_worker_profile,
+    )
+    from frago.init.profile_targets import can_apply_to, missing_channel_reason
+    from frago.ontology.contracts import ActionContractError
+    from frago.ranking import (
+        get_harness_subscription_status_map,
+        load_latest_snapshot,
+        recommend_for_tier,
+        resolve_model_benchmark,
+    )
+
+    norm_harness = str(target_harness or "").strip().lower()
+    prof_store = store if store is not None else load_profiles()
+    snap = ranking_snapshot if ranking_snapshot is not None else load_latest_snapshot()
+    sub_map = get_harness_subscription_status_map(snap)
+    sub_rec = sub_map.get(norm_harness) or {}
+    sub_state = str(sub_rec.get("subscription_status") or "").strip().lower() or None
+
+    resolved_profile_id: str | None = None
+    resolved_profile_obj = None
+    channel_compatible = True
+
+    raw_prof = (requested_profile or "").strip()
+    if raw_prof:
+        if raw_prof.lower() == OFFICIAL_ID:
+            if norm_harness == "coreagent":
+                raise CloneRoutingError(
+                    "【已拒绝：coreagent 无官方订阅】CoreAgent 为内置内核，不支持 `--profile official`，请指定具体的 API Profile。",
+                    error_code="COREAGENT_OFFICIAL_FORBIDDEN",
+                )
+            if sub_state != "subscribed":
+                actual = sub_state or "未探测"
+                raise CloneRoutingError(
+                    f"【已拒绝：`{norm_harness}` 未查得官方订阅（当前状态：{actual}）】"
+                    f"严禁在未确认官方订阅时走 `--profile official`；请先完成 CLI 登录并运行 `frago model-ranking refresh`，或改用 `--profile <API Profile>`。",
+                    error_code="HARNESS_UNSUBSCRIBED",
+                )
+            resolved_profile_id = OFFICIAL_ID
+        else:
+            # Match by profile id or case-insensitive name
+            for p in prof_store.profiles:
+                if p.id == raw_prof or p.name.strip().lower() == raw_prof.lower():
+                    resolved_profile_obj = p
+                    break
+            if resolved_profile_obj is None:
+                raise CloneRoutingError(
+                    f"【已拒绝：找不到 Profile `{raw_prof}`】请检查 ID 或名称（运行 `frago profile list` 查看可用连接）。",
+                    error_code="PROFILE_NOT_FOUND",
+                )
+            if resolved_profile_obj.kind == KIND_WORKBUDDY:
+                raise CloneRoutingError(
+                    f"【已拒绝：Profile `{resolved_profile_obj.name}` 属于已退役的 workbuddy 连接】请换用其他可用 API Profile。",
+                    error_code="PROFILE_RETIRED",
+                )
+            if not can_apply_to(resolved_profile_obj, norm_harness):
+                reason = missing_channel_reason(resolved_profile_obj, norm_harness) or (
+                    f"Profile '{resolved_profile_obj.name}' 与 {norm_harness} 协议不兼容"
+                )
+                raise CloneRoutingError(
+                    f"【已拒绝：协议通道不兼容】{reason}",
+                    error_code="PROFILE_CHANNEL_INCOMPATIBLE",
+                )
+            resolved_profile_id = resolved_profile_obj.id
+    else:
+        # Default (when --profile omitted): prefer WORKER_ROLE binding over MAIN_ROLE
+        worker_conn = resolve_worker_profile(norm_harness)
+        if worker_conn is not None and worker_conn.kind != OFFICIAL_ID and worker_conn.id != OFFICIAL_ID:
+            resolved_profile_obj = worker_conn
+            resolved_profile_id = worker_conn.id
+            channel_compatible = can_apply_to(worker_conn, norm_harness)
+
+    # Resolve effective model: explicit_model ALWAYS wins (human/caller sovereignty)
+    clean_explicit_model = (explicit_model or "").strip() or None
+    if clean_explicit_model is not None:
+        resolved_model = clean_explicit_model
+    elif resolved_profile_obj is not None:
+        resolved_model = (resolved_profile_obj.default_model or "").strip() or None
+    elif resolved_profile_id == OFFICIAL_ID:
+        resolved_model = resolve_harness_effective_model(
+            norm_harness, role=WORKER_ROLE, explicit_model=None
+        )
+    else:
+        resolved_model = resolve_harness_effective_model(
+            norm_harness, role=WORKER_ROLE, explicit_model=None
+        )
+
+    # Vision capability guard: refuse pure-text models for explicit vision tasks
+    if requires_vision and resolved_model:
+        bm = resolve_model_benchmark(
+            resolved_model,
+            source_kind=(
+                "official_subscription"
+                if resolved_profile_id == OFFICIAL_ID
+                else "profile_api"
+            ),
+        )
+        if not bm.get("supports_vision"):
+            vision_picks = recommend_for_tier(snap, tier="T2", vision_only=True, top=2)
+            alt_hint = ""
+            if vision_picks:
+                alts = ", ".join(
+                    f"{p.get('primary_harness')}+{p.get('profile_id')}/{p.get('model_id')}"
+                    for p in vision_picks
+                )
+                alt_hint = f" 可改派支持读图的模型：{alts}。"
+            raise CloneRoutingError(
+                f"【已拒绝：纯文本模型防呆拦截】目标模型 `{resolved_model}` 不支持读图（supports_vision=false），"
+                f"禁止派发含读图要求的分身任务。{alt_hint}",
+                error_code="VISION_UNSUPPORTED",
+            )
+
+    try:
+        _validate_clone_routing_via_contract(
+            caller_session_id=caller_session_id or "sync:local",
+            employee_id=employee_id,
+            caller_role_type=caller_role_type,
+            caller_clone_depth=caller_clone_depth,
+            target_harness=norm_harness,
+            target_profile_id=resolved_profile_id,
+            target_model=resolved_model,
+            harness_subscription_state=sub_state,
+            profile_channel_compatible=channel_compatible,
+        )
+    except ActionContractError as exc:
+        raise CloneRoutingError(str(exc), error_code="ONTOLOGY_CONTRACT_VIOLATION") from exc
+
+    return {
+        "harness": norm_harness,
+        "profile_id": resolved_profile_id,
+        "profile_obj": resolved_profile_obj,
+        "model": resolved_model,
+        "subscription_state": sub_state,
+    }
+
 

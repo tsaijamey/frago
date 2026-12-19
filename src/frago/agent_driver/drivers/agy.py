@@ -1543,7 +1543,8 @@ def _list_native_models() -> list[dict[str, str]]:
             [exe, "models"],
             capture_output=True,
             text=True,
-            timeout=5,
+            stdin=subprocess.DEVNULL,
+            timeout=20,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout:

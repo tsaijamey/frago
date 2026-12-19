@@ -1,0 +1,267 @@
+{
+  "schema_version": "1.0",
+  "updated_at": "2026-12-19",
+  "families": {
+    "claude-opus-5-5": {
+      "capability_score": 97,
+      "capability_breakdown": {"coding": 98, "reasoning": 98, "tool_use": 97, "long_context": 94},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 1150,
+      "prior_tps": 58.0
+    },
+    "claude-sonnet-5-5": {
+      "capability_score": 93,
+      "capability_breakdown": {"coding": 95, "reasoning": 92, "tool_use": 95, "long_context": 91},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 820,
+      "prior_tps": 82.0
+    },
+    "claude-opus-4-6": {
+      "capability_score": 95,
+      "capability_breakdown": {"coding": 96, "reasoning": 96, "tool_use": 95, "long_context": 92},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 1200,
+      "prior_tps": 55.0
+    },
+    "claude-sonnet-4-6": {
+      "capability_score": 91,
+      "capability_breakdown": {"coding": 93, "reasoning": 90, "tool_use": 93, "long_context": 89},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 780,
+      "prior_tps": 85.0
+    },
+    "claude-opus-4-5": {
+      "capability_score": 93,
+      "capability_breakdown": {"coding": 94, "reasoning": 94, "tool_use": 93, "long_context": 90},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 1250,
+      "prior_tps": 54.0
+    },
+    "claude-sonnet-4-5": {
+      "capability_score": 89,
+      "capability_breakdown": {"coding": 91, "reasoning": 88, "tool_use": 91, "long_context": 87},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 760,
+      "prior_tps": 88.0
+    },
+    "claude-haiku-4-5": {
+      "capability_score": 80,
+      "capability_breakdown": {"coding": 81, "reasoning": 78, "tool_use": 83, "long_context": 78},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 420,
+      "prior_tps": 125.0
+    },
+    "gemini-4-neon": {
+      "capability_score": 95,
+      "capability_breakdown": {"coding": 95, "reasoning": 96, "tool_use": 94, "long_context": 97},
+      "supports_vision": true,
+      "context_window": 512000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 950,
+      "prior_tps": 76.0
+    },
+    "gemini-4-carbon": {
+      "capability_score": 89,
+      "capability_breakdown": {"coding": 90, "reasoning": 89, "tool_use": 88, "long_context": 92},
+      "supports_vision": true,
+      "context_window": 512000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 620,
+      "prior_tps": 98.0
+    },
+    "gemini-4-helium": {
+      "capability_score": 92,
+      "capability_breakdown": {"coding": 92, "reasoning": 93, "tool_use": 91, "long_context": 94},
+      "supports_vision": true,
+      "context_window": 512000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 820,
+      "prior_tps": 86.0
+    },
+    "gemini-4-hydrogen": {
+      "capability_score": 84,
+      "capability_breakdown": {"coding": 84, "reasoning": 83, "tool_use": 84, "long_context": 88},
+      "supports_vision": true,
+      "context_window": 256000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 480,
+      "prior_tps": 115.0
+    },
+    "gemini-2.5-pro": {
+      "capability_score": 90,
+      "capability_breakdown": {"coding": 90, "reasoning": 91, "tool_use": 88, "long_context": 95},
+      "supports_vision": true,
+      "context_window": 1000000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 980,
+      "prior_tps": 72.0
+    },
+    "gemini-2.5-flash": {
+      "capability_score": 82,
+      "capability_breakdown": {"coding": 82, "reasoning": 81, "tool_use": 82, "long_context": 90},
+      "supports_vision": true,
+      "context_window": 1000000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 450,
+      "prior_tps": 120.0
+    },
+    "gpt-5-codex": {
+      "capability_score": 94,
+      "capability_breakdown": {"coding": 96, "reasoning": 94, "tool_use": 94, "long_context": 90},
+      "supports_vision": true,
+      "context_window": 256000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 920,
+      "prior_tps": 78.0
+    },
+    "gpt-5": {
+      "capability_score": 94,
+      "capability_breakdown": {"coding": 95, "reasoning": 95, "tool_use": 94, "long_context": 91},
+      "supports_vision": true,
+      "context_window": 256000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 960,
+      "prior_tps": 74.0
+    },
+    "o3": {
+      "capability_score": 92,
+      "capability_breakdown": {"coding": 92, "reasoning": 95, "tool_use": 90, "long_context": 88},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "premium_api",
+      "prior_ttft_ms": 1400,
+      "prior_tps": 60.0
+    },
+    "o4-mini": {
+      "capability_score": 86,
+      "capability_breakdown": {"coding": 88, "reasoning": 88, "tool_use": 85, "long_context": 84},
+      "supports_vision": true,
+      "context_window": 200000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 620,
+      "prior_tps": 96.0
+    },
+    "deepseek-v4.1-flash": {
+      "capability_score": 84,
+      "capability_breakdown": {"coding": 86, "reasoning": 84, "tool_use": 84, "long_context": 82},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 480,
+      "prior_tps": 98.0
+    },
+    "deepseek-v4": {
+      "capability_score": 90,
+      "capability_breakdown": {"coding": 92, "reasoning": 91, "tool_use": 89, "long_context": 86},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 780,
+      "prior_tps": 75.0
+    },
+    "deepseek-r1": {
+      "capability_score": 88,
+      "capability_breakdown": {"coding": 88, "reasoning": 92, "tool_use": 84, "long_context": 84},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 1050,
+      "prior_tps": 64.0
+    },
+    "deepseek-chat": {
+      "capability_score": 83,
+      "capability_breakdown": {"coding": 84, "reasoning": 83, "tool_use": 83, "long_context": 81},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 540,
+      "prior_tps": 88.0
+    },
+    "glm-5.3-flash": {
+      "capability_score": 82,
+      "capability_breakdown": {"coding": 83, "reasoning": 82, "tool_use": 82, "long_context": 81},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 460,
+      "prior_tps": 102.0
+    },
+    "glm-4.5": {
+      "capability_score": 84,
+      "capability_breakdown": {"coding": 85, "reasoning": 84, "tool_use": 85, "long_context": 83},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 580,
+      "prior_tps": 86.0
+    },
+    "minimax-m3.1-flash": {
+      "capability_score": 78,
+      "capability_breakdown": {"coding": 79, "reasoning": 77, "tool_use": 79, "long_context": 80},
+      "supports_vision": false,
+      "context_window": 200000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 470,
+      "prior_tps": 105.0
+    },
+    "minimax-m2.5": {
+      "capability_score": 80,
+      "capability_breakdown": {"coding": 82, "reasoning": 79, "tool_use": 80, "long_context": 82},
+      "supports_vision": false,
+      "context_window": 200000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 560,
+      "prior_tps": 92.0
+    },
+    "qwen3.8-max": {
+      "capability_score": 88,
+      "capability_breakdown": {"coding": 89, "reasoning": 89, "tool_use": 88, "long_context": 86},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 680,
+      "prior_tps": 82.0
+    },
+    "qwen3.8-flash": {
+      "capability_score": 81,
+      "capability_breakdown": {"coding": 82, "reasoning": 80, "tool_use": 81, "long_context": 82},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 430,
+      "prior_tps": 112.0
+    },
+    "kimi-k3": {
+      "capability_score": 87,
+      "capability_breakdown": {"coding": 87, "reasoning": 88, "tool_use": 86, "long_context": 91},
+      "supports_vision": true,
+      "context_window": 256000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 690,
+      "prior_tps": 84.0
+    },
+    "kimi-k2": {
+      "capability_score": 85,
+      "capability_breakdown": {"coding": 86, "reasoning": 85, "tool_use": 86, "long_context": 88},
+      "supports_vision": false,
+      "context_window": 128000,
+      "default_cost_tier": "low_cost_api",
+      "prior_ttft_ms": 650,
+      "prior_tps": 85.0
+    }
+  }
+}

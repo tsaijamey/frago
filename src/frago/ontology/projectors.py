@@ -108,6 +108,7 @@ AGENT_ORTHOGONAL_FACETS: tuple[str, ...] = (
     "busy_probe",
     "context_watermark",
     "hook_injection",
+    "subscription_probe",
 )
 
 AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
@@ -119,6 +120,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "busy_probe": CAPABILITY_NATIVE,
         "context_watermark": CAPABILITY_NATIVE,
         "hook_injection": CAPABILITY_NATIVE,
+        "subscription_probe": CAPABILITY_NATIVE,
     },
     "agy": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -128,6 +130,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "busy_probe": CAPABILITY_ADAPTED,
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
+        "subscription_probe": CAPABILITY_NATIVE,
     },
     "opencode": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -137,6 +140,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "busy_probe": CAPABILITY_ADAPTED,
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
+        "subscription_probe": CAPABILITY_ADAPTED,
     },
     "codex": {
         "identity_probe": CAPABILITY_ADAPTED,
@@ -146,6 +150,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "busy_probe": CAPABILITY_ADAPTED,
         "context_watermark": CAPABILITY_ADAPTED,
         "hook_injection": CAPABILITY_ADAPTED,
+        "subscription_probe": CAPABILITY_ADAPTED,
     },
     "coreagent": {
         "identity_probe": CAPABILITY_NATIVE,
@@ -155,6 +160,7 @@ AGENT_CAPABILITY_MATRIX: dict[str, dict[str, str]] = {
         "busy_probe": CAPABILITY_NATIVE,
         "context_watermark": CAPABILITY_NATIVE,
         "hook_injection": CAPABILITY_NATIVE,
+        "subscription_probe": CAPABILITY_UNSUPPORTED,
     },
 }
 
@@ -2492,6 +2498,29 @@ class FivePillarShadowProjector:
             graph=self._graph,
         )
 
+    def project_harness_subscription(
+        self,
+        raw_sub: Mapping[str, Any],
+        *,
+        machine_fingerprint: str = "local",
+    ) -> HarnessSubscriptionProjection:
+        return project_harness_subscription_dict(
+            raw_sub,
+            machine_fingerprint=machine_fingerprint,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
+    def project_model_ranking_snapshot(
+        self,
+        raw_snapshot: Mapping[str, Any],
+    ) -> ModelRankingSnapshotProjection:
+        return project_model_ranking_snapshot_dict(
+            raw_snapshot,
+            registry=self._registry,
+            graph=self._graph,
+        )
+
     def validate_recipe_handshakes(self) -> list[str]:
         return verify_recipe_shares_handshake(self._recipe_projections)
 
@@ -2606,5 +2635,234 @@ def project_decision_inbox_item_dict(
         process=proc,
         state=state_obj,
         receipt=receipt,
+        graph=g,
+    )
+
+
+# ============================================================================
+# Harness Subscription & Daily Model Ranking Projections (v1.3.0)
+# ============================================================================
+
+HARNESS_SUBSCRIPTION_STATES: frozenset[str] = frozenset(
+    {
+        "subscribed",
+        "unsubscribed",
+        "api_key_only",
+        "not_installed",
+        "probe_timeout",
+        "probe_unsupported",
+        "probe_error",
+    }
+)
+
+MODEL_CANDIDATE_HEALTH_STATES: frozenset[str] = frozenset(
+    {"verified", "degraded", "unreachable", "estimated"}
+)
+
+MODEL_RANKING_PROCESS_STATES: frozenset[str] = frozenset(
+    {
+        "queued",
+        "probing_subscriptions",
+        "probing_endpoints",
+        "scoring",
+        "completed",
+        "partial",
+        "failed",
+    }
+)
+
+MODEL_RANKING_TRIGGER_SOURCES: frozenset[str] = frozenset(
+    {"schedule", "manual_webui", "manual_cli"}
+)
+
+
+def derive_harness_binding_mode(
+    subscription_status: str,
+    bound_profile_id: str | None,
+) -> str:
+    """Orthogonally derive effective auth mode from subscription truth and binding choice.
+
+    Returns one of:
+    - ``"profile_api"``: bound to a saved API endpoint profile
+    - ``"official_subscription"``: bound to ``"official"`` AND verified ``"subscribed"``
+    - ``"official_unverified_or_missing"``: bound to ``"official"`` WITHOUT verified subscription
+    """
+    norm_sub = str(subscription_status or "").strip().lower()
+    norm_prof = str(bound_profile_id or "official").strip() or "official"
+    if norm_prof != "official":
+        return "profile_api"
+    if norm_sub == "subscribed":
+        return "official_subscription"
+    return "official_unverified_or_missing"
+
+
+@dataclass(frozen=True, kw_only=True)
+class HarnessSubscriptionProjection:
+    """Projected ontological graph entities for one harness subscription probe."""
+
+    kernel: Actor
+    state: QualityState
+    graph: OntologyGraph
+
+
+def project_harness_subscription_dict(
+    raw_sub: Mapping[str, Any],
+    *,
+    machine_fingerprint: str = "local",
+    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    graph: OntologyGraph | None = None,
+) -> HarnessSubscriptionProjection:
+    """Project a harness subscription dict into `AgentKernel` (+R) and `HarnessSubscriptionState` (~R)."""
+    g = graph if graph is not None else OntologyGraph()
+    agent_type = str(raw_sub.get("agent_type", "")).strip().lower()
+    if agent_type not in SESSION_VALID_KERNELS:
+        raise ProjectionValidationError(
+            f"HarnessSubscriptionState requires agent_type in {sorted(SESSION_VALID_KERNELS)}, got '{agent_type}'."
+        )
+    status = str(raw_sub.get("subscription_status", "")).strip().lower()
+    if status not in HARNESS_SUBSCRIPTION_STATES:
+        raise ProjectionValidationError(
+            f"HarnessSubscriptionState '{status}' is invalid; expected one of {sorted(HARNESS_SUBSCRIPTION_STATES)}."
+        )
+    if agent_type == "coreagent" and status not in {"probe_unsupported", "not_installed"}:
+        raise ProjectionValidationError(
+            f"coreagent subscription_status MUST be 'probe_unsupported' or 'not_installed', got '{status}'."
+        )
+    has_sub = raw_sub.get("has_official_subscription")
+    if has_sub is not None and bool(has_sub) != (status == "subscribed"):
+        raise ProjectionValidationError(
+            f"has_official_subscription ({has_sub}) contradicts subscription_status ('{status}')."
+        )
+
+    kernel = registry.create("AgentKernel", uid=f"kernel:{agent_type}")
+    assert isinstance(kernel, Actor)
+    state_obj = registry.create(
+        "HarnessSubscriptionState",
+        bearer_id=kernel.ontological_id(),
+        context_id=f"machine:{machine_fingerprint}:subscription_state",
+        value=status,
+    )
+    assert isinstance(state_obj, QualityState)
+    g.link(kernel, "exhibits_state", state_obj)
+    return HarnessSubscriptionProjection(kernel=kernel, state=state_obj, graph=g)
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelRankingSnapshotProjection:
+    """Projected ontological graph entities for a daily `ModelRankingSnapshot`."""
+
+    process: Process
+    snapshot: InformationEntity
+    evaluations: tuple[QualityState, ...]
+    graph: OntologyGraph
+
+
+def project_model_ranking_snapshot_dict(
+    raw_snapshot: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    graph: OntologyGraph | None = None,
+) -> ModelRankingSnapshotProjection:
+    """Project a `latest.json` model ranking snapshot into `ModelRankingRefreshProcess`,
+    `ModelRankingSnapshot` (+R), and per-candidate `ModelCandidateEvaluation` (~R).
+    """
+    g = graph if graph is not None else OntologyGraph()
+    snapshot_date = str(raw_snapshot.get("snapshot_date", "")).strip()
+    if not snapshot_date:
+        raise ProjectionValidationError(
+            "ModelRankingSnapshot requires a non-empty 'snapshot_date'."
+        )
+    proc_status = str(raw_snapshot.get("status", "completed")).strip().lower() or "completed"
+    if proc_status not in MODEL_RANKING_PROCESS_STATES:
+        raise ProjectionValidationError(
+            f"ModelRankingRefreshProcess status '{proc_status}' invalid; expected one of {sorted(MODEL_RANKING_PROCESS_STATES)}."
+        )
+    run_id = str(raw_snapshot.get("run_id") or f"rank_{snapshot_date}").strip()
+
+    proc = registry.create(
+        "ModelRankingRefreshProcess",
+        process_uid=f"model_ranking_proc:{run_id}",
+        state=proc_status,
+    )
+    assert isinstance(proc, Process)
+
+    # Canonical content representation (must already be secret-free)
+    canonical_payload = json.dumps(
+        {
+            "snapshot_date": snapshot_date,
+            "generated_at": raw_snapshot.get("generated_at"),
+            "items_count": len(raw_snapshot.get("items") or []),
+            "unavailable_count": len(raw_snapshot.get("unavailable_items") or []),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    snapshot = registry.create(
+        "ModelRankingSnapshot",
+        artifact_uri=f"model-ranking://{snapshot_date}/{run_id}",
+        content=canonical_payload,
+    )
+    assert isinstance(snapshot, InformationEntity)
+    g.link(proc, "produces", snapshot)
+
+    # Project harness subscriptions if embedded
+    sub_status_by_kernel: dict[str, str] = {}
+    raw_subs = raw_snapshot.get("harness_subscriptions")
+    if isinstance(raw_subs, Mapping):
+        for k, v in raw_subs.items():
+            if isinstance(v, Mapping):
+                sub_entry = dict(v)
+                sub_entry.setdefault("agent_type", k)
+                proj_sub = project_harness_subscription_dict(
+                    sub_entry, registry=registry, graph=g
+                )
+                sub_status_by_kernel[str(k).strip().lower()] = str(proj_sub.state.value)
+    elif isinstance(raw_subs, Sequence):
+        for v in raw_subs:
+            if isinstance(v, Mapping):
+                proj_sub = project_harness_subscription_dict(v, registry=registry, graph=g)
+                at = str(v.get("agent_type", "")).strip().lower()
+                sub_status_by_kernel[at] = str(proj_sub.state.value)
+
+    evaluations: list[QualityState] = []
+    for item in raw_snapshot.get("items") or ():
+        if not isinstance(item, Mapping):
+            continue
+        source_kind = str(item.get("source_kind", "")).strip()
+        model_id = str(item.get("model_id", "")).strip()
+        health = str(item.get("health_status", "verified")).strip().lower()
+        if health not in MODEL_CANDIDATE_HEALTH_STATES:
+            raise ProjectionValidationError(
+                f"ModelCandidateEvaluation health_status '{health}' invalid for '{model_id}'."
+            )
+        if source_kind == "official_subscription":
+            primary_harness = str(item.get("primary_harness", "")).strip().lower()
+            if (
+                sub_status_by_kernel
+                and primary_harness in sub_status_by_kernel
+                and sub_status_by_kernel[primary_harness] != "subscribed"
+            ):
+                raise ProjectionValidationError(
+                    f"Non-subscribed official harness '{primary_harness}' MUST NEVER appear in active items[]."
+                )
+            bearer = registry.create("AgentKernel", uid=f"kernel:{primary_harness or 'unknown'}")
+        else:
+            profile_id = str(item.get("profile_id") or "unknown").strip()
+            bearer = registry.create("ApiProfile", uid=f"profile:{profile_id}")
+
+        ev = registry.create(
+            "ModelCandidateEvaluation",
+            bearer_id=bearer.ontological_id(),
+            context_id=f"ranking:{snapshot_date}:{source_kind}:{model_id}",
+            value=health,
+        )
+        assert isinstance(ev, QualityState)
+        g.link(bearer, "exhibits_state", ev)
+        evaluations.append(ev)
+
+    return ModelRankingSnapshotProjection(
+        process=proc,
+        snapshot=snapshot,
+        evaluations=tuple(evaluations),
         graph=g,
     )
