@@ -1208,4 +1208,123 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     // P0-3 / R3-C5：排队失败由 L3 账本 + 单一 ComposerNotice 统一承接，不在 Composer 内叠出第二条错误条
     expect(screen.queryByTestId('composer-queue-error')).toBeNull();
   });
+
+  it('PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1-FE：故障熔断态复用 ComposerNotice 与队列条暂停文案，不裸露英文码、不叠双条、不增队列条按钮', async () => {
+    const onResume = vi.fn();
+    const q1 = {
+      id: 'q-fault-1',
+      text: '待投递队首消息',
+      skills: [],
+      attachments: 0,
+      created_at: 1000,
+    };
+
+    const notice = {
+      text: i18n.t('workbench.composer.blockReasons.submit_view_drifted'),
+      tone: 'error' as const,
+      actionLabel: i18n.t('workbench.notice.resumeQueueAction'),
+      onAction: onResume,
+    };
+
+    const { rerender } = render(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        notice={notice}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="submit_view_drifted"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+
+    // 1. ComposerNotice 展示中文大白话与「恢复队列」动作按钮，绝不暴露英文内部码
+    const noticeEl = screen.getByTestId('composer-notice');
+    expect(noticeEl.getAttribute('data-tone')).toBe('error');
+    expect(noticeEl.textContent).toContain(
+      '当前终端画面切到了列表分栏，已暂停自动投递以免误操作。可点击右侧恢复重试，或在下方撤销队首消息。'
+    );
+    expect(noticeEl.textContent).not.toContain('submit_view_drifted');
+    const actionBtn = screen.getByTestId('composer-notice-action');
+    expect(actionBtn.textContent).toBe('恢复队列');
+    fireEvent.click(actionBtn);
+    expect(onResume).toHaveBeenCalledTimes(1);
+
+    // 2. 既有 ComposerNotice 已承接时，上方不再叠出第二条 composer-server-block-reason
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+
+    // 3. 队列条顶栏文案替换为「投递异常，队列已暂停保护」，且队列条内仅保留原有撤销按钮（零新增按钮/标签）
+    const queueStatus = screen.getByTestId('session-queue-status');
+    expect(queueStatus.textContent).toBe('投递异常，队列已暂停保护');
+    const queueBar = screen.getByTestId('session-message-queue');
+    expect(queueBar.querySelectorAll('button')).toHaveLength(1);
+    expect(screen.getByTestId('session-queue-delete')).toBeTruthy();
+
+    // 4. queue_retry_circuit_open 同样展示保护文案，普通 queue_suspended 保持原「打断消息」提示
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="queue_retry_circuit_open"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+    expect(screen.getByTestId('session-queue-status').textContent).toBe(
+      '投递异常，队列已暂停保护'
+    );
+    // 即使单独渲染不传 notice，也不会裸露英文内部码
+    const fallbackBlock = screen.getByTestId('composer-server-block-reason');
+    expect(fallbackBlock.textContent).toBe(
+      '队首消息连续投递未成功，队列已自动暂停保护。可点击右侧恢复重试，或在下方撤销该消息以继续后续队列。'
+    );
+    expect(fallbackBlock.textContent).not.toContain('queue_retry_circuit_open');
+
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="queue_suspended"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+    expect(screen.getByTestId('session-queue-status').textContent).toBe(
+      '已暂停自动发送，等待当前打断消息完成'
+    );
+
+    // 5. 切英文验证顶栏与大白话文案
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        notice={{
+          text: i18n.t('workbench.composer.blockReasons.queue_retry_circuit_open'),
+          tone: 'error',
+          actionLabel: i18n.t('workbench.notice.resumeQueueAction'),
+          onAction: onResume,
+        }}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="queue_retry_circuit_open"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+    expect(screen.getByTestId('session-queue-status').textContent).toBe(
+      'Delivery issue — queue paused for protection'
+    );
+    expect(screen.getByTestId('composer-notice-action').textContent).toBe('Resume Queue');
+    await act(async () => {
+      await i18n.changeLanguage('zh');
+    });
+  });
 });

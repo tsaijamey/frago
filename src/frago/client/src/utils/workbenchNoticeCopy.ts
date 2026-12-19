@@ -6,7 +6,11 @@
 
 import type { TFunction } from 'i18next';
 import type { ComposerNotice } from '@/components/sessionWorkbench/Composer';
-import type { IntentErrorCode, NoticeArbitrationDecision } from '@/ontology/runtime';
+import type {
+  IntentErrorCode,
+  NoticeArbitrationDecision,
+  QueueCircuitBreakerBlockReason,
+} from '@/ontology/runtime';
 
 export function mapIntentErrorCodeToCopy(
   t: TFunction,
@@ -25,12 +29,18 @@ export interface ComposeNoticeInput {
   onCheckStalled?: () => void;
   onDismissFailed?: () => void;
   onRetryFailed?: () => void;
+  /** 队列命中后端故障熔断阻断码时（submit_view_drifted / queue_retry_circuit_open），复用单一 ComposerNotice 渲染提示与「恢复队列」动作。 */
+  queueCircuitBreakerReason?: QueueCircuitBreakerBlockReason | null;
+  /** 队列恢复请求在途时置 true，防重入禁用按钮。 */
+  queueResuming?: boolean;
+  onResumeQueue?: () => void;
 }
 
 /**
  * 严格落实 R3-C1 槽位协同规则：
  * - 同一时刻最多渲染一条 ComposerNotice；
  * - P1 failed 与 P2 offline_reconciling 压过 branchNotice；
+ * - 队列故障熔断（submit_view_drifted / queue_retry_circuit_open）复用本槽位 error 态与行尾「恢复队列」动作按钮；
  * - P5 delivering 仅归既有发送信封容器，严禁占 ComposerNotice，亦不压过 branchNotice；
  * - P4 stalled_checkable 在点击「核对状态」期间防重入（onAction 置空并显示核对中）。
  */
@@ -41,6 +51,9 @@ export function resolveComposerNotice({
   onCheckStalled,
   onDismissFailed,
   onRetryFailed,
+  queueCircuitBreakerReason,
+  queueResuming,
+  onResumeQueue,
 }: ComposeNoticeInput): ComposerNotice | null {
   if (decision.state === 'failed') {
     return {
@@ -63,6 +76,18 @@ export function resolveComposerNotice({
   // branchNotice（分支创建中 / 已就绪）优先于常规非阻断提示，且不被 P5 delivering 抢占
   if (branchNotice) {
     return branchNotice;
+  }
+
+  if (queueCircuitBreakerReason) {
+    return {
+      text: t(`workbench.composer.blockReasons.${queueCircuitBreakerReason}`),
+      tone: 'error',
+      ...(queueResuming
+        ? { actionLabel: t('workbench.notice.resumingQueueAction') }
+        : onResumeQueue
+          ? { actionLabel: t('workbench.notice.resumeQueueAction'), onAction: onResumeQueue }
+          : {}),
+    };
   }
 
   if (decision.state === 'decision_blocked') {

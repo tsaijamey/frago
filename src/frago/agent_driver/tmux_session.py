@@ -188,10 +188,10 @@ class TmuxTextEncodingError(RuntimeError):
 
 
 class TmuxSendError(RuntimeError):
-    """投喂消息给 agent TUI 确认未落地（重试耗尽仍未进入会话记录）。
+    """投喂消息给 agent TUI 确认未落地（重试耗尽仍未进入会话记录）或前置闸门拒绝。
 
-    用于阻止驱动在确认提交失败时静默落入完成轮询并伪装已发送，让调用方与页面
-    立即收到明确错误，而不是把未送达的消息静默耗尽超时。
+    用于阻止驱动在确认提交失败或终端视图偏离时静默落入完成轮询并伪装已发送，让调用方、
+    队列熔断器与页面立即收到结构化明确错误，而不是把未送达的消息静默耗尽超时或反复盲投。
     """
 
     def __init__(
@@ -202,12 +202,14 @@ class TmuxSendError(RuntimeError):
         tmux_name: str = "",
         attempts: int = 0,
         tail: str = "",
+        error_kind: Literal["busy", "view_drifted", "submit_unconfirmed", "other"] = "other",
     ) -> None:
         self.session_id = session_id
         self.reason = reason
         self.tmux_name = tmux_name
         self.attempts = attempts
         self.tail = tail
+        self.error_kind = error_kind
         super().__init__(reason)
 
 

@@ -14,6 +14,9 @@ import {
   abortSessionActiveIntents,
   checkStalledIntents,
   classifyHttpErrorCode,
+  removeSessionQueueItemCommand,
+  reorderSessionQueueCommand,
+  resumeSessionQueueCommand,
   sendSessionMessage,
   submitDecisionCard,
 } from '@/commands/sessionCommands';
@@ -266,7 +269,125 @@ describe('Rev.3 · L2 sessionCommands 与 inFlightRegistry 存活锁网关', () 
     expect(classifyHttpErrorCode(409, 'outbound')).toBe('session_conflict');
     expect(classifyHttpErrorCode(503, 'outbound')).toBe('server_unavailable');
     expect(classifyHttpErrorCode(400, 'queue_add')).toBe('queue_add_failed');
+    expect(classifyHttpErrorCode(400, 'queue_resume')).toBe('queue_resume_failed');
     expect(classifyHttpErrorCode(400, 'decision_answer')).toBe('decision_submit_failed');
+  });
+
+  it('resumeSessionQueueCommand 调用 POST /queue/resume 解除熔断，失败映射 queue_resume_failed，再次成功自动清旧失败意图', async () => {
+    const sid = 's-circuit-resume';
+    useSessionLedgerStore.getState().applyQueueSnapshot(sid, {
+      items: [{ id: 'q-1', text: '故障队首', skills: [], attachments: 0, created_at: 1000 }],
+      queueRev: 4,
+      queueSuspended: true,
+      blockReason: 'submit_view_drifted',
+      allowUnversioned: false,
+    });
+
+    // 1. 首次恢复服务端 500：落账 failed + errorCode='queue_resume_failed'，保留熔断态
+    const failFetch = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(url)).toContain(`/api/workbench/sessions/${sid}/queue/resume`);
+      expect(init?.method).toBe('POST');
+      return new Response(JSON.stringify({ detail: 'boom' }), { status: 500 });
+    });
+    vi.stubGlobal('fetch', failFetch);
+
+    const ok1 = await resumeSessionQueueCommand(sid);
+    expect(ok1).toBe(false);
+    const afterFail = useSessionLedgerStore.getState().sessionsById[sid];
+    expect(afterFail.queue.queueSuspended).toBe(true);
+    expect(afterFail.queue.blockReason).toBe('submit_view_drifted');
+    const failedIntent = afterFail.optimistic.find((it) => it.kind === 'queue_resume');
+    expect(failedIntent && getIntentLifecycleState(failedIntent)).toBe('failed');
+    expect(failedIntent?.errorCode).toBe('queue_resume_failed');
+
+    // 2. 重试恢复 200 OK：清理旧 failed 意图并同步解除 queueSuspended 与 blockReason
+    const okFetch = vi.fn(async () => {
+      return new Response(
+        JSON.stringify({
+          sid,
+          items: [{ id: 'q-1', text: '故障队首', skills: [], attachments: 0, created_at: 1000 }],
+          queue_rev: 5,
+          abort_epoch: 0,
+          queue_suspended: false,
+          block_reason: null,
+        }),
+        { status: 200 }
+      );
+    });
+    vi.stubGlobal('fetch', okFetch);
+
+    const ok2 = await resumeSessionQueueCommand(sid);
+    expect(ok2).toBe(true);
+    const afterOk = useSessionLedgerStore.getState().sessionsById[sid];
+    expect(afterOk.queue.queueSuspended).toBe(false);
+    expect(afterOk.queue.blockReason).toBeNull();
+    expect(afterOk.watermark.queueRev).toBe(5);
+    expect(
+      afterOk.optimistic.some(
+        (it) => it.kind === 'queue_resume' && getIntentLifecycleState(it) === 'failed'
+      )
+    ).toBe(false);
+  });
+
+  it('removeSessionQueueItemCommand 与 reorderSessionQueueCommand 同步消费后端补齐的 queue_suspended 与 block_reason', async () => {
+    const sid = 's-circuit-del-reorder';
+    const q1 = { id: 'q-1', text: '故障队首', skills: [], attachments: 0, created_at: 1000 };
+    const q2 = { id: 'q-2', text: '正常次项', skills: [], attachments: 0, created_at: 2000 };
+    useSessionLedgerStore.getState().applyQueueSnapshot(sid, {
+      items: [q1, q2],
+      queueRev: 10,
+      queueSuspended: true,
+      blockReason: 'queue_retry_circuit_open',
+      allowUnversioned: false,
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === 'DELETE') {
+          return new Response(
+            JSON.stringify({
+              sid,
+              items: [q2],
+              queue_rev: 11,
+              abort_epoch: 0,
+              queue_suspended: false,
+              block_reason: null,
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sid,
+            items: [q2, q1],
+            queue_rev: 12,
+            abort_epoch: 0,
+            queue_suspended: false,
+            block_reason: null,
+          }),
+          { status: 200 }
+        );
+      })
+    );
+
+    const deleted = await removeSessionQueueItemCommand(sid, 'q-1');
+    expect(deleted).toBe(true);
+    expect(useSessionLedgerStore.getState().sessionsById[sid].queue.queueSuspended).toBe(false);
+    expect(useSessionLedgerStore.getState().sessionsById[sid].queue.blockReason).toBeNull();
+
+    // 重新置回故障态，再测试 PUT 重排自动解挂
+    useSessionLedgerStore.getState().applyQueueSnapshot(sid, {
+      items: [q1, q2],
+      queueRev: 11,
+      queueSuspended: true,
+      blockReason: 'submit_view_drifted',
+      allowUnversioned: false,
+    });
+    const reordered = await reorderSessionQueueCommand(sid, [q2, q1]);
+    expect(reordered).toBe(true);
+    expect(useSessionLedgerStore.getState().sessionsById[sid].queue.queueSuspended).toBe(false);
+    expect(useSessionLedgerStore.getState().sessionsById[sid].queue.blockReason).toBeNull();
   });
 
   it('submitDecisionCard 强制校验来源会话并上报 card_record_id / card_session_id / client_intent_id', async () => {

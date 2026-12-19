@@ -3155,7 +3155,9 @@
         "inject_locked": "Session is busy switching; please try again shortly",
         "session_missing": "Target session was not found",
         "no_binding_to_resume": "Session context is not ready to resume yet; please wait for the initial turn",
-        "borrowed_terminal_protected": "This terminal is managed in an external window and cannot be interrupted from here"
+        "borrowed_terminal_protected": "This terminal is managed in an external window and cannot be interrupted from here",
+        "submit_view_drifted": "The terminal view drifted away from the conversation. Auto-delivery is paused for safety. Click Resume Queue to retry, or cancel the first queued item below.",
+        "queue_retry_circuit_open": "Delivery failed repeatedly for the first queued message, so the queue was paused for protection. Click Resume Queue to retry, or cancel the item below to continue."
       }
     },
     "queue": {
@@ -3167,6 +3169,7 @@
       "blockedByCard": "Interactive card detected in the last turn · auto-injection paused",
       "readyToInject": "Sending earliest message shortly",
       "suspendedHint": "Auto-send paused until the interrupting message completes",
+      "circuitBreakerPausedHint": "Delivery issue — queue paused for protection",
       "moveUp": "Move up",
       "moveDown": "Move down",
       "remove": "Cancel",
@@ -3372,6 +3375,8 @@
       "checkStatusAction": "Check status",
       "checkingStatusAction": "Checking…",
       "retryAction": "Retry",
+      "resumeQueueAction": "Resume Queue",
+      "resumingQueueAction": "Resuming…",
       "errors": {
         "send_rejected": "That message didn't go through — your text is kept so you can retry",
         "session_not_found": "Couldn't find this task — please refresh and try again",
@@ -3381,6 +3386,7 @@
         "reconcile_unconfirmed": "Checked — that message hasn't arrived yet. Your text is kept to retry",
         "queue_add_failed": "Couldn't add that queued message — your text is kept so you can retry",
         "queue_delete_failed": "Couldn't remove that queued message — please try again",
+        "queue_resume_failed": "Couldn't resume the queue — please try again",
         "decision_submit_failed": "Your choice didn't go through — please confirm again",
         "unknown_error": "That action didn't go through — your text is kept so you can retry"
       }

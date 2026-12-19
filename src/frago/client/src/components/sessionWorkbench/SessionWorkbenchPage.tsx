@@ -82,6 +82,7 @@ import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
+import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
@@ -1570,6 +1571,10 @@ export default function SessionWorkbenchPage() {
     }
     if (latestFailed.kind === 'queue_delete' && latestFailed.targetItemId) {
       void sessionQueue.remove(latestFailed.targetItemId);
+      return;
+    }
+    if (latestFailed.kind === 'queue_resume') {
+      void sessionQueue.resume();
     }
   }, [selectedId, latestFailed, sessionQueue]);
 
@@ -1607,6 +1612,11 @@ export default function SessionWorkbenchPage() {
     }
   }, [branchNotice, selectedId, t, openSession]);
 
+  const queueCircuitBreakerReason =
+    sessionQueue.queueSuspended && isQueueCircuitBreakerBlockReason(sessionQueue.blockReason)
+      ? sessionQueue.blockReason
+      : null;
+
   const composerNotice = useMemo<ComposerNotice | null>(
     () =>
       resolveComposerNotice({
@@ -1627,8 +1637,25 @@ export default function SessionWorkbenchPage() {
           selectedId && latestFailed && latestFailed.kind !== 'outbound'
             ? handleRetryFailedIntent
             : undefined,
+        queueCircuitBreakerReason,
+        queueResuming: sessionQueue.resuming,
+        onResumeQueue: selectedId
+          ? () => {
+              void sessionQueue.resume();
+            }
+          : undefined,
       }),
-    [noticeDecision, branchComposerNotice, t, selectedId, latestFailed, handleRetryFailedIntent]
+    [
+      noticeDecision,
+      branchComposerNotice,
+      t,
+      selectedId,
+      latestFailed,
+      handleRetryFailedIntent,
+      queueCircuitBreakerReason,
+      sessionQueue.resuming,
+      sessionQueue.resume,
+    ]
   );
 
   /**

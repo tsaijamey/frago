@@ -13,8 +13,13 @@ import {
   enqueueSessionMessageCommand,
   removeSessionQueueItemCommand,
   reorderSessionQueueCommand,
+  resumeSessionQueueCommand,
 } from '@/commands/sessionCommands';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
+import {
+  isIntentActive,
+  isQueueCircuitBreakerBlockReason,
+} from '@/ontology/runtime';
 import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 import {
   selectEffectiveQueueItems,
@@ -706,6 +711,8 @@ interface QueueMutationResponse {
   items?: QueuedMessageItem[];
   queue_rev?: number;
   abort_epoch?: number;
+  queue_suspended?: boolean;
+  block_reason?: string | null;
   server_boot_id?: string;
 }
 
@@ -786,6 +793,11 @@ export function useSessionQueue(
   const queueSuspended = entry?.queue.queueSuspended ?? false;
   const blockReason = entry?.queue.blockReason ?? null;
   const abortEpoch = entry?.watermark.abortEpoch ?? 0;
+  const resuming = useMemo(
+    () =>
+      Boolean(entry?.optimistic.some((it) => it.kind === 'queue_resume' && isIntentActive(it))),
+    [entry]
+  );
 
   const activeSessionRef = useRef<string | null>(sessionId);
   activeSessionRef.current = sessionId;
@@ -919,6 +931,11 @@ export function useSessionQueue(
     [sessionId, serverItems, reload]
   );
 
+  const resume = useCallback(async (): Promise<boolean> => {
+    if (!sessionId) return false;
+    return resumeSessionQueueCommand(sessionId);
+  }, [sessionId]);
+
   // 当且仅当会话已收尾、检测到可注入轮次、非挂起态、且末尾无交互卡时，触发自动注入最早一条已落盘消息
   // （仅统计服务端真源 serverItems，排除尚未落盘的乐观占位条目）
   useEffect(() => {
@@ -927,7 +944,13 @@ export function useSessionQueue(
     if (running) return;
     if (!stopTurnId) return;
     if (blockedByCard) return;
-    if (queueSuspended || blockReason === 'queue_suspended') return;
+    if (
+      queueSuspended ||
+      blockReason === 'queue_suspended' ||
+      isQueueCircuitBreakerBlockReason(blockReason)
+    ) {
+      return;
+    }
 
     const expectedEpoch = abortEpoch;
     const turnKey = `${sessionId}:${stopTurnId}:${expectedEpoch}`;
@@ -984,9 +1007,11 @@ export function useSessionQueue(
     queueSuspended,
     blockReason,
     abortEpoch,
+    resuming,
     enqueue,
     remove,
     move,
+    resume,
     reload,
   };
 }

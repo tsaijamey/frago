@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Loader2, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
+import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
@@ -158,8 +159,17 @@ function InlineSessionPane({
     }
     if (latestFailed.kind === 'queue_delete' && latestFailed.targetItemId) {
       void sessionQueue.remove(latestFailed.targetItemId);
+      return;
+    }
+    if (latestFailed.kind === 'queue_resume') {
+      void sessionQueue.resume();
     }
   }, [activeSessionId, latestFailed, sessionQueue]);
+
+  const queueCircuitBreakerReason =
+    sessionQueue.queueSuspended && isQueueCircuitBreakerBlockReason(sessionQueue.blockReason)
+      ? sessionQueue.blockReason
+      : null;
 
   const inlineNotice = useMemo(
     () =>
@@ -181,8 +191,24 @@ function InlineSessionPane({
           activeSessionId && latestFailed && latestFailed.kind !== 'outbound'
             ? handleRetryFailedIntent
             : undefined,
+        queueCircuitBreakerReason,
+        queueResuming: sessionQueue.resuming,
+        onResumeQueue: activeSessionId
+          ? () => {
+              void sessionQueue.resume();
+            }
+          : undefined,
       }),
-    [noticeDecision, t, activeSessionId, latestFailed, handleRetryFailedIntent]
+    [
+      noticeDecision,
+      t,
+      activeSessionId,
+      latestFailed,
+      handleRetryFailedIntent,
+      queueCircuitBreakerReason,
+      sessionQueue.resuming,
+      sessionQueue.resume,
+    ]
   );
 
   const cards = useDecisionCards({

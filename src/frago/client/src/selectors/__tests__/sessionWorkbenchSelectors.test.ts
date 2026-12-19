@@ -179,6 +179,7 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       'reconcile_unconfirmed',
       'queue_add_failed',
       'queue_delete_failed',
+      'queue_resume_failed',
       'decision_submit_failed',
       'unknown_error',
     ] as const;
@@ -187,5 +188,127 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       expect(text.length).toBeGreaterThan(4);
       expect(text).not.toMatch(/HTTP\s*\d+|queue_rev|inbox_rev|boot_id|ontology|watermark/i);
     }
+  });
+
+  it('PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1-FE：故障熔断复用单一 ComposerNotice 渲染双语大白话与「恢复队列」动作，且失败映射 queue_resume_failed 优先承接', async () => {
+    const stableSelect = createStableWorkbenchNoticeSelector();
+    const idleDecision = stableSelect({
+      entry: undefined,
+      wsConnected: true,
+      wsReconciling: false,
+      effectiveBlockedByCard: false,
+    });
+    const onResume = vi.fn();
+
+    await i18n.changeLanguage('zh');
+    const driftedZh = resolveComposerNotice({
+      decision: idleDecision,
+      branchNotice: null,
+      t: i18n.t.bind(i18n),
+      queueCircuitBreakerReason: 'submit_view_drifted',
+      onResumeQueue: onResume,
+    });
+    expect(driftedZh?.tone).toBe('error');
+    expect(driftedZh?.text).toBe(
+      '当前终端画面切到了列表分栏，已暂停自动投递以免误操作。可点击右侧恢复重试，或在下方撤销队首消息。'
+    );
+    expect(driftedZh?.text).not.toContain('submit_view_drifted');
+    expect(driftedZh?.actionLabel).toBe('恢复队列');
+    expect(driftedZh?.onAction).toBe(onResume);
+
+    const openZh = resolveComposerNotice({
+      decision: idleDecision,
+      branchNotice: null,
+      t: i18n.t.bind(i18n),
+      queueCircuitBreakerReason: 'queue_retry_circuit_open',
+      onResumeQueue: onResume,
+    });
+    expect(openZh?.tone).toBe('error');
+    expect(openZh?.text).toBe(
+      '队首消息连续投递未成功，队列已自动暂停保护。可点击右侧恢复重试，或在下方撤销该消息以继续后续队列。'
+    );
+    expect(openZh?.text).not.toContain('queue_retry_circuit_open');
+    expect(openZh?.actionLabel).toBe('恢复队列');
+
+    // 恢复中防重入：按钮置空
+    const resumingZh = resolveComposerNotice({
+      decision: idleDecision,
+      branchNotice: null,
+      t: i18n.t.bind(i18n),
+      queueCircuitBreakerReason: 'submit_view_drifted',
+      queueResuming: true,
+      onResumeQueue: onResume,
+    });
+    expect(resumingZh?.actionLabel).toBe('恢复中…');
+    expect(resumingZh?.onAction).toBeUndefined();
+
+    // 英文词表逐字核验
+    await i18n.changeLanguage('en');
+    const driftedEn = resolveComposerNotice({
+      decision: idleDecision,
+      branchNotice: null,
+      t: i18n.t.bind(i18n),
+      queueCircuitBreakerReason: 'submit_view_drifted',
+      onResumeQueue: onResume,
+    });
+    expect(driftedEn?.text).toBe(
+      'The terminal view drifted away from the conversation. Auto-delivery is paused for safety. Click Resume Queue to retry, or cancel the first queued item below.'
+    );
+    expect(driftedEn?.actionLabel).toBe('Resume Queue');
+
+    const openEn = resolveComposerNotice({
+      decision: idleDecision,
+      branchNotice: null,
+      t: i18n.t.bind(i18n),
+      queueCircuitBreakerReason: 'queue_retry_circuit_open',
+      onResumeQueue: onResume,
+    });
+    expect(openEn?.text).toBe(
+      'Delivery failed repeatedly for the first queued message, so the queue was paused for protection. Click Resume Queue to retry, or cancel the item below to continue.'
+    );
+    expect(openEn?.actionLabel).toBe('Resume Queue');
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'queue_resume_failed')).not.toMatch(
+      /HTTP\s*\d+|queue_resume_failed|queue_rev/i
+    );
+
+    // P1 failed（如恢复失败 queue_resume_failed）必须优先压过故障熔断常驻提示，让用户看到失败并可重试/关闭
+    await i18n.changeLanguage('zh');
+    const failedEntry = {
+      ...createEmptyLedgerEntry('s-1', 'boot-1', 1000),
+      optimistic: [
+        {
+          clientIntentId: 'res-fail-1',
+          sessionId: 's-1',
+          kind: 'queue_resume' as const,
+          text: '',
+          lifecycleState: 'failed' as const,
+          errorCode: 'queue_resume_failed' as const,
+          createdAt: 1000,
+          updatedAt: 1100,
+        },
+      ],
+    };
+    const failedDecision = stableSelect({
+      entry: failedEntry,
+      wsConnected: true,
+      wsReconciling: false,
+      effectiveBlockedByCard: false,
+    });
+    const onRetry = vi.fn();
+    const onDismiss = vi.fn();
+    const failedNotice = resolveComposerNotice({
+      decision: failedDecision,
+      branchNotice: null,
+      t: i18n.t.bind(i18n),
+      queueCircuitBreakerReason: 'submit_view_drifted',
+      onResumeQueue: onResume,
+      onRetryFailed: onRetry,
+      onDismissFailed: onDismiss,
+    });
+    expect(failedNotice?.tone).toBe('error');
+    expect(failedNotice?.text).toBe('未能恢复队列投递，请稍后重试');
+    expect(failedNotice?.actionLabel).toBe('重试');
+    expect(failedNotice?.onAction).toBe(onRetry);
+    expect(failedNotice?.onDismiss).toBe(onDismiss);
   });
 });

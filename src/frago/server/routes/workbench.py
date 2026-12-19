@@ -3555,11 +3555,17 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=503, detail=str(e)) from e
     except TmuxSendError as e:
-        # 驱动层确认投喂未落地（重试耗尽仍未写入会话记录）：立即向页面显式报错，
+        # 驱动层确认投喂未落地或终端视图偏离：经人话清洗后立即向页面显式报错，
         # 绝不静默假装已发送或落入完成轮询空等超时。
         decision_send_guard.release_claim(decision_claim)
-        logger.warning("workbench send TmuxSendError (sid=%s): %s", sid, e)
-        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+        logger.warning(
+            "workbench send TmuxSendError (sid=%s, kind=%s): %s",
+            sid,
+            getattr(e, "error_kind", "other"),
+            e,
+        )
+        friendly = session_send.sanitize_user_facing_error(str(e))
+        raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from e
     except Exception as e:  # noqa: BLE001 — 驱动失败照实交代，NEVER 吞成"发出去了"
         decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
@@ -3827,7 +3833,7 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
 
 @router.delete("/workbench/sessions/{sid}/queue/{item_id}")
 async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[str, Any]:
-    """从会话自有消息队列中删除指定的一条消息。"""
+    """从会话自有消息队列中删除指定的一条消息；若清除了故障熔断队首则自动解挂。"""
     try:
         items = await asyncio.to_thread(workbench_queue.remove_item, sid, item_id)
         ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
@@ -3838,6 +3844,8 @@ async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[st
         "items": items,
         "queue_rev": int(ctrl.get("queue_rev") or 0),
         "abort_epoch": int(ctrl.get("abort_epoch") or 0),
+        "queue_suspended": bool(ctrl.get("queue_suspended", False)),
+        "block_reason": ctrl.get("block_reason"),
     }
 
 
@@ -3845,7 +3853,7 @@ async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[st
 async def reorder_workbench_session_queue(
     sid: str, request: QueueReorderRequest
 ) -> dict[str, Any]:
-    """重排或批量更新会话自有消息队列中的条目顺序。"""
+    """重排或批量更新会话自有消息队列中的条目顺序；若故障队首被调离首位则自动解挂。"""
     try:
         items = await asyncio.to_thread(workbench_queue.reorder_queue, sid, request.item_ids)
         ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
@@ -3856,6 +3864,30 @@ async def reorder_workbench_session_queue(
         "items": items,
         "queue_rev": int(ctrl.get("queue_rev") or 0),
         "abort_epoch": int(ctrl.get("abort_epoch") or 0),
+        "queue_suspended": bool(ctrl.get("queue_suspended", False)),
+        "block_reason": ctrl.get("block_reason"),
+    }
+
+
+@router.post("/workbench/sessions/{sid}/queue/resume")
+async def resume_workbench_session_queue(sid: str) -> dict[str, Any]:
+    """显式解除会话队列的挂起/故障熔断态，清零队首故障计数并恢复下一拍自动投递。"""
+    try:
+        ctrl = await asyncio.to_thread(workbench_queue.resume_queue, sid)
+        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+        if items:
+            await asyncio.to_thread(
+                workbench_queue.schedule_auto_inject_after_settle, sid, delay_s=0.3
+            )
+    except UnknownSessionFamily as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return {
+        "sid": sid,
+        "items": items,
+        "queue_rev": int(ctrl.get("queue_rev") or 0),
+        "abort_epoch": int(ctrl.get("abort_epoch") or 0),
+        "queue_suspended": bool(ctrl.get("queue_suspended", False)),
+        "block_reason": ctrl.get("block_reason"),
     }
 
 

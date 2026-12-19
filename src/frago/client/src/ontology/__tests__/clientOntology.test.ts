@@ -15,6 +15,7 @@ import {
   LEDGER_MAX_SESSIONS,
   LEDGER_TOOL_RESULT_MAX_BYTES,
   NOTICE_ARBITRATION_STATES,
+  QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS,
   RECONCILE_MAX_BATCH_SESSIONS,
   STALLED_SOFT_THRESHOLD_MS,
   TERMINAL_INTENT_LIFECYCLE_STATES,
@@ -29,6 +30,7 @@ import {
   evictLedgerGc,
   getIntentLifecycleState,
   isHarnessOfficiallySubscribed,
+  isQueueCircuitBreakerBlockReason,
   mergeHarnessSubscriptionItems,
   partitionModelRankingItems,
   reconcileCausalInvariant,
@@ -931,5 +933,43 @@ describe('Rev.3 Gate 1 · 直发/拍板通道防误核销护栏（R3-C3）与六
     expect(batches[0]).toHaveLength(30);
     expect(batches[1]).toHaveLength(5);
     expect(batches[0][0]).toBe('s-34');
+  });
+
+  it('PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1-FE：只读识别故障熔断阻断码且 queue_resume 意图不误匹配对话记录', () => {
+    expect([...QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS]).toEqual([
+      'submit_view_drifted',
+      'queue_retry_circuit_open',
+    ]);
+    expect(isQueueCircuitBreakerBlockReason('submit_view_drifted')).toBe(true);
+    expect(isQueueCircuitBreakerBlockReason('queue_retry_circuit_open')).toBe(true);
+    expect(isQueueCircuitBreakerBlockReason('queue_suspended')).toBe(false);
+    expect(isQueueCircuitBreakerBlockReason(null)).toBe(false);
+    expect(isQueueCircuitBreakerBlockReason(undefined)).toBe(false);
+
+    const resumeIntent = mkIntent({
+      clientIntentId: 'res-1',
+      kind: 'queue_resume',
+      text: '',
+      baselineRecordMaxSeq: 1,
+    });
+    const res = reconcileCausalInvariant({
+      records: [
+        {
+          id: 'u-2',
+          seq: 2,
+          ts: 20_000,
+          kind: 'user.say',
+          agent_path: [],
+          payload: { text: '' },
+        },
+      ],
+      queueItems: [],
+      optimisticIntents: [resumeIntent],
+      hasPendingCard: false,
+      lastObservedUserSeq: 1,
+      serverBootId: 'boot-1',
+      abortEpoch: 0,
+    });
+    expect(res.matchedIntentIds).not.toContain('res-1');
   });
 });

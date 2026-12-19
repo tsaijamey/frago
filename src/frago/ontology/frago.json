@@ -652,7 +652,21 @@
           "borrowed_terminal_protected",
           "inject_locked",
           "queue_suspended",
-          "single_writer_locked"
+          "single_writer_locked",
+          "submit_view_drifted",
+          "queue_retry_circuit_open"
+        ],
+        "circuit_breaker_block_reasons": [
+          "submit_view_drifted",
+          "queue_retry_circuit_open"
+        ],
+        "queue_retry_ledger_fields": [
+          "retry_item_id",
+          "consecutive_hard_failures",
+          "next_retry_after_ms",
+          "auto_rebuild_attempts",
+          "last_failure_kind",
+          "last_failure_reason"
         ],
         "current_code_locations": [
           "src/frago/session/store.py",
@@ -661,7 +675,7 @@
           "src/frago/session/transcript_completion.py",
           "src/frago/server/services/workbench_queue.py"
         ],
-        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（打断临界期防抢注挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。"
+        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（队列自动投递挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。其中故障熔断阻断码（submit_view_drifted、queue_retry_circuit_open）与瞬时打断挂起正交分离，豁免空闲态自动解挂；队首故障退避账本字段（queue_retry_ledger_fields）在队首 item_id 变更、成功投递、移除/调离故障队首或显式调用恢复接口时清空。"
       },
       {
         "class_id": "DesktopInstanceRuntimeState",

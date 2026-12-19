@@ -3155,7 +3155,9 @@
         "inject_locked": "会话正在切换中，请稍候再试",
         "session_missing": "未找到目标会话，请重新选择",
         "no_binding_to_resume": "当前会话尚未建立可恢复上下文，请等待首轮初始化完成后再试",
-        "borrowed_terminal_protected": "该终端由外部窗口托管，无法从此界面直接中止"
+        "borrowed_terminal_protected": "该终端由外部窗口托管，无法从此界面直接中止",
+        "submit_view_drifted": "当前终端画面切到了列表分栏，已暂停自动投递以免误操作。可点击右侧恢复重试，或在下方撤销队首消息。",
+        "queue_retry_circuit_open": "队首消息连续投递未成功，队列已自动暂停保护。可点击右侧恢复重试，或在下方撤销该消息以继续后续队列。"
       }
     },
     "queue": {
@@ -3167,6 +3169,7 @@
       "blockedByCard": "最后一轮存在待确认交互卡 · 暂停自动输入",
       "readyToInject": "即将自动发送最早一条",
       "suspendedHint": "已暂停自动发送，等待当前打断消息完成",
+      "circuitBreakerPausedHint": "投递异常，队列已暂停保护",
       "moveUp": "上移",
       "moveDown": "下移",
       "remove": "撤销",
@@ -3372,6 +3375,8 @@
       "checkStatusAction": "核对状态",
       "checkingStatusAction": "核对中…",
       "retryAction": "重试",
+      "resumeQueueAction": "恢复队列",
+      "resumingQueueAction": "恢复中…",
       "errors": {
         "send_rejected": "刚才的消息没发出去，已保留内容可重试",
         "session_not_found": "找不到这项任务，请刷新后再试",
@@ -3381,6 +3386,7 @@
         "reconcile_unconfirmed": "已核对，刚才的内容尚未送达，已保留内容可重试",
         "queue_add_failed": "刚才的排队消息未能加入，已保留内容可重试",
         "queue_delete_failed": "未能取消该排队消息，请稍后重试",
+        "queue_resume_failed": "未能恢复队列投递，请稍后重试",
         "decision_submit_failed": "刚才的选择未能送达，请重新确认",
         "unknown_error": "刚才的操作未能送达，已保留内容可重试"
       }

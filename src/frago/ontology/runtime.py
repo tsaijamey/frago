@@ -163,6 +163,24 @@ SESSION_BLOCK_REASONS: tuple[str, ...] = (
     "inject_locked",
     "queue_suspended",
     "single_writer_locked",
+    "submit_view_drifted",
+    "queue_retry_circuit_open",
+)
+
+CIRCUIT_BREAKER_BLOCK_REASONS: frozenset[str] = frozenset(
+    {
+        "submit_view_drifted",
+        "queue_retry_circuit_open",
+    }
+)
+
+QUEUE_RETRY_LEDGER_FIELDS: tuple[str, ...] = (
+    "retry_item_id",
+    "consecutive_hard_failures",
+    "next_retry_after_ms",
+    "auto_rebuild_attempts",
+    "last_failure_kind",
+    "last_failure_reason",
 )
 
 #: ``AgentSessionProcess`` 在代码里的落点。``frago.json`` 把它登记为 ``Occurrent.Process``

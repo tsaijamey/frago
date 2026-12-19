@@ -50,7 +50,8 @@ import RecordStream from '@/components/sessionWorkbench/RecordStream';
 import { RecordOverrideContext, RecordVoiceContext } from '@/components/sessionWorkbench/RecordCard';
 import Composer from '@/components/sessionWorkbench/Composer';
 import { DecisionCardContext } from '@/components/sessionWorkbench/DecisionCard';
-import { checkStalledIntents } from '@/commands/sessionCommands';
+import { checkStalledIntents, resumeSessionQueueCommand } from '@/commands/sessionCommands';
+import { isIntentActive, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import StartTeamPanel from '@/components/vibeTeaming/StartTeamPanel';
 import { useWorkbenchRecords, type WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
@@ -881,6 +882,14 @@ function MySide({
     reconcileOffline,
     effectiveBlockedByCard: false,
   });
+  const queueCircuitBreakerReason =
+    ledgerEntry?.queue.queueSuspended &&
+    isQueueCircuitBreakerBlockReason(ledgerEntry?.queue.blockReason)
+      ? ledgerEntry.queue.blockReason
+      : null;
+  const queueResuming = Boolean(
+    ledgerEntry?.optimistic.some((it) => it.kind === 'queue_resume' && isIntentActive(it))
+  );
   const teamNotice = useMemo(
     () =>
       resolveComposerNotice({
@@ -893,8 +902,13 @@ function MySide({
         onDismissFailed: () => {
           useSessionLedgerStore.getState().dismissFailedIntent(sessionId);
         },
+        queueCircuitBreakerReason,
+        queueResuming,
+        onResumeQueue: () => {
+          void resumeSessionQueueCommand(sessionId);
+        },
       }),
-    [noticeDecision, t, sessionId]
+    [noticeDecision, t, sessionId, queueCircuitBreakerReason, queueResuming]
   );
 
   const cards = useDecisionCards({

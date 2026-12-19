@@ -252,13 +252,17 @@ class UiSessionRunner:
                 session.driver.submit(session, text)
             except TmuxSendError as exc:
                 logger.warning(
-                    "ui session submit_when_idle aborted: submit unconfirmed (session=%s, agent=%s): %s",
+                    "ui session submit_when_idle aborted: submit unconfirmed (session=%s, agent=%s, kind=%s): %s",
                     session_id,
                     agent_type or self._agent_type,
+                    getattr(exc, "error_kind", "other"),
                     exc,
                 )
                 clear = session.driver.clear_input
-                if clear is not None:
+                if (
+                    clear is not None
+                    and getattr(exc, "error_kind", "other") not in ("view_drifted", "busy")
+                ):
                     with contextlib.suppress(Exception):
                         clear(session)
                 raise

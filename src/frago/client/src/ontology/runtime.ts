@@ -56,6 +56,24 @@ export const NOTICE_ARBITRATION_STATES = [
 ] as const;
 export type NoticeArbitrationState = (typeof NOTICE_ARBITRATION_STATES)[number];
 
+export const QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS = [
+  'submit_view_drifted',
+  'queue_retry_circuit_open',
+] as const;
+export type QueueCircuitBreakerBlockReason =
+  (typeof QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS)[number];
+
+const QUEUE_CIRCUIT_BREAKER_BLOCK_REASON_SET: ReadonlySet<string> = new Set(
+  QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS
+);
+
+/** 只读识别后端权威本体定义的队列故障熔断阻断码（不复制业务实体，不改后端语义）。 */
+export function isQueueCircuitBreakerBlockReason(
+  reason: string | null | undefined
+): reason is QueueCircuitBreakerBlockReason {
+  return typeof reason === 'string' && QUEUE_CIRCUIT_BREAKER_BLOCK_REASON_SET.has(reason);
+}
+
 export type IntentErrorCode =
   | 'send_rejected'
   | 'session_not_found'
@@ -65,6 +83,7 @@ export type IntentErrorCode =
   | 'reconcile_unconfirmed'
   | 'queue_add_failed'
   | 'queue_delete_failed'
+  | 'queue_resume_failed'
   | 'decision_submit_failed'
   | 'unknown_error';
 
@@ -407,7 +426,12 @@ export function applyAuthoritativeDelta<
   return out;
 }
 
-export type OptimisticIntentKind = 'outbound' | 'queue_add' | 'queue_delete' | 'decision_answer';
+export type OptimisticIntentKind =
+  | 'outbound'
+  | 'queue_add'
+  | 'queue_delete'
+  | 'queue_resume'
+  | 'decision_answer';
 
 export interface OptimisticIntent {
   clientIntentId: string;
@@ -1005,6 +1029,10 @@ export function reconcileCausalInvariant(input: CausalReconcileInput): CausalRec
       if (intent.targetItemId && !authoritativeQueueIdSet.has(intent.targetItemId)) {
         matchedIntentIds.push(intent.clientIntentId);
       }
+      continue;
+    }
+
+    if (intent.kind === 'queue_resume') {
       continue;
     }
 

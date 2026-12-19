@@ -114,6 +114,33 @@ _BUSY = re.compile(
 # 输入框那一行：只有 ``>``。用于确认框是空的，以及读屏退路判答案的边界。
 _INPUT_BOX = re.compile(r"(?m)^\s*>\s*$")
 
+# 非目标单栏对话视图标识（PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1）：
+# 1. ``_AGENT_VIEW_SPLIT_RE``：明确左侧分栏「Agent View」列表标识（就绪探针与投喂前置闸门均拦截）；
+# 2. ``_NEW_CONVERSATION_HEADER_RE``：顶部「◆ New conversation」新建欢迎屏标识——仅在投喂闸门且
+#    ``had_baseline=True``（已有历史记录的老对话）时拦截，严禁放进 ``_READY`` 以免打死全新裸起冷启动。
+_AGENT_VIEW_SPLIT_RE = re.compile(
+    r"(?m)(?:^\s*◆\s+Agent\s+View\b|\?\s+all\s+keys\s*·\s*alt\+\[\s+list)"
+)
+_NEW_CONVERSATION_HEADER_RE = re.compile(r"(?m)(?:^|│)\s*◆\s+New\s+conversation\b")
+_VIEW_DRIFT_SETTLE_POLLS = 3
+_VIEW_DRIFT_SETTLE_INTERVAL_S = 0.2
+
+
+def is_agent_view_split(pane: str) -> bool:
+    """判断 agy 终端是否处于左侧分栏「Agent View」视图。"""
+    return bool(pane and _AGENT_VIEW_SPLIT_RE.search(pane))
+
+
+def is_view_drifted(pane: str, *, had_baseline: bool = False) -> bool:
+    """判断 agy 终端是否已偏离目标单栏对话视图。
+
+    - 命中分栏标识（``◆ Agent View`` / ``? all keys · alt+[ list``）恒为偏离；
+    - 已有历史记录基线（``had_baseline=True``）却停留在 ``◆ New conversation`` 欢迎屏，亦判为偏离。
+    """
+    if is_agent_view_split(pane):
+        return True
+    return bool(had_baseline and pane and _NEW_CONVERSATION_HEADER_RE.search(pane))
+
 
 def _control_tail(pane: str, lines: int = _CONTROL_TAIL_LINES) -> str:
     """截取 agy 终端底部控制区（最后 ``lines`` 个非空行：状态栏 + 输入框 + 实时转轮）。
@@ -129,15 +156,18 @@ def _control_tail(pane: str, lines: int = _CONTROL_TAIL_LINES) -> str:
 
 
 class _AgyReady:
-    """就绪 = 状态栏在就绪态 **且** 底部控制区没有忙碌标记。鸭子兼容 ``PaneMatcher``。
+    """就绪 = 状态栏在就绪态 **且** 底部控制区没有忙碌标记 **且** 未切入 Agent View 分栏。
 
     只看输入框的话，忙碌中那一拍同样命中（输入框本来就空着），提示词会在模型还在
-    干活时被投进去。状态栏那一句才是三态真正的分界。
+    干活时被投进去。状态栏那一句才是三态真正的分界；同时必须排除明确的分栏视图，
+    但不拦截 ``◆ New conversation``，确保全新裸起会话冷启动零回归。
     """
 
     name = "agy-ready"
 
     def matches(self, text: str) -> bool:
+        if is_agent_view_split(text):
+            return False
         tail = _control_tail(text)
         return _FOOTER_READY.matches(tail) and not is_terminal_busy(text)
 
@@ -736,6 +766,19 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     if callable(capture):
         with contextlib.suppress(Exception):
             pane_now = capture() or ""
+    if is_agent_view_split(pane_now):
+        sid = str(getattr(session, "session_id", None) or "")
+        logger.warning(
+            "agy pane drifted into Agent View split screen; refusing to type any keystrokes (session=%s)",
+            sid,
+        )
+        raise TmuxSendError(
+            sid,
+            f"agy 会话终端已切入代理分栏视图（Agent View），已拦截投喂以防误新建会话（session={sid}）",
+            tmux_name=str(getattr(session, "tmux_name", "") or ""),
+            tail=pane_now[-400:],
+            error_kind="view_drifted",
+        )
     if _pane_looks_busy(pane_now):
         sid = str(getattr(session, "session_id", None) or "")
         logger.warning(
@@ -747,11 +790,43 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             f"agy 会话终端正在执行前台生成，暂不可输入（session={sid}）",
             tmux_name=str(getattr(session, "tmux_name", "") or ""),
             tail=pane_now[-400:],
+            error_kind="busy",
         )
 
     _claim_once(session)
     baseline = _transcript_size(session)
     had_baseline = baseline is not None and baseline > 0
+    if had_baseline and is_view_drifted(pane_now, had_baseline=True):
+        # 已有历史记录的老对话若顶部出现 ◆ New conversation，先短暂复核排除冷启动加载瞬态；
+        # 若仍停留在新建对话屏，0 击键即刻拦截，杜绝向非目标会话投喂。
+        sleep_fn = getattr(session, "_sleep", None)
+        still_drifted = True
+        if callable(capture) and not is_agent_view_split(pane_now):
+            for _ in range(_VIEW_DRIFT_SETTLE_POLLS):
+                if callable(sleep_fn):
+                    sleep_fn(_VIEW_DRIFT_SETTLE_INTERVAL_S)
+                recheck = ""
+                with contextlib.suppress(Exception):
+                    recheck = capture() or ""
+                if recheck:
+                    pane_now = recheck
+                if not is_view_drifted(pane_now, had_baseline=True):
+                    still_drifted = False
+                    break
+        if still_drifted:
+            sid = str(getattr(session, "session_id", None) or "")
+            logger.warning(
+                "agy existing session pane drifted onto New conversation screen (baseline=%s); refusing to type (session=%s)",
+                baseline,
+                sid,
+            )
+            raise TmuxSendError(
+                sid,
+                f"agy 会话终端已偏离原对话视图（停留在新建对话屏），已拦截投喂以防误新建会话（session={sid}）",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                tail=pane_now[-400:],
+                error_kind="view_drifted",
+            )
     prepared = _prepare_agy_prompt(prompt, session_id=session.session_id)
     squeezed_tail = "".join(prepared.split())[-_TAIL_CHARS:]
     if squeezed_tail:
@@ -806,6 +881,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 tmux_name=str(getattr(session, "tmux_name", "") or ""),
                 attempts=attempts,
                 tail=tail,
+                error_kind="submit_unconfirmed",
             )
         logger.debug(
             "agy cold-start submit unconfirmed after %d enters; falling through to "

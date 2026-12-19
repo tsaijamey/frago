@@ -39,6 +39,7 @@
  *    任何一家的原生写法，codex 那种把 `/名字` 当自己命令拦下的事就不会发生。
  */
 
+import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import {
   useCallback,
   useEffect,
@@ -620,6 +621,11 @@ export default function Composer({
   const effectiveBlockCode = serverBlockReason || queueBlockReason || null;
   const effectiveBlockMessage = useMemo(() => {
     if (!effectiveBlockCode || effectiveBlockCode === 'running') return null;
+    if (isQueueCircuitBreakerBlockReason(effectiveBlockCode)) {
+      // 故障熔断提示统一复用既有 ComposerNotice 槽位（含「恢复队列」动作按钮）；
+      // 已通过 ComposerNotice 承接时避免重复叠加，未传 notice 时也绝不裸露英文内部码。
+      return notice ? null : t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
+    }
     const knownKeys = [
       'pending_decision_card',
       'queue_suspended',
@@ -632,7 +638,7 @@ export default function Composer({
       return t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
     }
     return effectiveBlockCode;
-  }, [effectiveBlockCode, t]);
+  }, [effectiveBlockCode, notice, t]);
   /**
    * 引用刚落进来时光标该停在哪。
    *
@@ -960,7 +966,9 @@ export default function Composer({
                   {queueBlockedByCard
                     ? t('workbench.queue.blockedByCard')
                     : queueSuspended
-                      ? t('workbench.queue.suspendedHint')
+                      ? isQueueCircuitBreakerBlockReason(queueBlockReason)
+                        ? t('workbench.queue.circuitBreakerPausedHint')
+                        : t('workbench.queue.suspendedHint')
                       : t('workbench.queue.waitingForTurn')}
                 </span>
               </span>
@@ -1179,7 +1187,9 @@ export default function Composer({
             }`}
           >
             <GitBranch size={12} className="shrink-0" />
-            <span className="min-w-0 truncate">{notice.text}</span>
+            <span className="min-w-0 truncate" title={notice.text}>
+              {notice.text}
+            </span>
             {notice.actionLabel ? (
               <>
                 <span aria-hidden>·</span>

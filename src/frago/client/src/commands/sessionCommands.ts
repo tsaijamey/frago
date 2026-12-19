@@ -34,6 +34,7 @@ export function classifyHttpErrorCode(
   if (status >= 500) return 'server_unavailable';
   if (kind === 'queue_add') return 'queue_add_failed';
   if (kind === 'queue_delete') return 'queue_delete_failed';
+  if (kind === 'queue_resume') return 'queue_resume_failed';
   if (kind === 'decision_answer') return 'decision_submit_failed';
   return 'send_rejected';
 }
@@ -650,6 +651,8 @@ export async function removeSessionQueueItemCommand(
       items?: LedgerQueuedItem[];
       queue_rev?: number;
       abort_epoch?: number;
+      queue_suspended?: boolean;
+      block_reason?: string | null;
       server_boot_id?: string;
     };
     const latest = useSessionLedgerStore.getState();
@@ -658,6 +661,8 @@ export async function removeSessionQueueItemCommand(
       items: data.items ?? [],
       queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
       abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+      queueSuspended: data.queue_suspended,
+      blockReason: data.block_reason,
       serverBootId: data.server_boot_id ?? null,
       allowUnversioned: typeof data.queue_rev !== 'number',
     });
@@ -698,12 +703,16 @@ export async function reorderSessionQueueCommand(
       items?: LedgerQueuedItem[];
       queue_rev?: number;
       abort_epoch?: number;
+      queue_suspended?: boolean;
+      block_reason?: string | null;
       server_boot_id?: string;
     };
     useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
       items: data.items ?? [],
       queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
       abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+      queueSuspended: data.queue_suspended,
+      blockReason: data.block_reason,
       serverBootId: data.server_boot_id ?? null,
       allowUnversioned: typeof data.queue_rev !== 'number',
     });
@@ -711,6 +720,89 @@ export async function reorderSessionQueueCommand(
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * 显式恢复因故障熔断或挂起而暂停的会话队列（POST /api/workbench/sessions/{sid}/queue/resume）。
+ * 失败统一映射结构化错误码 queue_resume_failed，严禁写入面向界面的自然语言字符串。
+ */
+export async function resumeSessionQueueCommand(sessionId: string): Promise<boolean> {
+  if (!sessionId) return false;
+  if (inFlightRegistry.hasAliveForSession(sessionId, 'queue_resume')) return false;
+
+  const now = Date.now();
+  const clientIntentId = nextClientIntentId('optimistic-resume');
+  const store = useSessionLedgerStore.getState();
+
+  const existingOptimistic = store.sessionsById[sessionId]?.optimistic ?? [];
+  for (const it of existingOptimistic) {
+    if (it.kind === 'queue_resume' && getIntentLifecycleState(it) === 'failed') {
+      store.dismissFailedIntent(sessionId, it.clientIntentId);
+    }
+  }
+
+  store.addOptimisticIntent({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_resume',
+    text: '',
+    lifecycleState: 'queued_local',
+    source: 'composer',
+    createdAt: now,
+    updatedAt: now,
+  });
+  const lock = inFlightRegistry.register({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_resume',
+    startedAt: now,
+  });
+  store.transitionOptimisticIntent(sessionId, clientIntentId, 'in_flight', { nowMs: now });
+
+  try {
+    const res = await fetch(
+      `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue/resume`,
+      { method: 'POST', signal: lock.controller.signal }
+    );
+    if (!res.ok) {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+          errorCode: 'queue_resume_failed',
+        });
+      return false;
+    }
+    const data = (await res.json()) as {
+      items?: LedgerQueuedItem[];
+      queue_rev?: number;
+      abort_epoch?: number;
+      queue_suspended?: boolean;
+      block_reason?: string | null;
+      server_boot_id?: string;
+    };
+    const latest = useSessionLedgerStore.getState();
+    latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled');
+    latest.applyQueueSnapshot(sessionId, {
+      items: data.items ?? [],
+      queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
+      abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+      queueSuspended: data.queue_suspended ?? false,
+      blockReason: data.block_reason ?? null,
+      serverBootId: data.server_boot_id ?? null,
+      allowUnversioned: typeof data.queue_rev !== 'number',
+    });
+    getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
+    return true;
+  } catch {
+    useSessionLedgerStore
+      .getState()
+      .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode: 'queue_resume_failed',
+      });
+    return false;
+  } finally {
+    inFlightRegistry.release(clientIntentId);
   }
 }
 
