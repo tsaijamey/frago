@@ -115,6 +115,13 @@ export default function ModelEfficiencySettings({
     );
   }
 
+  const isNeverProbed = Boolean(
+    subscriptions?.never_probed ||
+      rankings?.status === 'never_probed' ||
+      rankings?.status === 'never' ||
+      !rankings?.generated_at,
+  );
+
   const lastUpdatedText = rankings?.generated_at
     ? formatShortTimestamp(rankings.generated_at)
     : subscriptions?.snapshot_at
@@ -161,7 +168,7 @@ export default function ModelEfficiencySettings({
         </div>
       )}
 
-      {degradedHarnesses.length > 0 && (
+      {!isNeverProbed && degradedHarnesses.length > 0 && (
         <div className="salert warn" role="status" data-testid="mrank-degraded-banner">
           <AlertTriangle size={14} className="mrank-alert-ico mrank-warn-ico" />
           <div className="mrank-alert-body">
@@ -174,7 +181,7 @@ export default function ModelEfficiencySettings({
         </div>
       )}
 
-      {rankings?.stale && !refreshing && (
+      {!isNeverProbed && rankings?.stale && !refreshing && (
         <div className="salert warn" role="status" data-testid="mrank-stale-banner">
           <Clock size={14} className="mrank-alert-ico mrank-warn-ico" />
           <div className="mrank-alert-body">
@@ -233,6 +240,8 @@ export default function ModelEfficiencySettings({
         externalHarnesses={externalHarnesses}
         builtinHarness={builtinHarness}
         harnessBindings={connections?.harnesses}
+        roleBindings={connections?.bindings}
+        neverProbed={isNeverProbed}
         probingHarnesses={probingHarnesses}
         harnessErrorCodes={harnessErrorCodes}
         onRetryHarness={(agent) => void retryHarnessProbe(agent)}

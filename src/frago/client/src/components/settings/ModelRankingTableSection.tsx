@@ -318,7 +318,10 @@ export default function ModelRankingTableSection({
                                 {formatRankIndex(idx)}
                               </span>
                             </td>
-                            <td data-label={t('settings.models.ranking.colModel')}>
+                            <td
+                              className="mrank-td-model"
+                              data-label={t('settings.models.ranking.colModel')}
+                            >
                               <div className="mrank-mname-row">
                                 <span className="mrank-mname" title={item.model_id}>
                                   {item.model_id}
@@ -335,6 +338,11 @@ export default function ModelRankingTableSection({
                               <div className="mrank-msub">
                                 <span
                                   className={`mrank-src-pill ${isOfficial ? 'is-official' : 'is-api'}`}
+                                  title={
+                                    isOfficial
+                                      ? `${t('settings.models.ranking.officialTag')} · ${item.primary_harness || item.source_label || ''}`
+                                      : `Profile API · ${item.profile_name || item.source_label || ''}`
+                                  }
                                 >
                                   {isOfficial
                                     ? `${t('settings.models.ranking.officialTag')} · ${item.primary_harness || item.source_label || ''}`
@@ -364,8 +372,10 @@ export default function ModelRankingTableSection({
                               </div>
                             </td>
                             <td data-label={t('settings.models.ranking.colSpeed')}>
-                              <div className="mrank-spd">{formatTps(item.tps)}</div>
-                              <div className="mrank-spd-sub">{formatTtft(item.ttft_ms)}</div>
+                              <div className="mrank-spd-stack">
+                                <div className="mrank-spd">{formatTps(item.tps)}</div>
+                                <div className="mrank-spd-sub">{formatTtft(item.ttft_ms)}</div>
+                              </div>
                             </td>
                             <td data-label={t('settings.models.ranking.colEfficiency')}>
                               <div className="mrank-eff-wrap">

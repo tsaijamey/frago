@@ -925,7 +925,8 @@
         "officialUnverified": "Official (unverified)",
         "profileApi": "Profile API",
         "unbound": "Unbound",
-        "followProfile": "Local Profile"
+        "followProfile": "Local Profile",
+        "unboundApiProfile": "No API Profile bound"
       },
       "harnesses": {
         "title": "Local Harness Official Subscription Probes & Bindings",
@@ -934,7 +935,19 @@
         "retryRow": "Retry",
         "expandReceipt": "Receipt",
         "collapseReceipt": "Hide receipt",
-        "noReceiptYet": "Not probed yet",
+        "noReceiptYet": "Not verified yet — click refresh above to run the first check.",
+        "noReceiptExpanded": "No local probe has run yet. Click \"Re-probe & evaluate now\" above to view the sanitized command receipt here.",
+        "summary": {
+          "neverProbed": "Not verified yet — click refresh above to check official subscription.",
+          "neverProbedNotInstalled": "Not installed on this machine; install and sign in to verify.",
+          "subscribed": "Official subscription verified; official models are included in today's ranking.",
+          "subscribedWithCount": "Official subscription verified ({{count}} official models included in today's ranking).",
+          "apiKeyOnly": "API key mode only — no official subscription verified; excluded from official pool.",
+          "unsubscribed": "No official subscription found; clones will route via available local API profiles.",
+          "notInstalled": "Not installed on this machine; excluded from official pool.",
+          "probeTimeout": "Verification timed out; treated as unverified — click Retry to check again.",
+          "probeError": "Verification did not complete; treated as unverified — click Retry to check again."
+        },
         "weeklyQuotaPct": "{{pct}}% weekly left",
         "empty": "No external harness probe records yet. Run the first probe above.",
         "builtinBadge": "Built-in kernel",
@@ -974,6 +987,8 @@
           "T4": "Long-context synthesis"
         },
         "dims": {
+          "coding": "Coding & engineering",
+          "reasoning": "Architecture & reasoning",
           "coding_reasoning": "Coding & architecture",
           "tool_use": "Tool-use accuracy",
           "long_context": "Long-context following",

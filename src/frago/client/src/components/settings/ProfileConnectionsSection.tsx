@@ -13,7 +13,11 @@ import type {
   ProfileItem,
 } from '@/types/api';
 import { sanitizeEndpointHost } from '@/ontology/readonlyProjection';
-import { formatLatencyMs, getProfileSafeMaskedKey } from './modelEfficiencyHelpers';
+import {
+  formatLatencyMs,
+  getProfileSafeMaskedKey,
+  resolveProfileProtocols,
+} from './modelEfficiencyHelpers';
 
 interface ProfileConnectionsSectionProps {
   connections: ConnectionsResponse | null;
@@ -47,23 +51,7 @@ export default function ProfileConnectionsSection({
     return rawProfiles.map((profile) => {
       const host = sanitizeEndpointHost(profile.url) || profile.endpoint_type || '—';
       const maskedKey = getProfileSafeMaskedKey(profile);
-
-      const protocolSet = new Set<string>();
-      if (profile.channels && profile.channels.length > 0) {
-        for (const ch of profile.channels) {
-          if (ch.protocol) {
-            protocolSet.add(
-              ch.protocol.toLowerCase() === 'responses'
-                ? 'Responses'
-                : ch.protocol.toLowerCase() === 'anthropic'
-                  ? 'Anthropic'
-                  : ch.protocol,
-            );
-          }
-        }
-      } else if (profile.kind === 'endpoint') {
-        protocolSet.add('Anthropic');
-      }
+      const protocols = resolveProfileProtocols(profile);
 
       const matchedRankings = readyItems.filter(
         (item) => item.source_kind === 'profile_api' && item.profile_id === profile.id,
@@ -106,7 +94,7 @@ export default function ProfileConnectionsSection({
         profile,
         host,
         maskedKey,
-        protocols: [...protocolSet],
+        protocols,
         rankedCount,
         bestTtftMs,
         roles: roleChips,
@@ -161,9 +149,16 @@ export default function ProfileConnectionsSection({
               <tbody>
                 {rows.map((row) => (
                   <tr key={row.profile.id} data-testid={`mrank-profile-row-${row.profile.id}`}>
-                    <td data-label={t('settings.models.profiles.colProfile')}>
-                      <div className="mrank-pname">{row.profile.name}</div>
-                      <div className="mrank-phost">{row.host}</div>
+                    <td
+                      className="mrank-td-profile"
+                      data-label={t('settings.models.profiles.colProfile')}
+                    >
+                      <div className="mrank-pname" title={row.profile.name}>
+                        {row.profile.name}
+                      </div>
+                      <div className="mrank-phost" title={row.host}>
+                        {row.host}
+                      </div>
                     </td>
                     <td data-label={t('settings.models.profiles.colKey')}>
                       <span

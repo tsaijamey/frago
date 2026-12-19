@@ -28,6 +28,11 @@ import type { WebSocketMessage } from '@/api/websocket';
 import { MessageType } from '@/api/websocket';
 import ModelEfficiencySettings from '../ModelEfficiencySettings';
 import SettingsPage from '../SettingsPage';
+import { useHashRoute } from '@/hooks/useHashRoute';
+import {
+  extractFourDimensions,
+  resolveProfileProtocols,
+} from '../modelEfficiencyHelpers';
 
 const mocks = vi.hoisted(() => ({
   getHarnessSubscriptions: vi.fn(),
@@ -911,6 +916,225 @@ describe('ModelEfficiencySettings · 全边界态与交互契约单测', () => {
     // 从页内单跳按钮切回「常规」
     fireEvent.click(screen.getByTestId('mrank-jump-harnesses'));
     expect(screen.getByTestId('settings-nav-general')).toHaveAttribute('aria-current', 'true');
+  });
+
+  it('QA-P1-01：与 useHashRoute 联调时，#/settings/models 与 #/settings?tab=models 均精准落入模型页且地址栏不被洗回 #/settings', async () => {
+    function HarnessedSettings() {
+      useHashRoute();
+      return <SettingsPage />;
+    }
+
+    // 场景 A：#/settings/models
+    window.history.replaceState(null, '', '/#/settings/models');
+    const { unmount } = render(<HarnessedSettings />);
+    expect(await screen.findByTestId('settings-nav-models')).toHaveAttribute('aria-current', 'true');
+    expect(await screen.findByTestId('model-efficiency-settings')).toBeInTheDocument();
+    expect(window.location.hash).toBe('#/settings/models');
+    unmount();
+
+    // 场景 B：#/settings?tab=models
+    window.history.replaceState(null, '', '/#/settings?tab=models');
+    render(<HarnessedSettings />);
+    expect(await screen.findByTestId('settings-nav-models')).toHaveAttribute('aria-current', 'true');
+    expect(await screen.findByTestId('model-efficiency-settings')).toBeInTheDocument();
+    expect(window.location.hash).toBe('#/settings?tab=models');
+  });
+
+  it('QA-P1-02：主榜与 Profile 表格具备卡片流纵向排布结构，防止 768px 重叠与 390px 长模型名被挤没', async () => {
+    const longRankings = mkHealthyRankings();
+    longRankings.items[0].model_id = 'anthropic/claude-sonnet-4-6-extended-preview';
+    mocks.getModelRankings.mockResolvedValue(longRankings);
+
+    const { container } = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    await screen.findByTestId('mrank-ranking-table');
+
+    const modelCell = container.querySelector('td.mrank-td-model');
+    expect(modelCell).not.toBeNull();
+    expect(modelCell?.querySelector('.mrank-mname-row .mrank-mname')?.textContent).toBe(
+      'anthropic/claude-sonnet-4-6-extended-preview',
+    );
+    expect(modelCell?.querySelector('.mrank-msub .mrank-src-pill')).not.toBeNull();
+    expect(container.querySelector('.mrank-spd-stack')).not.toBeNull();
+    expect(container.querySelector('td.mrank-td-profile')).not.toBeNull();
+  });
+
+  it('QA-P1-03：底座卡片默认折叠态仅展示纯业务白话不露英文命令；零配置态无捏造 status 命令且隐藏超 24 小时警示条', async () => {
+    // 1) 正常已探测态：默认折叠不露命令行与 exit code，展开后才可见原始回执
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    const claudeCard = await screen.findByTestId('harness-card-claude');
+    expect(claudeCard.textContent).not.toContain('claude auth status');
+    expect(claudeCard.textContent).not.toContain('exit 0');
+    expect(screen.getByTestId('harness-summary-claude')).toHaveTextContent('已查得有效官方订阅');
+
+    fireEvent.click(claudeCard);
+    const receipt = screen.getByTestId('harness-receipt-claude');
+    expect(receipt.textContent).toContain('$ claude auth status --json (exit 0)');
+
+    cleanup();
+
+    // 2) 零配置未探测态：无捏造 $ <cli> status，且不展示「超过 24 小时」或降级警示条
+    mocks.getHarnessSubscriptions.mockResolvedValue({
+      server_boot_id: 'boot-1',
+      probe_rev: 0,
+      snapshot_at: null,
+      never_probed: true,
+      harnesses: [
+        {
+          agent_type: 'claude',
+          display_name: 'Claude Code',
+          installed: true,
+          subscription_status: 'unsubscribed',
+          has_official_subscription: false,
+          binding_mode: 'official_unverified_or_missing',
+          bound_profile_id: 'official',
+          bound_profile_name: 'Official subscription',
+          probe_command: null,
+          probe_exit_code: null,
+          probed_at: null,
+        },
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: false,
+          subscription_status: 'not_installed',
+          has_official_subscription: false,
+          binding_mode: 'official_unverified_or_missing',
+          bound_profile_id: 'official',
+          bound_profile_name: 'Official subscription',
+          probe_command: null,
+          probe_exit_code: null,
+          probed_at: null,
+        },
+        {
+          agent_type: 'coreagent',
+          display_name: 'CoreAgent',
+          installed: true,
+          subscription_capability: 'unsupported',
+          subscription_status: 'probe_unsupported',
+          has_official_subscription: false,
+          binding_mode: 'unbound',
+          bound_profile_id: 'official',
+          bound_profile_name: 'Official subscription',
+        },
+      ],
+    });
+    mocks.getModelRankings.mockResolvedValue(
+      mkHealthyRankings({
+        ranking_rev: 0,
+        snapshot_date: null,
+        generated_at: null,
+        status: 'never_probed',
+        stale: true,
+        summary: {
+          total_candidates: 0,
+          verified_count: 0,
+          degraded_count: 0,
+          unreachable_count: 0,
+          subscribed_harnesses: [],
+          profile_count: 0,
+        },
+        recommendations: {
+          best_efficiency: null,
+          fastest_lookup: null,
+          strongest_reasoning: null,
+          long_context: null,
+        },
+        items: [],
+        unavailable_items: [],
+      }),
+    );
+    mocks.getConnections.mockResolvedValue(mkConnections({ connections: [], harnesses: [], bindings: [] }));
+
+    const { container } = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    await screen.findByTestId('mrank-empty-zero-config');
+
+    expect(screen.queryByTestId('mrank-stale-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mrank-degraded-banner')).not.toBeInTheDocument();
+    expect(container.textContent).not.toContain('claude status');
+    expect(container.textContent).not.toContain('agy status');
+
+    // 即使手动展开未探测底座回执，也不得捏造命令
+    fireEvent.click(screen.getByTestId('harness-card-claude'));
+    const unprobedReceipt = screen.getByTestId('harness-receipt-claude');
+    expect(unprobedReceipt.textContent).not.toContain('claude status');
+    expect(unprobedReceipt.textContent).toContain('尚未执行本机探测');
+  });
+
+  it('QA-P2-01：对齐后端 capability_breakdown 真源 4 维键名（coding/reasoning/tool_use/long_context），消除空白 -', async () => {
+    const rankings = mkHealthyRankings();
+    rankings.items[0].capability_breakdown = {
+      coding: 82,
+      reasoning: 80,
+      tool_use: 83,
+      long_context: 78,
+    };
+    mocks.getModelRankings.mockResolvedValue(rankings);
+
+    expect(extractFourDimensions(rankings.items[0])).toEqual([
+      { key: 'coding', score: 82 },
+      { key: 'reasoning', score: 80 },
+      { key: 'tool_use', score: 83 },
+      { key: 'long_context', score: 78 },
+    ]);
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    const row = await screen.findByTestId('mrank-row-profile:p-or:deepseek-v4.1-flash');
+    fireEvent.click(row);
+
+    const expanded = screen.getByTestId('mrank-expand-profile:p-or:deepseek-v4.1-flash');
+    expect(within(expanded).getByText('82 / 100')).toBeInTheDocument();
+    expect(within(expanded).getByText('80 / 100')).toBeInTheDocument();
+    expect(within(expanded).getByText('83 / 100')).toBeInTheDocument();
+    expect(within(expanded).getByText('78 / 100')).toBeInTheDocument();
+    expect(within(expanded).queryByText('—')).not.toBeInTheDocument();
+  });
+
+  it('QA-P2-02：ASR openai 端点协议列显示 OpenAI 而非 Anthropic；CoreAgent 未绑 API Profile 时显示「未绑定 API Profile」', async () => {
+    const subs = mkHealthySubscriptions();
+    subs.harnesses = subs.harnesses.map((h) =>
+      h.agent_type === 'coreagent'
+        ? {
+            ...h,
+            binding_mode: 'official_unverified_or_missing',
+            bound_profile_id: 'official',
+            bound_profile_name: 'Official subscription',
+            bound_model: null,
+          }
+        : h,
+    );
+    mocks.getHarnessSubscriptions.mockResolvedValue(subs);
+
+    const conns = mkConnections();
+    const asrProfile = {
+      id: 'p-asr',
+      name: '语音转写 ASR',
+      kind: 'endpoint' as const,
+      endpoint_type: 'openai',
+      api_key_masked: 'sk-a****4444',
+      url: 'https://api.openai.com/v1',
+      // 模拟后端 profile_channels() 为所有 endpoint 补入默认 anthropic 通道
+      channels: [{ protocol: 'anthropic', url: 'https://api.openai.com/v1', models: ['whisper-1'] }],
+      is_active: false,
+      created_at: '2026-01-01',
+      updated_at: '2026-01-01',
+    };
+    conns.connections.push(asrProfile);
+    conns.bindings.push({ role: 'asr', profile_id: 'p-asr', connection: asrProfile, targets: [] });
+    mocks.getConnections.mockResolvedValue(conns);
+
+    expect(resolveProfileProtocols(asrProfile)).toEqual(['OpenAI']);
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    const asrRow = await screen.findByTestId('mrank-profile-row-p-asr');
+    expect(within(asrRow).getByText('OpenAI')).toBeInTheDocument();
+    expect(within(asrRow).queryByText('Anthropic')).not.toBeInTheDocument();
+
+    const coreRow = screen.getByTestId('harness-builtin-coreagent');
+    expect(within(coreRow).getByTestId('harness-coreagent-binding')).toHaveTextContent(
+      '未绑定 API Profile',
+    );
+    expect(coreRow.textContent).not.toContain('Official subscription');
   });
 });
 

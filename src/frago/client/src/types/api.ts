@@ -913,9 +913,11 @@ export type ModelRankingHealthStatus = 'verified' | 'degraded' | 'unreachable' |
 export type ModelRankingScene = 'efficiency' | 'fast' | 'reasoning' | 'long_context';
 
 export interface ModelCapabilityBreakdown {
-  coding_reasoning?: number | null;
+  coding?: number | null;
+  reasoning?: number | null;
   tool_use?: number | null;
   long_context?: number | null;
+  coding_reasoning?: number | null;
   latency_stability?: number | null;
   [key: string]: number | null | undefined;
 }

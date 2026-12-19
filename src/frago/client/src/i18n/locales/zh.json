@@ -925,7 +925,8 @@
         "officialUnverified": "官方绑定未核实",
         "profileApi": "Profile API 绑定",
         "unbound": "未绑定",
-        "followProfile": "跟随本地 Profile"
+        "followProfile": "跟随本地 Profile",
+        "unboundApiProfile": "未绑定 API Profile"
       },
       "harnesses": {
         "title": "本机 Harness 官方订阅探测与绑定现状",
@@ -934,7 +935,19 @@
         "retryRow": "重试",
         "expandReceipt": "回执",
         "collapseReceipt": "收起回执",
-        "noReceiptYet": "尚未执行命令探测",
+        "noReceiptYet": "尚未执行官方订阅核实，点击上方按钮可一键完成首次核验。",
+        "noReceiptExpanded": "尚未执行本机探测，暂无命令回执。点击上方「立即重新探测与评测」后可在此查看脱敏原始回执。",
+        "summary": {
+          "neverProbed": "尚未执行官方订阅核实，点击上方按钮即可完成首次核验。",
+          "neverProbedNotInstalled": "本机未检测到该工具，安装并登录后可点击上方按钮核实。",
+          "subscribed": "已查得有效官方订阅，官方模型已纳入今日可用主榜。",
+          "subscribedWithCount": "已查得有效官方订阅，{{count}} 个官方模型已纳入今日可用主榜。",
+          "apiKeyOnly": "仅检测到 API 密钥鉴权，未查得官方订阅，不纳入官方主榜。",
+          "unsubscribed": "未查到官方订阅，分身将自动改走本地可用外部通道。",
+          "notInstalled": "本机未安装该工具，不纳入官方可用主榜。",
+          "probeTimeout": "本次核实超时，暂按未查得处理，可点击右侧重试。",
+          "probeError": "本次核实未完成，暂按未查得处理，可点击右侧重试。"
+        },
         "weeklyQuotaPct": "周余 {{pct}}%",
         "empty": "尚未检测到外部 Harness 订阅记录，可点击上方按钮执行首次探测。",
         "builtinBadge": "内置自治内核",
@@ -974,6 +987,8 @@
           "T4": "长文通读与复盘"
         },
         "dims": {
+          "coding": "代码工程能力",
+          "reasoning": "复杂架构与推理",
           "coding_reasoning": "代码与架构推理",
           "tool_use": "工具调用准确率",
           "long_context": "长文指令遵循",

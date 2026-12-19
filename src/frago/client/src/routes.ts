@@ -63,6 +63,35 @@ const DETAIL_PAGE: Record<string, PageType> = {
   workspace: 'project_detail',
 };
 
+/** 设置页支持深链透传的一级 Tab 与常规页子 Tab 白名单（非法子段仍归流到 /settings）。 */
+export const SETTINGS_VALID_TABS = new Set<string>([
+  'capability',
+  'general',
+  'models',
+  'desktop',
+  'channels',
+  'appearance',
+  'about',
+]);
+
+export const SETTINGS_VALID_GENERAL_SUBS = new Set<string>([
+  'harnesses',
+  'sidecar',
+  'profiles',
+]);
+
+/** 校验并规范化 `/settings/<tab>[/<sub>]` 的合法子段；不合法时返回 null。 */
+export function normalizeSettingsSubpath(rawSubpath: string): string | null {
+  const parts = rawSubpath.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  const [tab, sub] = parts;
+  if (!SETTINGS_VALID_TABS.has(tab)) return null;
+  if (tab === 'general' && sub && SETTINGS_VALID_GENERAL_SUBS.has(sub)) {
+    return `general/${sub}`;
+  }
+  return tab;
+}
+
 /** 某一段单独出现时（后面没有编号），落到哪一页。 */
 const LIST_PAGE: Record<string, PageType> = (() => {
   const table: Record<string, PageType> = {};
@@ -85,10 +114,15 @@ export interface Route {
   id: string | null;
 }
 
-/** 这一页的地址是什么，形如 `/recipes/my-recipe`。 */
+/** 这一页的地址是什么，形如 `/recipes/my-recipe` 或 `/settings/models`。 */
 export function pathForPage(page: PageType, id?: string | null): string {
   const segment = PAGE_SEGMENT[page] ?? PAGE_SEGMENT[HOME_PAGE];
-  return id ? `/${segment}/${encodeURIComponent(id)}` : `/${segment}`;
+  if (!id) return `/${segment}`;
+  if (page === 'settings') {
+    const validSub = normalizeSettingsSubpath(id);
+    return validSub ? `/${segment}/${validSub}` : `/${segment}`;
+  }
+  return `/${segment}/${encodeURIComponent(id)}`;
 }
 
 /**
@@ -117,6 +151,12 @@ export function parsePath(raw: string): Route {
     // 虚拟桌面常驻在左侧菜单 desktop 项下，不作为 recipes 下面的临时子项。
     if (segment === 'app' && (id === 'agent_os' || id.startsWith('agent_os/'))) {
       return { page: 'desktop', id: null };
+    }
+    // 设置页合法二级 Tab 深链（如 `/settings/models`、`/settings/general/sidecar`）原样透传；
+    // 非法子段（如 `/settings/oauth`）仍归流到 `/settings`。
+    if (segment === 'settings') {
+      const validSettingsSub = normalizeSettingsSubpath(id);
+      if (validSettingsSub) return { page: 'settings', id: validSettingsSub };
     }
     const detail = DETAIL_PAGE[segment];
     if (detail) return { page: detail, id };

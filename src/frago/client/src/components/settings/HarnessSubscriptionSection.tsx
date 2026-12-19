@@ -14,21 +14,20 @@ import {
   RefreshCw,
   Terminal,
 } from 'lucide-react';
-import type { HarnessBinding, HarnessSubscriptionItem } from '@/types/api';
+import type { HarnessBinding, HarnessSubscriptionItem, RoleBinding } from '@/types/api';
 import {
   isHarnessOfficiallySubscribed,
   isHarnessProbeDegraded,
 } from '@/ontology/readonlyProjection';
-import {
-  buildExpandedProbeReceipt,
-  formatProbeReceiptSummary,
-} from './modelEfficiencyHelpers';
+import { buildExpandedProbeReceipt } from './modelEfficiencyHelpers';
 import type { ModelEfficiencyErrorCode } from './useModelEfficiency';
 
 interface HarnessSubscriptionSectionProps {
   externalHarnesses: HarnessSubscriptionItem[];
   builtinHarness: HarnessSubscriptionItem | null;
   harnessBindings?: HarnessBinding[];
+  roleBindings?: RoleBinding[];
+  neverProbed?: boolean;
   probingHarnesses: ReadonlySet<string>;
   harnessErrorCodes: Record<string, ModelEfficiencyErrorCode>;
   onRetryHarness: (agentType: string) => void;
@@ -39,6 +38,8 @@ export default function HarnessSubscriptionSection({
   externalHarnesses,
   builtinHarness,
   harnessBindings,
+  roleBindings,
+  neverProbed = false,
   probingHarnesses,
   harnessErrorCodes,
   onRetryHarness,
@@ -147,6 +148,65 @@ export default function HarnessSubscriptionSection({
     );
   };
 
+  const renderPlainSummary = (item: HarnessSubscriptionItem): string => {
+    const hasProbeRecord = Boolean(
+      item.probed_at || item.probe_command || item.probe_output_preview,
+    );
+    if (neverProbed && !hasProbeRecord) {
+      if (item.subscription_status === 'not_installed' || !item.installed) {
+        return t('settings.models.harnesses.summary.neverProbedNotInstalled');
+      }
+      return t('settings.models.harnesses.summary.neverProbed');
+    }
+    if (isHarnessOfficiallySubscribed(item)) {
+      const cnt = item.official_models_count ?? 0;
+      if (cnt > 0) {
+        return t('settings.models.harnesses.summary.subscribedWithCount', { count: cnt });
+      }
+      return t('settings.models.harnesses.summary.subscribed');
+    }
+    if (item.subscription_status === 'api_key_only') {
+      return t('settings.models.harnesses.summary.apiKeyOnly');
+    }
+    if (item.subscription_status === 'not_installed') {
+      return t('settings.models.harnesses.summary.notInstalled');
+    }
+    if (item.subscription_status === 'probe_timeout') {
+      return t('settings.models.harnesses.summary.probeTimeout');
+    }
+    if (item.subscription_status === 'probe_error') {
+      return t('settings.models.harnesses.summary.probeError');
+    }
+    if (!hasProbeRecord) {
+      return t('settings.models.harnesses.summary.neverProbed');
+    }
+    return t('settings.models.harnesses.summary.unsubscribed');
+  };
+
+  // CoreAgent 无原生官方订阅概念：仅当实际绑定了非 official 的 API Profile 时展示绑定名
+  const coreagentRoleBinding = roleBindings?.find((b) => b.role === 'coreagent');
+  const coreagentHarnessBinding = bindingByAgent.get('coreagent');
+  const rawCoreProfileId =
+    (coreagentRoleBinding?.profile_id && coreagentRoleBinding.profile_id !== 'official'
+      ? coreagentRoleBinding.profile_id
+      : null) ||
+    (builtinHarness?.bound_profile_id && builtinHarness.bound_profile_id !== 'official'
+      ? builtinHarness.bound_profile_id
+      : null) ||
+    (coreagentHarnessBinding?.main_profile_id &&
+    coreagentHarnessBinding.main_profile_id !== 'official'
+      ? coreagentHarnessBinding.main_profile_id
+      : null);
+  const rawCoreProfileName =
+    coreagentRoleBinding?.connection?.name ||
+    (rawCoreProfileId &&
+    builtinHarness?.bound_profile_name &&
+    builtinHarness.bound_profile_name.toLowerCase() !== 'official subscription'
+      ? builtinHarness.bound_profile_name
+      : null) ||
+    (rawCoreProfileId ? builtinHarness?.bound_model || rawCoreProfileId : null);
+  const hasCoreApiProfile = Boolean(rawCoreProfileId && rawCoreProfileName);
+
   return (
     <section className="mrank-card" data-testid="mrank-zone-harnesses">
       <div className="mrank-card-hd">
@@ -176,7 +236,8 @@ export default function HarnessSubscriptionSection({
               const isProbing =
                 probingHarnesses.has(item.agent_type) || probingHarnesses.has('__all__');
               const hasLocalRetryErr = Boolean(harnessErrorCodes[item.agent_type]);
-              const isDegraded = isHarnessProbeDegraded(item) || hasLocalRetryErr;
+              const isDegraded =
+                (!neverProbed && isHarnessProbeDegraded(item)) || hasLocalRetryErr;
               const binding = bindingByAgent.get(item.agent_type);
               const protocolLabel = item.protocol_label || binding?.protocol_label || item.protocol || '';
               const modelOrProfileText =
@@ -185,7 +246,10 @@ export default function HarnessSubscriptionSection({
                 binding?.main_native_model ||
                 binding?.detected_native_model ||
                 '—';
-              const receiptSummary = formatProbeReceiptSummary(item);
+              const plainSummary = renderPlainSummary(item);
+              const hasRealProbeReceipt = Boolean(
+                item.probe_command || item.probe_output_preview || item.probed_at,
+              );
               const showRetryBtn =
                 item.subscription_status === 'probe_timeout' ||
                 item.subscription_status === 'probe_error' ||
@@ -274,14 +338,11 @@ export default function HarnessSubscriptionSection({
                     </div>
                   )}
 
-                  <div className="mrank-probe-line">
-                    <span className="mrank-probe-cmd">
-                      $ {item.probe_command || `${item.agent_type} status`}
-                    </span>
-                    <span aria-hidden="true">→</span>
-                    <span className="mrank-probe-out">
-                      {receiptSummary || t('settings.models.harnesses.noReceiptYet')}
-                    </span>
+                  <div
+                    className="mrank-probe-summary"
+                    data-testid={`harness-summary-${item.agent_type}`}
+                  >
+                    {plainSummary}
                   </div>
 
                   {isOpen && (
@@ -290,7 +351,9 @@ export default function HarnessSubscriptionSection({
                       data-testid={`harness-receipt-${item.agent_type}`}
                       onClick={(e) => e.stopPropagation()}
                     >
-                      {buildExpandedProbeReceipt(item)}
+                      {hasRealProbeReceipt
+                        ? buildExpandedProbeReceipt(item)
+                        : t('settings.models.harnesses.noReceiptExpanded')}
                     </pre>
                   )}
                 </div>
@@ -309,13 +372,15 @@ export default function HarnessSubscriptionSection({
             <span>{t('settings.models.harnesses.builtinDesc')}</span>
           </div>
           <div className="mrank-builtin-row-r">
-            <span className="mrank-src-pill is-api">
-              {t('settings.models.binding.profileApi')}
+            <span className={`mrank-src-pill ${hasCoreApiProfile ? 'is-api' : 'is-off'}`}>
+              {hasCoreApiProfile
+                ? t('settings.models.binding.profileApi')
+                : t('settings.models.binding.unbound')}
             </span>
-            <span className="mrank-hcard-model">
-              {builtinHarness?.bound_profile_name ||
-                builtinHarness?.bound_model ||
-                t('settings.models.binding.followProfile')}
+            <span className="mrank-hcard-model" data-testid="harness-coreagent-binding">
+              {hasCoreApiProfile
+                ? rawCoreProfileName
+                : t('settings.models.binding.unboundApiProfile')}
             </span>
           </div>
         </div>

@@ -2771,6 +2771,9 @@
   font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mrank-src-pill.is-official {
@@ -2795,6 +2798,17 @@
   background: var(--bg-hover);
   border: 1px solid var(--border-subtle);
   color: var(--text-muted);
+}
+
+.mrank-probe-summary {
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  min-width: 0;
 }
 
 .mrank-probe-line {
@@ -2880,6 +2894,7 @@
   border-radius: 9px;
   overflow: hidden;
   min-width: 0;
+  container-type: inline-size;
 }
 
 .mrank-tbl {
@@ -2920,6 +2935,7 @@
   vertical-align: middle;
   color: var(--text-secondary);
   min-width: 0;
+  overflow: hidden;
 }
 
 .mrank-tbl tr.mrank-row {
@@ -3024,6 +3040,12 @@
   height: 100%;
   border-radius: 4px;
   background: var(--usage-fill);
+}
+
+.mrank-spd-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .mrank-spd {
@@ -3555,33 +3577,25 @@
   animation: mrank-spin 0.9s linear infinite;
 }
 
-/* === Responsive Breakpoints (Strictly aligned to globals.css 3-tier contract) === */
-@media (min-width: 641px) and (max-width: 1024px) {
+/* === Responsive Breakpoints (Tablet 768px + Phone 390px zero-overlap / zero-clipping) === */
+@media (min-width: 961px) and (max-width: 1180px) {
   .mrank-dims {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .mrank-col-model { width: 32%; }
-  .mrank-col-cap { width: 15%; }
-  .mrank-col-spd { width: 18%; }
+  .mrank-col-cap { width: 14%; }
+  .mrank-col-spd { width: 17%; }
   .mrank-col-eff { width: 17%; }
   .mrank-unavail-hint {
     display: none;
   }
 }
 
-@media (max-width: 640px) {
-  .mrank-hgrid,
-  .mrank-sgrid,
-  .mrank-skel-grid {
-    grid-template-columns: 1fr;
-  }
-
+/* 768px 平板扣除左侧主导航 + 设置二级导航后主区仅约 500px，6 列主榜与 5 列 Profile 表
+   在 <= 960px 或表格容器可用宽 <= 680px 时统一切换为纵向卡片流，彻底消除徽标重叠与右列裁切。 */
+@media (max-width: 960px) {
   .mrank-dims {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .mrank-meta-sep {
-    display: none;
   }
 
   .mrank-toolbar {
@@ -3594,7 +3608,6 @@
     max-width: 100%;
   }
 
-  /* Transform tables into clean vertical stacked cards on phone (390px) — zero horizontal overflow */
   .mrank-tbl,
   .mrank-tbl tbody {
     display: block;
@@ -3608,7 +3621,7 @@
 
   .mrank-tbl tr {
     display: block;
-    padding: 8px 10px;
+    padding: 10px 12px;
     border-bottom: 1px solid var(--border-color);
   }
 
@@ -3624,6 +3637,7 @@
     padding: 4px 0;
     border-bottom: 0;
     text-align: right;
+    overflow: visible;
   }
 
   .mrank-tbl td::before {
@@ -3633,6 +3647,57 @@
     font-weight: 500;
     text-align: left;
     flex-shrink: 0;
+  }
+
+  /* 卡片首行：模型名与来源徽标分两行纵向排布，防止长模型名在 390px/768px 被右侧来源胶囊挤压消失 */
+  .mrank-tbl td.mrank-td-model,
+  .mrank-tbl td.mrank-td-profile {
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 4px;
+    text-align: left;
+  }
+
+  .mrank-tbl td.mrank-td-model .mrank-mname-row {
+    width: 100%;
+  }
+
+  .mrank-tbl td.mrank-td-model .mrank-mname {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .mrank-tbl td.mrank-td-model .mrank-msub {
+    margin-top: 2px;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .mrank-tbl td.mrank-td-profile .mrank-pname,
+  .mrank-tbl td.mrank-td-profile .mrank-phost {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .mrank-tbl .mrank-spd-stack {
+    align-items: flex-end;
+  }
+
+  .mrank-tbl .mrank-cap-cell {
+    justify-content: flex-end;
+  }
+
+  .mrank-tbl .mrank-cap-cell .mrank-bar {
+    flex: 0 0 64px;
+  }
+
+  .mrank-tbl .mrank-tier-txt {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
   }
 
   .mrank-tbl tr.mrank-expand-tr {
@@ -3650,6 +3715,125 @@
   }
 
   .mrank-unavail-hint {
+    display: none;
+  }
+}
+
+@container (max-width: 680px) {
+  .mrank-tbl,
+  .mrank-tbl tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .mrank-tbl thead,
+  .mrank-tbl colgroup {
+    display: none;
+  }
+
+  .mrank-tbl tr {
+    display: block;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-color);
+  }
+
+  .mrank-tbl tr:last-child {
+    border-bottom: 0;
+  }
+
+  .mrank-tbl td {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 0;
+    border-bottom: 0;
+    text-align: right;
+    overflow: visible;
+  }
+
+  .mrank-tbl td::before {
+    content: attr(data-label);
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 500;
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  .mrank-tbl td.mrank-td-model,
+  .mrank-tbl td.mrank-td-profile {
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: flex-start;
+    gap: 4px;
+    text-align: left;
+  }
+
+  .mrank-tbl td.mrank-td-model .mrank-mname-row {
+    width: 100%;
+  }
+
+  .mrank-tbl td.mrank-td-model .mrank-mname {
+    white-space: normal;
+    overflow-wrap: anywhere;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .mrank-tbl td.mrank-td-model .mrank-msub {
+    margin-top: 2px;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .mrank-tbl td.mrank-td-profile .mrank-pname,
+  .mrank-tbl td.mrank-td-profile .mrank-phost {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .mrank-tbl .mrank-spd-stack {
+    align-items: flex-end;
+  }
+
+  .mrank-tbl .mrank-cap-cell {
+    justify-content: flex-end;
+  }
+
+  .mrank-tbl .mrank-cap-cell .mrank-bar {
+    flex: 0 0 64px;
+  }
+
+  .mrank-tbl .mrank-tier-txt {
+    overflow: visible;
+    text-overflow: clip;
+    white-space: normal;
+  }
+
+  .mrank-tbl tr.mrank-expand-tr {
+    padding: 0;
+  }
+
+  .mrank-tbl tr.mrank-expand-tr td {
+    display: block;
+    padding: 0;
+    text-align: left;
+  }
+
+  .mrank-tbl tr.mrank-expand-tr td::before {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .mrank-hgrid,
+  .mrank-sgrid,
+  .mrank-skel-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .mrank-meta-sep {
     display: none;
   }
 }

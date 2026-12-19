@@ -129,7 +129,7 @@ export function buildCloneCommand(item: ModelRankingItem): string {
 }
 
 export interface FourDimItem {
-  key: 'coding_reasoning' | 'tool_use' | 'long_context' | 'latency_stability';
+  key: 'coding' | 'reasoning' | 'tool_use' | 'long_context' | 'coding_reasoning' | 'latency_stability';
   score: number | null;
 }
 
@@ -138,11 +138,31 @@ export function extractFourDimensions(item: ModelRankingItem): FourDimItem[] {
   const pick = (v: number | null | undefined): number | null =>
     typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null;
 
+  // 优先对齐后端真源（src/frago/ranking/benchmarks.py & model_benchmarks.json）的 4 维键名
+  const coding = pick(bd?.coding);
+  const reasoning = pick(bd?.reasoning);
+  const toolUse = pick(bd?.tool_use);
+  const longContext = pick(bd?.long_context);
+
+  const hasLegacyOnly =
+    coding === null &&
+    reasoning === null &&
+    (pick(bd?.coding_reasoning) !== null || pick(bd?.latency_stability) !== null);
+
+  if (hasLegacyOnly) {
+    return [
+      { key: 'coding_reasoning', score: pick(bd?.coding_reasoning) },
+      { key: 'tool_use', score: toolUse },
+      { key: 'long_context', score: longContext },
+      { key: 'latency_stability', score: pick(bd?.latency_stability) },
+    ];
+  }
+
   return [
-    { key: 'coding_reasoning', score: pick(bd?.coding_reasoning) },
-    { key: 'tool_use', score: pick(bd?.tool_use) },
-    { key: 'long_context', score: pick(bd?.long_context) },
-    { key: 'latency_stability', score: pick(bd?.latency_stability) },
+    { key: 'coding', score: coding },
+    { key: 'reasoning', score: reasoning },
+    { key: 'tool_use', score: toolUse },
+    { key: 'long_context', score: longContext },
   ];
 }
 
@@ -199,12 +219,15 @@ export function formatProbeReceiptSummary(item: HarnessSubscriptionItem): string
 }
 
 export function buildExpandedProbeReceipt(item: HarnessSubscriptionItem): string {
-  if (item.probe_output_preview && item.probe_output_preview.trim()) {
-    return sanitizeDiagnosticText(item.probe_output_preview, 600);
-  }
   const lines: string[] = [];
-  if (item.probe_command) {
-    lines.push(`$ ${item.probe_command}`);
+  if (item.probe_command && item.probe_command.trim()) {
+    const exitPart =
+      typeof item.probe_exit_code === 'number' ? ` (exit ${item.probe_exit_code})` : '';
+    lines.push(`$ ${item.probe_command.trim()}${exitPart}`);
+  }
+  if (item.probe_output_preview && item.probe_output_preview.trim()) {
+    lines.push(sanitizeDiagnosticText(item.probe_output_preview, 600));
+    return lines.join('\n');
   }
   const payload: Record<string, unknown> = {
     subscription_status: item.subscription_status,
@@ -227,11 +250,66 @@ export function buildExpandedProbeReceipt(item: HarnessSubscriptionItem): string
       short_window_remaining_pct: g.short_window_remaining_pct ?? null,
     }));
   }
+  if (item.account_summary) {
+    payload.summary = sanitizeDiagnosticText(item.account_summary, 200);
+  }
   if (item.diagnostic_note) {
     payload.note = sanitizeDiagnosticText(item.diagnostic_note, 200);
   }
   lines.push(JSON.stringify(payload, null, 2));
   return lines.join('\n');
+}
+
+const OPENAI_ENDPOINT_TYPES = new Set([
+  'openai',
+  'openai_compatible',
+  'openai-compatible',
+  'azure_openai',
+  'azure-openai',
+]);
+
+function formatProtocolLabel(raw: string): string {
+  const low = raw.trim().toLowerCase();
+  if (low === 'responses') return 'Responses';
+  if (low === 'anthropic') return 'Anthropic';
+  if (low === 'openai') return 'OpenAI';
+  if (low === 'gemini') return 'Gemini';
+  return raw.trim();
+}
+
+/**
+ * 按 endpoint_type 与 channels 准确推导 Profile 协议通道标签：
+ * 后端 `profile_channels()` 会对全部 endpoint 补入一条默认 anthropic 通道，
+ * 因此当 endpoint_type 明确为 OpenAI 协议（如语音转写 ASR 的 `openai`）时，
+ * 不应被默认 anthropic 通道覆盖误显为 Anthropic。
+ */
+export function resolveProfileProtocols(profile: ProfileItem): string[] {
+  if (profile.kind !== 'endpoint') return [];
+  const epType = (profile.endpoint_type || '').trim().toLowerCase();
+  const isOpenAiEndpoint = OPENAI_ENDPOINT_TYPES.has(epType);
+  const protocolSet = new Set<string>();
+
+  if (isOpenAiEndpoint) {
+    protocolSet.add('OpenAI');
+  }
+
+  if (profile.channels && profile.channels.length > 0) {
+    for (const ch of profile.channels) {
+      const proto = (ch.protocol || '').trim().toLowerCase();
+      if (!proto) continue;
+      // endpoint_type 明确是 openai 时，忽略后端默认合成的 anthropic 槽位
+      if (isOpenAiEndpoint && proto === 'anthropic') continue;
+      protocolSet.add(formatProtocolLabel(proto));
+    }
+  } else if (!isOpenAiEndpoint) {
+    if (epType === 'gemini' || epType === 'google') {
+      protocolSet.add('Gemini');
+    } else {
+      protocolSet.add('Anthropic');
+    }
+  }
+
+  return [...protocolSet];
 }
 
 export function getProfileSafeMaskedKey(profile: ProfileItem): string {

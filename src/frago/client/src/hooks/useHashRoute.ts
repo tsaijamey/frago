@@ -19,12 +19,22 @@ export function useHashRoute(): void {
       const route = readLocationRoute();
       const state = usePageStore.getState();
       const currentId = activeRouteId(state);
-      // 旧名字的地址（`/teaming`）或直达真实路径（`/sessions/<id>`）读得出页面，
-      // 但地址栏要改写成规范的 `/#/<路径>`，否则人从这里复制出去的还是旧地址。
+      // 旧名字的地址（`/teaming`）或直达真实路径（`/sessions/<id>`、`/settings/models`）
+      // 读得出页面，但地址栏要改写成规范的 `/#/<路径>`，同时保留既有 hash 查询串（如 `?tab=models`），
+      // 避免把 `#/settings/models` 或 `#/settings?tab=models` 洗回 `#/settings`。
       const canonical = pathForPage(route.page, route.id);
-      const currentHashPath = window.location.hash.replace(/^#/, '').split('?')[0];
-      if (currentHashPath !== canonical || window.location.pathname !== '/') {
-        writeLocationRoute(canonical, true);
+      const rawHash = window.location.hash || '';
+      const qIdx = rawHash.indexOf('?');
+      const hashQuery = qIdx >= 0 ? rawHash.slice(qIdx) : '';
+      const currentHashPath = rawHash.replace(/^#/, '').split('?')[0];
+      const isHttp =
+        window.location.protocol === 'http:' || window.location.protocol === 'https:';
+      const needsPathnameReset =
+        isHttp &&
+        window.location.pathname !== '/' &&
+        window.location.pathname !== '/index.html';
+      if (currentHashPath !== canonical || needsPathnameReset) {
+        writeLocationRoute(`${canonical}${hashQuery}`, true);
       }
       // 地址栏说的就是现在这一页时不动手：`switchPage` 刚写完地址也会触发
       // hashchange，再落一次状态等于把同一次跳转做两遍。
