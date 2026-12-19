@@ -96,6 +96,10 @@ _COLLAPSIBLE_HEADING_KEYWORDS = (
     "排查细节",
 )
 
+# Mermaid fenced code block markers (must remain intact for feishu_send_message v4.1.0 rendering)
+_MERMAID_FENCE_OPEN_RE = re.compile(r"^```\s*mermaid(?:\s|$)", re.IGNORECASE)
+_MERMAID_FENCE_SEARCH_RE = re.compile(r"(?im)^\s*```\s*mermaid(?:\s|$)")
+
 
 def _normalize_path_key(raw_path: str) -> str:
     """Pure string normalization for matching link paths against attachment paths (no disk I/O)."""
@@ -429,6 +433,9 @@ def _extract_collapsible_sections(
         nonlocal code_idx
         block = m.group(1)
         inner_lines = block.splitlines()
+        # Preserve ```mermaid blocks intact for feishu_send_message v4.1.0 image/visual rendering
+        if inner_lines and _MERMAID_FENCE_OPEN_RE.match(inner_lines[0].strip()):
+            return block
         # Exclude opening and closing fence lines
         code_line_count = max(0, len(inner_lines) - 2)
         if code_line_count > capability.collapsible_code_min_lines:
@@ -456,7 +463,12 @@ def _extract_collapsible_sections(
         for sec_idx, (heading_line, sec_content) in enumerate(sec_pairs):
             heading_text = re.sub(r"^#{2,3}\s+", "", heading_line).strip()
             is_detail_section = any(kw in heading_text for kw in _COLLAPSIBLE_HEADING_KEYWORDS)
-            is_secondary_long = total_len > capability.collapsible_min_chars and sec_idx >= 1
+            has_mermaid = bool(_MERMAID_FENCE_SEARCH_RE.search(sec_content))
+            is_secondary_long = (
+                total_len > capability.collapsible_min_chars
+                and sec_idx >= 1
+                and not has_mermaid
+            )
             if (is_detail_section or is_secondary_long) and sec_content.strip():
                 sections.append(
                     {
@@ -492,7 +504,13 @@ def _build_overflow_summary(text: str, *, max_chars: int = 600) -> str:
 
     lead = ""
     bullets: list[str] = []
+    in_code_fence = False
     for ln in lines:
+        if ln.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
         if re.match(r"^#{1,6}\s+", ln):
             if not lead:
                 lead = re.sub(r"^#{1,6}\s+", "", ln).strip()
@@ -504,7 +522,7 @@ def _build_overflow_summary(text: str, *, max_chars: int = 600) -> str:
             continue
         if not lead:
             lead = ln
-        elif len(bullets) < 5 and len(ln) <= 140 and not ln.startswith("```"):
+        elif len(bullets) < 5 and len(ln) <= 140:
             bullets.append(f"- {ln}")
 
     pieces: list[str] = []

@@ -303,22 +303,107 @@ class TestB2EnvHooksAndPrompts:
         assert "FRAGO_CHANNEL" not in r_cli.env
 
     def test_frago_core_audit_rules_passes(self, tmp_path: Path) -> None:
+        """Validate all bundled builtin-rules.json rules via frago-core --match-only.
+
+        Note: ``frago-core --audit-rules`` reads compile-time ``env!("CARGO_MANIFEST_DIR")/src/review.rs``
+        and therefore panics in isolated containers / CI without the Rust source tree, nor does it
+        validate ``$HOME/.frago/hook/builtin-rules.json``. ``--match-only`` loads and compiles all
+        bundled rules from ``$HOME/.frago/hook/builtin-rules.json`` cleanly in any environment.
+        """
+        raw_rules = BUILTIN_RULES_PATH.read_text(encoding="utf-8")
+        rules_doc = json.loads(raw_rules)
+        rule_ids = {r["id"] for r in rules_doc["rules"]}
+        assert len(rule_ids) >= 56
+
         home_dir = tmp_path / "audit_home"
         hook_dir = home_dir / ".frago" / "hook"
         hook_dir.mkdir(parents=True)
-        (hook_dir / "builtin-rules.json").write_text(
-            BUILTIN_RULES_PATH.read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
+        (hook_dir / "builtin-rules.json").write_text(raw_rules, encoding="utf-8")
+
+        events = [
+            {"session_id": "audit-s1", "hook_event_name": "SessionStart"},
+            {
+                "session_id": "audit-s1",
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "请帮我汇总今天进展",
+            },
+            {
+                "session_id": "audit-s1",
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/tmp/a.md"},
+            },
+            {
+                "session_id": "audit-s1",
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/tmp/a.md"},
+            },
+        ]
+        jsonl = "\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n"
         binary = get_bundled_binary_path()
-        res = subprocess.run(
-            [str(binary), "--audit-rules"],
-            env={"HOME": str(home_dir), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-        )
-        assert res.returncode == 0, res.stderr
+        base_env = {"HOME": str(home_dir), "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+        scenarios = {
+            "feishu": {
+                **base_env,
+                "FRAGO_CONV_KEY": "feishu:group:oc_audit",
+                "FRAGO_SESSION_ORIGIN": "channel",
+                "FRAGO_CHANNEL": "feishu",
+                "FRAGO_SURFACE": "channel",
+            },
+            "webui": {
+                **base_env,
+                "FRAGO_CONV_KEY": "conv-webui-audit",
+                "FRAGO_SESSION_ORIGIN": "web",
+                "FRAGO_SURFACE": "webui",
+            },
+        }
+        matched: dict[str, list[list[str]]] = {}
+        for name, env in scenarios.items():
+            res = subprocess.run(
+                [str(binary), "--match-only"],
+                input=jsonl,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            assert res.returncode == 0, f"{name} failed: {res.stderr}"
+            assert res.stderr.strip() == "", f"{name} unexpected rule warning: {res.stderr}"
+            lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+            assert len(lines) == len(events), f"{name} line count mismatch: {res.stdout!r}"
+            parsed_rows: list[list[str]] = []
+            for ln in lines:
+                arr = json.loads(ln)
+                assert isinstance(arr, list)
+                assert all(isinstance(rid, str) and rid in rule_ids for rid in arr)
+                parsed_rows.append(arr)
+            matched[name] = parsed_rows
+
+        fs_start, fs_prompt, _fs_pre, fs_post = matched["feishu"]
+        assert "builtin-session-start-channel-feishu-guide" in fs_start
+        assert "builtin-session-start-delivery-mandate" in fs_start
+        assert "builtin-session-start-delivery-image-webui" not in fs_start
+        assert "builtin-session-start-long-task-reporting" not in fs_start
+        assert "builtin-prompt-channel-feishu-contract" in fs_prompt
+        assert "builtin-prompt-decision-card-channel" in fs_prompt
+        assert "builtin-prompt-file-links" not in fs_prompt
+        assert "builtin-prompt-image-grid" not in fs_prompt
+        assert "builtin-prompt-decision-card" not in fs_prompt
+        assert "builtin-post-tool-cite-sources" not in fs_post
+
+        wb_start, wb_prompt, _wb_pre, wb_post = matched["webui"]
+        assert "builtin-session-start-delivery-mandate" in wb_start
+        assert "builtin-session-start-delivery-image-webui" in wb_start
+        assert "builtin-session-start-long-task-reporting" in wb_start
+        assert "builtin-session-start-channel-feishu-guide" not in wb_start
+        assert "builtin-prompt-file-links" in wb_prompt
+        assert "builtin-prompt-image-grid" in wb_prompt
+        assert "builtin-prompt-decision-card" in wb_prompt
+        assert "builtin-prompt-channel-feishu-contract" not in wb_prompt
+        assert "builtin-prompt-decision-card-channel" not in wb_prompt
+        assert "builtin-post-tool-cite-sources" in wb_post
 
     def test_hook_isolation_feishu_vs_webui_via_real_frago_core_engine(
         self, tmp_path: Path
@@ -817,3 +902,164 @@ class TestB3OutboundFormatterAndCapabilityNegotiation:
             )
         staging_dir = tmp_path / "staging"
         assert not staging_dir.exists() or list(staging_dir.iterdir()) == []
+
+    def test_mermaid_block_preserved_by_outbound_formatter_for_v4_1_rendering(
+        self, tmp_path: Path
+    ) -> None:
+        # > 20-line Mermaid flowchart MUST NOT be collapsed as an ordinary code snippet,
+        # while a > 20-line Python block in the same reply IS still collapsed.
+        mermaid_lines = [
+            "```mermaid",
+            "flowchart LR",
+            "    A[立项与任务派发]:::done --> B[选题调研与引文]:::doing",
+            "    B --> C[论证与容器基准]:::todo",
+            "    C --> D[实验与数据锁版]:::todo",
+            "    D --> E[撰写与投递打包]:::todo",
+            *[f"    %% padding step {i}" for i in range(1, 20)],
+            "```",
+        ]
+        mermaid_block = "\n".join(mermaid_lines)
+        py_block = "```python\n" + "\n".join(f"v_{i} = {i}" for i in range(25)) + "\n```"
+
+        # Case 1: > 20-line Mermaid + > 20-line Python in Tier 1 reply
+        reply_md = f"# 论文流水线进展\n\n核心进展正常。\n\n{mermaid_block}\n\n{py_block}"
+        plan = OverflowRouter.route(channel="feishu", text=reply_md)
+        assert plan.reply_params["render_mode"] == "card"
+        assert "```mermaid" in plan.reply_params["text"]
+        assert "flowchart LR" in plan.reply_params["text"]
+        secs = plan.reply_params.get("collapsible_sections") or []
+        assert len(secs) == 1
+        assert "```python" in secs[0]["content"]
+        assert all("```mermaid" not in s["content"] for s in secs)
+
+        # Case 2: Non-detail H2 section containing Mermaid in a > 1000-char Tier 1 reply
+        # stays at top-level body (not auto-collapsed by secondary-long heuristic).
+        sec1_padding = "。".join(f"要点说明条目{i}内容完整核验通过" for i in range(42))
+        long_tier1 = (
+            "# 阶段总结\n\n"
+            f"## 阶段一进展\n\n{sec1_padding}\n\n"
+            f"## 流程进度图\n\n{mermaid_block}\n\n"
+            "## 技术细节\n\n这里是内部日志详情。"
+        )
+        assert 1000 < len(long_tier1) <= 1800
+        plan_h2 = OverflowRouter.route(channel="feishu", text=long_tier1)
+        assert "```mermaid" in plan_h2.reply_params["text"]
+        secs_h2 = plan_h2.reply_params.get("collapsible_sections") or []
+        assert any("技术细节" in s["title"] for s in secs_h2)
+        assert all("流程进度图" not in s["title"] for s in secs_h2)
+
+        # Case 3: Tier 2 overflow summary NEVER leaks raw Mermaid lines into summary bullets
+        overflow_md = (
+            "# 长文总报告\n\n"
+            f"{mermaid_block}\n\n"
+            "结论：全链路回归通过。\n\n"
+            + ("- 扩展说明：这是超长正文内容，用于触发溢出分流保护。\n" * 65)
+        )
+        assert len(overflow_md) > 1800
+        plan_ov = OverflowRouter.route(
+            channel="feishu",
+            text=overflow_md,
+            pdf_exporter=lambda _md, _out: False,
+            staging_root=tmp_path / "staging_mermaid",
+        )
+        try:
+            assert plan_ov.overflow_mode == "attachment"
+            summary_text = plan_ov.reply_params["text"]
+            assert "flowchart LR" not in summary_text
+            assert ":::done" not in summary_text
+            assert "```mermaid" not in summary_text
+        finally:
+            plan_ov.cleanup_staging()
+
+    def test_bundled_feishu_send_message_v4_1_mermaid_dual_layer_compat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import importlib.util
+        import sys
+
+        import frago
+        from frago.recipes.runtime import frago_recipe as frago_recipe_mod
+
+        bundled_dir = (
+            Path(frago.__file__).resolve().parent
+            / "resources"
+            / "recipes"
+            / "atomic"
+            / "system"
+            / "feishu_send_message"
+        )
+        recipe_md = (bundled_dir / "recipe.md").read_text(encoding="utf-8")
+        assert "version: 4.1.0" in recipe_md
+        assert not (bundled_dir / "__pycache__").exists()
+
+        # Copy into tmp_path before importing so Python never creates __pycache__ inside bundled resources
+        tmp_recipe = tmp_path / "feishu_send_message_v4_1.py"
+        tmp_recipe.write_text((bundled_dir / "recipe.py").read_text(encoding="utf-8"), encoding="utf-8")
+        monkeypatch.setitem(sys.modules, "frago_recipe", frago_recipe_mod)
+        # Suppress bare Recipe.main() auto-dispatch during module import in unit tests
+        monkeypatch.setattr(
+            frago_recipe_mod.Recipe, "main", classmethod(lambda cls, argv=None: None)
+        )
+
+        spec = importlib.util.spec_from_file_location(
+            "bundled_feishu_send_message_v4_1",
+            tmp_recipe,
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # Feed outbound_formatter output directly into bundled v4.1.0 Mermaid handler
+        raw_reply = (
+            "# 学术流水线进度\n\n"
+            "当前处于选题调研阶段：\n\n"
+            "```mermaid\n"
+            "flowchart LR\n"
+            "    A[立项与任务派发]:::done --> B[选题调研与引文]:::doing\n"
+            "    B --> C[论证与容器基准]:::todo\n"
+            "```"
+        )
+        plan = OverflowRouter.route(channel="feishu", text=raw_reply)
+        formatted_body = plan.reply_params["text"]
+        assert mod.has_mermaid_block(formatted_body)
+
+        inst = mod.FeishuSendMessage.__new__(mod.FeishuSendMessage)
+        inst.warn = lambda _msg: None
+
+        # Tier 1: Mock PNG render + upload -> inline img slot with img_key
+        valid_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 320)
+
+        def _fake_render_ok(_code: str, out_png: Path, timeout: int = 10) -> tuple[bool, str]:  # noqa: ARG001
+            out_png.write_bytes(valid_png)
+            return True, "mock_ok"
+
+        monkeypatch.setattr(mod, "render_mermaid_to_png", _fake_render_ok)
+        inst._upload_image = lambda _client, _png: "img_v3_mermaid_mock"
+        stats_t1 = {"rendered": 0, "fallback": 0}
+        rep_t1, slot_map_t1 = inst._prepare_mermaid_for_card(
+            None, formatted_body, counter=[0], stats=stats_t1
+        )
+        assert stats_t1 == {"rendered": 1, "fallback": 0}
+        assert len(slot_map_t1) == 1
+        img_el = next(iter(slot_map_t1.values()))
+        assert img_el["tag"] == "img"
+        assert img_el["img_key"] == "img_v3_mermaid_mock"
+        assert "flowchart LR" not in rep_t1
+
+        # Tier 2: Mock render failure -> visual progress chain fallback, ZERO raw syntax leak
+        monkeypatch.setattr(
+            mod,
+            "render_mermaid_to_png",
+            lambda _code, _png, timeout=10: (False, "no_browser_in_container"),
+        )
+        stats_t2 = {"rendered": 0, "fallback": 0}
+        rep_t2, slot_map_t2 = inst._prepare_mermaid_for_card(
+            None, formatted_body, counter=[0], stats=stats_t2
+        )
+        assert stats_t2 == {"rendered": 0, "fallback": 1}
+        assert slot_map_t2 == {}
+        assert "✅ 立项与任务派发" in rep_t2
+        assert "🔄 选题调研与引文" in rep_t2
+        assert "⬜ 论证与容器基准" in rep_t2
+        assert "flowchart LR" not in rep_t2
+        assert ":::done" not in rep_t2

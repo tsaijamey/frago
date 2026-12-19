@@ -2,8 +2,8 @@
 name: feishu_send_message
 type: atomic
 runtime: python
-version: 4.0.0
-description: "飞书智能出站：按内容自动分流 Card 2.0 阅读卡、富文本 post 与轻量纯文本，自动清洗本机路径，支持图文混排、引用回复、通用卡片刷新与撤回"
+version: 4.1.0
+description: "飞书智能出站：按内容自动分流 Card 2.0 阅读卡、富文本 post 与轻量纯文本，自动拦截并双层渲染 Mermaid 流程图（真图直嵌 + 视觉进度条兜底），自动清洗本机路径，支持图文混排、引用回复、通用卡片刷新与撤回"
 use_cases:
   - "常驻 PA 或员工会话答完一轮，将结构化回复自动排版为 Card 2.0 阅读卡并清洗不可点 file:// 路径"
   - "极短确认句（<=120 字、<=2 行、无 Markdown）保持轻量纯文本气泡，兼顾轻快呼吸感"
@@ -167,7 +167,13 @@ outputs:
     description: "发生降级时的失败原因说明；未降级为空字符串（send）"
   inline_images_count:
     type: integer
-    description: "本次内嵌进卡片/富文本的图片张数（send）"
+    description: "本次内嵌进卡片/富文本的图片张数（含用户 inline_images 与 Mermaid 真图渲染张数，send）"
+  mermaid_rendered_count:
+    type: integer
+    description: "本次成功渲染为高清 PNG 并直嵌卡片的 Mermaid 图表张数（send）"
+  mermaid_fallback_count:
+    type: integer
+    description: "本次通过第二层视觉进度链/步骤清单兜底转换的 Mermaid 图表数量（send）"
   correlation_id:
     type: string
     description: "decision_card 关联 ID（仅 decision_card 形态）"
@@ -194,7 +200,7 @@ dependencies: []
 ---
 # feishu_send_message
 
-frago 的飞书无状态智能出站配方（v4.0.0）。100% 兼容 v3.0.0 全参数与 `TaskLifecycle` 调用，按 C2 冻结阈值自动在轻量纯文本、Card JSON 2.0 阅读卡与富文本 `post` 之间分流并支持三级平滑降级。
+frago 的飞书无状态智能出站配方（v4.1.0）。100% 兼容 v3.0.0 / v4.0.0 全参数与 `TaskLifecycle` 调用，按 C2 冻结阈值自动在轻量纯文本、Card JSON 2.0 阅读卡与富文本 `post` 之间分流并支持三级平滑降级；全面拦截飞书不原生渲染的 ```` ```mermaid ```` 代码块并提供「真图直嵌 + 视觉进度条」双层零失败兜底。
 
 ## 它做什么
 
@@ -209,6 +215,9 @@ frago 的飞书无状态智能出站配方（v4.0.0）。100% 兼容 v3.0.0 全�
 1. **档位 0 轻量纯文本**：路径清洗后 `<=120` 字且 `<=2` 非空行且不含 Markdown 语法且未传卡片组件参数 → 走 `plain_text`。
 2. **档位 1 Card JSON 2.0**：仅当显式传 `card_title` 或首行是 `# ` 一级标题时启用 `wathet` 眉栏，否则采用无头极简白卡；2–3 列且 `<=12` 行简短表走原生 `table`（单卡 `<=5` 表），宽表/长表自动降级紧凑分层列表；细节/附录、`>20` 行代码块、`>1000` 字次要二级章节及本机参考文件清单自动收入 `collapsible_panel`（默认折叠，标题 `<=12` 字）。
 3. **三级平滑降级**：`L1 card_v2 → L2 rich_post (post) → L3 cleaned_plain_text (text)`，序列化硬上限 `28 KB`。
+4. **Mermaid 双层渲染兜底（v4.1.0）**：
+   - **第一层（真图直嵌，首选）**：拦截正文、二级章节、折叠区与透传 `card_json` 中的全部 ```` ```mermaid ```` 围栏，在 `0700` 独立临时目录（`tempfile.TemporaryDirectory`，退出自动清理，零落盘）渲染为柔白留白圆角高清 PNG（macOS 沙盒内走原生 `WKWebView` + 包内 `mermaid.min.js`/`frago-theme.js` 并修复 WebKit `foreignObject` 伪元素定位，Linux 跨平台走无头 Chromium / CLI SVG 备选），经 `POST /im/v1/images` 上传后在原位插入 `{"tag": "img", "img_key": ..., "mode": "fit_horizontal", "alt": {"tag": "plain_text", "content": "流程图"}}`，避免被误折进代码折叠面板；
+   - **第二层（零失败视觉进度条兜底）**：当渲染失败、超时、无渲染器、上传失败、离线单测或降级到 `post`/`text` 时，自动解析 `flowchart`/`graph` 节点状态（`:::done`→✅、`:::doing`→🔄、`:::todo`→⬜、`:::blocked`→⛔、`:::pick`→🎯、普通→•）与流向为视觉进度链，解析 `sequenceDiagram`/`stateDiagram` 为参与方与步骤箭头清单，严禁裸露原始 Mermaid 源码。
 
 ## 它不做什么
 

@@ -1,6 +1,6 @@
-# feishu_send_message 规格（v4.0.0）
+# feishu_send_message 规格（v4.1.0）
 
-> 依据放行单 `PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE`（决策 1、C2、C5、C6），在 100% 兼容 v3.0.0 全部参数与 `TaskLifecycle` 调用的前提下，升级为飞书智能出站配方。
+> 依据放行单 `PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE`（决策 1、C2、C5、C6）与 Mermaid 渲染热修要求，在 100% 兼容 v3.0.0 / v4.0.0 全部参数与 `TaskLifecycle` 调用的前提下，新增 Mermaid 代码块拦截与「真图直嵌 + 视觉进度条」双层零失败兜底。
 
 ## 机器读的部分
 
@@ -37,3 +37,8 @@ page: false
    - `clean_local_paths` 默认 `true`，纯字符串清洗 `[名](file:///...)`、裸 `file:///` 与本机用户目录前缀，绝不读取目标文件；
    - `inline_images` 声明 `path_access: read_file`，支持图文混排内嵌；
    - 支持 `action_links`、`collapsible_sections`、`card_json`、`reply_to_message_id`（原生引用回复）及 `patch_card` 通用卡片刷新。
+4. **Mermaid 双层零失败兜底（v4.0.0 → v4.1.0）**：
+   - 在 Card 2.0 编译前（含正文、二级章节、显式折叠区及透传 `card_json`）拦截全部 ```` ```mermaid ... ``` ```` 代码块，拆分为前后文本与图表占位块，防止被误折进代码 `collapsible_panel`；
+   - 第一层优先在 `0700` 独立临时目录（`tempfile.TemporaryDirectory`，`finally` 清理，绝不写共享 `/tmp` 与落点存储）将 Mermaid 渲染为柔白留白圆角高清 PNG（macOS 沙盒内走原生 `WKWebView` 加载包内 `mermaid.min.js` + `frago-theme.js`；Linux 跨平台支持无头 Chromium 及安全降级），上传 `POST /im/v1/images` 获取 `img_key` 后原位嵌入 `{"tag": "img", "img_key": ..., "mode": "fit_horizontal", "alt": {"tag": "plain_text", "content": "流程图"}}`；
+   - 第二层在渲染失败、超时、无工具、离线单测、上传异常或降级 `post`/`text` 时，自动解析 `flowchart`/`graph` 状态节点（`:::done`→✅、`:::doing`→🔄、`:::todo`→⬜、`:::blocked`→⛔、`:::pick`→🎯、普通→•）与流向、`sequenceDiagram`/`stateDiagram` 参与方与步骤箭头，绝不裸露 `flowchart LR` / `:::done` / `sequenceDiagram` 原始代码；
+   - 出参补充 `mermaid_rendered_count` 与 `mermaid_fallback_count`。
