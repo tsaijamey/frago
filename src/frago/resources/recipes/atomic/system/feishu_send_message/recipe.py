@@ -15,6 +15,7 @@
 本模块严格无状态、绝不触碰落点存储；Mermaid 渲染仅在 0700 独立临时目录完成并在 finally 清理。
 """
 
+import contextlib
 import copy
 import html
 import importlib.resources
@@ -686,7 +687,7 @@ def _can_read_mermaid_dir(candidate: Path) -> tuple[Path, Path] | None:
 
 
 def _find_mermaid_assets() -> tuple[Path, Path] | None:
-    """定位本机 frago 包内置的 mermaid.min.js 与 frago-theme.js（沙盒只读友好，零写盘）。"""
+    """定位本机 frago 包内置的 mermaid.min.js 与 frago-theme.js（零用户家目录硬编码依赖，沙盒只读友好，零写盘）。"""
     candidates: list[Path] = []
 
     # 1. 当前 Python 环境可直接 import frago 时优先读取
@@ -698,31 +699,40 @@ def _find_mermaid_assets() -> tuple[Path, Path] | None:
     except Exception:  # noqa: BLE001
         pass
 
-    # 2. 通过 frago 可执行脚本首行 shebang 反推其所属 venv 的 site-packages
-    frago_bin = shutil.which("frago") or str(Path.home() / ".local" / "bin" / "frago")
+    # 2. 相对自身路径（适配随包 Official 路径，兼容 3/4 层目录布局）
     try:
-        fb = Path(frago_bin)
-        if fb.is_file():
-            first_line = fb.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
-            if first_line.startswith("#!"):
-                interp = Path(first_line[2:].strip().split()[0])
-                venv_root = interp.parent.parent
-                for sp in venv_root.glob("lib/python*/site-packages/frago/resources/viewer/mermaid"):
-                    candidates.append(sp)
-    except Exception:  # noqa: BLE001
-        pass
-
-    # 3. 扫描 uv tool 安装目录（位于沙盒允许只读的 ~/.local/share/uv 下）
-    try:
-        uv_tools = Path.home() / ".local" / "share" / "uv" / "tools"
-        if uv_tools.is_dir():
-            for sp in uv_tools.glob("frago*/lib/python*/site-packages/frago/resources/viewer/mermaid"):
-                candidates.append(sp)
+        here_parents = Path(__file__).resolve().parents
+        for depth in (3, 4):
+            if len(here_parents) > depth:
+                candidates.append(here_parents[depth] / "viewer" / "mermaid")
     except OSError:
         pass
 
-    # 4. 当前解释器 prefix 下的 site-packages
-    for base in (Path(sys.prefix), Path(sys.base_prefix)):
+    # 3. 通过 PATH 中的 frago 可执行脚本首行 shebang 反推其所属 venv 的 site-packages
+    frago_bin = shutil.which("frago")
+    if frago_bin:
+        try:
+            fb = Path(frago_bin)
+            if fb.is_file():
+                lines = fb.read_text(encoding="utf-8", errors="ignore").splitlines()
+                first_line = lines[0].strip() if lines else ""
+                if first_line.startswith("#!"):
+                    interp = Path(first_line[2:].strip().split()[0])
+                    venv_root = interp.parent.parent
+                    for sp in venv_root.glob("lib/python*/site-packages/frago/resources/viewer/mermaid"):
+                        candidates.append(sp)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 4. 当前解释器 prefix / base_prefix / executable 上级目录下的 site-packages
+    interp_roots: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    try:
+        exe_parents = Path(sys.executable).resolve().parents
+        if len(exe_parents) > 1:
+            interp_roots.append(exe_parents[1])
+    except OSError:
+        pass
+    for base in interp_roots:
         try:
             for sp in base.glob("lib/python*/site-packages/frago/resources/viewer/mermaid"):
                 candidates.append(sp)
@@ -956,10 +966,8 @@ def render_mermaid_to_png(
 
     with tempfile.TemporaryDirectory(prefix="feishu-mermaid-") as td:
         tmp_dir = Path(td)
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(tmp_dir, 0o700)
-        except OSError:
-            pass
 
         assets = _find_mermaid_assets()
         if assets is not None:
@@ -1129,7 +1137,7 @@ def _flowchart_to_visual_text(lines: list[str]) -> str:
 
     # 统计出入度，判断是否为纯粹单线进度链
     out_adj: dict[str, list[tuple[str, str]]] = {nid: [] for nid in node_order}
-    in_deg: dict[str, int] = {nid: 0 for nid in node_order}
+    in_deg: dict[str, int] = dict.fromkeys(node_order, 0)
     for src, dst, el in edges:
         out_adj.setdefault(src, []).append((dst, el))
         in_deg[dst] = in_deg.get(dst, 0) + 1
@@ -2792,10 +2800,8 @@ class FeishuSendMessage(Recipe):
         slot_map: dict[str, dict] = {}
         with tempfile.TemporaryDirectory(prefix="feishu-mermaid-upload-") as td:
             tmp_dir = Path(td)
-            try:
+            with contextlib.suppress(OSError):
                 os.chmod(tmp_dir, 0o700)
-            except OSError:
-                pass
 
             def _handle_block(mermaid_code: str) -> str:
                 idx = counter[0]
