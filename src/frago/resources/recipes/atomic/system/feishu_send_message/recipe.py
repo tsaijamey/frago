@@ -6,20 +6,20 @@
 # requires-python = ">=3.9"
 # dependencies = ["lark-oapi"]
 # ///
-"""把一条消息放到飞书上（文本/图片/文件/Card 2.0），更新卡片状态，或撤回本应用发出的消息。
+"""飞书出站 v4.0.0：智能排版（Card 2.0 / 富文本 post / 轻量纯文本）、路径清洗、图文混排、引用回复、通用卡片刷新与撤回。
 
 支持群聊（chat_id）与 1v1 私聊（open_id / p2p chat_id / receive_id_type）。
-文本 / 图片 / 文件 / decision_card 是同一件事的四种形态（按参数选，见 `_pick_form`），
-不是四个 mode——调用方（frago 服务端的出站投递）可以不传 mode。
-
+100% 兼容 v3.0.0 全部参数与 TaskLifecycle 调用。
 三个 mode（send | recall | patch_card）均不导出，防止总线只读探问误发外呼消息。
 凭证只走 FRAGO_SECRETS 这一条路，由平台注入。
-本模块绝不写盘，绝不触碰落点存储。
+本模块严格无状态、绝不写盘、绝不触碰落点存储。
 """
 
 import json
 import os
+import re
 from pathlib import Path
+from urllib.parse import unquote
 
 from frago_recipe import Recipe
 
@@ -61,6 +61,8 @@ from lark_oapi.api.im.v1 import (  # noqa: E402
     DeleteMessageRequest,
     PatchMessageRequest,
     PatchMessageRequestBody,
+    ReplyMessageRequest,
+    ReplyMessageRequestBody,
 )
 
 #: 后缀（小写）→ 上传时声明的 file_type。其余一律 stream，尤其是视频。
@@ -78,7 +80,67 @@ DEFAULT_FILE_TYPE = "stream"
 
 VALID_RECEIVE_ID_TYPES = ("chat_id", "open_id", "user_id", "email")
 VALID_DECISION_CARD_TYPES = ("single-choice", "multi-choice", "text-answer", "choice-and-text")
+VALID_RENDER_MODES = ("auto", "card", "post", "text")
+VALID_CARD_THEMES = (
+    "wathet",
+    "blue",
+    "indigo",
+    "turquoise",
+    "green",
+    "orange",
+    "red",
+    "grey",
+    "carmine",
+    "purple",
+    "violet",
+    "yellow",
+    "default",
+)
+
+# C2 冻结阈值
+TIER0_MAX_CHARS = 120
+TIER0_MAX_NONEMPTY_LINES = 2
+NATIVE_TABLE_MIN_COLS = 2
+NATIVE_TABLE_MAX_COLS = 3
+NATIVE_TABLE_MAX_ROWS = 12
+NATIVE_TABLE_MAX_CELL_CHARS = 40
+NATIVE_TABLE_MAX_PER_CARD = 5
+COLLAPSE_CODE_LINES_THRESHOLD = 20
+COLLAPSE_LONG_TEXT_THRESHOLD = 1000
+COLLAPSE_TITLE_MAX_CHARS = 12
 MAX_CARD_JSON_BYTES = 28000
+MAX_POST_JSON_BYTES = 28000
+
+# 纯字符串路径清洗正则（严禁触碰文件系统，仅做隐私脱敏与去死链）
+_MD_FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(<?file://([^)\s>]+)>?\)")
+_BARE_FILE_URI_RE = re.compile(r"<?file://[^\s<>)\]'\"`，。；！？、]+>?")
+_PRIVACY_PREFIX_RE = re.compile(
+    r"(?:^|(?<=[\s(\[「『：:,，;；]))/(?:Users|home)/[^/\s<>)\]'\"`，。；！？、]+(?:/[^\s<>)\]'\"`，。；！？、]*)*"
+)
+_USER_FRAGO_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+/\.frago/(?:data/)?")
+_USER_HOME_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+/")
+
+# Markdown 结构语法检测正则（用于 Tier 0 轻量纯文本判定）
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+\S")
+_MD_BOLD_RE = re.compile(r"\*\*[^*\n]+\*\*")
+_MD_LIST_RE = re.compile(r"(?m)^\s*(?:[-*+]\s+\S|\d+\.\s+\S)")
+_MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s+\S")
+_MD_HR_RE = re.compile(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+_DETAIL_SECTION_KEYWORDS = (
+    "细节",
+    "附录",
+    "原始日志",
+    "参考文件",
+    "技术细节",
+    "排查过程",
+    "详细日志",
+    "details",
+    "appendix",
+    "raw log",
+    "references",
+)
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -88,6 +150,664 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= 3:
         return s[:max_chars]
     return s[: max_chars - 1].rstrip() + "…"
+
+
+def _clip_panel_title(title: str, max_chars: int = COLLAPSE_TITLE_MAX_CHARS) -> str:
+    """将折叠面板标题规范控制在 <=12 字符（防止移动端截断）。"""
+    clean = re.sub(r"[#*_`]+", "", str(title or "")).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    if not clean:
+        return "展开查看细节"
+    if len(clean) <= max_chars:
+        return clean
+    if max_chars <= 1:
+        return clean[:max_chars]
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def _relative_ref_label(raw_path: str) -> str:
+    """仅做纯字符串路径脱敏，剥离 file://、锚点与本机用户隐私前缀。"""
+    p = str(raw_path or "").strip().strip("<>")
+    if p.startswith("file://"):
+        p = p[len("file://") :]
+    p = p.split("#", 1)[0].split("?", 1)[0]
+    p = unquote(p)
+    if _USER_FRAGO_PREFIX_RE.match(p):
+        p = _USER_FRAGO_PREFIX_RE.sub("", p)
+    elif _USER_HOME_PREFIX_RE.match(p):
+        p = _USER_HOME_PREFIX_RE.sub("", p)
+    p = p.lstrip("/")
+    return p or "local-file"
+
+
+def clean_local_file_paths(text: str) -> tuple[str, list[str]]:
+    """纯字符串清洗本地 file:// 链接与用户目录隐私前缀，绝不读取目标文件（C5）。
+
+    返回 (清洗后的正文, 去重后的相对参考文件清单)。
+    """
+    raw = str(text or "")
+    refs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_ref(rel: str) -> None:
+        if rel and rel not in seen:
+            seen.add(rel)
+            refs.append(rel)
+
+    def _replace_md_link(match: re.Match) -> str:
+        label = match.group(1).strip()
+        uri_path = match.group(2).strip()
+        rel = _relative_ref_label(uri_path)
+        _add_ref(rel)
+        return label or Path(rel).name or rel
+
+    out = _MD_FILE_LINK_RE.sub(_replace_md_link, raw)
+
+    def _replace_bare_uri(match: re.Match) -> str:
+        token = match.group(0)
+        rel = _relative_ref_label(token)
+        _add_ref(rel)
+        base = rel.rstrip("/").rsplit("/", 1)[-1]
+        return base or rel
+
+    out = _BARE_FILE_URI_RE.sub(_replace_bare_uri, out)
+
+    def _replace_privacy_path(match: re.Match) -> str:
+        token = match.group(0)
+        rel = _relative_ref_label(token)
+        _add_ref(rel)
+        return rel
+
+    out = _PRIVACY_PREFIX_RE.sub(_replace_privacy_path, out)
+    return out, refs
+
+
+def _has_markdown_table(text: str) -> bool:
+    lines = text.splitlines()
+    for i in range(len(lines) - 1):
+        if "|" in lines[i] and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            return True
+    return False
+
+
+def has_markdown_syntax(text: str) -> bool:
+    """检测是否包含 C2 定义的结构化 Markdown 语法。"""
+    s = str(text or "")
+    if "```" in s:
+        return True
+    if _MD_HEADING_RE.search(s):
+        return True
+    if _MD_BOLD_RE.search(s):
+        return True
+    if _MD_LIST_RE.search(s):
+        return True
+    if _MD_QUOTE_RE.search(s):
+        return True
+    if _MD_HR_RE.search(s):
+        return True
+    return _has_markdown_table(s)
+
+
+def is_lightweight_plain_text(
+    cleaned_text: str,
+    *,
+    card_title: str = "",
+    inline_images: list | None = None,
+    action_links: list | None = None,
+    collapsible_sections: list | None = None,
+    decision_card: dict | None = None,
+) -> bool:
+    """C2 档位 0 判定：是否应保持轻量纯文本聊天气泡。"""
+    if card_title or inline_images or action_links or collapsible_sections or decision_card:
+        return False
+    stripped = str(cleaned_text or "").strip()
+    if len(stripped) > TIER0_MAX_CHARS:
+        return False
+    nonempty_lines = [ln for ln in stripped.splitlines() if ln.strip()]
+    if len(nonempty_lines) > TIER0_MAX_NONEMPTY_LINES:
+        return False
+    return not has_markdown_syntax(stripped)
+
+
+def strip_markdown_to_plain(text: str, *, clean_paths: bool = True) -> str:
+    """L3 降级输出：去除裸 Markdown 符号与本地路径，输出移动端清爽可读纯文本。"""
+    s = str(text or "")
+    if clean_paths:
+        s, _ = clean_local_file_paths(s)
+
+    # 代码块围栏剥除，保留代码内容
+    s = re.sub(r"(?m)^\s*```[A-Za-z0-9_+-]*\s*$", "", s)
+    # 标题 # 去掉井号
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    # 粗体 / 斜体 / 行内代码
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+    s = re.sub(r"__([^_\n]+)__", r"\1", s)
+    s = re.sub(r"`([^`\n]+)`", r"\1", s)
+    # 网页超链接 [名称](https://...) -> 名称 (https://...)
+    s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", s)
+    # 引用 >
+    s = re.sub(r"(?m)^\s*>\s?", "", s)
+    # 分割线
+    s = re.sub(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$", "────────", s)
+    # 多余空行收敛
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _split_table_row(line: str) -> list[str]:
+    row = line.strip()
+    if row.startswith("|"):
+        row = row[1:]
+    if row.endswith("|"):
+        row = row[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    escaped = False
+    for ch in row:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _can_use_native_table(headers: list[str], rows: list[list[str]], used_tables: int) -> bool:
+    """C2 表格硬边界：2–3 列、<=12 行、单格简短、单卡 <=5 表。"""
+    if used_tables >= NATIVE_TABLE_MAX_PER_CARD:
+        return False
+    ncols = len(headers)
+    if ncols < NATIVE_TABLE_MIN_COLS or ncols > NATIVE_TABLE_MAX_COLS:
+        return False
+    if not rows or len(rows) > NATIVE_TABLE_MAX_ROWS:
+        return False
+    for h in headers:
+        if "\n" in h or "<br" in h.lower() or len(h) > NATIVE_TABLE_MAX_CELL_CHARS:
+            return False
+    for r in rows:
+        for cell in r:
+            if "\n" in cell or "<br" in cell.lower() or len(cell) > NATIVE_TABLE_MAX_CELL_CHARS:
+                return False
+    return True
+
+
+def _build_native_table_element(headers: list[str], rows: list[list[str]]) -> dict:
+    col_names = [f"c{i}" for i in range(len(headers))]
+    columns = [
+        {
+            "name": col_names[i],
+            "display_name": headers[i] or f"列{i + 1}",
+            "width": "auto",
+            "data_type": "lark_md",
+        }
+        for i in range(len(headers))
+    ]
+    table_rows = []
+    for r in rows:
+        padded = r + [""] * max(0, len(headers) - len(r))
+        table_rows.append({col_names[i]: padded[i] for i in range(len(headers))})
+    return {
+        "tag": "table",
+        "page_size": max(1, min(len(table_rows), NATIVE_TABLE_MAX_ROWS)),
+        "row_height": "low",
+        "header_style": {
+            "text_align": "left",
+            "text_size": "normal",
+            "background_style": "grey",
+            "bold": True,
+        },
+        "columns": columns,
+        "rows": table_rows,
+    }
+
+
+def _table_to_compact_list_md(headers: list[str], rows: list[list[str]]) -> str:
+    """宽表/长表降级为紧凑分层列表，避免手机端横向滑动。"""
+    blocks: list[str] = []
+    for idx, r in enumerate(rows, start=1):
+        padded = r + [""] * max(0, len(headers) - len(r))
+        title_cell = padded[0].strip() or f"第 {idx} 项"
+        sub_lines = [f"- **{title_cell}**"]
+        for ci in range(1, len(headers)):
+            val = padded[ci].strip()
+            if val:
+                col_label = headers[ci].strip() or f"项{ci}"
+                sub_lines.append(f"  - {col_label}：{val}")
+        blocks.append("\n".join(sub_lines))
+    return "\n".join(blocks)
+
+
+def _make_collapsible_panel(title: str, elements: list[dict], *, expanded: bool = False) -> dict:
+    return {
+        "tag": "collapsible_panel",
+        "expanded": bool(expanded),
+        "header": {
+            "title": {
+                "tag": "markdown",
+                "content": f"**{_clip_panel_title(title)}**",
+            }
+        },
+        "border": {"color": "grey"},
+        "elements": elements or [{"tag": "markdown", "content": "（无内容）"}],
+    }
+
+
+def _is_detail_heading(heading_text: str) -> bool:
+    low = heading_text.strip().lower()
+    return any(kw in low for kw in _DETAIL_SECTION_KEYWORDS)
+
+
+def _compile_markdown_block_to_elements(
+    md_text: str,
+    *,
+    allow_nested_collapse: bool,
+    table_counter: list[int],
+) -> list[dict]:
+    """把一段 Markdown 编译为 Card 2.0 元素列表（hr / native table / compact list / collapsible code / markdown）。"""
+    lines = md_text.splitlines()
+    elements: list[dict] = []
+    buf: list[str] = []
+
+    def _flush_buf() -> None:
+        chunk = "\n".join(buf).strip()
+        buf.clear()
+        if chunk:
+            elements.append({"tag": "markdown", "content": chunk})
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        # 1. 代码块围栏
+        if stripped.startswith("```"):
+            fence_lines = [line]
+            i += 1
+            while i < n:
+                fence_lines.append(lines[i])
+                if lines[i].strip().startswith("```"):
+                    i += 1
+                    break
+                i += 1
+            code_body_lines = max(0, len(fence_lines) - 2)
+            block_str = "\n".join(fence_lines)
+            if allow_nested_collapse and code_body_lines > COLLAPSE_CODE_LINES_THRESHOLD:
+                _flush_buf()
+                elements.append(
+                    _make_collapsible_panel(
+                        f"代码({code_body_lines}行)",
+                        [{"tag": "markdown", "content": block_str}],
+                        expanded=False,
+                    )
+                )
+            else:
+                buf.append(block_str)
+            continue
+
+        # 2. 分割线
+        if _MD_HR_RE.match(line):
+            _flush_buf()
+            elements.append({"tag": "hr"})
+            i += 1
+            continue
+
+        # 3. GFM 表格
+        if "|" in line and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(line)
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                if _MD_HR_RE.match(lines[i]) or lines[i].strip().startswith("```"):
+                    break
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            if _can_use_native_table(headers, rows, table_counter[0]):
+                _flush_buf()
+                elements.append(_build_native_table_element(headers, rows))
+                table_counter[0] += 1
+            else:
+                buf.append(_table_to_compact_list_md(headers, rows))
+            continue
+
+        buf.append(line)
+        i += 1
+
+    _flush_buf()
+    return elements
+
+
+def _split_top_level_sections(text: str) -> list[tuple[str, int, str]]:
+    """按二级/三级标题与『细节/附录：』切分章节（忽略代码块内部）。
+
+    返回 [(section_title, level, section_body), ...]，level=0 表示开头导语段。
+    """
+    sections: list[tuple[str, int, str]] = []
+    cur_title = ""
+    cur_level = 0
+    cur_lines: list[str] = []
+    in_fence = False
+
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            cur_lines.append(line)
+            continue
+        if not in_fence:
+            m = re.match(r"^\s*(#{2,3})\s+(.+?)\s*$", line)
+            if m:
+                if cur_lines or cur_title:
+                    sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
+                cur_level = len(m.group(1))
+                cur_title = m.group(2).strip()
+                cur_lines = []
+                continue
+            m_label = re.match(r"^\s*(细节|附录|原始日志|参考文件|技术细节)[：:]\s*(.*)$", line)
+            if m_label:
+                if cur_lines or cur_title:
+                    sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
+                cur_level = 2
+                cur_title = m_label.group(1).strip()
+                rest = m_label.group(2).strip()
+                cur_lines = [rest] if rest else []
+                continue
+        cur_lines.append(line)
+
+    if cur_lines or cur_title:
+        sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
+    return sections
+
+
+def _serialized_bytes(obj: dict) -> int:
+    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _enforce_card_size_limit(card: dict, max_bytes: int = MAX_CARD_JSON_BYTES) -> dict:
+    """硬约束 Card 2.0 序列化体积 <= max_bytes（默认 28KB），绝不超限失败。"""
+    if _serialized_bytes(card) <= max_bytes:
+        return card
+
+    notice = "\n\n……（全文较长，已截断，完整版见群云文档或附件）"
+    elements = card.get("body", {}).get("elements") or []
+
+    # 第 1 步：优先裁剪折叠面板内的正文（倒序）
+    for el in reversed(elements):
+        if _serialized_bytes(card) <= max_bytes:
+            return card
+        if el.get("tag") == "collapsible_panel":
+            sub_els = el.get("elements") or []
+            for sel in reversed(sub_els):
+                if sel.get("tag") == "markdown":
+                    content = str(sel.get("content") or "")
+                    while len(content) > 80 and _serialized_bytes(card) > max_bytes:
+                        content = content[: max(60, len(content) // 2)]
+                        sel["content"] = content.rstrip() + "…"
+
+    # 第 2 步：若仍超限，截断主正文 markdown（倒序）
+    for el in reversed(elements):
+        if _serialized_bytes(card) <= max_bytes:
+            return card
+        if el.get("tag") == "markdown":
+            content = str(el.get("content") or "")
+            while len(content) > 120 and _serialized_bytes(card) > max_bytes:
+                content = content[: max(80, int(len(content) * 0.65))]
+                el["content"] = content.rstrip() + notice
+
+    # 第 3 步：极端情况逐项移除尾部多余折叠面板/元素直到满足硬上限
+    while len(elements) > 1 and _serialized_bytes(card) > max_bytes:
+        elements.pop()
+    if elements and elements[0].get("tag") == "markdown" and _serialized_bytes(card) > max_bytes:
+        text_val = str(elements[0].get("content") or "")
+        while len(text_val) > 40 and _serialized_bytes(card) > max_bytes:
+            text_val = text_val[: len(text_val) // 2]
+            elements[0]["content"] = text_val.rstrip() + notice
+
+    return card
+
+
+def build_reading_card_2_0(
+    text: str,
+    *,
+    card_title: str = "",
+    card_subtitle: str = "",
+    card_theme: str = "wathet",
+    uploaded_images: list[tuple[str, str]] | None = None,
+    action_links: list[dict] | None = None,
+    collapsible_sections: list[dict] | None = None,
+    collected_refs: list[str] | None = None,
+) -> dict:
+    """将正文编译为符合 C2 视觉调性与阈值的飞书 Card JSON 2.0 阅读卡。"""
+    body_text = str(text or "").strip()
+    effective_title = str(card_title or "").strip()
+    effective_subtitle = str(card_subtitle or "").strip()
+    theme = str(card_theme or "wathet").strip().lower()
+    if theme not in VALID_CARD_THEMES:
+        theme = "wathet"
+
+    # 眉栏克制铁律：仅显式传 card_title 或首行是 # 一级标题时启用眉栏，否则无头极简白卡
+    lines = body_text.splitlines()
+    first_nonempty_idx = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
+    if first_nonempty_idx is not None:
+        m_h1 = re.match(r"^\s*#\s+(.+?)\s*$", lines[first_nonempty_idx])
+        if m_h1:
+            h1_text = m_h1.group(1).strip()
+            if not effective_title:
+                effective_title = h1_text
+                lines.pop(first_nonempty_idx)
+                body_text = "\n".join(lines).strip()
+            elif effective_title == h1_text:
+                lines.pop(first_nonempty_idx)
+                body_text = "\n".join(lines).strip()
+
+    elements: list[dict] = []
+    table_counter = [0]
+    is_long_text = len(body_text) > COLLAPSE_LONG_TEXT_THRESHOLD
+
+    sections = _split_top_level_sections(body_text)
+    h2_seen = 0
+    for sec_title, sec_level, sec_body in sections:
+        if sec_level == 0:
+            if sec_body:
+                elements.extend(
+                    _compile_markdown_block_to_elements(
+                        sec_body, allow_nested_collapse=True, table_counter=table_counter
+                    )
+                )
+            continue
+
+        if sec_level == 2:
+            h2_seen += 1
+
+        should_fold = _is_detail_heading(sec_title) or (
+            is_long_text and sec_level == 2 and h2_seen >= 2
+        )
+        if should_fold:
+            panel_elements = _compile_markdown_block_to_elements(
+                sec_body or "（无内容）",
+                allow_nested_collapse=False,
+                table_counter=table_counter,
+            )
+            elements.append(_make_collapsible_panel(sec_title, panel_elements, expanded=False))
+        else:
+            heading_prefix = f"**{sec_title}**"
+            combined = f"{heading_prefix}\n\n{sec_body}" if sec_body else heading_prefix
+            elements.extend(
+                _compile_markdown_block_to_elements(
+                    combined, allow_nested_collapse=True, table_counter=table_counter
+                )
+            )
+
+    # 内嵌图片（图文混排）
+    for img_key, alt_text in uploaded_images or []:
+        elements.append(
+            {
+                "tag": "img",
+                "img_key": img_key,
+                "alt": {"tag": "plain_text", "content": _truncate_text(alt_text or "图片", 60)},
+                "mode": "fit_horizontal",
+            }
+        )
+
+    # 显式传入的折叠区
+    for sec in collapsible_sections or []:
+        if not isinstance(sec, dict):
+            continue
+        sec_t = str(sec.get("title") or "展开详情").strip()
+        sec_c = str(sec.get("content") or "").strip()
+        sec_exp = bool(sec.get("expanded", False))
+        if not sec_c:
+            continue
+        sub_els = _compile_markdown_block_to_elements(
+            sec_c, allow_nested_collapse=False, table_counter=table_counter
+        )
+        elements.append(_make_collapsible_panel(sec_t, sub_els, expanded=sec_exp))
+
+    # 清洗归集的本机参考文件名清单（默认折叠，零本机隐私前缀）
+    if collected_refs:
+        ref_lines = "\n".join(f"- `{r}`" for r in collected_refs[:20])
+        if len(collected_refs) > 20:
+            ref_lines += f"\n- ……等共 {len(collected_refs)} 项"
+        elements.append(
+            _make_collapsible_panel(
+                "本机参考文件",
+                [{"tag": "markdown", "content": ref_lines}],
+                expanded=False,
+            )
+        )
+
+    # 底部跳转按钮组
+    valid_links = [
+        lk
+        for lk in (action_links or [])
+        if isinstance(lk, dict)
+        and str(lk.get("label") or "").strip()
+        and str(lk.get("url") or "").strip()
+    ]
+    if valid_links:
+        btn_columns = []
+        for lk in valid_links[:4]:
+            btn_type = str(lk.get("type") or "default").strip()
+            if btn_type not in ("primary", "default", "danger"):
+                btn_type = "default"
+            btn_columns.append(
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {
+                                "tag": "plain_text",
+                                "content": _truncate_text(str(lk["label"]).strip(), 32),
+                            },
+                            "type": btn_type,
+                            "behaviors": [
+                                {
+                                    "type": "open_url",
+                                    "default_url": str(lk["url"]).strip(),
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "small",
+                "columns": btn_columns,
+            }
+        )
+
+    if not elements:
+        elements.append({"tag": "markdown", "content": body_text or "（空消息）"})
+
+    card: dict = {
+        "schema": "2.0",
+        "config": {
+            "update_multi": True,
+            "wide_screen_mode": True,
+            "width_mode": "fill",
+        },
+        "body": {"elements": elements},
+    }
+    if effective_title:
+        header: dict = {
+            "template": theme,
+            "title": {
+                "tag": "plain_text",
+                "content": _truncate_text(effective_title, 100),
+            },
+        }
+        if effective_subtitle:
+            header["subtitle"] = {
+                "tag": "plain_text",
+                "content": _truncate_text(effective_subtitle, 100),
+            }
+        card["header"] = header
+
+    return _enforce_card_size_limit(card, MAX_CARD_JSON_BYTES)
+
+
+def build_rich_post(
+    text: str,
+    *,
+    title: str = "",
+    uploaded_images: list[tuple[str, str]] | None = None,
+    action_links: list[dict] | None = None,
+    collected_refs: list[str] | None = None,
+) -> dict:
+    """L2 富文本 post 载荷（zh_cn + md 标签 + 内嵌图 + 链接）。"""
+    md_body = str(text or "").strip()
+    post_title = str(title or "").strip()
+    if not post_title:
+        lines = md_body.splitlines()
+        for idx, ln in enumerate(lines):
+            if ln.strip():
+                m = re.match(r"^\s*#\s+(.+?)\s*$", ln)
+                if m:
+                    post_title = m.group(1).strip()
+                    lines.pop(idx)
+                    md_body = "\n".join(lines).strip()
+                break
+
+    if collected_refs:
+        md_body += "\n\n参考文件：" + "、".join(collected_refs[:10])
+
+    content_rows: list[list[dict]] = []
+    if md_body:
+        content_rows.append([{"tag": "md", "text": md_body}])
+    for img_key, _ in uploaded_images or []:
+        content_rows.append([{"tag": "img", "image_key": img_key}])
+    for lk in action_links or []:
+        if isinstance(lk, dict) and str(lk.get("url") or "").strip():
+            lbl = str(lk.get("label") or lk["url"]).strip()
+            content_rows.append([{"tag": "a", "text": lbl, "href": str(lk["url"]).strip()}])
+
+    if not content_rows:
+        content_rows.append([{"tag": "text", "text": "（空消息）"}])
+
+    payload = {
+        "zh_cn": {
+            "title": _truncate_text(post_title, 100),
+            "content": content_rows,
+        }
+    }
+    # 保护 28KB 体积上限
+    while _serialized_bytes(payload) > MAX_POST_JSON_BYTES and content_rows:
+        first = content_rows[0][0]
+        if first.get("tag") == "md" and len(first.get("text", "")) > 200:
+            first["text"] = first["text"][: int(len(first["text"]) * 0.7)].rstrip() + "\n……（已截断）"
+        else:
+            break
+    return payload
 
 
 def _option_label(opt: dict) -> str:
@@ -353,7 +1073,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     )
     payload = _assemble(*limits[0])
     for lim in limits[1:]:
-        if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= MAX_CARD_JSON_BYTES:
+        if _serialized_bytes(payload) <= MAX_CARD_JSON_BYTES:
             break
         payload = _assemble(*lim)
     return payload
@@ -386,11 +1106,29 @@ def build_frozen_card_2_0(status: str = "answered", summary_text: str = "", titl
     }
 
 
+def _normalize_inline_images(raw_val) -> list[tuple[str, str]]:
+    """标准化 inline_images（支持单路径字符串、路径列表或 {path, caption} 对象列表）。"""
+    if not raw_val:
+        return []
+    items = [raw_val] if isinstance(raw_val, str) else list(raw_val) if isinstance(raw_val, (list, tuple)) else []
+    result: list[tuple[str, str]] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            p = item.strip()
+            result.append((p, Path(p).name))
+        elif isinstance(item, dict):
+            p = str(item.get("path") or item.get("image_path") or "").strip()
+            if p:
+                cap = str(item.get("caption") or item.get("alt") or Path(p).name).strip()
+                result.append((p, cap))
+    return result
+
+
 class FeishuSendMessage(Recipe):
-    """飞书出站：发送消息（群聊/1v1/Card 2.0）、原地更新卡片，或撤回本应用消息。"""
+    """飞书出站 v4.0.0：智能渲染（Card 2.0 / post / text）、路径清洗、图文混排、引用回复与通用卡片刷新。"""
 
     name = "feishu_send_message"
-    version = "3.0.0"
+    version = "4.0.0"
 
     default_mode = "send"
 
@@ -425,35 +1163,49 @@ class FeishuSendMessage(Recipe):
     # ── send ───────────────────────────────────────────────────────────────
 
     def mode_send(self) -> dict:
-        """往群聊或 1v1 私聊发一条消息/交互卡。**不可逆**。
+        """往群聊或 1v1 私聊发一条消息/Card 2.0/富文本。**不可逆**。
 
         顺序是定死的：先把参数验完，再加载凭证，再触网。
         """
-        receive_id_type, receive_id, open_id, form, payload = self._guard_send()
+        receive_id_type, receive_id, open_id, form, payload, extra = self._guard_send()
         client = self._client()
+        reply_to = extra["reply_to_message_id"]
 
         out_base: dict = {
             "receive_id_type": receive_id_type,
             "receive_id": receive_id,
             "form": form,
+            "degraded": False,
+            "degrade_reason": "",
+            "inline_images_count": 0,
         }
         if receive_id_type == "chat_id":
             out_base["chat_id"] = receive_id
         if open_id:
             out_base["open_id"] = open_id
+        if reply_to:
+            out_base["reply_to_message_id"] = reply_to
 
         if form == "decision_card":
             card_obj = payload["card"]
             intro_text = payload["intro_text"]
+            if extra["clean_local_paths"] and intro_text:
+                intro_text, _ = clean_local_file_paths(intro_text)
             card_json = build_decision_card_2_0(card_obj, intro_text=intro_text)
             self.progress("发送交互卡片 (Card 2.0)", step=1, of=1)
-            message_id = self._create_message(
-                client, receive_id, "interactive", card_json, receive_id_type=receive_id_type
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "interactive",
+                card_json,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
             )
             return {
                 **out_base,
                 "message_id": message_id,
                 "correlation_id": str(card_obj.get("correlation_id") or ""),
+                "actual_render_format": "decision_card",
             }
 
         if form == "file":
@@ -462,34 +1214,190 @@ class FeishuSendMessage(Recipe):
             self.progress(f"上传文件（file_type={file_type}）", step=1, of=2)
             file_key = self._upload_file(client, path, file_type)
             self.progress("发送文件消息", step=2, of=2)
-            message_id = self._create_message(
-                client, receive_id, "file", {"file_key": file_key}, receive_id_type=receive_id_type
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "file",
+                {"file_key": file_key},
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
             )
             return {
                 **out_base,
                 "message_id": message_id,
                 "file_key": file_key,
                 "file_type": file_type,
+                "actual_render_format": "file",
             }
 
         if form == "image":
             self.progress("上传图片", step=1, of=2)
             image_key = self._upload_image(client, Path(payload))
             self.progress("发送图片消息", step=2, of=2)
-            message_id = self._create_message(
-                client, receive_id, "image", {"image_key": image_key}, receive_id_type=receive_id_type
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "image",
+                {"image_key": image_key},
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
             )
             return {
                 **out_base,
                 "message_id": message_id,
                 "image_key": image_key,
+                "actual_render_format": "image",
             }
 
-        self.progress("发送文本消息", step=1, of=1)
-        message_id = self._create_message(
-            client, receive_id, "text", {"text": payload}, receive_id_type=receive_id_type
+        if form == "card_json":
+            card_payload = _enforce_card_size_limit(payload, MAX_CARD_JSON_BYTES)
+            self.progress("发送自定义 Card 2.0", step=1, of=1)
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "interactive",
+                card_payload,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            return {
+                **out_base,
+                "message_id": message_id,
+                "actual_render_format": "card_v2",
+            }
+
+        # 文本 / 阅读卡 / 富文本智能发送分支
+        render_mode = extra["render_mode"]
+        clean_paths = extra["clean_local_paths"]
+        card_title = extra["card_title"]
+        card_subtitle = extra["card_subtitle"]
+        card_theme = extra["card_theme"]
+        inline_images = extra["inline_images"]
+        action_links = extra["action_links"]
+        collapsible_sections = extra["collapsible_sections"]
+
+        cleaned_text = payload
+        collected_refs: list[str] = []
+        if clean_paths:
+            cleaned_text, collected_refs = clean_local_file_paths(payload)
+
+        # 决定初始目标渲染档位
+        if render_mode == "text":
+            target_level = "plain_text"
+        elif render_mode == "post":
+            target_level = "rich_post"
+        elif render_mode == "card":
+            target_level = "card_v2"
+        else:  # auto
+            if is_lightweight_plain_text(
+                cleaned_text,
+                card_title=card_title,
+                inline_images=inline_images,
+                action_links=action_links,
+                collapsible_sections=collapsible_sections,
+            ):
+                target_level = "plain_text"
+            else:
+                target_level = "card_v2"
+
+        # 若需内嵌图片（card_v2 或 rich_post），先上传获取 image_key
+        uploaded_images: list[tuple[str, str]] = []
+        if inline_images and target_level in ("card_v2", "rich_post"):
+            for idx, (img_path, caption) in enumerate(inline_images, start=1):
+                self.progress(f"上传内嵌图片 ({idx}/{len(inline_images)})", step=idx, of=len(inline_images) + 1)
+                img_key = self._upload_image(client, Path(img_path))
+                uploaded_images.append((img_key, caption))
+
+        degraded = False
+        degrade_reasons: list[str] = []
+
+        if target_level == "card_v2":
+            card_payload = build_reading_card_2_0(
+                cleaned_text,
+                card_title=card_title,
+                card_subtitle=card_subtitle,
+                card_theme=card_theme,
+                uploaded_images=uploaded_images,
+                action_links=action_links,
+                collapsible_sections=collapsible_sections,
+                collected_refs=collected_refs,
+            )
+            self.progress("发送 Card 2.0 阅读卡", step=1, of=1)
+            ok, msg_id, err = self._try_deliver_message(
+                client,
+                receive_id,
+                "interactive",
+                card_payload,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            if ok:
+                return {
+                    **out_base,
+                    "message_id": msg_id,
+                    "actual_render_format": "card_v2",
+                    "degraded": False,
+                    "degrade_reason": "",
+                    "inline_images_count": len(uploaded_images),
+                }
+            degraded = True
+            degrade_reasons.append(f"card_v2_failed: {err}")
+            self.warn(f"Card 2.0 发送被拒，自动降级为富文本 post：{err}")
+            target_level = "rich_post"
+
+        if target_level == "rich_post":
+            post_payload = build_rich_post(
+                cleaned_text,
+                title=card_title,
+                uploaded_images=uploaded_images,
+                action_links=action_links,
+                collected_refs=collected_refs,
+            )
+            self.progress("发送富文本消息 (post)", step=1, of=1)
+            ok, msg_id, err = self._try_deliver_message(
+                client,
+                receive_id,
+                "post",
+                post_payload,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            if ok:
+                return {
+                    **out_base,
+                    "message_id": msg_id,
+                    "actual_render_format": "rich_post",
+                    "degraded": degraded,
+                    "degrade_reason": "; ".join(degrade_reasons),
+                    "inline_images_count": len(uploaded_images),
+                }
+            degraded = True
+            degrade_reasons.append(f"rich_post_failed: {err}")
+            self.warn(f"富文本 post 发送被拒，自动降级为整洁纯文本：{err}")
+
+        # L3：整洁纯文本（原生 Tier 0 或最终降级兜底）
+        final_plain = (
+            strip_markdown_to_plain(cleaned_text, clean_paths=False)
+            if degraded
+            else cleaned_text
         )
-        return {**out_base, "message_id": message_id}
+        self.progress("发送纯文本消息", step=1, of=1)
+        message_id = self._deliver_message(
+            client,
+            receive_id,
+            "text",
+            {"text": final_plain},
+            receive_id_type=receive_id_type,
+            reply_to_message_id=reply_to,
+        )
+        return {
+            **out_base,
+            "message_id": message_id,
+            "actual_render_format": "plain_text",
+            "degraded": degraded,
+            "degrade_reason": "; ".join(degrade_reasons),
+            "inline_images_count": 0,
+        }
 
     # ── recall ─────────────────────────────────────────────────────────────
 
@@ -514,21 +1422,59 @@ class FeishuSendMessage(Recipe):
     # ── patch_card ─────────────────────────────────────────────────────────
 
     def mode_patch_card(self) -> dict:
-        """原地刷新历史交互卡片为只读冻结态（契约 §3.4）。非卡片或已撤回时告警不致命。"""
+        """原地刷新交互卡片：支持 v3 冻结决策卡，或通过 card_json / text 通用刷新任意 Card 2.0。"""
         message_id = str(self.params.get("message_id") or "").strip()
         if not message_id:
             raise self.fail("参数不过关（1 处）：\n  message_id: 没给，patch_card 必须指定消息 id")
 
-        status = str(self.params.get("status") or "answered").strip()
-        summary_text = str(self.params.get("summary_text") or "").strip()
-        title = str(self.params.get("title") or "").strip()
-        frozen_card = build_frozen_card_2_0(status=status, summary_text=summary_text, title=title)
+        raw_card_json = self.params.get("card_json")
+        if isinstance(raw_card_json, str) and raw_card_json.strip():
+            try:
+                raw_card_json = json.loads(raw_card_json)
+            except json.JSONDecodeError as err:
+                raise self.fail(f"参数不过关（1 处）：\n  card_json: JSON 解析失败：{err}") from err
+
+        status = str(self.params.get("status") or "").strip()
+        text_val = str(self.params.get("text") or "").strip()
+        card_title = str(self.params.get("card_title") or self.params.get("title") or "").strip()
+        card_subtitle = str(self.params.get("card_subtitle") or "").strip()
+        card_theme = str(self.params.get("card_theme") or "wathet").strip()
+        action_links = self.params.get("action_links") or []
+        collapsible_sections = self.params.get("collapsible_sections") or []
+        clean_paths = bool(self.params.get("clean_local_paths", True))
+
+        if isinstance(raw_card_json, dict) and raw_card_json:
+            patched_card = _enforce_card_size_limit(raw_card_json, MAX_CARD_JSON_BYTES)
+            out_status = status or "updated"
+        elif (text_val or action_links or collapsible_sections) and status not in ("answered", "superseded", "expired"):
+            cleaned = text_val
+            refs: list[str] = []
+            if clean_paths and cleaned:
+                cleaned, refs = clean_local_file_paths(cleaned)
+            patched_card = build_reading_card_2_0(
+                cleaned,
+                card_title=card_title,
+                card_subtitle=card_subtitle,
+                card_theme=card_theme,
+                action_links=action_links,
+                collapsible_sections=collapsible_sections,
+                collected_refs=refs,
+            )
+            out_status = status or "updated"
+        else:
+            effective_status = status or "answered"
+            summary_text = str(self.params.get("summary_text") or "").strip()
+            title = str(self.params.get("title") or "").strip()
+            patched_card = build_frozen_card_2_0(
+                status=effective_status, summary_text=summary_text, title=title
+            )
+            out_status = effective_status
 
         client = self._client()
-        self.progress("更新卡片状态", step=1, of=1)
+        self.progress("更新卡片内容", step=1, of=1)
         body = (
             PatchMessageRequestBody.builder()
-            .content(json.dumps(frozen_card, ensure_ascii=False))
+            .content(json.dumps(patched_card, ensure_ascii=False))
             .build()
         )
         response = client.im.v1.message.patch(
@@ -540,15 +1486,15 @@ class FeishuSendMessage(Recipe):
             return {
                 "message_id": message_id,
                 "patched": False,
-                "status": status,
+                "status": out_status,
                 "warning": detail,
             }
-        return {"message_id": message_id, "patched": True, "status": status}
+        return {"message_id": message_id, "patched": True, "status": out_status}
 
     # ── 参数这一关 ─────────────────────────────────────────────────────────
 
     def _guard_send(self) -> tuple:
-        """把 send 这条路上的毛病一次报全，返回 (receive_id_type, receive_id, open_id, form, payload)。"""
+        """把 send 这条路上的毛病一次报全，返回 (receive_id_type, receive_id, open_id, form, payload, extra)。"""
         problems = []
 
         explicit_type = str(self.params.get("receive_id_type") or "").strip()
@@ -557,9 +1503,21 @@ class FeishuSendMessage(Recipe):
                 f"receive_id_type: 不支持的值 {explicit_type!r}（支持 {' | '.join(VALID_RECEIVE_ID_TYPES)}）"
             )
 
+        render_mode = str(self.params.get("render_mode") or "auto").strip().lower()
+        if render_mode not in VALID_RENDER_MODES:
+            problems.append(
+                f"render_mode: 不支持的值 {render_mode!r}（支持 {' | '.join(VALID_RENDER_MODES)}）"
+            )
+
+        reply_to_message_id = str(self.params.get("reply_to_message_id") or "").strip()
         receive_id_type, receive_id, open_id = self._resolve_target()
-        if not receive_id:
+        if not receive_id and not reply_to_message_id:
             problems.append("chat_id / open_id / receive_id: 均未提供，reply_context 里也没有")
+
+        inline_images = _normalize_inline_images(self.params.get("inline_images"))
+        for img_path, _ in inline_images:
+            if not Path(img_path).exists():
+                problems.append(f"inline_images: 图片不存在：{img_path}")
 
         form = self._pick_form()
         payload = None
@@ -594,9 +1552,20 @@ class FeishuSendMessage(Recipe):
             if not Path(given).exists():
                 problems.append(f"image_path: 文件不存在：{given}")
             payload = given
+        elif form == "card_json":
+            raw_cj = self.params.get("card_json")
+            if isinstance(raw_cj, str):
+                try:
+                    raw_cj = json.loads(raw_cj)
+                except json.JSONDecodeError as err:
+                    problems.append(f"card_json: JSON 解析失败：{err}")
+                    raw_cj = None
+            if not isinstance(raw_cj, dict) or not raw_cj:
+                problems.append("card_json: 必须是非空对象")
+            payload = raw_cj
         else:
             payload = self._resolve_text()
-            if not payload:
+            if not payload and not inline_images:
                 problems.append(
                     "text: 没给正文，status / result_summary / error 那套模板也凑不出来"
                 )
@@ -605,7 +1574,18 @@ class FeishuSendMessage(Recipe):
             listed = "\n".join(f"  {p}" for p in problems)
             raise self.fail(f"参数不过关（{len(problems)} 处）：\n{listed}")
 
-        return receive_id_type, receive_id, open_id, form, payload
+        extra = {
+            "render_mode": render_mode,
+            "card_title": str(self.params.get("card_title") or "").strip(),
+            "card_subtitle": str(self.params.get("card_subtitle") or "").strip(),
+            "card_theme": str(self.params.get("card_theme") or "wathet").strip(),
+            "inline_images": inline_images,
+            "action_links": self.params.get("action_links") or [],
+            "collapsible_sections": self.params.get("collapsible_sections") or [],
+            "reply_to_message_id": reply_to_message_id,
+            "clean_local_paths": bool(self.params.get("clean_local_paths", True)),
+        }
+        return receive_id_type, receive_id, open_id, form, payload, extra
 
     def _lookup_p2p_chat_id(self, open_id: str) -> str:
         """只读查询 feishu_stream_messages 名录，反查 open_id 对应的 p2p chat_id。"""
@@ -666,27 +1646,38 @@ class FeishuSendMessage(Recipe):
         return explicit_type or "chat_id", "", ""
 
     def _pick_form(self) -> str:
-        """形态按参数选，优先级 decision_card > file_path > image_path > text。
-
-        decision_card 与 text 同时存在时，text 作为卡片导语（intro_text），不算冲突。
-        """
+        """形态按参数选，优先级 decision_card > file_path > image_path > card_json > text。"""
         has_card = bool(self.params.get("decision_card"))
         has_file = bool(str(self.params.get("file_path") or "").strip())
         has_image = bool(str(self.params.get("image_path") or "").strip())
+        has_card_json = bool(self.params.get("card_json"))
         has_text = bool(str(self.params.get("text") or "").strip())
 
         if has_card:
-            conflicts = [n for n, flag in (("file_path", has_file), ("image_path", has_image)) if flag]
+            conflicts = [
+                n
+                for n, flag in (
+                    ("file_path", has_file),
+                    ("image_path", has_image),
+                    ("card_json", has_card_json),
+                )
+                if flag
+            ]
             if conflicts:
                 self.warn(
                     f"同时给了 decision_card 与 {'、'.join(conflicts)}，"
-                    f"按优先级 decision_card > file_path > image_path > text，本次走的是 decision_card"
+                    f"按优先级 decision_card > file_path > image_path > card_json > text，本次走的是 decision_card"
                 )
             return "decision_card"
 
         given = [
             n
-            for n, flag in (("file_path", has_file), ("image_path", has_image), ("text", has_text))
+            for n, flag in (
+                ("file_path", has_file),
+                ("image_path", has_image),
+                ("card_json", has_card_json),
+                ("text", has_text),
+            )
             if flag
         ]
         form = "text"
@@ -694,11 +1685,13 @@ class FeishuSendMessage(Recipe):
             form = "file"
         elif has_image:
             form = "image"
+        elif has_card_json:
+            form = "card_json"
 
         if len(given) >= 2:
             self.warn(
                 f"同时给了 {len(given)} 个形态参数（{'、'.join(given)}），"
-                f"按优先级 decision_card > file_path > image_path > text，本次走的是 {form}"
+                f"按优先级 decision_card > file_path > image_path > card_json > text，本次走的是 {form}"
             )
         return form
 
@@ -772,31 +1765,75 @@ class FeishuSendMessage(Recipe):
             raise self.fail(f"上传文件失败：code={response.code}, msg={response.msg}")
         return response.data.file_key
 
-    def _create_message(
+    def _try_deliver_message(
         self,
         client,
         receive_id: str,
         msg_type: str,
         content: dict,
+        *,
         receive_id_type: str = "chat_id",
-    ) -> str:
-        """向目标 receive_id（chat_id / open_id / user_id / email）独立发一条新消息。"""
-        body = (
-            CreateMessageRequestBody.builder()
-            .receive_id(receive_id)
-            .msg_type(msg_type)
-            .content(json.dumps(content, ensure_ascii=False))
-            .build()
-        )
-        response = client.im.v1.message.create(
-            CreateMessageRequest.builder()
-            .receive_id_type(receive_id_type)
-            .request_body(body)
-            .build()
-        )
+        reply_to_message_id: str = "",
+    ) -> tuple[bool, str | None, str]:
+        """尝试发送（或原生引用回复），返回 (ok, message_id, error_detail)。"""
+        content_json = json.dumps(content, ensure_ascii=False)
+        try:
+            if reply_to_message_id:
+                body = (
+                    ReplyMessageRequestBody.builder()
+                    .msg_type(msg_type)
+                    .content(content_json)
+                    .build()
+                )
+                response = client.im.v1.message.reply(
+                    ReplyMessageRequest.builder()
+                    .message_id(reply_to_message_id)
+                    .request_body(body)
+                    .build()
+                )
+            else:
+                body = (
+                    CreateMessageRequestBody.builder()
+                    .receive_id(receive_id)
+                    .msg_type(msg_type)
+                    .content(content_json)
+                    .build()
+                )
+                response = client.im.v1.message.create(
+                    CreateMessageRequest.builder()
+                    .receive_id_type(receive_id_type)
+                    .request_body(body)
+                    .build()
+                )
+        except Exception as err:  # noqa: BLE001
+            return False, None, str(err)
+
         if not response.success():
-            raise self.fail(f"发送失败：code={response.code}, msg={response.msg}")
-        return response.data.message_id if response.data else None
+            return False, None, f"code={response.code}, msg={response.msg}"
+        mid = response.data.message_id if response.data else None
+        return True, mid, ""
+
+    def _deliver_message(
+        self,
+        client,
+        receive_id: str,
+        msg_type: str,
+        content: dict,
+        *,
+        receive_id_type: str = "chat_id",
+        reply_to_message_id: str = "",
+    ) -> str | None:
+        ok, mid, err = self._try_deliver_message(
+            client,
+            receive_id,
+            msg_type,
+            content,
+            receive_id_type=receive_id_type,
+            reply_to_message_id=reply_to_message_id,
+        )
+        if not ok:
+            raise self.fail(f"发送失败：{err}")
+        return mid
 
 
 FeishuSendMessage.main()

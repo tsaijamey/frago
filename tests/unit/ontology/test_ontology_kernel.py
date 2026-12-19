@@ -507,7 +507,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 85
+        assert len(base_reg.classes) == 87
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -720,7 +720,9 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 85
+        assert len(reg.classes) == 87
+        assert "ChannelRenderingCapability" in reg.classes
+        assert "ChannelDeliveryFormatPolicy" in reg.classes
         assert "HarnessSubscriptionState" in reg.classes
         assert "ModelCandidateEvaluation" in reg.classes
         assert "ModelRankingRefreshProcess" in reg.classes

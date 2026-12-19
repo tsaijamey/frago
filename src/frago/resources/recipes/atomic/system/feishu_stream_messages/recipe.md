@@ -2,7 +2,7 @@
 name: feishu_stream_messages
 type: atomic
 runtime: python
-version: 2.0.0
+version: 2.1.0
 description: "飞书长连接消息流：订阅 im.message.receive_v1 与 card.action.trigger，支持群聊、1v1 私聊与交互卡片回调"
 use_cases:
   - "frago 服务端 IngestionScheduler 的 feishu 渠道 stream 源：被当成常驻子进程拉起，来一条消息走一条"
@@ -92,6 +92,8 @@ outputs:
 | `read_group_messages` | `chat_id`（可选单群）、`days`（可选最近 N 天或 `max`）、`max_pages_per_chat`（默认 10，上限 40）、`page_size`（1–50，默认 50）、`save_snapshot`（默认 `true`）、`secret_profile`（可选） | `{source, app_id, window, fetched_at, group_count, total_messages, groups, errors, snapshot_file?}` | 取决于 `save_snapshot`（默认写入群消息快照；`save_snapshot=false` 时不落盘） |
 
 > **防误入长连接保护**：调用历史群消息查询时**必须显式传 `"mode": "read_group_messages"`**。若未传 `mode` 却携带 `chat_id` / `days` / `max_pages_per_chat` / `page_size` / `save_snapshot` / `limit` / `sort_type` / `max_pages` 任一查询参数，配方会在建连前立即失败并提示显式指定 `mode`，不会误起常驻 WebSocket 长连接。
+>
+> **Card 2.0 / 1.0 历史回读闭环（v2.1.0）**：`_extract_history_text` 与引用消息回读全面支持 `msg_type="interactive"`（兼容 Card 2.0 `body.elements`、Card 1.0 顶层 `elements` 与飞书历史拍平格式），按阅读顺序提取标题、副标题、Markdown、原生表格、折叠面板与按钮文本；损坏 JSON 兜底返回 `[interactive]`。
 
 ### 群聊与 1v1 私聊（`p2p`）门禁规则
 

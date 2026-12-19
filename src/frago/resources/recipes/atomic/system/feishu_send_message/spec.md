@@ -1,6 +1,6 @@
-# feishu_send_message 规格（v3.0.0）
+# feishu_send_message 规格（v4.0.0）
 
-> 本次升级依据 `20261129-feishu-recipe-upgrade` Phase 1 定稿的 `spec.md` 与 `card-callback-contract.md`，在 100% 保留 v2.0.0 既有调用方兼容性的前提下，新增 **1v1 `open_id` 寻址**、**Card JSON 2.0 决策卡渲染**与 **`patch_card` 原地冻结更新**。
+> 依据放行单 `PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE`（决策 1、C2、C5、C6），在 100% 兼容 v3.0.0 全部参数与 `TaskLifecycle` 调用的前提下，升级为飞书智能出站配方。
 
 ## 机器读的部分
 
@@ -22,21 +22,18 @@ imports:
 page: false
 ```
 
-## 增量规则（v2.0.0 → v3.0.0）
+## 增量规则（v3.0.0 → v4.0.0）
 
-1. **向后兼容冻结契约**：
-   - `send` 仍为默认 `mode`（`modes[0]`）；
-   - `action` 归一至 `mode` 的规则（M1–M4）保持不变，支持 `send | recall | patch_card`；
-   - `reply_context.chat_id`、`status` / `result_summary` / `error` 模板兜底、`html_body` 静默忽略、`FILE_TYPE_BY_SUFFIX` 映射（含未知后缀与视频走 `stream`）全部不变；
-   - **绝不触碰 `self.store` / `self.data_dir`**，零落盘失败面。
-2. **1v1 私聊与 `open_id` 寻址**：
-   - 支持 `receive_id` + `receive_id_type`（`chat_id` | `open_id` | `user_id` | `email`）以及便捷字段 `open_id`（顶层或 `reply_context.open_id`）；
-   - 当仅提供 `open_id` 且未强制 `receive_id_type="open_id"` 时，先只读查询 `feishu_stream_messages:directory` 中 `chat_type == "p2p"` 的对应 `chat_id`，命中走 `chat_id`，未命中或总线不可达时降级直走 `receive_id_type="open_id"`。
-3. **四型 `decision_card` → Card JSON 2.0**：
-   - 形态优先级 `decision_card > file_path > image_path > text`；`decision_card` 与 `text` 同传时将 `text` 渲染为卡片导语，不触发多形态告警；
-   - 完整支持 `single-choice`、`multi-choice`、`text-answer`、`choice-and-text`；
-   - 任一选项 `reversible: false` 时，卡片头部置橙色（`orange`），`single-choice` 对应按钮置为 `danger` 并挂载飞书原生 `confirm` 二次确认弹窗；
-   - 序列化体积保护：超过 28KB 时分段安全截断导语/说明文本。
-4. **`patch_card` 模式**：
-   - `message_id` 必填，生成不含任何交互组件的只读 Card 2.0（支持 `answered` / `superseded` / `expired`）并调用 `im.v1.message.patch`；
-   - 若飞书返回失败（例如原消息非卡片或已撤回），通过 `self.warn` 记录告警并返回 `patched: false`，不抛出致命异常阻塞主流程。
+1. **零落盘铁律（C5）**：绝不触碰 `self.store` / `self.data_dir`，所有群文档映射交由 `feishu_group_doc` 独立维护。
+2. **统一渲染档位与枚举（C2）**：
+   - 入参 `render_mode`：`auto`（默认）| `card` | `post` | `text`；
+   - 出参新增：`actual_render_format`（`card_v2 | rich_post | plain_text | decision_card | file | image`）、`degraded`、`degrade_reason`、`inline_images_count`；
+   - 档位 0 轻量纯文本：路径清洗后 `<=120` 字且 `<=2` 非空行且无 Markdown 语法且未传 `card_title`/`inline_images`/`action_links`/`collapsible_sections`/`decision_card`；
+   - 档位 1 Card JSON 2.0：仅当显式传 `card_title` 或正文首行 `# ` 一级标题时启用 `wathet` 眉栏（支持显式 `card_theme`），否则一律无头极简白卡；
+   - 原生表格边界：2–3 列且 `<=12` 行且单格简短编译为原生 `table`（单卡 `<=5` 表），其余自动降级为紧凑分层列表；
+   - 自动折叠（`collapsible_panel`，`expanded: false`，标题 `<=12` 字）：命中细节/附录区块、`>20` 行代码块、`>1000` 字次要二级章节或本机参考文件名清单时自动折叠；
+   - 序列化硬上限 `28 KB`，执行 `L1 card_v2 → L2 rich_post → L3 cleaned_plain_text` 三级平滑降级。
+3. **路径清洗与受控图文（C5）**：
+   - `clean_local_paths` 默认 `true`，纯字符串清洗 `[名](file:///...)`、裸 `file:///` 与本机用户目录前缀，绝不读取目标文件；
+   - `inline_images` 声明 `path_access: read_file`，支持图文混排内嵌；
+   - 支持 `action_links`、`collapsible_sections`、`card_json`、`reply_to_message_id`（原生引用回复）及 `patch_card` 通用卡片刷新。

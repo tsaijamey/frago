@@ -1,0 +1,493 @@
+"""Ontology-driven channel rendering capability & delivery format policy loader.
+
+Single authoritative source of truth: ``src/frago/ontology/frago.json``
+(``ChannelRenderingCapability`` + ``ChannelDeliveryFormatPolicy`` +
+``DeliverySurfaceState``). Never hardcode divergent thresholds or channel
+enums in callers — always resolve through this module.
+
+Also provides a strictly READ-ONLY diagnostic helper for ``~/.frago/hook-rules.json``
+(C4 guardrail: NEVER silently mutate ``source=userdir`` rules; only inspect and
+produce an exact unified diff for human confirmation).
+"""
+
+from __future__ import annotations
+
+import copy
+import difflib
+import json
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from frago.ontology.introspection import OntologyIntrospector, load_ontology_schema
+
+FRAGO_HOME = Path.home() / ".frago"
+DEFAULT_CONFIG_FILE = FRAGO_HOME / "config.json"
+DEFAULT_USER_HOOK_RULES_FILE = FRAGO_HOME / "hook-rules.json"
+
+# Frozen C2 enum tuples (authoritatively validated against frago.json at load time)
+RENDER_MODE_VALUES: tuple[str, ...] = ("auto", "card", "post", "text")
+ACTUAL_RENDER_FORMAT_VALUES: tuple[str, ...] = (
+    "card_v2",
+    "rich_post",
+    "plain_text",
+    "decision_card",
+    "file",
+    "image",
+)
+FALLBACK_CHAIN: tuple[str, ...] = ("card_v2", "rich_post", "plain_text")
+
+
+@dataclass(frozen=True)
+class ChannelRenderingCapabilitySpec:
+    """Typed projection of ``ChannelRenderingCapability`` from ``frago.json``."""
+
+    channel_family: str
+    supported_formats: tuple[str, ...]
+    optional_dynamic_formats: tuple[str, ...]
+    supports_file_uri: bool
+    supports_gfm_footnotes: bool
+    supports_webui_app_cards: bool
+    supports_wide_markdown_table: bool
+    min_native_table_cols: int
+    max_native_table_cols: int
+    max_native_table_rows: int
+    max_tables_per_card: int
+    max_card_bytes: int
+    card_overflow_bytes: int
+    short_text_max_chars: int
+    short_text_max_lines: int
+    collapsible_min_chars: int
+    collapsible_code_min_lines: int
+    collapsible_title_max_chars: int
+    comfortable_read_chars: int
+    overflow_summary_max_chars: int
+    cloud_doc_capability: str
+    default_card_theme: str
+    allowed_card_themes: tuple[str, ...]
+
+    @property
+    def supports_card_v2(self) -> bool:
+        return "card_v2" in self.supported_formats
+
+    @property
+    def supports_rich_post(self) -> bool:
+        return "rich_post" in self.supported_formats
+
+    @property
+    def supports_inline_image(self) -> bool:
+        return "inline_image" in self.supported_formats
+
+    @property
+    def supports_interactive_decision_card(self) -> bool:
+        return "interactive_decision_card" in self.supported_formats
+
+
+@dataclass(frozen=True)
+class ChannelDeliveryFormatPolicySpec:
+    """Typed projection of ``ChannelDeliveryFormatPolicy`` from ``frago.json``."""
+
+    render_mode_enum: tuple[str, ...]
+    actual_render_format_enum: tuple[str, ...]
+    fallback_chain: tuple[str, ...]
+    local_path_policy: str
+    overflow_primary: str
+    overflow_fallback_order: tuple[str, ...]
+    external_channel_suppresses_surface: str
+    origin_env: str
+    channel_env: str
+    surface_env: str
+
+
+@dataclass(frozen=True)
+class ChannelPolicyBundle:
+    """Combined capability + normative delivery policy for a channel family."""
+
+    channel_family: str
+    capability: ChannelRenderingCapabilitySpec
+    format_policy: ChannelDeliveryFormatPolicySpec
+
+
+def normalize_channel_family(channel: str | None) -> str:
+    """Normalize a concrete channel identifier (e.g. ``feishu:cli_xxx``) to family name."""
+    raw = (channel or "").strip().lower()
+    if not raw:
+        return "default"
+    base = raw.split(":", 1)[0].strip()
+    if base in {"feishu", "lark"} or base.startswith("feishu"):
+        return "feishu"
+    if base in {"webui", "web", "workbench"}:
+        return "webui"
+    return base or "default"
+
+
+@lru_cache(maxsize=4)
+def _load_ontology_channel_specs() -> tuple[dict[str, Any], dict[str, Any]]:
+    schema = load_ontology_schema(include_user_overlay=False)
+    introspector = OntologyIntrospector(schema)
+    cap_cls = introspector.get_domain_class("ChannelRenderingCapability")
+    pol_cls = introspector.get_domain_class("ChannelDeliveryFormatPolicy")
+    if cap_cls is None:
+        raise RuntimeError(
+            "Ontology schema missing required class 'ChannelRenderingCapability'."
+        )
+    if pol_cls is None:
+        raise RuntimeError(
+            "Ontology schema missing required class 'ChannelDeliveryFormatPolicy'."
+        )
+    return cap_cls, pol_cls
+
+
+def clear_channel_policy_cache() -> None:
+    """Clear cached ontology specs (for tests)."""
+    _load_ontology_channel_specs.cache_clear()
+
+
+def _parse_capability(family: str, raw: dict[str, Any]) -> ChannelRenderingCapabilitySpec:
+    return ChannelRenderingCapabilitySpec(
+        channel_family=family,
+        supported_formats=tuple(str(x) for x in (raw.get("supported_formats") or ())),
+        optional_dynamic_formats=tuple(
+            str(x) for x in (raw.get("optional_dynamic_formats") or ())
+        ),
+        supports_file_uri=bool(raw.get("supports_file_uri", False)),
+        supports_gfm_footnotes=bool(raw.get("supports_gfm_footnotes", False)),
+        supports_webui_app_cards=bool(raw.get("supports_webui_app_cards", False)),
+        supports_wide_markdown_table=bool(raw.get("supports_wide_markdown_table", False)),
+        min_native_table_cols=int(raw.get("min_native_table_cols", 2)),
+        max_native_table_cols=int(raw.get("max_native_table_cols", 3)),
+        max_native_table_rows=int(raw.get("max_native_table_rows", 12)),
+        max_tables_per_card=int(raw.get("max_tables_per_card", 5)),
+        max_card_bytes=int(raw.get("max_card_bytes", 28000)),
+        card_overflow_bytes=int(raw.get("card_overflow_bytes", 26000)),
+        short_text_max_chars=int(raw.get("short_text_max_chars", 120)),
+        short_text_max_lines=int(raw.get("short_text_max_lines", 2)),
+        collapsible_min_chars=int(raw.get("collapsible_min_chars", 1000)),
+        collapsible_code_min_lines=int(raw.get("collapsible_code_min_lines", 20)),
+        collapsible_title_max_chars=int(raw.get("collapsible_title_max_chars", 12)),
+        comfortable_read_chars=int(raw.get("comfortable_read_chars", 1800)),
+        overflow_summary_max_chars=int(raw.get("overflow_summary_max_chars", 600)),
+        cloud_doc_capability=str(raw.get("cloud_doc_capability", "none")),
+        default_card_theme=str(raw.get("default_card_theme", "wathet")),
+        allowed_card_themes=tuple(
+            str(x) for x in (raw.get("allowed_card_themes") or ("wathet",))
+        ),
+    )
+
+
+def _parse_format_policy(pol_cls: dict[str, Any]) -> ChannelDeliveryFormatPolicySpec:
+    overflow = pol_cls.get("overflow_policy") or {}
+    gating = pol_cls.get("surface_rule_gating") or {}
+    return ChannelDeliveryFormatPolicySpec(
+        render_mode_enum=tuple(str(x) for x in (pol_cls.get("render_mode_enum") or RENDER_MODE_VALUES)),
+        actual_render_format_enum=tuple(
+            str(x)
+            for x in (pol_cls.get("actual_render_format_enum") or ACTUAL_RENDER_FORMAT_VALUES)
+        ),
+        fallback_chain=tuple(str(x) for x in (pol_cls.get("fallback_chain") or FALLBACK_CHAIN)),
+        local_path_policy=str(pol_cls.get("local_path_policy") or "strip_and_reference_attachment"),
+        overflow_primary=str(overflow.get("primary") or "pinned_cloud_doc"),
+        overflow_fallback_order=tuple(
+            str(x) for x in (overflow.get("fallback_order") or ("pdf_attachment", "markdown_attachment"))
+        ),
+        external_channel_suppresses_surface=str(
+            gating.get("external_channel_suppresses_surface") or "webui_workbench"
+        ),
+        origin_env=str(gating.get("origin_env") or "FRAGO_SESSION_ORIGIN"),
+        channel_env=str(gating.get("channel_env") or "FRAGO_CHANNEL"),
+        surface_env=str(gating.get("surface_env") or "FRAGO_SURFACE"),
+    )
+
+
+def get_channel_policy(channel: str | None) -> ChannelPolicyBundle:
+    """Resolve ontology-backed rendering capability and delivery policy for a channel."""
+    cap_cls, pol_cls = _load_ontology_channel_specs()
+    family = normalize_channel_family(channel)
+    profiles: dict[str, Any] = cap_cls.get("channel_profiles") or {}
+    raw_profile = profiles.get(family) or profiles.get("default") or {}
+    capability = _parse_capability(family, raw_profile)
+    format_policy = _parse_format_policy(pol_cls)
+    return ChannelPolicyBundle(
+        channel_family=family,
+        capability=capability,
+        format_policy=format_policy,
+    )
+
+
+def resolve_pinned_doc_binding(
+    channel: str | None,
+    chat_id: str | None = None,
+    *,
+    config_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Look up optional pinned group cloud-doc binding from ``~/.frago/config.json``.
+
+    Zero-config safe: returns ``None`` if config file does not exist or no
+    pinned doc metadata is declared for the given channel / chat.
+    """
+    cfg_file = config_path if config_path is not None else DEFAULT_CONFIG_FILE
+    if not cfg_file.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    channels = ((raw.get("task_ingestion") or {}).get("channels") or [])
+    if not isinstance(channels, list):
+        return None
+
+    target_ch = (channel or "").strip()
+    target_family = normalize_channel_family(channel)
+    target_chat = (chat_id or "").strip()
+
+    matched_channel: dict[str, Any] | None = None
+    for ch in channels:
+        if not isinstance(ch, dict):
+            continue
+        ch_name = str(ch.get("name") or "").strip()
+        if target_ch and ch_name == target_ch:
+            matched_channel = ch
+            break
+        if matched_channel is None and normalize_channel_family(ch_name) == target_family:
+            matched_channel = ch
+
+    if matched_channel is None:
+        return None
+
+    def _extract_doc_meta(source: dict[str, Any]) -> dict[str, Any] | None:
+        token = str(source.get("pinned_doc_token") or "").strip()
+        url = str(source.get("pinned_doc_url") or "").strip()
+        overflow_target = str(source.get("overflow_target") or "").strip().lower()
+        title = str(source.get("pinned_doc_title") or "").strip()
+        if not (token or url or overflow_target == "pinned_doc"):
+            return None
+        return {
+            "pinned_doc_token": token,
+            "pinned_doc_url": url,
+            "pinned_doc_title": title,
+            "overflow_target": overflow_target or ("pinned_doc" if (token or url) else "attachment"),
+            "secret_profile": str(
+                source.get("secret_profile")
+                or matched_channel.get("secret_profile")
+                or ""
+            ).strip()
+            or None,
+        }
+
+    bindings = matched_channel.get("bindings") or []
+    if target_chat and isinstance(bindings, list):
+        for binding in bindings:
+            if not isinstance(binding, dict):
+                continue
+            b_chat = str(binding.get("chat_id") or binding.get("match_chat_id") or "").strip()
+            if b_chat and b_chat == target_chat:
+                meta = _extract_doc_meta(binding)
+                if meta is not None:
+                    return meta
+
+    return _extract_doc_meta(matched_channel)
+
+
+def build_channel_system_prompt(channel: str | None = None) -> str:
+    """Dynamically render system-level channel delivery constraints from ontology truth."""
+    bundle = get_channel_policy(channel)
+    cap = bundle.capability
+
+    if bundle.channel_family == "feishu":
+        lines = [
+            "[渠道投递约束]",
+            "本会话的消息来源是飞书，你的最终回复文本会经系统出站排版管线发回来源飞书会话。",
+            (
+                f"排版与阅读契约：≤{cap.short_text_max_chars} 字且 ≤{cap.short_text_max_lines} 行的简短确认"
+                "自动保持轻量纯文本；结构化汇报自动编排为飞书 Card 2.0 精致阅读卡"
+                f"（仅支持 {cap.min_native_table_cols}–{cap.max_native_table_cols} 列且 ≤{cap.max_native_table_rows} 行紧凑表，"
+                f"≥{cap.max_native_table_cols + 1} 列宽表请改写为「小标题 + 缩进要点」分层列表；"
+                f">{cap.comfortable_read_chars} 字长文正文只给 ≤{cap.overflow_summary_max_chars} 字精炼摘要，"
+                "完整内容写入本群固定云文档或经受控附件交付）。"
+            ),
+            (
+                "严禁输出本机 file:// 链接、/Users/... 私有绝对路径、GFM [^N] 脚注或调用 WebUI 专属组件"
+                "（如 frago app image）；产出文档、图表或图片请使用 frago agent attach 随本轮挂附件交付。"
+            ),
+            (
+                "如需人类拍板选择，可按飞书交互决策卡标准流程发起（或在未启用决策卡时用清晰编号文字请对方回复序号），"
+                "严禁照搬 WebUI 专用指令。"
+            ),
+        ]
+        return "\n".join(lines) + "\n"
+
+    lines = [
+        "[渠道投递约束]",
+        "本会话的消息来源是外部消息渠道，你的最终回复文本会经系统发回对应渠道。",
+        (
+            "严禁在外部消息渠道输出本机 file:// 链接、私有绝对路径、GFM [^N] 脚注或调用 WebUI 专属组件"
+            "（如 frago app image / 前端交互卡）；产出文件或图片时请使用 frago agent attach 挂上附件随本轮交付。"
+        ),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def build_channel_reply_guide(
+    channel: str | None = "feishu",
+    *,
+    pinned_doc_url: str | None = None,
+    pinned_doc_title: str | None = None,
+) -> str:
+    """Dynamically render per-batch channel reply guide from ontology truth."""
+    bundle = get_channel_policy(channel)
+    cap = bundle.capability
+
+    if bundle.channel_family != "feishu":
+        return (
+            "[外部渠道回复须知]\n"
+            "- 回复方式：直接输出清晰结构化回复，系统会自动发回来源会话；严禁输出本机 file:// 链接或调用 WebUI 专属组件。\n"
+            "- 发文件与图片：产出文档、表格或图片一律用 frago agent attach <绝对路径> 随本轮交付。"
+        )
+
+    lines = [
+        "[飞书回复须知]",
+        (
+            f"- 智能排版：≤{cap.short_text_max_chars} 字两行以内的简短回复保持纯文本；结构化汇报由系统自动编排为"
+            "飞书 Card 2.0 阅读卡（先给结论再列要点，每段精炼）。"
+        ),
+        (
+            f"- 严禁不可用语法：严禁输出 [名](file:///...)、本机 /Users/... 绝对路径、GFM [^N] 脚注、"
+            f"≥{cap.max_native_table_cols + 1} 列宽 Markdown 表格（改用「小标题 + 缩进要点」分层列表）"
+            "及 WebUI 专属 frago app image。"
+        ),
+        (
+            "- 何时查上下文：遇到仅 @ 你、指代前文（「刚才那个 / 上面的 / 整理一下」）或缺少前情时，"
+            "先用下方本群命令只拉最近部分消息（不必全量）。"
+        ),
+        (
+            "- 发文件与图片：产出文档、表格或图片优先用 frago agent attach <绝对路径> 随本轮交付"
+            "（图片可随卡片图文混排或发飞书原生图，长文优先写入本群固定云文档，缺权时优先转 PDF 附件交付）；"
+            "如需手动指定目标，可调 feishu_send_message（多机器人带 secret_profile）。"
+        ),
+        (
+            f"- 长文与固定群文档：超过 {cap.comfortable_read_chars} 字的深度汇报，正文只写 ≤{cap.overflow_summary_max_chars} 字精炼摘要，"
+            "完整全文写入本群固定云文档（feishu_group_doc）或挂 PDF 附件；需人类拍板时按飞书决策卡标准流程或清晰编号选项请对方回复。"
+        ),
+    ]
+    if pinned_doc_url:
+        label = pinned_doc_title or "本群固定云文档"
+        lines.append(f"- [本群固定承载文档] {label}: {pinned_doc_url}")
+    return "\n".join(lines)
+
+
+def diagnose_userdir_hook_rules(
+    hook_rules_path: Path | None = None,
+) -> dict[str, Any]:
+    """Strictly READ-ONLY inspection of ``~/.frago/hook-rules.json`` (C4 guardrail).
+
+    Detects ``source=userdir`` override copies of ``builtin-session-start-long-task-reporting``
+    (or other userdir rules that inject CLI wide-table/file:// guidance without
+    excluding ``FRAGO_SESSION_ORIGIN == 'channel'``) and produces an exact unified
+    diff patch for human confirmation. NEVER writes to disk.
+    """
+    target_path = hook_rules_path if hook_rules_path is not None else DEFAULT_USER_HOOK_RULES_FILE
+    result: dict[str, Any] = {
+        "path": str(target_path),
+        "exists": target_path.is_file(),
+        "modified": False,
+        "findings": [],
+        "proposed_diff": "",
+    }
+    if not target_path.is_file():
+        return result
+
+    original_text = target_path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(original_text)
+    except json.JSONDecodeError as exc:
+        result["error"] = f"Invalid JSON in {target_path}: {exc}"
+        return result
+
+    rules = data.get("rules")
+    if not isinstance(rules, list):
+        return result
+
+    channel_gate = {
+        "type": "env_ne",
+        "name": "FRAGO_SESSION_ORIGIN",
+        "value": "channel",
+    }
+
+    def _has_channel_gate(match_obj: Any) -> bool:
+        if not isinstance(match_obj, dict):
+            return False
+        if (
+            match_obj.get("type") == "env_ne"
+            and match_obj.get("name") == "FRAGO_SESSION_ORIGIN"
+            and match_obj.get("value") == "channel"
+        ):
+            return True
+        if match_obj.get("type") == "all_of":
+            return any(_has_channel_gate(c) for c in (match_obj.get("clauses") or []))
+        return False
+
+    patched_data = copy.deepcopy(data)
+    patched_rules = patched_data.get("rules") or []
+    any_patch = False
+
+    for idx, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            continue
+        rid = str(rule.get("id") or "")
+        source = str(rule.get("source") or "")
+        if rid != "builtin-session-start-long-task-reporting":
+            continue
+        if source and source != "userdir":
+            continue
+
+        match_obj = rule.get("match")
+        disabled = bool(rule.get("disabled", False))
+        has_gate = _has_channel_gate(match_obj)
+        if not has_gate:
+            result["findings"].append(
+                {
+                    "rule_id": rid,
+                    "source": source or "userdir",
+                    "disabled": disabled,
+                    "current_match": match_obj,
+                    "issue": (
+                        "userdir 覆盖副本缺少 FRAGO_SESSION_ORIGIN != 'channel' 隔离闸门"
+                        + ("（当前虽为 disabled=true，但仍按 ID 遮蔽随包规则，重新启用将向飞书注入 CLI 四列宽表指令）" if disabled else "（会向飞书渠道注入 CLI 四列宽表指令）")
+                    ),
+                    "recommended_action": (
+                        "经主人确认后，为该条 match 追加 env_ne(FRAGO_SESSION_ORIGIN, 'channel')"
+                        "（或直接移除此条重复的 userdir 副本以回落随包 builtin 规则）"
+                    ),
+                }
+            )
+            if isinstance(match_obj, dict) and match_obj.get("type") == "always":
+                patched_rules[idx]["match"] = copy.deepcopy(channel_gate)
+            elif isinstance(match_obj, dict) and match_obj.get("type") == "all_of":
+                patched_rules[idx]["match"]["clauses"].append(copy.deepcopy(channel_gate))
+            elif isinstance(match_obj, dict):
+                patched_rules[idx]["match"] = {
+                    "type": "all_of",
+                    "clauses": [copy.deepcopy(match_obj), copy.deepcopy(channel_gate)],
+                }
+            else:
+                patched_rules[idx]["match"] = copy.deepcopy(channel_gate)
+            any_patch = True
+
+    if any_patch:
+        # Preserve formatting style (2-space indent, ensure_ascii=False)
+        before_norm = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        after_norm = json.dumps(patched_data, ensure_ascii=False, indent=2) + "\n"
+        diff_lines = list(
+            difflib.unified_diff(
+                before_norm.splitlines(keepends=True),
+                after_norm.splitlines(keepends=True),
+                fromfile=f"a/{target_path.name}",
+                tofile=f"b/{target_path.name}",
+                n=3,
+            )
+        )
+        result["proposed_diff"] = "".join(diff_lines)
+
+    return result

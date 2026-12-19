@@ -2,18 +2,20 @@
 name: feishu_send_message
 type: atomic
 runtime: python
-version: 3.0.0
-description: "把消息（文本/图片/文件/Card 2.0 交互卡）发往飞书群聊或 1v1 私聊，原地刷新卡片状态，或按 message_id 撤回消息"
+version: 4.0.0
+description: "飞书智能出站：按内容自动分流 Card 2.0 阅读卡、富文本 post 与轻量纯文本，自动清洗本机路径，支持图文混排、引用回复、通用卡片刷新与撤回"
 use_cases:
-  - "常驻 PA 或会话答完一轮，把终答或 decision_card 交互卡推回来源飞书群聊或 1v1 私聊"
-  - "通过 open_id 或 chat_id 向指定飞书联系人发送私聊文本、图片、文件或决策卡片"
-  - "通过 patch_card 原地将历史决策卡片更新为已选择/已失效冻结态"
-  - "误发或需要收回时，按 message_id 撤回本应用自己发的那条消息"
+  - "常驻 PA 或员工会话答完一轮，将结构化回复自动排版为 Card 2.0 阅读卡并清洗不可点 file:// 路径"
+  - "极短确认句（<=120 字、<=2 行、无 Markdown）保持轻量纯文本气泡，兼顾轻快呼吸感"
+  - "将多张本地图片内嵌卡片图文混排，或在底部挂接跳转按钮与折叠详情区"
+  - "通过 patch_card 原地冻结决策卡，或通过 card_json / text 通用刷新群置顶索引卡等任意卡片"
+  - "通过 reply_to_message_id 发起飞书原生引用回复，或按 message_id 撤回消息"
 tags:
   - feishu
   - lark
   - bot
   - communication
+  - card
 output_targets:
   - stdout
 imports:
@@ -23,7 +25,7 @@ inputs:
   mode:
     type: string
     required: false
-    description: "send（默认，发消息/交互卡，不可逆）| recall（撤回消息）| patch_card（原地刷新卡片为冻结态）"
+    description: "send（默认，发消息/阅读卡/交互卡，不可逆）| recall（撤回消息）| patch_card（原地刷新卡片内容或冻结态）"
   action:
     type: string
     required: false
@@ -48,10 +50,51 @@ inputs:
     type: object
     required: false
     description: "服务端递来的回复上下文，支持从中读取 chat_id 与 open_id"
+  reply_to_message_id:
+    type: string
+    required: false
+    description: "若提供，改调飞书原生引用回复接口 POST /im/v1/messages/{id}/reply"
+  render_mode:
+    type: string
+    required: false
+    description: "文本渲染档位：auto（默认，智能分流轻量纯文本与 Card 2.0）| card（强制 Card 2.0）| post（富文本）| text（纯文本）"
+  card_title:
+    type: string
+    required: false
+    description: "显式卡片标题；留空且正文首行非 # 标题时使用无头极简白卡"
+  card_subtitle:
+    type: string
+    required: false
+    description: "可选卡片副标题（与 card_title 或首行 H1 配合显示在眉栏）"
+  card_theme:
+    type: string
+    required: false
+    description: "眉栏主题色，默认恒为 wathet；支持 wathet | blue | indigo | turquoise | green | orange | red | grey 等"
+  clean_local_paths:
+    type: boolean
+    required: false
+    description: "是否纯字符串清洗 [名](file:///...)、裸 file:/// 与本机用户目录前缀（默认 true，绝不读目标文件）"
+  inline_images:
+    type: string | array
+    required: false
+    path_access: read_file
+    description: "内嵌到 Card 2.0 的本地图片路径（单路径字符串、路径数组或 {path, caption} 对象数组），上传拿 image_key 图文混排"
+  action_links:
+    type: array
+    required: false
+    description: "卡片底部跳转按钮列表：[{label, url, type?: primary|default}]"
+  collapsible_sections:
+    type: array
+    required: false
+    description: "显式折叠面板列表：[{title, content, expanded?: false}]（标题自动收敛至 <=12 字）"
+  card_json:
+    type: object
+    required: false
+    description: "透传自定义 Card 2.0 JSON 对象（send 与 patch_card 均支持）"
   decision_card:
     type: object
     required: false
-    description: "四型决策卡片载荷（single-choice | multi-choice | text-answer | choice-and-text），优先级最高，构造飞书 Card 2.0 交互卡片"
+    description: "四型决策卡片载荷（single-choice | multi-choice | text-answer | choice-and-text），优先级最高"
   text:
     type: string
     required: false
@@ -60,16 +103,16 @@ inputs:
     type: string
     required: false
     path_access: read_file
-    description: "本地图片绝对路径。先上传拿 image_key 再发图片消息"
+    description: "本地图片绝对路径。先上传拿 image_key 再发独立图片消息"
   file_path:
     type: string
     required: false
     path_access: read_file
-    description: "本地文件绝对路径。优先级 decision_card > file_path > image_path > text"
+    description: "本地文件绝对路径。优先级 decision_card > file_path > image_path > card_json > text"
   status:
     type: string
     required: false
-    description: "send 模式下为模板兜底字段；patch_card 模式下为卡片目标状态（answered | superseded | expired）"
+    description: "send 模式下为模板兜底字段；patch_card 模式下为冻结态状态（answered | superseded | expired）"
   summary_text:
     type: string
     required: false
@@ -112,7 +155,19 @@ outputs:
     description: "发出去、更新或撤掉的那条消息的 id"
   form:
     type: string
-    description: "这次走了哪条路：decision_card | file | image | text（send）"
+    description: "形态路由：decision_card | file | image | card_json | text（send）"
+  actual_render_format:
+    type: string
+    description: "实际送达渲染形态：card_v2 | rich_post | plain_text | decision_card | file | image（send）"
+  degraded:
+    type: boolean
+    description: "本次发送是否发生平滑降级（send）"
+  degrade_reason:
+    type: string
+    description: "发生降级时的失败原因说明；未降级为空字符串（send）"
+  inline_images_count:
+    type: integer
+    description: "本次内嵌进卡片/富文本的图片张数（send）"
   correlation_id:
     type: string
     description: "decision_card 关联 ID（仅 decision_card 形态）"
@@ -139,39 +194,23 @@ dependencies: []
 ---
 # feishu_send_message
 
-frago 的飞书出站。负责三件事：把一条消息/Card 2.0 交互卡发往群聊或 1v1 私聊，原地刷新历史卡片为冻结态，或把本应用发出的消息撤掉。
+frago 的飞书无状态智能出站配方（v4.0.0）。100% 兼容 v3.0.0 全参数与 `TaskLifecycle` 调用，按 C2 冻结阈值自动在轻量纯文本、Card JSON 2.0 阅读卡与富文本 `post` 之间分流并支持三级平滑降级。
 
 ## 它做什么
 
 | mode | 输入 | 输出 | 只读？ | 不可逆？ |
 |---|---|---|---|---|
-| `send`（默认，不导出） | `chat_id` / `open_id` / `receive_id` / `reply_context` + `decision_card` / `file_path` / `image_path` / `text` | `receive_id_type` / `receive_id` / `message_id` / `form`（+ `chat_id`、`open_id`、`correlation_id` 等） | 否 | **是** |
-| `patch_card`（不导出） | `message_id` + `status` / `summary_text` / `title` | `message_id` / `patched` / `status` | 否 | 原地覆盖原卡片 |
+| `send`（默认，不导出） | `chat_id` / `open_id` / `receive_id` / `reply_context` / `reply_to_message_id` + `text` / `card_json` / `decision_card` / `file_path` / `image_path` + `render_mode` 等 | `message_id`、`form`、`actual_render_format`、`degraded`、`degrade_reason`、`inline_images_count` 等 | 否 | **是** |
+| `patch_card`（不导出） | `message_id` + (`card_json` 或 `text`/`card_title`/`action_links` 或 v3 冻结参数 `status`/`summary_text`/`title`) | `message_id` / `patched` / `status` | 否 | 原地覆盖原卡片 |
 | `recall`（不导出） | `message_id` | `message_id` / `recalled` | 否 | **是** |
 
-### 形态与 1v1 寻址规则
+## C2 渲染与降级铁律
 
-1. **形态优先级**：`decision_card > file_path > image_path > text`。`decision_card` 与 `text` 同传时，`text` 自动作为卡片顶部导语，不报冲突警告；其余多形态同时出现时告警提示并只发优先级最高的一条。
-2. **Card JSON 2.0 映射**：支持 `single-choice`、`multi-choice`、`text-answer`、`choice-and-text` 四型；任意选项 `reversible: false` 时卡片头部置为橙色警示，且 `single-choice` 按钮自动挂载飞书原生 `confirm` 二次确认弹窗；序列化超限（>28KB）自动安全截断文案。
-3. **1v1 寻址**：支持 `receive_id_type`（`chat_id` | `open_id` | `user_id` | `email`）。仅传 `open_id` 时优先通过 `feishu_stream_messages:directory` 反查已记录的 `p2p` `chat_id`，未命中或显式指定 `receive_id_type="open_id"` 时直接使用 `open_id` 投递。
-4. **原地更新冻结卡**：`patch_card` 调 `im.v1.message.patch` 将原卡片刷新为无交互组件的只读 Card 2.0；若原消息非卡片或已撤回，通过 `self.warn` 降级提示并返回 `patched: false`，不阻塞主流程。
-
-```bash
-# 发 1v1 私聊文本（按 open_id 寻址）
-frago recipe run feishu_send_message --params '{"open_id":"ou_xxx","text":"你好，这是私聊测试"}'
-
-# 显式指定 receive_id_type=open_id
-frago recipe run feishu_send_message --params '{"receive_id":"ou_xxx","receive_id_type":"open_id","text":"直连 open_id"}'
-
-# 发送 Card 2.0 决策卡
-frago recipe run feishu_send_message --params '{"chat_id":"oc_xxx","decision_card":{"correlation_id":"dc_1","type":"single-choice","question":"继续发布？","options":[{"key":"A","label":"发布","reversible":false,"recommended":true}]}}'
-
-# 原地冻结卡片
-frago recipe run feishu_send_message --params '{"mode":"patch_card","message_id":"om_xxx","status":"superseded","summary_text":"已在对话中处理"}'
-```
+1. **档位 0 轻量纯文本**：路径清洗后 `<=120` 字且 `<=2` 非空行且不含 Markdown 语法且未传卡片组件参数 → 走 `plain_text`。
+2. **档位 1 Card JSON 2.0**：仅当显式传 `card_title` 或首行是 `# ` 一级标题时启用 `wathet` 眉栏，否则采用无头极简白卡；2–3 列且 `<=12` 行简短表走原生 `table`（单卡 `<=5` 表），宽表/长表自动降级紧凑分层列表；细节/附录、`>20` 行代码块、`>1000` 字次要二级章节及本机参考文件清单自动收入 `collapsible_panel`（默认折叠，标题 `<=12` 字）。
+3. **三级平滑降级**：`L1 card_v2 → L2 rich_post (post) → L3 cleaned_plain_text (text)`，序列化硬上限 `28 KB`。
 
 ## 它不做什么
 
-- **不落盘**：绝不触碰 `self.store` / `self.data_dir`，不写锁文件或发送日志。
-- **不重试**：上传/发送/撤回失败绝不自动重试，防止飞书重复消息。
-- **不群发 / 不收消息 / 不拉历史**：分别由 `feishu_broadcast_message`、`feishu_stream_messages` / `feishu_check_messages`、`feishu_sync_chat_history` 负责。
+- **严守零落盘**：绝不触碰 `self.store` / `self.data_dir`，不写任何本地账本（群云文档映射由独立原子配方 `feishu_group_doc` 负责）。
+- **路径清洗零读盘**：仅做纯字符串脱敏与去死链，绝不读取目标文件内容。

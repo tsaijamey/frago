@@ -245,7 +245,7 @@ class FeishuStreamMessages(Recipe):
     """飞书长连接消息流：命中的消息一行 JSON 打到真 stdout，进程常驻。"""
 
     name = "feishu_stream_messages"
-    version = "2.0.0"
+    version = "2.1.0"
 
     default_mode = "stream"
 
@@ -577,11 +577,168 @@ class FeishuStreamMessages(Recipe):
         return live
 
     @staticmethod
-    def _extract_history_text(msg_type: str, raw_content: str) -> str:
-        """从 im/v1/messages 返回的消息体中提取可读纯文本或占位摘要。"""
+    def _strip_feishu_font_tags(text: str) -> str:
+        return re.sub(r"</?font[^>]*>", "", str(text or "")).strip()
+
+    @classmethod
+    def _extract_text_obj(cls, obj) -> str:
+        if isinstance(obj, str):
+            return cls._strip_feishu_font_tags(obj)
+        if isinstance(obj, dict):
+            raw = obj.get("content")
+            if raw is None:
+                raw = obj.get("text")
+            if raw is None:
+                raw = obj.get("user_name")
+            return cls._strip_feishu_font_tags(raw or "")
+        return ""
+
+    @classmethod
+    def _walk_card_elements(cls, elements, out_lines: list[str]) -> None:
+        if not isinstance(elements, list):
+            return
+        for item in elements:
+            if isinstance(item, list):
+                # 飞书 im/v1/messages 历史接口有时会把卡片拍平为 [[{tag, text}, ...]]
+                segs: list[str] = []
+                for sub in item:
+                    if not isinstance(sub, dict):
+                        continue
+                    sub_tag = str(sub.get("tag") or "").lower()
+                    sub_txt = cls._extract_text_obj(sub)
+                    if not sub_txt:
+                        continue
+                    if sub_tag == "button":
+                        segs.append(f"[按钮: {sub_txt}]")
+                    else:
+                        segs.append(sub_txt)
+                joined = " ".join(segs).strip()
+                if joined:
+                    out_lines.append(joined)
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            tag = str(item.get("tag") or "").lower()
+
+            if tag in ("markdown", "lark_md", "plain_text", "text"):
+                txt = cls._extract_text_obj(item)
+                if txt:
+                    out_lines.append(txt)
+            elif tag == "div":
+                txt = cls._extract_text_obj(item.get("text"))
+                if txt:
+                    out_lines.append(txt)
+                for field in item.get("fields") or []:
+                    if isinstance(field, dict):
+                        ft = cls._extract_text_obj(field.get("text"))
+                        if ft:
+                            out_lines.append(ft)
+            elif tag == "table":
+                cols = [c for c in (item.get("columns") or []) if isinstance(c, dict)]
+                col_order = [
+                    (str(c.get("name") or ""), str(c.get("display_name") or c.get("name") or ""))
+                    for c in cols
+                    if c.get("name")
+                ]
+                for row in item.get("rows") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    cells: list[str] = []
+                    if col_order:
+                        for cname, dname in col_order:
+                            val = cls._extract_text_obj(row.get(cname))
+                            if val:
+                                cells.append(f"{dname}: {val}" if dname else val)
+                    else:
+                        for k, v in row.items():
+                            val = cls._extract_text_obj(v)
+                            if val:
+                                cells.append(f"{k}: {val}")
+                    if cells:
+                        out_lines.append(" | ".join(cells))
+            elif tag == "collapsible_panel":
+                p_header = item.get("header")
+                if isinstance(p_header, dict):
+                    p_title = cls._extract_text_obj(p_header.get("title"))
+                    if p_title:
+                        out_lines.append(p_title)
+                cls._walk_card_elements(item.get("elements") or [], out_lines)
+            elif tag == "button":
+                btn_txt = cls._extract_text_obj(item.get("text")) or cls._extract_text_obj(item)
+                if btn_txt:
+                    out_lines.append(f"[按钮: {btn_txt}]")
+            elif tag == "column_set":
+                for col in item.get("columns") or []:
+                    if isinstance(col, dict):
+                        cls._walk_card_elements(col.get("elements") or [], out_lines)
+            elif tag == "action":
+                cls._walk_card_elements(item.get("actions") or [], out_lines)
+            elif tag in ("column", "note", "form", "container"):
+                cls._walk_card_elements(item.get("elements") or [], out_lines)
+            else:
+                if isinstance(item.get("elements"), list):
+                    cls._walk_card_elements(item.get("elements"), out_lines)
+                else:
+                    txt = cls._extract_text_obj(item)
+                    if txt:
+                        out_lines.append(txt)
+
+    @classmethod
+    def _extract_interactive_card_text(cls, body: dict) -> str:
+        """解析飞书 interactive 卡片（兼容 Card 2.0、Card 1.0 与历史接口拍平格式）。"""
+        lines: list[str] = []
+
+        header = body.get("header")
+        if isinstance(header, dict):
+            h_title = cls._extract_text_obj(header.get("title"))
+            h_sub = cls._extract_text_obj(header.get("subtitle"))
+            if h_title:
+                lines.append(h_title)
+            if h_sub:
+                lines.append(h_sub)
+        elif body.get("title"):
+            top_title = cls._extract_text_obj(body.get("title"))
+            if top_title:
+                lines.append(top_title)
+
+        card_body = body.get("body")
+        if isinstance(card_body, dict) and isinstance(card_body.get("elements"), list):
+            cls._walk_card_elements(card_body.get("elements"), lines)
+
+        if isinstance(body.get("elements"), list):
+            cls._walk_card_elements(body.get("elements"), lines)
+
+        i18n_els = body.get("i18n_elements")
+        if isinstance(i18n_els, dict):
+            chosen = i18n_els.get("zh_cn")
+            if not isinstance(chosen, list):
+                chosen = next((v for v in i18n_els.values() if isinstance(v, list)), None)
+            if isinstance(chosen, list):
+                cls._walk_card_elements(chosen, lines)
+
+        result = "\n".join(ln for ln in lines if ln).strip()
+        return result or "[interactive]"
+
+    @classmethod
+    def _extract_history_text(cls, msg_type: str, raw_content: str) -> str:
+        """从 im/v1/messages 返回的消息体中提取可读纯文本或占位摘要（含 Card 2.0/1.0 还原）。"""
+        if msg_type == "interactive":
+            try:
+                body = json.loads(raw_content or "")
+            except (json.JSONDecodeError, TypeError):
+                return "[interactive]"
+            if not isinstance(body, dict) or not body:
+                return "[interactive]"
+            try:
+                return cls._extract_interactive_card_text(body)
+            except Exception:  # noqa: BLE001
+                return "[interactive]"
+
         try:
             body = json.loads(raw_content or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             body = {}
         if not isinstance(body, dict):
             return str(raw_content or "")
@@ -1054,6 +1211,10 @@ class FeishuStreamMessages(Recipe):
                     paths.append(p)
                     return "", f"[文件: {p}]", paths
             return "", f"[文件: {self._safe_name(file_name, 'unknown')}]", paths
+
+        if msg_type == "interactive":
+            extracted = self._extract_history_text("interactive", content_str)
+            return (extracted, "", paths) if extracted != "[interactive]" else ("", "[interactive]", paths)
 
         return "", PLACEHOLDER_MAP.get(msg_type, f"[{msg_type}]"), paths
 

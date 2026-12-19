@@ -28,34 +28,143 @@ class TaskLifecycle:
     def __init__(self) -> None:
         pass
 
+    _FORMATTING_INPUT_KEYS: tuple[str, ...] = (
+        "render_mode",
+        "card_title",
+        "card_subtitle",
+        "card_theme",
+        "inline_images",
+        "action_links",
+        "collapsible_sections",
+        "reply_to_message_id",
+        "clean_local_paths",
+    )
+
     @staticmethod
     def _merge_reply_context(
         reply_params: dict[str, Any], reply_context: dict[str, Any],
     ) -> dict[str, Any]:
-        """Build full notify-recipe params: text + reply_context + preserved attachments/cards."""
+        """Build full notify-recipe params: text + reply_context + preserved attachments/cards/formatting."""
         full: dict[str, Any] = {
             "text": reply_params.get("text", ""),
             "reply_context": reply_context,
         }
-        for k in ("html_body", "file_path", "image_path", "decision_card"):
+        for k in (
+            "html_body",
+            "file_path",
+            "image_path",
+            "decision_card",
+            "render_mode",
+            "card_title",
+            "card_subtitle",
+            "card_theme",
+            "inline_images",
+            "action_links",
+            "collapsible_sections",
+            "reply_to_message_id",
+        ):
             if reply_params.get(k):
                 full[k] = reply_params[k]
+        if reply_params.get("clean_local_paths") is not None:
+            full["clean_local_paths"] = bool(reply_params["clean_local_paths"])
         return full
 
     @staticmethod
-    def _recipe_supports_decision_card(runner: Any, notify_recipe: str) -> bool:
-        """探测渠道通知配方是否声明了 ``decision_card`` 入参；未声明则降级纯文本。"""
+    def _recipe_supports_input(
+        runner: Any,
+        notify_recipe: str,
+        input_name: str,
+        *,
+        default_when_unknown: bool = False,
+    ) -> bool:
+        """探测渠道通知配方是否声明了指定入参（泛化能力协商，老配方零报错降级）。"""
         registry = getattr(runner, "registry", None)
         if registry is None:
-            return True
+            return default_when_unknown
         try:
             recipe = registry.find(notify_recipe)
         except Exception:
-            return True
+            return default_when_unknown
         inputs = getattr(getattr(recipe, "metadata", None), "inputs", None)
         if isinstance(inputs, dict):
-            return "decision_card" in inputs
-        return True
+            return input_name in inputs
+        return default_when_unknown
+
+    @classmethod
+    def _recipe_supports_decision_card(cls, runner: Any, notify_recipe: str) -> bool:
+        """探测渠道通知配方是否声明了 ``decision_card`` 入参；未声明则降级纯文本。"""
+        return cls._recipe_supports_input(
+            runner,
+            notify_recipe,
+            "decision_card",
+            default_when_unknown=True,
+        )
+
+    @classmethod
+    def _negotiate_formatting_params(
+        cls,
+        runner: Any,
+        notify_recipe: str,
+        params: dict[str, Any],
+    ) -> tuple[dict[str, Any], bool, str | None]:
+        """按目标配方元数据按需透传 v4 排版参数；老配方自动退化为纯文本。"""
+        negotiated = dict(params)
+        has_v4_keys = any(k in negotiated for k in cls._FORMATTING_INPUT_KEYS)
+        if not has_v4_keys:
+            return negotiated, False, None
+
+        if not cls._recipe_supports_input(
+            runner,
+            notify_recipe,
+            "render_mode",
+            default_when_unknown=True,
+        ):
+            for key in cls._FORMATTING_INPUT_KEYS:
+                negotiated.pop(key, None)
+            return negotiated, True, "recipe_missing_render_mode"
+
+        for key in cls._FORMATTING_INPUT_KEYS:
+            if key in negotiated and not cls._recipe_supports_input(
+                runner,
+                notify_recipe,
+                key,
+                default_when_unknown=True,
+            ):
+                negotiated.pop(key, None)
+        return negotiated, False, None
+
+    @staticmethod
+    def _extract_render_telemetry(
+        run_res: Any,
+        *,
+        send_params: dict[str, Any],
+        negotiated_degraded: bool,
+        negotiated_reason: str | None,
+    ) -> tuple[str, bool, str | None]:
+        data_payload = (
+            run_res.get("data")
+            if isinstance(run_res, dict) and isinstance(run_res.get("data"), dict)
+            else (run_res if isinstance(run_res, dict) else {})
+        )
+        raw_fmt = str(data_payload.get("actual_render_format") or "").strip()
+        if not raw_fmt:
+            if send_params.get("decision_card"):
+                raw_fmt = "decision_card"
+            elif send_params.get("file_path"):
+                raw_fmt = "file"
+            elif send_params.get("image_path"):
+                raw_fmt = "image"
+            else:
+                mode = str(send_params.get("render_mode") or "").strip().lower()
+                if mode == "card":
+                    raw_fmt = "card_v2"
+                elif mode == "post":
+                    raw_fmt = "rich_post"
+                else:
+                    raw_fmt = "plain_text"
+        degraded = bool(data_payload.get("degraded") or negotiated_degraded)
+        reason = data_payload.get("degrade_reason") or negotiated_reason
+        return raw_fmt, degraded, (str(reason) if reason else None)
 
     @staticmethod
     def _degrade_decision_card_to_text(params: dict[str, Any]) -> dict[str, Any]:
@@ -89,8 +198,9 @@ class TaskLifecycle:
         return str(raw_ext).strip() if raw_ext else None
 
     @staticmethod
-    def _resolve_channel_delivery(channel: str) -> tuple[str | None, str | None]:
-        """查 channel 的 (notify_recipe, secret_profile)（config.json）。无则 (None, None)。"""
+    def _read_channel_delivery_from_config(channel: str) -> tuple[str | None, str | None]:
+        if not CONFIG_FILE.is_file():
+            return None, None
         raw = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         channels = (raw.get("task_ingestion") or {}).get("channels") or []
         for ch in channels:
@@ -100,9 +210,14 @@ class TaskLifecycle:
         return None, None
 
     @staticmethod
+    def _resolve_channel_delivery(channel: str) -> tuple[str | None, str | None]:
+        """查 channel 的 (notify_recipe, secret_profile)（config.json）。无则 (None, None)。"""
+        return TaskLifecycle._read_channel_delivery_from_config(channel)
+
+    @staticmethod
     def _resolve_notify_recipe(channel: str) -> str | None:
         """查 channel 的 notify_recipe（config.json）。无则 None。"""
-        notify_recipe, _ = TaskLifecycle._resolve_channel_delivery(channel)
+        notify_recipe, _ = TaskLifecycle._read_channel_delivery_from_config(channel)
         return notify_recipe
 
     @staticmethod
@@ -213,9 +328,14 @@ class TaskLifecycle:
         sent_attachments: list[dict[str, Any]] = []
         failed_attachments: list[dict[str, Any]] = []
         external_message_id: str | None = None
+        actual_render_format: str = "plain_text"
+        degraded: bool = False
+        degrade_reason: str | None = None
 
         try:
             notify_recipe, secret_profile = self._resolve_channel_delivery(channel)
+            if not notify_recipe:
+                notify_recipe = self._resolve_notify_recipe(channel)
             if not notify_recipe:
                 logger.warning("No notify_recipe configured for channel %s", channel)
                 return {
@@ -238,10 +358,24 @@ class TaskLifecycle:
                 str(reply_params.get("file_path") or "").strip()
                 or str(reply_params.get("image_path") or "").strip()
             )
+            remaining_attachments: list[dict[str, Any]] = list(attachments or [])
+            promoted_images: list[dict[str, Any]] = []
 
             # 先发文本正文和/或结构化决策卡（允许 text 为空但 decision_card 或直传媒体非空）。
             if has_text or has_card or has_inline_media:
-                send_params = dict(reply_params)
+                send_params, neg_degraded, neg_reason = self._negotiate_formatting_params(
+                    runner,
+                    notify_recipe,
+                    dict(reply_params),
+                )
+                if neg_degraded:
+                    degraded = True
+                    degrade_reason = neg_reason
+                    logger.info(
+                        "Recipe %s does not declare render_mode; falling back to plain text",
+                        notify_recipe,
+                    )
+
                 inline_readable: list[Path] = []
                 for media_key in ("file_path", "image_path"):
                     raw_media = str(send_params.get(media_key) or "").strip()
@@ -251,12 +385,77 @@ class TaskLifecycle:
                         if real_media not in inline_readable:
                             inline_readable.append(real_media)
 
+                # 若显式携带 inline_images，逐一复走单文件受控只读放行（C5）
+                explicit_inline = send_params.get("inline_images")
+                if isinstance(explicit_inline, list) and explicit_inline:
+                    validated_explicit: list[str] = []
+                    for img_raw in explicit_inline:
+                        real_img = validate_controlled_file_path(str(img_raw), allow_dir=False)
+                        validated_explicit.append(str(real_img))
+                        if real_img not in inline_readable:
+                            inline_readable.append(real_img)
+                    send_params["inline_images"] = validated_explicit
+
+                # 当目标配方声明了 inline_images 且本轮走阅读卡时，把 outbox 图片合入同一张卡片图文混排
+                can_promote_images = (
+                    not has_card
+                    and not has_inline_media
+                    and str(send_params.get("render_mode") or "").strip().lower() in ("auto", "card")
+                    and self._recipe_supports_input(
+                        runner,
+                        notify_recipe,
+                        "inline_images",
+                        default_when_unknown=False,
+                    )
+                )
+                if can_promote_images and remaining_attachments:
+                    kept_attachments: list[dict[str, Any]] = []
+                    card_inline_paths: list[str] = list(send_params.get("inline_images") or [])
+                    for att in remaining_attachments:
+                        kind = str(att.get("kind") or "file").strip() or "file"
+                        raw_path = str(att.get("path") or "").strip()
+                        if kind != "image":
+                            kept_attachments.append(att)
+                            continue
+                        try:
+                            real_img = validate_controlled_file_path(raw_path, allow_dir=False)
+                            card_inline_paths.append(str(real_img))
+                            if real_img not in inline_readable:
+                                inline_readable.append(real_img)
+                            promoted_images.append(
+                                {
+                                    "kind": "image",
+                                    "path": raw_path,
+                                    "resolved_path": str(real_img),
+                                    "inline_in_card": True,
+                                }
+                            )
+                        except Exception as img_err:
+                            logger.warning(
+                                "deliver: inline image validation failed (channel=%s, path=%s): %s",
+                                channel,
+                                raw_path,
+                                img_err,
+                            )
+                            failed_attachments.append(
+                                {
+                                    "kind": "image",
+                                    "path": raw_path,
+                                    "error": str(img_err),
+                                }
+                            )
+                    if card_inline_paths:
+                        send_params["inline_images"] = card_inline_paths
+                    remaining_attachments = kept_attachments
+
                 if has_card and not self._recipe_supports_decision_card(runner, notify_recipe):
                     logger.info(
                         "Recipe %s does not declare decision_card input; degrading to fallback_text",
                         notify_recipe,
                     )
                     send_params = self._degrade_decision_card_to_text(send_params)
+                    degraded = True
+                    degrade_reason = degrade_reason or "recipe_missing_decision_card"
 
                 logger.info(
                     "Reply params for %s: %s",
@@ -272,12 +471,38 @@ class TaskLifecycle:
                         readable_files=inline_readable or None,
                     )
                 except RecipeValidationError as ve:
-                    if "decision_card" in send_params and "decision_card" in str(ve):
+                    ve_str = str(ve)
+                    if "decision_card" in send_params and "decision_card" in ve_str:
                         logger.info(
                             "Recipe %s rejected decision_card at validation; retrying with fallback_text",
                             notify_recipe,
                         )
                         send_params = self._degrade_decision_card_to_text(send_params)
+                        degraded = True
+                        degrade_reason = "decision_card_validation_fallback"
+                        run_res = self._invoke_runner(
+                            runner,
+                            notify_recipe,
+                            params=send_params,
+                            secret_profile=secret_profile,
+                            readable_files=inline_readable or None,
+                        )
+                    elif any(k in send_params for k in self._FORMATTING_INPUT_KEYS):
+                        logger.info(
+                            "Recipe %s rejected v4 formatting inputs at validation (%s); retrying with plain text",
+                            notify_recipe,
+                            ve_str,
+                        )
+                        for key in self._FORMATTING_INPUT_KEYS:
+                            send_params.pop(key, None)
+                        if promoted_images:
+                            for pimg in promoted_images:
+                                remaining_attachments.insert(
+                                    0, {"kind": "image", "path": pimg["path"]}
+                                )
+                            promoted_images.clear()
+                        degraded = True
+                        degrade_reason = f"formatting_validation_fallback:{ve_str}"
                         run_res = self._invoke_runner(
                             runner,
                             notify_recipe,
@@ -290,6 +515,15 @@ class TaskLifecycle:
                 text_delivered = True
                 logger.info("Reply sent via %s for channel %s", notify_recipe, channel)
                 external_message_id = self._extract_external_message_id(run_res)
+                actual_render_format, degraded, degrade_reason = self._extract_render_telemetry(
+                    run_res,
+                    send_params=send_params,
+                    negotiated_degraded=degraded,
+                    negotiated_reason=degrade_reason,
+                )
+                for pimg in promoted_images:
+                    pimg["message_id"] = external_message_id
+                    sent_attachments.append(pimg)
 
                 if has_card and external_message_id:
                     proposal_id = str(
@@ -314,8 +548,8 @@ class TaskLifecycle:
                                 exc_info=True,
                             )
 
-            # 再逐条发制品附件：单文件受控只读放行 + 暂存目录必清理 + 精准追踪部分失败。
-            for att in attachments or []:
+            # 再逐条发剩余制品附件：单文件受控只读放行 + 暂存目录必清理 + 精准追踪部分失败。
+            for att in remaining_attachments:
                 kind = str(att.get("kind") or "file").strip() or "file"
                 raw_path = str(att.get("path") or "").strip()
                 staging_dir: Path | None = None
@@ -373,7 +607,11 @@ class TaskLifecycle:
                     "sent_attachments": sent_attachments,
                     "failed_attachments": failed_attachments,
                     "partial_failure": text_delivered or bool(sent_attachments),
+                    "actual_render_format": actual_render_format,
+                    "degraded": degraded,
                 }
+                if degrade_reason:
+                    err_out["degrade_reason"] = degrade_reason
                 if external_message_id:
                     err_out["external_message_id"] = external_message_id
                 return err_out
@@ -383,7 +621,11 @@ class TaskLifecycle:
                 "text_delivered": text_delivered,
                 "sent_attachments": sent_attachments,
                 "failed_attachments": [],
+                "actual_render_format": actual_render_format,
+                "degraded": degraded,
             }
+            if degrade_reason:
+                out["degrade_reason"] = degrade_reason
             if external_message_id:
                 out["external_message_id"] = external_message_id
             return out

@@ -496,9 +496,14 @@ class ChannelRouteResolver:
         if conv_key:
             env["FRAGO_CONV_KEY"] = conv_key
         if ch_name and ch_name != "cli":
+            from frago.server.services.channel_policy import normalize_channel_family
+
             env["FRAGO_SESSION_ORIGIN"] = "channel"
+            env["FRAGO_CHANNEL"] = normalize_channel_family(ch_name)
+            env["FRAGO_SURFACE"] = "channel"
         elif "FRAGO_SESSION_ORIGIN" not in env:
             env["FRAGO_SESSION_ORIGIN"] = "web"
+            env.setdefault("FRAGO_SURFACE", "webui")
 
         if employee_id:
             env["FRAGO_EMPLOYEE_ID"] = employee_id

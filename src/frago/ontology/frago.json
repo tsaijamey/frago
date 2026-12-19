@@ -396,9 +396,11 @@
         "current_code_locations": [
           "src/frago/team/relay.py",
           "src/frago/cli/channel_commands.py",
-          "src/frago/cli/reply_command.py"
+          "src/frago/cli/reply_command.py",
+          "src/frago/server/services/channel_policy.py",
+          "src/frago/server/services/primary/outbound_formatter.py"
         ],
-        "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器。"
+        "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器；通过 has_capability 挂载反刚性能力切面 ChannelRenderingCapability（~R），并受 ChannelDeliveryFormatPolicy 治理出站渲染与三级降级回退链。"
       },
       {
         "class_id": "RemoteFragoNode",
@@ -609,6 +611,114 @@
           "src/frago/desktop/assets/app.js"
         ],
         "description": "虚拟桌面实时语音前厅可插拔能力切面：按三档自适应降级（tier0_local_or_browser 零密钥开箱 / tier1_profile_asr_tts 连接档高清 / tier2_realtime_duplex 进阶全双工），与回声门控、瞬时打断及 TTS 降级兜底解耦声明。"
+      },
+      {
+        "class_id": "ChannelRenderingCapability",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CommunicationChannel",
+        "channel_profiles": {
+          "feishu": {
+            "supported_formats": [
+              "card_v2",
+              "rich_post",
+              "plain_text",
+              "inline_image",
+              "file_attachment",
+              "interactive_decision_card"
+            ],
+            "optional_dynamic_formats": ["pinned_cloud_doc"],
+            "supports_file_uri": false,
+            "supports_gfm_footnotes": false,
+            "supports_webui_app_cards": false,
+            "supports_wide_markdown_table": false,
+            "min_native_table_cols": 2,
+            "max_native_table_cols": 3,
+            "max_native_table_rows": 12,
+            "max_tables_per_card": 5,
+            "max_card_bytes": 28000,
+            "card_overflow_bytes": 26000,
+            "short_text_max_chars": 120,
+            "short_text_max_lines": 2,
+            "collapsible_min_chars": 1000,
+            "collapsible_code_min_lines": 20,
+            "collapsible_title_max_chars": 12,
+            "comfortable_read_chars": 1800,
+            "overflow_summary_max_chars": 600,
+            "cloud_doc_capability": "optional_by_permission",
+            "default_card_theme": "wathet",
+            "allowed_card_themes": [
+              "wathet",
+              "blue",
+              "indigo",
+              "turquoise",
+              "green",
+              "orange",
+              "red",
+              "grey"
+            ]
+          },
+          "default": {
+            "supported_formats": ["plain_text", "file_attachment"],
+            "optional_dynamic_formats": [],
+            "supports_file_uri": false,
+            "supports_gfm_footnotes": false,
+            "supports_webui_app_cards": false,
+            "supports_wide_markdown_table": false,
+            "min_native_table_cols": 0,
+            "max_native_table_cols": 0,
+            "max_native_table_rows": 0,
+            "max_tables_per_card": 0,
+            "max_card_bytes": 0,
+            "card_overflow_bytes": 0,
+            "short_text_max_chars": 120,
+            "short_text_max_lines": 2,
+            "collapsible_min_chars": 1000,
+            "collapsible_code_min_lines": 20,
+            "collapsible_title_max_chars": 12,
+            "comfortable_read_chars": 1800,
+            "overflow_summary_max_chars": 600,
+            "cloud_doc_capability": "none",
+            "default_card_theme": "wathet",
+            "allowed_card_themes": ["wathet"]
+          },
+          "webui": {
+            "supported_formats": [
+              "markdown",
+              "file_uri",
+              "gfm_footnotes",
+              "webui_app_cards",
+              "interactive_decision_card"
+            ],
+            "optional_dynamic_formats": [],
+            "supports_file_uri": true,
+            "supports_gfm_footnotes": true,
+            "supports_webui_app_cards": true,
+            "supports_wide_markdown_table": true,
+            "min_native_table_cols": 0,
+            "max_native_table_cols": 99,
+            "max_native_table_rows": 999,
+            "max_tables_per_card": 99,
+            "max_card_bytes": 0,
+            "card_overflow_bytes": 0,
+            "short_text_max_chars": 0,
+            "short_text_max_lines": 0,
+            "collapsible_min_chars": 0,
+            "collapsible_code_min_lines": 0,
+            "collapsible_title_max_chars": 0,
+            "comfortable_read_chars": 0,
+            "overflow_summary_max_chars": 0,
+            "cloud_doc_capability": "none",
+            "default_card_theme": "wathet",
+            "allowed_card_themes": ["wathet"]
+          }
+        },
+        "current_code_locations": [
+          "src/frago/server/services/channel_policy.py",
+          "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/task_lifecycle.py"
+        ],
+        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、折叠阈值、单卡体积上限与可选群云文档权限能力。"
       }
     ],
     "Continuant.DependentContinuant.QualityState": [
@@ -763,12 +873,19 @@
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentHarness | AgentSessionProcess",
-        "allowed_values": ["webui_workbench", "native_terminal", "headless_worker", "desktop_stage"],
+        "allowed_values": [
+          "webui_workbench",
+          "native_terminal",
+          "headless_worker",
+          "desktop_stage",
+          "external_channel"
+        ],
         "current_code_locations": [
           "src/frago/ontology/runtime.py#DeliverySurfaceState",
-          "src/frago/ontology/projectors.py#derive_delivery_surface_state"
+          "src/frago/ontology/projectors.py#derive_delivery_surface_state",
+          "src/frago/server/services/routing/channel_route_resolver.py"
         ],
-        "description": "会话实例的交互载体面状态（webui_workbench 受管网页工作台、native_terminal 纯终端原生、headless_worker 后台子任务工作者、desktop_stage 虚拟桌面舞台），通过 exhibits_state 函数性边挂载，驱动治理轨道与网页专属组件分流。"
+        "description": "会话实例的交互载体面状态（webui_workbench 受管网页工作台、native_terminal 纯终端原生、headless_worker 后台子任务工作者、desktop_stage 虚拟桌面舞台、external_channel 外部消息渠道交互面），通过 exhibits_state 函数性边挂载，驱动治理轨道、Hook 规则载体隔离与渠道专属排版分流。"
       },
       {
         "class_id": "DecisionInboxState",
@@ -1231,6 +1348,44 @@
           "src/frago/ontology/projectors.py#derive_governance_profile_id"
         ],
         "description": "双轨治理等级规范：区分最小安全护栏轨（norm:governance:minimal_guardrail，适用于纯终端原生会话，免除网页专属卡片与失声兜底训诫）与工作台全能编排轨（norm:governance:workbench_orchestrated，适用于受管工作台与派发会话），通过 governed_by 边约束 AgentSessionProcess。"
+      },
+      {
+        "class_id": "ChannelDeliveryFormatPolicy",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "standard_instances": [
+          "norm:channel_format:feishu",
+          "norm:channel_format:external_default"
+        ],
+        "render_mode_enum": ["auto", "card", "post", "text"],
+        "actual_render_format_enum": [
+          "card_v2",
+          "rich_post",
+          "plain_text",
+          "decision_card",
+          "file",
+          "image"
+        ],
+        "fallback_chain": ["card_v2", "rich_post", "plain_text"],
+        "local_path_policy": "strip_and_reference_attachment",
+        "overflow_policy": {
+          "primary": "pinned_cloud_doc",
+          "fallback_order": ["pdf_attachment", "markdown_attachment"]
+        },
+        "surface_rule_gating": {
+          "external_channel_suppresses_surface": "webui_workbench",
+          "origin_env": "FRAGO_SESSION_ORIGIN",
+          "channel_env": "FRAGO_CHANNEL",
+          "surface_env": "FRAGO_SURFACE"
+        },
+        "current_code_locations": [
+          "src/frago/server/services/channel_policy.py",
+          "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/pa_prompts.py",
+          "src/frago/server/services/task_lifecycle.py"
+        ],
+        "description": "外部消息渠道投递格式与阅读体验治理策略：冻结 render_mode（auto|card|post|text）与 actual_render_format（card_v2|rich_post|plain_text|decision_card|file|image）枚举，声明 L1 card_v2 → L2 rich_post → L3 plain_text 三级平滑降级链、本地 file:// 路径清洗与隐私脱敏规则、超长正文优先写固定群云文档/缺权优先转 PDF 附件再回落 .md 附件分流策略，以及 external_channel 交互面对 WebUI Hook 规则的隔离门控。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -1581,20 +1736,27 @@
         "input_types": {
           "channel_id": "str",
           "inbound_message_id": "str",
-          "reply_payload": "str"
+          "reply_payload": "str",
+          "render_policy": "ChannelDeliveryFormatPolicy | None",
+          "attachments": "list[dict[str, Any]] | None",
+          "overflow_target": "str | None"
         },
         "return_type": "ChannelMessageEvent",
         "error_types": ["ChannelMismatchError", "ChannelDeliveryError"]
       },
       "contract": {
         "preconditions": [
-          "channel_id MUST match the originating CommunicationChannel of inbound_message_id (external tasks must reply back to the exact channel they arrived from)."
+          "channel_id MUST match the originating CommunicationChannel of inbound_message_id (external tasks must reply back to the exact channel they arrived from).",
+          "Outbound reply_payload MUST be compiled and sanitized according to target CommunicationChannel's ChannelRenderingCapability and ChannelDeliveryFormatPolicy."
         ],
         "postconditions": [
-          "Emits ChannelMessageEvent with event_type == 'outbound_reply_delivered'."
+          "Emits ChannelMessageEvent with event_type == 'outbound_reply_delivered'.",
+          "ChannelMessageEvent payload records requested_format, actual_render_format (card_v2 | rich_post | plain_text | decision_card | file | image), degraded flag, and overflow_mode (none | attachment | pinned_doc)."
         ],
         "invariants": [
-          "Reply payload MUST NOT contain secrets, tokens, or .env contents."
+          "Reply payload MUST NOT contain secrets, tokens, or .env contents.",
+          "Channels with supports_file_uri == false MUST NOT receive raw file:// hyperlinks or local user home path prefixes (/Users/<user>/.frago/).",
+          "__fallback__ sessions MUST NOT read outbox or cross-group deliver business attachments (SEC-E01), and format degradation MUST NOT drop reply delivery."
         ],
         "side_effects": {
           "initiates": "ChannelIngestionProcess",

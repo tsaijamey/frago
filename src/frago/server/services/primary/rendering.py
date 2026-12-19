@@ -11,6 +11,7 @@ import json
 from datetime import datetime
 from typing import Any
 
+from frago.server.services.channel_policy import resolve_pinned_doc_binding
 from frago.server.services.pa_prompts import (
     PA_AGENT_COMPLETED_TEMPLATE,
     PA_AGENT_FAILED_TEMPLATE,
@@ -18,7 +19,6 @@ from frago.server.services.pa_prompts import (
     PA_MESSAGE_TEMPLATE,
     PA_QUEUE_FEISHU_CHAT_CONTEXT_TEMPLATE,
     PA_QUEUE_FEISHU_P2P_CONTEXT_TEMPLATE,
-    PA_QUEUE_FEISHU_REPLY_GUIDE,
     PA_QUEUE_GROUP_LINE_TEMPLATE,
     PA_QUEUE_LAST_STATUS_LINE_TEMPLATE,
     PA_QUEUE_LOGS_SECTION_TEMPLATE,
@@ -31,6 +31,7 @@ from frago.server.services.pa_prompts import (
     PA_RECOVERED_FAILED_TASK_TEMPLATE,
     PA_REPLY_FAILED_TEMPLATE,
     PA_SCHEDULED_TASK_TEMPLATE,
+    build_pa_queue_feishu_reply_guide,
 )
 
 
@@ -53,18 +54,37 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
         current_time=now.strftime("%Y-%m-%d %H:%M:%S"),
     ))
 
-    has_feishu_user_msg = any(
-        isinstance(m, dict)
+    feishu_user_msgs = [
+        m
+        for m in messages
+        if isinstance(m, dict)
         and m.get("type") == "user_message"
         and (
             str(m.get("channel") or "").strip().lower() == "feishu"
             or str(m.get("channel") or "").strip().lower().startswith("feishu")
         )
-        for m in messages
-    )
-    if has_feishu_user_msg:
+    ]
+    if feishu_user_msgs:
+        first_feishu = feishu_user_msgs[0]
+        first_ctx = first_feishu.get("reply_context") or {}
+        first_chat_id = str(first_ctx.get("chat_id") or "").strip() or None
+        pinned_url = str(first_ctx.get("pinned_doc_url") or "").strip() or None
+        pinned_title = str(first_ctx.get("pinned_doc_title") or "").strip() or None
+        if not pinned_url:
+            binding_doc = resolve_pinned_doc_binding(
+                str(first_feishu.get("channel") or "feishu"),
+                first_chat_id,
+            )
+            if binding_doc:
+                pinned_url = str(binding_doc.get("pinned_doc_url") or "").strip() or None
+                pinned_title = str(binding_doc.get("pinned_doc_title") or "").strip() or None
         msg_parts.append("")
-        msg_parts.append(PA_QUEUE_FEISHU_REPLY_GUIDE)
+        msg_parts.append(
+            build_pa_queue_feishu_reply_guide(
+                pinned_doc_url=pinned_url,
+                pinned_doc_title=pinned_title,
+            )
+        )
 
     for msg in messages:
         msg_type = msg.get("type", "unknown")

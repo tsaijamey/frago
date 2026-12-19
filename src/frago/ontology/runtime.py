@@ -103,6 +103,7 @@ class DeliverySurfaceState(StrEnum):
     NATIVE_TERMINAL = "native_terminal"
     HEADLESS_WORKER = "headless_worker"
     DESKTOP_STAGE = "desktop_stage"
+    EXTERNAL_CHANNEL = "external_channel"
 
 
 class GovernanceProfile(StrEnum):
@@ -294,11 +295,15 @@ def derive_delivery_surface_state(
             return DeliverySurfaceState.HEADLESS_WORKER.value
         if raw_surf in {"desktop", "stage", "agent_os"}:
             return DeliverySurfaceState.DESKTOP_STAGE.value
+        if raw_surf in {"channel", "external_channel", "feishu", "lark", "slack", "email"}:
+            return DeliverySurfaceState.EXTERNAL_CHANNEL.value
 
     norm_origin = normalize_session_origin(origin, is_worker=is_worker)
     if is_worker or norm_origin == "worker":
         return DeliverySurfaceState.HEADLESS_WORKER.value
-    if has_conv_key or norm_origin in {"web", "schedule", "channel"}:
+    if norm_origin == "channel":
+        return DeliverySurfaceState.EXTERNAL_CHANNEL.value
+    if has_conv_key or norm_origin in {"web", "schedule"}:
         return DeliverySurfaceState.WEBUI_WORKBENCH.value
     return DeliverySurfaceState.NATIVE_TERMINAL.value
 

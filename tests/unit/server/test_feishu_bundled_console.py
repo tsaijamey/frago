@@ -1219,9 +1219,11 @@ def test_feishu_reply_guide_rendered_outside_msg_once_and_not_for_other_channels
     assert guide_pos < first_msg_pos
     assert "frago agent attach" in rendered_feishu
     assert "feishu_send_message" in rendered_feishu
-    assert "飞书文档与表格" in rendered_feishu
+    assert "Card 2.0" in rendered_feishu
+    assert "feishu_group_doc" in rendered_feishu
     assert "何时查上下文" in rendered_feishu
-    assert "严禁调用交互卡" in rendered_feishu
+    assert "只能发送纯文本" not in rendered_feishu
+    assert "无法渲染交互卡" not in rendered_feishu
 
     # 2. 非飞书通道不注入飞书回复须知
     rendered_email = format_queue_messages(

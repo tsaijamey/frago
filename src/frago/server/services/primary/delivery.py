@@ -121,6 +121,7 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
     # Phase 8（spec 20260627 交付即核心）：转发 pane 文本前 drain 该 conv 的
     # outbox——agent 经 ``frago agent attach`` 登记的文件作真附件随文本一起送达。
     # 兜底会话 (__fallback__) 严禁读取或跨群静默代发业务附件（SEC-E01）。
+    is_fallback = (not conv_key) or (str(conv_key) == _FALLBACK_SESSION_KEY)
     attachments: list[dict[str, Any]] = []
     if conv_key and str(conv_key) != _FALLBACK_SESSION_KEY:
         from frago.server.services import pa_outbox
@@ -147,21 +148,37 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             )
             outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
 
-    reply_params: dict[str, Any] = {"text": clean_text}
-    if outbound_card is not None:
-        reply_params["decision_card"] = outbound_card
+    from frago.server.services.primary.outbound_formatter import format_outbound_reply
 
-    result = await asyncio.to_thread(
-        svc._lifecycle.deliver,
-        channel,
-        reply_params,
-        reply_context=reply_context,
+    plan = await asyncio.to_thread(
+        format_outbound_reply,
+        channel=channel,
+        text=clean_text,
         attachments=attachments,
-        task_id=task_id,
-        msg_id=msg_id,
+        decision_card=outbound_card,
+        reply_context=reply_context if isinstance(reply_context, dict) else None,
+        is_fallback_session=is_fallback,
     )
 
-    reply_text_summary = clean_text or (str((outbound_card or {}).get("question") or "").strip())
+    try:
+        result = await asyncio.to_thread(
+            svc._lifecycle.deliver,
+            channel,
+            plan.reply_params,
+            reply_context=reply_context,
+            attachments=plan.attachments,
+            task_id=task_id,
+            msg_id=msg_id,
+        )
+    finally:
+        plan.cleanup_staging()
+
+    formatted_text = str(plan.reply_params.get("text") or "").strip()
+    reply_text_summary = formatted_text or clean_text or (str((outbound_card or {}).get("question") or "").strip())
+    actual_render_format = str(
+        result.get("actual_render_format") or plan.requested_format
+    )
+    degraded_flag = bool(result.get("degraded") or plan.degraded)
     depth_map = _reply_failed_depth_map(svc)
     depth_key = str(conv_key) if conv_key else f"channel:{channel}"
     effective_tid = str(conv_key) if (conv_key and str(conv_key) != _FALLBACK_SESSION_KEY) else None
@@ -173,6 +190,10 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             "msg_id": msg_id or "",
             "channel": channel or "",
             "reply_text": reply_text_summary,
+            "requested_format": plan.requested_format,
+            "actual_render_format": actual_render_format,
+            "degraded": degraded_flag,
+            "overflow_mode": plan.overflow_mode,
         }
         await svc._broadcast_pa_event("pa_reply", _reply_data)
         from frago.telemetry.trace import trace as _trace
@@ -181,8 +202,16 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
         trace_entry(
             origin="internal", subkind="pa", data_type="action_result",
             thread_id=effective_tid, task_id=task_id or None,
-            data={"action": "reply", "status": "ok",
-                  "channel": channel, "text_len": len(reply_text_summary)},
+            data={
+                "action": "reply",
+                "status": "ok",
+                "channel": channel,
+                "text_len": len(reply_text_summary),
+                "requested_format": plan.requested_format,
+                "actual_render_format": actual_render_format,
+                "degraded": degraded_flag,
+                "overflow_mode": plan.overflow_mode,
+            },
             msg_id=msg_id or None,
             event=f"reply 成功: {channel}",
         )
