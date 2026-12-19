@@ -1327,4 +1327,107 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
       await i18n.changeLanguage('zh');
     });
   });
+
+  it('PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1：三类 409 直发失败精细展示受控文案、不叠出队列熔断条、且未知 block_reason 绝不裸显英文码', async () => {
+    // 1. busy (409 + block_reason=running + error_kind=busy)
+    fetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: 'RAW_DETAIL_SHOULD_NOT_LEAK',
+            block_reason: 'running',
+            error_kind: 'busy',
+          }),
+        }) as unknown as Response
+    );
+    const { unmount } = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '忙态保留草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    const busyErrText = screen.getByTestId('composer-error').textContent ?? '';
+    expect(busyErrText).toContain('没发出去：会话终端正在处理上一条内容，已保留输入，可稍后重试或改用排队发送');
+    expect(busyErrText).not.toContain('RAW_DETAIL_SHOULD_NOT_LEAK');
+    expect(busyErrText).not.toContain('消息已加入排队');
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('忙态保留草稿');
+    unmount();
+
+    // 2. view_drifted (409 + block_reason=submit_view_drifted + error_kind=view_drifted)
+    useSessionLedgerStore.getState().reset();
+    fetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: 'RAW_DRIFT_DETAIL',
+            block_reason: 'submit_view_drifted',
+            error_kind: 'view_drifted',
+          }),
+        }) as unknown as Response
+    );
+    const viewRender = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '视图偏离保留草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    const driftErrText = screen.getByTestId('composer-error').textContent ?? '';
+    expect(driftErrText).toContain(
+      '没发出去：终端画面已切离原对话，已拦截发送以免串号并保留输入；请切回原对话或重开终端后再试'
+    );
+    expect(driftErrText).not.toContain('RAW_DRIFT_DETAIL');
+    expect(driftErrText).not.toContain('submit_view_drifted');
+    expect(driftErrText).not.toContain('恢复重试');
+    // 直发失败时严禁叠出第二条 composer-server-block-reason，也严禁借壳弹出队列熔断文案
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('视图偏离保留草稿');
+    viewRender.unmount();
+
+    // 3. submit_unconfirmed (409 + block_reason=null + error_kind=submit_unconfirmed)
+    useSessionLedgerStore.getState().reset();
+    fetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: 'RAW_UNCONFIRMED_DETAIL',
+            block_reason: null,
+            error_kind: 'submit_unconfirmed',
+          }),
+        }) as unknown as Response
+    );
+    const unconfRender = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '未确认保留草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    const unconfErrText = screen.getByTestId('composer-error').textContent ?? '';
+    expect(unconfErrText).toContain(
+      '没发出去：内容已送至终端但未确认进入对话记录，已保留输入；请确认终端状态后再试'
+    );
+    expect(unconfErrText).not.toContain('submit_unconfirmed');
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('未确认保留草稿');
+    unconfRender.unmount();
+
+    // 4. 任何未登记的英文 block_reason 都绝不裸显在界面上
+    useSessionLedgerStore.getState().reset();
+    const unknownBlockRender = render(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        queueBlockReason="unregistered_internal_block_code"
+      />
+    );
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect(unknownBlockRender.container.textContent).not.toContain(
+      'unregistered_internal_block_code'
+    );
+    unknownBlockRender.unmount();
+  });
 });

@@ -304,18 +304,40 @@ describe('3. RecordStream 直接承接新建启动态 & 防止双气泡', () => 
 });
 
 describe('4. Composer 新建空窗期允许打字草拟并在就绪后保留草稿', () => {
-  it('launchPending=true 时不禁用输入框，显示轻提示，编号就绪后草稿完整保留', () => {
+  it('launchPending=true 时不渲染 composer-blocked、无叠字、不禁用输入框，编号就绪后草稿完整保留', async () => {
     const { rerender } = render(
       <Composer sessionId={null} family={null} launchPending running onSent={() => {}} />
     );
 
-    expect(screen.getByTestId('composer-launch-wait-hint').textContent).toContain(
-      '会话就绪后可继续追问'
-    );
+    // R4 核心断言：launchPending=true 时绝不渲染「从左边挑一项任务」误导条
+    expect(screen.queryByTestId('composer-blocked')).toBeNull();
+
+    const waitHint = screen.getByTestId('composer-launch-wait-hint');
+    expect(waitHint.textContent).toContain('会话就绪后可继续追问');
+
     const textarea = screen.getByTestId('composer-input') as HTMLTextAreaElement;
     expect(textarea.disabled).toBe(false);
+    // 输入框 placeholder 与上方轻提示条文案不重复（消除叠字）
+    expect(textarea.placeholder).toBe('可先在此打字草拟下一句…');
+    expect(textarea.placeholder).not.toContain('会话就绪后可继续追问');
+
     fireEvent.change(textarea, { target: { value: '顺便对比一下去年同期' } });
     expect(textarea.value).toBe('顺便对比一下去年同期');
+
+    // 英文语境下同样无 composer-blocked 且无叠字
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    expect(screen.queryByTestId('composer-blocked')).toBeNull();
+    expect(screen.getByTestId('composer-launch-wait-hint').textContent).toContain(
+      'You can follow up once the session is ready'
+    );
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).placeholder).toBe(
+      'Draft your next message here…'
+    );
+    await act(async () => {
+      await i18n.changeLanguage('zh');
+    });
 
     // 编号认领就绪后，草稿保留不丢失
     rerender(
@@ -328,9 +350,16 @@ describe('4. Composer 新建空窗期允许打字草拟并在就绪后保留草�
       />
     );
     expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
+    expect(screen.queryByTestId('composer-blocked')).toBeNull();
     expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(
       '顺便对比一下去年同期'
     );
+
+    // 对比：非新建等待态且无选中会话时，仍正常渲染 composer-blocked
+    rerender(
+      <Composer sessionId={null} family={null} launchPending={false} running={false} onSent={() => {}} />
+    );
+    expect(screen.getByTestId('composer-blocked').textContent).toContain('从左边挑一项任务');
   });
 });
 
@@ -395,6 +424,84 @@ describe('5. useSessionLaunch 订阅后端 WS session_launch_resolved 实时事�
     expect(result.current.launch?.sessionId).toBe('sid-ws-resolved');
     expect(onReady).toHaveBeenCalledWith('sid-ws-resolved');
     expect(reload).toHaveBeenCalled();
+  });
+
+  it('收到后端 40s 有界认领超时或启动失败推送后立即转入 failed 并保留原话与附件（无需干等 90s）', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          handle: 'webui-ws-fail',
+          agent: 'agy',
+          display_name: 'Antigravity CLI',
+          cwd: '/tmp',
+          session_id: null,
+          error: '启动超时：40 秒内未能完成首句认领',
+          finished: true,
+        }),
+      }) as Response)
+    );
+
+    const handlers = new Set<(msg: WebSocketMessage) => void>();
+    const ws = getWebSocketClient();
+    vi.spyOn(ws, 'on').mockImplementation((type, cb) => {
+      if (type === MessageType.SESSION_LAUNCH_RESOLVED) handlers.add(cb);
+      return () => {
+        handlers.delete(cb);
+      };
+    });
+
+    const onReady = vi.fn();
+    const reload = vi.fn();
+    const { result } = renderHook(() => useSessionLaunch({ sessions: [], reload, onReady }));
+
+    const draft = {
+      text: '帮我核查这份附件',
+      images: [{ id: 'img-fail-1', name: 'snap.png', dataUrl: 'data:image/png;base64,AA==' }],
+      documents: [{ id: 'doc-fail-1', name: 'spec.md', size: 128, dataUrl: 'data:text/markdown;base64,IyA=' }],
+      cwd: '/tmp',
+      agent: 'agy',
+    };
+
+    act(() => {
+      result.current.begin(
+        {
+          handle: 'webui-ws-fail',
+          agent: 'agy',
+          display_name: 'Antigravity CLI',
+          cwd: '/tmp',
+          session_id: null,
+          error: null,
+          finished: false,
+        },
+        draft.text,
+        draft
+      );
+    });
+    expect(result.current.launch?.phase).toBe('claiming');
+
+    act(() => {
+      for (const h of handlers) {
+        h({
+          type: MessageType.SESSION_LAUNCH_RESOLVED,
+          timestamp: new Date().toISOString(),
+          data: {
+            handle: 'webui-ws-fail',
+            session_id: null,
+            error: '启动超时：40 秒内未能完成首句认领',
+            finished: true,
+          },
+        });
+      }
+    });
+
+    await waitFor(() => expect(result.current.launch?.phase).toBe('failed'));
+    expect(result.current.launch?.error).toBe('启动超时：40 秒内未能完成首句认领');
+    expect(result.current.launch?.text).toBe('帮我核查这份附件');
+    expect(result.current.launch?.draft?.images).toHaveLength(1);
+    expect(result.current.launch?.draft?.documents).toHaveLength(1);
+    expect(onReady).not.toHaveBeenCalled();
   });
 });
 
@@ -480,6 +587,121 @@ describe('6. EmployeeFocusWorkspace 右栏原地内联新建与提交归属闭�
     );
     expect(screen.getByTestId('unified-launch-progress')).toBeTruthy();
     expect(screen.getByTestId('emp-focus-composer')).toBeTruthy();
+    // 员工聚焦页 claiming 态同样不渲染 composer-blocked、无 head-dual-state 冲突、无叠字
+    expect(screen.queryByTestId('composer-blocked')).toBeNull();
+    expect(screen.queryByTestId('head-dual-state')).toBeNull();
+    expect(screen.getByTestId('composer-launch-wait-hint').textContent).toContain(
+      '会话就绪后可继续追问'
+    );
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).placeholder).toBe(
+      '可先在此打字草拟下一句…'
+    );
     expect(onSessionCreated).toHaveBeenCalled();
+  });
+
+  it('员工聚焦页收到 WS 启动失败推送后即刻退出等待态，原位保留原话并支持编辑重发', async () => {
+    const handlers = new Set<(msg: WebSocketMessage) => void>();
+    const ws = getWebSocketClient();
+    vi.spyOn(ws, 'on').mockImplementation((type, cb) => {
+      if (type === MessageType.SESSION_LAUNCH_RESOLVED) handlers.add(cb);
+      return () => {
+        handlers.delete(cb);
+      };
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/workbench/agents')) {
+          return { ok: true, json: async () => AGENTS_PAYLOAD } as Response;
+        }
+        if (url.includes('/api/system/directories')) {
+          return { ok: true, json: async () => ({ home: '/Users/frago', cwd: '/Users/frago' }) } as Response;
+        }
+        if (url.includes('/api/workbench/sessions') && init?.method === 'POST') {
+          return {
+            ok: true,
+            json: async () => ({
+              handle: 'webui-emp-fail-1',
+              agent: 'codex',
+              display_name: 'codex',
+              cwd: '/Users/frago/.frago/data/stock',
+              session_id: null,
+              error: null,
+              finished: false,
+            }),
+          } as Response;
+        }
+        if (url.includes('/api/workbench/sessions/pending/')) {
+          return {
+            ok: true,
+            json: async () => ({
+              handle: 'webui-emp-fail-1',
+              agent: 'codex',
+              display_name: 'codex',
+              cwd: '/Users/frago/.frago/data/stock',
+              session_id: null,
+              error: '冷启动未能完成首句认领',
+              finished: true,
+            }),
+          } as Response;
+        }
+        if (url.includes('/api/employees/stock/sessions')) {
+          return { ok: true, json: async () => ({ sessions: [] }) } as Response;
+        }
+        return { ok: true, json: async () => ({ items: [], records: [] }) } as Response;
+      })
+    );
+
+    render(
+      <EmployeeFocusWorkspace
+        employee={STOCK_EMP}
+        workbenchSessions={[]}
+        pendingQueueIndex={-1}
+        onBackToGrid={() => {}}
+        onOpenDetail={() => {}}
+        onChangeAvatar={() => {}}
+        onOpenPendingModal={() => {}}
+      />
+    );
+
+    fireEvent.click(screen.getByTestId('emp-focus-new-session-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Claude Code');
+    });
+    const textarea = document.getElementById('new-session-input-box') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '请复盘本周医药板块' } });
+    fireEvent.click(screen.getByTestId('new-session-send'));
+
+    await waitFor(() => expect(screen.getByTestId('emp-focus-launching-row')).toBeTruthy());
+
+    // 模拟后端推送 SESSION_LAUNCH_RESOLVED 失败事件
+    act(() => {
+      for (const h of handlers) {
+        h({
+          type: MessageType.SESSION_LAUNCH_RESOLVED,
+          timestamp: new Date().toISOString(),
+          data: {
+            handle: 'webui-emp-fail-1',
+            session_id: null,
+            error: '冷启动未能完成首句认领',
+            finished: true,
+          },
+        });
+      }
+    });
+
+    await waitFor(() => expect(screen.getByTestId('launch-failed-bar')).toBeTruthy());
+    expect(screen.getByTestId('launch-error').textContent).toContain('冷启动未能完成首句认领');
+    expect(screen.getByTestId('launch-first-message').textContent).toBe('请复盘本周医药板块');
+    expect(screen.queryByTestId('emp-focus-composer')).toBeNull();
+
+    // 点击「编辑重发」无损回填原话
+    fireEvent.click(screen.getByTestId('launch-back-to-edit'));
+    await waitFor(() => expect(screen.getByTestId('emp-focus-new-pane')).toBeTruthy());
+    expect((document.getElementById('new-session-input-box') as HTMLTextAreaElement).value).toBe(
+      '请复盘本周医药板块'
+    );
   });
 });

@@ -620,11 +620,16 @@ export default function Composer({
 
   const effectiveBlockCode = serverBlockReason || queueBlockReason || null;
   const effectiveBlockMessage = useMemo(() => {
+    // 直发失败错误条（composer-error）已展示时，不重复叠出 composer-server-block-reason，
+    // 且严禁把队列熔断专属文案误用于直发失败场景。
+    if (error) return null;
     if (!effectiveBlockCode || effectiveBlockCode === 'running') return null;
     if (isQueueCircuitBreakerBlockReason(effectiveBlockCode)) {
+      // 故障熔断文案仅归属真实队列熔断态（queueBlockReason）；直发残留的 serverBlockReason 不得借壳展示队列恢复文案。
+      if (!isQueueCircuitBreakerBlockReason(queueBlockReason)) return null;
       // 故障熔断提示统一复用既有 ComposerNotice 槽位（含「恢复队列」动作按钮）；
       // 已通过 ComposerNotice 承接时避免重复叠加，未传 notice 时也绝不裸露英文内部码。
-      return notice ? null : t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
+      return notice ? null : t(`workbench.composer.blockReasons.${queueBlockReason}`);
     }
     const knownKeys = [
       'pending_decision_card',
@@ -637,8 +642,9 @@ export default function Composer({
     if (knownKeys.includes(effectiveBlockCode)) {
       return t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
     }
-    return effectiveBlockCode;
-  }, [effectiveBlockCode, notice, t]);
+    // 未登记的后端内部 block_reason 一律静默兜底，绝不向界面裸显英文码（R3-C5）。
+    return null;
+  }, [effectiveBlockCode, error, notice, queueBlockReason, t]);
   /**
    * 引用刚落进来时光标该停在哪。
    *
@@ -833,10 +839,10 @@ export default function Composer({
     (e: DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       setDragging(false);
-      if (blocked) return;
+      if (blocked && !launchPending) return;
       takeFiles(e.dataTransfer?.files ?? null);
     },
-    [blocked, takeFiles]
+    [blocked, launchPending, takeFiles]
   );
 
   const isFloating = layout === 'floating';
@@ -847,7 +853,7 @@ export default function Composer({
       data-layout={layout}
       onDragOver={(e) => {
         e.preventDefault();
-        if (!blocked) setDragging(true);
+        if (!blocked || launchPending) setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
@@ -864,7 +870,7 @@ export default function Composer({
 
       {/* 输入框跟上面的记录流同宽、同边距：两者共享 --detail-gutter-l/r 与 --stream-sbw，在 960px 居中阅读列内齐平。 */}
       <div className="wb-composer-inner mx-auto flex w-full max-w-[960px] min-w-0 flex-col gap-2">
-        {blocked ? (
+        {blocked && !launchPending ? (
           <p
             data-testid="composer-blocked"
             className="rounded-[8px] bg-bg-subtle px-3 py-2 text-[12px] text-text-secondary"
@@ -1323,7 +1329,7 @@ export default function Composer({
           disabled={Boolean(blocked && !launchPending)}
           placeholder={
             launchPending
-              ? t('workbench.launch.composerWaitHint')
+              ? t('workbench.launch.composerDraftPlaceholder')
               : blocked
                 ? ''
                 : composerBusy

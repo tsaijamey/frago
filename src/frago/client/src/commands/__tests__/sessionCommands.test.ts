@@ -14,6 +14,7 @@ import {
   abortSessionActiveIntents,
   checkStalledIntents,
   classifyHttpErrorCode,
+  interruptSendSessionMessage,
   removeSessionQueueItemCommand,
   reorderSessionQueueCommand,
   resumeSessionQueueCommand,
@@ -264,13 +265,122 @@ describe('Rev.3 · L2 sessionCommands 与 inFlightRegistry 存活锁网关', () 
     expect(res.outcome).toBe('settled');
   });
 
-  it('classifyHttpErrorCode 仅返回结构化枚举错误码，绝不拼装 HTTP 数字状态码', () => {
+  it('classifyHttpErrorCode 仅返回结构化枚举错误码，绝不拼装 HTTP 数字状态码，并按 409 + error_kind/block_reason 精细映射', () => {
     expect(classifyHttpErrorCode(404, 'outbound')).toBe('session_not_found');
     expect(classifyHttpErrorCode(409, 'outbound')).toBe('session_conflict');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', { errorKind: 'busy', blockReason: 'running' })
+    ).toBe('session_busy');
+    expect(classifyHttpErrorCode(409, 'outbound', { blockReason: 'running' })).toBe('session_busy');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'view_drifted',
+        blockReason: 'submit_view_drifted',
+      })
+    ).toBe('terminal_view_drifted');
+    expect(classifyHttpErrorCode(409, 'outbound', { blockReason: 'submit_view_drifted' })).toBe(
+      'terminal_view_drifted'
+    );
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'submit_unconfirmed',
+        blockReason: null,
+      })
+    ).toBe('submit_unconfirmed');
+    expect(
+      classifyHttpErrorCode(409, 'outbound', {
+        errorKind: 'other',
+        blockReason: 'card_session_mismatch',
+      })
+    ).toBe('session_conflict');
+    expect(classifyHttpErrorCode(500, 'outbound', { errorKind: 'other' })).toBe(
+      'server_unavailable'
+    );
     expect(classifyHttpErrorCode(503, 'outbound')).toBe('server_unavailable');
     expect(classifyHttpErrorCode(400, 'queue_add')).toBe('queue_add_failed');
     expect(classifyHttpErrorCode(400, 'queue_resume')).toBe('queue_resume_failed');
     expect(classifyHttpErrorCode(400, 'decision_answer')).toBe('decision_submit_failed');
+  });
+
+  it('PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1：/send 与 /interrupt-send 对 409 结构化 error_kind/block_reason 双入口映射且向下兼容旧响应', async () => {
+    const cases: Array<{
+      name: string;
+      status: number;
+      body: Record<string, unknown>;
+      expectedCode: string;
+      expectedBlockReason: string | null;
+    }> = [
+      {
+        name: 'busy',
+        status: 409,
+        body: {
+          detail: '后端细节不应直接拼入错误码',
+          block_reason: 'running',
+          error_kind: 'busy',
+        },
+        expectedCode: 'session_busy',
+        expectedBlockReason: 'running',
+      },
+      {
+        name: 'view_drifted',
+        status: 409,
+        body: {
+          detail: '终端画面已切离原对话',
+          block_reason: 'submit_view_drifted',
+          error_kind: 'view_drifted',
+        },
+        expectedCode: 'terminal_view_drifted',
+        expectedBlockReason: 'submit_view_drifted',
+      },
+      {
+        name: 'submit_unconfirmed',
+        status: 409,
+        body: {
+          detail: '投喂未确认进入记录',
+          block_reason: null,
+          error_kind: 'submit_unconfirmed',
+        },
+        expectedCode: 'submit_unconfirmed',
+        expectedBlockReason: null,
+      },
+      {
+        name: 'legacy_409_without_error_kind',
+        status: 409,
+        body: { detail: '旧后端无 error_kind' },
+        expectedCode: 'session_conflict',
+        expectedBlockReason: null,
+      },
+    ];
+
+    for (const tc of cases) {
+      useSessionLedgerStore.getState().reset();
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(JSON.stringify(tc.body), { status: tc.status }))
+      );
+
+      const sendRes = await sendSessionMessage({
+        sessionId: `sid-send-${tc.name}`,
+        text: '测试直发',
+      });
+      expect(sendRes.outcome).toBe('failed');
+      expect(sendRes.errorCode).toBe(tc.expectedCode);
+      expect(sendRes.blockReason).toBe(tc.expectedBlockReason);
+      const sendIntent =
+        useSessionLedgerStore.getState().sessionsById[`sid-send-${tc.name}`]?.optimistic[0];
+      expect(sendIntent?.errorCode).toBe(tc.expectedCode);
+
+      const intRes = await interruptSendSessionMessage({
+        sessionId: `sid-int-${tc.name}`,
+        text: '测试打断直发',
+      });
+      expect(intRes.ok).toBe(false);
+      expect(intRes.errorCode).toBe(tc.expectedCode);
+      expect(intRes.blockReason).toBe(tc.expectedBlockReason);
+      const intIntent =
+        useSessionLedgerStore.getState().sessionsById[`sid-int-${tc.name}`]?.optimistic[0];
+      expect(intIntent?.errorCode).toBe(tc.expectedCode);
+    }
   });
 
   it('resumeSessionQueueCommand 调用 POST /queue/resume 解除熔断，失败映射 queue_resume_failed，再次成功自动清旧失败意图', async () => {

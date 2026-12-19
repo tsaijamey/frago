@@ -119,7 +119,7 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
     expect(resolvedOffline?.text).not.toBe(branchNotice.text);
   });
 
-  it('R3-C2 / R3-C5：P4 stalled_checkable 提供一键核对且核对中防重入，所有错误文案绝不暴露技术黑话', () => {
+  it('R3-C2 / R3-C5：P4 stalled_checkable 提供一键核对且核对中防重入，所有错误文案绝不暴露技术黑话', async () => {
     const stableSelect = createStableWorkbenchNoticeSelector();
     const entry = {
       ...createEmptyLedgerEntry('s-1', 'boot-1', 1000),
@@ -169,11 +169,14 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
     expect(nChecking?.actionLabel).toBe('核对中…');
     expect(nChecking?.onAction).toBeUndefined();
 
-    // 所有错误码映射到双语大白话，严禁出现 HTTP 状态码或工程术语
+    // 所有错误码映射到双语大白话，严禁出现 HTTP 状态码、内部英文错误码或重复前缀
     const codes = [
       'send_rejected',
       'session_not_found',
       'session_conflict',
+      'session_busy',
+      'terminal_view_drifted',
+      'submit_unconfirmed',
       'server_unavailable',
       'network_error',
       'reconcile_unconfirmed',
@@ -183,11 +186,27 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       'decision_submit_failed',
       'unknown_error',
     ] as const;
-    for (const code of codes) {
-      const text = mapIntentErrorCodeToCopy(i18n.t.bind(i18n), code);
-      expect(text.length).toBeGreaterThan(4);
-      expect(text).not.toMatch(/HTTP\s*\d+|queue_rev|inbox_rev|boot_id|ontology|watermark/i);
+    const forbiddenRe =
+      /HTTP\s*\d+|\b(?:409|500|503)\b|queue_rev|inbox_rev|boot_id|ontology|watermark|session_busy|terminal_view_drifted|submit_unconfirmed|submit_view_drifted|error_kind|block_reason/i;
+
+    for (const lang of ['zh', 'en'] as const) {
+      await i18n.changeLanguage(lang);
+      const unknownCopy = mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'unknown_error');
+      for (const code of codes) {
+        const text = mapIntentErrorCodeToCopy(i18n.t.bind(i18n), code);
+        expect(text.length).toBeGreaterThan(4);
+        expect(text).not.toMatch(forbiddenRe);
+        // 对齐 sendFailed 模板，不重复「没发出去：」/「Didn't go out:」前缀
+        expect(text).not.toMatch(/^(没发出去：|Didn't go out:)/);
+        if (code !== 'unknown_error') {
+          expect(text).not.toBe(unknownCopy);
+        }
+      }
+      // 视图偏离直发错误文案严禁混入队列熔断恢复话术
+      const driftedCopy = mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'terminal_view_drifted');
+      expect(driftedCopy).not.toMatch(/恢复队列|撤销队首|Resume Queue|cancel the first queued/i);
     }
+    await i18n.changeLanguage('zh');
   });
 
   it('PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1-FE：故障熔断复用单一 ComposerNotice 渲染双语大白话与「恢复队列」动作，且失败映射 queue_resume_failed 优先承接', async () => {

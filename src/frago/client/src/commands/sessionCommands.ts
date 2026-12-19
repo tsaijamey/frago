@@ -25,18 +25,64 @@ function nextClientIntentId(prefix: string): string {
   return `${prefix}-${Date.now()}-${intentSeq}`;
 }
 
+export interface HttpErrorMeta {
+  errorKind?: string | null;
+  blockReason?: string | null;
+}
+
 export function classifyHttpErrorCode(
   status: number,
-  kind: OptimisticIntentKind
+  kind: OptimisticIntentKind,
+  meta?: HttpErrorMeta
 ): IntentErrorCode {
   if (status === 404) return 'session_not_found';
-  if (status === 409) return 'session_conflict';
+  if (status === 409) {
+    const errorKind = typeof meta?.errorKind === 'string' ? meta.errorKind.trim() : '';
+    const blockReason = typeof meta?.blockReason === 'string' ? meta.blockReason.trim() : '';
+    if (errorKind === 'busy' || blockReason === 'running') {
+      return 'session_busy';
+    }
+    if (errorKind === 'view_drifted' || blockReason === 'submit_view_drifted') {
+      return 'terminal_view_drifted';
+    }
+    if (errorKind === 'submit_unconfirmed') {
+      return 'submit_unconfirmed';
+    }
+    return 'session_conflict';
+  }
   if (status >= 500) return 'server_unavailable';
   if (kind === 'queue_add') return 'queue_add_failed';
   if (kind === 'queue_delete') return 'queue_delete_failed';
   if (kind === 'queue_resume') return 'queue_resume_failed';
   if (kind === 'decision_answer') return 'decision_submit_failed';
   return 'send_rejected';
+}
+
+/**
+ * 仅提取后端错误响应体的结构化枚举字段（error_kind / block_reason），
+ * 严守 R3-C5：不读取、不拼接、不向界面透传 errBody.detail。
+ */
+async function parseHttpErrorMeta(res: Response): Promise<{
+  blockReason: string | null;
+  errorKind: string | null;
+}> {
+  let blockReason: string | null = null;
+  let errorKind: string | null = null;
+  try {
+    const errBody = (await res.json()) as {
+      block_reason?: unknown;
+      error_kind?: unknown;
+    };
+    if (typeof errBody?.block_reason === 'string' && errBody.block_reason.trim()) {
+      blockReason = errBody.block_reason.trim();
+    }
+    if (typeof errBody?.error_kind === 'string' && errBody.error_kind.trim()) {
+      errorKind = errBody.error_kind.trim();
+    }
+  } catch {
+    /* non-JSON error body */
+  }
+  return { blockReason, errorKind };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -162,14 +208,8 @@ export async function sendSessionMessage(params: SendCommandParams): Promise<Sen
     );
 
     if (!res.ok) {
-      let blockReason: string | null = null;
-      try {
-        const errBody = (await res.json()) as { block_reason?: string | null };
-        if (typeof errBody?.block_reason === 'string') blockReason = errBody.block_reason;
-      } catch {
-        /* non-JSON error body */
-      }
-      const errorCode = classifyHttpErrorCode(res.status, kind);
+      const { blockReason, errorKind } = await parseHttpErrorMeta(res);
+      const errorCode = classifyHttpErrorCode(res.status, kind, { errorKind, blockReason });
       const latest = useSessionLedgerStore.getState();
       const { accepted } = latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
         errorCode,
@@ -438,11 +478,20 @@ export async function interruptSendSessionMessage(params: {
       }
     );
     if (!res.ok) {
-      const errorCode = classifyHttpErrorCode(res.status, 'outbound');
-      useSessionLedgerStore
-        .getState()
-        .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', { errorCode });
-      return { ok: false, errorCode };
+      const { blockReason, errorKind } = await parseHttpErrorMeta(res);
+      const errorCode = classifyHttpErrorCode(res.status, 'outbound', { errorKind, blockReason });
+      const latest = useSessionLedgerStore.getState();
+      const { accepted } = latest.transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode,
+      });
+      if (!accepted) {
+        const current = latest.sessionsById[sessionId]?.optimistic.find(
+          (it) => it.clientIntentId === clientIntentId
+        );
+        const st = current ? getIntentLifecycleState(current) : 'settled';
+        return { ok: st === 'settled', blockReason };
+      }
+      return { ok: false, errorCode, blockReason };
     }
     const body = (await res.json()) as {
       abort_epoch?: number;

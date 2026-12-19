@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAppStore } from '@/stores/appStore';
+import { readRawLocationUiParams, useUiVersionStore } from '@/stores/uiVersionStore';
 import { isApiReady, getApiMode, waitForApi } from '@/api';
 import { getInitStatus } from '@/api/client';
 import { RECONNECTED_EVENT, useConnectionStore } from '@/api/connection';
@@ -14,6 +15,7 @@ import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 // Layout - New admin panel layout with sidebar
 import MainLayout from '@/components/layout/MainLayout';
 import PageHost from '@/components/layout/PageHost';
+import OsV2Shell from '@/components/osV2/OsV2Shell';
 
 // UI
 import { ToastContainer } from '@/components/ui/Toast';
@@ -24,6 +26,9 @@ import { InitWizardPage, UnconfiguredModelBanner } from '@/components/init';
 
 function App() {
   const { loadConfig } = useAppStore();
+  const uiVersion = useUiVersionStore((state) => state.uiVersion);
+  const v2BgPreset = useUiVersionStore((state) => state.v2BgPreset);
+  const syncUiFromLocation = useUiVersionStore((state) => state.syncFromLocation);
   const [apiReady, setApiReady] = useState(isApiReady());
   const [initCompleted, setInitCompleted] = useState<boolean | null>(null);
   const reachable = useConnectionStore((state) => state.reachable);
@@ -62,6 +67,38 @@ function App() {
 
   // 地址栏 ↔ 当前页面双向对齐：刷新停在原处，后退键退得回去，链接发得出去。
   useHashRoute();
+
+  const lastConsumedLocationRef = useRef<{ ui: string | null; bg: string | null }>(
+    readRawLocationUiParams()
+  );
+
+  // 同步响应 URL/Hash 查询串中的 ?ui=v1|v2 与 ?bg=... 直达参数（仅当参数本身变化时消费，绝不重复消费静态残留）
+  useEffect(() => {
+    const initialRaw = readRawLocationUiParams();
+    lastConsumedLocationRef.current = initialRaw;
+    syncUiFromLocation();
+    const onUrlChange = () => {
+      const nextRaw = readRawLocationUiParams();
+      const prevRaw = lastConsumedLocationRef.current;
+      const uiChanged = nextRaw.ui !== prevRaw.ui;
+      const bgChanged = nextRaw.bg !== prevRaw.bg;
+      lastConsumedLocationRef.current = nextRaw;
+      if (!uiChanged && !bgChanged) return;
+      syncUiFromLocation({ applyUi: uiChanged, applyBg: bgChanged });
+    };
+    window.addEventListener('hashchange', onUrlChange);
+    window.addEventListener('popstate', onUrlChange);
+    return () => {
+      window.removeEventListener('hashchange', onUrlChange);
+      window.removeEventListener('popstate', onUrlChange);
+    };
+  }, [syncUiFromLocation]);
+
+  // 当通过 UI 主动切换版本/背景并由 replaceState 清理 URL 残留参数后，同步刷新已消费快照，
+  // 确保后续用户若手动在地址栏重新附带同一 ?ui= / ?bg= 参数时仍能正常响应。
+  useEffect(() => {
+    lastConsumedLocationRef.current = readRawLocationUiParams();
+  }, [uiVersion, v2BgPreset]);
 
   const bootstrapHttpApp = useCallback(async () => {
     try {
@@ -191,10 +228,14 @@ function App() {
   // Show main app if init completed
   return (
     <>
-      <MainLayout>
-        <UnconfiguredModelBanner onOpenInitWizard={() => setInitCompleted(false)} />
-        <PageHost onOpenInitWizard={() => setInitCompleted(false)} />
-      </MainLayout>
+      {uiVersion === 'v2' ? (
+        <OsV2Shell onOpenInitWizard={() => setInitCompleted(false)} />
+      ) : (
+        <MainLayout>
+          <UnconfiguredModelBanner onOpenInitWizard={() => setInitCompleted(false)} />
+          <PageHost onOpenInitWizard={() => setInitCompleted(false)} />
+        </MainLayout>
+      )}
 
       <ToastContainer />
 

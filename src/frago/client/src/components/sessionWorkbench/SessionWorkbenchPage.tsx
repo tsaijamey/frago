@@ -2236,23 +2236,35 @@ export default function SessionWorkbenchPage() {
                   </>
                 ) : null}
                 {launch.phase === 'failed' ? (
-                  <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-error">
+                  <span
+                    data-testid="head-launch-status"
+                    data-phase="failed"
+                    className="flex min-w-0 shrink-0 items-center gap-1 text-accent-error"
+                  >
                     <AlertTriangle size={11} className="shrink-0" />
                     <span className="truncate">{t('workbench.launch.failedTitle')}</span>
                     <span aria-hidden className="wb-meta-sep">·</span>
                   </span>
                 ) : (
                   <>
+                    {launch.phase !== 'claiming' ? (
+                      <>
+                        <span
+                          data-testid="head-dual-state"
+                          data-state="busy"
+                          className="cbox-state-chip is-busy"
+                        >
+                          <span aria-hidden className="csc-dot" />
+                          <span>{t('workbench.composer.dualState.headBusy')}</span>
+                        </span>
+                        <span aria-hidden className="wb-meta-sep">·</span>
+                      </>
+                    ) : null}
                     <span
-                      data-testid="head-dual-state"
-                      data-state="busy"
-                      className="cbox-state-chip is-busy"
+                      data-testid="head-launch-status"
+                      data-phase={launch.phase}
+                      className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary"
                     >
-                      <span aria-hidden className="csc-dot" />
-                      <span>{t('workbench.composer.dualState.headBusy')}</span>
-                    </span>
-                    <span aria-hidden className="wb-meta-sep">·</span>
-                    <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary">
                       {launch.phase === 'claiming' ? (
                         <Loader2 size={10} className="shrink-0 animate-spin" />
                       ) : (
