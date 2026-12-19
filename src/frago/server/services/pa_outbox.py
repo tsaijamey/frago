@@ -65,16 +65,37 @@ def append(
 ) -> list[dict[str, Any]]:
     """把文件/目录登记进该 conv 的 outbox（追加）。返回本次登记的记录列表。
 
-    路径统一展开 ``~`` 并取绝对路径落盘——attach 在 worker 的 cwd 里跑，交付层在
-    server 进程 drain，相对路径会失锚。文件按扩展名分 image / file，目录记 dir。
+    路径统一展开 ``~`` 并经由受控附件安全门禁校验（敏感黑名单、软链接逃逸、
+    控制字符注入、非常规文件拦截），最终以规范化真实路径落盘——attach 在 worker
+    的 cwd 里跑，交付层在 server 进程 drain，相对路径会失锚。文件按扩展名分
+    image / file，目录记 dir。
     """
+    from frago.recipes.attachment_security import (
+        AttachmentSecurityError,
+        validate_controlled_file_path,
+    )
+
+    if (conv_key or "").strip() == "__fallback__":
+        raise AttachmentSecurityError(
+            "兜底会话 (__fallback__) 禁止挂载跨群业务附件",
+            path="",
+            code="FALLBACK_ATTACHMENT_BLOCKED",
+        )
+
     records: list[dict[str, Any]] = []
     for raw in files or []:
-        abspath = str(Path(raw).expanduser().resolve())
+        real_path = validate_controlled_file_path(raw, allow_dir=False)
+        abspath = str(real_path)
         records.append({"kind": classify(abspath), "path": abspath, "conv_key": conv_key})
     for raw in dirs or []:
-        abspath = str(Path(raw).expanduser().resolve())
-        records.append({"kind": "dir", "path": abspath, "conv_key": conv_key})
+        real_dir = validate_controlled_file_path(raw, allow_dir=True)
+        if not real_dir.is_dir():
+            raise AttachmentSecurityError(
+                f"--dirs 参数必须是目录：{raw}",
+                path=raw,
+                code="NOT_A_DIRECTORY",
+            )
+        records.append({"kind": "dir", "path": str(real_dir), "conv_key": conv_key})
     if not records:
         return []
     path = _outbox_path(conv_key)

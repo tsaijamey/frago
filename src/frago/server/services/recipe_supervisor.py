@@ -118,6 +118,8 @@ class RecipeSupervisor:
         # Label and start time of the current spawn's isolation refusals.
         self._marker: str | None = None
         self._spawned_at = 0.0
+        # Per-spawn isolated private TMPDIR cleaned up on subprocess exit.
+        self._run_tmpdir: Path | None = None
         #: Refusal reports still being read. Held so they are not garbage
         #: collected mid-flight.
         self._reports: set[asyncio.Task] = set()
@@ -168,6 +170,11 @@ class RecipeSupervisor:
                 logger.exception("Daemon %s: spawn/read failed", label)
             finally:
                 await self._terminate(proc)
+                if self._run_tmpdir is not None:
+                    from frago.recipes import isolation
+
+                    isolation.cleanup_run_tmpdir(self._run_tmpdir)
+                    self._run_tmpdir = None
 
             if self._stop_event.is_set():
                 break
@@ -228,13 +235,19 @@ class RecipeSupervisor:
         # the server started it while working perfectly when run by hand; and a
         # daemon that did get that far had no landing spot, so it would have
         # written wherever its author once guessed.
+        from frago.recipes import isolation
         from frago.recipes.runner import prepare_platform_env
+
+        run_tmpdir: Path | None = None
+        with contextlib.suppress(OSError):
+            run_tmpdir = isolation.create_run_tmpdir(f"daemon-{self._spec.recipe}")
+        self._run_tmpdir = run_tmpdir
         # ``may_audit=False``: this runs on the server's event loop, and a first
         # audit of an outside command is a model call that can take a minute.
         # What is already recorded is used; what is not refuses, saying to run
         # the recipe once by hand. A refused spawn counts as a failure below.
         _, run_cwd, view = prepare_platform_env(
-            self._spec.recipe, env, recipe=recipe, may_audit=False
+            self._spec.recipe, env, recipe=recipe, may_audit=False, run_tmpdir=run_tmpdir
         )
         if getattr(recipe.metadata, "no_proxy", False):
             for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",

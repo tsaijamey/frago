@@ -350,6 +350,7 @@ async def dispatch_group_tmux(
         session_meta_map[session_key] = meta_entry
 
     from frago.server.services.pa_prompts import (
+        PA_FALLBACK_BOUNDARY_NOTE,
         PA_SYSTEM_PROMPT,
         build_pa_system_prompt,
     )
@@ -360,6 +361,8 @@ async def dispatch_group_tmux(
         else system_prompt
     )
     parts = [effective_system_prompt]
+    if session_key == fallback_key:
+        parts.append(PA_FALLBACK_BOUNDARY_NOTE)
     if resolved.business_context_block:
         parts.append(resolved.business_context_block)
     parts.append(bootstrap)

@@ -374,9 +374,16 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     except Exception as e:
         logger.warning("Failed to initialize CfT default environment: %s", e)
 
-    # Cleanup old trace files
+    # Cleanup old trace files & orphan recipe/outbox isolated temp dirs
     from frago.telemetry.trace import cleanup_old_traces, register_broadcast_hook
     cleanup_old_traces()
+    try:
+        from frago.recipes import attachment_security, isolation
+
+        isolation.cleanup_orphan_run_tmpdirs()
+        attachment_security.cleanup_orphan_staging_dirs()
+    except Exception:
+        logger.debug("Orphan recipe/outbox temp dir cleanup failed", exc_info=True)
 
     # Wire timeline entries → WS timeline_event (spec 20260418-timeline-consumer-unification Phase 3)
     _wire_timeline_broadcast(register_broadcast_hook)

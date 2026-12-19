@@ -181,6 +181,9 @@ class PrimaryAgentService:
         # conv 把门推过后由 ok 分支清除。仅作可观测与防御性 guard，不驱动调度。
         self._suspended_convs: set[str | None] = set()
 
+        # Per-conversation consecutive reply_failed counter for anti-loop circuit breaker.
+        self._reply_failed_depth: dict[str, int] = {}
+
         # Task lifecycle coordinator
         self._lifecycle = TaskLifecycle()
 
@@ -404,8 +407,11 @@ class PrimaryAgentService:
         # channel, for the by-channel online-notification lookup) so the outbound
         # deliver path routes without any board read. Freshest message wins.
         reply_ctx = msg.get("reply_context")
-        conv_key = msg.get("conv_key")
+        conv_key = msg.get("conv_key") or msg.get("thread_id")
         channel = msg.get("channel")
+        if msg.get("type") == "user_message" and conv_key:
+            # A fresh human message resets consecutive reply_failed circuit-breaker depth.
+            self._reply_failed_depth.pop(str(conv_key), None)
         if reply_ctx:
             if conv_key:
                 self._reply_context_cache[f"conv:{conv_key}"] = reply_ctx
@@ -414,12 +420,20 @@ class PrimaryAgentService:
 
         # Phase 6: 持续转发器投递时需要一份完整 route（channel + conv_key +
         # reply_context）。入队即缓存，转发器按 conv_key 取它做 deliver 的 route，
-        # 不必再回溯入队消息。最新消息覆盖（reply 目标随新消息更新）。
-        if conv_key and channel:
-            self._conv_route_cache[str(conv_key)] = {
+        # 不必再回溯入队消息。最新消息覆盖（reply 目标随新消息更新），但内部告警
+        # 或空 reply_context 不得冲掉已有更完整的群聊 reply_context。
+        if conv_key and channel and channel not in NON_DELIVERABLE_CHANNELS:
+            ck = str(conv_key)
+            existing = self._conv_route_cache.get(ck) or {}
+            merged_ctx = (
+                reply_ctx
+                if (isinstance(reply_ctx, dict) and reply_ctx)
+                else (existing.get("reply_context") or {})
+            )
+            self._conv_route_cache[ck] = {
                 "channel": channel,
-                "conv_key": str(conv_key),
-                "reply_context": reply_ctx or {},
+                "conv_key": ck,
+                "reply_context": merged_ctx,
             }
 
         await self._message_queue.put(msg)
@@ -456,7 +470,7 @@ class PrimaryAgentService:
         send/peek），目前服务端无统一的 worker 完成监听器；本方法提供重入入口，实际
         由谁在 worker 退出时调用它待后续 wiring（旧 executor 板任务监听已随账本退役）。
         """
-        await self.enqueue_message({
+        payload: dict[str, Any] = {
             "type": "worker_done",
             "conv_key": conv_key,
             "channel": channel,
@@ -467,7 +481,10 @@ class PrimaryAgentService:
             "output_files": output_files or [],
             "reply_context": reply_context or {},
             "received_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        })
+        }
+        if conv_key:
+            payload["thread_id"] = conv_key
+        await self.enqueue_message(payload)
 
     # 队列路由/按 conv 派发已抽到 primary/dispatcher.py（接 svc 自由函数）；门面委托。
     async def _queue_consumer_loop(self) -> None:

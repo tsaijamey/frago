@@ -199,12 +199,49 @@ def format_queue_messages(svc: Any, messages: list[dict[str, Any]]) -> str:
             if msg.get("content"):
                 msg_parts.append(msg["content"])
             else:
-                msg_parts.append(PA_REPLY_FAILED_TEMPLATE.format(
+                base_block = PA_REPLY_FAILED_TEMPLATE.format(
                     task_id=msg.get("task_id", "?"),
                     channel=msg.get("channel", "?"),
                     error=msg.get("error", "unknown"),
                     reply_text=msg.get("reply_text", msg.get("original_text", "")),
-                ))
+                )
+                extra_lines: list[str] = []
+                if "text_delivered" in msg:
+                    extra_lines.append(
+                        f"正文状态: {'已送达（切勿重复发送正文）' if msg.get('text_delivered') else '未送达'}"
+                    )
+                sent_atts = msg.get("sent_attachments") or []
+                if sent_atts:
+                    sent_desc = ", ".join(
+                        str(a.get("path") or a.get("resolved_path") or "?")
+                        for a in sent_atts
+                        if isinstance(a, dict)
+                    )
+                    extra_lines.append(f"已成功发送的附件（切勿重发）: {sent_desc}")
+                failed_atts = msg.get("failed_attachments") or []
+                if failed_atts:
+                    extra_lines.append("失败附件明细:")
+                    for a in failed_atts:
+                        if isinstance(a, dict):
+                            extra_lines.append(
+                                f"  - [{a.get('kind', 'file')}] {a.get('path', '?')}: {a.get('error', 'unknown')}"
+                            )
+                skipped_atts = msg.get("skipped_attachments") or []
+                if skipped_atts:
+                    extra_lines.append("未尝试发送的附件:")
+                    for a in skipped_atts:
+                        if isinstance(a, dict):
+                            extra_lines.append(
+                                f"  - [{a.get('kind', 'file')}] {a.get('path', '?')}: {a.get('error', '')}"
+                            )
+                if msg.get("allow_cross_group_attachments") is False:
+                    extra_lines.append(
+                        "⚠️ 此为无会话归属的系统投递告警：严禁跨群静默代发业务附件。"
+                    )
+                if extra_lines:
+                    msg_parts.append(base_block + "\n" + "\n".join(extra_lines))
+                else:
+                    msg_parts.append(base_block)
 
         elif msg_type == "recovered_failed_task":
             msg_parts.append(PA_RECOVERED_FAILED_TASK_TEMPLATE.format(

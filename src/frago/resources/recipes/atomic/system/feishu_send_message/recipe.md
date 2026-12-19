@@ -59,10 +59,12 @@ inputs:
   image_path:
     type: string
     required: false
+    path_access: read_file
     description: "本地图片绝对路径。先上传拿 image_key 再发图片消息"
   file_path:
     type: string
     required: false
+    path_access: read_file
     description: "本地文件绝对路径。优先级 decision_card > file_path > image_path > text"
   status:
     type: string

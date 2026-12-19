@@ -974,7 +974,7 @@ class SchedulerService:
                 "error": "PA message queue unavailable",
             }
         schedule_id = str(schedule.get("id") or "unknown")
-        payload = {
+        payload: dict[str, Any] = {
             "type": "schedule_notice",
             "msg_id": f"schnotice_{uuid.uuid4().hex[:8]}",
             "schedule_id": schedule_id,
@@ -983,6 +983,9 @@ class SchedulerService:
             "prompt": text,
             "reply_context": schedule.get("reply_context", {}),
         }
+        if schedule.get("conv_key"):
+            payload["conv_key"] = str(schedule["conv_key"])
+            payload["thread_id"] = str(schedule["conv_key"])
         try:
             accepted = await self._pa_enqueue(payload)
         except Exception as exc:  # noqa: BLE001

@@ -15,12 +15,12 @@ from typing import Any
 
 from frago.compat import get_windows_subprocess_kwargs
 
-from . import context, isolation
+from . import attachment_security, context, isolation
 from .env_loader import EnvLoader, WorkflowContext
 from .exceptions import RecipeExecutionError, RecipeValidationError
 from .execution import ExecutionStatus
 from .execution_store import ExecutionStore
-from .metadata import validate_params
+from .metadata import read_file_input_names, validate_params
 from .registry import RecipeRegistry, get_registry
 
 logger = logging.getLogger(__name__)
@@ -252,6 +252,64 @@ def _refuse_unconverted(name: str, recipe) -> None:
     )
 
 
+def _resolve_controlled_readable_files(
+    name: str,
+    metadata: Any,
+    params: dict[str, Any] | None,
+    *,
+    explicit_readable_files: list[str | Path] | tuple[str | Path, ...] | None = None,
+    ctx: "context.InvocationContext | None" = None,
+) -> list[Path]:
+    """Resolve and strictly validate single-file read-only grants for one run.
+
+    Gate 2 of the dual-gate attachment boundary:
+    1. Explicit ``readable_files`` passed by trusted platform callers (e.g.
+       ``TaskLifecycle.deliver``) are always validated against the sensitive
+       blacklist, regular-file check, symlink resolution and SBPL control-char
+       guard.
+    2. For owner/local runs (never visitors), input parameters declared with
+       ``path_access: read_file`` in ``recipe.md`` are also validated through
+       the exact same gate. Sensitive/unsafe/directory/special-file violations
+       fail fast with ``RecipeValidationError``; non-sensitive missing files are
+       left ungranted so the recipe reports its own missing-file message.
+    """
+    granted: list[Path] = []
+    errors: list[str] = []
+
+    for raw in explicit_readable_files or ():
+        try:
+            real = attachment_security.validate_controlled_file_path(
+                raw, allow_dir=False
+            )
+            if real not in granted:
+                granted.append(real)
+        except attachment_security.AttachmentSecurityError as err:
+            errors.append(str(err))
+
+    is_visitor = ctx is not None and bool(getattr(ctx, "is_visitor", False))
+    if not is_visitor and isinstance(params, dict):
+        for param_name in read_file_input_names(metadata):
+            raw_val = params.get(param_name)
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                continue
+            try:
+                real = attachment_security.validate_controlled_file_path(
+                    raw_val.strip(), allow_dir=False
+                )
+                if real not in granted:
+                    granted.append(real)
+            except attachment_security.AttachmentSecurityError as err:
+                if err.code == "NOT_FOUND":
+                    # Non-sensitive missing file: do not grant anything; let the
+                    # recipe's own parameter guard report the missing file.
+                    continue
+                errors.append(f"{param_name}: {err}")
+
+    if errors:
+        raise RecipeValidationError(name, errors)
+    return granted
+
+
 def prepare_platform_env(
     name: str,
     env: dict[str, str],
@@ -260,6 +318,8 @@ def prepare_platform_env(
     execution_id: str = "",
     recipe: Any = None,
     may_audit: bool = True,
+    readable_files: list[Path] | tuple[Path, ...] | None = None,
+    run_tmpdir: Path | None = None,
 ) -> tuple["context.InvocationContext | None", str | None, "isolation.View"]:
     """Everything the platform tells a recipe before it starts, in one place.
 
@@ -342,7 +402,17 @@ def prepare_platform_env(
         # them. Fall back to the old behaviour of inheriting.
         run_cwd = None
 
-    return ctx, run_cwd, _view_for_run(name, ctx, recipe, may_audit=may_audit)
+    if run_tmpdir is not None:
+        isolation.apply_run_tmpdir_env(env, run_tmpdir)
+
+    return ctx, run_cwd, _view_for_run(
+        name,
+        ctx,
+        recipe,
+        may_audit=may_audit,
+        readable_files=readable_files,
+        run_tmpdir=run_tmpdir,
+    )
 
 
 def _view_for_run(
@@ -351,6 +421,8 @@ def _view_for_run(
     recipe: Any = None,
     *,
     may_audit: bool = True,
+    readable_files: list[Path] | tuple[Path, ...] | None = None,
+    run_tmpdir: Path | None = None,
 ) -> "isolation.View":
     """What this run will be able to see, worked out from what this run is.
 
@@ -400,6 +472,8 @@ def _view_for_run(
         uses_frago_cli=bool(getattr(metadata, "uses_frago_cli", False)),
         granted=granted,
         granted_writable=command_grants.writable(name, recipe_dir, commands),
+        readable_files=readable_files,
+        run_tmpdir=run_tmpdir,
         refusal=refusal,
     )
 
@@ -582,6 +656,7 @@ class RecipeRunner:
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
         secret_profile: str | None = None,
+        readable_files: list[str | Path] | None = None,
     ) -> dict[str, Any]:
         """
         Execute the specified Recipe
@@ -626,6 +701,16 @@ class RecipeRunner:
         # Validate parameters
         self._validate_params(recipe.metadata, params)
 
+        # Gate 2: resolve & validate controlled single-file read-only grants
+        # (explicit trusted grants + declarative path_access: read_file inputs).
+        validated_readable_files = _resolve_controlled_readable_files(
+            name,
+            recipe.metadata,
+            params,
+            explicit_readable_files=readable_files,
+            ctx=ctx,
+        )
+
         # Resolve environment variables
         try:
             resolved_env = self.env_loader.resolve_for_recipe(
@@ -667,6 +752,7 @@ class RecipeRunner:
             timeout=effective_timeout,
             ctx=ctx,
             show_page=show_page,
+            readable_files=validated_readable_files,
         )
 
     def run_async(
@@ -677,6 +763,7 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         secret_profile: str | None = None,
+        readable_files: list[str | Path] | None = None,
     ) -> str:
         """Execute recipe asynchronously, return execution_id immediately.
 
@@ -700,6 +787,13 @@ class RecipeRunner:
         # Fail fast: find/validate/resolve before submitting to background
         recipe = self.registry.find(name, source=source)
         self._validate_params(recipe.metadata, params)
+        validated_readable_files = _resolve_controlled_readable_files(
+            name,
+            recipe.metadata,
+            params,
+            explicit_readable_files=readable_files,
+            ctx=ctx,
+        )
         resolved_env = self.env_loader.resolve_for_recipe(
             env_definitions={},
             cli_overrides=None,
@@ -736,6 +830,7 @@ class RecipeRunner:
                     resolved_env=resolved_env,
                     timeout=effective_timeout,
                     ctx=ctx,
+                    readable_files=validated_readable_files,
                 )
             except Exception:
                 logger.exception("Background recipe execution failed: %s", name)
@@ -755,6 +850,7 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
+        readable_files: list[Path] | None = None,
     ) -> dict[str, Any]:
         """Run it, and drop the note about whose run it was when it ends.
 
@@ -765,13 +861,20 @@ class RecipeRunner:
         """
         if not show_page:
             _remember_page_run(execution_id)
+        run_tmpdir: Path | None = None
+        if getattr(getattr(recipe, "metadata", None), "runtime", "") in ("python", "shell"):
+            with contextlib.suppress(OSError):
+                run_tmpdir = isolation.create_run_tmpdir(execution_id or name)
         try:
             return self._run_with_execution_inner(
                 execution_id, name, recipe, params, resolved_env, timeout, ctx,
                 show_page=show_page,
+                readable_files=readable_files,
+                run_tmpdir=run_tmpdir,
             )
         finally:
             _forget_run_context(execution_id)
+            isolation.cleanup_run_tmpdir(run_tmpdir)
 
     def _run_with_execution_inner(
         self,
@@ -783,6 +886,8 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
+        readable_files: list[Path] | None = None,
+        run_tmpdir: Path | None = None,
     ) -> dict[str, Any]:
         """Core execution logic after find/validate/resolve/create.
 
@@ -803,7 +908,13 @@ class RecipeRunner:
         # directory is deliberately withheld and the recipe keeps its old
         # behaviour — see `context.for_owner`.
         ctx, run_cwd, view = prepare_platform_env(
-            name, resolved_env, ctx=ctx, execution_id=execution_id, recipe=recipe
+            name,
+            resolved_env,
+            ctx=ctx,
+            execution_id=execution_id,
+            recipe=recipe,
+            readable_files=readable_files,
+            run_tmpdir=run_tmpdir,
         )
         if execution_id:
             # And the hub's half of it: whatever this run asks another module

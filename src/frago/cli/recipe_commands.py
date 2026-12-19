@@ -1892,6 +1892,15 @@ def validate_recipe(path: str, output_format: str):
         )
         warnings.extend(pending)
 
+        from frago.recipes.metadata import read_file_input_names
+
+        rf_inputs = read_file_input_names(metadata)
+        if rf_inputs:
+            warnings.append(
+                f"敏感能力提示：配方声明了单文件只读入参 ({', '.join(rf_inputs)})，"
+                "仅限主人本地受控调用且受敏感文件外发黑名单拦截（访客调用不生效）。"
+            )
+
         for blocked in isolation.foresee(
             recipe_dir, metadata.name,
             uses_frago_cli=bool(getattr(metadata, 'uses_frago_cli', False)),

@@ -1803,9 +1803,14 @@ def agent_attach(files: str | None, dirs: str | None, conv_key: str | None) -> N
         click.echo("Error: nothing to attach — pass --files and/or --dirs.", err=True)
         sys.exit(1)
 
+    from frago.recipes.attachment_security import AttachmentSecurityError
     from frago.server.services import pa_outbox
 
-    records = pa_outbox.append(key, files=file_list, dirs=dir_list)
+    try:
+        records = pa_outbox.append(key, files=file_list, dirs=dir_list)
+    except AttachmentSecurityError as err:
+        click.echo(f"Error: {err}", err=True)
+        sys.exit(1)
     click.echo(f"Attached {len(records)} artifact(s) to conv {key!r}.")
     for rec in records:
         click.echo(f"  {rec['kind']}\t{rec['path']}")
