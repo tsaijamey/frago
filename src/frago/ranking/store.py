@@ -48,11 +48,20 @@ _IN_MEMORY_PROBE_REV: int = 0
 _IN_MEMORY_RANKING_REV: int = 0
 
 
+def _frago_home_dir() -> Path:
+    """Return `~/.frago` respecting `FRAGO_HOME`."""
+    raw = os.environ.get("FRAGO_HOME", "").strip()
+    return Path(raw).expanduser() if raw else (Path.home() / ".frago")
+
+
 def ranking_dir() -> Path:
     """Return `~/.frago/model-ranking` respecting `FRAGO_HOME`."""
-    raw = os.environ.get("FRAGO_HOME", "").strip()
-    base = Path(raw).expanduser() if raw else (Path.home() / ".frago")
-    return base / "model-ranking"
+    return _frago_home_dir() / "model-ranking"
+
+
+def profiles_file_path() -> Path:
+    """Return `~/.frago/profiles.json` respecting `FRAGO_HOME`."""
+    return _frago_home_dir() / "profiles.json"
 
 
 def latest_snapshot_path() -> Path:
@@ -241,8 +250,11 @@ def is_snapshot_stale(
     *,
     max_age_hours: float = SNAPSHOT_STALE_HOURS,
     now_utc: datetime | None = None,
+    profiles_path: Path | None = None,
 ) -> bool:
-    """Return True if snapshot is missing or older than ``max_age_hours``."""
+    """Return True if snapshot is missing, older than ``max_age_hours``,
+    or if ``profiles.json`` (respecting ``FRAGO_HOME``) was modified after ``generated_at``.
+    """
     if not snapshot:
         return True
     raw_ts = str(snapshot.get("generated_at") or "").strip()
@@ -253,10 +265,22 @@ def is_snapshot_stale(
         dt = datetime.fromisoformat(ts_norm)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
+        dt_utc = dt.astimezone(UTC)
         ref = now_utc if now_utc is not None else datetime.now(UTC)
-        return (ref - dt.astimezone(UTC)) > timedelta(hours=max_age_hours)
+        if (ref - dt_utc) > timedelta(hours=max_age_hours):
+            return True
     except ValueError:
         return True
+
+    p_path = profiles_path if profiles_path is not None else profiles_file_path()
+    try:
+        if p_path.is_file():
+            mtime_utc = datetime.fromtimestamp(p_path.stat().st_mtime, tz=UTC)
+            if mtime_utc > dt_utc:
+                return True
+    except OSError:
+        pass
+    return False
 
 
 def save_refresh_status(status: Mapping[str, Any]) -> None:

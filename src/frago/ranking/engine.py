@@ -55,6 +55,7 @@ MODEL_RANKING_COMMAND = "frago model-ranking refresh --scheduled"
 
 _ASR_MODEL_KEYWORDS = ("whisper", "asr", "speech-to-text", "stt", "transcribe")
 _DEFAULT_PROBE_MAX_TOKENS = 32
+ENDPOINT_PROBE_TOTAL_BUDGET_S = 45.0
 _AGY_LOW_QUOTA_THRESHOLD_PCT = 20
 _AGY_LOW_QUOTA_PENALTY = 0.65
 
@@ -64,7 +65,7 @@ class RefreshAlreadyRunningError(RuntimeError):
 
 
 def _now_iso() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
+    return datetime.now().astimezone().isoformat()
 
 
 def compute_next_scheduled_at(
@@ -224,11 +225,10 @@ def _is_asr_profile(profile: APIProfile, store: ProfileStore) -> bool:
     model_low = (profile.default_model or "").lower()
     if any(kw in model_low for kw in _ASR_MODEL_KEYWORDS):
         return True
-    if ("asr" in name_low or "whisper" in name_low or "语音转写" in name_low) and (
-        not model_low or any(kw in model_low for kw in _ASR_MODEL_KEYWORDS)
-    ):
-        return True
-    return False
+    return bool(
+        ("asr" in name_low or "whisper" in name_low or "语音转写" in name_low)
+        and (not model_low or any(kw in model_low for kw in _ASR_MODEL_KEYWORDS))
+    )
 
 
 def _safe_endpoint_host(url: str | None) -> str | None:
@@ -449,8 +449,14 @@ async def _probe_profile_candidates(
     *,
     max_tokens: int,
     endpoint_prober: Callable[..., Any] | None = None,
+    total_timeout_s: float = ENDPOINT_PROBE_TOTAL_BUDGET_S,
 ) -> dict[tuple[str, str], dict[str, Any]]:
-    """Concurrently run lightweight streaming probes on endpoint profiles with per-target isolation."""
+    """Concurrently run lightweight streaming probes on endpoint profiles with per-target isolation
+    and an outer total wall-clock budget cap (default 45s).
+
+    Any target still unfinished when ``total_timeout_s`` elapses is cancelled cleanly and recorded
+    as ``unreachable`` without losing already-completed probe results or failing the full refresh.
+    """
     if not targets:
         return {}
     if endpoint_prober is None:
@@ -463,8 +469,9 @@ async def _probe_profile_candidates(
         prober = endpoint_prober
 
     sem = asyncio.Semaphore(6)
+    results: dict[tuple[str, str], dict[str, Any]] = {}
 
-    async def _one(prof: APIProfile, proto: str, model_id: str) -> tuple[tuple[str, str], dict[str, Any]]:
+    async def _one(prof: APIProfile, proto: str, model_id: str) -> None:
         async with sem:
             ch = profile_channel(prof, proto)
             target_url = (ch.url if ch is not None and ch.url else prof.url)
@@ -484,10 +491,35 @@ async def _probe_profile_candidates(
                     "error_code": "network_error",
                     "error_message": str(exc)[:180],
                 }
-            return (prof.id, model_id), res
+            results[(prof.id, model_id)] = res
 
-    pairs = await asyncio.gather(*(_one(p, pr, m) for p, pr, m in targets))
-    return dict(pairs)
+    tasks = [asyncio.create_task(_one(p, pr, m)) for p, pr, m in targets]
+    budget = max(0.01, float(total_timeout_s))
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=budget)
+    except TimeoutError:
+        logger.warning(
+            "Model ranking endpoint probes exceeded %.1fs total wall-clock budget; "
+            "marking unfinished targets unreachable",
+            budget,
+        )
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    for prof, _proto, model_id in targets:
+        key = (prof.id, model_id)
+        if key not in results:
+            results[key] = {
+                "health_status": "unreachable",
+                "ttft_ms": None,
+                "tps": None,
+                "error_code": "probe_budget_exceeded",
+                "error_message": f"Endpoint probe exceeded total wall-clock budget ({budget:.0f}s)",
+            }
+    return results
 
 
 def _run_async_coro(coro: Any) -> Any:
@@ -841,11 +873,11 @@ _REFRESH_RANKING_CONTRACT = build_refresh_model_ranking_snapshot_contract()
 @ontological_action(_REFRESH_RANKING_CONTRACT)
 def _commit_ranking_snapshot(
     *,
-    run_id: str,
-    trigger_source: str,
-    include_endpoint_probe: bool,
-    probe_budget_max_tokens: int,
-    active_run_exists: bool,
+    run_id: str,  # noqa: ARG001 - validated by @ontological_action contract
+    trigger_source: str,  # noqa: ARG001 - validated by @ontological_action contract
+    include_endpoint_probe: bool,  # noqa: ARG001 - validated by @ontological_action contract
+    probe_budget_max_tokens: int,  # noqa: ARG001 - validated by @ontological_action contract
+    active_run_exists: bool,  # noqa: ARG001 - validated by @ontological_action contract
     snapshot_payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Persist a verified `ModelRankingSnapshot` under Gate 3 ontological contract."""
@@ -861,6 +893,7 @@ def refresh_model_ranking(
     store: ProfileStore | None = None,
     subscription_prober: Callable[..., list[dict[str, Any]]] | None = None,
     endpoint_prober: Callable[..., Any] | None = None,
+    endpoint_probe_total_timeout_s: float = ENDPOINT_PROBE_TOTAL_BUDGET_S,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute full subscription probe + endpoint streaming latency probe + scoring + atomic save.
@@ -953,6 +986,7 @@ def refresh_model_ranking(
                         probe_targets,
                         max_tokens=min(capped_budget, _DEFAULT_PROBE_MAX_TOKENS) or 16,
                         endpoint_prober=endpoint_prober,
+                        total_timeout_s=endpoint_probe_total_timeout_s,
                     )
                 )
                 for prof in profile_store.profiles:

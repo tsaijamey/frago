@@ -53,7 +53,6 @@ from frago.ranking import (
     ensure_model_ranking_schedule,
     load_latest_snapshot,
     refresh_model_ranking,
-    refresh_subscriptions_only,
 )
 from frago.ranking.store import (
     latest_snapshot_path,
@@ -1457,3 +1456,242 @@ class TestModelRankingCli:
         )
         assert rl_res["health_status"] == "degraded"
         assert rl_res["error_code"] == ERR_RATE_LIMITED
+
+
+# ============================================================================
+# 7. QA Regression Fixes (QA-P1-04 / QA-P2-03 / QA-P2-01)
+# ============================================================================
+
+
+class TestQaAcceptanceRegressions:
+    def test_is_snapshot_stale_detects_profiles_mtime_and_respects_frago_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """QA-P1-04 (B7/E3): stale=True whenever profiles.json (respecting FRAGO_HOME)
+        is modified after snapshot generated_at, in addition to >24h age check.
+        """
+        import os
+
+        from frago.cli.model_ranking_commands import model_ranking_group
+        from frago.ranking.store import is_snapshot_stale, profiles_file_path
+        from frago.server.routes.settings import router as settings_router
+
+        assert profiles_file_path() == tmp_path / "profiles.json"
+
+        # 1. Zero-config (no profiles.json): fresh snapshot is not stale
+        snap_zero = refresh_model_ranking(
+            include_endpoint_probe=False,
+            store=ProfileStore(profiles=[]),
+            subscription_prober=lambda **kw: _make_fake_subs(agy_subscribed=True),
+        )
+        assert not profiles_file_path().exists()
+        assert is_snapshot_stale(snap_zero) is False
+
+        # 2. Save profiles.json BEFORE refresh -> fresh snapshot is NOT stale
+        initial_store = ProfileStore(
+            profiles=[
+                APIProfile(
+                    id="p-initial",
+                    name="Initial DeepSeek",
+                    kind=KIND_ENDPOINT,
+                    endpoint_type="custom",
+                    url="https://initial.example.com",
+                    api_key="sk-ant-initialKey1234567890abcd",
+                    default_model="deepseek/deepseek-v4.1-flash",
+                )
+            ]
+        )
+        pm.save_profiles(initial_store)
+        snap = refresh_model_ranking(
+            include_endpoint_probe=False,
+            store=initial_store,
+            subscription_prober=lambda **kw: _make_fake_subs(agy_subscribed=True),
+        )
+        assert is_snapshot_stale(snap) is False
+
+        # Verify CLI & REST both report stale=False right after refresh
+        runner = CliRunner()
+        r_list_fresh = runner.invoke(model_ranking_group, ["list", "--json"])
+        assert r_list_fresh.exit_code == 0
+        assert json.loads(r_list_fresh.output)["stale"] is False
+
+        app = FastAPI()
+        app.include_router(settings_router, prefix="/api")
+        client = TestClient(app)
+        assert client.get("/api/settings/model-rankings").json()["stale"] is False
+
+        # 3. Mutate profiles.json AFTER snapshot (simulate adding/deleting a profile)
+        updated_store = ProfileStore(
+            profiles=[
+                *initial_store.profiles,
+                APIProfile(
+                    id="p-added",
+                    name="Added Provider",
+                    kind=KIND_ENDPOINT,
+                    endpoint_type="custom",
+                    url="https://added.example.com",
+                    api_key="sk-ant-addedKey1234567890abcdef",
+                    default_model="glm-5.3-flash",
+                ),
+            ]
+        )
+        pm.save_profiles(updated_store)
+        # Ensure mtime is strictly newer than generated_at even on coarse filesystems
+        gen_ts = datetime.fromisoformat(snap["generated_at"]).timestamp()
+        os.utime(profiles_file_path(), (gen_ts + 5.0, gen_ts + 5.0))
+
+        assert is_snapshot_stale(snap) is True
+
+        r_list_stale = runner.invoke(model_ranking_group, ["list", "--json"])
+        assert r_list_stale.exit_code == 0
+        assert json.loads(r_list_stale.output)["stale"] is True
+
+        r_status_stale = runner.invoke(model_ranking_group, ["status", "--json"])
+        assert r_status_stale.exit_code == 0
+        assert json.loads(r_status_stale.output)["stale"] is True
+
+        assert client.get("/api/settings/model-rankings").json()["stale"] is True
+
+        # 4. Respect FRAGO_HOME isolation: pointing FRAGO_HOME to another dir without
+        # a newer profiles.json flips stale back to False for the same fresh snapshot
+        alt_home = tmp_path / "other-frago-home"
+        alt_home.mkdir()
+        monkeypatch.setenv("FRAGO_HOME", str(alt_home))
+        assert profiles_file_path() == alt_home / "profiles.json"
+        assert is_snapshot_stale(snap) is False
+
+        # 5. Age >24h still marks snapshot stale even without profiles.json
+        old_snap = {
+            **snap,
+            "generated_at": (datetime.now(UTC) - timedelta(hours=25)).isoformat(),
+        }
+        assert is_snapshot_stale(old_snap) is True
+
+    def test_endpoint_probe_45s_total_wall_clock_budget_caps_slow_targets_to_unreachable(
+        self,
+    ) -> None:
+        """QA-P2-03: outer total wall-clock budget (default 45s) prevents hung endpoints
+        from stalling full refresh, preserves fast results, and marks unfinished targets unreachable.
+        """
+        import time
+
+        from frago.ranking.engine import (
+            ENDPOINT_PROBE_TOTAL_BUDGET_S,
+            _probe_profile_candidates,
+        )
+
+        assert ENDPOINT_PROBE_TOTAL_BUDGET_S == 45.0
+
+        fast_prof = APIProfile(
+            id="p-fast-ok",
+            name="Fast OK",
+            kind=KIND_ENDPOINT,
+            endpoint_type="custom",
+            url="https://fast.example.com",
+            api_key="sk-ant-fastOkKey1234567890abcdef",
+            default_model="deepseek/deepseek-v4.1-flash",
+        )
+        hung_prof = APIProfile(
+            id="p-hung-slow",
+            name="Hung Slow",
+            kind=KIND_ENDPOINT,
+            endpoint_type="custom",
+            url="https://hung.example.com",
+            api_key="sk-ant-hungSlowKey1234567890abcd",
+            default_model="glm-5.3-flash",
+        )
+
+        async def _mixed_prober(**kw: Any) -> dict[str, Any]:
+            if "deepseek" in str(kw.get("default_model")):
+                await asyncio.sleep(0.01)
+                return {
+                    "health_status": "verified",
+                    "ttft_ms": 260,
+                    "tps": 115.0,
+                    "error_code": None,
+                    "error_message": None,
+                }
+            # Simulate a stalled endpoint exceeding total wall-clock budget
+            await asyncio.sleep(5.0)
+            return {
+                "health_status": "verified",
+                "ttft_ms": 5000,
+                "tps": 10.0,
+                "error_code": None,
+                "error_message": None,
+            }
+
+        started = time.monotonic()
+        probe_map = asyncio.run(
+            _probe_profile_candidates(
+                [
+                    (fast_prof, "anthropic", "deepseek/deepseek-v4.1-flash"),
+                    (hung_prof, "anthropic", "glm-5.3-flash"),
+                ],
+                max_tokens=16,
+                endpoint_prober=_mixed_prober,
+                total_timeout_s=0.15,
+            )
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+        assert probe_map[("p-fast-ok", "deepseek/deepseek-v4.1-flash")]["health_status"] == "verified"
+        assert probe_map[("p-fast-ok", "deepseek/deepseek-v4.1-flash")]["ttft_ms"] == 260
+        assert probe_map[("p-hung-slow", "glm-5.3-flash")]["health_status"] == "unreachable"
+        assert probe_map[("p-hung-slow", "glm-5.3-flash")]["error_code"] == "probe_budget_exceeded"
+
+        # End-to-end refresh_model_ranking completes cleanly with partial status
+        snap = refresh_model_ranking(
+            trigger_source="schedule",
+            include_endpoint_probe=True,
+            store=ProfileStore(profiles=[fast_prof, hung_prof]),
+            subscription_prober=lambda **kw: _make_fake_subs(agy_subscribed=False, claude_subscribed=False),
+            endpoint_prober=_mixed_prober,
+            endpoint_probe_total_timeout_s=0.15,
+        )
+        assert snap["status"] == "partial"
+        by_key = {it["candidate_key"]: it for it in snap["items"]}
+        assert by_key["profile:p-fast-ok:deepseek/deepseek-v4.1-flash"]["health_status"] == "verified"
+        assert by_key["profile:p-fast-ok:deepseek/deepseek-v4.1-flash"]["rank"] == 1
+        assert by_key["profile:p-hung-slow:glm-5.3-flash"]["health_status"] == "unreachable"
+        assert by_key["profile:p-hung-slow:glm-5.3-flash"]["efficiency_score"] == 0.0
+        assert by_key["profile:p-hung-slow:glm-5.3-flash"]["error_code"] == "probe_budget_exceeded"
+
+    def test_all_builtin_benchmarks_have_complete_4dim_capability_breakdown(self) -> None:
+        """QA-P2-01: verify every built-in benchmark family and resolved candidate
+        emits all 4 canonical capability_breakdown keys with non-blank integer scores.
+        """
+        from frago.ranking.benchmarks import (
+            BUILTIN_BENCHMARKS_PATH,
+            load_benchmark_table,
+            resolve_model_benchmark,
+        )
+
+        expected_keys = {"coding", "reasoning", "tool_use", "long_context"}
+        raw = json.loads(BUILTIN_BENCHMARKS_PATH.read_text(encoding="utf-8"))
+        families = raw["families"]
+        assert len(families) >= 20
+
+        table = load_benchmark_table()
+        assert set(table.keys()) == set(families.keys())
+
+        for family_name, entry in families.items():
+            raw_bd = entry.get("capability_breakdown")
+            assert isinstance(raw_bd, dict), f"{family_name} missing capability_breakdown"
+            assert set(raw_bd.keys()) == expected_keys, f"{family_name} keys mismatch: {raw_bd.keys()}"
+            for k, val in raw_bd.items():
+                assert isinstance(val, (int, float)) and not isinstance(val, bool), f"{family_name}.{k} invalid"
+                assert 10 <= val <= 100, f"{family_name}.{k} out of range: {val}"
+
+            resolved = resolve_model_benchmark(family_name, benchmark_table=table)
+            bd = resolved["capability_breakdown"]
+            assert set(bd.keys()) == expected_keys
+            for val in bd.values():
+                assert isinstance(val, int) and 10 <= val <= 100
+
+        # Also verify unknown/estimated model fallback emits the exact 4 non-blank keys
+        est = resolve_model_benchmark("vendor/custom-private-model-v9", benchmark_table=table)
+        assert est["capability_source"] == "estimated"
+        assert set(est["capability_breakdown"].keys()) == expected_keys
+        for val in est["capability_breakdown"].values():
+            assert isinstance(val, int) and 10 <= val <= 100
