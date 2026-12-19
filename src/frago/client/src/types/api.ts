@@ -833,6 +833,206 @@ export interface HarnessBinding {
    * the built-in kernel that means it falls back to the model name.
    */
   context_window?: number | null;
+  /** Lightweight read-only subscription summary projected from disk snapshot (<20ms). */
+  subscription?: HarnessSubscriptionSummary | null;
+}
+
+export type HarnessSubscriptionStatus =
+  | 'subscribed'
+  | 'unsubscribed'
+  | 'api_key_only'
+  | 'not_installed'
+  | 'probe_timeout'
+  | 'probe_unsupported'
+  | 'probe_error';
+
+export type HarnessSubscriptionCapability = 'native' | 'adapted' | 'fallback' | 'unsupported';
+
+export interface HarnessQuotaGroup {
+  group_name: string;
+  weekly_remaining_pct?: number | null;
+  weekly_reset_at?: string | null;
+  short_window_remaining_pct?: number | null;
+  short_window_reset_at?: string | null;
+}
+
+export interface HarnessSubscriptionSummary {
+  subscription_status: HarnessSubscriptionStatus;
+  has_official_subscription: boolean;
+  binding_mode?: string | null;
+  probed_at?: string | null;
+  account_summary?: string | null;
+  official_models_count?: number;
+}
+
+export interface HarnessSubscriptionItem {
+  agent_type: string;
+  display_name: string;
+  installed: boolean;
+  supports_native_login?: boolean;
+  protocol?: string | null;
+  protocol_label?: string | null;
+  subscription_capability?: HarnessSubscriptionCapability;
+  subscription_status: HarnessSubscriptionStatus;
+  has_official_subscription: boolean;
+  binding_mode: string;
+  bound_profile_id?: string | null;
+  bound_profile_name?: string | null;
+  bound_model?: string | null;
+  probe_command?: string | null;
+  probe_exit_code?: number | null;
+  probe_latency_ms?: number | null;
+  probed_at?: string | null;
+  account_summary?: string | null;
+  quota_groups?: HarnessQuotaGroup[];
+  official_models_count?: number;
+  official_models_sample?: HarnessNativeModelOption[];
+  free_tier_models_count?: number;
+  diagnostic_note?: string | null;
+  probe_output_preview?: string | null;
+  last_verified_state?: HarnessSubscriptionStatus | null;
+  last_verified_at?: string | null;
+}
+
+export interface HarnessSubscriptionsResponse {
+  server_boot_id?: string | null;
+  probe_rev?: number;
+  probing?: boolean;
+  snapshot_at: string | null;
+  never_probed: boolean;
+  harnesses: HarnessSubscriptionItem[];
+}
+
+export interface RefreshHarnessSubscriptionsRequest {
+  harnesses?: string[] | null;
+  wait?: boolean;
+}
+
+export type ModelRankingSourceKind = 'official_subscription' | 'profile_api' | 'official_free' | string;
+export type ModelRankingHealthStatus = 'verified' | 'degraded' | 'unreachable' | 'estimated' | string;
+export type ModelRankingScene = 'efficiency' | 'fast' | 'reasoning' | 'long_context';
+
+export interface ModelCapabilityBreakdown {
+  coding_reasoning?: number | null;
+  tool_use?: number | null;
+  long_context?: number | null;
+  latency_stability?: number | null;
+  [key: string]: number | null | undefined;
+}
+
+export interface ModelRankingItem {
+  candidate_key: string;
+  rank: number;
+  scene_ranks?: Record<string, number>;
+  display_name: string;
+  model_id: string;
+  model_family?: string | null;
+  source_kind: ModelRankingSourceKind;
+  source_label?: string | null;
+  profile_id?: string | null;
+  profile_name?: string | null;
+  profile_kind?: string | null;
+  api_key_masked?: string | null;
+  compatible_harnesses?: string[];
+  primary_harness?: string | null;
+  protocol?: string | null;
+  health_status?: ModelRankingHealthStatus;
+  supports_vision?: boolean;
+  capability_score: number | null;
+  capability_source?: string | null;
+  speed_score: number | null;
+  ttft_ms: number | null;
+  tps: number | null;
+  latency_source?: string | null;
+  cost_tier?: string | null;
+  cost_score?: number | null;
+  quota_remaining_pct?: number | null;
+  efficiency_score: number | null;
+  cap_speed_ratio?: number | null;
+  context_window?: number | null;
+  recommended_tiers?: string[];
+  capability_breakdown?: ModelCapabilityBreakdown | null;
+  category?: string | null;
+  unavailable_reason_code?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  probed_at?: string | null;
+  clone_command?: string | null;
+}
+
+export interface ModelRankingUnavailableItem {
+  candidate_key: string;
+  display_name: string;
+  model_id?: string | null;
+  source_kind?: string;
+  source_label?: string | null;
+  profile_id?: string | null;
+  profile_name?: string | null;
+  primary_harness?: string | null;
+  unavailable_reason_code: string;
+  api_key_masked?: string | null;
+  diagnostic_note?: string | null;
+}
+
+export interface ModelRankingSummary {
+  total_candidates: number;
+  verified_count: number;
+  degraded_count: number;
+  unreachable_count: number;
+  subscribed_harnesses: string[];
+  profile_count: number;
+  active_count?: number;
+}
+
+export interface ModelRankingRecommendations {
+  best_efficiency: string | null;
+  fastest_lookup: string | null;
+  strongest_reasoning: string | null;
+  long_context: string | null;
+}
+
+export interface ModelRankingsResponse {
+  server_boot_id?: string | null;
+  ranking_rev?: number;
+  schema_version?: string;
+  snapshot_date: string | null;
+  generated_at: string | null;
+  trigger_source?: string | null;
+  status?: string;
+  stale?: boolean;
+  refreshing?: boolean;
+  next_scheduled_at?: string | null;
+  schedule_id?: string | null;
+  summary: ModelRankingSummary;
+  recommendations: ModelRankingRecommendations;
+  items: ModelRankingItem[];
+  unavailable_items?: ModelRankingUnavailableItem[];
+}
+
+export interface RefreshModelRankingsRequest {
+  include_endpoint_probe?: boolean;
+  harnesses?: string[] | null;
+  force?: boolean;
+}
+
+export interface ModelRankingRefreshResponse {
+  status: string;
+  already_running?: boolean;
+  run_id?: string | null;
+  started_at?: string | null;
+  message?: string | null;
+}
+
+export interface ModelRankingStatusResponse {
+  status: 'idle' | 'running' | 'completed' | 'partial' | 'failed' | string;
+  run_id?: string | null;
+  stage?: string | null;
+  completed_items?: number;
+  total_items?: number;
+  error_code?: string | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
 }
 
 export interface HarnessNativeModelOption {

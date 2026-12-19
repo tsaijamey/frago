@@ -68,6 +68,9 @@ export const MessageType = {
   DATA_UPDATE_STATUS: 'data_update_status',
   // 本机 Claude Code 订阅额度，服务端每十分钟探一次，只在数变了时推。
   DATA_CLAUDE_USAGE: 'data_claude_usage',
+  // 每日模型能力排名与本机 Harness 官方订阅实探更新广播
+  DATA_MODEL_RANKING_UPDATED: 'data_model_ranking_updated',
+  DATA_HARNESS_SUBSCRIPTIONS_UPDATED: 'data_harness_subscriptions_updated',
 } as const;
 
 export type MessageTypeValue = (typeof MessageType)[keyof typeof MessageType];

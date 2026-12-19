@@ -94,6 +94,25 @@ import type {
   HarnessBinding,
   HarnessModelsResponse,
   HarnessNativeModelOption,
+  HarnessSubscriptionStatus,
+  HarnessSubscriptionCapability,
+  HarnessQuotaGroup,
+  HarnessSubscriptionSummary,
+  HarnessSubscriptionItem,
+  HarnessSubscriptionsResponse,
+  RefreshHarnessSubscriptionsRequest,
+  ModelRankingSourceKind,
+  ModelRankingHealthStatus,
+  ModelRankingScene,
+  ModelCapabilityBreakdown,
+  ModelRankingItem,
+  ModelRankingUnavailableItem,
+  ModelRankingSummary,
+  ModelRankingRecommendations,
+  ModelRankingsResponse,
+  RefreshModelRankingsRequest,
+  ModelRankingRefreshResponse,
+  ModelRankingStatusResponse,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -236,6 +255,25 @@ export type {
   HarnessBinding,
   HarnessModelsResponse,
   HarnessNativeModelOption,
+  HarnessSubscriptionStatus,
+  HarnessSubscriptionCapability,
+  HarnessQuotaGroup,
+  HarnessSubscriptionSummary,
+  HarnessSubscriptionItem,
+  HarnessSubscriptionsResponse,
+  RefreshHarnessSubscriptionsRequest,
+  ModelRankingSourceKind,
+  ModelRankingHealthStatus,
+  ModelRankingScene,
+  ModelCapabilityBreakdown,
+  ModelRankingItem,
+  ModelRankingUnavailableItem,
+  ModelRankingSummary,
+  ModelRankingRecommendations,
+  ModelRankingsResponse,
+  RefreshModelRankingsRequest,
+  ModelRankingRefreshResponse,
+  ModelRankingStatusResponse,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -1674,6 +1712,56 @@ export async function saveCurrentAsProfile(name: string): Promise<ApiResponse> {
     method: 'POST',
     body: JSON.stringify({ name }),
   });
+}
+
+// ============================================================
+// Harness Subscription Probe & Daily Model Rankings API
+// ============================================================
+
+export async function getHarnessSubscriptions(): Promise<HarnessSubscriptionsResponse> {
+  return fetchApi<HarnessSubscriptionsResponse>('/settings/harnesses/subscriptions');
+}
+
+export async function refreshHarnessSubscriptions(
+  payload: RefreshHarnessSubscriptionsRequest = {},
+): Promise<HarnessSubscriptionsResponse> {
+  return fetchApi<HarnessSubscriptionsResponse>('/settings/harnesses/subscriptions/refresh', {
+    method: 'POST',
+    body: JSON.stringify({
+      harnesses: payload.harnesses ?? null,
+      wait: payload.wait ?? false,
+    }),
+  });
+}
+
+export async function getModelRankings(params?: {
+  scene?: string;
+  source?: string;
+  harness?: string;
+}): Promise<ModelRankingsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.scene) qs.set('scene', params.scene);
+  if (params?.source) qs.set('source', params.source);
+  if (params?.harness) qs.set('harness', params.harness);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchApi<ModelRankingsResponse>(`/settings/model-rankings${suffix}`);
+}
+
+export async function refreshModelRankings(
+  payload: RefreshModelRankingsRequest = {},
+): Promise<ModelRankingRefreshResponse> {
+  return fetchApi<ModelRankingRefreshResponse>('/settings/model-rankings/refresh', {
+    method: 'POST',
+    body: JSON.stringify({
+      include_endpoint_probe: payload.include_endpoint_probe ?? true,
+      harnesses: payload.harnesses ?? null,
+      force: payload.force ?? false,
+    }),
+  });
+}
+
+export async function getModelRankingStatus(): Promise<ModelRankingStatusResponse> {
+  return fetchApi<ModelRankingStatusResponse>('/settings/model-rankings/status');
 }
 
 // ============================================================

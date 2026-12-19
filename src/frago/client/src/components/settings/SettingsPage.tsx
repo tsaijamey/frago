@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Gauge,
   KeyRound,
   Monitor,
   Inbox,
@@ -21,23 +22,32 @@ import {
 } from 'lucide-react';
 
 import GeneralSettings, { type GeneralSubTab } from './GeneralSettings';
+import ModelEfficiencySettings from './ModelEfficiencySettings';
 import DesktopSettings from './DesktopSettings';
 import AppearanceSettings from './AppearanceSettings';
 import AboutSettings from './AboutSettings';
 import TaskIngestionPanel from './TaskIngestionPanel';
 import PromptCapabilitySettings from './PromptCapabilitySettings';
 import PageHeader from '@/components/layout/PageHeader';
-import { getHookReviewStatus, getInitStatus, getProfiles, getTaskIngestion } from '../../api/client';
+import {
+  getHookReviewStatus,
+  getInitStatus,
+  getModelRankings,
+  getProfiles,
+  getTaskIngestion,
+} from '../../api/client';
+import { partitionModelRankingItems } from '@/ontology/readonlyProjection';
 
 interface SettingsPageProps {
   onOpenInitWizard?: () => void;
 }
 
-type TabId = 'capability' | 'general' | 'desktop' | 'channels' | 'appearance' | 'about';
+type TabId = 'capability' | 'general' | 'models' | 'desktop' | 'channels' | 'appearance' | 'about';
 
 const VALID_TABS = new Set<TabId>([
   'capability',
   'general',
+  'models',
   'desktop',
   'channels',
   'appearance',
@@ -90,8 +100,10 @@ interface PanelContext extends SettingsPageProps {
   profileSignal: number;
   /** Optional target sub-tab request for GeneralSettings (e.g. sidecar / harnesses). */
   generalSubTabSignal: { tab: GeneralSubTab; seq: number } | null;
-  /** Jump from Desktop settings into a specific sub-tab of General settings. */
-  onOpenGeneralSubTab: (sub: 'harnesses' | 'sidecar') => void;
+  /** Jump from Desktop or Models settings into a specific sub-tab of General settings. */
+  onOpenGeneralSubTab: (sub: GeneralSubTab) => void;
+  /** Keep the left nav active-model badge in sync when the Models panel refreshes. */
+  onActiveModelCountChange: (count: number) => void;
 }
 
 interface TabDef {
@@ -121,6 +133,16 @@ const TABS: TabDef[] = [
     ),
   },
   {
+    id: 'models',
+    Icon: Gauge,
+    render: ({ onOpenGeneralSubTab, onActiveModelCountChange }) => (
+      <ModelEfficiencySettings
+        onOpenGeneralSubTab={onOpenGeneralSubTab}
+        onActiveModelCountChange={onActiveModelCountChange}
+      />
+    ),
+  },
+  {
     id: 'desktop',
     Icon: Monitor,
     render: ({ onOpenGeneralSubTab }) => (
@@ -145,6 +167,7 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
     return initial.tab === 'general' && initial.sub ? { tab: initial.sub, seq: 1 } : null;
   });
   const [profileCount, setProfileCount] = useState<number | null>(null);
+  const [modelCount, setModelCount] = useState<number | null>(null);
   const [channelCount, setChannelCount] = useState<number | null>(null);
   const [capabilityWarn, setCapabilityWarn] = useState(false);
 
@@ -193,7 +216,7 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
   };
 
   const handleOpenGeneralSubTab = useCallback(
-    (sub: 'harnesses' | 'sidecar') => {
+    (sub: GeneralSubTab) => {
       selectTab('general', sub);
     },
     [selectTab]
@@ -204,6 +227,18 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
   const refreshNavBadges = useCallback(() => {
     getProfiles()
       .then((res) => setProfileCount(res.profiles.length))
+      .catch(() => {});
+    getModelRankings()
+      .then((res) => {
+        const partitioned = partitionModelRankingItems(
+          res.items ?? [],
+          res.unavailable_items ?? [],
+          Array.isArray(res.summary?.subscribed_harnesses)
+            ? res.summary.subscribed_harnesses
+            : null,
+        );
+        setModelCount(partitioned.readyItems.length);
+      })
       .catch(() => {});
     getTaskIngestion()
       .then((res) => setChannelCount(res.channels.length))
@@ -238,6 +273,7 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
 
   const badgeFor = (id: TabId): number | null => {
     if (id === 'general') return profileCount;
+    if (id === 'models') return modelCount;
     if (id === 'channels') return channelCount;
     return null;
   };
@@ -312,6 +348,7 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
                 profileSignal,
                 generalSubTabSignal,
                 onOpenGeneralSubTab: handleOpenGeneralSubTab,
+                onActiveModelCountChange: setModelCount,
               })}
             </div>
           </div>

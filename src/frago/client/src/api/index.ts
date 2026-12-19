@@ -1741,5 +1741,97 @@ export const undoDecisionItem = withMode(
   (_proposalId: string) => Promise.reject(new Error(DECISION_INBOX_UNAVAILABLE)),
 );
 
+// ============================================================
+// 模型与效能比中心（Harness 订阅实探 + 每日模型排名）
+// ============================================================
+
+export type {
+  HarnessSubscriptionStatus,
+  HarnessSubscriptionCapability,
+  HarnessQuotaGroup,
+  HarnessSubscriptionSummary,
+  HarnessSubscriptionItem,
+  HarnessSubscriptionsResponse,
+  RefreshHarnessSubscriptionsRequest,
+  ModelRankingSourceKind,
+  ModelRankingHealthStatus,
+  ModelRankingScene,
+  ModelCapabilityBreakdown,
+  ModelRankingItem,
+  ModelRankingUnavailableItem,
+  ModelRankingSummary,
+  ModelRankingRecommendations,
+  ModelRankingsResponse,
+  RefreshModelRankingsRequest,
+  ModelRankingRefreshResponse,
+  ModelRankingStatusResponse,
+} from '@/types/api';
+
+const EMPTY_HARNESS_SUBSCRIPTIONS: import('@/types/api').HarnessSubscriptionsResponse = {
+  server_boot_id: null,
+  probe_rev: 0,
+  probing: false,
+  snapshot_at: null,
+  never_probed: true,
+  harnesses: [],
+};
+
+const EMPTY_MODEL_RANKINGS: import('@/types/api').ModelRankingsResponse = {
+  server_boot_id: null,
+  ranking_rev: 0,
+  schema_version: '1.0',
+  snapshot_date: null,
+  generated_at: null,
+  status: 'never',
+  stale: false,
+  refreshing: false,
+  next_scheduled_at: null,
+  schedule_id: null,
+  summary: {
+    total_candidates: 0,
+    verified_count: 0,
+    degraded_count: 0,
+    unreachable_count: 0,
+    subscribed_harnesses: [],
+    profile_count: 0,
+  },
+  recommendations: {
+    best_efficiency: null,
+    fastest_lookup: null,
+    strongest_reasoning: null,
+    long_context: null,
+  },
+  items: [],
+  unavailable_items: [],
+};
+
+export const getHarnessSubscriptions = withMode(
+  () => httpApi.getHarnessSubscriptions(),
+  () => Promise.resolve(EMPTY_HARNESS_SUBSCRIPTIONS),
+);
+
+export const refreshHarnessSubscriptions = withMode(
+  (payload?: import('@/types/api').RefreshHarnessSubscriptionsRequest) =>
+    httpApi.refreshHarnessSubscriptions(payload),
+  () => Promise.resolve(EMPTY_HARNESS_SUBSCRIPTIONS),
+);
+
+export const getModelRankings = withMode(
+  (params?: { scene?: string; source?: string; harness?: string }) =>
+    httpApi.getModelRankings(params),
+  () => Promise.resolve(EMPTY_MODEL_RANKINGS),
+);
+
+export const refreshModelRankings = withMode(
+  (payload?: import('@/types/api').RefreshModelRankingsRequest) =>
+    httpApi.refreshModelRankings(payload),
+  () => Promise.resolve({ status: 'idle', already_running: false }),
+);
+
+export const getModelRankingStatus = withMode(
+  () => httpApi.getModelRankingStatus(),
+  () => Promise.resolve({ status: 'idle' }),
+);
+
 
 

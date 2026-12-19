@@ -6,6 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 import runtimeSource from '../runtime.ts?raw';
+import readonlyProjectionSource from '../readonlyProjection.ts?raw';
 import {
   CLIENT_ONTOLOGY_SCHEMA,
   INTENT_LIFECYCLE_STATES,
@@ -17,15 +18,23 @@ import {
   RECONCILE_MAX_BATCH_SESSIONS,
   STALLED_SOFT_THRESHOLD_MS,
   TERMINAL_INTENT_LIFECYCLE_STATES,
+  acceptMonotonicReadonlySnapshot,
   applyAuthoritativeDelta,
   applyReadOnlyReconcileCheckOutcome,
   arbitrateWorkbenchNotice,
   buildReconcileBatches,
   canTransitionIntentLifecycle,
+  emptyReadonlyWatermark,
   emptyWatermark,
   evictLedgerGc,
   getIntentLifecycleState,
+  isHarnessOfficiallySubscribed,
+  mergeHarnessSubscriptionItems,
+  partitionModelRankingItems,
   reconcileCausalInvariant,
+  sanitizeDiagnosticText,
+  sanitizeEndpointHost,
+  sanitizeMaskedApiKey,
   sanitizeRecordForCache,
   submitOptimisticIntent,
   type LedgerGcCandidate,
@@ -86,11 +95,155 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     expect(noticeStateSchema?.allowed_values).toEqual([...NOTICE_ARBITRATION_STATES]);
   });
 
-  it('静态依赖检查：ontology/ 运行时零反向导入 React / Zustand / IndexedDB / 网络 / DOM', () => {
+  it('静态依赖检查：ontology/ 运行时与只读投影零反向导入 React / Zustand / IndexedDB / 网络 / DOM', () => {
     const forbiddenImportRe =
       /from\s+['"](react|zustand|@\/stores|@\/hooks|@\/components|@\/api)/g;
-    expect(runtimeSource.match(forbiddenImportRe)).toBeNull();
-    expect(runtimeSource).not.toMatch(/\b(indexedDB|window\.|document\.|fetch\()\b/);
+    for (const src of [runtimeSource, readonlyProjectionSource]) {
+      expect(src.match(forbiddenImportRe)).toBeNull();
+      expect(src).not.toMatch(/\b(indexedDB|window\.|document\.|fetch\()\b/);
+    }
+  });
+
+  it('v2.1.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏守卫通过自省', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.1.0');
+    expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe('PM-RELEASE-20261219-MODEL-RANKING');
+    expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
+    const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
+    expect(projIds).toEqual(['HarnessSubscriptionProjection', 'ModelRankingProjection']);
+
+    // 1) 单调水标拦截慢回包 & server_boot_id 变更重置
+    const d1 = acceptMonotonicReadonlySnapshot(null, null, {
+      serverBootId: 'boot-A',
+      rev: 5,
+      payload: { tag: 'ws-rev-5' },
+    });
+    expect(d1.accepted).toBe(true);
+    expect(d1.watermark).toEqual({ serverBootId: 'boot-A', rev: 5 });
+
+    const dStale = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-A',
+      rev: 4,
+      payload: { tag: 'slow-http-rev-4' },
+    });
+    expect(dStale.accepted).toBe(false);
+    expect(dStale.reason).toBe('stale_rev');
+    expect(dStale.payload).toEqual({ tag: 'ws-rev-5' });
+
+    const dReset = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-B',
+      rev: 1,
+      payload: { tag: 'restarted-rev-1' },
+    });
+    expect(dReset.accepted).toBe(true);
+    expect(dReset.bootReset).toBe(true);
+    expect(dReset.watermark).toEqual({ serverBootId: 'boot-B', rev: 1 });
+    expect(emptyReadonlyWatermark()).toEqual({ serverBootId: null, rev: 0 });
+
+    // 2) 订阅判定铁律：仅 subscribed + has_official_subscription===true 才算已订阅
+    expect(
+      isHarnessOfficiallySubscribed({
+        subscription_status: 'subscribed',
+        has_official_subscription: true,
+      }),
+    ).toBe(true);
+    expect(
+      isHarnessOfficiallySubscribed({
+        subscription_status: 'api_key_only',
+        has_official_subscription: false,
+      }),
+    ).toBe(false);
+    expect(
+      isHarnessOfficiallySubscribed({
+        subscription_status: 'probe_timeout',
+        has_official_subscription: true,
+      }),
+    ).toBe(false);
+
+    // 3) 单行局部重试合并：仅更新目标行，绝不拖垮其他健康行
+    const baseSubs = [
+      { agent_type: 'claude', subscription_status: 'subscribed', has_official_subscription: true },
+      { agent_type: 'agy', subscription_status: 'probe_timeout', has_official_subscription: false },
+    ];
+    const mergedPartial = mergeHarnessSubscriptionItems(
+      baseSubs,
+      [{ agent_type: 'agy', subscription_status: 'subscribed', has_official_subscription: true }],
+      true,
+    );
+    expect(mergedPartial).toHaveLength(2);
+    expect(mergedPartial[0].agent_type).toBe('claude');
+    expect(mergedPartial[0].subscription_status).toBe('subscribed');
+    expect(mergedPartial[1].agent_type).toBe('agy');
+    expect(mergedPartial[1].subscription_status).toBe('subscribed');
+
+    // 4) 未订阅 / workbuddy / ASR / 缺密钥硬隔离 + 双层 API Key 脱敏兜底
+    const leakedKey = 'sk-ant-api03-SUPERSECRETPLAINTEXTKEY99887766';
+    const part = partitionModelRankingItems(
+      [
+        {
+          candidate_key: 'official:claude:sonnet',
+          display_name: 'Claude Sonnet',
+          model_id: 'claude-sonnet-4-6',
+          source_kind: 'official_subscription',
+          primary_harness: 'claude',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'official:codex:gpt',
+          display_name: 'Codex GPT',
+          model_id: 'gpt-5.3-codex',
+          source_kind: 'official_subscription',
+          primary_harness: 'codex',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'profile:wb:ds',
+          display_name: 'WorkBuddy Legacy',
+          model_id: 'ds-legacy',
+          source_kind: 'profile_api',
+          profile_kind: 'workbuddy',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'profile:asr:whisper',
+          display_name: 'Whisper ASR',
+          model_id: 'whisper-large',
+          source_kind: 'profile_api',
+          category: 'asr_excluded',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'profile:or:deepseek',
+          display_name: 'OpenRouter DeepSeek',
+          model_id: 'deepseek-v4.1-flash',
+          source_kind: 'profile_api',
+          health_status: 'verified',
+          api_key_masked: leakedKey,
+        },
+      ],
+      undefined,
+      new Set(['claude']),
+    );
+    expect(part.readyItems.map((i) => i.candidate_key)).toEqual([
+      'official:claude:sonnet',
+      'profile:or:deepseek',
+    ]);
+    expect(part.unavailableItems.map((u) => [u.candidate_key, u.unavailable_reason_code])).toEqual([
+      ['official:codex:gpt', 'unsubscribed'],
+      ['profile:wb:ds', 'retired'],
+      ['profile:asr:whisper', 'asr_excluded'],
+    ]);
+    expect(part.forcedRedactionCount).toBe(1);
+    expect(part.readyItems[1].api_key_masked).not.toContain('SUPERSECRET');
+    expect(part.readyItems[1].api_key_masked).toBe('sk-a****7766');
+
+    expect(sanitizeMaskedApiKey('sk-o****9048')).toEqual({
+      masked: 'sk-o****9048',
+      forcedRedaction: false,
+    });
+    expect(sanitizeDiagnosticText(`auth failed with ${leakedKey}`)).not.toContain('SUPERSECRET');
+    expect(sanitizeEndpointHost('https://user:pass@openrouter.ai/api?api_key=RAWTOKEN#frag')).toBe(
+      'openrouter.ai/api',
+    );
   });
 });
 

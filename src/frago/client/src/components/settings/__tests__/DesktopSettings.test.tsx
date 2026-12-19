@@ -13,6 +13,26 @@ vi.mock('@/api/client', async (importOriginal) => {
     ...actual,
     getInitStatus: vi.fn().mockResolvedValue({ current_frago_version: '1.5.153' }),
     getProfiles: vi.fn().mockResolvedValue({ profiles: [] }),
+    getModelRankings: vi.fn().mockResolvedValue({
+      snapshot_date: null,
+      generated_at: null,
+      summary: {
+        total_candidates: 0,
+        verified_count: 0,
+        degraded_count: 0,
+        unreachable_count: 0,
+        subscribed_harnesses: [],
+        profile_count: 0,
+      },
+      recommendations: {
+        best_efficiency: null,
+        fastest_lookup: null,
+        strongest_reasoning: null,
+        long_context: null,
+      },
+      items: [],
+      unavailable_items: [],
+    }),
     getTaskIngestion: vi.fn().mockResolvedValue({ enabled: false, channels: [] }),
     getHookReviewStatus: vi.fn().mockResolvedValue({ lightagent: { status: 'ready' } }),
     getDesktopSettings: (...args: unknown[]) => mockGetDesktopSettings(...args),
@@ -110,13 +130,14 @@ describe('SettingsPage → Desktop tab (Plan A)', () => {
   it('places Desktop between General and Channels, opens directly via ?tab=desktop, and persists all 3 cards cleanly', async () => {
     const { container } = render(<SettingsPage />);
 
-    // 导航顺序验证：常规 -> 桌面 -> 任务通道
+    // 导航顺序验证：常规 -> 模型与效能比 -> 桌面 -> 任务通道
     const navButtons = Array.from(container.querySelectorAll('.settings-nav-item')).map((el) =>
       el.getAttribute('data-testid'),
     );
     expect(navButtons).toEqual([
       'settings-nav-capability',
       'settings-nav-general',
+      'settings-nav-models',
       'settings-nav-desktop',
       'settings-nav-channels',
       'settings-nav-appearance',

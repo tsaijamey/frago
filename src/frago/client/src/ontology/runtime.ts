@@ -1428,3 +1428,5 @@ export function buildReconcileBatches(
   }
   return batches;
 }
+
+export * from './readonlyProjection';

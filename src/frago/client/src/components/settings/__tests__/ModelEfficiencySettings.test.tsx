@@ -1,0 +1,918 @@
+/**
+ * ModelEfficiencySettings & SettingsPage (#/settings/models) comprehensive boundary tests.
+ *
+ * Covers all frozen-contract boundary paths:
+ * 1) 首屏加载态 (loading skeleton, no zero-config flash)
+ * 2) 零配置空态 (never_probed + 0 subscriptions + 0 profiles)
+ * 3) 全部未订阅态 (all external harnesses unsubscribed, 0 ready models)
+ * 4) 正常全景 + 4 大区块交互 (receipt expand, 4-dim row expand, filter/sort, Zone D -> Zone B sync)
+ * 5) 单行超时局部重试 (single-row timeout retry does not disrupt other healthy rows)
+ * 6) 慢 HTTP 回包被单调水标拦截不覆盖新 WS 推送 (+ server_boot_id reset)
+ * 7) 手动刷新防重入 + 刷新失败 SWR 保留旧快照
+ * 8) 未订阅 / 缺密钥 / 退役 workbuddy / ASR 非对话通道硬隔离
+ * 9) API Key 双层脱敏兜底 (DOM & endpoint host never leak plaintext secrets)
+ * 10) SettingsPage 左侧独立一级 Tab「模型与效能比」与深链直达 (#/settings/models & #/settings?tab=models)
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import '../../../i18n';
+import i18n from '../../../i18n';
+import type {
+  ConnectionsResponse,
+  HarnessSubscriptionsResponse,
+  ModelRankingsResponse,
+  ModelRankingStatusResponse,
+} from '@/types/api';
+import type { WebSocketMessage } from '@/api/websocket';
+import { MessageType } from '@/api/websocket';
+import ModelEfficiencySettings from '../ModelEfficiencySettings';
+import SettingsPage from '../SettingsPage';
+
+const mocks = vi.hoisted(() => ({
+  getHarnessSubscriptions: vi.fn(),
+  refreshHarnessSubscriptions: vi.fn(),
+  getModelRankings: vi.fn(),
+  refreshModelRankings: vi.fn(),
+  getModelRankingStatus: vi.fn(),
+  getConnections: vi.fn(),
+  getProfiles: vi.fn(),
+  getTaskIngestion: vi.fn(),
+  getHookReviewStatus: vi.fn(),
+  getInitStatus: vi.fn(),
+  wsHandlers: new Map<string, Set<(msg: WebSocketMessage) => void>>(),
+}));
+
+vi.mock('@/api/client', async () => {
+  const actual = await vi.importActual<typeof import('@/api/client')>('@/api/client');
+  return {
+    ...actual,
+    getHarnessSubscriptions: mocks.getHarnessSubscriptions,
+    refreshHarnessSubscriptions: mocks.refreshHarnessSubscriptions,
+    getModelRankings: mocks.getModelRankings,
+    refreshModelRankings: mocks.refreshModelRankings,
+    getModelRankingStatus: mocks.getModelRankingStatus,
+    getConnections: mocks.getConnections,
+    getProfiles: mocks.getProfiles,
+    getTaskIngestion: mocks.getTaskIngestion,
+    getHookReviewStatus: mocks.getHookReviewStatus,
+    getInitStatus: mocks.getInitStatus,
+  };
+});
+
+vi.mock('@/api/websocket', async () => {
+  const actual = await vi.importActual<typeof import('@/api/websocket')>('@/api/websocket');
+  return {
+    ...actual,
+    getWebSocketClient: () => ({
+      on: (type: string, handler: (msg: WebSocketMessage) => void) => {
+        if (!mocks.wsHandlers.has(type)) mocks.wsHandlers.set(type, new Set());
+        mocks.wsHandlers.get(type)!.add(handler);
+        return () => {
+          mocks.wsHandlers.get(type)?.delete(handler);
+        };
+      },
+    }),
+  };
+});
+
+function emitWs(type: string, data: Record<string, unknown> = {}) {
+  const msg: WebSocketMessage = {
+    type: type as WebSocketMessage['type'],
+    timestamp: new Date().toISOString(),
+    data,
+  };
+  mocks.wsHandlers.get(type)?.forEach((h) => h(msg));
+}
+
+function mkHealthySubscriptions(over: Partial<HarnessSubscriptionsResponse> = {}): HarnessSubscriptionsResponse {
+  return {
+    server_boot_id: 'boot-1',
+    probe_rev: 3,
+    probing: false,
+    snapshot_at: '2026-12-19T06:02:00+08:00',
+    never_probed: false,
+    harnesses: [
+      {
+        agent_type: 'claude',
+        display_name: 'Claude Code',
+        installed: true,
+        supports_native_login: true,
+        protocol: 'anthropic',
+        protocol_label: 'Anthropic',
+        subscription_capability: 'native',
+        subscription_status: 'subscribed',
+        has_official_subscription: true,
+        binding_mode: 'official_subscription',
+        bound_profile_id: 'official',
+        bound_profile_name: 'Official subscription',
+        bound_model: 'claude-sonnet-4.6',
+        probe_command: 'claude auth status --json',
+        probe_exit_code: 0,
+        probe_latency_ms: 210,
+        probed_at: '2026-12-19T06:01:55+08:00',
+        account_summary: 'loggedIn: true · plan: max',
+        official_models_count: 3,
+        quota_groups: [],
+        diagnostic_note: null,
+      },
+      {
+        agent_type: 'agy',
+        display_name: 'Antigravity CLI',
+        installed: true,
+        supports_native_login: true,
+        protocol: 'gemini',
+        protocol_label: 'Gemini',
+        subscription_capability: 'native',
+        subscription_status: 'subscribed',
+        has_official_subscription: true,
+        binding_mode: 'official_subscription',
+        bound_profile_id: 'official',
+        bound_model: 'gemini-4-carbon-medium',
+        probe_command: 'agy usage --json',
+        probe_exit_code: 0,
+        probe_latency_ms: 8900,
+        probed_at: '2026-12-19T06:01:58+08:00',
+        account_summary: 'authenticated · workspace',
+        official_models_count: 22,
+        quota_groups: [
+          { group_name: 'Gemini Models', weekly_remaining_pct: 28, short_window_remaining_pct: 95 },
+        ],
+        diagnostic_note: null,
+      },
+      {
+        agent_type: 'codex',
+        display_name: 'Codex CLI',
+        installed: true,
+        supports_native_login: true,
+        protocol: 'responses',
+        protocol_label: 'Responses',
+        subscription_capability: 'adapted',
+        subscription_status: 'api_key_only',
+        has_official_subscription: false,
+        binding_mode: 'profile_api',
+        bound_profile_id: 'p-or',
+        bound_profile_name: 'OpenRouter DeepSeek 4.1',
+        bound_model: 'deepseek/deepseek-v4.1-flash-1214',
+        probe_command: 'codex login status',
+        probe_exit_code: 0,
+        probe_latency_ms: 145,
+        probed_at: '2026-12-19T06:01:52+08:00',
+        account_summary: '仅 API Key 鉴权',
+        official_models_count: 0,
+        quota_groups: [],
+        diagnostic_note: null,
+      },
+      {
+        agent_type: 'opencode',
+        display_name: 'opencode',
+        installed: true,
+        supports_native_login: true,
+        protocol: 'anthropic',
+        protocol_label: 'Anthropic',
+        subscription_capability: 'adapted',
+        subscription_status: 'unsubscribed',
+        has_official_subscription: false,
+        binding_mode: 'profile_api',
+        bound_profile_id: 'p-or',
+        bound_profile_name: 'OpenRouter DeepSeek 4.1',
+        bound_model: 'deepseek/deepseek-v4.1-flash-1214',
+        probe_command: 'opencode auth list',
+        probe_exit_code: 1,
+        probe_latency_ms: 980,
+        probed_at: '2026-12-19T06:01:53+08:00',
+        account_summary: '未检测到原生订阅凭据',
+        official_models_count: 0,
+        quota_groups: [],
+        diagnostic_note: null,
+      },
+      {
+        agent_type: 'coreagent',
+        display_name: 'CoreAgent',
+        installed: true,
+        supports_native_login: false,
+        subscription_capability: 'unsupported',
+        subscription_status: 'probe_unsupported',
+        has_official_subscription: false,
+        binding_mode: 'profile_api',
+        bound_profile_id: 'p-or',
+        bound_profile_name: 'OpenRouter DeepSeek 4.1',
+        bound_model: 'deepseek/deepseek-v4.1-flash-1214',
+        quota_groups: [],
+        official_models_count: 0,
+        diagnostic_note: null,
+      },
+    ],
+    ...over,
+  };
+}
+
+function mkHealthyRankings(over: Partial<ModelRankingsResponse> = {}): ModelRankingsResponse {
+  return {
+    server_boot_id: 'boot-1',
+    ranking_rev: 3,
+    schema_version: '1.0',
+    snapshot_date: '2026-12-19',
+    generated_at: '2026-12-19T06:02:00+08:00',
+    status: 'completed',
+    stale: false,
+    refreshing: false,
+    next_scheduled_at: '2026-12-20T05:30:00+08:00',
+    schedule_id: 'sys-daily-model-ranking',
+    summary: {
+      total_candidates: 4,
+      verified_count: 3,
+      degraded_count: 0,
+      unreachable_count: 1,
+      subscribed_harnesses: ['claude', 'agy'],
+      profile_count: 2,
+    },
+    recommendations: {
+      best_efficiency: 'profile:p-or:deepseek-v4.1-flash',
+      fastest_lookup: 'profile:p-or:deepseek-v4.1-flash',
+      strongest_reasoning: 'official:claude:claude-sonnet-4.6',
+      long_context: 'official:agy:gemini-4-carbon-medium',
+    },
+    items: [
+      {
+        candidate_key: 'profile:p-or:deepseek-v4.1-flash',
+        rank: 1,
+        display_name: 'OpenRouter DeepSeek 4.1',
+        model_id: 'deepseek/deepseek-v4.1-flash-1214',
+        source_kind: 'profile_api',
+        source_label: 'OpenRouter',
+        profile_id: 'p-or',
+        profile_name: 'OpenRouter DeepSeek 4.1',
+        api_key_masked: 'sk-o****9048',
+        compatible_harnesses: ['coreagent', 'claude'],
+        primary_harness: 'coreagent',
+        health_status: 'verified',
+        supports_vision: false,
+        capability_score: 87.2,
+        speed_score: 96.0,
+        ttft_ms: 420,
+        tps: 148,
+        efficiency_score: 95.8,
+        cost_tier: 'low_cost_api',
+        recommended_tiers: ['T1', 'T2'],
+        capability_breakdown: {
+          coding_reasoning: 88,
+          tool_use: 89,
+          long_context: 85,
+          latency_stability: 94,
+        },
+        probed_at: '2026-12-19T06:02:00+08:00',
+      },
+      {
+        candidate_key: 'official:claude:claude-sonnet-4.6',
+        rank: 2,
+        display_name: 'Claude Sonnet 4.6',
+        model_id: 'claude-sonnet-4.6',
+        source_kind: 'official_subscription',
+        source_label: 'Claude 官方订阅',
+        profile_id: 'official',
+        primary_harness: 'claude',
+        compatible_harnesses: ['claude'],
+        health_status: 'verified',
+        supports_vision: true,
+        capability_score: 93.4,
+        speed_score: 88.0,
+        ttft_ms: 680,
+        tps: 96,
+        efficiency_score: 94.6,
+        cost_tier: 'subscription',
+        recommended_tiers: ['T3', 'T2'],
+        capability_breakdown: {
+          coding_reasoning: 95,
+          tool_use: 94,
+          long_context: 91,
+          latency_stability: 90,
+        },
+        probed_at: '2026-12-19T06:02:00+08:00',
+      },
+      {
+        candidate_key: 'official:agy:gemini-4-carbon-medium',
+        rank: 3,
+        display_name: 'Gemini Carbon',
+        model_id: 'gemini-4-carbon-medium',
+        source_kind: 'official_subscription',
+        source_label: 'Antigravity 官方订阅',
+        profile_id: 'official',
+        primary_harness: 'agy',
+        compatible_harnesses: ['agy'],
+        health_status: 'verified',
+        supports_vision: true,
+        capability_score: 91.0,
+        speed_score: 90.0,
+        ttft_ms: 740,
+        tps: 88,
+        efficiency_score: 92.4,
+        cost_tier: 'subscription',
+        context_window: 512_000,
+        recommended_tiers: ['T4'],
+        capability_breakdown: {
+          coding_reasoning: 90,
+          tool_use: 89,
+          long_context: 96,
+          latency_stability: 91,
+        },
+        probed_at: '2026-12-19T06:02:00+08:00',
+      },
+    ],
+    unavailable_items: [
+      {
+        candidate_key: 'official:opencode:zen-pro',
+        display_name: 'OpenCode Zen Pro',
+        model_id: 'opencode-zen-pro',
+        source_kind: 'official_subscription',
+        source_label: 'opencode',
+        primary_harness: 'opencode',
+        unavailable_reason_code: 'unsubscribed',
+      },
+    ],
+    ...over,
+  };
+}
+
+function mkConnections(over: Partial<ConnectionsResponse> = {}): ConnectionsResponse {
+  return {
+    connections: [
+      {
+        id: 'official',
+        name: 'Official',
+        kind: 'official',
+        endpoint_type: 'official',
+        api_key_masked: '',
+        is_active: false,
+        created_at: '2026-01-01',
+        updated_at: '2026-01-01',
+      },
+      {
+        id: 'p-or',
+        name: 'OpenRouter DeepSeek 4.1',
+        kind: 'endpoint',
+        endpoint_type: 'openrouter',
+        api_key_masked: 'sk-o****9048',
+        url: 'https://openrouter.ai/api',
+        channels: [
+          { protocol: 'anthropic', models: ['deepseek/deepseek-v4.1-flash-1214'] },
+          { protocol: 'responses', models: ['deepseek/deepseek-v4.1-flash-1214'] },
+        ],
+        is_active: true,
+        created_at: '2026-01-01',
+        updated_at: '2026-01-01',
+      },
+      {
+        id: 'p-wb',
+        name: 'WorkBuddy Legacy',
+        kind: 'workbuddy',
+        endpoint_type: 'workbuddy',
+        api_key_masked: '',
+        url: 'local-workbuddy',
+        is_active: false,
+        created_at: '2026-01-01',
+        updated_at: '2026-01-01',
+      },
+    ],
+    bindings: [
+      { role: 'lightagent', profile_id: 'p-or', connection: null, targets: [] },
+    ],
+    vendor_cores: [],
+    harnesses: [
+      {
+        agent_type: 'claude',
+        display_name: 'Claude Code',
+        protocol: 'anthropic',
+        protocol_label: 'Anthropic',
+        config_path: '~/.claude/settings.json',
+        installed: true,
+        main_profile_id: 'official',
+        worker_profile_id: 'p-or',
+        supports_native_login: true,
+      },
+    ],
+    ...over,
+  };
+}
+
+beforeEach(async () => {
+  vi.clearAllMocks();
+  mocks.wsHandlers.clear();
+  await i18n.changeLanguage('zh');
+  mocks.getHarnessSubscriptions.mockResolvedValue(mkHealthySubscriptions());
+  mocks.getModelRankings.mockResolvedValue(mkHealthyRankings());
+  mocks.getConnections.mockResolvedValue(mkConnections());
+  mocks.getProfiles.mockResolvedValue({ profiles: [], active_profile_id: null, active_targets: [] });
+  mocks.getTaskIngestion.mockResolvedValue({ enabled: false, channels: [] });
+  mocks.getHookReviewStatus.mockResolvedValue({
+    enabled: true,
+    env_off: false,
+    static_rules: { available: true, count: 10 },
+    lightagent: { status: 'active', profile_name: 'OpenRouter', model: 'ds', detail: null },
+  });
+  mocks.getInitStatus.mockResolvedValue({ current_frago_version: '1.5.160' });
+});
+
+afterEach(() => {
+  cleanup();
+  window.history.replaceState(null, '', '/');
+});
+
+describe('ModelEfficiencySettings · 全边界态与交互契约单测', () => {
+  it('边界 1：首屏加载态显示骨架占位，绝不闪现零配置空态', async () => {
+    let resolveSubs!: (v: HarnessSubscriptionsResponse) => void;
+    let resolveRanks!: (v: ModelRankingsResponse) => void;
+    let resolveConns!: (v: ConnectionsResponse) => void;
+
+    mocks.getHarnessSubscriptions.mockReturnValue(new Promise((r) => { resolveSubs = r; }));
+    mocks.getModelRankings.mockReturnValue(new Promise((r) => { resolveRanks = r; }));
+    mocks.getConnections.mockReturnValue(new Promise((r) => { resolveConns = r; }));
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    expect(screen.getByTestId('mrank-loading')).toBeInTheDocument();
+    expect(screen.queryByTestId('mrank-empty-zero-config')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSubs(mkHealthySubscriptions());
+      resolveRanks(mkHealthyRankings());
+      resolveConns(mkConnections());
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('model-efficiency-settings')).toBeInTheDocument();
+    });
+  });
+
+  it('边界 2：零配置空态（无订阅、无 Profile、无快照）展示温和引导与双 CTA', async () => {
+    mocks.getHarnessSubscriptions.mockResolvedValue({
+      server_boot_id: 'boot-1',
+      probe_rev: 0,
+      snapshot_at: null,
+      never_probed: true,
+      harnesses: [],
+    });
+    mocks.getModelRankings.mockResolvedValue(
+      mkHealthyRankings({
+        ranking_rev: 0,
+        snapshot_date: null,
+        generated_at: null,
+        status: 'never',
+        summary: {
+          total_candidates: 0,
+          verified_count: 0,
+          degraded_count: 0,
+          unreachable_count: 0,
+          subscribed_harnesses: [],
+          profile_count: 0,
+        },
+        recommendations: {
+          best_efficiency: null,
+          fastest_lookup: null,
+          strongest_reasoning: null,
+          long_context: null,
+        },
+        items: [],
+        unavailable_items: [],
+      }),
+    );
+    mocks.getConnections.mockResolvedValue(mkConnections({ connections: [], harnesses: [], bindings: [] }));
+
+    const onJump = vi.fn();
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={onJump} />);
+
+    const emptyBox = await screen.findByTestId('mrank-empty-zero-config');
+    expect(emptyBox).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-meta-active-count')).toHaveTextContent('0');
+
+    fireEvent.click(within(emptyBox).getByText('前往配置 AI 服务商'));
+    expect(onJump).toHaveBeenCalledWith('profiles');
+  });
+
+  it('边界 3：全部未订阅态（4 家外部 CLI 均未订阅且无可用 API 模型）展示清晰空态与底部折叠对照区', async () => {
+    const allUnsub = mkHealthySubscriptions();
+    allUnsub.harnesses = allUnsub.harnesses.map((h) =>
+      h.agent_type === 'coreagent'
+        ? h
+        : {
+            ...h,
+            subscription_status: 'unsubscribed',
+            has_official_subscription: false,
+            binding_mode: 'unbound',
+          },
+    );
+    mocks.getHarnessSubscriptions.mockResolvedValue(allUnsub);
+    mocks.getModelRankings.mockResolvedValue(
+      mkHealthyRankings({
+        summary: {
+          total_candidates: 2,
+          verified_count: 0,
+          degraded_count: 0,
+          unreachable_count: 2,
+          subscribed_harnesses: [],
+          profile_count: 0,
+        },
+        recommendations: {
+          best_efficiency: null,
+          fastest_lookup: null,
+          strongest_reasoning: null,
+          long_context: null,
+        },
+        items: [],
+        unavailable_items: [
+          {
+            candidate_key: 'official:claude:sonnet',
+            display_name: 'Claude Sonnet',
+            model_id: 'claude-sonnet-4.6',
+            source_kind: 'official_subscription',
+            source_label: 'claude',
+            primary_harness: 'claude',
+            unavailable_reason_code: 'unsubscribed',
+          },
+        ],
+      }),
+    );
+    // Keep 1 endpoint profile without key so isZeroConfig is false? Wait: endpoint without key counts as 0 profiles,
+    // let's include an endpoint profile with key that hasn't ranked yet so we specifically trigger allUnsubscribed empty table!
+    mocks.getConnections.mockResolvedValue(
+      mkConnections({
+        connections: [
+          {
+            id: 'p-idle',
+            name: 'Idle Provider',
+            kind: 'endpoint',
+            endpoint_type: 'custom',
+            api_key_masked: 'sk-i****1111',
+            is_active: false,
+            created_at: '2026-01-01',
+            updated_at: '2026-01-01',
+          },
+        ],
+      }),
+    );
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    expect(await screen.findByTestId('mrank-empty-all-unsubscribed')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-meta-sub-count')).toHaveTextContent('0 / 4');
+    expect(screen.queryByTestId('mrank-ranking-table')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mrank-unavailable-section')).toBeInTheDocument();
+  });
+
+  it('边界 4：正常全景渲染 4 大区块、命令回执展开、4 维行展开、筛选排序与 Zone D 联动', async () => {
+    const onJump = vi.fn();
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={onJump} />);
+
+    expect(await screen.findByTestId('mrank-zone-harnesses')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-zone-ranking')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-zone-profiles')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-zone-dispatch')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-footbar')).toBeInTheDocument();
+
+    // 展开 Harness 终端回执
+    fireEvent.click(screen.getByTestId('harness-card-claude'));
+    expect(screen.getByTestId('harness-receipt-claude')).toBeInTheDocument();
+
+    // 筛选仅看官方订阅（2 条）
+    fireEvent.click(screen.getByTestId('mrank-filter-official'));
+    const table = screen.getByTestId('mrank-ranking-table');
+    expect(within(table).getAllByRole('row').length).toBe(1 + 2); // thead + 2 rows
+
+    // 切回全部并按能力分排序（Claude Sonnet 93 分排第一）
+    fireEvent.click(screen.getByTestId('mrank-filter-all'));
+    fireEvent.click(screen.getByTestId('mrank-sort-capability'));
+    const dataRows = within(table).getAllByRole('row').slice(1);
+    expect(dataRows[0]).toHaveAttribute('data-testid', 'mrank-row-official:claude:claude-sonnet-4.6');
+
+    // 点击 Zone D 选型卡，上方排名榜自动高亮并展开 4 维明细
+    fireEvent.click(screen.getByTestId('mrank-dispatch-card-best_efficiency'));
+    const expanded = screen.getByTestId('mrank-expand-profile:p-or:deepseek-v4.1-flash');
+    expect(expanded).toBeInTheDocument();
+    expect(within(expanded).getByText('88 / 100')).toBeInTheDocument();
+    expect(within(expanded).getByText('94 / 100')).toBeInTheDocument();
+
+    // 单跳回常规设置
+    fireEvent.click(screen.getByTestId('mrank-jump-harnesses'));
+    expect(onJump).toHaveBeenCalledWith('harnesses');
+    fireEvent.click(screen.getByTestId('mrank-jump-profiles'));
+    expect(onJump).toHaveBeenCalledWith('profiles');
+  });
+
+  it('边界 5：单行超时局部重试不拖垮其余健康行与 API 排名', async () => {
+    const partialSubs = mkHealthySubscriptions();
+    partialSubs.harnesses = partialSubs.harnesses.map((h) =>
+      h.agent_type === 'agy'
+        ? {
+            ...h,
+            subscription_status: 'probe_timeout',
+            has_official_subscription: false,
+            binding_mode: 'official_unverified_or_missing',
+            diagnostic_note: 'agy usage timed out after 20s',
+          }
+        : h,
+    );
+    mocks.getHarnessSubscriptions.mockResolvedValue(partialSubs);
+    mocks.refreshHarnessSubscriptions.mockResolvedValue({
+      server_boot_id: 'boot-1',
+      probe_rev: 4,
+      probing: false,
+      snapshot_at: '2026-12-19T06:05:00+08:00',
+      never_probed: false,
+      // 后端只回传单行重探结果
+      harnesses: [
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          supports_native_login: true,
+          protocol: 'gemini',
+          protocol_label: 'Gemini',
+          subscription_capability: 'native',
+          subscription_status: 'subscribed',
+          has_official_subscription: true,
+          binding_mode: 'official_subscription',
+          bound_profile_id: 'official',
+          bound_model: 'gemini-4-carbon-medium',
+          probe_command: 'agy usage --json',
+          probe_exit_code: 0,
+          probe_latency_ms: 8200,
+        },
+      ],
+    });
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    // 初始展示降级横幅，agy 显示超时重试按钮，claude 保持已订阅
+    expect(await screen.findByTestId('mrank-degraded-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('harness-status-claude')).toHaveTextContent('已订阅');
+    expect(screen.getByTestId('harness-status-agy')).toHaveTextContent('探测超时');
+
+    const retryBtn = screen.getByTestId('harness-retry-agy');
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(mocks.refreshHarnessSubscriptions).toHaveBeenCalledWith({
+        harnesses: ['agy'],
+        wait: true,
+      });
+    });
+
+    // 重试成功后 agy 恢复已订阅，同时 claude 等其余行完好保留
+    await waitFor(() => {
+      expect(screen.getByTestId('harness-status-agy')).toHaveTextContent('已订阅');
+    });
+    expect(screen.getByTestId('harness-status-claude')).toHaveTextContent('已订阅');
+    expect(screen.getByTestId('harness-card-codex')).toBeInTheDocument();
+  });
+
+  it('边界 6：慢 HTTP 回包（rev=2）被单调水标拦截，绝不覆盖更新的 WS 推送（rev=5）', async () => {
+    let resolveSlowInitialRank!: (v: ModelRankingsResponse) => void;
+    let callCount = 0;
+
+    mocks.getModelRankings.mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        // 首屏慢回包：稍后才带着旧水标 rev=2 到达
+        return new Promise<ModelRankingsResponse>((resolve) => {
+          resolveSlowInitialRank = resolve;
+        });
+      }
+      // WS 触发的新回包：带着新水标 rev=5 抢先到达
+      return Promise.resolve(
+        mkHealthyRankings({
+          server_boot_id: 'boot-1',
+          ranking_rev: 5,
+          items: [
+            {
+              candidate_key: 'official:claude:new-rev-5-model',
+              rank: 1,
+              display_name: 'Claude Rev5',
+              model_id: 'claude-opus-5-5-high',
+              source_kind: 'official_subscription',
+              source_label: 'Claude',
+              primary_harness: 'claude',
+              compatible_harnesses: ['claude'],
+              health_status: 'verified',
+              capability_score: 98,
+              speed_score: 82,
+              ttft_ms: 900,
+              tps: 75,
+              efficiency_score: 96.5,
+              recommended_tiers: ['T3'],
+            },
+          ],
+        }),
+      );
+    });
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    // 先触发 WS 广播（rev=5 落盘）
+    await act(async () => {
+      emitWs(MessageType.DATA_MODEL_RANKING_UPDATED, { status: 'completed' });
+    });
+
+    // 再让首屏慢 HTTP 回包带着旧水标 rev=2 返回
+    await act(async () => {
+      resolveSlowInitialRank(
+        mkHealthyRankings({
+          server_boot_id: 'boot-1',
+          ranking_rev: 2,
+          items: [
+            {
+              candidate_key: 'profile:p-or:stale-rev-2-model',
+              rank: 1,
+              display_name: 'Stale Rev2 Model',
+              model_id: 'stale-rev-2-model',
+              source_kind: 'profile_api',
+              profile_id: 'p-or',
+              health_status: 'verified',
+              capability_score: 70,
+              speed_score: 70,
+              ttft_ms: 1200,
+              tps: 40,
+              efficiency_score: 70.0,
+            },
+          ],
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mrank-row-official:claude:new-rev-5-model')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('mrank-row-profile:p-or:stale-rev-2-model')).not.toBeInTheDocument();
+  });
+
+  it('边界 7：手动刷新防重入锁 + 刷新失败保留上一次有效快照（SWR）且不露底层状态码', async () => {
+    let rejectRefresh!: (err: Error) => void;
+    mocks.refreshModelRankings.mockImplementation(
+      () => new Promise((_res, rej) => { rejectRefresh = rej; }),
+    );
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    const refreshBtn = await screen.findByTestId('mrank-refresh-btn');
+    expect(screen.getByTestId('mrank-row-profile:p-or:deepseek-v4.1-flash')).toBeInTheDocument();
+
+    // 快速连续点击两次，防重入锁保证只发一次请求
+    fireEvent.click(refreshBtn);
+    fireEvent.click(refreshBtn);
+    expect(mocks.refreshModelRankings).toHaveBeenCalledTimes(1);
+    expect(refreshBtn).toBeDisabled();
+
+    // 刷新失败
+    await act(async () => {
+      rejectRefresh(new Error('HTTP 503 Service Unavailable'));
+    });
+
+    const errBanner = await screen.findByTestId('mrank-refresh-error-banner');
+    expect(errBanner).toBeInTheDocument();
+    // 绝不透出 HTTP 状态码
+    expect(errBanner.textContent).not.toContain('503');
+    // SWR 保留：既有排名行仍然完好在屏幕上
+    expect(screen.getByTestId('mrank-row-profile:p-or:deepseek-v4.1-flash')).toBeInTheDocument();
+    expect(refreshBtn).not.toBeDisabled();
+  });
+
+  it('边界 8：未订阅官方模型 / 缺密钥 / 退役 workbuddy / ASR 非对话通道硬隔离出可用主榜', async () => {
+    mocks.getModelRankings.mockResolvedValue(
+      mkHealthyRankings({
+        items: [
+          ...mkHealthyRankings().items,
+          // 模拟后端意外混入的四类应硬隔离条目
+          {
+            candidate_key: 'official:codex:gpt-5.3-codex',
+            rank: 4,
+            display_name: 'Codex Unsubscribed',
+            model_id: 'gpt-5.3-codex',
+            source_kind: 'official_subscription',
+            primary_harness: 'codex', // codex is api_key_only, NOT subscribed!
+            health_status: 'verified',
+            capability_score: 92,
+            speed_score: 91,
+            ttft_ms: 740,
+            tps: 91,
+            efficiency_score: 93.5,
+          },
+          {
+            candidate_key: 'profile:wb:legacy',
+            rank: 5,
+            display_name: 'WorkBuddy Legacy',
+            model_id: 'workbuddy-ds',
+            source_kind: 'profile_api',
+            profile_kind: 'workbuddy',
+            health_status: 'verified',
+            capability_score: 85,
+            speed_score: 80,
+            ttft_ms: 800,
+            tps: 60,
+            efficiency_score: 82.0,
+          },
+          {
+            candidate_key: 'profile:asr:whisper',
+            rank: 6,
+            display_name: 'Desktop Whisper',
+            model_id: 'whisper-large-v3',
+            source_kind: 'profile_api',
+            category: 'asr_excluded',
+            health_status: 'verified',
+            capability_score: 80,
+            speed_score: 90,
+            ttft_ms: 300,
+            tps: 100,
+            efficiency_score: 85.0,
+          },
+          {
+            candidate_key: 'profile:nokey:broken',
+            rank: 7,
+            display_name: 'NoKey Provider',
+            model_id: 'broken-model',
+            source_kind: 'profile_api',
+            health_status: 'unreachable',
+            error_code: 'no_key',
+            capability_score: 80,
+            speed_score: 80,
+            ttft_ms: null,
+            tps: null,
+            efficiency_score: 0,
+          },
+        ],
+      }),
+    );
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    const table = await screen.findByTestId('mrank-ranking-table');
+    // 4 类违规条目绝不能出现在主榜
+    expect(within(table).queryByText('gpt-5.3-codex')).not.toBeInTheDocument();
+    expect(within(table).queryByText('workbuddy-ds')).not.toBeInTheDocument();
+    expect(within(table).queryByText('whisper-large-v3')).not.toBeInTheDocument();
+    expect(within(table).queryByText('broken-model')).not.toBeInTheDocument();
+
+    // 默认折叠，展开后全部出现在「未订阅或暂不可用」对照区
+    expect(screen.queryByTestId('mrank-unavailable-list')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-unavailable-models'));
+    const unavailList = screen.getByTestId('mrank-unavailable-list');
+    expect(within(unavailList).getByText('gpt-5.3-codex')).toBeInTheDocument();
+    expect(within(unavailList).getByText('workbuddy-ds')).toBeInTheDocument();
+    expect(within(unavailList).getByText('whisper-large-v3')).toBeInTheDocument();
+    expect(within(unavailList).getByText('broken-model')).toBeInTheDocument();
+  });
+
+  it('边界 9：API Key 双层脱敏兜底——即使接口意外透出明文密钥与 query token，DOM 零明文泄露', async () => {
+    const rawSecretA = 'sk-ant-api03-LEAKEDRANKINGSECRET123456';
+    const rawSecretB = 'sk-proj-LEAKEDPROFILESECRET654321';
+    const rawQueryToken = 'SECRETQUERYTOKEN9999';
+
+    const rankings = mkHealthyRankings();
+    rankings.items[0].api_key_masked = rawSecretA;
+    mocks.getModelRankings.mockResolvedValue(rankings);
+
+    const conns = mkConnections();
+    conns.connections[1].api_key_masked = rawSecretB;
+    conns.connections[1].url = `https://openrouter.ai/api?api_key=${rawQueryToken}`;
+    mocks.getConnections.mockResolvedValue(conns);
+
+    const { container } = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    await screen.findByTestId('mrank-ranking-table');
+
+    expect(container.textContent).not.toContain('LEAKEDRANKINGSECRET');
+    expect(container.textContent).not.toContain('LEAKEDPROFILESECRET');
+    expect(container.textContent).not.toContain(rawQueryToken);
+    expect(screen.getByTestId('mrank-row-key-profile:p-or:deepseek-v4.1-flash')).toHaveTextContent(
+      'sk-a****3456',
+    );
+    expect(screen.getByTestId('mrank-profile-key-p-or')).toHaveTextContent('sk-p****4321');
+  });
+
+  it('边界 10：SettingsPage 独立一级项「模型与效能比」支持 #/settings/models 深链与活跃模型计数角标', async () => {
+    window.history.replaceState(null, '', '/#/settings/models');
+
+    render(<SettingsPage />);
+
+    const navBtn = await screen.findByTestId('settings-nav-models');
+    expect(navBtn).toHaveAttribute('aria-current', 'true');
+
+    // 确认紧邻「常规 (general)」下方
+    const navButtons = screen.getAllByRole('button').filter((b) =>
+      b.getAttribute('data-testid')?.startsWith('settings-nav-'),
+    );
+    const navIds = navButtons.map((b) => b.getAttribute('data-testid'));
+    expect(navIds.indexOf('settings-nav-models')).toBe(navIds.indexOf('settings-nav-general') + 1);
+
+    // 活跃参评模型计数角标为 3
+    await waitFor(() => {
+      expect(navBtn).toHaveTextContent('3');
+    });
+    expect(await screen.findByTestId('model-efficiency-settings')).toBeInTheDocument();
+
+    // 从页内单跳按钮切回「常规」
+    fireEvent.click(screen.getByTestId('mrank-jump-harnesses'));
+    expect(screen.getByTestId('settings-nav-general')).toHaveAttribute('aria-current', 'true');
+  });
+});
+
+// Ensure unused type import stays clean
+export type _StatusCheck = ModelRankingStatusResponse;

@@ -861,6 +861,7 @@
     "tabs": {
       "capability": "Prompting",
       "general": "General",
+      "models": "Models & Efficiency",
       "desktop": "Desktop",
       "agents": "CLI Agents",
       "channels": "Channels",
@@ -876,6 +877,7 @@
     "tabDesc": {
       "capability": "Before each turn, LightAgent reviews recent context and returns one line of guidance.",
       "general": "Manage external Harness CLIs, built-in & sidecar AI roles, and AI providers & model routing.",
+      "models": "Live local Harness official subscription probes, masked Profile connections, daily model capability & efficiency rankings, and Employee clone dispatch guidance.",
       "desktop": "Default sound mode, continuous listening, display resolution & frame rate, and default desktop operator.",
       "agents": "Detected CLI Agent clients on this machine and their client-specific settings",
       "channels": "Background recipes that poll external sources and turn new items into tasks.",
@@ -883,6 +885,187 @@
       "appearance": "Interface language and the language agents must reply in.",
       "init": "Setup status and wizard",
       "about": "Running version, resource pack, and license."
+    },
+    "models": {
+      "loading": "Loading local subscription snapshot and daily model rankings…",
+      "retry": "Retry",
+      "dismiss": "Dismiss",
+      "copy": "Copy",
+      "copied": "Copied",
+      "meta": {
+        "scheduleLabel": "Daily scheduled update",
+        "lastLabel": "Last:",
+        "neverUpdated": "Not evaluated yet",
+        "officialSubs": "Official subs",
+        "availableProfiles": "Profiles",
+        "rankedModels": "Ranked models",
+        "refreshBtn": "Re-probe & evaluate now",
+        "refreshingBtn": "Probing & evaluating…",
+        "refreshDone": "Local subscription probes and daily model rankings updated.",
+        "degradedBanner": "Some official subscriptions could not be verified ({{names}}): excluded from the ready ranking table; Employee clones will automatically use verified channels.",
+        "staleNotice": "Snapshot is older than 24 hours or configuration changed; click refresh to re-evaluate."
+      },
+      "errors": {
+        "loadFailed": "Failed to load model rankings and subscription snapshot. Check local service connection and retry.",
+        "refreshFailedSwr": "Refresh failed. Your previous valid snapshot has been preserved; please try again later.",
+        "pollTimeoutSwr": "Background evaluation is taking longer than expected. Current snapshot is preserved and will update automatically upon completion.",
+        "probeFailedRow": "Single-harness retry failed; other harness statuses remain unaffected."
+      },
+      "status": {
+        "probing": "Running probe command…",
+        "subscribed": "Subscribed · Verified",
+        "unsubscribed": "Unsubscribed",
+        "apiKeyOnly": "API key only · No sub",
+        "notInstalled": "Not installed",
+        "probeTimeout": "Probe timeout · Unverified",
+        "probeError": "Probe error · Unverified"
+      },
+      "binding": {
+        "official": "Official subscription",
+        "officialUnverified": "Official (unverified)",
+        "profileApi": "Profile API",
+        "unbound": "Unbound",
+        "followProfile": "Local Profile"
+      },
+      "harnesses": {
+        "title": "Local Harness Official Subscription Probes & Bindings",
+        "subtitle": "Verification rule: only harnesses verified by their own CLI commands count as subscribed; click any card to inspect the sanitized command receipt.",
+        "adjustLink": "Adjust Harness bindings",
+        "retryRow": "Retry",
+        "expandReceipt": "Receipt",
+        "collapseReceipt": "Hide receipt",
+        "noReceiptYet": "Not probed yet",
+        "weeklyQuotaPct": "{{pct}}% weekly left",
+        "empty": "No external harness probe records yet. Run the first probe above.",
+        "builtinBadge": "Built-in kernel",
+        "builtinDesc": "No native official subscription; runs strictly on local API Profiles for daily sessions and fast clones"
+      },
+      "ranking": {
+        "title": "Daily Model Capability & Efficiency Rankings",
+        "subtitle": "Combines capability scores with measured throughput and TTFT into an efficiency score. Click any row to expand the 4-dimension breakdown and clone CLI.",
+        "filterAria": "Filter by model source",
+        "sortAria": "Sort rankings",
+        "filterAll": "All",
+        "filterOfficial": "Official subs",
+        "filterProfile": "Profile API",
+        "sortEfficiency": "By efficiency",
+        "sortCapability": "By capability",
+        "sortSpeed": "By speed",
+        "colModel": "Model & source",
+        "colCapability": "Capability",
+        "colSpeed": "Speed / latency",
+        "colEfficiency": "Efficiency",
+        "colTier": "Clone tier",
+        "officialTag": "Official",
+        "supportsVision": "Supports vision / multimodal",
+        "cloneCmdLabel": "Employee clone command:",
+        "probedAt": "Measured at {{time}}",
+        "effTag": {
+          "champion": "Top efficiency",
+          "T1": "Fast & lean",
+          "T2": "Balanced",
+          "T3": "Heavy reasoning",
+          "T4": "Long context"
+        },
+        "tiers": {
+          "T1": "Fast lookup & sidecar",
+          "T2": "Daily coding & delivery",
+          "T3": "Architecture & review",
+          "T4": "Long-context synthesis"
+        },
+        "dims": {
+          "coding_reasoning": "Coding & architecture",
+          "tool_use": "Tool-use accuracy",
+          "long_context": "Long-context following",
+          "latency_stability": "Latency stability"
+        }
+      },
+      "unavailable": {
+        "title": "Unsubscribed or unavailable ({{count}})",
+        "ironRuleHint": "Strictly excluded from the ready table above",
+        "configure": "Configure",
+        "reasons": {
+          "unsubscribed": "No official subscription",
+          "api_key_only": "API key only (not official sub)",
+          "not_installed": "CLI not installed",
+          "probe_timeout": "Probe timed out",
+          "probe_error": "Probe failed",
+          "no_key": "Missing API key",
+          "retired": "Retired (migrate required)",
+          "asr_excluded": "Speech-to-text only (non-chat)",
+          "unreachable": "Endpoint unreachable",
+          "other": "Unavailable"
+        }
+      },
+      "empty": {
+        "zeroConfigTitle": "No verified official subscriptions or API profiles yet",
+        "zeroConfigDesc": "Add an AI provider under General ▸ AI Providers, or sign in to a local Harness CLI and run your first probe.",
+        "runFirstProbe": "Run first probe & evaluation",
+        "gotoProfiles": "Configure AI Providers",
+        "allUnsubscribedTitle": "No verified official subscriptions and no ready API models",
+        "allUnsubscribedDesc": "Only command-verified subscriptions enter the ready table. Unsubscribed harnesses are isolated below; sign in to a CLI or add an API profile.",
+        "filteredTitle": "No ready models match this filter",
+        "filteredDesc": "Switch back to All to view other available channels, or configure this source."
+      },
+      "profiles": {
+        "title": "Local Profile Connections (Masked Credentials)",
+        "subtitle": "Displays masked key prefixes and last four characters only (0600 local file). Plaintext secrets are never sent to the UI; healthy endpoints enter the daily ranking pool automatically.",
+        "manageLink": "Manage AI Providers",
+        "empty": "No local API profiles configured yet. Add one under General ▸ AI Providers.",
+        "colProfile": "Profile & endpoint",
+        "colKey": "Masked key",
+        "colProtocol": "Protocols",
+        "colStatus": "Availability",
+        "colRoles": "Roles & ranked models",
+        "retiredKey": "Encrypted / retired",
+        "missingKey": "No key",
+        "statusReadyLatency": "Ready · {{latency}}",
+        "statusReady": "Ready",
+        "statusRetired": "Retired · Migrate",
+        "statusNoKey": "Missing key",
+        "statusUntested": "Not probed",
+        "modelCountChip": "{{count}} models",
+        "notRanked": "Excluded",
+        "roleLightAgent": "LightAgent",
+        "roleObserver": "Observer",
+        "roleAsr": "Speech-to-text"
+      },
+      "dispatch": {
+        "title": "Employee Clone Dispatch Reference",
+        "subtitle": "When dispatching parallel clones (frago employee clone), employees match task complexity to the highest capability-to-speed path. Click a card to highlight it above.",
+        "statCap": "Cap",
+        "statSpeed": "Speed",
+        "statEff": "Eff",
+        "noModelAvailable": "No ready model available yet. Sign in to an official CLI or add an AI provider.",
+        "tiers": {
+          "tierS": "Tier S · Capability first",
+          "tierA": "Tier A · Best overall",
+          "tierAPlus": "Tier A+ · Efficiency leader",
+          "tierB": "Tier B · Long window / fast"
+        },
+        "slots": {
+          "strongest_reasoning": {
+            "title": "Heavy reasoning · Architecture & review",
+            "why": "Trades slightly longer TTFT for maximum accuracy on ontology modeling, code audits, and root-cause decisions."
+          },
+          "best_efficiency": {
+            "title": "Balanced workhorse · Daily coding & docs",
+            "why": "Balances reliable one-shot delivery with smooth responsiveness for everyday feature work."
+          },
+          "fastest_lookup": {
+            "title": "High-concurrency · Parallel research clones",
+            "why": "Maximizes capability-per-second throughput when fanning out 3–5 parallel clones."
+          },
+          "long_context": {
+            "title": "Long context · Repo-wide synthesis & lookup",
+            "why": "Prioritizes large context windows and steady output for multi-file reviews and trajectory synthesis."
+          }
+        }
+      },
+      "footbar": {
+        "cacheAndCli": "Read-only cache: ~/.frago/model-ranking/latest.json · CLI: frago model-ranking list --json",
+        "readOnlyNote": "Read-only evaluation view — edit credentials or bindings under General"
+      }
     },
     "desktop": {
       "saveFailed": "The setting could not be saved; previous value kept.",

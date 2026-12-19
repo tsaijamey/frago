@@ -1,7 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.0.0",
+  "ontology_version": "2.1.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
+  "projection_release_ref": "PM-RELEASE-20261219-MODEL-RANKING",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -168,6 +169,36 @@
       ],
       "invariants": [
         "Human user.say, assistant agent.say, and pending stop_card payloads are NEVER truncated."
+      ]
+    }
+  ],
+  "readonly_surface_projections": [
+    {
+      "projection_id": "HarnessSubscriptionProjection",
+      "authority_source": "src/frago/ontology/frago.json#AgentHarness",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "probe_rev"
+      ],
+      "invariants": [
+        "Subscription truth is strictly probe-command-backed (subscription_status === 'subscribed' && has_official_subscription === true); client NEVER infers subscribed from CLI installation or supports_native_login alone.",
+        "Single-harness probe_timeout or probe_error NEVER invalidates or wipes other harnesses or API profiles.",
+        "No raw auth token, cookie, email, or unmasked API key is ever accepted, rendered, or persisted in browser storage."
+      ]
+    },
+    {
+      "projection_id": "ModelRankingProjection",
+      "authority_source": "src/frago/ontology/frago.json#ApiProfile",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "ranking_rev"
+      ],
+      "invariants": [
+        "Unsubscribed official models, no_key profiles, retired workbuddy entries, ASR non-chat channels, and unreachable items NEVER enter the primary ready ranking table.",
+        "Scene recommendations (best_efficiency / fastest_lookup / strongest_reasoning / long_context) are projected from backend authority; refresh failures preserve last valid snapshot (SWR).",
+        "API credentials displayed on profile or ranking rows MUST pass double-layer masking; stale HTTP responses with lower monotonic revision under the same server_boot_id MUST be rejected."
       ]
     }
   ]

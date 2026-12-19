@@ -861,6 +861,7 @@
     "tabs": {
       "capability": "提示能力",
       "general": "常规",
+      "models": "模型与效能比",
       "desktop": "桌面",
       "agents": "CLI 客户端",
       "channels": "任务通道",
@@ -876,6 +877,7 @@
     "tabDesc": {
       "capability": "每轮对话前，LightAgent 审阅近期上下文并返回一行引导提示。",
       "general": "管理外部 Harness 工具、内置与旁路 AI 职责分工，以及 AI 服务商与模型路由。",
+      "models": "本机 Harness 官方订阅实测、可用 Profile 连接清单、每日定时更新的模型能力与效能比排名以及 Employee 分身调度选型参考。",
       "desktop": "默认声音模式、持续聆听、画面分辨率与帧率，以及桌面默认操作员。",
       "agents": "本机已检测到的 CLI Agent 客户端与专属设置",
       "channels": "轮询外部消息源并将新消息转为任务的后台配方通道。",
@@ -883,6 +885,187 @@
       "appearance": "界面语言与 agent 回答必须使用的语言。",
       "init": "初始化状态与向导",
       "about": "当前运行版本、资源包与开源许可。"
+    },
+    "models": {
+      "loading": "正在读取本机订阅快照与每日模型排名…",
+      "retry": "重新加载",
+      "dismiss": "关闭提示",
+      "copy": "复制",
+      "copied": "已复制",
+      "meta": {
+        "scheduleLabel": "每日定时更新",
+        "lastLabel": "上次：",
+        "neverUpdated": "尚未评测",
+        "officialSubs": "官方订阅",
+        "availableProfiles": "可用 Profile",
+        "rankedModels": "参评模型",
+        "refreshBtn": "立即重新探测与评测",
+        "refreshingBtn": "正在探测与评测…",
+        "refreshDone": "本机订阅探测与每日模型效能比已更新。",
+        "degradedBanner": "部分官方订阅未查得或探测异常（{{names}}）：已按命令实探铁律将其移出官方可用主榜，员工分身将自动改走本地可用通道。",
+        "staleNotice": "当前快照已距上次评测超过 24 小时或配置有变化，可点击右侧按钮重新评测。"
+      },
+      "errors": {
+        "loadFailed": "读取模型与订阅快照失败，请检查本地服务连接后重试。",
+        "refreshFailedSwr": "刷新评测失败，已为你保留上一次有效快照，稍后可重试。",
+        "pollTimeoutSwr": "后台评测耗时较长，已保留当前快照，完成后页面会自动更新。",
+        "probeFailedRow": "单行重探未能完成，其余工具状态不受影响。"
+      },
+      "status": {
+        "probing": "正在执行命令探测…",
+        "subscribed": "已订阅 · 命令查得",
+        "unsubscribed": "未订阅 · 查不到",
+        "apiKeyOnly": "仅 API Key · 无订阅",
+        "notInstalled": "本机未安装",
+        "probeTimeout": "探测超时 · 视为未查得",
+        "probeError": "探测异常 · 视为未查得"
+      },
+      "binding": {
+        "official": "官方原版订阅",
+        "officialUnverified": "官方绑定未核实",
+        "profileApi": "Profile API 绑定",
+        "unbound": "未绑定",
+        "followProfile": "跟随本地 Profile"
+      },
+      "harnesses": {
+        "title": "本机 Harness 官方订阅探测与绑定现状",
+        "subtitle": "订阅判定铁律：以各 Harness 自身 CLI 命令实测结果为准——命令查得到即「已订阅」，查不到即「未订阅」；点任一卡片可展开命令原始回执。",
+        "adjustLink": "调整 Harness 绑定",
+        "retryRow": "重试",
+        "expandReceipt": "回执",
+        "collapseReceipt": "收起回执",
+        "noReceiptYet": "尚未执行命令探测",
+        "weeklyQuotaPct": "周余 {{pct}}%",
+        "empty": "尚未检测到外部 Harness 订阅记录，可点击上方按钮执行首次探测。",
+        "builtinBadge": "内置自治内核",
+        "builtinDesc": "无原生官方订阅登录，仅使用本地 Profile API 驱动日常任务与高效分身"
+      },
+      "ranking": {
+        "title": "每日模型能力与效能比排名榜",
+        "subtitle": "综合能力分（代码推理 / 工具调用 / 指令遵循）与实测响应速度计算效能比，每日定时刷新；点击任一行可展开四维拆解与分身调用范式。",
+        "filterAria": "按模型来源筛选",
+        "sortAria": "按指标排序",
+        "filterAll": "全部",
+        "filterOfficial": "官方订阅",
+        "filterProfile": "Profile API",
+        "sortEfficiency": "按效能比",
+        "sortCapability": "按能力分",
+        "sortSpeed": "按响应速度",
+        "colModel": "模型与来源",
+        "colCapability": "能力分",
+        "colSpeed": "响应速度 / 延迟",
+        "colEfficiency": "效能比综合",
+        "colTier": "分身推荐档位",
+        "officialTag": "官方订阅",
+        "supportsVision": "支持读图 / 多模态",
+        "cloneCmdLabel": "Employee 分身调用范式：",
+        "probedAt": "实测时间 {{time}}",
+        "effTag": {
+          "champion": "效能冠军",
+          "T1": "极速低耗",
+          "T2": "均衡主力",
+          "T3": "重推理",
+          "T4": "长文推理"
+        },
+        "tiers": {
+          "T1": "极速速查与旁路",
+          "T2": "常规编码与交付",
+          "T3": "架构决策与终审",
+          "T4": "长文通读与复盘"
+        },
+        "dims": {
+          "coding_reasoning": "代码与架构推理",
+          "tool_use": "工具调用准确率",
+          "long_context": "长文指令遵循",
+          "latency_stability": "首字延迟稳定性"
+        }
+      },
+      "unavailable": {
+        "title": "未订阅或暂不可用（{{count}}）",
+        "ironRuleHint": "严守铁律：不混入上方可用主榜",
+        "configure": "前往配置",
+        "reasons": {
+          "unsubscribed": "未查到官方订阅",
+          "api_key_only": "仅 API Key 鉴权（非官方订阅）",
+          "not_installed": "本机未安装 CLI",
+          "probe_timeout": "命令探测超时",
+          "probe_error": "命令探测异常",
+          "no_key": "缺少 API 密钥",
+          "retired": "已停用（需迁移）",
+          "asr_excluded": "语音转写专用（非对话）",
+          "unreachable": "端点暂不可达",
+          "other": "暂不可用"
+        }
+      },
+      "empty": {
+        "zeroConfigTitle": "尚未发现可用的官方订阅或 AI 服务商",
+        "zeroConfigDesc": "请先在「常规 ▸ AI 服务商」添加连接，或在本机登录任一 Harness CLI 后点击执行首次探测与评测。",
+        "runFirstProbe": "立即执行首次探测与评测",
+        "gotoProfiles": "前往配置 AI 服务商",
+        "allUnsubscribedTitle": "本机尚未查得有效官方订阅，暂无可用入榜模型",
+        "allUnsubscribedDesc": "系统严格以命令实测为准，未查得订阅的官方模型已隔离至下方对照区；你可以登录 CLI 后重试或添加 API 服务商。",
+        "filteredTitle": "当前筛选来源下暂无可用模型",
+        "filteredDesc": "可切换至「全部」查看其余可用通道，或先补充对应配置。"
+      },
+      "profiles": {
+        "title": "本地可用 Profile 连接清单（凭据已脱敏）",
+        "subtitle": "仅展示密钥脱敏前缀与末四位（本地文件 0600 权限），严禁向前端与评测输出明文密钥；健康可用的连接自动纳入每日排名池。",
+        "manageLink": "管理 AI 服务商",
+        "empty": "暂未配置本地 API 服务商连接，前往「常规 ▸ AI 服务商」添加。",
+        "colProfile": "PROFILE 与端点",
+        "colKey": "脱敏凭据",
+        "colProtocol": "协议通道",
+        "colStatus": "可用态与探活",
+        "colRoles": "挂载角色与参评数",
+        "retiredKey": "已加密停用",
+        "missingKey": "未配置密钥",
+        "statusReadyLatency": "可用 · {{latency}}",
+        "statusReady": "可用",
+        "statusRetired": "已停用 · 需迁移",
+        "statusNoKey": "缺密钥",
+        "statusUntested": "待测速",
+        "modelCountChip": "{{count}} 模型",
+        "notRanked": "不参评",
+        "roleLightAgent": "轻量 AI",
+        "roleObserver": "旁路 AI",
+        "roleAsr": "语音转写"
+      },
+      "dispatch": {
+        "title": "Employee 分身调度效能比选型参考",
+        "subtitle": "员工在派发同岗分身（frago employee clone）或后台子代理时，对照当前任务复杂度直选最优「能力 × 速度」路径；点击卡片可在上方榜单联动定位。",
+        "statCap": "能力",
+        "statSpeed": "速度",
+        "statEff": "效能比",
+        "noModelAvailable": "暂缺可用模型，请先开通官方订阅或添加 AI 服务商。",
+        "tiers": {
+          "tierS": "Tier S · 能力优先",
+          "tierA": "Tier A · 综合最优",
+          "tierAPlus": "Tier A+ · 效能比冠军",
+          "tierB": "Tier B · 长窗/速查"
+        },
+        "slots": {
+          "strongest_reasoning": {
+            "title": "重推理 · 架构决策与独立终审",
+            "why": "容忍稍长首字延迟，换取复杂本体建模、代码审计与多源冲突裁决的最高准确率。"
+          },
+          "best_efficiency": {
+            "title": "均衡主力 · 常规编码与文档交付",
+            "why": "兼顾交付稳妥度与流畅响应，是日常单特性开发与结构化调研的综合最优选。"
+          },
+          "fastest_lookup": {
+            "title": "极速高并发 · 多路分身调研与批处理",
+            "why": "并发派发 3–5 路同岗分身时，用极高吞吐与低首字延迟拿到全场最高「能力 / 耗时」比。"
+          },
+          "long_context": {
+            "title": "长文通读 · 全仓复盘与只读速查",
+            "why": "优先满足大上下文窗口与流畅输出，适合跨多文件归档综合与长会话轨迹复盘。"
+          }
+        }
+      },
+      "footbar": {
+        "cacheAndCli": "机器只读缓存：~/.frago/model-ranking/latest.json · Employee 查询命令：frago model-ranking list --json",
+        "readOnlyNote": "本页只读展示评测结果，修改凭据或路由请前往「常规 (General)」"
+      }
     },
     "desktop": {
       "saveFailed": "设置没有写入成功，已保持原样。",
