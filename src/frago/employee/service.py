@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -69,6 +72,77 @@ from frago.ontology import (
 )
 
 _UNSET: Any = object()
+
+_CONTEXT_BLOCK_CACHE_LOCK = threading.Lock()
+_CONTEXT_BLOCK_CACHE_MAX = 64
+_CONTEXT_BLOCK_CACHE_TTL_S = 30.0
+# key=(abs_emp_dir, post_id, limit_per_slot, slim_context) -> (cached_mono, fingerprint, block_str)
+_CONTEXT_BLOCK_CACHE: OrderedDict[
+    tuple[str, str, int, bool], tuple[float, tuple[Any, ...], str]
+] = OrderedDict()
+
+
+def clear_business_context_cache() -> None:
+    """清空员工只读业务语境块缓存（供测试隔离或显式刷新使用）。"""
+    with _CONTEXT_BLOCK_CACHE_LOCK:
+        _CONTEXT_BLOCK_CACHE.clear()
+
+
+def _path_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _context_block_fingerprint(
+    emp_dir: Path,
+    post_id: str,
+    record: EmployeePostRecord,
+    *,
+    slim_context: bool,
+) -> tuple[Any, ...]:
+    """计算员工业务语境块的源依赖指纹（岗位文件、账本、同侪目录、数据槽位与模型排名文件）。"""
+    post_sig = _path_sig(emp_dir / f"{post_id}.json")
+    ledger_sig = None if slim_context else _path_sig(emp_dir / f"{post_id}.ledger.yaml")
+
+    peer_sigs: tuple[tuple[str, int, int], ...] = ()
+    slot_sigs: tuple[tuple[str, tuple[int, int] | None], ...] = ()
+    if not slim_context:
+        peers: list[tuple[str, int, int]] = []
+        with contextlib.suppress(OSError), os.scandir(emp_dir) as it:
+            for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    with contextlib.suppress(OSError):
+                        st = entry.stat()
+                        peers.append((name, st.st_mtime_ns, st.st_size))
+        peers.sort()
+        peer_sigs = tuple(peers)
+
+        slots: list[tuple[str, tuple[int, int] | None]] = []
+        for slot in record.data_slots:
+            expanded = Path(slot).expanduser()
+            slots.append((slot, _path_sig(expanded)))
+        slot_sigs = tuple(slots)
+
+    home = frago_home()
+    ranking_sig = (
+        _path_sig(home / "config.json"),
+        _path_sig(home / "profiles.json"),
+        _path_sig(home / "model_ranking" / "latest.json"),
+        _path_sig(home / "model_ranking" / "snapshot.json"),
+    )
+    return (
+        post_sig,
+        ledger_sig,
+        tuple(record.active_session_ids),
+        peer_sigs,
+        slot_sigs,
+        ranking_sig,
+    )
 
 
 class EmployeeOntologyService:
@@ -784,10 +858,30 @@ class EmployeeOntologyService:
         every conversation. An unbound post still gets its identity block.
         """
         post_id = validate_post_id(member_post_id)
+        use_cache = record is None and ledger is _UNSET
         if record is None:
             record = get_post(post_id, base_dir=self._base_dir)
         if record is None:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
+
+        cache_key: tuple[str, str, int, bool] | None = None
+        cache_fp: tuple[Any, ...] | None = None
+        if use_cache:
+            emp_dir = employees_dir(self._base_dir)
+            cache_key = (os.path.abspath(emp_dir), post_id, int(limit_per_slot), bool(slim_context))
+            cache_fp = _context_block_fingerprint(
+                emp_dir, post_id, record, slim_context=slim_context
+            )
+            now_mono = time.monotonic()
+            with _CONTEXT_BLOCK_CACHE_LOCK:
+                cached = _CONTEXT_BLOCK_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and cached[1] == cache_fp
+                    and (now_mono - cached[0]) < _CONTEXT_BLOCK_CACHE_TTL_S
+                ):
+                    _CONTEXT_BLOCK_CACHE.move_to_end(cache_key)
+                    return cached[2]
 
         if slim_context:
             ledger = None
@@ -1168,7 +1262,22 @@ class EmployeeOntologyService:
             lines.append(ranking_block)
 
         lines.append("</frago-employee>")
-        return "\n".join(lines)
+        rendered = "\n".join(lines)
+        if cache_key is not None and cache_fp is not None:
+            # 若本次 auto_sync 刚新建了账本文件，刷新一次指纹以免下次误以为缺失账本
+            if not slim_context and cache_fp[1] is None:
+                cache_fp = _context_block_fingerprint(
+                    employees_dir(self._base_dir),
+                    post_id,
+                    record,
+                    slim_context=slim_context,
+                )
+            with _CONTEXT_BLOCK_CACHE_LOCK:
+                _CONTEXT_BLOCK_CACHE[cache_key] = (time.monotonic(), cache_fp, rendered)
+                _CONTEXT_BLOCK_CACHE.move_to_end(cache_key)
+                while len(_CONTEXT_BLOCK_CACHE) > _CONTEXT_BLOCK_CACHE_MAX:
+                    _CONTEXT_BLOCK_CACHE.popitem(last=False)
+        return rendered
 
     def build_clone_context_block(
         self,

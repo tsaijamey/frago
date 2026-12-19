@@ -82,7 +82,7 @@ dev = [
 ]
 
 [project.scripts]
-frago = "frago.cli.main:cli"
+frago = "frago.cli.entry:cli_entry"
 
 [project.urls]
 Homepage = "https://frago.ai"

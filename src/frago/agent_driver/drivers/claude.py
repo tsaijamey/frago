@@ -965,6 +965,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             tmux_name=getattr(session, "tmux_name", ""),
             attempts=attempts,
             tail=tail,
+            error_kind="submit_unconfirmed",
         )
     # 确认已进入忙碌态再交还 driver 轮询完成，否则首帧落在提交后空窗里会误判完成。
     # 命中即返回；始终未命中（瞬时回复 / fake runner）则跨过 N 轮后放行。

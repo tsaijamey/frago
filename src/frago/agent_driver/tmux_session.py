@@ -844,6 +844,10 @@ class TmuxAgentSession:
 
         if self.driver.agent_type in _KERNEL_ENV_KEYS:
             merged_env.setdefault("FRAGO_CLI_AGENT", self.driver.agent_type)
+        if self.driver.agent_type == "agy":
+            # agy 1.5.2+ 在 macOS 上默认开启 Option-as-Alt 快捷键映射，中文左双引号 “（Option+[）
+            # 会被劫持为 alt+[ 并直接切入 Agent View 分栏；默认注入官方关闭开关，保留显式覆写口。
+            merged_env.setdefault("AGY_CLI_MAC_OPTION_AS_ALT", "0")
         if self._own_listed_id():
             merged_env.setdefault("FRAGO_SESSION_ID", self._own_listed_id())
         elif self.session_id and (
@@ -1241,8 +1245,10 @@ class TmuxAgentSession:
 
         try:
             with self._submit_lock:
-                self.consume_cold_start_exemption()
-                self.driver.submit(self, prompt)
+                try:
+                    self.driver.submit(self, prompt)
+                finally:
+                    self.consume_cold_start_exemption()
         except subprocess.CalledProcessError:
             # 投喂本身退非零：会话若已消失，与轮询期消失同等处理；仍活着说明是别的
             # tmux 故障，原样上抛不掩盖。

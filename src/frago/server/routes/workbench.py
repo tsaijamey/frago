@@ -92,12 +92,15 @@ from frago.skills.skill_prompt import UnknownSkill, embed_skills, load_skills
 router = APIRouter()
 
 _DEFAULT_RECORD_READER_LIST_SESSIONS = record_reader.list_sessions
+_DEFAULT_RECORD_READER_READ_RECORDS = record_reader.read_records
 _DEFAULT_WORKBENCH_TITLES_LOAD = workbench_titles.load
 
 MAX_ROUTE_CACHE_ENTRIES = 1024
 _ROUTE_CACHE_LOCK = threading.Lock()
 _OBSERVER_DECISION_CACHE: OrderedDict[str, tuple[tuple[int, int], tuple[bool, bool]]] = OrderedDict()
 _TRAILING_CARD_CACHE: OrderedDict[str, tuple[int, bool]] = OrderedDict()
+# sid -> ((abs_path, mtime_ns, size), record_max_seq)
+_RECONCILE_SEQ_CACHE: OrderedDict[str, tuple[tuple[str, int, int], int]] = OrderedDict()
 _ENSURE_WATCHING_INFLIGHT: set[str] = set()
 _ENSURE_WATCHING_TASKS: set[asyncio.Task[None]] = set()
 _SESSION_ROWS_INFLIGHT: dict[
@@ -1929,7 +1932,7 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
     employee_record = None
     if request.employee.strip():
         try:
-            employee_record = get_post(request.employee.strip())
+            employee_record = await asyncio.to_thread(get_post, request.employee.strip())
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
         if employee_record is None:
@@ -1942,7 +1945,7 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
             fallback = Path.home() / ".frago"
             # 先建出来再用：这一栏空着就往下传的话，起会话那一步会拿着一个不存在的目录
             # 去挂 TUI，而失败的样子是"会话没起来"，与这一栏的关系谁都看不出来。
-            fallback.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(fallback.mkdir, parents=True, exist_ok=True)
             session_cwd = str(fallback)
 
     if not session_cwd.strip():
@@ -1969,7 +1972,7 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
     if under_frago:
         if cwd_path.exists() and not cwd_path.is_dir():
             raise HTTPException(status_code=400, detail=f"起始目录不是文件夹：{session_cwd}")
-        cwd_path.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(cwd_path.mkdir, parents=True, exist_ok=True)
     else:
         if not cwd_path.exists():
             raise HTTPException(status_code=400, detail=f"起始目录不存在：{session_cwd}")
@@ -1984,8 +1987,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
 
     if request.profile.strip():
         try:
-            workbench_agents.require_selectable(request.agent)
-            resolve_kernel_profile_launch(request.agent, request.profile)
+            await asyncio.to_thread(workbench_agents.require_selectable, request.agent)
+            await asyncio.to_thread(
+                resolve_kernel_profile_launch, request.agent, request.profile
+            )
         except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -1994,25 +1999,30 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
     # 出来：编号由页面定的那一家（claude）拿它当真编号，由 agent 自己分配编号的那两家
     # （codex / opencode）用不上它，附件目录仍归在这个名字下。
     launch_id = str(uuid.uuid4())
-    try:
-        image_paths = save_uploaded_images(request.images, launch_id)
-        doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], launch_id)
-    except ImageUploadError as e:
-        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
     effective_skills: list[str] = []
     for sk in (*(employee_record.skills if employee_record is not None else ()), *request.skills):
         cleaned_sk = str(sk).strip()
         if cleaned_sk and cleaned_sk not in effective_skills:
             effective_skills.append(cleaned_sk)
 
-    prompt = _with_skills(
-        _with_employee_context(
-            build_prompt_with_attachments(request.text.strip(), image_paths, doc_paths),
-            request.employee,
-        ),
-        effective_skills,
-        request.text,
-    )
+    doc_payloads = [d.model_dump() for d in request.documents]
+
+    def _prepare_prompt_sync() -> str:
+        try:
+            image_paths = save_uploaded_images(request.images, launch_id)
+            doc_paths = save_uploaded_documents(doc_payloads, launch_id)
+        except ImageUploadError as e:
+            raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+        return _with_skills(
+            _with_employee_context(
+                build_prompt_with_attachments(request.text.strip(), image_paths, doc_paths),
+                request.employee,
+            ),
+            effective_skills,
+            request.text,
+        )
+
+    prompt = await asyncio.to_thread(_prepare_prompt_sync)
 
     try:
         start_kwargs: dict[str, Any] = {"session_id": launch_id}
@@ -2109,10 +2119,12 @@ async def handoff_workbench_session(sid: str) -> dict[str, Any]:
             effective_skills = [
                 str(sk).strip() for sk in employee_record.skills if str(sk).strip()
             ]
-            wrapped_text = _with_skills(
-                _with_employee_context(handoff.text, employee_record.member_post_id),
-                effective_skills,
-                "",
+            wrapped_text = await asyncio.to_thread(
+                lambda: _with_skills(
+                    _with_employee_context(handoff.text, employee_record.member_post_id),
+                    effective_skills,
+                    "",
+                )
             )
             if wrapped_text != handoff.text:
                 handoff = replace(handoff, text=wrapped_text)
@@ -3342,6 +3354,74 @@ async def start_workbench_ai_grouping() -> dict[str, Any]:
     return _groups_payload(await asyncio.to_thread(workbench_groups.load), job)
 
 
+class StructuredHTTPException(HTTPException):
+    """携带顶层结构化字段（如 ``block_reason`` / ``error_kind``）的受控 HTTP 异常。
+
+    由 ``app.py`` 的统一 ``StarletteHTTPException`` 处理器解包为顶层 JSON 响应；
+    保持异常冒泡语义，确保内部直调方（如 ``routes/decisions.py``）绝不会把 409 响应误判为发送成功。
+    """
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        detail: str,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail, headers=headers)
+        self.payload = payload
+
+
+def _raise_tmux_send_http_error(
+    exc: TmuxSendError,
+    *,
+    sid: str,
+    route_label: str,
+) -> Any:
+    """按放行单 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1 将驱动拒发映射为结构化 HTTP 异常。"""
+    err_kind = str(getattr(exc, "error_kind", "other") or "other").strip().lower()
+    friendly = session_send.sanitize_user_facing_error(str(exc))
+    logger.warning(
+        "workbench %s TmuxSendError (sid=%s, kind=%s): %s",
+        route_label,
+        sid,
+        err_kind,
+        exc,
+    )
+    if err_kind == "busy":
+        raise StructuredHTTPException(
+            status_code=409,
+            detail=friendly,
+            payload={
+                "detail": friendly,
+                "block_reason": "running",
+                "error_kind": "busy",
+            },
+        ) from exc
+    if err_kind == "view_drifted":
+        raise StructuredHTTPException(
+            status_code=409,
+            detail=friendly,
+            payload={
+                "detail": friendly,
+                "block_reason": "submit_view_drifted",
+                "error_kind": "view_drifted",
+            },
+        ) from exc
+    if err_kind == "submit_unconfirmed":
+        raise StructuredHTTPException(
+            status_code=409,
+            detail=friendly,
+            payload={
+                "detail": friendly,
+                "block_reason": None,
+                "error_kind": "submit_unconfirmed",
+            },
+        ) from exc
+    raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from exc
+
+
 class SendRequest(BaseModel):
     """``POST /workbench/sessions/{sid}/send`` 的请求体。
 
@@ -3555,17 +3635,10 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         decision_send_guard.release_claim(decision_claim)
         raise HTTPException(status_code=503, detail=str(e)) from e
     except TmuxSendError as e:
-        # 驱动层确认投喂未落地或终端视图偏离：经人话清洗后立即向页面显式报错，
-        # 绝不静默假装已发送或落入完成轮询空等超时。
+        # 驱动层确认忙态、视图偏离或投喂未落地：按 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1
+        # 以受控异常返回语义准确的 409 + 顶层结构化字段（保留异常冒泡以保护 decisions.py 直调）。
         decision_send_guard.release_claim(decision_claim)
-        logger.warning(
-            "workbench send TmuxSendError (sid=%s, kind=%s): %s",
-            sid,
-            getattr(e, "error_kind", "other"),
-            e,
-        )
-        friendly = session_send.sanitize_user_facing_error(str(e))
-        raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from e
+        _raise_tmux_send_http_error(e, sid=sid, route_label="send")
     except Exception as e:  # noqa: BLE001 — 驱动失败照实交代，NEVER 吞成"发出去了"
         decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
@@ -3698,12 +3771,12 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         raise HTTPException(status_code=503, detail=str(e)) from e
     except TmuxSendError as e:
         decision_send_guard.release_claim(decision_claim)
-        logger.warning("workbench interrupt-send TmuxSendError (sid=%s): %s", sid, e)
-        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+        _raise_tmux_send_http_error(e, sid=sid, route_label="interrupt-send")
     except Exception as e:  # noqa: BLE001
         decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+        friendly = session_send.sanitize_user_facing_error(str(e))
+        raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from e
 
     return {
         "sid": sid,
@@ -4014,10 +4087,25 @@ def _reconcile_sessions_sync(
         client_boot_id: str | None,
         watermarks: list[dict[str, Any]],
     ) -> dict[str, Any]:
+        from frago.agent_driver.tmux_session import tmux_name_for
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.server.services.ui_session_runner import _accepts_kw
+
         boot_id = get_server_boot_id()
         same_boot = bool(client_boot_id and client_boot_id == boot_id)
         now_ms = int(time.time() * 1000)
         inbox_map = _callback_inbox_summaries_by_caller(force_refresh=False, readonly=True)
+        open_tmux_names: set[str] | None = None
+        if watermarks:
+            with contextlib.suppress(Exception):
+                open_tmux_names = tsvc.open_session_names()
+        use_seq_cache = (
+            record_reader.read_records is _DEFAULT_RECORD_READER_READ_RECORDS
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        )
+        eval_accepts_open_tmux = _accepts_kw(
+            workbench_queue.evaluate_queue_state, "open_tmux_names"
+        )
         results: dict[str, dict[str, Any]] = {}
 
         for wm in watermarks:
@@ -4028,7 +4116,8 @@ def _reconcile_sessions_sync(
                 results[sid] = {"missing": True}
                 continue
 
-            has_session_file = record_reader.locate_session_file(sid) is not None
+            session_file = record_reader.locate_session_file(sid)
+            has_session_file = session_file is not None
             q_items = workbench_queue.list_queue_readonly(sid)
             inbox_rev = async_dispatch.get_caller_inbox_rev(sid)
             cur_queue_rev_probe = workbench_queue.current_queue_rev(sid)
@@ -4060,6 +4149,38 @@ def _reconcile_sessions_sync(
                 results[sid] = {"missing": True}
                 continue
 
+            req_record_max_seq = int(wm.get("record_max_seq") or 0)
+            req_queue_rev = int(wm.get("queue_rev") or 0)
+            req_inbox_rev = int(wm.get("inbox_rev") or 0)
+            req_turn_seq = int(wm.get("turn_seq") or 0)
+            req_abort_epoch = int(wm.get("abort_epoch") or 0)
+
+            file_sig: tuple[str, int, int] | None = None
+            if use_seq_cache and session_file is not None:
+                with contextlib.suppress(OSError):
+                    st = session_file.stat()
+                    file_sig = (os.path.abspath(session_file), st.st_mtime_ns, st.st_size)
+
+            # 极速不变路径：同次启动 + 文件签名与最大序号未变 + 队列/收件箱/轮次/中断纪元未变
+            # 且当前不在活 tmux 内（排除了活跃窗格可能改变运行态的情况），跳过重解析 200 条记录与卡片扫描。
+            if (
+                same_boot
+                and file_sig is not None
+                and req_record_max_seq > 0
+                and inbox_rev == req_inbox_rev
+                and cur_queue_rev_probe == req_queue_rev
+                and open_tmux_names is not None
+                and tmux_name_for(sid) not in open_tmux_names
+                and not coreagent_runner.busy(sid)
+            ):
+                cached_seq = _lru_cache_get(_RECONCILE_SEQ_CACHE, sid)
+                if cached_seq is not None and cached_seq[0] == file_sig and cached_seq[1] == req_record_max_seq:
+                    cur_turn_seq_fast = workbench_queue.current_turn_seq(sid)
+                    cur_abort_epoch_fast = workbench_queue.current_abort_epoch(sid)
+                    if cur_turn_seq_fast == req_turn_seq and cur_abort_epoch_fast == req_abort_epoch:
+                        results[sid] = {"unchanged": True}
+                        continue
+
             try:
                 records = record_reader.read_records(sid, tail=True, limit=200)
             except Exception:  # noqa: BLE001
@@ -4075,19 +4196,21 @@ def _reconcile_sessions_sync(
                 results[sid] = {"missing": True}
                 continue
 
-            q_state = workbench_queue.evaluate_queue_state(sid, records=records, readonly=True)
+            q_state = (
+                workbench_queue.evaluate_queue_state(
+                    sid, records=records, readonly=True, open_tmux_names=open_tmux_names
+                )
+                if eval_accepts_open_tmux
+                else workbench_queue.evaluate_queue_state(sid, records=records, readonly=True)
+            )
 
             cur_record_max_seq = max((int(r.seq) for r in records), default=0)
+            if file_sig is not None and cur_record_max_seq > 0:
+                _lru_cache_set(_RECONCILE_SEQ_CACHE, sid, (file_sig, cur_record_max_seq))
             cur_tail_id = records[-1].id if records else None
             cur_queue_rev = int(q_state.get("queue_rev") or 0)
             cur_abort_epoch = int(q_state.get("abort_epoch") or 0)
             cur_turn_seq = workbench_queue.current_turn_seq(sid)
-
-            req_record_max_seq = int(wm.get("record_max_seq") or 0)
-            req_queue_rev = int(wm.get("queue_rev") or 0)
-            req_inbox_rev = int(wm.get("inbox_rev") or 0)
-            req_turn_seq = int(wm.get("turn_seq") or 0)
-            req_abort_epoch = int(wm.get("abort_epoch") or 0)
 
             if (
                 same_boot

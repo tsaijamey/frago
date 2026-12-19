@@ -147,15 +147,11 @@ DECISION_MAP: dict[str, str] = {
 #: 18 秒是给意外留的余量（hooks.json 那边登记的是 20 秒，留 2 秒把答复写完），超过就
 #: 回 ``{}``，绝不把 agy 的会话拖在一条 hook 上。
 ENGINE_TIMEOUT_SECONDS = 18
+_EMPLOYEE_ID_TAG_RE = re.compile(r'<frago-employee\b[^>]*\bid="([^"]+)"')
 
 
 def _detect_employee_session(payload: dict[str, Any]) -> str | None:
     """识别当前 hook 事件所在的会话是否属于绑定了 `<frago-employee>` 的 Employee 主会话。"""
-    from frago.session.adapters.agy_records import (
-        _EMPLOYEE_ID_TAG_RE,
-        detect_employee_id,
-    )
-
     for key in ("prompt", "userPrompt", "text"):
         val = payload.get(key)
         if isinstance(val, str) and "<frago-employee" in val:
@@ -165,10 +161,24 @@ def _detect_employee_session(payload: dict[str, Any]) -> str | None:
 
     conversation_id = payload.get("conversationId") or payload.get("session_id")
     transcript_path = payload.get("transcriptPath") or payload.get("transcript_path")
-    return detect_employee_id(
-        transcript_path if isinstance(transcript_path, str) else None,
-        conversation_id if isinstance(conversation_id, str) else None,
-    )
+    tp_str = transcript_path if isinstance(transcript_path, str) and transcript_path.strip() else None
+    cid_str = conversation_id if isinstance(conversation_id, str) and conversation_id.strip() else None
+
+    # 极速路径：若当前进程环境已由 TmuxAgentSession 显式声明员工身份（非 worker），
+    # 直接采用并避免在 SessionStart 尚未落盘 transcript 时冷导入 agy_records / session_index。
+    env_emp = (os.environ.get("FRAGO_EMPLOYEE_ID") or "").strip()
+    if env_emp and (os.environ.get("FRAGO_AGENT_ROLE") or "").strip() != "worker":
+        return env_emp
+
+    # 若既无 transcript 文件落盘也无 conversation_id，直接返回 None，免去冷导入。
+    if tp_str is not None and not os.path.isfile(tp_str):
+        return None
+    if tp_str is None and cid_str is None:
+        return None
+
+    from frago.session.adapters.agy_records import detect_employee_id
+
+    return detect_employee_id(tp_str, cid_str)
 
 
 def _translate_args(engine_tool: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -329,15 +339,20 @@ def _call_engine(engine_payload: dict[str, Any]) -> dict[str, Any]:
         emp_id = _detect_employee_session(engine_payload)
     if isinstance(emp_id, str) and emp_id.strip():
         clean_emp = emp_id.strip()
+        existing_emp = (env.get("FRAGO_EMPLOYEE_ID") or "").strip()
+        existing_role_type = (env.get("FRAGO_EMPLOYEE_ROLE_TYPE") or "").strip()
         env["FRAGO_EMPLOYEE_ID"] = clean_emp
         env["FRAGO_AGENT_ROLE"] = "employee"
         engine_payload.setdefault("employee_id", clean_emp)
-        try:
-            from frago.employee.service import resolve_employee_role_type
+        if existing_emp == clean_emp and existing_role_type:
+            emp_role_type: str | None = existing_role_type
+        else:
+            try:
+                from frago.employee.service import resolve_employee_role_type
 
-            emp_role_type = resolve_employee_role_type(clean_emp)
-        except Exception:
-            emp_role_type = None
+                emp_role_type = resolve_employee_role_type(clean_emp)
+            except Exception:
+                emp_role_type = None
         if emp_role_type:
             env["FRAGO_EMPLOYEE_ROLE_TYPE"] = emp_role_type
         else:
@@ -540,6 +555,24 @@ def run(event: str) -> int:
     if event == "PreToolUse" and not out:
         return 0
     click.echo(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+def run_fast_cli(args: list[str]) -> int:
+    """极速入口：跳过 ``frago.cli.main`` 45+ 子命令导入，直接解析 ``--event`` 并执行。"""
+    event: str | None = None
+    if len(args) == 2 and args[0] == "--event" and args[1].strip():
+        event = args[1].strip()
+    elif len(args) == 1 and args[0].startswith("--event="):
+        val = args[0].split("=", 1)[1].strip()
+        if val:
+            event = val
+    if event is not None:
+        return run(event)
+    # 非常规参数组合退回完整 click 解析，保持 CLI 错误提示与帮助输出完全一致
+    from frago.cli.main import cli
+
+    cli(args=["agy-hook", *args], standalone_mode=True)
     return 0
 
 

@@ -90,6 +90,7 @@ class UiSessionRunner:
                 max_size=max_size,
                 default_env={"FRAGO_SURFACE": "webui"},
                 reconcile_idle=reconcile_pooled_session_idle,
+                async_evict=True,
             )
         self._pool = pool
         self._cwd = cwd or str(Path.home())

@@ -909,6 +909,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 tmux_name=getattr(session, "tmux_name", ""),
                 attempts=attempts,
                 tail=tail,
+                error_kind="submit_unconfirmed",
             )
         logger.debug(
             "codex cold-start submit unconfirmed without initial baseline after %d enters; "

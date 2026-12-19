@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -51,6 +52,8 @@ class WarmSessionPool:
         clock: Callable[[], float] = time.monotonic,
         default_env: dict[str, str] | None = None,
         reconcile_idle: Callable[[TmuxAgentSession], bool] | None = None,
+        async_evict: bool | None = None,
+        protect_grace_s: float = 60.0,
     ) -> None:
         if max_size < 1:
             raise ValueError("max_size must be >= 1")
@@ -59,18 +62,38 @@ class WarmSessionPool:
         self._clock = clock
         self._default_env = dict(default_env) if default_env else {}
         self._reconcile_idle = reconcile_idle
+        # 只要挂载了耗时的权威空闲探针或运行在真实 tmux 环境下，默认把容量驱逐迁出
+        # acquire() 的 open()->submit() 关键路径改为后台单飞异步驱逐，杜绝新会话被全池探测拖死。
+        # 无 reconcile_idle 且注入 fake runner 的纯内存单测保持同步驱逐行为。
+        self._async_evict = (
+            (reconcile_idle is not None or runner is None)
+            if async_evict is None
+            else bool(async_evict)
+        )
+        self._protect_grace_s = max(0.0, float(protect_grace_s))
+        self._lock = threading.RLock()
         # OrderedDict 充当 LRU：末尾为最近使用。
         self._sessions: OrderedDict[str, TmuxAgentSession] = OrderedDict()
         # 别名 → 池里的真实键。见 ``alias``。
         self._aliases: dict[str, str] = {}
+        # 刚进入池中、尚未完成首轮 submit() 的新会话/活跃会话保护截止时间（单调时钟秒）。
+        self._protected_until: dict[str, float] = {}
+        # 后台异步驱逐单飞状态。
+        self._evict_running: bool = False
+        self._evict_pending: bool = False
+        self._evict_idle_event = threading.Event()
+        self._evict_idle_event.set()
+        self._shutdown_requested: bool = False
 
     # ── 查询 ────────────────────────────────────────────────────────
     def __len__(self) -> int:
-        return len(self._sessions)
+        with self._lock:
+            return len(self._sessions)
 
     def _key(self, session_id: str) -> str:
         """把可能是别名的编号翻成池里的真实键。不是别名就原样返回。"""
-        return self._aliases.get(session_id, session_id)
+        with self._lock:
+            return self._aliases.get(session_id, session_id)
 
     def alias(self, alias_id: str, session_id: str) -> bool:
         """让 ``alias_id`` 也指向池里 ``session_id`` 那一场。命中返回 True。
@@ -91,32 +114,41 @@ class WarmSessionPool:
         （codex/opencode 的 binding）正是拿它当键，改了等于让 driver 重认一遍，
         两场会话的记录就此互串。
         """
-        session = self._sessions.get(session_id)
-        if session is None or alias_id == session_id:
-            return False
-        self._aliases[alias_id] = session_id
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or alias_id == session_id:
+                return False
+            self._aliases[alias_id] = session_id
         session.rename_tmux(alias_id)
         return True
 
     def has(self, session_id: str) -> bool:
-        return self._key(session_id) in self._sessions
+        with self._lock:
+            return self._aliases.get(session_id, session_id) in self._sessions
 
     def peek(self, session_id: str) -> TmuxAgentSession | None:
         """取一个已常驻的会话对象（不触发重建 / 不刷新 LRU）。无则 None。"""
-        return self._sessions.get(self._key(session_id))
+        with self._lock:
+            return self._sessions.get(self._aliases.get(session_id, session_id))
 
     def active_ids(self) -> list[str]:
-        aliases = [
-            alias_id
-            for alias_id, target in self._aliases.items()
-            if target in self._sessions
-        ]
-        return list(dict.fromkeys([*self._sessions.keys(), *aliases]))
+        with self._lock:
+            aliases = [
+                alias_id
+                for alias_id, target in self._aliases.items()
+                if target in self._sessions
+            ]
+            return list(dict.fromkeys([*self._sessions.keys(), *aliases]))
 
     def aliases_for(self, session_id: str) -> list[str]:
         """返回指向 ``session_id`` 所属同一池项的全部别名编号（例如认领后的真实会话 ID）。"""
-        key = self._key(session_id)
-        return [alias_id for alias_id, target in self._aliases.items() if target == key]
+        with self._lock:
+            key = self._aliases.get(session_id, session_id)
+            return [alias_id for alias_id, target in self._aliases.items() if target == key]
+
+    def drain_eviction(self, timeout_s: float = 5.0) -> bool:
+        """等待在途后台异步驱逐收尾（供测试或有序关闭使用）。"""
+        return self._evict_idle_event.wait(timeout=timeout_s)
 
     # ── 核心：取一个活会话（复用 / 重建 / 新建） ──────────────────────
     def acquire(
@@ -134,8 +166,9 @@ class WarmSessionPool:
     ) -> TmuxAgentSession:
         # 别名先翻成真实键：认领来的原生编号与新建时那个把手指的是同一个 TUI，
         # 不翻的话这里会为同一场会话再起一个 tmux（见 ``alias``）。
-        session_id = self._key(session_id)
-        existing = self._sessions.get(session_id)
+        with self._lock:
+            session_id = self._aliases.get(session_id, session_id)
+            existing = self._sessions.get(session_id)
         if existing is not None:
             # 两问都要问：tmux 窗口在不在，以及里面那个 agent 还活着没有。只问前一个
             # 会把"agent 退了、只剩 shell 壳"当成活会话复用——话打进去落在 shell 提示符
@@ -147,10 +180,17 @@ class WarmSessionPool:
             if existing.is_alive() and existing.has_live_agent() is not False:
                 if origin is not None and existing.origin is None:
                     existing.origin = origin
-                self._sessions.move_to_end(session_id)  # 标记最近使用
+                with self._lock:
+                    if self._sessions.get(session_id) is existing:
+                        self._sessions.move_to_end(session_id)  # 标记最近使用
+                        if self._protect_grace_s > 0:
+                            self._protected_until[session_id] = self._clock() + self._protect_grace_s
                 return existing
             # 探测到崩溃 → 丢弃，走重建（可 resume 恢复）。
-            del self._sessions[session_id]
+            with self._lock:
+                if self._sessions.get(session_id) is existing:
+                    del self._sessions[session_id]
+                    self._protected_until.pop(session_id, None)
 
         driver = load_driver(agent_type)
         merged_env = dict(self._default_env)
@@ -184,26 +224,39 @@ class WarmSessionPool:
             # 重建，也不能把用户的话打进一个没人接的窗口然后静默到超时。
             if session.has_live_agent() is True:
                 self._adopt(session)
-                self._sessions[session_id] = session
-                self._register_bound_alias(session, session_id)
-                self._sessions.move_to_end(session_id)
-                self._evict_if_needed(protect=session_id)
+                self._insert_and_trigger_evict(session, session_id)
                 return session
             self._safe_close(session)
         session.open()
         if resume_hook is not None:
             resume_hook(session)
-        self._sessions[session_id] = session
-        self._register_bound_alias(session, session_id)
-        self._sessions.move_to_end(session_id)
-        self._evict_if_needed(protect=session_id)
+        self._insert_and_trigger_evict(session, session_id)
         return session
+
+    def _insert_and_trigger_evict(self, session: TmuxAgentSession, session_id: str) -> None:
+        """将刚就绪/接管的会话登记进池并触发超容驱逐（异步模式下绝不阻塞 open->submit 关键路径）。"""
+        bound_id = session.bound_native_session_id()
+        with self._lock:
+            self._sessions[session_id] = session
+            if bound_id and bound_id != session_id:
+                self._aliases[bound_id] = session_id
+            self._sessions.move_to_end(session_id)
+            if self._protect_grace_s > 0:
+                self._protected_until[session_id] = self._clock() + self._protect_grace_s
+            over_capacity = len(self._sessions) > self._max_size
+        if not over_capacity:
+            return
+        if self._async_evict:
+            self._schedule_async_evict()
+        else:
+            self._evict_if_needed(protect=session_id)
 
     def _register_bound_alias(self, session: TmuxAgentSession, session_id: str) -> None:
         """若会话已绑定真实原生编号，补齐热池别名映射，使按真编号与业务键均可命中同一句柄。"""
         bound_id = session.bound_native_session_id()
         if bound_id and bound_id != session_id:
-            self._aliases[bound_id] = session_id
+            with self._lock:
+                self._aliases[bound_id] = session_id
 
     def run(
         self,
@@ -246,11 +299,13 @@ class WarmSessionPool:
         池里的键，落到"翻不出来 → 原样当新会话"的路上，行为与没有别名时一致，但排查
         时会看见一张对不上号的映射表。
         """
-        key = self._key(session_id)
-        session = self._sessions.pop(key, None)
-        if session is None:
-            return False
-        self._drop_aliases(key)
+        with self._lock:
+            key = self._aliases.get(session_id, session_id)
+            session = self._sessions.pop(key, None)
+            if session is None:
+                return False
+            self._drop_aliases(key)
+            self._protected_until.pop(key, None)
         self._safe_close(session)
         return True
 
@@ -261,16 +316,19 @@ class WarmSessionPool:
         将旧句柄从内存热池摘除后，后续 ``acquire()`` 将沿 ``--resume`` 路径新建继承会话，
         同时完整保留旧 tmux 现场供人工排查。返回被摘除的句柄（未命中返回 None）。
         """
-        key = self._key(session_id)
-        session = self._sessions.pop(key, None)
-        if session is None:
-            return None
-        self._drop_aliases(key)
+        with self._lock:
+            key = self._aliases.get(session_id, session_id)
+            session = self._sessions.pop(key, None)
+            if session is None:
+                return None
+            self._drop_aliases(key)
+            self._protected_until.pop(key, None)
         return session
 
     def _drop_aliases(self, session_id: str) -> None:
-        for alias_id in [a for a, target in self._aliases.items() if target == session_id]:
-            del self._aliases[alias_id]
+        with self._lock:
+            for alias_id in [a for a, target in self._aliases.items() if target == session_id]:
+                del self._aliases[alias_id]
 
     def evict_idle(
         self,
@@ -285,7 +343,9 @@ class WarmSessionPool:
         """
         evicted: list[str] = []
         # 先快照再驱逐，避免在迭代中改字典。
-        for session_id, session in list(self._sessions.items()):
+        with self._lock:
+            snapshot = list(self._sessions.items())
+        for session_id, session in snapshot:
             age = idle_age_fn(session)
             if age is not None and age > timeout_s and self.evict(session_id):
                 evicted.append(session_id)
@@ -293,10 +353,15 @@ class WarmSessionPool:
 
     def shutdown(self) -> None:
         """关闭全部会话。"""
-        for session in self._sessions.values():
+        with self._lock:
+            self._shutdown_requested = True
+            self._evict_pending = False
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            self._aliases.clear()
+            self._protected_until.clear()
+        for session in sessions:
             self._safe_close(session)
-        self._sessions.clear()
-        self._aliases.clear()
 
     # ── 内部 ────────────────────────────────────────────────────────
     @staticmethod
@@ -351,10 +416,23 @@ class WarmSessionPool:
                 exc_info=True,
             )
 
+    def _is_protected_locked(self, sid: str, protect: str | None, now: float) -> bool:
+        if sid == protect:
+            return True
+        until = self._protected_until.get(sid)
+        if until is None:
+            return False
+        if now < until:
+            return True
+        self._protected_until.pop(sid, None)
+        return False
+
     def _is_evictable(
         self, sid: str, session: TmuxAgentSession, protect: str | None
     ) -> bool:
         if sid == protect:
+            return False
+        if getattr(session, "_in_flight", False):
             return False
         if session.status not in ("busy", "timed_out"):
             return True
@@ -363,12 +441,56 @@ class WarmSessionPool:
                 return bool(self._reconcile_idle(session))
         return False
 
-    def _evict_if_needed(self, *, protect: str | None = None) -> None:
+    def _schedule_async_evict(self) -> None:
+        """后台单飞异步驱逐调度：同一时刻最多一条守护线程在探测与回收超容会话。"""
+        with self._lock:
+            if self._shutdown_requested:
+                return
+            if self._evict_running:
+                self._evict_pending = True
+                return
+            self._evict_running = True
+            self._evict_pending = False
+            self._evict_idle_event.clear()
+        thread = threading.Thread(
+            target=self._run_async_evict,
+            name="warm-pool-async-evict",
+            daemon=True,
+        )
+        thread.start()
+
+    def _run_async_evict(self) -> None:
+        try:
+            while True:
+                self._evict_if_needed(protect=None, respect_protection_window=True)
+                with self._lock:
+                    if (
+                        self._evict_pending
+                        and not self._shutdown_requested
+                        and len(self._sessions) > self._max_size
+                    ):
+                        self._evict_pending = False
+                        continue
+                    self._evict_running = False
+                    self._evict_idle_event.set()
+                    return
+        except Exception:  # noqa: BLE001 — 后台驱逐异常绝不泄露为未捕获线程崩溃
+            logger.debug("warm pool async eviction failed", exc_info=True)
+            with self._lock:
+                self._evict_running = False
+                self._evict_idle_event.set()
+
+    def _evict_if_needed(
+        self,
+        *,
+        protect: str | None = None,
+        respect_protection_window: bool = False,
+    ) -> None:
         """超出数量上限时按最久未用回收，**两类会话一个都不动**。
 
-        一是 ``protect`` 指的那一场——调用方刚要到手、正要往里投喂的那一场。不排除它，
-        在"其余的全都在忙"时会选中它本人：刚起好的会话当场被自己挤掉，调用方拿着一个
-        已经被 kill 的把手去投喂。
+        一是 ``protect`` 指的那一场（及异步驱逐时仍在保护窗口内的刚起新会话）——调用方刚要到手、
+        正要往里投喂的那一场。不排除它，在"其余的全都在忙"时会选中它本人：刚起好的会话当场被
+        自己挤掉，调用方拿着一个已经被 kill 的把手去投喂。
 
         二是**正在干活的**。从前这里只看"谁最久没被碰过"：一场跑了二十分钟的长任务，
         期间人在页面上点开并发话给另外若干场会话，它就会被挤掉——那一轮的工具调用、
@@ -376,29 +498,68 @@ class WarmSessionPool:
         若提供了 ``reconcile_idle`` 权威探针回调，对超时滞留的 ``busy``/``timed_out``
         先核验真实空闲态，确认已完成并自愈回 ``idle`` 后才允许回收。
 
-        两类都排除完还是超编就**宁可超着**：多留一个 tmux 进程的代价，远小于杀掉一个
-        正在干活的会话。空闲巡检随后会把真正闲下来的收走。
+        耗时的空闲探测（``_reconcile_idle``）与关闭（``_safe_close``）均在锁外执行，
+        避免阻塞并发 ``acquire()`` 进入 ``submit()``。
         """
-        while len(self._sessions) > self._max_size:
-            victim = next(
-                (
-                    sid
-                    for sid, s in self._sessions.items()
-                    if self._is_evictable(sid, s, protect)
-                ),
-                None,
-            )
+        while True:
+            now = self._clock()
+            with self._lock:
+                if self._shutdown_requested or len(self._sessions) <= self._max_size:
+                    return
+                candidates = [
+                    (sid, sess)
+                    for sid, sess in self._sessions.items()
+                    if sid != protect
+                    and not (
+                        respect_protection_window and self._is_protected_locked(sid, protect, now)
+                    )
+                ]
+
+            victim: tuple[str, TmuxAgentSession] | None = None
+            for sid, sess in candidates:
+                if self._is_evictable(sid, sess, protect):
+                    victim = (sid, sess)
+                    break
+
             if victim is None:
+                with self._lock:
+                    cur_len = len(self._sessions)
                 logger.info(
-                    "warm pool over capacity (%d > %d): every other session is busy, "
+                    "warm pool over capacity (%d > %d): every other session is busy or protected, "
                     "keeping them all until one finishes",
-                    len(self._sessions),
+                    cur_len,
                     self._max_size,
                 )
                 return
-            old_session = self._sessions.pop(victim)
-            self._drop_aliases(victim)
-            self._safe_close(old_session)
+
+            victim_sid, victim_sess = victim
+            old_session: TmuxAgentSession | None = None
+            recheck_now = self._clock()
+            with self._lock:
+                if self._shutdown_requested or len(self._sessions) <= self._max_size:
+                    return
+                live_sess = self._sessions.get(victim_sid)
+                if (
+                    live_sess is victim_sess
+                    and victim_sid != protect
+                    and not (
+                        respect_protection_window
+                        and self._is_protected_locked(victim_sid, protect, recheck_now)
+                    )
+                    and not getattr(live_sess, "_in_flight", False)
+                    and (
+                        live_sess.status not in ("busy", "timed_out")
+                        or self._reconcile_idle is not None
+                    )
+                ):
+                    old_session = self._sessions.pop(victim_sid)
+                    self._drop_aliases(victim_sid)
+                    self._protected_until.pop(victim_sid, None)
+            if old_session is not None:
+                self._safe_close(old_session)
+            else:
+                # 候选在探测期间已被复用或重新切忙，避免死循环，等待下次巡检
+                return
 
     @staticmethod
     def _safe_close(session: TmuxAgentSession) -> None:

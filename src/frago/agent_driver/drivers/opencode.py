@@ -426,6 +426,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             f"opencode 会话终端正在执行前台生成，暂不可输入（session={sid}）",
             tmux_name=str(getattr(session, "tmux_name", "") or ""),
             tail=pane_now[-400:],
+            error_kind="busy",
         )
 
     bound_sid = _bound_session_id(session)
@@ -482,6 +483,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 tmux_name=getattr(session, "tmux_name", ""),
                 attempts=attempts,
                 tail=tail_pane,
+                error_kind="submit_unconfirmed",
             )
         # 冷启动无基线且仍滞留时保持宽容路径，交给完成轮询的超时兜底。
         logger.debug(

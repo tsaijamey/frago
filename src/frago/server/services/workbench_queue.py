@@ -68,6 +68,9 @@ WS_SESSION_QUEUE_UPDATE = "session_queue_update"
 _HARD_FAILURE_BACKOFF_SCHEDULE_S: tuple[float, ...] = (5.0, 15.0)
 _MAX_CONSECUTIVE_HARD_FAILURES: int = 3
 _MAX_VIEW_DRIFT_AUTO_REBUILDS: int = 1
+#: 后台巡检遭遇 ``kind=busy``（上层判闲但驱动层瞬时拒发）时的纯内存指数退避阶梯（秒）：
+#: 仅抑制后台 1 秒高频空转（弹出/归还队首/刷 queue_rev 与日志），不落盘、不计入硬失败、不触发熔断。
+_BUSY_BACKOFF_SCHEDULE_S: tuple[float, ...] = (2.0, 4.0, 8.0, 15.0)
 
 
 def is_circuit_breaker_block_reason(reason: str | None) -> bool:
@@ -129,6 +132,40 @@ _seeded_from_disk: bool = False
 
 #: 每场会话的后台静置重试定时器（session_id → Timer），用于跨过 Stop hook 忙碌窗口。
 _settle_timers: dict[str, threading.Timer] = {}
+
+#: 后台巡检瞬时 ``kind=busy`` 退避内存态：``session_id -> (item_id, consecutive_busy, next_retry_monotonic)``。
+_busy_retry_state: dict[str, tuple[str, int, float]] = {}
+
+
+def _clear_busy_retry_state(session_id: str) -> None:
+    with _locks_guard:
+        _busy_retry_state.pop(session_id, None)
+
+
+def _record_busy_retry(session_id: str, item_id: str) -> float:
+    now_mono = time.monotonic()
+    with _locks_guard:
+        prev = _busy_retry_state.get(session_id)
+        count = (prev[1] + 1) if (prev is not None and prev[0] == item_id) else 1
+        delay = _BUSY_BACKOFF_SCHEDULE_S[min(count - 1, len(_BUSY_BACKOFF_SCHEDULE_S) - 1)]
+        _busy_retry_state[session_id] = (item_id, count, now_mono + delay)
+        return delay
+
+
+def _busy_retry_remaining_s(session_id: str, item_id: str) -> float:
+    now_mono = time.monotonic()
+    with _locks_guard:
+        entry = _busy_retry_state.get(session_id)
+        if entry is None:
+            return 0.0
+        rec_item_id, _count, next_mono = entry
+        if rec_item_id != item_id:
+            _busy_retry_state.pop(session_id, None)
+            return 0.0
+        remaining = next_mono - now_mono
+        if remaining <= 0.0:
+            return 0.0
+        return remaining
 
 #: Stop hook 或驱动层收尾通常持续 1～15 秒；首次 0.8s 探针遇到 not_stopped 时按退避序列继续重试。
 SETTLE_RETRY_DELAYS: tuple[float, ...] = (
@@ -573,6 +610,7 @@ def reset_runtime_state() -> None:
         _active_turn_seq.clear()
         _active_abort_epoch.clear()
         _queued_sessions.clear()
+        _busy_retry_state.clear()
         _seeded_from_disk = False
     for timer in timers:
         timer.cancel()
@@ -809,6 +847,7 @@ def suspend_queue(
             base_epoch = max(cur_disk, cur_mem)
             next_epoch = int(abort_epoch) if abort_epoch is not None and int(abort_epoch) > base_epoch else base_epoch + 1
             _active_abort_epoch[clean_sid] = next_epoch
+            _busy_retry_state.pop(clean_sid, None)
             timer = _settle_timers.pop(clean_sid, None)
         if timer is not None:
             timer.cancel()
@@ -1039,6 +1078,7 @@ def remove_item(session_id: str, item_id: str) -> list[dict[str, Any]]:
                     resumed_from_circuit = True
             _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
+    _clear_busy_retry_state(session_id)
     if not items:
         directory = queue_dir(session_id)
         st = _read_queue_state(directory)
@@ -1095,6 +1135,7 @@ def reorder_queue(session_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
                 resumed_from_circuit = True
         _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
+    _clear_busy_retry_state(session_id)
     if not items:
         directory = queue_dir(session_id)
         st = _read_queue_state(directory)
@@ -2046,14 +2087,22 @@ def _dead_session_stop_anchor(
     return None
 
 
-def is_session_busy(session_id: str) -> bool:
+def is_session_busy(
+    session_id: str,
+    *,
+    open_tmux_names: set[str] | None = None,
+) -> bool:
     """判断这场会话此刻是否正在运行（未 stop）。
 
     综合三层信号：
     1. CoreAgent 常驻进程状态（``coreagent_runner.busy``）或 UI 会话池状态；
     2. tmux 窗格实时忙碌信号（spinner、``running stop hook``、``esc to interrupt`` 等）；
     3. 会话转录文件 / 存储层的轮次完成探针（``evaluate_file`` / ``latest_turn``）。
+
+    可选 ``open_tmux_names`` 允许批量调用方（如 ``reconcile`` / 队列巡检）复用单次
+    ``tmux list-sessions`` 快照，避免对已不在活 tmux 里的会话逐一 fork 子进程。
     """
+    from frago.agent_driver.tmux_session import tmux_name_for
     from frago.server.services import coreagent_runner
     from frago.session import (
         agy_store,
@@ -2108,15 +2157,20 @@ def is_session_busy(session_id: str) -> bool:
     # 检查 tmux 窗格是否仍在忙碌（包括正在跑 stop hook）
     link = None
     tmux_probe_ok = False
-    try:
-        from frago.server.services import tmux_sessions_service as tsvc
-
-        link = tsvc.find_for_session(session_id)
+    expected_tmux_name = tmux_name_for(session_id)
+    if open_tmux_names is not None and expected_tmux_name not in open_tmux_names:
         tmux_probe_ok = True
-        if link is not None and link.busy:
-            return True
-    except Exception:  # noqa: BLE001
-        pass
+        link = None
+    else:
+        try:
+            from frago.server.services import tmux_sessions_service as tsvc
+
+            link = tsvc.find_for_session(session_id)
+            tmux_probe_ok = True
+            if link is not None and link.busy:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
 
     # 若托管 tmux 终端明确不存在，且交叉核验确认本机已无该会话的存活进程，
     # 说明物理终端已经退出，绝不可再被历史转录末尾的未闭合后台任务或未收尾轮次锁死为假忙碌。
@@ -2167,6 +2221,7 @@ def evaluate_queue_state(
     records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
     *,
     readonly: bool = False,
+    open_tmux_names: set[str] | None = None,
 ) -> dict[str, Any]:
     """评估当前会话是否满足队列自动注入条件。
 
@@ -2176,9 +2231,14 @@ def evaluate_queue_state(
     - ``blocked_by_card``: ``[end, end-5]`` 轮内是否存在交互卡
     - ``can_inject``: 当且仅当 ``session_stopped and not blocked_by_card`` 且未在同一轮重复注入时为真
     """
+    from frago.server.services.ui_session_runner import _accepts_kw
     from frago.session import record_reader
 
-    busy = is_session_busy(session_id)
+    busy = (
+        is_session_busy(session_id, open_tmux_names=open_tmux_names)
+        if open_tmux_names is not None and _accepts_kw(is_session_busy, "open_tmux_names")
+        else is_session_busy(session_id)
+    )
     if records is None:
         try:
             records = record_reader.read_records(session_id, tail=True, limit=200)
@@ -2551,6 +2611,16 @@ def try_auto_inject(
                     "next_retry_after_ms": int(next_retry_after_ms),
                     **state,
                 }
+        if not sync:
+            busy_wait_s = _busy_retry_remaining_s(session_id, head_item_id)
+            if busy_wait_s > 0.0:
+                return {
+                    "injected": False,
+                    "reason": "busy_backoff",
+                    "item": None,
+                    "retry_after_s": round(busy_wait_s, 2),
+                    **state,
+                }
 
         inject_fd = _try_acquire_inject_lock(session_id)
         if inject_fd is None:
@@ -2774,6 +2844,8 @@ def try_auto_inject(
                             st["next_retry_after_ms"] = int(time.time() * 1000) + int(
                                 backoff_s * 1000
                             )
+                    else:
+                        _record_busy_retry(session_id, item_id)
                     _write_queue_state(directory, st)
                     prepend_item(session_id, earliest)
 
@@ -2799,6 +2871,7 @@ def try_auto_inject(
                         deliv_jobs.append(job_id)
                         st["delivered_job_ids"] = deliv_jobs[-100:]
                     _clear_retry_ledger_locked(st)
+                    _clear_busy_retry_state(session_id)
                     st.pop("inflight_item_id", None)
                     st.pop("inflight_job_id", None)
                     _write_queue_state(directory, st)

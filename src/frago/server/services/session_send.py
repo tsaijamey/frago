@@ -475,8 +475,16 @@ _USER_ERROR_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "当前终端画面已切离原对话（进入列表分栏或新建屏），已自动拦截投递以免误新建会话；请先恢复原对话终端后再重试。",
     ),
     (
-        re.compile(r"消息投喂未落地", re.IGNORECASE),
+        re.compile(r"正在(?:初始化或)?执行前台生成|暂不可输入", re.IGNORECASE),
+        "会话终端正在处理上一条内容，暂不可输入；已保留原内容，可稍后重试或改用排队发送。",
+    ),
+    (
+        re.compile(r"(?:消息|首句)投喂未落地", re.IGNORECASE),
         "消息已发送到终端但未确认进入当前对话记录，已清空输入框防止错发；请确认终端状态后再试。",
+    ),
+    (
+        re.compile(r"进程在(?:首句)?投喂期间已意外退出", re.IGNORECASE),
+        "会话终端进程在发送期间意外退出，消息未送达，请重试或重新打开会话。",
     ),
     (
         re.compile(r"Interrupt\s+reinjection\s+failed\s+to\s+land", re.IGNORECASE),

@@ -595,3 +595,222 @@ class TestQueueCircuitBreakerAndRebuild:
             "agy 消息投喂未落地：已尝试 3 次回车，会话记录仍未增长（baseline=26642）"
         )
         assert "未确认进入当前对话记录" in msg2
+
+
+class TestAgy161PopupFalseBusyAndProseViewDrift:
+    """回归（2026-12-19 9f542db0 / c0cadcee 实机排障）：
+    1. agy 1.6.1 Auto 模式空闲窗格挂着残留自动补全浮层（No matches + ↑/↓ Navigate + esc to cancel）
+       不误判为忙，且 _submit 自动发送 Escape 收起浮层后再正常投递；
+    2. agy 1.6.1 真实执行中的盲文转轮（Working... / 5/6 steps · Running command...）即使被
+       多行清单顶在距底 10+ 行处，仍必须严格判忙并 0 击键拦截；
+    3. 助手回复正文引用「◆ Agent View │ ◆ New conversation」绝不误触发 view_drifted；
+    4. 后台巡检（sync=False）遇瞬时 busy 执行纯内存指数退避（2s->4s->8s->15s），不每秒空转刷 queue_rev。
+    """
+
+    def test_idle_pane_with_stale_autocomplete_popup_not_busy_and_auto_dismissed_on_submit(
+        self, monkeypatch
+    ):
+        popup_pane = (
+            "  • 投递结果：已成功发出并回读确认（2026-12-19 16:18）。\n\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "   No matches\n\n"
+            "  ↑/↓ Navigate · enter Select · tab Complete\n"
+            "esc to cancel                                 auto · Gemini Neon · high\n"
+        )
+        clean_idle_pane = (
+            "  • 投递结果：已成功发出并回读确认（2026-12-19 16:18）。\n\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts                               auto · Gemini Neon · high\n"
+        )
+
+        assert agy_driver._has_autocomplete_popup(popup_pane) is True
+        assert agy_driver.is_terminal_busy(popup_pane) is False
+        assert agy_driver._READY.matches(popup_pane) is False
+
+        panes = [popup_pane, clean_idle_pane]
+        sess = MagicMock()
+        sess.session_id = AGY_SID
+        sess.tmux_name = f"frago-agent-{AGY_SID}"
+        sess.capture_pane.side_effect = lambda: panes.pop(0) if panes else clean_idle_pane
+        sess._poll_interval_s = 0.0
+        sess._sleep = lambda _s: None
+
+        sizes = [2416065, 2416500]
+        monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: None)
+        monkeypatch.setattr(
+            agy_driver, "_transcript_size", lambda _s: sizes.pop(0) if sizes else 2416500
+        )
+        monkeypatch.setattr(agy_driver, "_prepare_agy_prompt", lambda p, **_k: p)
+
+        agy_driver._submit(sess, "config配置好像也在表格里")
+
+        assert sess.send_keys.call_args_list[0].args == ("Escape",)
+        assert sess.send_keys.call_args_list[1].args == ("Enter",)
+        sess.send_text.assert_called_once_with("config配置好像也在表格里")
+
+    def test_active_braille_spinner_with_checklist_and_auto_mode_is_still_busy(self):
+        checklist_busy_pane = (
+            "● Running (uv run pytest -q ...)\n"
+            "⢿  5/6 steps · Running command... 3s\n"
+            "  ⎿  ✓ 核对仓库基线与相关源码链路\n"
+            "     ✓ 排查并设计 R1 agy冷启动闭环与认领超时\n"
+            "     ✓ 排查并设计 R2 常驻池异步驱逐\n"
+            "     ✓ 排查并剖析 R3 路由异步缓存、CPU热点与钩子耗时\n"
+            "     ✓ 落地后端修改与本体登记\n"
+            "     ● 编写并跑通新增及全量回归单测与性能实测\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel                                 auto · Gemini Neon · high\n"
+        )
+        working_busy_pane = (
+            "> config配置好像也在表格里\n"
+            "⣯  Working...\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel                                 auto · Gemini Neon · high\n"
+        )
+        steps_done_working_pane = (
+            "⣯  ✓ 6/6 steps · Working...\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel                                 auto · Gemini Neon · high\n"
+        )
+
+        for busy_pane in (checklist_busy_pane, working_busy_pane, steps_done_working_pane):
+            assert agy_driver.is_terminal_busy(busy_pane) is True
+            assert agy_driver._READY.matches(busy_pane) is False
+            sess = MagicMock()
+            sess.session_id = AGY_SID
+            sess.tmux_name = f"frago-agent-{AGY_SID}"
+            sess.capture_pane.return_value = busy_pane
+            with pytest.raises(TmuxSendError) as exc_info:
+                agy_driver._submit(sess, "忙碌时不应打字")
+            assert exc_info.value.error_kind == "busy"
+            sess.send_text.assert_not_called()
+            sess.send_keys.assert_not_called()
+
+    def test_auto_mode_cron_idle_pane_with_shortcuts_footer_not_busy(self):
+        cron_auto_pane = (
+            "● 已设好定时巡检。\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel · 1 cron active · ? for shortcuts\n"
+        )
+        assert agy_driver.is_terminal_busy(cron_auto_pane) is False
+        assert agy_driver._READY.matches(cron_auto_pane) is True
+
+    def test_assistant_prose_quoting_agent_view_and_new_conversation_never_triggers_view_drift(
+        self, monkeypatch
+    ):
+        prose_pane = (
+            "  实测证据与数据明细\n\n"
+            "  • 真实失败活现场：2026-12-19 15:24:55 用户新建的会话至今仍以孤儿终端"
+            "僵死在 ◆ Agent View │ ◆ New conversation 分栏界面。\n"
+            "  • 其余验收均已通过。\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts                               auto · Gemini Neon · high\n"
+        )
+        scrolled_top_prose_pane = (
+            "  • 真实失败活现场：僵死在 ◆ Agent View │ ◆ New conversation 分栏界面。\n"
+            "────────────────────────────────────────\n"
+            "> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts                               auto · Gemini Neon · high\n"
+        )
+        for pane in (prose_pane, scrolled_top_prose_pane):
+            assert agy_driver.is_agent_view_split(pane) is False
+            assert agy_driver.is_view_drifted(pane, had_baseline=True) is False
+            assert agy_driver._READY.matches(pane) is True
+
+        sess = MagicMock()
+        sess.session_id = AGY_SID
+        sess.tmux_name = f"frago-agent-{AGY_SID}"
+        sess.capture_pane.return_value = prose_pane
+        sess._poll_interval_s = 0.0
+        sess._sleep = lambda _s: None
+        sizes = [541443, 542000]
+        monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: None)
+        monkeypatch.setattr(
+            agy_driver, "_transcript_size", lambda _s: sizes.pop(0) if sizes else 542000
+        )
+        monkeypatch.setattr(agy_driver, "_prepare_agy_prompt", lambda p, **_k: p)
+
+        agy_driver._submit(sess, "继续推进下一步")
+        sess.send_text.assert_called_once_with("继续推进下一步")
+        sess.send_keys.assert_called_once_with("Enter")
+
+    def test_background_patrol_busy_backoff_prevents_one_second_spin_loop_without_tripping_circuit(
+        self, monkeypatch
+    ):
+        mono = {"t": 1000.0}
+        monkeypatch.setattr(workbench_queue.time, "monotonic", lambda: mono["t"])
+
+        # Intercept Thread so sync=False runs deterministically inline without race
+        class _InlineThread:
+            def __init__(self, target, **_kwargs):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        monkeypatch.setattr(workbench_queue.threading, "Thread", _InlineThread)
+
+        busy_calls = {"n": 0}
+
+        def fake_busy_then_ok(*_a, **_k):
+            busy_calls["n"] += 1
+            return busy_calls["n"] >= 3
+
+        monkeypatch.setattr(workbench_queue, "_send_prompt", fake_busy_then_ok)
+        workbench_queue.enqueue(
+            AGY_SID, text="排队消息", prompt="排队消息", auto_schedule=False
+        )
+        rev_after_enqueue = workbench_queue.get_queue_control_state(AGY_SID)["queue_rev"]
+
+        # 1st attempt fails with busy -> sets 2.0s in-memory backoff
+        r1 = workbench_queue.try_auto_inject(AGY_SID, sync=False)
+        assert r1["reason"] == "delivering"
+        assert busy_calls["n"] == 1
+        rev_after_first = workbench_queue.get_queue_control_state(AGY_SID)["queue_rev"]
+        assert rev_after_first > rev_after_enqueue
+
+        # 1s later -> skipped by busy_backoff with ZERO pop / ZERO queue_rev bump
+        mono["t"] += 1.0
+        r_skip = workbench_queue.try_auto_inject(AGY_SID, sync=False)
+        assert r_skip["injected"] is False
+        assert r_skip["reason"] == "busy_backoff"
+        assert busy_calls["n"] == 1
+        assert workbench_queue.get_queue_control_state(AGY_SID)["queue_rev"] == rev_after_first
+
+        # After 2s -> 2nd attempt fails with busy -> sets 4.0s backoff
+        mono["t"] += 1.1
+        workbench_queue.try_auto_inject(AGY_SID, sync=False)
+        assert busy_calls["n"] == 2
+        mono["t"] += 3.0
+        r_skip2 = workbench_queue.try_auto_inject(AGY_SID, sync=False)
+        assert r_skip2["reason"] == "busy_backoff"
+        assert busy_calls["n"] == 2
+
+        # Never trips circuit breaker and never pollutes persisted retry ledger
+        ctrl = workbench_queue.get_queue_control_state(AGY_SID)
+        assert ctrl["queue_suspended"] is False
+        assert ctrl["block_reason"] is None
+        st = workbench_queue._read_queue_state(workbench_queue.queue_dir(AGY_SID))
+        assert st.get("consecutive_hard_failures") is None
+
+        # After 4s -> 3rd attempt succeeds and clears busy retry state
+        mono["t"] += 1.5
+        workbench_queue.try_auto_inject(AGY_SID, sync=False)
+        assert busy_calls["n"] == 3
+        assert workbench_queue.list_queue(AGY_SID) == []
+        assert AGY_SID not in workbench_queue._busy_retry_state

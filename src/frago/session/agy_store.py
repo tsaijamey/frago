@@ -53,6 +53,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_BINDINGS_PATH = Path.home() / ".frago" / "agy-sessions.json"
 BINDINGS_PATH = _DEFAULT_BINDINGS_PATH
 _claim_lock = threading.RLock()
+_bindings_cache_lock = threading.Lock()
+# abs_path -> ((mtime_ns, size, ino), parsed_dict)
+_bindings_cache: dict[str, tuple[tuple[int, int, int], dict[str, dict[str, Any]]]] = {}
 
 
 def _bindings_path() -> Path:
@@ -1549,12 +1552,26 @@ def list_conversations(
             rows = []
         finally:
             conn.close()
+    bindings_snapshot = _load_bindings()
+    bound_dir_by_cid: dict[str, str] = {}
+    for entry in bindings_snapshot.values():
+        cid_b = entry.get("agy_conversation_id")
+        dir_b = entry.get("directory")
+        if (
+            isinstance(cid_b, str)
+            and cid_b
+            and cid_b not in bound_dir_by_cid
+            and isinstance(dir_b, str)
+            and dir_b.strip()
+        ):
+            bound_dir_by_cid[cid_b] = strip_windows_drive_leading_slash(dir_b.strip())
+
     raw_convs = [
         AgyConversation(
             conversation_id=str(row[0]),
             title=str(row[1] or ""),
             preview=str(row[2] or ""),
-            workspace=_workspace_of(row[3]) or (bound_directory(str(row[0])) or ""),
+            workspace=_workspace_of(row[3]) or bound_dir_by_cid.get(str(row[0]), ""),
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
@@ -1572,7 +1589,7 @@ def list_conversations(
         else [c for c in raw_convs if not c.is_native_subagent]
     )
     seen_ids = {conv.conversation_id for conv in out}
-    for entry in _load_bindings().values():
+    for entry in bindings_snapshot.values():
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid in seen_ids:
             continue
@@ -1626,12 +1643,26 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
             rows = []
         finally:
             conn.close()
+    bindings_snapshot = _load_bindings()
+    bound_dir_by_cid: dict[str, str] = {}
+    for entry in bindings_snapshot.values():
+        cid_b = entry.get("agy_conversation_id")
+        dir_b = entry.get("directory")
+        if (
+            isinstance(cid_b, str)
+            and cid_b
+            and cid_b not in bound_dir_by_cid
+            and isinstance(dir_b, str)
+            and dir_b.strip()
+        ):
+            bound_dir_by_cid[cid_b] = strip_windows_drive_leading_slash(dir_b.strip())
+
     out = [
         AgyConversation(
             conversation_id=str(row[0]),
             title=str(row[1] or ""),
             preview=str(row[2] or ""),
-            workspace=_workspace_of(row[3]) or (bound_directory(str(row[0])) or ""),
+            workspace=_workspace_of(row[3]) or bound_dir_by_cid.get(str(row[0]), ""),
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
@@ -1643,7 +1674,7 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
         if row and row[0]
     ]
     seen_ids = {conv.conversation_id for conv in out}
-    for entry in _load_bindings().values():
+    for entry in bindings_snapshot.values():
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid not in ids_set or cid in seen_ids:
             continue
@@ -1896,8 +1927,12 @@ def _iter_fresh_unclaimed_transcripts(
         if cid in taken:
             continue
         conv = conversations.get(cid)
-        if conv is not None and conv.workspace and not matches_workspace(conv):
-            continue
+        if conv is not None:
+            if conv.workspace and not matches_workspace(conv):
+                continue
+            # 已在摘要库里且最后修改早于本次启动锚点超过 60s 的历史旧会话，跳过逐目录 stat()
+            if conv.last_modified > 0 and conv.last_modified + 60.0 < since_s:
+                continue
         if (
             (conv is None or not conv.workspace)
             and last_conv_by_cid
@@ -1946,6 +1981,15 @@ def claim_conversation(
 
     找不到返回 None，NEVER 抛。
     """
+    # 极速命中：若该 handle 已由 SessionStart 钩子或前序轮询绑定，且不在排除集合中、
+    # 且不是原生子代理，直接 O(1) 返回，免去锁内全库扫描 2400+ 会话与目录。
+    if handle:
+        already = get_binding(handle)
+        if already and (not exclude_ids or already not in exclude_ids):
+            found = list_conversations_by_ids([already])
+            if not any(c.conversation_id == already and c.is_native_subagent for c in found):
+                return already
+
     all_conversations = {
         c.conversation_id: c for c in list_conversations(include_native_subagents=True)
     }
@@ -2163,8 +2207,20 @@ def claim_and_bind(
 
 # ── 身份映射 ────────────────────────────────────────────────────────
 def _load_bindings() -> dict[str, dict[str, Any]]:
-    """读映射文件。不存在 / 损坏一律当"没有绑定"，NEVER 让调用方崩。"""
+    """读映射文件（带 ``(mtime_ns, size, ino)`` 内存缓存）。不存在 / 损坏一律当"没有绑定"，NEVER 让调用方崩。"""
     path = _bindings_path()
+    key = os.path.abspath(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _bindings_cache_lock:
+            _bindings_cache.pop(key, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _bindings_cache_lock:
+        cached = _bindings_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return {k: dict(v) for k, v in cached[1].items()}
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
@@ -2176,7 +2232,12 @@ def _load_bindings() -> dict[str, dict[str, Any]]:
         return {}
     if not isinstance(parsed, dict):
         return {}
-    return {k: v for k, v in parsed.items() if isinstance(v, dict)}
+    clean = {k: v for k, v in parsed.items() if isinstance(v, dict)}
+    with _bindings_cache_lock:
+        if len(_bindings_cache) > 16:
+            _bindings_cache.clear()
+        _bindings_cache[key] = (sig, {k: dict(v) for k, v in clean.items()})
+    return clean
 
 
 def _save_bindings(bindings: dict[str, dict[str, Any]]) -> None:
@@ -2191,6 +2252,8 @@ def _save_bindings(bindings: dict[str, dict[str, Any]]) -> None:
     except OSError:
         Path(tmp_name).unlink(missing_ok=True)
         raise
+    with _bindings_cache_lock:
+        _bindings_cache.pop(os.path.abspath(path), None)
 
 
 def get_binding(frago_session_id: str) -> str | None:
@@ -2237,10 +2300,14 @@ def _is_caller_of_handle(frago_session_id: str, candidate_conversation_id: str) 
             return True
     except Exception:
         pass
+    if handle.startswith("webui-"):
+        return False
     try:
         from frago.session.async_dispatch import list_dispatch_jobs
 
-        for job in list_dispatch_jobs(target_session_id=handle):
+        for job in list_dispatch_jobs(
+            target_session_id=handle, active_only=True, _reconcile=False
+        ):
             if str(job.caller_session_id or "").strip() == cid:
                 return True
     except Exception:
@@ -2281,28 +2348,29 @@ def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> 
             "claimed_at": int(time.time() * 1000),
         }
         _save_bindings(bindings)
-    try:
-        from frago.session.async_dispatch import sync_claimed_target_session_id
+    if not (frago_session_id or "").startswith("webui-"):
+        try:
+            from frago.session.async_dispatch import sync_claimed_target_session_id
 
-        sync_claimed_target_session_id(
-            frago_session_id,
-            conversation_id,
-            agent_type="agy",
-            cwd=directory,
-        )
-    except Exception:
-        logger.debug(
-            "sync_claimed_target_session_id failed for %s -> %s",
-            frago_session_id,
-            conversation_id,
-            exc_info=True,
-        )
-    try:
-        from frago.server.routes import workbench as workbench_routes
-
-        workbench_routes._invalidate_session_rows_cache()
-    except Exception:
-        pass
+            sync_claimed_target_session_id(
+                frago_session_id,
+                conversation_id,
+                agent_type="agy",
+                cwd=directory,
+            )
+        except Exception:
+            logger.debug(
+                "sync_claimed_target_session_id failed for %s -> %s",
+                frago_session_id,
+                conversation_id,
+                exc_info=True,
+            )
+    # 仅当当前进程本身已加载服务端路由模块时才失效进程内缓存，
+    # 绝不在短命 CLI / agy-hook 子进程里冷导入整个 FastAPI 后端（曾白白耗时 1.5–2.5s）。
+    workbench_routes = sys.modules.get("frago.server.routes.workbench")
+    if workbench_routes is not None:
+        with contextlib.suppress(Exception):
+            workbench_routes._invalidate_session_rows_cache()
     return True
 
 

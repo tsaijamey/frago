@@ -720,6 +720,13 @@ def create_app(
             # the server, and it tells a visitor nothing they did not already
             # learn from the request failing.
             return JSONResponse(status_code=404, content={"detail": "Not found"})
+        payload = getattr(exc, "payload", None)
+        if isinstance(payload, dict):
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=payload,
+                headers=getattr(exc, "headers", None),
+            )
         return await default_handler(request, exc)
 
     # Global error handler for consistent API error responses

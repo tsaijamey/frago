@@ -727,6 +727,13 @@ class _DispatchDirBucket:
     entries: dict[str, _DispatchSnapshotEntry] = dataclasses.field(default_factory=dict)
     deleted_gen: dict[str, int] = dataclasses.field(default_factory=dict)
     scan_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    dir_mtime_ns: int = 0
+    last_full_scan_mono: float = 0.0
+
+
+_DISPATCH_FAST_PATH_MIN_ENTRIES = 64
+_DISPATCH_FULL_SCAN_INTERVAL_S = 5.0
+_DISPATCH_ACTIVE_STATUSES = frozenset({"pending", "running", "delivering"})
 
 
 _DISPATCH_WRITE_GEN: int = 0
@@ -791,9 +798,67 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
         assert orig_bucket is not None
 
     with orig_bucket.scan_lock:
+        try:
+            cur_dir_mtime_ns = os.stat(root).st_mtime_ns
+        except OSError:
+            return []
+        now_mono = time.monotonic()
         with _DISPATCH_INDEX_LOCK:
             prev_entries = dict(orig_bucket.entries)
             scan_gen = _DISPATCH_WRITE_GEN
+            can_fast_recheck = (
+                orig_bucket.initialized
+                and len(prev_entries) >= _DISPATCH_FAST_PATH_MIN_ENTRIES
+                and cur_dir_mtime_ns == orig_bucket.dir_mtime_ns
+                and (now_mono - orig_bucket.last_full_scan_mono) < _DISPATCH_FULL_SCAN_INTERVAL_S
+            )
+
+        if can_fast_recheck:
+            # 大目录快速增量路径（0 sidecar 文件）：目录 mtime 未变且在 5s 对账窗内，
+            # 仅对当前活跃（非终态）任务单做 stat() 校验，避免每 2s 巡检重复对数千个历史终态文件 scandir+stat。
+            updated_entries: dict[str, _DispatchSnapshotEntry] = {}
+            removed_names: set[str] = set()
+            fast_hits = 0
+            fast_reloads = 0
+            for name, cached in prev_entries.items():
+                if cached.job.status not in _DISPATCH_ACTIVE_STATUSES:
+                    fast_hits += 1
+                    continue
+                fpath = root / name
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    removed_names.add(name)
+                    continue
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                if sig == cached.sig:
+                    fast_hits += 1
+                    continue
+                job = _read_dispatch_job_file(fpath)
+                if job is None:
+                    removed_names.add(name)
+                else:
+                    updated_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job, written_gen=0)
+                    fast_reloads += 1
+
+            with _DISPATCH_INDEX_LOCK:
+                _DISPATCH_CACHE_STATS["hits"] += fast_hits
+                _DISPATCH_CACHE_STATS["reloads"] += fast_reloads
+                if _DISPATCH_INDEX_BUCKETS.get(key) is orig_bucket:
+                    for name in removed_names:
+                        live = orig_bucket.entries.get(name)
+                        if live is None or live.written_gen <= scan_gen:
+                            orig_bucket.entries.pop(name, None)
+                    for name, new_entry in updated_entries.items():
+                        live = orig_bucket.entries.get(name)
+                        if live is None or live.written_gen <= scan_gen:
+                            orig_bucket.entries[name] = new_entry
+                    return [orig_bucket.entries[name].job for name in sorted(orig_bucket.entries)]
+                merged = dict(prev_entries)
+                for name in removed_names:
+                    merged.pop(name, None)
+                merged.update(updated_entries)
+                return [merged[name].job for name in sorted(merged)]
 
         new_entries: dict[str, _DispatchSnapshotEntry] = {}
         hits = 0
@@ -848,6 +913,8 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
                 orig_bucket.deleted_gen.clear()
             orig_bucket.entries = new_entries
             orig_bucket.initialized = True
+            orig_bucket.dir_mtime_ns = cur_dir_mtime_ns
+            orig_bucket.last_full_scan_mono = time.monotonic()
             return [new_entries[name].job for name in sorted(new_entries)]
 
 
@@ -1205,6 +1272,20 @@ def list_callback_inbox_jobs(
     sid = (caller_session_id or "").strip()
     if not sid:
         return []
+    # 极速短路：若可重建轻索引 `.active-callback-callers.json` 已播种且不旧于账本目录，
+    # 且目标发起方不在待消化集合中，直接 O(1) 返回空列表（避免短命 hook 进程冷扫数千历史 JSON）。
+    root = dispatch_store_dir_readonly()
+    idx_path = root / _ACTIVE_CALLBACK_CALLERS_FILENAME
+    try:
+        if idx_path.is_file() and root.is_dir():
+            idx_st = os.stat(idx_path)
+            root_st = os.stat(root)
+            if idx_st.st_mtime_ns >= root_st.st_mtime_ns:
+                callers, seeded = _read_active_callback_callers_raw()
+                if seeded and sid not in callers:
+                    return []
+    except OSError:
+        pass
     allowed = {s.strip().lower() for s in states}
     matched: list[AsyncDispatchJob] = []
     for job in list_dispatch_jobs(

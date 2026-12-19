@@ -1599,6 +1599,86 @@ def test_async_dispatch_default_wall_timeout_safety_net(monkeypatch):
     assert _resolve_effective_dispatch_timeout(_make_job(None)) == 0.0
 
 
+def test_prepare_agy_prompt_spools_short_message_with_chinese_quotes_and_sanitizes_preview(
+    app_dir,
+):
+    """回归（d292e410 实机）：短消息含中文双引号 “ / ” 或单引号 ‘ / ’ 时必须走文件载体且预览行无触发字符。"""
+    from frago.session.adapters import agy_records
+
+    repro_multiline = (
+        "理解不正确。\n\n"
+        "1，酷炫而低调的彩色背景\n"
+        "2，所有的界面不是“窗口”的体感，而是整个背景就是每一个窗口的最外层容器。\n\n"
+        "其他菜单也类似。"
+    )
+    prepared = agy_driver._prepare_agy_prompt(repro_multiline, session_id="webui-quote-repro")
+    assert "<frago-prompt-file " in prepared
+    assert agy_driver._AGY_MAC_OPTION_TRIGGER_RE.search(prepared) is None
+
+    restored, _ = agy_records._split_user_input(f"<USER_REQUEST>\n{prepared}\n</USER_REQUEST>")
+    assert restored == repro_multiline
+
+    # 首行本身含中文双引号 / 单引号时，preview_suffix 同样不能残留 “ / ” / ‘ / ’
+    single_line_quote = "请把“窗口”改成‘平铺’样式，≤ 3 列"
+    prepared_single = agy_driver._prepare_agy_prompt(
+        single_line_quote, session_id="webui-quote-first-line"
+    )
+    assert "<frago-prompt-file " in prepared_single
+    assert agy_driver._AGY_MAC_OPTION_TRIGGER_RE.search(prepared_single) is None
+    assert '"窗口"' in prepared_single
+    restored_single, _ = agy_records._split_user_input(
+        f"<USER_REQUEST>\n{prepared_single}\n</USER_REQUEST>"
+    )
+    assert restored_single == single_line_quote
+
+
+def test_prepare_agy_prompt_keeps_plain_short_messages_and_decision_answers_inline(app_dir):
+    """不含 macOS Option-as-Alt 触发字符的短消息与决策卡回传维持内联直投，不额外落文件。"""
+    answer = "【answer】A · 修复并恢复会话 —— 注入官方关闭开关并重启生效（不提交推送）"
+    assert agy_driver._prepare_agy_prompt(answer, session_id="webui-plain") == answer
+
+
+def test_tmux_open_injects_agy_mac_option_as_alt_disable_by_default(app_dir):
+    """agy 会话经 TmuxAgentSession.open() 启动时默认注入 AGY_CLI_MAC_OPTION_AS_ALT=0，允许显式覆写。"""
+    from frago.agent_driver.driver import load_driver
+    from frago.agent_driver.tmux_session import TmuxAgentSession
+
+    calls: list[list[str]] = []
+
+    def _fake_runner(argv: list[str]) -> str:
+        calls.append(list(argv))
+        if argv[:2] == ["tmux", "capture-pane"]:
+            return ">\n? for shortcuts\n"
+        return ""
+
+    drv = load_driver("agy")
+    sess = TmuxAgentSession(
+        "webui-mac-opt-default",
+        drv,
+        str(app_dir),
+        runner=_fake_runner,
+        sleep=lambda _s: None,
+    )
+    sess.open(ready_timeout_s=1.0)
+    new_session_cmd = next(c for c in calls if c[:2] == ["tmux", "new-session"])
+    assert "AGY_CLI_MAC_OPTION_AS_ALT=0" in new_session_cmd
+
+    calls.clear()
+    sess_override = TmuxAgentSession(
+        "webui-mac-opt-override",
+        drv,
+        str(app_dir),
+        env={"AGY_CLI_MAC_OPTION_AS_ALT": "1"},
+        runner=_fake_runner,
+        sleep=lambda _s: None,
+    )
+    sess_override.open(ready_timeout_s=1.0)
+    override_cmd = next(c for c in calls if c[:2] == ["tmux", "new-session"])
+    assert "AGY_CLI_MAC_OPTION_AS_ALT=1" in override_cmd
+    assert "AGY_CLI_MAC_OPTION_AS_ALT=0" not in override_cmd
+
+
+
 
 
 
