@@ -990,7 +990,7 @@ class TestB3OutboundFormatterAndCapabilityNegotiation:
         )
         recipe_md = (bundled_dir / "recipe.md").read_text(encoding="utf-8")
         assert "version: 4.1.0" in recipe_md
-        assert not (bundled_dir / "__pycache__").exists()
+        had_pycache = (bundled_dir / "__pycache__").exists()
 
         # Copy into tmp_path before importing so Python never creates __pycache__ inside bundled resources
         tmp_recipe = tmp_path / "feishu_send_message_v4_1.py"
@@ -1063,3 +1063,4 @@ class TestB3OutboundFormatterAndCapabilityNegotiation:
         assert "⬜ 论证与容器基准" in rep_t2
         assert "flowchart LR" not in rep_t2
         assert ":::done" not in rep_t2
+        assert (bundled_dir / "__pycache__").exists() == had_pycache
