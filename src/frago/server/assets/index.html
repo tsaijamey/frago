@@ -36,16 +36,51 @@
          一下另一套主题的底色。数值与 globals.css 里的 --page-bg 一致。 */
       html[data-theme='dark'] { background-color: #141414; color-scheme: dark; }
       html[data-theme='light'] { background-color: #f2f2f2; color-scheme: light; }
+      /* P2-1: Frago OS 2.0 首帧氛围底色，消除冷启动灰闪 */
+      html[data-ui-version='v2'][data-theme='dark'] { background-color: #060a12; color-scheme: dark; }
+      html[data-ui-version='v2'][data-theme='light'] { background-color: #eef3f8; color-scheme: light; }
+      html[data-ui-version='v2'][data-theme='dark'] #frago-loading { background-color: #060a12; }
+      html[data-ui-version='v2'][data-theme='light'] #frago-loading { background-color: #eef3f8; }
     </style>
     <script>
-      // 主题要在第一帧之前定下来。React 挂上之前谁都没机会改 <html>，
-      // 这一段读回上次的选择，页面就不会先按 dark 画一帧再跳成 light。
+      // 主题与界面版本要在第一帧之前定下来。React 挂上之前谁都没机会改 <html>，
+      // 这一段同步读取 URL ?ui=v1|v2 与 localStorage，页面就不会先按旧主题/旧壳闪一帧。
       (function () {
         try {
-          var saved = localStorage.getItem('theme');
-          if (saved === 'light' || saved === 'dark') {
-            document.documentElement.setAttribute('data-theme', saved);
+          var savedTheme = localStorage.getItem('theme');
+          if (savedTheme === 'light' || savedTheme === 'dark') {
+            document.documentElement.setAttribute('data-theme', savedTheme);
           }
+          var sp = new URLSearchParams(window.location.search || '');
+          var hashStr = window.location.hash || '';
+          var hqIdx = hashStr.indexOf('?');
+          var hsp = hqIdx >= 0 ? new URLSearchParams(hashStr.slice(hqIdx + 1)) : null;
+          var uiParam = sp.get('ui') || (hsp && hsp.get('ui'));
+          var persistParam = sp.get('persist') || (hsp && hsp.get('persist'));
+          var savedUi = localStorage.getItem('frago-ui-version');
+          var ui =
+            uiParam === 'v1' || uiParam === 'v2'
+              ? uiParam
+              : savedUi === 'v1' || savedUi === 'v2'
+                ? savedUi
+                : 'v1';
+          if ((uiParam === 'v1' || uiParam === 'v2') && persistParam !== '0' && persistParam !== 'false') {
+            localStorage.setItem('frago-ui-version', ui);
+          }
+          document.documentElement.setAttribute('data-ui-version', ui);
+          var bgMap = {
+            aurora: 'aurora',
+            'aurora-slate': 'aurora',
+            prism: 'prism',
+            'twilight-prism': 'prism',
+            nebula: 'nebula',
+            'forest-nebula': 'nebula',
+            minimal: 'minimal',
+            'serene-pure': 'minimal',
+          };
+          var rawBg = sp.get('bg') || (hsp && hsp.get('bg')) || localStorage.getItem('frago-v2-bg-preset') || 'aurora';
+          var bg = bgMap[String(rawBg).toLowerCase()] || 'aurora';
+          document.documentElement.setAttribute('data-v2-bg', bg);
         } catch (_) {
           // localStorage 不可用时保留标签上的默认值
         }
@@ -211,6 +246,6 @@
         }
       };
     </script>
-    <script src="./assets/index-zVa0bBDQ.js"></script>
+    <script src="./assets/index-g3mGrH8U.js"></script>
   </body>
 </html>
