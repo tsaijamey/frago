@@ -1009,10 +1009,13 @@ async def _finalize_workbench_rows(
             seen_card_sids.add(sid)
             unique_cards.append(card)
             onto_rec = onto_by_sid.get(sid)
-            parent_map[sid] = (
-                card.parent_session_id
-                or (onto_rec.parent_session_id if onto_rec is not None else None)
+            onto_parent_sid = (
+                getattr(onto_rec, "parent_session_id", None) if onto_rec is not None else None
             )
+            onto_rel_kind = (
+                getattr(onto_rec, "relation_kind", None) if onto_rec is not None else None
+            )
+            parent_map[sid] = card.parent_session_id or onto_parent_sid
             card_origin = str(getattr(card, "origin", "human") or "human")
             card_rel = getattr(card, "relation", None)
             card_rel_kind = (
@@ -1021,8 +1024,8 @@ async def _finalize_workbench_rows(
                 else getattr(card_rel, "kind", None)
             )
             if not card_rel_kind and onto_rec is not None:
-                if onto_rec.relation_kind:
-                    card_rel_kind = onto_rec.relation_kind
+                if onto_rel_kind:
+                    card_rel_kind = onto_rel_kind
                 elif int(getattr(onto_rec, "clone_depth", 0) or 0) >= 1:
                     card_rel_kind = "clone"
             if card_rel_kind == "clone" and card_origin == "worker":
@@ -1034,8 +1037,8 @@ async def _finalize_workbench_rows(
                 and card.parent_session_id
                 and card_rel_kind in (None, "dispatch")
                 and onto_rec is not None
-                and onto_rec.relation_kind in (None, "dispatch")
-                and onto_rec.parent_session_id != card.parent_session_id
+                and onto_rel_kind in (None, "dispatch")
+                and onto_parent_sid != card.parent_session_id
             ):
                 dispatch_parent_heals[sid] = card.parent_session_id
             emp_job = emp_job_by_target.get(sid)
@@ -1245,9 +1248,13 @@ async def _finalize_workbench_rows(
                 onto_parent = onto_by_sid.get(cur)
                 if onto_parent is None:
                     return None
-                origin = "worker" if onto_parent.is_worker else str(onto_parent.origin or "human")
-                rel_kind = onto_parent.relation_kind
-                next_parent = onto_parent.parent_session_id
+                origin = (
+                    "worker"
+                    if getattr(onto_parent, "is_worker", False)
+                    else str(getattr(onto_parent, "origin", None) or "human")
+                )
+                rel_kind = getattr(onto_parent, "relation_kind", None)
+                next_parent = getattr(onto_parent, "parent_session_id", None)
             is_flat_worker = origin == "worker" and rel_kind not in ("branch", "handoff", "clone")
             if not is_flat_worker:
                 return cur
@@ -1265,7 +1272,7 @@ async def _finalize_workbench_rows(
             or (
                 onto_rec is not None
                 and (
-                    onto_rec.relation_kind == "clone"
+                    getattr(onto_rec, "relation_kind", None) == "clone"
                     or int(getattr(onto_rec, "clone_depth", 0) or 0) >= 1
                 )
             )
@@ -1275,7 +1282,7 @@ async def _finalize_workbench_rows(
         cur = (
             getattr(card, "parent_session_id", None)
             or parent_by_sid.get(sid)
-            or (onto_rec.parent_session_id if onto_rec is not None else None)
+            or (getattr(onto_rec, "parent_session_id", None) if onto_rec is not None else None)
         )
         visited: set[str] = {sid}
         for _ in range(8):
@@ -1286,14 +1293,20 @@ async def _finalize_workbench_rows(
             if found:
                 return found
             onto_parent = onto_by_sid.get(cur)
-            if onto_parent is not None and onto_parent.employee_id:
+            if onto_parent is not None and getattr(onto_parent, "employee_id", None):
                 return onto_parent.employee_id
             cur = parent_by_sid.get(cur) or (
-                onto_parent.parent_session_id if onto_parent is not None else None
+                getattr(onto_parent, "parent_session_id", None) if onto_parent is not None else None
             )
         return None
 
     def _build_rows() -> list[dict[str, Any]]:
+        from frago.ontology.runtime import (
+            classify_employee_work_source,
+            format_employee_work_source_label,
+            resolve_channel_display_label,
+        )
+
         shared_jobs = resolved_dispatch_jobs
         running_callers, callback_callers = _dispatch_states_by_caller(
             active_target_ids=active_target_ids,
@@ -1308,7 +1321,105 @@ async def _finalize_workbench_rows(
                 tid = (getattr(j, "target_session_id", None) or "").strip()
                 if tid:
                     clone_job_by_target[tid] = j
-        effective_running_parents = running_worker_parents | running_callers
+
+        resolved_emp_by_sid: dict[str, str | None] = {
+            card.session_id: _resolve_employee_id(card)
+            for card, *_rest in computed_states
+        }
+
+        def _find_attributed_ancestor(sid: str) -> tuple[str | None, str | None]:
+            """沿 parent_session_id 向上回溯最多 8 跳，寻找最近的归属员工祖先 `(emp_id, parent_sid)`。"""
+            cur = parent_by_sid.get(sid)
+            visited: set[str] = {sid}
+            for _ in range(8):
+                if not cur or cur in visited:
+                    break
+                visited.add(cur)
+                anc_emp = resolved_emp_by_sid.get(cur) or direct_employee_by_sid.get(cur)
+                if anc_emp:
+                    return anc_emp, cur
+                onto_parent = onto_by_sid.get(cur)
+                if onto_parent is not None and getattr(onto_parent, "employee_id", None):
+                    return str(onto_parent.employee_id).strip() or None, cur
+                cur = parent_by_sid.get(cur) or (
+                    getattr(onto_parent, "parent_session_id", None)
+                    if onto_parent is not None
+                    else None
+                )
+            return None, None
+
+        running_plain_workers_by_parent: dict[str, set[str]] = {}
+        running_collabs_by_parent: dict[str, set[str]] = {}
+        attributed_worker_parents: set[str] = set()
+
+        for (
+            card,
+            _name,
+            _alive,
+            st,
+            _is_alive,
+            lc_state,
+            _tool_aborted,
+            _abort_reason,
+        ) in computed_states:
+            if not (st == "running" or lc_state in ("running", "queued")):
+                continue
+            sid = card.session_id
+            onto_rec_c = onto_by_sid.get(sid)
+            rel_c = card_rel_kind_by_sid.get(sid)
+            is_clone_c = (
+                rel_c == "clone"
+                or sid in clone_job_by_target
+                or (
+                    onto_rec_c is not None
+                    and (
+                        getattr(onto_rec_c, "relation_kind", None) == "clone"
+                        or int(getattr(onto_rec_c, "clone_depth", 0) or 0) >= 1
+                    )
+                )
+            )
+            if is_clone_c:
+                continue
+            origin_c = str(getattr(card, "origin", "human") or "human")
+            emp_c = resolved_emp_by_sid.get(sid)
+            emp_job_c = emp_job_by_target.get(sid)
+            direct_parent_c = parent_by_sid.get(sid) or (
+                (getattr(emp_job_c, "caller_session_id", None) or "").strip() or None
+                if emp_job_c is not None
+                else None
+            )
+            if origin_c == "worker" and not emp_c:
+                if direct_parent_c:
+                    attributed_worker_parents.add(direct_parent_c)
+                _anc_emp, anc_sid = _find_attributed_ancestor(sid)
+                target_parent = anc_sid or direct_parent_c
+                if target_parent:
+                    attributed_worker_parents.add(target_parent)
+                    running_plain_workers_by_parent.setdefault(target_parent, set()).add(sid)
+            elif (origin_c == "worker" or emp_job_c is not None) and emp_c and direct_parent_c and direct_parent_c != sid:
+                attributed_worker_parents.add(direct_parent_c)
+                running_collabs_by_parent.setdefault(direct_parent_c, set()).add(sid)
+
+        for job in shared_jobs or ():
+            j_st = str(getattr(job, "status", "") or "").strip().lower()
+            if j_st not in ("pending", "running"):
+                continue
+            cid = (getattr(job, "caller_session_id", None) or "").strip()
+            tid = (getattr(job, "target_session_id", None) or "").strip() or (
+                getattr(job, "job_id", "") or ""
+            )
+            if not cid or not tid or cid == tid:
+                continue
+            if cid not in running_callers and tid not in active_target_ids:
+                continue
+            j_kind = getattr(job, "kind", None)
+            if j_kind == "employee":
+                running_collabs_by_parent.setdefault(cid, set()).add(tid)
+            elif j_kind == "worker":
+                _anc_emp, anc_sid = _find_attributed_ancestor(tid)
+                running_plain_workers_by_parent.setdefault(anc_sid or cid, set()).add(tid)
+
+        effective_running_parents = running_worker_parents | running_callers | attributed_worker_parents
         existing_observer_dirs = (
             _scan_existing_observer_dirs()
             if _observer_slots_state is _DEFAULT_OBSERVER_SLOTS_STATE and len(computed_states) > 20
@@ -1332,10 +1443,16 @@ async def _finalize_workbench_rows(
         ) in computed_states:
             if keep_sids is not None and card.session_id not in keep_sids:
                 continue
-            employee_id = _resolve_employee_id(card)
+            employee_id = resolved_emp_by_sid.get(card.session_id)
             if filter_employee_id is not None and employee_id != filter_employee_id:
                 continue
-            has_running_worker = card.session_id in effective_running_parents
+            plain_workers = set(running_plain_workers_by_parent.get(card.session_id, ()))
+            collab_workers = set(running_collabs_by_parent.get(card.session_id, ()))
+            has_running_worker = (
+                (card.session_id in effective_running_parents)
+                or bool(plain_workers)
+                or bool(collab_workers)
+            )
             callback_queued = card.session_id in callback_callers
             onto_rec = onto_by_sid.get(card.session_id)
             clone_job = clone_job_by_target.get(card.session_id)
@@ -1347,7 +1464,7 @@ async def _finalize_workbench_rows(
             is_clone = (
                 rel_kind == "clone"
                 or onto_clone_depth >= 1
-                or (onto_rec is not None and onto_rec.relation_kind == "clone")
+                or (onto_rec is not None and getattr(onto_rec, "relation_kind", None) == "clone")
                 or clone_job is not None
             )
             effective_clone_depth = (
@@ -1397,6 +1514,8 @@ async def _finalize_workbench_rows(
             if all_tasks_done and status != "running":
                 has_running_worker = False
                 callback_queued = False
+                plain_workers.clear()
+                collab_workers.clear()
             need_decision = _session_needs_decision(
                 card,
                 status=status,
@@ -1449,18 +1568,30 @@ async def _finalize_workbench_rows(
                         or (getattr(clone_job, "caller_session_id", None) if clone_job is not None else None)
                     )
             emp_job = emp_job_by_target.get(card.session_id)
+            extra_dict = onto_extra if isinstance(onto_extra, dict) else {}
             caller_employee_id: str | None = None
             caller_employee_title: str | None = None
-            if emp_job is not None and not is_clone:
-                caller_employee_id = (
-                    (getattr(emp_job, "caller_employee_id", None) or "").strip() or None
-                )
-                if not caller_employee_id:
-                    caller_sid = (getattr(emp_job, "caller_session_id", None) or "").strip()
+            if not is_clone:
+                if emp_job is not None:
+                    caller_employee_id = (
+                        (getattr(emp_job, "caller_employee_id", None) or "").strip() or None
+                    )
+                if not caller_employee_id and extra_dict.get("caller_employee_id"):
+                    caller_employee_id = str(extra_dict.get("caller_employee_id")).strip() or None
+                if not caller_employee_id and (
+                    emp_job is not None
+                    or (effective_origin == "worker" and employee_id is not None)
+                ):
+                    caller_sid = (
+                        (getattr(emp_job, "caller_session_id", None) or "").strip()
+                        if emp_job is not None
+                        else ""
+                    ) or (parent_by_sid.get(card.session_id) or "")
                     if caller_sid:
                         caller_onto = onto_by_sid.get(caller_sid)
                         caller_employee_id = (
-                            direct_employee_by_sid.get(caller_sid)
+                            resolved_emp_by_sid.get(caller_sid)
+                            or direct_employee_by_sid.get(caller_sid)
                             or (caller_onto.employee_id if caller_onto is not None else None)
                             or active_employee_by_sid.get(caller_sid)
                         )
@@ -1470,9 +1601,57 @@ async def _finalize_workbench_rows(
                         caller_post.title if caller_post is not None else caller_employee_id
                     )
 
+            attributed_employee_id: str | None = None
+            attributed_parent_session_id: str | None = None
+            if effective_origin == "worker" and not employee_id and not is_clone:
+                attributed_employee_id, attributed_parent_session_id = _find_attributed_ancestor(
+                    card.session_id
+                )
+
+            work_source = classify_employee_work_source(
+                origin=effective_origin,
+                relation_kind=rel_kind,
+                is_clone=is_clone,
+                is_local_ops=is_local_ops,
+                employee_id=employee_id,
+                caller_employee_id=caller_employee_id,
+                is_employee_dispatch=(emp_job is not None and not is_clone),
+            )
+            effective_row_title = custom_title if custom_title is not None else card.title
+            channel_label: str | None = (
+                resolve_channel_display_label(
+                    conv_key=extra_dict.get("conv_key"),
+                    channel=extra_dict.get("channel"),
+                    title=effective_row_title,
+                )
+                if work_source == "channel"
+                else None
+            )
+            work_source_label = format_employee_work_source_label(
+                work_source,
+                caller_employee_title=caller_employee_title,
+                caller_employee_id=caller_employee_id,
+                channel_label=channel_label,
+            )
+            schedule_id = (
+                str(extra_dict.get("schedule_id")).strip() or None
+                if extra_dict.get("schedule_id")
+                else None
+            )
+            schedule_name = (
+                str(extra_dict.get("schedule_name")).strip() or None
+                if extra_dict.get("schedule_name")
+                else None
+            )
+
             row = {
                 **card_data,
                 "origin": effective_origin,
+                "work_source": work_source,
+                "work_source_label": work_source_label,
+                "channel_label": channel_label,
+                "schedule_id": schedule_id,
+                "schedule_name": schedule_name,
                 "clone_depth": effective_clone_depth,
                 "clone_label": clone_label,
                 "host_session_id": _resolve_host_session_id(card),
@@ -1490,6 +1669,8 @@ async def _finalize_workbench_rows(
                 "employee_title": employee_title,
                 "employee_color": employee_color,
                 "employee_avatar": employee_avatar,
+                "attributed_employee_id": attributed_employee_id,
+                "attributed_parent_session_id": attributed_parent_session_id,
                 "caller_employee_id": caller_employee_id,
                 "caller_employee_title": caller_employee_title,
                 "raw_title": card.title,
@@ -1499,6 +1680,8 @@ async def _finalize_workbench_rows(
                 "alive": is_alive,
                 "local_ops": is_local_ops,
                 "has_running_worker": has_running_worker,
+                "running_worker_count": len(plain_workers),
+                "running_collab_count": len(collab_workers),
                 "callback_queued": callback_queued,
                 "callback_inbox": callback_inbox_map.get(card.session_id)
                 or {"count": 0, "blocked_reason": None, "items": []},
@@ -1637,7 +1820,7 @@ async def _collect_employee_session_rows_fast(
                     lineage_all.add(child_sid)
                     onto_child = onto_by_sid.get(child_sid)
                     child_is_clone = onto_child is not None and (
-                        onto_child.relation_kind == "clone"
+                        getattr(onto_child, "relation_kind", None) == "clone"
                         or int(getattr(onto_child, "clone_depth", 0) or 0) >= 1
                     )
                     if (

@@ -2145,13 +2145,27 @@ def _closeout_dispatch_target(
                     summary=summary if old_target_state == "error" else None,
                 )
 
-        default_origin = "worker" if job.kind == "worker" else "terminal"
+        default_origin = "worker" if job.kind in ("worker", "employee") else "terminal"
         svc.ensure_managed_session(
             clean_sid,
             agent_kernel_id=job.agent or "claude",
             origin=default_origin,
             initial_state="running",
         )
+        if job.employee_id or getattr(job, "caller_employee_id", None):
+            with contextlib.suppress(Exception):
+                managed = svc.get_session(clean_sid)
+                if managed is not None:
+                    dirty_meta = False
+                    if job.employee_id and not managed.employee_id:
+                        managed.employee_id = str(job.employee_id).strip() or None
+                        dirty_meta = True
+                    caller_emp = str(getattr(job, "caller_employee_id", "") or "").strip()
+                    if caller_emp and not managed.extra.get("caller_employee_id"):
+                        managed.extra["caller_employee_id"] = caller_emp
+                        dirty_meta = True
+                    if dirty_meta:
+                        svc.store.save(managed)
 
         svc.complete_turn_if_current(
             clean_sid,
@@ -3765,14 +3779,22 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         with contextlib.suppress(Exception):
             rec = get_post(job.employee_id)
             if rec is not None:
+                keep_active_handle = (
+                    not unclaimed_agy
+                    and bool(job.target_session_id)
+                    and (
+                        norm_status == "needs_input"
+                        or getattr(job, "blocked_reason", None) == "decision_card"
+                    )
+                )
                 drop_ids = {old_target}
-                if unclaimed_agy and job.target_session_id:
+                if not keep_active_handle and job.target_session_id:
                     drop_ids.add(job.target_session_id)
                 cleaned_ids = [
                     s for s in rec.active_session_ids if s and s not in drop_ids
                 ]
                 if (
-                    not unclaimed_agy
+                    keep_active_handle
                     and job.target_session_id
                     and job.target_session_id not in cleaned_ids
                 ):

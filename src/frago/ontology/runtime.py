@@ -98,6 +98,21 @@ class SessionOriginState(StrEnum):
     CHANNEL = "channel"
 
 
+class EmployeeWorkSourceState(StrEnum):
+    HUMAN = "human"
+    DISPATCH = "dispatch"
+    CHANNEL = "channel"
+    SCHEDULE = "schedule"
+    CLONE = "clone"
+
+
+class EmployeeActivityState(StrEnum):
+    AWAITING_DECISION = "awaiting_decision"
+    RUNNING = "running"
+    RECENT_ACTIVE = "recent_active"
+    IDLE = "idle"
+
+
 class DeliverySurfaceState(StrEnum):
     WEBUI_WORKBENCH = "webui_workbench"
     NATIVE_TERMINAL = "native_terminal"
@@ -153,6 +168,46 @@ SESSION_VALID_LIFECYCLE_STATES: tuple[str, ...] = tuple(s.value for s in Session
 SESSION_VALID_ORIGINS: tuple[str, ...] = tuple(s.value for s in SessionOriginState)
 SESSION_VALID_DELIVERY_SURFACES: tuple[str, ...] = tuple(s.value for s in DeliverySurfaceState)
 GOVERNANCE_PROFILE_INSTANCES: tuple[str, ...] = tuple(g.value for g in GovernanceProfile)
+
+#: 员工工作来源与员工活跃态受控闭集，唯一真源为 `frago.json` 的
+#: `EmployeeWorkSourceState` 与 `EmployeeActivityState`。
+EMPLOYEE_WORK_SOURCES: tuple[str, ...] = tuple(
+    DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeWorkSourceState").get("allowed_values")
+    or tuple(s.value for s in EmployeeWorkSourceState)
+)
+EMPLOYEE_ACTIVITY_STATES: tuple[str, ...] = tuple(
+    DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeActivityState").get("allowed_values")
+    or tuple(s.value for s in EmployeeActivityState)
+)
+EMPLOYEE_WORK_SOURCE_FILTER_BUCKETS: Mapping[str, tuple[str, ...]] = {
+    str(k): tuple(str(x) for x in v)
+    for k, v in (
+        DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeWorkSourceState").get("filter_buckets")
+        or {
+            "all": list(EMPLOYEE_WORK_SOURCES),
+            "direct": ["human", "clone"],
+            "dispatch": ["dispatch"],
+            "channel_or_schedule": ["channel", "schedule"],
+        }
+    ).items()
+}
+EMPLOYEE_WORK_SOURCE_LABELS_ZH: Mapping[str, str] = {
+    str(k): str(v)
+    for k, v in (
+        DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeWorkSourceState").get("display_labels_zh")
+        or {
+            "human": "你安排的",
+            "dispatch": "跨岗协同",
+            "channel": "外部渠道",
+            "schedule": "定时巡检",
+            "clone": "分身",
+        }
+    ).items()
+}
+SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS: tuple[str, ...] = tuple(
+    DEFAULT_DOMAIN_REGISTRY.get_spec("ScheduleRuleSpec").get("employee_attribution_kinds")
+    or ("employee", "prompt")
+)
 
 SESSION_BLOCK_REASONS: tuple[str, ...] = (
     "running",
@@ -273,6 +328,96 @@ def normalize_session_origin(raw_origin: str | None, *, is_worker: bool = False)
             sorted(SESSION_VALID_ORIGINS),
         )
     return fallback
+
+
+def resolve_channel_display_label(
+    *,
+    conv_key: str | None = None,
+    channel: str | None = None,
+    title: str | None = None,
+) -> str:
+    """将外部渠道会话的原始标识（conv_key/channel）映射为纯普通人可读中文短标，绝不暴露原始 ID。"""
+    raw_key = str(conv_key or "").strip().lower()
+    raw_ch = str(channel or "").strip().lower()
+    raw_title = str(title or "").strip()
+    combined = f"{raw_ch}:{raw_key}"
+    if "feishu" in combined or "lark" in combined or "飞书" in raw_title:
+        if ":oc_" in raw_key or raw_key.startswith("oc_") or "group" in raw_key or "群" in raw_title:
+            return "飞书群"
+        if ":ou_" in raw_key or raw_key.startswith("ou_") or "p2p" in raw_key:
+            return "飞书私聊"
+        return "飞书群"
+    if "slack" in combined:
+        return "Slack"
+    if "teams" in combined:
+        return "Teams"
+    if "wechat" in combined or "wx" in combined or "微信" in raw_title:
+        return "微信"
+    if "email" in combined or "mail" in combined:
+        return "邮件"
+    return EMPLOYEE_WORK_SOURCE_LABELS_ZH.get("channel", "外部渠道")
+
+
+def classify_employee_work_source(
+    *,
+    origin: str | None,
+    relation_kind: str | None = None,
+    is_clone: bool = False,
+    is_local_ops: bool = False,
+    employee_id: str | None = None,
+    caller_employee_id: str | None = None,
+    is_employee_dispatch: bool = False,
+) -> str:
+    """依据唯一本体 `EmployeeWorkSourceState` 将归属员工的工作会话归类为 5 类来源之一。"""
+    clean_origin = str(origin or "human").strip().lower()
+    clean_rel = str(relation_kind or "").strip().lower() or None
+    if is_clone or clean_rel == "clone":
+        return EmployeeWorkSourceState.CLONE.value
+    if clean_origin == "channel":
+        return EmployeeWorkSourceState.CHANNEL.value
+    if clean_origin == "schedule" or (is_local_ops and clean_origin != "worker"):
+        return EmployeeWorkSourceState.SCHEDULE.value
+    if (
+        is_employee_dispatch
+        or (clean_origin == "worker" and bool(str(employee_id or "").strip()))
+        or (clean_rel == "dispatch" and bool(str(caller_employee_id or "").strip()))
+    ):
+        return EmployeeWorkSourceState.DISPATCH.value
+    return EmployeeWorkSourceState.HUMAN.value
+
+
+def format_employee_work_source_label(
+    work_source: str,
+    *,
+    caller_employee_title: str | None = None,
+    caller_employee_id: str | None = None,
+    channel_label: str | None = None,
+) -> str:
+    """将 `EmployeeWorkSourceState` 格式化为前端直接展示的普通人语言短标。"""
+    clean_src = str(work_source or "human").strip().lower()
+    if clean_src == EmployeeWorkSourceState.DISPATCH.value:
+        caller_name = str(caller_employee_title or caller_employee_id or "").strip()
+        return f"来自 {caller_name}" if caller_name else EMPLOYEE_WORK_SOURCE_LABELS_ZH.get("dispatch", "跨岗协同")
+    if clean_src == EmployeeWorkSourceState.CHANNEL.value:
+        clean_ch = str(channel_label or "").strip()
+        return clean_ch or EMPLOYEE_WORK_SOURCE_LABELS_ZH.get("channel", "外部渠道")
+    return EMPLOYEE_WORK_SOURCE_LABELS_ZH.get(clean_src, EMPLOYEE_WORK_SOURCE_LABELS_ZH.get("human", "你安排的"))
+
+
+def resolve_employee_activity_state(
+    *,
+    active_task_count: int,
+    pending_decision_count: int,
+    total_session_count: int,
+) -> str:
+    """依据唯一本体 `EmployeeActivityState` 推导员工岗位的四档互斥实时状态。"""
+    if int(pending_decision_count or 0) > 0:
+        return EmployeeActivityState.AWAITING_DECISION.value
+    if int(active_task_count or 0) > 0:
+        return EmployeeActivityState.RUNNING.value
+    if int(total_session_count or 0) > 0:
+        return EmployeeActivityState.RECENT_ACTIVE.value
+    return EmployeeActivityState.IDLE.value
 
 
 def derive_delivery_surface_state(

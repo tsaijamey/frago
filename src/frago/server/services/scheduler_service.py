@@ -316,20 +316,24 @@ class SchedulerService:
         disallowed_tools: list[str] | None = None,
         employee_id: str | None = None,
         session_title_template: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
         with locked_file(self._schedules_path, timeout_s=self._CONFIG_LOCK_TIMEOUT_S, exclusive=True):
             self._load(strict=True)
             before_count = len(self._schedules)
-            clean_emp = str(employee_id).strip() if employee_id else None
+            clean_emp = str(employee_id).strip().lstrip("@") if employee_id else None
             clean_tpl = str(session_title_template).strip() if session_title_template else None
-            if clean_emp:
-                kind = "employee"
+            explicit_kind = str(kind or "").strip().lower() or None
+            if explicit_kind in ("employee", "recipe", "command", "prompt"):
+                resolved_kind = explicit_kind
+            elif clean_emp:
+                resolved_kind = "employee"
             elif command:
-                kind = "command"
+                resolved_kind = "command"
             elif recipe_name:
-                kind = "recipe"
+                resolved_kind = "recipe"
             else:
-                kind = "prompt"
+                resolved_kind = "prompt"
             schedule_name = (
                 name
                 or recipe_name
@@ -341,7 +345,7 @@ class SchedulerService:
             schedule = {
                 "id": f"sch_{uuid.uuid4().hex[:8]}",
                 "name": schedule_name,
-                "kind": kind,
+                "kind": resolved_kind,
                 "employee_id": clean_emp,
                 "session_title_template": clean_tpl,
                 "prompt": schedule_prompt,
@@ -383,7 +387,7 @@ class SchedulerService:
                 after_count=len(self._schedules),
                 after_sha256=sha,
             )
-            logger.info("[scheduler] Added schedule %s (%s, kind=%s)", schedule["id"], schedule_name, kind)
+            logger.info("[scheduler] Added schedule %s (%s, kind=%s)", schedule["id"], schedule_name, resolved_kind)
             return schedule
 
     def update_schedule(self, schedule_id: str, **updates: Any) -> dict[str, Any] | None:
@@ -454,6 +458,67 @@ class SchedulerService:
                 changes=changes,
             )
             logger.info("[scheduler] Updated schedule %s (fields=%s)", schedule_id, sorted(changes.keys()))
+            return target
+
+    def bind_schedule_employee(
+        self,
+        schedule_id: str,
+        employee_id: str | None,
+    ) -> dict[str, Any] | None:
+        """原地绑定或解绑定时任务的归属员工（保留原有执行形态 `kind`，严守本体 `ScheduleRuleSpec` 约束）。"""
+        from frago.employee.store import get_post
+        from frago.ontology.runtime import SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS
+
+        clean_emp = str(employee_id or "").strip().lstrip("@") or None
+        if clean_emp is not None and get_post(clean_emp) is None:
+            raise ValueError(f"数字员工 @{clean_emp} 不存在或已被删除")
+
+        with locked_file(self._schedules_path, timeout_s=self._CONFIG_LOCK_TIMEOUT_S, exclusive=True):
+            self._load(strict=True)
+            before_count = len(self._schedules)
+            target: dict[str, Any] | None = None
+            for s in self._schedules:
+                if s["id"] == schedule_id:
+                    target = s
+                    break
+            if target is None:
+                return None
+
+            current_kind = str(
+                target.get("kind")
+                or (
+                    "employee"
+                    if target.get("employee_id")
+                    else ("recipe" if (target.get("recipe") or target.get("recipe_name")) else "prompt")
+                )
+            ).strip().lower()
+            if current_kind not in SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS:
+                raise ValueError(
+                    f"定时任务 {schedule_id} 的形态为 '{current_kind}'，仅 {list(SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS)} 形态支持绑定归属员工"
+                )
+            if current_kind == "employee" and clean_emp is None:
+                raise ValueError("employee 形态的定时任务必须绑定一名数字员工，不能解绑为空")
+
+            old_emp = target.get("employee_id")
+            if old_emp != clean_emp:
+                target["employee_id"] = clean_emp
+                sha = self._save()
+                self._append_audit(
+                    action="bind_employee",
+                    schedule_id=schedule_id,
+                    schedule_name=str(target.get("name") or schedule_id),
+                    before_count=before_count,
+                    after_count=len(self._schedules),
+                    after_sha256=sha,
+                    changes={"employee_id": {"before": old_emp, "after": clean_emp}},
+                )
+                logger.info(
+                    "[scheduler] Bound schedule %s (kind=%s) employee_id: %s -> %s",
+                    schedule_id,
+                    current_kind,
+                    old_emp,
+                    clean_emp,
+                )
             return target
 
     def preview_next_runs(

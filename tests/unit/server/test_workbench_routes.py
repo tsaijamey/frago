@@ -128,6 +128,12 @@ class TestSessionList:
             # 这场是人开的还是 frago 派出去的 worker、以及谁派的。左栏据此把清单摆成
             # 两层，缺了就只能靠编号形状在界面上再猜一遍。
             "origin",
+            # 本体 EmployeeWorkSourceState 唯一真源来源分类与人类可读短标（零技术黑话）。
+            "work_source",
+            "work_source_label",
+            "channel_label",
+            "schedule_id",
+            "schedule_name",
             "parent_session_id",
             "host_session_id",
             # 作为子会话的种类（派活 / 分支 / 交接 / 同岗分身）与收口没有。分支算人开的，却也折在原会话下。
@@ -152,11 +158,16 @@ class TestSessionList:
             # 岗位的头像解析态（默认确定性 Micah / 内置选定 / 受控上传图及降级标记），
             # 左栏据此渲染员工头像并与员工页保持一致。
             "employee_avatar",
+            # 无岗位后台子 Worker 向上追溯命中的归属员工与顶级父会话（不改写 employee_id 本身）。
+            "attributed_employee_id",
+            "attributed_parent_session_id",
             # 跨岗调用（invoke / ask）时的调用方员工标识与名称（供筛选视图渲染「来自 <调用方>」）。
             "caller_employee_id",
             "caller_employee_title",
-            # 异步派发聚合态：是否有运行中子 Worker、是否有排队/投递中回调、是否真有待拍板事项。
+            # 异步派发聚合态：是否有运行中子 Worker、无岗位子工数、跨岗协同子任务数、是否有回调及待拍板。
             "has_running_worker",
+            "running_worker_count",
+            "running_collab_count",
             "callback_queued",
             "callback_inbox",
             "need_decision",

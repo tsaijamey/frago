@@ -266,7 +266,7 @@ def _terminate_schedule_session(
     ok: bool,
     summary: str | None = None,
 ) -> None:
-    """将已登记的定时任务本体会话收口到终态（completed / error）。"""
+    """将已登记的定时任务本体会话收口到终态（completed / error），并刷新员工在办快照。"""
     if onto_svc is None:
         return
     try:
@@ -279,6 +279,10 @@ def _terminate_schedule_session(
         logger.debug(
             "定时任务会话 %s 本体状态收口失败", session_id, exc_info=True
         )
+    with contextlib.suppress(Exception):
+        from frago.server.services.employee_usage import invalidate_employee_usage_cache
+
+        invalidate_employee_usage_cache()
 
 
 _LAST_RUN_ERROR_BUDGET = 290
@@ -479,6 +483,7 @@ def execute_prompt(
     pending: str | None = None,
     schedule_id: str | None = None,
     schedule_name: str | None = None,
+    employee_id: str | None = None,
 ) -> RunOutcome:
     """把一句自然语言任务交给 CoreAgent（frago-core 自己的 agent 循环）去办。
 
@@ -521,6 +526,12 @@ def execute_prompt(
         if not binary.exists():
             return RunOutcome(ok=False, kind="prompt", error="frago-core 还没装好（~/.frago/bin 下找不到）")
 
+        clean_emp = str(employee_id or "").strip().lstrip("@") or None
+        sched_extra: dict[str, Any] = {"schedule_kind": "prompt"}
+        if schedule_id and str(schedule_id).strip():
+            sched_extra["schedule_id"] = str(schedule_id).strip()
+        if schedule_name and str(schedule_name).strip():
+            sched_extra["schedule_name"] = str(schedule_name).strip()
         try:
             from frago.session.service import get_default_session_service
 
@@ -532,7 +543,14 @@ def execute_prompt(
                 initial_prompt=prompt,
                 is_worker=False,
                 cwd=workdir,
+                employee_id=clean_emp,
+                extra=sched_extra,
             )
+            if clean_emp:
+                with contextlib.suppress(Exception):
+                    from frago.server.services.employee_usage import invalidate_employee_usage_cache
+
+                    invalidate_employee_usage_cache(clean_emp)
         except Exception:  # noqa: BLE001 — 本体记账失败不应阻断定时任务调度执行
             onto_svc = None
             logger.debug(
@@ -567,6 +585,9 @@ def execute_prompt(
             proc_env["FRAGO_SCHEDULE_ID"] = str(schedule_id).strip()
         if schedule_name and str(schedule_name).strip():
             proc_env["FRAGO_SCHEDULE_NAME"] = str(schedule_name).strip()
+        if clean_emp:
+            # 轻量巡检归属统筹岗位：仅标注巡检归属环境变量，不注入 FRAGO_EMPLOYEE_ID 以避免自调或角色守卫误拦。
+            proc_env["FRAGO_SCHEDULE_OWNER_EMPLOYEE_ID"] = clean_emp
 
         # CoreAgent 自己按 --timeout 收场并交出那一行结论；这里多等一分钟只是兜底，
         # 防的是它连收场都做不到。
@@ -1491,7 +1512,16 @@ def execute_employee(
                         is_worker=False,
                         cwd=workdir,
                         employee_id=record.member_post_id,
+                        extra={
+                            "schedule_id": schedule_id or None,
+                            "schedule_name": schedule_name or None,
+                            "schedule_kind": "employee",
+                        },
                     )
+            with contextlib.suppress(Exception):
+                from frago.server.services.employee_usage import invalidate_employee_usage_cache
+
+                invalidate_employee_usage_cache(record.member_post_id)
             _set_session_title_safe(real_sid, session_title, agent_kernel)
             rem = max(0.1, deadline - time.monotonic())
             turn = kernel_backend.run_turn(
@@ -1550,7 +1580,16 @@ def execute_employee(
                         is_worker=False,
                         cwd=workdir,
                         employee_id=record.member_post_id,
+                        extra={
+                            "schedule_id": schedule_id or None,
+                            "schedule_name": schedule_name or None,
+                            "schedule_kind": "employee",
+                        },
                     )
+            with contextlib.suppress(Exception):
+                from frago.server.services.employee_usage import invalidate_employee_usage_cache
+
+                invalidate_employee_usage_cache(record.member_post_id)
             _set_session_title_safe(real_sid, session_title, agent_kernel)
             turn_status = str(res.status or "ok")
             answer_text = str(res.text or "").strip()
@@ -1870,16 +1909,22 @@ async def run_scheduled(schedule: dict[str, Any]) -> RunOutcome:
         # 统一决策收件箱中已获人类拍板或超期策略收口的回执同样摆到前面，按回执执行不再重问。
         resume_text = sr.load(sid)
         pending_note = get_decision_inbox_service().note_for_schedule(sid)
+        prompt_kwargs: dict[str, Any] = {
+            "resume": sr.section(resume_text) if resume_text else None,
+            "pending": pending_note,
+            "schedule_id": sid,
+            "schedule_name": schedule.get("name"),
+        }
+        bound_emp = schedule.get("employee_id")
+        if bound_emp:
+            prompt_kwargs["employee_id"] = bound_emp
         outcome = await asyncio.to_thread(
             execute_prompt, schedule.get("prompt") or "", timeout,
             schedule.get("instructions"),
             schedule.get("allowed_tools") or [], schedule.get("disallowed_tools") or [],
             schedule.get("cwd"),
             title,
-            resume=sr.section(resume_text) if resume_text else None,
-            pending=pending_note,
-            schedule_id=sid,
-            schedule_name=schedule.get("name"),
+            **prompt_kwargs,
         )
         outcome.session_title = title
         sr.record(schedule, outcome)

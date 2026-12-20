@@ -879,7 +879,11 @@ class SessionOntologyStore:
                 raise FileGuardError(
                     f"Failed to persist lifecycle state '{new_state}' for session '{clean_id}'"
                 )
-            return rec
+            pruned_emp = rec.employee_id
+            should_prune = normalized in {"completed", "error", "cancelled"}
+        if should_prune:
+            _prune_employee_active_handles([(clean_id, pruned_emp)])
+        return rec
 
     def batch_reconcile_states(
         self,
@@ -888,6 +892,7 @@ class SessionOntologyStore:
         """Apply multiple `(session_id, target_state, summary[, waiting_reason])` reconciliations atomically."""
         if not updates:
             return 0
+        terminal_to_prune: list[tuple[str, str | None]] = []
         with self._locked():
             records = self._read_disk_unlocked(raise_on_error=True)
             now_ts = int(time.time())
@@ -929,9 +934,13 @@ class SessionOntologyStore:
                 elif target != "awaiting_input":
                     rec.waiting_reason = None
                 changed += 1
+                if target in {"completed", "error", "cancelled"}:
+                    terminal_to_prune.append((clean_id, rec.employee_id))
             if changed and not self._write_disk_unlocked(records):
                 raise FileGuardError("Failed to persist batch lifecycle state reconciliations")
-            return changed
+        if terminal_to_prune:
+            _prune_employee_active_handles(terminal_to_prune)
+        return changed
 
     def reconcile_dispatch_parents(
         self,
@@ -1016,6 +1025,28 @@ class SessionOntologyStore:
             rec.updated_at = int(time.time())
             self._write_disk_unlocked(records)
             return rec
+
+
+def _prune_employee_active_handles(pairs: list[tuple[str, str | None]]) -> None:
+    """在本体会话进入终态后，同步摘除员工岗位 `active_session_ids` 中的滞留句柄（非阻塞兜底）。"""
+    if not pairs:
+        return
+    with contextlib.suppress(Exception):
+        from frago.employee.service import prune_terminal_sessions_from_posts
+
+        by_emp: dict[str | None, list[str]] = {}
+        for sid, emp_id in pairs:
+            clean_sid = str(sid or "").strip()
+            if not clean_sid:
+                continue
+            clean_emp = str(emp_id or "").strip() or None
+            by_emp.setdefault(clean_emp, []).append(clean_sid)
+        for emp_id, sids in by_emp.items():
+            prune_terminal_sessions_from_posts(
+                sids,
+                employee_id=emp_id,
+                preserve_ontology_attribution=emp_id is None,
+            )
 
 
 _DEFAULT_SESSION_STORE = SessionOntologyStore()

@@ -52,7 +52,13 @@ def schedule_group():
 @click.option(
     "--employee",
     default=None,
-    help="原生绑定数字员工岗位 ID（如 stock、qa），自动带入员工工作目录、业务语境与会话追踪",
+    help="原生绑定数字员工岗位 ID（如 stock、qa），以 employee 形态完整带入员工工作目录、业务语境与会话追踪",
+)
+@click.option(
+    "--bind-employee",
+    "bind_employee",
+    default=None,
+    help="--prompt 轻量定时巡检专用：保留 prompt 形态，同时将巡检会话归属至对应统筹员工卡片（显示『定时巡检』标签）",
 )
 @click.option(
     "--title-template",
@@ -98,6 +104,7 @@ def schedule_add(
     disallowed_tools: tuple[str, ...],
     command: str | None,
     employee: str | None,
+    bind_employee: str | None,
     title_template: str | None,
     cwd: str | None,
     params: str | None,
@@ -146,6 +153,16 @@ def schedule_add(
         raise SystemExit(1)
 
     clean_emp = employee.strip().lstrip("@") if employee else None
+    clean_bind_emp = bind_employee.strip().lstrip("@") if bind_employee else None
+    if clean_emp and clean_bind_emp:
+        click.echo("Error: --employee 与 --bind-employee 不能同时使用。")
+        raise SystemExit(1)
+    if clean_bind_emp and not prompt:
+        click.echo("Error: --bind-employee 仅可与 --prompt 定时巡检任务搭配使用。")
+        raise SystemExit(1)
+    if clean_bind_emp and (recipe_name or command):
+        click.echo("Error: --bind-employee 不能与 RECIPE_NAME 或 --command 混用。")
+        raise SystemExit(1)
 
     # 四选一：--employee 可搭配 --prompt 作为任务指令，但不可与 RECIPE_NAME / --command 混用
     primary_executors = [x for x in (recipe_name, command, clean_emp) if x]
@@ -170,12 +187,13 @@ def schedule_add(
         )
         raise SystemExit(1)
 
-    if clean_emp:
+    effective_emp = clean_emp or clean_bind_emp
+    if effective_emp:
         from frago.employee.store import get_post
 
-        if get_post(clean_emp) is None:
+        if get_post(effective_emp) is None:
             click.echo(
-                f"Error: 数字员工 @{clean_emp} 不存在。请先运行 frago employee list 查看可用岗位。"
+                f"Error: 数字员工 @{effective_emp} 不存在。请先运行 frago employee list 查看可用岗位。"
             )
             raise SystemExit(1)
 
@@ -270,22 +288,27 @@ def schedule_add(
         instructions=instructions,
         allowed_tools=list(allowed_tools),
         disallowed_tools=list(disallowed_tools),
-        employee_id=clean_emp,
+        employee_id=effective_emp,
         session_title_template=title_template,
+        kind=("prompt" if clean_bind_emp else None),
     )
 
     executor = {
         "recipe": "frago 直接执行",
         "command": "frago 直接执行",
-        "prompt": "交给 CoreAgent",
+        "prompt": (
+            f"交给 CoreAgent（归属统筹员工 @{clean_bind_emp}）"
+            if clean_bind_emp
+            else "交给 CoreAgent"
+        ),
         "employee": f"原生绑定数字员工 @{clean_emp}",
     }[schedule["kind"]]
 
     click.echo(f"Schedule created: {schedule['id']}")
     click.echo(f"  Name: {schedule['name']}")
     click.echo(f"  Kind: {schedule['kind']}（{executor}）")
-    if clean_emp:
-        click.echo(f"  Employee: @{clean_emp}")
+    if effective_emp:
+        click.echo(f"  Employee: @{effective_emp}")
     if title_template:
         click.echo(f"  Title template: {title_template}")
     if recipe_name:
@@ -365,7 +388,12 @@ def schedule_list():
         kind = s.get("kind") or (
             "employee" if s.get("employee_id") else ("recipe" if s.get("recipe") else "prompt")
         )
-        kind_display = f"emp:@{s['employee_id']}" if kind == "employee" and s.get("employee_id") else kind
+        if kind == "employee" and s.get("employee_id"):
+            kind_display = f"emp:@{s['employee_id']}"
+        elif kind == "prompt" and s.get("employee_id"):
+            kind_display = f"prompt:@{s['employee_id']}"
+        else:
+            kind_display = kind
         nf = s.get("notify") or {}
         notify_str = "—" if nf.get("on") in (None, "never") else f"{nf.get('on')}→{nf.get('to')}"
 
@@ -385,6 +413,48 @@ def schedule_remove(schedule_id: str):
     else:
         click.echo(f"Schedule {schedule_id} not found.")
         raise SystemExit(1)
+
+
+@schedule_group.command(name="bind", cls=AgentFriendlyCommand)
+@click.argument("schedule_id")
+@click.option(
+    "--employee",
+    default=None,
+    help="绑定归属数字员工 ID（如 paper-pi），支持 prompt 定时巡检与 employee 形态",
+)
+@click.option(
+    "--unbind",
+    is_flag=True,
+    default=False,
+    help="解除 prompt 定时巡检的归属员工绑定",
+)
+def schedule_bind(schedule_id: str, employee: str | None, unbind: bool):
+    """Bind or unbind a schedule's owning employee post (preserves schedule kind)."""
+    if bool(employee) == bool(unbind):
+        click.echo("Error: 请指定 --employee <员工ID> 或 --unbind（二选一）。")
+        raise SystemExit(1)
+
+    service = SchedulerService.get_instance()
+    target_emp = None if unbind else employee
+    try:
+        updated = service.bind_schedule_employee(schedule_id, target_emp)
+    except ValueError as exc:
+        click.echo(f"Error: {exc}")
+        raise SystemExit(1) from exc
+    if updated is None:
+        click.echo(f"Schedule {schedule_id} not found.")
+        raise SystemExit(1)
+
+    if updated.get("employee_id"):
+        click.echo(
+            f"Schedule {schedule_id} ({updated.get('name', '')}) bound to @{updated['employee_id']} "
+            f"(kind={updated.get('kind')}, 员工卡片将以『定时巡检』标签展示)."
+        )
+    else:
+        click.echo(
+            f"Schedule {schedule_id} ({updated.get('name', '')}) unbound from employee "
+            f"(kind={updated.get('kind')})."
+        )
 
 
 @schedule_group.command(name="toggle", cls=AgentFriendlyCommand)

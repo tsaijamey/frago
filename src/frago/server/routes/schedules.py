@@ -134,6 +134,12 @@ class SchedulePreviewResponse(BaseModel):
     runs: list[SchedulePreviewRun]
 
 
+class ScheduleEmployeeBindRequest(BaseModel):
+    """绑定或解绑定时任务的归属数字员工（支持 employee 与 prompt 两种形态）。"""
+
+    employee_id: str | None = None
+
+
 def _to_item(service: SchedulerService, raw: dict[str, Any]) -> ScheduleItem:
     enabled = raw.get("enabled", True)
     next_run = service._next_run_at(raw) if enabled else None
@@ -236,6 +242,8 @@ def _validate_write_request(req: ScheduleWriteRequest) -> dict[str, Any]:
     command = (req.command or "").strip() or None
     prompt = (req.prompt or "").strip() or None
 
+    from frago.ontology.runtime import SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS
+
     if kind == "employee":
         if not emp_id:
             raise HTTPException(status_code=422, detail="employee 形态必须选择绑定的数字员工")
@@ -252,11 +260,16 @@ def _validate_write_request(req: ScheduleWriteRequest) -> dict[str, Any]:
     elif kind == "prompt":
         if not prompt:
             raise HTTPException(status_code=422, detail="prompt 形态必须填写提示词任务")
+        if emp_id:
+            from frago.employee.store import get_post
+
+            if get_post(emp_id) is None:
+                raise HTTPException(status_code=422, detail=f"数字员工 @{emp_id} 不存在或已被删除")
 
     return {
         "name": name,
         "kind": kind,
-        "employee_id": emp_id if kind == "employee" else None,
+        "employee_id": emp_id if kind in SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS else None,
         "session_title_template": (req.session_title_template or "").strip() or None,
         "prompt": prompt or "",
         "recipe": recipe if kind == "recipe" else None,
@@ -343,6 +356,7 @@ async def api_create_schedule_structured(request: ScheduleWriteRequest) -> Sched
         disallowed_tools=clean["disallowed_tools"],
         employee_id=clean["employee_id"],
         session_title_template=clean["session_title_template"],
+        kind=clean["kind"],
     )
     if not clean["enabled"]:
         service.update_schedule(created["id"], enabled=False)
@@ -364,6 +378,23 @@ async def api_update_schedule(schedule_id: str, request: ScheduleWriteRequest) -
     _find(service, schedule_id)
     clean = _validate_write_request(request)
     updated = service.update_schedule(schedule_id, **clean)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"schedule {schedule_id} not found")
+    return _to_item(service, updated)
+
+
+@router.patch("/schedules/{schedule_id}/employee", response_model=ScheduleItem)
+async def api_bind_schedule_employee(
+    schedule_id: str,
+    request: ScheduleEmployeeBindRequest,
+) -> ScheduleItem:
+    """绑定或解绑定时任务的归属数字员工（保留原执行形态，如 prompt 定时巡检绑定统筹岗位）。"""
+    service = SchedulerService.get_instance()
+    _find(service, schedule_id)
+    try:
+        updated = service.bind_schedule_employee(schedule_id, request.employee_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail=f"schedule {schedule_id} not found")
     return _to_item(service, updated)

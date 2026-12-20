@@ -40,9 +40,10 @@ from frago.employee import (
 )
 from frago.ontology import ContractViolationError, ProjectionValidationError
 from frago.server.services.employee_usage import (
+    build_employees_global_summary,
     epoch_ms_to_iso,
     get_employee_last_used_ms_snapshot,
-    get_employee_usage_summary,
+    get_employee_usage_and_work_summary,
 )
 
 router = APIRouter()
@@ -150,8 +151,12 @@ def _post_payload(
     with_data_summary: bool = True,
     last_used_at: str | None = None,
     session_counts: dict[str, int] | None = None,
+    active_session_ids_override: list[str] | None = None,
+    work_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = record.to_dict()
+    if active_session_ids_override is not None:
+        payload["active_session_ids"] = list(active_session_ids_override)
     payload["avatar_resolved"] = resolve_avatar_state(
         record.member_post_id,
         record.avatar,
@@ -160,6 +165,8 @@ def _post_payload(
     payload["last_used_at"] = last_used_at
     if session_counts is not None:
         payload["session_counts"] = session_counts
+    if work_summary is not None:
+        payload["work_summary"] = work_summary
     if with_data_summary:
         payload["data_summary"] = _data_summary(list(record.data_slots))
     return payload
@@ -200,7 +207,12 @@ async def list_employees(
 
     def _build_full() -> dict[str, Any]:
         records = _load_posts()
-        last_used_ms, session_counts = get_employee_usage_summary(records)
+        (
+            last_used_ms,
+            session_counts,
+            active_session_ids_by_emp,
+            work_summaries,
+        ) = get_employee_usage_and_work_summary(records)
         ordered = sorted(
             records,
             key=lambda r: (-(last_used_ms.get(r.member_post_id) or -1), r.member_post_id),
@@ -214,10 +226,15 @@ async def list_employees(
                     session_counts=session_counts.get(
                         r.member_post_id, {"active": 0, "total": 0}
                     ),
+                    active_session_ids_override=active_session_ids_by_emp.get(
+                        r.member_post_id, []
+                    ),
+                    work_summary=work_summaries.get(r.member_post_id),
                 )
                 for r in ordered
             ],
             "total": len(ordered),
+            "summary": build_employees_global_summary(ordered, work_summaries),
         }
 
     return await run_in_threadpool(_build_full)

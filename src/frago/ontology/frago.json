@@ -421,13 +421,25 @@
           "management",
           "execution"
         ],
+        "work_summary_fields": [
+          "activity_state",
+          "active_task_count",
+          "pending_decision_count",
+          "total_session_count",
+          "running_worker_count",
+          "running_collab_count",
+          "active_source_counts",
+          "active_tasks"
+        ],
         "current_code_locations": [
           "src/frago/employee/store.py",
           "src/frago/employee/avatar.py",
           "src/frago/employee/service.py",
-          "src/frago/cli/employee_commands.py"
+          "src/frago/cli/employee_commands.py",
+          "src/frago/server/services/employee_usage.py",
+          "src/frago/server/routes/employees.py"
         ],
-        "description": "主动型固定员工的持久岗位编制与领地资源（#teams 工牌）：跨会话恒定保存员工画像、职能类型（role_type，可选受控闭集：'management' 管理职能 | 'execution' 执行职能 | None 未配置待迁移，读取历史数据严禁静默赋默认值）、视觉外观配置（color 与 avatar：默认确定性 Micah / 内置 Micah 选定 / 内置多套风格预设图 / 受控本地栅格图引用，作为反刚性 ~R 属性随岗位单文件落盘、无旁路文件）、专属管理的 KnowledgeDomain 列表、专属管理的 RecipeModule 与 DataSlot 底账路径及允许调用的命令范围。"
+        "description": "主动型固定员工的持久岗位编制与领地资源（#teams 工牌）：跨会话恒定保存员工画像、职能类型（role_type，可选受控闭集：'management' 管理职能 | 'execution' 执行职能 | None 未配置待迁移，读取历史数据严禁静默赋默认值）、视觉外观配置（color 与 avatar：默认确定性 Micah / 内置 Micah 选定 / 内置多套风格预设图 / 受控本地栅格图引用，作为反刚性 ~R 属性随岗位单文件落盘、无旁路文件）、专属管理的 KnowledgeDomain 列表、专属管理的 RecipeModule 与 DataSlot 底账路径及允许调用的命令范围。active_session_ids 仅登记非终态活跃会话句柄与未落盘启动窗口，严禁把已终结会话滞留作为运转中判据；实时在办聚合统一由 EmployeeActivityState 与 work_summary 投影提供单一真源口径。"
       },
       {
         "class_id": "DecisionInboxItem",
@@ -932,6 +944,46 @@
           "src/frago/ontology/projectors.py#MODEL_CANDIDATE_HEALTH_STATES"
         ],
         "description": "表征单条模型通道（profile_api 或 official_subscription 或 official_free）在当日快照中的评测质量态（健康态、能力分、速度分、TTFT/TPS、成本档、综合效能比与推荐档位），随每日快照生灭，绝不反写进 ~/.frago/profiles.json。"
+      },
+      {
+        "class_id": "EmployeeWorkSourceState",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "AgentSessionProcess",
+        "allowed_values": ["human", "dispatch", "channel", "schedule", "clone"],
+        "filter_buckets": {
+          "all": ["human", "dispatch", "channel", "schedule", "clone"],
+          "direct": ["human", "clone"],
+          "dispatch": ["dispatch"],
+          "channel_or_schedule": ["channel", "schedule"]
+        },
+        "display_labels_zh": {
+          "human": "你安排的",
+          "dispatch": "跨岗协同",
+          "channel": "外部渠道",
+          "schedule": "定时巡检",
+          "clone": "分身"
+        },
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py",
+          "src/frago/server/services/employee_usage.py",
+          "src/frago/server/routes/workbench.py",
+          "src/frago/server/routes/employees.py"
+        ],
+        "description": "归属至某 EmployeePostResource 的工作会话的统一业务来源质量态（human 人类直派 / dispatch 同事跨岗协同 / channel 外部渠道驱动 / schedule 定时巡检 / clone 同岗并发分身）。跨岗协同会话虽承载 origin=worker，但因显式携带被调 employee_id 而独立归类为 dispatch，严禁与 employee_id=null 的临时后台子 Worker 混为一谈；临时子 Worker 沿 parent_session_id/host_session_id 向上归因并汇总为父任务的 running_worker_count。"
+      },
+      {
+        "class_id": "EmployeeActivityState",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "EmployeePostResource",
+        "allowed_values": ["awaiting_decision", "running", "recent_active", "idle"],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py",
+          "src/frago/server/services/employee_usage.py",
+          "src/frago/server/routes/employees.py"
+        ],
+        "description": "数字员工岗位的实时活跃聚合质量态（awaiting_decision 待拍板 / running 运转中 / recent_active 近期活跃 / idle 零会话待命）。完全由经过状态机与实时存活收敛且计入后台子任务与跨岗协同联动的在办投影决定，与 session_counts、work_summary.active_tasks 及全局 summary 严格单口径恒等，严禁由滞留的 active_session_ids 触发假运转状态。"
       }
     ],
     "Occurrent.Process": [
@@ -1446,13 +1498,15 @@
         "rigidity": "+R",
         "mutability": "versioned_immutable",
         "allowed_target_kinds": ["command", "recipe", "agent_prompt", "employee"],
+        "employee_attribution_kinds": ["employee", "prompt"],
         "current_code_locations": [
           "src/frago/recipes/schedule.py",
           "src/frago/cli/schedule_commands.py",
           "src/frago/server/services/scheduler_service.py",
-          "src/frago/server/services/schedule_executor.py"
+          "src/frago/server/services/schedule_executor.py",
+          "src/frago/server/routes/schedules.py"
         ],
-        "description": "定时任务规格定义（frago schedule）：规定 cron/interval 触发规则、执行形态闭集（command / recipe / agent_prompt / employee）、绑定数字员工岗位资源（EmployeePostResource）及动态会话标题模板（session_title_template）与通知收敛条件（--notify-on change）。"
+        "description": "定时任务规格定义（frago schedule）：规定 cron/interval 触发规则、执行形态闭集（command / recipe / agent_prompt / employee）、绑定数字员工岗位资源（EmployeePostResource）及动态会话标题模板（session_title_template）与通知收敛条件（--notify-on change）。支持两类排程归属至员工岗位：employee 形态由目标员工完整岗位语境原生执行；prompt 形态保持独立轻量 CoreAgent 巡检执行引擎但显式绑定归属统筹员工（employee_id），其产出的 AgentSessionProcess 自动携带 employee_id 与 origin=schedule，在员工卡片以『定时巡检』标签显性呈现。"
       },
       {
         "class_id": "RunDomainDictSpec",
@@ -1976,7 +2030,8 @@
           "terminal_status MUST be one of {'completed', 'error', 'cancelled'}."
         ],
         "postconditions": [
-          "AgentSessionProcess transitions to terminal_status and finalizes its SessionTranscriptArtifact."
+          "AgentSessionProcess transitions to terminal_status and finalizes its SessionTranscriptArtifact.",
+          "Any EmployeePostResource.active_session_ids reference to the terminated session_id is pruned promptly while preserving historical employee_id attribution on SessionOntologyStore."
         ],
         "invariants": [
           "Once terminated, an AgentSessionProcess NEVER transitions back to 'running' or 'awaiting_input' state."

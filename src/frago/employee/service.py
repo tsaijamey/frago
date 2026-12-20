@@ -1490,7 +1490,7 @@ class EmployeeOntologyService:
 
             onto_svc = get_default_session_service()
             rec = onto_svc.get_session(clean_sid)
-            if rec is not None and not rec.employee_id and not rec.is_worker:
+            if rec is not None and not rec.employee_id:
                 rec.employee_id = post_id
                 onto_svc.store.save(rec)
         return record
@@ -2838,5 +2838,72 @@ def resolve_and_validate_clone_routing(
         "model": resolved_model,
         "subscription_state": sub_state,
     }
+
+
+def prune_terminal_sessions_from_posts(
+    session_ids: str | Sequence[str],
+    *,
+    employee_id: str | None = None,
+    base_dir: Path | None = None,
+    preserve_ontology_attribution: bool = True,
+) -> int:
+    """将已进入终态（completed / error / cancelled）的会话从员工岗位 `active_session_ids` 即时摘除。
+
+    严格遵守唯一真源契约与领域层单向零侵入隔离（严禁反向依赖 `frago.server`）：
+    1. 摘除前先确保 `SessionOntologyStore` 已保留 `employee_id` 历史归属，绝不因清理活跃句柄导致历史会话脱钩；
+    2. 给定 `employee_id` 时优先 O(1) 命中单岗位，未命中或未给定时再轻扫全部岗位文件；
+    3. 落盘后 `active_session_ids` 签名自动变化，服务端 SWR 缓存无需反向导入即自然失效。
+    """
+    if isinstance(session_ids, str):
+        to_remove = {session_ids.strip()} if session_ids.strip() else set()
+    else:
+        to_remove = {str(s).strip() for s in session_ids if str(s).strip()}
+    if not to_remove:
+        return 0
+
+    candidates: list[EmployeePostRecord] = []
+    clean_emp = str(employee_id or "").strip() or None
+    if clean_emp:
+        with contextlib.suppress(ValueError):
+            rec = get_post(validate_post_id(clean_emp), base_dir=base_dir)
+            if rec is not None and any(s in to_remove for s in rec.active_session_ids):
+                candidates.append(rec)
+    if not candidates:
+        candidates = [
+            post
+            for post in list_posts(base_dir=base_dir)
+            if any(s in to_remove for s in post.active_session_ids)
+        ]
+    if not candidates:
+        return 0
+
+    onto_svc = None
+    if preserve_ontology_attribution:
+        with contextlib.suppress(Exception):
+            from frago.session.service import can_write_ontology_store, get_default_session_service
+
+            svc = get_default_session_service()
+            if can_write_ontology_store(svc):
+                onto_svc = svc
+
+    pruned_total = 0
+    for post in candidates:
+        matched = [s for s in post.active_session_ids if s in to_remove]
+        if not matched:
+            continue
+        if onto_svc is not None:
+            for sid in matched:
+                with contextlib.suppress(Exception):
+                    onto_rec = onto_svc.get_session(sid)
+                    if onto_rec is not None and not onto_rec.employee_id:
+                        onto_rec.employee_id = post.member_post_id
+                        onto_svc.store.save(onto_rec)
+        kept = [s for s in post.active_session_ids if s and s not in to_remove]
+        if kept != post.active_session_ids:
+            pruned_total += len(post.active_session_ids) - len(kept)
+            post.active_session_ids = kept
+            save_post(post, base_dir=base_dir)
+
+    return pruned_total
 
 
