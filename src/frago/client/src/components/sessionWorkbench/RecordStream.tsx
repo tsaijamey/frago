@@ -128,9 +128,14 @@ import {
 import { parseAllImageGridOutputs } from '@/utils/imageGridBlock';
 import { cleanGoalText, extractGoalSummary, isLongLedgerText } from '@/utils/goalAnchor';
 import { isCompletedWatcherTask, partitionTasksForOverview } from '@/utils/tasksOverview';
-import { computeProgressBadge, matchActorToChildSession } from '@/utils/sessionChildrenTree';
+import {
+  aggregateChildProcesses,
+  computeProgressBadge,
+  matchActorToChildSession,
+} from '@/utils/sessionChildrenTree';
 import { ProgressDelegationSection, ProgressOriginStrip } from './ProgressChildrenSection';
 import { parseTextQuoteBlocks } from '@/utils/textQuoteBlocks';
+import { filterRecordsForSession } from '@/ontology/runtime';
 import { parseWebBridgeContext } from '@/utils/webBridgeContext';
 import { scrollBehavior } from '@/utils/reducedMotion';
 import type { ObserverTail, ObserverTaskItem, SessionObserverView } from '@/hooks/useSessionObserver';
@@ -1042,9 +1047,9 @@ export function buildTalkSegments(
 export function extractSliceDecisionCards(
   records: WorkbenchRecord[],
   options?: TurnDecisionCardOptions
-): { recordId: string; block: DecisionBlock; reveal?: boolean }[] {
+): { recordId: string; recordSessionId: string; block: DecisionBlock; reveal?: boolean }[] {
   const normalized = withTurnDecisionCards(records, options);
-  const cards: { recordId: string; block: DecisionBlock; reveal?: boolean }[] = [];
+  const cards: { recordId: string; recordSessionId: string; block: DecisionBlock; reveal?: boolean }[] = [];
   for (const r of normalized) {
     if (r.agent_path.length > 0) continue;
     const reveal = r.payload.ui_component_reveal === true ? true : undefined;
@@ -1052,14 +1057,14 @@ export function extractSliceDecisionCards(
       const text = typeof r.payload.text === 'string' ? r.payload.text : '';
       const trailing = text ? trailingDecision(text) : null;
       if (trailing && trailing.result.ok) {
-        cards.push({ recordId: r.id, block: trailing.result.block, reveal });
+        cards.push({ recordId: r.id, recordSessionId: r.session_id, block: trailing.result.block, reveal });
         continue;
       }
       const delegatedUi =
         typeof r.payload.ui_component === 'string' ? r.payload.ui_component : '';
       const uiCard = parseUiComponentOutput(delegatedUi || text);
       if (uiCard && uiCard.ok) {
-        cards.push({ recordId: r.id, block: uiCard.block, reveal });
+        cards.push({ recordId: r.id, recordSessionId: r.session_id, block: uiCard.block, reveal });
       }
     } else if (
       r.kind === 'tool.result' &&
@@ -1069,7 +1074,7 @@ export function extractSliceDecisionCards(
       const body = typeof r.payload.body === 'string' ? r.payload.body : '';
       const uiCard = body ? parseUiComponentOutput(body) : null;
       if (uiCard && uiCard.ok) {
-        cards.push({ recordId: r.id, block: uiCard.block, reveal });
+        cards.push({ recordId: r.id, recordSessionId: r.session_id, block: uiCard.block, reveal });
       }
     }
   }
@@ -1679,7 +1684,7 @@ interface WatcherSlice {
   decision: string | null;
   summary: string;
   records: WorkbenchRecord[];
-  decisionCards: { recordId: string; block: DecisionBlock; reveal?: boolean }[];
+  decisionCards: { recordId: string; recordSessionId: string; block: DecisionBlock; reveal?: boolean }[];
 }
 
 function formatHm(ms: number | null | undefined): string {
@@ -1904,7 +1909,7 @@ const NO_MARKS: WorkbenchMark[] = [];
 
 export default function RecordStream({
   sessionId,
-  records,
+  records: rawRecords,
   loading,
   loadingOlder,
   hasOlder,
@@ -1965,6 +1970,11 @@ export default function RecordStream({
 }: RecordStreamProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
+  // 视图层最后一道归属护栏：拒绝渲染任何明确属于其它会话的记录，防止跨会话串台进入 DOM。
+  const records = useMemo(
+    () => (sessionId ? filterRecordsForSession(rawRecords, sessionId) : rawRecords),
+    [rawRecords, sessionId]
+  );
   const decisionCardHost = useContext(DecisionCardContext);
   // 打开就落在**对话**上。整场记录里对话只占几十分之一，默认铺开全部等于让人自己
   // 在工具与记账里翻对话；要看全部，顶上那排镜头点一下就是。
@@ -1993,6 +2003,7 @@ export default function RecordStream({
     setInspectOpen(false);
     setAnchorExpanded(false);
     setStateExpanded(false);
+    setPeek(null);
   }, [sessionId]);
   /** 圈中的那段是一条真文件、或点中回复里的本地文件链接时，就地浮开的那一份。 */
   const [peek, setPeek] = useState<{
@@ -2021,7 +2032,7 @@ export default function RecordStream({
   const lastCitePeekAtRef = useRef(0);
 
   useEffect(() => {
-    if (!citePeekRequest || citePeekRequest.at === lastCitePeekAtRef.current) return;
+    if (!sessionId || !citePeekRequest || citePeekRequest.at === lastCitePeekAtRef.current) return;
     lastCitePeekAtRef.current = citePeekRequest.at;
     setPeek({
       path: citePeekRequest.path,
@@ -2029,7 +2040,7 @@ export default function RecordStream({
       line: citePeekRequest.line,
       scope: citePeekRequest.scope ?? 'cited',
     });
-  }, [citePeekRequest]);
+  }, [sessionId, citePeekRequest]);
 
   const clearCiteHoverTimer = useCallback(() => {
     if (citeHoverTimerRef.current !== null) {
@@ -2719,9 +2730,10 @@ export default function RecordStream({
             ? 'progress-live'
             : 'progress'
         : undefined;
+    const recordKey = `${sessionId ?? ''}:${record.id}`;
     const bare = (
       <RecordCard
-        key={record.id}
+        key={recordKey}
         record={record}
         sessionId={sessionId ?? ''}
         streaming={Boolean(sessionRunning && record.id === lastAgentSayId)}
@@ -2737,7 +2749,7 @@ export default function RecordStream({
     // （输入区「Show」认它），这一层套在里面，只包卡、不包进度。
     const card = isBodyRecord(record) ? (
       <div
-        key={record.id}
+        key={recordKey}
         data-record-id={record.id}
         data-record-kind={isPureAsyncCallbackRecord(record) ? 'async.callback' : record.kind}
         data-decision-reveal={decisionReveal ? 'true' : undefined}
@@ -2757,7 +2769,7 @@ export default function RecordStream({
     const fresh =
       !trail.midTurn && trail.steps.picked_up === undefined && !trailSettled(trail);
     return (
-      <div key={record.id} data-record-id={record.id} className="flex min-w-0 flex-col gap-1">
+      <div key={recordKey} data-record-id={record.id} className="flex min-w-0 flex-col gap-1">
         <div
           data-testid="trail-bubble"
           data-fresh={fresh ? 'true' : undefined}
@@ -2791,7 +2803,7 @@ export default function RecordStream({
       }
       return (
         <div
-          key={seg.key}
+          key={`${sessionId ?? ''}:${seg.key}`}
           data-testid="talk-pre-response-agg"
           className="talk-agg"
         >
@@ -2810,7 +2822,7 @@ export default function RecordStream({
     if (seg.kind === 'tools') {
       return (
         <ToolRun
-          key={seg.key}
+          key={`${sessionId ?? ''}:${seg.key}`}
           rows={seg.rows}
           extras={seg.extras}
           sessionId={sessionId ?? ''}
@@ -2821,7 +2833,7 @@ export default function RecordStream({
         />
       );
     }
-    return <SystemRun key={seg.key} records={seg.records} sessionId={sessionId ?? ''} />;
+    return <SystemRun key={`${sessionId ?? ''}:${seg.key}`} records={seg.records} sessionId={sessionId ?? ''} />;
   };
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -3938,7 +3950,7 @@ export default function RecordStream({
                           : t('workbench.children.emptyHistorySummary', {
                               count:
                                 scopedChildrenData.child_sessions.length +
-                                scopedChildrenData.child_processes.length,
+                                aggregateChildProcesses(scopedChildrenData.child_processes).length,
                             })}
                     </span>
                     <button
@@ -4712,9 +4724,10 @@ export default function RecordStream({
                                           >
                                             {sliceDecisionCards.map((dc) => (
                                               <DecisionCard
-                                                key={dc.recordId}
+                                                key={`${sessionId ?? ''}:${dc.recordId}`}
                                                 block={dc.block}
                                                 recordId={dc.recordId}
+                                                recordSessionId={dc.recordSessionId}
                                                 reveal={dc.reveal}
                                               />
                                             ))}
@@ -4746,7 +4759,7 @@ export default function RecordStream({
               if (group.segments.length === 1) return renderSegment(group.segments[0]);
               return (
                 <section
-                  key={`${group.groupId ?? 'loose'}-${index}`}
+                  key={`${sessionId ?? ''}:${group.groupId ?? 'loose'}-${index}`}
                   data-testid="record-group"
                   className="flex min-w-0 flex-col gap-1"
                 >
@@ -4896,7 +4909,7 @@ export default function RecordStream({
       ) : null}
 
       {/* 浮开的那一份统一走 FileViewer（固定比例大视野、预览/内容/改动切换、行级批注与打包回填）。 */}
-      {peek ? (
+      {sessionId && peek ? (
         (() => {
           const baseList = sessionFiles ?? [];
           const foundIdx = baseList.findIndex((f) => f.path === peek.path);
@@ -4908,7 +4921,7 @@ export default function RecordStream({
           const effectiveScope = peek.scope ?? (isTouchedFile ? undefined : 'cited');
           return (
             <FileViewer
-              sessionId={sessionId ?? ''}
+              sessionId={sessionId}
               files={viewerFiles}
               index={viewerIdx}
               line={peek.line}

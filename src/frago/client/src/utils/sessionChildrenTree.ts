@@ -1,6 +1,7 @@
 import type {
   SessionChildProcess,
   SessionChildSession,
+  SessionChildSubprocess,
   SessionChildrenResponse,
 } from '@/types/api';
 
@@ -70,8 +71,130 @@ export function dedupChildSessions(items: SessionChildSession[]): SessionChildSe
 }
 
 /**
+ * 按「顶层命令」收口归并 OS 子进程列表：
+ * - 单条命令派生的管道段、并行测试 worker（如 vitest/esbuild）等后代进程折叠进根命令的 `subprocesses`；
+ * - 若后端已按顶层命令归并，此函数保持幂等并保留后端返回的 `subprocesses` 与 `subprocess_count`。
+ */
+export function aggregateChildProcesses(
+  processes: readonly SessionChildProcess[] | null | undefined
+): SessionChildProcess[] {
+  if (!processes || processes.length === 0) return [];
+
+  const deduped: SessionChildProcess[] = [];
+  const byPid = new Map<number, SessionChildProcess>();
+  for (const proc of processes) {
+    if (!proc || typeof proc.pid !== 'number') continue;
+    if (byPid.has(proc.pid)) continue;
+    byPid.set(proc.pid, proc);
+    deduped.push(proc);
+  }
+
+  const canFoldInto = (child: SessionChildProcess, parent: SessionChildProcess): boolean => {
+    if (child.pid === parent.pid) return false;
+    if (
+      child.host_session_id &&
+      parent.host_session_id &&
+      child.host_session_id !== parent.host_session_id
+    ) {
+      return false;
+    }
+    if (parent.kind === 'agent_cli' && parent.linked_session_id && !child.linked_session_id) {
+      return false;
+    }
+    return true;
+  };
+
+  const findRoot = (proc: SessionChildProcess): SessionChildProcess => {
+    let cur = proc;
+    const visited = new Set<number>([cur.pid]);
+    while (cur.ppid && !visited.has(cur.ppid)) {
+      const parent = byPid.get(cur.ppid);
+      if (!parent || !canFoldInto(cur, parent)) break;
+      visited.add(parent.pid);
+      cur = parent;
+    }
+    return cur;
+  };
+
+  const rootOrder: SessionChildProcess[] = [];
+  const childrenByRootPid = new Map<number, SessionChildProcess[]>();
+
+  for (const proc of deduped) {
+    const root = findRoot(proc);
+    if (root.pid === proc.pid) {
+      rootOrder.push(proc);
+    } else {
+      const bucket = childrenByRootPid.get(root.pid);
+      if (bucket) {
+        bucket.push(proc);
+      } else {
+        childrenByRootPid.set(root.pid, [proc]);
+      }
+    }
+  }
+
+  return rootOrder.map((root) => {
+    const folded = childrenByRootPid.get(root.pid) ?? [];
+    const existingSubs = root.subprocesses ?? [];
+    if (folded.length === 0 && existingSubs.length === 0) {
+      return root;
+    }
+
+    const mergedSubMap = new Map<number, SessionChildSubprocess>();
+    for (const sub of existingSubs) {
+      if (sub.pid !== root.pid && !mergedSubMap.has(sub.pid)) {
+        mergedSubMap.set(sub.pid, sub);
+      }
+    }
+
+    let linkedSid = root.linked_session_id;
+    let kind = root.kind;
+
+    for (const child of folded) {
+      if (!linkedSid && child.linked_session_id) {
+        linkedSid = child.linked_session_id;
+      }
+      if (kind === 'subshell' && child.kind === 'agent_cli') {
+        kind = 'agent_cli';
+      }
+      if (!mergedSubMap.has(child.pid)) {
+        mergedSubMap.set(child.pid, {
+          pid: child.pid,
+          ppid: child.ppid,
+          comm: child.comm,
+          command: child.command,
+          elapsed: child.elapsed,
+          state: child.state,
+          kind: child.kind,
+          linked_session_id: child.linked_session_id,
+        });
+      }
+      for (const nested of child.subprocesses ?? []) {
+        if (!linkedSid && nested.linked_session_id) {
+          linkedSid = nested.linked_session_id;
+        }
+        if (nested.pid !== root.pid && !mergedSubMap.has(nested.pid)) {
+          mergedSubMap.set(nested.pid, nested);
+        }
+      }
+    }
+
+    const mergedSubs = Array.from(mergedSubMap.values());
+    const subprocessCount = Math.max(root.subprocess_count ?? 0, mergedSubs.length);
+
+    return {
+      ...root,
+      kind,
+      linked_session_id: linkedSid,
+      subprocess_count: subprocessCount,
+      subprocesses: mergedSubs,
+    };
+  });
+}
+
+/**
  * C-4 去重活跃角标口径：
- * activeBadgeCount = 活跃子会话数 (running / delivering) + 未归入活跃子会话的独立运行中子进程数。
+ * activeBadgeCount = 活跃子会话数 (running / delivering) + 未归入活跃子会话的独立运行中命令数（按顶层命令归并）。
  */
 export function computeProgressBadge(
   data: SessionChildrenResponse | null | undefined
@@ -102,9 +225,10 @@ export function computeProgressBadge(
     }
   }
 
+  const aggregatedProcesses = aggregateChildProcesses(data.child_processes ?? []);
   const seenPids = new Set<number>();
   let independentRunningProcCount = 0;
-  for (const proc of data.child_processes ?? []) {
+  for (const proc of aggregatedProcesses) {
     if (!proc.is_running) continue;
     if (seenPids.has(proc.pid)) continue;
     seenPids.add(proc.pid);
@@ -270,11 +394,13 @@ function unwrapShellCommand(cmd: string): string {
   return trimmed;
 }
 
-/**
- * C-5：把底层 OS 进程命令翻成普通人一眼看懂的任务摘要（技术参数收进次级折叠）。
- */
-export function summarizeChildProcess(proc: SessionChildProcess, isZh: boolean): string {
-  const raw = cleanCommandPreview(proc.command || proc.comm);
+function summarizeSingleCommand(
+  command: string,
+  comm: string,
+  kind: string,
+  isZh: boolean
+): string {
+  const raw = cleanCommandPreview(command || comm);
   const unwrapped = unwrapShellCommand(raw);
   const low = unwrapped.toLowerCase();
 
@@ -293,7 +419,7 @@ export function summarizeChildProcess(proc: SessionChildProcess, isZh: boolean):
   if (/\bfrago\s+(?:agent|employee)\b/.test(low)) {
     return isZh ? '运行派生代理任务' : 'Running derived agent task';
   }
-  if (proc.kind === 'agent_cli' || /\b(?:claude|codex|opencode|agy|frago-core)\b/.test(low)) {
+  if (kind === 'agent_cli' || /\b(?:claude|codex|opencode|agy|frago-core)\b/.test(low)) {
     const tool = low.includes('codex')
       ? 'codex'
       : low.includes('opencode')
@@ -320,11 +446,29 @@ export function summarizeChildProcess(proc: SessionChildProcess, isZh: boolean):
   if (/\bcurl\b|\bwget\b/.test(low)) {
     return isZh ? '执行网络请求' : 'Running network request';
   }
-  if (proc.kind === 'subshell') {
+  if (kind === 'subshell') {
     return isZh ? '后台终端命令' : 'Background shell command';
   }
-  const name = proc.comm || unwrapped.split(' ')[0] || 'process';
+  const name = comm || unwrapped.split(' ')[0] || 'process';
   return isZh ? `后台命令（${name}）` : `Background command (${name})`;
+}
+
+/**
+ * C-5：把底层 OS 进程命令翻成普通人一眼看懂的任务摘要（技术参数收进次级折叠）。
+ */
+export function summarizeChildProcess(proc: SessionChildProcess, isZh: boolean): string {
+  const genericShell = isZh ? '后台终端命令' : 'Background shell command';
+  const rootSummary = summarizeSingleCommand(proc.command, proc.comm, proc.kind, isZh);
+  if (rootSummary !== genericShell || !proc.subprocesses?.length) {
+    return rootSummary;
+  }
+  for (const sub of proc.subprocesses) {
+    const candidate = summarizeSingleCommand(sub.command, sub.comm, sub.kind, isZh);
+    if (candidate !== genericShell) {
+      return candidate;
+    }
+  }
+  return rootSummary;
 }
 
 /**

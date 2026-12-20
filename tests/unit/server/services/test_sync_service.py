@@ -107,3 +107,54 @@ class TestSyncServiceGetLastResult:
         result = service.get_last_result()
 
         assert result == {"synced": 5, "errors": []}
+
+
+class TestSyncServiceConcurrency:
+    """HIGH-1 回归验证：SyncService 后台定时与延迟触发通过互斥锁严格串行，杜绝并发双写归档文件。"""
+
+    def test_sync_incremental_serializes_concurrent_calls(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        service = SyncService()
+        active = 0
+        peak_active = 0
+        state_lock = threading.Lock()
+        barrier = threading.Barrier(4)
+        empty = SimpleNamespace(synced=0, updated=0, skipped=0, errors=[])
+
+        def _slow_sync(*_args, **_kwargs):
+            nonlocal active, peak_active
+            with state_lock:
+                active += 1
+                peak_active = max(peak_active, active)
+            time.sleep(0.03)
+            with state_lock:
+                active -= 1
+            return empty
+
+        with (
+            patch("frago.session.sync.sync_all_projects", side_effect=_slow_sync),
+            patch.object(service, "_sync_opencode", return_value=empty),
+            patch.object(service, "_sync_codex", return_value=empty),
+            patch.object(service, "_sync_coreagent", return_value=empty),
+            patch.object(service, "_sync_agy", return_value=empty),
+        ):
+            errors: list[BaseException] = []
+
+            def _worker():
+                try:
+                    barrier.wait(timeout=3.0)
+                    service.sync_incremental()
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+
+        assert errors == []
+        assert peak_active == 1, f"并发 sync_incremental 必须严格串行，实测并发峰值：{peak_active}"

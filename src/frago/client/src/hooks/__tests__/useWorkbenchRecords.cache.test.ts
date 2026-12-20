@@ -6,10 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   clearWorkbenchRecordsCache,
   PAGE_SIZE,
-  RECORDS_CACHE_MAX_SESSIONS,
   useWorkbenchRecords,
   type WorkbenchRecord,
 } from '../useWorkbenchRecords';
+
+const MAX_LEDGER_RECORD_WINDOWS = 20;
 
 function makeRecord(
   sessionId: string,
@@ -254,7 +255,7 @@ describe('useWorkbenchRecords 缓存、非阻塞补页与请求中止', () => {
     expect(result.current.error).toBeNull();
   });
 
-  it('缓存超过 RECORDS_CACHE_MAX_SESSIONS 上限时按 LRU 淘汰最早未访问会话', async () => {
+  it('L3 内存记录窗口超过上限时按 LRU 淘汰最早未访问会话', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       const sid = decodeURIComponent(url.match(/sessions\/([^/]+)\/records/)?.[1] ?? '');
@@ -276,8 +277,8 @@ describe('useWorkbenchRecords 缓存、非阻塞补页与请求中止', () => {
       { initialProps: { sid: 'sess-0' as string | null } }
     );
 
-    // 依次访问 sess-0 .. sess-(MAX-1)，填满缓存
-    for (let i = 0; i < RECORDS_CACHE_MAX_SESSIONS; i++) {
+    // 依次访问 sess-0 .. sess-(MAX-1)，填满 L3 内存窗口
+    for (let i = 0; i < MAX_LEDGER_RECORD_WINDOWS; i++) {
       const sid = `sess-${i}`;
       rerender({ sid });
       await waitFor(() => {

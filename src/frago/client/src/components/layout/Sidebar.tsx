@@ -45,6 +45,7 @@ import {
   Gauge,
   Loader2,
   Moon,
+  Sparkles,
   Sun,
   Terminal,
   Users,
@@ -52,6 +53,7 @@ import {
 } from 'lucide-react';
 import { useAppStore, type PageType } from '@/stores/appStore';
 import { usePageStore } from '@/stores/pageStore';
+import { useUiVersionStore } from '@/stores/uiVersionStore';
 import { splitRecipeAppId, useRecipeAppPins } from '@/stores/recipeAppPins';
 import { filePinLabel, useFilePins } from '@/stores/filePins';
 import { useClaudeUsage } from '@/hooks/useClaudeUsage';
@@ -457,6 +459,7 @@ function RailTools() {
 export default function Sidebar() {
   const { t } = useTranslation();
   const { currentPage, switchPage } = useAppStore();
+  const setUiVersion = useUiVersionStore((s) => s.setUiVersion);
   const [expanded, setExpanded] = useState(readExpanded);
 
   const toggle = () => {
@@ -525,6 +528,24 @@ export default function Sidebar() {
       <div className="rail-spacer" />
 
       <div className="rail-foot">
+        <button
+          type="button"
+          className="rail-v2-switch"
+          data-testid="switch-to-v2-btn"
+          onClick={() => setUiVersion('v2')}
+          title={t('osV2.switchToV2Tooltip')}
+          aria-label={t('osV2.switchToV2Tooltip')}
+        >
+          <Sparkles size={14} strokeWidth={1.7} />
+          {expanded ? (
+            <>
+              <span className="rail-v2-switch-label">{t('osV2.switchToV2')}</span>
+              <span className="rail-v2-switch-pill">2.0</span>
+            </>
+          ) : (
+            <span className="rail-v2-switch-badge">2.0</span>
+          )}
+        </button>
         <UsageBars expanded={expanded} />
         <AutoUpdateRailCard expanded={expanded} />
         <RailTools />

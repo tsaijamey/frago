@@ -1,9 +1,11 @@
 """Recipe executor"""
+import contextlib
 import json
 import logging
 import os
 import platform
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -13,12 +15,12 @@ from typing import Any
 
 from frago.compat import get_windows_subprocess_kwargs
 
-from . import context, isolation
+from . import attachment_security, context, isolation
 from .env_loader import EnvLoader, WorkflowContext
 from .exceptions import RecipeExecutionError, RecipeValidationError
 from .execution import ExecutionStatus
 from .execution_store import ExecutionStore
-from .metadata import validate_params
+from .metadata import read_file_input_names, validate_params
 from .registry import RecipeRegistry, get_registry
 
 logger = logging.getLogger(__name__)
@@ -37,6 +39,73 @@ def _frago_argv() -> list[str]:
 # Enables cancel() from any runner instance (e.g., a different request handler).
 _active_processes: dict[str, subprocess.Popen[bytes]] = {}
 _process_lock = threading.Lock()
+
+
+def _normalize_timeout(timeout: int | None) -> int | None:
+    """Map timeout <= 0 to None (no limit), preserving positive timeouts."""
+    if timeout is None or timeout <= 0:
+        return None
+    return timeout
+
+
+def _is_process_exited(proc: Any) -> bool:
+    """Return True only when proc.poll() reports an actual integer exit code."""
+    rc = proc.poll()
+    return isinstance(rc, int) and not isinstance(rc, bool)
+
+
+def _has_safe_pgid(proc: Any) -> bool:
+    """Return True only when proc.pid is a real integer > 1 safe for os.killpg."""
+    pid = getattr(proc, "pid", None)
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 1
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen[bytes], *, force: bool = False, grace_seconds: float = 3.0
+) -> None:
+    """Terminate a child process (and its POSIX process group when isolated)."""
+    if _is_process_exited(proc):
+        return
+
+    use_pgroup = os.name != "nt" and hasattr(os, "killpg") and _has_safe_pgid(proc)
+    if force:
+        if use_pgroup:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        else:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        return
+
+    if use_pgroup:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+    else:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+
+    try:
+        proc.wait(timeout=grace_seconds)
+    except subprocess.TimeoutExpired:
+        if use_pgroup:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+        else:
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
 
 #: 参数超过这么多字节，就不放命令行，改走标准输入。
 #:
@@ -183,6 +252,64 @@ def _refuse_unconverted(name: str, recipe) -> None:
     )
 
 
+def _resolve_controlled_readable_files(
+    name: str,
+    metadata: Any,
+    params: dict[str, Any] | None,
+    *,
+    explicit_readable_files: list[str | Path] | tuple[str | Path, ...] | None = None,
+    ctx: "context.InvocationContext | None" = None,
+) -> list[Path]:
+    """Resolve and strictly validate single-file read-only grants for one run.
+
+    Gate 2 of the dual-gate attachment boundary:
+    1. Explicit ``readable_files`` passed by trusted platform callers (e.g.
+       ``TaskLifecycle.deliver``) are always validated against the sensitive
+       blacklist, regular-file check, symlink resolution and SBPL control-char
+       guard.
+    2. For owner/local runs (never visitors), input parameters declared with
+       ``path_access: read_file`` in ``recipe.md`` are also validated through
+       the exact same gate. Sensitive/unsafe/directory/special-file violations
+       fail fast with ``RecipeValidationError``; non-sensitive missing files are
+       left ungranted so the recipe reports its own missing-file message.
+    """
+    granted: list[Path] = []
+    errors: list[str] = []
+
+    for raw in explicit_readable_files or ():
+        try:
+            real = attachment_security.validate_controlled_file_path(
+                raw, allow_dir=False
+            )
+            if real not in granted:
+                granted.append(real)
+        except attachment_security.AttachmentSecurityError as err:
+            errors.append(str(err))
+
+    is_visitor = ctx is not None and bool(getattr(ctx, "is_visitor", False))
+    if not is_visitor and isinstance(params, dict):
+        for param_name in read_file_input_names(metadata):
+            raw_val = params.get(param_name)
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                continue
+            try:
+                real = attachment_security.validate_controlled_file_path(
+                    raw_val.strip(), allow_dir=False
+                )
+                if real not in granted:
+                    granted.append(real)
+            except attachment_security.AttachmentSecurityError as err:
+                if err.code == "NOT_FOUND":
+                    # Non-sensitive missing file: do not grant anything; let the
+                    # recipe's own parameter guard report the missing file.
+                    continue
+                errors.append(f"{param_name}: {err}")
+
+    if errors:
+        raise RecipeValidationError(name, errors)
+    return granted
+
+
 def prepare_platform_env(
     name: str,
     env: dict[str, str],
@@ -191,6 +318,8 @@ def prepare_platform_env(
     execution_id: str = "",
     recipe: Any = None,
     may_audit: bool = True,
+    readable_files: list[Path] | tuple[Path, ...] | None = None,
+    run_tmpdir: Path | None = None,
 ) -> tuple["context.InvocationContext | None", str | None, "isolation.View"]:
     """Everything the platform tells a recipe before it starts, in one place.
 
@@ -273,7 +402,17 @@ def prepare_platform_env(
         # them. Fall back to the old behaviour of inheriting.
         run_cwd = None
 
-    return ctx, run_cwd, _view_for_run(name, ctx, recipe, may_audit=may_audit)
+    if run_tmpdir is not None:
+        isolation.apply_run_tmpdir_env(env, run_tmpdir)
+
+    return ctx, run_cwd, _view_for_run(
+        name,
+        ctx,
+        recipe,
+        may_audit=may_audit,
+        readable_files=readable_files,
+        run_tmpdir=run_tmpdir,
+    )
 
 
 def _view_for_run(
@@ -282,6 +421,8 @@ def _view_for_run(
     recipe: Any = None,
     *,
     may_audit: bool = True,
+    readable_files: list[Path] | tuple[Path, ...] | None = None,
+    run_tmpdir: Path | None = None,
 ) -> "isolation.View":
     """What this run will be able to see, worked out from what this run is.
 
@@ -331,6 +472,8 @@ def _view_for_run(
         uses_frago_cli=bool(getattr(metadata, "uses_frago_cli", False)),
         granted=granted,
         granted_writable=command_grants.writable(name, recipe_dir, commands),
+        readable_files=readable_files,
+        run_tmpdir=run_tmpdir,
         refusal=refusal,
     )
 
@@ -513,6 +656,7 @@ class RecipeRunner:
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
         secret_profile: str | None = None,
+        readable_files: list[str | Path] | None = None,
     ) -> dict[str, Any]:
         """
         Execute the specified Recipe
@@ -557,6 +701,16 @@ class RecipeRunner:
         # Validate parameters
         self._validate_params(recipe.metadata, params)
 
+        # Gate 2: resolve & validate controlled single-file read-only grants
+        # (explicit trusted grants + declarative path_access: read_file inputs).
+        validated_readable_files = _resolve_controlled_readable_files(
+            name,
+            recipe.metadata,
+            params,
+            explicit_readable_files=readable_files,
+            ctx=ctx,
+        )
+
         # Resolve environment variables
         try:
             resolved_env = self.env_loader.resolve_for_recipe(
@@ -577,12 +731,14 @@ class RecipeRunner:
             )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
+        effective_timeout = _normalize_timeout(timeout)
+
         # Register Execution
         execution = self.store.create(
             recipe_name=name,
             params=params,
             source=source,
-            timeout_seconds=timeout,
+            timeout_seconds=effective_timeout,
             workflow_id=getattr(workflow_context, 'execution_id', None) if workflow_context else None,
             step_index=step_index,
         )
@@ -593,9 +749,10 @@ class RecipeRunner:
             recipe=recipe,
             params=params,
             resolved_env=resolved_env,
-            timeout=timeout,
+            timeout=effective_timeout,
             ctx=ctx,
             show_page=show_page,
+            readable_files=validated_readable_files,
         )
 
     def run_async(
@@ -605,6 +762,8 @@ class RecipeRunner:
         source: str | None = None,
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
+        secret_profile: str | None = None,
+        readable_files: list[str | Path] | None = None,
     ) -> str:
         """Execute recipe asynchronously, return execution_id immediately.
 
@@ -628,6 +787,13 @@ class RecipeRunner:
         # Fail fast: find/validate/resolve before submitting to background
         recipe = self.registry.find(name, source=source)
         self._validate_params(recipe.metadata, params)
+        validated_readable_files = _resolve_controlled_readable_files(
+            name,
+            recipe.metadata,
+            params,
+            explicit_readable_files=readable_files,
+            ctx=ctx,
+        )
         resolved_env = self.env_loader.resolve_for_recipe(
             env_definitions={},
             cli_overrides=None,
@@ -644,12 +810,14 @@ class RecipeRunner:
             )
             resolved_env["FRAGO_SECRETS"] = json.dumps(secrets)
 
+        effective_timeout = _normalize_timeout(timeout)
+
         # Pre-register Execution (PENDING state)
         execution = self.store.create(
             recipe_name=name,
             params=params,
             source=source,
-            timeout_seconds=timeout,
+            timeout_seconds=effective_timeout,
         )
 
         def _run_in_background() -> None:
@@ -660,8 +828,9 @@ class RecipeRunner:
                     recipe=recipe,
                     params=params,
                     resolved_env=resolved_env,
-                    timeout=timeout,
+                    timeout=effective_timeout,
                     ctx=ctx,
+                    readable_files=validated_readable_files,
                 )
             except Exception:
                 logger.exception("Background recipe execution failed: %s", name)
@@ -681,7 +850,7 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
-        secret_profile: str | None = None,
+        readable_files: list[Path] | None = None,
     ) -> dict[str, Any]:
         """Run it, and drop the note about whose run it was when it ends.
 
@@ -692,13 +861,20 @@ class RecipeRunner:
         """
         if not show_page:
             _remember_page_run(execution_id)
+        run_tmpdir: Path | None = None
+        if getattr(getattr(recipe, "metadata", None), "runtime", "") in ("python", "shell"):
+            with contextlib.suppress(OSError):
+                run_tmpdir = isolation.create_run_tmpdir(execution_id or name)
         try:
             return self._run_with_execution_inner(
                 execution_id, name, recipe, params, resolved_env, timeout, ctx,
                 show_page=show_page,
+                readable_files=readable_files,
+                run_tmpdir=run_tmpdir,
             )
         finally:
             _forget_run_context(execution_id)
+            isolation.cleanup_run_tmpdir(run_tmpdir)
 
     def _run_with_execution_inner(
         self,
@@ -710,7 +886,8 @@ class RecipeRunner:
         timeout: int | None = None,
         ctx: context.InvocationContext | None = None,
         show_page: bool = True,
-        secret_profile: str | None = None,
+        readable_files: list[Path] | None = None,
+        run_tmpdir: Path | None = None,
     ) -> dict[str, Any]:
         """Core execution logic after find/validate/resolve/create.
 
@@ -731,7 +908,13 @@ class RecipeRunner:
         # directory is deliberately withheld and the recipe keeps its old
         # behaviour — see `context.for_owner`.
         ctx, run_cwd, view = prepare_platform_env(
-            name, resolved_env, ctx=ctx, execution_id=execution_id, recipe=recipe
+            name,
+            resolved_env,
+            ctx=ctx,
+            execution_id=execution_id,
+            recipe=recipe,
+            readable_files=readable_files,
+            run_tmpdir=run_tmpdir,
         )
         if execution_id:
             # And the hub's half of it: whatever this run asks another module
@@ -767,6 +950,20 @@ class RecipeRunner:
                 run_id = None
             resolved_env["FRAGO_CURRENT_RUN"] = run_id or execution_id
 
+        prev_sigterm = None
+        installed_sigterm = False
+        if (
+            hasattr(signal, "SIGTERM")
+            and threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        ):
+            def _handle_sigterm(signum: int, _frame: object) -> None:
+                raise SystemExit(128 + signum)
+
+            prev_sigterm = signal.SIG_DFL
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+
         try:
             # Nothing starts without the contract header. This is the choke
             # point on purpose: `frago recipe validate` is a command a person
@@ -775,8 +972,8 @@ class RecipeRunner:
             # validate refused cookbook_dashboard and it ran anyway.
             _refuse_unconverted(name, recipe)
 
-            # Resolve effective timeout (explicit > None = no limit for backward compat)
-            effective_timeout = timeout
+            # Resolve effective timeout (0 or negative -> None = no limit)
+            effective_timeout = _normalize_timeout(timeout)
 
             # Execute Recipe based on runtime type
             if recipe.metadata.runtime == 'chrome-js':
@@ -812,9 +1009,32 @@ class RecipeRunner:
 
             # Handle open_url directive from recipe output
             data = result_data.get("data")
+            source_session_id = (
+                resolved_env.get("FRAGO_SESSION_ID")
+                or os.environ.get("FRAGO_SESSION_ID")
+                or ""
+            ).strip() or None
+            resource_id = _extract_resource_id(params, data)
             url = page_to_open(name, data, ctx=ctx, show_page=show_page)
             if url:
-                self._handle_open_url(url)
+                self._handle_open_url(
+                    url,
+                    source_session_id=source_session_id,
+                    resource_id=resource_id,
+                )
+
+            # 非只读写模式完结时异步非阻塞上报配方状态变更（失败静默降级，绝不阻断 CLI 执行）
+            if not _is_readonly_recipe_mode(recipe, params):
+                _notify_recipe_state_changed(
+                    recipe_name=name,
+                    slot=_extract_slot_name(params, ctx),
+                    mode=_extract_mode_name(params),
+                    execution_id=execution_id,
+                    source_session_id=source_session_id,
+                    resource_id=resource_id,
+                    bus_url=resolved_env.get(context.BUS_ENV),
+                    bus_token=resolved_env.get("FRAGO_BUS_TOKEN"),
+                )
 
             # Complete Execution
             self.store.complete(
@@ -870,6 +1090,35 @@ class RecipeRunner:
                 exit_code=-1,
                 stderr=str(e)
             ) from e
+        except BaseException as e:
+            execution_time = time.time() - start_time
+            if isinstance(e, KeyboardInterrupt):
+                cancel_exit_code = -2
+                cancel_msg = "Execution interrupted (KeyboardInterrupt)"
+            elif isinstance(e, SystemExit) and isinstance(e.code, int) and e.code > 128:
+                sig = e.code - 128
+                cancel_exit_code = -sig
+                cancel_msg = f"Execution terminated by signal ({sig})"
+            else:
+                cancel_exit_code = -15
+                cancel_msg = f"Execution cancelled ({type(e).__name__})"
+            try:
+                self.store.complete(
+                    execution_id,
+                    status=ExecutionStatus.CANCELLED,
+                    error={"code": "CANCELLED", "message": cancel_msg},
+                    exit_code=cancel_exit_code,
+                    duration_ms=int(execution_time * 1000),
+                    runtime=recipe.metadata.runtime,
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to mark recipe execution %s as CANCELLED", execution_id, exc_info=True
+                )
+            raise
+        finally:
+            if installed_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
     @staticmethod
     def _with_refusals(
@@ -902,7 +1151,13 @@ class RecipeRunner:
         told.__cause__ = err
         return told
 
-    def _handle_open_url(self, url: str) -> None:
+    def _handle_open_url(
+        self,
+        url: str,
+        *,
+        source_session_id: str | None = None,
+        resource_id: str | None = None,
+    ) -> None:
         """Show a URL to the person, through the one seam every page opener uses.
 
         Called when recipe output contains open_url. A recipe page opens inside
@@ -913,7 +1168,11 @@ class RecipeRunner:
         try:
             from frago.viewer.browser import open_url
 
-            if open_url(url):
+            if open_url(
+                url,
+                source_session_id=source_session_id,
+                resource_id=resource_id,
+            ):
                 logger.info("Opened URL for the user: %s", url)
             else:
                 logger.warning("No browser took URL: %s", url)
@@ -935,12 +1194,7 @@ class RecipeRunner:
         if proc is None or proc.poll() is not None:
             return False
 
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=2)
+        _terminate_process_tree(proc, force=False, grace_seconds=5.0)
 
         self.store.complete(
             execution_id,
@@ -1032,6 +1286,10 @@ class RecipeRunner:
         Raises:
             subprocess.TimeoutExpired: If the process exceeds timeout.
         """
+        popen_kwargs: dict[str, Any] = dict(get_windows_subprocess_kwargs())
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE if stdin_text is not None else None,
@@ -1039,7 +1297,7 @@ class RecipeRunner:
             stderr=subprocess.PIPE,
             env=env,
             cwd=cwd,
-            **get_windows_subprocess_kwargs(),
+            **popen_kwargs,
         )
         with _process_lock:
             _active_processes[execution_id] = proc
@@ -1056,8 +1314,14 @@ class RecipeRunner:
                 stderr=stderr_bytes.decode("utf-8", errors="replace"),
             )
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate(timeout=5)
+            _terminate_process_tree(proc, force=True)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=5)
+            raise
+        except BaseException:
+            _terminate_process_tree(proc, force=False)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.communicate(timeout=2)
             raise
         finally:
             with _process_lock:
@@ -1249,17 +1513,19 @@ class RecipeRunner:
         # say — so the more carefully a recipe explains itself, the less anyone
         # sees. Every recipe written against the new contract was affected.
         result, trail = _read_messages(stdout)
+        progress_note = ""
         if result is not None:
             err = result.get("error") or {}
             if isinstance(err, dict) and err.get("message"):
                 return str(err["message"])
         elif trail:
-            last = trail[-1]
-            note = last.get("note")
-            if note:
-                return f"跑到「{note}」就没下文了（收到 {len(trail)} 条过程消息，没有结果）"
+            for item in reversed(trail):
+                note = item.get("note")
+                if isinstance(note, str) and note.strip():
+                    progress_note = note.strip()
+                    break
 
-        if stdout:
+        if stdout and not trail:
             try:
                 data = json.loads(stdout)
             except (json.JSONDecodeError, ValueError):
@@ -1271,7 +1537,16 @@ class RecipeRunner:
         if stderr and stderr.strip():
             lines = [ln for ln in stderr.strip().splitlines() if ln.strip()]
             if lines:
-                return lines[-1].strip()
+                from frago.session.ask import redact_secrets
+
+                redacted_tail = redact_secrets(lines[-1].strip())
+                if progress_note:
+                    return f"跑到「{progress_note}」时异常退出：{redacted_tail}"
+                return redacted_tail
+        if progress_note:
+            return f"跑到「{progress_note}」就没下文了（收到 {len(trail)} 条过程消息，没有结果）"
+        if trail:
+            return f"收到 {len(trail)} 条过程消息，没有结果"
         return ""
 
     def _run_python(
@@ -1475,3 +1750,118 @@ class RecipeRunner:
                 exit_code=-1,
                 stderr=f"Execution timeout ({timeout}s)" if timeout else "Execution timeout"
             ) from e
+
+
+def _extract_mode_name(params: dict[str, Any] | None) -> str | None:
+    if not isinstance(params, dict):
+        return None
+    raw = params.get("mode")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _extract_slot_name(
+    params: dict[str, Any] | None,
+    ctx: "context.InvocationContext | None",
+) -> str:
+    if ctx is not None and ctx.is_visitor and ctx.slot:
+        return "default"
+    if isinstance(params, dict):
+        for key in ("slot", "key"):
+            raw = params.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    if ctx is not None and ctx.slot:
+        return ctx.slot
+    return "default"
+
+
+def _extract_resource_id(params: dict[str, Any] | None, data: Any) -> str | None:
+    for container in (data, params):
+        if not isinstance(container, dict):
+            continue
+        for key in ("resource_id", "doc_id", "id"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _is_readonly_recipe_mode(recipe: Any, params: dict[str, Any] | None) -> bool:
+    """判定本次配方调用是否为只读模式：@export 标记的方法按契约只读，不触发写回变更广播。"""
+    if isinstance(params, dict) and params.get("readonly") is True:
+        return True
+    mode = _extract_mode_name(params)
+    script = getattr(recipe, "script_path", None)
+    if not script:
+        return False
+    try:
+        from frago.recipes.contract import read_source
+
+        src = Path(script).read_text(encoding="utf-8", errors="ignore")
+        surface = read_source(src)
+        if surface is None:
+            return False
+        effective_mode = mode or surface.default
+        if effective_mode and effective_mode in surface.exports:
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _notify_recipe_state_changed(
+    *,
+    recipe_name: str,
+    slot: str = "default",
+    mode: str | None = None,
+    execution_id: str | None = None,
+    source_session_id: str | None = None,
+    resource_id: str | None = None,
+    bus_url: str | None = None,
+    bus_token: str | None = None,
+) -> None:
+    """异步非阻塞上报配方状态变更至本机总线 /api/bus/recipe-changed，失败静默降级绝不阻断执行。"""
+    base_url = (bus_url or _bus_url() or "").rstrip("/")
+    if not base_url:
+        return
+    token = bus_token if bus_token is not None else _bus_token()
+    payload: dict[str, Any] = {
+        "recipe": recipe_name,
+        "slot": slot or "default",
+    }
+    if mode:
+        payload["mode"] = mode
+    if execution_id:
+        payload["execution_id"] = execution_id
+    if source_session_id:
+        payload["source_session_id"] = source_session_id
+    if resource_id:
+        payload["resource_id"] = resource_id
+
+    def _post() -> None:
+        import urllib.request
+
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base_url}/api/bus/recipe-changed",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            if token:
+                req.add_header("X-Frago-Token", token)
+                req.add_header("Authorization", f"Bearer {token}")
+            if execution_id:
+                req.add_header("X-Frago-Execution", execution_id)
+            if source_session_id:
+                req.add_header("X-Frago-Session-Id", source_session_id)
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                resp.read()
+        except Exception as err:
+            logger.debug("recipe-changed notify ignored for %s: %s", recipe_name, err)
+
+    t = threading.Thread(target=_post, name=f"recipe-changed-{recipe_name}", daemon=True)
+    t.start()

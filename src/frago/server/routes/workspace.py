@@ -9,6 +9,7 @@ Provides general filesystem access for recipes and static HTML+JS:
 
 import asyncio
 import base64
+import logging
 import mimetypes
 import subprocess
 from datetime import datetime
@@ -18,9 +19,11 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
+from frago.server.path_policy import check_workspace_write_path, is_frago_core_secret_path
 from frago.server.services.system_service import SystemService, UnsupportedPlatformError
 from frago.server.services.viewer_service import ViewerService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -71,6 +74,12 @@ async def get_file(
     if not resolved.is_file():
         raise HTTPException(status_code=400, detail="Path is not a file")
 
+    if is_frago_core_secret_path(resolved):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused: {path} is a protected Frago server secret file",
+        )
+
     mime_type, _ = mimetypes.guess_type(str(resolved))
 
     if disposition == "inline":
@@ -102,18 +111,23 @@ async def write_file(
     if not file_path.is_absolute():
         raise HTTPException(status_code=400, detail="Path must be absolute")
 
-    file_path.parent.mkdir(parents=True, exist_ok=True)
+    resolved, deny_reason = check_workspace_write_path(path)
+    if deny_reason is not None:
+        logger.warning("blocked POST /api/file write to %r (resolved=%s): %s", path, resolved, deny_reason)
+        raise HTTPException(status_code=403, detail=deny_reason)
+
+    resolved.parent.mkdir(parents=True, exist_ok=True)
 
     if request.encoding == "base64":
         # Decode base64 and write as binary
         try:
             binary_data = base64.b64decode(request.content)
-            file_path.write_bytes(binary_data)
+            resolved.write_bytes(binary_data)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Invalid base64 data: {e}") from e
     else:
         # Write as text (default behavior)
-        file_path.write_text(request.content, encoding="utf-8")
+        resolved.write_text(request.content, encoding="utf-8")
 
     return {"status": "ok", "path": str(file_path)}
 
@@ -210,6 +224,12 @@ async def view_file(path: str = Query(..., description="Absolute path to file"))
 
     if not resolved.is_file():
         raise HTTPException(status_code=400, detail="Path is not a file")
+
+    if is_frago_core_secret_path(resolved):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused: {path} is a protected Frago server secret file",
+        )
 
     kind = ViewerService.content_type_of(resolved)
     if kind not in _BINARY_KINDS and resolved.stat().st_size > _VIEW_MAX_TEXT_BYTES:

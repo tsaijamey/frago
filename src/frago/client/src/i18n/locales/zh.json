@@ -861,6 +861,8 @@
     "tabs": {
       "capability": "提示能力",
       "general": "常规",
+      "models": "模型与效能比",
+      "desktop": "桌面",
       "agents": "CLI 客户端",
       "channels": "任务通道",
       "resources": "官方资源",
@@ -875,12 +877,236 @@
     "tabDesc": {
       "capability": "每轮对话前，LightAgent 审阅近期上下文并返回一行引导提示。",
       "general": "管理外部 Harness 工具、内置与旁路 AI 职责分工，以及 AI 服务商与模型路由。",
+      "models": "本机 Harness 官方订阅实测、可用 Profile 连接清单、每日定时更新的模型能力与效能比排名以及 Employee 分身调度选型参考。",
+      "desktop": "默认声音模式、持续聆听、画面分辨率与帧率，以及桌面默认操作员。",
       "agents": "本机已检测到的 CLI Agent 客户端与专属设置",
       "channels": "轮询外部消息源并将新消息转为任务的后台配方通道。",
       "resources": "官方命令与技能同步",
       "appearance": "界面语言与 agent 回答必须使用的语言。",
       "init": "初始化状态与向导",
       "about": "当前运行版本、资源包与开源许可。"
+    },
+    "models": {
+      "loading": "正在读取本机订阅快照与每日模型排名…",
+      "retry": "重新加载",
+      "dismiss": "关闭提示",
+      "copy": "复制",
+      "copied": "已复制",
+      "meta": {
+        "scheduleLabel": "每日定时更新",
+        "lastLabel": "上次：",
+        "neverUpdated": "尚未评测",
+        "officialSubs": "官方订阅",
+        "availableProfiles": "可用 Profile",
+        "rankedModels": "参评模型",
+        "refreshBtn": "立即重新探测与评测",
+        "refreshingBtn": "正在探测与评测…",
+        "refreshDone": "本机订阅探测与每日模型效能比已更新。",
+        "degradedBanner": "部分官方订阅未查得或探测异常（{{names}}）：已按命令实探铁律将其移出官方可用主榜，员工分身将自动改走本地可用通道。",
+        "staleNotice": "当前快照已距上次评测超过 24 小时或配置有变化，可点击右侧按钮重新评测。"
+      },
+      "errors": {
+        "loadFailed": "读取模型与订阅快照失败，请检查本地服务连接后重试。",
+        "refreshFailedSwr": "刷新评测失败，已为你保留上一次有效快照，稍后可重试。",
+        "pollTimeoutSwr": "后台评测耗时较长，已保留当前快照，完成后页面会自动更新。",
+        "probeFailedRow": "单行重探未能完成，其余工具状态不受影响。"
+      },
+      "status": {
+        "probing": "正在执行命令探测…",
+        "subscribed": "已订阅 · 命令查得",
+        "unsubscribed": "未订阅 · 查不到",
+        "apiKeyOnly": "仅 API Key · 无订阅",
+        "notInstalled": "本机未安装",
+        "probeTimeout": "探测超时 · 视为未查得",
+        "probeError": "探测异常 · 视为未查得"
+      },
+      "binding": {
+        "official": "官方原版订阅",
+        "officialUnverified": "官方绑定未核实",
+        "profileApi": "Profile API 绑定",
+        "unbound": "未绑定",
+        "followProfile": "跟随本地 Profile",
+        "unboundApiProfile": "未绑定 API Profile"
+      },
+      "harnesses": {
+        "title": "本机 Harness 官方订阅探测与绑定现状",
+        "subtitle": "订阅判定铁律：以各 Harness 自身 CLI 命令实测结果为准——命令查得到即「已订阅」，查不到即「未订阅」；点任一卡片可展开命令原始回执。",
+        "adjustLink": "调整 Harness 绑定",
+        "retryRow": "重试",
+        "expandReceipt": "回执",
+        "collapseReceipt": "收起回执",
+        "noReceiptYet": "尚未执行官方订阅核实，点击上方按钮可一键完成首次核验。",
+        "noReceiptExpanded": "尚未执行本机探测，暂无命令回执。点击上方「立即重新探测与评测」后可在此查看脱敏原始回执。",
+        "summary": {
+          "neverProbed": "尚未执行官方订阅核实，点击上方按钮即可完成首次核验。",
+          "neverProbedNotInstalled": "本机未检测到该工具，安装并登录后可点击上方按钮核实。",
+          "subscribed": "已查得有效官方订阅，官方模型已纳入今日可用主榜。",
+          "subscribedWithCount": "已查得有效官方订阅，{{count}} 个官方模型已纳入今日可用主榜。",
+          "apiKeyOnly": "仅检测到 API 密钥鉴权，未查得官方订阅，不纳入官方主榜。",
+          "unsubscribed": "未查到官方订阅，分身将自动改走本地可用外部通道。",
+          "notInstalled": "本机未安装该工具，不纳入官方可用主榜。",
+          "probeTimeout": "本次核实超时，暂按未查得处理，可点击右侧重试。",
+          "probeError": "本次核实未完成，暂按未查得处理，可点击右侧重试。"
+        },
+        "weeklyQuotaPct": "周余 {{pct}}%",
+        "empty": "尚未检测到外部 Harness 订阅记录，可点击上方按钮执行首次探测。",
+        "builtinBadge": "内置自治内核",
+        "builtinDesc": "无原生官方订阅登录，仅使用本地 Profile API 驱动日常任务与高效分身"
+      },
+      "ranking": {
+        "title": "每日模型能力与效能比排名榜",
+        "subtitle": "综合能力分（代码推理 / 工具调用 / 指令遵循）与实测响应速度计算效能比，每日定时刷新；点击任一行可展开四维拆解与分身调用范式。",
+        "filterAria": "按模型来源筛选",
+        "sortAria": "按指标排序",
+        "filterAll": "全部",
+        "filterOfficial": "官方订阅",
+        "filterProfile": "Profile API",
+        "sortEfficiency": "按效能比",
+        "sortCapability": "按能力分",
+        "sortSpeed": "按响应速度",
+        "colModel": "模型与来源",
+        "colCapability": "能力分",
+        "colSpeed": "响应速度 / 延迟",
+        "colEfficiency": "效能比综合",
+        "colTier": "分身推荐档位",
+        "officialTag": "官方订阅",
+        "supportsVision": "支持读图 / 多模态",
+        "cloneCmdLabel": "Employee 分身调用范式：",
+        "probedAt": "实测时间 {{time}}",
+        "effTag": {
+          "champion": "效能冠军",
+          "T1": "极速低耗",
+          "T2": "均衡主力",
+          "T3": "重推理",
+          "T4": "长文推理"
+        },
+        "tiers": {
+          "T1": "极速速查与旁路",
+          "T2": "常规编码与交付",
+          "T3": "架构决策与终审",
+          "T4": "长文通读与复盘"
+        },
+        "dims": {
+          "coding": "代码工程能力",
+          "reasoning": "复杂架构与推理",
+          "coding_reasoning": "代码与架构推理",
+          "tool_use": "工具调用准确率",
+          "long_context": "长文指令遵循",
+          "latency_stability": "首字延迟稳定性"
+        }
+      },
+      "unavailable": {
+        "title": "未订阅或暂不可用（{{count}}）",
+        "ironRuleHint": "严守铁律：不混入上方可用主榜",
+        "configure": "前往配置",
+        "reasons": {
+          "unsubscribed": "未查到官方订阅",
+          "api_key_only": "仅 API Key 鉴权（非官方订阅）",
+          "not_installed": "本机未安装 CLI",
+          "probe_timeout": "命令探测超时",
+          "probe_error": "命令探测异常",
+          "no_key": "缺少 API 密钥",
+          "retired": "已停用（需迁移）",
+          "asr_excluded": "语音转写专用（非对话）",
+          "unreachable": "端点暂不可达",
+          "other": "暂不可用"
+        }
+      },
+      "empty": {
+        "zeroConfigTitle": "尚未发现可用的官方订阅或 AI 服务商",
+        "zeroConfigDesc": "请先在「常规 ▸ AI 服务商」添加连接，或在本机登录任一 Harness CLI 后点击执行首次探测与评测。",
+        "runFirstProbe": "立即执行首次探测与评测",
+        "gotoProfiles": "前往配置 AI 服务商",
+        "allUnsubscribedTitle": "本机尚未查得有效官方订阅，暂无可用入榜模型",
+        "allUnsubscribedDesc": "系统严格以命令实测为准，未查得订阅的官方模型已隔离至下方对照区；你可以登录 CLI 后重试或添加 API 服务商。",
+        "filteredTitle": "当前筛选来源下暂无可用模型",
+        "filteredDesc": "可切换至「全部」查看其余可用通道，或先补充对应配置。"
+      },
+      "profiles": {
+        "title": "本地可用 Profile 连接清单（凭据已脱敏）",
+        "subtitle": "仅展示密钥脱敏前缀与末四位（本地文件 0600 权限），严禁向前端与评测输出明文密钥；健康可用的连接自动纳入每日排名池。",
+        "manageLink": "管理 AI 服务商",
+        "empty": "暂未配置本地 API 服务商连接，前往「常规 ▸ AI 服务商」添加。",
+        "colProfile": "PROFILE 与端点",
+        "colKey": "脱敏凭据",
+        "colProtocol": "协议通道",
+        "colStatus": "可用态与探活",
+        "colRoles": "挂载角色与参评数",
+        "retiredKey": "已加密停用",
+        "missingKey": "未配置密钥",
+        "statusReadyLatency": "可用 · {{latency}}",
+        "statusReady": "可用",
+        "statusRetired": "已停用 · 需迁移",
+        "statusNoKey": "缺密钥",
+        "statusUntested": "待测速",
+        "modelCountChip": "{{count}} 模型",
+        "notRanked": "不参评",
+        "roleLightAgent": "轻量 AI",
+        "roleObserver": "旁路 AI",
+        "roleAsr": "语音转写"
+      },
+      "dispatch": {
+        "title": "Employee 分身调度效能比选型参考",
+        "subtitle": "员工在派发同岗分身（frago employee clone）或后台子代理时，对照当前任务复杂度直选最优「能力 × 速度」路径；点击卡片可在上方榜单联动定位。",
+        "statCap": "能力",
+        "statSpeed": "速度",
+        "statEff": "效能比",
+        "noModelAvailable": "暂缺可用模型，请先开通官方订阅或添加 AI 服务商。",
+        "tiers": {
+          "tierS": "Tier S · 能力优先",
+          "tierA": "Tier A · 综合最优",
+          "tierAPlus": "Tier A+ · 效能比冠军",
+          "tierB": "Tier B · 长窗/速查"
+        },
+        "slots": {
+          "strongest_reasoning": {
+            "title": "重推理 · 架构决策与独立终审",
+            "why": "容忍稍长首字延迟，换取复杂本体建模、代码审计与多源冲突裁决的最高准确率。"
+          },
+          "best_efficiency": {
+            "title": "均衡主力 · 常规编码与文档交付",
+            "why": "兼顾交付稳妥度与流畅响应，是日常单特性开发与结构化调研的综合最优选。"
+          },
+          "fastest_lookup": {
+            "title": "极速高并发 · 多路分身调研与批处理",
+            "why": "并发派发 3–5 路同岗分身时，用极高吞吐与低首字延迟拿到全场最高「能力 / 耗时」比。"
+          },
+          "long_context": {
+            "title": "长文通读 · 全仓复盘与只读速查",
+            "why": "优先满足大上下文窗口与流畅输出，适合跨多文件归档综合与长会话轨迹复盘。"
+          }
+        }
+      },
+      "footbar": {
+        "cacheAndCli": "机器只读缓存：~/.frago/model-ranking/latest.json · Employee 查询命令：frago model-ranking list --json",
+        "readOnlyNote": "本页只读展示评测结果，修改凭据或路由请前往「常规 (General)」"
+      }
+    },
+    "desktop": {
+      "saveFailed": "设置没有写入成功，已保持原样。",
+      "audioCardTitle": "声音与语音",
+      "defaultSoundMode": "默认声音模式",
+      "defaultSoundModeDesc": "打开桌面时默认的声音与字幕方式，随时可在桌面顶栏切换。",
+      "continuousListening": "持续聆听",
+      "continuousListeningDesc": "开启后不用每次点右下角花瓣图标，随时开口就能接着说；安静一会儿自动暂停。",
+      "voiceConnection": "语音识别连接",
+      "voiceConnectionDesc": "用于把你对着桌面说的话实时转成文字，连接参数在「常规」中统一维护。",
+      "voiceReady": "已就绪 · 实时识别可用",
+      "voiceLocalReady": "已就绪 · 实时识别可用",
+      "voiceNotConfigured": "尚未配置",
+      "gotoGeneralModify": "前往「常规」修改 →",
+      "gotoGeneral": "前往「常规」→",
+      "displayCardTitle": "画面与性能",
+      "resolution": "桌面分辨率",
+      "resolutionDesc": "设置虚拟桌面的画布清晰度与视野宽度，画面会自动适配你的浏览器窗口。",
+      "fps": "画面帧率",
+      "fpsDesc": "控制虚拟桌面画面的刷新流畅度，日常推荐 30 fps，高动态场景可调至 60 fps。",
+      "operatorCardTitle": "操作员",
+      "defaultOperator": "桌面默认操作员",
+      "defaultOperatorDesc": "负责在虚拟桌面里帮你操作应用与浏览器的助手，默认跟随全局主操作员。",
+      "followMainOperator": "跟随全局主操作员（当前 {{name}}）",
+      "operatorUnset": "未设置",
+      "operatorUnavailableWarn": "当前跟随的全局主操作员暂不可用，请前往「常规」检查或在此指定其他操作员。"
     },
     "cliAgents": {
       "loadFailed": "读取 CLI 客户端状态失败。",
@@ -2151,6 +2377,8 @@
       "expandAllFinished": "还有 {{count}} 项已结束子会话 · 展开全部",
       "collapseFinished": "收起多余已结束项",
       "nestedCount": "含 {{count}} 个下级",
+      "subprocessCount": "含 {{count}} 个子进程",
+      "subprocessesLabel": "子进程明细（{{count}}）",
       "processDetailsToggle": "查看进程与命令行明细",
       "processDetailsHide": "收起进程明细",
       "sessionsSection": "派生子会话",
@@ -2806,6 +3034,37 @@
       "noMatch": "没有对得上的 skill",
       "remove": "去掉 {{name}}"
     },
+    "recipes": {
+      "menuTitle": "frago 配方 · 空输入框选带界面配方直接打开浮层，句中或纯脚本挂引用发给代理",
+      "noMatch": "没有对得上的配方",
+      "remove": "去掉配方 {{name}}",
+      "badgeUi": "带界面",
+      "badgeCli": "纯脚本",
+      "openFromPlus": "打开配方"
+    },
+    "recipeOverlay": {
+      "returnPill": "回到配方 · {{name}}",
+      "returnPillTitle": "还原当前会话中保活收起的配方浮层",
+      "statusBound": "已绑定本会话",
+      "statusBusy": "代理处理中…",
+      "statusUpdated": "已同步代理最新更新",
+      "dirtyRefreshHint": "代理已更新配方内容",
+      "dirtyRefreshBtn": "刷新查看",
+      "kbdHint": "⌘J 提问 · ⌘V 贴图 · Alt+Space 语音",
+      "firstTip": "划词、直接 ⌘V 贴截图或按 ⌘J 即可随时向当前会话发问",
+      "askTitle": "向当前会话提问（⌘J）",
+      "askPlaceholder": "向当前会话提问或交代修改…",
+      "askFrom": "来自 {{name}}",
+      "micTitle": "语音指挥当前会话（Alt+Space）",
+      "upgradeDesktop": "转入完整虚拟桌面",
+      "upgradeDesktopTitle": "平滑交接当前配方到完整虚拟桌面（支持跨站或录屏）",
+      "minimizeTitle": "收起回会话（保活不丢编辑）",
+      "closeTitle": "关闭配方浮层",
+      "stopAction": "停止",
+      "voiceListening": "正在聆听…（双击 Esc 急停）",
+      "voiceTranscribing": "转写中…",
+      "voiceStopped": "已急停"
+    },
     "employees": {
       "menuTitle": "frago 专职员工 · ↑↓ 选，回车或 Tab 挑中，Esc 关",
       "noMatch": "没有对得上的员工岗位",
@@ -2817,7 +3076,25 @@
       "collapse": "收起全文",
       "sessionBadge": "引用内容",
       "lineCount": "{{n}} 行",
-      "charCount": "约 {{n}} 字"
+      "charCount": "约 {{n}} 字",
+      "cardLabel": "引用",
+      "cardLabelIndexed": "引用 #{{n}}",
+      "pairedTitle": "成对引用 · {{count}} 条",
+      "pairedNoted": "（已批注 {{noted}}/{{total}} · 原地可折叠）",
+      "pairedNotedCompact": "（已批注 {{noted}}/{{total}}）",
+      "trayCollapse": "收起全部",
+      "trayExpand": "展开全部",
+      "clearAll": "清空",
+      "addNote": "+ 批注",
+      "addNoteTitle": "为该引用添加专属批注（或直接在下方主框回复）",
+      "notePlaceholder": "针对 {{label}} 写批注（可留空 · Enter 换行 · Tab 切下一条）",
+      "noNote": "未填批注",
+      "foldCard": "折叠批注卡",
+      "unfoldCard": "展开批注卡",
+      "fromStack": "暂存",
+      "fromStackTitle": "来自暂存轨，双向同步",
+      "fromFileTitle": "来自文档批注",
+      "summaryLabel": "总控指令"
     },
     "composer": {
       "blockedNoSession": "从左边挑一项任务，再在这里说话",
@@ -2842,6 +3119,8 @@
       "stopTitle": "停止当前运行",
       "stopFailed": "停止失败，请重试",
       "addAttachment": "添加图片或文档",
+      "plusMenuAria": "添加附件或打开配方",
+      "plusMenuTitle": "添加附件或打开配方（#）",
       "removeFile": "移除 {{name}}",
       "sent": "已发送",
       "queued": "已入队列",
@@ -2892,7 +3171,9 @@
         "inject_locked": "会话正在切换中，请稍候再试",
         "session_missing": "未找到目标会话，请重新选择",
         "no_binding_to_resume": "当前会话尚未建立可恢复上下文，请等待首轮初始化完成后再试",
-        "borrowed_terminal_protected": "该终端由外部窗口托管，无法从此界面直接中止"
+        "borrowed_terminal_protected": "该终端由外部窗口托管，无法从此界面直接中止",
+        "submit_view_drifted": "当前终端画面切到了列表分栏，已暂停自动投递以免误操作。可点击右侧恢复重试，或在下方撤销队首消息。",
+        "queue_retry_circuit_open": "队首消息连续投递未成功，队列已自动暂停保护。可点击右侧恢复重试，或在下方撤销该消息以继续后续队列。"
       }
     },
     "queue": {
@@ -2904,6 +3185,7 @@
       "blockedByCard": "最后一轮存在待确认交互卡 · 暂停自动输入",
       "readyToInject": "即将自动发送最早一条",
       "suspendedHint": "已暂停自动发送，等待当前打断消息完成",
+      "circuitBreakerPausedHint": "投递异常，队列已暂停保护",
       "moveUp": "上移",
       "moveDown": "下移",
       "remove": "撤销",
@@ -3099,7 +3381,34 @@
       "waitTimeout": "等太久了，还是没等到会话编号",
       "launchFailed": "这一场没起来",
       "imageUnreadable": "图片读不出来",
-      "sendFailed": "发送没成功（HTTP {{status}}）"
+      "sendFailed": "发送没成功，已保留内容可重试"
+    },
+    "notice": {
+      "offlineReconciling": "实时连接已断开，正在恢复并同步最新进展…",
+      "decisionBlocked": "上方还有一张待拍板卡片，请先完成选择",
+      "stalledCheckable": "送达耗时较长，可点击核对状态",
+      "stalledChecking": "正在核对送达状态…",
+      "checkStatusAction": "核对状态",
+      "checkingStatusAction": "核对中…",
+      "retryAction": "重试",
+      "resumeQueueAction": "恢复队列",
+      "resumingQueueAction": "恢复中…",
+      "errors": {
+        "send_rejected": "刚才的消息没发出去，已保留内容可重试",
+        "session_not_found": "找不到这项任务，请刷新后再试",
+        "session_conflict": "任务当前暂时无法接收，已保留内容可稍后重试",
+        "session_busy": "会话终端正在处理上一条内容，已保留输入，可稍后重试或改用排队发送",
+        "terminal_view_drifted": "终端画面已切离原对话，已拦截发送以免串号并保留输入；请切回原对话或重开终端后再试",
+        "submit_unconfirmed": "内容已送至终端但未确认进入对话记录，已保留输入；请确认终端状态后再试",
+        "server_unavailable": "服务暂时没有回应，已保留内容可稍后重试",
+        "network_error": "网络连接暂时中断，已保留内容可稍后重试",
+        "reconcile_unconfirmed": "已核对，刚才的内容尚未送达，已保留内容可重试",
+        "queue_add_failed": "刚才的排队消息未能加入，已保留内容可重试",
+        "queue_delete_failed": "未能取消该排队消息，请稍后重试",
+        "queue_resume_failed": "未能恢复队列投递，请稍后重试",
+        "decision_submit_failed": "刚才的选择未能送达，请重新确认",
+        "unknown_error": "刚才的操作未能送达，已保留内容可重试"
+      }
     },
     "launch": {
       "title": "正在启动 {{name}} 的任务",
@@ -3120,6 +3429,7 @@
       "railWarming": "运行中",
       "railFailed": "启动失败，点击查看原因",
       "composerWaitHint": "会话就绪后可继续追问",
+      "composerDraftPlaceholder": "可先在此打字草拟下一句…",
       "composerWaitBtn": "等待就绪",
       "composerDraftReadyHint": "会话就绪后可继续追问，此刻可先打字草拟",
       "detailSettings": "详情设置"
@@ -3723,41 +4033,33 @@
   "desktop": {
     "agentStale": "默认 {{name}} 不可用",
     "agentGotoSettings": "前往设置",
-    "agentTemp": "本次临时切换 · 下次回到 {{name}}",
-    "agentRevert": "切回",
-    "subtitle": "Agent 执行任务的虚拟桌面",
     "statusDisconnected": "未连接",
     "statusLoading": "加载中",
     "statusError": "加载失败",
     "statusConnected": "已连接",
-    "resolution": "分辨率",
-    "fps": "帧率",
-    "narratorHint": "切换语音旁白守护进程",
-    "controlMode": "控制模式",
-    "observe": "观察",
-    "takeover": "接管",
+    "soundModeLabel": "声音模式",
+    "soundModeBroadcast": "声音 + 字幕",
+    "soundModeBroadcastHint": "声音 + 字幕：边看画面边听实时语音和字幕",
+    "soundModeMute": "只看字幕",
+    "soundModeMuteHint": "只看字幕：关闭声音，只保留画面字幕",
+    "soundModeSilent": "安静模式",
+    "soundModeSilentHint": "安静模式：声音和字幕都关闭",
     "reload": "重新载入桌面",
-    "virtualAppSwitcher": "虚拟应用视图",
-    "agentLabel": "Agent",
-    "operatorAgent": "桌面操作 Agent",
-    "operatorAgentHint": "选择 desktop-operator 执行内核",
-    "agentsLoading": "探测 Agent 中…",
-    "agentAuto": "自动",
-    "noAgentAvailable": "无可用 Agent",
+    "openSettings": "桌面设置",
+    "openSettingsAria": "前往桌面设置",
+    "voiceSpeaking": "说话中…",
+    "voiceListening": "聆听中，请直接说话",
+    "voiceTranscribing": "识别中…",
+    "voicePlaying": "播报中…",
+    "voiceActing": "正在执行…",
+    "voiceStop": "停止",
+    "voiceStopHint": "停止当前操作并静音（双击 Esc）",
     "offlineTitle": "桌面未连接",
+    "offlineDesc": "正在等待本地服务连接，服务恢复后将自动重连。",
     "errorTitle": "桌面加载失败",
     "loadingTitle": "正在启动桌面…",
     "errorDesc": "请尝试重新载入；若持续失败，请检查本地服务是否正在运行。",
-    "loadingDesc": "就绪后画布将在此处显示。",
-    "apps": {
-      "all": "全部",
-      "term": "终端",
-      "browser": "浏览器",
-      "image": "预览",
-      "video": "播放器",
-      "slide": "幻灯片",
-      "overlay": "进度浮层"
-    }
+    "loadingDesc": "就绪后画布将在此处显示。"
   },
   "autoUpdate": {
     "rail": {
@@ -3848,6 +4150,120 @@
       "unknownError": "网络波动或安装受阻",
       "retryBtn": "手动重试",
       "retrying": "重试中…"
+    }
+  },
+  "osV2": {
+    "switchToV2": "Frago OS 2.0",
+    "switchToV2Tooltip": "切换到 Frago OS 2.0 空间画布界面",
+    "switchToV1": "切换 1.0",
+    "switchToV1Tooltip": "切回经典侧栏 1.0 界面（保留当前上下文）",
+    "moreTools": "更多工具",
+    "settings": "设置",
+    "searchPlaceholder": "搜索任务与对话…",
+    "themeToLight": "切换到浅色主题",
+    "themeToDark": "切换到深色主题",
+    "dock": {
+      "employee": "Employee",
+      "recipes": "配方",
+      "filesData": "文件和数据",
+      "todoSchedule": "Todo 和 Schedule"
+    },
+    "pulse": {
+      "runningTasks": "{{n}} 任务运转中",
+      "pendingDecisions": "{{n}} 项待拍板",
+      "allCalm": "全员就绪"
+    },
+    "more": {
+      "spacesTitle": "扩展空间",
+      "desktop": "虚拟桌面",
+      "vibeTeaming": "结对协作",
+      "toolsTitle": "系统工具",
+      "environment": "环境检查",
+      "tmux": "tmux 会话清理",
+      "usageTitle": "Claude 订阅额度"
+    },
+    "l1": {
+      "all": "全部",
+      "decision": "待拍板",
+      "running": "运转中",
+      "recent": "近期活跃",
+      "zero": "零会话",
+      "searchPlaceholder": "筛选员工或职责…",
+      "independentSessions": "独立会话 ({{n}})",
+      "newEmployee": "新建员工",
+      "editPost": "编辑岗位",
+      "changeAvatar": "更换头像",
+      "syncLedger": "领地巡检",
+      "syncingLedger": "巡检中…",
+      "syncDone": "已完成「{{title}}」领地巡检",
+      "syncFailed": "领地巡检失败：{{reason}}",
+      "statusDecision": "待拍板",
+      "statusRunning": "运转中",
+      "statusRecent": "待命",
+      "statusZero": "未开张",
+      "sessionSummary": "{{active}} 在办 · 共 {{total}} 场",
+      "noSessionsYet": "尚未发起任务",
+      "emptyMatch": "没有匹配的员工"
+    },
+    "l2": {
+      "allEmployees": "全部 Employee",
+      "allPicker": "全部 ({{n}})",
+      "pickerSearch": "搜索员工…",
+      "newTask": "新建任务",
+      "win24h": "最近 24h",
+      "winAll": "全部",
+      "colDecision": "待拍板",
+      "colRunning": "运转中",
+      "colCompleted": "已完成",
+      "emptyColZero": "{{label}} 0",
+      "loadMore": "加载更多",
+      "loadingMore": "加载中…",
+      "crossCallFrom": "来自 {{caller}}",
+      "emptyTitle": "暂无任务记录",
+      "emptyDesc": "点击上方「新建任务」直接向这位员工派发工作",
+      "independentTitle": "独立会话",
+      "independentSub": "未绑定固定数字员工的直连与跨渠道会话"
+    },
+    "l3": {
+      "independentCrumb": "独立会话",
+      "observerTitle": "观察者旁路摘要",
+      "observerEmpty": "暂无旁路摘要（旁路 AI 将随对话进展自动更新）",
+      "observerUnbound": "尚未绑定旁路 AI 模型，可在「设置 → 常规 → 旁路与轻量 AI」开启",
+      "phaseGoal": "当前阶段目标",
+      "currentTail": "此刻进展",
+      "decisionNeed": "待拍板",
+      "happened": "已完成节点",
+      "filesTitle": "会话文件",
+      "filesEmpty": "本场尚未改动文件",
+      "siblingsTitle": "同员工其他任务",
+      "siblingsIndependentTitle": "其他独立会话",
+      "noSiblings": "暂无其他关联任务"
+    },
+    "spaces": {
+      "recipesList": "配方清单",
+      "recipesPinned": "已钉选应用",
+      "filesBrowser": "文件浏览",
+      "dataRepo": "数据仓库备份",
+      "todoOverview": "双栏总览",
+      "todoList": "Todo 事务",
+      "scheduleList": "Schedule 定时任务",
+      "backToEmployees": "返回 Employee"
+    },
+    "appearance": {
+      "themeMode": "深浅主题模式",
+      "themeModeDesc": "切换暗色或亮色外观，1.0 与 2.0 同步生效",
+      "themeDark": "暗色",
+      "themeLight": "亮色",
+      "uiVersion": "界面形态版本",
+      "uiVersionDesc": "在经典侧栏 1.0 与空间画布 Frago OS 2.0 之间无损切换",
+      "versionV1": "1.0 经典侧栏",
+      "versionV2": "Frago OS 2.0",
+      "v2BgPreset": "2.0 彩色氛围背景",
+      "v2BgPresetDesc": "仅在 Frago OS 2.0 生效，自动适配深浅双主题",
+      "bgAurora": "极光曜石",
+      "bgPrism": "暮光棱镜",
+      "bgNebula": "深林星云",
+      "bgMinimal": "静谧纯雅"
     }
   }
 }

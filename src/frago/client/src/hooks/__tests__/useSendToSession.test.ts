@@ -6,9 +6,31 @@
  * 页面收到就得当场把信封换成「排队中」——一路显示「已发送」会让人以为话已经进去了。
  */
 import { act, renderHook } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import i18n from '@/i18n';
+import { resetInFlightRegistry } from '@/commands/inFlightRegistry';
+import { resetSessionSyncEngine } from '@/services/sessionSyncEngine';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { useSendToSession } from '../useSendToSession';
+
+beforeAll(async () => {
+  await i18n.changeLanguage('zh');
+});
+
+beforeEach(() => {
+  useSessionLedgerStore.getState().reset();
+  resetInFlightRegistry();
+  resetSessionSyncEngine();
+});
+
+afterEach(() => {
+  useSessionLedgerStore.getState().reset();
+  resetInFlightRegistry();
+  resetSessionSyncEngine();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 const SID = 'core_18dbe0cfd02cb8a00000865f0000';
 
@@ -53,10 +75,21 @@ describe('递话之后的排队口', () => {
     expect(marked).toEqual([]);
   });
 
-  it('没发出去的那一单不喊排队——它压根没进去', async () => {
+  it('没发出去的那一单不喊排队——它压根没进去，并按 R3-C5 结构化错误码映射提示', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => ({ ok: false, status: 409, json: async () => ({ detail: '这一场还在跑' }) }) as Response)
+      vi.fn(
+        async () =>
+          ({
+            ok: false,
+            status: 409,
+            json: async () => ({
+              detail: '这一场还在跑',
+              block_reason: 'running',
+              error_kind: 'busy',
+            }),
+          }) as Response
+      )
     );
     const marked: unknown[] = [];
     const { result } = renderHook(() =>
@@ -69,19 +102,20 @@ describe('递话之后的排队口', () => {
     });
 
     expect(marked).toEqual([]);
-    expect(result.current.error).toContain('还在跑');
+    expect(result.current.error).toBe(
+      '会话终端正在处理上一条内容，已保留输入，可稍后重试或改用排队发送'
+    );
   });
 
-  it('若请求报错退回输入框后记录流证实该话已入库（deliveredAt 到达），立即撤回误报红条与退回的原文', async () => {
+  it('若请求在途期间记录流已证实该话入库（deliveredAt 到达），即使迟到 503 返回也严格遵守终态不可逆、不亮误报红条与不退回原文', async () => {
+    let settleFetch: ((res: Response) => void) | null = null;
     vi.stubGlobal(
       'fetch',
       vi.fn(
-        async () =>
-          ({
-            ok: false,
-            status: 503,
-            json: async () => ({ detail: 'LLM call 1 failed' }),
-          }) as Response
+        () =>
+          new Promise<Response>((resolve) => {
+            settleFetch = resolve;
+          })
       )
     );
     const { result, rerender } = renderHook(
@@ -91,17 +125,55 @@ describe('递话之后的排队口', () => {
     );
 
     act(() => result.current.setText('已经落盘的话'));
+    let sendPromise!: Promise<void>;
+    act(() => {
+      sendPromise = result.current.send();
+    });
+
+    // 在途期间记录流送达，意图进入终态 settled
+    rerender({ deliveredAt: Date.now() });
+
+    await act(async () => {
+      settleFetch?.({
+        ok: false,
+        status: 503,
+        json: async () => ({ detail: 'LLM call 1 failed' }),
+      } as Response);
+      await sendPromise;
+    });
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.text).toBe('');
+  });
+
+  it('409 submit_unconfirmed 返回结构化错误文案并保留草稿，不设置阻断码', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          ({
+            ok: false,
+            status: 409,
+            json: async () => ({
+              detail: '投喂未确认进入对话记录',
+              block_reason: null,
+              error_kind: 'submit_unconfirmed',
+            }),
+          }) as Response
+      )
+    );
+    const { result } = renderHook(() => useSendToSession(SID));
+
+    act(() => result.current.setText('需核对终端的话'));
     await act(async () => {
       await result.current.send();
     });
 
-    expect(result.current.error).toContain('LLM call 1 failed');
-    expect(result.current.text).toBe('已经落盘的话');
-
-    rerender({ deliveredAt: Date.now() });
-
-    expect(result.current.error).toBeNull();
-    expect(result.current.text).toBe('');
+    expect(result.current.error).toBe(
+      '内容已送至终端但未确认进入对话记录，已保留输入；请确认终端状态后再试'
+    );
+    expect(result.current.serverBlockReason).toBeNull();
+    expect(result.current.text).toBe('需核对终端的话');
   });
 
   it('收到 status=queued 时立即停止发送中状态并透出 serverBlockReason', async () => {
@@ -147,13 +219,17 @@ describe('递话之后的排队口', () => {
     });
   });
 
-  it('interruptSend 调用 /interrupt-send 并在失败时完整退回草稿与错误', async () => {
+  it('interruptSend 调用 /interrupt-send 并在 409 失败时按结构化错误码退回草稿与受控提示', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({
         ok: false,
         status: 409,
-        json: async () => ({ detail: '该终端由外部窗口托管，无法从此界面直接中止' }),
+        json: async () => ({
+          detail: '该终端由外部窗口托管，无法从此界面直接中止',
+          block_reason: 'submit_view_drifted',
+          error_kind: 'view_drifted',
+        }),
       }) as Response)
     );
     const { result } = renderHook(() => useSendToSession(SID));
@@ -164,6 +240,9 @@ describe('递话之后的排队口', () => {
     });
     expect(ok).toBe(false);
     expect(result.current.text).toBe('打断并重发');
-    expect(result.current.error).toContain('外部窗口托管');
+    expect(result.current.serverBlockReason).toBe('submit_view_drifted');
+    expect(result.current.error).toBe(
+      '终端画面已切离原对话，已拦截发送以免串号并保留输入；请切回原对话或重开终端后再试'
+    );
   });
 });

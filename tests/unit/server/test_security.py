@@ -67,8 +67,8 @@ def app():
     return application
 
 
-def client(app, peer):
-    return TestClient(app, client=peer)
+def client(app, peer, *, base_url: str = "http://127.0.0.1:8093"):
+    return TestClient(app, base_url=base_url, client=peer)
 
 
 # --- trusted local -------------------------------------------------------
@@ -619,3 +619,335 @@ def test_a_tailnet_peer_is_not_the_home_network(app, token, published, peer):
     and a claim in a comment that nothing checks is a claim that rots.
     """
     assert client(app, peer).get("/api/file").status_code == 401
+
+
+# --- Issue #156: Layer 1 Host / Origin / CSWSH / CSRF red-team matrix ----
+
+
+def _run_raw_asgi(asgi_app, scope: dict) -> tuple[int, list[tuple[bytes, bytes]], bytes]:
+    """Invoke an ASGI app directly to test malformed/duplicate raw headers."""
+    import asyncio
+
+    status_code = 0
+    resp_headers: list[tuple[bytes, bytes]] = []
+    body_chunks: list[bytes] = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        nonlocal status_code, resp_headers
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            resp_headers = list(message.get("headers") or [])
+        elif message["type"] == "http.response.body":
+            body_chunks.append(message.get("body", b""))
+
+    asyncio.run(asgi_app(scope, receive, send))
+    return status_code, resp_headers, b"".join(body_chunks)
+
+
+def test_sec01_dns_rebinding_poc_blocked_and_logged(tmp_path, token, published, caplog):
+    """SEC-01: Issue #156 original DNS Rebinding PoC writing via POST /api/file."""
+    import logging
+
+    from frago.server.app import create_app
+
+    real_app = create_app(version="0.0.0-test")
+    poc_file = tmp_path / "poc.txt"
+    c = TestClient(real_app, base_url="http://rebind.attacker.test:8093", client=LOCAL)
+
+    with caplog.at_level(logging.WARNING, logger="frago.server.security"):
+        resp = c.post(
+            "/api/file",
+            params={"path": str(poc_file)},
+            headers={"Origin": "http://rebind.attacker.test:8093"},
+            json={"content": "pwned"},
+        )
+
+    assert resp.status_code == 401
+    assert not poc_file.exists()
+    assert any("local zone denied" in rec.message for rec in caplog.records)
+
+
+def test_sec02_dns_rebinding_blocked_across_control_plane(tmp_path, token, published):
+    """SEC-02: DNS Rebinding cannot reach /api/agent, recipes, /api/file, or workbench."""
+    from frago.server.app import create_app
+
+    real_app = create_app(version="0.0.0-test")
+    sample = tmp_path / "secret.txt"
+    sample.write_text("top-secret", encoding="utf-8")
+    c = TestClient(real_app, base_url="http://rebind.attacker.test:8093", client=LOCAL)
+    hdrs = {"Origin": "http://rebind.attacker.test:8093"}
+
+    assert c.post("/api/agent", headers=hdrs, json={"prompt": "id"}).status_code == 401
+    assert c.post("/api/recipes/x/run", headers=hdrs, json={}).status_code == 401
+    assert c.get("/api/file", params={"path": str(sample)}, headers=hdrs).status_code == 401
+    assert c.post("/api/workbench/sessions", headers=hdrs, json={}).status_code == 401
+
+
+def test_sec03_prefix_spoofed_testserver_missing_and_duplicate_headers(app, token, published):
+    """SEC-03: Prefix-spoofed Host, testserver, missing Host, duplicate Host/Origin -> 401."""
+    for bad_host in (
+        "127.0.0.1.evil.test:8093",
+        "localhost.evil.test:8093",
+        "testserver",
+        "0.0.0.0:8093",
+    ):
+        resp = client(app, LOCAL, base_url=f"http://{bad_host}").get("/api/file")
+        assert resp.status_code == 401, f"Host {bad_host!r} should be rejected"
+
+    base_scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/file",
+        "raw_path": b"/api/file",
+        "query_string": b"",
+        "client": LOCAL,
+        "server": ("127.0.0.1", 8093),
+    }
+
+    # Missing Host header -> 401
+    st_missing, _, _ = _run_raw_asgi(app, {**base_scope, "headers": []})
+    assert st_missing == 401
+
+    # Duplicate Host headers -> 401
+    st_dup_host, _, _ = _run_raw_asgi(
+        app,
+        {
+            **base_scope,
+            "headers": [
+                (b"host", b"127.0.0.1:8093"),
+                (b"host", b"evil.test:8093"),
+            ],
+        },
+    )
+    assert st_dup_host == 401
+
+    # Duplicate Origin headers -> 401
+    st_dup_origin, _, _ = _run_raw_asgi(
+        app,
+        {
+            **base_scope,
+            "headers": [
+                (b"host", b"127.0.0.1:8093"),
+                (b"origin", b"http://127.0.0.1:8093"),
+                (b"origin", b"https://evil.example"),
+            ],
+        },
+    )
+    assert st_dup_origin == 401
+
+    # Malformed Host headers -> 401
+    for raw_host in (b"", b"127.0.0.1:0", b"127.0.0.1:99999", b"127.0.0.1@evil", b"127.0.0.1/x"):
+        st_bad, _, _ = _run_raw_asgi(app, {**base_scope, "headers": [(b"host", raw_host)]})
+        assert st_bad == 401, f"malformed Host {raw_host!r} should be 401"
+
+
+def test_sec04_cswsh_rejected_with_4401_without_dns_rebinding(token, published):
+    """SEC-04: Cross-site WebSocket handshake to ws://127.0.0.1:8093/ws closes with 4401."""
+    from starlette.websockets import WebSocketDisconnect
+
+    from frago.server.app import create_app
+
+    real_app = create_app(version="0.0.0-test")
+    c = TestClient(real_app, base_url="http://127.0.0.1:8093", client=LOCAL)
+    with (
+        pytest.raises(WebSocketDisconnect) as exc_info,
+        c.websocket_connect(
+            "/ws",
+            headers={"Host": "127.0.0.1:8093", "Origin": "https://evil.example"},
+        ) as ws,
+    ):
+        ws.receive_json()
+    assert exc_info.value.code == 4401
+
+
+def test_sec05_cross_site_simple_post_csrf_rejected(tmp_path, token, published):
+    """SEC-05: Cross-site simple POST to side-effect endpoints is rejected with 401."""
+    from frago.server.app import create_app
+
+    real_app = create_app(version="0.0.0-test")
+    c = TestClient(real_app, base_url="http://127.0.0.1:8093", client=LOCAL)
+    hdrs = {"Origin": "https://evil.example"}
+
+    assert c.post("/api/reveal", params={"path": str(tmp_path)}, headers=hdrs).status_code == 401
+    assert c.post("/api/server/restart", headers=hdrs).status_code == 401
+
+
+@pytest.mark.parametrize("null_origin", ["null", "NULL"])
+def test_sec06_null_origin_rejected(tmp_path, token, published, null_origin):
+    """SEC-06: Origin: null (sandboxed iframe / data: / file:) is rejected with 401."""
+    from frago.server.app import create_app
+
+    real_app = create_app(version="0.0.0-test")
+    target = tmp_path / "iframe_poc.txt"
+    c = TestClient(real_app, base_url="http://127.0.0.1:8093", client=LOCAL)
+    resp = c.post(
+        "/api/file",
+        params={"path": str(target)},
+        headers={"Origin": null_origin},
+        json={"content": "pwned"},
+    )
+    assert resp.status_code == 401
+    assert not target.exists()
+
+
+def test_sec07_lan_origin_cross_site_penetration_blocked(tmp_path, token, published, monkeypatch):
+    """SEC-07: Under FRAGO_TRUST_LAN=0, LAN webpage Origin is blocked on OPTIONS and POST."""
+    from frago.server.app import create_app
+
+    monkeypatch.delenv("FRAGO_TRUST_LAN", raising=False)
+    real_app = create_app(version="0.0.0-test")
+    target = tmp_path / "lan_poc.txt"
+    c = TestClient(real_app, base_url="http://127.0.0.1:8093", client=LOCAL)
+    lan_origin = "http://192.168.1.99:8000"
+
+    opt = c.options(
+        "/api/file",
+        headers={
+            "Origin": lan_origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+    assert opt.status_code == 401
+    assert "access-control-allow-origin" not in opt.headers
+
+    post = c.post(
+        "/api/file",
+        params={"path": str(target)},
+        headers={"Origin": lan_origin},
+        json={"content": "pwned"},
+    )
+    assert post.status_code == 401
+    assert "access-control-allow-origin" not in post.headers
+    assert not target.exists()
+
+
+def test_sec08_lan_trust_blocks_dns_rebinding_and_cross_host_origin(
+    app, token, published, monkeypatch
+):
+    """SEC-08: FRAGO_TRUST_LAN=1 still blocks DNS Rebinding domains and cross-host LAN Origin."""
+    from frago.server import daemon
+
+    monkeypatch.setenv("FRAGO_TRUST_LAN", "1")
+    monkeypatch.setattr(daemon, "get_lan_ipv4s", lambda: ["192.168.1.10"])
+
+    # Domain Host under FRAGO_TRUST_LAN=1 -> 401
+    assert (
+        client(app, LAN, base_url="http://rebind.attacker.test:8093").get("/api/file").status_code
+        == 401
+    )
+    # Non-local private IP Host -> 401
+    assert (
+        client(app, LAN, base_url="http://192.168.1.99:8093").get("/api/file").status_code == 401
+    )
+    # Cross-origin LAN webpage targeting local LAN IP -> 401
+    assert (
+        client(app, LAN, base_url="http://192.168.1.10:8093")
+        .get("/api/file", headers={"Origin": "http://192.168.1.99:8000"})
+        .status_code
+        == 401
+    )
+
+
+def test_strict_port_origin_and_env_allowlists(app, token, published, monkeypatch):
+    """1P-strict: cross-port loopback Origin is denied unless listed in FRAGO_ALLOWED_ORIGINS."""
+    c = client(app, LOCAL, base_url="http://127.0.0.1:8093")
+    assert c.get("/api/file", headers={"Origin": "http://127.0.0.1:9999"}).status_code == 401
+
+    monkeypatch.setenv("FRAGO_ALLOWED_ORIGINS", "http://127.0.0.1:9999")
+    assert c.get("/api/file", headers={"Origin": "http://127.0.0.1:9999"}).status_code == 200
+
+    monkeypatch.setenv("FRAGO_ALLOWED_HOSTS", "mybox.local")
+    c_host = client(app, LOCAL, base_url="http://mybox.local:8093")
+    assert c_host.get("/api/file", headers={"Origin": "http://mybox.local:8093"}).status_code == 200
+
+
+def test_sec_fetch_site_preserves_navigation_blocks_cross_site_api_subresource(
+    app, token, published
+):
+    """Top-level cross-site navigation is allowed; cross-site no-cors /api/ fetch is blocked."""
+    c = client(app, LOCAL, base_url="http://127.0.0.1:8093")
+
+    nav = c.get(
+        "/api/file",
+        headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"},
+    )
+    assert nav.status_code == 200
+
+    subresource = c.get(
+        "/api/file",
+        headers={"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors"},
+    )
+    assert subresource.status_code == 401
+
+
+# --- Issue #156: REG-01..05 compatibility regressions --------------------
+
+
+@pytest.mark.parametrize(
+    ("peer", "host_header", "scheme", "origin"),
+    [
+        (LOCAL, "127.0.0.1:8093", "http", "http://127.0.0.1:8093"),
+        (LOCAL, "localhost:8093", "http", "http://localhost:8093"),
+        (LOCAL, "[::1]:8093", "http", "http://[::1]:8093"),
+        (LOCAL, "LOCALHOST:8093", "http", "http://localhost:8093"),
+        (("::ffff:127.0.0.1", 1), "127.0.0.1:8093", "http", "http://127.0.0.1:8093"),
+        (LOCAL, "127.0.0.1:8443", "https", "https://127.0.0.1:8443"),
+        (LOCAL, "127.0.0.1:8095", "http", "http://127.0.0.1:8095"),
+    ],
+)
+def test_reg01_loopback_variants_and_https_sidecar_admitted(
+    app, token, published, peer, host_header, scheme, origin
+):
+    """REG-01: IPv4/IPv6/localhost/HTTPS sidecar/drifted port all enter local zone."""
+    # Starlette's TestClient transport fails to split IPv6 netloc in base_url and
+    # hardcodes Host=testserver on relative websocket_connect(); pass Host explicitly.
+    c = client(app, peer, base_url=f"{scheme}://127.0.0.1:8093")
+    hdrs = {"Host": host_header, "Origin": origin}
+    assert c.get("/api/file", headers=hdrs).status_code == 200
+    with c.websocket_connect("/ws", headers=hdrs) as ws:
+        assert ws.receive_json() == {"hello": True}
+
+
+def test_reg02_non_browser_caller_without_origin_admitted(app, token, published):
+    """REG-02: CLI / health probe / recipe callback without Origin enters local zone."""
+    c = client(app, LOCAL, base_url="http://127.0.0.1:8093")
+    assert c.get("/api/file").status_code == 200
+    assert c.post("/api/agent").status_code == 200
+
+
+def test_reg04_lan_trust_same_origin_local_interface_ip_admitted(
+    app, token, published, monkeypatch
+):
+    """REG-04: FRAGO_TRUST_LAN=1 allows same-origin access to local NIC LAN IP."""
+    from frago.server import daemon
+
+    monkeypatch.setenv("FRAGO_TRUST_LAN", "1")
+    monkeypatch.setattr(daemon, "get_lan_ipv4s", lambda: ["192.168.1.10"])
+
+    c = client(app, LAN, base_url="http://192.168.1.10:8093")
+    hdrs = {"Host": "192.168.1.10:8093", "Origin": "http://192.168.1.10:8093"}
+    assert c.get("/api/file", headers=hdrs).status_code == 200
+    with c.websocket_connect("/ws", headers=hdrs) as ws:
+        assert ws.receive_json() == {"hello": True}
+
+
+def test_reg05_scheme_1a_downgrade_preserves_public_and_token_on_custom_host(
+    app, token, published
+):
+    """REG-05: Custom Host on loopback degrades cleanly to public/token zones (Scheme 1A)."""
+    published.publish("weekly_report")
+    c_pub = client(app, LOCAL, base_url="https://recipes.example.com")
+    pub_resp = c_pub.get("/app/weekly_report/config.json")
+    assert pub_resp.status_code == 200
+    assert pub_resp.json()["public"] is True
+
+    c_tok = client(app, LOCAL, base_url="https://control.example.com")
+    tok_resp = c_tok.get("/api/file", headers={"Authorization": f"Bearer {token}"})
+    assert tok_resp.status_code == 200

@@ -9,13 +9,14 @@
 
 import { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { EmployeeItem, SkillItem } from '@/types/api';
+import type { EmployeeItem, RecipeItem, SkillItem } from '@/types/api';
 import { truncateChars } from '@/utils/skillBlocks';
 
 export const SKILL_MENU_DESC_CHARS = 60;
 export const EMPLOYEE_MENU_DESC_CHARS = 60;
+export const RECIPE_MENU_DESC_CHARS = 60;
 
-export type DirectiveTrigger = '/' | '@';
+export type DirectiveTrigger = '/' | '@' | '#';
 
 export interface DirectiveMatch {
   trigger: DirectiveTrigger;
@@ -24,14 +25,14 @@ export interface DirectiveMatch {
 }
 
 /**
- * 光标前是不是正在敲一条 `/`（skill）或 `@`（employee）指令。
+ * 光标前是不是正在敲一条 `/`（skill）、`@`（employee）或 `#`（recipe）指令。
  *
- * 只认「行首或空白后面紧跟着 `/` 或 `@`，且到光标之间没有空白、也没有再次出现 `/` 或 `@`」——
- * 这样敲路径 `src/frago` 或邮箱 `a@b.com` 时不会误弹菜单。
+ * 只认「行首或空白后面紧跟着 `/`、`@` 或 `#`，且到光标之间没有空白、也没有再次出现触发符」——
+ * 这样敲路径 `src/frago`、邮箱 `a@b.com` 或颜色 `#fff` 时不会误弹菜单。
  */
 export function directiveQuery(text: string, caret: number = text.length): DirectiveMatch | null {
   const before = text.slice(0, caret);
-  const hit = /(^|\s)([/@])([^\s/@]*)$/.exec(before);
+  const hit = /(^|\s)([/@#])([^\s/@#]*)$/.exec(before);
   if (!hit) return null;
   const trigger = hit[2] as DirectiveTrigger;
   const start = hit.index + hit[1].length;
@@ -55,6 +56,16 @@ export function mentionQuery(
 ): { start: number; query: string } | null {
   const hit = directiveQuery(text, caret);
   if (!hit || hit.trigger !== '@') return null;
+  return { start: hit.start, query: hit.query };
+}
+
+/** 光标前是不是正在敲 `#recipe` 指令（基于统一 `directiveQuery` 派生）。 */
+export function recipeQuery(
+  text: string,
+  caret: number = text.length
+): { start: number; query: string } | null {
+  const hit = directiveQuery(text, caret);
+  if (!hit || hit.trigger !== '#') return null;
   return { start: hit.start, query: hit.query };
 }
 
@@ -112,6 +123,38 @@ export function filterEmployees(employees: EmployeeItem[], query: string): Emplo
     }
   }
   return scored.sort((a, b) => a.rank - b.rank).map((s) => s.item);
+}
+
+/**
+ * 按名称、中英标题与说明筛选 `#` recipe 清单：
+ * 带交互界面（`has_page`）的配方在同一匹配档位优先排前，便于空输入框一键直拉浮层。
+ */
+export function filterRecipes(recipes: RecipeItem[], query: string): RecipeItem[] {
+  const q = query.trim().toLowerCase();
+  const sortWithPageFirst = (a: RecipeItem, b: RecipeItem) => {
+    const pageDiff = Number(Boolean(b.has_page)) - Number(Boolean(a.has_page));
+    if (pageDiff !== 0) return pageDiff;
+    return a.name.localeCompare(b.name);
+  };
+  if (!q) return [...recipes].sort(sortWithPageFirst);
+
+  const scored: { item: RecipeItem; rank: number }[] = [];
+  for (const item of recipes) {
+    const name = item.name.toLowerCase();
+    const titles = Object.values(item.title || {})
+      .join(' ')
+      .toLowerCase();
+    const desc = (item.description || '').toLowerCase();
+    const tags = (item.tags || []).join(' ').toLowerCase();
+    let rank = -1;
+    if (name.startsWith(q) || titles.startsWith(q)) rank = 0;
+    else if (name.includes(q) || titles.includes(q)) rank = 1;
+    else if (desc.includes(q) || tags.includes(q)) rank = 2;
+    if (rank >= 0) scored.push({ item, rank });
+  }
+  return scored
+    .sort((a, b) => a.rank - b.rank || sortWithPageFirst(a.item, b.item))
+    .map((s) => s.item);
 }
 
 export interface DirectiveMenuEntry<T = unknown> {
@@ -182,7 +225,14 @@ export default function DirectiveMenu<T = unknown>({
     <div
       ref={listRef}
       role="listbox"
-      aria-label={titleText || (trigger === '@' ? t('workbench.employees.menuTitle') : t('workbench.skills.menuTitle'))}
+      aria-label={
+        titleText ||
+        (trigger === '@'
+          ? t('workbench.employees.menuTitle')
+          : trigger === '#'
+            ? t('workbench.recipes.menuTitle')
+            : t('workbench.skills.menuTitle'))
+      }
       data-testid={testId}
       data-directive-trigger={trigger}
       className={`absolute inset-x-0 z-20 max-h-60 overflow-y-auto rounded-[10px] border border-border-color bg-bg-primary py-1 shadow-md ${positionClass}`}
@@ -205,6 +255,7 @@ export default function DirectiveMenu<T = unknown>({
             data-testid={itemTestId}
             data-skill={trigger === '/' ? entry.key : undefined}
             data-employee={trigger === '@' ? entry.key : undefined}
+            data-recipe={trigger === '#' ? entry.key : undefined}
             data-directive-key={entry.key}
             onMouseEnter={() => onHover(idx)}
             onMouseDown={(e) => {

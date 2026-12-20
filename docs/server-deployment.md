@@ -1,18 +1,10 @@
 # Running frago on a server
 
-*Added 2026-08-17.*
+[简体中文](server-deployment.zh-CN.md) · [Back to README](../README.md)
 
-frago is built for one machine and one owner. Every part of its HTTP surface
-assumes that: `/api/file` reads and writes any absolute path, `/api/agent`
-starts an agent, `/api/recipes/{name}/run` executes a script. On loopback that
-is the point — it is what makes the suit fit.
+frago on a server is a 7×24 Agent OS for one owner or a trusted small team. It is not a public multi-tenant SaaS: there is one owner, one token, and one set of machine credentials.
 
-Put the same server on a machine that is reachable from elsewhere and it is a
-shell without a password. This page is how to deploy one anyway: what the server
-enforces on its own, what the reverse proxy must not forward, and how your local
-frago talks to it.
-
-Three capabilities come out of it:
+Three capabilities come out of a server deployment:
 
 - **your local frago can hand work to the server's frago** (`frago remote`)
 - **the server can show a recipe's page to people who are not you**
@@ -22,13 +14,16 @@ Three capabilities come out of it:
 
 Nothing else is exposed.
 
-One thing to hold onto before any of the detail: **the server token is
-equivalent to running commands on the box.** It opens `/api/file` (read and
-write any absolute path), `/api/agent` (start an agent) and
-`/api/recipes/<name>/run` (execute a script). There is no reduced-privilege
-mode. Treat it like an SSH key, not like an API key — which is also why the
-recommended way to reach the control plane is an SSH tunnel rather than a
-public endpoint.
+```text
+                    local frago (owner)
+                           │ SSH tunnel
+                           ▼
+  internet ──► nginx :443 ──► frago :8093 ──► recipes / data / users
+               /app/ + /api/auth/      │
+                                       └── CLI + agent on the same box
+```
+
+One thing to hold onto before any of the detail: **the server token is equivalent to running commands on the box.** It opens `/api/file` (read and write any absolute path), `/api/agent` (start an agent) and `/api/recipes/<name>/run` (execute a script). There is no reduced-privilege mode. Treat it like an SSH key, not like an API key — which is also why the recommended way to reach the control plane is an SSH tunnel rather than a public endpoint.
 
 ## The four zones
 
@@ -59,62 +54,110 @@ method-and-path pairs rather than prefixes, so no future endpoint joins the
 anonymous surface by accident. Logging out, changing a password, `GET
 /api/auth/me` and `GET /api/auth/pages` all require a session that exists.
 
-The local zone means two things at once: the peer address is one frago counts
-as home, **and** the request carries no proxy forwarding headers
-(`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, …). That
-second half is what makes the zone survivable on a deployed box — a reverse
-proxy on the same machine also connects from 127.0.0.1, and without the header
-check everything it forwards from the internet would inherit the owner's
-unconditional trust. The rule only ever moves a caller from trusted to
-untrusted, so a forged header costs the sender their own privileges and gains
-them nothing.
+The local zone means three things at once: the peer address is one frago counts
+as home, the request carries no proxy forwarding headers
+(`X-Forwarded-For`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`, …), **and**
+its `Host` and `Origin` headers match this machine rather than an external web
+origin.
 
-But a header list is a guess about somebody else's software, and some proxies
-do not forward at the HTTP layer at all — an SSH tunnel, `docker -p`, socat, or
-an nginx `proxy_pass` written without `proxy_set_header` carry no headers to
-inspect. To frago, a visitor arriving that way is indistinguishable from you
-typing curl on the machine itself.
+- **`Host` validation (DNS Rebinding defense)**: a single well-formed `Host`
+  header is required. On loopback, the host must be `localhost` or a loopback
+  IP literal (`127.0.0.0/8`, `[::1]`, `[::ffff:127.0.0.1]`), unless explicitly
+  listed in `FRAGO_ALLOWED_HOSTS`. When `FRAGO_TRUST_LAN=1` is enabled for a
+  private-network peer, only loopback hosts, local interface private IPv4
+  literals, or `FRAGO_ALLOWED_HOSTS` entries are accepted — arbitrary domain
+  names are rejected so LAN DNS Rebinding cannot reach the local zone.
+- **`Origin` validation (CSWSH / CSRF defense)**: requests without an `Origin`
+  header (CLI, `curl`, recipe callbacks, same-origin subresources) are allowed.
+  When `Origin` is present, `Origin: null`, duplicate `Origin` headers, and
+  cross-site origins are denied; loopback callers must match the target `Host`
+  port (or be listed in `FRAGO_ALLOWED_ORIGINS`), except verified local
+  Chromium extension origins (`chrome-extension://<32 lowercase chars>`,
+  optionally pinned via `FRAGO_ALLOWED_EXTENSION_IDS`). Requests that fail
+  local-zone `Host`/`Origin` checks are logged and downgraded to the remaining
+  zones (`public` -> `identity` -> `token` -> `401` / WebSocket `4401`), so
+  legitimate custom-host requests carrying a valid `Bearer <token>` or hitting
+  a published `/app/<public>/` page keep working.
+- **CORS and `/api/file` write hardening**: CORS only allows loopback origins
+  (`http`/`https` on `localhost`, `127.x.x.x`, `[::1]`) and Chromium extension
+  origins by default (RFC1918 LAN wildcards are removed; use
+  `FRAGO_CORS_ORIGINS` for explicit cross-origin front ends). `POST /api/file`
+  resolves symlinks and refuses writes to shell startup files, credential/key
+  paths, OS autostart directories, `.git/hooks` / `.git/config`, internal
+  `~/.frago/` files outside `data/`, and system directories; set
+  `FRAGO_FILE_WRITE_ROOTS` (pathsep- or comma-separated directories) to enforce
+  a strict write allowlist.
 
-**A deployment that does not set `FRAGO_BEHIND_PROXY=1` is known-unsafe, not
-merely unhardened.** This was measured, not theorised: through a plain TCP
-forwarder, `POST /api/agent` reached its route with no token asked for. With the
-variable set, frago stops inferring trust from the peer address altogether —
-published pages stay public, everything else needs the token, whatever arrives
-in the headers.
+The forwarding-header check is what makes the zone survivable on a deployed box — a reverse proxy on the same machine also connects from 127.0.0.1, and without the header check everything it forwards from the internet would inherit the owner's unconditional trust. The rule only ever moves a caller from trusted to untrusted, so a forged header costs the sender their own privileges and gains them nothing.
 
-nginx and HAProxy are the two to watch: neither sets forwarding headers unless
-you write `proxy_set_header` / `option forwardfor` yourself. Caddy, Traefik,
-Apache and Cloudflare happen to set them by default — but "safe because of
-someone else's default" is not a property to build on.
+But a header list is a guess about somebody else's software, and some proxies do not forward at the HTTP layer at all — an SSH tunnel, `docker -p`, socat, or an nginx `proxy_pass` written without `proxy_set_header` carry no headers to inspect. To frago, a visitor arriving that way is indistinguishable from you typing curl on the machine itself.
 
-"Home" is loopback only, unless `FRAGO_TRUST_LAN=1` adds the private network.
-frago binds `0.0.0.0` out of the box and `frago server status` shows the bind
-address it is serving on — a caller on the same subnet can reach that, but needs
-the token like any other remote caller. Until 2026-09-24 the private network
-counted as home by default, which on an office or café subnet handed every
-neighbour the owner's seat. Opt in only on a network you actually trust — never
-on a server.
+**A deployment that does not set `FRAGO_BEHIND_PROXY=1` is known-unsafe, not merely unhardened.** This was measured, not theorised: through a plain TCP forwarder, `POST /api/agent` reached its route with no token asked for. With the variable set, frago stops inferring trust from the peer address altogether — published pages stay public, everything else needs the token, whatever arrives in the headers.
+
+nginx and HAProxy are the two to watch: neither sets forwarding headers unless you write `proxy_set_header` / `option forwardfor` yourself. Caddy, Traefik, Apache and Cloudflare happen to set them by default — but "safe because of someone else's default" is not a property to build on.
+
+"Home" is loopback only, unless `FRAGO_TRUST_LAN=1` adds the private network. frago binds `0.0.0.0` out of the box and `frago server status` shows the bind address it is serving on — a caller on the same subnet can reach that, but needs the token like any other remote caller. Until 2026-09-24 the private network counted as home by default, which on an office or café subnet handed every neighbour the owner's seat. Opt in only on a network you actually trust — never on a server.
 
 ## Server setup
 
-**1. Tell frago it is on a server.** The defaults are right for a personal
-machine and wrong here. Three lines:
+**0. Install the Linux prerequisite.** Recipe isolation enforces a kernel-level
+filesystem view by default: macOS uses the built-in `sandbox-exec`, and Linux
+uses `bwrap`. Install bubblewrap before recipes run:
 
 ```bash
-export FRAGO_SERVER_HOST=127.0.0.1   # only the proxy can open a socket
-export FRAGO_TRUST_LAN=0             # already the default; pinned so an inherited =1 cannot undo it
-export FRAGO_BEHIND_PROXY=1          # never infer trust from the peer address
-frago server restart
+sudo apt install bubblewrap     # Debian / Ubuntu
+sudo dnf install bubblewrap     # Fedora
 ```
 
-These are the most valuable lines on this page, and they are deliberately
-redundant. The first keeps the internet off the socket, the second keeps the
-private network off it, and the third means that even if both are somehow wrong
-— a misconfigured proxy, a container network you did not expect, a header your
-proxy does not set — the only thing an anonymous caller can still reach is a
-page you published on purpose.
+Without `bwrap`, a recipe refuses to start with a `NoBackend` error. Windows has
+no enforced backend; it warns only.
 
-**2. Mint the token.**
+**1. Tell frago it is on a server.** `src/frago/server/daemon.py` binds
+`0.0.0.0` by default. On a server, pin the bind address and the trust switches
+in an `EnvironmentFile` so a reboot or a new shell cannot lose them:
+
+```bash
+mkdir -p ~/.config/frago
+cat > ~/.config/frago/server.env <<'EOF'
+FRAGO_SERVER_HOST=127.0.0.1   # only the proxy can open a socket
+FRAGO_TRUST_LAN=0             # already the default; pinned so an inherited =1 cannot undo it
+FRAGO_BEHIND_PROXY=1          # never infer trust from the peer address
+EOF
+chmod 600 ~/.config/frago/server.env
+```
+
+These are the most valuable lines on this page, and they are deliberately redundant. The first keeps the internet off the socket, the second keeps the private network off it, and the third means that even if both are somehow wrong — a misconfigured proxy, a container network you did not expect, a header your proxy does not set — the only thing an anonymous caller can still reach is a page you published on purpose.
+
+**2. Run it under systemd and keep it alive.** Generate the user service, then
+attach the environment file:
+
+```bash
+frago autostart enable
+systemctl --user edit frago-server.service
+```
+
+Add this override to the unit:
+
+```ini
+[Service]
+EnvironmentFile=%h/.config/frago/server.env
+```
+
+The generated unit runs `python -m frago.server.runner --daemon` with `Restart=always`, `MemoryHigh=6G`, `MemoryMax=8G`, and its own `Environment=FRAGO_DAEMON_SPAWN_TOKEN=...`. `frago autostart enable` reconciles the unit and preserves your `EnvironmentFile=` and proxy variables on later runs. Check it with `frago autostart status`.
+
+Let the user service survive logout and reboot, then start it:
+
+```bash
+sudo loginctl enable-linger "$USER"
+systemctl --user restart frago-server.service
+systemctl --user status frago-server.service
+journalctl --user -u frago-server.service -f
+```
+
+`frago server status` and `frago doctor` show the effective bind address and
+configuration.
+
+**3. Mint the token.**
 
 ```bash
 frago server token           # prints it; creates it on first call
@@ -123,7 +166,7 @@ frago server token           # prints it; creates it on first call
 It lands in `~/.frago/server-token`, mode 0600. `--rotate` invalidates every
 remote holding the old one.
 
-**3. Publish only what should be public.**
+**4. Publish only what should be public.**
 
 ```bash
 frago recipe expose weekly_report --public
@@ -142,12 +185,7 @@ spot that becomes readable.
 
 ## Letting visitors sign in
 
-A page exposed the way above shows every visitor the same bytes, because the
-public zone has no notion of a person. Wanting two visitors to see two different
-sets of data — a trainer that remembers where each person got to, a form each
-person fills in for themselves — is a separate decision from who may open the
-page. Exposure answers two independent questions, and mixing them up was this
-system's biggest old flaw:
+A page exposed the way above shows every visitor the same bytes, because the public zone has no notion of a person. Wanting two visitors to see two different sets of data — a trainer that remembers where each person got to, a form each person fills in for themselves — is a separate decision from who may open the page. Exposure answers two independent questions, and mixing them up was this system's biggest old flaw:
 
 ```bash
 frago recipe expose kline_trainer --signed-in                     # who may open it
@@ -209,13 +247,7 @@ that is not anonymously readable, both of which would loop; and the target is
 always a path on this site. The response carries `no-store`, because what this
 address answers depends on who is asking.
 
-There is no registration step: the first time an address is used, that account
-is created with whatever password came with it. Deliberately, and with two
-consequences that cannot be patched out — **an address is a handle, not proof**
-(nobody verifies it, so whoever signs in with an address first holds it here),
-and **the existence of an account is discoverable** (a fresh address gets in, a
-known one with a wrong password does not). Do not hang anything valuable on one
-of these identities. There is no password recovery either; you reset it.
+There is no registration step: the first time an address is used, that account is created with whatever password came with it. Deliberately, and with two consequences that cannot be patched out — **an address is a handle, not proof** (nobody verifies it, so whoever signs in with an address first holds it here), and **the existence of an account is discoverable** (a fresh address gets in, a known one with a wrong password does not). Do not hang anything valuable on one of these identities. There is no password recovery either; you reset it.
 
 Five environment variables shape it. The first two are what stop the account
 table from being filled by a script:
@@ -263,7 +295,7 @@ frago user passwd <id|email> --temporary   # issue a stand-in, print it once, th
 frago user disable <id|email>      # takes effect on their next request, not at expiry
 frago user enable  <id|email>
 frago user session list            # who is signed in right now
-frago user session revoke <session id>   # cut one login short
+frago user session revoke <session-id>   # cut one login short
 ```
 
 `--temporary` is the reset-for-somebody-else path: this machine invents the
@@ -367,7 +399,7 @@ Then, locally:
 ```bash
 frago remote add box --url http://127.0.0.1:18093 --token <token>
 frago remote status box
-frago remote send box "跑 weekly_report，产出发布到 /app/weekly_report"
+frago remote send box "Run weekly_report and publish the output to /app/weekly_report"
 frago remote chat box
 ```
 
@@ -415,7 +447,7 @@ Holding this token is equivalent to running commands on the server: it opens
 `/api/agent`, `/api/recipes/{name}/run` and `/api/file`. Treat it as an SSH key,
 not as an API key — which is the other reason the tunnel is the better answer.
 
-## What a published page can and cannot do
+## What published pages can and cannot do
 
 A published page gets its `assets/`, the `public` block of its slot state, and
 the files in the landing spot the platform gives this recipe. Its `config.json`
@@ -441,9 +473,8 @@ Slot state itself is not published wholesale, because it routinely holds
 absolute paths and sometimes holds credentials. Declare what a visitor may see:
 
 ```python
-from frago.recipes.app_state import publish
-
-publish("weekly_report", {
+# Inside a Recipe subclass (`from frago_recipe import Recipe`)
+self.publish({
     "dataDir": str(out_dir),                  # stays private; nothing reads it to locate files
     "public": {"title": "Q3 numbers"},        # public: what the page is told
 })
@@ -466,7 +497,7 @@ own can never land on a file belonging to a visitor. A visitor whose recipe has
 not written anything for them yet sees an empty state, which the page must
 render rather than crash on.
 
-## Opening a page to named people, and letting them run it
+## Named access and page actions
 
 `--allow` narrows a page from "anyone who signs in" to a list of accounts.
 Anyone not on it — signed in or not — gets the same 401 as if the page had never
@@ -474,7 +505,7 @@ been published, so the refusal is not a way to discover that the page exists.
 
 ```bash
 frago user list                                  # ids ↔ emails
-frago recipe expose venture_ledger --allow <account id> --yes
+frago recipe expose venture_ledger --allow <account-id> --yes
 ```
 
 The list holds account ids. An email is accepted only as a lookup convenience
@@ -498,7 +529,7 @@ side effect of each `expose` rewriting the whole record; with incremental
 changes there is nothing left to cancel. Passing either prints what replaced it
 and exits non-zero rather than being silently ignored.
 
-### What a page may trigger is the recipe's call, not yours
+### The recipe decides page actions
 
 Whether a page has buttons used to be an exposure flag: `--runnable` meant *who
 can see it can press it*, and pressing ran on this machine with your credentials.
@@ -546,8 +577,7 @@ it is whether its source is something you would hand a stranger a button for.
 Never mark one `@action` if it spends money or acts as you: placing orders,
 posting, mailing, calling a metered API.
 
-**It is not a sandbox.** The recipe runs as the server's user with the server's
-permissions. The isolation here covers where output lands, nothing more.
+**The filesystem path is isolated at the kernel level by default; credentials and network are not.** Linux `bwrap` and macOS `sandbox-exec` are enforced by `frago.recipes.isolation` unless a backend is unavailable, which on Linux is a hard refusal rather than a silent downgrade. That isolation restricts writes to the recipe's own landing directory and read-only declared shares. It does not isolate `FRAGO_SECRETS`, outbound network access, or `frago` CLI calls granted through `uses_frago_cli`. Never mark a mode `@action` if it spends money or acts as you.
 
 What the page sees: `POST /app/<name>/run` with `{"params": {"mode": "save", …}}`
 answers 202 `{"accepted": true}` and nothing else — never the recipe's return
@@ -570,3 +600,14 @@ and a request under that prefix starts a process rather than reading a file.
 A signed-in visitor can ask `GET /api/auth/pages` which pages are theirs to open.
 It answers with names, titles and the actions each page accepts — never with the
 allow list, which is not the visitor's business.
+
+## Pre-launch security checklist
+
+Run through these six checks before pointing a domain at the box:
+
+- [ ] **Recipe isolation backend.** On Linux, `which bwrap` resolves and `frago recipe validate` reports no isolation error; on macOS, `sandbox-exec` is present. Windows only warns.
+- [ ] **Pinned server environment.** `FRAGO_SERVER_HOST=127.0.0.1`, `FRAGO_TRUST_LAN=0`, and `FRAGO_BEHIND_PROXY=1` are written in `~/.config/frago/server.env` and loaded through `EnvironmentFile=`, not only exported in a shell.
+- [ ] **Autostart and linger.** `frago autostart enable`, `frago autostart status`, and `sudo loginctl enable-linger "$USER"` are in place; `frago server status` shows `127.0.0.1:8093`.
+- [ ] **Token handling.** `frago server token` is stored like an SSH key; `--rotate` is ready; the control plane is reached through an SSH tunnel, or through the three exact locations in the control-plane vhost.
+- [ ] **Proxy scope.** Nginx forwards only `/app/` and `/api/auth/`, sets the forwarding headers, and enforces `limit_req`; if `/ws` is exposed, `access_log off` is set.
+- [ ] **Exposure review.** `frago recipe exposed` shows the intended mode, `reads` scope, and actions for every page; no `@action` mode spends money or acts as you; `FRAGO_TRUSTED_PROXIES` and `FRAGO_SIGNUP_GATE` are set when sign-in is enabled; `frago doctor` is clean.

@@ -117,7 +117,7 @@ def visitor(world):
 def owner(world):
     from frago.server.app import create_app
 
-    return TestClient(create_app(), follow_redirects=False, client=OWNER)
+    return TestClient(create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=OWNER)
 
 
 class TestPathNormalisation:

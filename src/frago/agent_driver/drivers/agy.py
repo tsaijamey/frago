@@ -51,6 +51,7 @@ driver **不代替用户按键**：菜单若还是弹出来（预写没生效）
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -100,9 +101,19 @@ _BASE_FLAGS = "--dangerously-skip-permissions"
 # 故忙碌判定必须收敛到底部控制区（``_control_tail``），且只认真正的结构化忙碌信号
 # （``esc to cancel`` 或首字母大写的 ``Generating...`` / ``Generating response``）。
 _CONTROL_TAIL_LINES = 6
+_SPINNER_TAIL_LINES = 20
+_VIEW_HEADER_LINES = 4
 _FOOTER_READY = PaneMatcher(name="agy-footer-ready", pattern=r"(?m)^.*\?\s+for\s+shortcuts")
 _LIVE_SPINNER = re.compile(
     r"(?m:^(?!\s*○\s+Thought\b|\s*\|)[^\n]*\bGenerating(?:\.\.\.|…|\s+response\b))"
+)
+# agy 1.6.x 活跃盲文转轮状态行（如 ``⣯  Working...``、``⢿  5/6 steps · Running command... 3s``、
+# ``⣯  ✓ 6/6 steps · Working...``）：当任务清单展开在转轮下方时，转轮可能位于距底 6~18 行处，
+# 须在 _SPINNER_TAIL_LINES 窗口内识别，以免把真实执行中的会话误放行。
+_BRAILLE_ACTIVE_SPINNER = re.compile(
+    r"(?m)^\s*[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣯⣷⣟⡿⢿⣻⣽⣾]\s+"
+    r"(?:[✓✔●○•]?\s*\d+/\d+\s+steps\s*·\s*)?"
+    r"(?:Generating|Working|Thinking|Running|Searching|Reading|Writing|Editing|Executing|Waiting|Connecting)\b"
 )
 _ESC_CANCEL = re.compile(r"(?i:\besc\s+to\s+cancel\b)")
 _BUSY = re.compile(
@@ -110,8 +121,72 @@ _BUSY = re.compile(
     r"|(?m:^(?!\s*○\s+Thought\b|\s*\|)[^\n]*\bGenerating(?:\.\.\.|…|\s+response\b))"
 )
 
-# 输入框那一行：只有 ``>``。用于确认框是空的，以及读屏退路判答案的边界。
+# 输入框那一行：裸 ``>``，或 agy 1.6.x Auto 模式灰字占位框（仅在同时存在 ``? for shortcuts``
+# 底部就绪栏时视为可交互空框，避免把真实执行中的 Auto 模式窗口误判为空闲）。
 _INPUT_BOX = re.compile(r"(?m)^\s*>\s*$")
+_AUTO_MODE_INPUT_BOX = re.compile(
+    r"(?m)^\s*>\s+Auto\s+mode:\s+[^\n]*\(shift\+tab\s+to\s+cycle\)\s*$"
+)
+
+# agy 命令行补全/斜杠菜单浮层提示（如 ``No matches`` + ``↑/↓ Navigate · enter Select · tab Complete`` +
+# ``esc to cancel``）：此浮层常驻底栏 ``esc to cancel``，但并非模型前台生成。
+_AUTOCOMPLETE_POPUP_RE = re.compile(
+    r"(?m)^\s*↑/↓\s+Navigate\s*·\s*enter\s+Select\s*·\s*tab\s+Complete\b"
+)
+_POPUP_DISMISS_SETTLE_DELAY_S = 0.2
+
+# 非目标单栏对话视图标识（PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1）：
+# 1. Agent View 分栏标识严格收敛至顶部标题区（前 4 非空行）与底部状态栏（后 6 非空行），
+#    严禁全屏扫描以免助手回复正文引用「◆ Agent View │ ◆ New conversation」触发误拦；
+# 2. ``◆ New conversation`` 新建欢迎屏标识仅在顶部标题区且行尾无正文续写时生效，
+#    且仅在 ``had_baseline=True``（已有历史记录的老对话）时拦截，确保全新裸起冷启动零回归。
+_AGENT_VIEW_HEADER_RE = re.compile(r"(?m)^\s*◆\s+Agent\s+View\b")
+_AGENT_VIEW_FOOTER_RE = re.compile(r"(?m)\?\s+all\s+keys\s*·\s*alt\+\[\s+list")
+_AGENT_VIEW_SPLIT_RE = re.compile(
+    r"(?m)(?:^\s*◆\s+Agent\s+View\b|\?\s+all\s+keys\s*·\s*alt\+\[\s+list)"
+)
+_NEW_CONVERSATION_HEADER_RE = re.compile(
+    r"(?m)^\s*(?:[^•●○▸\-\*\n]*│\s*)?◆\s+New\s+conversation\s*$"
+)
+_VIEW_DRIFT_SETTLE_POLLS = 3
+_VIEW_DRIFT_SETTLE_INTERVAL_S = 0.2
+# 冷启动首轮投喂前稳态复核间隔：agy 打印 CLI ready 后 loadCodeAssist / fetchAvailableModels
+# 仍在异步初始化，极短复核一次窗格可拦截刚启动就抢跑漂移进 Agent View 的场景，且不拦截 ◆ New conversation。
+_COLD_START_SETTLE_DELAY_S = 0.25
+
+
+def _header_head(pane: str, lines: int = _VIEW_HEADER_LINES) -> str:
+    """截取 agy 终端顶部标题区（前 ``lines`` 个非空行），隔离下方对话正文。"""
+    if not pane:
+        return ""
+    non_empty = [ln for ln in pane.splitlines() if ln.strip()]
+    if not non_empty:
+        return ""
+    return "\n".join(non_empty[:lines])
+
+
+def is_agent_view_split(pane: str) -> bool:
+    """判断 agy 终端是否处于左侧分栏「Agent View」视图（仅核验顶部标题区与底部状态栏）。"""
+    if not pane:
+        return False
+    return bool(
+        _AGENT_VIEW_HEADER_RE.search(_header_head(pane))
+        or _AGENT_VIEW_FOOTER_RE.search(_control_tail(pane))
+    )
+
+
+def is_view_drifted(pane: str, *, had_baseline: bool = False) -> bool:
+    """判断 agy 终端是否已偏离目标单栏对话视图。
+
+    - 顶部标题区或底部状态栏命中分栏标识（``◆ Agent View`` / ``? all keys · alt+[ list``）恒为偏离；
+    - 已有历史记录基线（``had_baseline=True``）且顶部标题区停留在 ``◆ New conversation`` 欢迎屏，
+      亦判为偏离；回复正文里引用该字样绝不误判。
+    """
+    if is_agent_view_split(pane):
+        return True
+    if not had_baseline or not pane:
+        return False
+    return bool(_NEW_CONVERSATION_HEADER_RE.search(_header_head(pane)))
 
 
 def _control_tail(pane: str, lines: int = _CONTROL_TAIL_LINES) -> str:
@@ -128,15 +203,18 @@ def _control_tail(pane: str, lines: int = _CONTROL_TAIL_LINES) -> str:
 
 
 class _AgyReady:
-    """就绪 = 状态栏在就绪态 **且** 底部控制区没有忙碌标记。鸭子兼容 ``PaneMatcher``。
+    """就绪 = 状态栏在就绪态 **且** 底部控制区没有忙碌标记 **且** 未切入 Agent View 分栏。
 
     只看输入框的话，忙碌中那一拍同样命中（输入框本来就空着），提示词会在模型还在
-    干活时被投进去。状态栏那一句才是三态真正的分界。
+    干活时被投进去。状态栏那一句才是三态真正的分界；同时必须排除明确的分栏视图，
+    但不拦截 ``◆ New conversation``，确保全新裸起会话冷启动零回归。
     """
 
     name = "agy-ready"
 
     def matches(self, text: str) -> bool:
+        if is_agent_view_split(text):
+            return False
         tail = _control_tail(text)
         return _FOOTER_READY.matches(tail) and not is_terminal_busy(text)
 
@@ -172,19 +250,29 @@ _DONE = _AgyDone()
 _NEEDS_INPUT_TAIL_LINES = 12
 _NEEDS_INPUT_PATTERN = re.compile(
     r"(?i:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-    r"|invalid\s+api\s+key|api\s+key.*(?:invalid|expired)"
-    r"|not\s+logged\s+in|unauthorized|unauthenticated|authentication\s+failed"
+    r"|invalid\s+api\s+key|api\s+key[^\n]{0,40}(?:invalid|expired)"
+    r"|not\s+logged\s+in"
+    r"|(?:(?:http|api|status|error|code)[\s:(-]*401\b"
+    r"|\b401\s+(?:unauthorized|unauthenticated)\b"
+    r"|(?:api\s+error|error|fatal)(?:\s*\([^)]*\))?\s*[:：\-]\s*(?:unauthorized|unauthenticated)\b)"
+    r"|authentication\s+failed"
     r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
     r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
 )
-_NEEDS_INPUT_NON_DIALOG_LINE = re.compile(r"^\s*(?:○\s+Thought\b|\||[├└│┌┐╯╰─])")
+_NEEDS_INPUT_BLOCK_START_LINE = re.compile(
+    r"^\s*(?:○\s+Thought\b|Thought\s+for\s+\d+|[●⏺]\s|⎿)"
+)
+_NEEDS_INPUT_BORDER_RESET_LINE = re.compile(r"^\s*[╭╮╯╰┌┐└┘├┤┬┴┼─━]+\s*$")
+_NEEDS_INPUT_NON_DIALOG_LINE = re.compile(
+    r"^\s*(?:○\s+Thought\b|Thought\s+for\s+\d+|[●⏺]\s|⎿|\||[├└│┌┐╯╰╭╮─━]|\d+\s*[│|→])"
+)
 _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
     r"^\s*(?:"
     r"(?:error|api\s+error|authentication|warning|fatal)(?:\s*\([^)]*\))?\s*[:：\-]"
     r"|(?:http\s*)?(?:401|403|429)\b"
     r"|(?:do\s+you\s+trust\s+the\s+contents\s+of\s+this\s+project"
-    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|unauthorized|authentication\s+failed"
+    r"|invalid\s+api\s+key|api\s+key\b|not\s+logged\s+in|authentication\s+failed"
     r"|insufficient\s+(?:credit|balance|quota)|quota\s+exceeded"
     r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
     r"|please\s+(?:run\s*/?login|log\s*in|sign\s+in\s+to\s+continue))"
@@ -193,8 +281,53 @@ _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
 )
 
 
+def _filter_dialog_tail_lines(text: str, *, tail_lines: int = _NEEDS_INPUT_TAIL_LINES) -> list[str]:
+    """整屏块感知过滤后再取底部窗口：跳过多行折行思考块、助手正文块与工具输出块（#150）。
+
+    先在完整屏面上追踪块起止状态，避免底部切片裁掉 ``○ Thought`` / ``●`` / ``⎿`` 块头导致
+    无符号续行逃逸；同时仅从原屏最后 ``tail_lines`` 个非空行中提取候选，防止滚屏顶部的
+    历史报错被拉回底部控制区。
+    """
+    if not text:
+        return []
+    annotated_non_empty: list[tuple[str, bool]] = []
+    in_non_dialog_block = False
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            in_non_dialog_block = False
+            continue
+        if (
+            _INPUT_BOX.match(raw_line)
+            or _FOOTER_READY.matches(raw_line)
+            or _ESC_CANCEL.search(raw_line)
+        ):
+            in_non_dialog_block = False
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if _NEEDS_INPUT_BORDER_RESET_LINE.match(raw_line):
+            in_non_dialog_block = False
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if _NEEDS_INPUT_BLOCK_START_LINE.match(raw_line):
+            in_non_dialog_block = True
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if _NEEDS_INPUT_NON_DIALOG_LINE.match(raw_line):
+            annotated_non_empty.append((raw_line, False))
+            continue
+        if in_non_dialog_block:
+            annotated_non_empty.append((raw_line, False))
+            continue
+        annotated_non_empty.append((raw_line, True))
+
+    if not annotated_non_empty:
+        return []
+    window = annotated_non_empty[-tail_lines:]
+    return [ln for ln, is_candidate in window if is_candidate]
+
+
 class _AgyNeedsInput:
-    """受控人工阻塞信号：收敛到底部控制/弹窗区域，阻断正文散文与折叠思考块误触发。"""
+    """受控人工阻塞信号：整屏块感知过滤 + 底部控制/弹窗窗口，阻断折行思考与正文误触发。"""
 
     name = "agy-needs-input"
 
@@ -203,12 +336,7 @@ class _AgyNeedsInput:
             return False
         if is_terminal_busy(text):
             return False
-        tail = _control_tail(text, lines=_NEEDS_INPUT_TAIL_LINES)
-        if not tail:
-            return False
-        candidate_lines = [
-            ln for ln in tail.splitlines() if not _NEEDS_INPUT_NON_DIALOG_LINE.match(ln)
-        ]
+        candidate_lines = _filter_dialog_tail_lines(text, tail_lines=_NEEDS_INPUT_TAIL_LINES)
         if not candidate_lines:
             return False
         filtered = "\n".join(candidate_lines)
@@ -412,12 +540,21 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
             pre_rel = find_relation(session.session_id)
             if pre_rel is not None and pre_rel.get("parent"):
                 exclude_ids.add(str(pre_rel["parent"]))
-        with contextlib.suppress(Exception):
-            from frago.session.async_dispatch import list_dispatch_jobs
+        is_human_webui_handle = (
+            str(getattr(session, "session_id", "") or "").startswith("webui-")
+            or getattr(session, "origin", None) == "human"
+        )
+        if not is_human_webui_handle:
+            with contextlib.suppress(Exception):
+                from frago.session.async_dispatch import list_dispatch_jobs
 
-            for job in list_dispatch_jobs(target_session_id=session.session_id):
-                if job.caller_session_id:
-                    exclude_ids.add(job.caller_session_id)
+                for job in list_dispatch_jobs(
+                    target_session_id=session.session_id,
+                    active_only=True,
+                    _reconcile=False,
+                ):
+                    if job.caller_session_id:
+                        exclude_ids.add(job.caller_session_id)
 
         existing = agy_store.get_binding(session.session_id)
         if existing is not None and existing in exclude_ids:
@@ -516,6 +653,32 @@ _AGY_USER_INLINE_MAX_LINES = 8
 _AGY_PROMPT_SPOOL_TTL_S = 7 * 24 * 3600
 _AGY_SPOOL_SEQ = 0
 
+# agy 1.5.2+ 在 macOS 上默认开启 Option-as-Alt 快捷键归一化（AGY_CLI_MAC_OPTION_AS_ALT），
+# 通过 tmux send-keys -l 逐字投喂这些字符会被 agy 拦截为 Alt 快捷键（典型如中文左双引号
+# “ = Option+[ → alt+[ 当场切入 Agent View 分栏并抢走输入焦点，‘ = Option+] → alt+]）。
+# 新会话已在启动环境注入 AGY_CLI_MAC_OPTION_AS_ALT=0；此处对短消息与预览行加文件载体兜底，
+# 确保重启前已拉起的存量 agy 会话也不会因逐字敲入这些字符而切屏。
+_AGY_MAC_OPTION_TRIGGER_RE = re.compile(
+    r"[\u201c\u201d\u2018\u2019\u2264\u2265\u222b\u00e7\u2202\u0192\u2206\u00ac\u00b5\u00ae\u00df\u2020\u221a\u2248\u00b4\u00a8]"
+)
+_AGY_PREVIEW_SAFE_TRANS = str.maketrans(
+    {
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u2264": "<=",
+        "\u2265": ">=",
+    }
+)
+
+
+def _sanitize_agy_preview_line(line: str) -> str:
+    """清理 <frago-prompt-file> 附带首行预览中的 macOS Option-as-Alt 触发字符（载体文件保留原字）。"""
+    if not line:
+        return ""
+    return _AGY_MAC_OPTION_TRIGGER_RE.sub("", line.translate(_AGY_PREVIEW_SAFE_TRANS))
+
 _EMPLOYEE_BLOCK_RE = re.compile(
     r"(<frago-employee\s+[^>]*>)([\s\S]*?)(</frago-employee>)"
 )
@@ -581,6 +744,7 @@ def _prepare_agy_prompt(prompt: str, *, session_id: str) -> str:
         if (
             len(stripped) <= _AGY_BLOCK_INLINE_MAX_CHARS
             and stripped.count("\n") <= _AGY_BLOCK_INLINE_MAX_LINES
+            and not _AGY_MAC_OPTION_TRIGGER_RE.search(stripped)
         ):
             return match.group(0)
         spooled = _spool_agy_prompt_file(stripped, prefix="employee", session_id=session_id)
@@ -600,6 +764,7 @@ def _prepare_agy_prompt(prompt: str, *, session_id: str) -> str:
         if (
             len(stripped) <= _AGY_BLOCK_INLINE_MAX_CHARS
             and stripped.count("\n") <= _AGY_BLOCK_INLINE_MAX_LINES
+            and not _AGY_MAC_OPTION_TRIGGER_RE.search(stripped)
         ):
             return match.group(0)
         spooled = _spool_agy_prompt_file(stripped, prefix="skill", session_id=session_id)
@@ -621,13 +786,16 @@ def _prepare_agy_prompt(prompt: str, *, session_id: str) -> str:
     if (
         len(user_body) <= _AGY_USER_INLINE_MAX_CHARS
         and user_body.count("\n") <= _AGY_USER_INLINE_MAX_LINES
+        and not _AGY_MAC_OPTION_TRIGGER_RE.search(user_body)
     ):
         return compacted
 
     spooled_user = _spool_agy_prompt_file(user_body, prefix="prompt", session_id=session_id)
     if spooled_user is None:
         return compacted
-    first_line = next((ln.strip() for ln in user_body.splitlines() if ln.strip()), "")[:80]
+    first_line = _sanitize_agy_preview_line(
+        next((ln.strip() for ln in user_body.splitlines() if ln.strip()), "")[:80]
+    )
     preview_suffix = f"\n{first_line}" if first_line else ""
     wrapped_user = (
         f'<frago-prompt-file path="{spooled_user}">'
@@ -648,20 +816,43 @@ def _transcript_size(session: TmuxAgentSession) -> int | None:
         return None
 
 
-def is_terminal_busy(pane: str) -> bool:
-    """agy 专属终端忙碌探针契约：区分「真有前台生成」与「仅常驻后台 cron」。
+def _has_idle_input_box(tail: str) -> bool:
+    """判断底部控制区是否存在空闲输入提示符（裸 ``>`` 或就绪态 Auto 模式占位框）。"""
+    if not tail:
+        return False
+    if _INPUT_BOX.search(tail) is not None:
+        return True
+    return bool(_AUTO_MODE_INPUT_BOX.search(tail) and _FOOTER_READY.matches(tail))
 
-    1. 空间收敛：只检查底部控制区（``_control_tail``），隔离上方历史正文与 ``○ Thought`` 摘要；
-    2. 信号收敛：底部出现实时转轮 ``Generating...``/``Generating response`` 必为真忙态；
-       若仅出现 ``esc to cancel``（如挂有常驻后台 cron 时底栏常驻提示），但同时存在可交互空输入框 ``>``
+
+def _has_autocomplete_popup(pane: str) -> bool:
+    """判断 agy 空闲终端是否残留命令/文件自动补全浮层（如 ``No matches`` + 导航栏 + ``esc to cancel``）。"""
+    tail = _control_tail(pane)
+    if not tail:
+        return False
+    if _has_live_spinner(pane):
+        return False
+    return bool(_AUTOCOMPLETE_POPUP_RE.search(tail) and _ESC_CANCEL.search(tail))
+
+
+def is_terminal_busy(pane: str) -> bool:
+    """agy 专属终端忙碌探针契约：区分「真有前台生成」与「空闲补全浮层 / 常驻后台 cron」。
+
+    1. 空间收敛：底部控制区与 20 行转轮窗口隔离上方历史正文与 ``○ Thought`` 摘要；
+    2. 实时转轮必为真忙态（含 ``Generating...`` 与 agy 1.6.x 盲文转轮 ``Working...`` / ``Running command...``）；
+    3. 空闲终端残留自动补全浮层（``↑/↓ Navigate · enter Select · tab Complete`` + ``esc to cancel`` 且无转轮）
+       不误判为前台生成忙态；
+    4. 若仅出现 ``esc to cancel``（如挂有常驻后台 cron 时底栏常驻提示），但同时存在可交互空输入框
        且无实时生成转轮，则不再误判为不可输入（闭合 99fd9205 / 2f4cf789 现场 P0）。
     """
     tail = _control_tail(pane)
     if not tail:
         return False
-    if _LIVE_SPINNER.search(tail):
+    if _has_live_spinner(pane):
         return True
-    return bool(_ESC_CANCEL.search(tail) and _INPUT_BOX.search(tail) is None)
+    if _has_autocomplete_popup(pane):
+        return False
+    return bool(_ESC_CANCEL.search(tail) and not _has_idle_input_box(tail))
 
 
 def _pane_looks_busy(pane: str) -> bool:
@@ -685,6 +876,45 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     if callable(capture):
         with contextlib.suppress(Exception):
             pane_now = capture() or ""
+    if is_agent_view_split(pane_now):
+        sid = str(getattr(session, "session_id", None) or "")
+        logger.warning(
+            "agy pane drifted into Agent View split screen; refusing to type any keystrokes (session=%s)",
+            sid,
+        )
+        raise TmuxSendError(
+            sid,
+            f"agy 会话终端已切入代理分栏视图（Agent View），已拦截投喂以防误新建会话（session={sid}）",
+            tmux_name=str(getattr(session, "tmux_name", "") or ""),
+            tail=pane_now[-400:],
+            error_kind="view_drifted",
+        )
+    if _has_autocomplete_popup(pane_now):
+        sid = str(getattr(session, "session_id", None) or "")
+        logger.warning(
+            "agy pane has stale autocomplete popup on idle prompt; sending Escape to dismiss before submit (session=%s)",
+            sid,
+        )
+        send_keys_fn = getattr(session, "send_keys", None)
+        if callable(send_keys_fn):
+            with contextlib.suppress(Exception):
+                send_keys_fn("Escape")
+            sleep_fn = getattr(session, "_sleep", None)
+            if callable(sleep_fn) and _POPUP_DISMISS_SETTLE_DELAY_S > 0:
+                sleep_fn(_POPUP_DISMISS_SETTLE_DELAY_S)
+            if callable(capture):
+                with contextlib.suppress(Exception):
+                    refreshed = capture() or ""
+                    if refreshed:
+                        pane_now = refreshed
+            if is_agent_view_split(pane_now):
+                raise TmuxSendError(
+                    sid,
+                    f"agy 会话终端已切入代理分栏视图（Agent View），已拦截投喂以防误新建会话（session={sid}）",
+                    tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                    tail=pane_now[-400:],
+                    error_kind="view_drifted",
+                )
     if _pane_looks_busy(pane_now):
         sid = str(getattr(session, "session_id", None) or "")
         logger.warning(
@@ -696,11 +926,78 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
             f"agy 会话终端正在执行前台生成，暂不可输入（session={sid}）",
             tmux_name=str(getattr(session, "tmux_name", "") or ""),
             tail=pane_now[-400:],
+            error_kind="busy",
         )
 
     _claim_once(session)
     baseline = _transcript_size(session)
     had_baseline = baseline is not None and baseline > 0
+    if not had_baseline and not getattr(session, "native_session_id", False):
+        # 纯冷启动防抢跑稳态复核：仅对刚经 open() 拉起且尚未投递首句的会话执行一次极短稳态复核，
+        # 拦住 agy 初始化窗口内抢跑漂移进 Agent View 的场景，同时严禁拦截 ◆ New conversation。
+        is_fresh_fn = getattr(session, "is_cold_start_pending_first_turn", None)
+        sleep_fn = getattr(session, "_sleep", None)
+        if callable(capture) and callable(is_fresh_fn) and bool(is_fresh_fn()):
+            if callable(sleep_fn) and _COLD_START_SETTLE_DELAY_S > 0:
+                sleep_fn(_COLD_START_SETTLE_DELAY_S)
+            recheck_cold = ""
+            with contextlib.suppress(Exception):
+                recheck_cold = capture() or ""
+            if recheck_cold:
+                pane_now = recheck_cold
+            if is_agent_view_split(pane_now):
+                sid = str(getattr(session, "session_id", None) or "")
+                logger.warning(
+                    "agy cold-start pane drifted into Agent View during settle check; refusing to type (session=%s)",
+                    sid,
+                )
+                raise TmuxSendError(
+                    sid,
+                    f"agy 会话终端已切入代理分栏视图（Agent View），已拦截投喂以防误新建会话（session={sid}）",
+                    tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                    tail=pane_now[-400:],
+                    error_kind="view_drifted",
+                )
+            if _pane_looks_busy(pane_now):
+                sid = str(getattr(session, "session_id", None) or "")
+                raise TmuxSendError(
+                    sid,
+                    f"agy 会话终端正在初始化或执行前台生成，暂不可输入（session={sid}）",
+                    tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                    tail=pane_now[-400:],
+                    error_kind="busy",
+                )
+    if had_baseline and is_view_drifted(pane_now, had_baseline=True):
+        # 已有历史记录的老对话若顶部出现 ◆ New conversation，先短暂复核排除冷启动加载瞬态；
+        # 若仍停留在新建对话屏，0 击键即刻拦截，杜绝向非目标会话投喂。
+        sleep_fn = getattr(session, "_sleep", None)
+        still_drifted = True
+        if callable(capture) and not is_agent_view_split(pane_now):
+            for _ in range(_VIEW_DRIFT_SETTLE_POLLS):
+                if callable(sleep_fn):
+                    sleep_fn(_VIEW_DRIFT_SETTLE_INTERVAL_S)
+                recheck = ""
+                with contextlib.suppress(Exception):
+                    recheck = capture() or ""
+                if recheck:
+                    pane_now = recheck
+                if not is_view_drifted(pane_now, had_baseline=True):
+                    still_drifted = False
+                    break
+        if still_drifted:
+            sid = str(getattr(session, "session_id", None) or "")
+            logger.warning(
+                "agy existing session pane drifted onto New conversation screen (baseline=%s); refusing to type (session=%s)",
+                baseline,
+                sid,
+            )
+            raise TmuxSendError(
+                sid,
+                f"agy 会话终端已偏离原对话视图（停留在新建对话屏），已拦截投喂以防误新建会话（session={sid}）",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                tail=pane_now[-400:],
+                error_kind="view_drifted",
+            )
     prepared = _prepare_agy_prompt(prompt, session_id=session.session_id)
     squeezed_tail = "".join(prepared.split())[-_TAIL_CHARS:]
     if squeezed_tail:
@@ -709,8 +1006,42 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     session.send_text(prepared)
 
     landed = False
+    observed_busy = False
+    enters_sent = 0
     for attempt in range(1 + _ENTER_RETRIES):
+        if attempt > 0:
+            recheck_pane = _capture_pane_safe(session)
+            if is_agent_view_split(recheck_pane):
+                sid = str(getattr(session, "session_id", None) or "")
+                logger.warning(
+                    "agy pane drifted into Agent View before enter retry #%d; aborting submit (session=%s)",
+                    attempt + 1,
+                    sid,
+                )
+                raise TmuxSendError(
+                    sid,
+                    f"agy 会话终端已切入代理分栏视图（Agent View），已中止补发回车（session={sid}）",
+                    tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                    attempts=enters_sent,
+                    tail=recheck_pane[-400:],
+                    error_kind="view_drifted",
+                )
+            if _has_live_agent_safe(session) is False:
+                sid = str(getattr(session, "session_id", None) or "")
+                raise TmuxSendError(
+                    sid,
+                    f"agy 进程在首句投喂期间已意外退出（session={sid}）",
+                    tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                    attempts=enters_sent,
+                    tail=recheck_pane[-400:],
+                    error_kind="other",
+                )
+            if not had_baseline and _pane_looks_busy(recheck_pane):
+                # 窗格已明确进入前台生成态（Generating / esc to cancel），避免重复回车导致双发
+                observed_busy = True
+                break
         session.send_keys("Enter")
+        enters_sent += 1
         for _ in range(_SUBMIT_VERIFY_POLLS):
             if baseline is None:
                 # 首轮送出前 agy 尚未建库落盘，baseline 为 None；Enter 后一旦认到且
@@ -737,12 +1068,36 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
         if attempt < _ENTER_RETRIES:
             session._sleep(min(0.5 * (2**attempt), 2.0))
     if not landed:
-        attempts = 1 + _ENTER_RETRIES
+        attempts = enters_sent or (1 + _ENTER_RETRIES)
+        final_pane = _capture_pane_safe(session)
+        tail = final_pane[-400:]
+        sid = str(getattr(session, "session_id", None) or "")
+        if is_agent_view_split(final_pane):
+            logger.warning(
+                "agy submit unconfirmed and pane is in Agent View split after %d enters (session=%s)",
+                attempts,
+                sid,
+            )
+            raise TmuxSendError(
+                sid,
+                f"agy 会话终端已切入代理分栏视图（Agent View），首句未能落地（session={sid}）",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                attempts=attempts,
+                tail=tail,
+                error_kind="view_drifted",
+            )
+        if _has_live_agent_safe(session) is False:
+            raise TmuxSendError(
+                sid,
+                f"agy 进程在投喂期间已意外退出（session={sid}）",
+                tmux_name=str(getattr(session, "tmux_name", "") or ""),
+                attempts=attempts,
+                tail=tail,
+                error_kind="other",
+            )
         if had_baseline:
-            tail = _capture_pane_safe(session)[-400:]
             with contextlib.suppress(Exception):
                 session.send_keys("C-u")
-            sid = str(getattr(session, "session_id", None) or "")
             logger.warning(
                 "agy submit unconfirmed after %d enters with baseline=%s (session=%s)",
                 attempts,
@@ -755,12 +1110,31 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 tmux_name=str(getattr(session, "tmux_name", "") or ""),
                 attempts=attempts,
                 tail=tail,
+                error_kind="submit_unconfirmed",
             )
-        logger.debug(
-            "agy cold-start submit unconfirmed after %d enters; falling through to "
-            "completion polling (session=%s)",
+        # 冷启动首轮（had_baseline=False）：仅在确凿看到终端进入前台生成忙态时才允许进入完成轮询
+        # （且上层新会话服务仍有独立有界认领超时兜底）；若窗格未切忙且转录零落地，绝不静默滑入无限轮询。
+        if observed_busy or _pane_looks_busy(final_pane):
+            logger.debug(
+                "agy cold-start pane entered active busy state before transcript claim; "
+                "proceeding to completion polling (session=%s)",
+                sid,
+            )
+            return
+        with contextlib.suppress(Exception):
+            session.send_keys("C-u")
+        logger.warning(
+            "agy cold-start submit unconfirmed after %d enters with zero transcript progress (session=%s)",
             attempts,
-            session.session_id,
+            sid,
+        )
+        raise TmuxSendError(
+            sid,
+            f"agy 冷启动首句投喂未落地：已尝试 {attempts} 次回车，未检测到会话建立或生成进展，已清理输入框",
+            tmux_name=str(getattr(session, "tmux_name", "") or ""),
+            attempts=attempts,
+            tail=tail,
+            error_kind="submit_unconfirmed",
         )
 
 
@@ -771,6 +1145,121 @@ _STARTUP_EMPTY_EXIT_NOTE = (
     "agy 启动期/早期无声退出且未产出任何有效文本回复（可能登录态失效、模型不可用或进程异常退出）。"
 )
 _STARTUP_NEEDS_INPUT_NOTE = "agy 在进入就绪前等待人工确认或认证输入。"
+_PENDING_BG_IDLE_TIMEOUT_NOTE = (
+    "agy 后台任务挂账未销账且终端长期处于空闲就绪态、转录无进展，已触发安全兜底收口。"
+)
+_FATAL_NETWORK_ERROR_RE = re.compile(
+    r"(?i:"
+    r"connection\s+(?:refused|reset|closed|timed\s*out|lost|aborted|error)"
+    r"|network\s+(?:error|unreachable|is\s+down|disconnected)"
+    r"|no\s+internet(?:\s+connection)?"
+    r"|dial\s+tcp\b"
+    r"|no\s+such\s+host"
+    r"|dns\s+(?:error|lookup|resolution)"
+    r"|tls\s+handshake(?:\s+timeout|\s+failed)?"
+    r"|\b(?:econnrefused|econnreset|enotfound|enetunreach|etimedout|ehostunreach)\b"
+    r"|socket\s+hang\s+up"
+    r"|fetch\s+failed"
+    r"|the\s+stream\s+was\s+interrupted"
+    r"|unexpected\s+eof"
+    r"|failed\s+to\s+connect"
+    r"|unable\s+to\s+(?:connect|reach)"
+    r"|\b(?:unavailable|unauthenticated|deadline_exceeded)\b"
+    r")"
+)
+_ELIGIBILITY_FATAL_RE = re.compile(
+    r"(?i:eligibility\s+check(?:\s+failed)?|failed\s+eligibility\s+check)"
+)
+_RETRYING_HINT_RE = re.compile(
+    r"(?i:\bretrying\b|\bretry\s+in\s+\d|attempt\s+\d+\s*/\s*\d+\s*\.{2,3})"
+)
+_FATAL_BANNER_LINE_PREFIX_RE = re.compile(
+    r"^\s*(?:[⚠✕✗⎿]|(?:error|api\s+error|fatal|connection\s+error|network\s+error)\s*[:：\-]?)",
+    re.IGNORECASE,
+)
+
+
+def _has_live_spinner(pane: str) -> bool:
+    """判断底部控制区及近期转轮窗口是否正处于活跃生成/执行转轮态。"""
+    if not pane:
+        return False
+    tail = _control_tail(pane)
+    if tail and _LIVE_SPINNER.search(tail):
+        return True
+    spinner_window = _control_tail(pane, lines=_SPINNER_TAIL_LINES)
+    return bool(spinner_window and _BRAILLE_ACTIVE_SPINNER.search(spinner_window))
+
+
+def _is_fatal_system_error(error_text: str | None) -> bool:
+    """判断 ``SYSTEM ERROR_MESSAGE`` 文本是否属于断网/上游致命连接或资格校验错误（#160 / #126）。"""
+    return bool(
+        error_text
+        and (
+            _FATAL_NETWORK_ERROR_RE.search(error_text)
+            or _ELIGIBILITY_FATAL_RE.search(error_text)
+        )
+    )
+
+
+def _banner_marker_digest(banner: str) -> str:
+    return hashlib.sha1(banner.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+def _extract_fatal_pane_banner(pane: str) -> str | None:
+    """从底部控制/横幅区抽取结构化致命断网/上游资格校验报错行（避免正文散文与折行思考块误触发）。
+
+    - 断网致命横幅（#160）：非活跃转轮、非忙态且无重试倒计时提示时抽取带前缀的致命网络报错行；
+    - 上游资格校验失败横幅（#126，`⚠ Eligibility Check` / `Eligibility check failed`）：
+      仅在确认重试已耗尽（无 retrying 提示）且终端停回就绪屏（`_READY`）时触发即时快败，
+      避免命中上游 EOF 后每次白等 180 秒。
+    """
+    if not pane or _has_live_spinner(pane):
+        return None
+    is_ready = _READY.matches(pane)
+    if not is_ready and is_terminal_busy(pane):
+        return None
+    candidate_lines = [
+        ln.strip()
+        for ln in _filter_dialog_tail_lines(pane, tail_lines=_NEEDS_INPUT_TAIL_LINES)
+        if ln.strip()
+    ]
+    if not candidate_lines:
+        return None
+
+    # 存在重试倒计时/尝试提示时抑制早退（覆盖资格校验与瞬态断网重试，避免误杀）
+    if any(_RETRYING_HINT_RE.search(ln) for ln in candidate_lines):
+        return None
+
+    # 1) 上游资格校验失败横幅（#126）：确认已停回就绪屏且不在重试中
+    if is_ready:
+        elig_indices = [
+            idx
+            for idx, ln in enumerate(candidate_lines)
+            if _ELIGIBILITY_FATAL_RE.search(ln)
+            and (
+                _FATAL_BANNER_LINE_PREFIX_RE.match(ln)
+                or ln.lower().startswith(("eligibility check", "failed eligibility check"))
+            )
+        ]
+        if elig_indices:
+            first_idx = elig_indices[0]
+            parts: list[str] = [candidate_lines[first_idx]]
+            for next_ln in candidate_lines[first_idx + 1 : first_idx + 3]:
+                if next_ln in parts:
+                    continue
+                if (
+                    _ELIGIBILITY_FATAL_RE.search(next_ln)
+                    or _FATAL_NETWORK_ERROR_RE.search(next_ln)
+                    or "eof" in next_ln.lower()
+                ):
+                    parts.append(next_ln)
+            return " — ".join(parts)
+
+    # 2) 致命断网/上游连接报错横幅（#160）
+    for line in reversed(candidate_lines):
+        if _FATAL_BANNER_LINE_PREFIX_RE.match(line) and _FATAL_NETWORK_ERROR_RE.search(line):
+            return line
+    return None
 _IDLE_UNFINISHED_POLL_THRESHOLD = 3
 _IDLE_UNFINISHED_POLLS: MutableMapping[TmuxAgentSession, tuple[str | None, int]] = WeakKeyDictionary()
 
@@ -839,11 +1328,30 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker="shell-exited-unclaimed",
                 status="error",
             )
+        pane_now = _capture_pane_safe(session)
+        fatal_banner = _extract_fatal_pane_banner(pane_now)
+        if fatal_banner:
+            _reset_idle_streak(session)
+            logger.warning(
+                "agy fatal error banner detected before session claim; failing fast (session=%s): %s",
+                getattr(session, "session_id", ""),
+                fatal_banner,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=fatal_banner,
+                marker=f"unclaimed:fatal-pane-error:{_banner_marker_digest(fatal_banner)}",
+                status="error",
+            )
         return None
-    turn = agy_store.latest_turn(sid)
-    if turn is None:
+    from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+    pane_now = _capture_pane_safe(session)
+    turn = get_kernel_session_adapter("agy").probe_turn_completion(
+        sid, pane_text=pane_now or None
+    )
+    if turn is None or turn.unknown:
         if _has_live_agent_safe(session) is False:
-            pane_now = _capture_pane_safe(session)
             if pane_now and _NEEDS_INPUT.matches(pane_now):
                 return CompletionVerdict(
                     done=True,
@@ -861,9 +1369,22 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker=f"{sid}:shell-exited-no-turn",
                 status="error",
             )
+        fatal_banner = _extract_fatal_pane_banner(pane_now)
+        if fatal_banner:
+            _reset_idle_streak(session)
+            logger.warning(
+                "agy fatal error banner detected with no transcript turn; failing fast (session=%s): %s",
+                sid,
+                fatal_banner,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=fatal_banner,
+                marker=f"{sid}:fatal-pane-error:{_banner_marker_digest(fatal_banner)}",
+                status="error",
+            )
         return None
     if not turn.done:
-        pane_now = _capture_pane_safe(session)
         if _has_live_agent_safe(session) is False:
             _reset_idle_streak(session)
             if pane_now and _NEEDS_INPUT.matches(pane_now):
@@ -884,12 +1405,30 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker=f"{turn.turn_id or '0'}:shell-exited",
                 status="error",
             )
-        if turn.error and pane_now and _READY.matches(pane_now):
+        if turn.error and (
+            (pane_now and _READY.matches(pane_now))
+            or (_is_fatal_system_error(turn.error) and not _has_live_spinner(pane_now))
+        ):
             _reset_idle_streak(session)
             return CompletionVerdict(
                 done=True,
                 text=turn.error,
                 marker=turn.turn_id,
+                status="error",
+            )
+        fatal_banner = _extract_fatal_pane_banner(pane_now)
+        if fatal_banner:
+            _reset_idle_streak(session)
+            logger.warning(
+                "agy fatal error banner detected on pane; failing fast (session=%s, turn=%s): %s",
+                sid,
+                turn.turn_id,
+                fatal_banner,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=fatal_banner,
+                marker=f"{turn.turn_id or '0'}:fatal-pane-error",
                 status="error",
             )
         if pane_now and _NEEDS_INPUT.matches(pane_now):
@@ -924,6 +1463,33 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             _reset_idle_streak(session)
         return CompletionVerdict(done=False, text=None, marker=turn.turn_id)
     _reset_idle_streak(session)
+    if turn.stale_bg_converged:
+        if turn.stop_reason == "stale_bg_idle_timeout" or turn.error:
+            logger.warning(
+                "agy turn had stale pending_bg_tasks and remained dual-quiet without reply; "
+                "finalizing error via adapter (session=%s, turn=%s)",
+                sid,
+                turn.turn_id,
+            )
+            return CompletionVerdict(
+                done=True,
+                text=turn.error or _PENDING_BG_IDLE_TIMEOUT_NOTE,
+                marker=f"{turn.turn_id or '0'}:pending-bg-idle-timeout",
+                status="error",
+            )
+        logger.warning(
+            "agy turn had stale pending_bg_tasks and converged via adapter (%s); "
+            "finalizing ok (session=%s, turn=%s)",
+            turn.stop_reason,
+            sid,
+            turn.turn_id,
+        )
+        return CompletionVerdict(
+            done=True,
+            text=turn.final_text,
+            marker=f"{turn.turn_id or '0'}:pending-bg-idle-complete",
+            status="ok",
+        )
     if turn.canceled or turn.turn_outcome == "canceled":
         logger.warning(
             "agy turn canceled mid-thinking (session=%s, turn=%s): %s",
@@ -950,8 +1516,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             marker=turn.turn_id,
             status="error",
         )
-    if not turn.text.strip():
-        pane_now = _capture_pane_safe(session)
+    if not turn.final_text.strip():
         if pane_now and _NEEDS_INPUT.matches(pane_now):
             return CompletionVerdict(
                 done=True,
@@ -968,7 +1533,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             marker=turn.turn_id,
             status="error",
         )
-    return CompletionVerdict(done=True, text=turn.text, marker=turn.turn_id)
+    return CompletionVerdict(done=True, text=turn.final_text, marker=turn.turn_id)
 
 
 # ── 流式来源 ────────────────────────────────────────────────────────
@@ -1306,7 +1871,8 @@ def _list_native_models() -> list[dict[str, str]]:
             [exe, "models"],
             capture_output=True,
             text=True,
-            timeout=5,
+            stdin=subprocess.DEVNULL,
+            timeout=20,
             check=False,
         )
         if proc.returncode == 0 and proc.stdout:

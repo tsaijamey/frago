@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -729,13 +730,8 @@ def record_payloads(
 
     if inner in ("function_call_output", "custom_tool_call_output"):
         call_id = payload.get("call_id") or ""
-        output = payload.get("output")
-        output_str = output if isinstance(output, str) else ""
-        if inner == "custom_tool_call_output":
-            first_line = output_str.strip().split("\n", 1)[0].strip()
-            is_error = not first_line.startswith("Exit code: 0")
-        else:
-            is_error = bool(payload.get("success") is False)
+        output_str = extract_tool_output_text(payload.get("output"))
+        is_error = is_tool_output_error(payload, output_str)
         return [
             (
                 RECORD_TOOL_RESULT,
@@ -755,6 +751,118 @@ def record_payloads(
         ]
 
     return []
+
+
+_TOOL_EXIT_CODE_RE = re.compile(
+    r"^(?:exit\s+code\s*:\s*(-?\d+)|(?:process|command)\s+exited\s+with\s+code\s+(-?\d+))\b",
+    re.IGNORECASE,
+)
+
+
+def extract_tool_output_text(raw: Any) -> str:
+    """将 Codex ``function_call_output`` / ``custom_tool_call_output`` 的 ``output`` 展开为文本。
+
+    同时兼容传统 ``str`` 与新版 Codex 的 ``list[dict]`` 分块形态（提取
+    ``input_text`` / ``output_text`` / ``text`` 字段拼接），供 ``codex_store`` 与
+    ``codex_records`` 共用，保证双侧展示口径完全一致（#173）。
+    """
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text_val: str | None = None
+                for key in ("text", "output_text", "input_text", "content"):
+                    val = item.get(key)
+                    if isinstance(val, str):
+                        text_val = val
+                        if val:
+                            break
+                if text_val is not None:
+                    parts.append(text_val)
+        return "\n".join(parts)
+    if isinstance(raw, dict):
+        for key in ("text", "output_text", "input_text", "output"):
+            val = raw.get(key)
+            if isinstance(val, str):
+                return val
+    return ""
+
+
+def _header_lines_before_output(stripped: str) -> list[str]:
+    """Return metadata header lines before any ``Output:`` marker (or just the first line)."""
+    lines = stripped.splitlines()
+    if not lines:
+        return []
+    header: list[str] = []
+    for ln in lines[:10]:
+        s = ln.strip()
+        if s.lower() == "output:" or s.lower().startswith("output:"):
+            return header or [lines[0].strip()]
+        header.append(s)
+    return [lines[0].strip()]
+
+
+def is_tool_output_error(payload: dict[str, Any] | None, output_text: str) -> bool:
+    """判定 Codex 工具回执是否失败（``codex_store`` 与 ``codex_records`` 唯一真源）。
+
+    显式失败信号优先判错（``success=False`` / ``is_error=True`` / 结构化错误字段 /
+    非零 ``Exit code`` / ``Process exited with code <n>`` / ``apply_patch verification failed`` /
+    ``aborted by user``）；避免把未带 ``Exit code: 0`` 前缀的正常命令输出或空输出一律误判为失败。
+    """
+    if isinstance(payload, dict):
+        if payload.get("success") is False or payload.get("is_error") is True:
+            return True
+        status = str(payload.get("status") or "").strip().lower()
+        if status in {"error", "failed", "failure"}:
+            return True
+        err_val = payload.get("error")
+        if err_val is True or (isinstance(err_val, str) and err_val.strip()):
+            return True
+        if isinstance(err_val, (dict, list)) and bool(err_val):
+            return True
+
+    stripped = (output_text or "").strip()
+    if not stripped:
+        return False
+
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            meta = parsed.get("metadata")
+            if isinstance(meta, dict):
+                exit_code = meta.get("exit_code")
+                if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+                    return exit_code != 0
+            if parsed.get("success") is False or parsed.get("is_error") is True:
+                return True
+            if isinstance(parsed.get("error"), str) and parsed["error"].strip():
+                return True
+            inner_out = parsed.get("output")
+            if isinstance(inner_out, str) and inner_out.strip():
+                stripped = inner_out.strip()
+
+    first = stripped.split("\n", 1)[0].strip()
+    first_lower = first.lower()
+    if first_lower.startswith(("apply_patch verification failed", "aborted by user")):
+        return True
+
+    for line in _header_lines_before_output(stripped):
+        m = _TOOL_EXIT_CODE_RE.match(line)
+        if m:
+            raw_code = m.group(1) if m.group(1) is not None else m.group(2)
+            return int(raw_code) != 0
+
+    if first_lower.startswith(("exit code: 0", "script completed", "success.")):
+        return False
+
+    return False
 
 
 def _decode_arguments(raw: Any) -> dict[str, Any]:

@@ -8,9 +8,24 @@
  *    其最后一轮实际内容会话没有未作答的交互卡，自动注入队列里最早的那一条消息，并从队列中删除该消息。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
+import {
+  enqueueSessionMessageCommand,
+  removeSessionQueueItemCommand,
+  reorderSessionQueueCommand,
+  resumeSessionQueueCommand,
+} from '@/commands/sessionCommands';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
+import {
+  isIntentActive,
+  isQueueCircuitBreakerBlockReason,
+} from '@/ontology/runtime';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
+import {
+  selectEffectiveQueueItems,
+  selectServerQueueItems,
+  useSessionLedgerStore,
+} from '@/stores/sessionLedgerStore';
 import {
   isCardAnswer,
   parseUiComponentOutput,
@@ -63,6 +78,8 @@ export interface QueuedMessageItem {
 export interface SessionQueueResponse {
   sid: string;
   items: QueuedMessageItem[];
+  queue_rev?: number;
+  server_boot_id?: string;
   session_stopped?: boolean;
   stop_turn_id?: string | null;
   blocked_by_card?: boolean;
@@ -70,6 +87,8 @@ export interface SessionQueueResponse {
   queue_suspended?: boolean;
   block_reason?: string | null;
   abort_epoch?: number;
+  effective_blocked_by_card?: boolean;
+  head_is_card_answer?: boolean;
 }
 
 export interface DrainQueueResponse {
@@ -78,6 +97,8 @@ export interface DrainQueueResponse {
   reason: string;
   item: QueuedMessageItem | null;
   items: QueuedMessageItem[];
+  queue_rev?: number;
+  server_boot_id?: string;
   queue_suspended?: boolean;
   block_reason?: string | null;
   abort_epoch?: number;
@@ -640,6 +661,8 @@ export async function enqueueSessionMessage(
   sid: string;
   item: QueuedMessageItem;
   items: QueuedMessageItem[];
+  queue_rev?: number;
+  server_boot_id?: string;
   queue_suspended?: boolean;
   block_reason?: string | null;
   abort_epoch?: number;
@@ -659,42 +682,64 @@ export async function enqueueSessionMessage(
     }
   );
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
+    let detail = '';
     try {
       const body = (await res.json()) as { detail?: unknown };
-      if (typeof body.detail === 'string' && body.detail) detail = body.detail;
+      if (typeof body.detail === 'string' && body.detail.trim()) detail = body.detail.trim();
     } catch {
       /* ignore */
     }
-    throw new Error(detail);
+    throw new Error(
+      detail && !/\bHTTP\s*\d{3}\b/i.test(detail)
+        ? detail
+        : '暂时无法加入排队，已保留你的内容，请稍后重试'
+    );
   }
   return (await res.json()) as {
     sid: string;
     item: QueuedMessageItem;
     items: QueuedMessageItem[];
+    queue_rev?: number;
+    server_boot_id?: string;
     queue_suspended?: boolean;
     block_reason?: string | null;
     abort_epoch?: number;
   };
 }
 
-export async function deleteSessionQueueItem(
+interface QueueMutationResponse {
+  items?: QueuedMessageItem[];
+  queue_rev?: number;
+  abort_epoch?: number;
+  queue_suspended?: boolean;
+  block_reason?: string | null;
+  server_boot_id?: string;
+}
+
+async function deleteSessionQueueItemRaw(
   sessionId: string,
   itemId: string
-): Promise<QueuedMessageItem[]> {
+): Promise<QueueMutationResponse> {
   const res = await fetch(
     `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue/${encodeURIComponent(itemId)}`,
     { method: 'DELETE' }
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = (await res.json()) as { items?: QueuedMessageItem[] };
+  return (await res.json()) as QueueMutationResponse;
+}
+
+export async function deleteSessionQueueItem(
+  sessionId: string,
+  itemId: string
+): Promise<QueuedMessageItem[]> {
+  const data = await deleteSessionQueueItemRaw(sessionId, itemId);
   return data.items ?? [];
 }
 
-export async function reorderSessionQueue(
+async function reorderSessionQueueRaw(
   sessionId: string,
   itemIds: string[]
-): Promise<QueuedMessageItem[]> {
+): Promise<QueueMutationResponse> {
   const res = await fetch(
     `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue`,
     {
@@ -704,7 +749,14 @@ export async function reorderSessionQueue(
     }
   );
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const data = (await res.json()) as { items?: QueuedMessageItem[] };
+  return (await res.json()) as QueueMutationResponse;
+}
+
+export async function reorderSessionQueue(
+  sessionId: string,
+  itemIds: string[]
+): Promise<QueuedMessageItem[]> {
+  const data = await reorderSessionQueueRaw(sessionId, itemIds);
   return data.items ?? [];
 }
 
@@ -728,11 +780,25 @@ export function useSessionQueue(
   sessionId: string | null,
   { records, recordsSessionId, running, onInjected }: UseSessionQueueOptions
 ) {
-  const [serverItems, setServerItems] = useState<QueuedMessageItem[]>([]);
-  const [optimisticItems, setOptimisticItems] = useState<QueuedMessageItem[]>([]);
-  const [queueSuspended, setQueueSuspended] = useState(false);
-  const [blockReason, setBlockReason] = useState<string | null>(null);
-  const [abortEpoch, setAbortEpoch] = useState(0);
+  const entry = useSessionLedgerStore((state) =>
+    sessionId ? state.sessionsById[sessionId] : undefined
+  );
+  const recordsMatchSession = Boolean(sessionId && recordsSessionId === sessionId);
+
+  const serverItems = useMemo(() => selectServerQueueItems(entry), [entry]);
+  const items = useMemo(
+    () => selectEffectiveQueueItems(entry, recordsMatchSession ? records : undefined),
+    [entry, recordsMatchSession, records]
+  );
+  const queueSuspended = entry?.queue.queueSuspended ?? false;
+  const blockReason = entry?.queue.blockReason ?? null;
+  const abortEpoch = entry?.watermark.abortEpoch ?? 0;
+  const resuming = useMemo(
+    () =>
+      Boolean(entry?.optimistic.some((it) => it.kind === 'queue_resume' && isIntentActive(it))),
+    [entry]
+  );
+
   const activeSessionRef = useRef<string | null>(sessionId);
   activeSessionRef.current = sessionId;
   const abortEpochRef = useRef(0);
@@ -741,139 +807,74 @@ export function useSessionQueue(
   onInjectedRef.current = onInjected;
   const drainingRef = useRef(false);
   const lastDrainedTurnRef = useRef<string | null>(null);
-  const optimisticSeqRef = useRef(0);
 
-  /**
-   * 合并服务端真源队列与仍在途的客户端乐观占位条目：
-   * - 若 WebSocket 广播早于 HTTP 回包到达且已包含刚刚落盘的同签名条目，
-   *   跳过对应在途占位避免短暂双影；
-   * - 其余仍在途的并发占位条目一律保留，绝不被早到广播或前一条回包误抹除。
-   */
-  const items = useMemo(() => {
-    if (optimisticItems.length === 0) return serverItems;
-    const matchedServerIdx = new Set<number>();
-    const remainingOptimistic: QueuedMessageItem[] = [];
-    for (const opt of optimisticItems) {
-      const optText = opt.text.trim();
-      const optSkills = (opt.skills || []).join('\0');
-      const idx = serverItems.findIndex((srv, i) => {
-        if (matchedServerIdx.has(i)) return false;
-        if (srv.created_at + 5000 < opt.created_at) return false;
-        return (
-          srv.text.trim() === optText &&
-          srv.attachments === opt.attachments &&
-          (srv.skills || []).join('\0') === optSkills
-        );
+  const reload = useCallback(async (sid: string | null = activeSessionRef.current) => {
+    if (!sid) return;
+    try {
+      const data = await fetchSessionQueue(sid);
+      useSessionLedgerStore.getState().applyQueueSnapshot(sid, {
+        items: data.items ?? [],
+        queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
+        abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
+        queueSuspended: data.queue_suspended ?? false,
+        blockReason: data.block_reason ?? null,
+        effectiveBlockedByCard: data.effective_blocked_by_card,
+        headIsCardAnswer: data.head_is_card_answer,
+        serverBootId: data.server_boot_id ?? null,
+        allowUnversioned: typeof data.queue_rev !== 'number',
       });
-      if (idx >= 0) {
-        matchedServerIdx.add(idx);
-      } else {
-        remainingOptimistic.push(opt);
-      }
+    } catch {
+      /* 静默降级：保留 L1 账本上次权威快照，避免瞬时网络抖动清空用户排队视图 */
     }
-    return remainingOptimistic.length > 0 ? [...serverItems, ...remainingOptimistic] : serverItems;
-  }, [serverItems, optimisticItems]);
-
-  const applyServerQueueMeta = useCallback(
-    (data: {
-      queue_suspended?: boolean;
-      block_reason?: string | null;
-      abort_epoch?: number;
-    }) => {
-      if (typeof data.queue_suspended === 'boolean') {
-        setQueueSuspended(data.queue_suspended);
-      }
-      if (data.block_reason !== undefined) {
-        setBlockReason(data.block_reason ?? null);
-      }
-      if (typeof data.abort_epoch === 'number') {
-        setAbortEpoch(data.abort_epoch);
-      }
-    },
-    []
-  );
-
-  const reload = useCallback(
-    async (sid: string | null = activeSessionRef.current) => {
-      if (!sid) {
-        setServerItems([]);
-        setOptimisticItems([]);
-        setQueueSuspended(false);
-        setBlockReason(null);
-        setAbortEpoch(0);
-        return;
-      }
-      try {
-        const data = await fetchSessionQueue(sid);
-        if (activeSessionRef.current === sid) {
-          setServerItems(data.items ?? []);
-          applyServerQueueMeta(data);
-        }
-      } catch {
-        if (activeSessionRef.current === sid) {
-          setServerItems([]);
-          setQueueSuspended(false);
-          setBlockReason(null);
-        }
-      }
-    },
-    [applyServerQueueMeta]
-  );
+  }, []);
 
   useEffect(() => {
-    setServerItems([]);
-    setOptimisticItems([]);
-    setQueueSuspended(false);
-    setBlockReason(null);
-    setAbortEpoch(0);
+    useSessionLedgerStore.getState().setActiveSession(sessionId);
     drainingRef.current = false;
     lastDrainedTurnRef.current = null;
     if (!sessionId) return;
     void reload(sessionId);
   }, [sessionId, reload]);
 
-  // 订阅服务端广播的队列更新与轮次完成事件
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
+  const lastRecord = records.length > 0 ? records[records.length - 1] : null;
+  const recordsSig = recordsMatchSession
+    ? `${records.length}:${records[0]?.id ?? ''}:${lastRecord?.id ?? ''}:${lastRecord?.seq ?? 0}`
+    : '';
+
+  // 同步记录流切片到前端统一账本并执行 T4 跨切片因果对账（修复案例 A 丢 WS 帧残留幽灵队列）
+  useEffect(() => {
+    if (!sessionId || !recordsMatchSession || recordsRef.current.length === 0) return;
+    const { needsQueueReconcile } = useSessionLedgerStore
+      .getState()
+      .applyRecordsSnapshot(sessionId, recordsRef.current);
+    if (needsQueueReconcile) {
+      void reload(sessionId);
+      void getSessionSyncEngine().reconcileSessionIds([sessionId]);
+    }
+  }, [sessionId, recordsMatchSession, recordsSig, reload]);
+
+  // 同步运行态标志到账本，供优先级分片对账与 GC 保护识别
   useEffect(() => {
     if (!sessionId) return;
-    const sid = sessionId;
-    const client = getWebSocketClient();
+    useSessionLedgerStore.getState().applyRuntimeSnapshot(sessionId, { running });
+  }, [sessionId, running]);
 
-    const onQueueUpdate = (msg: WebSocketMessage) => {
-      const data = msg.data as
-        | {
-            session_id?: string;
-            items?: QueuedMessageItem[];
-            queue_suspended?: boolean;
-            block_reason?: string | null;
-            abort_epoch?: number;
-          }
-        | undefined;
-      if (!data || data.session_id !== sid) return;
-      if (Array.isArray(data.items)) {
-        setServerItems(data.items);
-      }
-      applyServerQueueMeta(data);
-    };
+  // WS 队列与轮次推送、断线重连与前台恢复已统一收口至全局 L2 SessionSyncEngine（Gate 4A 物理清退 Hook 内独立 WS 监听）
 
-    const onTurnDone = (msg: WebSocketMessage) => {
-      const data = msg.data as { session_id?: string; done?: boolean } | undefined;
-      if (!data || data.session_id !== sid || !data.done) return;
-      void reload(sid);
-    };
-
-    const unsubQueue = client.on(MessageType.SESSION_QUEUE_UPDATE, onQueueUpdate);
-    const unsubTurn = client.on(MessageType.SESSION_TURN_DONE, onTurnDone);
-    return () => {
-      unsubQueue();
-      unsubTurn();
-    };
-  }, [sessionId, reload, applyServerQueueMeta]);
-
-  const recordsMatchSession = Boolean(sessionId && recordsSessionId === sessionId);
-  const blockedByCard = useMemo(
+  const hasPendingCard = useMemo(
     () => (recordsMatchSession ? hasInteractiveCardInTailTurns(records, TAIL_TURN_WINDOW) : false),
     [records, recordsMatchSession]
   );
+  // 与后端 workbench_queue.evaluate_queue_state 的 head_is_card_answer 契约严格同构：
+  // 队首本身就是人类交互卡【answer】答复时，它用于解除当前待拍板卡，不得再被卡片反向阻断。
+  const headIsCardAnswer = useMemo(() => {
+    const head = serverItems[0] ?? items[0];
+    if (!head || typeof head.text !== 'string') return false;
+    return isCardAnswer(head.text.trimStart());
+  }, [serverItems, items]);
+  const blockedByCard = hasPendingCard && !headIsCardAnswer;
   const stopTurnId = useMemo(
     () => (recordsMatchSession ? detectStopTurnId(records) : null),
     [records, recordsMatchSession]
@@ -888,55 +889,23 @@ export function useSessionQueue(
       employees: string[] = []
     ) => {
       if (!sessionId) return null;
-      const targetSid = sessionId;
-      optimisticSeqRef.current += 1;
-      const tempId = `optimistic-${Date.now()}-${optimisticSeqRef.current}`;
-      const optimisticItem: QueuedMessageItem = {
-        id: tempId,
-        text: text.trim(),
-        skills: [...skills],
-        ...(employees.length ? { employees: [...employees] } : {}),
-        attachments: images.length + documents.length,
-        created_at: Date.now(),
-        optimistic: true,
-      };
-      setOptimisticItems((prev) => [...prev, optimisticItem]);
-      try {
-        const res = await enqueueSessionMessage(
-          targetSid,
-          text,
-          images,
-          documents,
-          skills,
-          employees
-        );
-        if (activeSessionRef.current === targetSid) {
-          setOptimisticItems((prev) => prev.filter((it) => it.id !== tempId));
-          setServerItems(res.items ?? []);
-          applyServerQueueMeta(res);
-        }
-        return res.item;
-      } catch (err) {
-        if (activeSessionRef.current === targetSid) {
-          setOptimisticItems((prev) => prev.filter((it) => it.id !== tempId));
-        }
-        throw err;
-      }
+      return enqueueSessionMessageCommand({
+        sessionId,
+        text,
+        images,
+        documents,
+        skills,
+        employees,
+      });
     },
-    [sessionId, applyServerQueueMeta]
+    [sessionId]
   );
 
   const remove = useCallback(
     async (itemId: string) => {
       if (!sessionId) return;
-      if (itemId.startsWith('optimistic-')) return;
-      setServerItems((prev) => prev.filter((it) => it.id !== itemId));
-      try {
-        const next = await deleteSessionQueueItem(sessionId, itemId);
-        if (activeSessionRef.current === sessionId) {
-          setServerItems(next);
-        }
-      } catch {
+      const ok = await removeSessionQueueItemCommand(sessionId, itemId);
+      if (!ok) {
         void reload(sessionId);
       }
     },
@@ -954,21 +923,18 @@ export function useSessionQueue(
       const next = [...serverItems];
       const [moved] = next.splice(idx, 1);
       next.splice(targetIdx, 0, moved);
-      setServerItems(next);
-      try {
-        const saved = await reorderSessionQueue(
-          sessionId,
-          next.map((it) => it.id)
-        );
-        if (activeSessionRef.current === sessionId) {
-          setServerItems(saved);
-        }
-      } catch {
+      const ok = await reorderSessionQueueCommand(sessionId, next);
+      if (!ok) {
         void reload(sessionId);
       }
     },
     [sessionId, serverItems, reload]
   );
+
+  const resume = useCallback(async (): Promise<boolean> => {
+    if (!sessionId) return false;
+    return resumeSessionQueueCommand(sessionId);
+  }, [sessionId]);
 
   // 当且仅当会话已收尾、检测到可注入轮次、非挂起态、且末尾无交互卡时，触发自动注入最早一条已落盘消息
   // （仅统计服务端真源 serverItems，排除尚未落盘的乐观占位条目）
@@ -978,7 +944,13 @@ export function useSessionQueue(
     if (running) return;
     if (!stopTurnId) return;
     if (blockedByCard) return;
-    if (queueSuspended || blockReason === 'queue_suspended') return;
+    if (
+      queueSuspended ||
+      blockReason === 'queue_suspended' ||
+      isQueueCircuitBreakerBlockReason(blockReason)
+    ) {
+      return;
+    }
 
     const expectedEpoch = abortEpoch;
     const turnKey = `${sessionId}:${stopTurnId}:${expectedEpoch}`;
@@ -991,9 +963,16 @@ export function useSessionQueue(
           return;
         }
         const res = await drainSessionQueue(sessionId);
+        useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
+          items: res.items ?? [],
+          queueRev: typeof res.queue_rev === 'number' ? res.queue_rev : undefined,
+          abortEpoch: typeof res.abort_epoch === 'number' ? res.abort_epoch : undefined,
+          queueSuspended: res.queue_suspended,
+          blockReason: res.block_reason,
+          serverBootId: res.server_boot_id ?? null,
+          allowUnversioned: typeof res.queue_rev !== 'number',
+        });
         if (activeSessionRef.current !== sessionId) return;
-        setServerItems(res.items ?? []);
-        applyServerQueueMeta(res);
         if (res.injected && res.item) {
           lastDrainedTurnRef.current = turnKey;
           onInjectedRef.current?.(res.item);
@@ -1019,7 +998,6 @@ export function useSessionQueue(
     queueSuspended,
     blockReason,
     abortEpoch,
-    applyServerQueueMeta,
   ]);
 
   return {
@@ -1029,9 +1007,11 @@ export function useSessionQueue(
     queueSuspended,
     blockReason,
     abortEpoch,
+    resuming,
     enqueue,
     remove,
     move,
+    resume,
     reload,
   };
 }

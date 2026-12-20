@@ -75,7 +75,123 @@ _callback_sender_override: Callable[[str, str, str | None], bool] | None = None
 CALLBACK_DELIVERY_MAX_ATTEMPTS = 8
 CALLBACK_DELIVERY_BACKOFF_SECONDS: tuple[int, ...] = (5, 15, 30, 60, 120, 300, 600, 900)
 RECOVERABLE_FAILED_WINDOW_SECONDS = 24 * 60 * 60
+DEFAULT_ASYNC_DISPATCH_MAX_WALL_S = 6 * 3600.0
 _LIGHTWEIGHT_QUEUE_MAX_TEXT = 100_000
+
+
+class TargetSessionBusyError(ActionContractError):
+    """目标会话正由其他调用方执行中，拒绝跨调用方并发续接或抢占（#161）。"""
+
+    def __init__(
+        self,
+        target_session_id: str,
+        *,
+        active_job_id: str,
+        active_caller_session_id: str,
+        requested_caller_session_id: str,
+        message: str | None = None,
+    ) -> None:
+        self.target_session_id = target_session_id
+        self.active_job_id = active_job_id
+        self.active_caller_session_id = active_caller_session_id
+        self.requested_caller_session_id = requested_caller_session_id
+        detail = message or (
+            f"目标会话 {target_session_id} 正在被另一调用方（caller={active_caller_session_id}，"
+            f"job={active_job_id}）执行中，拒绝由 caller={requested_caller_session_id} 并发续接"
+            "（禁止提前递进 turn_seq 以避免 tmux 撞名及丢失运行中回合完成事件）。"
+        )
+        super().__init__(detail)
+
+
+def _canonical_target_session_id(target_session_id: str) -> str:
+    """将目标会话 ID 归一化为真实绑定会话 ID（若存在认领映射），确保锁键唯一。"""
+    clean_sid = str(target_session_id or "").strip()
+    if not clean_sid:
+        return ""
+    with contextlib.suppress(Exception):
+        resolved, _ = _resolve_bound_session_id(clean_sid)
+        if resolved and resolved.strip():
+            return resolved.strip()
+    return clean_sid
+
+
+def _target_dispatch_lock_path(target_session_id: str) -> Path:
+    """目标会话跨调用方派发互斥锁路径（与 ``locked_file`` 协同提供进程内+跨进程排他锁）。"""
+    canonical = _canonical_target_session_id(target_session_id) or "unknown"
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", canonical)[:120] or "unknown"
+    return dispatch_store_dir() / "locks" / f"target-{safe}.lock"
+
+
+def _find_cross_caller_active_job(
+    target_session_id: str,
+    *,
+    caller_session_id: str,
+) -> AsyncDispatchJob | None:
+    """检查目标会话当前是否已被其他调用方持有运行中回合（#161）。"""
+    clean_sid = str(target_session_id or "").strip()
+    if not clean_sid:
+        return None
+    canonical_sid = _canonical_target_session_id(clean_sid)
+    target_ids = {clean_sid, canonical_sid}
+    req_caller = str(caller_session_id or "").strip()
+
+    for existing in list_dispatch_jobs(active_only=True, _reconcile=False):
+        if existing.status != "running":
+            continue
+        if getattr(existing, "execution_completed_at", None):
+            continue
+        if getattr(existing, "superseded_by", None):
+            continue
+        existing_sid = str(existing.target_session_id or "").strip()
+        if not existing_sid:
+            continue
+        existing_canonical = _canonical_target_session_id(existing_sid)
+        if existing_sid not in target_ids and existing_canonical not in target_ids:
+            continue
+        existing_caller = str(existing.caller_session_id or "").strip()
+        if existing_caller == req_caller:
+            continue
+        watcher_pid = getattr(existing, "watcher_pid", None)
+        if isinstance(watcher_pid, int) and watcher_pid > 0 and not _is_pid_alive(watcher_pid):
+            continue
+        return existing
+    return None
+
+
+def _assert_target_session_available_for_caller(
+    target_session_id: str,
+    *,
+    caller_session_id: str,
+) -> None:
+    """在递进 ``turn_seq`` 或落盘新派发单前，校验目标会话未被其他调用方并发占用。"""
+    conflict = _find_cross_caller_active_job(
+        target_session_id,
+        caller_session_id=caller_session_id,
+    )
+    if conflict is not None:
+        raise TargetSessionBusyError(
+            str(target_session_id or "").strip(),
+            active_job_id=conflict.job_id,
+            active_caller_session_id=str(conflict.caller_session_id or "").strip(),
+            requested_caller_session_id=str(caller_session_id or "").strip(),
+        )
+
+
+def _resolve_effective_dispatch_timeout(job: AsyncDispatchJob) -> float:
+    """解析派发单生效的墙钟超时上限（秒）。
+
+    - 调用方显式传入 ``job.timeout > 0`` 时以显式值为准；
+    - 否则应用宽松的全局安全网墙钟上限（默认 6h，可通过 ``FRAGO_ASYNC_DISPATCH_MAX_WALL_S`` 覆盖，
+      设为 ``<= 0`` 可显式关闭），防止任何驱动完成探针异常导致 watcher 永久空转卡死。
+    """
+    if job.timeout and job.timeout > 0:
+        return float(job.timeout)
+    raw = os.environ.get("FRAGO_ASYNC_DISPATCH_MAX_WALL_S", "").strip()
+    if raw:
+        with contextlib.suppress(ValueError):
+            val = float(raw)
+            return val if val > 0 else 0.0
+    return DEFAULT_ASYNC_DISPATCH_MAX_WALL_S
 
 _LIGHTWEIGHT_FAMILY_DIRS: tuple[str, ...] = (
     "claude",
@@ -390,9 +506,14 @@ def _lightweight_local_server_port() -> int | None:
     return None
 
 
+def dispatch_store_dir_readonly() -> Path:
+    """只读返回异步派发任务账本目录路径（绝不创建目录）。"""
+    return frago_home() / "sessions" / "async_dispatches"
+
+
 def dispatch_store_dir() -> Path:
     """异步派发任务账本目录：``~/.frago/sessions/async_dispatches``。"""
-    d = frago_home() / "sessions" / "async_dispatches"
+    d = dispatch_store_dir_readonly()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -465,6 +586,8 @@ class AsyncDispatchJob:
     prior_wait_disposition: str | None = None
     elapsed_since_update_s: float | None = None
     grace_s: float | None = None
+    blocked_reason: str | None = None
+    blocked_hint: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -595,15 +718,32 @@ def _record_dispatch_relation_best_effort(
 class _DispatchSnapshotEntry:
     sig: tuple[int, int, int]  # (st_mtime_ns, st_size, st_ino)
     job: AsyncDispatchJob
+    written_gen: int = 0
 
 
 @dataclasses.dataclass(slots=True)
 class _DispatchDirBucket:
     initialized: bool = False
     entries: dict[str, _DispatchSnapshotEntry] = dataclasses.field(default_factory=dict)
+    deleted_gen: dict[str, int] = dataclasses.field(default_factory=dict)
+    scan_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    dir_mtime_ns: int = 0
+    last_full_scan_mono: float = 0.0
 
 
+_DISPATCH_FAST_PATH_MIN_ENTRIES = 64
+_DISPATCH_FULL_SCAN_INTERVAL_S = 5.0
+_DISPATCH_ACTIVE_STATUSES = frozenset({"pending", "running", "delivering"})
+
+
+_DISPATCH_WRITE_GEN: int = 0
 _DISPATCH_INDEX_BUCKETS: OrderedDict[str, _DispatchDirBucket] = OrderedDict()
+
+
+def _next_dispatch_write_gen_locked() -> int:
+    global _DISPATCH_WRITE_GEN
+    _DISPATCH_WRITE_GEN += 1
+    return _DISPATCH_WRITE_GEN
 _DISPATCH_CACHE_STATS: dict[str, int] = {
     "hits": 0,
     "misses": 0,
@@ -646,17 +786,84 @@ def _read_dispatch_job_file(path: Path) -> AsyncDispatchJob | None:
 
 
 def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
-    """进程内纯内存增量快照刷新：仅重读 ``(mtime_ns, size, ino)`` 变更的文件，零磁盘旁路。"""
+    """进程内纯内存增量快照刷新：按目录单飞扫描 + 全局单调代数 MVCC 合并，既避免并发双扫描旧盖新，又不阻塞单条写通与读取。"""
+    key = os.path.abspath(root)
     if not root.is_dir():
         with _DISPATCH_INDEX_LOCK:
-            _DISPATCH_INDEX_BUCKETS.pop(os.path.abspath(root), None)
+            _DISPATCH_INDEX_BUCKETS.pop(key, None)
         return []
 
     with _DISPATCH_INDEX_LOCK:
-        bucket = _get_dispatch_bucket(root, create=True)
-        assert bucket is not None
-        prev_entries = bucket.entries
+        orig_bucket = _get_dispatch_bucket(root, create=True)
+        assert orig_bucket is not None
+
+    with orig_bucket.scan_lock:
+        try:
+            cur_dir_mtime_ns = os.stat(root).st_mtime_ns
+        except OSError:
+            return []
+        now_mono = time.monotonic()
+        with _DISPATCH_INDEX_LOCK:
+            prev_entries = dict(orig_bucket.entries)
+            scan_gen = _DISPATCH_WRITE_GEN
+            can_fast_recheck = (
+                orig_bucket.initialized
+                and len(prev_entries) >= _DISPATCH_FAST_PATH_MIN_ENTRIES
+                and cur_dir_mtime_ns == orig_bucket.dir_mtime_ns
+                and (now_mono - orig_bucket.last_full_scan_mono) < _DISPATCH_FULL_SCAN_INTERVAL_S
+            )
+
+        if can_fast_recheck:
+            # 大目录快速增量路径（0 sidecar 文件）：目录 mtime 未变且在 5s 对账窗内，
+            # 仅对当前活跃（非终态）任务单做 stat() 校验，避免每 2s 巡检重复对数千个历史终态文件 scandir+stat。
+            updated_entries: dict[str, _DispatchSnapshotEntry] = {}
+            removed_names: set[str] = set()
+            fast_hits = 0
+            fast_reloads = 0
+            for name, cached in prev_entries.items():
+                if cached.job.status not in _DISPATCH_ACTIVE_STATUSES:
+                    fast_hits += 1
+                    continue
+                fpath = root / name
+                try:
+                    st = os.stat(fpath)
+                except OSError:
+                    removed_names.add(name)
+                    continue
+                sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+                if sig == cached.sig:
+                    fast_hits += 1
+                    continue
+                job = _read_dispatch_job_file(fpath)
+                if job is None:
+                    removed_names.add(name)
+                else:
+                    updated_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job, written_gen=0)
+                    fast_reloads += 1
+
+            with _DISPATCH_INDEX_LOCK:
+                _DISPATCH_CACHE_STATS["hits"] += fast_hits
+                _DISPATCH_CACHE_STATS["reloads"] += fast_reloads
+                if _DISPATCH_INDEX_BUCKETS.get(key) is orig_bucket:
+                    for name in removed_names:
+                        live = orig_bucket.entries.get(name)
+                        if live is None or live.written_gen <= scan_gen:
+                            orig_bucket.entries.pop(name, None)
+                    for name, new_entry in updated_entries.items():
+                        live = orig_bucket.entries.get(name)
+                        if live is None or live.written_gen <= scan_gen:
+                            orig_bucket.entries[name] = new_entry
+                    return [orig_bucket.entries[name].job for name in sorted(orig_bucket.entries)]
+                merged = dict(prev_entries)
+                for name in removed_names:
+                    merged.pop(name, None)
+                merged.update(updated_entries)
+                return [merged[name].job for name in sorted(merged)]
+
         new_entries: dict[str, _DispatchSnapshotEntry] = {}
+        hits = 0
+        reloads = 0
+        misses = 0
         try:
             with os.scandir(root) as it:
                 for entry in it:
@@ -673,22 +880,42 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
                     cached = prev_entries.get(name)
                     if cached is not None and cached.sig == sig:
                         new_entries[name] = cached
-                        _DISPATCH_CACHE_STATS["hits"] += 1
+                        hits += 1
                         continue
                     job = _read_dispatch_job_file(Path(entry.path))
                     if job is None:
                         continue
-                    new_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job)
+                    new_entries[name] = _DispatchSnapshotEntry(sig=sig, job=job, written_gen=0)
                     if cached is not None:
-                        _DISPATCH_CACHE_STATS["reloads"] += 1
+                        reloads += 1
                     else:
-                        _DISPATCH_CACHE_STATS["misses"] += 1
+                        misses += 1
         except OSError:
             return []
 
-        bucket.entries = new_entries
-        bucket.initialized = True
-        return [new_entries[name].job for name in sorted(new_entries)]
+        with _DISPATCH_INDEX_LOCK:
+            _DISPATCH_CACHE_STATS["hits"] += hits
+            _DISPATCH_CACHE_STATS["reloads"] += reloads
+            _DISPATCH_CACHE_STATS["misses"] += misses
+            # 若扫描期间发生 clear_dispatch_cache() 或 LRU 淘汰，放弃写回避免旧快照覆盖新桶
+            if _DISPATCH_INDEX_BUCKETS.get(key) is not orig_bucket:
+                return [new_entries[name].job for name in sorted(new_entries)]
+            if scan_gen != _DISPATCH_WRITE_GEN:
+                for del_name, del_g in list(orig_bucket.deleted_gen.items()):
+                    if del_g > scan_gen:
+                        new_entries.pop(del_name, None)
+                    else:
+                        orig_bucket.deleted_gen.pop(del_name, None)
+                for name, live_entry in orig_bucket.entries.items():
+                    if live_entry.written_gen > scan_gen:
+                        new_entries[name] = live_entry
+            elif orig_bucket.deleted_gen:
+                orig_bucket.deleted_gen.clear()
+            orig_bucket.entries = new_entries
+            orig_bucket.initialized = True
+            orig_bucket.dir_mtime_ns = cur_dir_mtime_ns
+            orig_bucket.last_full_scan_mono = time.monotonic()
+            return [new_entries[name].job for name in sorted(new_entries)]
 
 
 def clear_dispatch_cache() -> int:
@@ -727,6 +954,45 @@ def _evict_stale_dispatch_buckets() -> int:
         return evicted
 
 
+def inbox_revs_dir_readonly() -> Path:
+    """只读返回 CallbackInbox 单调版本号独立目录（与 ``async_dispatches`` 与 ``workbench-queue.json`` 双重物理隔离，绝不向派发账本目录写入 sidecar）。"""
+    return dispatch_store_dir_readonly().parent / "callback_inbox_revs"
+
+
+def _inbox_rev_path(caller_session_id: str, *, readonly: bool = False) -> Path:  # noqa: ARG001
+    """返回发起方会话独立的 ``CallbackInbox`` 单调版本号文件路径（与人工队列与派发账本目录双重物理隔离）。"""
+    safe_sid = re.sub(r"[^A-Za-z0-9._-]", "_", caller_session_id.strip())
+    base = inbox_revs_dir_readonly()
+    return base / f"{safe_sid}.rev"
+
+
+def get_caller_inbox_rev(caller_session_id: str) -> int:
+    """只读返回发起方会话 ``CallbackInbox`` 的单调版本号 ``inbox_rev``（未写入过时为 0，绝不写盘）。"""
+    clean_cid = str(caller_session_id or "").strip()
+    if not clean_cid:
+        return 0
+    path = _inbox_rev_path(clean_cid, readonly=True)
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        return max(0, int(raw))
+    except (OSError, ValueError):
+        return 0
+
+
+def bump_caller_inbox_rev(caller_session_id: str) -> int:
+    """原子递增发起方会话 ``CallbackInbox`` 的单调版本号 ``inbox_rev``。"""
+    clean_cid = str(caller_session_id or "").strip()
+    if not clean_cid:
+        return 0
+    path = _inbox_rev_path(clean_cid)
+    with _DISPATCH_INDEX_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        cur = get_caller_inbox_rev(clean_cid)
+        next_rev = cur + 1
+        atomic_write_text(path, f"{next_rev}\n", save_lkg=False)
+        return next_rev
+
+
 def save_dispatch_job(job: AsyncDispatchJob) -> Path:
     """持久化异步派发任务单（fsync 原子写盘并写通内存快照）。"""
     job.updated_at = _utc_now()
@@ -736,6 +1002,9 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
         json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
         save_lkg=False,
     )
+    if (job.caller_session_id or "").strip():
+        with contextlib.suppress(Exception):
+            bump_caller_inbox_rev(job.caller_session_id)
     try:
         st = os.stat(path)
     except OSError:
@@ -745,9 +1014,12 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
         with _DISPATCH_INDEX_LOCK:
             bucket = _get_dispatch_bucket(path.parent, create=True)
             assert bucket is not None
+            gen = _next_dispatch_write_gen_locked()
+            bucket.deleted_gen.pop(path.name, None)
             bucket.entries[path.name] = _DispatchSnapshotEntry(
                 sig=sig,
                 job=_clone_dispatch_job(job),
+                written_gen=gen,
             )
             _DISPATCH_CACHE_STATS["write_throughs"] += 1
     return path
@@ -767,15 +1039,19 @@ def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
             with _DISPATCH_INDEX_LOCK:
                 bucket = _get_dispatch_bucket(path.parent, create=False)
                 if bucket is not None:
+                    gen = _next_dispatch_write_gen_locked()
                     bucket.entries.pop(path.name, None)
+                    bucket.deleted_gen[path.name] = gen
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
 
     cacheable = not path.name.startswith(".") and path.name.endswith(".json")
     sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    read_gen = 0
     if cacheable:
         with _DISPATCH_INDEX_LOCK:
+            read_gen = _DISPATCH_WRITE_GEN
             bucket = _get_dispatch_bucket(path.parent, create=False)
             if bucket is not None:
                 cached = bucket.entries.get(path.name)
@@ -790,9 +1066,18 @@ def load_dispatch_job(job_id_or_path: str | Path) -> AsyncDispatchJob | None:
         with _DISPATCH_INDEX_LOCK:
             bucket = _get_dispatch_bucket(path.parent, create=True)
             assert bucket is not None
-            existed = path.name in bucket.entries
-            bucket.entries[path.name] = _DispatchSnapshotEntry(sig=sig, job=job)
-            if existed:
+            existing = bucket.entries.get(path.name)
+            newer_write = existing is not None and existing.written_gen > read_gen
+            newer_delete = bucket.deleted_gen.get(path.name, 0) > read_gen
+            if not newer_write and not newer_delete:
+                gen = _next_dispatch_write_gen_locked()
+                bucket.deleted_gen.pop(path.name, None)
+                bucket.entries[path.name] = _DispatchSnapshotEntry(
+                    sig=sig,
+                    job=job,
+                    written_gen=gen,
+                )
+            if existing is not None:
                 _DISPATCH_CACHE_STATS["reloads"] += 1
             else:
                 _DISPATCH_CACHE_STATS["misses"] += 1
@@ -976,6 +1261,7 @@ def list_callback_inbox_jobs(
     caller_session_id: str,
     *,
     states: tuple[str, ...] = ("queued",),
+    readonly: bool = False,
 ) -> list[AsyncDispatchJob]:
     """``CallbackInbox`` 权威视图投影：直接由 ``AsyncDispatchJob`` 账本投影，零影子状态机。
 
@@ -986,9 +1272,27 @@ def list_callback_inbox_jobs(
     sid = (caller_session_id or "").strip()
     if not sid:
         return []
+    # 极速短路：若可重建轻索引 `.active-callback-callers.json` 已播种且不旧于账本目录，
+    # 且目标发起方不在待消化集合中，直接 O(1) 返回空列表（避免短命 hook 进程冷扫数千历史 JSON）。
+    root = dispatch_store_dir_readonly()
+    idx_path = root / _ACTIVE_CALLBACK_CALLERS_FILENAME
+    try:
+        if idx_path.is_file() and root.is_dir():
+            idx_st = os.stat(idx_path)
+            root_st = os.stat(root)
+            if idx_st.st_mtime_ns >= root_st.st_mtime_ns:
+                callers, seeded = _read_active_callback_callers_raw()
+                if seeded and sid not in callers:
+                    return []
+    except OSError:
+        pass
     allowed = {s.strip().lower() for s in states}
     matched: list[AsyncDispatchJob] = []
-    for job in list_dispatch_jobs(caller_session_id=sid, active_only=False):
+    for job in list_dispatch_jobs(
+        caller_session_id=sid,
+        active_only=True,
+        _reconcile=not readonly,
+    ):
         st = (job.status or "").strip().lower()
         if st != "delivering":
             continue
@@ -1537,10 +1841,10 @@ def _maybe_terminate_superseded_agy_session(job: AsyncDispatchJob) -> bool:
             if workbench_queue.is_session_busy(target_sid):
                 return False
 
-        from frago.session.agy_store import latest_turn
+        from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-        turn = latest_turn(target_sid)
-        if turn is None or not turn.done:
+        verdict = get_kernel_session_adapter("agy").probe_turn_completion(target_sid)
+        if verdict is None or getattr(verdict, "unknown", False) or not verdict.done:
             return False
 
         onto_svc.terminate_agent_session(
@@ -1581,8 +1885,10 @@ def list_dispatch_jobs(
     active_only: bool = False,
     _reconcile: bool = True,
 ) -> list[AsyncDispatchJob]:
-    """按条件检索异步派发任务单。"""
-    root = dispatch_store_dir()
+    """按条件检索异步派发任务单（目录尚未建立时零副作用直接返回空列表）。"""
+    root = dispatch_store_dir_readonly()
+    if not root.is_dir():
+        return []
     jobs: list[AsyncDispatchJob] = []
     for raw_job in _refresh_dispatch_bucket(root):
         if (
@@ -1811,6 +2117,9 @@ def _closeout_dispatch_target(
         if norm_status == "needs_input":
             target_state = "awaiting_input"
             waiting_reason = "needs_input"
+        elif getattr(job, "blocked_reason", None) == "decision_card":
+            target_state = "awaiting_input"
+            waiting_reason = "pending_decision_card"
         elif norm_status in ("error", "timeout"):
             target_state = "error"
             summary = (
@@ -2152,9 +2461,144 @@ def summarize_callback_body(
     )
 
 
+def _detect_target_decision_card(
+    session_id: str,
+    *,
+    output_text: str = "",
+) -> dict[str, Any] | None:
+    """检测目标会话当前是否停在未作答的人类决策卡，并返回卡片详情（#134）。
+
+    优先从目标会话转录记录（``record_reader`` + ``records_have_unanswered_interactive_card``）
+    做权威判定；若转录尚不可读但本轮 ``output_text`` 直接包含决策卡区块，则降级解析 ``output_text``。
+    """
+    from frago.decision_inbox.card_parser import (
+        extract_decision_card_detail,
+        records_have_unanswered_interactive_card,
+    )
+
+    resolved_sid = _canonical_target_session_id(session_id)
+    records: Sequence[Any] = ()
+    if resolved_sid:
+        with contextlib.suppress(Exception):
+            from frago.session import record_reader
+
+            try:
+                records = record_reader.read_records(resolved_sid, tail=True, limit=200) or ()
+            except TypeError:
+                records = record_reader.read_records(resolved_sid) or ()
+
+    if records:
+        if not records_have_unanswered_interactive_card(records):
+            return None
+        for rec in reversed(records):
+            kind = getattr(rec, "kind", None) if not isinstance(rec, dict) else rec.get("kind")
+            payload = (
+                getattr(rec, "payload", None) if not isinstance(rec, dict) else rec.get("payload")
+            )
+            if not isinstance(payload, dict):
+                continue
+            text = ""
+            if kind == "agent.say":
+                text = str(payload.get("text") or "")
+            elif kind == "tool.result":
+                text = str(
+                    payload.get("body")
+                    or payload.get("output")
+                    or payload.get("content")
+                    or payload.get("result")
+                    or ""
+                )
+            if text:
+                detail = extract_decision_card_detail(text)
+                if detail is not None:
+                    return detail
+        return {
+            "action_type": "single-choice",
+            "question": "目标会话存在未作答的人类决策卡",
+            "options": [],
+            "recommended": None,
+        }
+
+    if output_text and output_text.strip():
+        return extract_decision_card_detail(output_text)
+    return None
+
+
+def _format_decision_card_blocked_hint(
+    target_session_id: str,
+    card: Mapping[str, Any],
+    *,
+    employee_id: str | None = None,
+) -> str:
+    """拼装清晰的「被决策卡阻塞」卡点提示与跳转上下文（#134）。"""
+    question = " ".join(str(card.get("question") or "").split())[:160]
+    raw_opts = card.get("options") or []
+    opt_labels: list[str] = []
+    for opt in raw_opts:
+        if isinstance(opt, dict):
+            key = str(opt.get("key") or "").strip()
+            label = str(opt.get("label") or "").strip()
+            if key and label and label != key:
+                opt_labels.append(f"{key}:{label}")
+            elif label or key:
+                opt_labels.append(label or key)
+        elif isinstance(opt, str) and opt.strip():
+            opt_labels.append(opt.strip())
+    emp_tag = f"（@{employee_id}）" if employee_id else ""
+    q_part = f"：「{question}」" if question else ""
+    opt_part = f"（选项：{' / '.join(opt_labels[:5])}）" if opt_labels else ""
+    return (
+        f"目标会话 `{target_session_id}`{emp_tag} 正停在决策卡等待人类拍板{q_part}{opt_part}；"
+        "请提示人类前往该会话完成决策卡选择后再继续推进。"
+    )
+
+
+def _mark_job_blocked_by_decision_card(
+    job: AsyncDispatchJob,
+    card: Mapping[str, Any],
+) -> str:
+    """在派发单与目标会话本体中显式登记「被决策卡阻塞」卡点状态（#134）。"""
+    hint = _format_decision_card_blocked_hint(
+        job.target_session_id,
+        card,
+        employee_id=job.employee_id,
+    )
+    job.blocked_reason = "decision_card"
+    job.blocked_hint = hint
+    job.wait_disposition = "blocked_by_card"
+    with contextlib.suppress(Exception):
+        from frago.session.service import get_default_session_service
+
+        svc = get_default_session_service()
+        clean_sid = str(job.target_session_id or "").strip()
+        if clean_sid and _can_write_ontology(svc):
+            svc.ensure_managed_session(
+                clean_sid,
+                agent_kernel_id=job.agent or "claude",
+                origin="worker" if job.kind == "worker" else "terminal",
+                initial_state="running",
+            )
+            svc.complete_turn_if_current(
+                clean_sid,
+                turn_seq=int(getattr(job, "turn_seq", 0) or 1),
+                target_state="awaiting_input",
+                waiting_reason="pending_decision_card",
+                summary=hint[:500],
+            )
+    return hint
+
+
 def format_callback_prompt(job: AsyncDispatchJob) -> str:
     """将子任务（同侪员工或下属 Worker）的最终产出封装为回投给父会话的结构化报文。"""
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
+    is_card_blocked = getattr(job, "blocked_reason", None) == "decision_card"
+    blocked_attr = ' blocked="decision_card"' if is_card_blocked else ""
+    blocked_lines = ""
+    if is_card_blocked:
+        hint_text = (getattr(job, "blocked_hint", None) or "").strip()
+        blocked_lines = "- 卡点状态：被决策卡阻塞（等待人类拍板）\n"
+        if hint_text:
+            blocked_lines += f"- 阻塞提示：{hint_text}\n"
     body = (job.output or "").strip()
     if not body and job.error:
         body = f"[执行异常] {job.error.strip()}"
@@ -2191,13 +2635,14 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         return (
             f"<frago-async-callback kind=\"clone\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs} "
+            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs}{blocked_attr} "
             f"status=\"{status_label}\">\n"
             f"【同岗分身异步回传】来自 `{job.employee_id}` 的 1 层同岗分身（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
             f"{label_line}"
             f"- 分派子任务：{job.task_summary}\n"
             f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+            f"{blocked_lines}"
             f"{report_line}\n"
             f"### 同岗分身交付结果\n"
             f"{body}\n\n"
@@ -2213,11 +2658,12 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         return (
             f"<frago-async-callback kind=\"employee\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\" status=\"{status_label}\">\n"
+            f"session_id=\"{job.target_session_id}\"{blocked_attr} status=\"{status_label}\">\n"
             f"【同侪员工异步回传】来自 `{job.employee_id}`（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
             f"- 原始诉求：{job.task_summary}\n"
             f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+            f"{blocked_lines}"
             f"{report_line}\n"
             f"### 同侪员工返回结论\n"
             f"{body}\n\n"
@@ -2235,12 +2681,13 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
     }.get(job.mode, job.mode)
     return (
         f"<frago-async-callback kind=\"worker\" mode=\"{job.mode}\" "
-        f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\" "
+        f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\"{blocked_attr} "
         f"status=\"{status_label}\">\n"
         f"【下属 Worker 异步回传】来自 Worker 会话 `{job.target_session_id}`（模式：{mode_zh}，内核：`{job.agent}`）\n"
         f"- 派发单号：`{job.job_id}`\n"
         f"- 任务摘要：{job.task_summary}\n"
         f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
+        f"{blocked_lines}"
         f"{report_line}\n"
         f"### Worker 交付结果\n"
         f"{body}\n\n"
@@ -2261,6 +2708,12 @@ def _format_compact_callback_item(
 ) -> str:
     """将单条派发单压成保留结构化元数据的紧凑 ``<frago-async-callback>`` 摘要。"""
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
+    is_card_blocked = getattr(job, "blocked_reason", None) == "decision_card"
+    blocked_attr = ' blocked="decision_card"' if is_card_blocked else ""
+    blocked_line = ""
+    if is_card_blocked:
+        hint_compact = " ".join((getattr(job, "blocked_hint", None) or "").split())[:160]
+        blocked_line = f"- 卡点：被决策卡阻塞（{hint_compact or '等待人类拍板'}）\n"
     summary = " ".join((job.task_summary or "").split())
     if len(summary) > summary_limit:
         summary = summary[: max(1, summary_limit - 1)] + "…"
@@ -2291,26 +2744,27 @@ def _format_compact_callback_item(
         attrs = (
             f'kind="clone" mode="{job.mode}" job_id="{job.job_id}" '
             f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}" '
-            f'clone_depth="{depth}"{extra_attrs} status="{status_label}"'
+            f'clone_depth="{depth}"{extra_attrs}{blocked_attr} status="{status_label}"'
         )
         source_desc = f"同岗分身 `{job.employee_id or job.target_session_id}`"
     elif job.kind == "employee":
         attrs = (
             f'kind="employee" mode="{job.mode}" job_id="{job.job_id}" '
-            f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}" '
-            f'status="{status_label}"'
+            f'employee_id="{job.employee_id or ""}" session_id="{job.target_session_id}"'
+            f'{blocked_attr} status="{status_label}"'
         )
         source_desc = f"同侪 `{job.employee_id or job.target_session_id}`"
     else:
         attrs = (
             f'kind="worker" mode="{job.mode}" job_id="{job.job_id}" '
-            f'worker_session_id="{job.target_session_id}" status="{status_label}"'
+            f'worker_session_id="{job.target_session_id}"{blocked_attr} status="{status_label}"'
         )
         source_desc = f"Worker `{job.target_session_id}`"
     return (
         f"<frago-async-callback {attrs}>\n"
         f"- 来源：{source_desc} | 派发单号：`{job.job_id}` | 状态：`{status_label}` (exit_code={job.exit_code})\n"
         f"- 诉求：{summary}\n"
+        f"{blocked_line}"
         f"{snippet_line}"
         f"- 完整交付：{report_ref}\n"
         f"</frago-async-callback>"
@@ -2422,9 +2876,13 @@ def wait_for_pending_child_dispatches(
     *,
     timeout_s: float = 1800.0,
     poll_interval_s: float = 0.5,
+    job: AsyncDispatchJob | None = None,
 ) -> str | None:
     """若目标会话在执行过程中又发起了子异步派发（如 Employee B -> Worker W），
     等待所有子派发完成回投且目标会话自身回合再次收口后，返回其最新结论。
+
+    若目标会话停在未作答的人类决策卡导致队列被 ``pending_decision_card`` 阻断，
+    立即登记「被决策卡阻塞」卡点提示并提前退出空等，避免永久滞留运行中（#134）。
     """
     bound_sid = _resolve_bound_session_id(target_session_id)[0]
     if bound_sid:
@@ -2448,6 +2906,19 @@ def wait_for_pending_child_dispatches(
         busy = False
         with contextlib.suppress(Exception):
             busy = workbench_queue.is_session_busy(target_session_id)
+        if not pending_children and not busy:
+            card = _detect_target_decision_card(target_session_id)
+            if card is not None:
+                if job is not None:
+                    _mark_job_blocked_by_decision_card(job, card)
+                    with contextlib.suppress(Exception):
+                        save_dispatch_job(job)
+                logger.info(
+                    "Target session %s is blocked on an unanswered human decision card; "
+                    "exiting cascade wait to surface blocker to caller",
+                    target_session_id,
+                )
+                break
         if not pending_children and not queued_items and not busy:
             idle_streak += 1
             if idle_streak >= 2:
@@ -2760,6 +3231,7 @@ def dispatch_employee_turn_async(
     task_summary: str,
     resume: str | None,
     model: str | None,
+    profile_id: str | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
 ) -> AsyncDispatchJob:
@@ -2769,47 +3241,53 @@ def dispatch_employee_turn_async(
     check_clone_recursion_guard(caller_session_id, action=f"frago employee {mode}")
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="employee",
-        mode=mode,
-        caller_session_id=caller_session_id,
-        caller_employee_id=caller_emp_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=employee_id,
-        employee_id=employee_id,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=task_summary[:240],
-        resume=resume,
-        model=model,
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="worker",
-            employee_id=employee_id,
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    _record_dispatch_relation_best_effort(
-        child_session_id=target_session_id,
-        parent_session_id=caller_session_id,
-        agent_type=agent,
-        cwd=cwd,
-        prompt_head=task_summary,
-    )
-    if replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if replace_active else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="employee",
+            mode=mode,
+            caller_session_id=caller_session_id,
+            caller_employee_id=caller_emp_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=employee_id,
+            employee_id=employee_id,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=task_summary[:240],
+            resume=resume,
+            model=model,
+            profile_id=profile_id,
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="worker",
+                employee_id=employee_id,
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        _record_dispatch_relation_best_effort(
+            child_session_id=target_session_id,
+            parent_session_id=caller_session_id,
+            agent_type=agent,
+            cwd=cwd,
+            prompt_head=task_summary,
+        )
+        if replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if replace_active else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -2832,6 +3310,7 @@ def dispatch_employee_clone_async(
     label: str | None = None,
     resume: str | None = None,
     model: str | None = None,
+    profile_id: str | None = None,
     timeout: int | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
@@ -2843,57 +3322,63 @@ def dispatch_employee_clone_async(
     check_employee_clone_dispatch_guard(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
     clean_label = (label or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="clone",
-        mode=mode,
-        caller_session_id=caller_session_id,
-        caller_employee_id=employee_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=clean_label or employee_id,
-        employee_id=employee_id,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=(clean_label or task_summary)[:240],
-        resume=resume,
-        model=model,
-        timeout=timeout,
-        clone_depth=1,
-        clone_label=clean_label,
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="terminal",
-            employee_id=employee_id,
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    with contextlib.suppress(Exception):
-        if _can_write_relation_ledger():
-            record_relation(
-                kind="clone",
-                child_session_id=target_session_id,
-                parent_session_id=caller_session_id,
-                agent_type=agent,
-                cwd=cwd,
-                prompt_head=clean_label or task_summary,
-                employee_id=employee_id,
-                clone_depth=1,
-                label=clean_label,
-            )
-    is_explicit_resume = mode == "clone_resume" and bool(resume)
-    if is_explicit_resume or replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="clone",
+            mode=mode,
+            caller_session_id=caller_session_id,
+            caller_employee_id=employee_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=clean_label or employee_id,
+            employee_id=employee_id,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=(clean_label or task_summary)[:240],
+            resume=resume,
+            model=model,
+            profile_id=profile_id,
+            timeout=timeout,
+            clone_depth=1,
+            clone_label=clean_label,
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="terminal",
+                employee_id=employee_id,
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        with contextlib.suppress(Exception):
+            if _can_write_relation_ledger():
+                record_relation(
+                    kind="clone",
+                    child_session_id=target_session_id,
+                    parent_session_id=caller_session_id,
+                    agent_type=agent,
+                    cwd=cwd,
+                    prompt_head=clean_label or task_summary,
+                    employee_id=employee_id,
+                    clone_depth=1,
+                    label=clean_label,
+                )
+        is_explicit_resume = mode == "clone_resume" and bool(resume)
+        if is_explicit_resume or replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -2927,50 +3412,55 @@ def dispatch_worker_turn_async(
     check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="worker",
-        mode=mode,
-        caller_session_id=caller_session_id,
-        caller_employee_id=caller_emp_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=target_session_id,
-        employee_id=None,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=task_summary[:240],
-        resume=resume,
-        model=model,
-        profile_id=profile_id,
-        timeout=timeout,
-        env_list=list(env_list or []),
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="worker",
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    _record_dispatch_relation_best_effort(
-        child_session_id=target_session_id,
-        parent_session_id=caller_session_id,
-        agent_type=agent,
-        cwd=cwd,
-        prompt_head=task_summary,
-    )
-    is_explicit_resume = mode == "resume" and bool(resume)
-    if is_explicit_resume or replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="worker",
+            mode=mode,
+            caller_session_id=caller_session_id,
+            caller_employee_id=caller_emp_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=target_session_id,
+            employee_id=None,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=task_summary[:240],
+            resume=resume,
+            model=model,
+            profile_id=profile_id,
+            timeout=timeout,
+            env_list=list(env_list or []),
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="worker",
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        _record_dispatch_relation_best_effort(
+            child_session_id=target_session_id,
+            parent_session_id=caller_session_id,
+            agent_type=agent,
+            cwd=cwd,
+            prompt_head=task_summary,
+        )
+        is_explicit_resume = mode == "resume" and bool(resume)
+        if is_explicit_resume or replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if (is_explicit_resume or replace_active) else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -2998,38 +3488,43 @@ def dispatch_drive_send_async(
     check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
     clean_key = (supersede_key or "").strip() or None
-    job = AsyncDispatchJob(
-        job_id=f"disp-{uuid.uuid4().hex[:12]}",
-        kind="drive_send",
-        mode="send",
-        caller_session_id=caller_session_id,
-        caller_employee_id=caller_emp_id,
-        caller_cwd=caller_cwd or os.getcwd(),
-        target_session_id=target_session_id,
-        target_name=target_name,
-        employee_id=None,
-        agent=agent,
-        cwd=cwd,
-        prompt=prompt,
-        task_summary=prompt[:240],
-        timeout=int(timeout),
-        status="running",
-        turn_seq=_next_turn_seq_for_target(
+    with locked_file(_target_dispatch_lock_path(target_session_id), timeout_s=5.0, exclusive=True):
+        _assert_target_session_available_for_caller(
             target_session_id,
-            agent_kernel=agent,
-            origin="terminal",
-        ),
-        abort_epoch=_current_abort_epoch_for_target(target_session_id),
-        supersede_key=clean_key,
-    )
-    job_path = save_dispatch_job(job)
-    if replace_active or clean_key is not None:
-        supersede_active_jobs_for_target(
-            target_session_id,
-            new_job_id=job.job_id,
             caller_session_id=caller_session_id,
-            supersede_key=None if replace_active else clean_key,
         )
+        job = AsyncDispatchJob(
+            job_id=f"disp-{uuid.uuid4().hex[:12]}",
+            kind="drive_send",
+            mode="send",
+            caller_session_id=caller_session_id,
+            caller_employee_id=caller_emp_id,
+            caller_cwd=caller_cwd or os.getcwd(),
+            target_session_id=target_session_id,
+            target_name=target_name,
+            employee_id=None,
+            agent=agent,
+            cwd=cwd,
+            prompt=prompt,
+            task_summary=prompt[:240],
+            timeout=int(timeout),
+            status="running",
+            turn_seq=_next_turn_seq_for_target(
+                target_session_id,
+                agent_kernel=agent,
+                origin="terminal",
+            ),
+            abort_epoch=_current_abort_epoch_for_target(target_session_id),
+            supersede_key=clean_key,
+        )
+        job_path = save_dispatch_job(job)
+        if replace_active or clean_key is not None:
+            supersede_active_jobs_for_target(
+                target_session_id,
+                new_job_id=job.job_id,
+                caller_session_id=caller_session_id,
+                supersede_key=None if replace_active else clean_key,
+            )
     _spawn_detached_watcher(
         job_path,
         target_session_id=target_session_id,
@@ -3071,10 +3566,15 @@ def _has_substantive_turn_reply(
         return False
     if str(agent or "").strip().lower() == "agy":
         with contextlib.suppress(Exception):
-            from frago.session import agy_store
+            from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-            turn = agy_store.latest_turn(clean_sid)
-            if turn is not None and turn.done and str(turn.text or "").strip():
+            verdict = get_kernel_session_adapter("agy").probe_turn_completion(clean_sid)
+            if (
+                verdict is not None
+                and not getattr(verdict, "unknown", False)
+                and verdict.done
+                and str(verdict.final_text or "").strip()
+            ):
                 return True
     with contextlib.suppress(Exception):
         report = extract_task_interval_report(
@@ -3157,7 +3657,7 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             break
         kwargs: dict[str, Any] = {
             "cwd": job.cwd,
-            "timeout_s": float(job.timeout or 0.0),
+            "timeout_s": _resolve_effective_dispatch_timeout(job),
         }
         if "session_id" in sig.parameters:
             kwargs["session_id"] = active_target
@@ -3165,6 +3665,8 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             kwargs["employee_id"] = job.employee_id
         if "model" in sig.parameters and job.model:
             kwargs["model"] = job.model
+        if "profile_id" in sig.parameters and job.profile_id:
+            kwargs["profile_id"] = job.profile_id
 
         last_exc = None
         exc_detail = ""
@@ -3345,12 +3847,14 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         kwargs: dict[str, Any] = {
             "cwd": job.cwd,
             "session_id": active_target,
-            "timeout_s": float(job.timeout or 0.0),
+            "timeout_s": _resolve_effective_dispatch_timeout(job),
         }
         if "employee_id" in sig.parameters:
             kwargs["employee_id"] = job.employee_id
         if "model" in sig.parameters:
             kwargs["model"] = job.model
+        if "profile_id" in sig.parameters:
+            kwargs["profile_id"] = job.profile_id
         if "clone_depth" in sig.parameters:
             kwargs["clone_depth"] = max(1, int(job.clone_depth or 1))
 
@@ -3672,9 +4176,10 @@ def _execute_drive_send_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             err_msg = f"Session {name!r} is not ready for input"
             _closeout_dispatch_target(job, turn_status="error", error_text=err_msg)
             return 1, "", err_msg
+        _eff_timeout = _resolve_effective_dispatch_timeout(job)
         result = session.send(
             job.prompt,
-            timeout_s=float(job.timeout) if job.timeout and job.timeout > 0 else None,
+            timeout_s=_eff_timeout if _eff_timeout > 0 else None,
         )
         _refresh_tmux_name(entry, session)
         norm_status = str(result.status or "ok").strip().lower()
@@ -3779,6 +4284,7 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             cascaded_out = wait_for_pending_child_dispatches(
                 job.target_session_id,
                 timeout_s=float(job.timeout or 1800.0),
+                job=job,
             )
             if cascaded_out:
                 out = cascaded_out
@@ -3788,6 +4294,14 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
                 out or "",
                 baseline_seq=baseline_seq,
             )
+
+            # #134：若目标会话停在未作答的人类决策卡，主动登记阻塞卡点并向调用方透出上下文
+            decision_card = _detect_target_decision_card(
+                job.target_session_id,
+                output_text=full_out,
+            )
+            if decision_card is not None:
+                _mark_job_blocked_by_decision_card(job, decision_card)
 
             # Issue #145: 持久化执行结果前必须持锁回读磁盘作废标记，防止无锁整文件覆写抹掉 superseded
             with locked_file(job_disk_path):
@@ -4286,14 +4800,14 @@ def _extract_callback_job_id_from_queue_item(item: Mapping[str, Any]) -> str | N
     return None
 
 
-def callback_inbox_owned_job_ids(caller_session_id: str) -> set[str]:
+def callback_inbox_owned_job_ids(caller_session_id: str, *, readonly: bool = False) -> set[str]:
     """返回发起方当前由 ``CallbackInbox`` 接管（``delivering`` 且 ``queued/delivering``）的 ``job_id`` 集合。"""
     sid = (caller_session_id or "").strip()
     if not sid:
         return set()
     return {
         j.job_id
-        for j in list_callback_inbox_jobs(sid, states=("queued", "delivering"))
+        for j in list_callback_inbox_jobs(sid, states=("queued", "delivering"), readonly=readonly)
         if j.job_id
     }
 
@@ -4371,18 +4885,22 @@ def filter_human_next_task_items(
     strip_disk: bool = True,
 ) -> list[dict[str, Any]]:
     """过滤掉 ``workbench-queue.json`` 中同 ``job_id`` 的 ``CallbackInbox`` 自阻塞项，仅保留真实人类 Next Task。"""
+    if not items:
+        return []
     sid = (caller_session_id or "").strip()
     if not sid:
         return [dict(it) for it in items]
-    owned_ids = callback_inbox_owned_job_ids(sid)
+    item_jids = [_extract_callback_job_id_from_queue_item(it) for it in items]
+    if not any(item_jids):
+        return [dict(it) for it in items]
+    owned_ids = callback_inbox_owned_job_ids(sid, readonly=not strip_disk)
     if not owned_ids:
         return [dict(it) for it in items]
     if strip_disk:
         with contextlib.suppress(Exception):
             strip_callback_inbox_owned_queue_items(sid, inbox_job_ids=owned_ids)
     filtered: list[dict[str, Any]] = []
-    for it in items:
-        jid = _extract_callback_job_id_from_queue_item(it)
+    for it, jid in zip(items, item_jids, strict=True):
         if jid and jid in owned_ids:
             continue
         filtered.append(dict(it))

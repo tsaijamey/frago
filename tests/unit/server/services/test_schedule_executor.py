@@ -103,6 +103,54 @@ class TestFailureEscalation:
         assert d.should is True
         assert "恢复" in d.text
 
+    @pytest.mark.parametrize("kind", ["employee", "prompt", "command"])
+    @pytest.mark.parametrize("on", ["change", "always"])
+    def test_recovery_includes_task_output(self, kind, on):
+        schedule = sched(kind=kind, notify={"on": on, "to": "desktop"})
+        outcome = ok(kind=kind, digest="new", stdout="本轮任务产出")
+        prev = {"last_digest": "old", "consecutive_failures": 2}
+
+        decision = ex.decide_notification(schedule, outcome, prev)
+
+        assert decision.should
+        assert decision.reason == "recovered"
+        assert decision.text.endswith("恢复正常（此前连续失败 2 次）\n本轮任务产出")
+
+    def test_recovery_prefers_explicit_text_and_limits_excerpt(self):
+        text = "文" * ex.NOTIFY_EXCERPT_LIMIT
+        outcome = ok(kind="command", notify_text=text + "截断标记", stdout="不能取 stdout")
+
+        decision = ex.decide_notification(sched(kind="command"), outcome, {"consecutive_failures": 1})
+
+        assert decision.text.split("\n", 1)[1] == text + "…（已截断，完整结果见任务产出）"
+
+    def test_recovery_whitespace_notify_text_falls_back_to_stdout(self):
+        outcome = ok(kind="prompt", notify_text="   \n  ", stdout="  有效恢复报告  ")
+
+        decision = ex.decide_notification(sched(kind="prompt"), outcome, {"consecutive_failures": 1})
+
+        assert decision.should is True
+        assert decision.reason == "recovered"
+        assert decision.text.endswith("\n有效恢复报告")
+
+    def test_recovery_omits_recipe_stdout_without_explicit_notify(self):
+        outcome = ok(kind="recipe", stdout="配方内部日志")
+
+        decision = ex.decide_notification(sched(), outcome, {"consecutive_failures": 1})
+
+        assert decision.text.endswith("\n本轮已正常完成")
+
+    @pytest.mark.parametrize("on", ["failure", "never"])
+    def test_recovery_does_not_override_notification_policy(self, on):
+        schedule = sched(kind="command", notify={"on": on, "to": "desktop"})
+
+        decision = ex.decide_notification(
+            schedule, ok(kind="command", stdout="不应通知"), {"consecutive_failures": 1},
+        )
+
+        assert not decision.should
+        assert not decision.text
+
     def test_没失败过就不会报恢复(self):
         d = ex.decide_notification(sched(), ok(notify_text=None), {"consecutive_failures": 0})
         assert d.should is False
@@ -228,6 +276,91 @@ class TestCommandExecution:
 # --- 投递落点 ---------------------------------------------------------------
 
 class TestDelivery:
+    @pytest.mark.parametrize("key", ["error", "reason"])
+    def test_channel_failure_preserves_redacted_detail(self, monkeypatch, key):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        secret = "fixture-only-value"
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+        monkeypatch.setattr(
+            TaskLifecycle,
+            "deliver",
+            lambda *_args, **_kwargs: {
+                "status": "error",
+                key: f"HTTP 502 Bad Gateway; token=ignored; api_key={secret}",
+            },
+        )
+
+        result = ex.deliver(sched(notify={"to": "demo"}), "文本")
+
+        assert result["status"] == "error"
+        assert result["target"] == "demo"
+        assert "HTTP 502 Bad Gateway" in result[key]
+        assert secret not in result[key]
+
+    def test_channel_non_ok_status_and_blank_detail_filtering(self, monkeypatch):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+        monkeypatch.setattr(
+            TaskLifecycle,
+            "deliver",
+            lambda *_args, **_kwargs: {
+                "status": "failed",
+                "error": "   \t\n  ",
+                "reason": 12345,
+            },
+        )
+
+        result = ex.deliver(sched(notify={"to": "demo"}), "文本")
+
+        assert result == {"status": "failed", "target": "demo"}
+
+    def test_channel_non_dict_response_returns_error(self, monkeypatch):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+        monkeypatch.setattr(TaskLifecycle, "deliver", lambda *_args, **_kwargs: None)
+
+        result = ex.deliver(sched(notify={"to": "demo"}), "文本")
+
+        assert result["status"] == "error"
+        assert result["target"] == "demo"
+        assert "NoneType" in result["error"]
+
+    def test_channel_exception_is_redacted(self, monkeypatch):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        secret = "secret-boom-token"
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError(f"gateway failed; api_key={secret}")
+
+        monkeypatch.setattr(TaskLifecycle, "deliver", _boom)
+
+        result = ex.deliver(sched(notify={"to": "demo"}), "文本")
+
+        assert result["status"] == "error"
+        assert result["target"] == "demo"
+        assert "gateway failed" in result["error"]
+        assert secret not in result["error"]
+
+    def test_channel_success_does_not_copy_recipe_result(self, monkeypatch):
+        from frago.server.services.task_lifecycle import TaskLifecycle
+
+        monkeypatch.setattr(ex, "_resolve_channel_names", lambda: ["demo"])
+        monkeypatch.setattr(
+            TaskLifecycle,
+            "deliver",
+            lambda *_args, **_kwargs: {"status": "ok", "internal_detail": "not for scheduler"},
+        )
+
+        assert ex.deliver(sched(notify={"to": "demo"}), "文本") == {
+            "status": "ok",
+            "target": "demo",
+        }
+
     def test_落点不认识时说清楚有哪些可选(self):
         s = sched(notify={"on": "change", "to": "不存在的落点", "context": {}})
         r = ex.deliver(s, "文本")
@@ -479,6 +612,9 @@ class TestEmployeeScheduleExecution:
         dispatch_root = tmp_path / "dispatches"
         dispatch_root.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr("frago.session.async_dispatch.dispatch_store_dir", lambda: dispatch_root)
+        monkeypatch.setattr(
+            "frago.session.async_dispatch.dispatch_store_dir_readonly", lambda: dispatch_root
+        )
 
         return {"record": rec, "store": store, "svc": svc, "cwd": emp_cwd, "tmp_path": tmp_path}
 
@@ -1037,6 +1173,9 @@ class TestScheduleDecisionInboxLoop:
         dispatch_root = tmp_path / "dispatches"
         dispatch_root.mkdir(parents=True, exist_ok=True)
         monkeypatch.setattr("frago.session.async_dispatch.dispatch_store_dir", lambda: dispatch_root)
+        monkeypatch.setattr(
+            "frago.session.async_dispatch.dispatch_store_dir_readonly", lambda: dispatch_root
+        )
 
         monkeypatch.setattr(driver_mod, "runs_on_kernel", lambda k: k == "coreagent")
         monkeypatch.setattr(kb_mod, "new_session_id", lambda: "core_emp_inbox_loop_01")

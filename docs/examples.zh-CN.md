@@ -1,627 +1,337 @@
-# frago 示例参考
+# frago Agent OS 实战剧本
 
-[English](examples.md)
+[English](examples.md) · [返回 README](../README.zh-CN.md)
 
-本文档给出使用 frago 核心能力（浏览器自动化 + Recipe + 知识域沉淀）完成各类自动化任务的实际示例。
+六个剧本覆盖本机 Agent OS 的核心循环：招数字员工、跨岗交接、并行分身、用已登录的真机浏览器采数、把探索固化成零 Token 配方，以及跨会话找回记忆并跨机结对。
 
----
+每个剧本都按同一结构展开：
 
-## 示例 1：交互式探索并把经验沉淀下来
+- **场景**——什么时候用得上。
+- **主理人说的话**——在驾驶舱或员工会话里说的一句话。
+- **看到什么**——哪些界面会发生变化。
+- **产出路径**——事后可以直接打开的文件。
+- **命令**——与当前 CLI 一致的折叠命令块。
 
-**目标**：逐步探索 YouTube 字幕提取方法，产出落进事务目录，经验存进知识域。
+各剧本共用的位置：
 
-### 第 1 步：先查现成落点，再建事务目录
+| 路径 | 内容 |
+|---|---|
+| `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/` | 共享上下文与数据文件 |
+| `~/.frago/recipes/` | 用户配方及其脚本 |
+| `~/.frago/sessions/` | 覆盖各执行内核的可搜索会话备份 |
+| `~/.frago/employees/` | 员工岗位定义与工作台账 |
+
+第一个剧本之前先做两项检查：
 
 ```bash
-# 先查这件事以前有没有落点，别拍脑袋造目录
-frago context data:youtube
-
-# 没命中就新建。两层缺一不可：<主体>/<YYYYMMDD>-<语义 slug>
-mkdir -p ~/.frago/data/youtube/20260813-subtitle-extraction/scripts
+frago doctor
+frago employee list
 ```
 
-### 第 2 步：导航与探索
+驾驶舱地址是 `http://127.0.0.1:8093`。命令失败时先运行 `frago doctor`。更深入的参考见[使用指南](user-guide.zh-CN.md)、[配方](recipes.zh-CN.md)、[浏览器支持](browser-support.zh-CN.md)与[服务端部署](server-deployment.zh-CN.md)。
+
+## 剧本 1：让 hr 招新员工并交付成果
+
+**开始之前。** 先完成 `#setup`，配置好模型 Provider。驾驶舱会停在「员工」页。
+
+**场景。** 全新安装自带 `hr` 与 `personal-assistant`。你需要一位竞品分析师，今天就要交出第一份报告。
+
+**主理人说的话。** 打开「员工」页，选中 `hr`，输入：「帮我招一位竞品分析师，盯三家产品的官网定价，今天先交一份对比表。」
+
+**看到什么。** `hr` 创建员工卡片、划定职责范围，并把首个任务交给新岗位。任务时间线会显示计划、读取的文件与报告草稿。
+
+**产出路径。** `~/.frago/data/market-research/<YYYYMMDD>-competitor-pricing/`
+
+**下一步试试。** 明天重新打开这位员工，从工作台账继续，不用重新交代背景。
+
+**在驾驶舱里核对。** 「员工」页显示 `market-analyst` 的执行内核模式与职责范围；「任务」页显示首个任务的时间线。
+
+<details>
+<summary><b>命令</b></summary>
 
 ```bash
-# 先把浏览器和扩展桥拉起来（已经在跑就跳过）
+# 查看预置招募员工与现有岗位
+frago employee list
+frago employee show hr
+
+# 招一个执行岗
+frago employee hire market-analyst \
+  --title "Competitor Analyst" \
+  --role-type execution \
+  --kernel-mode follow_main \
+  --description "Track pricing for three products" \
+  --scope "market-research" \
+  --domain market-research
+
+# 确认岗位，然后交付首个任务
+frago employee show market-analyst
+frago employee context market-analyst
+frago employee invoke market-analyst "Build a pricing comparison table for three products" --wait
+
+# 查看工作台账并定位共享数据目录
+frago employee ledger market-analyst
+frago employee data market-analyst
+frago context data:competitor-pricing
+
+# 让 hr 为新岗位规划一份周期摘要
+frago employee ask hr "Draft a weekly pricing digest for market-analyst"
+```
+
+</details>
+
+## 剧本 2：同岗分身并发攻坚
+
+**开始之前。** 在驾驶舱里打开一个执行岗员工的会话。分身命令不是终端里的独立命令。
+
+**场景。** 一位开发员工负责三个模块，任务可以清晰拆分，每个分支都需要独立的工作目录。
+
+**主理人说的话。** 在开发员工会话里说：「认证、导出、账单这三个模块并行推进，各自开一个独立目录，做完回报。」
+
+**看到什么。** 会话树里出现父任务与三个分身。每个分身沿用同一套岗位规则，在各自的 `git worktree` 里工作，完成后回报父会话。
+
+**产出路径。** 各 worktree 位于 `../frago-wt-*`，报告位于 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/`
+
+**边界。** 同岗分身只能由执行岗数字员工在其会话内发起。深度封顶为 `depth=1`：分身不能再分身，管理岗不能分身。在终端直接运行会以退出码 3 结束。
+
+**在驾驶舱里核对。** 「任务」页显示父会话与三个子会话，各自带有 worktree 路径；父会话的工作台账会汇总它们的报告。
+
+<details>
+<summary><b>命令</b></summary>
+
+```bash
+# 在执行岗数字员工会话内运行。
+# 由执行岗在其会话内发起；depth=1 表示分身不能再分身。
+git worktree add ../frago-wt-auth -b feat/auth
+git worktree add ../frago-wt-export -b feat/export
+git worktree add ../frago-wt-billing -b feat/billing
+
+# 三个分身：两个异步带回调，一个阻塞等待
+frago employee clone --label AUTH --cwd ../frago-wt-auth --async "Implement auth middleware and tests"
+frago employee clone --label EXPORT --cwd ../frago-wt-export --async "Implement CSV export and tests"
+frago employee clone --label BILLING --cwd ../frago-wt-billing --wait "Implement billing summary and tests"
+
+# 更长的任务书可以从文件读取，并显式设置超时
+frago employee clone --label EXPORT --prompt-file export-task.md \
+  --cwd ../frago-wt-export --async --timeout 1800
+
+# 在父会话里检查 worktree
+git worktree list
+frago employee ledger developer
+
+# 查看分身参数与岗位记录
+frago employee clone --help
+frago employee show developer
+```
+
+</details>
+
+## 剧本 3：跨岗接力与决策卡拍板
+
+**开始之前。** 需要有一个可以交接的岗位，例如剧本 1 的 `market-analyst`，以及一个用于提问的同伴岗位。
+
+**场景。** 调研产出了竞品定价表，开发那边有个问题要快速确认，还有一个数据源选择需要你拍板。
+
+**主理人说的话。** 对 `personal-assistant` 说：「让市场分析把竞品定价整理成表；开发那边确认导出接口；如果数据源要二选一，给我一张决策卡。」
+
+**看到什么。** 时间线依次显示异步交接、同伴问答和一张决策卡，卡上有选项 A、选项 B 与推荐项。你点选后工作继续。无人值守会话里，同样的请求会进入决策收件箱。
+
+**产出路径。** `~/.frago/data/market-research/<YYYYMMDD>-competitor-pricing/`
+
+**为什么可行。** 交接传递的是文件路径与会话历史，而不是粘贴上下文。决策卡记录选择、理由与后果。
+
+**在驾驶舱里核对。** 父会话按顺序显示交接结果、同伴回答与你的卡片选择；决策收件箱保留未阻塞流程的提案。
+
+<details>
+<summary><b>命令</b></summary>
+
+```bash
+# 找到负责该主题的岗位，然后交接并向同伴提问
+frago employee discover --domain market-research
+frago employee invoke market-analyst "Turn competitor pricing into a markdown table" --async
+frago employee ask developer "Is the export endpoint still available?" --wait
+
+# 带两个选项的阻塞式决策卡
+frago app ask single-choice \
+  --question "Which source should the pricing table trust?" \
+  --why "Official pages are public; channel quotes need confirmation." \
+  --option "A|Official public pages|Free to verify, may lag promotions" \
+  --option "B|Channel quote sheet|Accurate but needs a sales contact" \
+  --recommended A
+
+# 无人值守运行用的非阻塞提案
+frago app propose single-choice \
+  --question "Publish the table to /app?" \
+  --option "A|Publish|Visible to signed-in readers" \
+  --option "B|Keep local|No page yet"
+
+# 交接完成后查看双方岗位与工作台账
+frago employee show market-analyst
+frago employee show developer
+frago employee ledger market-analyst
+```
+
+</details>
+
+## 剧本 4：用已登录真机浏览器后台采数
+
+**开始之前。** 先启动一次扩展桥并确认扩展已连接。首次执行 `frago browser start` 会按需拉取 Chrome for Testing。
+
+**场景。** 定价页需要你的登录态，但你不想让一个可见窗口在你工作时抢走焦点。
+
+**主理人说的话。** 「用我登录好的浏览器把三家官网的价格抓下来，截图存进调研目录，别抢我的鼠标。」
+
+**看到什么。** 一个彩色标签组打开并在后台工作。导航、滚动与截图都留在这个标签组里，不会激活标签页。高亮停留在你指定的元素上。
+
+**产出路径。** `~/.frago/data/market-research/<YYYYMMDD>-competitor-pricing/`
+
+**更多能力。** 需要 `frago desktop` 的脚本化舞台演示时，见[浏览器支持](browser-support.zh-CN.md)。
+
+**在驾驶舱里核对。** 「桌面」页列出带彩色标签的 `research` 标签组；「文件」页显示保存的截图。
+
+<details>
+<summary><b>命令</b></summary>
+
+```bash
+# 启动扩展桥，并在命名标签组里工作
 frago browser start
+frago browser navigate https://example.com/pricing --group research
+frago browser get-content --group research ".price"
+frago browser screenshot --group research ~/.frago/data/market-research/pricing.png --full-page
+frago browser highlight --group research ".price" --color "#FF6B6B"
+
+# 后台操作：滚动、检查并列出标签组里的标签页
+frago browser scroll --group research down
+frago browser exec-js --group research "document.title" --return-value
+frago browser list-tabs --group research
+frago browser detect --group research
+frago browser get-title --group research
+frago browser status
+frago browser groups
+
+# 动态价格出现前先等待
+frago browser wait --group research 2
+frago browser click --group research ".load-more"
+
+# 代理认证参数是全局参数，放在子命令之前
+frago --proxy-host 127.0.0.1 --proxy-port 7890 \
+  --proxy-username "$PROXY_USER" --proxy-password "$PROXY_PASS" browser start
 
-# 打开 YouTube 视频
-frago browser navigate https://www.youtube.com/watch?v=dQw4w9WgXcQ --group youtube-subtitle
-
-# 截初始页面——绝对路径，直接落进事务目录
-frago browser screenshot ~/.frago/data/youtube/20260813-subtitle-extraction/initial_page.png --group youtube-subtitle
-
-# 检查页面结构
-frago browser exec-js 'document.querySelector("button[aria-label*=\"transcript\"]")' --return-value --group youtube-subtitle
-```
-
-### 第 3 步：验证选择器可用
-
-```bash
-# 点击按钮并验证
-frago browser click 'button[aria-label*="transcript"]' --group youtube-subtitle
-frago browser screenshot ~/.frago/data/youtube/20260813-subtitle-extraction/transcript_opened.png --group youtube-subtitle
-```
-
-### 第 4 步：保存验证过的脚本
-
-```bash
-cat > ~/.frago/data/youtube/20260813-subtitle-extraction/scripts/extract_transcript.js <<'EOF'
-(async () => {
-  const button = document.querySelector('button[aria-label*="transcript"]');
-  if (button) button.click();
-  await new Promise(r => setTimeout(r, 1000));
-
-  const segments = document.querySelectorAll('.ytd-transcript-segment-renderer');
-  return Array.from(segments).map(s => s.textContent.trim()).join('\n');
-})();
-EOF
-```
-
-### 第 5 步：把经验沉淀进知识域
-
-```bash
-# 先看有哪些域、域里已经有什么，别重复存
-frago def list
-frago browser-automation find
-
-# 存成一篇文档，同名再存即更新
-frago browser-automation save \
-  --name=youtube-transcript-extraction \
-  --data='{"tags": ["youtube", "transcript", "dom"]}' \
-  --content='["[[[sequence]]][[点击 transcript 按钮]][[等 1 秒后读取 .ytd-transcript-segment-renderer 节点]]", "[[[constraint]]][[YouTube 字幕面板懒加载]][[不等待直接查询会拿到空列表]]"]'
-```
-
-**产出落点**：
-```
-~/.frago/data/youtube/20260813-subtitle-extraction/
-├── session-id.yaml          # 落第一个文件时就写，追加不覆盖
-├── initial_page.png
-├── transcript_opened.png
-└── scripts/
-    └── extract_transcript.js
-```
-
-下次再碰同类问题：`frago context data:youtube` 找回这个目录，
-`frago browser-automation find` 调出当时的经验。
-
----
-
-## 示例 2：把探索成果固化为 Recipe
-
-**目标**：把探索结果变成可复用的 Recipe。
-
-配方不手写文件。定规格、生成模板、填逻辑、查完再跑，四步各有一条命令。
-
-### 第 1 步：定规格
-
-```bash
-# 这条要等 worker 写十几分钟：agent 用 Bash 前台跑会被 10 分钟上限砍掉，所以后台起
-frago recipe plan youtube_extract_video_transcript \
-  --type atomic --runtime chrome-js \
-  --prompt "从 YouTube 视频页提取完整字幕文本；输入 url，输出 transcript 与 segmentCount"
-```
-
-`--type` / `--runtime` 不写也行，worker 从需求里判断。命令自己建目录，把规格写成该目录下的
-`spec.md`，回执里打印 `Directory:` 那一行——后面三步都认这个路径。
-
-### 第 2 步：看一眼规格，再生成模板
-
-```bash
-frago recipe create youtube_extract_video_transcript
-```
-
-`create` 读不到规格里那段机器可读的 yaml 就直接退出，一个文件都不写，所以顺序不能反。
-想一步做完用 `--prompt "<需求>"`，它照样先生成规格、再按规格生成模板。
-
-### 第 3 步：在模板上填业务逻辑
-
-模板给的是骨架。第 1 步验证过的选择器照抄进脚本——`runtime: chrome-js` 时脚本文件名是
-`recipe.js`。
-
-```javascript
-(async () => {
-  const button = document.querySelector('button[aria-label*="transcript"]');
-  if (button) {
-    button.click();
-    await new Promise(r => setTimeout(r, 1000));
-  }
-
-  const segments = document.querySelectorAll('.ytd-transcript-segment-renderer');
-  const transcript = Array.from(segments).map(s => s.textContent.trim()).join('\n');
-
-  return { transcript, segmentCount: segments.length };
-})();
-```
-
-### 第 4 步：查完再跑
-
-```bash
-# 校验字段完整性与脚本齐备，收目录或 recipe.md 路径都行
-frago recipe validate <第 1 步回执里的 Directory>
-
-# 出现在清单里，才说明注册表认了这个配方
-frago recipe list
-
-# 试跑
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}'
-```
-
-**前置条件**：浏览器后端在运行（`frago browser start`），页面上确实有字幕面板，视频必须有字幕。
-
----
-
-## 示例 3：执行 Recipe
-
-**目标**：用现成 Recipe 快速提取字幕。
-
-### CLI 方式
-
-```bash
-# 发现可用 Recipe
-frago recipe list
-
-# 清单里没有？frago 包里不带任何配方，去社区仓库找
-frago recipe search 字幕
-frago recipe install community:<找到的配方名>
-
-# 查看 Recipe 详情
-frago recipe info youtube_extract_video_transcript
-
-# 执行 Recipe。--output-file 收绝对路径，产出落进事务目录
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}' \
-  --output-file ~/.frago/data/youtube/20260813-subtitle-extraction/transcript.txt
-
-# 输出到剪贴板
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "..."}' \
-  --output-clipboard
-```
-
-### 让 agent 代跑
-
-直接说要做的事，不用记命令：
-
-```
-提取 https://www.youtube.com/watch?v=dQw4w9WgXcQ 的字幕
-```
-
-AI 会自动：
-1. `frago recipe list` 看有没有现成配方
-2. 有就带上参数跑，没有就先 `frago recipe plan` / `create` 造一个
-3. 把产出落进 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/`
-
----
-
-## 示例 4：用 Workflow Recipe 做批量处理
-
-**目标**：批量提取多个 YouTube 视频的字幕。
-
-### 第 1 步：定规格并生成模板
-
-```bash
-frago recipe plan youtube_batch_extract --type workflow --runtime python \
-  --prompt "批量提取多个 YouTube 视频的字幕：输入 urls 数组，逐个调用字幕配方，输出汇总结果"
-frago recipe create youtube_batch_extract
-```
-
-下面是 create 生成的那份 `recipe.py` 里要填的编排逻辑：
-
-```python
-# ~/.frago/recipes/workflows/youtube_batch_extract/recipe.py
-import sys, json
-from frago.recipes import RecipeRunner
-
-def main():
-    params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-    urls = params.get('urls', [])
-
-    runner = RecipeRunner()
-    results = []
-
-    for i, url in enumerate(urls, 1):
-        print(f"Processing {i}/{len(urls)}...", file=sys.stderr)
-        try:
-            result = runner.run('youtube_extract_video_transcript', {'url': url})
-            results.append({
-                'url': url,
-                'data': result['data'],
-                'status': 'success'
-            })
-        except Exception as e:
-            results.append({
-                'url': url,
-                'error': str(e),
-                'status': 'failed'
-            })
-
-    output = {
-        'total': len(urls),
-        'success': sum(1 for r in results if r['status'] == 'success'),
-        'failed': sum(1 for r in results if r['status'] == 'failed'),
-        'results': results
-    }
-    print(json.dumps(output))
-
-if __name__ == '__main__':
-    main()
-```
-
-### 元数据里多一段 flow
-
-workflow 类型必填 `flow`：写清每一步做什么、输入从哪来、产出叫什么名。
-
-```yaml
----
-# recipe.md 的 frontmatter
-name: youtube_batch_extract
-type: workflow
-runtime: python
-version: "1.0.0"
-description: "批量提取多个 YouTube 视频的字幕"
-use_cases:
-  - "批量字幕提取"
-  - "构建字幕存档"
-tags: ["youtube", "batch", "workflow"]
-output_targets: [stdout, file]
-inputs:
-  urls:
-    type: array
-    description: "YouTube 视频 URL 列表"
-    required: true
-outputs:
-  results:
-    type: array
-    description: "字幕结果数组"
-dependencies:
-  - youtube_extract_video_transcript
-flow:
-  - step: 1
-    action: "read_urls"
-    description: "读入 URL 列表"
-    inputs:
-      - source: "params.urls"
-    outputs:
-      - name: "urls"
-        type: "list"
-  - step: 2
-    action: "extract_each"
-    description: "逐个调用字幕配方"
-    recipe: "youtube_extract_video_transcript"
-    inputs:
-      - source: "step.1.urls"
-    outputs:
-      - name: "per_video"
-        type: "object"
-  - step: 3
-    action: "aggregate"
-    description: "汇总成功数与结果数组"
-    inputs:
-      - source: "step.2.per_video"
-    outputs:
-      - name: "results"
-        type: "array"
----
-```
-
-### 第 2 步：跑起来
-
-```bash
-# 建事务目录，写 URL 列表
-mkdir -p ~/.frago/data/youtube/20260813-batch-subtitles
-cat > ~/.frago/data/youtube/20260813-batch-subtitles/video_urls.json <<'EOF'
-{
-  "urls": [
-    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    "https://www.youtube.com/watch?v=oHg5SJYRHA0",
-    "https://www.youtube.com/watch?v=..."
-  ]
-}
-EOF
-
-# 直接执行工作流，产出显式指定落进事务目录
-frago recipe run youtube_batch_extract \
-  --params-file ~/.frago/data/youtube/20260813-batch-subtitles/video_urls.json \
-  --output-file ~/.frago/data/youtube/20260813-batch-subtitles/subtitles.json
-```
-
-**输出**（`subtitles.json`）：
-```json
-{
-  "total": 3,
-  "success": 3,
-  "failed": 0,
-  "results": [
-    {
-      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-      "data": {
-        "title": "Rick Astley - Never Gonna Give You Up",
-        "transcript": "...",
-        "language": "en"
-      },
-      "status": "success"
-    }
-  ]
-}
-```
-
----
-
-## 示例 5：跨平台复杂任务（愿景）
-
-> 该示例展示编排层完成后的预期工作流。目前需要用户在「让 agent 现场探索」和
-> `frago recipe run`（回放已有配方）之间手动选择。
-
-**目标**：监控 Amazon 和 eBay 上的 iPhone 15 价格，生成对比报告。
-
-### 直接说要做的事
-
-```
-监控 Amazon 和 eBay 上 iPhone 15 的价格，生成对比报告并保存为 Markdown
-```
-
-AI 会：
-1. 建事务目录：`~/.frago/data/iphone/20260813-price-monitor/`
-2. 发现或创建 Recipe：
-   - `amazon_search_product`
-   - `ebay_search_product`
-3. 执行工作流：
-   ```
-   ├─ 打开 Amazon → 搜索 "iPhone 15"
-   ├─ 提取价格数据 → $799
-   ├─ 打开 eBay → 搜索 "iPhone 15"
-   ├─ 提取价格数据 → $749
-   └─ 生成对比报告
-   ```
-4. 生成 Markdown 报告
-
-**生成报告**（`~/.frago/data/iphone/20260813-price-monitor/price_comparison.md`）：
-```markdown
-# iPhone 15 价格对比
-
-**日期**: 2025-01-24
-
-## Amazon
-- **价格**: $799
-- **库存**: 有货
-- **配送**: Prime 免运费
-
-## eBay
-- **价格**: $749
-- **成色**: 二手 - 接近全新
-- **运费**: $15
-
-## 建议
-eBay 便宜 $50，但要考虑成色与运费。eBay 总价 $764（仍便宜 $35）。
-
----
-Generated with frago | ~/.frago/data/iphone/20260813-price-monitor/
-```
-
----
-
-## 示例 6：浏览器日常用法
-
-下面走默认的 extension 后端：驱动 frago 自己那份 Chrome for Testing，用它的真实 profile，
-天然过得了反爬。`-b cdp` 是独立无头实例，只给 agent_os 的舞台与机位用，见文末排查一节。
-
-### 基础导航与交互
-
-```bash
-# 拉起浏览器与扩展桥。零参数，自动挑浏览器；本机没有 CfT 会先去取一份
-frago browser start
-
-# 打开页面
-frago browser navigate https://news.ycombinator.com/ --group hn
-
-# 等待页面加载
-frago browser wait --group hn 2
-
-# 点击元素
-frago browser click 'a.titlelink:first-child' --group hn
-
-# 获取页面标题
-frago browser exec-js 'document.title' --return-value --group hn
-
-# 用完收工：关浏览器、停扩展桥
 frago browser stop
 ```
 
-### 截图与视觉效果
+</details>
+
+## 剧本 5：探索一次，写成零 Token 定时配方
+**场景。** 你在聊天会话里先探索一次数据源。步骤稳定后，同样的步骤应该每天早上运行，不再调用模型。
+
+**主理人说的话。** 「把这个每天早上的价格抓取固定下来，有变化再通知我。」
+
+**看到什么。** 一个通过校验的 Workflow 配方位于 `~/.frago/recipes/workflows/daily_prices/`，「定时任务」页出现一条排程。每次运行零 Token，并把 JSON 打印到 stdout。
+
+**产出路径。** `~/.frago/recipes/workflows/daily_prices/`，运行历史位于 `~/.frago/recipes/`
+
+<details>
+<summary><b>命令与一份合规的 Workflow</b></summary>
 
 ```bash
-# 整页截图。绝对路径落进事务目录，别用相对路径——下次找不回来
-frago browser screenshot ~/.frago/data/hn/20260813-hackernews/hackernews_page.png \
-  --group hn --full-page
-
-# 高亮元素
-frago browser highlight '.storylink' --color "#FF6B6B" --life-time 3 --group hn
-
-# 聚光灯效果（压暗周围）
-frago browser spotlight '.athing:first-child' --life-time 5 --group hn
-
-# 添加标注
-frago browser annotate '.score' "Top story" --position top --group hn
+frago recipe plan daily_prices --prompt "Compare daily pricing updates and post a summary via feishu_send_message" --type workflow --runtime python && frago recipe create daily_prices
+frago recipe validate ~/.frago/recipes/workflows/daily_prices
+printf '%s' "$REPORT_TOKEN" | frago recipe set-secret REPORT_TOKEN --recipe daily_prices
+frago schedule add daily_prices --cron "0 8 * * *" --notify-on change --notify-to desktop
 ```
 
-### JavaScript 执行
-
-```bash
-# 提取所有链接
-frago browser exec-js 'Array.from(document.querySelectorAll("a")).map(a => a.href)' \
-  --return-value --group hn
-
-# 滚动到底部
-frago browser exec-js 'window.scrollTo(0, document.body.scrollHeight)' --group hn
-
-# 检查元素是否存在
-frago browser exec-js 'document.querySelector(".pagetop") !== null' \
-  --return-value --group hn
-```
-
+```yaml
+# recipe.md
 ---
-
-## 示例 7：找回从前做过的事
-
-三条路各管一段：找**产出物**、翻**原始对话**、查**已沉淀的经验**。
-
-### 找上次那份东西存哪了
-
-```bash
-# 按关键词直接定位落点，别列目录挨个猜
-frago context data:youtube
-
-# 带 data: 前缀只搜 ~/.frago/data；不带前缀是搜整个 ~/.frago，慢且噪音大，需显式确认
-frago context youtube --yes
-
-# 机器可读
-frago context data:iphone --json
+name: daily_prices
+type: workflow
+runtime: python
+description: "Compile pricing updates and send a summary through feishu_send_message"
+use_cases: ["Daily price tracking"]
+output_targets: ["stdout"]
+dependencies: ["feishu_send_message"]
+uses_frago_cli: true
+secrets:
+  REPORT_TOKEN: {type: string, required: true}
+flow:
+  - step: 1
+    action: "notify_summary"
+    description: "Send the price digest through the bundled Feishu recipe"
+    recipe: "feishu_send_message"
+version: "1.0.0"
+---
 ```
 
-命中分三档打印：目录名命中、文件名命中、可读文档的内容命中。
-命令只报路径不打印文件内容——读哪个由你决定。
+```python
+# frago-recipe/1
+# 由 frago recipe create 生成，基于 Recipe 基类构建。
+import json, os, subprocess
+from frago_recipe import Recipe
 
-### 按意思翻从前干过的事
+class DailyPrices(Recipe):
+    name = "daily_prices"
+    version = "1.0.0"
+    default_mode = "run"
 
-```bash
-# 一句话说清要找什么，模型扩成关键词后同时扫 claude、opencode、codex 三个会话库
-frago session search "上次研究 YouTube 字幕提取那回"
+    def mode_run(self) -> dict:
+        secrets = json.loads(os.environ.get("FRAGO_SECRETS", "{}"))
+        payload = {"chat_id": self.params.get("chat_id", ""), "text": "Daily prices checked"}
+        p = subprocess.run(["frago", "recipe", "run", "feishu_send_message", "--params", json.dumps(payload)], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr.strip())
+        return {"sent": True, "has_token": bool(secrets.get("REPORT_TOKEN"))}
 
-# 已经知道该搜哪几个字面量时直接给词，省掉模型那一轮
-frago session search "字幕提取" --terms "transcript,ytd-transcript-segment-renderer" --days 30
-
-# 只要最相关的几场
-frago session search "CDP 连不上" --top 5
+DailyPrices.main()
 ```
+</details>
 
-结果按命中的**不同关键词个数**排序，每场给出会话 id、命中片段和一条可直接执行的续接命令。
+## 剧本 6：找回记忆、结对与远程控制
 
-### 查已经沉淀的经验
+**开始之前。** 准备一台同样运行 frago 的机器，或通过 SSH 隧道连到那台机器。会话搜索读取本地备份。
+
+**场景。** 你记得上个月修过浏览器扩展桥的问题；现在第二台机器需要共享上下文，并接收远程任务。
+
+**主理人说的话。** 「查一下上个月浏览器扩展桥那次是怎么修好的，把结论记进知识域；这台机器和那台机器结成一对，然后让那台跑每周报告。」
+
+**看到什么。** `session search` 扫描来自 `claude`、`opencode` 与 `codex` 的会话记录；`session ask` 从单场会话中提取答案。知识域条目保存结论，「结对」页显示在线连接。远程任务抵达另一台机器，并在当前会话里回复。
+
+**产出路径。** 会话记忆位于 `~/.frago/sessions/`，知识域位于 `~/.frago/def/`，远程回复回到当前会话。
+
+**为什么可行。** 会话历史保存在普通文件里，切换执行内核之后，任意内核过去的工作仍然可以搜索。
+
+<details>
+<summary><b>命令</b></summary>
 
 ```bash
-# 有哪些知识域
+# 跨 claude、opencode、codex 搜索并追问过去的会话
+frago session search "how we fixed the browser extension bridge" --terms "extension,EXTENSION_NOT_READY" --days 60 --top 5
+frago session read <session-id>
+frago session ask <session-id> "Root cause and final fix?" --tail 30
+
+# 把结论存入可复用的知识域
 frago def list
+frago def add browser-notes --purpose "Browser troubleshooting notes" \
+  --schema '{"fields":[{"name":"topic","type":"string"},{"name":"status","type":"string"}]}'
+frago browser-notes save --name extension-bridge --data '{"topic":"extension bridge","status":"resolved"}' \
+  --content '["Wait for EXTENSION_NOT_READY to clear before navigating"]'
+frago browser-notes find -- --name=extension-bridge
 
-# 某个域里存了什么
-frago browser-automation find
+# 两台机器结对并读取共享消息
+frago team open
+frago team join --team-code <team-code>
+frago team status --team-code <team-code>
+frago team read --team-code <team-code>
+frago team send --team-code <team-code> "Auth module is ready for review"
+frago team verify --team-code <team-code>
 
-# 看单篇完整内容
-frago browser-automation find -- --name=youtube-transcript-extraction
-
-# 按标签筛
-frago browser-automation find -- --tags=youtube
+# 通过 SSH 隧道进行远程控制
+ssh -L 18093:127.0.0.1:8093 box
+frago remote add box --url http://127.0.0.1:18093 --token <token>
+frago team list
+frago remote list
+frago remote status box
+frago remote send box "Run weekly_report and publish the output to /app/weekly_report"
+frago remote chat box
 ```
 
----
-
-## 常见模式与最佳实践
-
-### 模式 1：探索 → 固化 → 自动化
-
-```
-1. frago context data:<关键词> 找现成落点，没有就建事务目录
-2. 交互式探索页面（浏览器命令）
-3. 脚本存进事务目录的 scripts/，经验存进 frago <域名> save
-4. 探索定了就固化成 Recipe：frago recipe plan → create → validate
-5. 对类似任务复跑这个 Recipe
-```
-
-### 模式 2：Workflow Recipe 组合
-
-```python
-# Workflow Recipe 结构
-def main():
-    runner = RecipeRunner()
-
-    # 第 1 步：原子 Recipe
-    data1 = runner.run('atomic_recipe_1', params1)
-
-    # 第 2 步：处理结果
-    processed = process_data(data1)
-
-    # 第 3 步：另一个原子 Recipe
-    data2 = runner.run('atomic_recipe_2', processed)
-
-    # 第 4 步：合并结果
-    final = combine(data1, data2)
-    print(json.dumps(final))
-```
-
-### 模式 3：Workflow 中的错误处理
-
-```python
-def main():
-    runner = RecipeRunner()
-    results = []
-
-    for item in items:
-        try:
-            result = runner.run('recipe_name', {'item': item})
-            results.append({'item': item, 'status': 'success', 'data': result})
-        except Exception as e:
-            results.append({'item': item, 'status': 'failed', 'error': str(e)})
-            # 记录错误并继续
-            print(f"Warning: Failed to process {item}: {e}", file=sys.stderr)
-
-    return {'total': len(items), 'results': results}
-```
-
----
-
-## 常见问题排查
-
-### 示例：CDP 连接问题
-
-```bash
-# CDP 端口是白名单制：9222（默认）与 9223（agent_os 机位）
-lsof -i :9222
-
-# 虚拟桌面舞台在跑时，演员占着 9222——别碰它
-frago desktop status
-
-# 启动 / 检查 / 停止 frago 管理的 CDP 实例。
-# -b cdp 是 agent_os 使用的独立无头实例，日常浏览不走这条
-frago browser -b cdp start --headless
-frago browser status
-frago browser -b cdp stop
-```
-
-默认 extension 后端连不上扩展桥时，`frago browser start` 是唯一动作：会弹出一扇浏览器窗口，
-这是预期现象，不是降级到 `-b cdp` 的理由。
-
-### 示例：Recipe 未找到
-
-```bash
-# 列出所有可用 Recipe
-frago recipe list
-
-# 检查 Recipe 名称（区分大小写）
-frago recipe info youtube_extract_video_transcript
-```
-
-### 示例：截图落盘位置
-
-```bash
-# ❌ 错误：相对路径，落在当次 shell 的工作目录里，下次找不回来
-frago browser screenshot screenshot.png --group my-task
-
-# ❌ 错误：事务目录直接建在 data 根下，缺了主体那一层
-frago browser screenshot ~/.frago/data/20260813-subtitle-extraction/screenshot.png --group my-task
-
-# ✅ 正确：绝对路径 + 两层落点 <主体>/<YYYYMMDD>-<slug>
-frago browser screenshot ~/.frago/data/youtube/20260813-subtitle-extraction/screenshot.png --group my-task
-```
-
----
-
-## 下一步
-
-- **学习核心概念**：阅读 [关键概念](concepts.zh-CN.md)
-- **创建自己的 Recipe**：参见 [Recipe 系统指南](recipes.zh-CN.md)
-
----
-
-Created with Claude Code | 2025-11
+</details>

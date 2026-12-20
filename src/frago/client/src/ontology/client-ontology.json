@@ -1,0 +1,205 @@
+{
+  "ontology_id": "frago-client-session-ledger",
+  "ontology_version": "2.1.0",
+  "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
+  "projection_release_ref": "PM-RELEASE-20261219-MODEL-RANKING",
+  "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
+  "isolation_boundary": {
+    "forbidden_imports": [
+      "react",
+      "zustand",
+      "@/stores",
+      "@/hooks",
+      "@/components",
+      "@/api"
+    ],
+    "forbidden_globals": [
+      "indexedDB",
+      "window",
+      "document",
+      "fetch"
+    ]
+  },
+  "cross_layer_bridge": {
+    "watermark_fields": [
+      "server_boot_id",
+      "turn_seq",
+      "abort_epoch",
+      "record_max_seq",
+      "queue_rev",
+      "inbox_rev"
+    ]
+  },
+  "domain_classes": {
+    "RigidEntity": [
+      {
+        "class_id": "SessionProjection",
+        "rigidity": "+R",
+        "identity": "session_id",
+        "description": "锚定后端 AgentSessionProcess(session_id) 的浏览器端只读本地投影镜像，按水标与后端对齐，绝不反向篡改后端真源。"
+      },
+      {
+        "class_id": "OptimisticIntent",
+        "rigidity": "+R",
+        "identity": "client_intent_id",
+        "description": "用户在浏览器发起但尚未被后端权威水标或记录流确认的在途操作意图（发送气泡、入队占位、撤销墓碑、卡片/浮窗作答），仅存结构化状态枚举与错误码，严禁存放 UI 提示文案字符串。"
+      },
+      {
+        "class_id": "BrowserLedgerStore",
+        "rigidity": "+R",
+        "identity": "scope_key",
+        "description": "绑定账号/实例作用域键隔离的受控浏览器持久化账本，仅存热集且任何时刻可无损重建。"
+      }
+    ],
+    "QualityState": [
+      {
+        "class_id": "ProjectionSyncState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "hydrated",
+          "syncing",
+          "synced",
+          "stale",
+          "degraded_memory_only"
+        ],
+        "description": "单场会话本地投影相对于后端权威真源的同步健康态；日常流转与降级纯内存一律静默。"
+      },
+      {
+        "class_id": "CacheRetentionState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "pinned_active",
+          "today_hot",
+          "viewed_today",
+          "evictable"
+        ],
+        "description": "单场会话在浏览器账本中的保留档位；pinned_active 覆盖运行中、待拍板(need_decision)、有队列/回执及当前激活或有草稿/在途乐观操作。"
+      },
+      {
+        "class_id": "IntentLifecycleState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "queued_local",
+          "in_flight",
+          "accepted_queued",
+          "stalled_checkable",
+          "settled",
+          "superseded_or_aborted",
+          "failed"
+        ],
+        "description": "依附于 OptimisticIntent 的慢后端单调生命周期态；settled、superseded_or_aborted、failed 为严格不可逆终态，严禁被迟到回包或错误倒盖。"
+      },
+      {
+        "class_id": "NoticeArbitrationState",
+        "rigidity": "~R",
+        "allowed_values": [
+          "failed",
+          "offline_reconciling",
+          "decision_blocked",
+          "stalled_checkable",
+          "delivering",
+          "idle"
+        ],
+        "description": "依附于 SessionProjection 的输入区六级互斥提示裁决态（failed > offline_reconciling > decision_blocked > stalled_checkable > delivering > idle）；delivering 仅归既有发送信封容器，严禁在 ComposerNotice 中叠出重复文案。"
+      }
+    ]
+  },
+  "kinetic_action_contracts": [
+    {
+      "action_id": "apply_authoritative_delta",
+      "target_range": "SessionProjection",
+      "preconditions": [
+        "Incoming authoritative slices MUST carry valid non-negative integer revisions when updating queue or inbox.",
+        "When target_session_id is specified, incoming records carrying a mismatched session_id MUST be rejected before merging."
+      ],
+      "postconditions": [
+        "Under the same server_boot_id, incoming revisions older than current watermark are rejected without overwriting newer state.",
+        "When server_boot_id changes, prior watermarks reset cleanly and incoming authoritative snapshot is accepted."
+      ],
+      "invariants": [
+        "Authoritative slices NEVER regress under the same server_boot_id.",
+        "Human queue items NEVER contain <frago-async-callback> payloads.",
+        "Cross-session record identity isolation: records whose session_id differs from target_session_id NEVER enter SessionProjection(session_id)."
+      ]
+    },
+    {
+      "action_id": "submit_optimistic_intent",
+      "target_range": "OptimisticIntent",
+      "preconditions": [
+        "Every optimistic intent MUST carry a non-empty client_intent_id, session_id, kind, and created_at timestamp.",
+        "Lifecycle transitions MUST follow monotonic IntentLifecycleState rules; terminal states (settled, superseded_or_aborted, failed) are strictly irreversible."
+      ],
+      "postconditions": [
+        "Alive in-flight requests are protected from false rollback during normal slow-backend delivery (< 45s).",
+        "Alive requests exceeding the 45s soft stall threshold transition to stalled_checkable without dropping user draft or unlocking pending decision cards; one-click read-only reconcile resolves cleanly to settled, failed (confirmed missing), or offline_reconciling.",
+        "Covers all five operational boundaries: 45s soft stall check, user abort_epoch advance, page reload cold resume (missing alive lock), multi-tab/elsewhere answer superseding, and server_boot_id restart."
+      ],
+      "invariants": [
+        "Optimistic layer NEVER mutates authoritative watermarks directly.",
+        "Ledger optimistic state stores ONLY structured enums and error codes, NEVER localized UI copy strings."
+      ]
+    },
+    {
+      "action_id": "reconcile_causal_invariant",
+      "target_range": "SessionProjection",
+      "preconditions": [
+        "Records, queue items, and optimistic intents belong to the same session_id."
+      ],
+      "postconditions": [
+        "Queue channel intents reconcile via authoritative item_id and monotonic queue_rev.",
+        "Direct send and decision card intents reconcile strictly when record.seq > intent.baselineRecordMaxSeq using FIFO 1-to-1 normalized content matching.",
+        "New user.say records appearing while queue is non-empty flag immediate queue reconciliation.",
+        "Decision card lock state, effective card block, and single 6-level NoticeArbitrationState (arbitrate_workbench_notice) are derived purely from one unified truth."
+      ],
+      "invariants": [
+        "Head 【answer】 item is NEVER blocked by the pending card it answers.",
+        "A single landed record NEVER settles multiple pending intents simultaneously.",
+        "P5 delivering NEVER renders a duplicate banner inside ComposerNotice."
+      ]
+    },
+    {
+      "action_id": "evict_ledger_gc",
+      "target_range": "BrowserLedgerStore",
+      "preconditions": [
+        "today_key MUST be a valid YYYY-MM-DD local day string."
+      ],
+      "postconditions": [
+        "All pinned_active entries are exempted from daily rollover and LRU eviction.",
+        "Sessions cap (200), record tails cap (40), total bytes cap (30MB), and 32KB tool-result-only truncation are strictly enforced."
+      ],
+      "invariants": [
+        "Human user.say, assistant agent.say, and pending stop_card payloads are NEVER truncated."
+      ]
+    }
+  ],
+  "readonly_surface_projections": [
+    {
+      "projection_id": "HarnessSubscriptionProjection",
+      "authority_source": "src/frago/ontology/frago.json#AgentHarness",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "probe_rev"
+      ],
+      "invariants": [
+        "Subscription truth is strictly probe-command-backed (subscription_status === 'subscribed' && has_official_subscription === true); client NEVER infers subscribed from CLI installation or supports_native_login alone.",
+        "Single-harness probe_timeout or probe_error NEVER invalidates or wipes other harnesses or API profiles.",
+        "No raw auth token, cookie, email, or unmasked API key is ever accepted, rendered, or persisted in browser storage."
+      ]
+    },
+    {
+      "projection_id": "ModelRankingProjection",
+      "authority_source": "src/frago/ontology/frago.json#ApiProfile",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "ranking_rev"
+      ],
+      "invariants": [
+        "Unsubscribed official models, no_key profiles, retired workbuddy entries, ASR non-chat channels, and unreachable items NEVER enter the primary ready ranking table.",
+        "Scene recommendations (best_efficiency / fastest_lookup / strongest_reasoning / long_context) are projected from backend authority; refresh failures preserve last valid snapshot (SWR).",
+        "API credentials displayed on profile or ranking rows MUST pass double-layer masking; stale HTTP responses with lower monotonic revision under the same server_boot_id MUST be rejected."
+      ]
+    }
+  ]
+}

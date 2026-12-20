@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Callable, Sequence
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +72,77 @@ from frago.ontology import (
 )
 
 _UNSET: Any = object()
+
+_CONTEXT_BLOCK_CACHE_LOCK = threading.Lock()
+_CONTEXT_BLOCK_CACHE_MAX = 64
+_CONTEXT_BLOCK_CACHE_TTL_S = 30.0
+# key=(abs_emp_dir, post_id, limit_per_slot, slim_context) -> (cached_mono, fingerprint, block_str)
+_CONTEXT_BLOCK_CACHE: OrderedDict[
+    tuple[str, str, int, bool], tuple[float, tuple[Any, ...], str]
+] = OrderedDict()
+
+
+def clear_business_context_cache() -> None:
+    """清空员工只读业务语境块缓存（供测试隔离或显式刷新使用）。"""
+    with _CONTEXT_BLOCK_CACHE_LOCK:
+        _CONTEXT_BLOCK_CACHE.clear()
+
+
+def _path_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _context_block_fingerprint(
+    emp_dir: Path,
+    post_id: str,
+    record: EmployeePostRecord,
+    *,
+    slim_context: bool,
+) -> tuple[Any, ...]:
+    """计算员工业务语境块的源依赖指纹（岗位文件、账本、同侪目录、数据槽位与模型排名文件）。"""
+    post_sig = _path_sig(emp_dir / f"{post_id}.json")
+    ledger_sig = None if slim_context else _path_sig(emp_dir / f"{post_id}.ledger.yaml")
+
+    peer_sigs: tuple[tuple[str, int, int], ...] = ()
+    slot_sigs: tuple[tuple[str, tuple[int, int] | None], ...] = ()
+    if not slim_context:
+        peers: list[tuple[str, int, int]] = []
+        with contextlib.suppress(OSError), os.scandir(emp_dir) as it:
+            for entry in it:
+                    name = entry.name
+                    if name.startswith(".") or not name.endswith(".json"):
+                        continue
+                    with contextlib.suppress(OSError):
+                        st = entry.stat()
+                        peers.append((name, st.st_mtime_ns, st.st_size))
+        peers.sort()
+        peer_sigs = tuple(peers)
+
+        slots: list[tuple[str, tuple[int, int] | None]] = []
+        for slot in record.data_slots:
+            expanded = Path(slot).expanduser()
+            slots.append((slot, _path_sig(expanded)))
+        slot_sigs = tuple(slots)
+
+    home = frago_home()
+    ranking_sig = (
+        _path_sig(home / "config.json"),
+        _path_sig(home / "profiles.json"),
+        _path_sig(home / "model_ranking" / "latest.json"),
+        _path_sig(home / "model_ranking" / "snapshot.json"),
+    )
+    return (
+        post_sig,
+        ledger_sig,
+        tuple(record.active_session_ids),
+        peer_sigs,
+        slot_sigs,
+        ranking_sig,
+    )
 
 
 class EmployeeOntologyService:
@@ -762,6 +836,7 @@ class EmployeeOntologyService:
         auto_sync: bool = True,
         record: EmployeePostRecord | None = None,
         ledger: EmployeeLedger | None | Any = _UNSET,
+        slim_context: bool = False,
     ) -> str:
         """Render the block prepended to the first message of a new conversation for this post.
 
@@ -771,6 +846,10 @@ class EmployeeOntologyService:
         listed by NAME only — the agent looks them up when a task actually needs them, instead
         of every conversation paying for the full text up front.
 
+        ``slim_context=True`` 预留给快查旁路与 Phase 2 瘦语境模式：剥离同侪花名册、
+        业务数据槽位详表与全量账本详栏（不触发 ``auto_sync`` 写盘），仅保留岗位身份、
+        核心知识域与三档快速响应边界，大幅压低首屏词元底噪。
+
         账本存在时，这一段还会带上账本里的四栏精华：用户自己的词指什么、某句话通常要
         干什么、上次停在哪、手上有哪些东西。没有账本时（且 ``auto_sync``）先跑一次巡检
         补上——第一场会话最需要它，而那一刻恰恰是最可能还没有账本的时候。
@@ -779,21 +858,45 @@ class EmployeeOntologyService:
         every conversation. An unbound post still gets its identity block.
         """
         post_id = validate_post_id(member_post_id)
+        use_cache = record is None and ledger is _UNSET
         if record is None:
             record = get_post(post_id, base_dir=self._base_dir)
         if record is None:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
 
-        if ledger is _UNSET:
-            ledger = load_ledger(post_id, base_dir=self._base_dir)
-        if ledger is None and auto_sync:
-            self._sync_ledger_quietly(post_id)
-            ledger = load_ledger(post_id, base_dir=self._base_dir)
+        cache_key: tuple[str, str, int, bool] | None = None
+        cache_fp: tuple[Any, ...] | None = None
+        if use_cache:
+            emp_dir = employees_dir(self._base_dir)
+            cache_key = (os.path.abspath(emp_dir), post_id, int(limit_per_slot), bool(slim_context))
+            cache_fp = _context_block_fingerprint(
+                emp_dir, post_id, record, slim_context=slim_context
+            )
+            now_mono = time.monotonic()
+            with _CONTEXT_BLOCK_CACHE_LOCK:
+                cached = _CONTEXT_BLOCK_CACHE.get(cache_key)
+                if (
+                    cached is not None
+                    and cached[1] == cache_fp
+                    and (now_mono - cached[0]) < _CONTEXT_BLOCK_CACHE_TTL_S
+                ):
+                    _CONTEXT_BLOCK_CACHE.move_to_end(cache_key)
+                    return cached[2]
+
+        if slim_context:
+            ledger = None
+        else:
+            if ledger is _UNSET:
+                ledger = load_ledger(post_id, base_dir=self._base_dir)
+            if ledger is None and auto_sync:
+                self._sync_ledger_quietly(post_id)
+                ledger = load_ledger(post_id, base_dir=self._base_dir)
 
         role_type_attr = record.role_type or "unset"
+        slim_attr = ' context_mode="slim"' if slim_context else ""
         lines: list[str] = [
             f'<frago-employee id="{record.member_post_id}" title="{record.title}" '
-            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}">'
+            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}"{slim_attr}>'
         ]
 
         lines.append("【员工身份与工作范畴】")
@@ -861,6 +964,9 @@ class EmployeeOntologyService:
             lines.append(
                 "     - **第二层（录制视频或剧本演示 · 显式解说旁白 `narration`）**：当执行视频录制（`rec start` 或 `play --name <片名>`）时，系统会自动静默旁路 `ambient` 播音；此时你**应当**在 `frago desktop play` 剧本中通过 `say \"<解说词>\" --speak`（默认 `narration` 通道）主动发出面向成片观众的明确解说旁白（Narration），与操作步骤节拍同步收录进视频音轨。解说词必须直接讲解业务操作内容本身，严禁出现「现在开始录制」「我已经把录制停下来了」等跳戏的元状态话术。"
             )
+            lines.append(
+                "  5. **只读问询与入口四形态边界**：遇纯提问或模糊边界问询时同样严守零副作用、只答即停原则；仅当用户当轮明示状态变更动作时才在受控桌面工具范围内推进执行。"
+            )
         elif record.role_type == ROLE_TYPE_MANAGEMENT:
             lines.append("【职能定位：管理职能】")
             lines.append(
@@ -878,6 +984,19 @@ class EmployeeOntologyService:
             lines.append(
                 "  调度与回投要点：派发通用 Worker 前先对照下方「本岗在管 Worker 会话池」水位（`< 500k` 充裕可 `--resume` 续接，`>= 500k` 严禁硬塞须新开）；`frago employee invoke/ask` 与 `frago agent` 默认秒级返回 `[dispatched]` 并在完成后通过 `<frago-async-callback>` 回投当前会话流，收到回传后在当前你自己的会话里向人类交付完整结果与建议（需人类拍板时调 `frago app ask`，定时/子任务禁发卡）。"
             )
+            lines.append("【三档响应分层、入口四形态与复合句两段接力】")
+            lines.append(
+                "  - **第 1 档（秒级上下文直答，3–8 秒）**：当前对话、首屏语境、近期活跃事项或业务词汇表已有明确答案，当场直答。"
+            )
+            lines.append(
+                "  - **第 2 档（有界轻量只读速查，15–30 秒基线 · 明确放行）**：缺一手证据但属于只读问询（查状态/列表/待办、查单域或跨多域知识、查产物位置、追溯历史结论）时，**允许直接在当前会话执行零副作用有界只读速查**（最多 3 条轻量只读命令或 1 次统一快查入口：`frago def search` / `frago def pack` / `frago def recall` / `frago def ask` / `frago <domain> find` / `frago context data:<关键词>` / `frago todo list` / `frago schedule list` / `frago agent status` / `frago session search --no-expand` / `frago session ask`；拼包严格按 `Tok/1.5` 封顶：`<30k` 全拼、`30k–50k` 冷查 Top-15、`>50k` 与业务数据目录硬锁 `≤25k`），答完即停，**严禁将短问询误派后台 Worker**。"
+            )
+            lines.append(
+                "  - **第 3 档（长程严谨后台执行）**：涉及改代码、写文件、改配置/账本、发外部消息、重度翻源码、多步编排或独立验收时，按上方红线路由对口同侪或派发 Worker 完成并验收。"
+            )
+            lines.append(
+                "  - **入口四形态与复合句两段接力**：按「命令 / 真提问 / 反问质疑 / 情绪宣泄」先判后动，**模糊拿不准一律按真提问进第 2 档只答不动并在末尾交还动手权**；遇「先查 X 再做 Y」复合句时，前段 X 走第 2 档 30 秒内先亮事实与出处，后段 Y 涉不可逆/外发/改核心配置或 X 有歧义则停下出 `frago app ask` 确认，若 X 清晰无歧义且 Y 低风险可逆明示则把现成证据包热传递给后续执行链路免重复查证。"
+            )
         elif record.role_type == ROLE_TYPE_EXECUTION:
             lines.append("【职能定位：执行职能 · 同岗分身并发指引】")
             lines.append(
@@ -887,18 +1006,28 @@ class EmployeeOntologyService:
                 "同岗分身自动继承本岗知识域、配方、数据槽位与专业红线，但被系统锁死在 depth=1 禁止再派发）。"
                 "向人类汇报并发子任务进展时，统一称呼为「同岗分身」（如：已启动 3 个同岗分身并行处理……），禁止混称为「branch 会话」或「Worker」。"
             )
+            lines.append("【三档响应分层、入口四形态与复合句两段接力】")
+            lines.append(
+                "  - **第 1 档（上下文直答）**：已有明确答案当场直答；**第 2 档（15–30 秒有界只读速查）**：纯问询或模糊句走零副作用速查（`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo/schedule/agent status`、`frago session search --no-expand`/`ask`；`>50k` 域与数据目录硬锁 `≤25k` `Tok/1.5`），只答不动并在模糊句末尾交还动手权；**第 3 档（严谨执行）**：明确状态变更按本岗规范闭环交付。遇「先查 X 再做 Y」复合句，前段 X 30 秒内亮证据，后段 Y 高风险/有歧义则停下确认，清晰无歧义且低风险可逆则复用前段证据包推进。"
+            )
         else:
             lines.append("【职能定位：待确认（尚未配置 role_type）】")
             lines.append(
                 "当前岗位尚未配置「职能类型（管理职能 / 执行职能）」。人类直连交互会话请配合系统迁移提醒完成一次性职能确认并落盘；"
                 "完成配置前，仅按本岗位职责边界与既有数据资产稳妥响应当前请求，非本岗事务可经下方花名册移交对口同侪。"
             )
+            lines.append(
+                "  三档响应与四形态兜底：上下文已有答案当场直答；缺一手证据的只读问询或模糊句走第 2 档零副作用有界速查（`frago def search/pack/recall/ask`、`frago context data:`）只答不动；状态变更动作须确认授权后推进。"
+            )
 
-        peer_posts = [
-            p
-            for p in list_posts(base_dir=self._base_dir)
-            if p.member_post_id != record.member_post_id
-        ]
+        if not slim_context:
+            peer_posts = [
+                p
+                for p in list_posts(base_dir=self._base_dir)
+                if p.member_post_id != record.member_post_id
+            ]
+        else:
+            peer_posts = []
         if peer_posts:
             lines.append("")
             lines.append("【本机同侪员工花名册与跨域协查协议】——非本岗任务强制移交")
@@ -940,17 +1069,18 @@ class EmployeeOntologyService:
                 )
 
         slot_sections: list[str] = []
-        for slot in record.data_slots:
-            scan = scan_data_slot_entries(slot, limit=limit_per_slot)
-            if not scan["exists"]:
-                slot_sections.append(f"  - {slot}（目录不存在）")
-                continue
-            slot_sections.append(f"  - {slot}（共 {scan['total_count']} 项）")
-            for entry in scan["entries"]:
-                summary = entry["summary"] or "（无摘要）"
-                slot_sections.append(
-                    f"      {entry['name']} — {summary} ({entry['file_count']} files)"
-                )
+        if not slim_context:
+            for slot in record.data_slots:
+                scan = scan_data_slot_entries(slot, limit=limit_per_slot)
+                if not scan["exists"]:
+                    slot_sections.append(f"  - {slot}（目录不存在）")
+                    continue
+                slot_sections.append(f"  - {slot}（共 {scan['total_count']} 项）")
+                for entry in scan["entries"]:
+                    summary = entry["summary"] or "（无摘要）"
+                    slot_sections.append(
+                        f"      {entry['name']} — {summary} ({entry['file_count']} files)"
+                    )
         if slot_sections:
             lines.append("")
             lines.append("【自动挂载的 ~/.frago/data 业务数据底账】")
@@ -991,11 +1121,11 @@ class EmployeeOntologyService:
                         "（需调用时在当前会话直接执行 `frago recipe info <name>` / `frago recipe run <name> --params '<JSON>'`，切勿用 `-p`）"
                     )
             elif record.role_type == ROLE_TYPE_MANAGEMENT:
-                lines.append("【管辖的知识域与配方工具链】——供写入任务书指派给 Worker 或对口执行岗的参考方向目录")
+                lines.append("【管辖的知识域与配方工具链】——有界只读速查可直查，重度取证与执行写进任务书交对口执行岗或 Worker")
                 if record.knowledge_domains:
                     lines.append(
                         f"知识域：{', '.join(record.knowledge_domains)}"
-                        "（已有结论已在上下文或摘要中时可直接引用；需取证核验时把域名与终态核验写入任务书交 Worker 执行 `frago <domain> find`，主会话勿自行盲搜）"
+                        "（已有结论已在上下文或摘要中时可直接引用；有界只读速查可直接跑 `frago def search/pack/recall` 或单条 `frago <domain> find`；重度取证或改状态任务再把域名与终态核验写入任务书交对口执行岗或 Worker）"
                     )
                 if record.recipes:
                     lines.append(
@@ -1097,33 +1227,57 @@ class EmployeeOntologyService:
                         "（含主原型与产品标准章节，不受数据槽位最新 10 条截断影响）。"
                     )
 
-        from frago.employee.ledger import (
-            resolve_employee_recent_sessions,
-            resolve_employee_worker_sessions,
-        )
-
-        recent_sessions = resolve_employee_recent_sessions(record, ledger, limit=10)
-        if record.role_type == ROLE_TYPE_EXECUTION:
-            worker_sessions = None
-            include_worker_pool = False
-        elif record.role_type == ROLE_TYPE_MANAGEMENT:
-            worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
-            include_worker_pool = True
-        else:
-            worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
-            include_worker_pool = bool(worker_sessions)
-        lines.extend(
-            _render_ledger_sections(
-                ledger,
-                recent_sessions=recent_sessions,
-                worker_sessions=worker_sessions,
-                include_worker_pool=include_worker_pool,
-                role_type=record.role_type,
+        if not slim_context:
+            from frago.employee.ledger import (
+                resolve_employee_recent_sessions,
+                resolve_employee_worker_sessions,
             )
+
+            recent_sessions = resolve_employee_recent_sessions(record, ledger, limit=10)
+            if record.role_type == ROLE_TYPE_EXECUTION:
+                worker_sessions = None
+                include_worker_pool = False
+            elif record.role_type == ROLE_TYPE_MANAGEMENT:
+                worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+                include_worker_pool = True
+            else:
+                worker_sessions = resolve_employee_worker_sessions(record, ledger, limit=12)
+                include_worker_pool = bool(worker_sessions)
+            lines.extend(
+                _render_ledger_sections(
+                    ledger,
+                    recent_sessions=recent_sessions,
+                    worker_sessions=worker_sessions,
+                    include_worker_pool=include_worker_pool,
+                    role_type=record.role_type,
+                )
+            )
+
+        ranking_block = render_model_ranking_context_block(
+            slim_context=slim_context,
+            role_type=record.role_type,
         )
+        if ranking_block:
+            lines.append("")
+            lines.append(ranking_block)
 
         lines.append("</frago-employee>")
-        return "\n".join(lines)
+        rendered = "\n".join(lines)
+        if cache_key is not None and cache_fp is not None:
+            # 若本次 auto_sync 刚新建了账本文件，刷新一次指纹以免下次误以为缺失账本
+            if not slim_context and cache_fp[1] is None:
+                cache_fp = _context_block_fingerprint(
+                    employees_dir(self._base_dir),
+                    post_id,
+                    record,
+                    slim_context=slim_context,
+                )
+            with _CONTEXT_BLOCK_CACHE_LOCK:
+                _CONTEXT_BLOCK_CACHE[cache_key] = (time.monotonic(), cache_fp, rendered)
+                _CONTEXT_BLOCK_CACHE.move_to_end(cache_key)
+                while len(_CONTEXT_BLOCK_CACHE) > _CONTEXT_BLOCK_CACHE_MAX:
+                    _CONTEXT_BLOCK_CACHE.popitem(last=False)
+        return rendered
 
     def build_clone_context_block(
         self,
@@ -1132,6 +1286,9 @@ class EmployeeOntologyService:
         parent_session_id: str,
         label: str | None = None,
         record: EmployeePostRecord | None = None,
+        harness: str | None = None,
+        profile: str | None = None,
+        model: str | None = None,
     ) -> str:
         """Render the streamlined `<frago-employee-clone>` context block for a depth=1 same-post clone.
 
@@ -1148,9 +1305,14 @@ class EmployeeOntologyService:
         clean_parent = str(parent_session_id or "").strip()
         clean_label = str(label or "").strip()
         label_attr = f' label="{clean_label}"' if clean_label else ""
+        eff_harness = (harness or "").strip()
+        harness_attr = f' harness="{eff_harness}"' if eff_harness else ""
+        profile_attr = f' profile="{profile.strip()}"' if profile and profile.strip() else ""
+        model_attr = f' model="{model.strip()}"' if model and model.strip() else ""
         lines: list[str] = [
             f'<frago-employee-clone id="{record.member_post_id}" '
-            f'parent_session="{clean_parent}" depth="1" role_type="execution"{label_attr}>'
+            f'parent_session="{clean_parent}" depth="1" role_type="execution"'
+            f"{label_attr}{harness_attr}{profile_attr}{model_attr}>"
         ]
         lines.append("【同岗分身身份与执行纪律（depth=1 封顶）】")
         lines.append(
@@ -1516,7 +1678,7 @@ def _render_ledger_sections(
             )
         elif role_type == ROLE_TYPE_MANAGEMENT:
             lines.append(
-                "用户说下面这类话时，按「上下文可无猜直答则直答；需取证或执行按默认动作路由对口执行岗或派 Worker 写清终态与回读；仅涉未明说边界的不可逆外部副作用才动前确认」处理："
+                "用户说下面这类话时，按「上下文可无猜直答则直答；有界只读速查直接在当前会话零副作用直出；重度取证或改状态执行再按默认动作路由对口执行岗或派 Worker 写清终态与回读；仅涉未明说边界的不可逆外部副作用才动前确认」处理："
             )
         else:
             lines.append(
@@ -2265,4 +2427,416 @@ def check_execution_role_worker_dispatch_guard(
             record.member_post_id,
             title=record.title,
         )
+
+
+# ============================================================================
+# Employee 首屏 Harness/模型效能比速览注入（<= 550 tokens 硬预算）与分身路由守卫
+# ============================================================================
+
+EMPLOYEE_RANKING_CONTEXT_MAX_TOKENS = 550
+
+
+def estimate_ranking_context_tokens(text: str) -> int:
+    """Conservative token estimator (ceil(chars / 1.5), aligned with Tok/1.5 discipline)."""
+    import math
+
+    if not text:
+        return 0
+    return math.ceil(len(text) / 1.5)
+
+
+def render_model_ranking_context_block(
+    *,
+    slim_context: bool = False,
+    role_type: str | None = None,
+    max_tokens: int = EMPLOYEE_RANKING_CONTEXT_MAX_TOKENS,
+) -> str:
+    """Render a compact, zero-secret, disk-only Harness & daily model ranking summary
+    strictly bounded within ``max_tokens`` (default 550 tokens).
+
+    NEVER spawns subprocesses or makes network requests.
+    """
+    try:
+        from frago.init.profile_manager import (
+            OFFICIAL_ID,
+            get_harness_main_binding,
+            load_profiles,
+        )
+        from frago.init.profile_targets import HARNESS_TARGETS
+        from frago.ranking import (
+            get_harness_subscription_status_map,
+            load_latest_snapshot,
+        )
+    except Exception:
+        return ""
+
+    try:
+        snap = load_latest_snapshot()
+    except Exception:
+        snap = None
+
+    if slim_context:
+        if not snap:
+            return (
+                "【本机模型效能比】尚未生成快照，按需运行 `frago model-ranking list` / `refresh`。"
+            )
+        recs = snap.get("recommendations") or {}
+        by_key = {
+            str(it.get("candidate_key") or ""): it
+            for it in (snap.get("items") or ())
+            if isinstance(it, Mapping)
+        }
+        best = by_key.get(str(recs.get("best_efficiency") or ""))
+        best_desc = (
+            f"{best.get('primary_harness')}+{best.get('profile_id')}/{best.get('model_id')}"
+            if best
+            else "待刷新"
+        )
+        text = (
+            f"【本机模型效能比】快照 {snap.get('snapshot_date')}｜首选 `{best_desc}`"
+            "（详查 `frago model-ranking list`）。"
+        )
+        return text
+
+    try:
+        store = load_profiles()
+    except Exception:
+        store = None
+    by_profile_id = {p.id: p.name for p in store.profiles} if store is not None else {}
+    sub_map = get_harness_subscription_status_map(snap)
+
+    snap_label = (
+        f"{snap.get('snapshot_date')} {str(snap.get('generated_at') or '')[11:16]}"
+        if snap and snap.get("snapshot_date")
+        else "未生成"
+    ).strip()
+    lines: list[str] = [
+        f"【本机 Harness 与当日模型效能比速览】（快照：{snap_label}，脱敏只读）"
+    ]
+
+    # 1. Compact Harness subscription & binding line(s)
+    status_zh = {
+        "subscribed": "已订阅",
+        "unsubscribed": "未订阅",
+        "api_key_only": "仅APIKey",
+        "not_installed": "未装",
+        "probe_timeout": "超时",
+        "probe_unsupported": "内置",
+        "probe_error": "异常",
+    }
+    h_parts: list[str] = []
+    for h in HARNESS_TARGETS:
+        sub = sub_map.get(h)
+        st_code = str(sub.get("subscription_status") or ("probe_unsupported" if h == "coreagent" else "unsubscribed")) if sub else ("probe_unsupported" if h == "coreagent" else "未探")
+        st_lbl = status_zh.get(st_code, st_code)
+        bound_id = get_harness_main_binding(store, h) if store is not None else OFFICIAL_ID
+        bound_lbl = "official" if bound_id == OFFICIAL_ID else (by_profile_id.get(bound_id) or bound_id)[:18]
+        quota_hint = ""
+        if sub and h == "agy" and sub.get("quota_groups"):
+            q_bits = []
+            for g in (sub.get("quota_groups") or [])[:2]:
+                wp = g.get("weekly_remaining_pct")
+                if wp is not None:
+                    gn = str(g.get("group_name") or "").split()[0]
+                    q_bits.append(f"{gn}{wp}%")
+            if q_bits:
+                quota_hint = f"({'/'.join(q_bits)})"
+        h_parts.append(f"`{h}`:{st_lbl}{quota_hint}→{bound_lbl}")
+    lines.append("1. 底座：" + "；".join(h_parts))
+
+    # 2. Top recommendations
+    if snap and (snap.get("items") or []):
+        by_key = {
+            str(it.get("candidate_key") or ""): it
+            for it in (snap.get("items") or ())
+            if isinstance(it, Mapping)
+        }
+        recs = snap.get("recommendations") or {}
+        slot_labels = (
+            ("best_efficiency", "综合"),
+            ("fastest_lookup", "极速"),
+            ("strongest_reasoning", "攻坚"),
+            ("long_context", "长文"),
+        )
+        pick_bits: list[str] = []
+        seen_picks: set[str] = set()
+        for slot_key, slot_zh in slot_labels:
+            ck = str(recs.get(slot_key) or "")
+            it = by_key.get(ck)
+            if not it or ck in seen_picks:
+                continue
+            seen_picks.add(ck)
+            h_name = it.get("primary_harness") or "coreagent"
+            p_id = it.get("profile_id") or OFFICIAL_ID
+            m_id = it.get("model_id") or ""
+            eff = it.get("efficiency_score")
+            vis = "图" if it.get("supports_vision") else "文"
+            pick_bits.append(f"[{slot_zh}]`{h_name}`+`{p_id}`/`{m_id}`(效{eff},{vis})")
+        if pick_bits:
+            lines.append("2. 推荐：" + "；".join(pick_bits))
+    else:
+        lines.append("2. 推荐：暂无日榜快照（可跑 `frago model-ranking refresh`）。")
+
+    # 3. Dispatch routing discipline
+    if role_type == ROLE_TYPE_EXECUTION:
+        lines.append(
+            "3. 分身路由：`frago employee clone --label <签> --harness <h> --profile <official|id> --model <m> --prompt-file <单>`。"
+            "主理人显式指定模型最高优先；轻查选极速、攻坚选强推理、读图避开纯文本、agy余量<20%切API；全榜 `frago model-ranking list`。"
+        )
+    else:
+        lines.append(
+            "3. 选型参考：详查 `frago model-ranking list` / `recommend --tier T1..T4`；主理人显式指定模型最高优先，读图任务避开纯文本模型。"
+        )
+
+    # Hard token budget clamp (<= max_tokens under conservative Tok/1.5)
+    max_chars = int(max_tokens * 1.5)
+    rendered = "\n".join(lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[: max_chars - 1].rstrip() + "…"
+    return rendered
+
+
+class CloneRoutingError(ValueError):
+    """Raised when `frago employee clone` routing violates subscription, channel, or vision guards."""
+
+    def __init__(self, message: str, *, error_code: str = "CLONE_ROUTING_INVALID") -> None:
+        super().__init__(message)
+        self.message = message
+        self.error_code = error_code
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "message": self.message,
+        }
+
+
+_DISPATCH_CLONE_ROUTING_CONTRACT = None
+
+
+def _get_dispatch_clone_routing_contract():
+    global _DISPATCH_CLONE_ROUTING_CONTRACT
+    if _DISPATCH_CLONE_ROUTING_CONTRACT is None:
+        from frago.ontology.runtime import (
+            build_dispatch_employee_clone_with_routing_contract,
+        )
+
+        _DISPATCH_CLONE_ROUTING_CONTRACT = (
+            build_dispatch_employee_clone_with_routing_contract()
+        )
+    return _DISPATCH_CLONE_ROUTING_CONTRACT
+
+
+def _validate_clone_routing_via_contract(
+    *,
+    caller_session_id: str,
+    employee_id: str,
+    caller_role_type: str,
+    caller_clone_depth: int,
+    target_harness: str,
+    target_profile_id: str | None,
+    target_model: str | None,
+    harness_subscription_state: str | None,
+    profile_channel_compatible: bool,
+) -> dict[str, Any]:
+    from frago.ontology.contracts import ontological_action
+
+    @ontological_action(_get_dispatch_clone_routing_contract())
+    def _exec(
+        *,
+        caller_session_id: str,
+        employee_id: str,
+        caller_role_type: str,
+        caller_clone_depth: int,
+        target_harness: str,
+        target_profile_id: str | None,
+        target_model: str | None,
+        harness_subscription_state: str | None,
+        profile_channel_compatible: bool,
+    ) -> dict[str, Any]:
+        return {
+            "routing_validated": True,
+            "target_harness": target_harness,
+            "target_profile_id": target_profile_id,
+            "target_model": target_model,
+        }
+
+    return _exec(
+        caller_session_id=caller_session_id,
+        employee_id=employee_id,
+        caller_role_type=caller_role_type,
+        caller_clone_depth=caller_clone_depth,
+        target_harness=target_harness,
+        target_profile_id=target_profile_id,
+        target_model=target_model,
+        harness_subscription_state=harness_subscription_state,
+        profile_channel_compatible=profile_channel_compatible,
+    )
+
+
+def resolve_and_validate_clone_routing(
+    *,
+    caller_session_id: str,
+    employee_id: str,
+    caller_role_type: str,
+    caller_clone_depth: int,
+    target_harness: str,
+    requested_profile: str | None = None,
+    explicit_model: str | None = None,
+    requires_vision: bool = False,
+    store: Any | None = None,
+    ranking_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve and Fail-Fast validate session-scoped routing for `frago employee clone`.
+
+    Rules enforced:
+    1. ``coreagent`` + ``--profile official`` -> rejected (no official subscription).
+    2. ``--profile official`` on any harness whose verified subscription state != ``subscribed`` -> rejected.
+    3. ``--profile <id|name>`` on a harness missing the required channel (e.g. codex lacking responses) -> rejected.
+    4. Retired ``workbuddy`` profile -> rejected.
+    5. When ``requires_vision=True`` and resolved model has ``supports_vision == False`` -> rejected with vision-capable alternatives.
+    6. When ``requested_profile`` is None -> defaults to ``WORKER_ROLE`` binding (never hardcoded ``MAIN_ROLE``).
+    7. ``explicit_model`` always takes highest priority (respects explicit human/caller model choice).
+    """
+    from frago.init.profile_manager import (
+        KIND_WORKBUDDY,
+        OFFICIAL_ID,
+        WORKER_ROLE,
+        load_profiles,
+        resolve_harness_effective_model,
+        resolve_worker_profile,
+    )
+    from frago.init.profile_targets import can_apply_to, missing_channel_reason
+    from frago.ontology.contracts import ActionContractError
+    from frago.ranking import (
+        get_harness_subscription_status_map,
+        load_latest_snapshot,
+        recommend_for_tier,
+        resolve_model_benchmark,
+    )
+
+    norm_harness = str(target_harness or "").strip().lower()
+    prof_store = store if store is not None else load_profiles()
+    snap = ranking_snapshot if ranking_snapshot is not None else load_latest_snapshot()
+    sub_map = get_harness_subscription_status_map(snap)
+    sub_rec = sub_map.get(norm_harness) or {}
+    sub_state = str(sub_rec.get("subscription_status") or "").strip().lower() or None
+
+    resolved_profile_id: str | None = None
+    resolved_profile_obj = None
+    channel_compatible = True
+
+    raw_prof = (requested_profile or "").strip()
+    if raw_prof:
+        if raw_prof.lower() == OFFICIAL_ID:
+            if norm_harness == "coreagent":
+                raise CloneRoutingError(
+                    "【已拒绝：coreagent 无官方订阅】CoreAgent 为内置内核，不支持 `--profile official`，请指定具体的 API Profile。",
+                    error_code="COREAGENT_OFFICIAL_FORBIDDEN",
+                )
+            if sub_state != "subscribed":
+                actual = sub_state or "未探测"
+                raise CloneRoutingError(
+                    f"【已拒绝：`{norm_harness}` 未查得官方订阅（当前状态：{actual}）】"
+                    f"严禁在未确认官方订阅时走 `--profile official`；请先完成 CLI 登录并运行 `frago model-ranking refresh`，或改用 `--profile <API Profile>`。",
+                    error_code="HARNESS_UNSUBSCRIBED",
+                )
+            resolved_profile_id = OFFICIAL_ID
+        else:
+            # Match by profile id or case-insensitive name
+            for p in prof_store.profiles:
+                if p.id == raw_prof or p.name.strip().lower() == raw_prof.lower():
+                    resolved_profile_obj = p
+                    break
+            if resolved_profile_obj is None:
+                raise CloneRoutingError(
+                    f"【已拒绝：找不到 Profile `{raw_prof}`】请检查 ID 或名称（运行 `frago profile list` 查看可用连接）。",
+                    error_code="PROFILE_NOT_FOUND",
+                )
+            if resolved_profile_obj.kind == KIND_WORKBUDDY:
+                raise CloneRoutingError(
+                    f"【已拒绝：Profile `{resolved_profile_obj.name}` 属于已退役的 workbuddy 连接】请换用其他可用 API Profile。",
+                    error_code="PROFILE_RETIRED",
+                )
+            if not can_apply_to(resolved_profile_obj, norm_harness):
+                reason = missing_channel_reason(resolved_profile_obj, norm_harness) or (
+                    f"Profile '{resolved_profile_obj.name}' 与 {norm_harness} 协议不兼容"
+                )
+                raise CloneRoutingError(
+                    f"【已拒绝：协议通道不兼容】{reason}",
+                    error_code="PROFILE_CHANNEL_INCOMPATIBLE",
+                )
+            resolved_profile_id = resolved_profile_obj.id
+    else:
+        # Default (when --profile omitted): prefer WORKER_ROLE binding over MAIN_ROLE
+        worker_conn = resolve_worker_profile(norm_harness)
+        if worker_conn is not None and worker_conn.kind != OFFICIAL_ID and worker_conn.id != OFFICIAL_ID:
+            resolved_profile_obj = worker_conn
+            resolved_profile_id = worker_conn.id
+            channel_compatible = can_apply_to(worker_conn, norm_harness)
+
+    # Resolve effective model: explicit_model ALWAYS wins (human/caller sovereignty)
+    clean_explicit_model = (explicit_model or "").strip() or None
+    if clean_explicit_model is not None:
+        resolved_model = clean_explicit_model
+    elif resolved_profile_obj is not None:
+        resolved_model = (resolved_profile_obj.default_model or "").strip() or None
+    elif resolved_profile_id == OFFICIAL_ID:
+        resolved_model = resolve_harness_effective_model(
+            norm_harness, role=WORKER_ROLE, explicit_model=None
+        )
+    else:
+        resolved_model = resolve_harness_effective_model(
+            norm_harness, role=WORKER_ROLE, explicit_model=None
+        )
+
+    # Vision capability guard: refuse pure-text models for explicit vision tasks
+    if requires_vision and resolved_model:
+        bm = resolve_model_benchmark(
+            resolved_model,
+            source_kind=(
+                "official_subscription"
+                if resolved_profile_id == OFFICIAL_ID
+                else "profile_api"
+            ),
+        )
+        if not bm.get("supports_vision"):
+            vision_picks = recommend_for_tier(snap, tier="T2", vision_only=True, top=2)
+            alt_hint = ""
+            if vision_picks:
+                alts = ", ".join(
+                    f"{p.get('primary_harness')}+{p.get('profile_id')}/{p.get('model_id')}"
+                    for p in vision_picks
+                )
+                alt_hint = f" 可改派支持读图的模型：{alts}。"
+            raise CloneRoutingError(
+                f"【已拒绝：纯文本模型防呆拦截】目标模型 `{resolved_model}` 不支持读图（supports_vision=false），"
+                f"禁止派发含读图要求的分身任务。{alt_hint}",
+                error_code="VISION_UNSUPPORTED",
+            )
+
+    try:
+        _validate_clone_routing_via_contract(
+            caller_session_id=caller_session_id or "sync:local",
+            employee_id=employee_id,
+            caller_role_type=caller_role_type,
+            caller_clone_depth=caller_clone_depth,
+            target_harness=norm_harness,
+            target_profile_id=resolved_profile_id,
+            target_model=resolved_model,
+            harness_subscription_state=sub_state,
+            profile_channel_compatible=channel_compatible,
+        )
+    except ActionContractError as exc:
+        raise CloneRoutingError(str(exc), error_code="ONTOLOGY_CONTRACT_VIOLATION") from exc
+
+    return {
+        "harness": norm_harness,
+        "profile_id": resolved_profile_id,
+        "profile_obj": resolved_profile_obj,
+        "model": resolved_model,
+        "subscription_state": sub_state,
+    }
+
 

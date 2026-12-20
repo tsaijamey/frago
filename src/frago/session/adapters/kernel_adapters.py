@@ -69,6 +69,12 @@ class TurnCompletionVerdict:
     stop_reason: str | None = None
     final_text: str = ""
     unknown: bool = False
+    turn_id: str | None = None
+    error: str | None = None
+    pending_bg_tasks: bool = False
+    canceled: bool = False
+    turn_outcome: str = "running"
+    stale_bg_converged: bool = False
 
 
 @runtime_checkable
@@ -415,12 +421,46 @@ class AgySessionAdapter:
 
         return translate_session(session_id)
 
-    def probe_turn_completion(
-        self, session_id: str, path: Path | None = None  # noqa: ARG002
-    ) -> TurnCompletionVerdict:
-        from frago.session.agy_store import latest_turn
+    @staticmethod
+    def _is_pane_idle_ready(pane_text: str) -> bool:
+        """校验实时 agy TUI 窗格是否已回到空闲就绪提示符且无活跃忙碌信号。"""
+        if not pane_text or not pane_text.strip():
+            return False
+        lines = [ln for ln in pane_text.splitlines() if ln.strip()]
+        tail = "\n".join(lines[-6:]) if lines else ""
+        if re.search(r"(?i:\besc\s+to\s+cancel\b)", tail) or re.search(
+            r"(?m:^(?!\s*○\s+Thought\b|\s*\|)[^\n]*\bGenerating(?:\.\.\.|…|\s+response\b))",
+            tail,
+        ):
+            return False
+        try:
+            from frago.agent_driver.drivers import agy as agy_driver
 
-        turn = latest_turn(session_id)
+            if not agy_driver._READY.matches(pane_text):
+                return False
+            if agy_driver.is_terminal_busy(pane_text):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
+    def probe_turn_completion(
+        self,
+        session_id: str,
+        path: Path | None = None,
+        *,
+        pane_text: str | None = None,
+    ) -> TurnCompletionVerdict:
+        """统一 agy 轮次完工真源（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）。
+
+        - 高频只读调用不传 ``pane_text``：仅按「主转录 + 未销账任务日志」双静默判定，严禁偷偷拉起 tmux 子进程；
+        - 拥有实时窗格的调用方传入 ``pane_text``：在双静默基础上额外校验窗格实测空闲就绪；
+        - 形态 A（普通命令 + 后续已推进工具 + 实质终答 + 非子代理/工作流 + 无未到期 Timer）：双静默 >= 60s 收敛；
+        - 形态 B（纯过渡播报等待 / 子代理与工作流等待 / 无回复）：保守双静默 >= 600s 收敛。
+        """
+        from frago.session import agy_store
+
+        turn = agy_store.latest_turn(session_id)
         if turn is None:
             return TurnCompletionVerdict(
                 done=False,
@@ -428,16 +468,100 @@ class AgySessionAdapter:
                 final_text="",
                 unknown=True,
             )
-        done = bool(turn.done)
-        stop_reason = "end_turn" if done else None
-        final_text = (
-            getattr(turn, "text", "") or getattr(turn, "summary", "") or ""
-        )
+        turn_id = getattr(turn, "turn_id", None)
+        turn_error = getattr(turn, "error", None)
+        turn_canceled = bool(getattr(turn, "canceled", False))
+        turn_outcome = str(getattr(turn, "turn_outcome", None) or ("completed" if turn.done else "running"))
+        final_text = getattr(turn, "text", "") or getattr(turn, "summary", "") or ""
+        pending_bg = bool(getattr(turn, "pending_bg_tasks", False))
+
+        if turn.done:
+            stop_reason = "canceled" if turn_canceled else "end_turn"
+            return TurnCompletionVerdict(
+                done=True,
+                stop_reason=stop_reason,
+                final_text=final_text,
+                unknown=False,
+                turn_id=turn_id,
+                error=turn_error,
+                pending_bg_tasks=False,
+                canceled=turn_canceled,
+                turn_outcome=turn_outcome,
+                stale_bg_converged=False,
+            )
+
+        if pending_bg and not turn_error:
+            pane_ok = True if pane_text is None else self._is_pane_idle_ready(pane_text)
+            if pane_ok:
+                task_ids = tuple(getattr(turn, "pending_bg_task_ids", ()) or ())
+                has_collab = bool(getattr(turn, "pending_bg_has_collab", False))
+                has_timers = bool(getattr(turn, "has_pending_timers", False))
+                post_bg_tools = bool(getattr(turn, "post_bg_tool_calls", False))
+                quiet_s = agy_store.pending_bg_dual_quiet_seconds(
+                    session_id,
+                    task_ids,
+                    transcript_file=path,
+                )
+                if quiet_s is not None:
+                    # 形态 A：仅普通 run_command + 后续至少 1 次工具推进 + 实质终答 + 双静默 >= 60s
+                    if (
+                        not has_collab
+                        and not has_timers
+                        and post_bg_tools
+                        and bool(final_text.strip())
+                        and quiet_s >= agy_store.abandoned_bg_idle_timeout_s()
+                    ):
+                        return TurnCompletionVerdict(
+                            done=True,
+                            stop_reason="stale_bg_abandoned_complete",
+                            final_text=final_text,
+                            unknown=False,
+                            turn_id=turn_id,
+                            error=None,
+                            pending_bg_tasks=False,
+                            canceled=False,
+                            turn_outcome="completed",
+                            stale_bg_converged=True,
+                        )
+                    # 形态 B：纯过渡播报 / 子代理与工作流等待 / 无回复 -> 保守双静默 >= 600s
+                    if quiet_s >= agy_store.pending_bg_idle_timeout_s():
+                        if final_text.strip():
+                            return TurnCompletionVerdict(
+                                done=True,
+                                stop_reason="stale_bg_idle_complete",
+                                final_text=final_text,
+                                unknown=False,
+                                turn_id=turn_id,
+                                error=None,
+                                pending_bg_tasks=False,
+                                canceled=False,
+                                turn_outcome="completed",
+                                stale_bg_converged=True,
+                            )
+                        return TurnCompletionVerdict(
+                            done=True,
+                            stop_reason="stale_bg_idle_timeout",
+                            final_text="",
+                            unknown=False,
+                            turn_id=turn_id,
+                            error=agy_store.PENDING_BG_IDLE_TIMEOUT_NOTE,
+                            pending_bg_tasks=False,
+                            canceled=False,
+                            turn_outcome="error",
+                            stale_bg_converged=True,
+                        )
+
         return TurnCompletionVerdict(
-            done=done,
-            stop_reason=stop_reason,
+            done=False,
+            stop_reason=None,
             final_text=final_text,
             unknown=False,
+            turn_id=turn_id,
+            error=turn_error,
+            pending_bg_tasks=pending_bg,
+            canceled=False,
+            turn_outcome=turn_outcome,
+            stale_bg_converged=False,
         )
 
     def probe_harness_idle(
@@ -459,8 +583,8 @@ class AgySessionAdapter:
             )
         )
 
-        # 核心防坑：当业务轮次已完成，即使停留在评分卡或待输入态，也裁决为空闲
-        completion = self.probe_turn_completion(session_id)
+        # 核心防坑：当业务轮次已完成（含双静默收敛），即使停留在评分卡或待输入态，也裁决为空闲
+        completion = self.probe_turn_completion(session_id, pane_text=target_text)
         if completion.done:
             return HarnessIdleVerdict(
                 is_busy=False,

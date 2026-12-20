@@ -1,241 +1,207 @@
 # 关键概念
 
-本文档解释 frago 项目中的核心概念及其来源。
+简体中文 · [English](concepts.md) · [返回 README](../README.zh-CN.md)
 
-![概念关系图](images/concepts-diagram-zh_20251209_133008_0.jpg)
+frago 是一套跑在本机上的 Agent OS，常驻的数字员工是它的核心主体。本文梳理核心实体、它们之间的关系，以及操作这些实体的命令。所有路径和命令均与 v1.5.154 一致。
 
----
-
-## frago 的概念
-
-以下概念是 frago 项目的原创设计。
-
-### Recipe（配方）
-
-**本质**：可执行的自动化脚本，带有元数据描述。
-
-**存放位置**（两级优先级）：
-1. `~/.frago/recipes/` - 用户级（最高优先级）
-2. `~/.frago/community-recipes/` - 社区级，装自 [frago-recipe-community](https://github.com/tsaijamey/frago-recipe-community)
-
-frago 包本身不带任何配方。
-
-**结构**（用户配方位于 `~/.frago/recipes/` 下）：
-```
-atomic/system/<name>/      # Python / shell 配方
-├── recipe.md              # 元数据（YAML frontmatter）
-└── recipe.py              # 执行脚本
-atomic/chrome/<name>/      # Chrome-js 配方（浏览器自动化）
-├── recipe.md
-└── recipe.js
-workflows/<name>/          # 编排型工作流
-├── recipe.md
-└── recipe.py
+```mermaid
+flowchart TB
+    C["主理人驾驶舱"] --> E["数字员工"]
+    E --> P["常驻岗位 (+R)"]
+    E --> K["可换内核 (~R)"]
+    K --> K1["CoreAgent"]
+    K --> K2["Claude Code / Codex"]
+    K --> K3["OpenCode / Antigravity"]
+    P --> L["工作台账与数据"]
+    L --> D["~/.frago/data"]
+    L --> G["知识与记忆"]
+    E --> W["浏览器与虚拟桌面"]
+    E --> R["零 Token 配方"]
+    E --> Q["决策卡"]
 ```
 
-配方扫描只认这三个子目录（`atomic/chrome`、`atomic/system`、`workflows`）下带
-`recipe.md` 的目录，放在别处不会被当成配方。
+读图顺序自上而下。你在驾驶舱里统筹；每位员工拥有常驻岗位、工作台账和共享本机文件，底层内核和工具可以随时更换。
 
-**元数据示例**：
-```yaml
----
-name: youtube_extract_video_transcript
-type: atomic
-runtime: chrome-js
-version: 1.0
-description: "提取 YouTube 视频的完整转录文本"
-use_cases:
-  - "批量提取视频字幕内容"
-  - "为视频创建索引或摘要"
-output_targets:
-  - stdout
----
-```
+## 1. 数字员工
 
-**特点**：
-- 可复用、可共享
-- AI 可通过元数据自动发现和选择
-- 支持多运行时（chrome-js、python、shell）
+聊天窗口一关，任务上下文就断了。数字员工跨会话保留岗位名称、职责范围、数据目录和工作台账。frago 首次启动会预置两位员工：`hr` 负责定义新岗位，`personal-assistant` 负责日常事务。
 
-### 事务目录与知识域
+### 常驻岗位与可换内核
 
-> 早先的 **Run（任务实例）**已退役。它的两件事——存产出、留经验——现在各有归属，
-> `~/.frago/projects/` 也已转为 frago 自己的会话账本，agent 不再往里写。
+岗位是长期稳定的一半，记为 `+R`：职责、边界、数据槽位、知识域和可用配方都写在这里。内核是可替换的一半，记为 `~R`：实际执行这一轮任务的模型或命令行智能体。更换内核时，岗位定义、工作台账和本机文件都不需要重写。
 
-**存产出**：一律落在 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/`，两层缺一不可。
+### 工作台账与跨岗交接
 
-```
-~/.frago/data/research/20260812-youtube-transcript/
-├── scripts/                # 验证过的脚本
-├── outputs/                # 结果文件
-└── screenshots/
-```
+每位员工维护一本工作台账，记录名下产出物和未完成事项。`frago employee ledger <post>` 查看台账，`frago employee sync-ledger <post>` 重新扫描 `~/.frago` 并登记新增资源。遇到跨岗事务，员工先用 `frago employee discover --domain <domain>` 找到责任人，再用 `frago employee ask` 发起异步协查，或用 `frago employee invoke` 发起受守卫约束的正式移交。结果回到发起方会话，`~/.frago/data` 下的文件把上下文交给下一棒。
 
-建目录之前先查现成落点，别另起炉灶：
+### 同岗分身
+
+执行岗可以把并行任务拆给多个同岗分身。分身由执行岗员工在自己的会话内发起，继承本岗语境与规矩，在独立目录（例如自己的 `git worktree`）里工作。完成后，分身把结果交回父会话。上限是 `depth=1`：分身不能再分身，管理岗也不能发起分身。
 
 ```bash
-frago context data:<关键词>        # 模糊匹配，只报命中落在哪儿
+frago employee list                                   # 查看在岗员工
+frago employee discover --domain research             # 找到负责该知识域的岗位
+frago employee invoke <post> "..."                    # 受守卫约束的跨岗移交
+frago employee ask <post> "..."                       # 异步向同侪提问
+frago employee clone --label "auth-tests" --cwd ../wt-auth "..."  # 在执行岗员工会话内发起（depth=1）
 ```
 
-**留经验**：走知识域，干活途中就存，不等事后补。
+### 一件任务从开始到结束
+
+1. 你在驾驶舱里打开一个岗位，或用 `frago employee invoke` 调用它。
+2. 岗位加载职责范围、数据槽位和规矩，把这一轮交给绑定的内核。
+3. 内核使用浏览器、虚拟桌面舞台、配方和共享文件完成任务。
+4. 遇到岔路时，员工递出决策卡；否则把产出写到 `~/.frago/data` 下。
+5. 工作台账登记新产出物，结果回到发起方会话。
+
+## 2. 可换内核
+
+岗位不绑死任何一家厂商。五个活跃内核运行在同一套契约之上：内置的 `CoreAgent`、`Claude Code`、`Codex`、`OpenCode` 和 `Antigravity`（`agy`）。`CoreAgent` 是默认内核，不需要外部命令行工具。五家都支持通过 `frago profile` 激活。
+
+两个全局槽位决定默认内核。`main_agent_kernel` 默认是 `coreagent`，`worker_agent_kernel` 默认是 `follow_main`。选定的内核不可用时，frago 以退出码 3 报错并给出修复路径，不会静默换核。
+
+岗位在创建时用 `--kernel-mode pinned|follow_main` 决定绑定模式，之后用 `frago employee bind <id> --kernel <core>` 更换绑定的内核。处于 `follow_main` 模式的岗位跟随全局主内核，处于 `pinned` 模式的岗位保留自己指定的内核。
+
+本体定义了七个正交能力切面，每个内核适配层都要实现：`identity_probe`、`lifecycle_action`、`transcript_sync`、`awaiting_input_probe`、`busy_probe`、`context_watermark` 和 `hook_injection`。每个切面按 native、adapted、fallback 三档适配。逐家内核的适配矩阵见 [Agent 内核](agent-cores.zh-CN.md)。
+
+### 内核槽位与切换
+
+两个全局槽位保存默认值，`frago profile default` 用于读取或设置它们。
+
+| 槽位 | 默认值 | 含义 |
+|---|---|---|
+| `main_agent_kernel` | `coreagent` | 交互会话使用的内核 |
+| `worker_agent_kernel` | `follow_main` | 工作轮次使用的内核；跟随主槽位 |
 
 ```bash
-frago def list                     # 有哪些域
-frago <域名> find                  # 域里已有什么
-frago <域名> save --name=<文档名> --data='{"tags":["..."]}' --content='[...]'
+frago profile list                            # Show saved API profiles
+frago profile targets                         # Show kernels available on this machine
+frago profile default                         # Read the current default kernel
+frago employee bind researcher --kernel codex  # Rebind one post without editing it
 ```
 
-**特点**：
-- 产出和经验分开存，各自可检索
-- 经验按域组织，跨会话、跨事务复用
-- 路径有硬约定，换台机器也找得到
+`frago profile targets` 还会说明某个内核为什么不可选。任务需要另一家命令行工具时，重新绑定岗位即可；岗位定义、工作台账和文件都不变。
 
-### 提示注入（Prompting）
+## 3. 明文文件里的共享上下文
 
-frago 在每次提交 prompt 时给 agent 注入提示，分两层：
+记忆保存在本机明文文件里，不关在封闭的聊天记录中。四类共享上下文各管一件事：
 
-- **静态规则**——随包发布的那批规则在 `~/.frago/hook/builtin-rules.json`，叠加
-  `~/.frago/hook-rules.json` 里的用户规则。毫秒级匹配、不需要配置、常驻
-  生效，用 `frago hook-rules` 管理（`list` / `show` / `add` / `enable` / `disable` /
-  `remove` / `validate` 改的都是这两份文件，不重建引擎）。
-- **LightAgent**——把最近几轮会话连同规则 / book / 经验域索引交给一个便宜
-  模型，换回一句该注入的提示。这一层要有可用的模型 profile 才存在；开关
-  在 `~/.frago/config.json` → `hook_review.enabled`（段缺失视为开），
-  `FRAGO_REVIEW=off` 可作会话级压过。设置页会展示两层此刻的实际状态。
+- **数据目录**：产出统一写入 `~/.frago/data/<主体>/<YYYYMMDD>-<slug>/`，两层缺一不可。新建目录前先跑 `frago context data:<关键词>` 查有没有现成落点。
+- **知识域**：按域保存结构化经验。用 `frago def list`、`frago <域名> find` 和 `frago <域名> save --name=<文档名> --data='{...}' --content='[...]'`。
+- **会话记忆**：`frago session list`、`frago session search`、`frago session ask` 和 `frago session read`。搜索覆盖 Claude Code、OpenCode、Codex 三个会话库。
+- **待办**：`frago todo add`、`frago todo list` 和 `frago todo done <id>`，每条待办一个 JSON 文件。
 
----
+![两支团队通过本机文件共享上下文](images/compare-crew-context-zh.png)
 
-## Claude Code 的概念（非 frago 原创）
+每位员工都直接读写这些文件。跨岗交接传的是文件路径和会话记录，下一棒直接从上一棒的产出继续。
 
-以下概念来自 [Claude Code](https://docs.anthropic.com/en/docs/claude-code)，frago 基于这些概念进行扩展。
+### 共享上下文命令
 
-### Skill（方法论）
-
-Skill 是 Claude Code 的文档架构设计，存放在 agent 的技能目录下（默认
-`~/.claude/skills/`；其他 agent 使用各自的技能目录）。
-
-**本质**：告诉 AI "如何做某类事情"的方法论文档。
-
-**示例**：`video-production` skill 描述了制作视频的完整流程：
-1. 拆分朗读稿，确定情感
-2. 生成配音，计算时长
-3. 录制画面，填入素材
-4. 合成视频，检查效果
-
-**特点**：
-- 每个人可以有自己的 skill（个性化）
-- 描述"做什么"和"为什么这样做"
-- 不包含具体的执行代码
-
-### Commands（Slash 命令）
-
-Claude Code 的 slash 命令机制，存放在 `.claude/commands/` 目录下。
-
-**本质**：快捷入口，触发特定的 AI 行为。
-
-> frago 早期依赖用户自己敲 `/frago.run`、`/frago.recipe`、`/frago.test` 来触发，**现在不是了**。
-> 该出现的知识由 hook 按事件自动推给 agent，不需要人记住该敲哪条；
-> 配方的起草与验证走 `frago recipe plan` / `create` / `validate`，见下。
-
----
-
-## frago 的贡献
-
-frago 不是发明了新概念，而是**将 Claude Code 的 skill 与 frago 的 recipe 关联起来**，并提供了一套完整的工具链。
-
-### Skill 与 Recipe 的关联
-
-| | Skill（Claude Code） | Recipe（frago） |
-|--|---------------------|-----------------|
-| 本质 | 方法论文档 | 可执行脚本 |
-| 回答的问题 | "做什么"、"为什么" | "怎么做" |
-| 可个性化 | ✅ 每个人不同 | ❌ 通用可共享 |
-| 可执行 | ❌ 只是文档 | ✅ 直接运行 |
-
-**关联方式**：Skill 文档中引用 Recipe 名称，告诉 AI 在特定步骤使用特定配方。
-
-**示例**（`video-production` skill 中）：
-```markdown
-### 阶段 2: 生成配音
-
-使用配方：`volcengine_tts_with_emotion`
-
-​```bash
-frago recipe run volcengine_tts_with_emotion \
-  --params '{"text": "[#兴奋]太棒了！", "output": "seg_001.wav"}'
-​```
+```bash
+frago context data:release-notes                          # Find an existing data folder
+frago def list                                            # List knowledge domains
+frago session search "launch checklist" --days 30 --top 5  # Search past sessions
+frago todo add "Review the pricing page"                  # Capture a follow-up
+frago employee ledger personal-assistant                  # Show an employee's ledger
+frago employee sync-ledger personal-assistant             # Rescan ~/.frago for new artifacts
 ```
 
-### 探索 → 固化 → 执行 闭环
+交接传的是路径，不是隐藏状态。任何员工、内核或终端会话都能接手同一个目录继续工作。
 
-这一闭环由 recipe 命令面承担：
+## 4. 两个工作空间与决策卡
 
-```
-agent 干活，边干边 frago <域名> save    探索研究，经验当场入库
-     ↓
-frago recipe plan                       把经验起草成配方规格
-     ↓
-frago recipe create                     按规格生成配方
-     ↓
-frago recipe validate + run             验证配方，趁上下文还在
-```
+### 真机浏览器与虚拟桌面
 
-**核心价值**：
-- 第一次：AI 替你探索，经验当场沉淀
-- 之后：直接调用配方，不再重复探索
+`frago browser` 通过扩展桥驱动已登录的浏览器。默认使用 Chrome for Testing，取不到时回退到本机已安装的浏览器。页面按彩色标签组管理，后台操作不抢焦点，传 `scroll --activate` 才把页面切到前台。`frago desktop` 驱动虚拟桌面舞台，支持 tmux、浏览器、图片、视频、HTML 幻灯片、字幕条、语音、镜头移动和录制的分镜脚本。CDP 端口只开放 9222 和 9223。
 
-> 注：固化这一步需要你手动发起，frago 不会替你决定哪段探索值得变成配方。
+### 决策卡与决策收件箱
 
----
+需要业务判断的路口，员工调用 `frago app ask` 递出一张决策卡。卡片有四种组件：`single-choice`、`multi-choice`、`text-answer` 和 `choice-and-text`。选项格式是 `KEY|短名|后果`，至多标一个推荐项。无人值守或定时会话用 `frago app propose` 把非阻塞提案放进决策收件箱。定时会话不允许发出交互式决策卡。
 
-## 与其他概念的对比
-
-### vs 工作流节点（Dify/Coze/n8n）
-
-| | 工作流节点 | frago Recipe |
-|--|-----------|--------------|
-| 创建方式 | 手动拖拽/AI 辅助画图 | 探索后 AI 辅助创建 |
-| 产出物 | 流程图（需要维护） | 可执行脚本（直接运行） |
-| 调试方式 | 进平台、看图、改配置 | AI 自动处理 |
-
-### vs RAG
-
-| | RAG | frago Skill + Recipe |
-|--|-----|---------------------|
-| 知识形式 | 碎片化的向量 | 结构化的文档 + 可执行脚本 |
-| 检索方式 | 语义相似度 | AI 直接阅读文档 |
-| 适用场景 | 海量知识库 | 个人/团队的有限任务集 |
-| 复杂度 | 高（需要向量数据库） | 低（只是文件） |
-
-### Session（Agent 会话）
-
-**本质**：AI agent 执行过程的实时记录。
-
-**存放位置**：`~/.frago/sessions/{agent_type}/{session_id}/`
-
-**结构**：
-```
-~/.frago/sessions/claude/abc123/
-├── metadata.json    # 会话元数据（项目、时间、状态）
-├── steps.jsonl      # 执行步骤（消息、工具调用）
-├── summary.json     # 会话摘要（统计信息）
-└── raw.jsonl        # 原文副本（agent 自己的记录原样留一份）
+```bash
+frago app ask single-choice --question "Ship to beta?" \
+  --option "A|Yes|Enable beta users today" --option "B|No|Hold for one week" --recommended A
+frago app propose single-choice --question "Publish the updated pricing copy?" \
+  --why "Low risk, can wait" \
+  --option "A|Publish|Update public pricing copy" --option "B|Hold|Keep current draft" --recommended A
 ```
 
-`metadata.json` 只有 frago 亲自监控过的会话才有；从 agent 已有记录同步进来的会话
-可能只有 `raw.jsonl`，读的时候会就地派生一份最小元数据。
+## 5. 零 Token 配方与规则复核
 
-**特点**：
-- 通过文件系统监控实时监控
-- 监控多种 Agent 类型——Claude Code、codex、opencode、agy（Cursor、Cline 只在类型里占位，尚未接入）
-- 支持 Agent 行为的事后分析
+### 探索一次，写成代码
 
----
+第一次运行由数字员工调用模型探索。流程跑通后，用 `frago recipe plan`、`frago recipe create` 和 `frago recipe validate` 把它写成可执行代码。之后每次重跑都不消耗 Token，结果保持一致。配方运行在内核级路径隔离中（Linux 用 `bwrap`，macOS 用 `sandbox-exec`），凭据和出站网络不在隔离范围内。
 
-## 总结
+配方来源按 User > Community > Official 的顺序查找。安装包自带三个 Official 飞书配方：`feishu_console`、`feishu_send_message` 和 `feishu_stream_messages`。`frago recipe list --source` 只接受 `user`、`community` 或 `all`。
 
-- **Skill**（Claude Code）：方法论，告诉 AI 如何做事
-- **Recipe**（frago）：配方，具体怎么执行
-- **知识域**（frago）：经验按域沉淀，跨会话复用（`frago def list`、`frago <域名> find/save`）
-- **Session**（frago）：Agent 会话，实时执行监控
-- **frago 的贡献**：将所有概念关联，提供探索→固化→执行→监控的工具链
+### 规则、钩子与 LightAgent
+
+后台有两层复核。静态规则放在 `~/.frago/hook/builtin-rules.json` 和 `~/.frago/hook-rules.json`，毫秒级匹配事件，用 `frago hook-rules` 管理。LightAgent 在三个时刻把最近几轮会话连同规则、book 和知识域索引交给一个低成本模型：提交提示词之前、一轮结束时、执行否决之前。开关在 `~/.frago/config.json` 的 `hook_review.enabled`，`FRAGO_REVIEW=off` 可在单个会话内覆盖。
+
+### 配方与守卫命令
+
+```bash
+frago recipe list                          # List recipes across all sources
+frago recipe list --source user            # Only your recipes (user|community|all)
+frago recipe info feishu_console           # Show metadata and parameters
+frago recipe run feishu_console --params '{"action":"status"}'
+frago recipe plan my_report --prompt "Build a weekly summary from local files"
+frago recipe create my_report
+frago recipe validate ~/.frago/recipes/atomic/system/my_report
+frago hook-rules list                      # Show static hook rules
+```
+
+配方是保存在 `~/.frago/recipes/` 下的可审查代码。不要把密钥写进配方文件，改用密钥存储传入。
+
+## 6. 跨出单机
+
+| 能力 | 命令 | 作用 |
+|---|---|---|
+| 定时任务 | `frago schedule` | 按 cron 或间隔运行配方、提示词或命令，可绑定员工 |
+| 跨机结对 | `frago team` | 经中继把两台机器上两个人的会话结成一个 team |
+| 远程控制 | `frago remote` | 向另一台 frago 实例发送任务并读取回复 |
+| 消息渠道 | `frago channel` | 把飞书等渠道接到数字员工 |
+| 用量账本 | `frago usage report` | 合并三个来源的每日 Token 用量 |
+| 项目资源 | `frago workspace` | 从扫描根目录收集技能、记忆和项目文件 |
+
+### 定时、结对与远程
+
+```bash
+frago schedule add my_report --cron "0 8 * * *" --employee analyst --notify-on change
+frago team open                                         # Start a pair and print the join code
+frago remote add prod --url <url> --token <token>       # Save another frago instance
+frago usage report                                      # Daily token usage from three sources
+frago workspace collect --dry-run                       # Preview collected project resources
+```
+
+定时任务可以绑定员工并在内容变化时通知。远程实例把一条任务交给另一台 frago 的主理人助理并等待回复。第二台机器的配置步骤见[服务端部署](server-deployment.zh-CN.md)。
+
+## 7. 与邻近概念的区别
+
+| 邻近概念 | 它是什么 | frago 的不同 |
+|---|---|---|
+| Skill | 给智能体的方法论文档 | frago 把它放进有台账的岗位里运行，并配合可执行配方 |
+| 工作流编排器 | 拖拽节点画出的流程图 | frago 配方从一次观察到的运行中生成脚本，不需要维护流程图 |
+| RAG | 对文档分块的向量检索 | frago 用明文文件和结构化知识域，由智能体直接阅读 |
+| 多智能体框架 | 在一个脚本里用提示词定义角色 | frago 岗位持久保存在磁盘上，配有数据目录、规矩和有界分身 |
+
+## 8. 概念速查表
+
+| 概念 | 解决什么问题 | 核心命令 | 保存位置 |
+|---|---|---|---|
+| 数字员工 | 持续负责一项长期工作 | `frago employee list` | `~/.frago/employees/` |
+| 常驻岗位 (+R) | 长期稳定的职责与边界 | `frago employee hire` | `~/.frago/employees/` |
+| 可换内核 (~R) | 换模型不丢岗位 | `frago employee bind <id> --kernel <core>` | 岗位配置 |
+| 工作台账 | 记录名下产出物 | `frago employee ledger <post>` | `~/.frago/` |
+| 同岗分身 | 有上限的并行工作 | `frago employee clone` | 独立工作目录 |
+| 共享上下文 | 跨会话记忆 | `frago context data:<关键词>` | `~/.frago/data/` |
+| 知识域 | 可复用的结构化经验 | `frago def list` | 知识域文件 |
+| 决策卡 | 路口的一次清晰选择 | `frago app ask` | 会话界面 |
+| 零 Token 配方 | 不耗模型成本地重跑 | `frago recipe run` | `~/.frago/recipes/` |
+| 真机浏览器 | 在已登录页面里工作 | `frago browser navigate` | 浏览器配置目录 |
+| 定时任务 | 按时间运行工作 | `frago schedule add` | 定时任务配置 |
+| 跨机结对 | 跨机器配对会话 | `frago team open` | 中继会话 |
+| 虚拟桌面 | 可脚本控制的舞台与录制 | `frago desktop up` | 舞台运行时 |
+| 用量账本 | 每日 Token 汇总 | `frago usage report` | 用量记录 |
+
+**下一步**：[使用指南](user-guide.zh-CN.md) · [Agent 内核](agent-cores.zh-CN.md) · [架构北极星图](architecture-north-star.zh-CN.md) · [返回 README](../README.zh-CN.md)

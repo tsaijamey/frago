@@ -172,14 +172,29 @@ def test_pre_tool_use把规则全文并进reason():
     assert "frago def save" in out["reason"]
 
 
-def test_pre_tool_use没有意见时回ask而不是allow():
-    """**安全要点，也是实测撞出来的。** agy 的 PreToolUse 契约里 ``decision`` 是必填，缺了
-    它 agy 按拒绝处理——2026-10-14 实测：垫片回 ``{}``，一条无害的 echo 也被挡下。所以没
-    意见时回 ``ask``（交回 agy 自己的权限流程），NEVER 回 ``allow``（那等于静默放行）。"""
-    assert agy_hook.translate_output("PreToolUse", {"hookSpecificOutput": {}}) == {
-        "decision": "ask"
-    }
-    assert agy_hook.translate_output("PreToolUse", {}) == {"decision": "ask"}
+def test_pre_tool_use没有意见时返回空字典不强加ask或allow():
+    """2026-12-11 在 agy v1.5.29 实机核验：
+    - 缺 decision 的 ``{}`` JSON 会被 agy 硬拒绝；
+    - ``{"decision": "ask"}`` 在 v1.5.27+ 会导致无静态权限资源工具（如 update_steps）
+      在无头 -p / 自主模式下被 custom(tool:...) 误拒；
+    - ``{"decision": "allow"}`` 会绕过 agy 自身权限系统。
+    因此 translate_output 无意见时返回空 dict ``{}``，由 run() 以空 stdout + exit 0 交还 agy 默认权限流程。"""
+    assert agy_hook.translate_output("PreToolUse", {"hookSpecificOutput": {}}) == {}
+    assert agy_hook.translate_output("PreToolUse", {}) == {}
+
+
+def test_pre_tool_use显式ask规则原样透传零退化():
+    """引擎显式要求 ask 时必须原样返回 {"decision": "ask", ...}，零退化。"""
+    out = agy_hook.translate_output(
+        "PreToolUse",
+        {
+            "hookSpecificOutput": {
+                "permissionDecision": "ask",
+                "permissionDecisionReason": "需要人工二次确认",
+            }
+        },
+    )
+    assert out == {"decision": "ask", "reason": "需要人工二次确认"}
 
 
 def test_defer翻成ask():
@@ -273,19 +288,26 @@ def test_pre_tool_use一路走通(runner, monkeypatch):
     assert seen["payload"]["tool_input"] == {"command": "rm -rf /tmp/x"}
 
 
-def test_坏输入降级成ask不炸(runner, monkeypatch):
-    """垫片出错 MUST 静默降级成"我不管，按 agy 自己的规矩来"，而不是把会话打断，也不是放行。"""
+def test_坏输入降级为空stdout交还默认权限不炸(runner, monkeypatch):
+    """垫片遇到坏输入时以 exit 0 + 空 stdout 交还 agy 默认权限流程，不吐 `{}`（会被硬拒）也不回 `ask`（会误拒无资源工具）。"""
     monkeypatch.setattr(agy_hook, "_call_engine", lambda p: pytest.fail("坏输入不该问引擎"))
     for bad in ("", "not json", "[1,2,3]"):
         result = runner.invoke(agy_hook.agy_hook, ["--event", "PreToolUse"], input=bad)
         assert result.exit_code == 0
-        assert json.loads(result.output) == {"decision": "ask"}
+        assert result.output == ""
 
 
-def test_引擎不可用时降级成ask(monkeypatch):
-    """引擎不在 / 超时 / 吐的不是 JSON，PreToolUse 回 ask——规则失效好过会话挂死。"""
+def test_引擎不可用或无命中规则时返回空stdout交还默认权限(runner, monkeypatch):
+    """引擎无意见 / 不可用时，translate_output 返回 {} 且 CLI 输出空 stdout + exit 0。"""
     monkeypatch.setattr(agy_hook, "_call_engine", lambda p: {})
-    assert agy_hook.translate_output("PreToolUse", {}) == {"decision": "ask"}
+    assert agy_hook.translate_output("PreToolUse", {}) == {}
+    result = runner.invoke(
+        agy_hook.agy_hook,
+        ["--event", "PreToolUse"],
+        input=json.dumps({"toolCall": {"name": "update_steps", "args": {"steps": []}}}),
+    )
+    assert result.exit_code == 0
+    assert result.output == ""
 
 
 # ── PreInvocation：引擎那一侧的 UserPromptSubmit ─────────────────────

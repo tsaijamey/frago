@@ -276,11 +276,24 @@ async def serve_app_config(name: str, request: Request):
         except Exception:
             pass
         try:
-            from frago.init.config_manager import get_desktop_narration_mode
+            from frago.init.config_manager import get_desktop_settings
 
-            config["narrationMode"] = get_desktop_narration_mode()
+            dt_cfg = get_desktop_settings()
+            config["narrationMode"] = dt_cfg.narration_mode
+            config["continuousListening"] = dt_cfg.continuous_listening
+            config["resolution"] = dt_cfg.resolution
+            config["fps"] = dt_cfg.fps
+            config["operatorAgent"] = dt_cfg.operator_agent
+            if "desktop" not in config and "×" in dt_cfg.resolution:
+                parts = dt_cfg.resolution.split("×", 1)
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    config["desktop"] = {"w": int(parts[0]), "h": int(parts[1])}
         except Exception:
             config["narrationMode"] = "broadcast"
+            config["continuousListening"] = False
+            config["resolution"] = "1920×1080"
+            config["fps"] = 30
+            config["operatorAgent"] = None
     config["apiBase"] = "/api" if owner else None
     config["readOnly"] = not owner
     config["recipeName"] = name

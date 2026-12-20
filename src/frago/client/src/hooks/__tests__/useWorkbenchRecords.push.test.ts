@@ -9,7 +9,7 @@
  * 喂的是服务端 `create_message` 真实发出的那个形状：type / timestamp / data。
  */
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type Handler = (msg: unknown) => void;
 const handlers = new Map<string, Set<Handler>>();
@@ -30,10 +30,13 @@ vi.mock('@/api/websocket', async (importOriginal) => {
 
 import {
   clearWorkbenchRecordsCache,
+  mergePushed,
   PAGE_SIZE,
   useWorkbenchRecords,
   type WorkbenchRecord,
 } from '../useWorkbenchRecords';
+import { getSessionSyncEngine, resetSessionSyncEngine } from '@/services/sessionSyncEngine';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
 const SID = '00a02979-7eb4-5c70-94ae-867c8281e3f6';
 
@@ -72,8 +75,14 @@ function push(records: WorkbenchRecord[], sessionId = SID) {
 describe('中栏收实时推送', () => {
   beforeEach(() => {
     handlers.clear();
+    resetSessionSyncEngine();
     clearWorkbenchRecordsCache();
     vi.unstubAllGlobals();
+    getSessionSyncEngine().start();
+  });
+
+  afterEach(() => {
+    resetSessionSyncEngine();
   });
 
   it('推来一整场历史，只留窗内那几条新的——旧对话不许接在最新内容后面', async () => {
@@ -134,5 +143,91 @@ describe('中栏收实时推送', () => {
 
     act(() => push([record(300)], 'ffffffff-1111-2222-3333-444444444444'));
     expect(result.current.records).toHaveLength(PAGE_SIZE);
+  });
+
+  it('切会话与异源载荷回归：活跃父会话持续推送时切到子会话，绝不把父会话记录混入子会话或其缓存', async () => {
+    const parentSid = 'e6930012-a8b6-4679-a236-0488ede1914f';
+    const childSid = '1dfc716f-1a74-42cc-a77c-ea030ca8e533';
+
+    const mkFor = (sid: string, seq: number, id: string, text: string): WorkbenchRecord => ({
+      id,
+      session_id: sid,
+      group_id: null,
+      seq,
+      ts: 1_797_483_529_000 + seq,
+      kind: 'agent.say',
+      agent_path: [],
+      payload: { text },
+      raw_available: true,
+    });
+
+    const parentInitial = [
+      mkFor(parentSid, 2495, 'ag1281:say', '父会话第 2495 条'),
+      mkFor(parentSid, 2496, 'ag1282:say', '父会话第 2496 条'),
+    ];
+    const childInitial = [
+      mkFor(childSid, 0, 'ag0', '子会话第 0 条'),
+      mkFor(childSid, 61, 'ag31:say', '子会话第 61 条'),
+    ];
+
+    // 1. mergePushed 传入目标 sessionId 时严格剔除异源高 seq 记录（即使 prev/batch 混传）
+    const parentNext = mkFor(parentSid, 2497, 'ag1283:say', '父会话实时增量');
+    expect(mergePushed(childInitial, [parentNext], childSid)).toEqual(childInitial);
+    expect(mergePushed([...childInitial, parentNext], [], childSid)).toEqual(childInitial);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        const sid = decodeURIComponent(url.match(/sessions\/([^/]+)\/records/)?.[1] ?? '');
+        const rows = sid === parentSid ? parentInitial : sid === childSid ? childInitial : [];
+        return { ok: true, json: async () => rows } as Response;
+      })
+    );
+
+    // 2. 先打开活跃父会话
+    const { result, rerender } = renderHook(
+      ({ sid, live }) => useWorkbenchRecords(sid, { live }),
+      { initialProps: { sid: parentSid as string | null, live: true } }
+    );
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+      expect(result.current.recordsSessionId).toBe(parentSid);
+      expect(result.current.records).toHaveLength(2);
+    });
+
+    // 3. 切到子会话，并在子会话上遭遇「父会话推送」与「信封标 childSid 但内部夹带父会话记录」的异常推送
+    rerender({ sid: childSid, live: false });
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+      expect(result.current.recordsSessionId).toBe(childSid);
+      expect(result.current.records).toHaveLength(2);
+    });
+
+    act(() => {
+      push([parentNext], parentSid);
+      push([parentNext], childSid);
+      useSessionLedgerStore.getState().applyRecordsSnapshot(childSid, [parentNext]);
+    });
+
+    expect(result.current.records.every((r) => r.session_id === childSid)).toBe(true);
+    expect(result.current.records.map((r) => r.id)).toEqual(['ag0', 'ag31:say']);
+
+    // 4. 切回父会话再切回子会话（走内存缓存命中路径），确认两场缓存均零污染
+    rerender({ sid: parentSid, live: true });
+    expect(result.current.recordsSessionId).toBe(parentSid);
+    expect(result.current.records.every((r) => r.session_id === parentSid)).toBe(true);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    rerender({ sid: childSid, live: false });
+    expect(result.current.recordsSessionId).toBe(childSid);
+    expect(result.current.records.every((r) => r.session_id === childSid)).toBe(true);
+    expect(result.current.records.map((r) => r.id)).toEqual(['ag0', 'ag31:say']);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.records.every((r) => r.session_id === childSid)).toBe(true);
   });
 });

@@ -17,11 +17,14 @@ Layer: lower domain store — NEVER imports ``frago.server`` or ``frago.cli``.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -52,6 +55,28 @@ from frago.ontology.runtime import (
 )
 
 _logger = logging.getLogger(__name__)
+_YAML_SAFE_LOADER: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_LEDGER_CACHE_LOCK = threading.Lock()
+_LEDGER_CACHE_MAX = 64
+# abs_path -> ((mtime_ns, size, ino), parsed_dict)
+_LEDGER_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict[str, Any]]] = OrderedDict()
+
+
+def _yaml_safe_load(raw_text: str) -> Any:
+    """使用 libyaml C 扩展（CSafeLoader）加速解析大账本 YAML，缺 C 扩展时回退 SafeLoader。"""
+    return yaml.load(raw_text, Loader=_YAML_SAFE_LOADER)  # noqa: S506
+
+
+def _invalidate_ledger_cache(path: Path) -> None:
+    key = os.path.abspath(path)
+    with _LEDGER_CACHE_LOCK:
+        _LEDGER_CACHE.pop(key, None)
+
+
+def clear_ledger_cache() -> None:
+    """清空进程内员工账本缓存（测试隔离或强制冷读使用）。"""
+    with _LEDGER_CACHE_LOCK:
+        _LEDGER_CACHE.clear()
 
 VALID_AGENT_KERNELS: tuple[str, ...] = (
     "claude",
@@ -562,6 +587,7 @@ def delete_post(
         lkg_path_for(target_path).unlink(missing_ok=True)
         ledger_path.unlink(missing_ok=True)
         lkg_path_for(ledger_path).unlink(missing_ok=True)
+        _invalidate_ledger_cache(ledger_path)
     if old_avatar_file:
         referenced: set[str] = set()
         for other in list_posts(base_dir=base_dir):
@@ -1075,24 +1101,54 @@ def load_ledger(
     *,
     base_dir: Path | None = None,
 ) -> EmployeeLedger | None:
-    """Load a post's ledger, or `None` when it has never been written."""
+    """Load a post's ledger, or `None` when it has never been written.
+
+    Uses ``yaml.CSafeLoader`` (with ``SafeLoader`` fallback) plus an ``(mtime_ns, size, ino)``
+    in-process cache so repeated reads of large ledgers do not re-parse megabytes of YAML on
+    every request while immediately invalidating on any file modification.
+    """
     path = employee_ledger_path(member_post_id, base_dir)
-    if not path.is_file():
+    try:
+        st = os.stat(path)
+    except OSError:
+        _invalidate_ledger_cache(path)
         return None
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    cache_key = os.path.abspath(path)
+    with _LEDGER_CACHE_LOCK:
+        cached = _LEDGER_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            _LEDGER_CACHE.move_to_end(cache_key)
+            return EmployeeLedger.from_dict(copy.deepcopy(cached[1]))
+
     with locked_file(path, exclusive=False):
-        if not path.is_file():
-            return None
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            st = os.stat(path)
+        except OSError:
+            _invalidate_ledger_cache(path)
+            return None
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        with _LEDGER_CACHE_LOCK:
+            cached = _LEDGER_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig:
+                _LEDGER_CACHE.move_to_end(cache_key)
+                return EmployeeLedger.from_dict(copy.deepcopy(cached[1]))
+        try:
+            raw = _yaml_safe_load(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 raw.setdefault("member_post_id", member_post_id)
+                with _LEDGER_CACHE_LOCK:
+                    _LEDGER_CACHE[cache_key] = (sig, copy.deepcopy(raw))
+                    _LEDGER_CACHE.move_to_end(cache_key)
+                    while len(_LEDGER_CACHE) > _LEDGER_CACHE_MAX:
+                        _LEDGER_CACHE.popitem(last=False)
                 return EmployeeLedger.from_dict(raw)
             raise ValueError(f"Expected YAML mapping in {path}")
         except Exception as exc:
             lkg = lkg_path_for(path)
             if lkg.is_file():
                 try:
-                    lkg_raw = yaml.safe_load(lkg.read_text(encoding="utf-8"))
+                    lkg_raw = _yaml_safe_load(lkg.read_text(encoding="utf-8"))
                     if isinstance(lkg_raw, dict):
                         backup_corrupted_file(path, reason="ledger_read_lkg")
                         _logger.warning("Recovered employee ledger %s from LKG backup (%s)", path, exc)
@@ -1125,6 +1181,7 @@ def save_ledger(
     )
     with locked_file(target_path):
         atomic_write_text(target_path, content, save_lkg=True)
+    _invalidate_ledger_cache(target_path)
     return target_path
 
 

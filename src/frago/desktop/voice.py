@@ -68,6 +68,7 @@ from contextlib import suppress
 from pathlib import Path
 
 ENGINE = "edge"
+LOCAL_FALLBACK_ENGINE = "local_system"
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
 EMOTIONAL_ZH_VOICE = "zh-CN-XiaoxiaoNeural"
 EMOTIONAL_ZH_MALE_VOICE = "zh-CN-YunxiNeural"
@@ -150,13 +151,17 @@ def _paths(key: str, engine: str = ENGINE) -> tuple[Path, Path]:
     return base.with_suffix(".mp3"), base.with_suffix(".json")
 
 
-def audio_path(key: str, engine: str = ENGINE) -> Path | None:
+def audio_path(key: str, engine: str | None = None) -> Path | None:
     """指纹对应的缓存音频。指纹形状不对或文件不在都给 None——这条给 HTTP 路由用，
     路径拼接之前先把形状卡死，别让一个 `../` 走进文件系统。"""
     if not _KEY_RE.match(key or ""):
         return None
-    audio, meta = _paths(key, engine)
-    return audio if audio.is_file() and meta.is_file() else None
+    engines = (engine,) if engine else (ENGINE, LOCAL_FALLBACK_ENGINE)
+    for eng in engines:
+        audio, meta = _paths(key, eng)
+        if audio.is_file() and meta.is_file():
+            return audio
+    return None
 
 
 # ── 参数 ────────────────────────────────────────────────────────────────
@@ -368,6 +373,235 @@ async def synthesize(text: str, voice: str = DEFAULT_VOICE, rate: str = "+0%",
 def synthesize_sync(*args, **kwargs) -> dict:
     """命令行那一侧没有事件循环，给它一个同步入口。"""
     return asyncio.run(synthesize(*args, **kwargs))
+
+
+def _estimate_duration_ms(text: str) -> int:
+    """估算本地系统语音的大致时长（毫秒），用于无精确边界或浏览器兜底计时。"""
+    cleaned = normalize_text(text)
+    if not cleaned:
+        return 800
+    cjk_count = len(_CJK_RE.findall(cleaned))
+    non_cjk_words = len(re.findall(r"[A-Za-z0-9]+", cleaned))
+    est_ms = int(cjk_count * 210 + non_cjk_words * 340 + 450)
+    return max(900, min(25_000, est_ms))
+
+
+def probe_local_tts_backend() -> dict:
+    """零配置跨平台探测本机离线系统 TTS 兜底能力（供 Edge TTS 断流时自动接管）。"""
+    import platform
+
+    sys_name = platform.system().lower()
+    ffmpeg = shutil.which("ffmpeg")
+    if sys_name == "darwin":
+        say_bin = shutil.which("say")
+        if say_bin and ffmpeg:
+            return {
+                "available": True,
+                "backend": "macos_say",
+                "binary": say_bin,
+                "encoder": ffmpeg,
+            }
+        return {
+            "available": False,
+            "backend": "browser_speech_synthesis",
+            "reason": "missing_say_or_ffmpeg",
+        }
+    if sys_name == "linux":
+        espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+        if espeak and ffmpeg:
+            return {
+                "available": True,
+                "backend": "linux_espeak",
+                "binary": espeak,
+                "encoder": ffmpeg,
+            }
+        return {
+            "available": False,
+            "backend": "browser_speech_synthesis",
+            "reason": "missing_espeak_or_ffmpeg",
+        }
+    if sys_name == "windows":
+        pwsh = shutil.which("powershell") or shutil.which("pwsh")
+        if pwsh and ffmpeg:
+            return {
+                "available": True,
+                "backend": "windows_sapi",
+                "binary": pwsh,
+                "encoder": ffmpeg,
+            }
+        return {
+            "available": False,
+            "backend": "browser_speech_synthesis",
+            "reason": "missing_powershell_or_ffmpeg",
+        }
+    return {
+        "available": False,
+        "backend": "browser_speech_synthesis",
+        "reason": "unsupported_platform",
+    }
+
+
+def _run_local_system_tts_sync(text: str, lang: str, probe: dict) -> bytes:
+    """调用系统本地离线语音并编码为 24kHz 48kbps 单声道 MP3。"""
+    import subprocess
+
+    backend = probe.get("backend")
+    binary = str(probe.get("binary") or "")
+    encoder = str(probe.get("encoder") or "")
+    if not binary or not encoder:
+        raise VoiceFailed("本地系统 TTS 兜底不可用")
+
+    with tempfile.TemporaryDirectory(prefix="frago-local-tts-") as tmpdir:
+        tmp = Path(tmpdir)
+        mp3_out = tmp / "out.mp3"
+        if backend == "macos_say":
+            raw_aiff = tmp / "raw.aiff"
+            sys_voice = "Tingting" if lang == "zh" else "Samantha"
+            cmd = [binary, "-o", str(raw_aiff), "-v", sys_voice, text]
+            res = subprocess.run(cmd, capture_output=True, timeout=15)
+            if res.returncode != 0 or not raw_aiff.is_file():
+                # 系统未装指定音色时退回默认系统嗓子
+                res = subprocess.run(
+                    [binary, "-o", str(raw_aiff), text],
+                    capture_output=True,
+                    timeout=15,
+                )
+            if res.returncode != 0 or not raw_aiff.is_file():
+                raise VoiceFailed("macOS say 本地合成失败")
+            src_file = raw_aiff
+        elif backend == "linux_espeak":
+            raw_wav = tmp / "raw.wav"
+            v_arg = "zh" if lang == "zh" else "en"
+            res = subprocess.run(
+                [binary, "-v", v_arg, "-w", str(raw_wav), text],
+                capture_output=True,
+                timeout=15,
+            )
+            if res.returncode != 0 or not raw_wav.is_file():
+                raise VoiceFailed("Linux espeak 本地合成失败")
+            src_file = raw_wav
+        elif backend == "windows_sapi":
+            raw_wav = tmp / "raw.wav"
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$s.SetOutputToWaveFile('{str(raw_wav)}'); "
+                "$s.Speak($env:FRAGO_TTS_TEXT); $s.Dispose()"
+            )
+            env = dict(os.environ, FRAGO_TTS_TEXT=text)
+            res = subprocess.run(
+                [binary, "-NoProfile", "-Command", ps_script],
+                capture_output=True,
+                env=env,
+                timeout=15,
+            )
+            if res.returncode != 0 or not raw_wav.is_file():
+                raise VoiceFailed("Windows SAPI 本地合成失败")
+            src_file = raw_wav
+        else:
+            raise VoiceFailed(f"不支持的本地 TTS 后端: {backend}")
+
+        enc = subprocess.run(
+            [
+                encoder,
+                "-y",
+                "-i",
+                str(src_file),
+                "-ar",
+                str(SAMPLE_RATE),
+                "-ac",
+                "1",
+                "-b:a",
+                f"{BITRATE_BPS // 1000}k",
+                str(mp3_out),
+            ],
+            capture_output=True,
+            timeout=15,
+        )
+        if enc.returncode != 0 or not mp3_out.is_file():
+            raise VoiceFailed("本地 TTS 转码 MP3 失败")
+        data = mp3_out.read_bytes()
+        if not data:
+            raise VoiceFailed("本地 TTS 输出空音频")
+        return data
+
+
+async def synthesize_local_fallback(
+    text: str,
+    voice: str = DEFAULT_VOICE,
+    rate: str = "+0%",
+    volume: str = "+0%",
+    pitch: str = "+0Hz",
+) -> dict:
+    """当 Edge TTS 断流或不可达时，使用本机系统语音离线兜底合成并入缓存。"""
+    text = normalize_text(text)
+    if not text:
+        raise ValueError("没有要合成的文字")
+    check_params(rate, volume, pitch)
+    lang = detect_language(text)
+    key = cache_key(text, voice, rate, volume, pitch, engine=LOCAL_FALLBACK_ENGINE)
+    audio, meta = _paths(key, engine=LOCAL_FALLBACK_ENGINE)
+
+    hit = _read_meta(meta) if audio.is_file() else None
+    if hit is not None:
+        hit["last_used_at"] = _now_iso()
+        _write_atomic(meta, json.dumps(hit, ensure_ascii=False, indent=2).encode())
+        return {**hit, "audio": str(audio), "meta": str(meta), "cached": True, "fallback_used": True}
+
+    probe = probe_local_tts_backend()
+    if not probe.get("available"):
+        raise VoiceFailed(f"本地系统 TTS 不可用（{probe.get('reason', 'unknown')}）")
+
+    data = await asyncio.to_thread(_run_local_system_tts_sync, text, lang, probe)
+    dur_ms = max(400, round(len(data) * 8 * 1000 / BITRATE_BPS))
+    now = _now_iso()
+    doc = {
+        "key": key,
+        "engine": LOCAL_FALLBACK_ENGINE,
+        "backend": probe.get("backend"),
+        "text": text,
+        "voice": voice,
+        "rate": rate,
+        "volume": volume,
+        "pitch": pitch,
+        "format": "mp3",
+        "sample_rate": SAMPLE_RATE,
+        "channels": 1,
+        "bitrate_bps": BITRATE_BPS,
+        "bytes": len(data),
+        "duration_ms": dur_ms,
+        "sentences": [{"start_ms": 0, "end_ms": dur_ms, "text": text}],
+        "created_at": now,
+        "last_used_at": now,
+    }
+    _write_atomic(audio, data)
+    _write_atomic(meta, json.dumps(doc, ensure_ascii=False, indent=2).encode())
+    evicted = evict(keep=key)
+    out = {**doc, "audio": str(audio), "meta": str(meta), "cached": False, "fallback_used": True}
+    if evicted["files"]:
+        out["evicted"] = evicted
+    return out
+
+
+async def synthesize_with_fallback(
+    text: str,
+    voice: str = DEFAULT_VOICE,
+    rate: str = "+0%",
+    volume: str = "+0%",
+    pitch: str = "+0Hz",
+) -> dict:
+    """优先使用 Edge TTS 合成；仅在 Edge 端网络/403/503 失败时自动无缝降级至本地系统 TTS。"""
+    try:
+        return await synthesize(text, voice=voice, rate=rate, volume=volume, pitch=pitch)
+    except VoiceFailed as primary_exc:
+        try:
+            res = await synthesize_local_fallback(
+                text, voice=voice, rate=rate, volume=volume, pitch=pitch
+            )
+            res["primary_error"] = str(primary_exc)
+            return res
+        except Exception:
+            raise primary_exc from None
 
 
 # ── 容量 ────────────────────────────────────────────────────────────────

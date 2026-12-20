@@ -54,26 +54,34 @@ function mount(quote: { text: string; at: number } | null) {
 }
 
 describe('引用落进输入框', () => {
-  it('结构化挂载为顶部 TextQuote 卡片（复用 DirectiveQuote 样式契约），打字区保持干净且拿到焦点，支持展开与移除', () => {
+  it('单条引用直接以完整成对引用—批注卡挂载，光标自动落进卡片批注输入区，支持展开与移除', () => {
     const view = mount(null);
     view.rerender(
       <Composer sessionId={SID} family="claude-code" quote={{ text: '收尾闸门拦下了\n第二行详情', at: 1 }} onSent={NOOP} />
     );
     const el = box();
     expect(el.value).toBe('');
-    expect(el.selectionStart).toBe(0);
-    expect(document.activeElement).toBe(el);
+    const noteInput = screen.getByTestId('pq-note-input') as HTMLTextAreaElement;
+    expect(noteInput.value).toBe('');
+    expect(document.activeElement).toBe(noteInput);
 
     const card = screen.getByTestId('text-quote');
     expect(card.className).toContain('border-border-color');
     expect(card.className).toContain('bg-bg-subtle');
+    expect(card.contains(noteInput)).toBe(true);
     expect(screen.getByTestId('text-quote-preview').textContent).toBe('收尾闸门拦下了 第二行详情');
     expect(screen.getByTestId('text-quote-count').textContent).toContain('2');
+
+    // 直接打字应落在引用卡片内部的批注区域，而不是外部主输入框
+    fireEvent.change(noteInput, { target: { value: 'A' } });
+    expect(noteInput.value).toBe('A');
+    expect(el.value).toBe('');
 
     // 点击展开完整引用内容
     expect(screen.queryByTestId('text-quote-expanded')).toBeNull();
     fireEvent.click(screen.getByTestId('text-quote-toggle'));
     expect(screen.getByTestId('text-quote-expanded').textContent).toBe('收尾闸门拦下了\n第二行详情');
+    expect(card.contains(screen.getByTestId('pq-note-input'))).toBe(true);
 
     // 点击 × 移除引用
     fireEvent.click(screen.getByTestId('text-quote-remove'));
@@ -97,20 +105,22 @@ describe('引用落进输入框', () => {
     expect(screen.getAllByTestId('text-quote')).toHaveLength(2);
   });
 
-  it('暂存列表填入的那一份带着想法：原文挂载为顶部引用卡，想法放入打字区且光标停在末尾', () => {
+  it('暂存列表填入的那一份带着想法：原文挂载为顶部引用卡，想法直接填入卡片专属批注位而不污染主输入框', () => {
     const view = mount(null);
     view.rerender(
       <Composer
         sessionId={SID}
         family="claude-code"
-        quote={{ text: '第二个决策点', note: '倾向选乙', at: 1 }}
+        quote={{ text: '第二个决策点', note: '倾向选乙', sourceMarkId: 'mk-2', at: 1 }}
         onSent={NOOP}
       />
     );
-    const el = box();
     expect(screen.getByTestId('text-quote-preview').textContent).toBe('第二个决策点');
-    expect(el.value).toBe('倾向选乙');
-    expect(el.selectionStart).toBe(el.value.length);
+    expect(screen.getByTestId('pq-source-stack').textContent).toBe('暂存');
+    const noteInput = screen.getByTestId('pq-note-input') as HTMLTextAreaElement;
+    expect(noteInput.value).toBe('倾向选乙');
+    expect(document.activeElement).toBe(noteInput);
+    expect(box().value).toBe('');
   });
 });
 
@@ -237,32 +247,41 @@ describe('输入框的高度', () => {
 });
 
 describe('批注打包与粘贴三引号拆解为引用卡片', () => {
-  it('收到带 """ 块的 packedPrompt 时自动拆解为顶部 TextQuote 卡片，打字区不留裸 """', () => {
+  it('收到带 """ 块的 packedPrompt 时按成对结构还原到各自引用卡（含 sourceFile 与批注），主框仅留全局头尾', () => {
     render(
       <Composer
         sessionId={SID}
         family="claude-code"
         onSent={NOOP}
         packedPrompt={{
-          text: '【文档批注汇总】\n\n1. `~/a.py:L1`\n"""\nx = 1\ny = 2\n"""\n>>> 提取成配置\n\n请按以上批注逐项处理。',
-          count: 1,
+          text: '【文档批注汇总】\n\n1. `~/a.py:L1`\n"""\nx = 1\ny = 2\n"""\n>>> 提取成配置\n\n2. `~/b.py:L8`\n"""\nbar()\n"""\n>>> 改异步\n\n请按以上批注逐项处理。',
+          count: 2,
           tracePath: '~/.frago/sessions/claude-code/sid/file-annotations.json',
           at: 101,
         }}
       />
     );
-    expect(screen.getAllByTestId('text-quote')).toHaveLength(1);
-    expect(screen.getByTestId('text-quote-preview').textContent).toBe('x = 1 y = 2');
+    expect(screen.getAllByTestId('text-quote')).toHaveLength(2);
+    const previews = screen.getAllByTestId('text-quote-preview').map((n) => n.textContent);
+    expect(previews).toEqual(['x = 1 y = 2', 'bar()']);
+    const sourceFiles = screen.getAllByTestId('pq-source-file').map((n) => n.textContent);
+    expect(sourceFiles).toEqual(['~/a.py:L1', '~/b.py:L8']);
+    const notes = screen
+      .getAllByTestId('pq-note-input')
+      .map((n) => (n as HTMLTextAreaElement).value);
+    expect(notes).toEqual(['提取成配置', '改异步']);
+
     const el = box();
     expect(el.value).not.toContain('"""');
-    expect(el.value).toContain('提取成配置');
+    expect(el.value).not.toContain('提取成配置');
+    expect(el.value).toContain('请按以上批注逐项处理。');
 
     fireEvent.click(screen.getByTestId('composer-packed-clear'));
     expect(screen.queryAllByTestId('text-quote')).toHaveLength(0);
     expect(el.value).toBe('');
   });
 
-  it('在输入框直接粘贴带 """...""" 的文本时自动转为引用卡片并保留 >>> 后的正文', () => {
+  it('在输入框直接粘贴多段带 """...""" 与 >>> 的文本时按成对结构还原到各自引用卡，全局尾注保留在主框', () => {
     mount(null);
     const el = box();
     act(() => {
@@ -271,13 +290,21 @@ describe('批注打包与粘贴三引号拆解为引用卡片', () => {
           files: [],
           items: [],
           getData: (type: string) =>
-            type === 'text/plain' ? '"""\n旧格式片段\n"""\n>>> 为什么还在' : '',
+            type === 'text/plain'
+              ? '"""\n旧格式片段甲\n"""\n>>> 批注甲\n"""\n旧格式片段乙\n"""\n>>> 批注乙\n\n总控尾注'
+              : '',
         },
       });
     });
-    expect(screen.getAllByTestId('text-quote')).toHaveLength(1);
-    expect(screen.getByTestId('text-quote-preview').textContent).toBe('旧格式片段');
-    expect(el.value).toBe('为什么还在');
+    expect(screen.getAllByTestId('text-quote')).toHaveLength(2);
+    expect(screen.getAllByTestId('text-quote-preview').map((n) => n.textContent)).toEqual([
+      '旧格式片段甲',
+      '旧格式片段乙',
+    ]);
+    expect(
+      screen.getAllByTestId('pq-note-input').map((n) => (n as HTMLTextAreaElement).value)
+    ).toEqual(['批注甲', '批注乙']);
+    expect(el.value).toBe('总控尾注');
   });
 });
 
@@ -303,9 +330,10 @@ describe('暂存双向草稿同步与非轨兜底胶囊', () => {
       />
     );
     expect(screen.getAllByTestId('text-quote')).toHaveLength(1);
-    expect(box().value).toBe('先确认');
+    expect((screen.getByTestId('pq-note-input') as HTMLTextAreaElement).value).toBe('先确认');
+    expect(box().value).toBe('');
     expect(onQuotesChange).toHaveBeenLastCalledWith([
-      expect.objectContaining({ text: '关键前提', sourceMarkId: 'mk-1' }),
+      expect.objectContaining({ text: '关键前提', note: '先确认', sourceMarkId: 'mk-1' }),
     ]);
 
     // 同一 sourceMarkId 再次触发不重复追加
@@ -389,5 +417,144 @@ describe('暂存双向草稿同步与非轨兜底胶囊', () => {
     expect(pill.textContent).toContain('2');
     fireEvent.click(pill);
     expect(onOpenStackSummary).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('成对引用—批注卡交互、交错序列化发送与失败退回', () => {
+  it('支持单条默认展开批注、单卡原地折叠预览与多卡托盘收起/展开/清空', () => {
+    const view = mount(null);
+    view.rerender(
+      <Composer sessionId={SID} family="claude-code" quote={{ text: '第一段引文', at: 1 }} onSent={NOOP} />
+    );
+    // 单条引用默认直接展开批注输入区且聚焦在卡片内，无需额外点「+ 批注」
+    expect(screen.queryByTestId('pq-expand-note-btn')).toBeNull();
+    const firstNote = screen.getByTestId('pq-note-input') as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(firstNote);
+    fireEvent.change(firstNote, { target: { value: '给第一段的批注' } });
+
+    // 追加第二条引用，进入多卡托盘态且自动聚焦第二条批注框
+    view.rerender(
+      <Composer sessionId={SID} family="claude-code" quote={{ text: '第二段引文', at: 2 }} onSent={NOOP} />
+    );
+    const noteInputs = screen.getAllByTestId('pq-note-input') as HTMLTextAreaElement[];
+    expect(noteInputs).toHaveLength(2);
+    expect(noteInputs[0].value).toBe('给第一段的批注');
+    expect(document.activeElement).toBe(noteInputs[1]);
+    fireEvent.change(noteInputs[1], { target: { value: '给第二段的批注' } });
+
+    // 折叠第一张卡片，显示内嵌批注预览胶囊
+    const foldBtns = screen.getAllByTestId('pq-card-fold');
+    fireEvent.click(foldBtns[0]);
+    expect(screen.getByTestId('pq-fold-preview').textContent).toContain('给第一段的批注');
+    expect(screen.getAllByTestId('pq-note-input')).toHaveLength(1);
+
+    // 收起整个托盘后再展开，两张卡片与批注完整保留
+    fireEvent.click(screen.getByTestId('pq-tray-toggle'));
+    expect(screen.queryAllByTestId('text-quote')).toHaveLength(0);
+    expect(screen.getByTestId('paired-quotes-tray').className).toContain('is-collapsed');
+
+    fireEvent.click(screen.getByTestId('pq-tray-toggle'));
+    expect(screen.getAllByTestId('text-quote')).toHaveLength(2);
+
+    // 清空全部引用
+    fireEvent.click(screen.getByTestId('pq-clear-all'));
+    expect(screen.queryAllByTestId('text-quote')).toHaveLength(0);
+  });
+
+  it('Next Task 入队按交错格式序列化，入队失败时完整还原成对卡片与各自批注', async () => {
+    const onEnqueue = vi.fn().mockRejectedValueOnce(new Error('queue full'));
+    const view = render(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running
+        onEnqueue={onEnqueue}
+        onSent={NOOP}
+      />
+    );
+    view.rerender(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running
+        quote={{ text: '引用一', at: 1 }}
+        onEnqueue={onEnqueue}
+        onSent={NOOP}
+      />
+    );
+    view.rerender(
+      <Composer
+        sessionId={SID}
+        family="claude-code"
+        running
+        quote={{ text: '引用二', at: 2 }}
+        onEnqueue={onEnqueue}
+        onSent={NOOP}
+      />
+    );
+
+    const notes = screen.getAllByTestId('pq-note-input') as HTMLTextAreaElement[];
+    fireEvent.change(notes[0], { target: { value: '批注一' } });
+    fireEvent.change(notes[1], { target: { value: '批注二' } });
+    fireEvent.change(box(), { target: { value: '总控补充' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('composer-send'));
+    });
+
+    expect(onEnqueue).toHaveBeenCalledTimes(1);
+    expect(onEnqueue.mock.calls[0][0]).toBe(
+      '"""\n引用一\n"""\n>>> 批注一\n"""\n引用二\n"""\n>>> 批注二\n\n总控补充'
+    );
+
+    // 入队失败后应完整还原两张成对引用卡及其专属批注，加上主框总控补充
+    const restoredNotes = screen
+      .getAllByTestId('pq-note-input')
+      .map((n) => (n as HTMLTextAreaElement).value);
+    expect(restoredNotes).toEqual(['批注一', '批注二']);
+    expect(box().value).toBe('总控补充');
+  });
+
+  it('正常发送按交错格式提交，发送失败退回输入框时完整还原成对卡片与各自批注', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ detail: 'network blip' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+
+    try {
+      const view = mount(null);
+      view.rerender(
+        <Composer sessionId={SID} family="claude-code" quote={{ text: '句子A', at: 1 }} onSent={NOOP} />
+      );
+      view.rerender(
+        <Composer sessionId={SID} family="claude-code" quote={{ text: '句子B', at: 2 }} onSent={NOOP} />
+      );
+      const notes = screen.getAllByTestId('pq-note-input') as HTMLTextAreaElement[];
+      fireEvent.change(notes[0], { target: { value: '回应A' } });
+      fireEvent.change(notes[1], { target: { value: '回应B' } });
+      fireEvent.change(box(), { target: { value: '全局备注' } });
+
+      // 在卡片批注框内按 Cmd+Enter 直接触发发送
+      await act(async () => {
+        fireEvent.keyDown(notes[1], { key: 'Enter', metaKey: true });
+      });
+
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const body = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body ?? '{}')) as { text?: string };
+      expect(body.text).toBe('"""\n句子A\n"""\n>>> 回应A\n"""\n句子B\n"""\n>>> 回应B\n\n全局备注');
+
+      // 发送失败退回输入框后，两张卡片及其专属批注与主框正文全部原样恢复
+      const restoredNotes = screen
+        .getAllByTestId('pq-note-input')
+        .map((n) => (n as HTMLTextAreaElement).value);
+      expect(restoredNotes).toEqual(['回应A', '回应B']);
+      expect(box().value).toBe('全局备注');
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

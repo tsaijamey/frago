@@ -10,6 +10,7 @@ import {
   extractLastMermaidBlock,
   extractModalTriggerFromRecords,
   hasExhaustedTimeoutRound,
+  isSessionWaitingDecision,
   promoteEmployeeToHead,
   removeModalItem,
   requeueItemToTail,
@@ -135,6 +136,29 @@ describe('employeeModalQueue 本体归属与触发判定', () => {
       ],
     });
     expect(answered).toBeNull();
+  });
+
+  it('会话仍在运行中（running）时即使 need_decision 为真也不提前弹浮窗，停稳后才允许入队', () => {
+    expect(
+      isSessionWaitingDecision(
+        makeSession({ status: 'running', lifecycle_state: 'running', need_decision: true })
+      )
+    ).toBe(false);
+    expect(
+      isSessionWaitingDecision(
+        makeSession({ status: 'running', lifecycle_state: 'awaiting_input', need_decision: true })
+      )
+    ).toBe(false);
+    expect(
+      isSessionWaitingDecision(
+        makeSession({ status: 'idle', lifecycle_state: 'awaiting_input', need_decision: true })
+      )
+    ).toBe(true);
+    expect(
+      isSessionWaitingDecision(
+        makeSession({ status: 'done', lifecycle_state: 'completed', need_decision: true })
+      )
+    ).toBe(true);
   });
 
   it('普通 Markdown Mermaid 图块与纯展示图片网格（image-grid）绝不触发决策浮窗', () => {

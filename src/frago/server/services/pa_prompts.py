@@ -22,29 +22,22 @@ Rules:
 # ============================================================================
 
 
+from frago.server.services.channel_policy import (
+    build_channel_reply_guide,
+    build_channel_system_prompt,
+)
+
 # --------------------------------------------------------------------------
 # [给 PA] [创建 session 时] [外部渠道投递约束]
-# 系统本身已具备完善的背景信息（员工语境 / 工具链 / 账本），此处不再注入冗长角色台词，
-# 只声明消息来源、回传渠道以及禁交互卡（仅纯文本与文档/文件）的硬约束。
+# 由 channel_policy.py 从后端唯一权威本体 frago.json 动态生成渠道能力与阅读格式约束，
+# 不再硬编码过时的「只能发纯文本 / 无法渲染交互卡」表述。
 # --------------------------------------------------------------------------
-PA_SYSTEM_PROMPT = """\
-[渠道投递约束]
-本会话的消息来源是外部消息渠道，你的最终回复文本也会由系统原样发回对应渠道。
-该渠道无法渲染交互卡，严禁发送交互卡消息（不要调用 frago app ask 等交互卡），只能发送纯文本（plain text）以及文档、文件（产出文件时用 frago agent attach 挂上附件）。
-"""
+PA_SYSTEM_PROMPT = build_channel_system_prompt(None)
 
 
 def build_pa_system_prompt(channel: str | None = None) -> str:
-    """按消息渠道生成极简投递约束提示词（飞书显式点名来源与返回渠道）。"""
-    ch = (channel or "").strip().lower()
-    if ch == "feishu" or ch.startswith("feishu"):
-        return (
-            "[渠道投递约束]\n"
-            "本会话的消息来源是飞书，你的最终回复文本也会由系统原样发回飞书。\n"
-            "飞书无法渲染交互卡，严禁发送交互卡消息（不要调用 frago app ask 等交互卡），"
-            "只能发送纯文本（plain text）以及文档、文件（产出文件时用 frago agent attach 挂上附件）。\n"
-        )
-    return PA_SYSTEM_PROMPT
+    """按消息渠道从本体策略真源动态生成投递约束提示词。"""
+    return build_channel_system_prompt(channel)
 
 
 # --------------------------------------------------------------------------
@@ -201,6 +194,17 @@ Run: {run_id} (session: {session_id})
 
 
 # --------------------------------------------------------------------------
+# [给 PA] [兜底会话 __fallback__ 启动时] [无归属系统事件安全边界]
+# 明确禁止兜底会话在未经授权时跨群静默代发业务附件，防止会话错位外泄。
+# --------------------------------------------------------------------------
+PA_FALLBACK_BOUNDARY_NOTE = (
+    "[兜底会话安全边界]\n"
+    "本会话是无聊天群归属的全局系统兜底会话（__fallback__），仅用于处理系统级通知与诊断。\n"
+    "严禁在未经明确授权时跨群静默代发或转发任何业务群聊的附件文件，也严禁通过拷贝文件到 /tmp 绕过沙盒。\n"
+)
+
+
+# --------------------------------------------------------------------------
 # [给 PA] [回复发送失败时] [通知 PA 重新处理]
 # lifecycle.reply() 执行 notify recipe 失败后，PA Service 立即入队此消息。
 # PA 收到后应决定重试（用 run 交给 sub-agent）或换种方式回复用户。
@@ -265,16 +269,23 @@ PA_QUEUE_GROUP_LINE_TEMPLATE = "<group_name>{chat_name}</group_name>\n"
 
 # --------------------------------------------------------------------------
 # [给 PA] [_format_queue_messages 装配时, 含飞书 user_message 批次] [<msg> 外层飞书回复须知]
-# 放在 <msg> 外层（每批只注入一次，不随多条消息重复），让 Agent 在长对话或压缩后仍保持
-# 飞书渠道情境感：何时查上下文、如何发文件/图片、飞书云文档边界以及禁交互卡约束。
+# 放在 <msg> 外层（每批只注入一次，不随多条消息重复），由 channel_policy.py 从本体真源
+# 动态生成飞书阅读体验契约（Card 2.0 自动排版、严禁 file:// 与宽表、固定群云文档与 PDF 优先）。
 # --------------------------------------------------------------------------
-PA_QUEUE_FEISHU_REPLY_GUIDE = (
-    "[飞书回复须知]\n"
-    "- 回复方式：直接输出最终纯文本，系统会自动发回来源飞书会话；严禁调用交互卡（如 frago app ask）。\n"
-    "- 何时查上下文：遇到仅 @ 你、指代前文（「刚才那个 / 上面的 / 整理一下」）或缺少前情时，先用下方本群命令只拉最近部分消息（不必全量）。\n"
-    "- 发文件与图片：优先用 frago agent attach <绝对路径> 挂附件，或调 feishu_send_message 传 file_path / image_path 与本群 chat_id（多机器人带 secret_profile）；若因缺少 im:resource 权限失败，改发纯文本并提示补权限。\n"
-    "- 飞书文档与表格：本机暂未内置直建飞书云文档/表格配方；交付文档或表格时先生成本地文件（.md/.docx/.xlsx）发群，并说明直建云文档需先开通开放平台对应权限。"
-)
+PA_QUEUE_FEISHU_REPLY_GUIDE = build_channel_reply_guide("feishu")
+
+
+def build_pa_queue_feishu_reply_guide(
+    *,
+    pinned_doc_url: str | None = None,
+    pinned_doc_title: str | None = None,
+) -> str:
+    """从本体策略真源生成当批飞书回复须知（含可选本群固定承载云文档入口）。"""
+    return build_channel_reply_guide(
+        "feishu",
+        pinned_doc_url=pinned_doc_url,
+        pinned_doc_title=pinned_doc_title,
+    )
 
 
 # --------------------------------------------------------------------------

@@ -84,8 +84,8 @@ export interface DecisionCardHost {
   answerOf: (recordId: string) => DecisionAnswer | null;
   /** 这张卡的上一单是否未能确认送达。 */
   deliveryFailed?: (recordId: string) => boolean;
-  /** 把一句答复交给输入区整句投出。 */
-  answer: (recordId: string, text: string) => void;
+  /** 把一句答复交给输入区整句投出（附带卡片来源会话编号，防止跨会话串发）。 */
+  answer: (recordId: string, text: string, recordSessionId?: string | null) => void;
 }
 
 export const DecisionCardContext = createContext<DecisionCardHost | null>(null);
@@ -131,10 +131,13 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 export function DecisionCard({
   block,
   recordId,
+  recordSessionId,
   reveal = false,
 }: {
   block: DecisionBlock;
   recordId: string;
+  /** 该拍板卡所属记录的原始会话编号，用于提交前跨会话归属硬校验。 */
+  recordSessionId?: string | null;
   /** 由暂存隐藏态随 Stop 消息或回合终态释放时为 true，触发柔和渐显过渡。 */
   reveal?: boolean;
 }) {
@@ -169,7 +172,11 @@ export function DecisionCard({
 
   const send = (text: string) => {
     setConfirm(false);
-    host?.answer(recordId, text);
+    if (recordSessionId) {
+      host?.answer(recordId, text, recordSessionId);
+    } else {
+      host?.answer(recordId, text);
+    }
   };
 
   const toggle = (i: number) => {
@@ -788,11 +795,13 @@ export function DecisionBroken({
  */
 export function DecisionReply({
   recordId,
+  recordSessionId,
   text,
   split,
   rich,
 }: {
   recordId: string;
+  recordSessionId?: string | null;
   text: string;
   split: TrailingBlock;
   rich: (text: string) => ReactNode;
@@ -812,7 +821,7 @@ export function DecisionReply({
   return (
     <>
       {split.body ? rich(split.body) : null}
-      <DecisionCard block={result.block} recordId={recordId} />
+      <DecisionCard block={result.block} recordId={recordId} recordSessionId={recordSessionId} />
     </>
   );
 }

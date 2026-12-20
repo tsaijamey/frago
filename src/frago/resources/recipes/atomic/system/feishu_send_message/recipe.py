@@ -6,20 +6,29 @@
 # requires-python = ">=3.9"
 # dependencies = ["lark-oapi"]
 # ///
-"""把一条消息放到飞书上（文本/图片/文件/Card 2.0），更新卡片状态，或撤回本应用发出的消息。
+"""飞书出站 v4.1.0：智能排版（Card 2.0 / 富文本 post / 轻量纯文本）、Mermaid 双层渲染兜底、路径清洗、图文混排、引用回复、通用卡片刷新与撤回。
 
 支持群聊（chat_id）与 1v1 私聊（open_id / p2p chat_id / receive_id_type）。
-文本 / 图片 / 文件 / decision_card 是同一件事的四种形态（按参数选，见 `_pick_form`），
-不是四个 mode——调用方（frago 服务端的出站投递）可以不传 mode。
-
+100% 兼容 v3.0.0 / v4.0.0 全部参数与 TaskLifecycle 调用。
 三个 mode（send | recall | patch_card）均不导出，防止总线只读探问误发外呼消息。
 凭证只走 FRAGO_SECRETS 这一条路，由平台注入。
-本模块绝不写盘，绝不触碰落点存储。
+本模块严格无状态、绝不触碰落点存储；Mermaid 渲染仅在 0700 独立临时目录完成并在 finally 清理。
 """
 
+import contextlib
+import copy
+import html
+import importlib.resources
 import json
 import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import unquote
 
 from frago_recipe import Recipe
 
@@ -61,6 +70,8 @@ from lark_oapi.api.im.v1 import (  # noqa: E402
     DeleteMessageRequest,
     PatchMessageRequest,
     PatchMessageRequestBody,
+    ReplyMessageRequest,
+    ReplyMessageRequestBody,
 )
 
 #: 后缀（小写）→ 上传时声明的 file_type。其余一律 stream，尤其是视频。
@@ -78,7 +89,72 @@ DEFAULT_FILE_TYPE = "stream"
 
 VALID_RECEIVE_ID_TYPES = ("chat_id", "open_id", "user_id", "email")
 VALID_DECISION_CARD_TYPES = ("single-choice", "multi-choice", "text-answer", "choice-and-text")
+VALID_RENDER_MODES = ("auto", "card", "post", "text")
+VALID_CARD_THEMES = (
+    "wathet",
+    "blue",
+    "indigo",
+    "turquoise",
+    "green",
+    "orange",
+    "red",
+    "grey",
+    "carmine",
+    "purple",
+    "violet",
+    "yellow",
+    "default",
+)
+
+# C2 冻结阈值
+TIER0_MAX_CHARS = 120
+TIER0_MAX_NONEMPTY_LINES = 2
+NATIVE_TABLE_MIN_COLS = 2
+NATIVE_TABLE_MAX_COLS = 3
+NATIVE_TABLE_MAX_ROWS = 12
+NATIVE_TABLE_MAX_CELL_CHARS = 40
+NATIVE_TABLE_MAX_PER_CARD = 5
+COLLAPSE_CODE_LINES_THRESHOLD = 20
+COLLAPSE_LONG_TEXT_THRESHOLD = 1000
+COLLAPSE_TITLE_MAX_CHARS = 12
 MAX_CARD_JSON_BYTES = 28000
+MAX_POST_JSON_BYTES = 28000
+MERMAID_RENDER_TIMEOUT_SECONDS = 10.0
+MAX_MERMAID_DIAGRAMS_PER_CARD = 8
+_MERMAID_SLOT_PREFIX = "\x02FRAGO_MERMAID_SLOT_"
+_MERMAID_SLOT_SUFFIX = "\x03"
+_MERMAID_SLOT_RE = re.compile(r"\x02FRAGO_MERMAID_SLOT_(\d+)\x03")
+
+# 纯字符串路径清洗正则（严禁触碰文件系统，仅做隐私脱敏与去死链）
+_MD_FILE_LINK_RE = re.compile(r"\[([^\]]+)\]\(<?file://([^)\s>]+)>?\)")
+_BARE_FILE_URI_RE = re.compile(r"<?file://[^\s<>)\]'\"`，。；！？、]+>?")
+_PRIVACY_PREFIX_RE = re.compile(
+    r"(?:^|(?<=[\s(\[「『：:,，;；]))/(?:Users|home)/[^/\s<>)\]'\"`，。；！？、]+(?:/[^\s<>)\]'\"`，。；！？、]*)*"
+)
+_USER_FRAGO_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+/\.frago/(?:data/)?")
+_USER_HOME_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+/")
+
+# Markdown 结构语法检测正则（用于 Tier 0 轻量纯文本判定）
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+\S")
+_MD_BOLD_RE = re.compile(r"\*\*[^*\n]+\*\*")
+_MD_LIST_RE = re.compile(r"(?m)^\s*(?:[-*+]\s+\S|\d+\.\s+\S)")
+_MD_QUOTE_RE = re.compile(r"(?m)^\s*>\s+\S")
+_MD_HR_RE = re.compile(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$")
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+
+_DETAIL_SECTION_KEYWORDS = (
+    "细节",
+    "附录",
+    "原始日志",
+    "参考文件",
+    "技术细节",
+    "排查过程",
+    "详细日志",
+    "details",
+    "appendix",
+    "raw log",
+    "references",
+)
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -88,6 +164,1648 @@ def _truncate_text(text: str, max_chars: int) -> str:
     if max_chars <= 3:
         return s[:max_chars]
     return s[: max_chars - 1].rstrip() + "…"
+
+
+def _clip_panel_title(title: str, max_chars: int = COLLAPSE_TITLE_MAX_CHARS) -> str:
+    """将折叠面板标题规范控制在 <=12 字符（防止移动端截断）。"""
+    clean = re.sub(r"[#*_`]+", "", str(title or "")).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    if not clean:
+        return "展开查看细节"
+    if len(clean) <= max_chars:
+        return clean
+    if max_chars <= 1:
+        return clean[:max_chars]
+    return clean[: max_chars - 1].rstrip() + "…"
+
+
+def _relative_ref_label(raw_path: str) -> str:
+    """仅做纯字符串路径脱敏，剥离 file://、锚点与本机用户隐私前缀。"""
+    p = str(raw_path or "").strip().strip("<>")
+    if p.startswith("file://"):
+        p = p[len("file://") :]
+    p = p.split("#", 1)[0].split("?", 1)[0]
+    p = unquote(p)
+    if _USER_FRAGO_PREFIX_RE.match(p):
+        p = _USER_FRAGO_PREFIX_RE.sub("", p)
+    elif _USER_HOME_PREFIX_RE.match(p):
+        p = _USER_HOME_PREFIX_RE.sub("", p)
+    p = p.lstrip("/")
+    return p or "local-file"
+
+
+def clean_local_file_paths(text: str) -> tuple[str, list[str]]:
+    """纯字符串清洗本地 file:// 链接与用户目录隐私前缀，绝不读取目标文件（C5）。
+
+    返回 (清洗后的正文, 去重后的相对参考文件清单)。
+    """
+    raw = str(text or "")
+    refs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_ref(rel: str) -> None:
+        if rel and rel not in seen:
+            seen.add(rel)
+            refs.append(rel)
+
+    def _replace_md_link(match: re.Match) -> str:
+        label = match.group(1).strip()
+        uri_path = match.group(2).strip()
+        rel = _relative_ref_label(uri_path)
+        _add_ref(rel)
+        return label or Path(rel).name or rel
+
+    out = _MD_FILE_LINK_RE.sub(_replace_md_link, raw)
+
+    def _replace_bare_uri(match: re.Match) -> str:
+        token = match.group(0)
+        rel = _relative_ref_label(token)
+        _add_ref(rel)
+        base = rel.rstrip("/").rsplit("/", 1)[-1]
+        return base or rel
+
+    out = _BARE_FILE_URI_RE.sub(_replace_bare_uri, out)
+
+    def _replace_privacy_path(match: re.Match) -> str:
+        token = match.group(0)
+        rel = _relative_ref_label(token)
+        _add_ref(rel)
+        return rel
+
+    out = _PRIVACY_PREFIX_RE.sub(_replace_privacy_path, out)
+    return out, refs
+
+
+def _has_markdown_table(text: str) -> bool:
+    lines = text.splitlines()
+    for i in range(len(lines) - 1):
+        if "|" in lines[i] and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            return True
+    return False
+
+
+def has_markdown_syntax(text: str) -> bool:
+    """检测是否包含 C2 定义的结构化 Markdown 语法。"""
+    s = str(text or "")
+    if "```" in s:
+        return True
+    if _MD_HEADING_RE.search(s):
+        return True
+    if _MD_BOLD_RE.search(s):
+        return True
+    if _MD_LIST_RE.search(s):
+        return True
+    if _MD_QUOTE_RE.search(s):
+        return True
+    if _MD_HR_RE.search(s):
+        return True
+    return _has_markdown_table(s)
+
+
+def is_lightweight_plain_text(
+    cleaned_text: str,
+    *,
+    card_title: str = "",
+    inline_images: list | None = None,
+    action_links: list | None = None,
+    collapsible_sections: list | None = None,
+    decision_card: dict | None = None,
+) -> bool:
+    """C2 档位 0 判定：是否应保持轻量纯文本聊天气泡。"""
+    if card_title or inline_images or action_links or collapsible_sections or decision_card:
+        return False
+    stripped = str(cleaned_text or "").strip()
+    if len(stripped) > TIER0_MAX_CHARS:
+        return False
+    nonempty_lines = [ln for ln in stripped.splitlines() if ln.strip()]
+    if len(nonempty_lines) > TIER0_MAX_NONEMPTY_LINES:
+        return False
+    return not has_markdown_syntax(stripped)
+
+
+def strip_markdown_to_plain(text: str, *, clean_paths: bool = True) -> str:
+    """L3 降级输出：去除裸 Markdown 符号与本地路径，输出移动端清爽可读纯文本。"""
+    s = str(text or "")
+    if clean_paths:
+        s, _ = clean_local_file_paths(s)
+    # 先把所有 Mermaid 围栏替换为清爽视觉进度链/步骤清单，严禁裸露 flowchart/sequenceDiagram 源码
+    s = replace_mermaid_with_visual_text(s)
+
+    # 代码块围栏剥除，保留代码内容
+    s = re.sub(r"(?m)^\s*```[A-Za-z0-9_+-]*\s*$", "", s)
+    # 标题 # 去掉井号
+    s = re.sub(r"(?m)^\s*#{1,6}\s+", "", s)
+    # 粗体 / 斜体 / 行内代码
+    s = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", s)
+    s = re.sub(r"__([^_\n]+)__", r"\1", s)
+    s = re.sub(r"`([^`\n]+)`", r"\1", s)
+    # 网页超链接 [名称](https://...) -> 名称 (https://...)
+    s = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1 (\2)", s)
+    # 引用 >
+    s = re.sub(r"(?m)^\s*>\s?", "", s)
+    # 分割线
+    s = re.sub(r"(?m)^\s*(?:---+|\*\*\*+|___+)\s*$", "────────", s)
+    # 多余空行收敛
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _split_table_row(line: str) -> list[str]:
+    row = line.strip()
+    if row.startswith("|"):
+        row = row[1:]
+    if row.endswith("|"):
+        row = row[:-1]
+    cells: list[str] = []
+    cur: list[str] = []
+    escaped = False
+    for ch in row:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "|":
+            cells.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    cells.append("".join(cur).strip())
+    return cells
+
+
+def _can_use_native_table(headers: list[str], rows: list[list[str]], used_tables: int) -> bool:
+    """C2 表格硬边界：2–3 列、<=12 行、单格简短、单卡 <=5 表。"""
+    if used_tables >= NATIVE_TABLE_MAX_PER_CARD:
+        return False
+    ncols = len(headers)
+    if ncols < NATIVE_TABLE_MIN_COLS or ncols > NATIVE_TABLE_MAX_COLS:
+        return False
+    if not rows or len(rows) > NATIVE_TABLE_MAX_ROWS:
+        return False
+    for h in headers:
+        if "\n" in h or "<br" in h.lower() or len(h) > NATIVE_TABLE_MAX_CELL_CHARS:
+            return False
+    for r in rows:
+        for cell in r:
+            if "\n" in cell or "<br" in cell.lower() or len(cell) > NATIVE_TABLE_MAX_CELL_CHARS:
+                return False
+    return True
+
+
+def _build_native_table_element(headers: list[str], rows: list[list[str]]) -> dict:
+    col_names = [f"c{i}" for i in range(len(headers))]
+    columns = [
+        {
+            "name": col_names[i],
+            "display_name": headers[i] or f"列{i + 1}",
+            "width": "auto",
+            "data_type": "lark_md",
+        }
+        for i in range(len(headers))
+    ]
+    table_rows = []
+    for r in rows:
+        padded = r + [""] * max(0, len(headers) - len(r))
+        table_rows.append({col_names[i]: padded[i] for i in range(len(headers))})
+    return {
+        "tag": "table",
+        "page_size": max(1, min(len(table_rows), NATIVE_TABLE_MAX_ROWS)),
+        "row_height": "low",
+        "header_style": {
+            "text_align": "left",
+            "text_size": "normal",
+            "background_style": "grey",
+            "bold": True,
+        },
+        "columns": columns,
+        "rows": table_rows,
+    }
+
+
+def _table_to_compact_list_md(headers: list[str], rows: list[list[str]]) -> str:
+    """宽表/长表降级为紧凑分层列表，避免手机端横向滑动。"""
+    blocks: list[str] = []
+    for idx, r in enumerate(rows, start=1):
+        padded = r + [""] * max(0, len(headers) - len(r))
+        title_cell = padded[0].strip() or f"第 {idx} 项"
+        sub_lines = [f"- **{title_cell}**"]
+        for ci in range(1, len(headers)):
+            val = padded[ci].strip()
+            if val:
+                col_label = headers[ci].strip() or f"项{ci}"
+                sub_lines.append(f"  - {col_label}：{val}")
+        blocks.append("\n".join(sub_lines))
+    return "\n".join(blocks)
+
+
+def _make_collapsible_panel(title: str, elements: list[dict], *, expanded: bool = False) -> dict:
+    return {
+        "tag": "collapsible_panel",
+        "expanded": bool(expanded),
+        "header": {
+            "title": {
+                "tag": "markdown",
+                "content": f"**{_clip_panel_title(title)}**",
+            }
+        },
+        "border": {"color": "grey"},
+        "elements": elements or [{"tag": "markdown", "content": "（无内容）"}],
+    }
+
+
+def _is_detail_heading(heading_text: str) -> bool:
+    low = heading_text.strip().lower()
+    return any(kw in low for kw in _DETAIL_SECTION_KEYWORDS)
+
+
+_MERMAID_STATUS_ICONS = {
+    "done": "✅",
+    "completed": "✅",
+    "complete": "✅",
+    "success": "✅",
+    "ok": "✅",
+    "pass": "✅",
+    "passed": "✅",
+    "doing": "🔄",
+    "active": "🔄",
+    "wip": "🔄",
+    "running": "🔄",
+    "in_progress": "🔄",
+    "inprogress": "🔄",
+    "current": "🔄",
+    "todo": "⬜",
+    "pending": "⬜",
+    "planned": "⬜",
+    "wait": "⬜",
+    "waiting": "⬜",
+    "blocked": "⛔",
+    "error": "⛔",
+    "fail": "⛔",
+    "failed": "⛔",
+    "warn": "⚠️",
+    "warning": "⚠️",
+    "pick": "🎯",
+    "selected": "🎯",
+    "chosen": "🎯",
+}
+
+_MERMAID_EDGE_SPLIT_RE = re.compile(
+    r"""
+    (?P<edge>
+        (?:==+>|-\.+->|--+>|---+|\.~+~|~~~+|==+|-\.-)
+        (?:\s*\|(?P<pipe_label>[^|]+)\|)?
+        |
+        --\s+(?P<mid_label>[^-\n]+?)\s+-->
+        |
+        ==\s+(?P<thick_label>[^=\n]+?)\s+==>
+        |
+        -\.\s+(?P<dot_label>[^\n]+?)\s+\.->
+    )
+    """,
+    re.VERBOSE,
+)
+
+_MERMAID_NODE_TOKEN_RE = re.compile(
+    r"""
+    ^\s*
+    (?P<id>[A-Za-z0-9_\u4e00-\u9fff-]+)
+    (?:
+        \(\[\s*(?P<l_stadium>.*?)\s*\]\)
+        | \[\(\s*(?P<l_cyl>.*?)\s*\)\]
+        | \[\[\s*(?P<l_sub>.*?)\s*\]\]
+        | \(\(\(\s*(?P<l_dblcircle>.*?)\s*\)\)\)
+        | \(\(\s*(?P<l_circle>.*?)\s*\)\)
+        | \{\{\s*(?P<l_hex>.*?)\s*\}\}
+        | \[/(?P<l_para>.*?)/\]
+        | \[\\(?P<l_para2>.*?)\\\]
+        | \[\s*(?P<l_rect>.*?)\s*\]
+        | \(\s*(?P<l_round>.*?)\s*\)
+        | \{\s*(?P<l_diam>.*?)\s*\}
+        | >\s*(?P<l_flag>.*?)\s*\]
+    )?
+    (?::::(?P<cls>[A-Za-z0-9_-]+))?
+    \s*$
+    """,
+    re.VERBOSE,
+)
+
+_MERMAID_SEQ_MSG_RE = re.compile(
+    r"^\s*([^:\-\s][^:\-]*?)\s*(?:-->>|->>|-->|->|--x|-x|--\)|-\))\s*([^:\s][^:]*?)\s*:\s*(.+?)\s*$"
+)
+_MERMAID_SEQ_PARTICIPANT_RE = re.compile(
+    r"^\s*(?:participant|actor)\s+([A-Za-z0-9_\u4e00-\u9fff-]+)(?:\s+as\s+(.+?))?\s*$",
+    re.IGNORECASE,
+)
+_MERMAID_SEQ_NOTE_RE = re.compile(
+    r"^\s*Note\s+(?:left\s+of|right\s+of|over)\s+([^:]+?)\s*:\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_MERMAID_STATE_ALIAS_RE = re.compile(
+    r'^\s*state\s+"([^"]+)"\s+as\s+([A-Za-z0-9_\u4e00-\u9fff-]+)\s*$',
+    re.IGNORECASE,
+)
+_MERMAID_STATE_TRANS_RE = re.compile(
+    r"^\s*(\[\*\]|[A-Za-z0-9_\u4e00-\u9fff-]+)\s*-->\s*(\[\*\]|[A-Za-z0-9_\u4e00-\u9fff-]+)(?:\s*:\s*(.+?))?\s*$"
+)
+
+_MERMAID_WKWEBVIEW_JXA = r"""
+ObjC.import("Cocoa");
+ObjC.import("WebKit");
+ObjC.import("Foundation");
+
+function run(argv) {
+  var htmlPath = argv[0];
+  var outPng = argv[1];
+  var maxWaitMs = parseInt(argv[2], 10) || 7000;
+  var app = $.NSApplication.sharedApplication;
+  app.setActivationPolicy($.NSApplicationActivationPolicyProhibited);
+
+  var cfg = $.WKWebViewConfiguration.alloc.init;
+  cfg.websiteDataStore = $.WKWebsiteDataStore.nonPersistentDataStore;
+  var webview = $.WKWebView.alloc.initWithFrameConfiguration($.NSMakeRect(0, 0, 2000, 1400), cfg);
+  var url = $.NSURL.fileURLWithPath(htmlPath);
+  var dirUrl = url.URLByDeletingLastPathComponent;
+  webview.loadFileURLAllowingReadAccessToURL(url, dirUrl);
+
+  var deadline = Date.now() + maxWaitMs;
+  var doneTitle = null;
+  var runLoop = $.NSRunLoop.currentRunLoop;
+  while (Date.now() < deadline) {
+    runLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.05));
+    var t = ObjC.unwrap(webview.title);
+    if (t && (t.indexOf("DONE:") === 0 || t.indexOf("ERR:") === 0)) {
+      doneTitle = t;
+      break;
+    }
+  }
+  if (!doneTitle || doneTitle.indexOf("ERR:") === 0) {
+    return "FAIL:" + (doneTitle || "TIMEOUT");
+  }
+  var dims = doneTitle.slice(5).split("x");
+  var w = Math.max(200, Math.min(2400, parseInt(dims[0], 10) || 1000));
+  var h = Math.max(100, Math.min(2400, parseInt(dims[1], 10) || 400));
+  webview.setFrame($.NSMakeRect(0, 0, w, h));
+  for (var i = 0; i < 6; i++) {
+    runLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.05));
+  }
+
+  var snapCfg = $.WKSnapshotConfiguration.alloc.init;
+  snapCfg.rect = $.NSMakeRect(0, 0, w, h);
+  snapCfg.snapshotWidth = $(Math.min(w * 2, 2400));
+
+  var snapDone = false;
+  var snapErr = null;
+  var writeOk = false;
+  webview.takeSnapshotWithConfigurationCompletionHandler(snapCfg, function(image, error) {
+    if (error && !error.isNil()) {
+      snapErr = ObjC.unwrap(error.localizedDescription);
+    } else if (image && !image.isNil()) {
+      var tiff = image.TIFFRepresentation;
+      var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+      var pngData = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      writeOk = Boolean(pngData.writeToFileAtomically($(outPng), false));
+    } else {
+      snapErr = "empty_image";
+    }
+    snapDone = true;
+  });
+
+  var snapDeadline = Date.now() + 4000;
+  while (!snapDone && Date.now() < snapDeadline) {
+    runLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(0.05));
+  }
+  if (snapErr) return "SNAP_ERR:" + snapErr;
+  if (!snapDone) return "SNAP_TIMEOUT";
+  if (!writeOk) return "WRITE_FAILED";
+  return "OK:" + w + "x" + h;
+}
+"""
+
+
+def has_mermaid_block(text: str) -> bool:
+    """快速检测文本中是否存在 ```mermaid 代码围栏。"""
+    s = str(text or "")
+    if "```" not in s:
+        return False
+    return bool(re.search(r"(?im)^[ \t]*`{3,}[ \t]*mermaid(?:\s|$)", s))
+
+
+def replace_mermaid_blocks(text: str, replacer) -> str:
+    """按行状态机扫描并替换全部 ```mermaid ... ``` 代码块（不误伤外层非 mermaid 代码块）。
+
+    replacer(code: str) -> str 接收围栏内的 Mermaid 源码并返回替换文本。
+    即使末尾围栏未闭合也会被拦截替换，绝不让原始 Mermaid 语法裸露。
+    """
+    raw = str(text or "")
+    if not has_mermaid_block(raw):
+        return raw
+
+    lines = raw.splitlines(keepends=True)
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    outer_fence_ticks = 0
+
+    while i < n:
+        line = lines[i]
+        stripped = line.lstrip(" \t")
+        m_fence = re.match(r"^(`{3,})(.*)$", stripped.rstrip("\r\n"))
+
+        if outer_fence_ticks > 0:
+            out.append(line)
+            if m_fence and len(m_fence.group(1)) >= outer_fence_ticks and not m_fence.group(2).strip():
+                outer_fence_ticks = 0
+            i += 1
+            continue
+
+        if m_fence:
+            ticks = len(m_fence.group(1))
+            info = m_fence.group(2).strip()
+            lang = info.split()[0].lower() if info else ""
+            if lang == "mermaid":
+                body_lines: list[str] = []
+                i += 1
+                while i < n:
+                    cur = lines[i]
+                    cur_s = cur.lstrip(" \t").rstrip("\r\n")
+                    m_end = re.match(r"^(`{3,})\s*$", cur_s)
+                    if m_end and len(m_end.group(1)) >= ticks:
+                        i += 1
+                        break
+                    body_lines.append(cur)
+                    i += 1
+                mermaid_code = "".join(body_lines).strip()
+                replacement = str(replacer(mermaid_code) or "").strip()
+                if replacement:
+                    if out and not out[-1].endswith("\n"):
+                        out.append("\n")
+                    out.append(replacement + "\n")
+                continue
+            else:
+                outer_fence_ticks = ticks
+                out.append(line)
+                i += 1
+                continue
+
+        out.append(line)
+        i += 1
+
+    return "".join(out)
+
+
+def _mermaid_alt_label(mermaid_code: str) -> str:
+    """根据 Mermaid 图类型给出贴合的飞书图片 alt 文本。"""
+    for ln in str(mermaid_code or "").splitlines():
+        s = ln.strip().lower()
+        if not s or s.startswith("%%"):
+            continue
+        if s.startswith("sequencediagram"):
+            return "时序图"
+        if s.startswith("statediagram"):
+            return "状态图"
+        return "流程图"
+    return "流程图"
+
+
+def _can_read_mermaid_dir(candidate: Path) -> tuple[Path, Path] | None:
+    """校验目录内同时存在可读的 mermaid.min.js 与 frago-theme.js（兼容沙盒 PermissionError）。"""
+    try:
+        engine = candidate / "mermaid.min.js"
+        theme = candidate / "frago-theme.js"
+        if not engine.is_file() or not theme.is_file():
+            return None
+        with open(engine, "rb") as fh:
+            if not fh.read(1):
+                return None
+        with open(theme, "rb") as fh:
+            if not fh.read(1):
+                return None
+        return engine, theme
+    except OSError:
+        return None
+
+
+def _find_mermaid_assets() -> tuple[Path, Path] | None:
+    """定位本机 frago 包内置的 mermaid.min.js 与 frago-theme.js（零用户家目录硬编码依赖，沙盒只读友好，零写盘）。"""
+    candidates: list[Path] = []
+
+    # 1. 当前 Python 环境可直接 import frago 时优先读取
+    try:
+        res_dir = importlib.resources.files("frago.resources.viewer.mermaid")
+        p = Path(str(res_dir))
+        if p.is_dir():
+            candidates.append(p)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 2. 相对自身路径（适配随包 Official 路径，兼容 3/4 层目录布局）
+    try:
+        here_parents = Path(__file__).resolve().parents
+        for depth in (3, 4):
+            if len(here_parents) > depth:
+                candidates.append(here_parents[depth] / "viewer" / "mermaid")
+    except OSError:
+        pass
+
+    # 3. 通过 PATH 中的 frago 可执行脚本首行 shebang 反推其所属 venv 的 site-packages
+    frago_bin = shutil.which("frago")
+    if frago_bin:
+        try:
+            fb = Path(frago_bin)
+            if fb.is_file():
+                lines = fb.read_text(encoding="utf-8", errors="ignore").splitlines()
+                first_line = lines[0].strip() if lines else ""
+                if first_line.startswith("#!"):
+                    interp = Path(first_line[2:].strip().split()[0])
+                    venv_root = interp.parent.parent
+                    for sp in venv_root.glob("lib/python*/site-packages/frago/resources/viewer/mermaid"):
+                        candidates.append(sp)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 4. 当前解释器 prefix / base_prefix / executable 上级目录下的 site-packages
+    interp_roots: list[Path] = [Path(sys.prefix), Path(sys.base_prefix)]
+    try:
+        exe_parents = Path(sys.executable).resolve().parents
+        if len(exe_parents) > 1:
+            interp_roots.append(exe_parents[1])
+    except OSError:
+        pass
+    for base in interp_roots:
+        try:
+            for sp in base.glob("lib/python*/site-packages/frago/resources/viewer/mermaid"):
+                candidates.append(sp)
+        except OSError:
+            pass
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        hit = _can_read_mermaid_dir(cand)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _build_mermaid_render_html(mermaid_code: str, engine_js: str, theme_js: str) -> str:
+    """构造自包含 Mermaid 渲染页：柔白卡片底 + 留白圆角 + WebKit foreignObject 修正，深浅模式飞书皆清晰。"""
+    escaped = html.escape(str(mermaid_code or ""))
+    template = """<!DOCTYPE html><html><head><meta charset="utf-8">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #ffffff;
+    overflow: hidden;
+  }
+  #outer {
+    display: inline-block;
+    padding: 14px;
+    background: #f6f8fa;
+    box-sizing: border-box;
+  }
+  #card {
+    display: inline-block;
+    padding: 26px 32px;
+    background: #ffffff;
+    border: 1px solid #e6e8ec;
+    border-radius: 14px;
+    box-sizing: border-box;
+  }
+</style>
+<script>__ENGINE_JS__</script>
+<script>__THEME_JS__</script>
+</head><body>
+<div id="outer"><div id="card"><div class="mermaid">__MERMAID_CODE__</div></div></div>
+<script>
+(function () {
+  try {
+    var cfg = fragoMermaid.config("light");
+    cfg.themeCSS = (cfg.themeCSS || "") + "\\n" + [
+      ".node.done .nodeLabel p, .node.doing .nodeLabel p, .node.blocked .nodeLabel p { position: static !important; display: inline !important; }",
+      ".node.done .nodeLabel p::before, .node.doing .nodeLabel p::before, .node.blocked .nodeLabel p::before { position: static !important; right: auto !important; padding-right: 4px !important; display: inline !important; line-height: 1 !important; }",
+      ".node.doing .nodeLabel p::before { font-size: 10px !important; vertical-align: 1px !important; }"
+    ].join("\\n");
+    cfg.flowchart = Object.assign({}, cfg.flowchart, { padding: 14 });
+    mermaid.initialize(cfg);
+    mermaid.run({ querySelector: ".mermaid" }).then(function () {
+      var svg = document.querySelector(".mermaid svg");
+      if (!svg) {
+        document.title = "ERR:empty_svg";
+        return;
+      }
+      fragoMermaid.postProcess(svg);
+      var el = document.getElementById("outer");
+      var r = el.getBoundingClientRect();
+      document.title = "DONE:" + Math.ceil(r.width) + "x" + Math.ceil(r.height);
+    }, function (e) {
+      document.title = "ERR:" + String((e && e.message) || e);
+    });
+  } catch (err) {
+    document.title = "ERR:" + String((err && err.message) || err);
+  }
+})();
+</script>
+</body></html>"""
+    return (
+        template.replace("__ENGINE_JS__", engine_js)
+        .replace("__THEME_JS__", theme_js)
+        .replace("__MERMAID_CODE__", escaped)
+    )
+
+
+def _is_valid_png(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 256:
+            return False
+        with open(path, "rb") as fh:
+            return fh.read(8) == b"\x89PNG\r\n\x1a\n"
+    except OSError:
+        return False
+
+
+def _render_mermaid_wkwebview_macos(
+    html_path: Path, png_path: Path, tmp_dir: Path, *, timeout: float
+) -> tuple[bool, str]:
+    """macOS 沙盒实测零拦截方案：原生 WKWebView（nonPersistentDataStore + 2x Retina 截图）。"""
+    osascript = "/usr/bin/osascript"
+    if platform.system() != "Darwin" or not Path(osascript).is_file():
+        return False, "wkwebview_unavailable"
+
+    jxa_path = tmp_dir / "render_mermaid.js"
+    jxa_path.write_text(_MERMAID_WKWEBVIEW_JXA, encoding="utf-8")
+    wait_ms = str(max(3000, int((timeout - 2.0) * 1000)))
+    try:
+        res = subprocess.run(
+            [osascript, "-l", "JavaScript", str(jxa_path), str(html_path), str(png_path), wait_ms],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "wkwebview_timeout"
+    except OSError as err:
+        return False, f"wkwebview_exec_error: {err}"
+
+    out = (res.stdout or "").strip()
+    if out.startswith("FAIL:ERR:"):
+        return False, f"mermaid_syntax_error: {out[len('FAIL:ERR:'):].strip()}"
+    if res.returncode == 0 and out.startswith("OK:") and _is_valid_png(png_path):
+        return True, out
+    err_detail = out or (res.stderr or "").strip()[:240] or f"rc={res.returncode}"
+    return False, f"wkwebview_failed: {err_detail}"
+
+
+def _render_mermaid_headless_chromium(
+    html_path: Path, png_path: Path, tmp_dir: Path, *, timeout: float
+) -> tuple[bool, str]:
+    """Linux/跨平台无头浏览器渲染备选（在无桌面容器有 chromium/chrome/edge 时生效，缺工具安全降级）。"""
+    browser = None
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "microsoft-edge"):
+        found = shutil.which(name)
+        if found:
+            browser = found
+            break
+    if not browser:
+        return False, "headless_browser_unavailable"
+
+    prof_dir = tmp_dir / "prof"
+    prof_dir.mkdir(mode=0o700, exist_ok=True)
+    cmd = [
+        browser,
+        "--headless=new",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-crash-reporter",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-sync",
+        "--disable-extensions",
+        "--hide-scrollbars",
+        f"--user-data-dir={prof_dir}",
+        "--force-device-scale-factor=2",
+        "--window-size=1400,800",
+        "--virtual-time-budget=4000",
+        f"--screenshot={png_path}",
+        html_path.as_uri(),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "headless_browser_timeout"
+    except OSError as err:
+        return False, f"headless_browser_exec_error: {err}"
+
+    if res.returncode == 0 and _is_valid_png(png_path):
+        return True, "headless_browser_ok"
+    detail = (res.stderr or "").strip()[:240] or f"rc={res.returncode}"
+    return False, f"headless_browser_failed: {detail}"
+
+
+def _render_mermaid_via_frago_cli_svg(
+    mermaid_code: str, png_path: Path, tmp_dir: Path, *, timeout: float
+) -> tuple[bool, str]:
+    """仅当包内静态脚本不可读且同时具备 frago CLI 与 SVG->PNG 工具时尝试。"""
+    frago_bin = shutil.which("frago")
+    rsvg = shutil.which("rsvg-convert")
+    resvg = shutil.which("resvg")
+    if not frago_bin or (not rsvg and not resvg):
+        return False, "cli_svg_pipeline_unavailable"
+
+    svg_path = tmp_dir / "diagram.svg"
+    try:
+        res = subprocess.run(
+            [frago_bin, "app", "mermaid", mermaid_code, "-o", str(svg_path)],
+            capture_output=True,
+            text=True,
+            timeout=min(timeout, 8.0),
+        )
+    except (subprocess.TimeoutExpired, OSError) as err:
+        return False, f"frago_app_mermaid_failed: {err}"
+
+    if res.returncode != 0 or not svg_path.is_file():
+        return False, f"frago_app_mermaid_rc={res.returncode}"
+
+    conv_cmd = (
+        [rsvg, "--background-color=white", "--zoom=2", "-o", str(png_path), str(svg_path)]
+        if rsvg
+        else [resvg, "--background", "white", "--zoom", "2", str(svg_path), str(png_path)]
+    )
+    try:
+        res2 = subprocess.run(conv_cmd, capture_output=True, text=True, timeout=min(timeout, 6.0))
+    except (subprocess.TimeoutExpired, OSError) as err:
+        return False, f"svg_to_png_failed: {err}"
+
+    if res2.returncode == 0 and _is_valid_png(png_path):
+        return True, "cli_svg_ok"
+    return False, f"svg_to_png_rc={res2.returncode}"
+
+
+def render_mermaid_to_png(
+    mermaid_code: str,
+    out_png: Path,
+    *,
+    timeout: float = MERMAID_RENDER_TIMEOUT_SECONDS,
+) -> tuple[bool, str]:
+    """第一层（真图直嵌）：将 Mermaid 源码渲染为高清白底留白 PNG。
+
+    全部中间文件均放入 0700 独立临时目录并在 finally 彻底清理，绝不触碰共享 /tmp 或落点存储。
+    """
+    code = str(mermaid_code or "").strip()
+    if not code:
+        return False, "empty_mermaid"
+
+    disabled = str(os.environ.get("FRAGO_FEISHU_DISABLE_MERMAID_IMAGE") or "").strip().lower()
+    if disabled in ("1", "true", "yes"):
+        return False, "disabled_by_env"
+
+    with tempfile.TemporaryDirectory(prefix="feishu-mermaid-") as td:
+        tmp_dir = Path(td)
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_dir, 0o700)
+
+        assets = _find_mermaid_assets()
+        if assets is not None:
+            engine_path, theme_path = assets
+            try:
+                engine_js = engine_path.read_text(encoding="utf-8")
+                theme_js = theme_path.read_text(encoding="utf-8")
+            except OSError as err:
+                return False, f"asset_read_error: {err}"
+
+            html_path = tmp_dir / "diagram.html"
+            html_path.write_text(
+                _build_mermaid_render_html(code, engine_js, theme_js),
+                encoding="utf-8",
+            )
+
+            if platform.system() == "Darwin":
+                ok, reason = _render_mermaid_wkwebview_macos(html_path, out_png, tmp_dir, timeout=timeout)
+                if ok or reason.startswith("mermaid_syntax_error:"):
+                    return ok, reason
+            else:
+                ok, reason = _render_mermaid_headless_chromium(html_path, out_png, tmp_dir, timeout=timeout)
+                if ok:
+                    return ok, reason
+            return False, reason
+
+        return _render_mermaid_via_frago_cli_svg(code, out_png, tmp_dir, timeout=timeout)
+
+
+def _clean_mermaid_label(raw: str) -> str:
+    """清理节点/边标签中的引号、<br> 与多余空白。"""
+    s = str(raw or "").strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1].strip()
+    s = re.sub(r"<br\s*/?>", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _sanitize_mermaid_leak(text: str) -> str:
+    """最终防泄漏闸门：确保绝不向飞书裸露 flowchart/sequenceDiagram/:::done 等源码标记。"""
+    s = str(text or "")
+    s = re.sub(r"(?im)^\s*(?:flowchart|graph)\s+(?:LR|RL|TD|TB|BT)\b[^\n]*$", "", s)
+    s = re.sub(r"(?im)^\s*(?:sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|gantt|pie|mindmap|timeline|gitGraph)\b[^\n]*$", "", s)
+    s = re.sub(r":::[A-Za-z0-9_-]+", "", s)
+    s = re.sub(r"`{3,}\s*mermaid\b", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
+
+
+def _parse_flowchart_node(expr: str) -> tuple[str, str, str]:
+    """解析单个节点片段，返回 (node_id, label_or_empty, status_class_or_empty)。"""
+    s = str(expr or "").strip().rstrip(";")
+    m = _MERMAID_NODE_TOKEN_RE.match(s)
+    if not m:
+        clean = _clean_mermaid_label(re.sub(r":::[A-Za-z0-9_-]+", "", s))
+        return clean, clean, ""
+    nid = m.group("id").strip()
+    label = ""
+    for grp in (
+        "l_stadium", "l_cyl", "l_sub", "l_dblcircle", "l_circle",
+        "l_hex", "l_para", "l_para2", "l_rect", "l_round", "l_diam", "l_flag",
+    ):
+        val = m.group(grp)
+        if val is not None:
+            label = _clean_mermaid_label(val)
+            break
+    cls = (m.group("cls") or "").strip().lower()
+    return nid, label, cls
+
+
+def _flowchart_to_visual_text(lines: list[str]) -> str:
+    """将 flowchart / graph 解析为清爽易读的视觉进度链（单链一行，多分支分层展示）。"""
+    node_order: list[str] = []
+    node_labels: dict[str, str] = {}
+    node_classes: dict[str, str] = {}
+    edges: list[tuple[str, str, str]] = []
+
+    def _register_node(nid: str, label: str, cls: str) -> None:
+        if not nid:
+            return
+        if nid not in node_labels:
+            node_order.append(nid)
+            node_labels[nid] = label or nid
+        elif label:
+            node_labels[nid] = label
+        if cls:
+            node_classes[nid] = cls
+
+    # 展开分号分隔语句
+    stmts: list[str] = []
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s or s.startswith("%%"):
+            continue
+        low = s.lower()
+        if re.match(r"^(?:flowchart|graph)\s+", low):
+            continue
+        if re.match(r"^(?:classdef|style|linkstyle|click|direction|end|subgraph)\b", low):
+            continue
+        for part in s.split(";"):
+            p = part.strip()
+            if p:
+                stmts.append(p)
+
+    for stmt in stmts:
+        # 独立 class 绑定语句：class A,B done
+        m_cls = re.match(r"^class\s+([A-Za-z0-9_,\s\u4e00-\u9fff-]+?)\s+([A-Za-z0-9_-]+)\s*$", stmt)
+        if m_cls:
+            ids = [x.strip() for x in m_cls.group(1).split(",") if x.strip()]
+            cls_name = m_cls.group(2).strip().lower()
+            for nid in ids:
+                _register_node(nid, "", cls_name)
+            continue
+
+        matches = list(_MERMAID_EDGE_SPLIT_RE.finditer(stmt))
+        if not matches:
+            nid, label, cls = _parse_flowchart_node(stmt)
+            if nid:
+                _register_node(nid, label, cls)
+            continue
+
+        segments: list[str] = []
+        edge_labels: list[str] = []
+        pos = 0
+        for m in matches:
+            segments.append(stmt[pos : m.start()].strip())
+            el = (
+                m.group("pipe_label")
+                or m.group("mid_label")
+                or m.group("thick_label")
+                or m.group("dot_label")
+                or ""
+            )
+            edge_labels.append(_clean_mermaid_label(el))
+            pos = m.end()
+        segments.append(stmt[pos:].strip())
+
+        parsed_groups: list[list[str]] = []
+        for seg in segments:
+            group_ids: list[str] = []
+            for part in re.split(r"\s*&\s*", seg):
+                nid, label, cls = _parse_flowchart_node(part)
+                if nid:
+                    _register_node(nid, label, cls)
+                    group_ids.append(nid)
+            parsed_groups.append(group_ids)
+
+        for idx, el in enumerate(edge_labels):
+            left_ids = parsed_groups[idx]
+            right_ids = parsed_groups[idx + 1] if idx + 1 < len(parsed_groups) else []
+            for src in left_ids:
+                for dst in right_ids:
+                    edges.append((src, dst, el))
+
+    def _fmt_node(nid: str) -> str:
+        cls = node_classes.get(nid, "")
+        icon = _MERMAID_STATUS_ICONS.get(cls, "•")
+        lbl = node_labels.get(nid, nid)
+        return f"{icon} {lbl}"
+
+    if not node_order:
+        return "（流程图已自动转换为文本摘要）"
+
+    if not edges:
+        return "\n".join(_fmt_node(nid) for nid in node_order)
+
+    # 统计出入度，判断是否为纯粹单线进度链
+    out_adj: dict[str, list[tuple[str, str]]] = {nid: [] for nid in node_order}
+    in_deg: dict[str, int] = dict.fromkeys(node_order, 0)
+    for src, dst, el in edges:
+        out_adj.setdefault(src, []).append((dst, el))
+        in_deg[dst] = in_deg.get(dst, 0) + 1
+
+    is_simple_chain = (
+        all(len(out_adj.get(nid, [])) <= 1 for nid in node_order)
+        and all(in_deg.get(nid, 0) <= 1 for nid in node_order)
+    )
+    roots = [nid for nid in node_order if in_deg.get(nid, 0) == 0]
+
+    if is_simple_chain and len(roots) == 1:
+        chain_parts: list[str] = []
+        visited: set[str] = set()
+        cur: str | None = roots[0]
+        while cur and cur not in visited:
+            visited.add(cur)
+            chain_parts.append(_fmt_node(cur))
+            nxts = out_adj.get(cur) or []
+            if not nxts:
+                break
+            nxt, el = nxts[0]
+            if el:
+                chain_parts.append(f"—[{el}]→")
+            else:
+                chain_parts.append("→")
+            cur = nxt
+        if len(visited) == len(node_order):
+            return " ".join(chain_parts)
+
+    # 多分支 / 多链路：先拼主干链，再展开分支
+    rendered_lines: list[str] = []
+    visited_edges: set[tuple[str, str, str]] = set()
+    start_nodes = roots or [node_order[0]]
+
+    for start in start_nodes:
+        # 沿单出度主干前推
+        chain: list[str] = [_fmt_node(start)]
+        cur = start
+        seen_local = {start}
+        while True:
+            nxts = [e for e in out_adj.get(cur, []) if (cur, e[0], e[1]) not in visited_edges]
+            if len(nxts) == 1 and nxts[0][0] not in seen_local:
+                dst, el = nxts[0]
+                visited_edges.add((cur, dst, el))
+                chain.append(f"—[{el}]→" if el else "→")
+                chain.append(_fmt_node(dst))
+                seen_local.add(dst)
+                cur = dst
+            else:
+                break
+        if len(chain) > 1:
+            rendered_lines.append(" ".join(chain))
+
+        # 展开当前主干末尾及剩余分支边
+        for src, dst, el in edges:
+            if (src, dst, el) in visited_edges:
+                continue
+            visited_edges.add((src, dst, el))
+            arrow = f"—[{el}]→" if el else "→"
+            rendered_lines.append(f"- {_fmt_node(src)} {arrow} {_fmt_node(dst)}")
+
+    return "\n".join(rendered_lines) if rendered_lines else " → ".join(_fmt_node(n) for n in node_order)
+
+
+def _sequence_to_visual_text(lines: list[str]) -> str:
+    """将 sequenceDiagram 解析为参与方与编号步骤箭头列表。"""
+    aliases: dict[str, str] = {}
+    participants: list[str] = []
+    steps: list[str] = []
+
+    def _display(name: str) -> str:
+        k = name.strip()
+        disp = aliases.get(k, k)
+        if disp and disp not in participants:
+            participants.append(disp)
+        return disp
+
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s or s.startswith("%%"):
+            continue
+        low = s.lower()
+        if low.startswith("sequencediagram") or low in ("end", "autonumber"):
+            continue
+        if re.match(r"^(?:activate|deactivate)\s+", low):
+            continue
+
+        m_p = _MERMAID_SEQ_PARTICIPANT_RE.match(s)
+        if m_p:
+            pid = m_p.group(1).strip()
+            pname = _clean_mermaid_label(m_p.group(2) or pid)
+            aliases[pid] = pname
+            if pname not in participants:
+                participants.append(pname)
+            continue
+
+        m_n = _MERMAID_SEQ_NOTE_RE.match(s)
+        if m_n:
+            who = "、".join(_display(x) for x in m_n.group(1).split(",") if x.strip())
+            steps.append(f"📝 备注（{who}）：{_clean_mermaid_label(m_n.group(2))}")
+            continue
+
+        m_msg = _MERMAID_SEQ_MSG_RE.match(s)
+        if m_msg:
+            src = _display(m_msg.group(1))
+            dst = _display(m_msg.group(2))
+            msg = _clean_mermaid_label(m_msg.group(3))
+            steps.append(f"{src} → {dst}：{msg}")
+            continue
+
+        m_blk = re.match(r"^(?:loop|alt|else|opt|par|and|critical|break)\s+(.+)$", s, re.IGNORECASE)
+        if m_blk:
+            steps.append(f"▸ {_clean_mermaid_label(m_blk.group(1))}")
+
+    out_lines: list[str] = []
+    if participants:
+        out_lines.append(f"**时序流程**（{'、'.join(participants)}）")
+    else:
+        out_lines.append("**时序流程**")
+    for idx, st in enumerate(steps, start=1):
+        out_lines.append(f"{idx}. {st}")
+    if not steps:
+        out_lines.append("• （无交互步骤）")
+    return "\n".join(out_lines)
+
+
+def _state_to_visual_text(lines: list[str]) -> str:
+    """将 stateDiagram / stateDiagram-v2 解析为状态流转链。"""
+    aliases: dict[str, str] = {}
+    transitions: list[tuple[str, str, str]] = []
+
+    def _name(tok: str, *, is_src: bool) -> str:
+        t = tok.strip()
+        if t == "[*]":
+            return "开始" if is_src else "结束"
+        return aliases.get(t, t)
+
+    for raw_ln in lines:
+        s = raw_ln.strip()
+        if not s or s.startswith("%%"):
+            continue
+        low = s.lower()
+        if low.startswith("statediagram") or low in ("{", "}", "end") or low.startswith("direction "):
+            continue
+        m_a = _MERMAID_STATE_ALIAS_RE.match(s)
+        if m_a:
+            aliases[m_a.group(2).strip()] = _clean_mermaid_label(m_a.group(1))
+            continue
+        m_t = _MERMAID_STATE_TRANS_RE.match(s)
+        if m_t:
+            src = _name(m_t.group(1), is_src=True)
+            dst = _name(m_t.group(2), is_src=False)
+            ev = _clean_mermaid_label(m_t.group(3) or "")
+            transitions.append((src, dst, ev))
+
+    if not transitions:
+        return "**状态流转**\n• （状态图已转换为文本摘要）"
+
+    out_lines = ["**状态流转**"]
+    for idx, (src, dst, ev) in enumerate(transitions, start=1):
+        arrow = f"—[{ev}]→" if ev else "→"
+        out_lines.append(f"{idx}. {src} {arrow} {dst}")
+    return "\n".join(out_lines)
+
+
+def mermaid_to_visual_text(mermaid_code: str) -> str:
+    """第二层（零失败视觉进度条兜底）：解析 Mermaid 内容为清爽可读文本，严禁裸露原始语法。"""
+    raw = str(mermaid_code or "").strip()
+    if not raw:
+        return "（示意图）"
+
+    lines = raw.splitlines()
+    first_nonempty = ""
+    for ln in lines:
+        s = ln.strip()
+        if s and not s.startswith("%%"):
+            first_nonempty = s.lower()
+            break
+
+    if re.match(r"^(?:flowchart|graph)\b", first_nonempty):
+        result = _flowchart_to_visual_text(lines)
+    elif first_nonempty.startswith("sequencediagram"):
+        result = _sequence_to_visual_text(lines)
+    elif first_nonempty.startswith("statediagram"):
+        result = _state_to_visual_text(lines)
+    else:
+        # 其余图型（gantt / pie / mindmap / classDiagram / erDiagram / timeline 等）提取可读行
+        items: list[str] = []
+        title_line = ""
+        for idx, ln in enumerate(lines):
+            s = ln.strip()
+            if not s or s.startswith("%%"):
+                continue
+            low = s.lower()
+            if idx == 0 or re.match(
+                r"^(?:gantt|pie|mindmap|classdiagram|erdiagram|timeline|gitgraph|journey|quadrantchart|requirementdiagram|c4context)\b",
+                low,
+            ):
+                m_pie_t = re.match(r"^pie\s+title\s+(.+)$", s, re.IGNORECASE)
+                if m_pie_t:
+                    title_line = _clean_mermaid_label(m_pie_t.group(1))
+                continue
+            if re.match(r"^(?:dateformat|axisformat|excludes|includes|tickinterval|weekday|classdef|style|end)\b", low):
+                continue
+            if low.startswith("title "):
+                title_line = _clean_mermaid_label(s[6:])
+                continue
+            if low.startswith("section "):
+                items.append(f"**{_clean_mermaid_label(s[8:])}**")
+                continue
+            cleaned = _clean_mermaid_label(re.sub(r":::[A-Za-z0-9_-]+", "", s))
+            if cleaned:
+                items.append(f"• {cleaned}")
+        head = f"**{title_line}**" if title_line else "**图示摘要**"
+        result = "\n".join([head, *items]) if items else head
+
+    sanitized = _sanitize_mermaid_leak(result)
+    return sanitized or "（流程图已自动转换为文本摘要）"
+
+
+def replace_mermaid_with_visual_text(text: str) -> str:
+    """将文本内全部 ```mermaid ... ``` 代码块替换为第二层清爽视觉进度链/步骤清单。"""
+    return replace_mermaid_blocks(text, mermaid_to_visual_text)
+
+
+def _compile_markdown_block_to_elements(
+    md_text: str,
+    *,
+    allow_nested_collapse: bool,
+    table_counter: list[int],
+    mermaid_elements: dict[str, dict] | None = None,
+) -> list[dict]:
+    """把一段 Markdown 编译为 Card 2.0 元素列表（img / hr / native table / compact list / collapsible code / markdown）。"""
+    lines = md_text.splitlines()
+    elements: list[dict] = []
+    buf: list[str] = []
+
+    def _flush_buf() -> None:
+        chunk = "\n".join(buf).strip()
+        buf.clear()
+        if chunk:
+            elements.append({"tag": "markdown", "content": chunk})
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+
+        # 0. Mermaid 真图占位块（直接就地插入 Card 2.0 img 元素，绝不误折进 collapsible_panel）
+        if mermaid_elements and _MERMAID_SLOT_PREFIX in line:
+            m_slot = _MERMAID_SLOT_RE.search(line)
+            if m_slot:
+                token = m_slot.group(0)
+                before = line[: m_slot.start()].strip()
+                after = line[m_slot.end() :].strip()
+                if before:
+                    buf.append(before)
+                _flush_buf()
+                img_el = mermaid_elements.get(token)
+                if img_el:
+                    elements.append(copy.deepcopy(img_el))
+                if after:
+                    buf.append(after)
+                i += 1
+                continue
+
+        # 1. 代码块围栏
+        if stripped.startswith("```"):
+            fence_lines = [line]
+            i += 1
+            while i < n:
+                fence_lines.append(lines[i])
+                if lines[i].strip().startswith("```"):
+                    i += 1
+                    break
+                i += 1
+            code_body_lines = max(0, len(fence_lines) - 2)
+            block_str = "\n".join(fence_lines)
+            if allow_nested_collapse and code_body_lines > COLLAPSE_CODE_LINES_THRESHOLD:
+                _flush_buf()
+                elements.append(
+                    _make_collapsible_panel(
+                        f"代码({code_body_lines}行)",
+                        [{"tag": "markdown", "content": block_str}],
+                        expanded=False,
+                    )
+                )
+            else:
+                buf.append(block_str)
+            continue
+
+        # 2. 分割线
+        if _MD_HR_RE.match(line):
+            _flush_buf()
+            elements.append({"tag": "hr"})
+            i += 1
+            continue
+
+        # 3. GFM 表格
+        if "|" in line and i + 1 < n and _MD_TABLE_SEP_RE.match(lines[i + 1]):
+            headers = _split_table_row(line)
+            i += 2
+            rows: list[list[str]] = []
+            while i < n and "|" in lines[i] and lines[i].strip():
+                if _MD_HR_RE.match(lines[i]) or lines[i].strip().startswith("```"):
+                    break
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            if _can_use_native_table(headers, rows, table_counter[0]):
+                _flush_buf()
+                elements.append(_build_native_table_element(headers, rows))
+                table_counter[0] += 1
+            else:
+                buf.append(_table_to_compact_list_md(headers, rows))
+            continue
+
+        buf.append(line)
+        i += 1
+
+    _flush_buf()
+    return elements
+
+
+def _split_top_level_sections(text: str) -> list[tuple[str, int, str]]:
+    """按二级/三级标题与『细节/附录：』切分章节（忽略代码块内部）。
+
+    返回 [(section_title, level, section_body), ...]，level=0 表示开头导语段。
+    """
+    sections: list[tuple[str, int, str]] = []
+    cur_title = ""
+    cur_level = 0
+    cur_lines: list[str] = []
+    in_fence = False
+
+    for line in text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            cur_lines.append(line)
+            continue
+        if not in_fence:
+            m = re.match(r"^\s*(#{2,3})\s+(.+?)\s*$", line)
+            if m:
+                if cur_lines or cur_title:
+                    sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
+                cur_level = len(m.group(1))
+                cur_title = m.group(2).strip()
+                cur_lines = []
+                continue
+            m_label = re.match(r"^\s*(细节|附录|原始日志|参考文件|技术细节)[：:]\s*(.*)$", line)
+            if m_label:
+                if cur_lines or cur_title:
+                    sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
+                cur_level = 2
+                cur_title = m_label.group(1).strip()
+                rest = m_label.group(2).strip()
+                cur_lines = [rest] if rest else []
+                continue
+        cur_lines.append(line)
+
+    if cur_lines or cur_title:
+        sections.append((cur_title, cur_level, "\n".join(cur_lines).strip()))
+    return sections
+
+
+def _serialized_bytes(obj: dict) -> int:
+    return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+
+def _enforce_card_size_limit(card: dict, max_bytes: int = MAX_CARD_JSON_BYTES) -> dict:
+    """硬约束 Card 2.0 序列化体积 <= max_bytes（默认 28KB），绝不超限失败。"""
+    if _serialized_bytes(card) <= max_bytes:
+        return card
+
+    notice = "\n\n……（全文较长，已截断，完整版见群云文档或附件）"
+    elements = card.get("body", {}).get("elements") or []
+
+    # 第 1 步：优先裁剪折叠面板内的正文（倒序）
+    for el in reversed(elements):
+        if _serialized_bytes(card) <= max_bytes:
+            return card
+        if el.get("tag") == "collapsible_panel":
+            sub_els = el.get("elements") or []
+            for sel in reversed(sub_els):
+                if sel.get("tag") == "markdown":
+                    content = str(sel.get("content") or "")
+                    while len(content) > 80 and _serialized_bytes(card) > max_bytes:
+                        content = content[: max(60, len(content) // 2)]
+                        sel["content"] = content.rstrip() + "…"
+
+    # 第 2 步：若仍超限，截断主正文 markdown（倒序）
+    for el in reversed(elements):
+        if _serialized_bytes(card) <= max_bytes:
+            return card
+        if el.get("tag") == "markdown":
+            content = str(el.get("content") or "")
+            while len(content) > 120 and _serialized_bytes(card) > max_bytes:
+                content = content[: max(80, int(len(content) * 0.65))]
+                el["content"] = content.rstrip() + notice
+
+    # 第 3 步：极端情况逐项移除尾部多余折叠面板/元素直到满足硬上限
+    while len(elements) > 1 and _serialized_bytes(card) > max_bytes:
+        elements.pop()
+    if elements and elements[0].get("tag") == "markdown" and _serialized_bytes(card) > max_bytes:
+        text_val = str(elements[0].get("content") or "")
+        while len(text_val) > 40 and _serialized_bytes(card) > max_bytes:
+            text_val = text_val[: len(text_val) // 2]
+            elements[0]["content"] = text_val.rstrip() + notice
+
+    return card
+
+
+def build_reading_card_2_0(
+    text: str,
+    *,
+    card_title: str = "",
+    card_subtitle: str = "",
+    card_theme: str = "wathet",
+    uploaded_images: list[tuple[str, str]] | None = None,
+    action_links: list[dict] | None = None,
+    collapsible_sections: list[dict] | None = None,
+    collected_refs: list[str] | None = None,
+    mermaid_elements: dict[str, dict] | None = None,
+) -> dict:
+    """将正文编译为符合 C2 视觉调性与阈值的飞书 Card JSON 2.0 阅读卡。"""
+    body_text = str(text or "").strip()
+    # 兜底防线：即便调用方直接调 build_reading_card_2_0，也绝不允许裸 Mermaid 围栏进入 Card 2.0
+    if has_mermaid_block(body_text):
+        body_text = replace_mermaid_with_visual_text(body_text)
+    effective_title = str(card_title or "").strip()
+    effective_subtitle = str(card_subtitle or "").strip()
+    theme = str(card_theme or "wathet").strip().lower()
+    if theme not in VALID_CARD_THEMES:
+        theme = "wathet"
+
+    # 眉栏克制铁律：仅显式传 card_title 或首行是 # 一级标题时启用眉栏，否则无头极简白卡
+    lines = body_text.splitlines()
+    first_nonempty_idx = next((idx for idx, ln in enumerate(lines) if ln.strip()), None)
+    if first_nonempty_idx is not None:
+        m_h1 = re.match(r"^\s*#\s+(.+?)\s*$", lines[first_nonempty_idx])
+        if m_h1:
+            h1_text = m_h1.group(1).strip()
+            if not effective_title:
+                effective_title = h1_text
+                lines.pop(first_nonempty_idx)
+                body_text = "\n".join(lines).strip()
+            elif effective_title == h1_text:
+                lines.pop(first_nonempty_idx)
+                body_text = "\n".join(lines).strip()
+
+    elements: list[dict] = []
+    table_counter = [0]
+    is_long_text = len(_MERMAID_SLOT_RE.sub("", body_text)) > COLLAPSE_LONG_TEXT_THRESHOLD
+
+    sections = _split_top_level_sections(body_text)
+    h2_seen = 0
+    for sec_title, sec_level, sec_body in sections:
+        if sec_level == 0:
+            if sec_body:
+                elements.extend(
+                    _compile_markdown_block_to_elements(
+                        sec_body,
+                        allow_nested_collapse=True,
+                        table_counter=table_counter,
+                        mermaid_elements=mermaid_elements,
+                    )
+                )
+            continue
+
+        if sec_level == 2:
+            h2_seen += 1
+
+        has_mermaid_slot = bool(mermaid_elements and _MERMAID_SLOT_RE.search(sec_body or ""))
+        should_fold = _is_detail_heading(sec_title) or (
+            is_long_text and sec_level == 2 and h2_seen >= 2 and not has_mermaid_slot
+        )
+        if should_fold:
+            panel_elements = _compile_markdown_block_to_elements(
+                sec_body or "（无内容）",
+                allow_nested_collapse=False,
+                table_counter=table_counter,
+                mermaid_elements=mermaid_elements,
+            )
+            elements.append(_make_collapsible_panel(sec_title, panel_elements, expanded=False))
+        else:
+            heading_prefix = f"**{sec_title}**"
+            combined = f"{heading_prefix}\n\n{sec_body}" if sec_body else heading_prefix
+            elements.extend(
+                _compile_markdown_block_to_elements(
+                    combined,
+                    allow_nested_collapse=True,
+                    table_counter=table_counter,
+                    mermaid_elements=mermaid_elements,
+                )
+            )
+
+    # 内嵌图片（图文混排）
+    for img_key, alt_text in uploaded_images or []:
+        elements.append(
+            {
+                "tag": "img",
+                "img_key": img_key,
+                "alt": {"tag": "plain_text", "content": _truncate_text(alt_text or "图片", 60)},
+                "mode": "fit_horizontal",
+            }
+        )
+
+    # 显式传入的折叠区
+    for sec in collapsible_sections or []:
+        if not isinstance(sec, dict):
+            continue
+        sec_t = str(sec.get("title") or "展开详情").strip()
+        sec_c = str(sec.get("content") or "").strip()
+        sec_exp = bool(sec.get("expanded", False))
+        if not sec_c:
+            continue
+        if has_mermaid_block(sec_c):
+            sec_c = replace_mermaid_with_visual_text(sec_c)
+        sub_els = _compile_markdown_block_to_elements(
+            sec_c,
+            allow_nested_collapse=False,
+            table_counter=table_counter,
+            mermaid_elements=mermaid_elements,
+        )
+        elements.append(_make_collapsible_panel(sec_t, sub_els, expanded=sec_exp))
+
+    # 清洗归集的本机参考文件名清单（默认折叠，零本机隐私前缀）
+    if collected_refs:
+        ref_lines = "\n".join(f"- `{r}`" for r in collected_refs[:20])
+        if len(collected_refs) > 20:
+            ref_lines += f"\n- ……等共 {len(collected_refs)} 项"
+        elements.append(
+            _make_collapsible_panel(
+                "本机参考文件",
+                [{"tag": "markdown", "content": ref_lines}],
+                expanded=False,
+            )
+        )
+
+    # 底部跳转按钮组
+    valid_links = [
+        lk
+        for lk in (action_links or [])
+        if isinstance(lk, dict)
+        and str(lk.get("label") or "").strip()
+        and str(lk.get("url") or "").strip()
+    ]
+    if valid_links:
+        btn_columns = []
+        for lk in valid_links[:4]:
+            btn_type = str(lk.get("type") or "default").strip()
+            if btn_type not in ("primary", "default", "danger"):
+                btn_type = "default"
+            btn_columns.append(
+                {
+                    "tag": "column",
+                    "width": "auto",
+                    "elements": [
+                        {
+                            "tag": "button",
+                            "text": {
+                                "tag": "plain_text",
+                                "content": _truncate_text(str(lk["label"]).strip(), 32),
+                            },
+                            "type": btn_type,
+                            "behaviors": [
+                                {
+                                    "type": "open_url",
+                                    "default_url": str(lk["url"]).strip(),
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+        elements.append(
+            {
+                "tag": "column_set",
+                "flex_mode": "none",
+                "horizontal_spacing": "small",
+                "columns": btn_columns,
+            }
+        )
+
+    if not elements:
+        elements.append({"tag": "markdown", "content": body_text or "（空消息）"})
+
+    card: dict = {
+        "schema": "2.0",
+        "config": {
+            "update_multi": True,
+            "wide_screen_mode": True,
+            "width_mode": "fill",
+        },
+        "body": {"elements": elements},
+    }
+    if effective_title:
+        header: dict = {
+            "template": theme,
+            "title": {
+                "tag": "plain_text",
+                "content": _truncate_text(effective_title, 100),
+            },
+        }
+        if effective_subtitle:
+            header["subtitle"] = {
+                "tag": "plain_text",
+                "content": _truncate_text(effective_subtitle, 100),
+            }
+        card["header"] = header
+
+    return _enforce_card_size_limit(card, MAX_CARD_JSON_BYTES)
+
+
+def build_rich_post(
+    text: str,
+    *,
+    title: str = "",
+    uploaded_images: list[tuple[str, str]] | None = None,
+    action_links: list[dict] | None = None,
+    collected_refs: list[str] | None = None,
+) -> dict:
+    """L2 富文本 post 载荷（zh_cn + md 标签 + 内嵌图 + 链接，绝不裸露 Mermaid 源码）。"""
+    md_body = str(text or "").strip()
+    if has_mermaid_block(md_body):
+        md_body = replace_mermaid_with_visual_text(md_body)
+    post_title = str(title or "").strip()
+    if not post_title:
+        lines = md_body.splitlines()
+        for idx, ln in enumerate(lines):
+            if ln.strip():
+                m = re.match(r"^\s*#\s+(.+?)\s*$", ln)
+                if m:
+                    post_title = m.group(1).strip()
+                    lines.pop(idx)
+                    md_body = "\n".join(lines).strip()
+                break
+
+    if collected_refs:
+        md_body += "\n\n参考文件：" + "、".join(collected_refs[:10])
+
+    content_rows: list[list[dict]] = []
+    if md_body:
+        content_rows.append([{"tag": "md", "text": md_body}])
+    for img_key, _ in uploaded_images or []:
+        content_rows.append([{"tag": "img", "image_key": img_key}])
+    for lk in action_links or []:
+        if isinstance(lk, dict) and str(lk.get("url") or "").strip():
+            lbl = str(lk.get("label") or lk["url"]).strip()
+            content_rows.append([{"tag": "a", "text": lbl, "href": str(lk["url"]).strip()}])
+
+    if not content_rows:
+        content_rows.append([{"tag": "text", "text": "（空消息）"}])
+
+    payload = {
+        "zh_cn": {
+            "title": _truncate_text(post_title, 100),
+            "content": content_rows,
+        }
+    }
+    # 保护 28KB 体积上限
+    while _serialized_bytes(payload) > MAX_POST_JSON_BYTES and content_rows:
+        first = content_rows[0][0]
+        if first.get("tag") == "md" and len(first.get("text", "")) > 200:
+            first["text"] = first["text"][: int(len(first["text"]) * 0.7)].rstrip() + "\n……（已截断）"
+        else:
+            break
+    return payload
 
 
 def _option_label(opt: dict) -> str:
@@ -353,7 +2071,7 @@ def build_decision_card_2_0(card: dict, intro_text: str = "") -> dict:
     )
     payload = _assemble(*limits[0])
     for lim in limits[1:]:
-        if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) <= MAX_CARD_JSON_BYTES:
+        if _serialized_bytes(payload) <= MAX_CARD_JSON_BYTES:
             break
         payload = _assemble(*lim)
     return payload
@@ -386,11 +2104,29 @@ def build_frozen_card_2_0(status: str = "answered", summary_text: str = "", titl
     }
 
 
+def _normalize_inline_images(raw_val) -> list[tuple[str, str]]:
+    """标准化 inline_images（支持单路径字符串、路径列表或 {path, caption} 对象列表）。"""
+    if not raw_val:
+        return []
+    items = [raw_val] if isinstance(raw_val, str) else list(raw_val) if isinstance(raw_val, (list, tuple)) else []
+    result: list[tuple[str, str]] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            p = item.strip()
+            result.append((p, Path(p).name))
+        elif isinstance(item, dict):
+            p = str(item.get("path") or item.get("image_path") or "").strip()
+            if p:
+                cap = str(item.get("caption") or item.get("alt") or Path(p).name).strip()
+                result.append((p, cap))
+    return result
+
+
 class FeishuSendMessage(Recipe):
-    """飞书出站：发送消息（群聊/1v1/Card 2.0）、原地更新卡片，或撤回本应用消息。"""
+    """飞书出站 v4.1.0：智能渲染（Card 2.0 / post / text）、Mermaid 真图直嵌与视觉进度条双层兜底、路径清洗、图文混排、引用回复与通用卡片刷新。"""
 
     name = "feishu_send_message"
-    version = "3.0.0"
+    version = "4.1.0"
 
     default_mode = "send"
 
@@ -425,35 +2161,51 @@ class FeishuSendMessage(Recipe):
     # ── send ───────────────────────────────────────────────────────────────
 
     def mode_send(self) -> dict:
-        """往群聊或 1v1 私聊发一条消息/交互卡。**不可逆**。
+        """往群聊或 1v1 私聊发一条消息/Card 2.0/富文本。**不可逆**。
 
         顺序是定死的：先把参数验完，再加载凭证，再触网。
         """
-        receive_id_type, receive_id, open_id, form, payload = self._guard_send()
+        receive_id_type, receive_id, open_id, form, payload, extra = self._guard_send()
         client = self._client()
+        reply_to = extra["reply_to_message_id"]
 
         out_base: dict = {
             "receive_id_type": receive_id_type,
             "receive_id": receive_id,
             "form": form,
+            "degraded": False,
+            "degrade_reason": "",
+            "inline_images_count": 0,
         }
         if receive_id_type == "chat_id":
             out_base["chat_id"] = receive_id
         if open_id:
             out_base["open_id"] = open_id
+        if reply_to:
+            out_base["reply_to_message_id"] = reply_to
 
         if form == "decision_card":
             card_obj = payload["card"]
             intro_text = payload["intro_text"]
+            if extra["clean_local_paths"] and intro_text:
+                intro_text, _ = clean_local_file_paths(intro_text)
+            if intro_text and has_mermaid_block(intro_text):
+                intro_text = replace_mermaid_with_visual_text(intro_text)
             card_json = build_decision_card_2_0(card_obj, intro_text=intro_text)
             self.progress("发送交互卡片 (Card 2.0)", step=1, of=1)
-            message_id = self._create_message(
-                client, receive_id, "interactive", card_json, receive_id_type=receive_id_type
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "interactive",
+                card_json,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
             )
             return {
                 **out_base,
                 "message_id": message_id,
                 "correlation_id": str(card_obj.get("correlation_id") or ""),
+                "actual_render_format": "decision_card",
             }
 
         if form == "file":
@@ -462,34 +2214,233 @@ class FeishuSendMessage(Recipe):
             self.progress(f"上传文件（file_type={file_type}）", step=1, of=2)
             file_key = self._upload_file(client, path, file_type)
             self.progress("发送文件消息", step=2, of=2)
-            message_id = self._create_message(
-                client, receive_id, "file", {"file_key": file_key}, receive_id_type=receive_id_type
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "file",
+                {"file_key": file_key},
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
             )
             return {
                 **out_base,
                 "message_id": message_id,
                 "file_key": file_key,
                 "file_type": file_type,
+                "actual_render_format": "file",
             }
 
         if form == "image":
             self.progress("上传图片", step=1, of=2)
             image_key = self._upload_image(client, Path(payload))
             self.progress("发送图片消息", step=2, of=2)
-            message_id = self._create_message(
-                client, receive_id, "image", {"image_key": image_key}, receive_id_type=receive_id_type
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "image",
+                {"image_key": image_key},
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
             )
             return {
                 **out_base,
                 "message_id": message_id,
                 "image_key": image_key,
+                "actual_render_format": "image",
             }
 
-        self.progress("发送文本消息", step=1, of=1)
-        message_id = self._create_message(
-            client, receive_id, "text", {"text": payload}, receive_id_type=receive_id_type
+        if form == "card_json":
+            mermaid_stats = {"rendered": 0, "fallback": 0}
+            resolved_card = self._resolve_mermaid_in_card_json(client, payload, stats=mermaid_stats)
+            card_payload = _enforce_card_size_limit(resolved_card, MAX_CARD_JSON_BYTES)
+            self.progress("发送自定义 Card 2.0", step=1, of=1)
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "interactive",
+                card_payload,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            return {
+                **out_base,
+                "message_id": message_id,
+                "actual_render_format": "card_v2",
+                "inline_images_count": mermaid_stats["rendered"],
+                "mermaid_rendered_count": mermaid_stats["rendered"],
+                "mermaid_fallback_count": mermaid_stats["fallback"],
+            }
+
+        # 文本 / 阅读卡 / 富文本智能发送分支
+        render_mode = extra["render_mode"]
+        clean_paths = extra["clean_local_paths"]
+        card_title = extra["card_title"]
+        card_subtitle = extra["card_subtitle"]
+        card_theme = extra["card_theme"]
+        inline_images = extra["inline_images"]
+        action_links = extra["action_links"]
+        collapsible_sections = extra["collapsible_sections"]
+
+        cleaned_text = payload
+        collected_refs: list[str] = []
+        if clean_paths:
+            cleaned_text, collected_refs = clean_local_file_paths(payload)
+
+        # 决定初始目标渲染档位
+        if render_mode == "text":
+            target_level = "plain_text"
+        elif render_mode == "post":
+            target_level = "rich_post"
+        elif render_mode == "card":
+            target_level = "card_v2"
+        else:  # auto
+            if is_lightweight_plain_text(
+                cleaned_text,
+                card_title=card_title,
+                inline_images=inline_images,
+                action_links=action_links,
+                collapsible_sections=collapsible_sections,
+            ):
+                target_level = "plain_text"
+            else:
+                target_level = "card_v2"
+
+        # 若需内嵌图片（card_v2 或 rich_post），先上传获取 image_key
+        uploaded_images: list[tuple[str, str]] = []
+        if inline_images and target_level in ("card_v2", "rich_post"):
+            for idx, (img_path, caption) in enumerate(inline_images, start=1):
+                self.progress(f"上传内嵌图片 ({idx}/{len(inline_images)})", step=idx, of=len(inline_images) + 1)
+                img_key = self._upload_image(client, Path(img_path))
+                uploaded_images.append((img_key, caption))
+
+        degraded = False
+        degrade_reasons: list[str] = []
+        mermaid_stats = {"rendered": 0, "fallback": 0}
+
+        if target_level == "card_v2":
+            mermaid_counter = [0]
+            mermaid_elements: dict[str, dict] = {}
+            card_body_text, body_m_els = self._prepare_mermaid_for_card(
+                client, cleaned_text, counter=mermaid_counter, stats=mermaid_stats
+            )
+            mermaid_elements.update(body_m_els)
+
+            prepared_collapsible: list[dict] = []
+            for sec in collapsible_sections or []:
+                if not isinstance(sec, dict):
+                    continue
+                sec_copy = dict(sec)
+                sec_content = str(sec_copy.get("content") or "")
+                if sec_content and has_mermaid_block(sec_content):
+                    rep_content, sec_m_els = self._prepare_mermaid_for_card(
+                        client, sec_content, counter=mermaid_counter, stats=mermaid_stats
+                    )
+                    sec_copy["content"] = rep_content
+                    mermaid_elements.update(sec_m_els)
+                prepared_collapsible.append(sec_copy)
+
+            card_payload = build_reading_card_2_0(
+                card_body_text,
+                card_title=card_title,
+                card_subtitle=card_subtitle,
+                card_theme=card_theme,
+                uploaded_images=uploaded_images,
+                action_links=action_links,
+                collapsible_sections=prepared_collapsible,
+                collected_refs=collected_refs,
+                mermaid_elements=mermaid_elements,
+            )
+            self.progress("发送 Card 2.0 阅读卡", step=1, of=1)
+            ok, msg_id, err = self._try_deliver_message(
+                client,
+                receive_id,
+                "interactive",
+                card_payload,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            if ok:
+                return {
+                    **out_base,
+                    "message_id": msg_id,
+                    "actual_render_format": "card_v2",
+                    "degraded": False,
+                    "degrade_reason": "",
+                    "inline_images_count": len(uploaded_images) + mermaid_stats["rendered"],
+                    "mermaid_rendered_count": mermaid_stats["rendered"],
+                    "mermaid_fallback_count": mermaid_stats["fallback"],
+                }
+            degraded = True
+            degrade_reasons.append(f"card_v2_failed: {err}")
+            self.warn(f"Card 2.0 发送被拒，自动降级为富文本 post：{err}")
+            target_level = "rich_post"
+
+        # 降级或显式走 post / text 时，所有 Mermaid 统一走第二层视觉进度条（绝不裸露原始源码）
+        visual_fallback_text = cleaned_text
+        if has_mermaid_block(visual_fallback_text):
+            visual_fallback_text = replace_mermaid_with_visual_text(visual_fallback_text)
+            if mermaid_stats["fallback"] == 0 and mermaid_stats["rendered"] == 0:
+                mermaid_stats["fallback"] = len(
+                    re.findall(r"(?im)^[ \t]*`{3,}[ \t]*mermaid(?:\s|$)", cleaned_text)
+                )
+
+        if target_level == "rich_post":
+            post_payload = build_rich_post(
+                visual_fallback_text,
+                title=card_title,
+                uploaded_images=uploaded_images,
+                action_links=action_links,
+                collected_refs=collected_refs,
+            )
+            self.progress("发送富文本消息 (post)", step=1, of=1)
+            ok, msg_id, err = self._try_deliver_message(
+                client,
+                receive_id,
+                "post",
+                post_payload,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            if ok:
+                return {
+                    **out_base,
+                    "message_id": msg_id,
+                    "actual_render_format": "rich_post",
+                    "degraded": degraded,
+                    "degrade_reason": "; ".join(degrade_reasons),
+                    "inline_images_count": len(uploaded_images),
+                    "mermaid_rendered_count": 0,
+                    "mermaid_fallback_count": mermaid_stats["fallback"],
+                }
+            degraded = True
+            degrade_reasons.append(f"rich_post_failed: {err}")
+            self.warn(f"富文本 post 发送被拒，自动降级为整洁纯文本：{err}")
+
+        # L3：整洁纯文本（原生 Tier 0 或最终降级兜底）
+        final_plain = (
+            strip_markdown_to_plain(visual_fallback_text, clean_paths=False)
+            if degraded
+            else visual_fallback_text
         )
-        return {**out_base, "message_id": message_id}
+        self.progress("发送纯文本消息", step=1, of=1)
+        message_id = self._deliver_message(
+            client,
+            receive_id,
+            "text",
+            {"text": final_plain},
+            receive_id_type=receive_id_type,
+            reply_to_message_id=reply_to,
+        )
+        return {
+            **out_base,
+            "message_id": message_id,
+            "actual_render_format": "plain_text",
+            "degraded": degraded,
+            "degrade_reason": "; ".join(degrade_reasons),
+            "inline_images_count": 0,
+            "mermaid_rendered_count": 0,
+            "mermaid_fallback_count": mermaid_stats["fallback"],
+        }
 
     # ── recall ─────────────────────────────────────────────────────────────
 
@@ -514,21 +2465,83 @@ class FeishuSendMessage(Recipe):
     # ── patch_card ─────────────────────────────────────────────────────────
 
     def mode_patch_card(self) -> dict:
-        """原地刷新历史交互卡片为只读冻结态（契约 §3.4）。非卡片或已撤回时告警不致命。"""
+        """原地刷新交互卡片：支持 v3 冻结决策卡，或通过 card_json / text 通用刷新任意 Card 2.0。"""
         message_id = str(self.params.get("message_id") or "").strip()
         if not message_id:
             raise self.fail("参数不过关（1 处）：\n  message_id: 没给，patch_card 必须指定消息 id")
 
-        status = str(self.params.get("status") or "answered").strip()
-        summary_text = str(self.params.get("summary_text") or "").strip()
-        title = str(self.params.get("title") or "").strip()
-        frozen_card = build_frozen_card_2_0(status=status, summary_text=summary_text, title=title)
+        raw_card_json = self.params.get("card_json")
+        if isinstance(raw_card_json, str) and raw_card_json.strip():
+            try:
+                raw_card_json = json.loads(raw_card_json)
+            except json.JSONDecodeError as err:
+                raise self.fail(f"参数不过关（1 处）：\n  card_json: JSON 解析失败：{err}") from err
+
+        status = str(self.params.get("status") or "").strip()
+        text_val = str(self.params.get("text") or "").strip()
+        card_title = str(self.params.get("card_title") or self.params.get("title") or "").strip()
+        card_subtitle = str(self.params.get("card_subtitle") or "").strip()
+        card_theme = str(self.params.get("card_theme") or "wathet").strip()
+        action_links = self.params.get("action_links") or []
+        collapsible_sections = self.params.get("collapsible_sections") or []
+        clean_paths = bool(self.params.get("clean_local_paths", True))
 
         client = self._client()
-        self.progress("更新卡片状态", step=1, of=1)
+        mermaid_stats = {"rendered": 0, "fallback": 0}
+
+        if isinstance(raw_card_json, dict) and raw_card_json:
+            resolved_cj = self._resolve_mermaid_in_card_json(client, raw_card_json, stats=mermaid_stats)
+            patched_card = _enforce_card_size_limit(resolved_cj, MAX_CARD_JSON_BYTES)
+            out_status = status or "updated"
+        elif (text_val or action_links or collapsible_sections) and status not in ("answered", "superseded", "expired"):
+            cleaned = text_val
+            refs: list[str] = []
+            if clean_paths and cleaned:
+                cleaned, refs = clean_local_file_paths(cleaned)
+            mermaid_counter = [0]
+            mermaid_elements: dict[str, dict] = {}
+            if cleaned and has_mermaid_block(cleaned):
+                cleaned, body_m_els = self._prepare_mermaid_for_card(
+                    client, cleaned, counter=mermaid_counter, stats=mermaid_stats
+                )
+                mermaid_elements.update(body_m_els)
+            prepared_collapsible: list[dict] = []
+            for sec in collapsible_sections or []:
+                if not isinstance(sec, dict):
+                    continue
+                sec_copy = dict(sec)
+                sc = str(sec_copy.get("content") or "")
+                if sc and has_mermaid_block(sc):
+                    rep_sc, sec_m_els = self._prepare_mermaid_for_card(
+                        client, sc, counter=mermaid_counter, stats=mermaid_stats
+                    )
+                    sec_copy["content"] = rep_sc
+                    mermaid_elements.update(sec_m_els)
+                prepared_collapsible.append(sec_copy)
+            patched_card = build_reading_card_2_0(
+                cleaned,
+                card_title=card_title,
+                card_subtitle=card_subtitle,
+                card_theme=card_theme,
+                action_links=action_links,
+                collapsible_sections=prepared_collapsible,
+                collected_refs=refs,
+                mermaid_elements=mermaid_elements,
+            )
+            out_status = status or "updated"
+        else:
+            effective_status = status or "answered"
+            summary_text = str(self.params.get("summary_text") or "").strip()
+            title = str(self.params.get("title") or "").strip()
+            patched_card = build_frozen_card_2_0(
+                status=effective_status, summary_text=summary_text, title=title
+            )
+            out_status = effective_status
+
+        self.progress("更新卡片内容", step=1, of=1)
         body = (
             PatchMessageRequestBody.builder()
-            .content(json.dumps(frozen_card, ensure_ascii=False))
+            .content(json.dumps(patched_card, ensure_ascii=False))
             .build()
         )
         response = client.im.v1.message.patch(
@@ -540,15 +2553,15 @@ class FeishuSendMessage(Recipe):
             return {
                 "message_id": message_id,
                 "patched": False,
-                "status": status,
+                "status": out_status,
                 "warning": detail,
             }
-        return {"message_id": message_id, "patched": True, "status": status}
+        return {"message_id": message_id, "patched": True, "status": out_status}
 
     # ── 参数这一关 ─────────────────────────────────────────────────────────
 
     def _guard_send(self) -> tuple:
-        """把 send 这条路上的毛病一次报全，返回 (receive_id_type, receive_id, open_id, form, payload)。"""
+        """把 send 这条路上的毛病一次报全，返回 (receive_id_type, receive_id, open_id, form, payload, extra)。"""
         problems = []
 
         explicit_type = str(self.params.get("receive_id_type") or "").strip()
@@ -557,9 +2570,21 @@ class FeishuSendMessage(Recipe):
                 f"receive_id_type: 不支持的值 {explicit_type!r}（支持 {' | '.join(VALID_RECEIVE_ID_TYPES)}）"
             )
 
+        render_mode = str(self.params.get("render_mode") or "auto").strip().lower()
+        if render_mode not in VALID_RENDER_MODES:
+            problems.append(
+                f"render_mode: 不支持的值 {render_mode!r}（支持 {' | '.join(VALID_RENDER_MODES)}）"
+            )
+
+        reply_to_message_id = str(self.params.get("reply_to_message_id") or "").strip()
         receive_id_type, receive_id, open_id = self._resolve_target()
-        if not receive_id:
+        if not receive_id and not reply_to_message_id:
             problems.append("chat_id / open_id / receive_id: 均未提供，reply_context 里也没有")
+
+        inline_images = _normalize_inline_images(self.params.get("inline_images"))
+        for img_path, _ in inline_images:
+            if not Path(img_path).exists():
+                problems.append(f"inline_images: 图片不存在：{img_path}")
 
         form = self._pick_form()
         payload = None
@@ -594,9 +2619,20 @@ class FeishuSendMessage(Recipe):
             if not Path(given).exists():
                 problems.append(f"image_path: 文件不存在：{given}")
             payload = given
+        elif form == "card_json":
+            raw_cj = self.params.get("card_json")
+            if isinstance(raw_cj, str):
+                try:
+                    raw_cj = json.loads(raw_cj)
+                except json.JSONDecodeError as err:
+                    problems.append(f"card_json: JSON 解析失败：{err}")
+                    raw_cj = None
+            if not isinstance(raw_cj, dict) or not raw_cj:
+                problems.append("card_json: 必须是非空对象")
+            payload = raw_cj
         else:
             payload = self._resolve_text()
-            if not payload:
+            if not payload and not inline_images:
                 problems.append(
                     "text: 没给正文，status / result_summary / error 那套模板也凑不出来"
                 )
@@ -605,7 +2641,18 @@ class FeishuSendMessage(Recipe):
             listed = "\n".join(f"  {p}" for p in problems)
             raise self.fail(f"参数不过关（{len(problems)} 处）：\n{listed}")
 
-        return receive_id_type, receive_id, open_id, form, payload
+        extra = {
+            "render_mode": render_mode,
+            "card_title": str(self.params.get("card_title") or "").strip(),
+            "card_subtitle": str(self.params.get("card_subtitle") or "").strip(),
+            "card_theme": str(self.params.get("card_theme") or "wathet").strip(),
+            "inline_images": inline_images,
+            "action_links": self.params.get("action_links") or [],
+            "collapsible_sections": self.params.get("collapsible_sections") or [],
+            "reply_to_message_id": reply_to_message_id,
+            "clean_local_paths": bool(self.params.get("clean_local_paths", True)),
+        }
+        return receive_id_type, receive_id, open_id, form, payload, extra
 
     def _lookup_p2p_chat_id(self, open_id: str) -> str:
         """只读查询 feishu_stream_messages 名录，反查 open_id 对应的 p2p chat_id。"""
@@ -666,27 +2713,38 @@ class FeishuSendMessage(Recipe):
         return explicit_type or "chat_id", "", ""
 
     def _pick_form(self) -> str:
-        """形态按参数选，优先级 decision_card > file_path > image_path > text。
-
-        decision_card 与 text 同时存在时，text 作为卡片导语（intro_text），不算冲突。
-        """
+        """形态按参数选，优先级 decision_card > file_path > image_path > card_json > text。"""
         has_card = bool(self.params.get("decision_card"))
         has_file = bool(str(self.params.get("file_path") or "").strip())
         has_image = bool(str(self.params.get("image_path") or "").strip())
+        has_card_json = bool(self.params.get("card_json"))
         has_text = bool(str(self.params.get("text") or "").strip())
 
         if has_card:
-            conflicts = [n for n, flag in (("file_path", has_file), ("image_path", has_image)) if flag]
+            conflicts = [
+                n
+                for n, flag in (
+                    ("file_path", has_file),
+                    ("image_path", has_image),
+                    ("card_json", has_card_json),
+                )
+                if flag
+            ]
             if conflicts:
                 self.warn(
                     f"同时给了 decision_card 与 {'、'.join(conflicts)}，"
-                    f"按优先级 decision_card > file_path > image_path > text，本次走的是 decision_card"
+                    f"按优先级 decision_card > file_path > image_path > card_json > text，本次走的是 decision_card"
                 )
             return "decision_card"
 
         given = [
             n
-            for n, flag in (("file_path", has_file), ("image_path", has_image), ("text", has_text))
+            for n, flag in (
+                ("file_path", has_file),
+                ("image_path", has_image),
+                ("card_json", has_card_json),
+                ("text", has_text),
+            )
             if flag
         ]
         form = "text"
@@ -694,11 +2752,13 @@ class FeishuSendMessage(Recipe):
             form = "file"
         elif has_image:
             form = "image"
+        elif has_card_json:
+            form = "card_json"
 
         if len(given) >= 2:
             self.warn(
                 f"同时给了 {len(given)} 个形态参数（{'、'.join(given)}），"
-                f"按优先级 decision_card > file_path > image_path > text，本次走的是 {form}"
+                f"按优先级 decision_card > file_path > image_path > card_json > text，本次走的是 {form}"
             )
         return form
 
@@ -718,6 +2778,114 @@ class FeishuSendMessage(Recipe):
             return f"任务已{self.params.get('status')}"
 
         return ""
+
+    # ── Mermaid 双层渲染与卡片直嵌 ──────────────────────────────────────────
+
+    def _prepare_mermaid_for_card(
+        self,
+        client,
+        text: str,
+        *,
+        counter: list[int],
+        stats: dict,
+    ) -> tuple[str, dict[str, dict]]:
+        """拦截全部 ```mermaid 代码块：优先第一层渲染 PNG 上传拿 img_key，失败则零异常退回第二层视觉进度链。
+
+        所有临时 PNG 仅存在于 0700 独立 TemporaryDirectory 内并在退出时彻底清理。
+        """
+        raw = str(text or "")
+        if not has_mermaid_block(raw):
+            return raw, {}
+
+        slot_map: dict[str, dict] = {}
+        with tempfile.TemporaryDirectory(prefix="feishu-mermaid-upload-") as td:
+            tmp_dir = Path(td)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_dir, 0o700)
+
+            def _handle_block(mermaid_code: str) -> str:
+                idx = counter[0]
+                counter[0] += 1
+                if idx >= MAX_MERMAID_DIAGRAMS_PER_CARD:
+                    stats["fallback"] += 1
+                    return mermaid_to_visual_text(mermaid_code)
+
+                png_path = tmp_dir / f"diagram_{idx}.png"
+                ok, reason = render_mermaid_to_png(
+                    mermaid_code, png_path, timeout=MERMAID_RENDER_TIMEOUT_SECONDS
+                )
+                if ok and _is_valid_png(png_path):
+                    try:
+                        img_key = self._upload_image(client, png_path)
+                        token = f"{_MERMAID_SLOT_PREFIX}{idx}{_MERMAID_SLOT_SUFFIX}"
+                        slot_map[token] = {
+                            "tag": "img",
+                            "img_key": img_key,
+                            "mode": "fit_horizontal",
+                            "alt": {"tag": "plain_text", "content": _mermaid_alt_label(mermaid_code)},
+                        }
+                        stats["rendered"] += 1
+                        return f"\n{token}\n"
+                    except Exception as err:  # noqa: BLE001
+                        self.warn(f"Mermaid 图片上传失败，自动退回视觉进度条：{err}")
+                else:
+                    self.warn(f"Mermaid 渲染退回视觉进度条（{reason}）")
+
+                stats["fallback"] += 1
+                return mermaid_to_visual_text(mermaid_code)
+
+            replaced = replace_mermaid_blocks(raw, _handle_block)
+
+        return replaced, slot_map
+
+    def _resolve_mermaid_in_card_json(self, client, card_obj: dict, *, stats: dict) -> dict:
+        """对透传的 card_json 递归扫描 markdown 元素，就地拆分并替换全部 ```mermaid 代码块。"""
+        cloned = copy.deepcopy(card_obj)
+        counter = [0]
+
+        def _walk_elements(el_list: list) -> list:
+            out: list = []
+            for el in el_list:
+                if not isinstance(el, dict):
+                    out.append(el)
+                    continue
+                tag = el.get("tag")
+                if tag == "markdown":
+                    content = str(el.get("content") or "")
+                    if has_mermaid_block(content):
+                        rep_text, slot_map = self._prepare_mermaid_for_card(
+                            client, content, counter=counter, stats=stats
+                        )
+                        parts = _MERMAID_SLOT_RE.split(rep_text)
+                        # parts 交替为 [text0, slot_idx0, text1, slot_idx1, ...]
+                        for p_idx, part in enumerate(parts):
+                            if p_idx % 2 == 0:
+                                chunk = part.strip()
+                                if chunk:
+                                    new_md = copy.deepcopy(el)
+                                    new_md["content"] = chunk
+                                    out.append(new_md)
+                            else:
+                                token = f"{_MERMAID_SLOT_PREFIX}{part}{_MERMAID_SLOT_SUFFIX}"
+                                img_el = slot_map.get(token)
+                                if img_el:
+                                    out.append(copy.deepcopy(img_el))
+                        continue
+                elif tag == "collapsible_panel" and isinstance(el.get("elements"), list):
+                    el["elements"] = _walk_elements(el["elements"])
+                elif tag == "column_set" and isinstance(el.get("columns"), list):
+                    for col in el["columns"]:
+                        if isinstance(col, dict) and isinstance(col.get("elements"), list):
+                            col["elements"] = _walk_elements(col["elements"])
+                out.append(el)
+            return out
+
+        body = cloned.get("body")
+        if isinstance(body, dict) and isinstance(body.get("elements"), list):
+            body["elements"] = _walk_elements(body["elements"])
+        elif isinstance(cloned.get("elements"), list):
+            cloned["elements"] = _walk_elements(cloned["elements"])
+        return cloned
 
     # ── 跟飞书说话 ─────────────────────────────────────────────────────────
 
@@ -772,31 +2940,75 @@ class FeishuSendMessage(Recipe):
             raise self.fail(f"上传文件失败：code={response.code}, msg={response.msg}")
         return response.data.file_key
 
-    def _create_message(
+    def _try_deliver_message(
         self,
         client,
         receive_id: str,
         msg_type: str,
         content: dict,
+        *,
         receive_id_type: str = "chat_id",
-    ) -> str:
-        """向目标 receive_id（chat_id / open_id / user_id / email）独立发一条新消息。"""
-        body = (
-            CreateMessageRequestBody.builder()
-            .receive_id(receive_id)
-            .msg_type(msg_type)
-            .content(json.dumps(content, ensure_ascii=False))
-            .build()
-        )
-        response = client.im.v1.message.create(
-            CreateMessageRequest.builder()
-            .receive_id_type(receive_id_type)
-            .request_body(body)
-            .build()
-        )
+        reply_to_message_id: str = "",
+    ) -> tuple[bool, str | None, str]:
+        """尝试发送（或原生引用回复），返回 (ok, message_id, error_detail)。"""
+        content_json = json.dumps(content, ensure_ascii=False)
+        try:
+            if reply_to_message_id:
+                body = (
+                    ReplyMessageRequestBody.builder()
+                    .msg_type(msg_type)
+                    .content(content_json)
+                    .build()
+                )
+                response = client.im.v1.message.reply(
+                    ReplyMessageRequest.builder()
+                    .message_id(reply_to_message_id)
+                    .request_body(body)
+                    .build()
+                )
+            else:
+                body = (
+                    CreateMessageRequestBody.builder()
+                    .receive_id(receive_id)
+                    .msg_type(msg_type)
+                    .content(content_json)
+                    .build()
+                )
+                response = client.im.v1.message.create(
+                    CreateMessageRequest.builder()
+                    .receive_id_type(receive_id_type)
+                    .request_body(body)
+                    .build()
+                )
+        except Exception as err:  # noqa: BLE001
+            return False, None, str(err)
+
         if not response.success():
-            raise self.fail(f"发送失败：code={response.code}, msg={response.msg}")
-        return response.data.message_id if response.data else None
+            return False, None, f"code={response.code}, msg={response.msg}"
+        mid = response.data.message_id if response.data else None
+        return True, mid, ""
+
+    def _deliver_message(
+        self,
+        client,
+        receive_id: str,
+        msg_type: str,
+        content: dict,
+        *,
+        receive_id_type: str = "chat_id",
+        reply_to_message_id: str = "",
+    ) -> str | None:
+        ok, mid, err = self._try_deliver_message(
+            client,
+            receive_id,
+            msg_type,
+            content,
+            receive_id_type=receive_id_type,
+            reply_to_message_id=reply_to_message_id,
+        )
+        if not ok:
+            raise self.fail(f"发送失败：{err}")
+        return mid
 
 
 FeishuSendMessage.main()

@@ -9,6 +9,7 @@ Creates and configures the FastAPI application with:
 """
 
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -373,9 +374,16 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     except Exception as e:
         logger.warning("Failed to initialize CfT default environment: %s", e)
 
-    # Cleanup old trace files
+    # Cleanup old trace files & orphan recipe/outbox isolated temp dirs
     from frago.telemetry.trace import cleanup_old_traces, register_broadcast_hook
     cleanup_old_traces()
+    try:
+        from frago.recipes import attachment_security, isolation
+
+        isolation.cleanup_orphan_run_tmpdirs()
+        attachment_security.cleanup_orphan_staging_dirs()
+    except Exception:
+        logger.debug("Orphan recipe/outbox temp dir cleanup failed", exc_info=True)
 
     # Wire timeline entries → WS timeline_event (spec 20260418-timeline-consumer-unification Phase 3)
     _wire_timeline_broadcast(register_broadcast_hook)
@@ -414,6 +422,49 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     primary_agent.set_scheduler_service(scheduler)
     await scheduler.start()
 
+    # Idempotently register daily 05:30 zero-token model ranking schedule, and warm up
+    # asynchronously after 15s if latest.json is missing or stale (>24h).
+    model_ranking_warmup_task: asyncio.Task | None = None
+    try:
+        from frago.ranking import (
+            ensure_model_ranking_schedule,
+            is_snapshot_stale,
+            load_latest_snapshot,
+            refresh_model_ranking,
+        )
+        from frago.server.websocket import (
+            broadcast_harness_subscriptions_updated,
+            broadcast_model_ranking_updated,
+        )
+
+        sched_res = ensure_model_ranking_schedule(
+            add_schedule=scheduler.add_schedule,
+            list_schedules=scheduler.list_schedules,
+        )
+        logger.info("model-ranking daily schedule ready: %s", sched_res)
+
+        if is_snapshot_stale(load_latest_snapshot()):
+            async def _delayed_model_ranking_warmup() -> None:
+                try:
+                    await asyncio.sleep(15.0)
+                    snap = await asyncio.to_thread(
+                        refresh_model_ranking,
+                        trigger_source="schedule",
+                        include_endpoint_probe=True,
+                    )
+                    await broadcast_harness_subscriptions_updated(snap)
+                    await broadcast_model_ranking_updated(snap)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as warm_exc:
+                    logger.debug("model-ranking cold-start warmup skipped/failed: %s", warm_exc)
+
+            model_ranking_warmup_task = asyncio.create_task(
+                _delayed_model_ranking_warmup()
+            )
+    except Exception as e:
+        logger.warning("Failed to wire daily model-ranking schedule: %s", e)
+
     # Initialize workbench stream bridge (lazy — starts watching when a
     # session is first viewed, pushes record deltas via WebSocket).
     from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
@@ -445,6 +496,10 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     yield
 
     # Shutdown
+    if model_ranking_warmup_task is not None and not model_ranking_warmup_task.done():
+        model_ranking_warmup_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await model_ranking_warmup_task
     await workbench_routes.stop_session_rows_warmer()
     if daemon_service is not None:
         await daemon_service.stop()
@@ -598,20 +653,25 @@ def create_app(
         lifespan=lifespan,
     )
 
-    # Configure CORS for local development, home LAN access, and browser extensions
-    # Allows localhost, RFC1918 private network ranges (10/8, 172.16/12, 192.168/16)
-    # on any port, plus Chromium extension origins (32-char lowercase ID).
+    # Configure CORS for local loopback access, HTTPS sidecar, and browser extensions.
+    # RFC1918 private ranges are deliberately NOT wildcarded by default (LAN devices
+    # opening http://<lan-ip>:<port> directly are same-origin and do not need CORS;
+    # explicit cross-origin origins can opt in via FRAGO_CORS_ORIGINS).
     # AccessZoneMiddleware still sits outside CORSMiddleware and enforces local/token bounds.
+    extra_cors_origins = [
+        origin.strip().rstrip("/")
+        for origin in os.environ.get("FRAGO_CORS_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
     app.add_middleware(
         CORSMiddleware,
+        allow_origins=extra_cors_origins,
         allow_origin_regex=(
             r"^("
-            r"http://("
+            r"https?://("
             r"localhost"
             r"|127\.\d+\.\d+\.\d+"
-            r"|10\.\d+\.\d+\.\d+"
-            r"|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+"
-            r"|192\.168\.\d+\.\d+"
+            r"|\[::1\]"
             r")(:\d+)?"
             r"|chrome-extension://[a-z]{32}"
             r")$"
@@ -660,6 +720,13 @@ def create_app(
             # the server, and it tells a visitor nothing they did not already
             # learn from the request failing.
             return JSONResponse(status_code=404, content={"detail": "Not found"})
+        payload = getattr(exc, "payload", None)
+        if isinstance(payload, dict):
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=payload,
+                headers=getattr(exc, "headers", None),
+            )
         return await default_handler(request, exc)
 
     # Global error handler for consistent API error responses
@@ -784,12 +851,17 @@ def create_app(
         """
         await manager.connect(websocket)
         try:
-            # Send welcome message
+            # Send welcome message (carry server_boot_id for frontend ledger reconciliation)
+            from frago.server.websocket import get_server_boot_id
+
             await manager.send_personal(
                 websocket,
                 create_message(
                     MessageType.CONNECTED,
-                    {"message": "Connected to Frago Web Service"},
+                    {
+                        "message": "Connected to Frago Web Service",
+                        "server_boot_id": get_server_boot_id(),
+                    },
                 ),
             )
 

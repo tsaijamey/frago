@@ -325,3 +325,109 @@ def test_watch_dir_is_used_verbatim_when_given(tmp_path, monkeypatch):
         assert stream._watch_dir == elsewhere  # noqa: SLF001
     finally:
         stream.stop()
+
+
+@pytest.mark.parametrize("terminal_state", ["error", "completed", "cancelled"])
+def test_terminal_session_skips_inactive_bookkeeping_steps(
+    watch_dir, tmp_path, monkeypatch, caplog, terminal_state
+):
+    """#157: 终态会话追加非活跃记账增量（如 usage.tick）时跳过 record_session_step，不抛 ActionContractError。"""
+    from frago.session.adapters import claude_code_records
+    from frago.session.service import SessionOntologyService, SessionOntologyStore
+    from frago.session.unified_record import UnifiedRecord
+
+    sid = f"11111111-2222-3333-4444-{terminal_state[:12].ljust(12, '0')}"
+    session = watch_dir / f"{sid}.jsonl"
+    _write_session(session, 1)
+
+    ont = SessionOntologyService(SessionOntologyStore(tmp_path / f"ont-{terminal_state}.json"))
+    ont.ensure_managed_session(session_id=sid, agent_kernel_id="claude", origin="channel")
+    if terminal_state == "error":
+        ont.reconcile_session_lifecycle(
+            sid, agent_kernel_id="claude", origin="channel", is_alive=False, observed_error="boom"
+        )
+    else:
+        ont.terminate_agent_session(session_id=sid, terminal_status=terminal_state)
+
+    before_rec = ont.get_session(sid)
+    assert before_rec is not None
+    assert before_rec.lifecycle_state == terminal_state
+    before_steps = before_rec.step_count
+
+    records = [
+        UnifiedRecord(
+            id="u-tick-1",
+            session_id=sid,
+            group_id="g1",
+            seq=10,
+            ts=1000.0,
+            kind="usage.tick",
+            payload={"tokens": 42},
+        )
+    ]
+    monkeypatch.setattr(claude_code_records, "to_unified", lambda _p: list(records))
+
+    stream = SessionStream(
+        project_path="/tmp/proj",
+        debounce_seconds=0.05,
+        ontology_service=ont,
+    )
+    stream.watch_session(sid, watch_file=session)
+    stream._preexisting = set()  # noqa: SLF001
+
+    with caplog.at_level("ERROR", logger="frago.session.stream"):
+        stream._process_file(str(session))  # noqa: SLF001
+
+    assert caplog.records == []
+    after_rec = ont.get_session(sid)
+    assert after_rec is not None
+    assert after_rec.lifecycle_state == terminal_state
+    assert after_rec.step_count == before_steps
+
+
+def test_terminal_session_reopens_and_records_when_active_work_arrives(
+    watch_dir, tmp_path, monkeypatch, caplog
+):
+    """#157 回归保护：终态会话收到真实新一轮活跃工作（user.say）时仍正常 start_turn 并记步。"""
+    from frago.session.adapters import claude_code_records
+    from frago.session.service import SessionOntologyService, SessionOntologyStore
+    from frago.session.unified_record import UnifiedRecord
+
+    sid = "22222222-3333-4444-5555-666666666666"
+    session = watch_dir / f"{sid}.jsonl"
+    _write_session(session, 1)
+
+    ont = SessionOntologyService(SessionOntologyStore(tmp_path / "ont-reopen.json"))
+    ont.ensure_managed_session(session_id=sid, agent_kernel_id="claude", origin="channel")
+    ont.terminate_agent_session(session_id=sid, terminal_status="completed")
+
+    records = [
+        UnifiedRecord(
+            id="u-active-1",
+            session_id=sid,
+            group_id="g2",
+            seq=20,
+            ts=2000.0,
+            kind="user.say",
+            payload={"text": "继续下一轮", "is_tool_result": False},
+        )
+    ]
+    monkeypatch.setattr(claude_code_records, "to_unified", lambda _p: list(records))
+
+    stream = SessionStream(
+        project_path="/tmp/proj",
+        debounce_seconds=0.05,
+        ontology_service=ont,
+    )
+    stream.watch_session(sid, watch_file=session)
+    stream._preexisting = set()  # noqa: SLF001
+
+    with caplog.at_level("ERROR", logger="frago.session.stream"):
+        stream._process_file(str(session))  # noqa: SLF001
+
+    assert caplog.records == []
+    after_rec = ont.get_session(sid)
+    assert after_rec is not None
+    assert after_rec.lifecycle_state == "running"
+    assert after_rec.step_count >= 1
+

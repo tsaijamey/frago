@@ -165,10 +165,18 @@ def webui_url_for(origin: str, name: str, slot: str | None) -> str:
     return f"{origin}/#/app/{tail}"
 
 
-def _show_in_open_webui(origin: str, name: str, slot: str | None) -> bool:
+def _show_in_open_webui(
+    origin: str,
+    name: str,
+    slot: str | None,
+    *,
+    source_session_id: str | None = None,
+    resource_id: str | None = None,
+) -> bool:
     """Ask a WebUI that is already open to switch to this page. True if one did."""
     import asyncio
     import json
+    import os
     import urllib.request
 
     from frago.server.security import read_token
@@ -182,7 +190,13 @@ def _show_in_open_webui(origin: str, name: str, slot: str | None) -> bool:
         # would wait on the very loop it is blocking; go straight to the browser.
         return False
 
-    body = json.dumps({"slot": slot}).encode("utf-8")
+    sid = (source_session_id or os.environ.get("FRAGO_SESSION_ID") or "").strip() or None
+    payload: dict[str, object] = {"slot": slot}
+    if sid:
+        payload["source_session_id"] = sid
+    if resource_id:
+        payload["resource_id"] = resource_id
+    body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"{origin}/api/recipe-apps/{name}/show",
         data=body,
@@ -199,7 +213,12 @@ def _show_in_open_webui(origin: str, name: str, slot: str | None) -> bool:
         return False
 
 
-def open_url(url: str) -> bool:
+def open_url(
+    url: str,
+    *,
+    source_session_id: str | None = None,
+    resource_id: str | None = None,
+) -> bool:
     """Open a page for a person to read. Returns whether it reached them.
 
     A recipe page on this machine is shown **inside the WebUI**, pinned under
@@ -227,7 +246,13 @@ def open_url(url: str) -> bool:
     page = recipe_page_of(url)
     if page is not None:
         name, slot, origin = page
-        if _show_in_open_webui(origin, name, slot):
+        if _show_in_open_webui(
+            origin,
+            name,
+            slot,
+            source_session_id=source_session_id,
+            resource_id=resource_id,
+        ):
             return True
         url = webui_url_for(origin, name, slot)
 

@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import i18n from '@/i18n';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type { CallbackInboxSummary } from '@/types/api';
 import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
 import { pageCache } from './pageCache';
@@ -695,6 +696,8 @@ export function useWorkbenchSessions(
         const finalList =
           mergeWithExisting && prev.length > 0 ? mergeWindowIntoFull(prev, unique) : unique;
         lastSessions.set(finalList);
+        // 同步全局会话运行态与回执摘要至 L1 统一状态层（Gate 4 会话列表通道切流）
+        useSessionLedgerStore.getState().applySessionListSummaries(finalList);
         return finalList;
       });
       if (typeof nextTotal === 'number' && Number.isFinite(nextTotal)) {

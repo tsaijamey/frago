@@ -8,10 +8,20 @@ Provides WebSocket broadcast capability for:
 
 import asyncio
 import json
+import threading
+import uuid
 from datetime import datetime
 from typing import Any
 
 from fastapi import WebSocket
+
+# 服务端进程级启动实例 ID：每次重启刷新，供前端精准识别 8093 重启并触发全量重对账。
+SERVER_BOOT_ID: str = uuid.uuid4().hex[:16]
+
+
+def get_server_boot_id() -> str:
+    """返回当前服务进程实例标识（单进程生命周期内恒定，重启后变更）。"""
+    return SERVER_BOOT_ID
 
 
 class ConnectionManager:
@@ -110,6 +120,7 @@ class MessageType:
     # Workbench session streaming (replaces 5s record polling)
     SESSION_RECORDS_APPEND = "session_records_append"
     SESSION_TURN_DONE = "session_turn_done"
+    SESSION_QUEUE_UPDATE = "session_queue_update"
     # 新建会话把手认领到真编号或启动失败：毫秒级推送给前端，消除轮询空等
     SESSION_LAUNCH_RESOLVED = "session_launch_resolved"
     # 会话页右栏：旁路 AI 改完了一场会话的槽位
@@ -124,6 +135,10 @@ class MessageType:
     RECIPE_COMPLETED = "recipe_completed"
     # 请开着的界面在右侧打开某个配方的页面（见 routes/recipes.py show_recipe_app）
     RECIPE_APP_OPEN = "recipe_app_open"
+    # 配方经总线发布或非只读模式执行完结后推送状态变更，驱动会话浮层原地同步
+    RECIPE_STATE_CHANGED = "recipe_state_changed"
+    # 同源配方页面轻量 DOM 自动化动作桥（复用 aos 动词：cursor / click / scroll / type / overlay / abort）
+    RECIPE_UI_ACTION = "recipe_ui_action"
 
     # Agent session events (unified streaming)
     AGENT_TEXT_DELTA = "agent_text_delta"
@@ -147,6 +162,8 @@ class MessageType:
     DATA_COMMUNITY_RECIPES = "data_community_recipes"  # Community recipes updated
     DATA_VERSION = "data_version"       # Version info updated
     DATA_UPDATE_STATUS = "data_update_status"  # Self-update status
+    DATA_MODEL_RANKING_UPDATED = "data_model_ranking_updated"
+    DATA_HARNESS_SUBSCRIPTIONS_UPDATED = "data_harness_subscriptions_updated"
 
     # PA event stream (real-time PA decision visibility for Timeline)
     PA_INGESTION = "pa_ingestion"
@@ -235,3 +252,114 @@ async def broadcast_decision_inbox_update(
         payload["proposal_id"] = proposal_id
     message = create_message(MessageType.DECISION_INBOX_UPDATE, payload)
     await manager.broadcast(message)
+
+
+_recipe_rev_lock = threading.Lock()
+_recipe_revs: dict[tuple[str, str], int] = {}
+
+
+def next_recipe_rev(recipe: str, slot: str = "default") -> int:
+    """按 (recipe, slot) 分配单调递增的配方状态版本号（同进程生命周期内严禁回退）。"""
+    key = ((recipe or "").strip(), (slot or "default").strip() or "default")
+    with _recipe_rev_lock:
+        rev = _recipe_revs.get(key, 0) + 1
+        _recipe_revs[key] = rev
+        return rev
+
+
+def reset_recipe_revs() -> None:
+    """测试辅助：清空内存中的配方版本水标表。"""
+    with _recipe_rev_lock:
+        _recipe_revs.clear()
+
+
+async def broadcast_recipe_state_changed(
+    recipe: str,
+    *,
+    slot: str = "default",
+    mode: str | None = None,
+    execution_id: str | None = None,
+    source_session_id: str | None = None,
+    resource_id: str | None = None,
+    updated_at: str | None = None,
+) -> dict[str, Any]:
+    """广播带单调 recipe_rev 与 server_boot_id 的配方状态变更事件。"""
+    norm_slot = (slot or "default").strip() or "default"
+    rev = next_recipe_rev(recipe, norm_slot)
+    payload: dict[str, Any] = {
+        "recipe": recipe,
+        "slot": norm_slot,
+        "recipe_rev": rev,
+        "server_boot_id": get_server_boot_id(),
+        "updated_at": updated_at or datetime.now().isoformat(),
+    }
+    if mode:
+        payload["mode"] = mode
+    if execution_id:
+        payload["execution_id"] = execution_id
+    if source_session_id:
+        payload["source_session_id"] = source_session_id
+    if resource_id:
+        payload["resource_id"] = resource_id
+    message = create_message(MessageType.RECIPE_STATE_CHANGED, payload)
+    await manager.broadcast(message)
+    return payload
+
+
+async def broadcast_recipe_ui_action(
+    recipe: str,
+    actions: list[dict[str, Any]],
+    *,
+    slot: str = "default",
+    session_id: str | None = None,
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    """广播同源配方轻量自动化动作批次，由前端 L2 SessionSyncEngine 单口分发至对应会话浮层。"""
+    norm_slot = (slot or "default").strip() or "default"
+    bid = (batch_id or "").strip() or uuid.uuid4().hex[:12]
+    payload: dict[str, Any] = {
+        "recipe": recipe,
+        "slot": norm_slot,
+        "batch_id": bid,
+        "actions": actions,
+        "server_boot_id": get_server_boot_id(),
+    }
+    if session_id:
+        payload["session_id"] = session_id
+    message = create_message(MessageType.RECIPE_UI_ACTION, payload)
+    await manager.broadcast(message)
+    return payload
+
+
+async def broadcast_model_ranking_updated(
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播每日模型能力排名快照更新事件（含单调 ranking_rev 与 server_boot_id）。"""
+    snap = snapshot or {}
+    payload: dict[str, Any] = {
+        "server_boot_id": get_server_boot_id(),
+        "ranking_rev": int(snap.get("ranking_rev") or 0),
+        "probe_rev": int(snap.get("probe_rev") or 0),
+        "snapshot_date": snap.get("snapshot_date"),
+        "generated_at": snap.get("generated_at"),
+        "status": snap.get("status") or "completed",
+    }
+    message = create_message(MessageType.DATA_MODEL_RANKING_UPDATED, payload)
+    await manager.broadcast(message)
+    return payload
+
+
+async def broadcast_harness_subscriptions_updated(
+    snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """广播本机 Harness 官方订阅探测更新事件（含单调 probe_rev 与 server_boot_id）。"""
+    snap = snapshot or {}
+    payload: dict[str, Any] = {
+        "server_boot_id": get_server_boot_id(),
+        "probe_rev": int(snap.get("probe_rev") or 0),
+        "snapshot_at": snap.get("snapshot_at") or snap.get("generated_at"),
+        "status": snap.get("status") or "completed",
+    }
+    message = create_message(MessageType.DATA_HARNESS_SUBSCRIPTIONS_UPDATED, payload)
+    await manager.broadcast(message)
+    return payload

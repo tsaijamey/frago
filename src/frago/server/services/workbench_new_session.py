@@ -57,12 +57,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
+import os
+import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
 from frago.server.services import workbench_agents
 
 logger = logging.getLogger(__name__)
@@ -81,6 +85,104 @@ _RETENTION_S = 30 * 60
 #: needs_input 门 / 会话消失）。长任务首轮常超过十分钟，若按固定秒数提前截断，池会
 #: 在任务仍在跑时把会话标成 idle，更不能在收尾时把活会话当场杀掉。
 _FIRST_TURN_TIMEOUT_S = 0.0
+
+#: 认领型内核从启动到认领出真实 session_id 的独立有界超时（秒）。
+#: 与 ``_FIRST_TURN_TIMEOUT_S = 0.0`` 严格解耦：只约束「建窗 + 投首句 + 认领出真编号」
+#: 这一段；一旦认领成功，整轮长任务运行绝不被此超时截断。
+DEFAULT_CLAIM_TIMEOUT_S = 40.0
+_CLAIM_POLL_INTERVAL_S = 0.25
+#: 纯冷启动且确认 transcript 零落地（0 副作用重投风险）时的最大自动重建重试次数。
+_COLD_START_MAX_RETRIES = 1
+_RAW_STACK_OR_CLASS_RE = re.compile(
+    r"(?i)(?:traceback\s*\(most\s+recent\s+call\s+last\)|"
+    r"\b(?:RuntimeError|ValueError|TimeoutError|OSError|CalledProcessError|TmuxStartupError|TmuxSendError)\b|"
+    r"pane\s+tail:|never\s+reached\s+ready\s+signal)"
+)
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _claim_timeout_s() -> float:
+    """读取认领型新会话的独立有界认领超时（秒，默认 40s，可通过环境变量覆盖）。"""
+    raw = os.environ.get("FRAGO_NEW_SESSION_CLAIM_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_CLAIM_TIMEOUT_S
+
+
+def _format_claim_timeout_error(display_name: str, timeout_s: float) -> str:
+    secs = max(1, int(round(timeout_s)))
+    return f"{display_name} 启动超时（超过 {secs} 秒仍未建立会话），请重试。"
+
+
+def _humanize_launch_error(display_name: str, exc: BaseException) -> str:
+    """把底层启动/投喂异常清洗为面向普通用户的清晰中文说明，禁裸露英文堆栈与异常类名。"""
+    if isinstance(exc, TmuxSendError):
+        kind = getattr(exc, "error_kind", "other")
+        if kind == "view_drifted":
+            return f"{display_name} 启动后误入分栏视图，首句未能送达，请重试。"
+        if kind == "submit_unconfirmed":
+            return f"{display_name} 启动后首句未能送达对话框，请重试。"
+        if kind == "busy":
+            return f"{display_name} 终端当前正忙，暂时无法接收新会话，请稍后重试。"
+        reason = (getattr(exc, "reason", "") or "").strip()
+        if reason and _HAS_CJK_RE.search(reason) and not _RAW_STACK_OR_CLASS_RE.search(reason):
+            return f"{display_name} 没起来：{reason.splitlines()[0][:160]}"
+        return f"{display_name} 首句发送失败，请重试。"
+
+    if isinstance(exc, TmuxStartupError):
+        tail = (getattr(exc, "tail", "") or "").lower()
+        if any(k in tail for k in ("login", "sign in", "unauthorized", "api key", "auth")):
+            return f"{display_name} 启动时等待登录或鉴权确认，请先完成登录后重试。"
+        if "trust" in tail:
+            return f"{display_name} 启动时等待目录信任确认，请检查工作目录权限后重试。"
+        return f"{display_name} 未能在启动阶段进入就绪状态，请稍后重试。"
+
+    raw = str(exc or "").strip()
+    first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    if first_line and not _RAW_STACK_OR_CLASS_RE.search(first_line) and _HAS_CJK_RE.search(first_line):
+        if len(first_line) > 180:
+            first_line = first_line[:179] + "…"
+        return f"{display_name} 没起来：{first_line}"
+    return f"{display_name} 启动失败，请检查终端环境或稍后重试。"
+
+
+def _has_zero_transcript_side_effect(launch: PendingLaunch) -> bool:
+    """确认本次认领型冷启动尚未认领出真实会话且未写入任何转录记录（0 副作用重投风险）。"""
+    if launch.session_id is not None:
+        return False
+    claimed = _resolve_claimed(launch.agent_type, launch.handle)
+    if claimed is None:
+        return True
+    try:
+        if launch.agent_type == "agy":
+            from frago.session import agy_store
+
+            t_path = agy_store.transcript_path(claimed)
+            return not t_path.is_file() or t_path.stat().st_size <= 0
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _reset_cold_start_retry_state(launch: PendingLaunch) -> None:
+    """在纯冷启动 0 副作用重建重试前，收走异常窗口并重置启动锚点。"""
+    _retire(launch)
+    if launch.agent_type == "agy":
+        with contextlib.suppress(Exception):
+            from frago.agent_driver.drivers import agy as agy_driver
+            from frago.session import agy_store
+
+            agy_driver._LAUNCH_ANCHORS.pop(launch.handle, None)
+            existing = agy_store.get_binding(launch.handle)
+            if existing:
+                t_path = agy_store.transcript_path(existing)
+                if not t_path.is_file() or t_path.stat().st_size <= 0:
+                    agy_store.drop_binding(launch.handle)
 
 
 @dataclass
@@ -101,6 +203,10 @@ class PendingLaunch:
     employee_id: str = ""
     #: 这一场指定的模型档案 ID（空串表示沿用默认配置）。
     profile_id: str = ""
+    #: 认领型内核是否在认领窗口内超时收口（内部协调标志，避免并发收尾重复覆写与误认领）。
+    claim_timed_out: bool = False
+    #: 认领超时或其他终止分支是否已广播过终态事件。
+    resolved_broadcasted: bool = False
     created_at: float = field(default_factory=time.time)
 
 
@@ -373,19 +479,46 @@ def _run_first_turn(
             send_kwargs["profile_env"] = profile_env
         if model and _accepts_kw(runner.send, "model"):
             send_kwargs["model"] = model
-        runner.send(launch.handle, prompt, **send_kwargs)
+
+        max_attempts = (1 + _COLD_START_MAX_RETRIES) if not native else 1
+        for attempt in range(max_attempts):
+            try:
+                runner.send(launch.handle, prompt, **send_kwargs)
+                break
+            except (TmuxSendError, TmuxStartupError) as exc:
+                retryable_kind = isinstance(exc, TmuxStartupError) or (
+                    isinstance(exc, TmuxSendError)
+                    and getattr(exc, "error_kind", "other") in ("view_drifted", "submit_unconfirmed")
+                )
+                can_retry = (
+                    not native
+                    and retryable_kind
+                    and attempt + 1 < max_attempts
+                    and not launch.claim_timed_out
+                    and _has_zero_transcript_side_effect(launch)
+                )
+                if not can_retry:
+                    raise
+                logger.warning(
+                    "新建会话冷启动首句投喂异常且确认零转录副作用，关闭异常窗格并执行第 %d 次干净重建重试"
+                    "（handle=%s, agent=%s, err=%s）",
+                    attempt + 1,
+                    launch.handle,
+                    launch.agent_type,
+                    exc,
+                )
+                _reset_cold_start_retry_state(launch)
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
-        launch.error = f"{launch.display_name} 没起来：{e}"
+        if not launch.claim_timed_out:
+            launch.error = _humanize_launch_error(launch.display_name, e)
         logger.warning("新建会话失败（handle=%s）", launch.handle, exc_info=True)
         claimed_sid = launch.session_id
-        if not claimed_sid and not native:
+        if not claimed_sid and not native and not launch.claim_timed_out:
             with contextlib.suppress(Exception):
                 if _adopt_claimed(launch):
                     claimed_sid = launch.session_id
         if claimed_sid and claimed_sid != launch.handle:
             with contextlib.suppress(Exception):
-                import os
-
                 from frago.session.service import get_default_session_service
                 from frago.session.store import DEFAULT_SESSION_STORE_PATH
 
@@ -402,29 +535,81 @@ def _run_first_turn(
                         observed_error=str(e),
                     )
     finally:
-        launch.finished = True
+        should_broadcast = False
+        should_retire = False
+        already_timed_out = False
+        with _lock:
+            launch.finished = True
+            already_timed_out = launch.claim_timed_out
         if not native:
-            # 首轮结束前最后再问一次：轮次很短时看守线程可能还没轮到。
-            if not _adopt_claimed(launch):
+            if already_timed_out:
+                should_retire = True
+                with _lock:
+                    if not launch.resolved_broadcasted:
+                        launch.resolved_broadcasted = True
+                        should_broadcast = True
+            elif not _adopt_claimed(launch):
                 # 整轮结束仍未认到真编号（多半是启动即失败），才清掉无主的把手窗口。
                 # 已认到真编号的会话窗口已改名为 frago-agent-<真编号> 且登记了别名，
                 # 留在池里保活，避免强杀正在跑后台任务或自动续写的会话。
-                _retire(launch)
-                _broadcast_launch_resolved(launch)
+                should_retire = True
+                with _lock:
+                    if not launch.resolved_broadcasted:
+                        launch.resolved_broadcasted = True
+                        should_broadcast = True
         elif launch.error:
+            with _lock:
+                if not launch.resolved_broadcasted:
+                    launch.resolved_broadcasted = True
+                    should_broadcast = True
+        if should_retire:
+            _retire(launch)
+        if should_broadcast:
             _broadcast_launch_resolved(launch)
 
 
 def _watch_claim(launch: PendingLaunch) -> None:
-    """首轮跑着的时候盯着认领映射，认到就登记别名并记进 launch。
+    """首轮跑着的时候盯着认领映射，认到就登记别名并记进 launch；超认领窗口则有界快败并回收孤儿 tmux。
 
-    盯到首轮结束为止。认不到不是错——那多半意味着这一轮压根没起来，错会由跑首轮那条
-    路自己报，NEVER 在这里再编一个理由。
+    与长任务整轮无上限（``_FIRST_TURN_TIMEOUT_S = 0.0``）严格解耦：
+    - 一旦在认领窗口内认领到真实 ``session_id``，本看守线程立即返回，绝不干预整轮长任务；
+    - 仅当超过独立认领超时（默认 40s）仍未认领到任何真实编号时，写入经人话清洗的 ``launch.error``、
+      立即广播 ``WS_SESSION_LAUNCH_RESOLVED`` 并调用 ``_retire(launch)`` 强制回收孤儿 tmux。
     """
+    timeout_s = _claim_timeout_s()
+    deadline = time.monotonic() + timeout_s
     while not launch.finished and launch.session_id is None:
         if _adopt_claimed(launch):
             return
-        time.sleep(0.5)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(_CLAIM_POLL_INTERVAL_S, remaining))
+
+    if launch.session_id is not None or launch.finished:
+        return
+    # 边界最后复核一次，防止刚好在 deadline 瞬间落盘被误杀
+    if _adopt_claimed(launch):
+        return
+
+    timed_out_here = False
+    with _lock:
+        if launch.session_id is None and not launch.finished:
+            launch.claim_timed_out = True
+            launch.error = _format_claim_timeout_error(launch.display_name, timeout_s)
+            launch.finished = True
+            launch.resolved_broadcasted = True
+            timed_out_here = True
+    if not timed_out_here:
+        return
+    logger.warning(
+        "webui 新建会话认领超时（handle=%s, agent=%s, timeout_s=%.1f），立即回收孤儿 tmux 并通知前端",
+        launch.handle,
+        launch.agent_type,
+        timeout_s,
+    )
+    _retire(launch)
+    _broadcast_launch_resolved(launch)
 
 
 def _record_employee_session(employee_id: str, session_id: str | None) -> None:
@@ -459,20 +644,33 @@ def bind_employee(handle: str, employee_id: str) -> None:
         _record_employee_session(emp_id, claimed_sid)
 
 
+_adopt_lock = threading.Lock()
+
+
 def _adopt_claimed(launch: PendingLaunch) -> bool:
     """认到编号就记下来，并让池里那一场也认这个名字。认到返回 True。"""
     if launch.session_id is not None:
         return True
-    claimed = _resolve_claimed(launch.agent_type, launch.handle)
-    if claimed is None:
+    if launch.claim_timed_out:
         return False
-    try:
-        from frago.server.services.ui_session_runner import get_runner
+    with _adopt_lock:
+        if launch.session_id is not None:
+            return True
+        if launch.claim_timed_out:
+            return False
+        claimed = _resolve_claimed(launch.agent_type, launch.handle)
+        if claimed is None:
+            return False
+        try:
+            from frago.server.services.ui_session_runner import get_runner
 
-        get_runner().alias(claimed, launch.handle)
-    except Exception:  # noqa: BLE001 — 别名登记失败只影响下一句话要不要冷启动
-        logger.debug("登记别名 %s → %s 失败", claimed, launch.handle, exc_info=True)
-    launch.session_id = claimed
+            get_runner().alias(claimed, launch.handle)
+        except Exception:  # noqa: BLE001 — 别名登记失败只影响下一句话要不要冷启动
+            logger.debug("登记别名 %s → %s 失败", claimed, launch.handle, exc_info=True)
+        with _lock:
+            if launch.claim_timed_out:
+                return False
+            launch.session_id = claimed
     if launch.employee_id:
         _record_employee_session(launch.employee_id, claimed)
         if launch.employee_id == "desktop-operator":
@@ -494,6 +692,7 @@ def _adopt_claimed(launch: PendingLaunch) -> bool:
 
 def _broadcast_launch_resolved(launch: PendingLaunch) -> None:
     """通过现有 WebSocket 通道推送新建会话认领成功/失败事件，减少前端轮询空等。"""
+    launch.resolved_broadcasted = True
     try:
         from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
         from frago.server.websocket import create_message, manager

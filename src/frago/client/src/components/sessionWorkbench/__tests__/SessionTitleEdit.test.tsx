@@ -58,11 +58,7 @@ describe('SessionWorkbenchPage 标题内联编辑与星号按钮生成', () => {
       reload: async () => {},
       awaitingAgent: false,
       outbound: [],
-      markSent: () => 'out-1',
       deliveredAt: null,
-      clearSent: () => {},
-      markQueued: () => {},
-      settleSent: () => {},
       trails: [],
     });
 

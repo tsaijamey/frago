@@ -104,6 +104,7 @@ class Recipe:
     path: Optional[str] = None
     source: Optional[str] = None
     runtime: Optional[str] = None
+    has_page: bool = False
 
 
 @dataclass

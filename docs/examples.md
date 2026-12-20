@@ -1,605 +1,337 @@
-[简体中文](examples.zh-CN.md)
+# frago Agent OS Playbook
 
-# frago Example Reference
+[简体中文](examples.zh-CN.md) · [Back to README](../README.md)
 
-This document provides practical examples of using frago's core capabilities (browser automation + Recipe + knowledge domains) for various automation tasks.
+Six plays cover the core loop of a local Agent OS: hire digital employees, hand work across posts, run parallel clones, drive a signed-in browser, freeze a repeatable recipe, and recover context across sessions and machines.
 
----
+Each play follows the same shape:
 
-## Example 1: Interactive Exploration, Then Capture What You Learned
+- **The scene** — when to reach for it.
+- **What you say** — one sentence to the cockpit or an employee session.
+- **What you see** — the surfaces that change.
+- **Where it lands** — the files you can open afterwards.
+- **Commands** — a folded block of commands that match the current CLI.
 
-**Goal**: Explore YouTube subtitle extraction step-by-step, land the artifacts in a task directory, and store the lessons in a knowledge domain.
+Shared locations used by every play:
 
-### Step 1: Look for an Existing Landing Spot, Then Create the Task Directory
+| Path | Holds |
+|---|---|
+| `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/` | Shared context and data files |
+| `~/.frago/recipes/` | User recipes and their scripts |
+| `~/.frago/sessions/` | Searchable session backup across kernels |
+| `~/.frago/employees/` | Employee post definitions and ledgers |
 
-```bash
-# Check whether this work already has a home — don't invent a directory
-frago context data:youtube
-
-# Nothing matched, so create one. Both levels are mandatory: <subject>/<YYYYMMDD>-<slug>
-mkdir -p ~/.frago/data/youtube/20260813-subtitle-extraction/scripts
-```
-
-### Step 2: Navigate and Explore
-
-```bash
-# Navigate to YouTube video
-frago browser navigate https://www.youtube.com/watch?v=dQw4w9WgXcQ --group youtube-subtitle
-
-# Take initial screenshot — absolute path, straight into the task directory
-frago browser screenshot ~/.frago/data/youtube/20260813-subtitle-extraction/initial_page.png --group youtube-subtitle
-
-# Inspect page structure
-frago browser exec-js 'document.querySelector("button[aria-label*=\"transcript\"]")' --return-value --group youtube-subtitle
-```
-
-### Step 3: Verify the Selector Works
+Two checks before the first play:
 
 ```bash
-# Click button and verify
-frago browser click 'button[aria-label*="transcript"]' --group youtube-subtitle
-frago browser screenshot ~/.frago/data/youtube/20260813-subtitle-extraction/transcript_opened.png --group youtube-subtitle
+frago doctor
+frago employee list
 ```
 
-### Step 4: Save Validated Script
+The cockpit is at `http://127.0.0.1:8093`. Run `frago doctor` first if a command fails. Deeper references live in [User Guide](user-guide.md), [Recipes](recipes.md), [Browser Support](browser-support.md), and [Server Deployment](server-deployment.md).
+
+## Play 1: Hire with hr, Ship a Result
+
+**Before you start.** Finish `#setup` so a model provider is configured. The cockpit opens on the Employees page.
+
+**The scene.** A fresh install ships with `hr` and `personal-assistant`. You need a competitor analyst who files a first report today.
+
+**What you say.** Open Employees, select `hr`, and type: "Hire a competitor analyst to track pricing on three product sites and deliver a comparison table today."
+
+**What you see.** `hr` creates the employee card, sets the job scope, and hands the first task to the new post. The task timeline shows the plan, the files it reads, and the report draft.
+
+**Where it lands.** `~/.frago/data/market-research/<YYYYMMDD>-competitor-pricing/`
+
+**Try this next.** Reopen the employee tomorrow and continue from the ledger instead of re-briefing.
+
+**Verify in the cockpit.** The Employees page shows `market-analyst` with its kernel mode and scope. The Tasks page shows the first task timeline.
+
+<details>
+<summary><b>Commands</b></summary>
 
 ```bash
-cat > ~/.frago/data/youtube/20260813-subtitle-extraction/scripts/extract_transcript.js <<'EOF'
-(async () => {
-  const button = document.querySelector('button[aria-label*="transcript"]');
-  if (button) button.click();
-  await new Promise(r => setTimeout(r, 1000));
+# Inspect the built-in recruiter and the current posts
+frago employee list
+frago employee show hr
 
-  const segments = document.querySelectorAll('.ytd-transcript-segment-renderer');
-  return Array.from(segments).map(s => s.textContent.trim()).join('\n');
-})();
-EOF
+# Hire a new execution post
+frago employee hire market-analyst \
+  --title "Competitor Analyst" \
+  --role-type execution \
+  --kernel-mode follow_main \
+  --description "Track pricing for three products" \
+  --scope "market-research" \
+  --domain market-research
+
+# Confirm the post, then give it the first task
+frago employee show market-analyst
+frago employee context market-analyst
+frago employee invoke market-analyst "Build a pricing comparison table for three products" --wait
+
+# Read the ledger and locate the shared data folder
+frago employee ledger market-analyst
+frago employee data market-analyst
+frago context data:competitor-pricing
+
+# Ask hr to plan a recurring digest for the new post
+frago employee ask hr "Draft a weekly pricing digest for market-analyst"
 ```
 
-### Step 5: Store the Lessons in a Knowledge Domain
+</details>
+
+## Play 2: Run Same-Role Clones in Parallel
+
+**Before you start.** Open an execution employee session in the cockpit. The clone command is not a standalone terminal command.
+
+**The scene.** One developer employee owns three modules. The work splits cleanly, and each branch needs its own working directory.
+
+**What you say.** Inside the developer employee session: "Run auth, export, and billing in parallel, each in its own working directory, and report back when done."
+
+**What you see.** A session tree with the parent task and three clones. Each clone keeps the same role rules, works in its own `git worktree`, and reports back to the parent session.
+
+**Where it lands.** Each worktree under `../frago-wt-*`, plus reports under `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/`
+
+**Boundary.** A clone is dispatched by an execution employee from inside its own session. The depth cap is `depth=1`: a clone cannot spawn another clone, and management posts cannot clone. A direct terminal call exits with code 3.
+
+**Verify in the cockpit.** The Tasks page shows the parent session and three child sessions, each with its worktree path. The parent ledger collects their reports.
+
+<details>
+<summary><b>Commands</b></summary>
 
 ```bash
-# See which domains exist and what is already in one — don't store duplicates
-frago def list
-frago browser-automation find
+# Run inside an execution employee session.
+# Dispatched by the execution post itself; depth=1 means a clone cannot clone again.
+git worktree add ../frago-wt-auth -b feat/auth
+git worktree add ../frago-wt-export -b feat/export
+git worktree add ../frago-wt-billing -b feat/billing
 
-# Save as a document; saving the same name again updates it
-frago browser-automation save \
-  --name=youtube-transcript-extraction \
-  --data='{"tags": ["youtube", "transcript", "dom"]}' \
-  --content='["[[[sequence]]][[Click the transcript button]][[Wait 1s, then read .ytd-transcript-segment-renderer nodes]]", "[[[constraint]]][[The YouTube transcript panel is lazy-loaded]][[Querying without waiting returns an empty list]]"]'
+# Three clones: two async with callbacks, one blocking
+frago employee clone --label AUTH --cwd ../frago-wt-auth --async "Implement auth middleware and tests"
+frago employee clone --label EXPORT --cwd ../frago-wt-export --async "Implement CSV export and tests"
+frago employee clone --label BILLING --cwd ../frago-wt-billing --wait "Implement billing summary and tests"
+
+# Longer briefs can come from a file, with an explicit timeout
+frago employee clone --label EXPORT --prompt-file export-task.md \
+  --cwd ../frago-wt-export --async --timeout 1800
+
+# Check the worktrees from the parent session
+git worktree list
+frago employee ledger developer
+
+# Inspect clone flags and the post record
+frago employee clone --help
+frago employee show developer
 ```
 
-**Where the artifacts land**:
-```
-~/.frago/data/youtube/20260813-subtitle-extraction/
-├── session-id.yaml          # Written when the first file lands; append, never overwrite
-├── initial_page.png
-├── transcript_opened.png
-└── scripts/
-    └── extract_transcript.js
-```
+</details>
 
-Next time the same problem comes up: `frago context data:youtube` finds this directory,
-`frago browser-automation find` pulls up what you learned.
+## Play 3: Hand Off with a Decision Card
 
----
+**Before you start.** You need a post to hand work to, such as `market-analyst` from Play 1, and a peer post for the question.
 
-## Example 2: Creating Recipe from Exploration
+**The scene.** Research produces a pricing table, a developer question needs a quick answer, and one source choice is yours to make.
 
-**Goal**: Transform exploration results into reusable Recipe.
+**What you say.** To `personal-assistant`: "Have market-analyst compile the competitor pricing table, ask developer to verify the export endpoint, and hand me a decision card if we need to pick a source."
 
-### Using CLI
+**What you see.** The timeline shows an async handoff, a peer question, and one decision card with option A, option B, and a recommended choice. Work continues after you click. In unattended sessions, the same request lands in the decision inbox instead.
+
+**Where it lands.** `~/.frago/data/market-research/<YYYYMMDD>-competitor-pricing/`
+
+**Why it works.** Handoffs pass file paths and session history instead of pasting context. The card records the choice, the reason, and the consequence.
+
+**Verify in the cockpit.** The parent session shows the handoff result, the peer answer, and your card choice in order. The decision inbox keeps proposals that did not block.
+
+<details>
+<summary><b>Commands</b></summary>
 
 ```bash
-# After the exploration is done
-# Extract validated logic and create Recipe files
+# Find who owns the topic, then hand off and ask a peer
+frago employee discover --domain market-research
+frago employee invoke market-analyst "Turn competitor pricing into a markdown table" --async
+frago employee ask developer "Is the export endpoint still available?" --wait
 
-# 1. Create Recipe script
-mkdir -p ~/.frago/recipes/atomic/chrome/youtube_extract_video_transcript
-cat > ~/.frago/recipes/atomic/chrome/youtube_extract_video_transcript/recipe.js <<'EOF'
-(async () => {
-  const button = document.querySelector('button[aria-label*="transcript"]');
-  if (button) {
-    button.click();
-    await new Promise(r => setTimeout(r, 1000));
-  }
+# Blocking decision card with two options
+frago app ask single-choice \
+  --question "Which source should the pricing table trust?" \
+  --why "Official pages are public; channel quotes need confirmation." \
+  --option "A|Official public pages|Free to verify, may lag promotions" \
+  --option "B|Channel quote sheet|Accurate but needs a sales contact" \
+  --recommended A
 
-  const segments = document.querySelectorAll('.ytd-transcript-segment-renderer');
-  const transcript = Array.from(segments).map(s => s.textContent.trim()).join('\n');
+# Non-blocking proposal for unattended runs
+frago app propose single-choice \
+  --question "Publish the table to /app?" \
+  --option "A|Publish|Visible to signed-in readers" \
+  --option "B|Keep local|No page yet"
 
-  return { transcript, segmentCount: segments.length };
-})();
-EOF
-
-# 2. Create Recipe metadata
-cat > ~/.frago/recipes/atomic/chrome/youtube_extract_video_transcript/recipe.md <<'EOF'
----
-name: youtube_extract_video_transcript
-type: atomic
-runtime: chrome-js
-version: "1.0.0"
-description: "Extract complete subtitle content from YouTube video page"
-use_cases:
-  - "Get subtitles for translation"
-  - "Create subtitle files"
-  - "Analyze video content"
-tags: ["youtube", "transcript", "web-scraping"]
-output_targets: [stdout, file]
-inputs:
-  url:
-    type: string
-    description: "YouTube video URL"
-    required: true
-outputs:
-  transcript:
-    type: string
-    description: "Complete subtitle text"
-  segmentCount:
-    type: integer
-    description: "Number of subtitle segments"
----
-
-# Function Description
-Extract complete subtitle text from YouTube video page.
-
-## Usage
-\`\`\`bash
-frago recipe run youtube_extract_video_transcript \\
-  --params '{"url": "https://youtube.com/watch?v=..."}' \\
-  --output-file transcript.txt
-\`\`\`
-
-## Prerequisites
-- A browser backend is running — `frago browser start` brings up the default extension backend. `-b cdp` (headless, separate instance) is reserved for agent_os, not a fallback for this flow
-- Navigated to YouTube video page
-- Video must have subtitles available
-EOF
+# Check both posts, then read the ledger after the handoff settles
+frago employee show market-analyst
+frago employee show developer
+frago employee ledger market-analyst
 ```
 
-### Using Claude Code
+</details>
 
-```
-Turn the validated logic in ~/.frago/data/youtube/20260813-subtitle-extraction/ into a Recipe
-```
+## Play 4: Collect Data with Signed-In Browser
 
-There is no `/frago.recipe` slash command any more: drafting and checking a Recipe runs on
-`frago recipe plan`, `frago recipe create` and `frago recipe validate`.
+**Before you start.** Start the extension bridge once and confirm the extension is connected. The first `frago browser start` fetches Chrome for Testing if needed.
 
-AI will:
-1. Review the scripts/ directory and artifacts in the task directory
-2. Extract validated selectors
-3. Generate Recipe files (.js + .md)
-4. Test Recipe execution
+**The scene.** A pricing page needs your logged-in session. You do not want a visible window to steal focus while you work.
 
----
+**What you say.** "Use my signed-in browser to capture pricing from three vendor sites, save screenshots in the research folder, and do not steal my mouse."
 
-## Example 3: Executing Recipe
+**What you see.** A color tab group opens and works in the background. Navigation, scrolling, and screenshots stay in that group without activating the tab. The highlight stays on the element you asked for.
 
-**Goal**: Use existing Recipe to extract subtitles quickly.
+**Where it lands.** `~/.frago/data/market-research/<YYYYMMDD>-competitor-pricing/`
 
-### CLI Method
+**More surface.** For scripted stage demos with `frago desktop`, see [Browser Support](browser-support.md).
+
+**Verify in the cockpit.** The Desktop page lists the `research` tab group with its colored label. The Files page shows the saved screenshot.
+
+<details>
+<summary><b>Commands</b></summary>
 
 ```bash
-# Discover available Recipes
-frago recipe list
+# Start the extension bridge and work in a named tab group
+frago browser start
+frago browser navigate https://example.com/pricing --group research
+frago browser get-content --group research ".price"
+frago browser screenshot --group research ~/.frago/data/market-research/pricing.png --full-page
+frago browser highlight --group research ".price" --color "#FF6B6B"
 
-# View Recipe details
-frago recipe info youtube_extract_video_transcript
+# Background operations: scroll, inspect, and list tabs in the group
+frago browser scroll --group research down
+frago browser exec-js --group research "document.title" --return-value
+frago browser list-tabs --group research
+frago browser detect --group research
+frago browser get-title --group research
+frago browser status
+frago browser groups
 
-# Execute Recipe
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}' \
-  --output-file transcript.txt
+# Wait for dynamic prices before reading them
+frago browser wait --group research 2
+frago browser click --group research ".load-more"
 
-# Output to clipboard
-frago recipe run youtube_extract_video_transcript \
-  --params '{"url": "..."}' \
-  --output-clipboard
+# Authenticated proxy flags are global and go before the subcommand
+frago --proxy-host 127.0.0.1 --proxy-port 7890 \
+  --proxy-username "$PROXY_USER" --proxy-password "$PROXY_PASS" browser start
+
+frago browser stop
 ```
 
-### Claude Code Method
+</details>
 
+## Play 5: Freeze a Zero-Token Scheduled Recipe
+**The scene.** You explore a source once in a chat session. The steps settle, and the same steps should run every morning without a model call.
+
+**What you say.** "Turn this morning price check into a scheduled recipe and notify me when prices change."
+
+**What you see.** A validated workflow recipe in `~/.frago/recipes/workflows/daily_prices/` and a schedule entry on the Schedules page. Each run costs zero tokens and prints JSON to stdout.
+
+**Where it lands.** `~/.frago/recipes/workflows/daily_prices/` and run history under `~/.frago/recipes/`
+
+<details>
+<summary><b>Commands and a compliant workflow</b></summary>
+
+```bash
+frago recipe plan daily_prices --prompt "Compare daily pricing updates and post a summary via feishu_send_message" --type workflow --runtime python && frago recipe create daily_prices
+frago recipe validate ~/.frago/recipes/workflows/daily_prices
+printf '%s' "$REPORT_TOKEN" | frago recipe set-secret REPORT_TOKEN --recipe daily_prices
+frago schedule add daily_prices --cron "0 8 * * *" --notify-on change --notify-to desktop
 ```
-Extract subtitles from https://www.youtube.com/watch?v=dQw4w9WgXcQ
-```
-
-`frago run` and its `/frago.run` command are gone: exploration happens with `frago browser`
-inside an ordinary session, and anything worth repeating is replayed with `frago recipe run`.
-
-AI automatically:
-1. Discovers `youtube_extract_video_transcript` Recipe
-2. Executes Recipe with URL parameter
-3. Saves output to file
-
----
-
-## Example 4: Batch Processing with Workflow Recipe
-
-**Goal**: Extract subtitles from multiple YouTube videos.
-
-### Create Workflow Recipe
-
-```python
-# ~/.frago/recipes/workflows/youtube_batch_extract/recipe.py
-import sys, json
-from frago.recipes import RecipeRunner
-
-def main():
-    params = json.loads(sys.argv[1] if len(sys.argv) > 1 else '{}')
-    urls = params.get('urls', [])
-
-    runner = RecipeRunner()
-    results = []
-
-    for i, url in enumerate(urls, 1):
-        print(f"Processing {i}/{len(urls)}...", file=sys.stderr)
-        try:
-            result = runner.run('youtube_extract_video_transcript', {'url': url})
-            results.append({
-                'url': url,
-                'data': result['data'],
-                'status': 'success'
-            })
-        except Exception as e:
-            results.append({
-                'url': url,
-                'error': str(e),
-                'status': 'failed'
-            })
-
-    output = {
-        'total': len(urls),
-        'success': sum(1 for r in results if r['status'] == 'success'),
-        'failed': sum(1 for r in results if r['status'] == 'failed'),
-        'results': results
-    }
-    print(json.dumps(output))
-
-if __name__ == '__main__':
-    main()
-```
-
-### Create Workflow Metadata
 
 ```yaml
+# recipe.md
 ---
-# ~/.frago/recipes/workflows/youtube_batch_extract/recipe.md
-name: youtube_batch_extract
+name: daily_prices
 type: workflow
 runtime: python
+description: "Compile pricing updates and send a summary through feishu_send_message"
+use_cases: ["Daily price tracking"]
+output_targets: ["stdout"]
+dependencies: ["feishu_send_message"]
+uses_frago_cli: true
+secrets:
+  REPORT_TOKEN: {type: string, required: true}
+flow:
+  - step: 1
+    action: "notify_summary"
+    description: "Send the price digest through the bundled Feishu recipe"
+    recipe: "feishu_send_message"
 version: "1.0.0"
-description: "Batch extract subtitles from multiple YouTube videos"
-use_cases:
-  - "Batch transcript extraction"
-  - "Build a subtitle archive"
-tags: ["youtube", "batch", "workflow"]
-output_targets: [stdout, file]
-inputs:
-  urls:
-    type: array
-    description: "List of YouTube video URLs"
-    required: true
-outputs:
-  results:
-    type: array
-    description: "Array of transcripts"
-dependencies:
-  - youtube_extract_video_transcript
 ---
 ```
 
-### Execute Workflow
+```python
+# frago-recipe/1
+# Generated by `frago recipe create`. Built on the `Recipe` base class.
+import json, os, subprocess
+from frago_recipe import Recipe
+
+class DailyPrices(Recipe):
+    name = "daily_prices"
+    version = "1.0.0"
+    default_mode = "run"
+
+    def mode_run(self) -> dict:
+        secrets = json.loads(os.environ.get("FRAGO_SECRETS", "{}"))
+        payload = {"chat_id": self.params.get("chat_id", ""), "text": "Daily prices checked"}
+        p = subprocess.run(["frago", "recipe", "run", "feishu_send_message", "--params", json.dumps(payload)], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr.strip())
+        return {"sent": True, "has_token": bool(secrets.get("REPORT_TOKEN"))}
+
+DailyPrices.main()
+```
+</details>
+
+## Play 6: Recover Memory and Pair Remotely
+
+**Before you start.** Have a second machine with frago running, or use an SSH tunnel to reach one. Session search reads the local backup.
+
+**The scene.** You remember solving a browser problem last month, and now a second machine should share context and take remote briefs.
+
+**What you say.** "Find how we fixed the browser extension bridge last month and save the takeaway to a knowledge domain; pair this machine with the remote box and have it run weekly_report."
+
+**What you see.** `session search` scans transcripts from `claude`, `opencode`, and `codex`. `session ask` extracts the answer from one session. A domain entry stores the conclusion, and the Pairs page shows the live link. Remote briefs arrive on the other machine and reply in the current session.
+
+**Where it lands.** `~/.frago/sessions/` for session memory, `~/.frago/def/` for knowledge domains, and the current session for remote replies.
+
+**Why it works.** Session history stays in plain files, so any kernel's past work remains searchable after switching kernels.
+
+<details>
+<summary><b>Commands</b></summary>
 
 ```bash
-# Create the task directory and the URL list
-mkdir -p ~/.frago/data/youtube/20260813-batch-subtitles
-cat > ~/.frago/data/youtube/20260813-batch-subtitles/video_urls.json <<'EOF'
-{
-  "urls": [
-    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-    "https://www.youtube.com/watch?v=oHg5SJYRHA0",
-    "https://www.youtube.com/watch?v=..."
-  ]
-}
-EOF
+# Search and question past sessions across claude, opencode, and codex
+frago session search "how we fixed the browser extension bridge" --terms "extension,EXTENSION_NOT_READY" --days 60 --top 5
+frago session read <session-id>
+frago session ask <session-id> "Root cause and final fix?" --tail 30
 
-# Run the workflow directly, pointing the output explicitly at the task directory
-frago recipe run youtube_batch_extract \
-  --params-file ~/.frago/data/youtube/20260813-batch-subtitles/video_urls.json \
-  --output-file ~/.frago/data/youtube/20260813-batch-subtitles/subtitles.json
-```
-
-**Output** (`subtitles.json`):
-```json
-{
-  "total": 3,
-  "success": 3,
-  "failed": 0,
-  "results": [
-    {
-      "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-      "data": {
-        "title": "Rick Astley - Never Gonna Give You Up",
-        "transcript": "...",
-        "language": "en"
-      },
-      "status": "success"
-    }
-  ]
-}
-```
-
----
-
-## Example 5: Complex Multi-Platform Task (Vision)
-
-> This example illustrates the intended workflow when the orchestration layer is complete. Today exploration and replay are two separate motions: the agent explores with `frago browser` in a session, and anything worth keeping is frozen into a Recipe and replayed with `frago recipe run`.
-
-**Goal**: Monitor iPhone 15 prices on Amazon and eBay, generate comparison report.
-
-### Using Claude Code
-
-```
-Monitor iPhone 15 prices on Amazon and eBay, generate a comparison report and save it as Markdown
-```
-
-AI will:
-1. Create the task directory: `~/.frago/data/iphone/20260813-price-monitor/`
-2. Discover or create Recipes:
-   - `amazon_search_product`
-   - `ebay_search_product`
-3. Execute Workflow:
-   ```
-   ├─ Navigate to Amazon → Search "iPhone 15"
-   ├─ Extract price data → $799
-   ├─ Navigate to eBay → Search "iPhone 15"
-   ├─ Extract price data → $749
-   └─ Generate comparison report
-   ```
-4. Generate Markdown report
-
-**Generated Report** (`~/.frago/data/iphone/20260813-price-monitor/price_comparison.md`):
-```markdown
-# iPhone 15 Price Comparison
-
-**Date**: 2025-01-24
-
-## Amazon
-- **Price**: $799
-- **Availability**: In Stock
-- **Shipping**: Free Prime Shipping
-
-## eBay
-- **Price**: $749
-- **Availability**: Used - Like New
-- **Shipping**: $15
-
-## Recommendation
-eBay offers $50 savings, but consider condition and shipping costs.
-Total eBay cost: $764 (still $35 cheaper)
-
----
-Generated with frago | ~/.frago/data/iphone/20260813-price-monitor/
-```
-
----
-
-## Example 6: Browser Command Usage Patterns
-
-### Basic Navigation and Interaction
-
-```bash
-# Bring up the agent browser — extension backend, drives the browser's real profile
-frago browser start
-
-# Navigate to page
-frago browser navigate https://news.ycombinator.com/ --group hn
-
-# Wait for page load
-frago browser wait --group hn 2
-
-# Click element
-frago browser click 'a.titlelink:first-child' --group hn
-
-# Get page title
-frago browser exec-js 'document.title' --return-value --group hn
-
-# Tear it down when done
-frago browser stop
-```
-
-### Screenshots and Visual Effects
-
-```bash
-# Take full page screenshot
-frago browser screenshot hackernews_page.png --group hn --full-page
-
-# Highlight specific element
-frago browser highlight '.storylink' --color "#FF6B6B" --life-time 3 --group hn
-
-# Spotlight effect (dim surroundings)
-frago browser spotlight '.athing:first-child' --life-time 5 --group hn
-
-# Add annotation
-frago browser annotate '.score' "Top story" --position top --group hn
-```
-
-### JavaScript Execution
-
-```bash
-# Extract all links
-frago browser exec-js 'Array.from(document.querySelectorAll("a")).map(a => a.href)' \
-  --return-value --group hn
-
-# Scroll to bottom
-frago browser exec-js 'window.scrollTo(0, document.body.scrollHeight)' --group hn
-
-# Check element existence
-frago browser exec-js 'document.querySelector(".pagetop") !== null' \
-  --return-value --group hn
-```
-
----
-
-## Example 7: Finding Work You Did Earlier
-
-Three separate paths: find the **artifacts**, replay the **raw conversation**, look up the **captured lessons**.
-
-### Where Did That Thing End Up?
-
-```bash
-# Locate it by keyword — don't list directories and guess
-frago context data:youtube
-
-# The data: prefix searches only ~/.frago/data; without a prefix it sweeps all of
-# ~/.frago, which is slow and noisy, so it asks for confirmation
-frago context youtube --yes
-
-# Machine-readable
-frago context data:iphone --json
-```
-
-Hits print in three tiers: directory-name hits, filename hits, and content hits in readable documents.
-The command reports paths only and prints no file contents — you decide what is worth reading.
-
-### Replay What You Did Before
-
-```bash
-# Describe it in one sentence; a model expands it into terms, then both the claude
-# and opencode session stores are swept
-frago session search "that time we researched YouTube subtitle extraction"
-
-# When you already know the literal terms, pass them and skip the model turn
-frago session search "subtitle extraction" --terms "transcript,ytd-transcript-segment-renderer" --days 30
-
-# Just the most relevant sessions
-frago session search "CDP won't connect" --top 5
-```
-
-Sessions rank by how many **distinct** terms they matched. Each hit reports the session id,
-matching excerpts, and a ready-to-run command to resume that session.
-
-### Look Up Captured Lessons
-
-```bash
-# Which knowledge domains exist
+# Store the conclusion in a reusable knowledge domain
 frago def list
+frago def add browser-notes --purpose "Browser troubleshooting notes" \
+  --schema '{"fields":[{"name":"topic","type":"string"},{"name":"status","type":"string"}]}'
+frago browser-notes save --name extension-bridge --data '{"topic":"extension bridge","status":"resolved"}' \
+  --content '["Wait for EXTENSION_NOT_READY to clear before navigating"]'
+frago browser-notes find -- --name=extension-bridge
 
-# What is stored in one domain
-frago browser-automation find
+# Pair two machines and read shared messages
+frago team open
+frago team join --team-code <team-code>
+frago team status --team-code <team-code>
+frago team read --team-code <team-code>
+frago team send --team-code <team-code> "Auth module is ready for review"
+frago team verify --team-code <team-code>
 
-# Read a single document in full
-frago browser-automation find -- --name=youtube-transcript-extraction
-
-# Filter by tag
-frago browser-automation find -- --tags=youtube
+# Remote control over an SSH tunnel
+ssh -L 18093:127.0.0.1:8093 box
+frago remote add box --url http://127.0.0.1:18093 --token <token>
+frago team list
+frago remote list
+frago remote status box
+frago remote send box "Run weekly_report and publish the output to /app/weekly_report"
+frago remote chat box
 ```
 
----
-
-## Common Patterns and Best Practices
-
-### Pattern 1: Exploration → Recipe → Automation
-
-```
-1. frago context data:<keyword> to find an existing landing spot; create a task directory if none
-2. Explore page interactively (browser commands)
-3. Save scripts under the task directory's scripts/, lessons via frago <domain> save
-4. Create Recipe from validated scripts
-5. Reuse Recipe for similar tasks
-```
-
-### Pattern 2: Workflow Recipe Composition
-
-```python
-# Workflow Recipe structure
-def main():
-    runner = RecipeRunner()
-
-    # Step 1: Atomic Recipe
-    data1 = runner.run('atomic_recipe_1', params1)
-
-    # Step 2: Process results
-    processed = process_data(data1)
-
-    # Step 3: Another Atomic Recipe
-    data2 = runner.run('atomic_recipe_2', processed)
-
-    # Step 4: Combine results
-    final = combine(data1, data2)
-    print(json.dumps(final))
-```
-
-### Pattern 3: Error Handling in Workflows
-
-```python
-def main():
-    runner = RecipeRunner()
-    results = []
-
-    for item in items:
-        try:
-            result = runner.run('recipe_name', {'item': item})
-            results.append({'item': item, 'status': 'success', 'data': result})
-        except Exception as e:
-            results.append({'item': item, 'status': 'failed', 'error': str(e)})
-            # Log error but continue processing
-            print(f"Warning: Failed to process {item}: {e}", file=sys.stderr)
-
-    return {'total': len(items), 'results': results}
-```
-
----
-
-## Troubleshooting Examples
-
-### Example: CDP Connection Issues
-
-```bash
-# CDP ports are whitelisted: 9222 (default) and 9223 (agent_os recorder)
-lsof -i :9222
-
-# If the virtual desktop stage is up, its actor owns 9222 — leave it alone
-frago desktop status
-
-# Start / check / stop the agent browser. `-b cdp` (headless, separate instance) is
-# reserved for agent_os, not the fallback when the extension bridge is down
-frago browser start
-frago browser status
-frago browser stop
-```
-
-### Example: Recipe Not Found
-
-```bash
-# List all available Recipes
-frago recipe list
-
-# Check Recipe name (case-sensitive)
-frago recipe info youtube_extract_video_transcript
-```
-
-### Example: Where Screenshots Land
-
-```bash
-# ❌ Wrong: relative path — lands in whatever the shell's working directory was, unfindable later
-frago browser screenshot screenshot.png --group my-task
-
-# ❌ Wrong: task directory sitting directly under the data root, missing the subject level
-frago browser screenshot ~/.frago/data/20260813-subtitle-extraction/screenshot.png --group my-task
-
-# ✅ Correct: absolute path with both levels, <subject>/<YYYYMMDD>-<slug>
-frago browser screenshot ~/.frago/data/youtube/20260813-subtitle-extraction/screenshot.png --group my-task
-```
-
----
-
-## Next Steps
-
-- **Learn core concepts**: Read [Concepts](concepts.md)
-- **Create your own Recipes**: See [Recipe System Guide](recipes.md)
-
----
-
-Created with Claude Code | 2025-11
+</details>

@@ -45,6 +45,7 @@ from .extension_commands import extension_group
 from .file_commands import cp_command, mv_command, rm_command
 from .hook_rules_commands import hook_rules_group
 from .init_command import init  # New environment init command
+from .model_ranking_commands import model_ranking_group
 from .profile_commands import profile_group
 from .recipe_commands import recipe_group
 from .remote_commands import remote_group
@@ -67,7 +68,7 @@ from .workspace_commands import workspace_group
 COMMAND_GROUPS = OrderedDict([
     ("Daily Use", ["start", "calendar", "browser", "desktop", "recipe", "skill", "book", "def", "todo", "context", "view", "server", "serve", "app"]),
     ("Files", ["cp", "mv", "rm"]),
-    ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "usage", "reply", "channel", "daemon", "remote"]),
+    ("Session & Intelligence", ["session", "agent", "agent-status", "employee", "model-ranking", "usage", "reply", "channel", "daemon", "remote"]),
     ("Cloud", ["login", "logout", "whoami", "config", "market", "install"]),
     ("Environment", ["init", "doctor", "status", "workspace", "update", "autostart"]),
     ("Developer", ["dev", "init-dirs"]),
@@ -498,6 +499,7 @@ cli.add_command(login_cmd, name="login")
 cli.add_command(logout_cmd, name="logout")
 cli.add_command(whoami_cmd, name="whoami")
 cli.add_command(profile_group, name="profile")
+cli.add_command(model_ranking_group, name="model-ranking")
 cli.add_command(config_group, name="config")
 cli.add_command(market_group, name="market")
 cli.add_command(install_group, name="install")

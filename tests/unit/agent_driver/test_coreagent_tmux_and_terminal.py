@@ -200,7 +200,7 @@ class TestTerminalApiAndDeduplication:
         log_file.write_text("saved terminal output line 1\nline 2\n", encoding="utf-8")
 
         monkeypatch.setattr(tsvc, "find_for_session", lambda _sid: None)
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         resp = client.get(f"/api/workbench/sessions/{sid}/terminal?lines=200")
         assert resp.status_code == 200
         body = resp.json()

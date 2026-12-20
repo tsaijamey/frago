@@ -8,22 +8,9 @@
 import { useCallback } from 'react';
 import { useWebSocket } from './useWebSocket';
 import { MessageType, type WebSocketMessage } from '@/api/websocket';
+import { normalizeRecipeItem, type RawRecipeItem } from '@/api/recipeNormalizer';
 import { useAppStore } from '@/stores/appStore';
-import type { RecipeItem, SkillItem, CommunityRecipeItem, VersionInfo, UpdateStatus } from '@/types/pywebview';
-
-/**
- * Raw recipe data from WebSocket (matches backend RecipeService format)
- */
-interface RawRecipeData {
-  name: string;
-  description?: string | null;
-  category?: string;
-  icon?: string | null;
-  tags?: string[];
-  path?: string | null;
-  source?: string | null;
-  runtime?: string | null;
-}
+import type { SkillItem, CommunityRecipeItem, VersionInfo, UpdateStatus } from '@/types/pywebview';
 
 /**
  * Raw skill data from WebSocket (matches backend SkillService format)
@@ -49,23 +36,6 @@ interface RawCommunityRecipeData {
   installed?: boolean;
   installed_version?: string | null;
   has_update?: boolean;
-}
-
-/**
- * Transform raw recipe data from WebSocket to frontend RecipeItem format.
- * This mirrors the transformation done in api/index.ts getRecipes().
- */
-function transformRecipeData(raw: RawRecipeData): RecipeItem {
-  return {
-    name: raw.name,
-    description: raw.description ?? null,
-    category: (raw.category ?? 'atomic') as RecipeItem['category'],
-    icon: raw.icon ?? null,
-    tags: raw.tags ?? [],
-    path: raw.path ?? null,
-    source: (raw.source ?? null) as RecipeItem['source'],
-    runtime: (raw.runtime ?? null) as RecipeItem['runtime'],
-  };
 }
 
 /**
@@ -122,7 +92,7 @@ export function useDataSync() {
           // Full data bundle on connect
           const data = message.data as {
             version?: number;
-            recipes?: RawRecipeData[];
+            recipes?: RawRecipeItem[];
             skills?: RawSkillData[];
             community_recipes?: RawCommunityRecipeData[];
           };
@@ -130,7 +100,7 @@ export function useDataSync() {
           if (data) {
             // Transform all data from raw backend format to frontend format
             const transformedRecipes = data.recipes
-              ? data.recipes.map(transformRecipeData)
+              ? data.recipes.map(normalizeRecipeItem)
               : undefined;
 
             const transformedSkills = data.skills
@@ -155,11 +125,11 @@ export function useDataSync() {
           // Recipes list updated
           const data = message.data as {
             version?: number;
-            data?: RawRecipeData[];
+            data?: RawRecipeItem[];
           };
           console.log('[useDataSync] Received recipes update');
           if (data?.data) {
-            const transformedRecipes = data.data.map(transformRecipeData);
+            const transformedRecipes = data.data.map(normalizeRecipeItem);
             setRecipes(transformedRecipes);
           }
           break;

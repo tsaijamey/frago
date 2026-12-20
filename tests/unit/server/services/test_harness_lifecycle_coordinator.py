@@ -1275,3 +1275,60 @@ def test_wedged_backstop_option_a_e2e_preserves_tmux_and_delivers_queue_and_call
         )
 
 
+def test_reap_expired_wedged_forensic_sessions_respects_ttl_and_attached():
+    """frago-wedged-* 超过 TTL 且无人附着时逐条关闭；未超期或有人附着时保留。"""
+    coordinator = AgentHarnessLifecycleCoordinator()
+    now = 1_800_000_000.0
+    expired_ts = int(now - 90_000)  # > 86400s
+    fresh_ts = int(now - 3_600)  # < 86400s
+    attached_ts = int(now - 100_000)  # > 86400s 但有人附着
+
+    expired_name = f"frago-wedged-11111111-1111-1111-1111-111111111111-{expired_ts}"
+    fresh_name = f"frago-wedged-22222222-2222-2222-2222-222222222222-{fresh_ts}"
+    attached_name = f"frago-wedged-33333333-3333-3333-3333-333333333333-{attached_ts}"
+    active_name = "frago-agent-44444444-4444-4444-4444-444444444444"
+
+    tmux_listing = "\n".join(
+        [
+            f"{expired_name} {expired_ts - 600} 0",
+            f"{fresh_name} {fresh_ts - 600} 0",
+            f"{attached_name} {attached_ts - 600} 1",
+            f"{active_name} {expired_ts - 600} 0",
+        ]
+    )
+    killed_targets: list[str] = []
+
+    def _fake_checked(*args: str):
+        if args[:2] == ("kill-session", "-t"):
+            killed_targets.append(args[2])
+            return True, ""
+        return False, ""
+
+    with (
+        patch(
+            "frago.server.services.harness_lifecycle_coordinator._run_tmux",
+            return_value=tmux_listing,
+        ),
+        patch(
+            "frago.server.services.harness_lifecycle_coordinator._run_tmux_checked",
+            side_effect=_fake_checked,
+        ),
+    ):
+        reaped = coordinator._reap_expired_wedged_forensic_sessions(
+            now=now,
+            ttl_secs=86400.0,
+        )
+
+    assert killed_targets == [expired_name]
+    assert len(reaped) == 1
+    assert reaped[0]["harness"] == expired_name
+    assert reaped[0]["status"] == "wedged_forensic_expired_reaped"
+
+    # ttl_secs <= 0 时禁用清理
+    assert (
+        coordinator._reap_expired_wedged_forensic_sessions(now=now, ttl_secs=0.0)
+        == []
+    )
+
+
+

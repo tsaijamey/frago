@@ -39,6 +39,7 @@
  *    任何一家的原生写法，codex 那种把 `/名字` 当自己命令拦下的事就不会发生。
  */
 
+import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import {
   useCallback,
   useEffect,
@@ -64,16 +65,23 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useSendToSession } from '@/hooks/useSendToSession';
+import { prependRecipeReferences, useSendToSession } from '@/hooks/useSendToSession';
 import { useStopSessionRun } from '@/hooks/useStopSessionRun';
 import type { QueuedMessageItem } from '@/hooks/useSessionQueue';
 import AttachmentStrip from '@/components/ui/AttachmentStrip';
-import PromptComposerBox, { directiveQuery, mentionQuery, slashQuery } from './PromptComposerBox';
+import PromptComposerBox, {
+  directiveQuery,
+  mentionQuery,
+  recipeQuery,
+  slashQuery,
+} from './PromptComposerBox';
 import { useWorkbenchLabels, type SessionFamily } from '@/hooks/useWorkbenchSessions';
 import type { OutboundMessage, SendTrail } from '@/hooks/useWorkbenchRecords';
-import type { CallbackInboxSummary } from '@/types/api';
+import type { CallbackInboxSummary, RecipeItem } from '@/types/api';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import {
+  extractPairedQuotesFromText,
   parseTextQuoteBlocks,
   serializeQuotesWithPrompt,
   stripTextQuoteBlocks,
@@ -83,7 +91,7 @@ import CallbackInboxSlot from './CallbackInboxSlot';
 import SendProgress, { resolveStepLabel } from './SendProgress';
 import { TextQuoteBlocksView } from './TextQuote';
 
-export { directiveQuery, mentionQuery, slashQuery };
+export { directiveQuery, mentionQuery, recipeQuery, slashQuery };
 
 export interface ComposerProps {
   sessionId: string | null;
@@ -98,7 +106,9 @@ export interface ComposerProps {
    * 请求**出门那一刻**调它。发送这条接口要等整整一轮才回来（上限 180 秒），"在跑"
    * 这件事必须挂在出门那一刻，挂在回来那一刻等于整轮之内界面一动不动。交回信封编号。
    */
-  onSendStart?: (text: string, attachments: number) => string | void;
+  onSendStart?: (text: string, attachments: number, skills?: string[]) => string | void;
+  /** 意图入账后回调真实 L2 clientIntentId，供页面把 riding/quote/branch 绑定至同一单号（P1-5）。 */
+  onIntentCreated?: (clientIntentId: string, text: string) => void;
   /** 发送成功后重拉记录，并把这一单的信封编号交回去让页面收掉它。 */
   onSent: (outboundId?: string) => void | Promise<void>;
   /** 没发出去。页面据此撤掉这一单的信封与"在等 agent 开口"。 */
@@ -150,11 +160,6 @@ export interface ComposerProps {
    * 直接填入输入框并展示关联存档路径提示条，供人检视后按 Send 发送。
    */
   packedPrompt?: { text: string; count: number; tracePath: string; at: number } | null;
-  /**
-   * 外部按钮（如异常中断警示条「从断点续跑」）预填到输入框的纯文本草稿。
-   * 不产生引用胶囊，也不静默发送，交由用户检视编辑后自行发送。
-   */
-  draftPrefill?: { text: string; at: number } | null;
   /**
    * 人在决定卡片上点出来的那一句答复，等着整句投出。
    *
@@ -218,6 +223,8 @@ export interface ComposerProps {
   layout?: 'floating' | 'embedded';
   /** 新建会话提交后的 1–3s 准备空窗期（sessionId 尚为 null）：保持真实输入框可打字草拟，就绪后自动放行。 */
   launchPending?: boolean;
+  /** 空输入框选中带界面配方时原地展开留背影保活浮层。 */
+  onOpenRecipeOverlay?: (recipe: RecipeItem) => void;
 }
 
 /** 输入框上方那一行原地提示。 */
@@ -349,6 +356,7 @@ export default function Composer({
   family,
   running = false,
   onSendStart,
+  onIntentCreated,
   onSent,
   onSendFailed,
   onQueued,
@@ -364,7 +372,6 @@ export default function Composer({
   showStackPill = false,
   onOpenStackSummary,
   packedPrompt = null,
-  draftPrefill = null,
   answer = null,
   directSend = null,
   notice = null,
@@ -382,6 +389,7 @@ export default function Composer({
   callbackHolding = false,
   layout = 'floating',
   launchPending = false,
+  onOpenRecipeOverlay,
 }: ComposerProps) {
   const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
@@ -391,6 +399,10 @@ export default function Composer({
   const [interruptConfirmOpen, setInterruptConfirmOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [armedForReady, setArmedForReady] = useState(false);
+  const [focusQuoteSignal, setFocusQuoteSignal] = useState<{ id: string; seq: number } | null>(
+    null
+  );
+  const focusQuoteSeqRef = useRef(0);
   const humanQueueItems = useMemo(
     () =>
       queueItems.filter((item) => {
@@ -418,8 +430,12 @@ export default function Composer({
     employees: pickedEmployees,
     addEmployee,
     removeEmployee,
+    recipes: pickedRecipes,
+    addRecipe,
+    removeRecipe,
     quotes,
     addQuote,
+    updateQuoteNote,
     removeQuote,
     removeQuoteByMarkId: removeQuoteItemByMarkId,
     clearQuotes,
@@ -435,6 +451,7 @@ export default function Composer({
   } = useSendToSession(sessionId, {
       enabled: !blocked,
       onSendStart,
+      onIntentCreated,
       onSent,
       onSendFailed,
       onQueued,
@@ -456,7 +473,8 @@ export default function Composer({
       images.length > 0 ||
       documents.length > 0 ||
       picked.length > 0 ||
-      pickedEmployees.length > 0
+      pickedEmployees.length > 0 ||
+      pickedRecipes.length > 0
   );
 
   useEffect(() => {
@@ -489,7 +507,11 @@ export default function Composer({
     if (!sessionId || !onEnqueue || !hasDraft) return;
     const rawDraftText = text.trim();
     const draftQuotes = [...quotes];
-    const draftText = serializeQuotesWithPrompt(draftQuotes, rawDraftText);
+    const draftRecipes = [...pickedRecipes];
+    const draftText = prependRecipeReferences(
+      serializeQuotesWithPrompt(draftQuotes, rawDraftText),
+      draftRecipes
+    );
     const draftImages = [...images];
     const draftDocs = [...documents];
     const draftSkills = [...picked];
@@ -497,9 +519,11 @@ export default function Composer({
     setQueueError(null);
     setPackedBanner(null);
     setText('');
+    textRef.current = '';
     clearQuotes();
     for (const sk of draftSkills) removeSkill(sk.name);
     for (const emp of draftEmployees) removeEmployee(emp.member_post_id);
+    for (const rec of draftRecipes) removeRecipe(rec.name);
     for (const im of draftImages) removeImage(im.id);
     for (const doc of draftDocs) removeDocument(doc.id);
     try {
@@ -519,14 +543,20 @@ export default function Composer({
           draftSkills.map((s) => s.name)
         );
       }
-    } catch (e) {
-      setQueueError(e instanceof Error ? e.message : String(e));
+    } catch {
+      // P0-3 修复：排队失败已写入 L3 账本并由单一 ComposerNotice 走双语大白话展示，此处仅无损恢复草稿/附件/引用
       if (!textRef.current.trim()) {
         setText(rawDraftText);
       }
-      for (const q of draftQuotes) addQuote(q.text, q.sourceMarkId);
+      for (const q of draftQuotes) {
+        addQuote(q.text, q.sourceMarkId, {
+          ...(q.note !== undefined ? { note: q.note } : {}),
+          ...(q.sourceFile ? { sourceFile: q.sourceFile } : {}),
+        });
+      }
       for (const sk of draftSkills) addSkill(sk);
       for (const emp of draftEmployees) addEmployee(emp);
+      for (const rec of draftRecipes) addRecipe(rec);
       restoreAttachments(draftImages, draftDocs);
     }
   }, [
@@ -539,16 +569,19 @@ export default function Composer({
     documents,
     picked,
     pickedEmployees,
+    pickedRecipes,
     setText,
     clearQuotes,
     addQuote,
     removeSkill,
     removeEmployee,
+    removeRecipe,
     removeImage,
     removeDocument,
     restoreAttachments,
     addSkill,
     addEmployee,
+    addRecipe,
   ]);
 
   const handlePrimarySubmit = useCallback(async () => {
@@ -587,7 +620,17 @@ export default function Composer({
 
   const effectiveBlockCode = serverBlockReason || queueBlockReason || null;
   const effectiveBlockMessage = useMemo(() => {
+    // 直发失败错误条（composer-error）已展示时，不重复叠出 composer-server-block-reason，
+    // 且严禁把队列熔断专属文案误用于直发失败场景。
+    if (error) return null;
     if (!effectiveBlockCode || effectiveBlockCode === 'running') return null;
+    if (isQueueCircuitBreakerBlockReason(effectiveBlockCode)) {
+      // 故障熔断文案仅归属真实队列熔断态（queueBlockReason）；直发残留的 serverBlockReason 不得借壳展示队列恢复文案。
+      if (!isQueueCircuitBreakerBlockReason(queueBlockReason)) return null;
+      // 故障熔断提示统一复用既有 ComposerNotice 槽位（含「恢复队列」动作按钮）；
+      // 已通过 ComposerNotice 承接时避免重复叠加，未传 notice 时也绝不裸露英文内部码。
+      return notice ? null : t(`workbench.composer.blockReasons.${queueBlockReason}`);
+    }
     const knownKeys = [
       'pending_decision_card',
       'queue_suspended',
@@ -599,8 +642,9 @@ export default function Composer({
     if (knownKeys.includes(effectiveBlockCode)) {
       return t(`workbench.composer.blockReasons.${effectiveBlockCode}`);
     }
-    return effectiveBlockCode;
-  }, [effectiveBlockCode, t]);
+    // 未登记的后端内部 block_reason 一律静默兜底，绝不向界面裸显英文码（R3-C5）。
+    return null;
+  }, [effectiveBlockCode, error, notice, queueBlockReason, t]);
   /**
    * 引用刚落进来时光标该停在哪。
    *
@@ -669,8 +713,6 @@ export default function Composer({
     lastQuoteAt.current = 0;
     lastRemoveMarkAt.current = 0;
   }, [sessionId]);
-  const quotesRef = useRef(quotes);
-  quotesRef.current = quotes;
   const quoteAt = quote?.at ?? 0;
   const quoteText = quote?.text ?? '';
   const quoteNote = quote?.note ?? '';
@@ -679,21 +721,22 @@ export default function Composer({
     // 时刻为 0 表示这一场还没有人引用过任何东西。
     if (!quoteText || !quoteAt || lastQuoteAt.current === quoteAt) return;
     lastQuoteAt.current = quoteAt;
-    const alreadyExists = Boolean(
-      quoteSourceMarkId && quotesRef.current.some((q) => q.sourceMarkId === quoteSourceMarkId)
-    );
-    addQuote(quoteText, quoteSourceMarkId);
     const trimmedNote = quoteNote.trim();
-    if (trimmedNote && !alreadyExists) {
-      const prev = textRef.current;
-      const lead = prev && !prev.endsWith('\n') ? '\n' : '';
-      const next = `${prev}${lead}${trimmedNote}`;
-      caretTo.current = next.length;
-      setText(next);
-    } else {
-      caretTo.current = textRef.current.length;
+    const addedId = addQuote(
+      quoteText,
+      quoteSourceMarkId,
+      trimmedNote ? { note: trimmedNote } : undefined
+    );
+    if (addedId) {
+      setFocusQuoteSignal({ id: addedId, seq: (focusQuoteSeqRef.current += 1) });
     }
-  }, [quoteAt, quoteText, quoteNote, quoteSourceMarkId, addQuote, setText]);
+  }, [quoteAt, quoteText, quoteNote, quoteSourceMarkId, addQuote]);
+
+  useEffect(() => {
+    if (quotes.length === 0) {
+      setFocusQuoteSignal(null);
+    }
+  }, [quotes.length]);
 
   const removeMarkId = removeQuoteByMarkId?.markId ?? '';
   const removeMarkNote = removeQuoteByMarkId?.note ?? '';
@@ -727,12 +770,15 @@ export default function Composer({
   useEffect(() => {
     if (!packedText || !packedAt || lastPackedAt.current === packedAt) return;
     lastPackedAt.current = packedAt;
-    const parsed = parseTextQuoteBlocks(packedText);
-    if (parsed.hasQuotes) {
-      for (const q of parsed.quotes) {
-        addQuote(q.text);
+    const extracted = extractPairedQuotesFromText(packedText);
+    if (extracted.hasQuotes) {
+      for (const q of extracted.quotes) {
+        addQuote(q.text, undefined, {
+          ...(q.note ? { note: q.note } : {}),
+          ...(q.sourceFile ? { sourceFile: q.sourceFile } : {}),
+        });
       }
-      const remaining = parsed.userPrompt;
+      const remaining = extracted.summary;
       caretTo.current = remaining.length;
       setText(remaining);
     } else {
@@ -742,18 +788,26 @@ export default function Composer({
     setPackedBanner({ count: packedCount, tracePath: packedTrace });
   }, [packedAt, packedText, packedCount, packedTrace, addQuote, setText]);
 
-  const lastPrefillAt = useRef(0);
-  const prefillAt = draftPrefill?.at ?? 0;
-  const prefillText = draftPrefill?.text ?? '';
+  // L3 账本结构化草稿预填出口（P1-1：if_empty 模式严禁覆盖用户正在输入的草稿）
+  const pendingPrefillSeq = useSessionLedgerStore((state) =>
+    sessionId ? state.sessionsById[sessionId]?.pendingDraftPrefill?.seq ?? 0 : 0
+  );
   useEffect(() => {
-    if (!prefillText || !prefillAt || lastPrefillAt.current === prefillAt) return;
-    lastPrefillAt.current = prefillAt;
-    caretTo.current = prefillText.length;
-    setText(prefillText);
-  }, [prefillAt, prefillText, setText]);
+    if (!sessionId || !pendingPrefillSeq) return;
+    const prefill = useSessionLedgerStore.getState().consumeDraftPrefill(sessionId);
+    if (!prefill || !prefill.text) return;
+    if (prefill.mode === 'if_empty' && textRef.current.trim()) return;
+    caretTo.current = prefill.text.length;
+    setText(prefill.text);
+  }, [sessionId, pendingPrefillSeq, setText]);
 
   // 卡片答复整句投出。时刻为 0 表示这一场还没点过卡片；记下已消费的序号，防止重挂载或同帧重渲染重复投出。
   const lastAnswerAt = useRef(0);
+  const lastDirectSendAt = useRef(0);
+  useEffect(() => {
+    lastAnswerAt.current = 0;
+    lastDirectSendAt.current = 0;
+  }, [sessionId]);
   const answerAt = answer?.at ?? 0;
   const answerText = answer?.text ?? '';
   useEffect(() => {
@@ -764,7 +818,6 @@ export default function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [answerAt, answerText]);
 
-  const lastDirectSendAt = useRef(0);
   const directSendAt = directSend?.at ?? 0;
   const directSendText = directSend?.text ?? '';
   useEffect(() => {
@@ -786,10 +839,10 @@ export default function Composer({
     (e: DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       setDragging(false);
-      if (blocked) return;
+      if (blocked && !launchPending) return;
       takeFiles(e.dataTransfer?.files ?? null);
     },
-    [blocked, takeFiles]
+    [blocked, launchPending, takeFiles]
   );
 
   const isFloating = layout === 'floating';
@@ -800,7 +853,7 @@ export default function Composer({
       data-layout={layout}
       onDragOver={(e) => {
         e.preventDefault();
-        if (!blocked) setDragging(true);
+        if (!blocked || launchPending) setDragging(true);
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
@@ -817,7 +870,7 @@ export default function Composer({
 
       {/* 输入框跟上面的记录流同宽、同边距：两者共享 --detail-gutter-l/r 与 --stream-sbw，在 960px 居中阅读列内齐平。 */}
       <div className="wb-composer-inner mx-auto flex w-full max-w-[960px] min-w-0 flex-col gap-2">
-        {blocked ? (
+        {blocked && !launchPending ? (
           <p
             data-testid="composer-blocked"
             className="rounded-[8px] bg-bg-subtle px-3 py-2 text-[12px] text-text-secondary"
@@ -919,7 +972,9 @@ export default function Composer({
                   {queueBlockedByCard
                     ? t('workbench.queue.blockedByCard')
                     : queueSuspended
-                      ? t('workbench.queue.suspendedHint')
+                      ? isQueueCircuitBreakerBlockReason(queueBlockReason)
+                        ? t('workbench.queue.circuitBreakerPausedHint')
+                        : t('workbench.queue.suspendedHint')
                       : t('workbench.queue.waitingForTurn')}
                 </span>
               </span>
@@ -1081,7 +1136,7 @@ export default function Composer({
                     ) : null}
                   </div>
                   {parsedOutbound?.hasQuotes ? (
-                    <TextQuoteBlocksView parsed={parsedOutbound} hideProse />
+                    <TextQuoteBlocksView parsed={parsedOutbound} />
                   ) : null}
                   <p className="text-[11px] text-text-muted">
                     {t(
@@ -1128,9 +1183,8 @@ export default function Composer({
           </p>
         ) : null}
 
-        {/* 起分支之后的原地提示：页面不跳走，人在这一行上看见分支去了哪、点「打开」才过去。
-            与上面「moved up」那一行同一种写法——都是「刚才那件事去了哪」。 */}
-        {notice ? (
+        {/* 单一提示槽位（R3-C1 / P0-3）：若上方已有直发或停止错误条，严禁叠出第二条 error 态 ComposerNotice */}
+        {notice && !((error || queueError) && notice.tone === 'error') ? (
           <p
             data-testid="composer-notice"
             data-tone={notice.tone ?? 'plain'}
@@ -1139,15 +1193,18 @@ export default function Composer({
             }`}
           >
             <GitBranch size={12} className="shrink-0" />
-            <span className="min-w-0 truncate">{notice.text}</span>
-            {notice.actionLabel && notice.onAction ? (
+            <span className="min-w-0 truncate" title={notice.text}>
+              {notice.text}
+            </span>
+            {notice.actionLabel ? (
               <>
                 <span aria-hidden>·</span>
                 <button
                   type="button"
                   data-testid="composer-notice-action"
+                  disabled={!notice.onAction}
                   onClick={notice.onAction}
-                  className="shrink-0 text-text-secondary underline-offset-2 hover:text-text-primary hover:underline"
+                  className="shrink-0 text-text-secondary underline-offset-2 hover:text-text-primary hover:underline disabled:cursor-default disabled:opacity-60 disabled:no-underline"
                 >
                   {notice.actionLabel}
                 </button>
@@ -1253,9 +1310,16 @@ export default function Composer({
           employees={pickedEmployees}
           onAddEmployee={addEmployee}
           onRemoveEmployee={removeEmployee}
+          recipes={pickedRecipes}
+          onAddRecipe={addRecipe}
+          onRemoveRecipe={removeRecipe}
+          onOpenRecipeOverlay={onOpenRecipeOverlay}
           quotes={quotes}
           onAddQuote={addQuote}
+          onUpdateQuoteNote={updateQuoteNote}
           onRemoveQuote={removeQuote}
+          onClearQuotes={clearQuotes}
+          focusQuoteId={focusQuoteSignal}
           onAddFiles={takeFiles}
           attachCount={attachCount}
           canSubmit={primaryCanSubmit}
@@ -1265,7 +1329,7 @@ export default function Composer({
           disabled={Boolean(blocked && !launchPending)}
           placeholder={
             launchPending
-              ? t('workbench.launch.composerWaitHint')
+              ? t('workbench.launch.composerDraftPlaceholder')
               : blocked
                 ? ''
                 : composerBusy

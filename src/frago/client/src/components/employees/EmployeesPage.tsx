@@ -298,7 +298,10 @@ export default function EmployeesPage() {
         transitionPhase={modalQueue.transitionPhase}
         onSubmittingChange={modalQueue.setTimerPaused}
         onGoToSession={handleGoToModalSession}
-        onDecided={modalQueue.markDecided}
+        onDecided={(summary, expectedItemId) => {
+          modalQueue.markDecided(summary, expectedItemId);
+          workbenchState.reload();
+        }}
         onClose={modalQueue.closeModal}
       />
 

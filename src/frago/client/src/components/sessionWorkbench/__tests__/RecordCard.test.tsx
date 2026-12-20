@@ -1162,6 +1162,16 @@ describe('挂载了 <frago-async-callback> 异步回传块的那句话', () => {
     expect(screen.queryByTestId('async-callback-exit')).toBeNull();
     expect(screen.getByTestId('async-callback-steps').textContent).toContain('disp-beaa67f7b8ea');
     expect(screen.getByTestId('async-callback-steps').textContent).toContain('已入账');
+
+    // 默认折叠：头部与状态可见，正文与任务摘要收起
+    const toggleBtn = screen.getByTestId('async-callback-toggle');
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
+    expect(screen.queryByTestId('async-callback-summary')).toBeNull();
+
+    // 点击头部展开后展示摘要与交付正文
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId('async-callback-body').className).toContain('cb-prose');
 
     // 多行任务摘要默认收起为单行标题，点击后展开完整任务书
@@ -1185,9 +1195,14 @@ describe('挂载了 <frago-async-callback> 异步回传块的那句话', () => {
     expect(container.textContent).not.toContain('你说');
     expect(container.textContent).not.toContain('frago-async-callback');
     expect(container.textContent).not.toContain('请作为管理者（Employee）');
+
+    // 再次点击头部可正常收起
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
   });
 
-  it('同侪员工失败回传卡片显示 @employeeId、报错红底色与退出码', () => {
+  it('同侪员工失败回传卡片默认折叠且头部显示 @employeeId、报错红底色与退出码，点击可展开/收起', () => {
     render(
       <RecordCard
         record={makeRecord('user.say', { payload: { text: EMPLOYEE_FAILED_CB } })}
@@ -1199,9 +1214,20 @@ describe('挂载了 <frago-async-callback> 异步回传块的那句话', () => {
     expect(screen.getByText('同侪员工回传')).toBeTruthy();
     expect(screen.getByTestId('async-callback-employee').textContent).toBe('@frago-developer');
     expect(screen.getByTestId('async-callback-status').textContent).toBe('失败 · 退出码 2');
+
+    const toggleBtn = screen.getByTestId('async-callback-toggle');
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByTestId('async-callback-body').textContent).toContain(
       '执行中断：依赖未安装。'
     );
+
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
   });
 
   it('回传块后紧跟人类文字时，上方渲染异步回传卡片、下方渲染「你说」气泡', () => {
@@ -1274,6 +1300,8 @@ describe('挂载了 <frago-async-callback> 异步回传块的那句话', () => {
 
     expect(screen.getAllByTestId('async-callback-card')).toHaveLength(1);
     expect(screen.getByTestId('async-callback-job').textContent).toBe('disp-beaa67f7b8ea');
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
+    fireEvent.click(screen.getByTestId('async-callback-toggle'));
     expect(screen.getByTestId('async-callback-body').textContent).toContain(
       '已完成验证，48 项测试全部通过。'
     );
@@ -1303,6 +1331,10 @@ describe('挂载了 <frago-async-callback> 异步回传块的那句话', () => {
 
     const cards = screen.getAllByTestId('async-callback-card');
     expect(cards).toHaveLength(2);
+    expect(screen.queryByTestId('async-callback-batch-notice')).toBeNull();
+    for (const btn of screen.getAllByTestId('async-callback-toggle')) {
+      fireEvent.click(btn);
+    }
     expect(screen.getByTestId('async-callback-batch-notice').textContent).toContain(
       '其余 1 条回执已省略详情'
     );
@@ -1353,6 +1385,8 @@ describe('挂载了 <frago-async-callback> 异步回传块的那句话', () => {
     );
 
     expect(screen.getAllByTestId('async-callback-card')).toHaveLength(1);
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
+    fireEvent.click(screen.getByTestId('async-callback-toggle'));
     expect(screen.getByTestId('async-callback-body').textContent).toContain('半截回传内容');
     expect(screen.getByText('人类后续追问')).toBeTruthy();
     expect(container.textContent).not.toContain('<frago-async-callbacks');
@@ -1581,19 +1615,34 @@ describe('路线 A 第二阶段：「同岗分身回传」独立原生卡片', (
     expect(screen.getByTestId('clone-callback-mode').textContent).toBe('分身并发');
     expect(screen.getByTestId('clone-callback-depth').textContent).toBe('depth=1');
     expect(screen.getByTestId('async-callback-exit').textContent).toBe('exit 0');
-    expect(screen.getByTestId('async-callback-summary').textContent).toContain('分派子任务');
-    expect(screen.getByTestId('clone-callback-cwd').textContent).toContain('prod-rec-agent-service-wt-5128');
-    // 尾部样板提示词被剥离，只留交付正文
-    expect(screen.getByTestId('async-callback-body').textContent).toContain('已复现并定位 develop 分支');
-    expect(screen.getByTestId('async-callback-body').textContent).not.toContain('请基于上述同岗分身回传结果汇总验货');
 
-    // 底栏双按钮交互
+    // 同岗分身回传卡片默认折叠，头部元信息与底栏按钮直接可用
+    const toggleBtn = screen.getByTestId('async-callback-toggle');
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('async-callback-summary')).toBeNull();
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
+
+    // 折叠态底栏双按钮仍可直接交互
     fireEvent.click(screen.getByTestId('clone-cb-report-btn'));
     expect(onPreviewFile).toHaveBeenCalledWith(
       '/Users/frago/.frago/data/lenovo/20261209-apexp-5128/report.md'
     );
     fireEvent.click(screen.getByTestId('clone-cb-open-btn'));
     expect(onSelectSession).toHaveBeenCalledWith('7ade2b88-b85b-5184-b981-e6c0f0a3f6f6');
+
+    // 点击头部展开后展示分派子任务、cwd 与剥离样板后的交付正文
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByTestId('async-callback-summary').textContent).toContain('分派子任务');
+    expect(screen.getByTestId('clone-callback-cwd').textContent).toContain('prod-rec-agent-service-wt-5128');
+    // 尾部样板提示词被剥离，只留交付正文
+    expect(screen.getByTestId('async-callback-body').textContent).toContain('已复现并定位 develop 分支');
+    expect(screen.getByTestId('async-callback-body').textContent).not.toContain('请基于上述同岗分身回传结果汇总验货');
+
+    // 再次点击可收起
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByTestId('async-callback-body')).toBeNull();
   });
 
   it('mode="clone_resume" 时模式徽标显示「分身续跑」', () => {

@@ -328,3 +328,122 @@ async def test_per_schedule_id_reentrancy_guard_skips_overlapping_trigger(svc, m
     assert sch["id"] not in svc._active_schedule_ids
 
 
+@pytest.mark.asyncio
+async def test_enqueue_notice_accepted_by_primary_agent_and_rendered(svc, monkeypatch):
+    """#151: notify.to='pa' delivers a valid schedule_notice that PA accepts and renders."""
+    from frago.server.services import schedule_executor as ex
+    from frago.server.services.primary_agent_service import PrimaryAgentService
+
+    pa = PrimaryAgentService.__new__(PrimaryAgentService)
+    pa.__init__()
+    svc.set_pa_enqueue(pa.enqueue_message)
+
+    sch = svc.add_schedule(
+        name="日报推送",
+        prompt="生成日报",
+        interval_seconds=60,
+        notify={"on": "always", "to": "pa"},
+    )
+
+    async def fake_run_scheduled(schedule):
+        return ex.RunOutcome(ok=True, kind="prompt", stdout="今日汇总完成", digest="d-pa-1")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run_scheduled)
+
+    await svc._execute_native(sch)
+
+    assert pa._message_queue.qsize() == 1
+    queued = await pa._message_queue.get()
+    assert queued["type"] == "schedule_notice"
+    assert queued["schedule_id"] == sch["id"]
+    assert "今日汇总完成" in queued["prompt"]
+
+    rendered = pa._format_queue_messages([queued])
+    assert "[定时任务通知]" in rendered
+    assert "日报推送" in rendered
+    assert "今日汇总完成" in rendered
+    assert queued["msg_id"] not in pa._schedule_msg_map
+
+    svc._load()
+    persisted = next(s for s in svc._schedules if s["id"] == sch["id"])
+    assert persisted["last_run"]["notify_status"] == "ok"
+    assert persisted.get("consecutive_notify_failures", 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_external_notify_failure_escalates_to_pa_queue(svc, monkeypatch):
+    """#151/#125: external channel notify failure escalates into PA queue without silent drop."""
+    from frago.server.services import schedule_executor as ex
+    from frago.server.services.primary_agent_service import PrimaryAgentService
+
+    pa = PrimaryAgentService.__new__(PrimaryAgentService)
+    pa.__init__()
+    svc.set_pa_enqueue(pa.enqueue_message)
+
+    sch = svc.add_schedule(
+        name="外部告警任务",
+        prompt="检查状态",
+        interval_seconds=60,
+        notify={"on": "always", "to": "feishu"},
+    )
+
+    async def fake_run_scheduled(schedule):
+        return ex.RunOutcome(ok=True, kind="prompt", stdout="状态正常", digest="d-ext-1")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run_scheduled)
+    monkeypatch.setattr(
+        ex,
+        "deliver",
+        lambda schedule, text, pa_enqueue=None: {
+            "status": "error",
+            "target": "feishu",
+            "error": "webhook timeout",
+        },
+    )
+
+    await svc._execute_native(sch)
+
+    assert pa._message_queue.qsize() == 1
+    escalated = await pa._message_queue.get()
+    assert escalated["type"] == "schedule_notice"
+    assert escalated["schedule_id"] == sch["id"]
+    assert "通知推送失败" in escalated["prompt"]
+    assert "webhook timeout" in escalated["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_pa_queue_rejection_exposes_notify_error_status(svc, monkeypatch):
+    """#151: rejected PA enqueue marks notify_status='error' instead of hardcoded 'ok'."""
+    from frago.server.services import schedule_executor as ex
+    from frago.server.services.primary_agent_service import PrimaryAgentService
+
+    pa = PrimaryAgentService.__new__(PrimaryAgentService)
+    pa.__init__()
+    assert await pa.enqueue_message({"type": "message", "prompt": "invalid"}) is False
+
+    async def reject_enqueue(_msg):
+        return False
+
+    svc.set_pa_enqueue(reject_enqueue)
+    sch = svc.add_schedule(
+        name="拒收暴露验证",
+        prompt="检查",
+        interval_seconds=60,
+        notify={"on": "always", "to": "pa"},
+    )
+
+    async def fake_run_scheduled(schedule):
+        return ex.RunOutcome(ok=True, kind="prompt", stdout="结果文本", digest="d-rej-1")
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run_scheduled)
+
+    await svc._execute_native(sch)
+
+    svc._load()
+    persisted = next(s for s in svc._schedules if s["id"] == sch["id"])
+    assert persisted["last_run"]["notify_status"] == "error"
+    assert persisted["consecutive_notify_failures"] == 1
+    assert "rejected" in (persisted["last_notify_error"] or "").lower()
+
+
+

@@ -791,4 +791,215 @@ def test_v4_shutdown_kills_managed_tmux_and_marks_running_ontology_interrupted(
     assert rec.summary == "server_shutdown_interrupted"
 
 
+class TestLongTurnProgressAndTimeoutDecoupling:
+    """P0-2 修复核验：长程活跃滚动心跳不被 30 分钟误杀、真僵死可超时、超时转空闲不触发次秒回收、本体状态同步收口。"""
+
+    def test_active_long_turn_progress_events_prevent_30min_timeout_and_eviction(self):
+        """单轮超过 30 分钟但持续有 assistant/user 进展输出时，不应被误判超时或回收。"""
+        import queue as pyqueue
+
+        class _StepStdout:
+            def __init__(self):
+                self._q: pyqueue.Queue[str | None] = pyqueue.Queue()
+
+            def push(self, obj: dict[str, object]) -> None:
+                self._q.put(json.dumps(obj, ensure_ascii=False) + "\n")
+
+            def close(self) -> None:
+                self._q.put(None)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self) -> str:
+                item = self._q.get(timeout=5)
+                if item is None:
+                    raise StopIteration
+                return item
+
+        sess = cr._session_for("core_long_active", "/tmp", "Long Active")
+        proc = _FakeProc()
+        step_out = _StepStdout()
+        proc.stdout = step_out
+        sess.proc = proc
+        sess.state = "busy"
+        sess.in_flight = 1
+        # 模拟发消息已过去 45 分钟，但刚刚收到内核工具进展行
+        old_start = time.time() - (cr.TURN_TIMEOUT_S + 900.0)
+        sess.touched_at = old_start
+        sess.last_progress_at = old_start
+
+        t = threading.Thread(target=cr._read_loop, args=(sess,), daemon=True)
+        t.start()
+        try:
+            step_out.push(
+                {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "c1", "name": "Read", "input": {}}],
+                    },
+                }
+            )
+            step_out.push(
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}],
+                    },
+                }
+            )
+            time.sleep(0.1)
+
+            assert sess.last_progress_at > old_start + 1000.0
+            assert sess.touched_at > old_start + 1000.0
+
+            # 立即巡检：即使距离开跑已超 45 分钟，仍保持 busy，绝不误判超时或关闭 stdin
+            cr._sweep(sess)
+            assert sess.state == "busy"
+            assert not proc.stdin.closed
+            assert not sess.turn_done.is_set()
+        finally:
+            step_out.close()
+            t.join(timeout=2)
+
+    def test_true_silence_timeout_decouples_from_next_second_idle_eviction_and_reconciles_ontology(
+        self, tmp_path, monkeypatch
+    ):
+        """真正连续 30 分钟无输出卡死时：触发静默超时并收口本体，但次秒（及 10 分钟内）绝不误触发空闲回收；
+        若此后继续闲置满 IDLE_EVICT_S，仍可正常兜底回收进程。
+        """
+        from frago.session import coreagent_store
+        from frago.session import service as session_service_mod
+        from frago.session.service import SessionOntologyService
+        from frago.session.store import SessionOntologyStore
+
+        store = SessionOntologyStore(
+            tmp_path / "session-ontology-store.json",
+            legacy_ledger_path=tmp_path / "agent-launches.json",
+        )
+        onto_svc = SessionOntologyService(store=store)
+        monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: onto_svc)
+        started = onto_svc.start_turn("core_stalled", agent_kernel_id="coreagent", origin="web")
+
+        monkeypatch.setattr(coreagent_store, "sessions_root", lambda: tmp_path)
+        rec_dir = tmp_path / "-tmp"
+        rec_dir.mkdir()
+        record_file = rec_dir / "core_stalled.jsonl"
+        record_file.write_text("", encoding="utf-8")
+
+        fake_now = [10_000.0]
+        monkeypatch.setattr(cr.time, "time", lambda: fake_now[0])
+
+        sess = cr._session_for("core_stalled", "/tmp", "Stalled Turn")
+        proc = _FakeProc()
+        sess.proc = proc
+        sess.state = "busy"
+        sess.in_flight = 1
+        sess.turn_seq = 1
+        sess.in_flight_turns = [1]
+        sess.onto_turn_seqs[1] = int(started.turn_seq)
+        sess.touched_at = fake_now[0] - (cr.TURN_TIMEOUT_S + 5.0)
+        sess.last_progress_at = fake_now[0] - (cr.TURN_TIMEOUT_S + 5.0)
+
+        # 第 1 跳：连续超过 TURN_TIMEOUT_S 无进展 → 释放为 idle，同步写提示行与本体状态
+        cr._sweep(sess)
+        assert sess.state == "idle"
+        assert sess.turn_done.is_set()
+        assert sess.in_flight == 0
+        assert sess.idle_since == fake_now[0]
+        assert sess.touched_at == fake_now[0]
+        assert not proc.stdin.closed, "静默超时释放瞬间绝不可强杀进程"
+
+        rec = onto_svc.get_session("core_stalled")
+        assert rec is not None
+        assert rec.lifecycle_state == "error"
+        assert rec.summary == "coreagent_turn_silence_timeout"
+
+        rows = [json.loads(ln) for ln in record_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert rows and rows[-1]["type"] == "system" and "静默超时" in rows[-1]["content"]
+
+        # 第 2 跳（1 秒后）：原缺陷在这里次秒误杀进程；现应纹丝不动
+        fake_now[0] += 1.0
+        cr._sweep(sess)
+        assert sess.state == "idle"
+        assert not proc.stdin.closed, "超时后次秒严禁误触发空闲回收"
+
+        # 第 3 跳（10 分钟后，未满 IDLE_EVICT_S）：仍保留宽限窗口
+        fake_now[0] += 600.0
+        cr._sweep(sess)
+        assert sess.state == "idle"
+        assert not proc.stdin.closed
+
+        # 第 4 跳（继续闲置超过 IDLE_EVICT_S）：兜底回收进程，防止永久泄漏
+        fake_now[0] += cr.IDLE_EVICT_S
+        cr._sweep(sess)
+        assert sess.state == "absent"
+        assert proc.stdin.closed, "超时后继续长期无人理会超过 IDLE_EVICT_S 仍应兜底回收"
+
+    def test_progress_after_timeout_extends_idle_since_grace_window(self, monkeypatch):
+        """若静默超时暂转 idle 后底层进程又恢复输出进展行，顺延 idle_since 避免中途被误回收。"""
+        fake_now = [20_000.0]
+        monkeypatch.setattr(cr.time, "time", lambda: fake_now[0])
+
+        sess = cr._session_for("core_recover", "/tmp", None)
+        proc = _FakeProc()
+        sess.proc = proc
+        sess.state = "idle"
+        sess.idle_since = fake_now[0] - (cr.IDLE_EVICT_S - 10.0)
+        sess.touched_at = sess.idle_since
+
+        # 模拟进程恢复吐出一条进展行（随后流结束前由 _sweep 检查）
+        from frago.server.services.coreagent_output import is_progress_line
+
+        progress_line = json.dumps(
+            {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "继续推进"}]},
+            }
+        )
+        assert is_progress_line(progress_line)
+        assert not is_progress_line("")
+        assert not is_progress_line("plain text noise")
+
+        # 通过 _read_loop 消费一条进展行后，idle_since 应刷新到 fake_now[0]
+        import queue as pyqueue
+
+        class _OneLineStdout:
+            def __init__(self):
+                self._q: pyqueue.Queue[str | None] = pyqueue.Queue()
+
+            def push(self, line: str) -> None:
+                self._q.put(line + "\n")
+
+            def close(self) -> None:
+                self._q.put(None)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self) -> str:
+                item = self._q.get(timeout=5)
+                if item is None:
+                    raise StopIteration
+                return item
+
+        out = _OneLineStdout()
+        proc.stdout = out
+        t = threading.Thread(target=cr._read_loop, args=(sess,), daemon=True)
+        t.start()
+        try:
+            out.push(progress_line)
+            time.sleep(0.1)
+            fake_now[0] += 30.0
+            cr._sweep(sess)
+            assert sess.state == "idle"
+            assert not proc.stdin.closed
+        finally:
+            out.close()
+            t.join(timeout=2)
+
+
+
 

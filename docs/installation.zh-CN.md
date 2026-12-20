@@ -1,153 +1,178 @@
 # 安装指南
 
-[English](installation.md)
+[English](installation.md) · [返回 README](../README.zh-CN.md)
 
-frago 以命令行工具的形式安装；给人用的界面是它提供的网页（`frago server start` 之后打开 http://127.0.0.1:8093）。安装需要 Python 3.13+。
+frago 是一款运行在你自己电脑上的本机 Agent OS，常驻着数字员工。一条命令会装好运行时、启动本地服务，并打开主理人驾驶舱，里面已有两位预置员工：`hr` 与 `personal-assistant`。
 
-> frago 没有桌面客户端。GitHub Releases 页面上旧版本附带的安装包已停止维护。
+## 30 秒安装
 
-### 环境要求
-
-| 依赖 | 版本 | 用途 |
-|------|------|------|
-| **Python** | 3.13+ | 核心运行时 |
-| **Node.js** | 20+ | Claude Code 集成 |
-| **浏览器** | Chrome for Testing（frago 自己取） | 自动化默认浏览器；本机没有时 frago 会自己下载一份到 `~/.frago/tools/chrome-for-testing/`，取不到才退到已装的 Edge / Chromium / Chrome 等 |
-
-### 快速安装
+macOS 与 Linux：
 
 ```bash
-# macOS/Linux
 curl -fsSL https://frago.ai/install.sh | sh
-
-# Windows
-powershell -c "irm https://frago.ai/install.ps1 | iex"
 ```
 
-> 一键脚本不替人装 Node.js：`install.sh` / `install.ps1` 发现没有 `node` 会报错停下，装之前先按下面各平台前置条件把 Node.js 装好。
+Windows（PowerShell）：
 
-<details>
-<summary><b>手动安装</b></summary>
-
-```bash
-# 1. 安装 uv（包管理器）
-curl -LsSf https://astral.sh/uv/install.sh | sh      # macOS/Linux
-powershell -c "irm https://astral.sh/uv/install.ps1 | iex"  # Windows
-
-# 2. 安装 frago
-uv tool install frago-cli
-
-# 3. 初始化
-frago init
-
-# 4. 启动服务
-frago server start
+```powershell
+irm https://frago.ai/install.ps1 | iex
 ```
 
-</details>
-
-### 验证
+`install.sh` 的可选参数：
 
 ```bash
-frago --version
-frago recipe list
+curl -fsSL https://frago.ai/install.sh | sh -s -- --cn        # 中国大陆镜像
+curl -fsSL https://frago.ai/install.sh | sh -s -- --official  # 全球官方源
+curl -fsSL https://frago.ai/install.sh | sh -s -- --no-start  # 只安装并校验，不启动
 ```
 
-### 升级 / 卸载
+Windows 上可向 `install.ps1` 传入 `-Source cn|official` 或 `-NoStart`。
+
+命令执行后自动发生三件事：
+
+1. 脚本安装 `git`、`tmux`、`ffmpeg`、`uv`、Python 3.13 与 `frago-cli`。内置的 CoreAgent 不需要任何外部 CLI 智能体，脚本也不会检查 Node.js。
+2. 启动本地服务，地址为 `http://127.0.0.1:8093`。
+3. 打开驾驶舱。首次访问 `http://127.0.0.1:8093` 会进入 `#setup` 向导。
+
+`#setup` 向导负责三件事：界面语言、模型 Provider 与 API Key（含只读连通实测），以及钩子复核。它不负责飞书渠道向导、Chrome for Testing 预下载与开机自启。
+
+- 开机自启：运行 `frago autostart enable`。
+- 飞书渠道配置、无头环境初始化或预拉 Chrome for Testing：按需运行 `frago init`。首次执行 `frago browser start` 时也会自动拉取 Chrome for Testing。
+
+## 验证与体检
 
 ```bash
-uv tool upgrade frago-cli    # 升级
+frago --version            # 已安装版本
+frago doctor               # 只读环境体检
+frago doctor --json        # 机器可读报告
+frago server status        # 服务状态与绑定地址
+```
+
+`frago doctor` 会检查运行时、`frago-core`、模型配置、8093 端口、开机自启、代理设置与浏览器可用性。遇到问题先运行它。
+
+## 日常启动
+
+`frago start` 会启动本地服务，并以 Chrome app 模式打开一个没有浏览器边框的应用窗口。如果 Chrome app 模式不可用，会回退到默认浏览器。`frago server start` 只启动后台守护进程，不打开窗口。
+
+随时可以访问 `http://127.0.0.1:8093`。侧栏有十项：任务、桌面、结对、员工、配方、事务、定时任务、数据、文件、设置。从「员工」页开始。
+
+## 首启向导与 frago init
+
+按下面的边界选择入口：
+
+- `#setup` 负责语言、模型 Provider 与 API Key、只读连通实测与钩子复核。
+- `frago autostart enable` 负责开机自启，用 `frago autostart status` 查看状态。
+- `frago init` 负责飞书渠道向导、无头环境初始化与 Chrome for Testing 预下载，也会写入预置员工 `hr` 与 `personal-assistant`。
+
+`frago init` 参数：
+
+```bash
+frago init                     # 交互式初始化
+frago init --non-interactive   # 接受默认值
+frago init --skip-deps         # 跳过浏览器预下载
+frago init --show-config       # 打印解析后的配置
+frago init --reset             # 重置配置并重新运行
+```
+
+`frago init` 会确认 `frago-core` 存在，并把 `claude-code`、`node`、`tmux` 作为可选项报告。它不会自动安装 Claude Code 或其他外部 CLI 内核。
+
+## 升级与卸载
+
+```bash
+frago update                 # 从 PyPI 升级 frago-cli
+frago update --check         # 只检查新版本，不安装
+frago update --repo          # 从 GitHub 仓库安装最新代码
+uv tool upgrade frago-cli    # 通过 uv 升级
 uv tool uninstall frago-cli  # 卸载
 ```
 
----
+重新运行一键安装脚本也会升级现有安装。
+
+## 进阶参考
 
 <details>
-<summary><b>Linux 前置条件</b></summary>
+<summary><b>Claude Code 插件方式或手动安装（2 条路径）</b></summary>
+
+Claude Code 插件方式：
 
 ```bash
-# Ubuntu/Debian
-sudo apt update && sudo apt install -y python3 python3-pip curl git
-# 以下三行可选：Edge 只在 frago 取不到自带 Chrome for Testing 时当后备
-curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft.gpg
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/edge stable main" | sudo tee /etc/apt/sources.list.d/microsoft-edge.list
-sudo apt update && sudo apt install -y microsoft-edge-stable
-
-# Fedora/RHEL
-sudo dnf install -y python3 python3-pip curl git
-# 以下三行可选：Edge 后备（同上）
-sudo rpm --import https://packages.microsoft.com/keys/microsoft.asc
-sudo dnf config-manager --add-repo https://packages.microsoft.com/yumrepos/edge
-sudo dnf install -y microsoft-edge-stable
-
-# Arch Linux
-sudo pacman -S python python-pip curl git
-yay -S microsoft-edge-stable   # 可选：Edge 后备
+/plugin marketplace add tsaijamey/how-to-install-frago
 ```
+
+用 `uv` 手动安装：
+
+```bash
+# 1. 安装 uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. 安装 frago-cli
+uv tool install frago-cli
+
+# 3. 按需初始化
+frago init
+
+# 4. 启动服务并打开驾驶舱
+frago start
+```
+
+依赖表：
+
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| Python | 3.13+ | 由 uv 管理；一键脚本会自动安装 |
+| Node.js | 20+ | 可选；仅用于外部 Claude Code 内核 |
+| Chrome for Testing | 最新版 | 由 frago 拉取到 `~/.frago/tools/chrome-for-testing/`；可回退到已安装的 Edge、Chromium 或 Chrome |
+| bubblewrap（`bwrap`） | 系统软件包 | 仅 Linux；配方文件路径隔离需要 |
 
 </details>
 
 <details>
-<summary><b>macOS 前置条件</b></summary>
+<summary><b>frago init 与服务启动的分工明细（2 个范围）</b></summary>
 
-```bash
-# 安装 Xcode 命令行工具
-xcode-select --install
+`frago init` 负责网页向导不覆盖的交互式设置：
 
-# 浏览器不用预备：frago 会自己取 Chrome for Testing；想用 Edge 当后备才手动装——microsoft.com/edge
-```
+1. 检查依赖：`frago-core` 为必需；`claude-code`、`node`、`tmux` 为可选，只报告状态。
+2. 运行可选的外部任务来源渠道向导，例如飞书。
+3. 写入预置员工 `hr` 与 `personal-assistant`。
+4. 初始化浏览器环境并预拉 Chrome for Testing，传入 `--skip-deps` 可跳过。
+5. 询问是否开启开机自启；之后可用 `frago autostart enable|disable|status` 调整。
+
+服务启动是另一回事。`frago server start` 或 `frago start` 拉起服务时，启动钩子会：
+
+1. 把随包知识写入 `~/.frago/`：手册主题、章程与智能体纪律、钩子规则与 CoreAgent 指令。
+2. 部署 `frago-core`，并为 Claude Code、OpenCode、Codex 与 Antigravity 注册钩子。
+3. 若预置员工缺失则补齐。
+4. 清理旧版本遗留在 `~/.claude/` 的旧钩子脚本、斜杠命令与技能。
 
 </details>
 
 <details>
-<summary><b>Windows 前置条件</b></summary>
+<summary><b>源码构建与桌面壳注记</b></summary>
 
-> **重要**：安装脚本不会替你装 Node.js——缺 `node` 时 `install.ps1` 直接报错停下。所以 Node.js 要在跑一键脚本**之前**装好。
-
-```powershell
-# 安装 Python
-winget install Python.Python.3.13
-
-# 安装 Node.js（跑 install.ps1 之前必须装好）
-winget install OpenJS.NodeJS.LTS
-
-# 可选：Edge 随 Windows 10/11 预装；被卸载过就显式装回来
-winget install Microsoft.Edge
-```
-
-</details>
-
----
-
-## `frago init` 做了什么
-
-1. **检查依赖** — 只报 Claude Code；Node.js 20+ 一并检查，但不替你装
-2. **安装 Claude Code** — 走官方安装器；任何平台都不会替人装 Node.js
-3. **配置模型 profile** — 官方端点或自定义端点（DeepSeek、代理、本地模型）
-4. **任务接入（可选）** — 需要外部任务源时，走 channel 向导
-5. **询问开机自启** — 可选让 frago 服务随系统启动，之后用 `frago autostart` 改
-
-### init 选项
-
-```bash
-frago init --show-config      # 显示当前配置
-frago init --reset            # 重置并重新初始化
-frago init --skip-deps        # 跳过依赖检查
-frago init --non-interactive  # 非交互模式（全部走默认值，适合 CI/CD）
-```
-
-### `frago server start` 之后才发生的事
-
-`frago init` 不往 `~/.claude/` 里铺东西。提示引擎是服务启动时落的：
-
-1. **铺知识** — 手册主题、宪法与代理纪律、hook 规则与判读说明、CoreAgent 指令落到 `~/.frago/`
-2. **部署提示引擎** — `frago-core` 落到本地，并把 hook 事件登记给 Claude Code、opencode、codex、agy
-3. **清旧账** — 老版本留在 `~/.claude/` 的 hook 脚本、slash 命令、skills 会被收走
-
-## 开发环境
+从源码运行请见[开发者文档](developer.zh-CN.md)：
 
 ```bash
 git clone https://github.com/tsaijamey/frago.git
 cd frago
 uv sync --all-extras --dev
 ```
+
+`desktop/src-tauri/` 包含 Tauri v2 桌面壳的源码，目前尚未在 GitHub Releases 正式分发安装包。`frago start` 是各平台的日常入口。
+
+</details>
+
+<details>
+<summary><b>常见安装排障（6 种情况）</b></summary>
+
+| 现象 | 先检查 | 处理 |
+|---|---|---|
+| 安装后提示命令不存在 | 打开新终端，再运行 `frago --version` | 把 uv tool 的 bin 目录加入 `PATH` |
+| 8093 端口被占用 | `frago server status` | 停掉旧进程或运行 `frago server restart` |
+| 驾驶舱提示配置模型 | `frago doctor` | 完成 `#setup` 或运行 `frago init --reset` |
+| Chrome for Testing 下载失败 | `frago browser check` | 安装 Edge、Chromium 或 Chrome 作为回退 |
+| Linux 上配方拒绝运行 | `which bwrap` | 用系统包管理器安装 `bubblewrap` |
+| 开机自启未生效 | `frago autostart status` | 运行 `frago autostart enable` |
+
+</details>
+
+下一篇：[使用指南](user-guide.zh-CN.md) · [服务端部署](server-deployment.zh-CN.md)

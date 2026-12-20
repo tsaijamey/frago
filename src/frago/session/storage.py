@@ -328,13 +328,13 @@ def _reconcile_monitored_status(
                         last_reply_s = stats.last_reply_at.timestamp()
     elif session.agent_type == AgentType.AGY and session.session_id:
         with contextlib.suppress(Exception):
-            from frago.session import agy_store
+            from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-            turn = agy_store.latest_turn(session.session_id)
-            if turn is not None:
-                if turn.error:
+            verdict = get_kernel_session_adapter("agy").probe_turn_completion(session.session_id)
+            if verdict is not None and not getattr(verdict, "unknown", False):
+                if getattr(verdict, "error", None):
                     last_kind = "error"
-                elif turn.done:
+                elif verdict.done:
                     last_kind = "agent.say"
                 else:
                     last_kind = "tool.call"

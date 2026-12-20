@@ -30,12 +30,39 @@
       },
       "action": {
         "type": "inject_literal",
-        "text": "---\n【纲领】交付是你的核心任务 [MUST]\n\n一次响应不是只把话说完就结束——你说的文本，和你这一轮产出的文件制品（报告、图表、数据文件等），都送达到位，这一次响应才算真正完成。\n\n凡是产出了文件制品：\n  MUST 用 frago agent attach --files '[...]' --dirs '[...]' 把它挂上，随这一轮回复一起交付。\n  --files 收文件路径的 JSON 数组，--dirs 收目录路径的 JSON 数组。\n  conv_key 由命令从 env 自解析，正常情况下你无须手填。\n  NEVER 只在正文里贴一条裸路径（如「结果见 /path/to/report.md」）就当作已交付——那样用户拿到的只是一段文字，不是真制品。\n凡是产出了图片（海报、图表截图、页面截图等）或需在会话内向用户展示本机/互联网图片：\n  MUST 调用 frago app image <路径或URL>...（或 -i \"地址|图注\" --title \"标题\"）渲染为自适应图片网格卡片挂载到本轮回复，NEVER 只手写 Markdown ![](...) 或只贴裸路径。\n---"
+        "text": "---\n【纲领】交付是你的核心任务 [MUST]\n\n一次响应不是只把话说完就结束——你说的文本，和你这一轮产出的文件制品（报告、图表、数据文件等），都送达到位，这一次响应才算真正完成。\n\n凡是产出了文件制品：\n  MUST 用 frago agent attach --files '[...]' --dirs '[...]' 把它挂上，随这一轮回复一起交付。\n  --files 收文件路径的 JSON 数组，--dirs 收目录路径的 JSON 数组。\n  conv_key 由命令从 env 自解析，正常情况下你无须手填。\n  NEVER 只在正文里贴一条裸路径（如「结果见 /path/to/report.md」）就当作已交付——那样用户拿到的只是一段文字，不是真制品。\n---"
       },
       "dedup_scope": "session",
       "priority": 150,
       "created_at": "2026-06-28T00:00:00",
       "description": "Phase 8 delivery mandate. Engine-level, applies to all agents (not PA-specific): a response is complete only when both text and produced file artifacts are delivered; artifacts MUST be attached via `frago agent attach`, never left as a bare path in the body. Gated on FRAGO_CONV_KEY: attach requires a conv_key, which only agent sessions have — interactive sessions must not receive this mandate. See spec 20260627-pa-deboard-resident-agent Phase 8."
+    },
+    {
+      "id": "builtin-session-start-delivery-image-webui",
+      "source": "builtin",
+      "event": "SessionStart",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "env_exists",
+            "name": "FRAGO_CONV_KEY"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "channel"
+          }
+        ]
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "---\n【图片展示·WebUI 场景 MUST】\n凡是产出了图片（海报、图表截图、页面截图等）或需在会话内向用户展示本机/互联网图片：\n  MUST 调用 frago app image <路径或URL>...（或 -i \"地址|图注\" --title \"标题\"）渲染为自适应图片网格卡片挂载到本轮回复，NEVER 只手写 Markdown ![](...) 或只贴裸路径。\n---"
+      },
+      "dedup_scope": "session",
+      "priority": 149,
+      "created_at": "2026-12-20T00:00:00",
+      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Split WebUI-only `frago app image` mandate out of shared delivery mandate so external channels (FRAGO_SESSION_ORIGIN=channel) rely on `frago agent attach` native image / inline card images instead."
     },
     {
       "id": "builtin-tool-websearch",
@@ -262,7 +289,9 @@
       "source": "builtin",
       "event": "SessionStart",
       "match": {
-        "type": "always"
+        "type": "env_ne",
+        "name": "FRAGO_SESSION_ORIGIN",
+        "value": "channel"
       },
       "action": {
         "type": "inject_literal",
@@ -527,8 +556,21 @@
       "source": "builtin",
       "event": "PreToolUse",
       "match": {
-        "type": "tool_name_eq",
-        "value": "Agent"
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "tool_name_eq",
+            "value": "Agent"
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "tool_input_regex",
+              "key": "TypeName",
+              "pattern": "^image-generator$"
+            }
+          }
+        ]
       },
       "action": {
         "type": "deny_tool_call",
@@ -536,7 +578,7 @@
       },
       "dedup_scope": "always",
       "priority": 290,
-      "description": "why: 会话内派子代理不经 Worker 配置，内置 Explore 更会按 Anthropic opus 档发请求、被第三方端点接成自家旗舰（2026-09-11 实测：Explore 子代理按 deepseek-v4-pro 计费，用户设的 flash 被绕过），与 frago 的 worker 路由并行成两套；how: 命中即否决，统一收敛到 frago agent，worker 会话内不递归。",
+      "description": "why: 会话内派子代理不经 Worker 配置，内置 Explore 更会按 Anthropic opus 档发请求、被第三方端点接成自家旗舰（2026-09-11 实测：Explore 子代理按 deepseek-v4-pro 计费，用户设的 flash 被绕过），与 frago 的 worker 路由并行成两套；how: 命中即否决，统一收敛到 frago agent，worker 会话内不递归。2026-12-16 白名单放行 agy 内建生图子代理 TypeName=image-generator。",
       "created_at": "2026-09-12T00:00:00"
     },
     {
@@ -551,8 +593,21 @@
             "value": "run_workflow"
           },
           {
-            "type": "tool_name_eq",
-            "value": "invoke_subagent"
+            "type": "all_of",
+            "clauses": [
+              {
+                "type": "tool_name_eq",
+                "value": "invoke_subagent"
+              },
+              {
+                "type": "not",
+                "clause": {
+                  "type": "tool_input_regex",
+                  "key": "TypeName",
+                  "pattern": "^image-generator$"
+                }
+              }
+            ]
           },
           {
             "type": "tool_name_eq",
@@ -571,7 +626,7 @@
       "dedup_scope": "always",
       "priority": 290,
       "created_at": "2026-12-03T00:00:00",
-      "description": "why: 2026-12-03 实测普通 agy 会话调用内置 run_workflow 批量生成 13+ 条原生子代理会话，完全绕过 Frago 派发记账并在工作台左栏顶层刷屏泄漏（02-rca-report.md）。how: 在 PreToolUse 层按精确工具名硬拦截 run_workflow / invoke_subagent / define_subagent / swarm（invoke_subagent 同时由 agy_hook.py 映射为 Agent 命中 builtin-tool-agent-deny，此处一并兜底），统一引导改用 frago agent --prompt-file 或 frago employee invoke。"
+      "description": "why: 2026-12-03 实测普通 agy 会话调用内置 run_workflow 批量生成 13+ 条原生子代理会话，完全绕过 Frago 派发记账并在工作台左栏顶层刷屏泄漏（02-rca-report.md）。how: 在 PreToolUse 层按精确工具名硬拦截 run_workflow / invoke_subagent / define_subagent / swarm（invoke_subagent 同时由 agy_hook.py 映射为 Agent 命中 builtin-tool-agent-deny，此处一并兜底），统一引导改用 frago agent --prompt-file 或 frago employee invoke。2026-12-16 白名单放行 agy 内建生图子代理 invoke_subagent(TypeName=image-generator)。"
     },
     {
       "id": "builtin-bash-git-discard-worktree-deny",
@@ -838,6 +893,24 @@
       "description": "Fires when the human answers a decision card in the WebUI (the message starts with 【answer】). Reminds the agent that the effect text quoted in the message is the exact scope it is authorised to act on this turn."
     },
     {
+      "id": "builtin-prompt-form-and-fast-response",
+      "source": "builtin",
+      "event": "UserPromptSubmit",
+      "match": {
+        "type": "env_ne",
+        "name": "FRAGO_STOP_CHECK",
+        "value": "off"
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "【判后动与三档快速响应 MUST】先按功能判四形态：命令→照字面进第 3 档严谨执行｜真提问与模糊句→进第 2 档有界只读速查（15–30s 基线，`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo/schedule/agent status`、`frago session search --no-expand`/`ask`，物理只读零副作用、严禁误派后台 Worker，模糊句答完末留「需要我按这个结果去调整吗？」）｜反问质疑→立刻定位修正撤回不递菜单｜宣泄→最短回复。复合句「先查 X 再做 Y」走两段接力：先 30s 内快查亮出 X 事实与出处；Y 涉高风险/不可逆或 X 有歧义则停下确认，清晰无歧义且低风险可逆则热传递证据包免重复查证。全文：frago book prompt-form-protocol"
+      },
+      "dedup_scope": "always",
+      "priority": 180,
+      "created_at": "2026-12-17T00:00:00",
+      "description": "PM-RELEASE-20261217-FAST-RESPONSE-P1 (W1-1): Promotes prompt-form-protocol + three-tier fast-response & compound-sentence relay to high-priority builtin rule (priority 180, no cooldown) so it is never truncated behind lower-priority rules or suppressed by cooldown:5."
+    },
+    {
       "id": "builtin-prompt-decision-card",
       "source": "builtin",
       "event": "UserPromptSubmit",
@@ -880,6 +953,11 @@
                 }
               }
             ]
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "channel"
           }
         ]
       },
@@ -891,6 +969,52 @@
       "priority": 90,
       "created_at": "2026-09-28T00:00:00",
       "description": "Fires on every prompt in a main session (workers answer to a terminal, not the page). Excluded for unattended/schedule sessions. The decision card only appears if the agent writes the block, and a reminder given once at session start is too far from the moment the agent stops to ask; one line every turn keeps it next to that moment. The Stop-side decision-card pass pushes back any turn that waited on a pickable answer without the block."
+    },
+    {
+      "id": "builtin-prompt-decision-card-channel",
+      "source": "builtin",
+      "event": "UserPromptSubmit",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "env_ne",
+            "name": "FRAGO_AGENT_ROLE",
+            "value": "worker"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_STOP_CHECK",
+            "value": "off"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "schedule"
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_UNATTENDED",
+            "value": "1"
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_SESSION_ORIGIN",
+              "value": "channel"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "【外部渠道拍板指引】本会话来自外部消息渠道：若需对方拍板选择，渠道已开通交互决策卡时可按标准 decision_card 流程发起，否则直接给出清晰编号选项（A/B/C，标明推荐项与影响）请对方回复序号；严禁调用仅限 WebUI 的 `frago app image` 或输出本机 `file://` 链接。"
+      },
+      "dedup_scope": "always",
+      "priority": 90,
+      "created_at": "2026-12-20T00:00:00",
+      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Channel-scoped counterpart to builtin-prompt-decision-card for external channel sessions."
     },
     {
       "id": "builtin-prompt-image-grid",
@@ -935,6 +1059,11 @@
                 }
               }
             ]
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "channel"
           }
         ]
       },
@@ -1019,6 +1148,11 @@
                 }
               }
             ]
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "channel"
           }
         ]
       },
@@ -1211,6 +1345,11 @@
                 ]
               }
             ]
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "channel"
           }
         ]
       },
@@ -1276,6 +1415,11 @@
                 ]
               }
             ]
+          },
+          {
+            "type": "env_ne",
+            "name": "FRAGO_SESSION_ORIGIN",
+            "value": "channel"
           }
         ]
       },
@@ -1287,6 +1431,74 @@
       "priority": 85,
       "created_at": "2026-11-26T00:00:00",
       "description": "PM-RELEASE-20261124-TODO-TOP3-1: AGY counterpart for GFM [^N] source citation rule (PreToolUse when FRAGO_HARNESS=agy, since AGY native PostToolUse has no injection slot). Identical session dedup & text."
+    },
+    {
+      "id": "builtin-session-start-channel-feishu-guide",
+      "source": "builtin",
+      "event": "SessionStart",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_SESSION_ORIGIN",
+              "value": "channel"
+            }
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_CHANNEL",
+              "value": "feishu"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "---\n【飞书渠道阅读与交付契约 MUST】\n\n本会话运行在飞书外部消息渠道（覆写内核默认的 file:// 链接与宽表习惯）：\n1. 自动排版分层：≤120 字且 ≤2 行且无 Markdown 语法的简短回复自动走清爽纯文本；结构化汇报由系统自动编译为飞书 Card 2.0 精致阅读卡（先用 1–2 句给结论，再分 2–4 个清晰小节，每段 ≤3–4 行）。\n2. 严禁不可用语法：NEVER 输出 `[显示名](file:///...)`、本机 `/Users/...` 私有绝对路径、GFM `[^N]` 脚注，也 NEVER 调用 WebUI 专属的 `frago app image`。\n3. 手机窄屏表格红线：原生表格仅限 2–3 列且 ≤12 行且单元格简短的对照表；≥4 列或 >12 行的宽表 MUST 改写为「小标题 + 缩进要点」分层列表。\n4. 长文与制品交付：产出任何文档、表格或图片一律使用 `frago agent attach --files '[...]'` 随本轮挂附件（图片自动合卡图文混排或发原生图）；超过 1,800 字的长篇报告，正文只写 ≤600 字精炼摘要，完整全文写入本群固定云文档（`feishu_group_doc`）或优先转 PDF 附件交付。\n5. 需要拍板时：按飞书交互决策卡标准流程发起，或直接给清晰编号选项请对方回复序号。\n---"
+      },
+      "dedup_scope": "session",
+      "priority": 160,
+      "created_at": "2026-12-20T00:00:00",
+      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Session-start Feishu reading experience and delivery contract, gated on FRAGO_SESSION_ORIGIN=channel and FRAGO_CHANNEL=feishu."
+    },
+    {
+      "id": "builtin-prompt-channel-feishu-contract",
+      "source": "builtin",
+      "event": "UserPromptSubmit",
+      "match": {
+        "type": "all_of",
+        "clauses": [
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_SESSION_ORIGIN",
+              "value": "channel"
+            }
+          },
+          {
+            "type": "not",
+            "clause": {
+              "type": "env_ne",
+              "name": "FRAGO_CHANNEL",
+              "value": "feishu"
+            }
+          }
+        ]
+      },
+      "action": {
+        "type": "inject_literal",
+        "text": "【飞书阅读契约】本轮回复发往飞书：严禁输出 `file://`、`/Users/...` 本机绝对路径、GFM `[^N]` 脚注、≥4 列宽表与 `frago app image`；结构化回复由系统自动成 Card 2.0 阅读卡（先给结论再分层，短确认≤120字保纯文本，>1,800字长文写≤600字摘要并将全文入固定群云文档或 PDF 附件），图片与文件一律用 `frago agent attach` 交付。"
+      },
+      "dedup_scope": "always",
+      "priority": 92,
+      "created_at": "2026-12-20T00:00:00",
+      "description": "PM-RELEASE-20261220-FEISHU-REPLY-EXPERIENCE: Per-turn Feishu channel reading contract overriding kernel file:// habits."
     }
   ]
 }

@@ -127,6 +127,7 @@ class RecipeItemResponse(BaseModel):
     path: str | None = None
     source: str | None = None
     runtime: str | None = None
+    has_page: bool = False
 
 
 class RecipeInputSchema(BaseModel):
@@ -181,6 +182,7 @@ class RecipeDetailResponse(BaseModel):
     path: str | None = None
     source: str | None = None
     runtime: str | None = None
+    has_page: bool = False
     # Rich metadata fields
     version: str | None = None
     base_dir: str | None = None

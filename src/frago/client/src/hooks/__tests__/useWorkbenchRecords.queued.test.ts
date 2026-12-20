@@ -1,40 +1,25 @@
 /**
- * 排队投进去的那一单，信封怎么走。
+ * 排队投进去的那一单，信封怎么走（Gate 4A 统一 L3 账本单源版）。
  *
- * CoreAgent 那一场正忙时，服务端当场回「已排队」而不是等整轮（等的话请求要挂几十分钟）。
- * 于是「接口回来就等于这一轮说完」那条老规矩对它不成立：信封得留着，一路显示排队中，
- * 直到那句话真的落进流里——也就是助手读到它的那一刻。
+ * 服务端当场回「accepted_queued」时信封持续显示「排队中」，直到那句话真的落进记录流（record.seq > baselineRecordMaxSeq）才静默退场。
  */
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
-type Handler = (msg: unknown) => void;
-const handlers = new Map<string, Set<Handler>>();
-
-vi.mock('@/api/websocket', async (importOriginal) => {
-  const real = await importOriginal<typeof import('@/api/websocket')>();
-  return {
-    ...real,
-    getWebSocketClient: () => ({
-      on: (type: string, handler: Handler) => {
-        if (!handlers.has(type)) handlers.set(type, new Set());
-        handlers.get(type)!.add(handler);
-        return () => handlers.get(type)?.delete(handler);
-      },
-    }),
-  };
-});
-
 import {
   clearWorkbenchRecordsCache,
   PAGE_SIZE,
   useWorkbenchRecords,
   type WorkbenchRecord,
 } from '../useWorkbenchRecords';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
 const SID = 'core_18dbe0cfd02cb8a00000865f0000';
 
-function record(seq: number, kind: WorkbenchRecord['kind'], payload: Record<string, unknown>): WorkbenchRecord {
+function record(
+  seq: number,
+  kind: WorkbenchRecord['kind'],
+  payload: Record<string, unknown>
+): WorkbenchRecord {
   return {
     id: `rec-${seq}`,
     session_id: SID,
@@ -59,15 +44,6 @@ function stubSession(total: number) {
   });
 }
 
-function push(records: WorkbenchRecord[], sessionId = SID) {
-  const msg = {
-    type: 'session_records_append',
-    timestamp: '2026-10-06T16:40:00',
-    data: { session_id: sessionId, records },
-  };
-  handlers.get('session_records_append')?.forEach((h) => h(JSON.parse(JSON.stringify(msg))));
-}
-
 async function opened() {
   vi.stubGlobal('fetch', stubSession(0));
   const { result } = renderHook(() => useWorkbenchRecords(SID));
@@ -75,53 +51,61 @@ async function opened() {
   return result;
 }
 
-describe('排队投进去的那一单', () => {
+describe('排队投进去的那一单（L3 账本单源派生）', () => {
   beforeEach(() => {
-    handlers.clear();
     clearWorkbenchRecordsCache();
     vi.unstubAllGlobals();
   });
 
-  it('标成排队中，接口回来那一刻不许把它收掉', async () => {
+  it('accepted_queued 态信封持续挂在「排队中」，直到新 user.say 落盘（seq > baseline）才退场', async () => {
     const result = await opened();
-    let id = '';
+
     act(() => {
-      id = result.current.markSent('接着干', 0);
+      const store = useSessionLedgerStore.getState();
+      store.addOptimisticIntent({
+        clientIntentId: 'ci-queued-1',
+        sessionId: SID,
+        kind: 'outbound',
+        text: '接着干',
+        lifecycleState: 'accepted_queued',
+        baselineRecordMaxSeq: 0,
+        createdAt: Date.now(),
+      });
     });
-    act(() => result.current.markQueued(id));
 
-    expect(result.current.outbound.map((m) => m.state)).toEqual(['queued']);
-
-    // 排队那条路当场就返回：页面接的 onSent 会调 settleSent，它不许收掉这一单。
-    act(() => result.current.settleSent(id));
-
-    expect(result.current.outbound.map((m) => m.id)).toEqual([id]);
-    expect(result.current.outbound[0].state).toBe('queued');
-  });
-
-  it('助手读到它、它落进流里，信封才退场', async () => {
-    const result = await opened();
-    let id = '';
-    act(() => {
-      id = result.current.markSent('接着干', 0);
-    });
-    act(() => result.current.markQueued(id));
-    act(() => result.current.settleSent(id));
     expect(result.current.outbound).toHaveLength(1);
+    expect(result.current.outbound[0].state).toBe('queued');
 
-    act(() => push([record(0, 'user.say', { text: '接着干' })]));
+    act(() => {
+      useSessionLedgerStore.getState().appendPushedRecords(SID, [
+        record(1, 'user.say', { text: '接着干' }),
+      ]);
+    });
 
     expect(result.current.outbound).toHaveLength(0);
   });
 
-  it('照常等整轮的那一单不受影响：接口回来照样收掉它', async () => {
+  it('直发态意图转为 settled 后信封立即退场', async () => {
     const result = await opened();
-    let id = '';
-    act(() => {
-      id = result.current.markSent('接着干', 0);
-    });
 
-    act(() => result.current.settleSent(id));
+    act(() => {
+      const store = useSessionLedgerStore.getState();
+      store.addOptimisticIntent({
+        clientIntentId: 'ci-direct-1',
+        sessionId: SID,
+        kind: 'outbound',
+        text: '接着干',
+        lifecycleState: 'in_flight',
+        baselineRecordMaxSeq: 0,
+        createdAt: Date.now(),
+      });
+    });
+    expect(result.current.outbound).toHaveLength(1);
+    expect(result.current.outbound[0].state).toBe('sent');
+
+    act(() => {
+      useSessionLedgerStore.getState().transitionOptimisticIntent(SID, 'ci-direct-1', 'settled');
+    });
 
     expect(result.current.outbound).toHaveLength(0);
   });

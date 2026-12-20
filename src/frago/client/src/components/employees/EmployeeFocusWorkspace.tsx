@@ -11,7 +11,13 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Loader2, Plus, Search, SlidersHorizontal } from 'lucide-react';
+import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
+import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import { useEmployeeSessions } from '@/hooks/useEmployeeSessions';
 import {
@@ -86,6 +92,7 @@ function InlineSessionPane({
   const errored = session ? !running && isSessionError(session) : launchFailed;
   const live = session ? isSessionAlive(session) || running : launchingActive;
 
+  const { t } = useTranslation();
   const {
     records,
     recordsSessionId,
@@ -99,10 +106,6 @@ function InlineSessionPane({
     outbound,
     trails,
     deliveredAt,
-    markSent,
-    markQueued,
-    settleSent,
-    clearSent,
   } = useWorkbenchRecords(activeSessionId, { live });
 
   // 双保险防跨会话串流：仅当 recordsSessionId 严格匹配当前会话时才渲染记录
@@ -122,25 +125,110 @@ function InlineSessionPane({
     },
   });
   const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
+  const ledgerEntry = useSessionLedgerStore((state) =>
+    activeSessionId ? state.sessionsById[activeSessionId] : undefined
+  );
+  const wsConnected = useSessionLedgerStore((state) => state.wsConnected);
+  const wsReconciling = useSessionLedgerStore((state) => state.wsReconciling);
+  const reconcileOffline = useSessionLedgerStore((state) => state.reconcileOffline);
+  const stableNoticeSelector = useMemo(() => createStableWorkbenchNoticeSelector(), []);
+  const noticeDecision = stableNoticeSelector({
+    entry: ledgerEntry,
+    wsConnected,
+    wsReconciling,
+    reconcileOffline,
+    effectiveBlockedByCard: sessionQueue.blockedByCard && sessionQueue.items.length > 0,
+  });
+
+  const latestFailed = useMemo(() => selectLatestFailedIntent(ledgerEntry), [ledgerEntry]);
+  const handleRetryFailedIntent = useCallback(() => {
+    if (!activeSessionId || !latestFailed) return;
+    if (latestFailed.kind === 'queue_add' && latestFailed.text.trim()) {
+      void sessionQueue.enqueue(latestFailed.text);
+      return;
+    }
+    if (latestFailed.kind === 'decision_answer' && latestFailed.text.trim()) {
+      void submitDecisionCard({
+        sessionId: activeSessionId,
+        text: latestFailed.text,
+        source: 'card',
+        recordId: latestFailed.recordId,
+        cardSessionId: activeSessionId,
+      });
+      return;
+    }
+    if (latestFailed.kind === 'queue_delete' && latestFailed.targetItemId) {
+      void sessionQueue.remove(latestFailed.targetItemId);
+      return;
+    }
+    if (latestFailed.kind === 'queue_resume') {
+      void sessionQueue.resume();
+    }
+  }, [activeSessionId, latestFailed, sessionQueue]);
+
+  const queueCircuitBreakerReason =
+    sessionQueue.queueSuspended && isQueueCircuitBreakerBlockReason(sessionQueue.blockReason)
+      ? sessionQueue.blockReason
+      : null;
+
+  const inlineNotice = useMemo(
+    () =>
+      resolveComposerNotice({
+        decision: noticeDecision,
+        branchNotice: null,
+        t,
+        onCheckStalled: activeSessionId
+          ? () => {
+              void checkStalledIntents(activeSessionId);
+            }
+          : undefined,
+        onDismissFailed: activeSessionId
+          ? () => {
+              useSessionLedgerStore.getState().dismissFailedIntent(activeSessionId);
+            }
+          : undefined,
+        onRetryFailed:
+          activeSessionId && latestFailed && latestFailed.kind !== 'outbound'
+            ? handleRetryFailedIntent
+            : undefined,
+        queueCircuitBreakerReason,
+        queueResuming: sessionQueue.resuming,
+        onResumeQueue: activeSessionId
+          ? () => {
+              void sessionQueue.resume();
+            }
+          : undefined,
+      }),
+    [
+      noticeDecision,
+      t,
+      activeSessionId,
+      latestFailed,
+      handleRetryFailedIntent,
+      queueCircuitBreakerReason,
+      sessionQueue.resuming,
+      sessionQueue.resume,
+    ]
+  );
 
   const cards = useDecisionCards({
     sessionId: activeSessionId,
     records: scopedRecords,
     blockedReason: null,
-    onSendStart: markSent,
-    onSendFailed: clearSent,
-  });
-
-  const handleSent = useCallback(
-    (outboundId?: string) => {
-      settleSent(outboundId);
-      if (activeSessionId) {
-        onSessionReplied?.(activeSessionId);
-      }
+    queuedItems: sessionQueue.items,
+    directSubmit: true,
+    onAnswerSubmitted: () => {
+      if (activeSessionId) onSessionReplied?.(activeSessionId);
       void reload();
     },
-    [settleSent, activeSessionId, onSessionReplied, reload]
-  );
+  });
+
+  const handleSent = useCallback(() => {
+    if (activeSessionId) {
+      onSessionReplied?.(activeSessionId);
+    }
+    void reload();
+  }, [activeSessionId, onSessionReplied, reload]);
 
   const handleShowInStream = useCallback((recordId: string) => {
     setScrollTarget({ recordId, at: Date.now() });
@@ -215,12 +303,12 @@ function InlineSessionPane({
               onSendStart={cards.onSendStart}
               onSent={handleSent}
               onSendFailed={cards.onSendFailed}
-              onQueued={markQueued}
               deliveredAt={deliveredAt}
               outbound={outbound}
               trails={trails}
               onShowInStream={handleShowInStream}
               answer={cards.answer}
+              notice={inlineNotice}
               queueItems={sessionQueue.items}
               queueBlockedByCard={sessionQueue.blockedByCard}
               queueSuspended={sessionQueue.queueSuspended}

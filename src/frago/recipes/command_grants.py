@@ -241,6 +241,32 @@ def _access(one: dict[str, Any]) -> str:
     return WRITE if str((one or {}).get("access") or "").strip().lower() == WRITE else READ
 
 
+def _global_temp_roots() -> set[Path]:
+    """Global shared temp root directories that must never be granted wholesale.
+
+    Granting ``/tmp``, ``/private/tmp``, ``/var/tmp`` or the host's global
+    ``$TMPDIR`` root re-opens the cross-process sandbox bypass channel.
+    Explicitly named subdirectories (e.g. ``/private/tmp/tmux-502``) are NOT
+    in this set and remain auditable by ``command_grants``.
+    """
+    candidates: list[str | Path] = [
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+    ]
+    host_tmpdir = (os.environ.get("TMPDIR") or "").strip()
+    if host_tmpdir:
+        candidates.append(host_tmpdir)
+    roots: set[Path] = set()
+    for raw in candidates:
+        p = Path(raw)
+        roots.add(p)
+        with contextlib.suppress(OSError):
+            roots.add(p.resolve())
+    return roots
+
+
 def screen(paths: list[dict[str, Any]], home: Path | None = None
            ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Split CoreAgent's list into what may be handed over and what may not.
@@ -253,6 +279,7 @@ def screen(paths: list[dict[str, Any]], home: Path | None = None
     """
     home = (home or Path.home()).resolve()
     never = [p.resolve() if p.exists() else p for p in _never(home)]
+    global_tmp_roots = _global_temp_roots()
     kept: list[dict[str, str]] = []
     dropped: list[dict[str, str]] = []
     for one in paths:
@@ -271,6 +298,12 @@ def screen(paths: list[dict[str, Any]], home: Path | None = None
         real = path.resolve()
         if real == Path("/") or real == home or home.is_relative_to(real):
             dropped.append({"path": raw, "why": "是家目录或它上面的目录，交出去等于没有隔离"})
+            continue
+        if path in global_tmp_roots or real in global_tmp_roots:
+            dropped.append({
+                "path": raw,
+                "why": "全局临时目录根不允许整目录放行，避免成为沙盒绕过通道；请改用私有 TMPDIR 或精确命名的套接字子目录",
+            })
             continue
         hit = next((n for n in never if real == n or real.is_relative_to(n)
                     or n.is_relative_to(real)), None)

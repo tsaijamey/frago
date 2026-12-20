@@ -282,7 +282,7 @@ class TestAgentOntologyAlignment:
         monkeypatch.setattr(tmux_sessions_service, "find_for_session", lambda _s: None)
         monkeypatch.setattr(coreagent_runner, "running", lambda s: s == sid)
 
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         res = client.delete(f"/api/workbench/sessions/{sid}")
         assert res.status_code == 409
         assert "还在跑" in res.json()["detail"]

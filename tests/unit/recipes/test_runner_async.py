@@ -254,3 +254,44 @@ class TestRunAsync:
             source=None,
             timeout_seconds=600,
         )
+
+    def test_accepts_explicit_secret_profile(self, runner, mock_recipe):
+        """run_async() forwards secret_profile without raising NameError."""
+        mock_execution = MagicMock()
+        mock_execution.id = "exec_sec"
+        mock_recipe.metadata.secrets = {"api_key": {"type": "string", "required": True}}
+
+        runner.registry.find.return_value = mock_recipe
+        runner.env_loader.resolve_for_recipe = MagicMock(return_value={})
+        runner.store.create.return_value = mock_execution
+
+        with (
+            patch.object(runner, "_resolve_secrets", return_value={"api_key": "v"}) as resolve_mock,
+            patch.object(runner, "_run_with_execution"),
+        ):
+            exec_id = runner.run_async("test_recipe", secret_profile="prod")
+
+        assert exec_id == "exec_sec"
+        resolve_mock.assert_called_once_with(
+            "test_recipe", mock_recipe.metadata.secrets, secret_profile="prod"
+        )
+
+    def test_timeout_zero_normalizes_to_none(self, runner, mock_recipe):
+        """timeout=0 maps to None (no limit) in run_async()."""
+        mock_execution = MagicMock()
+        mock_execution.id = "exec_nolimit"
+        mock_recipe.metadata.secrets = {}
+
+        runner.registry.find.return_value = mock_recipe
+        runner.env_loader.resolve_for_recipe = MagicMock(return_value={})
+        runner.store.create.return_value = mock_execution
+
+        with patch.object(runner, "_run_with_execution"):
+            runner.run_async("test_recipe", timeout=0)
+
+        runner.store.create.assert_called_once_with(
+            recipe_name="test_recipe",
+            params={},
+            source=None,
+            timeout_seconds=None,
+        )

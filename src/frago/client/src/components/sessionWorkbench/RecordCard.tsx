@@ -792,8 +792,9 @@ function formatCompactCwd(rawPath: string): string {
  * 物理存储上它经终端 / SDK 注入父会话落为 `user.say`，但语义上它是「子任务 / 同侪协查交付报告」
  * 而非人类开口发言：
  * - 外壳走 `TASK_CARD_NEUTRAL`（完成态中性实线卡片，失败态报错红），不套「你说」气泡；
- * - 头部呈现回传角色（Worker / 同侪员工）、目标会话 / `@employeeId`、派发模式、单号与执行状态；
- * - 多行任务书摘要默认收成单行标题预览，按需点开看完整派发诉求；
+ * - 头部呈现回传角色（Worker / 同侪员工 / 同岗分身）、目标会话 / `@employeeId`、派发模式、单号与执行状态；
+ * - 卡片默认折叠（收起正文与任务摘要），保持头部摘要、四态送达条与底栏入口清晰可读，点击头部可展开/收起；
+ * - 展开后，多行任务书摘要默认收成单行标题预览，按需点开看完整派发诉求；
  * - 交付正文用 `<Rich>` 渲染 Markdown（标题、列表、表格、代码块），并剥掉尾部的管理者复核样板提示词。
  */
 function AsyncCallbackCard({
@@ -815,7 +816,7 @@ function AsyncCallbackCard({
 }) {
   const { t, i18n: i18nInst } = useTranslation();
   const actions = useContext(RecordStreamActionsContext);
-  const [open, setOpen] = useState(true);
+  const [open, setOpen] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(false);
 
   const isZh = i18nInst.language?.startsWith('zh');
@@ -899,12 +900,15 @@ function AsyncCallbackCard({
         className={`cb-card is-clone min-w-0 ${cardTone}${failed ? ' is-failed' : ''}`}
       >
         <header className="cb-hd">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setOpen((v) => !v)}
-              aria-expanded={open}
-              className={`inline-flex shrink-0 items-center gap-1 hover:opacity-80 ${
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            data-testid="async-callback-toggle"
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:opacity-80"
+          >
+            <span
+              className={`inline-flex shrink-0 items-center gap-1 ${
                 failed
                   ? `text-[11px] font-semibold ${ERR_TEXT}`
                   : 'text-[11px] font-semibold text-text-secondary'
@@ -914,7 +918,7 @@ function AsyncCallbackCard({
                 size={12}
                 className={`transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
               />
-            </button>
+            </span>
             <span className="cb-title">
               {callback.employeeId ? (
                 <EmployeeAvatar
@@ -935,7 +939,7 @@ function AsyncCallbackCard({
                 </>
               ) : null}
             </span>
-          </div>
+          </button>
           <div className="flex shrink-0 items-center gap-1.5">
             <span data-testid="clone-callback-mode" className="cb-mode-pill">
               {modeLabel}
@@ -1120,12 +1124,15 @@ function AsyncCallbackCard({
       className={`cb-card min-w-0 ${cardTone}${failed ? ' is-failed' : ''}`}
     >
       <header className="cb-hd">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            aria-expanded={open}
-            className={`inline-flex shrink-0 items-center gap-1 hover:opacity-80 ${
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          aria-expanded={open}
+          data-testid="async-callback-toggle"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:opacity-80"
+        >
+          <span
+            className={`inline-flex shrink-0 items-center gap-1 ${
               failed
                 ? `text-[11px] font-semibold ${ERR_TEXT}`
                 : 'text-[11px] font-semibold text-text-secondary'
@@ -1136,7 +1143,7 @@ function AsyncCallbackCard({
               className={`transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
             />
             <Bot size={12} />
-          </button>
+          </span>
           <span className="cb-title">
             <span className="shrink-0">{label}</span>
             {callback.employeeId ? (
@@ -1165,7 +1172,7 @@ function AsyncCallbackCard({
               </span>
             ) : null}
           </span>
-        </div>
+        </button>
         <div className="flex shrink-0 items-center gap-1.5">
           {dedupeCount > 1 ? (
             <span data-testid="async-callback-dedupe" className="cb-dedupe">
@@ -1814,6 +1821,7 @@ function AgentSay({
               <RectifyStrip meta={rectifyMeta} />
               <DecisionReply
                 recordId={record.id}
+                recordSessionId={record.session_id}
                 text={bodyWithoutGrid}
                 split={{ ...trailing, body: '' }}
                 rich={(s) => <Rich text={s} streaming={streaming} className={bodyClassName} />}
@@ -1822,6 +1830,7 @@ function AgentSay({
           ) : (
             <DecisionReply
               recordId={record.id}
+              recordSessionId={record.session_id}
               text={bodyWithoutGrid}
               split={trailing}
               rich={(s) => <Rich text={s} streaming={streaming} className={bodyClassName} />}
@@ -1845,6 +1854,7 @@ function AgentSay({
               <DecisionCard
                 block={uiComponent.block}
                 recordId={record.id}
+                recordSessionId={record.session_id}
                 reveal={p.ui_component_reveal === true}
               />
             ) : (
@@ -3144,6 +3154,7 @@ function ToolRunLine({
             <DecisionCard
               block={uiComponent.block}
               recordId={row.result.id}
+              recordSessionId={row.result.session_id}
               reveal={result.ui_component_reveal === true}
             />
           ) : (

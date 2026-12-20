@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.2.0",
+  "ontology_version": "1.3.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -214,7 +214,8 @@
           "awaiting_input_probe",
           "busy_probe",
           "context_watermark",
-          "hook_injection"
+          "hook_injection",
+          "subscription_probe"
         ],
         "supports_native_login": {
           "claude": true,
@@ -320,9 +321,10 @@
         "identity": "composite(instance_id, content_id) — 与动态端口及 pid 运行态彻底分离",
         "current_code_locations": [
           "src/frago/desktop/",
-          "src/frago/cli/desktop_commands.py"
+          "src/frago/cli/desktop_commands.py",
+          "src/frago/server/services/stage_orchestrator.py"
         ],
-        "description": "可脚本驱动、可录屏、可配音的虚拟桌面舞台独立资源（agent_os）：身份层跨启停恒定，运行态层由 DesktopInstanceRuntimeState 承载。"
+        "description": "可脚本驱动、可录屏、可配音、可实时语音指挥的虚拟桌面舞台独立资源（agent_os）：身份层跨启停恒定，运行态层由 DesktopInstanceRuntimeState 与 DesktopVoiceChannelState 承载，并在 broker 运行态统一收口 active_batch_id、active_overlays 与 voice_channel_state。"
       },
       {
         "class_id": "BuiltinDeliveryApp",
@@ -339,22 +341,25 @@
         "pillar": "2. 手和眼",
         "rigidity": "+R",
         "identity": "viewer_content_id",
+        "optional_attributes": ["source_session_id", "resource_id"],
         "current_code_locations": [
           "src/frago/viewer/",
-          "src/frago/cli/view_command.py"
+          "src/frago/cli/view_command.py",
+          "src/frago/server/routes/recipes.py#show_recipe_app"
         ],
-        "description": "内容查看器资源（frago view）：负责将 Markdown、PDF、代码与配方内容按双世界标识（本地文件 vs. 配方产物）渲染成可读视图。"
+        "description": "内容查看器与配方交互呈现面（frago view / 会话内配方留背影浮层）：负责将 Markdown、PDF、代码与带界面配方按双世界标识渲染成可读视图，并允许声明可选归属会话（source_session_id）与对象定位符（resource_id），不切走顶层会话上下文。"
       },
       {
         "class_id": "ApiProfile",
         "pillar": "人面与跨层底座",
         "rigidity": "+R",
         "identity": "profile_id",
+        "voice_capability_tags": ["stt", "tts", "realtime_duplex"],
         "current_code_locations": [
           "src/frago/init/profile_manager.py",
           "src/frago/cli/profile_commands.py"
         ],
-        "description": "模型供应商连接凭据与端点配置实体（~/.frago/profiles.json）。"
+        "description": "模型供应商连接凭据与端点配置实体（~/.frago/profiles.json），统一承载通用模型及语音能力标签（stt / tts / realtime_duplex），严禁将密钥落入配方配置或前端存储。"
       },
       {
         "class_id": "MachineRuntimeConfig",
@@ -367,7 +372,7 @@
           "src/frago/init/config_manager.py",
           "src/frago/server/routes/settings.py"
         ],
-        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言等设备本地状态）。角色默认内核（main_agent_kernel / worker_agent_kernel）不内嵌为本实体的嵌套字段，而是作为反刚性子本体 RoleKernelDefaultState 随本机而生灭；本实体只承载「哪台机器」这一刚性身份。"
+        "description": "本机设备级运行配置实体（~/.frago/config.json，含端口、常驻守护表、语言及桌面偏好段 desktop：默认声音模式、持续聆听、分辨率、帧率与可选桌面默认操作员覆盖；桌面操作员留空表示直接跟随全局主操作员，绝不落第二份副本）。角色默认内核（main_agent_kernel / worker_agent_kernel）不内嵌为本实体的嵌套字段，而是作为反刚性子本体 RoleKernelDefaultState 随本机而生灭；本实体只承载「哪台机器」这一刚性身份。"
       },
       {
         "class_id": "KnowledgeDomain",
@@ -376,9 +381,12 @@
         "identity": "domain_name",
         "current_code_locations": [
           "src/frago/def_/registry.py",
+          "src/frago/def_/query_engine.py",
+          "src/frago/def_/fast_query.py",
+          "src/frago/def_/fast_response.py",
           "src/frago/cli/def_commands.py"
         ],
-        "description": "frago def 注册的结构化知识域（~/.frago/books/<domain>/）。"
+        "description": "frago def 注册的结构化知识域（~/.frago/books/<domain>/），支持跨多域确定性全文检索、体量感知拼包与三层合一有界只读快查。"
       },
       {
         "class_id": "CommunicationChannel",
@@ -388,9 +396,11 @@
         "current_code_locations": [
           "src/frago/team/relay.py",
           "src/frago/cli/channel_commands.py",
-          "src/frago/cli/reply_command.py"
+          "src/frago/cli/reply_command.py",
+          "src/frago/server/services/channel_policy.py",
+          "src/frago/server/services/primary/outbound_formatter.py"
         ],
-        "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器。"
+        "description": "跨边界通信管道：外部消息进件与回传渠道（飞书、邮件、Slack）或结对中继服务器；通过 has_capability 挂载反刚性能力切面 ChannelRenderingCapability（~R），并受 ChannelDeliveryFormatPolicy 治理出站渲染与三级降级回退链。"
       },
       {
         "class_id": "RemoteFragoNode",
@@ -577,6 +587,138 @@
           "src/frago/hotkey/"
         ],
         "description": "桌面端全局快捷键唤醒能力切面。"
+      },
+      {
+        "class_id": "DesktopVoiceCapability",
+        "pillar": "2. 手和眼 / 人面与跨层底座",
+        "rigidity": "~R",
+        "bearer_type": "VirtualDesktopStage | ApiProfile",
+        "levels": [
+          "tier0_local_or_browser",
+          "tier1_profile_asr_tts",
+          "tier2_realtime_duplex"
+        ],
+        "orthogonal_facets": [
+          "stt_backend",
+          "tts_backend",
+          "echo_gating",
+          "barge_in",
+          "streaming_captions"
+        ],
+        "current_code_locations": [
+          "src/frago/server/services/stage_orchestrator.py",
+          "src/frago/desktop/voice.py",
+          "src/frago/desktop/assets/app.js"
+        ],
+        "description": "虚拟桌面实时语音前厅可插拔能力切面：按三档自适应降级（tier0_local_or_browser 零密钥开箱 / tier1_profile_asr_tts 连接档高清 / tier2_realtime_duplex 进阶全双工），与回声门控、瞬时打断及 TTS 降级兜底解耦声明。"
+      },
+      {
+        "class_id": "ChannelRenderingCapability",
+        "pillar": "5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "CommunicationChannel",
+        "channel_profiles": {
+          "feishu": {
+            "supported_formats": [
+              "card_v2",
+              "rich_post",
+              "plain_text",
+              "inline_image",
+              "file_attachment",
+              "interactive_decision_card"
+            ],
+            "optional_dynamic_formats": ["pinned_cloud_doc"],
+            "supports_file_uri": false,
+            "supports_gfm_footnotes": false,
+            "supports_webui_app_cards": false,
+            "supports_wide_markdown_table": false,
+            "min_native_table_cols": 2,
+            "max_native_table_cols": 3,
+            "max_native_table_rows": 12,
+            "max_tables_per_card": 5,
+            "max_card_bytes": 28000,
+            "card_overflow_bytes": 26000,
+            "short_text_max_chars": 120,
+            "short_text_max_lines": 2,
+            "collapsible_min_chars": 1000,
+            "collapsible_code_min_lines": 20,
+            "collapsible_title_max_chars": 12,
+            "comfortable_read_chars": 1800,
+            "overflow_summary_max_chars": 600,
+            "cloud_doc_capability": "optional_by_permission",
+            "default_card_theme": "wathet",
+            "allowed_card_themes": [
+              "wathet",
+              "blue",
+              "indigo",
+              "turquoise",
+              "green",
+              "orange",
+              "red",
+              "grey"
+            ]
+          },
+          "default": {
+            "supported_formats": ["plain_text", "file_attachment"],
+            "optional_dynamic_formats": [],
+            "supports_file_uri": false,
+            "supports_gfm_footnotes": false,
+            "supports_webui_app_cards": false,
+            "supports_wide_markdown_table": false,
+            "min_native_table_cols": 0,
+            "max_native_table_cols": 0,
+            "max_native_table_rows": 0,
+            "max_tables_per_card": 0,
+            "max_card_bytes": 0,
+            "card_overflow_bytes": 0,
+            "short_text_max_chars": 120,
+            "short_text_max_lines": 2,
+            "collapsible_min_chars": 1000,
+            "collapsible_code_min_lines": 20,
+            "collapsible_title_max_chars": 12,
+            "comfortable_read_chars": 1800,
+            "overflow_summary_max_chars": 600,
+            "cloud_doc_capability": "none",
+            "default_card_theme": "wathet",
+            "allowed_card_themes": ["wathet"]
+          },
+          "webui": {
+            "supported_formats": [
+              "markdown",
+              "file_uri",
+              "gfm_footnotes",
+              "webui_app_cards",
+              "interactive_decision_card"
+            ],
+            "optional_dynamic_formats": [],
+            "supports_file_uri": true,
+            "supports_gfm_footnotes": true,
+            "supports_webui_app_cards": true,
+            "supports_wide_markdown_table": true,
+            "min_native_table_cols": 0,
+            "max_native_table_cols": 99,
+            "max_native_table_rows": 999,
+            "max_tables_per_card": 99,
+            "max_card_bytes": 0,
+            "card_overflow_bytes": 0,
+            "short_text_max_chars": 0,
+            "short_text_max_lines": 0,
+            "collapsible_min_chars": 0,
+            "collapsible_code_min_lines": 0,
+            "collapsible_title_max_chars": 0,
+            "comfortable_read_chars": 0,
+            "overflow_summary_max_chars": 0,
+            "cloud_doc_capability": "none",
+            "default_card_theme": "wathet",
+            "allowed_card_themes": ["wathet"]
+          }
+        },
+        "current_code_locations": [
+          "src/frago/server/services/channel_policy.py",
+          "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/task_lifecycle.py"
+        ],
+        "description": "外部通信管道的渲染与承载能力切面（~R，通过 has_capability 依附于刚性资源 CommunicationChannel +R）：声明各渠道客观支持的消息形态、file:// 链接与 GFM 脚注/WebUI 组件支持边界、原生表格行列安全界、折叠阈值、单卡体积上限与可选群云文档权限能力。"
       }
     ],
     "Continuant.DependentContinuant.QualityState": [
@@ -620,7 +762,21 @@
           "borrowed_terminal_protected",
           "inject_locked",
           "queue_suspended",
-          "single_writer_locked"
+          "single_writer_locked",
+          "submit_view_drifted",
+          "queue_retry_circuit_open"
+        ],
+        "circuit_breaker_block_reasons": [
+          "submit_view_drifted",
+          "queue_retry_circuit_open"
+        ],
+        "queue_retry_ledger_fields": [
+          "retry_item_id",
+          "consecutive_hard_failures",
+          "next_retry_after_ms",
+          "auto_rebuild_attempts",
+          "last_failure_kind",
+          "last_failure_reason"
         ],
         "current_code_locations": [
           "src/frago/session/store.py",
@@ -629,7 +785,7 @@
           "src/frago/session/transcript_completion.py",
           "src/frago/server/services/workbench_queue.py"
         ],
-        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（打断临界期防抢注挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。"
+        "description": "会话当前生命周期运行态属性层（queued、running、awaiting_input、completed、error、cancelled），通过 exhibits_state 挂载于 AgentSessionProcess，严格受状态机跃迁约束。cancelled 与异常崩溃态 error 正交分离且受终态保护；配合 abort_epoch（单调递增中断纪元）、queue_suspended（队列自动投递挂起标记）与结构化 block_reason，约束发送/排队/打断并发送动作。其中故障熔断阻断码（submit_view_drifted、queue_retry_circuit_open）与瞬时打断挂起正交分离，豁免空闲态自动解挂；队首故障退避账本字段（queue_retry_ledger_fields）在队首 item_id 变更、成功投递、移除/调离故障队首或显式调用恢复接口时清空。"
       },
       {
         "class_id": "DesktopInstanceRuntimeState",
@@ -642,6 +798,27 @@
           "src/frago/cli/desktop_commands.py"
         ],
         "description": "虚拟桌面实例（agent_os）的运行态属性层（含 pid、port、status、heartbeat_at），随每次启动覆写、随退出置为 stopped，绝不抹除宿主资源身份。"
+      },
+      {
+        "class_id": "DesktopVoiceChannelState",
+        "pillar": "2. 手和眼",
+        "rigidity": "~R",
+        "bearer_type": "VirtualDesktopStage",
+        "allowed_values": [
+          "idle",
+          "listening_ptt",
+          "listening_continuous",
+          "speaking",
+          "ducked",
+          "muted",
+          "silent"
+        ],
+        "current_code_locations": [
+          "src/frago/desktop/broker.py",
+          "src/frago/desktop/assets/app.js",
+          "src/frago/client/src/components/desktop/DesktopPage.tsx"
+        ],
+        "description": "虚拟桌面实时语音通道的唯一互斥运行态属性层，通过 exhibits_state 挂载于 VirtualDesktopStage，单源驱动右下角花瓣监听态、按需浮出字幕与停止控件及回声门控。"
       },
       {
         "class_id": "CallbackDeliveryState",
@@ -696,12 +873,19 @@
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentHarness | AgentSessionProcess",
-        "allowed_values": ["webui_workbench", "native_terminal", "headless_worker", "desktop_stage"],
+        "allowed_values": [
+          "webui_workbench",
+          "native_terminal",
+          "headless_worker",
+          "desktop_stage",
+          "external_channel"
+        ],
         "current_code_locations": [
           "src/frago/ontology/runtime.py#DeliverySurfaceState",
-          "src/frago/ontology/projectors.py#derive_delivery_surface_state"
+          "src/frago/ontology/projectors.py#derive_delivery_surface_state",
+          "src/frago/server/services/routing/channel_route_resolver.py"
         ],
-        "description": "会话实例的交互载体面状态（webui_workbench 受管网页工作台、native_terminal 纯终端原生、headless_worker 后台子任务工作者、desktop_stage 虚拟桌面舞台），通过 exhibits_state 函数性边挂载，驱动治理轨道与网页专属组件分流。"
+        "description": "会话实例的交互载体面状态（webui_workbench 受管网页工作台、native_terminal 纯终端原生、headless_worker 后台子任务工作者、desktop_stage 虚拟桌面舞台、external_channel 外部消息渠道交互面），通过 exhibits_state 函数性边挂载，驱动治理轨道、Hook 规则载体隔离与渠道专属排版分流。"
       },
       {
         "class_id": "DecisionInboxState",
@@ -714,6 +898,40 @@
           "src/frago/ontology/runtime.py#DecisionInboxStateEnum"
         ],
         "description": "统一决策收件箱条目与待拍板过程的状态（pending 待决、snoozed 已搁置、resolved 已拍板通过、rejected 已驳回、expired 超期保守收口、superseded 被取代）。合法可逆撤销边仅限 pending ↔ snoozed；其余终态不可伪撤销。"
+      },
+      {
+        "class_id": "HarnessSubscriptionState",
+        "pillar": "人面与跨层底座 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "AgentKernel",
+        "identity": "composite(kernel_id, machine_fingerprint, 'subscription_state')",
+        "allowed_values": [
+          "subscribed",
+          "unsubscribed",
+          "api_key_only",
+          "not_installed",
+          "probe_timeout",
+          "probe_unsupported",
+          "probe_error"
+        ],
+        "current_code_locations": [
+          "src/frago/init/subscription_probe.py",
+          "src/frago/ontology/projectors.py#HARNESS_SUBSCRIPTION_STATES"
+        ],
+        "description": "表征本机在某次实测时刻对某 AgentKernel 的官方原版订阅实况（仅通过 Harness 自身只读命令查得方为 subscribed；api_key_only / probe_timeout / probe_error / not_installed / probe_unsupported 严禁判为 subscribed），绝不内嵌为 AgentKernel 刚性字段。"
+      },
+      {
+        "class_id": "ModelCandidateEvaluation",
+        "pillar": "人面与跨层底座 / 3. 记忆与召回",
+        "rigidity": "~R",
+        "bearer_type": "ApiProfile | AgentKernel",
+        "identity": "composite(source_kind, source_id, model_id, snapshot_date)",
+        "allowed_values": ["verified", "degraded", "unreachable", "estimated"],
+        "current_code_locations": [
+          "src/frago/ranking/engine.py",
+          "src/frago/ontology/projectors.py#MODEL_CANDIDATE_HEALTH_STATES"
+        ],
+        "description": "表征单条模型通道（profile_api 或 official_subscription 或 official_free）在当日快照中的评测质量态（健康态、能力分、速度分、TTFT/TPS、成本档、综合效能比与推荐档位），随每日快照生灭，绝不反写进 ~/.frago/profiles.json。"
       }
     ],
     "Occurrent.Process": [
@@ -768,7 +986,7 @@
         "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
         "allowed_relation_kinds": ["dispatch", "branch", "handoff", "clone"],
         "max_clone_depth": 1,
-        "audit_fields": ["turn_seq", "abort_epoch", "queue_suspended", "block_reason", "clone_depth"],
+        "audit_fields": ["turn_seq", "abort_epoch", "queue_rev", "inbox_rev", "queue_suspended", "block_reason", "clone_depth"],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
@@ -778,7 +996,7 @@
           "src/frago/server/services/workbench_queue.py",
           "src/frago/server/services/session_send.py"
         ],
-        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件；内部维护单调递增 turn_seq / abort_epoch、queue_suspended 队列暂挂状态与结构化 block_reason。"
+        "description": "一场有起止时间的 Agent 会话过程。以 session_id 为全局稳定唯一身份，通过 initiated_by 关联主体或角色，通过 hosted_on_harness 关联底座，通过 exhibits_state 呈现生命周期与发起源状态，通过 emits 发射单步事实，通过 produces 产出轨迹文件；内部维护单调递增 turn_seq / abort_epoch / queue_rev / inbox_rev、queue_suspended 队列暂挂状态与结构化 block_reason。"
       },
       {
         "class_id": "HarnessTurnProcess",
@@ -903,6 +1121,57 @@
           "src/frago/ontology/projectors.py#project_decision_inbox_item_dict"
         ],
         "description": "待人类拍板的异步提案或在线等待过程：由定时任务、子任务或受限代理通过 frago app propose 发起，经由统一决策收件箱展示上下文、风险与建议项，由人类或 TTL 超期策略推进至终态并产出 HumanDecisionReceipt。"
+      },
+      {
+        "class_id": "DesktopVoiceTurnProcess",
+        "pillar": "2. 手和眼",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": [
+          "listening",
+          "transcribing",
+          "routing",
+          "fast_executing",
+          "operator_dispatched",
+          "aborted",
+          "completed"
+        ],
+        "current_code_locations": [
+          "src/frago/server/routes/workbench.py",
+          "src/frago/server/services/stage_orchestrator.py"
+        ],
+        "description": "单次虚拟桌面语音指令回合过程：跟踪从开口聆听、零配置/云端转写、意图分流到急停中止或派发主操作员的完整状态流转，杜绝孤立旁路状态。"
+      },
+      {
+        "class_id": "DesktopBatchExecutionProcess",
+        "pillar": "2. 手和眼",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": ["running", "cancelling", "aborted", "completed"],
+        "current_code_locations": [
+          "src/frago/desktop/broker.py"
+        ],
+        "description": "虚拟桌面 broker 单次 /control 批处理执行过程：登记活动 batch_id 并在每步及异步等待中检查取消信号，被急停后跳余下步骤但仍执行 ALWAYS_OPS（如 record.stop）收尾，绝不毁坏终端与浏览器现场。"
+      },
+      {
+        "class_id": "ModelRankingRefreshProcess",
+        "pillar": "人面与跨层底座 / 5. 边界",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": [
+          "queued",
+          "probing_subscriptions",
+          "probing_endpoints",
+          "scoring",
+          "completed",
+          "partial",
+          "failed"
+        ],
+        "current_code_locations": [
+          "src/frago/ranking/engine.py",
+          "src/frago/ranking/store.py"
+        ],
+        "description": "一次完整的本机 Harness 官方订阅探测、API 端点流式测速、能力基准对齐与效能比排名落盘过程，受 ScheduleRuleSpec 或 HumanPrincipal 发起并产出不可变 ModelRankingSnapshot 制品。"
       }
     ],
     "Occurrent.Event": [
@@ -979,6 +1248,20 @@
           "src/frago/telemetry/"
         ],
         "description": "系统运行期采集的遥测与性能指标瞬时事件。"
+      },
+      {
+        "class_id": "RecipeStateChangedEvent",
+        "pillar": "4. 配方",
+        "rigidity": "+R",
+        "temporality": "instant",
+        "mutability": "append_only_immutable",
+        "event_types": ["RECIPE_STATE_CHANGED"],
+        "current_code_locations": [
+          "src/frago/server/routes/bus.py#bus_recipe_changed",
+          "src/frago/server/websocket.py#broadcast_recipe_state_changed",
+          "src/frago/recipes/runner.py#_notify_recipe_state_changed"
+        ],
+        "description": "配方经总线发布或非只读模式执行完结后发出的状态变更瞬时事件，携带按 (recipe, slot) 单调递增的 recipe_rev 与服务端实例标识 server_boot_id，驱动前端 L2 全局同步引擎按单调水标原地增量热更新或脏态安全刷新。"
       }
     ],
     "NormativeEntity.RulePolicy": [
@@ -1065,6 +1348,44 @@
           "src/frago/ontology/projectors.py#derive_governance_profile_id"
         ],
         "description": "双轨治理等级规范：区分最小安全护栏轨（norm:governance:minimal_guardrail，适用于纯终端原生会话，免除网页专属卡片与失声兜底训诫）与工作台全能编排轨（norm:governance:workbench_orchestrated，适用于受管工作台与派发会话），通过 governed_by 边约束 AgentSessionProcess。"
+      },
+      {
+        "class_id": "ChannelDeliveryFormatPolicy",
+        "pillar": "5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "standard_instances": [
+          "norm:channel_format:feishu",
+          "norm:channel_format:external_default"
+        ],
+        "render_mode_enum": ["auto", "card", "post", "text"],
+        "actual_render_format_enum": [
+          "card_v2",
+          "rich_post",
+          "plain_text",
+          "decision_card",
+          "file",
+          "image"
+        ],
+        "fallback_chain": ["card_v2", "rich_post", "plain_text"],
+        "local_path_policy": "strip_and_reference_attachment",
+        "overflow_policy": {
+          "primary": "pinned_cloud_doc",
+          "fallback_order": ["pdf_attachment", "markdown_attachment"]
+        },
+        "surface_rule_gating": {
+          "external_channel_suppresses_surface": "webui_workbench",
+          "origin_env": "FRAGO_SESSION_ORIGIN",
+          "channel_env": "FRAGO_CHANNEL",
+          "surface_env": "FRAGO_SURFACE"
+        },
+        "current_code_locations": [
+          "src/frago/server/services/channel_policy.py",
+          "src/frago/server/services/primary/outbound_formatter.py",
+          "src/frago/server/services/pa_prompts.py",
+          "src/frago/server/services/task_lifecycle.py"
+        ],
+        "description": "外部消息渠道投递格式与阅读体验治理策略：冻结 render_mode（auto|card|post|text）与 actual_render_format（card_v2|rich_post|plain_text|decision_card|file|image）枚举，声明 L1 card_v2 → L2 rich_post → L3 plain_text 三级平滑降级链、本地 file:// 路径清洗与隐私脱敏规则、超长正文优先写固定群云文档/缺权优先转 PDF 附件再回落 .md 附件分流策略，以及 external_channel 交互面对 WebUI Hook 规则的隔离门控。"
       }
     ],
     "NormativeEntity.Contract": [
@@ -1107,7 +1428,9 @@
           "frago.book.read",
           "frago.employee.invoke",
           "frago.employee.govern",
-          "frago.employee.discover"
+          "frago.employee.discover",
+          "frago.model_ranking.list",
+          "frago.model_ranking.refresh"
         ],
         "current_code_locations": [
           "src/frago/cli/main.py",
@@ -1241,6 +1564,17 @@
           "src/frago/decision_inbox/service.py"
         ],
         "description": "由 answer-needed-by-human 区块渲染或统一决策收件箱批准/驳回产生的【answer】授权回执，其 effect 原文即本轮合法改变状态的唯一授权范围。"
+      },
+      {
+        "class_id": "ModelRankingSnapshot",
+        "pillar": "人面与跨层底座 / 3. 记忆与召回",
+        "rigidity": "+R",
+        "identity": "composite(snapshot_date, content_hash)",
+        "current_code_locations": [
+          "src/frago/ranking/store.py",
+          "src/frago/cli/model_ranking_commands.py"
+        ],
+        "description": "每日定时或手动刷新产出的不可变模型能力排名与订阅矩阵快照制品（~/.frago/model-ranking/latest.json 及 history/YYYY-MM-DD.json），经脱敏与原子 LKG 保护落盘，作为 Employee 语境、CLI 查询与 WebUI Settings 的唯一权威只读视图来源。"
       }
     ]
   },
@@ -1402,20 +1736,27 @@
         "input_types": {
           "channel_id": "str",
           "inbound_message_id": "str",
-          "reply_payload": "str"
+          "reply_payload": "str",
+          "render_policy": "ChannelDeliveryFormatPolicy | None",
+          "attachments": "list[dict[str, Any]] | None",
+          "overflow_target": "str | None"
         },
         "return_type": "ChannelMessageEvent",
         "error_types": ["ChannelMismatchError", "ChannelDeliveryError"]
       },
       "contract": {
         "preconditions": [
-          "channel_id MUST match the originating CommunicationChannel of inbound_message_id (external tasks must reply back to the exact channel they arrived from)."
+          "channel_id MUST match the originating CommunicationChannel of inbound_message_id (external tasks must reply back to the exact channel they arrived from).",
+          "Outbound reply_payload MUST be compiled and sanitized according to target CommunicationChannel's ChannelRenderingCapability and ChannelDeliveryFormatPolicy."
         ],
         "postconditions": [
-          "Emits ChannelMessageEvent with event_type == 'outbound_reply_delivered'."
+          "Emits ChannelMessageEvent with event_type == 'outbound_reply_delivered'.",
+          "ChannelMessageEvent payload records requested_format, actual_render_format (card_v2 | rich_post | plain_text | decision_card | file | image), degraded flag, and overflow_mode (none | attachment | pinned_doc)."
         ],
         "invariants": [
-          "Reply payload MUST NOT contain secrets, tokens, or .env contents."
+          "Reply payload MUST NOT contain secrets, tokens, or .env contents.",
+          "Channels with supports_file_uri == false MUST NOT receive raw file:// hyperlinks or local user home path prefixes (/Users/<user>/.frago/).",
+          "__fallback__ sessions MUST NOT read outbox or cross-group deliver business attachments (SEC-E01), and format degradation MUST NOT drop reply delivery."
         ],
         "side_effects": {
           "initiates": "ChannelIngestionProcess",
@@ -1446,7 +1787,8 @@
           "Stopping the broker transitions DesktopInstanceRuntimeState to 'stopped' while preserving the instance registry file intact."
         ],
         "invariants": [
-          "VirtualDesktopStage identity fields (id, content_id, desktop_url, tmux_session, created_at) remain immutable across broker restarts."
+          "VirtualDesktopStage identity fields (id, content_id, desktop_url, tmux_session, created_at) remain immutable across broker restarts.",
+          "Ambient companion voice channel MUST stay strictly isolated from recording narration track whenever recorder.recording is True."
         ],
         "side_effects": {
           "mutates": ["VirtualDesktopStage"],
@@ -2141,6 +2483,391 @@
           "mutates": ["AgentSessionProcess", "AgentHarness"],
           "emits": ["SessionStepEvent"],
           "produces": ["SessionTranscriptArtifact"]
+        }
+      }
+    },
+    {
+      "action_id": "interrupt_desktop_execution",
+      "parameters": [
+        "instance_id",
+        "reason",
+        "abort_batch",
+        "stop_speech",
+        "interrupt_session",
+        "is_borrowed_harness"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | AgentKernel",
+        "target_range": "VirtualDesktopStage",
+        "input_types": {
+          "instance_id": "str",
+          "reason": "str",
+          "abort_batch": "bool",
+          "stop_speech": "bool",
+          "interrupt_session": "bool",
+          "is_borrowed_harness": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "StageNotRunningError",
+          "HarnessReclaimForbiddenError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "instance_id MUST be a non-empty string identifying target VirtualDesktopStage.",
+          "At least one of abort_batch, stop_speech, or interrupt_session MUST be True."
+        ],
+        "postconditions": [
+          "When abort_batch is True, active DesktopBatchExecutionProcess enters cancelling/aborted while ALWAYS_OPS teardown (e.g. record.stop) still completes safely.",
+          "When stop_speech is True, active playback and queued ambient/narration speech are silenced immediately.",
+          "When interrupt_session is True, active desktop-operator turn interruption delegates to interrupt_and_restart_send four-guard protocol."
+        ],
+        "invariants": [
+          "Emergency abort NEVER destroys the virtual terminal tmux session or live browser scene (strictly distinct from stage.reset).",
+          "Guard 2: Borrowed terminals (is_borrowed_harness=True) NEVER execute tmux kill-session.",
+          "Ambient companion voice channel remains strictly isolated from recording narration track."
+        ],
+        "side_effects": {
+          "mutates": [
+            "VirtualDesktopStage",
+            "DesktopBatchExecutionProcess",
+            "DesktopVoiceTurnProcess"
+          ],
+          "emits": ["SessionStepEvent"]
+        }
+      }
+    },
+    {
+      "action_id": "reconcile_session_projections",
+      "parameters": [
+        "client_boot_id",
+        "watermarks"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | ContentViewerSurface",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "client_boot_id": "str | None",
+          "watermarks": "list[dict]"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "watermarks MUST be a non-empty list with at most 30 unique session entries.",
+          "Every entry in watermarks MUST carry a non-empty unique session_id and non-negative integer watermarks (record_max_seq, queue_rev, inbox_rev, turn_seq, abort_epoch).",
+          "Action MUST execute strictly read-only without mutating disk state, queue contents, or triggering auto-injection."
+        ],
+        "postconditions": [
+          "Result MUST return current server_boot_id, server_time_ms, and per-session results mapping covering every requested session_id.",
+          "When client_boot_id matches server_boot_id and all watermarks match current authoritative state, entry returns unchanged=True.",
+          "When any slice lags behind authoritative state (or boot_id changed), only lagging slices and updated authoritative watermark are returned; absent sessions return missing=True."
+        ],
+        "invariants": [
+          "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, turn_seq, abort_epoch) NEVER regress.",
+          "Returned queue slice NEVER contains <frago-async-callback payloads and returned inbox slice NEVER mixes human Next Task entries.",
+          "Action is strictly read-only with zero side effects."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "search_knowledge_domains",
+      "parameters": [
+        "initiator",
+        "query",
+        "domains",
+        "limit",
+        "books_dir"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel | DomainEmployeeRole",
+        "target_range": "KnowledgeDomain",
+        "input_types": {
+          "query": "str",
+          "domains": "list[str] | None",
+          "limit": "int",
+          "books_dir": "Path | None"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SignatureViolationError",
+          "PreconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "query MUST be a non-empty string.",
+          "limit MUST be a positive integer between 1 and 500."
+        ],
+        "postconditions": [
+          "Returns deterministic ranked hits covering NAME, SUMMARY, TAGS, and entries body across all or specified KnowledgeDomains.",
+          "Hit count NEVER exceeds limit and result includes searched_domains audit metadata and file:// citations."
+        ],
+        "invariants": [
+          "Action is strictly read-only with zero filesystem, ledger, or config mutations.",
+          "Does NOT create any parallel knowledge store or sidecar cache file."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "pack_knowledge_evidence",
+      "parameters": [
+        "initiator",
+        "domains",
+        "query",
+        "max_tokens",
+        "cache_reuse",
+        "data_slots",
+        "books_dir"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel | DomainEmployeeRole",
+        "target_range": "KnowledgeDomain | DataSlot",
+        "input_types": {
+          "domains": "list[str] | None",
+          "query": "str",
+          "max_tokens": "int | None",
+          "cache_reuse": "bool",
+          "data_slots": "list[str] | None",
+          "books_dir": "Path | None"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SignatureViolationError",
+          "PreconditionViolationError",
+          "PostconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "At least one of domains, query, or data_slots MUST be provided.",
+          "max_tokens, when supplied, MUST be a positive integer."
+        ],
+        "postconditions": [
+          "Token estimation MUST use conservative Tok/1.5 (ceil(chars / 1.5)) and packed_tokens MUST NOT exceed budget_tokens.",
+          "Domains > 50k tokens and all DataSlots MUST reject full concatenation and enforce packed_tokens <= 25,000.",
+          "Any excluded documents MUST be disclosed via non-empty truncated_notice (zero silent truncation)."
+        ],
+        "invariants": [
+          "Action is strictly read-only with zero filesystem mutations.",
+          "Small domains (<30k) concatenate in deterministic sorted order for prompt cache stability."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "recall_multilayer_fast_query",
+      "parameters": [
+        "initiator",
+        "prompt",
+        "domains",
+        "include_sessions",
+        "max_tokens",
+        "timeout_s",
+        "use_llm",
+        "cache_reuse",
+        "data_slots",
+        "books_dir",
+        "data_root",
+        "book_dir",
+        "on_ack",
+        "llm_caller"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | AgentKernel | DomainEmployeeRole",
+        "target_range": "KnowledgeDomain | DataSlot | KnowledgeArtifact",
+        "input_types": {
+          "prompt": "str",
+          "domains": "list[str] | None",
+          "include_sessions": "bool",
+          "max_tokens": "int",
+          "timeout_s": "float",
+          "use_llm": "bool",
+          "cache_reuse": "bool"
+        },
+        "return_type": "dict",
+        "error_types": [
+          "ActionContractError",
+          "SignatureViolationError",
+          "PreconditionViolationError",
+          "PostconditionViolationError"
+        ]
+      },
+      "contract": {
+        "preconditions": [
+          "prompt MUST be a non-empty string.",
+          "max_tokens MUST be between 1 and 50,000 and timeout_s MUST be positive and <= 60 seconds."
+        ],
+        "postconditions": [
+          "Result MUST carry four-form prompt gate decision, readonly_enforced=True, and at most 1 stateless LLM call (zero multi-turn LLM chaining).",
+          "Tier-2 fast lookup emits orchestrator ack <= 0.2s with zero LLM call and enforces compound-sentence relay (high-risk/ambiguous stops for confirmation; clear low-risk reversible produces hot_handoff_payload)."
+        ],
+        "invariants": [
+          "Fast response channel is physically read-only with zero side effects and NEVER mutates files, ledgers, configs, or session transcripts.",
+          "Reuses existing def / context data: / book / session search --no-expand layers without direct raw.jsonl reads or parallel stores."
+        ],
+        "side_effects": {
+          "mutates": [],
+          "emits": []
+        }
+      }
+    },
+    {
+      "action_id": "probe_harness_subscription",
+      "parameters": [
+        "agent_kernel_id",
+        "probe_command",
+        "clean_env_verified",
+        "timeout_ms",
+        "exit_code",
+        "parsed_state",
+        "probed_at"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | ScheduleRuleSpec",
+        "target_range": "AgentKernel",
+        "input_types": {
+          "agent_kernel_id": "str",
+          "probe_command": "str",
+          "clean_env_verified": "bool",
+          "timeout_ms": "int",
+          "exit_code": "int | None",
+          "parsed_state": "str",
+          "probed_at": "str"
+        },
+        "return_type": "dict",
+        "error_types": ["ActionContractError", "PreconditionViolationError"]
+      },
+      "contract": {
+        "preconditions": [
+          "agent_kernel_id MUST belong to the active AgentKernel closed set.",
+          "clean_env_verified MUST be True (third-party ANTHROPIC_*/OPENAI_*/FRAGO_PROFILE* env vars stripped before execution).",
+          "timeout_ms MUST be within [1000, 30000].",
+          "parsed_state MUST belong to HarnessSubscriptionState.allowed_values."
+        ],
+        "postconditions": [
+          "Returns a sanitized HarnessSubscriptionState projection dict with has_official_subscription == (parsed_state == 'subscribed')."
+        ],
+        "invariants": [
+          "Probing is strictly read-only and NEVER invokes login/logout or rewrites any CLI config file.",
+          "When agent_kernel_id == 'coreagent', parsed_state MUST be 'probe_unsupported' or 'not_installed'.",
+          "When exit_code != 0 or no official subscription anchor matched, parsed_state MUST NEVER be 'subscribed'."
+        ],
+        "side_effects": {
+          "produces": ["HarnessSubscriptionState"],
+          "mutates": []
+        }
+      }
+    },
+    {
+      "action_id": "refresh_model_ranking_snapshot",
+      "parameters": [
+        "run_id",
+        "trigger_source",
+        "include_endpoint_probe",
+        "probe_budget_max_tokens",
+        "active_run_exists"
+      ],
+      "signature": {
+        "initiator_domain": "HumanPrincipal | ScheduleRuleSpec",
+        "target_range": "ModelRankingRefreshProcess",
+        "input_types": {
+          "run_id": "str",
+          "trigger_source": "str",
+          "include_endpoint_probe": "bool",
+          "probe_budget_max_tokens": "int",
+          "active_run_exists": "bool"
+        },
+        "return_type": "dict",
+        "error_types": ["ActionContractError", "PreconditionViolationError"]
+      },
+      "contract": {
+        "preconditions": [
+          "run_id MUST be a non-empty string.",
+          "trigger_source MUST be one of {'schedule', 'manual_webui', 'manual_cli'}.",
+          "active_run_exists MUST be False (single-machine mutual exclusion).",
+          "probe_budget_max_tokens MUST be <= 64."
+        ],
+        "postconditions": [
+          "Produces a sanitized ModelRankingSnapshot and atomically updates latest.json while preserving LKG backup."
+        ],
+        "invariants": [
+          "NEVER modifies ~/.frago/profiles.json or any CLI configuration file.",
+          "Refresh failures preserve the previous valid LKG snapshot intact without clearing it.",
+          "Zero plaintext API keys, OAuth tokens, or raw emails are ever persisted in ModelRankingSnapshot."
+        ],
+        "side_effects": {
+          "initiates": "ModelRankingRefreshProcess",
+          "produces": ["ModelRankingSnapshot"],
+          "mutates": []
+        }
+      }
+    },
+    {
+      "action_id": "dispatch_employee_clone_with_routing",
+      "parameters": [
+        "caller_session_id",
+        "employee_id",
+        "caller_role_type",
+        "caller_clone_depth",
+        "target_harness",
+        "target_profile_id",
+        "target_model",
+        "harness_subscription_state",
+        "profile_channel_compatible"
+      ],
+      "signature": {
+        "initiator_domain": "DomainEmployeeRole",
+        "target_range": "AgentSessionProcess",
+        "input_types": {
+          "caller_session_id": "str",
+          "employee_id": "str",
+          "caller_role_type": "str",
+          "caller_clone_depth": "int",
+          "target_harness": "str",
+          "target_profile_id": "str | None",
+          "target_model": "str | None",
+          "harness_subscription_state": "str | None",
+          "profile_channel_compatible": "bool"
+        },
+        "return_type": "dict",
+        "error_types": ["ActionContractError", "PreconditionViolationError"]
+      },
+      "contract": {
+        "preconditions": [
+          "caller_role_type MUST equal 'execution' and caller_clone_depth MUST equal 0 (depth=1 hard cap).",
+          "target_harness MUST belong to the active AgentKernel closed set.",
+          "When target_profile_id == 'official': target_harness MUST NOT be 'coreagent' and harness_subscription_state MUST equal 'subscribed'.",
+          "When target_profile_id points to an ApiProfile: profile_channel_compatible MUST be True."
+        ],
+        "postconditions": [
+          "Returns validated session-scoped routing plan without mutating persistent global profile or CLI config files."
+        ],
+        "invariants": [
+          "Routing overrides apply strictly to the launched clone session environment (tmux -e or frago-core --as-profile/--model) and NEVER rewrite profiles.json or ~/.claude/settings.json.",
+          "Under 'official' routing, third-party BASE_URL or API_KEY environment variables are strictly stripped."
+        ],
+        "side_effects": {
+          "initiates": "AgentSessionProcess",
+          "mutates": []
         }
       }
     }

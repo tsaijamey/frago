@@ -849,7 +849,7 @@ def recipe_info(name: str, source: str | None, output_format: str):
     '--timeout',
     type=int,
     default=300,
-    help='Execution timeout (seconds)'
+    help='Execution timeout in seconds (0 = no limit)'
 )
 @click.option(
     '--async', 'async_exec',
@@ -889,6 +889,9 @@ def run_recipe(
             key, value = env_var.split('=', 1)
             env_overrides[key] = value
 
+        # Normalize timeout: 0 (or negative) means unlimited (None)
+        effective_timeout: int | None = None if timeout <= 0 else timeout
+
         # Async execution: submit to background, print execution_id, return
         if async_exec:
             runner = RecipeRunner()
@@ -896,7 +899,7 @@ def run_recipe(
                 name,
                 params_dict,
                 source=source,
-                timeout=timeout,
+                timeout=effective_timeout,
             )
             click.echo(execution_id)
             click.echo(f"Started: {execution_id}", err=True)
@@ -913,16 +916,37 @@ def run_recipe(
             output_target = 'stdout'
             output_options = {}
 
-        # Execute recipe
-        runner = RecipeRunner()
-        result = runner.run(
-            name,
-            params_dict,
-            output_target,
-            output_options,
-            env_overrides=env_overrides if env_overrides else None,
-            source=source
-        )
+        # Execute recipe (forward SIGTERM as SystemExit so runner can cancel child tree & record CANCELLED)
+        import signal
+        import threading
+
+        prev_sigterm = None
+        installed_sigterm = False
+        if (
+            hasattr(signal, "SIGTERM")
+            and threading.current_thread() is threading.main_thread()
+        ):
+            def _handle_sigterm(signum: int, _frame: object) -> None:
+                raise SystemExit(128 + signum)
+
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, _handle_sigterm)
+            installed_sigterm = True
+
+        try:
+            runner = RecipeRunner()
+            result = runner.run(
+                name,
+                params_dict,
+                output_target,
+                output_options,
+                env_overrides=env_overrides if env_overrides else None,
+                source=source,
+                timeout=effective_timeout,
+            )
+        finally:
+            if installed_sigterm and prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
         # Output stderr (logs during script execution)
         stderr_output = result.get('stderr', '')
@@ -1867,6 +1891,15 @@ def validate_recipe(path: str, output_format: str):
             metadata.name, recipe_dir, declared_commands,
         )
         warnings.extend(pending)
+
+        from frago.recipes.metadata import read_file_input_names
+
+        rf_inputs = read_file_input_names(metadata)
+        if rf_inputs:
+            warnings.append(
+                f"敏感能力提示：配方声明了单文件只读入参 ({', '.join(rf_inputs)})，"
+                "仅限主人本地受控调用且受敏感文件外发黑名单拦截（访客调用不生效）。"
+            )
 
         for blocked in isolation.foresee(
             recipe_dir, metadata.name,
@@ -3979,6 +4012,7 @@ def _handle_set_secret(key: str, recipe: str | None, output_format: str):
     """Handle atomic and permission-checked recipe secret writeback from stdin."""
     import os
     import sys
+
     from frago.recipes.exceptions import RecipeError
     from frago.recipes.secrets import update_recipe_self_secret
 

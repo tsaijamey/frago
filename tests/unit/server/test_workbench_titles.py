@@ -66,7 +66,7 @@ def client(sessions_root, monkeypatch):
     monkeypatch.setattr(
         "frago.server.services.tmux_sessions_service.open_session_names", lambda: set()
     )
-    return TestClient(create_app(), client=("127.0.0.1", 50000))
+    return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 class TestPerSessionTitleStorage:

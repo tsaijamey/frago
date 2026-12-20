@@ -75,11 +75,29 @@ class TestValidateQueueMessage:
         assert ok is False
         assert "schedule_id" in err or "prompt" in err
 
+    def test_schedule_notice_valid_and_missing_fields(self):
+        ok, _ = _validate_queue_message({
+            "type": "schedule_notice",
+            "msg_id": "schnotice_1",
+            "schedule_id": "sch_1",
+            "channel": "schedule",
+            "prompt": "任务通知",
+        })
+        assert ok is True
+
+        ok_missing, err = _validate_queue_message({
+            "type": "schedule_notice",
+            "msg_id": "schnotice_1",
+        })
+        assert ok_missing is False
+        assert "schedule_id" in err or "prompt" in err
+
     def test_valid_queue_message_types_constant(self):
         assert {
             "user_message",
             "agent_completed", "agent_failed", "reply_failed",
             "scheduled_task",
+            "schedule_notice",
             "recovered_failed_task",
             "resume_failed",
             "run_failed",

@@ -29,7 +29,7 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { AlertTriangle, ChevronLeft, Crosshair, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, Crosshair, Layers, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import EmployeeAvatarModal, {
@@ -47,6 +47,9 @@ import { shortenPathMiddle, withTilde } from './filePaths';
 import { marksAboard, quotesAboard, type LocateState } from './StackPanel';
 import StackPopover, { type StackPopoverState } from './StackPopover';
 import Composer, { blockReason, type ComposerNotice, type ComposerUsage } from './Composer';
+import SessionRecipeOverlay, { type SessionRecipeOverlayRecord } from './SessionRecipeOverlay';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
+import type { RecipeItem } from '@/types/api';
 import { squeeze, type BranchExtras, type MarkAnchor } from './SelectionQuote';
 import { DecisionCardContext } from './DecisionCard';
 import DecisionInboxView from './DecisionInboxView';
@@ -78,8 +81,13 @@ import { useSessionObserver } from '@/hooks/useSessionObserver';
 import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
+import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
+import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import { prefetchEmployeePicker } from '@/hooks/useEmployees';
 import { fetchPending, handoffSession, waitForSession } from '@/hooks/useAgentClients';
 import {
@@ -89,6 +97,7 @@ import {
   startBranch,
   updateSessionTitle,
 } from '@/api';
+import { recipeAppUrl } from '@/api/client';
 import { useSessionFiles } from '@/hooks/useSessionFiles';
 import { stripTextQuoteBlocks, type ComposerQuoteItem } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
@@ -294,7 +303,7 @@ export default function SessionWorkbenchPage() {
   }, [selectedId]);
   const pendingWorkbenchLaunch = usePageStore((s) => s.pendingWorkbenchLaunch);
   const consumePendingWorkbenchLaunch = usePageStore((s) => s.consumePendingWorkbenchLaunch);
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
   const showToast = useAppStore((s) => s.showToast);
   /**
@@ -469,10 +478,6 @@ export default function SessionWorkbenchPage() {
     awaitingAgent,
     outbound,
     deliveredAt,
-    markSent,
-    clearSent,
-    markQueued,
-    settleSent,
     trails,
   } = useWorkbenchRecords(selectedId, { live: selectedAlive });
 
@@ -611,10 +616,6 @@ export default function SessionWorkbenchPage() {
     [selected, sessionRunning, isToolAborted, selectedForYou, sendingId, busyId, cardQuestion]
   );
 
-  const [draftPrefill, setDraftPrefill] = useState<{ text: string; at: number } | null>(null);
-  const draftPrefillSeq = useRef(0);
-  useEffect(() => setDraftPrefill(null), [selectedId]);
-
   const handleLocateAbort = useCallback(() => {
     setAbortLocateSeq((n) => n + 1);
     if (abortedToolInfo?.id) {
@@ -623,13 +624,14 @@ export default function SessionWorkbenchPage() {
   }, [abortedToolInfo?.id]);
 
   const handleResumeFromAbort = useCallback(() => {
+    if (!selectedId) return;
     const draft = abortedToolInfo?.name
       ? t('workbench.abort.resumeDraft', { tool: abortedToolInfo.name })
       : t('workbench.abort.resumeDraftGeneric');
-    setDraftPrefill({ text: draft, at: (draftPrefillSeq.current += 1) });
+    useSessionLedgerStore.getState().queueDraftPrefill(selectedId, draft, 'replace');
     document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
     showToast(t('workbench.abort.resumeReady'), 'info');
-  }, [abortedToolInfo?.name, showToast, t]);
+  }, [selectedId, abortedToolInfo?.name, showToast, t]);
 
   const headStatus = useMemo(() => {
     // 原型里这一串是「For you 标签 + 正文」：标签单独一枚（见下面渲染），正文只说 waiting / answered，
@@ -721,6 +723,7 @@ export default function SessionWorkbenchPage() {
   const citeResizeCleanupRef = useRef<(() => void) | null>(null);
   const citePeekSeq = useRef(0);
   const [citePeekRequest, setCitePeekRequest] = useState<{
+    sessionId: string;
     path: string;
     line?: string;
     scope?: 'touched' | 'cited';
@@ -732,6 +735,7 @@ export default function SessionWorkbenchPage() {
 
   useEffect(() => {
     setCiteDrawer(null);
+    setCitePeekRequest(null);
   }, [selectedId, creatingNew, isInboxOpen]);
 
   useEffect(
@@ -938,40 +942,42 @@ export default function SessionWorkbenchPage() {
    * 发出那一刻这一场离开 For you——这是它唯一由人触发的出口。左栏那张卡原位不动，状态行
    * 换成 Sending → Agent on it，切走才归位。
    */
-  const onSendStart = useCallback(
-    (text: string, attachments: number, skills?: string[]) => {
-      if (selectedId) {
-        forYou.suppress(selectedId);
-        setHoldId(selectedId);
-      }
-      const id = markSent(text, attachments, skills);
+  const registerRidingForIntent = useCallback(
+    (id: string, text: string) => {
+      if (!selectedId) return;
+      forYou.suppress(selectedId);
+      setHoldId(selectedId);
       const aboard = marksAboard(text, Array.from(inDraftMarkIdsRef.current), marksRef.current);
-      if (id && selectedId && aboard.length) {
+      if (aboard.length) {
         riding.current.set(id, { sid: selectedId, ids: aboard });
       }
       const quoted = quotesAboard(text, pendingQuotesRef.current);
-      if (id && selectedId && quoted.length) {
+      if (quoted.length) {
         ridingQuotes.current.set(id, { sid: selectedId, anchors: quoted });
         setPendingQuotes((prev) => prev.filter((q) => !quoted.includes(q)));
       }
-      // 带回主线的那段回复还在这句话里，这一单发出成功就收口。
       const back = pendingCloseRef.current;
-      if (id && back && back.parent === selectedId && squeeze(text).includes(squeeze(back.text))) {
+      if (back && back.parent === selectedId && squeeze(text).includes(squeeze(back.text))) {
         ridingBranch.current.set(id, back);
         setPendingClose(null);
       }
-      return id;
     },
-    [selectedId, forYou, markSent]
+    [selectedId, forYou]
   );
 
-  /** 没发出去：这一单带着的暂存从 riding 退回，草稿引用的 sourceMarkId 由 Composer 自动回滚保留。 */
+  const onSendStart = useCallback(() => {
+    if (selectedId) {
+      forYou.suppress(selectedId);
+      setHoldId(selectedId);
+    }
+    return undefined;
+  }, [selectedId, forYou]);
+
   const onSendFailed = useCallback(
     (outboundId?: string) => {
       if (outboundId) {
         riding.current.delete(outboundId);
       }
-      // 带出去的引用也退回待发出。
       const quoted = outboundId ? ridingQuotes.current.get(outboundId) : undefined;
       if (outboundId && quoted) {
         ridingQuotes.current.delete(outboundId);
@@ -979,27 +985,27 @@ export default function SessionWorkbenchPage() {
           setPendingQuotes((prev) => [...prev, ...quoted.anchors.filter((q) => !prev.includes(q))]);
         }
       }
-      // 带回主线的那一单没发出去：退回待收口，重试发出照样收。
       const back = outboundId ? ridingBranch.current.get(outboundId) : undefined;
       if (outboundId && back) {
         ridingBranch.current.delete(outboundId);
         if (back.parent === selectedId) setPendingClose(back);
       }
-      clearSent(outboundId);
     },
-    [clearSent, selectedId]
+    [selectedId]
   );
 
-  /**
-   * 决定卡片：答过没有按记录判；点了就把那句答复交给输入区，跟「发送」走同一条路。
-   * 包过的出门、失败两处要替代原来那两处接给输入区——卡片凭它们认出是哪一单发失败了。
-   */
   const cards = useDecisionCards({
     sessionId: selectedId,
     records: recordsSessionId === selectedId ? records : [],
     blockedReason: blockReason(selectedId),
+    queuedItems: sessionQueue.items,
+    directSubmit: true,
     onSendStart,
     onSendFailed,
+    onAnswerSubmitted: () => {
+      void reload();
+      void sessions.reload();
+    },
   });
 
   /**
@@ -1032,6 +1038,119 @@ export default function SessionWorkbenchPage() {
   const [directSend, setDirectSend] = useState<{ text: string; at: number } | null>(null);
   const directSendSeq = useRef(0);
   useEffect(() => setDirectSend(null), [selectedId]);
+
+  /**
+   * 阶段 2 · 会话内留背影保活配方浮层表（纯 L1 会话作用域瞬态，按 sessionId 严格隔离）：
+   * - 切会话时原会话浮层保活隐藏不卸载；
+   * - 点外露背影或顶栏收起钮置 minimized=true，顶栏露出「回到配方」轻胶囊一键还原；
+   * - 点关闭钮才从表里移除真正卸载。
+   */
+  const [overlaysBySession, setOverlaysBySession] = useState<
+    Record<string, SessionRecipeOverlayRecord>
+  >({});
+
+  const openSessionRecipeOverlay = useCallback(
+    (
+      targetSessionId: string,
+      recipe: { name: string; title?: string | null; slot?: string | null; resourceId?: string }
+    ) => {
+      const sid = targetSessionId.trim();
+      const name = recipe.name.trim();
+      if (!sid || !name) return;
+      const slot = (recipe.slot || 'default').trim() || 'default';
+      setOverlaysBySession((prev) => ({
+        ...prev,
+        [sid]: {
+          sessionId: sid,
+          recipeName: name,
+          recipeTitle: recipe.title ?? prev[sid]?.recipeTitle ?? null,
+          slot,
+          resourceId: recipe.resourceId,
+          minimized: false,
+          openedAt: Date.now(),
+        },
+      }));
+    },
+    []
+  );
+
+  const minimizeSessionRecipeOverlay = useCallback((targetSessionId: string) => {
+    setOverlaysBySession((prev) => {
+      const cur = prev[targetSessionId];
+      if (!cur || cur.minimized) return prev;
+      return { ...prev, [targetSessionId]: { ...cur, minimized: true } };
+    });
+  }, []);
+
+  const restoreSessionRecipeOverlay = useCallback((targetSessionId: string) => {
+    setOverlaysBySession((prev) => {
+      const cur = prev[targetSessionId];
+      if (!cur || !cur.minimized) return prev;
+      return { ...prev, [targetSessionId]: { ...cur, minimized: false } };
+    });
+  }, []);
+
+  const closeSessionRecipeOverlay = useCallback((targetSessionId: string) => {
+    setOverlaysBySession((prev) => {
+      if (!(targetSessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetSessionId];
+      return next;
+    });
+  }, []);
+
+  const handleComposerOpenRecipeOverlay = useCallback(
+    (recipe: RecipeItem) => {
+      if (!selectedId) return;
+      const titles = recipe.title || {};
+      const lang = (i18n.language || '').toLowerCase();
+      const title = lang.startsWith('zh')
+        ? titles['zh-CN'] || titles.zh || titles.en || null
+        : titles.en || titles['zh-CN'] || titles.zh || null;
+      openSessionRecipeOverlay(selectedId, {
+        name: recipe.name,
+        title,
+        slot: 'default',
+      });
+    },
+    [selectedId, i18n.language, openSessionRecipeOverlay]
+  );
+
+  const handleUpgradeOverlayToDesktop = useCallback((recipeName: string, slot: string) => {
+    const path = recipeAppUrl(recipeName, slot === 'default' ? null : slot);
+    const fullUrl =
+      typeof window !== 'undefined' && path.startsWith('/')
+        ? `${window.location.origin}${path}`
+        : path;
+    const pageStore = usePageStore.getState();
+    pageStore.setPendingDesktopUrl(fullUrl);
+    pageStore.switchPage('desktop');
+  }, []);
+
+  // 订阅 L2 全局同步引擎的 RECIPE_APP_OPEN：携带 source_session_id 时原位拉起该会话留背影浮层
+  useEffect(() => {
+    const engine = getSessionSyncEngine();
+    return engine.onRecipeAppOpen((ev) => {
+      if (!ev.sourceSessionId) return false;
+      const targetSid = ev.sourceSessionId;
+      const recipesList = useDataStore.getState().recipes;
+      const matched = recipesList.find((r) => r.name === ev.name);
+      const titles = matched?.title || {};
+      const lang = (i18n.language || '').toLowerCase();
+      const title = lang.startsWith('zh')
+        ? titles['zh-CN'] || titles.zh || titles.en || null
+        : titles.en || titles['zh-CN'] || titles.zh || null;
+      openSessionRecipeOverlay(targetSid, {
+        name: ev.name,
+        title,
+        slot: ev.slot,
+        resourceId: ev.resourceId,
+      });
+      return true;
+    });
+  }, [i18n.language, openSessionRecipeOverlay]);
+
+  const activeSessionOverlay = selectedId ? overlaysBySession[selectedId] ?? null : null;
 
   /** 暂存条目「填入输入框」：带 sourceMarkId 落进 Composer 草稿，并自动关闭单条浮层。 */
   const fillFromStack = useCallback((mark: WorkbenchMark) => {
@@ -1412,7 +1531,54 @@ export default function SessionWorkbenchPage() {
     [selectedId, showToast, t]
   );
 
-  const composerNotice = useMemo<ComposerNotice | null>(() => {
+  // L4 六级互斥提示仲裁（Stability Gate 稳定引用 + R3-C1/R3-C2/R3-C5）
+  const activeLedgerEntry = useSessionLedgerStore((state) =>
+    selectedId ? state.sessionsById[selectedId] : undefined
+  );
+  const wsConnected = useSessionLedgerStore((state) => state.wsConnected);
+  const wsReconciling = useSessionLedgerStore((state) => state.wsReconciling);
+  const reconcileOffline = useSessionLedgerStore((state) => state.reconcileOffline);
+  const stableNoticeSelector = useMemo(() => createStableWorkbenchNoticeSelector(), []);
+  const noticeDecision = stableNoticeSelector({
+    entry: activeLedgerEntry,
+    wsConnected,
+    wsReconciling,
+    reconcileOffline,
+    effectiveBlockedByCard: sessionQueue.blockedByCard && sessionQueue.items.length > 0,
+  });
+
+  // P1-1 修复：绝不将 decision_answer/queue_delete 倒灌进普通输入框；
+  // 仅为 ComposerNotice 失败态提供精准按意图类型分派的一键重试出口。
+  const latestFailed = useMemo(
+    () => selectLatestFailedIntent(activeLedgerEntry),
+    [activeLedgerEntry]
+  );
+  const handleRetryFailedIntent = useCallback(() => {
+    if (!selectedId || !latestFailed) return;
+    if (latestFailed.kind === 'queue_add' && latestFailed.text.trim()) {
+      void sessionQueue.enqueue(latestFailed.text);
+      return;
+    }
+    if (latestFailed.kind === 'decision_answer' && latestFailed.text.trim()) {
+      void submitDecisionCard({
+        sessionId: selectedId,
+        text: latestFailed.text,
+        source: 'card',
+        recordId: latestFailed.recordId,
+        cardSessionId: selectedId,
+      });
+      return;
+    }
+    if (latestFailed.kind === 'queue_delete' && latestFailed.targetItemId) {
+      void sessionQueue.remove(latestFailed.targetItemId);
+      return;
+    }
+    if (latestFailed.kind === 'queue_resume') {
+      void sessionQueue.resume();
+    }
+  }, [selectedId, latestFailed, sessionQueue]);
+
+  const branchComposerNotice = useMemo<ComposerNotice | null>(() => {
     if (!branchNotice || branchNotice.parent !== selectedId) return null;
     const dismiss = () => setBranchNotice(null);
     const child = branchNotice.child;
@@ -1445,6 +1611,52 @@ export default function SessionWorkbenchPage() {
         };
     }
   }, [branchNotice, selectedId, t, openSession]);
+
+  const queueCircuitBreakerReason =
+    sessionQueue.queueSuspended && isQueueCircuitBreakerBlockReason(sessionQueue.blockReason)
+      ? sessionQueue.blockReason
+      : null;
+
+  const composerNotice = useMemo<ComposerNotice | null>(
+    () =>
+      resolveComposerNotice({
+        decision: noticeDecision,
+        branchNotice: branchComposerNotice,
+        t,
+        onCheckStalled: selectedId
+          ? () => {
+              void checkStalledIntents(selectedId);
+            }
+          : undefined,
+        onDismissFailed: selectedId
+          ? () => {
+              useSessionLedgerStore.getState().dismissFailedIntent(selectedId);
+            }
+          : undefined,
+        onRetryFailed:
+          selectedId && latestFailed && latestFailed.kind !== 'outbound'
+            ? handleRetryFailedIntent
+            : undefined,
+        queueCircuitBreakerReason,
+        queueResuming: sessionQueue.resuming,
+        onResumeQueue: selectedId
+          ? () => {
+              void sessionQueue.resume();
+            }
+          : undefined,
+      }),
+    [
+      noticeDecision,
+      branchComposerNotice,
+      t,
+      selectedId,
+      latestFailed,
+      handleRetryFailedIntent,
+      queueCircuitBreakerReason,
+      sessionQueue.resuming,
+      sessionQueue.resume,
+    ]
+  );
 
   /**
    * 带回主线：分支会话里点了，切回原会话，把分支最后一段代理回复按引用格式落进输入框，
@@ -2024,23 +2236,35 @@ export default function SessionWorkbenchPage() {
                   </>
                 ) : null}
                 {launch.phase === 'failed' ? (
-                  <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-error">
+                  <span
+                    data-testid="head-launch-status"
+                    data-phase="failed"
+                    className="flex min-w-0 shrink-0 items-center gap-1 text-accent-error"
+                  >
                     <AlertTriangle size={11} className="shrink-0" />
                     <span className="truncate">{t('workbench.launch.failedTitle')}</span>
                     <span aria-hidden className="wb-meta-sep">·</span>
                   </span>
                 ) : (
                   <>
+                    {launch.phase !== 'claiming' ? (
+                      <>
+                        <span
+                          data-testid="head-dual-state"
+                          data-state="busy"
+                          className="cbox-state-chip is-busy"
+                        >
+                          <span aria-hidden className="csc-dot" />
+                          <span>{t('workbench.composer.dualState.headBusy')}</span>
+                        </span>
+                        <span aria-hidden className="wb-meta-sep">·</span>
+                      </>
+                    ) : null}
                     <span
-                      data-testid="head-dual-state"
-                      data-state="busy"
-                      className="cbox-state-chip is-busy"
+                      data-testid="head-launch-status"
+                      data-phase={launch.phase}
+                      className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary"
                     >
-                      <span aria-hidden className="csc-dot" />
-                      <span>{t('workbench.composer.dualState.headBusy')}</span>
-                    </span>
-                    <span aria-hidden className="wb-meta-sep">·</span>
-                    <span className="flex min-w-0 shrink-0 items-center gap-1 text-accent-primary">
                       {launch.phase === 'claiming' ? (
                         <Loader2 size={10} className="shrink-0 animate-spin" />
                       ) : (
@@ -2069,6 +2293,24 @@ export default function SessionWorkbenchPage() {
               Close tmux session（只在开在 tmux 里时出现，在干活先确认）｜ Delete session（先确认）。
               关掉之后清单重取；删掉之后中栏退回清单态——再停在那一场上，记录流对着一个已经
               不存在的编号接着问。 */}
+          {selected && activeSessionOverlay && activeSessionOverlay.minimized ? (
+            <button
+              type="button"
+              data-testid="head-return-recipe-pill"
+              className="wb-return-recipe-pill"
+              title={t('workbench.recipeOverlay.returnPillTitle')}
+              onClick={() => restoreSessionRecipeOverlay(selected.session_id)}
+            >
+              <Layers size={13} strokeWidth={1.8} aria-hidden="true" />
+              <span>
+                {t('workbench.recipeOverlay.returnPill', {
+                  name:
+                    activeSessionOverlay.recipeTitle ||
+                    activeSessionOverlay.recipeName.replace(/_/g, ' '),
+                })}
+              </span>
+            </button>
+          ) : null}
           {selected ? (
             <SessionMenu
               session={selected}
@@ -2287,7 +2529,9 @@ export default function SessionWorkbenchPage() {
               citeDrawer={citeDrawer}
               onCiteDrawerChange={setCiteDrawer}
               externalCiteDrawer
-              citePeekRequest={citePeekRequest}
+              citePeekRequest={
+                selectedId && citePeekRequest?.sessionId === selectedId ? citePeekRequest : null
+              }
             />
             </DecisionCardContext.Provider>
         </div>
@@ -2302,8 +2546,8 @@ export default function SessionWorkbenchPage() {
           // 他就在线上踱步；两样都落下他才坐下。
           running={sessionRunning || Boolean(showLaunch && launch && launch.phase !== 'failed')}
           onSendStart={cards.onSendStart}
+          onIntentCreated={registerRidingForIntent}
           onSendFailed={cards.onSendFailed}
-          onQueued={markQueued}
           answer={cards.answer}
           directSend={directSend}
           deliveredAt={deliveredAt}
@@ -2318,7 +2562,6 @@ export default function SessionWorkbenchPage() {
           showStackPill={streamNonRail || isNarrowViewport || hasCiteDrawer}
           onOpenStackSummary={handleOpenStackSummaryFromComposer}
           packedPrompt={packedPrompt}
-          draftPrefill={draftPrefill}
           notice={composerNotice}
           onBringBack={canBringBack ? bringBack : undefined}
           queueItems={sessionQueue.items}
@@ -2341,15 +2584,12 @@ export default function SessionWorkbenchPage() {
           onMoveQueueItem={sessionQueue.move}
           callbackInbox={callbackInbox.inbox}
           callbackHolding={callbackHolding}
+          onOpenRecipeOverlay={selectedId ? handleComposerOpenRecipeOverlay : undefined}
           onSent={(outboundId) => {
             void reload();
             void sessions.reload();
             void callbackInbox.reload();
-            // 兜底：进度里没认出落地（比如人早切走了），接口回来这一刻照样落。
             if (outboundId) landOutbound(outboundId);
-            // 接口回来了就说明这一轮已经说完，那句话必定在会话里了：信封该收，
-            // 不必等记录流认出它长什么样。
-            settleSent(outboundId);
           }}
         />
         )}
@@ -2377,6 +2617,7 @@ export default function SessionWorkbenchPage() {
               onOpenFullViewer={(p, line) => {
                 setCiteDrawer(null);
                 setCitePeekRequest({
+                  sessionId: selectedId,
                   path: p,
                   line,
                   scope: 'cited',
@@ -2505,6 +2746,24 @@ export default function SessionWorkbenchPage() {
           void sessions.reload();
         }}
       />
+
+      {/* 会话内留背影保活配方模态浮层：按 sessionId 隔离挂载，切会话保活隐藏绝不串台 */}
+      {Object.values(overlaysBySession).map((rec) => (
+        <SessionRecipeOverlay
+          key={rec.sessionId}
+          boundSessionId={rec.sessionId}
+          record={rec}
+          visible={selectedId === rec.sessionId && !rec.minimized}
+          sessionRunning={selectedId === rec.sessionId ? sessionRunning : false}
+          onMinimize={minimizeSessionRecipeOverlay}
+          onClose={closeSessionRecipeOverlay}
+          onUpgradeToDesktop={handleUpgradeOverlayToDesktop}
+          onSent={() => {
+            void reload();
+            void sessions.reload();
+          }}
+        />
+      ))}
     </div>
   );
 }

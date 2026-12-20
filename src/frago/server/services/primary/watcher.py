@@ -145,11 +145,9 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
         if turn is not None and turn.turn_id:
             explicit_marker = f"codex:{turn.turn_id}"
     elif kernel == "agy":
-        from frago.session import agy_store
-
-        turn = agy_store.latest_turn(native_sid)
-        if turn is not None and turn.turn_id:
-            explicit_marker = f"agy:{turn.turn_id}"
+        verdict_turn_id = getattr(verdict, "turn_id", None)
+        if verdict_turn_id:
+            explicit_marker = f"agy:{verdict_turn_id}"
     return _verdict_to_turn_completion(kernel, native_sid, verdict, explicit_marker=explicit_marker)
 
 
@@ -263,11 +261,9 @@ def watch_poll(
         if turn is not None and turn.turn_id:
             explicit_marker = f"codex:{turn.turn_id}"
     elif kernel == "agy":
-        from frago.session import agy_store
-
-        turn = agy_store.latest_turn(native_sid)
-        if turn is not None and turn.turn_id:
-            explicit_marker = f"agy:{turn.turn_id}"
+        verdict_turn_id = getattr(verdict, "turn_id", None)
+        if verdict_turn_id:
+            explicit_marker = f"agy:{verdict_turn_id}"
     return mtime, _verdict_to_turn_completion(
         kernel, native_sid, verdict, explicit_marker=explicit_marker
     )

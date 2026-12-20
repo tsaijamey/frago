@@ -100,15 +100,19 @@ function rec(
 }
 
 function streamProps(over: Partial<Parameters<typeof RecordStream>[0]> = {}) {
+  const sid = over.sessionId ?? 'ses-reveal';
+  const records = (over.records ?? []).map((r) =>
+    r.session_id === 'ses-reveal' && sid ? { ...r, session_id: sid } : r
+  );
   return {
-    sessionId: 'ses-reveal',
-    records: [] as WorkbenchRecord[],
+    sessionId: sid,
     loading: false,
     loadingOlder: false,
     hasOlder: false,
     error: null,
     onLoadOlder: () => {},
     ...over,
+    records,
   };
 }
 

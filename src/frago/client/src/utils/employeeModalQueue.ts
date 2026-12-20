@@ -251,8 +251,17 @@ export function removeModalItemsBySession(
   return queue.filter((q) => q.sessionId !== sessionId);
 }
 
-/** 判定一条会话当前是否处于「待人类决策/输入」状态（唯一真源口径）。 */
+/**
+ * 判定一条会话当前是否处于「已停稳、等待人类决策/输入」状态（唯一真源口径）。
+ *
+ * 仍在运行中（`status === 'running'` 或 `lifecycle_state === 'running'`）的会话尚未收尾：
+ * 即使 `frago app ask` 工具结果刚落盘，也必须等本轮真正停稳后再弹出浮窗，
+ * 避免用户在 Agent 尚未收尾时提前拍板、随后在队列里干等数十秒。
+ */
 export function isSessionWaitingDecision(session: WorkbenchSession): boolean {
+  if (session.status === 'running' || session.lifecycle_state === 'running') {
+    return false;
+  }
   return Boolean(session.need_decision || session.lifecycle_state === 'awaiting_input');
 }
 

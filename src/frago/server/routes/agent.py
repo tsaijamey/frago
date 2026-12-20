@@ -30,7 +30,7 @@ async def _delayed_refresh() -> None:
     try:
         from frago.server.services.sync_service import SyncService
 
-        SyncService.sync_now()
+        await asyncio.to_thread(SyncService.get_instance().sync_incremental)
     except Exception:
         pass  # Best effort, don't fail the request
 

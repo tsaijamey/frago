@@ -10,6 +10,9 @@ rotation 驱逐 resident 会话。
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 import frago.server.services.primary_agent_service as pa_mod
 from frago.agent_driver.tmux_session import TurnResult
@@ -241,6 +244,162 @@ def test_needs_input_delivers_prompt_and_suspends_without_requeue(monkeypatch):
     assert "需要你选" in text
     assert "1. Yes" in text                # 菜单文本带出
     assert "╭" not in text                 # 边框 chrome 抠掉
+
+
+@pytest.mark.parametrize("status", ["error", "timeout"])
+def test_failed_turn_records_failed_schedule_and_redacted_diagnostics(monkeypatch, caplog, status):
+    svc = _fresh_pa()
+    pool = FakePool()
+    pool.status = status
+    secret = "pa-secret-value-123"
+    long_tail = "x" * 260
+    pool.reply_text = f"startup empty exit; api_key={secret}; {long_tail}"
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
+    scheduler = Mock()
+    svc._scheduler_service = scheduler
+    svc._schedule_msg_map["msg-1"] = "schedule-1"
+    svc._bootstrapping_convs.add("thread-A")
+    wait_until_idle = AsyncMock()
+    monkeypatch.setattr(svc, "_wait_until_truly_idle", wait_until_idle)
+    delivered: list[tuple[str, dict]] = []
+
+    async def _deliver(text, route):
+        delivered.append((text, route))
+
+    monkeypatch.setattr(svc, "deliver", _deliver)
+
+    traces: list[dict] = []
+    monkeypatch.setattr(
+        "frago.telemetry.trace.trace_entry",
+        lambda **kw: traces.append(kw),
+    )
+
+    group = [{
+        "type": "scheduled_task",
+        "channel": "lark",
+        "prompt": "yo",
+        "msg_id": "msg-1",
+        "thread_id": "thread-A",
+    }]
+
+    with caplog.at_level("INFO"):
+        asyncio.run(svc._dispatch_group_tmux("thread-A", group))
+
+    scheduler.update_schedule_result.assert_called_once_with("schedule-1", "failed")
+    assert "msg-1" not in svc._schedule_msg_map
+    assert svc._total_turns.get("thread-A", 0) == 0
+    assert svc._accumulated_tokens.get("thread-A", 0) == 0
+    wait_until_idle.assert_not_awaited()
+    assert svc._message_queue.empty()
+    assert "thread-A" not in svc._bootstrapping_convs
+    assert delivered == []
+    assert f"status={status}" in caplog.text
+    assert "startup empty exit" in caplog.text
+    assert secret not in caplog.text
+    assert "delivery deferred to watcher" not in caplog.text
+    error_traces = [t for t in traces if t.get("data_type") == "error"]
+    assert len(error_traces) == 1
+    assert error_traces[0]["data"]["status"] == status
+    assert secret not in error_traces[0]["data"]["detail"]
+    assert len(error_traces[0]["data"]["detail"]) <= 200
+
+
+def test_consecutive_error_turns_keep_failure_count_and_evict_session(monkeypatch):
+    from frago.server.services.primary import dispatcher as pa_dispatcher
+
+    svc = _fresh_pa()
+    pool = FakePool()
+    pool.status = "error"
+    pool.reply_text = "idle-empty-exit"
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
+    monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)  # noqa: ARG005
+
+    for idx in range(pa_dispatcher.EVICT_AFTER_CONSECUTIVE_SEND_FAILURES):
+        group = [{
+            "type": "user_message",
+            "channel": "lark",
+            "prompt": f"yo-{idx}",
+            "msg_id": f"m-{idx}",
+            "thread_id": "thread-A",
+        }]
+        asyncio.run(svc._dispatch_group_tmux("thread-A", group))
+        if idx < pa_dispatcher.EVICT_AFTER_CONSECUTIVE_SEND_FAILURES - 1:
+            assert pool.evicted == []
+
+    assert pool.evicted == ["thread-A"]
+    assert svc._message_queue.empty()
+
+
+def test_startup_error_and_circuit_breaker_writeback_failed_schedules(monkeypatch):
+    from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
+    from frago.server.services.primary import dispatcher as pa_dispatcher
+
+    svc = _fresh_pa()
+    pool = FakePool()
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
+    monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)  # noqa: ARG005
+    scheduler = Mock()
+    svc._scheduler_service = scheduler
+
+    # 1. TmuxStartupError drops round and releases schedule as failed
+    svc._schedule_msg_map["msg-start"] = "sched-start"
+    monkeypatch.setattr(
+        svc._pa_tmux_runner,
+        "run",
+        Mock(side_effect=TmuxStartupError("boot fail", "startup tail")),
+    )
+    asyncio.run(svc._dispatch_group_tmux("thread-A", [{
+        "type": "scheduled_task",
+        "channel": "lark",
+        "prompt": "yo",
+        "msg_id": "msg-start",
+        "thread_id": "thread-A",
+    }]))
+    scheduler.update_schedule_result.assert_called_with("sched-start", "failed")
+    assert "msg-start" not in svc._schedule_msg_map
+
+    # 2. Circuit breaker after MAX_DISPATCH_RETRIES also releases schedule as failed
+    svc._schedule_msg_map["msg-cb"] = "sched-cb"
+    monkeypatch.setattr(
+        svc._pa_tmux_runner,
+        "run",
+        Mock(side_effect=TmuxSendError("thread-A", "send fail")),
+    )
+    asyncio.run(svc._dispatch_group_tmux("thread-A", [{
+        "type": "scheduled_task",
+        "channel": "lark",
+        "prompt": "yo",
+        "msg_id": "msg-cb",
+        "thread_id": "thread-A",
+        pa_dispatcher._DISPATCH_RETRY_KEY: pa_dispatcher.MAX_DISPATCH_RETRIES,
+    }]))
+    scheduler.update_schedule_result.assert_called_with("sched-cb", "failed")
+    assert "msg-cb" not in svc._schedule_msg_map
+
+
+def test_failed_turn_routes_through_svc_writeback_schedules(monkeypatch):
+    svc = _fresh_pa()
+    pool = FakePool()
+    pool.status = "error"
+    pool.reply_text = "failed turn"
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
+    monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)  # noqa: ARG005
+    called: list[tuple[list[dict], str]] = []
+    monkeypatch.setattr(
+        svc,
+        "_writeback_schedules",
+        lambda grp, *, status="dispatched": called.append((grp, status)),
+    )
+
+    group = [{"type": "scheduled_task", "channel": "lark", "prompt": "yo", "msg_id": "m1", "thread_id": "thread-A"}]
+    asyncio.run(svc._dispatch_group_tmux("thread-A", group))
+
+    assert len(called) == 1
+    assert called[0][1] == "failed"
 
 
 def test_ok_status_clears_suspended(monkeypatch):

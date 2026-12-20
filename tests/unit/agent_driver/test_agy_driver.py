@@ -1401,6 +1401,285 @@ def test_agy_submit_with_baseline_retries_with_backoff_clears_and_raises(app_dir
     assert [s for s in sleeps if s > 0] == [0.5, 1.0]
 
 
+def test_pending_bg_tasks_does_not_mask_terminal_system_error_and_probe_finalizes_error(
+    app_dir, monkeypatch
+):
+    """P0-1 复现（4dcc73ca）：后台任务未销账但末尾已落盘 SYSTEM ERROR_MESSAGE 时，
+    latest_turn 不得吞掉 error，且完成探针在 READY_PANE 下立即以 error 收口。"""
+    _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>run job</USER_REQUEST>"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {CONVERSATION_ID}/task-12\n",
+            },
+            {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "ERROR_MESSAGE",
+                "error": "upstream stream interrupted: unexpected EOF",
+            },
+        ],
+    )
+    turn = agy_store.latest_turn(CONVERSATION_ID)
+    assert turn is not None
+    assert turn.done is False
+    assert turn.pending_bg_tasks is True
+    assert turn.turn_outcome == "error"
+    assert turn.error == "upstream stream interrupted: unexpected EOF"
+
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: CONVERSATION_ID)
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: CONVERSATION_ID)
+
+    class _IdleReadySession:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+        _poll_interval_s = 0.0
+
+        def capture_pane(self) -> str:
+            return READY_PANE
+
+        def has_live_agent(self) -> bool:
+            return True
+
+    verdict = agy_driver._completion_probe(_IdleReadySession())
+    assert verdict is not None
+    assert verdict.done is True
+    assert verdict.status == "error"
+    assert "unexpected EOF" in (verdict.text or "")
+
+
+def test_pending_bg_tasks_long_idle_frozen_transcript_finalizes_with_reply_or_error(
+    app_dir, monkeypatch
+):
+    """P0-1 复现（cc08669f + 无回复死锁，收归 AgySessionAdapter 双静默唯一真源）：
+    1) 挂账 + 已有收尾回复（形态 B 纯过渡播报）+ 终端长期空闲且双静默超窗 -> 以 ok 收口并保留正文；
+    2) 挂账 + 无回复 + transcript 有新写入时重置静默计时 -> 真正冻结超窗后以 error 收口。"""
+    import os
+
+    monkeypatch.setattr(agy_driver, "_bound_session_id", lambda _s: CONVERSATION_ID)
+    monkeypatch.setattr(agy_driver, "_claim_once", lambda _s: CONVERSATION_ID)
+    monkeypatch.setenv("FRAGO_AGY_PENDING_BG_IDLE_TIMEOUT_S", "120")
+
+    now_box = [1000.0]
+    monkeypatch.setattr(agy_store.time, "time", lambda: now_box[0])
+
+    class _IdleReadySession:
+        session_id = CONVERSATION_ID
+        cwd = "/tmp/proj"
+        native_session_id = True
+        _poll_interval_s = 0.0
+
+        def capture_pane(self) -> str:
+            return READY_PANE
+
+        def has_live_agent(self) -> bool:
+            return True
+
+    # 1) 挂账但模型已输出完整交付报告（中间无其他工具 -> 形态 B）
+    tpath = _write_transcript(
+        app_dir,
+        [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>ship</USER_REQUEST>"},
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {CONVERSATION_ID}/task-25\n",
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "完整交付报告已完成，所有步骤已落地。",
+            },
+        ],
+    )
+    os.utime(tpath, (1000.0, 1000.0))
+    sess_with_reply = _IdleReadySession()
+    v0 = agy_driver._completion_probe(sess_with_reply)
+    assert v0 is not None and v0.done is False
+
+    now_box[0] = 1060.0  # 60s < 120s，形态 B 不提前收口
+    v1 = agy_driver._completion_probe(sess_with_reply)
+    assert v1 is not None and v1.done is False
+
+    now_box[0] = 1125.0  # 125s >= 120s，强制安全收口且保留已生成正文
+    v2 = agy_driver._completion_probe(sess_with_reply)
+    assert v2 is not None
+    assert v2.done is True
+    assert v2.status == "ok"
+    assert v2.marker == "0:pending-bg-idle-complete"
+    assert "完整交付报告已完成" in (v2.text or "")
+
+    # 2) 挂账且无任何收尾回复：期间 transcript 增长会重置静默计时；真正冻结超窗后以 error 收口
+    base_records = [
+        {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>wait</USER_REQUEST>"},
+        {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": f"Tool is running as a background task with task id: {CONVERSATION_ID}/task-30\n",
+        },
+    ]
+    tpath = _write_transcript(app_dir, base_records)
+    os.utime(tpath, (2000.0, 2000.0))
+    sess_no_reply = _IdleReadySession()
+    now_box[0] = 2000.0
+    assert agy_driver._completion_probe(sess_no_reply).done is False
+
+    now_box[0] = 2100.0  # 100s 时 transcript 有新心跳落盘 -> mtime 推进，静默计时重置
+    tpath = _write_transcript(
+        app_dir,
+        base_records
+        + [
+            {
+                "step_index": 2,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": f'[Message] content=Task id "{CONVERSATION_ID}/task-30" is still running.',
+            }
+        ],
+    )
+    os.utime(tpath, (2100.0, 2100.0))
+    assert agy_driver._completion_probe(sess_no_reply).done is False
+
+    now_box[0] = 2150.0  # 距离 2100.0 仅 50s < 120s，不能收口
+    assert agy_driver._completion_probe(sess_no_reply).done is False
+
+    now_box[0] = 2225.0  # 距离 2100.0 已 125s >= 120s，收口为 error
+    v_timeout = agy_driver._completion_probe(sess_no_reply)
+    assert v_timeout is not None
+    assert v_timeout.done is True
+    assert v_timeout.status == "error"
+    assert v_timeout.marker == "0:pending-bg-idle-timeout"
+
+
+def test_async_dispatch_default_wall_timeout_safety_net(monkeypatch):
+    """P0-1 异步派发兜底墙钟上限：未显式指定 timeout 时应用默认 6h 安全网，支持环境变量覆写。"""
+    from frago.session.async_dispatch import (
+        DEFAULT_ASYNC_DISPATCH_MAX_WALL_S,
+        AsyncDispatchJob,
+        _resolve_effective_dispatch_timeout,
+    )
+
+    def _make_job(timeout):
+        return AsyncDispatchJob(
+            job_id="disp-test",
+            kind="employee",
+            mode="invoke",
+            caller_session_id="caller-1",
+            caller_employee_id=None,
+            caller_cwd="/tmp",
+            target_session_id="target-1",
+            target_name=None,
+            employee_id="frago-developer",
+            agent="agy",
+            prompt="hi",
+            task_summary="test",
+            cwd="/tmp",
+            timeout=timeout,
+        )
+
+    monkeypatch.delenv("FRAGO_ASYNC_DISPATCH_MAX_WALL_S", raising=False)
+    assert _resolve_effective_dispatch_timeout(_make_job(None)) == DEFAULT_ASYNC_DISPATCH_MAX_WALL_S
+    assert _resolve_effective_dispatch_timeout(_make_job(900)) == 900.0
+
+    monkeypatch.setenv("FRAGO_ASYNC_DISPATCH_MAX_WALL_S", "3600")
+    assert _resolve_effective_dispatch_timeout(_make_job(None)) == 3600.0
+
+    monkeypatch.setenv("FRAGO_ASYNC_DISPATCH_MAX_WALL_S", "0")
+    assert _resolve_effective_dispatch_timeout(_make_job(None)) == 0.0
+
+
+def test_prepare_agy_prompt_spools_short_message_with_chinese_quotes_and_sanitizes_preview(
+    app_dir,
+):
+    """回归（d292e410 实机）：短消息含中文双引号 “ / ” 或单引号 ‘ / ’ 时必须走文件载体且预览行无触发字符。"""
+    from frago.session.adapters import agy_records
+
+    repro_multiline = (
+        "理解不正确。\n\n"
+        "1，酷炫而低调的彩色背景\n"
+        "2，所有的界面不是“窗口”的体感，而是整个背景就是每一个窗口的最外层容器。\n\n"
+        "其他菜单也类似。"
+    )
+    prepared = agy_driver._prepare_agy_prompt(repro_multiline, session_id="webui-quote-repro")
+    assert "<frago-prompt-file " in prepared
+    assert agy_driver._AGY_MAC_OPTION_TRIGGER_RE.search(prepared) is None
+
+    restored, _ = agy_records._split_user_input(f"<USER_REQUEST>\n{prepared}\n</USER_REQUEST>")
+    assert restored == repro_multiline
+
+    # 首行本身含中文双引号 / 单引号时，preview_suffix 同样不能残留 “ / ” / ‘ / ’
+    single_line_quote = "请把“窗口”改成‘平铺’样式，≤ 3 列"
+    prepared_single = agy_driver._prepare_agy_prompt(
+        single_line_quote, session_id="webui-quote-first-line"
+    )
+    assert "<frago-prompt-file " in prepared_single
+    assert agy_driver._AGY_MAC_OPTION_TRIGGER_RE.search(prepared_single) is None
+    assert '"窗口"' in prepared_single
+    restored_single, _ = agy_records._split_user_input(
+        f"<USER_REQUEST>\n{prepared_single}\n</USER_REQUEST>"
+    )
+    assert restored_single == single_line_quote
+
+
+def test_prepare_agy_prompt_keeps_plain_short_messages_and_decision_answers_inline(app_dir):
+    """不含 macOS Option-as-Alt 触发字符的短消息与决策卡回传维持内联直投，不额外落文件。"""
+    answer = "【answer】A · 修复并恢复会话 —— 注入官方关闭开关并重启生效（不提交推送）"
+    assert agy_driver._prepare_agy_prompt(answer, session_id="webui-plain") == answer
+
+
+def test_tmux_open_injects_agy_mac_option_as_alt_disable_by_default(app_dir):
+    """agy 会话经 TmuxAgentSession.open() 启动时默认注入 AGY_CLI_MAC_OPTION_AS_ALT=0，允许显式覆写。"""
+    from frago.agent_driver.driver import load_driver
+    from frago.agent_driver.tmux_session import TmuxAgentSession
+
+    calls: list[list[str]] = []
+
+    def _fake_runner(argv: list[str]) -> str:
+        calls.append(list(argv))
+        if argv[:2] == ["tmux", "capture-pane"]:
+            return ">\n? for shortcuts\n"
+        return ""
+
+    drv = load_driver("agy")
+    sess = TmuxAgentSession(
+        "webui-mac-opt-default",
+        drv,
+        str(app_dir),
+        runner=_fake_runner,
+        sleep=lambda _s: None,
+    )
+    sess.open(ready_timeout_s=1.0)
+    new_session_cmd = next(c for c in calls if c[:2] == ["tmux", "new-session"])
+    assert "AGY_CLI_MAC_OPTION_AS_ALT=0" in new_session_cmd
+
+    calls.clear()
+    sess_override = TmuxAgentSession(
+        "webui-mac-opt-override",
+        drv,
+        str(app_dir),
+        env={"AGY_CLI_MAC_OPTION_AS_ALT": "1"},
+        runner=_fake_runner,
+        sleep=lambda _s: None,
+    )
+    sess_override.open(ready_timeout_s=1.0)
+    override_cmd = next(c for c in calls if c[:2] == ["tmux", "new-session"])
+    assert "AGY_CLI_MAC_OPTION_AS_ALT=1" in override_cmd
+    assert "AGY_CLI_MAC_OPTION_AS_ALT=0" not in override_cmd
+
+
+
+
 
 
 

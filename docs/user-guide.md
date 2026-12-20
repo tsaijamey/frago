@@ -1,253 +1,241 @@
 # User Guide
 
-[简体中文](user-guide.zh-CN.md)
+English · [简体中文](user-guide.zh-CN.md) · [Back to README](../README.md)
 
-## Browser Commands
+This guide starts from the cockpit and moves to daily work. The first five minutes use only the browser UI. Commands appear later for repeatable tasks, with links to the deep-dive pages.
 
-All browser control goes through `frago browser <command>`:
+## Your First 5 Minutes
 
-```bash
-# Navigation
-frago browser navigate <url>
-frago browser status
+No terminal is needed for the first win. After the installer starts the service and opens `http://127.0.0.1:8093`, complete three steps.
 
-# Interaction
-frago browser click <selector>
-frago browser scroll <distance>
-frago browser wait <seconds>
+### Step 1: Open the Cockpit and Finish Setup
 
-# JavaScript
-frago browser exec-js <expression> --return-value
+1. Open `http://127.0.0.1:8093` in your browser. The installer opens it for you.
+2. On first launch the `#setup` wizard asks for language, model provider, and API key. Click the read-only connectivity test and confirm it passes. Turn hook review on or off as you prefer.
+3. Finish the wizard and enter the cockpit.
 
-# Screenshots
-frago browser screenshot <output_file>
+`#setup` covers language, model provider and key, connectivity testing, and hook review. For Feishu channels, Chrome for Testing pre-download, or autostart, see [Installation](installation.md).
 
-# Visual effects
-frago browser spotlight <selector> --life-time 3
-frago browser highlight <selector> --color "#FF6B6B"
-frago browser annotate <selector> "text" --position top
-```
+### Step 2: Delegate One Small Job
 
-Every page command targets a **tab group**: pass `--group <name>`
-explicitly, or let it default to `$FRAGO_CURRENT_RUN`. Groups are real
-browser tab groups — `navigate` replaces the group's current tab, and
-`--new` is the only way to open another one.
+1. Open **Employees** in the sidebar.
+2. Click `personal-assistant` or `hr`. A new session opens with that role's context.
+3. Describe one small task in plain language, for example "Turn this week's loose notes into a prioritized list and save it as a file."
+4. Watch the task timeline. If a choice is yours to make, the employee emits one decision card. Pick an option and the job continues.
 
-There are two backends. The default **extension** backend drives the
-browser's own real profile and needs no flags — the browser is Chrome
-for Testing, which frago fetches itself, falling back to one you
-installed only if the fetch fails. If the extension isn't connected, the
-answer is `frago browser start`, not a backend switch: a browser window
-appearing is expected. The **CDP** backend (`-b cdp`) is reserved for
-the virtual desktop stage and its recorder — a truly headless stage
-browser and a separate recorder instance — so it is not a general
-fallback for ordinary page work. See
-[Browser Support](browser-support.md) for details.
+### Step 3: Find the Output in Data
 
-### Proxy Configuration
+Open **Data** in the sidebar and find the new folder. Outputs land under `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/`. Preview files in the cockpit, or open the folder from **Files**.
 
-```bash
-# Environment variables
-export HTTP_PROXY=http://proxy.example.com:8080
-export HTTPS_PROXY=http://proxy.example.com:8080
+You have finished the first loop when you see one task timeline, at most one decision card, and one saved file under `~/.frago/data/`.
 
-# CLI parameters (global flags, placed before the subcommand)
-frago --proxy-host proxy.example.com --proxy-port 8080 browser navigate https://example.com
-frago --no-proxy browser navigate https://example.com
-```
+## Inside the Cockpit
 
-## Recipe Management
+### The Ten Sidebar Items
 
-```bash
-# Discovery
-frago recipe list                    # List all recipes
-frago recipe list --format json      # JSON format (for AI)
-frago recipe list --source user      # Filter by source
-frago recipe list --type atomic      # Filter by type
+| Item | What it shows | Common action |
+|---|---|---|
+| Tasks | Sessions, timelines, clone trees | Start or inspect an agent task |
+| Desktop | Virtual desktop stage | Watch or record a stage run |
+| Pairs | Paired sessions | Read another session beside yours |
+| Employees | Digital employee posts | Open a session or manage a role |
+| Recipes | Local, community, and official recipes | Browse, inspect, run |
+| Todos | Local todo list | Capture follow-up items |
+| Schedules | Timed recipe, prompt, and command runs | Enable, run, inspect history |
+| Data | `~/.frago/data` folders and artifacts | Read or locate outputs |
+| Files | Local file tree | Browse project files |
+| Settings | AI providers, Harness tools, sidecar, resources, appearance | Configure keys and kernels |
 
-# Information
-frago recipe info <name>             # View details
-frago recipe info <name> --format json
+### Decision Cards and the Decision Inbox
 
-# Execution
-frago recipe run <name> --params '{"url": "..."}'
-frago recipe run <name> --params-file params.json
-frago recipe run <name> --output-file result.txt
-frago recipe run <name> --output-clipboard
-frago recipe run <name> --timeout 300
-```
+A decision card pauses a live session until you choose. Four shapes exist: single choice, multiple choice, free text, or choice plus text. Each option has a short key, a name, and the effect of picking it. The employee may mark one option as recommended.
 
-### Recipe Priority
+A decision inbox item is non-blocking. Use it for unattended or scheduled work, where interactive cards are disabled. The cockpit lists open items for later review.
 
-```
-1. User (~/.frago/recipes/)                 ← Higher (personal)
-2. Community (~/.frago/community-recipes/)  ← Lower (installed)
-```
+## Working with Digital Employees
 
-### Where recipes come from
+### Two Built-in Employees
 
-**The install bundles none.** A fresh frago can run nothing until you write
-a recipe or install one — which is the point: what a machine can do is
-visible in what has been put on it, not hidden in the wheel.
+`hr` defines new roles and `personal-assistant` handles daily coordination. Both appear on first start and open from the Employees page. Run `frago employee list` to see posts from a terminal.
 
-Public recipes (YouTube, Bilibili, arXiv, Feishu/Lark, WeChat, TTS, vision
-classification, ...) live in [frago-recipe-community](https://github.com/tsaijamey/frago-recipe-community) and install on
-demand:
+### Hire and Bind
+
+Ask `hr` to design a post, or create one from the terminal:
 
 ```bash
-frago recipe search <keyword>
-frago recipe install community:<recipe-name>
-frago recipe list --source community
+frago employee hire researcher \
+  --title "Researcher" --role-type execution --kernel-mode follow_main \
+  --description "Collect and summarize sources" --scope "Read-only research"
 ```
 
-Wrote one worth sharing? `frago recipe share <name>` opens the pull request
-for you.
-
-The recipe command group also offers `plan`, `create`, `schedule`,
-`publish`, `search`, `update`, `uninstall` and more — see
-[Recipe System Guide](recipes.md).
-
-## Output and knowledge capture
-
-> The old Run system (`run init` / `set-context` / `archive` / `insights`) is retired, and
-> `~/.frago/projects/` is now frago's own session ledger, which agents don't write to.
+Each post binds an execution kernel. Change the kernel without touching the post definition:
 
 ```bash
-# Look for an existing home before creating one
-frago context data:<keyword>
-
-# Save what you learned into a knowledge domain, as you go
-frago def list                       # Which domains exist
-frago <domain> find                  # What the domain already holds
-frago <domain> save --name=<doc> \
-  --data='{"tags":["..."]}' --content='[...]'
-
-# Look up something you did before
-frago session search "<a sentence>"  # By meaning, across Claude Code, codex and opencode
+frago employee bind researcher --kernel codex   # Switch this post to Codex
 ```
 
-### Output directory structure
+`--kernel-mode` is chosen at hire time. `follow_main` tracks the global main kernel; `pinned` keeps the chosen kernel. For the full kernel list and adaptation matrix, see [Agent Cores](agent-cores.md).
 
-Output always lands in `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/`. Both levels are required:
-
-```
-~/.frago/data/research/20260812-youtube-transcript/
-├── scripts/                  # Validated scripts
-├── outputs/                  # Result files
-└── screenshots/              # Timestamped screenshots
-```
-
-
-## Session Monitoring
+### Hand Off Across Roles
 
 ```bash
-frago session list                   # List sessions (all agent types)
-frago session list --status running  # Filter by status
-frago session list --agent-type opencode  # Filter by agent (claude|opencode|coreagent|cursor|cline)
-frago session show <session_id>      # Show details
-frago session search "keyword"       # Search transcripts
-frago session watch                  # Watch latest session
-frago session watch <session_id>     # Watch specific session
-frago session sync --all             # Re-sync Claude Code / opencode sessions
-frago session clean                  # Clean stale records
-frago session delete <session_id>    # Delete one session
+frago employee discover --domain research            # Find the post that governs a domain
+frago employee invoke writer "Draft release notes"   # Guarded cross-role handoff
+frago employee ask researcher "Confirm this figure"  # Async peer question
 ```
 
-Sessions from multiple agent runtimes (Claude Code, codex, opencode,
-Cursor, Cline) are normalized into `~/.frago/sessions/`; frago's own
-agent runs land there as `coreagent`.
+Inside an interactive session, `invoke` and `ask` return asynchronously and post results back to the caller. Add `--wait` to block for the answer. Shared files under `~/.frago/data` and session history carry the context.
 
-## Web Service
+### Run Same-Role Clones
+
+An execution employee can split parallel work into same-role clones from inside its own session. Clones inherit the role context and rules, work in isolated directories, and report back when finished. The cap is `depth=1`: a clone cannot spawn another clone, and management posts cannot clone.
 
 ```bash
-frago start             # Start the service and open the UI in your browser
-frago server start      # Start on port 8093
-frago server stop       # Stop server
-frago server status     # Check status
-frago server --debug    # Foreground with logs
+frago employee clone --label "tests-a" --cwd ../wt-a "Add API tests"  # Run inside an execution employee session (depth=1)
+frago employee clone --label "tests-b" --async "Add UI tests"         # Non-blocking clone with callback
 ```
 
-Access: `http://127.0.0.1:8093`
+## Daily Capabilities
 
-### Features
+### Signed-In Browser
 
-- **Sessions**: live timeline of agent sessions and their records
-- **Desktop**: the virtual desktop stage an agent drives for recording and
-  demos
-- **Pairs**: two people's sessions side by side
-- **Recipes**: browse local and community recipes, inspect parameters, run
-  with one click
-- **Todos**: the local todo list, one JSON file per todo
-- **Schedules**: recipes re-run at a fixed interval by the server
-- **Data**: back up `~/.frago` to your own git remote
-- **Files**: browse this machine's directory tree
-- **Tasks**: start a new agent task and watch it run
-- **Skills**: manage installed skills
-- **Workspace**: discovered projects, and the agent resources collected
-  from them
-- **Guide**: built-in documentation
-- **Settings**: prompting capability (static rules + LightAgent), model
-  profiles, CLI agents, task channels, official command/skill sync,
-  appearance, about
-
-## Resources & Sync
-
-Recipes and skills move between machines through three separate paths.
-
-### Project resources (workspace)
+`frago browser` uses the extension bridge by default and drives your signed-in Chrome for Testing profile. Pages open in colored tab groups, and background scrolling does not steal focus. If the extension is not ready, run `frago browser start`; error `-32003` is the cue. For every flag and visual tool, see [Browser Support](browser-support.md).
 
 ```bash
-frago workspace set-scan-roots ~/repos/ ~/work/   # Where to look for projects
-frago workspace list                              # Discovered projects
-frago workspace collect --dry-run                 # Preview what would be collected
-frago workspace pending                           # Deployments waiting from another device
+frago browser start                                      # Launch the extension bridge browser
+frago browser navigate https://example.com --group work  # Open or replace the group tab
+frago browser screenshot ~/.frago/data/research/20261217-page/page.png --group work
 ```
 
-`workspace` collects agent resources — skills, `CLAUDE.md`, project
-memories — from your configured scan roots.
+### Virtual Desktop
 
-### Session records
+`frago desktop` runs a scriptable stage with a tmux terminal, browser window, images, video, slides, caption straps, and voice. Use it for demos and recordings without taking over your desktop.
 
 ```bash
-frago session sync           # Pull Claude Code / opencode sessions into ~/.frago/sessions/
-frago session sync --all     # Sync all projects
-frago session sync --force   # Re-sync existing sessions too
+frago desktop status      # Check whether the stage is running
+frago desktop up          # Bring the stage up
+frago desktop play '["rec start --name demo", "browser open https://example.com", "rec stop"]'
 ```
 
-### Official resources
+Detailed stage commands live in `frago book desktop-usage` and [Browser Support](browser-support.md).
 
-**Settings → Resources** toggles scheduled sync of official commands and
-skills. Recipes are not part of it — they come from the community
-repository, on the schedule you choose, via `frago recipe update`.
-Secrets are never synced anywhere.
+### Zero-Token Recipes
+
+Recipes turn a working exploration into code that runs without a model. The package ships three Official Feishu recipes: `feishu_console`, `feishu_send_message`, and `feishu_stream_messages`. Lookup order is User > Community > Official.
+
+```bash
+frago recipe list                          # List recipes from all sources
+frago recipe list --source user            # Only your recipes (user|community|all)
+frago recipe info feishu_console           # Show metadata and parameters
+frago recipe run feishu_console --params '{"action":"status"}'
+```
+
+Create or revise a recipe:
+
+```bash
+frago recipe plan my_report --prompt "Build a weekly summary from local files"
+frago recipe create my_report
+frago recipe validate ~/.frago/recipes/atomic/system/my_report
+```
+
+Recipes run in kernel-level path isolation (`bwrap` or `sandbox-exec`). Secrets and outbound network are not isolated. Full workflow syntax and secrets handling are in [Recipes](recipes.md).
+
+### Schedules
+
+Schedules run a recipe, a natural-language prompt, or a shell command on an interval or cron expression.
+
+```bash
+frago schedule add my_report --cron "0 8 * * *" --employee analyst --notify-on change
+frago schedule list          # List all schedules
+frago schedule run <id>      # Trigger once without changing the cadence
+frago schedule history <id>  # Inspect past runs
+```
+
+### Memory, Data, and Knowledge
+
+Four places hold memory across sessions:
+
+- Data folders: `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/`; find existing homes with `frago context data:<keyword>`.
+- Knowledge domains: `frago def list`, `frago <domain> find`, and `frago <domain> save`.
+- Session memory: `frago session list`, `frago session search`, and `frago session ask`.
+- Todos: `frago todo list`, `frago todo add`, and `frago todo done <id>`.
+
+`frago session list --agent-type` accepts `claude|opencode|codex|coreagent|agy|all`. `session search` scans the Claude Code, OpenCode, and Codex stores.
+
+```bash
+frago context data:weekly-report
+frago session list --agent-type claude
+frago session search "pricing table decision" --days 30 --top 5
+```
+
+### Vibe Teaming and Remote Control
+
+Vibe teaming pairs two people's sessions across machines. Remote control sends briefs to another frago instance, such as a server deployment.
+
+```bash
+frago team open                         # Start a pair and print the join code
+frago team join --team-code <code>      # Join from the other machine
+frago team send --team-code <code> "Check the staging logs"
+frago remote add prod --url <url> --token <token>
+frago remote send prod "Run the nightly report"
+```
+
+### Usage and Project Resources
+
+`frago usage report` merges daily token counts from three sources. `frago workspace` gathers skills, memories, and project files from your scan roots into `~/.frago/workspaces/`.
+
+```bash
+frago usage report                        # Daily token usage
+frago workspace set-scan-roots ~/repos/   # Choose directories to scan
+frago workspace list                      # List discovered projects
+frago workspace collect --dry-run         # Preview what would be collected
+```
+
+## Command Cheat Sheet by Task
+
+| Task | Commands | Details |
+|---|---|---|
+| Daily start | `frago start`, `frago server status`, `frago doctor` | [Installation](installation.md) |
+| Employees | `frago employee list/show/hire/bind/invoke/ask/clone` | [Agent Cores](agent-cores.md) |
+| Browser | `frago browser start/navigate/screenshot/stop` | [Browser Support](browser-support.md) |
+| Desktop | `frago desktop status/up/play/slide/strap/say` | [Browser Support](browser-support.md) |
+| Recipes | `frago recipe list/info/run/plan/create/validate` | [Recipes](recipes.md) |
+| Schedules | `frago schedule add/list/toggle/run/history/remove` | This page |
+| Memory | `frago context data:`, `frago def list`, `frago session search/ask` | [Concepts](concepts.md) |
+| Pairing | `frago team open/join/read/send/verify`, `frago remote add/send/chat` | [Server Deployment](server-deployment.md) |
+| Scenarios | End-to-end plays | [Examples](examples.md) |
+| Usage and workspace | `frago usage report`, `frago workspace collect` | This page |
+| Health check | `frago doctor`, `frago doctor --json` | This page |
 
 ## Troubleshooting
 
-### CDP Connection
-
-The CDP backend serves the virtual desktop stage and its recorder: a
-frago-managed browser instance, never a hand-launched Chrome. Ordinary
-page work stays on the default extension backend.
+### Run Doctor First
 
 ```bash
-frago browser -b cdp start --headless   # Dedicated headless instance (port 9222)
-frago browser status                    # Health check
-frago browser -b cdp stop               # Tear it down
+frago doctor           # Check uv, Python, CoreAgent, profiles, port 8093, browser, autostart
+frago doctor --json    # Machine-readable output for scripts
 ```
 
-- Ports are whitelisted: **9222** (default) and **9223** (the stage's recorder). Any other value is rejected.
-- While the virtual desktop stage is running, its actor lives on **9222** — `-b cdp start` replaces whatever is already on that port, so check `frago desktop status` first.
-- Never launch a browser with raw `--remote-debugging-port`; the extension backend already covers ordinary page work, and `-b cdp` covers the stage's headless and separate-instance needs.
+Start every investigation with `frago doctor`. It reports which check failed and the command that fixes it.
 
-### Common Issues
+### Common Fixes
 
-| Problem | Solution |
-|---------|----------|
-| CDP timeout | Ensure the CDP instance is running: `frago browser -b cdp start` (check `frago desktop status` first if the stage is up) |
-| Recipe not found | Check spelling with `frago recipe list` |
-| Screenshot failed | Use absolute paths, ensure directory exists |
-| Node.js version | Use nvm: `nvm install 20 && nvm use 20` |
+| Problem | Fix |
+|---|---|
+| Port 8093 busy | Run `frago server status`, then `frago server stop` and `frago start` |
+| Model provider missing | Open `#setup` or **Settings → AI Providers**, enter the key, run the connectivity test |
+| Browser bridge not ready | Run `frago browser start`; check for error `-32003` |
+| Recipe not found | Run `frago recipe list` and `frago recipe list --source all`; check the name spelling |
+| Output missing in Data | Confirm `~/.frago/data/<subject>/<YYYYMMDD>-<slug>/` exists; refresh **Data** |
+| Scheduled run missed | Run `frago schedule history <id>` and `frago schedule list`; check the toggle state |
+| Kernel missing | Run `frago profile targets`; a missing default kernel exits with code 3 |
+| Usage report is empty | Run `frago usage report --day <YYYY-MM-DD>` and check the three source stores |
+| Workspace resources missing | Run `frago workspace list`; set scan roots with `frago workspace set-scan-roots` |
 
----
+## Next Steps
 
-**Next**: [Concepts](concepts.md) · [Recipes](recipes.md)
+- Understand the model: [Concepts](concepts.md)
+- Compare kernels: [Agent Cores](agent-cores.md)
+- Follow end-to-end plays: [Examples](examples.md)
+- Run on a server: [Server Deployment](server-deployment.md)
+- Back to [README](../README.md)

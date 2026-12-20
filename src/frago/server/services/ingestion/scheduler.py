@@ -59,10 +59,10 @@ class IngestionScheduler:
         self._channel_tasks: dict[str, asyncio.Task[None]] = {}
         self._stop_event = asyncio.Event()
         self._lock = asyncio.Lock()
-        # Phase 3 (去账本): 渠道重投防御从 board.append_msg 线性扫描降级为轻量内存
-        # seen-set（够用——只防 lark WS / email re-poll 的 msg_id 重复）。FIFO 截断
-        # 防无界增长；重启丢失无妨（重启后渠道游标本就重置）。
-        self._seen_msg_ids: dict[str, None] = {}
+        # Phase 3 (去账本) + #175 (CommunicationChannel 实例隔离):
+        # 按通道实例名 channel_name 维护独立 FIFO 有界去重桶，既防单通道 lark WS /
+        # email 重投，又避免同群多机器人跨通道互相误吞及高流量通道挤出低流量通道历史。
+        self._seen_msg_ids_by_channel: dict[str, dict[str, None]] = {}
         self._seen_cap = 5000
         # Set by PrimaryAgentService after initialization
         self._pa_enqueue: asyncio.coroutines | None = None
@@ -119,6 +119,14 @@ class IngestionScheduler:
     def active_channel_names(self) -> list[str]:
         return list(self._channel_tasks.keys())
 
+    def _prune_seen_buckets(self, active_channels: list[ChannelConfig]) -> None:
+        """清理 reload 后已移除或停用通道的残留去重桶，保留仍在用通道的幂等历史。"""
+        active_names = {(c.name or "").strip() for c in active_channels}
+        for stale_name in [
+            name for name in self._seen_msg_ids_by_channel if name not in active_names
+        ]:
+            self._seen_msg_ids_by_channel.pop(stale_name, None)
+
     async def reload(
         self,
         *,
@@ -130,6 +138,7 @@ class IngestionScheduler:
             await self.stop()
             active = [c for c in channels if c.enabled]
             self._channels = active
+            self._prune_seen_buckets(active if enabled else [])
             if enabled and active:
                 await self.start()
                 return {
@@ -206,12 +215,22 @@ class IngestionScheduler:
             except TimeoutError:
                 continue
 
+    @staticmethod
+    def _channel_recipe_params(ch: ChannelConfig) -> tuple[dict[str, Any], str | None]:
+        """Build recipe params and normalized secret_profile for a channel instance."""
+        params: dict[str, Any] = {"notify_recipe": ch.notify_recipe}
+        profile = (ch.secret_profile or "").strip() or None
+        if profile:
+            params["secret_profile"] = profile
+        return params, profile
+
     async def _poll_channel(self, ch: ChannelConfig) -> None:
         """Call poll_recipe, parse return value, ingest each message, deliver to PA."""
+        poll_params, profile = self._channel_recipe_params(ch)
         result = await asyncio.to_thread(
             self._runner.run, ch.poll_recipe,
-            params={"notify_recipe": ch.notify_recipe},
-            secret_profile=ch.secret_profile,
+            params=poll_params,
+            secret_profile=profile,
         )
         if not result.get("success"):
             logger.warning(
@@ -235,15 +254,17 @@ class IngestionScheduler:
         if new_count:
             logger.info("Poll %s: %d new message(s) ingested into TaskBoard", ch.poll_recipe, new_count)
 
-    def _seen(self, msg_id: str) -> bool:
-        """Record msg_id; return True if it was already seen (FIFO-capped)."""
-        if msg_id in self._seen_msg_ids:
+    def _seen(self, channel_name: str, msg_id: str) -> bool:
+        """Record (channel_name, msg_id); return True if already seen in this channel (FIFO-capped)."""
+        ch_key = (channel_name or "").strip()
+        bucket = self._seen_msg_ids_by_channel.setdefault(ch_key, {})
+        if msg_id in bucket:
             return True
-        self._seen_msg_ids[msg_id] = None
-        if len(self._seen_msg_ids) > self._seen_cap:
-            # drop oldest (insertion-ordered dict)
-            oldest = next(iter(self._seen_msg_ids))
-            self._seen_msg_ids.pop(oldest, None)
+        bucket[msg_id] = None
+        while len(bucket) > self._seen_cap:
+            # drop oldest within this channel's bucket (insertion-ordered dict)
+            oldest = next(iter(bucket))
+            bucket.pop(oldest, None)
         return False
 
     async def ingest_message(self, ch: ChannelConfig, msg: dict[str, Any]) -> bool:
@@ -259,13 +280,14 @@ class IngestionScheduler:
             logger.warning("Channel %s: message missing required fields, skipping", ch.name)
             return False
 
-        # Channel redelivery defense: lark WS / email re-poll can deliver the same
-        # msg_id twice. Without this gate the second delivery produces a second PA
-        # round-trip and a second reply.
-        if self._seen(msg_id):
+        # Channel redelivery defense (per CommunicationChannel instance): lark WS /
+        # email re-poll can deliver the same msg_id twice within one channel, while
+        # distinct channel instances (e.g. multi-bot in one group) must stay isolated.
+        channel_name = (ch.name or "").strip()
+        if self._seen(channel_name, msg_id):
             logger.info(
                 "Channel %s: duplicate msg %s (seen-set hit) — skip PA enqueue",
-                ch.name, msg_id,
+                channel_name or ch.name, msg_id,
             )
             return False
 
@@ -353,15 +375,16 @@ class IngestionScheduler:
             SupervisedRecipe,
         )
 
+        stream_params, profile = self._channel_recipe_params(ch)
         spec = SupervisedRecipe(
             recipe=ch.poll_recipe,
-            params={"notify_recipe": ch.notify_recipe},
+            params=stream_params,
             restart_policy="always",
             max_backoff=60,
             initial_backoff=2,
             startup_delay=5.0,
             name=ch.name,
-            secret_profile=ch.secret_profile,
+            secret_profile=profile,
         )
         supervisor = RecipeSupervisor(
             spec,

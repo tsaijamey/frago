@@ -24,30 +24,23 @@ import {
   computeCountdownRing,
   type EmployeeModalQueueItem,
 } from '@/utils/employeeModalQueue';
+import { submitDecisionCard } from '@/commands/sessionCommands';
+import i18n from '@/i18n';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { mapIntentErrorCodeToCopy } from '@/utils/workbenchNoticeCopy';
 import EmployeeAvatar from './EmployeeAvatar';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || '';
+const MODAL_SUBMIT_FALLBACK_ERROR = '提交未送达，已保留你的选择与备注，请稍后重试';
+const MODAL_SUBMIT_TECH_ERROR_RE =
+  /\bHTTP\s*\d{3}\b|Failed to fetch|NetworkError|TypeError|SyntaxError|AbortError|ECONN|ETIMEDOUT|queue_rev|inbox_rev|boot_id|ontology|status\s*\d{3}/i;
 
-async function sendDecisionToSession(sessionId: string, text: string): Promise<void> {
-  const res = await fetch(
-    `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/send`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      // 传 wait: false 走异步入队调度，立即返回不阻塞等整轮（防 180s 超时与 120s 倒计时打架）
-      body: JSON.stringify({ text, wait: false }),
-    }
-  );
-  if (!res.ok) {
-    let detail = '';
-    try {
-      const body = (await res.json()) as { detail?: string };
-      detail = body.detail ?? '';
-    } catch {
-      detail = '';
-    }
-    throw new Error(detail || `HTTP ${res.status}`);
+/** 将底层异常或状态码映射为用户可懂的大白话，严禁向界面暴露 HTTP 状态码或工程术语（R3-C5）。 */
+export function humanizeModalSubmitError(err: unknown): string {
+  const raw = err instanceof Error ? err.message.trim() : typeof err === 'string' ? err.trim() : '';
+  if (!raw || MODAL_SUBMIT_TECH_ERROR_RE.test(raw)) {
+    return MODAL_SUBMIT_FALLBACK_ERROR;
   }
+  return raw;
 }
 
 export interface EmployeeInteractiveModalProps {
@@ -188,16 +181,64 @@ export default function EmployeeInteractiveModal({
         : trimmedNote;
 
     const targetItemId = activeItem.id;
+    const targetSessionId = activeItem.sessionId;
     setSubmitting(true);
     onSubmittingChange?.(true);
     setSubmitError(null);
     try {
-      const sender = onSendDecision ?? sendDecisionToSession;
-      await sender(activeItem.sessionId, answerText);
+      if (onSendDecision) {
+        const modalIntentId = `modal-decision-${targetItemId}-${Date.now()}`;
+        const existing = useSessionLedgerStore.getState().sessionsById[targetSessionId];
+        useSessionLedgerStore.getState().addOptimisticIntent({
+          clientIntentId: modalIntentId,
+          sessionId: targetSessionId,
+          kind: 'decision_answer',
+          text: answerText,
+          lifecycleState: 'in_flight',
+          baselineRecordMaxSeq: existing?.watermark.recordMaxSeq ?? 0,
+          source: 'modal',
+          createdAt: Date.now(),
+        });
+        try {
+          await onSendDecision(targetSessionId, answerText);
+          useSessionLedgerStore
+            .getState()
+            .transitionOptimisticIntent(targetSessionId, modalIntentId, 'settled');
+        } catch (err) {
+          useSessionLedgerStore
+            .getState()
+            .transitionOptimisticIntent(targetSessionId, modalIntentId, 'failed', {
+              errorCode: 'decision_submit_failed',
+            });
+          throw err;
+        }
+      } else {
+        // 统一走 L2 submitDecisionCard（wait: false 异步入队调度 + 存活锁 + 卡片归属上报 + 多标签页广播）
+        const res = await submitDecisionCard({
+          sessionId: targetSessionId,
+          text: answerText,
+          source: 'modal',
+          recordId: activeItem.recordId,
+          cardSessionId: targetSessionId,
+          wait: false,
+        });
+        // P1-2 修复：仅当服务端确认 settled 或 accepted_queued 才标记已决策；
+        // reconcile_offline / superseded_or_aborted 绝不谎报「已决策 · 已移出队列」。
+        if (res.outcome === 'failed') {
+          throw new Error(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), res.errorCode));
+        }
+        if (res.outcome === 'reconcile_offline') {
+          throw new Error(i18n.t('workbench.notice.offlineReconciling'));
+        }
+        if (res.outcome === 'superseded_or_aborted') {
+          onClose(true);
+          return;
+        }
+      }
       onDecided(`已选择 ${summaryText}`, targetItemId);
     } catch (err) {
       if (activeItemIdRef.current === targetItemId) {
-        setSubmitError(err instanceof Error ? err.message : '提交失败，请重试');
+        setSubmitError(humanizeModalSubmitError(err));
       }
     } finally {
       if (activeItemIdRef.current === targetItemId) {

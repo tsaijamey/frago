@@ -5,7 +5,7 @@ Document format: YAML frontmatter + content arrays in body.
 """
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,106 @@ logger = logging.getLogger(__name__)
 _MAX_COL_WIDTH = 60
 
 
+def _json_safe(value: Any) -> Any:
+    """Recursively normalize YAML-decoded values into JSON-serializable primitives."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, set):
+        return sorted((_json_safe(item) for item in value), key=str)
+    return str(value)
+
+
+def find_structured(
+    domain_dir: Path,
+    schema: dict[str, Any],  # noqa: ARG001  reserved for future schema-aware filtering
+    filters: dict[str, str] | None = None,
+    query: str | None = None,
+    sort_by: str | None = None,
+    desc: bool = False,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    """Structured machine-readable query for a single domain (used by ``--json`` & ``--query``)."""
+    import math
+
+    if not domain_dir.exists():
+        return {
+            "domain": domain_dir.name,
+            "exists": False,
+            "total": 0,
+            "shown": 0,
+            "documents": [],
+        }
+
+    docs = _load_all_docs(domain_dir)
+    if filters:
+        docs = _apply_filters(docs, filters)
+
+    if query and query.strip():
+        needle = query.strip().lower()
+        terms = [t for t in needle.split() if t]
+        matched: list[dict[str, Any]] = []
+        for doc in docs:
+            meta = doc.get("meta", {})
+            haystack = " ".join(
+                [
+                    str(meta.get("name") or doc.get("path", Path("")).stem),
+                    str(meta.get("summary") or ""),
+                    " ".join(str(t) for t in (meta.get("tags") or []))
+                    if isinstance(meta.get("tags"), list)
+                    else str(meta.get("tags") or ""),
+                    " ".join(str(e) for e in (doc.get("content") or [])),
+                ]
+            ).lower()
+            if needle in haystack or all(t in haystack for t in terms):
+                matched.append(doc)
+        docs = matched
+
+    total = len(docs)
+    if sort_by:
+        docs = sorted(
+            docs,
+            key=lambda d: str(d.get("meta", {}).get(sort_by, "")),
+            reverse=desc,
+        )
+
+    if limit and limit < len(docs):
+        docs = docs[:limit]
+
+    serialized = []
+    for doc in docs:
+        meta = doc.get("meta", {})
+        path: Path = doc["path"]
+        entries = doc.get("content") or []
+        rendered = _format_single_doc(doc)
+        serialized.append(
+            {
+                "name": str(meta.get("name") or path.stem),
+                "path": str(path),
+                "file_uri": path.resolve().as_uri(),
+                "meta": _json_safe(meta),
+                "entries": _json_safe(entries),
+                "entry_count": len(entries),
+                "estimated_tokens": math.ceil(len(rendered) / 1.5) if rendered else 0,
+            }
+        )
+
+    return {
+        "domain": domain_dir.name,
+        "exists": True,
+        "total": total,
+        "shown": len(serialized),
+        "documents": serialized,
+    }
+
+
 def find(
     domain_dir: Path,
     schema: dict[str, Any],  # noqa: ARG001  reserved for future schema-aware filtering
@@ -31,6 +131,7 @@ def find(
     limit: int | None = None,
     count_only: bool = False,
     full: bool = False,
+    query: str | None = None,
 ) -> str:
     """Query documents in a domain directory.
 
@@ -45,13 +146,33 @@ def find(
     if filters:
         docs = _apply_filters(docs, filters)
 
+    if query and query.strip():
+        needle = query.strip().lower()
+        terms = [t for t in needle.split() if t]
+        matched = []
+        for doc in docs:
+            meta = doc.get("meta", {})
+            haystack = " ".join(
+                [
+                    str(meta.get("name") or doc.get("path", Path("")).stem),
+                    str(meta.get("summary") or ""),
+                    " ".join(str(t) for t in (meta.get("tags") or []))
+                    if isinstance(meta.get("tags"), list)
+                    else str(meta.get("tags") or ""),
+                    " ".join(str(e) for e in (doc.get("content") or [])),
+                ]
+            ).lower()
+            if needle in haystack or all(t in haystack for t in terms):
+                matched.append(doc)
+        docs = matched
+
     total = len(docs)
 
     # Sort
     if sort_by:
         docs = sorted(
             docs,
-            key=lambda d: d.get("meta", {}).get(sort_by, ""),
+            key=lambda d: str(d.get("meta", {}).get(sort_by, "")),
             reverse=desc,
         )
 

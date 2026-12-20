@@ -281,6 +281,191 @@ def _terminate_schedule_session(
         )
 
 
+_LAST_RUN_ERROR_BUDGET = 290
+
+
+def _count_jsonl_steps_and_tools(path: Path) -> tuple[int, int]:
+    """只读统计 CoreAgent / Claude 风格 JSONL 转录中的模型步数与工具调用次数。"""
+    steps = 0
+    tool_calls = 0
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0, 0
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            obj = json.loads(stripped)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        rec_type = obj.get("type")
+        if rec_type == "assistant":
+            if obj.get("isApiErrorMessage"):
+                continue
+            steps += 1
+            msg = obj.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                tool_calls += sum(
+                    1
+                    for blk in content
+                    if isinstance(blk, dict) and blk.get("type") == "tool_use"
+                )
+        elif rec_type == "tool":
+            tool_calls += 1
+            if steps == 0:
+                steps = 1
+        elif rec_type == "thinking":
+            steps += 1
+    return steps, tool_calls
+
+
+def _count_agy_steps_and_tools(session_id: str) -> tuple[int, int]:
+    """只读统计 agy 原生 transcript.jsonl 中的模型步数与工具调用次数。"""
+    try:
+        from frago.session import agy_store
+
+        path = agy_store.transcript_path(session_id)
+        if not path.is_file():
+            return 0, 0
+        records = agy_store.read_records(path)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    steps = 0
+    tool_calls = 0
+    for rec in records:
+        if rec.get("type") == agy_store.RECORD_PLANNER:
+            calls = rec.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                steps += 1
+                tool_calls += len(calls)
+            elif (
+                (isinstance(rec.get("content"), str) and rec["content"].strip())
+                or (isinstance(rec.get("thinking"), str) and rec["thinking"].strip())
+            ):
+                steps += 1
+    return steps, tool_calls
+
+
+def _inspect_session_activity(
+    session_id: str,
+    *,
+    agent_kernel: str = "",
+    payload: dict[str, Any] | None = None,
+    cwd: str | None = None,
+) -> tuple[int, int]:
+    """只读推断本轮会话是否已实质起步：返回 ``(steps, tool_calls)``（#126）。"""
+    steps = 0
+    tool_calls = 0
+    if isinstance(payload, dict):
+        for key in ("steps", "step_count", "rounds", "num_turns"):
+            val = payload.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > steps:
+                steps = val
+        for key in ("tool_calls", "tool_call_count"):
+            val = payload.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > tool_calls:
+                tool_calls = val
+            elif isinstance(val, list) and len(val) > tool_calls:
+                tool_calls = len(val)
+
+    sid = (session_id or "").strip()
+    if not sid:
+        return steps, tool_calls
+
+    if sid.startswith("core_") or agent_kernel == "coreagent":
+        core_path = FRAGO_HOME / "coreagent" / "sessions" / f"{sid}.jsonl"
+        if core_path.is_file():
+            s2, t2 = _count_jsonl_steps_and_tools(core_path)
+            steps = max(steps, s2)
+            tool_calls = max(tool_calls, t2)
+    if agent_kernel == "agy" or (not agent_kernel and not sid.startswith("core_")):
+        s2, t2 = _count_agy_steps_and_tools(sid)
+        steps = max(steps, s2)
+        tool_calls = max(tool_calls, t2)
+    if agent_kernel == "claude":
+        with contextlib.suppress(Exception):
+            from frago.session import transcript_completion as tc_mod
+
+            cpath = tc_mod.locate_transcript(sid, cwd=cwd)
+            if cpath is not None and cpath.is_file():
+                s2, t2 = _count_jsonl_steps_and_tools(cpath)
+                steps = max(steps, s2)
+                tool_calls = max(tool_calls, t2)
+
+    if steps == 0 and tool_calls == 0:
+        with contextlib.suppress(Exception):
+            from frago.session import async_dispatch
+
+            children = async_dispatch.list_dispatch_jobs(
+                caller_session_id=sid, active_only=False
+            )
+            if children:
+                steps = 1
+                tool_calls = len(children)
+
+    return steps, tool_calls
+
+
+def _classify_failure_stage(steps: int, tool_calls: int) -> tuple[str, str]:
+    """区分「完全没起步（0 步/0 工具）」与「有过程无总结（已执行多步或调用工具但无终答）」。"""
+    if steps <= 0 and tool_calls <= 0:
+        return "not_started", "完全没起步(0步/0工具)"
+    return "midway_no_summary", f"有过程无总结({steps}步/{tool_calls}工具)"
+
+
+def _format_schedule_failure_error(
+    *,
+    prefix: str,
+    status: str,
+    exit_code: int | None,
+    detail: str,
+    session_id: str,
+    stage_label: str | None = None,
+    include_status_meta: bool = True,
+    max_len: int = _LAST_RUN_ERROR_BUDGET,
+) -> str:
+    """拼装排程失败/空答摘要（#126），控制在 290 字内确保 ``last_run.error[:300]`` 完整保留：
+    1. 状态与退出码（及阶段区分：完全没起步 vs 有过程无总结；needs_input 路径可按业务契约省略技术字段）；
+    2. 经 ``redact_secrets`` 脱敏并按预算截断的报错原话；
+    3. ``[session=<session_id>]`` 会话跳转依据（置于保留区，即使极端超长前缀也优先截断前缀绝不丢失尾部）。
+    """
+    from frago.session.ask import redact_secrets
+
+    meta_parts: list[str] = []
+    if include_status_meta:
+        code_text = str(exit_code) if exit_code is not None else "?"
+        meta_parts.extend([f"status={status}", f"exit_code={code_text}"])
+    if stage_label:
+        meta_parts.append(stage_label)
+    head = f"{prefix}（{', '.join(meta_parts)}）" if meta_parts else prefix
+    sid = (session_id or "").strip()
+    tail = f" [session={sid}]" if sid else ""
+
+    clean_detail = ""
+    if detail and detail.strip():
+        clean_detail = " ".join(redact_secrets(detail).split())
+
+    budget = max_len - len(head) - len(tail) - 1
+    if clean_detail and budget >= 12:
+        if len(clean_detail) > budget:
+            clean_detail = clean_detail[: budget - 1] + "…"
+        return f"{head}：{clean_detail}{tail}"
+    if len(head) + len(tail) > max_len:
+        if tail and len(tail) < max_len:
+            head_budget = max_len - len(tail)
+            clipped_head = (
+                head[: head_budget - 1] + "…" if head_budget >= 2 else head[:head_budget]
+            )
+            return f"{clipped_head}{tail}"
+        return f"{head}{tail}"[:max_len]
+    return f"{head}{tail}"
+
+
 def execute_prompt(
     prompt: str,
     timeout: int,
@@ -390,29 +575,97 @@ def execute_prompt(
             timeout=timeout + 60, cwd=workdir, env=proc_env,
         )
     except subprocess.TimeoutExpired:
-        err_msg = f"CoreAgent 超时（{timeout}s 未结束）"
+        steps, tool_calls = _inspect_session_activity(
+            session_id, agent_kernel="coreagent", cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix="CoreAgent 执行超时",
+            status="timeout",
+            exit_code=124,
+            detail=f"CoreAgent 超时（{timeout}s 未结束）",
+            session_id=session_id,
+            stage_label=stage_label,
+        )
         _terminate_schedule_session(onto_svc, session_id, ok=False, summary=err_msg)
         return RunOutcome(
-            ok=False, kind="prompt", error=err_msg,
-            duration_ms=int((time.monotonic() - started) * 1000), session_id=session_id,
+            ok=False,
+            kind="prompt",
+            exit_code=124,
+            error=err_msg,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            payload={
+                "error_code": "SCHEDULE_TIMEOUT",
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+                "session_id": session_id,
+            },
+            session_id=session_id,
         )
     except Exception as e:  # noqa: BLE001
-        _terminate_schedule_session(onto_svc, session_id, ok=False, summary=str(e)[:500])
+        steps, tool_calls = _inspect_session_activity(
+            session_id, agent_kernel="coreagent", cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix="CoreAgent 执行异常",
+            status="exception",
+            exit_code=1,
+            detail=str(e),
+            session_id=session_id,
+            stage_label=stage_label,
+        )
+        _terminate_schedule_session(onto_svc, session_id, ok=False, summary=err_msg)
         return RunOutcome(
-            ok=False, kind="prompt", error=str(e),
-            duration_ms=int((time.monotonic() - started) * 1000), session_id=session_id,
+            ok=False,
+            kind="prompt",
+            exit_code=1,
+            error=err_msg,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            payload={
+                "error_code": "PROMPT_EXECUTION_ERROR",
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+                "session_id": session_id,
+            },
+            session_id=session_id,
         )
 
     duration = int((time.monotonic() - started) * 1000)
     final = _last_final_line(proc.stdout or "")
     if final is None:
-        detail = (proc.stderr or "").strip().splitlines()
-        err_msg = (detail[-1] if detail else f"CoreAgent 没交结论，退出码 {proc.returncode}")[:NOTIFY_EXCERPT_LIMIT]
+        detail_lines = (proc.stderr or "").strip().splitlines()
+        raw_detail = detail_lines[-1] if detail_lines else f"CoreAgent 没交结论，退出码 {proc.returncode}"
+        steps, tool_calls = _inspect_session_activity(
+            session_id, agent_kernel="coreagent", cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix="CoreAgent 未返回结论",
+            status="no_final_output",
+            exit_code=proc.returncode,
+            detail=raw_detail,
+            session_id=session_id,
+            stage_label=stage_label,
+        )
         _terminate_schedule_session(onto_svc, session_id, ok=False, summary=err_msg)
         return RunOutcome(
-            ok=False, kind="prompt", exit_code=proc.returncode, stderr=proc.stderr or "",
+            ok=False,
+            kind="prompt",
+            exit_code=proc.returncode,
+            stderr=proc.stderr or "",
             error=err_msg,
-            duration_ms=duration, session_id=session_id,
+            duration_ms=duration,
+            payload={
+                "error_code": "NO_FINAL_OUTPUT",
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+                "session_id": session_id,
+            },
+            session_id=session_id,
         )
 
     text = str(final.get("text") or "").strip()
@@ -421,8 +674,34 @@ def execute_prompt(
     # 还没换新的那一版——旧版把「一个字没说」报成 ok，09-22~09-24 连着三天零提交都记了成功。
     if ok and not text:
         ok = False
-        final = {**final, "error": "CoreAgent 报了成功，但答案是空的——当作没办完"}
-    err_msg = "" if ok else str(final.get("error") or final.get("error_kind") or "CoreAgent 没办完")[:NOTIFY_EXCERPT_LIMIT]
+        final = {
+            **final,
+            "error_kind": final.get("error_kind") or "empty_output",
+            "error": "CoreAgent 报了成功，但答案是空的——当作没办完",
+        }
+    err_msg = ""
+    if not ok:
+        steps, tool_calls = _inspect_session_activity(
+            session_id, agent_kernel="coreagent", payload=final, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        fail_status = str(final.get("error_kind") or "error")
+        raw_detail = str(final.get("error") or final.get("error_kind") or "CoreAgent 没办完")
+        err_msg = _format_schedule_failure_error(
+            prefix="CoreAgent 执行失败",
+            status=fail_status,
+            exit_code=proc.returncode,
+            detail=raw_detail,
+            session_id=session_id,
+            stage_label=stage_label,
+        )
+        final = {
+            **final,
+            "failure_stage": stage_code,
+            "steps": steps,
+            "tool_calls": tool_calls,
+            "session_id": session_id,
+        }
     _terminate_schedule_session(
         onto_svc,
         session_id,
@@ -538,7 +817,11 @@ def decide_notification(
     # --- 从失败恢复：一定说话，否则人不知道什么时候可以停止担心 ---
     if int(prev.get("consecutive_failures", 0)) > 0 and on != "failure":
         prior = prev["consecutive_failures"]
-        tail = outcome.notify_text or "本轮已正常完成"
+        # Recipes opt in through notify_text; their raw output is not a recovery notice.
+        notify_text = (outcome.notify_text or "").strip()
+        stdout_text = (outcome.stdout or "").strip() if outcome.kind != "recipe" else ""
+        body = notify_text or stdout_text
+        tail = _notification_excerpt(body or "本轮已正常完成")
         return NotifyDecision(
             True,
             f"✅ 定时任务「{name}」恢复正常（此前连续失败 {prior} 次）\n{tail}",
@@ -572,10 +855,14 @@ def decide_notification(
 
 def _success_text(name: str, outcome: RunOutcome, *, always: bool) -> str:
     head = f"「{name}」" + ("本轮完成" if always else "输出有变化")
-    body = outcome.notify_text or outcome.stdout or "（无输出）"
+    body = (outcome.notify_text or "").strip() or (outcome.stdout or "").strip() or "（无输出）"
+    return f"{head}\n{_notification_excerpt(body)}"
+
+
+def _notification_excerpt(body: str) -> str:
     if len(body) > NOTIFY_EXCERPT_LIMIT:
-        body = body[:NOTIFY_EXCERPT_LIMIT] + "…（已截断，完整结果见任务产出）"
-    return f"{head}\n{body}"
+        return body[:NOTIFY_EXCERPT_LIMIT] + "…（已截断，完整结果见任务产出）"
+    return body
 
 
 def human_span(delta: timedelta) -> str:
@@ -659,10 +946,26 @@ def deliver(
                 reply_params={"text": text},
                 reply_context=context,
             )
-            return {"status": r.get("status", "ok"), "target": target}
+            if not isinstance(r, dict):
+                return {
+                    "status": "error",
+                    "target": target,
+                    "error": f"invalid channel delivery response ({type(r).__name__})",
+                }
+            result = {"status": r.get("status", "ok"), "target": target}
+            if result["status"] != "ok":
+                from frago.session.ask import redact_secrets
+
+                for key in ("error", "reason"):
+                    detail = r.get(key)
+                    if isinstance(detail, str) and detail.strip():
+                        result[key] = redact_secrets(detail)
+            return result
         except Exception as e:  # noqa: BLE001
             logger.exception("[schedule] deliver via channel %s failed", target)
-            return {"status": "error", "target": target, "error": str(e)}
+            from frago.session.ask import redact_secrets
+
+            return {"status": "error", "target": target, "error": redact_secrets(str(e))}
 
     return {
         "status": "error",
@@ -894,10 +1197,7 @@ def _wait_for_employee_children(
     def _all_children_finished_execution(jobs: list[Any]) -> bool:
         if not jobs:
             return False
-        for j in jobs:
-            if getattr(j, "status", None) in ("pending", "running"):
-                return False
-        return True
+        return all(getattr(j, "status", None) not in ("pending", "running") for j in jobs)
 
     idle_streak = 0
     all_done_since: float | None = None
@@ -1154,6 +1454,7 @@ def execute_employee(
     real_sid = ""
     turn_status = "error"
     answer_text = ""
+    turn_raw_delta = ""
 
     base_env = {
         "FRAGO_SESSION_ORIGIN": "schedule",
@@ -1202,6 +1503,7 @@ def execute_employee(
             )
             turn_status = str(turn.status or "ok")
             answer_text = str(turn.text or "").strip()
+            turn_raw_delta = str(getattr(turn, "raw_delta", "") or "").strip()
         else:
             raw_sid = str(uuid.uuid4())
             # 启动前即显式分离「底层 tmux 句柄名」与「对外唯一规范会话编号」，确保异常/超时
@@ -1252,8 +1554,20 @@ def execute_employee(
             _set_session_title_safe(real_sid, session_title, agent_kernel)
             turn_status = str(res.status or "ok")
             answer_text = str(res.text or "").strip()
+            turn_raw_delta = str(getattr(res, "raw_delta", "") or "").strip()
     except Exception as exc:  # noqa: BLE001
-        err_msg = f"数字员工 @{employee_id} 执行异常：{exc}"[:NOTIFY_EXCERPT_LIMIT]
+        steps, tool_calls = _inspect_session_activity(
+            real_sid, agent_kernel=agent_kernel, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix=f"数字员工 @{employee_id} 执行异常",
+            status="exception",
+            exit_code=1,
+            detail=str(exc),
+            session_id=real_sid,
+            stage_label=stage_label,
+        )
         if real_sid:
             _cleanup_employee_timeout(
                 real_sid,
@@ -1269,13 +1583,31 @@ def execute_employee(
             exit_code=1,
             error=err_msg,
             duration_ms=int((time.monotonic() - started) * 1000),
-            payload={"error_code": "EMPLOYEE_EXECUTION_ERROR", "employee_id": employee_id},
+            payload={
+                "error_code": "EMPLOYEE_EXECUTION_ERROR",
+                "employee_id": employee_id,
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+                "session_id": real_sid,
+            },
             session_id=real_sid,
             session_title=session_title,
         )
 
     if turn_status == "timeout":
-        err_msg = f"员工定时任务超时（{effective_timeout}s 未完成）"
+        steps, tool_calls = _inspect_session_activity(
+            real_sid, agent_kernel=agent_kernel, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix=f"员工定时任务 @{employee_id} 超时",
+            status="timeout",
+            exit_code=1,
+            detail=f"{effective_timeout}s 未完成",
+            session_id=real_sid,
+            stage_label=stage_label,
+        )
         _cleanup_employee_timeout(
             real_sid,
             agent_kernel,
@@ -1290,13 +1622,81 @@ def execute_employee(
             exit_code=1,
             error=err_msg,
             duration_ms=int((time.monotonic() - started) * 1000),
-            payload={"error_code": "SCHEDULE_TIMEOUT", "employee_id": employee_id, "session_id": real_sid},
+            payload={
+                "error_code": "SCHEDULE_TIMEOUT",
+                "employee_id": employee_id,
+                "session_id": real_sid,
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+            },
+            session_id=real_sid,
+            session_title=session_title,
+        )
+
+    if turn_status == "needs_input":
+        from frago.agent_driver.tmux_session import kernel_error_excerpt
+        from frago.session.ask import redact_secrets
+
+        raw_reason = answer_text
+        if not raw_reason and turn_raw_delta:
+            raw_reason = kernel_error_excerpt(turn_raw_delta)
+            if not raw_reason:
+                tail_lines = [ln.strip() for ln in turn_raw_delta.splitlines() if ln.strip()]
+                raw_reason = " | ".join(tail_lines[-2:])[:200]
+        clean_reason = redact_secrets(raw_reason).strip() if raw_reason else ""
+        steps, tool_calls = _inspect_session_activity(
+            real_sid, agent_kernel=agent_kernel, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix=f"数字员工 @{employee_id} 等待人工介入",
+            status="needs_input",
+            exit_code=2,
+            detail=clean_reason,
+            session_id=real_sid,
+            stage_label=f"可能触发登录失效、鉴权失败或交互确认，{stage_label}",
+            include_status_meta=False,
+        )
+        _terminate_schedule_session(onto_svc, real_sid, ok=False, summary=err_msg)
+        return RunOutcome(
+            ok=False,
+            kind="employee",
+            exit_code=2,
+            error=err_msg,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            payload={
+                "error_code": "EMPLOYEE_NEEDS_INPUT",
+                "employee_id": employee_id,
+                "status": "needs_input",
+                "session_id": real_sid,
+                "reason": clean_reason,
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+            },
             session_id=real_sid,
             session_title=session_title,
         )
 
     if turn_status in ("error", "failed"):
-        err_msg = (answer_text or f"数字员工 @{employee_id} 返回异常状态 {turn_status}")[:NOTIFY_EXCERPT_LIMIT]
+        from frago.agent_driver.tmux_session import kernel_error_excerpt
+
+        raw_detail = answer_text
+        if not raw_detail and turn_raw_delta:
+            raw_detail = kernel_error_excerpt(turn_raw_delta)
+        steps, tool_calls = _inspect_session_activity(
+            real_sid, agent_kernel=agent_kernel, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix=f"数字员工 @{employee_id} 执行失败",
+            status=turn_status,
+            exit_code=1,
+            detail=raw_detail or f"返回异常状态 {turn_status}",
+            session_id=real_sid,
+            stage_label=stage_label,
+        )
         _terminate_schedule_session(onto_svc, real_sid, ok=False, summary=err_msg)
         return RunOutcome(
             ok=False,
@@ -1304,7 +1704,15 @@ def execute_employee(
             exit_code=1,
             error=err_msg,
             duration_ms=int((time.monotonic() - started) * 1000),
-            payload={"error_code": "EMPLOYEE_TURN_FAILED", "employee_id": employee_id, "status": turn_status},
+            payload={
+                "error_code": "EMPLOYEE_TURN_FAILED",
+                "employee_id": employee_id,
+                "status": turn_status,
+                "session_id": real_sid,
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+            },
             session_id=real_sid,
             session_title=session_title,
         )
@@ -1323,7 +1731,18 @@ def execute_employee(
                     for j in stuck[:3]
                 ]
                 detail_suffix = "：" + ", ".join(summary_bits)
-        err_msg = f"员工定时任务超时（{effective_timeout}s 内未完成子派发收口{detail_suffix}）"
+        steps, tool_calls = _inspect_session_activity(
+            real_sid, agent_kernel=agent_kernel, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix=f"员工定时任务 @{employee_id} 超时",
+            status="timeout",
+            exit_code=1,
+            detail=f"{effective_timeout}s 内未完成子派发收口{detail_suffix}",
+            session_id=real_sid,
+            stage_label=stage_label,
+        )
         _cleanup_employee_timeout(
             real_sid,
             agent_kernel,
@@ -1338,14 +1757,35 @@ def execute_employee(
             exit_code=1,
             error=err_msg,
             duration_ms=int((time.monotonic() - started) * 1000),
-            payload={"error_code": "SCHEDULE_TIMEOUT", "employee_id": employee_id, "session_id": real_sid},
+            payload={
+                "error_code": "SCHEDULE_TIMEOUT",
+                "employee_id": employee_id,
+                "session_id": real_sid,
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+            },
             session_id=real_sid,
             session_title=session_title,
         )
 
     final_text = (cascaded_text or answer_text).strip()
     if not final_text:
-        err_msg = f"数字员工 @{employee_id} 本轮未返回有效答复"
+        from frago.agent_driver.tmux_session import kernel_error_excerpt
+
+        raw_detail = kernel_error_excerpt(turn_raw_delta) if turn_raw_delta else ""
+        steps, tool_calls = _inspect_session_activity(
+            real_sid, agent_kernel=agent_kernel, cwd=workdir
+        )
+        stage_code, stage_label = _classify_failure_stage(steps, tool_calls)
+        err_msg = _format_schedule_failure_error(
+            prefix=f"数字员工 @{employee_id} 本轮未返回有效答复",
+            status="empty_output",
+            exit_code=1,
+            detail=raw_detail or "无最终文本产出",
+            session_id=real_sid,
+            stage_label=stage_label,
+        )
         _terminate_schedule_session(onto_svc, real_sid, ok=False, summary=err_msg)
         return RunOutcome(
             ok=False,
@@ -1353,7 +1793,14 @@ def execute_employee(
             exit_code=1,
             error=err_msg,
             duration_ms=int((time.monotonic() - started) * 1000),
-            payload={"error_code": "EMPTY_OUTPUT", "employee_id": employee_id},
+            payload={
+                "error_code": "EMPTY_OUTPUT",
+                "employee_id": employee_id,
+                "session_id": real_sid,
+                "failure_stage": stage_code,
+                "steps": steps,
+                "tool_calls": tool_calls,
+            },
             session_id=real_sid,
             session_title=session_title,
         )

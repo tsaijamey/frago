@@ -25,6 +25,7 @@ directory）下，与 frago 相关的有三处：
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -35,7 +36,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Collection
+from collections import OrderedDict
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -51,6 +53,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_BINDINGS_PATH = Path.home() / ".frago" / "agy-sessions.json"
 BINDINGS_PATH = _DEFAULT_BINDINGS_PATH
 _claim_lock = threading.RLock()
+_bindings_cache_lock = threading.Lock()
+# abs_path -> ((mtime_ns, size, ino), parsed_dict)
+_bindings_cache: dict[str, tuple[tuple[int, int, int], dict[str, dict[str, Any]]]] = {}
 
 
 def _bindings_path() -> Path:
@@ -441,10 +446,99 @@ class AgyTurn:
     turn_outcome: Literal["running", "completed", "canceled", "error"] = "running"
     """本轮结构化终态枚举：running / completed / canceled / error。"""
 
+    pending_bg_task_ids: tuple[str, ...] = ()
+    """本轮尚未收到终态通知的后台任务 ID 列表（供适配器检查任务日志双静默）。"""
+
+    pending_bg_has_collab: bool = False
+    """未销账后台任务中是否包含子代理（invoke_subagent）或工作流（run_workflow）等协作任务。"""
+
+    has_pending_timers: bool = False
+    """本轮是否仍有尚未到期的一次性 Timer。"""
+
+    post_bg_tool_calls: bool = False
+    """最近一次未销账普通后台任务启动后，模型是否已继续完成至少 1 次其他工具调用。"""
+
 
 _BG_TASK_START_RE = re.compile(r"Tool is running as a background task with task id:\s*(\S+)")
 _BG_TASK_CRON_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Cron:", re.IGNORECASE)
 _BG_TASK_TIMER_DESC_RE = re.compile(r"(?m)^\s*Task Description:\s*Timer:", re.IGNORECASE)
+_BG_TASK_DAEMON_DESC_RE = re.compile(
+    r"(?im)(?:^\s*Task Description:\s*Daemon:|\"?is_?daemon\"?\s*[:=]\s*true\b)"
+)
+_BG_TASK_COLLAB_DESC_RE = re.compile(
+    r"(?im)(?:^\s*Task Description:\s*(?:Subagent|Workflow):|\b(?:invoke_subagent|run_workflow|subagent-\S+)\b)"
+)
+_BG_POLL_ONLY_TOOLS = frozenset({"schedule", "manage_task", "command_status"})
+
+DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S = 60.0
+DEFAULT_PENDING_BG_IDLE_TIMEOUT_S = 600.0
+PENDING_BG_IDLE_TIMEOUT_NOTE = (
+    "agy 后台任务长时间未收到完成通知且终端已持续空闲、转录停止更新，"
+    "已按安全上限结束本轮等待。请检查该后台命令是否已挂起或异常退出。"
+)
+
+
+def abandoned_bg_idle_timeout_s() -> float:
+    """形态 A（已继续推进并交卷型）普通后台命令的双静默收敛宽限（默认 60s）。"""
+    raw = os.environ.get("FRAGO_AGY_ABANDONED_BG_IDLE_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S
+
+
+def pending_bg_idle_timeout_s() -> float:
+    """形态 B（纯过渡播报等待型 / 子代理与工作流等待型）保守双静默兜底上限（默认 600s）。"""
+    raw = os.environ.get("FRAGO_AGY_PENDING_BG_IDLE_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_PENDING_BG_IDLE_TIMEOUT_S
+
+
+def pending_bg_task_log_path(conversation_id: str, task_id: str) -> Path:
+    """返回指定后台任务 ID 对应的 agy 任务日志路径（不判断存在与否）。"""
+    short_id = str(task_id or "").strip().rsplit("/", 1)[-1]
+    return brain_dir(conversation_id) / ".system_generated" / "tasks" / f"{short_id}.log"
+
+
+def pending_bg_dual_quiet_seconds(
+    conversation_id: str,
+    pending_task_ids: Sequence[str],
+    *,
+    transcript_file: Path | None = None,
+    now_s: float | None = None,
+) -> float | None:
+    """计算「主转录文件」与「所有未销账后台任务日志」的双静默持续秒数。
+
+    只要主转录或任意一个未销账任务日志有新写入，最新修改时间就会刷新、静默秒数归零，
+    确保绝不掐断仍在活跃输出日志的正常后台构建、全量测试或长耗时任务。
+    主转录不可读时返回 None。
+    """
+    tpath = transcript_file if transcript_file is not None else transcript_path(conversation_id)
+    try:
+        latest_mtime = float(tpath.stat().st_mtime)
+    except OSError:
+        return None
+    for tid in pending_task_ids:
+        if not tid:
+            continue
+        log_path = pending_bg_task_log_path(conversation_id, tid)
+        with contextlib.suppress(OSError):
+            if log_path.is_file():
+                log_mtime = float(log_path.stat().st_mtime)
+                if log_mtime > latest_mtime:
+                    latest_mtime = log_mtime
+    now_val = time.time() if now_s is None else float(now_s)
+    return max(0.0, now_val - latest_mtime)
 _BG_TASK_DONE_RE = re.compile(
     r'Task id "([^"]+)" (?:finished with result:|was canceled with result:|failed with)'
 )
@@ -504,6 +598,147 @@ def _is_recurring_bg_task_start(content: str) -> bool:
     同时不影响一次性 ``Timer``（``Task Description: Timer: ...``）与普通后台 shell 命令。
     """
     return bool(_BG_TASK_CRON_DESC_RE.search(content))
+
+
+def _is_truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() == "true"
+    return False
+
+
+def _extract_tool_call_args(tool_call: Any) -> dict[str, Any]:
+    if not isinstance(tool_call, dict):
+        return {}
+    for key in ("args", "arguments", "input", "parameters"):
+        raw = tool_call.get(key)
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            except (ValueError, TypeError):
+                continue
+    return {}
+
+
+def _is_daemon_tool_call(tool_call: Any) -> bool:
+    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否声明了 ``IsDaemon=true``。"""
+    if not isinstance(tool_call, dict):
+        return False
+    if _is_truthy_flag(tool_call.get("IsDaemon")) or _is_truthy_flag(tool_call.get("is_daemon")):
+        return True
+    args = _extract_tool_call_args(tool_call)
+    return _is_truthy_flag(args.get("IsDaemon")) or _is_truthy_flag(args.get("is_daemon"))
+
+
+def _is_collab_tool_call(tool_call: Any) -> bool:
+    """判断 ``PLANNER_RESPONSE.tool_calls`` 中的单条调用是否属于子代理或工作流协作任务。"""
+    if not isinstance(tool_call, dict):
+        return False
+    name = str(tool_call.get("name") or "").strip().lower()
+    return ("subagent" in name) or ("workflow" in name)
+
+
+def _is_collab_bg_task_start(record: dict[str, Any], content: str, task_id: str = "") -> bool:
+    """判断后台任务启动记录是否属于子代理（invoke_subagent）或工作流（run_workflow）。"""
+    rtype = str(record.get("type") or "").strip().upper()
+    if "SUBAGENT" in rtype or "WORKFLOW" in rtype:
+        return True
+    if "/subagent-" in task_id or "workflow" in task_id.lower():
+        return True
+    return bool(_BG_TASK_COLLAB_DESC_RE.search(content or ""))
+
+
+def _is_daemon_bg_task_start(record: dict[str, Any], content: str) -> bool:
+    """判断 ``status == RUNNING`` 的后台任务启动记录是否属于 ``IsDaemon=true`` 常驻进程（#160）。
+
+    常驻后台服务（如 dev server / file watcher / tunnel）预期持续运行直至会话结束，
+    不会在当前轮次内自行退出销账；将其从 ``pending_bg_tasks`` 豁免，避免拖死轮次判定。
+    """
+    if _is_truthy_flag(record.get("IsDaemon")) or _is_truthy_flag(record.get("is_daemon")):
+        return True
+    for container_key in ("args", "arguments", "metadata", "tool_call", "command"):
+        container = record.get(container_key)
+        if isinstance(container, dict) and (
+            _is_truthy_flag(container.get("IsDaemon"))
+            or _is_truthy_flag(container.get("is_daemon"))
+        ):
+            return True
+    return bool(_BG_TASK_DAEMON_DESC_RE.search(content))
+
+
+DEFAULT_TIMER_EXPIRY_GRACE_S = 30.0
+_TIMER_DESC_VALUE_RE = re.compile(r"(?im)^\s*Task Description:\s*Timer:\s*([^,\n]+)")
+_TIMER_DURATION_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b",
+    re.IGNORECASE,
+)
+_CREATED_AT_LINE_RE = re.compile(r"(?im)^\s*Created At:\s*(.+)$")
+
+
+def _timer_expiry_grace_s() -> float:
+    raw = os.environ.get("FRAGO_AGY_TIMER_EXPIRY_GRACE_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TIMER_EXPIRY_GRACE_S
+
+
+def _parse_timer_duration_seconds(
+    content: str,
+    *,
+    planner_duration_s: float | None = None,
+) -> float | None:
+    """解析一次性 ``Timer:`` 后台任务的定时时长（秒）。支持 ``45s`` / ``3m`` / ``1m30s`` 等格式。"""
+    match = _TIMER_DESC_VALUE_RE.search(content or "")
+    if match:
+        spec = match.group(1).strip()
+        total = 0.0
+        matched_any = False
+        for num_raw, unit_raw in _TIMER_DURATION_TOKEN_RE.findall(spec):
+            matched_any = True
+            val = float(num_raw)
+            unit = unit_raw.lower()
+            if unit.startswith("h"):
+                total += val * 3600.0
+            elif unit.startswith("m"):
+                total += val * 60.0
+            else:
+                total += val
+        if matched_any and total > 0:
+            return total
+    if planner_duration_s is not None and planner_duration_s > 0:
+        return float(planner_duration_s)
+    return None
+
+
+def _extract_planner_timer_duration(tool_call: Any) -> float | None:
+    args = _extract_tool_call_args(tool_call)
+    for key in ("DurationSeconds", "duration_seconds", "seconds"):
+        val = args.get(key)
+        if isinstance(val, int | float) and val > 0:
+            return float(val)
+    return None
+
+
+def _extract_record_created_ts(record: dict[str, Any], content: str) -> float | None:
+    dt = _parse_timestamp(record.get("created_at"))
+    if dt is not None:
+        return dt.timestamp()
+    match = _CREATED_AT_LINE_RE.search(content or "")
+    if match:
+        dt2 = _parse_timestamp(match.group(1).strip())
+        if dt2 is not None:
+            return dt2.timestamp()
+    return None
 
 
 def _is_timer_bg_task_start(content: str) -> bool:
@@ -588,13 +823,16 @@ def _update_pending_bg_tasks(
     *,
     pending_timers: set[str] | None = None,
     cron_task_ids: set[str] | None = None,
+    daemon_task_ids: set[str] | None = None,
+    is_daemon_hint: bool = False,
 ) -> bool:
     """按单条记录推进本轮后台任务与一次性 Timer 集合，并返回是否收到非终态运行中心跳提醒。
 
     入集分流：
     - 周期型 ``Cron:``：仅登记到 ``cron_task_ids``（不阻塞轮次）；
+    - 常驻后台命令 ``IsDaemon=true``：仅登记到 ``daemon_task_ids``（不阻塞轮次，#160）；
     - 一次性轮询 ``Timer:``：登记到 ``pending_timers``（若传入；否则退回 ``pending``）；
-      当任一真实后台任务收到 ``TERMINAL_RESULT`` 或非 Cron 触发器唤醒模型时，
+      当任一真实后台任务收到 ``TERMINAL_RESULT`` 或非 Cron/Daemon 触发器唤醒模型时，
       此前排队的孤儿轮询 Timer 随唤醒一并作废清空（若模型还需继续等，会在下一拍重建新 Timer）；
     - 普通一次性后台命令 / 子代理：登记到 ``pending``，仅在其自身 ``TERMINAL_RESULT`` /
       显式完结或 ``STOPPED_ALL`` 时销账，严禁因其他任务完结或心跳提醒而被误清。
@@ -603,8 +841,8 @@ def _update_pending_bg_tasks(
     - ``RUNNING_HEARTBEAT``：严禁销账，保持任务留在 ``pending`` / ``pending_timers`` 中，
       并返回 ``True`` 以指示上层清空此前缓存的过渡播报文本；
     - ``TERMINAL_RESULT``：按语义执行 ``pending.discard``，同时清空失效的 ``pending_timers``；
-    - ``TIMER_OR_TRIGGER``：按语义执行 ``discard``；若并非纯周期 ``Cron:`` 触发，一并清空
-      早先遗留的 ``pending_timers``；
+    - ``TIMER_OR_TRIGGER``：按语义执行 ``discard``；若并非纯周期 ``Cron:`` / ``Daemon`` 触发，
+      一并清空早先遗留的 ``pending_timers``；
     - ``STOPPED_ALL``：清空全部挂起后台任务与 ``pending_timers``。
     """
     record_type = record.get("type")
@@ -615,6 +853,8 @@ def _update_pending_bg_tasks(
             pending_timers.clear()
         if cron_task_ids is not None:
             cron_task_ids.clear()
+        if daemon_task_ids is not None:
+            daemon_task_ids.clear()
         return False
 
     content = record.get("content")
@@ -627,6 +867,9 @@ def _update_pending_bg_tasks(
             if _is_recurring_bg_task_start(content):
                 if cron_task_ids is not None:
                     cron_task_ids.add(tid)
+            elif is_daemon_hint or _is_daemon_bg_task_start(record, content):
+                if daemon_task_ids is not None:
+                    daemon_task_ids.add(tid)
             elif pending_timers is not None and _is_timer_bg_task_start(content):
                 pending_timers.add(tid)
             else:
@@ -651,6 +894,8 @@ def _update_pending_bg_tasks(
                     pending.discard(task_id)
                     if pending_timers is not None:
                         pending_timers.discard(task_id)
+                    if daemon_task_ids is not None:
+                        daemon_task_ids.discard(task_id)
                 if pending_timers is not None and pending_timers:
                     # 被盯梢的后台任务已终结并唤醒模型；此前为轮询而设的 Timer 已成孤儿，随唤醒一并作废。
                     pending_timers.clear()
@@ -660,12 +905,13 @@ def _update_pending_bg_tasks(
                     if pending_timers is not None:
                         pending_timers.discard(task_id)
                 if pending_timers is not None and pending_timers:
-                    is_pure_cron_trigger = bool(
-                        cron_task_ids
+                    exempt_ids = set(cron_task_ids or ()) | set(daemon_task_ids or ())
+                    is_pure_exempt_trigger = bool(
+                        exempt_ids
                         and event.task_ids
-                        and all(tid in cron_task_ids for tid in event.task_ids)
+                        and all(tid in exempt_ids for tid in event.task_ids)
                     )
-                    if not is_pure_cron_trigger:
+                    if not is_pure_exempt_trigger:
                         pending_timers.clear()
         return saw_heartbeat
     if _BG_TASK_STOPPED_ALL in content:
@@ -678,11 +924,101 @@ def _update_pending_bg_tasks(
         pending.discard(tid)
         if pending_timers is not None:
             pending_timers.discard(tid)
+        if daemon_task_ids is not None:
+            daemon_task_ids.discard(tid)
     for match in _BG_TASK_CANCEL_RE.finditer(content):
         tid = match.group(1)
         pending.discard(tid)
         if pending_timers is not None:
             pending_timers.discard(tid)
+        if daemon_task_ids is not None:
+            daemon_task_ids.discard(tid)
+    return False
+
+
+_POLL_CACHE_MAX_ENTRIES = 256
+_poll_cache_lock = threading.Lock()
+_LATEST_TURN_CACHE: OrderedDict[
+    str, tuple[tuple[int, int, int], float | None, AgyTurn | None]
+] = OrderedDict()
+_SESSION_MODEL_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int, int], str | None]] = (
+    OrderedDict()
+)
+
+
+def clear_poll_caches() -> None:
+    """清空 transcript / protobuf 轮询缓存（供测试或显式刷新使用）。"""
+    with _poll_cache_lock:
+        _LATEST_TURN_CACHE.clear()
+        _SESSION_MODEL_CACHE.clear()
+
+
+def _cache_get(cache: OrderedDict[str, tuple[Any, Any]], key: str, sig: Any) -> tuple[bool, Any]:
+    with _poll_cache_lock:
+        entry = cache.get(key)
+        if entry is None or entry[0] != sig:
+            return False, None
+        cache.move_to_end(key)
+        return True, entry[1]
+
+
+def _cache_put(cache: OrderedDict[str, tuple[Any, Any]], key: str, sig: Any, value: Any) -> None:
+    with _poll_cache_lock:
+        cache[key] = (sig, value)
+        cache.move_to_end(key)
+        while len(cache) > _POLL_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
+
+
+def _latest_turn_cache_get(key: str, sig: tuple[int, int, int]) -> tuple[bool, AgyTurn | None]:
+    with _poll_cache_lock:
+        entry = _LATEST_TURN_CACHE.get(key)
+        if entry is None or entry[0] != sig:
+            return False, None
+        next_expiry = entry[1]
+        if next_expiry is not None and time.time() >= next_expiry:
+            return False, None
+        _LATEST_TURN_CACHE.move_to_end(key)
+        return True, entry[2]
+
+
+def _latest_turn_cache_put(
+    key: str,
+    sig: tuple[int, int, int],
+    next_expiry: float | None,
+    value: AgyTurn | None,
+) -> None:
+    with _poll_cache_lock:
+        _LATEST_TURN_CACHE[key] = (sig, next_expiry, value)
+        _LATEST_TURN_CACHE.move_to_end(key)
+        while len(_LATEST_TURN_CACHE) > _POLL_CACHE_MAX_ENTRIES:
+            _LATEST_TURN_CACHE.popitem(last=False)
+
+
+def _record_tool_call_id(record: dict[str, Any]) -> str:
+    for key in ("tool_call_id", "call_id", "toolCallId"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _is_daemon_from_planner_context(
+    record: dict[str, Any],
+    *,
+    daemon_call_ids: set[str],
+    pending_cmd_daemon_flags: list[bool],
+) -> bool:
+    """结合紧邻前序 ``PLANNER_RESPONSE.tool_calls`` 判断当前后台工具步是否 ``IsDaemon=true``。"""
+    call_id = _record_tool_call_id(record)
+    if call_id:
+        if call_id in daemon_call_ids:
+            return True
+        if pending_cmd_daemon_flags:
+            pending_cmd_daemon_flags.pop(0)
+        return False
+    if pending_cmd_daemon_flags:
+        return pending_cmd_daemon_flags.pop(0)
     return False
 
 
@@ -695,19 +1031,30 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
        模型先输出一条不带 ``tool_calls`` 的过渡播报并结束当前小拍、挂起等待后台完成回调；
        若本轮仍有未收到完成通知的后台任务，或者是后台任务刚回调、模型还没给出回调后的新回复，
        本轮都尚未完结。
+    3. 轻量元数据缓存（#160）：按 ``(mtime_ns, size, ino)`` 缓存解析结果，长等待轮询期间文件
+       无变化时 O(1) 返回，消除重复全量 JSON 解析带来的高 CPU 占用。
     回读窗口先走 ``_TAIL_BYTES``（256KB）快速路径；若单轮长输出将最后一条 ``USER_INPUT``
     挤出初始窗口，则按倍增窗口（512KB → 1MB → … → 整文件）向上扩读重试，直至找到最近一条
     用户输入，或确认全文件确无用户输入记录后再返回 None（下游在未确定态下退回读屏信号）。
     """
     path = transcript_path(conversation_id)
-    if not path.exists():
-        return None
+    cache_key = str(path)
     try:
-        file_size = path.stat().st_size
+        st = path.stat()
     except OSError:
+        with _poll_cache_lock:
+            _LATEST_TURN_CACHE.pop(cache_key, None)
         return None
+    file_size = int(st.st_size)
     if file_size <= 0:
+        with _poll_cache_lock:
+            _LATEST_TURN_CACHE.pop(cache_key, None)
         return None
+
+    stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
+    hit, cached_turn = _latest_turn_cache_get(cache_key, stat_sig)
+    if hit:
+        return cached_turn
 
     window = _TAIL_BYTES
     records: list[dict[str, Any]] = []
@@ -725,10 +1072,13 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         if last_user_pos is not None:
             break
         if exhausted:
+            _latest_turn_cache_put(cache_key, stat_sig, None, None)
             return None
         window *= 2
         try:
-            file_size = path.stat().st_size
+            st = path.stat()
+            file_size = int(st.st_size)
+            stat_sig = (int(st.st_mtime_ns), file_size, int(st.st_ino))
         except OSError:
             return None
 
@@ -738,9 +1088,83 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
     terminal_error: str | None = None
     canceled = False
     pending_bg_tasks: set[str] = set()
+    pending_collab_ids: set[str] = set()
     pending_timers: set[str] = set()
+    pending_timer_deadlines: dict[str, float | None] = {}
     cron_task_ids: set[str] = set()
+    daemon_task_ids: set[str] = set()
+    daemon_call_ids: set[str] = set()
+    collab_call_ids: set[str] = set()
+    pending_cmd_daemon_flags: list[bool] = []
+    pending_cmd_collab_flags: list[bool] = []
+    planner_timer_durations: list[float] = []
+    post_bg_tool_calls = False
+    timer_grace_s = _timer_expiry_grace_s()
     for record in records[last_user_pos + 1 :]:
+        record_type = record.get("type")
+        is_daemon_hint = False
+        is_collab_hint = False
+        planner_duration_hint: float | None = None
+        if record_type == RECORD_PLANNER and isinstance(record.get("tool_calls"), list):
+            pending_cmd_daemon_flags = []
+            pending_cmd_collab_flags = []
+            planner_timer_durations = []
+            has_non_poll_tool = False
+            for tc in record["tool_calls"]:
+                if not isinstance(tc, dict):
+                    continue
+                tc_is_daemon = _is_daemon_tool_call(tc)
+                tc_is_collab = _is_collab_tool_call(tc)
+                tc_id = str(tc.get("id") or tc.get("call_id") or "").strip()
+                if tc_is_daemon and tc_id:
+                    daemon_call_ids.add(tc_id)
+                if tc_is_collab and tc_id:
+                    collab_call_ids.add(tc_id)
+                tc_name = str(tc.get("name") or "").strip().lower()
+                if tc_name and tc_name not in _BG_POLL_ONLY_TOOLS:
+                    has_non_poll_tool = True
+                if (
+                    "run_command" in tc_name
+                    or "schedule" in tc_name
+                    or tc_is_daemon
+                    or tc_is_collab
+                ):
+                    pending_cmd_daemon_flags.append(tc_is_daemon)
+                    pending_cmd_collab_flags.append(tc_is_collab)
+                dur = _extract_planner_timer_duration(tc)
+                if dur is not None:
+                    planner_timer_durations.append(dur)
+            if pending_bg_tasks and has_non_poll_tool:
+                post_bg_tool_calls = True
+        elif record.get("status") == "RUNNING" and isinstance(record.get("content"), str):
+            if _BG_TASK_START_RE.search(record["content"]):
+                is_daemon_hint = _is_daemon_from_planner_context(
+                    record,
+                    daemon_call_ids=daemon_call_ids,
+                    pending_cmd_daemon_flags=pending_cmd_daemon_flags,
+                )
+                is_collab_hint = _is_daemon_from_planner_context(
+                    record,
+                    daemon_call_ids=collab_call_ids,
+                    pending_cmd_daemon_flags=pending_cmd_collab_flags,
+                )
+                if _is_timer_bg_task_start(record["content"]) and planner_timer_durations:
+                    planner_duration_hint = planner_timer_durations.pop(0)
+        elif record_type not in (
+            RECORD_PLANNER,
+            RECORD_SYSTEM_MESSAGE,
+            RECORD_EPHEMERAL_MESSAGE,
+            RECORD_ERROR_MESSAGE,
+            RECORD_CONVERSATION_HISTORY,
+        ):
+            # 同步结束的工具步（非 RUNNING）也消费一个队头标记，避免错位到后续命令
+            if pending_cmd_daemon_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
+                pending_cmd_daemon_flags.pop(0)
+            if pending_cmd_collab_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
+                pending_cmd_collab_flags.pop(0)
+            if pending_bg_tasks and record_type not in ("SCHEDULE",):
+                post_bg_tool_calls = True
+
         before_pending = set(pending_bg_tasks)
         before_timers = set(pending_timers)
         saw_running_heartbeat = _update_pending_bg_tasks(
@@ -748,7 +1172,41 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             pending_bg_tasks,
             pending_timers=pending_timers,
             cron_task_ids=cron_task_ids,
+            daemon_task_ids=daemon_task_ids,
+            is_daemon_hint=is_daemon_hint,
         )
+        added_bg = pending_bg_tasks - before_pending
+        if added_bg:
+            post_bg_tool_calls = False
+            raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+            for tid in added_bg:
+                if is_collab_hint or _is_collab_bg_task_start(record, raw_content, tid):
+                    pending_collab_ids.add(tid)
+        removed_bg = before_pending - pending_bg_tasks
+        if removed_bg:
+            for tid in removed_bg:
+                pending_collab_ids.discard(tid)
+        if not pending_bg_tasks:
+            pending_collab_ids.clear()
+            post_bg_tool_calls = False
+        added_timers = pending_timers - before_timers
+        if added_timers:
+            raw_content = record.get("content") if isinstance(record.get("content"), str) else ""
+            start_ts = _extract_record_created_ts(record, raw_content)
+            dur_s = _parse_timer_duration_seconds(
+                raw_content,
+                planner_duration_s=planner_duration_hint,
+            )
+            deadline = (
+                (start_ts + dur_s + timer_grace_s)
+                if (start_ts is not None and dur_s is not None)
+                else None
+            )
+            for tid in added_timers:
+                pending_timer_deadlines[tid] = deadline
+        removed_timers = before_timers - pending_timers
+        for tid in removed_timers:
+            pending_timer_deadlines.pop(tid, None)
         if (
             saw_running_heartbeat
             or (before_pending - pending_bg_tasks)
@@ -759,7 +1217,6 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             final_text = None
             terminal_error = None
             canceled = False
-        record_type = record.get("type")
         rec_status = str(record.get("status") or "").strip().upper()
         if record_type == RECORD_PLANNER and rec_status in STATUS_CANCELED_SET:
             # 思考/生成中途被取消或中断（如 PLANNER_RESPONSE status=CANCELED）：
@@ -805,9 +1262,29 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
         elif record_type not in (RECORD_CONVERSATION_HISTORY, RECORD_SYSTEM_MESSAGE):
             terminal_error = None
             canceled = False
+    # 一次性 Timer 到期自动核销（#134）：超过「创建时间 + 定时时长 + 宽限」仍无终态通知的
+    # 孤儿 Timer 自动移出 pending_timers，避免会话已答完后仍白等 10 分钟或 6 小时。
+    next_timer_expiry: float | None = None
+    if pending_timers:
+        now_ts = time.time()
+        expired_timers: list[str] = []
+        future_deadlines: list[float] = []
+        for tid in list(pending_timers):
+            deadline = pending_timer_deadlines.get(tid)
+            if deadline is not None:
+                if now_ts >= deadline:
+                    expired_timers.append(tid)
+                else:
+                    future_deadlines.append(deadline)
+        for tid in expired_timers:
+            pending_timers.discard(tid)
+            pending_timer_deadlines.pop(tid, None)
+        if future_deadlines:
+            next_timer_expiry = min(future_deadlines)
+
     marker = str(last_user_step) if last_user_step is not None else None
     if canceled:
-        return AgyTurn(
+        result = AgyTurn(
             turn_id=marker,
             done=True,
             text="",
@@ -816,26 +1293,34 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
             canceled=True,
             turn_outcome="canceled",
         )
-    has_pending = bool(pending_bg_tasks or pending_timers)
-    if final_text is None or has_pending:
-        return AgyTurn(
-            turn_id=marker,
-            done=False,
-            text="",
-            error=None if has_pending else terminal_error,
-            pending_bg_tasks=has_pending,
-            canceled=False,
-            turn_outcome="error" if (not has_pending and terminal_error) else "running",
-        )
-    return AgyTurn(
-        turn_id=marker,
-        done=True,
-        text=final_text,
-        error=None,
-        pending_bg_tasks=False,
-        canceled=False,
-        turn_outcome="completed",
-    )
+    else:
+        has_pending = bool(pending_bg_tasks or pending_timers)
+        if final_text is None or has_pending:
+            result = AgyTurn(
+                turn_id=marker,
+                done=False,
+                text=final_text or "",
+                error=terminal_error,
+                pending_bg_tasks=has_pending,
+                canceled=False,
+                turn_outcome="error" if terminal_error else "running",
+                pending_bg_task_ids=tuple(sorted(pending_bg_tasks)),
+                pending_bg_has_collab=bool(pending_bg_tasks & pending_collab_ids),
+                has_pending_timers=bool(pending_timers),
+                post_bg_tool_calls=bool(post_bg_tool_calls and pending_bg_tasks),
+            )
+        else:
+            result = AgyTurn(
+                turn_id=marker,
+                done=True,
+                text=final_text,
+                error=None,
+                pending_bg_tasks=False,
+                canceled=False,
+                turn_outcome="completed",
+            )
+    _latest_turn_cache_put(cache_key, stat_sig, next_timer_expiry, result)
+    return result
 
 
 # ── 模型名 ──────────────────────────────────────────────────────────
@@ -877,13 +1362,31 @@ def session_model(conversation_id: str) -> str | None:
     一律返回 None。
     """
     path = conversation_db_path(conversation_id)
-    if not path.exists():
+    cache_key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        with _poll_cache_lock:
+            _SESSION_MODEL_CACHE.pop(cache_key, None)
         return None
+    wal_mtime_ns = 0
+    wal_size = 0
+    try:
+        wal_st = Path(f"{path}-wal").stat()
+        wal_mtime_ns = int(wal_st.st_mtime_ns)
+        wal_size = int(wal_st.st_size)
+    except OSError:
+        pass
+    stat_sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino), wal_mtime_ns, wal_size)
+    hit, cached_model = _cache_get(_SESSION_MODEL_CACHE, cache_key, stat_sig)
+    if hit:
+        return cached_model
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
     except sqlite3.Error as exc:
         logger.debug("agy conversation db open failed for %s: %s", conversation_id, exc)
         return None
+    found_model: str | None = None
     try:
         # ``gen_metadata`` 是每一次模型调用的生成元数据，``executor_metadata`` 是执行器
         # 那份。先问前者（它一定带 slug），前者空再退到后者。
@@ -898,10 +1401,14 @@ def session_model(conversation_id: str) -> str | None:
                 cleaned = _SUBAGENT_TIER_BLOCK_RE.sub(b" ", bytes(blob))
                 found = _MODEL_SLUG_RE.search(cleaned)
                 if found is not None:
-                    return found.group(0).decode("ascii", errors="replace")
+                    found_model = found.group(0).decode("ascii", errors="replace")
+                    break
+            if found_model is not None:
+                break
     finally:
         conn.close()
-    return None
+    _cache_put(_SESSION_MODEL_CACHE, cache_key, stat_sig, found_model)
+    return found_model
 
 
 # ── 会话元数据与认领 ────────────────────────────────────────────────
@@ -1045,12 +1552,26 @@ def list_conversations(
             rows = []
         finally:
             conn.close()
+    bindings_snapshot = _load_bindings()
+    bound_dir_by_cid: dict[str, str] = {}
+    for entry in bindings_snapshot.values():
+        cid_b = entry.get("agy_conversation_id")
+        dir_b = entry.get("directory")
+        if (
+            isinstance(cid_b, str)
+            and cid_b
+            and cid_b not in bound_dir_by_cid
+            and isinstance(dir_b, str)
+            and dir_b.strip()
+        ):
+            bound_dir_by_cid[cid_b] = strip_windows_drive_leading_slash(dir_b.strip())
+
     raw_convs = [
         AgyConversation(
             conversation_id=str(row[0]),
             title=str(row[1] or ""),
             preview=str(row[2] or ""),
-            workspace=_workspace_of(row[3]) or (bound_directory(str(row[0])) or ""),
+            workspace=_workspace_of(row[3]) or bound_dir_by_cid.get(str(row[0]), ""),
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
@@ -1068,7 +1589,7 @@ def list_conversations(
         else [c for c in raw_convs if not c.is_native_subagent]
     )
     seen_ids = {conv.conversation_id for conv in out}
-    for entry in _load_bindings().values():
+    for entry in bindings_snapshot.values():
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid in seen_ids:
             continue
@@ -1122,12 +1643,26 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
             rows = []
         finally:
             conn.close()
+    bindings_snapshot = _load_bindings()
+    bound_dir_by_cid: dict[str, str] = {}
+    for entry in bindings_snapshot.values():
+        cid_b = entry.get("agy_conversation_id")
+        dir_b = entry.get("directory")
+        if (
+            isinstance(cid_b, str)
+            and cid_b
+            and cid_b not in bound_dir_by_cid
+            and isinstance(dir_b, str)
+            and dir_b.strip()
+        ):
+            bound_dir_by_cid[cid_b] = strip_windows_drive_leading_slash(dir_b.strip())
+
     out = [
         AgyConversation(
             conversation_id=str(row[0]),
             title=str(row[1] or ""),
             preview=str(row[2] or ""),
-            workspace=_workspace_of(row[3]) or (bound_directory(str(row[0])) or ""),
+            workspace=_workspace_of(row[3]) or bound_dir_by_cid.get(str(row[0]), ""),
             last_modified=_parse_modified(row[4]),
             last_user_input=_parse_modified(row[5]),
             step_count=int(row[6] or 0),
@@ -1139,7 +1674,7 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
         if row and row[0]
     ]
     seen_ids = {conv.conversation_id for conv in out}
-    for entry in _load_bindings().values():
+    for entry in bindings_snapshot.values():
         cid = entry.get("agy_conversation_id")
         if not isinstance(cid, str) or not cid or cid not in ids_set or cid in seen_ids:
             continue
@@ -1165,21 +1700,31 @@ def list_conversations_by_ids(conversation_ids: Collection[str]) -> list[AgyConv
     return out
 
 
+def _load_last_conversations_map() -> dict[str, str]:
+    """读取 ``cache/last_conversations.json``，返回 ``{workspace: conversation_id}``。"""
+    path = last_conversations_path()
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        key: value
+        for key, value in parsed.items()
+        if isinstance(key, str) and key and isinstance(value, str) and value
+    }
+
+
 def _last_conversation_for(directory: str) -> str | None:
     """``cache/last_conversations.json`` 里这个目录对应的会话编号。
 
     键是 agy 自己记下的目录原值，可能带软链接差异，故两侧都比一次。
     """
-    path = last_conversations_path()
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return None
-    if not isinstance(parsed, dict):
-        return None
+    parsed = _load_last_conversations_map()
     for key in (directory, normalize_directory(directory)):
         value = parsed.get(key)
-        if isinstance(value, str) and value:
+        if value:
             return value
     return None
 
@@ -1267,21 +1812,89 @@ def _recent_history_entries(since_s: float) -> list[tuple[str, str]]:
     return entries
 
 
+_SPOOL_HANDLE_RE = re.compile(
+    r"(?:employee|skill|prompt)-([A-Za-z0-9_-]{6,})-\d+-\d+\.md"
+)
+
+
+def _ws_in_candidates(workspace: str, candidates: set[str]) -> bool:
+    if not workspace:
+        return False
+    return workspace in candidates or normalize_directory(workspace) in candidates
+
+
+def _history_entry_matches_tail(entry_text: str, squeezed_tail: str) -> bool:
+    """判断单条压缩后的 history 文本是否与 ``squeezed_tail`` 匹配。
+
+    避免 1~2 字符短历史（如 ``ok`` / ``y``）经反向包含误命中任意长提示词。
+    """
+    if not entry_text or not squeezed_tail:
+        return False
+    if squeezed_tail in entry_text or entry_text == squeezed_tail:
+        return True
+    tail_slice = entry_text[-32:]
+    return len(tail_slice) >= 8 and tail_slice in squeezed_tail
+
+
+def _history_workspace_status(
+    candidates: set[str],
+    since_s: float,
+    squeezed_tail: str,
+    *,
+    entries: list[tuple[str, str]] | None = None,
+) -> Literal["none", "target_only", "other_only", "ambiguous"]:
+    """核对 ``history.jsonl`` 中命中 ``squeezed_tail`` 的记录归属目录分布。
+
+    - ``other_only``：仅落在其他目录，明确与目标目录冲突；
+    - ``ambiguous``：目标目录与其他目录均有同尾缀输入，未确认目录归属的会话不可凭尾缀认领；
+    - ``target_only``：仅在目标目录出现；
+    - ``none``：历史记录中无命中。
+    """
+    recent = _recent_history_entries(since_s) if entries is None else entries
+    if not recent:
+        return "none"
+    matched_workspaces = [
+        ws for ws, text in recent if _history_entry_matches_tail(text, squeezed_tail)
+    ]
+    if not matched_workspaces:
+        return "none"
+    in_target = any(_ws_in_candidates(ws, candidates) for ws in matched_workspaces)
+    in_other = any(not _ws_in_candidates(ws, candidates) for ws in matched_workspaces)
+    if in_other and not in_target:
+        return "other_only"
+    if in_other and in_target:
+        return "ambiguous"
+    return "target_only"
+
+
 def _history_contradicts_workspace(
     candidates: set[str], since_s: float, squeezed_tail: str
 ) -> bool:
     """若 ``history.jsonl`` 存在且记下了含 ``squeezed_tail`` 的近期输入，核对是否全落在别的目录。"""
-    entries = _recent_history_entries(since_s)
-    if not entries:
+    return _history_workspace_status(candidates, since_s, squeezed_tail) == "other_only"
+
+
+def _embedded_spool_handles(content: str) -> set[str]:
+    """提取 ``USER_INPUT`` 正文中嵌入的 frago 提示词载体把手集合。"""
+    if not content:
+        return set()
+    return set(_SPOOL_HANDLE_RE.findall(content))
+
+
+def _content_contradicts_claim(
+    first_content: str,
+    *,
+    safe_handle: str,
+    squeezed_tail: str,
+) -> bool:
+    """判断候选会话的首条 ``USER_INPUT`` 是否与本次认领线索明确矛盾。"""
+    if not first_content:
         return False
-    matched_workspaces = [
-        ws for ws, text in entries if squeezed_tail in text or text[-32:] in squeezed_tail
-    ]
-    if not matched_workspaces:
-        return False
-    return not any(
-        ws in candidates or normalize_directory(ws) in candidates for ws in matched_workspaces
-    )
+    if len(safe_handle) >= 6:
+        embedded = _embedded_spool_handles(first_content)
+        if embedded and safe_handle not in embedded:
+            return True
+    return bool(squeezed_tail and squeezed_tail not in _squeeze(first_content))
 
 
 def _iter_fresh_unclaimed_transcripts(
@@ -1289,6 +1902,9 @@ def _iter_fresh_unclaimed_transcripts(
     taken: set[str],
     conversations: dict[str, AgyConversation],
     matches_workspace: Any,
+    *,
+    last_conv_by_cid: dict[str, set[str]] | None = None,
+    candidates: set[str] | None = None,
 ) -> list[tuple[float, str, str]]:
     """枚举 ``brain/`` 下未认领、修改时刻不早于 ``since_s`` 且首条用户输入不早于 ``since_s`` 的转录。
 
@@ -1311,7 +1927,19 @@ def _iter_fresh_unclaimed_transcripts(
         if cid in taken:
             continue
         conv = conversations.get(cid)
-        if conv is not None and conv.workspace and not matches_workspace(conv):
+        if conv is not None:
+            if conv.workspace and not matches_workspace(conv):
+                continue
+            # 已在摘要库里且最后修改早于本次启动锚点超过 60s 的历史旧会话，跳过逐目录 stat()
+            if conv.last_modified > 0 and conv.last_modified + 60.0 < since_s:
+                continue
+        if (
+            (conv is None or not conv.workspace)
+            and last_conv_by_cid
+            and candidates
+            and cid in last_conv_by_cid
+            and not (last_conv_by_cid[cid] & candidates)
+        ):
             continue
         t_path = transcript_path(cid)
         try:
@@ -1339,20 +1967,29 @@ def claim_conversation(
 ) -> str | None:
     """认领会话编号：取工作目录匹配、在 ``since_ms`` 之后动过、且还没被认过的那个。
 
-    四个来源依次试：
+    四个来源依次试（所有路径均强制工作目录一致性校验与线索矛盾过滤，严禁跨目录抢绑）：
 
     1. **实时转录精确因果认领**（``brain/<id>/.system_generated/logs/transcript.jsonl``）——
-       agy 在按下回车后 2~4 秒内即写下第 0 步 ``USER_INPUT``，而 ``conversation_summaries.db``
-       在首轮连续调工具时可能滞后 60~95 秒才写入。若调用方给出了本次把手 ``handle``（落在
-       载体文件路径中）或提示词尾段 ``prompt_tail``，直接与新转录首条用户输入比对，秒级命中。
-    2. ``cache/last_conversations.json`` —— 目录最近一场会话线索。摘要库已有行时核对摘要库时刻；
-       摘要库尚未刷新时直接核对该会话转录文件的首条记录时刻。
-    3. 摘要库按时刻筛 —— 工作目录匹配、最后修改晚于锚点、且未被认过的那些里取**最早**起的那个。
-    4. ``history.jsonl`` + 新转录兜底 —— 跨进程未传 ``prompt_tail`` 且摘要库滞后时，用
-       ``history.jsonl`` 里记录的同目录近期输入文本配对新转录的首条 ``USER_INPUT``。
+       若调用方给出了本次把手 ``handle``（落在载体文件路径中）或提示词尾段 ``prompt_tail``，
+       先核验工作目录归属与 ``history.jsonl`` 跨目录歧义，再与新转录首条用户输入比对。
+    2. ``cache/last_conversations.json`` —— 目录最近一场会话线索。须核对目录归属与首条输入
+       不与本次 ``handle`` / ``prompt_tail`` 矛盾。
+    3. 摘要库按时刻筛 —— 工作目录匹配、最后修改晚于锚点、未被认过且不与线索矛盾；
+       同目录并发多候选且携带 ``handle`` 时禁止盲猜。
+    4. ``history.jsonl`` + 新转录兜底 —— 仅在调用方未提供 ``prompt_tail`` 且摘要库滞后时启用，
+       须确保尾缀非跨目录歧义且候选唯一。
 
     找不到返回 None，NEVER 抛。
     """
+    # 极速命中：若该 handle 已由 SessionStart 钩子或前序轮询绑定，且不在排除集合中、
+    # 且不是原生子代理，直接 O(1) 返回，免去锁内全库扫描 2400+ 会话与目录。
+    if handle:
+        already = get_binding(handle)
+        if already and (not exclude_ids or already not in exclude_ids):
+            found = list_conversations_by_ids([already])
+            if not any(c.conversation_id == already and c.is_native_subagent for c in found):
+                return already
+
     all_conversations = {
         c.conversation_id: c for c in list_conversations(include_native_subagents=True)
     }
@@ -1379,50 +2016,99 @@ def claim_conversation(
         taken.update(s.strip() for s in exclude_ids if isinstance(s, str) and s.strip())
 
     def _matches(conv: AgyConversation) -> bool:
-        return conv.workspace in candidates or normalize_directory(conv.workspace) in candidates
+        return _ws_in_candidates(conv.workspace, candidates)
+
+    last_conv_by_cid: dict[str, set[str]] = {}
+    for ws, mapped_cid in _load_last_conversations_map().items():
+        last_conv_by_cid.setdefault(mapped_cid, set()).update({ws, normalize_directory(ws)})
+
+    def _workspace_verdict(cid: str) -> Literal["match", "mismatch", "unknown"]:
+        conv = conversations.get(cid)
+        if conv is not None and conv.workspace:
+            return "match" if _matches(conv) else "mismatch"
+        ws_set = last_conv_by_cid.get(cid)
+        if ws_set:
+            return "match" if bool(ws_set & candidates) else "mismatch"
+        return "unknown"
 
     safe_handle = (
         "".join(c if (c.isalnum() or c in "_-") else "_" for c in handle) if handle else ""
     )
     squeezed_tail = _squeeze(prompt_tail or "")
     fresh_transcripts: list[tuple[float, str, str]] | None = None
+    recent_history: list[tuple[str, str]] | None = None
+
+    def _get_recent_history() -> list[tuple[str, str]]:
+        nonlocal recent_history
+        if recent_history is None:
+            recent_history = _recent_history_entries(since_s)
+        return recent_history
+
+    def _get_fresh_transcripts() -> list[tuple[float, str, str]]:
+        nonlocal fresh_transcripts
+        if fresh_transcripts is None:
+            raw_fresh = _iter_fresh_unclaimed_transcripts(
+                since_s, taken, conversations, _matches
+            )
+            fresh_transcripts = [
+                (moment, cid, first_content)
+                for moment, cid, first_content in raw_fresh
+                if cid not in taken and _workspace_verdict(cid) != "mismatch"
+            ]
+        return fresh_transcripts
 
     if (len(safe_handle) >= 6) or squeezed_tail:
-        fresh_transcripts = _iter_fresh_unclaimed_transcripts(
-            since_s, taken, conversations, _matches
-        )
+        eligible_fresh = _get_fresh_transcripts()
         if len(safe_handle) >= 6:
             handle_hits = [
                 cid
-                for _moment, cid, first_content in fresh_transcripts
+                for _moment, cid, first_content in eligible_fresh
                 if first_content and safe_handle in first_content
             ]
             if len(handle_hits) == 1:
                 return handle_hits[0]
             if len(handle_hits) > 1:
                 return None
-        if squeezed_tail and not _history_contradicts_workspace(
-            candidates, since_s, squeezed_tail
-        ):
-            tail_hits = [
-                cid
-                for _moment, cid, first_content in fresh_transcripts
-                if first_content and squeezed_tail in _squeeze(first_content)
-            ]
-            if len(tail_hits) == 1:
-                return tail_hits[0]
-            if len(tail_hits) > 1:
-                return None
+        if squeezed_tail:
+            hist_status = _history_workspace_status(
+                candidates, since_s, squeezed_tail, entries=_get_recent_history()
+            )
+            if hist_status != "other_only":
+                require_confirmed_ws = hist_status == "ambiguous"
+                tail_hits = [
+                    cid
+                    for _moment, cid, first_content in eligible_fresh
+                    if first_content
+                    and squeezed_tail in _squeeze(first_content)
+                    and not _content_contradicts_claim(
+                        first_content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
+                    )
+                    and (not require_confirmed_ws or _workspace_verdict(cid) == "match")
+                ]
+                if len(tail_hits) == 1:
+                    return tail_hits[0]
+                if len(tail_hits) > 1:
+                    return None
         # 同目录并发歧义保护（#123）：存在多个未认领新鲜会话且有 handle 时，
         # 禁止落入启发式盲猜，宁可留待下一拍也不把甲认成乙。
-        if handle and len(fresh_transcripts) > 1:
+        if handle and len(eligible_fresh) > 1:
             return None
 
+    def _transcript_contradicts(cid: str) -> bool:
+        if not squeezed_tail and len(safe_handle) < 6:
+            return False
+        _ts, content = _first_user_input_from_transcript(transcript_path(cid))
+        return _content_contradicts_claim(
+            content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
+        )
+
     hinted = _last_conversation_for(directory)
-    if hinted and hinted not in taken:
+    if hinted and hinted not in taken and _workspace_verdict(hinted) != "mismatch":
         conv = conversations.get(hinted)
         if conv is not None:
-            if conv.last_modified >= since_s and _matches(conv):
+            if conv.last_modified >= since_s and _matches(conv) and not _transcript_contradicts(
+                hinted
+            ):
                 return hinted
         else:
             t_path = transcript_path(hinted)
@@ -1431,38 +2117,61 @@ def claim_conversation(
             except OSError:
                 st = None
             if st is not None and st.st_mtime + 1.0 >= since_s:
-                first_ts, _ = _first_user_input_from_transcript(t_path)
+                first_ts, first_content = _first_user_input_from_transcript(t_path)
                 moment = first_ts if first_ts is not None else st.st_mtime
-                if moment + 1.0 >= since_s:
+                if moment + 1.0 >= since_s and not _content_contradicts_claim(
+                    first_content, safe_handle=safe_handle, squeezed_tail=squeezed_tail
+                ):
                     return hinted
 
-    best: tuple[float, str] | None = None
+    matching_convs: list[tuple[float, str]] = []
     for conv in conversations.values():
         if conv.conversation_id in taken or not _matches(conv):
             continue
         if conv.last_modified < since_s:
             continue
-        if best is None or conv.last_modified < best[0]:
-            best = (conv.last_modified, conv.conversation_id)
-    if best is not None:
-        return best[1]
+        if _transcript_contradicts(conv.conversation_id):
+            continue
+        matching_convs.append((conv.last_modified, conv.conversation_id))
+    if matching_convs:
+        if handle and len(matching_convs) > 1:
+            return None
+        matching_convs.sort(key=lambda item: (item[0], item[1]))
+        return matching_convs[0][1]
 
-    history_tails = [
-        text[-32:]
-        for ws, text in _recent_history_entries(since_s)
-        if (ws in candidates or normalize_directory(ws) in candidates) and text
-    ]
-    if history_tails:
-        if fresh_transcripts is None:
-            fresh_transcripts = _iter_fresh_unclaimed_transcripts(
-                since_s, taken, conversations, _matches
-            )
-        for _moment, cid, first_content in fresh_transcripts:
-            if not first_content:
-                continue
-            squeezed_content = _squeeze(first_content)
-            if any(ht in squeezed_content for ht in history_tails):
-                return cid
+    # 调用方已提供精确线索（prompt_tail）但未命中任何候选时，不再退回 history.jsonl
+    # 盲捞同目录其他并发会话的历史尾缀（#123）。
+    if not squeezed_tail:
+        recent = _get_recent_history()
+        history_tails = [
+            text[-32:]
+            for ws, text in recent
+            if _ws_in_candidates(ws, candidates) and text
+        ]
+        if history_tails:
+            eligible_fresh = _get_fresh_transcripts()
+            history_hits: list[str] = []
+            for _moment, cid, first_content in eligible_fresh:
+                if not first_content or _content_contradicts_claim(
+                    first_content, safe_handle=safe_handle, squeezed_tail=""
+                ):
+                    continue
+                squeezed_content = _squeeze(first_content)
+                verdict = _workspace_verdict(cid)
+                for ht in history_tails:
+                    if ht not in squeezed_content:
+                        continue
+                    ht_status = _history_workspace_status(
+                        candidates, since_s, ht, entries=recent
+                    )
+                    if ht_status == "other_only":
+                        continue
+                    if ht_status == "ambiguous" and verdict != "match":
+                        continue
+                    history_hits.append(cid)
+                    break
+            if len(history_hits) == 1:
+                return history_hits[0]
 
     return None
 
@@ -1498,8 +2207,20 @@ def claim_and_bind(
 
 # ── 身份映射 ────────────────────────────────────────────────────────
 def _load_bindings() -> dict[str, dict[str, Any]]:
-    """读映射文件。不存在 / 损坏一律当"没有绑定"，NEVER 让调用方崩。"""
+    """读映射文件（带 ``(mtime_ns, size, ino)`` 内存缓存）。不存在 / 损坏一律当"没有绑定"，NEVER 让调用方崩。"""
     path = _bindings_path()
+    key = os.path.abspath(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        with _bindings_cache_lock:
+            _bindings_cache.pop(key, None)
+        return {}
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _bindings_cache_lock:
+        cached = _bindings_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return {k: dict(v) for k, v in cached[1].items()}
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError:
@@ -1511,7 +2232,12 @@ def _load_bindings() -> dict[str, dict[str, Any]]:
         return {}
     if not isinstance(parsed, dict):
         return {}
-    return {k: v for k, v in parsed.items() if isinstance(v, dict)}
+    clean = {k: v for k, v in parsed.items() if isinstance(v, dict)}
+    with _bindings_cache_lock:
+        if len(_bindings_cache) > 16:
+            _bindings_cache.clear()
+        _bindings_cache[key] = (sig, {k: dict(v) for k, v in clean.items()})
+    return clean
 
 
 def _save_bindings(bindings: dict[str, dict[str, Any]]) -> None:
@@ -1526,6 +2252,8 @@ def _save_bindings(bindings: dict[str, dict[str, Any]]) -> None:
     except OSError:
         Path(tmp_name).unlink(missing_ok=True)
         raise
+    with _bindings_cache_lock:
+        _bindings_cache.pop(os.path.abspath(path), None)
 
 
 def get_binding(frago_session_id: str) -> str | None:
@@ -1572,10 +2300,14 @@ def _is_caller_of_handle(frago_session_id: str, candidate_conversation_id: str) 
             return True
     except Exception:
         pass
+    if handle.startswith("webui-"):
+        return False
     try:
         from frago.session.async_dispatch import list_dispatch_jobs
 
-        for job in list_dispatch_jobs(target_session_id=handle):
+        for job in list_dispatch_jobs(
+            target_session_id=handle, active_only=True, _reconcile=False
+        ):
             if str(job.caller_session_id or "").strip() == cid:
                 return True
     except Exception:
@@ -1616,28 +2348,29 @@ def put_binding(frago_session_id: str, conversation_id: str, directory: str) -> 
             "claimed_at": int(time.time() * 1000),
         }
         _save_bindings(bindings)
-    try:
-        from frago.session.async_dispatch import sync_claimed_target_session_id
+    if not (frago_session_id or "").startswith("webui-"):
+        try:
+            from frago.session.async_dispatch import sync_claimed_target_session_id
 
-        sync_claimed_target_session_id(
-            frago_session_id,
-            conversation_id,
-            agent_type="agy",
-            cwd=directory,
-        )
-    except Exception:
-        logger.debug(
-            "sync_claimed_target_session_id failed for %s -> %s",
-            frago_session_id,
-            conversation_id,
-            exc_info=True,
-        )
-    try:
-        from frago.server.routes import workbench as workbench_routes
-
-        workbench_routes._invalidate_session_rows_cache()
-    except Exception:
-        pass
+            sync_claimed_target_session_id(
+                frago_session_id,
+                conversation_id,
+                agent_type="agy",
+                cwd=directory,
+            )
+        except Exception:
+            logger.debug(
+                "sync_claimed_target_session_id failed for %s -> %s",
+                frago_session_id,
+                conversation_id,
+                exc_info=True,
+            )
+    # 仅当当前进程本身已加载服务端路由模块时才失效进程内缓存，
+    # 绝不在短命 CLI / agy-hook 子进程里冷导入整个 FastAPI 后端（曾白白耗时 1.5–2.5s）。
+    workbench_routes = sys.modules.get("frago.server.routes.workbench")
+    if workbench_routes is not None:
+        with contextlib.suppress(Exception):
+            workbench_routes._invalidate_session_rows_cache()
     return True
 
 

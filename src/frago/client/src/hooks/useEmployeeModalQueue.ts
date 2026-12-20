@@ -10,7 +10,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
-import { loadYaml, yamlNow } from '@/utils/decisionBlock';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { isCardAnswer, loadYaml, yamlNow } from '@/utils/decisionBlock';
 import {
   EMQ_DEFAULT_DURATION_SEC,
   enqueueModalItem,
@@ -426,6 +427,15 @@ export function useEmployeeModalQueue({
       }
       const owner = resolveSessionEmployeeOwner(s, byId);
       if (!owner) continue;
+      // 与 L1 统一状态层同源校验：若该会话已在会话页内嵌卡片或队列中提交【answer】，跳过重复弹窗
+      const ledgerEntry = useSessionLedgerStore.getState().sessionsById[s.session_id];
+      const alreadyAnsweredInLedger = Boolean(
+        ledgerEntry?.optimistic.some((opt) => opt.kind === 'decision_answer') ||
+          ledgerEntry?.queue.items.some(
+            (q) => typeof q.text === 'string' && isCardAnswer(q.text.trimStart())
+          )
+      );
+      if (alreadyAnsweredInLedger) continue;
       const sig = `${s.last_reply_at ?? ''}::${s.last_active_at ?? ''}::${s.need_decision ? '1' : '0'}::${s.lifecycle_state ?? ''}`;
       if (checkedSignatureRef.current.get(s.session_id) === sig) continue;
       candidates.push({ session: s, owner, sig });
@@ -445,6 +455,7 @@ export function useEmployeeModalQueue({
         try {
           const records = await fetchTailRecords(session.session_id, controller.signal);
           if (cancelled || controller.signal.aborted) return;
+          useSessionLedgerStore.getState().applyRecordsSnapshot(session.session_id, records);
           checkedSignatureRef.current.set(session.session_id, sig);
 
           const trigger = extractModalTriggerFromRecords({
@@ -487,6 +498,39 @@ export function useEmployeeModalQueue({
       controller.abort();
     };
   }, [enabled, sessions, openHeadImmediate, evictResolvedSessions]);
+
+  // 订阅 L1 统一状态层：当会话页内嵌交互卡或队列已对该会话提交【answer】时，即时回收陈旧待拍板浮窗（Gate 4 浮窗队列通道切流）
+  useEffect(() => {
+    if (!enabled) return;
+    return useSessionLedgerStore.subscribe((state) => {
+      const resolvedIds = new Set<string>();
+      const checkSession = (sid: string) => {
+        const entry = state.sessionsById[sid];
+        if (!entry) return;
+        const hasInlineCardAnswer = entry.optimistic.some(
+          (opt) => opt.kind === 'decision_answer' && opt.source === 'card'
+        );
+        const hasQueuedAnswer = entry.queue.items.some(
+          (q) => typeof q.text === 'string' && isCardAnswer(q.text.trimStart())
+        );
+        if (hasInlineCardAnswer || hasQueuedAnswer) {
+          resolvedIds.add(sid);
+        }
+      };
+      for (const item of queueRef.current) {
+        checkSession(item.sessionId);
+      }
+      if (activeRef.current && !decidedRef.current) {
+        checkSession(activeRef.current.sessionId);
+      }
+      if (resolvedIds.size > 0) {
+        for (const sid of resolvedIds) {
+          checkedSignatureRef.current.delete(sid);
+        }
+        evictResolvedSessions(resolvedIds, { markHandled: true });
+      }
+    });
+  }, [enabled, evictResolvedSessions]);
 
   /** 供内嵌会话面板在用户直接答复后即时清理对应会话的队列条目 */
   const clearBySessionId = useCallback(

@@ -1,17 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAppStore } from '@/stores/appStore';
+import { readRawLocationUiParams, useUiVersionStore } from '@/stores/uiVersionStore';
 import { isApiReady, getApiMode, waitForApi } from '@/api';
 import { getInitStatus } from '@/api/client';
 import { RECONNECTED_EVENT, useConnectionStore } from '@/api/connection';
 import { useDataSync } from '@/hooks/useDataSync';
 import { useHashRoute } from '@/hooks/useHashRoute';
-import { useRecipeAppOpen } from '@/hooks/useRecipeAppOpen';
 import { FILE_PINS_SYNC_TICK_KEY, useFilePins } from '@/stores/filePins';
 import { RECIPE_APP_PINS_SYNC_TICK_KEY, useRecipeAppPins } from '@/stores/recipeAppPins';
+import { warmupAgentClients } from '@/hooks/useAgentClients';
+import { getSessionLedgerPersistence } from '@/services/sessionLedgerDb';
+import { getSessionSyncEngine } from '@/services/sessionSyncEngine';
 
 // Layout - New admin panel layout with sidebar
 import MainLayout from '@/components/layout/MainLayout';
 import PageHost from '@/components/layout/PageHost';
+import OsV2Shell from '@/components/osV2/OsV2Shell';
 
 // UI
 import { ToastContainer } from '@/components/ui/Toast';
@@ -22,6 +26,9 @@ import { InitWizardPage, UnconfiguredModelBanner } from '@/components/init';
 
 function App() {
   const { loadConfig } = useAppStore();
+  const uiVersion = useUiVersionStore((state) => state.uiVersion);
+  const v2BgPreset = useUiVersionStore((state) => state.v2BgPreset);
+  const syncUiFromLocation = useUiVersionStore((state) => state.syncFromLocation);
   const [apiReady, setApiReady] = useState(isApiReady());
   const [initCompleted, setInitCompleted] = useState<boolean | null>(null);
   const reachable = useConnectionStore((state) => state.reachable);
@@ -40,11 +47,58 @@ function App() {
   // Subscribe to WebSocket data push for real-time updates
   useDataSync();
 
+  // 启动 L3 受控浏览器持久化账本（冷启动秒回填 + 四道 GC）与 L2 全局唯一实时同步引擎（PM-RELEASE-20261216-SESSION-LEDGER-3）
+  useEffect(() => {
+    if (getApiMode() !== 'http') return;
+    const persistence = getSessionLedgerPersistence();
+    const engine = getSessionSyncEngine();
+    engine.start();
+    persistence.start();
+    void persistence.hydrate().then(({ hydratedCount }) => {
+      if (hydratedCount > 0) {
+        void engine.reconcileHotSessions();
+      }
+    });
+    return () => {
+      persistence.stop();
+      engine.stop();
+    };
+  }, []);
+
   // 地址栏 ↔ 当前页面双向对齐：刷新停在原处，后退键退得回去，链接发得出去。
   useHashRoute();
 
-  // 配方跑完要给人看页面时，开在右侧、pin 在 recipes 下面，不再另开浏览器标签。
-  useRecipeAppOpen();
+  const lastConsumedLocationRef = useRef<{ ui: string | null; bg: string | null }>(
+    readRawLocationUiParams()
+  );
+
+  // 同步响应 URL/Hash 查询串中的 ?ui=v1|v2 与 ?bg=... 直达参数（仅当参数本身变化时消费，绝不重复消费静态残留）
+  useEffect(() => {
+    const initialRaw = readRawLocationUiParams();
+    lastConsumedLocationRef.current = initialRaw;
+    syncUiFromLocation();
+    const onUrlChange = () => {
+      const nextRaw = readRawLocationUiParams();
+      const prevRaw = lastConsumedLocationRef.current;
+      const uiChanged = nextRaw.ui !== prevRaw.ui;
+      const bgChanged = nextRaw.bg !== prevRaw.bg;
+      lastConsumedLocationRef.current = nextRaw;
+      if (!uiChanged && !bgChanged) return;
+      syncUiFromLocation({ applyUi: uiChanged, applyBg: bgChanged });
+    };
+    window.addEventListener('hashchange', onUrlChange);
+    window.addEventListener('popstate', onUrlChange);
+    return () => {
+      window.removeEventListener('hashchange', onUrlChange);
+      window.removeEventListener('popstate', onUrlChange);
+    };
+  }, [syncUiFromLocation]);
+
+  // 当通过 UI 主动切换版本/背景并由 replaceState 清理 URL 残留参数后，同步刷新已消费快照，
+  // 确保后续用户若手动在地址栏重新附带同一 ?ui= / ?bg= 参数时仍能正常响应。
+  useEffect(() => {
+    lastConsumedLocationRef.current = readRawLocationUiParams();
+  }, [uiVersion, v2BgPreset]);
 
   const bootstrapHttpApp = useCallback(async () => {
     try {
@@ -53,6 +107,15 @@ function App() {
       await loadConfig();
       void useFilePins.getState().load();
       void useRecipeAppPins.getState().load();
+      // 启动期空闲静默预热本机客户端清单，确保首次打开新建任务弹窗即 0ms 亮出可用内核
+      const scheduleWarmup = () => {
+        void warmupAgentClients();
+      };
+      if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(scheduleWarmup, { timeout: 1500 });
+      } else {
+        setTimeout(scheduleWarmup, 120);
+      }
 
       // Check init status after API is ready
       try {
@@ -165,10 +228,14 @@ function App() {
   // Show main app if init completed
   return (
     <>
-      <MainLayout>
-        <UnconfiguredModelBanner onOpenInitWizard={() => setInitCompleted(false)} />
-        <PageHost onOpenInitWizard={() => setInitCompleted(false)} />
-      </MainLayout>
+      {uiVersion === 'v2' ? (
+        <OsV2Shell onOpenInitWizard={() => setInitCompleted(false)} />
+      ) : (
+        <MainLayout>
+          <UnconfiguredModelBanner onOpenInitWizard={() => setInitCompleted(false)} />
+          <PageHost onOpenInitWizard={() => setInitCompleted(false)} />
+        </MainLayout>
+      )}
 
       <ToastContainer />
 

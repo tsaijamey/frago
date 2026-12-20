@@ -39,6 +39,16 @@ logger = logging.getLogger(__name__)
 
 RestartPolicy = Literal["always", "on-failure", "never"]
 
+# Exit codes produced by graceful termination signals (e.g. SIGTERM=-15, SIGINT=-2).
+_NORMAL_SHUTDOWN_CODES: frozenset[int] = frozenset(
+    -int(sig)
+    for sig in (
+        getattr(signal, "SIGTERM", None),
+        getattr(signal, "SIGINT", None),
+    )
+    if sig is not None
+)
+
 
 @dataclass
 class SupervisedRecipe:
@@ -108,6 +118,8 @@ class RecipeSupervisor:
         # Label and start time of the current spawn's isolation refusals.
         self._marker: str | None = None
         self._spawned_at = 0.0
+        # Per-spawn isolated private TMPDIR cleaned up on subprocess exit.
+        self._run_tmpdir: Path | None = None
         #: Refusal reports still being read. Held so they are not garbage
         #: collected mid-flight.
         self._reports: set[asyncio.Task] = set()
@@ -132,21 +144,37 @@ class RecipeSupervisor:
                 )
                 backoff = self._spec.initial_backoff  # successful spawn resets backoff
                 await self._pump(proc)
-                logger.warning(
-                    "Daemon %s: recipe %s exited (code=%s)",
-                    label, self._spec.recipe, proc.returncode,
-                )
-                # Off to one side: reading the system log takes seconds, and a
-                # daemon that died must come back now, not after a diagnostic.
-                # Measured: a daemon that had been up overnight took 48s to
-                # restart because the restart waited for this.
-                self._reports.add(task := asyncio.create_task(
-                    self._report_refusals(proc)))
-                task.add_done_callback(self._reports.discard)
+                if self._stop_event.is_set():
+                    logger.info(
+                        "Daemon %s: recipe %s stopped (code=%s)",
+                        label, self._spec.recipe, proc.returncode,
+                    )
+                elif proc.returncode in _NORMAL_SHUTDOWN_CODES:
+                    logger.info(
+                        "Daemon %s: recipe %s exited on termination signal (code=%s)",
+                        label, self._spec.recipe, proc.returncode,
+                    )
+                else:
+                    logger.warning(
+                        "Daemon %s: recipe %s exited (code=%s)",
+                        label, self._spec.recipe, proc.returncode,
+                    )
+                    # Off to one side: reading the system log takes seconds, and a
+                    # daemon that died must come back now, not after a diagnostic.
+                    # Measured: a daemon that had been up overnight took 48s to
+                    # restart because the restart waited for this.
+                    self._reports.add(task := asyncio.create_task(
+                        self._report_refusals(proc)))
+                    task.add_done_callback(self._reports.discard)
             except Exception:
                 logger.exception("Daemon %s: spawn/read failed", label)
             finally:
                 await self._terminate(proc)
+                if self._run_tmpdir is not None:
+                    from frago.recipes import isolation
+
+                    isolation.cleanup_run_tmpdir(self._run_tmpdir)
+                    self._run_tmpdir = None
 
             if self._stop_event.is_set():
                 break
@@ -207,13 +235,19 @@ class RecipeSupervisor:
         # the server started it while working perfectly when run by hand; and a
         # daemon that did get that far had no landing spot, so it would have
         # written wherever its author once guessed.
+        from frago.recipes import isolation
         from frago.recipes.runner import prepare_platform_env
+
+        run_tmpdir: Path | None = None
+        with contextlib.suppress(OSError):
+            run_tmpdir = isolation.create_run_tmpdir(f"daemon-{self._spec.recipe}")
+        self._run_tmpdir = run_tmpdir
         # ``may_audit=False``: this runs on the server's event loop, and a first
         # audit of an outside command is a model call that can take a minute.
         # What is already recorded is used; what is not refuses, saying to run
         # the recipe once by hand. A refused spawn counts as a failure below.
         _, run_cwd, view = prepare_platform_env(
-            self._spec.recipe, env, recipe=recipe, may_audit=False
+            self._spec.recipe, env, recipe=recipe, may_audit=False, run_tmpdir=run_tmpdir
         )
         if getattr(recipe.metadata, "no_proxy", False):
             for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
@@ -266,7 +300,12 @@ class RecipeSupervisor:
         Only the last few minutes of it: what kills a long-lived daemon happens
         just before it dies, and asking for more costs the answer itself.
         """
-        if proc.returncode in (0, None) or not self._marker:
+        if (
+            self._stop_event.is_set()
+            or proc.returncode in (0, None)
+            or proc.returncode in _NORMAL_SHUTDOWN_CODES
+            or not self._marker
+        ):
             return
         from frago.recipes import isolation
         since = max(self._spawned_at, time.time() - self.REFUSAL_LOOKBACK)

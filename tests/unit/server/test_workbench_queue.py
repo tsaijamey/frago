@@ -112,7 +112,7 @@ def isolated_queue_env(tmp_path, monkeypatch):
 def client():
     from frago.server.app import create_app
 
-    return TestClient(create_app(), client=("127.0.0.1", 50000))
+    return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 class TestTailTurnsInteractiveCardCheck:
@@ -1044,6 +1044,76 @@ class TestCardAnswerAsyncEnqueue:
         assert scheduled == [sid]
         workbench_queue.reset_runtime_state()
 
+    def test_try_auto_inject_returns_not_stopped_when_head_is_card_answer_and_session_busy(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """队首为【answer】且会话尚未停稳时，不得错报 blocked_by_card 截断重试链；停稳后立即注入。"""
+        sid = "00a02979-7eb4-5c70-94ae-867c8281e3f9"
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+        workbench_queue.reset_runtime_state()
+
+        busy_flag = {"busy": True}
+        sent: list[str] = []
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: busy_flag["busy"])
+        monkeypatch.setattr(
+            workbench_queue,
+            "_sender_override",
+            lambda _sid, prompt, _cwd: sent.append(prompt) or True,
+        )
+
+        card_records = [
+            _rec(1, "user.say", {"text": "做一下 Phase B 方案"}),
+            _rec(
+                2,
+                "tool.result",
+                {
+                    "status": "ok",
+                    "body": (
+                        '{"frago_ui_component":"decision-card","kind":"single-choice",'
+                        '"question":"选哪条推进路线？","options":[{"key":"A","label":"先打样","will":"只做 1 镜"}]}'
+                    ),
+                },
+                group_id="g-card",
+            ),
+            _rec(3, "agent.say", {"text": "请拍板选择路线。"}, group_id="g-card"),
+        ]
+
+        # 1. 对照组：队首是普通任务时，仍返回 blocked_by_card
+        workbench_queue.enqueue(sid, text="普通排队任务", prompt="普通排队任务", auto_schedule=False)
+        res_normal = workbench_queue.try_auto_inject(sid, records=card_records, sync=True)
+        assert res_normal["injected"] is False
+        assert res_normal["reason"] == "blocked_by_card"
+        assert res_normal["effective_blocked_by_card"] is True
+        assert res_normal["head_is_card_answer"] is False
+
+        # 2. 浮窗插入【answer】至队首：会话尚忙时必须报 not_stopped，不能报 blocked_by_card
+        workbench_queue.enqueue(
+            sid,
+            text="【answer】A · 先打样 —— 只做 1 镜",
+            prompt="【answer】A · 先打样 —— 只做 1 镜",
+            auto_schedule=False,
+            prepend=True,
+        )
+        res_busy = workbench_queue.try_auto_inject(sid, records=card_records, sync=True)
+        assert res_busy["injected"] is False
+        assert res_busy["reason"] == "not_stopped"
+        assert res_busy["blocked_by_card"] is True
+        assert res_busy["head_is_card_answer"] is True
+        assert res_busy["effective_blocked_by_card"] is False
+        assert res_busy["block_reason"] == "running"
+        assert sent == []
+
+        # 3. 会话停稳后，立即弹出并注入队首【answer】
+        busy_flag["busy"] = False
+        res_ready = workbench_queue.try_auto_inject(sid, records=card_records, sync=True)
+        assert res_ready["injected"] is True
+        assert res_ready["reason"] == "ok"
+        assert sent == ["【answer】A · 先打样 —— 只做 1 镜"]
+        assert [it["text"] for it in workbench_queue.list_queue(sid)] == ["普通排队任务"]
+        workbench_queue.reset_runtime_state()
+
 
 class TestDeadTerminalNotBlockedByStaleTranscript:
     """回归（f02b8bd8 假忙碌死锁）：终端已消失时，不得仅凭历史转录里未闭合后台任务锁死队列。"""
@@ -1156,6 +1226,215 @@ class TestDeadTerminalNotBlockedByStaleTranscript:
         )
 
         assert workbench_queue.is_session_busy(sid) is True
+
+
+class TestColdStartExemptionEndToEnd:
+    """PM-RELEASE-20261217-AGY-QUEUE-STUCK-1 改造 1：
+    全链路不打桩 _sender_override，验证 try_auto_inject -> send_when_idle -> submit_when_idle ->
+    WarmSessionPool.acquire（池空冷启动 & 池内死句柄重拉）-> reconcile_pooled_session_idle ->
+    submit + landed 完整走通，且首拍消费后二次调用不误豁免、adopted 与转录增长均撤销豁免。"""
+
+    @staticmethod
+    def _write_agy_stale_bg_transcript(app_dir: Path, sid: str) -> Path:
+        tdir = app_dir / "brain" / sid / ".system_generated" / "logs"
+        tdir.mkdir(parents=True, exist_ok=True)
+        tpath = tdir / "transcript.jsonl"
+        rows = [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "content": "<USER_REQUEST>check uat</USER_REQUEST>",
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": f"Tool is running as a background task with task id: {sid}/task-2198\n",
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "请在浏览器完成 SSO 登录后回复好了。",
+            },
+        ]
+        tpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        return tpath
+
+    @pytest.mark.parametrize("with_dead_pool_handle", [False, True])
+    def test_try_auto_inject_real_chain_cold_start_exempts_stale_bg_and_consumes_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        with_dead_pool_handle: bool,
+    ) -> None:
+        import dataclasses
+        import subprocess
+        from types import SimpleNamespace
+
+        from frago.agent_driver.driver import load_driver as real_load_driver
+        from frago.agent_driver.pool import WarmSessionPool
+        from frago.agent_driver.tmux_session import TmuxAgentSession
+        from frago.server.services import session_send
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.server.services import ui_session_runner as usr
+        from frago.session import agy_store
+
+        sid = "f6aa73ac-9242-4afa-8889-3fb0608ceddf"
+        app_dir = tmp_path / "antigravity-cli"
+        monkeypatch.setenv("FRAGO_AGY_APP_DIR", str(app_dir))
+        agy_store.clear_poll_caches()
+        tpath = self._write_agy_stale_bg_transcript(app_dir, sid)
+
+        qdir = tmp_path / "q"
+        qdir.mkdir(parents=True)
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda _sid: qdir)
+        monkeypatch.setattr(workbench_queue, "_sender_override", None)
+        monkeypatch.setattr(record_reader, "detect_family", lambda _sid: "agy")
+        monkeypatch.setattr(tsvc, "find_for_session", lambda _sid: None)
+        monkeypatch.setattr(workbench_queue, "_is_session_physically_dead", lambda _sid: True)
+        monkeypatch.setattr(
+            workbench_queue, "_get_ontology_error_settled_ts", lambda _sid, **_kw: None
+        )
+        monkeypatch.setattr(session_send, "_mark_ontology_turn_started", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            session_send,
+            "resolve_target",
+            lambda _sid, **_kw: session_send.SendTarget(
+                session_id=sid,
+                family="agy",
+                agent_type="agy",
+                cwd=str(tmp_path),
+                is_new=False,
+            ),
+        )
+
+        # 用 fake tmux runner 支撑真实的 WarmSessionPool.acquire -> TmuxAgentSession.open()
+        tmux_alive = {"flag": False}
+        ready_pane = (
+            " Verbosity is now medium by default.\n\n>\n\n"
+            "? for shortcuts                                                                 Gemini 3.8 Flash · medium\n"
+        )
+        submitted: list[str] = []
+
+        def fake_tmux_runner(argv: list[str]) -> str:
+            sub = argv[1] if len(argv) > 1 else ""
+            if sub == "has-session":
+                if tmux_alive["flag"]:
+                    return ""
+                raise subprocess.CalledProcessError(1, argv)
+            if sub == "new-session":
+                tmux_alive["flag"] = True
+                return ""
+            if sub == "kill-session":
+                tmux_alive["flag"] = False
+                return ""
+            if sub == "capture-pane":
+                return ready_pane
+            if sub == "display-message":
+                return "agy"
+            return ""
+
+        records_state = [
+            SimpleNamespace(
+                id="ag2:say",
+                kind="agent.say",
+                payload={"text": "请在浏览器完成 SSO 登录后回复好了。"},
+            )
+        ]
+        monkeypatch.setattr(
+            record_reader,
+            "read_records",
+            lambda _sid, **_kw: list(records_state),
+        )
+
+        def fake_submit(sess: TmuxAgentSession, text: str) -> None:
+            submitted.append(text)
+            records_state.append(
+                SimpleNamespace(
+                    id=f"ag{len(records_state) + 2}:user",
+                    kind="user.say",
+                    payload={"text": text},
+                )
+            )
+
+        fake_driver = dataclasses.replace(
+            real_load_driver("agy"),
+            submit=fake_submit,
+            clear_input=None,
+            exception_handlers=[],
+        )
+
+        from frago.agent_driver import pool as pool_mod
+
+        monkeypatch.setattr(pool_mod, "load_driver", lambda _t: fake_driver)
+
+        pool = WarmSessionPool(
+            max_size=4,
+            runner=fake_tmux_runner,
+            reconcile_idle=usr.reconcile_pooled_session_idle,
+        )
+        if with_dead_pool_handle:
+            # 模拟池中残留一个已死亡的旧句柄：acquire() 必须丢弃并重新 open()，同样获得冷启动首拍豁免
+            dead_old = TmuxAgentSession(
+                session_id=sid,
+                driver=fake_driver,
+                cwd=str(tmp_path),
+                native_session_id=True,
+                runner=fake_tmux_runner,
+            )
+            dead_old.status = "dead"
+            pool._sessions[sid] = dead_old
+
+        runner = usr.UiSessionRunner(pool=pool, cwd=str(tmp_path), agent_type="agy")
+        monkeypatch.setattr(usr, "get_runner", lambda: runner)
+        workbench_queue.reset_runtime_state()
+
+        try:
+            workbench_queue.enqueue(
+                sid, text="好了", prompt="好了", auto_schedule=False
+            )
+            res = workbench_queue.try_auto_inject(
+                sid, records=list(records_state), sync=True
+            )
+            assert res["injected"] is True
+            assert res["delivered"] is True
+            assert submitted == ["好了"]
+            assert workbench_queue.list_queue(sid) == []
+
+            # 首拍消费后标记已清零：同一承载在转录仍停留在旧 pending_bg_tasks 时，二次 submit_when_idle 不得再豁免
+            live_session = pool.peek(sid)
+            assert live_session is not None
+            assert live_session.is_cold_start_pending_first_turn() is False
+            second = runner.submit_when_idle(
+                sid,
+                "第二条不应越过未完成回合",
+                landed=lambda: True,
+                agent_type="agy",
+                cwd=str(tmp_path),
+                confirm_s=0.1,
+                poll_s=0.01,
+            )
+            assert second == "not_now"
+            assert submitted == ["好了"]
+
+            # 验证冷启动后若转录文件大小相对基线增长（外部/并发写入），豁免标记自动撤销
+            live_session._mark_fresh_cold_start()
+            assert live_session.is_cold_start_pending_first_turn() is True
+            with tpath.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 3, "type": "GENERIC", "status": "DONE"}) + "\n")
+            assert live_session.is_cold_start_pending_first_turn() is False
+
+            # 验证 adopted 孤儿接管会话绝不带有冷启动豁免
+            live_session._mark_fresh_cold_start()
+            WarmSessionPool._adopt(live_session)
+            assert live_session.adopted is True
+            assert live_session.is_cold_start_pending_first_turn() is False
+        finally:
+            workbench_queue.reset_runtime_state()
+            agy_store.clear_poll_caches()
+
 
 
 

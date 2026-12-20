@@ -138,6 +138,29 @@ class PublishRequest(BaseModel):
 
 class OpenRequest(BaseModel):
     url: str
+    source_session_id: str | None = None
+    resource_id: str | None = None
+
+
+class RecipeChangedRequest(BaseModel):
+    recipe: str = Field(..., min_length=1)
+    slot: str = "default"
+    mode: str | None = None
+    execution_id: str | None = None
+    source_session_id: str | None = None
+    resource_id: str | None = None
+    updated_at: str | None = None
+
+
+_ALLOWED_RECIPE_UI_OPS = frozenset({"cursor", "click", "scroll", "type", "overlay", "abort"})
+
+
+class RecipeUiActionRequest(BaseModel):
+    recipe: str = Field(..., min_length=1)
+    slot: str = "default"
+    session_id: str | None = None
+    batch_id: str | None = None
+    actions: list[dict[str, Any]] = Field(..., min_length=1, max_length=64)
 
 
 #: How long an unremarkable repeat is folded into a count before it is written
@@ -683,7 +706,94 @@ async def bus_publish(req: PublishRequest, request: Request):
     except Exception as err:
         logger.exception("bus: publish failed for %s", req.recipe)
         raise HTTPException(status_code=500, detail=str(err)) from err
+
+    try:
+        from frago.server.websocket import broadcast_recipe_state_changed
+
+        source_session_id = (request.headers.get("X-Frago-Session-Id") or "").strip() or None
+        execution_id = (request.headers.get("X-Frago-Execution") or "").strip() or None
+        await broadcast_recipe_state_changed(
+            req.recipe,
+            slot=DEFAULT_SLOT if identity else slot,
+            mode="publish",
+            execution_id=execution_id,
+            source_session_id=source_session_id,
+        )
+    except Exception as err:
+        logger.debug("bus: broadcast recipe_state_changed after publish failed: %s", err)
+
     return {"ok": True, "url": url}
+
+
+@router.post("/recipe-changed")
+async def bus_recipe_changed(req: RecipeChangedRequest, request: Request):
+    """配方执行器（非只读模式完结）或受控写入端上报状态变更，广播单调递增 recipe_rev 事件。"""
+    from frago.recipes.app_state import DEFAULT_SLOT, InvalidSlotName
+    from frago.recipes.app_state import _validate as validate_names
+    from frago.server.websocket import broadcast_recipe_state_changed
+
+    slot = (req.slot or DEFAULT_SLOT).strip() or DEFAULT_SLOT
+    try:
+        validate_names(req.recipe, slot)
+    except InvalidSlotName as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    source_session_id = (
+        (req.source_session_id or "").strip()
+        or (request.headers.get("X-Frago-Session-Id") or "").strip()
+        or None
+    )
+    execution_id = (
+        (req.execution_id or "").strip()
+        or (request.headers.get("X-Frago-Execution") or "").strip()
+        or None
+    )
+    payload = await broadcast_recipe_state_changed(
+        req.recipe,
+        slot=slot,
+        mode=req.mode,
+        execution_id=execution_id,
+        source_session_id=source_session_id,
+        resource_id=req.resource_id,
+        updated_at=req.updated_at,
+    )
+    return {"ok": True, **payload}
+
+
+@router.post("/recipe-ui-action")
+async def bus_recipe_ui_action(req: RecipeUiActionRequest, request: Request):
+    """下发同源配方页面轻量自动化动作批（复用 aos 动词：cursor/click/scroll/type/overlay/abort）。"""
+    from frago.recipes.app_state import DEFAULT_SLOT, InvalidSlotName
+    from frago.recipes.app_state import _validate as validate_names
+    from frago.server.websocket import broadcast_recipe_ui_action
+
+    slot = (req.slot or DEFAULT_SLOT).strip() or DEFAULT_SLOT
+    try:
+        validate_names(req.recipe, slot)
+    except InvalidSlotName as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    for idx, act in enumerate(req.actions):
+        op = str(act.get("op") or "").strip().lower()
+        if op not in _ALLOWED_RECIPE_UI_OPS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"actions[{idx}].op '{op}' is not allowed; expected one of {sorted(_ALLOWED_RECIPE_UI_OPS)}",
+            )
+
+    session_id = (
+        (req.session_id or "").strip()
+        or (request.headers.get("X-Frago-Session-Id") or "").strip()
+        or None
+    )
+    payload = await broadcast_recipe_ui_action(
+        req.recipe,
+        req.actions,
+        slot=slot,
+        session_id=session_id,
+        batch_id=req.batch_id,
+    )
+    return {"ok": True, "count": len(req.actions), **payload}
 
 
 @router.post("/open")
@@ -706,10 +816,28 @@ async def bus_open(req: OpenRequest, request: Request):
                     execution)
         return {"ok": False, "ignored": True}
 
+    source_session_id = (
+        (req.source_session_id or "").strip()
+        or (request.headers.get("X-Frago-Session-Id") or "").strip()
+        or None
+    )
+    open_kwargs: dict[str, str] = {}
+    if source_session_id:
+        open_kwargs["source_session_id"] = source_session_id
+    if req.resource_id:
+        open_kwargs["resource_id"] = req.resource_id
     try:
         # Off the loop: a recipe page is shown by asking the open WebUI, which is
         # an HTTP call back into this same server.
-        return {"ok": bool(await asyncio.to_thread(open_url, req.url))}
+        return {
+            "ok": bool(
+                await asyncio.to_thread(
+                    open_url,
+                    req.url,
+                    **open_kwargs,
+                )
+            )
+        }
     except Exception as err:
         logger.warning("bus: open failed: %s", err)
         return {"ok": False}

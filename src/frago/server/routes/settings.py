@@ -3,12 +3,13 @@
 Provides endpoints for main config, environment variables, and GitHub integration.
 """
 
+import asyncio
 import logging
 import os
 import subprocess
 from typing import TYPE_CHECKING, Any, Literal
 
-from fastapi import APIRouter, Body, HTTPException
+from fastapi import APIRouter, Body, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from frago.init import agent_core as _agent_core_mod
@@ -1323,6 +1324,9 @@ async def delete_profile_endpoint(profile_id: str) -> ApiResponse:
 
     try:
         delete_profile(profile_id)
+        from frago.server.services.workbench_agents import invalidate_agents_cache
+
+        invalidate_agents_cache()
         return ApiResponse(status="ok", message="Profile deleted")
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -1456,6 +1460,8 @@ class HarnessBindingResponse(BaseModel):
     # and compacts at a line a real session may never reach. That is the fact the
     # person needs on this page, and it was not visible anywhere before.
     context_window: int | None = None
+    # Lightweight read-only subscription summary projected from disk snapshot (<20ms, zero subprocesses).
+    subscription: dict[str, Any] | None = None
 
 
 class HarnessNativeModelOption(BaseModel):
@@ -1570,6 +1576,10 @@ async def get_connections() -> ConnectionsResponse:
     ]
 
     from frago.init.agent_core import kernel_installed
+    from frago.ranking import get_harness_subscription_status_map, load_latest_snapshot
+
+    ranking_snap = load_latest_snapshot()
+    sub_by_agent = get_harness_subscription_status_map(ranking_snap)
 
     harnesses: list[HarnessBindingResponse] = []
     by_id = {p.id: p for p in store.profiles}
@@ -1584,6 +1594,20 @@ async def get_connections() -> ConnectionsResponse:
             installed = False
         main_binding = get_harness_main_binding(store, agent_type)
         native_supported = supports_native_login(agent_type)
+        sub_raw = sub_by_agent.get(agent_type)
+        sub_summary: dict[str, Any] | None = None
+        if sub_raw is not None:
+            sub_summary = {
+                "subscription_status": sub_raw.get("subscription_status"),
+                "has_official_subscription": bool(sub_raw.get("has_official_subscription")),
+                "binding_mode": sub_raw.get("binding_mode"),
+                "probed_at": sub_raw.get("probed_at"),
+                "official_models_count": int(sub_raw.get("official_models_count") or 0),
+                "free_tier_models_count": int(sub_raw.get("free_tier_models_count") or 0),
+                "account_summary": sub_raw.get("account_summary"),
+                "quota_groups": sub_raw.get("quota_groups") or [],
+                "diagnostic_note": sub_raw.get("diagnostic_note"),
+            }
         harnesses.append(
             HarnessBindingResponse(
                 agent_type=agent_type,
@@ -1613,6 +1637,7 @@ async def get_connections() -> ConnectionsResponse:
                 context_window=(
                     by_id[main_binding].context_window if main_binding in by_id else None
                 ),
+                subscription=sub_summary,
             )
         )
 
@@ -2117,18 +2142,21 @@ async def put_agent_defaults(
     from frago.init.config_manager import set_role_agent_kernel
     from frago.ontology import ActionContractError
     from frago.ontology.runtime import FOLLOW_MAIN_SENTINEL
+    from frago.server.services.workbench_agents import invalidate_agents_cache
 
+    avail = kernel_availability_map()
     try:
         set_role_agent_kernel(
-            payload.role, payload.agent_kernel, available=kernel_availability_map()
+            payload.role, payload.agent_kernel, available=avail
         )
     except ActionContractError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    invalidate_agents_cache()
     return AgentDefaultsResponse(
         main=_role_kernel_view("main"),
         worker=_role_kernel_view("worker"),
-        availability=kernel_availability_map(),
+        availability=avail,
         follow_main_value=FOLLOW_MAIN_SENTINEL,
     )
 
@@ -2280,6 +2308,67 @@ async def put_opencode_service_setting(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class DesktopSettingsResponse(BaseModel):
+    narration_mode: Literal["broadcast", "mute_audio", "silent"]
+    continuous_listening: bool
+    resolution: Literal["1920×1080", "1440×900", "1280×720"]
+    fps: Literal[15, 30, 60]
+    operator_agent: str | None = None
+
+
+class DesktopSettingsUpdateRequest(BaseModel):
+    narration_mode: str | None = None
+    continuous_listening: bool | None = None
+    resolution: str | None = None
+    fps: int | str | None = None
+    operator_agent: str | None = None
+
+
+@router.get("/settings/desktop", response_model=DesktopSettingsResponse)
+async def get_desktop_settings_route() -> DesktopSettingsResponse:
+    """Read persisted virtual desktop preferences (sound mode, listening, display, operator)."""
+    from frago.init.config_manager import get_desktop_settings
+
+    cfg = get_desktop_settings()
+    return DesktopSettingsResponse(
+        narration_mode=cfg.narration_mode,
+        continuous_listening=cfg.continuous_listening,
+        resolution=cfg.resolution,
+        fps=cfg.fps,
+        operator_agent=cfg.operator_agent,
+    )
+
+
+@router.put("/settings/desktop", response_model=DesktopSettingsResponse)
+async def update_desktop_settings_route(
+    payload: DesktopSettingsUpdateRequest,
+) -> DesktopSettingsResponse:
+    """Partially update and persist virtual desktop preferences."""
+    import contextlib
+
+    from pydantic import ValidationError
+
+    from frago.init.config_manager import update_desktop_settings
+    from frago.server.state import StateManager
+
+    raw_updates = payload.model_dump(exclude_unset=True)
+    try:
+        updated = update_desktop_settings(raw_updates)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    with contextlib.suppress(Exception):
+        await StateManager.get_instance().refresh_config(broadcast=True)
+
+    return DesktopSettingsResponse(
+        narration_mode=updated.narration_mode,
+        continuous_listening=updated.continuous_listening,
+        resolution=updated.resolution,
+        fps=updated.fps,
+        operator_agent=updated.operator_agent,
+    )
+
+
 class RestartImpactResponse(BaseModel):
     can_restart: bool
     has_blocking_tasks: bool
@@ -2333,3 +2422,398 @@ async def restart_server() -> RestartResponse:
         status="ok" if success else "error",
         message=message,
     )
+
+
+# ============================================================
+# Harness Official Subscription Probe & Daily Model Rankings
+# ============================================================
+
+
+class HarnessSubscriptionRefreshRequest(BaseModel):
+    harnesses: list[str] | None = None
+    wait: bool = False
+
+
+class ModelRankingRefreshRequest(BaseModel):
+    include_endpoint_probe: bool = True
+    harnesses: list[str] | None = None
+    force: bool = False
+
+
+_model_ranking_active_task: asyncio.Task[Any] | None = None
+_model_ranking_active_run_id: str | None = None
+
+
+def _is_ranking_bg_running() -> bool:
+    global _model_ranking_active_task
+    return _model_ranking_active_task is not None and not _model_ranking_active_task.done()
+
+
+def _build_subscriptions_response_payload() -> dict[str, Any]:
+    """Read-only projection for `GET /api/settings/harnesses/subscriptions` (<20ms, zero subprocesses)."""
+    from frago.init.agent_core import kernel_installed
+    from frago.init.profile_manager import (
+        OFFICIAL_ID,
+        get_harness_main_binding,
+        load_profiles,
+    )
+    from frago.init.profile_targets import DISPLAY_NAMES, HARNESS_TARGETS, target_status
+    from frago.ontology.projectors import (
+        AGENT_CAPABILITY_MATRIX,
+        CAPABILITY_UNSUPPORTED,
+        derive_harness_binding_mode,
+        supports_native_login,
+    )
+    from frago.ranking import get_harness_subscription_status_map, load_latest_snapshot
+    from frago.server.websocket import get_server_boot_id
+
+    snap = load_latest_snapshot()
+    sub_map = get_harness_subscription_status_map(snap)
+    store = load_profiles()
+    by_id = {p.id: p for p in store.profiles}
+    never_probed = snap is None or not sub_map
+
+    rows: list[dict[str, Any]] = []
+    for agent_type in HARNESS_TARGETS:
+        main_binding = get_harness_main_binding(store, agent_type)
+        bound_name = (
+            "Official subscription"
+            if main_binding == OFFICIAL_ID
+            else (by_id[main_binding].name if main_binding in by_id else main_binding)
+        )
+        cached = sub_map.get(agent_type)
+        if cached is not None:
+            row = dict(cached)
+            # Re-project live binding_mode against current profiles.json
+            row["bound_profile_id"] = main_binding
+            row["bound_profile_name"] = bound_name
+            row["binding_mode"] = derive_harness_binding_mode(
+                str(row.get("subscription_status") or "unsubscribed"),
+                main_binding,
+            )
+            row["has_official_subscription"] = (
+                row.get("subscription_status") == "subscribed"
+            )
+            rows.append(row)
+        else:
+            try:
+                installed = (
+                    kernel_installed()
+                    if agent_type == "coreagent"
+                    else target_status(agent_type).installed
+                )
+            except Exception:
+                installed = False
+            default_status = (
+                ("probe_unsupported" if installed else "not_installed")
+                if agent_type == "coreagent"
+                else ("not_installed" if not installed else "unsubscribed")
+            )
+            rows.append(
+                {
+                    "agent_type": agent_type,
+                    "display_name": DISPLAY_NAMES.get(agent_type, agent_type),
+                    "installed": installed,
+                    "supports_native_login": supports_native_login(agent_type),
+                    "subscription_capability": AGENT_CAPABILITY_MATRIX.get(
+                        agent_type, {}
+                    ).get("subscription_probe", CAPABILITY_UNSUPPORTED),
+                    "subscription_status": default_status,
+                    "has_official_subscription": False,
+                    "binding_mode": derive_harness_binding_mode(
+                        default_status, main_binding
+                    ),
+                    "bound_profile_id": main_binding,
+                    "bound_profile_name": bound_name,
+                    "probe_command": None,
+                    "probe_exit_code": None,
+                    "probe_latency_ms": None,
+                    "probed_at": None,
+                    "account_summary": (
+                        "内置内核，通过 API Profile 驱动"
+                        if agent_type == "coreagent"
+                        else ("本机未安装该工具" if not installed else "尚未探测官方订阅")
+                    ),
+                    "quota_groups": [],
+                    "official_models_count": 0,
+                    "official_models": [],
+                    "official_models_sample": [],
+                    "free_tier_models_count": 0,
+                    "free_tier_models": [],
+                    "diagnostic_note": None,
+                    "last_verified_state": None,
+                    "last_verified_at": None,
+                }
+            )
+
+    return {
+        "server_boot_id": get_server_boot_id(),
+        "probe_rev": int((snap or {}).get("probe_rev") or 0),
+        "probing": _is_ranking_bg_running(),
+        "snapshot_at": (snap or {}).get("snapshot_at") or (snap or {}).get("generated_at"),
+        "never_probed": never_probed,
+        "harnesses": rows,
+    }
+
+
+def _build_model_rankings_response_payload(
+    *,
+    scene: str = "efficiency",
+    source: str = "all",
+    harness: str | None = None,
+    vision_only: bool = False,
+) -> dict[str, Any]:
+    """Read-only projection for `GET /api/settings/model-rankings` (<25ms, zero subprocesses)."""
+    from frago.ranking import (
+        MODEL_RANKING_SCHEDULE_ID,
+        SCHEMA_VERSION,
+        compute_next_scheduled_at,
+        filter_ranking_items,
+        is_snapshot_stale,
+        load_latest_snapshot,
+    )
+    from frago.server.websocket import get_server_boot_id
+
+    snap = load_latest_snapshot()
+    items = filter_ranking_items(
+        snap,
+        scene=scene,
+        harness=harness,
+        source=source,
+        vision_only=vision_only,
+    )
+    if not snap:
+        return {
+            "server_boot_id": get_server_boot_id(),
+            "ranking_rev": 0,
+            "probe_rev": 0,
+            "schema_version": SCHEMA_VERSION,
+            "snapshot_date": None,
+            "generated_at": None,
+            "trigger_source": None,
+            "status": "never_probed",
+            "stale": True,
+            "refreshing": _is_ranking_bg_running(),
+            "next_scheduled_at": compute_next_scheduled_at(),
+            "schedule_id": MODEL_RANKING_SCHEDULE_ID,
+            "guidance": "尚未生成每日模型排名快照，点击「立即刷新」完成本机订阅与效能比评估。",
+            "summary": {
+                "total_candidates": 0,
+                "verified_count": 0,
+                "degraded_count": 0,
+                "unreachable_count": 0,
+                "unavailable_count": 0,
+                "subscribed_harnesses": [],
+                "profile_count": 0,
+            },
+            "recommendations": {
+                "best_efficiency": None,
+                "fastest_lookup": None,
+                "strongest_reasoning": None,
+                "long_context": None,
+            },
+            "items": [],
+            "unavailable_items": [],
+        }
+
+    return {
+        "server_boot_id": get_server_boot_id(),
+        "ranking_rev": int(snap.get("ranking_rev") or 0),
+        "probe_rev": int(snap.get("probe_rev") or 0),
+        "schema_version": snap.get("schema_version") or SCHEMA_VERSION,
+        "snapshot_date": snap.get("snapshot_date"),
+        "generated_at": snap.get("generated_at"),
+        "trigger_source": snap.get("trigger_source"),
+        "status": snap.get("status") or "completed",
+        "stale": is_snapshot_stale(snap),
+        "refreshing": _is_ranking_bg_running(),
+        "next_scheduled_at": snap.get("next_scheduled_at") or compute_next_scheduled_at(),
+        "schedule_id": snap.get("schedule_id") or MODEL_RANKING_SCHEDULE_ID,
+        "guidance": snap.get("guidance"),
+        "summary": snap.get("summary") or {},
+        "recommendations": snap.get("recommendations")
+        or {
+            "best_efficiency": None,
+            "fastest_lookup": None,
+            "strongest_reasoning": None,
+            "long_context": None,
+        },
+        "items": items,
+        "unavailable_items": snap.get("unavailable_items") or [],
+    }
+
+
+async def _run_background_ranking_refresh(
+    *,
+    run_id: str,
+    trigger_source: str,
+    include_endpoint_probe: bool,
+    harnesses: list[str] | None,
+) -> None:
+    import asyncio
+
+    from frago.ranking import refresh_model_ranking
+    from frago.server.websocket import (
+        broadcast_harness_subscriptions_updated,
+        broadcast_model_ranking_updated,
+    )
+
+    try:
+        snapshot = await asyncio.to_thread(
+            refresh_model_ranking,
+            trigger_source=trigger_source,
+            include_endpoint_probe=include_endpoint_probe,
+            harnesses=harnesses,
+            run_id=run_id,
+        )
+        await broadcast_harness_subscriptions_updated(snapshot)
+        await broadcast_model_ranking_updated(snapshot)
+    except Exception as exc:
+        logger.warning("Background model ranking refresh (%s) failed: %s", run_id, exc)
+
+
+@router.get("/settings/harnesses/subscriptions")
+async def get_harness_subscriptions_endpoint() -> dict[str, Any]:
+    """Read-only snapshot of all 5 harnesses' official subscription probe states."""
+    return _build_subscriptions_response_payload()
+
+
+@router.post("/settings/harnesses/subscriptions/refresh")
+async def refresh_harness_subscriptions_endpoint(
+    response: Response,
+    request: HarnessSubscriptionRefreshRequest | None = None,
+    wait: bool = False,
+) -> dict[str, Any]:
+    """Trigger full or single-harness official subscription probe refresh."""
+    import asyncio
+    import uuid
+    from datetime import datetime
+
+    from frago.ranking import refresh_subscriptions_only
+    from frago.server.websocket import (
+        broadcast_harness_subscriptions_updated,
+        broadcast_model_ranking_updated,
+        get_server_boot_id,
+    )
+
+    global _model_ranking_active_task, _model_ranking_active_run_id
+
+    body = request or HarnessSubscriptionRefreshRequest()
+    do_wait = bool(wait or body.wait)
+    target_harnesses = body.harnesses
+
+    if do_wait:
+        snapshot = await asyncio.to_thread(
+            refresh_subscriptions_only, harnesses=target_harnesses
+        )
+        await broadcast_harness_subscriptions_updated(snapshot)
+        await broadcast_model_ranking_updated(snapshot)
+        return _build_subscriptions_response_payload()
+
+    response.status_code = 202
+    if _is_ranking_bg_running():
+        cur = _build_subscriptions_response_payload()
+        return {
+            "status": "running",
+            "already_running": True,
+            "run_id": _model_ranking_active_run_id,
+            "probing": True,
+            "server_boot_id": get_server_boot_id(),
+            "probe_rev": cur["probe_rev"],
+            "message": "订阅探测与模型排名刷新正在进行中。",
+        }
+
+    run_id = f"sub_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    _model_ranking_active_run_id = run_id
+    _model_ranking_active_task = asyncio.create_task(
+        _run_background_ranking_refresh(
+            run_id=run_id,
+            trigger_source="manual_webui",
+            include_endpoint_probe=False,
+            harnesses=target_harnesses,
+        )
+    )
+    cur = _build_subscriptions_response_payload()
+    return {
+        "status": "running",
+        "already_running": False,
+        "run_id": run_id,
+        "probing": True,
+        "server_boot_id": get_server_boot_id(),
+        "probe_rev": cur["probe_rev"],
+        "started_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "message": "已启动本机 Harness 官方订阅探测，完成后自动推送更新。",
+    }
+
+
+@router.get("/settings/model-rankings")
+async def get_model_rankings_endpoint(
+    scene: str = "efficiency",
+    source: str = "all",
+    harness: str | None = None,
+    vision_only: bool = False,
+) -> dict[str, Any]:
+    """Read-only daily model capability & efficiency ranking snapshot."""
+    return _build_model_rankings_response_payload(
+        scene=scene,
+        source=source,
+        harness=harness,
+        vision_only=vision_only,
+    )
+
+
+@router.post("/settings/model-rankings/refresh", status_code=202)
+async def refresh_model_rankings_endpoint(
+    request: ModelRankingRefreshRequest | None = None,
+) -> dict[str, Any]:
+    """Trigger background model ranking refresh (returns 202 + run_id, broadcasts WS on completion)."""
+    import asyncio
+    import uuid
+    from datetime import datetime
+
+    from frago.server.websocket import get_server_boot_id
+
+    global _model_ranking_active_task, _model_ranking_active_run_id
+
+    body = request or ModelRankingRefreshRequest()
+    if _is_ranking_bg_running():
+        return {
+            "status": "running",
+            "already_running": True,
+            "run_id": _model_ranking_active_run_id,
+            "server_boot_id": get_server_boot_id(),
+            "started_at": None,
+            "message": "已有模型排名刷新任务正在运行中，完成后自动推送更新。",
+        }
+
+    run_id = f"rank_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+    started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    _model_ranking_active_run_id = run_id
+    _model_ranking_active_task = asyncio.create_task(
+        _run_background_ranking_refresh(
+            run_id=run_id,
+            trigger_source="manual_webui",
+            include_endpoint_probe=body.include_endpoint_probe,
+            harnesses=body.harnesses,
+        )
+    )
+    return {
+        "status": "running",
+        "already_running": False,
+        "run_id": run_id,
+        "server_boot_id": get_server_boot_id(),
+        "started_at": started_at,
+        "message": "已启动本机订阅探测与模型效能比刷新，完成后自动推送更新。",
+    }
+
+
+@router.get("/settings/model-rankings/status")
+async def get_model_rankings_status_endpoint() -> dict[str, Any]:
+    """Read-only refresh progress status and snapshot metadata."""
+    from frago.ranking import get_snapshot_status_summary
+    from frago.server.websocket import get_server_boot_id
+
+    summary = get_snapshot_status_summary()
+    summary["server_boot_id"] = get_server_boot_id()
+    summary["refreshing"] = _is_ranking_bg_running()
+    return summary

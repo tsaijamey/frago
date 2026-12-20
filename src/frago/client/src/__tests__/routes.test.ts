@@ -90,6 +90,18 @@ describe('parsePath', () => {
     expect(parsePath('#/settings/oauth')).toEqual({ page: 'settings', id: null });
   });
 
+  it('QA-P1-01：设置页合法二级 Tab（如 /settings/models 与 /settings/general/sidecar）透传子段不被剥离', () => {
+    expect(parsePath('#/settings/models')).toEqual({ page: 'settings', id: 'models' });
+    expect(parsePath('/settings/models')).toEqual({ page: 'settings', id: 'models' });
+    expect(parsePath('#/settings/general/sidecar')).toEqual({
+      page: 'settings',
+      id: 'general/sidecar',
+    });
+    expect(pathForPage('settings', 'models')).toBe('/settings/models');
+    expect(pathForPage('settings', 'general/sidecar')).toBe('/settings/general/sidecar');
+    expect(pathForPage('settings', 'invalid-tab')).toBe('/settings');
+  });
+
   it('前面的井号可有可无', () => {
     expect(parsePath('/todos/abc')).toEqual({ page: 'todo_detail', id: 'abc' });
   });
@@ -172,5 +184,15 @@ describe('写出去再读回来', () => {
     writeLocationRoute(pathForPage(route.page, route.id), true);
     expect(window.location.pathname).toBe('/');
     expect(window.location.hash).toBe(`#/sessions/${sid}`);
+  });
+
+  it('QA-P1-01：浏览器直接访问 /settings/models 真实路径时，readLocationRoute 保留 models 子段并归一到 /#/settings/models', () => {
+    window.history.replaceState(null, '', '/settings/models');
+    const route = readLocationRoute();
+    expect(route).toEqual({ page: 'settings', id: 'models' });
+
+    writeLocationRoute(pathForPage(route.page, route.id), true);
+    expect(window.location.pathname).toBe('/');
+    expect(window.location.hash).toBe('#/settings/models');
   });
 });

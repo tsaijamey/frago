@@ -50,9 +50,14 @@ import RecordStream from '@/components/sessionWorkbench/RecordStream';
 import { RecordOverrideContext, RecordVoiceContext } from '@/components/sessionWorkbench/RecordCard';
 import Composer from '@/components/sessionWorkbench/Composer';
 import { DecisionCardContext } from '@/components/sessionWorkbench/DecisionCard';
+import { checkStalledIntents, resumeSessionQueueCommand } from '@/commands/sessionCommands';
+import { isIntentActive, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import StartTeamPanel from '@/components/vibeTeaming/StartTeamPanel';
 import { useWorkbenchRecords, type WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
+import { createStableWorkbenchNoticeSelector } from '@/selectors/sessionWorkbenchSelectors';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import { FAMILY_LABEL_KEY, useWorkbenchSessions } from '@/hooks/useWorkbenchSessions';
 import {
   TeamError,
@@ -865,12 +870,56 @@ function MySide({
 
   // 决定卡片与会话页同一套：答过没有按记录判，点了交给左下输入区。右栏不提供，卡片只读。
   // 左栏总绑着一场会话，输入区没有发不出去的时候，卡片也就没有「不能答」的原因。
+  const ledgerEntry = useSessionLedgerStore((state) => state.sessionsById[sessionId]);
+  const wsConnected = useSessionLedgerStore((state) => state.wsConnected);
+  const wsReconciling = useSessionLedgerStore((state) => state.wsReconciling);
+  const reconcileOffline = useSessionLedgerStore((state) => state.reconcileOffline);
+  const stableNoticeSelector = useMemo(() => createStableWorkbenchNoticeSelector(), []);
+  const noticeDecision = stableNoticeSelector({
+    entry: ledgerEntry,
+    wsConnected,
+    wsReconciling,
+    reconcileOffline,
+    effectiveBlockedByCard: false,
+  });
+  const queueCircuitBreakerReason =
+    ledgerEntry?.queue.queueSuspended &&
+    isQueueCircuitBreakerBlockReason(ledgerEntry?.queue.blockReason)
+      ? ledgerEntry.queue.blockReason
+      : null;
+  const queueResuming = Boolean(
+    ledgerEntry?.optimistic.some((it) => it.kind === 'queue_resume' && isIntentActive(it))
+  );
+  const teamNotice = useMemo(
+    () =>
+      resolveComposerNotice({
+        decision: noticeDecision,
+        branchNotice: null,
+        t,
+        onCheckStalled: () => {
+          void checkStalledIntents(sessionId);
+        },
+        onDismissFailed: () => {
+          useSessionLedgerStore.getState().dismissFailedIntent(sessionId);
+        },
+        queueCircuitBreakerReason,
+        queueResuming,
+        onResumeQueue: () => {
+          void resumeSessionQueueCommand(sessionId);
+        },
+      }),
+    [noticeDecision, t, sessionId, queueCircuitBreakerReason, queueResuming]
+  );
+
   const cards = useDecisionCards({
     sessionId,
     records,
     blockedReason: null,
-    onSendStart: mine.markSent,
-    onSendFailed: mine.clearSent,
+    directSubmit: true,
+    onAnswerSubmitted: () => {
+      void mine.reload();
+      void sessions.reload();
+    },
   });
 
   return (
@@ -936,10 +985,10 @@ function MySide({
           outbound={mine.outbound}
           quote={quote}
           answer={cards.answer}
-          onSent={(outboundId) => {
+          notice={teamNotice}
+          onSent={() => {
             void mine.reload();
             void sessions.reload();
-            mine.settleSent(outboundId);
           }}
         />
         <p

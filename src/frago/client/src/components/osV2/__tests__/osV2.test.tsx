@@ -1,0 +1,830 @@
+/**
+ * osV2.test.tsx — Frago OS 2.0 核心逻辑、版本持久化、双向切换与组件渲染单元测试。
+ *
+ * 覆盖 PM-RELEASE-20261220-FRAGO-OS-V2 全部验证门禁：
+ * 1. uiVersionStore URL (?ui=v2|v1 含 Hash 查询串) 与 localStorage 持久化及别名规范化；
+ * 2. OsV2SwitchMap 1.0 ↔ 2.0 双向切换上下文无损映射；
+ * 3. C-1 L1 严格互斥归桶计数（四组之和恒等于总数）；
+ * 4. P1-3 L2 空列自适应收敛（3 列 / 2 列 / 单列展开 3 列网格 / 空态）与 C-4 快切收敛；
+ * 5. Sidebar 56px/184px 切换钮、AppearanceSettings v1 隐藏 v2 背景预设、Settings 7 大分区完整挂载、Dock 4 项顺位。
+ */
+
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import i18n from '@/i18n';
+import {
+  DEFAULT_UI_VERSION,
+  UI_VERSION_STORAGE_KEY,
+  V2_BG_PRESET_STORAGE_KEY,
+  normalizeV2BgPreset,
+  parseUiOverridesFromLocation,
+  readRawLocationUiParams,
+  useUiVersionStore,
+} from '@/stores/uiVersionStore';
+import { useDataStore } from '@/stores/dataStore';
+import { usePageStore } from '@/stores/pageStore';
+import {
+  DEFAULT_OS_V2_NAV_STATE,
+  mapV1PageToV2State,
+  mapV2StateToV1Target,
+} from '../OsV2SwitchMap';
+import {
+  classifyEmployeeBucket,
+  computeL1BucketCounts,
+  computeQuickSwitcherEmployees,
+  partitionL2Columns,
+  sortEmployeesForL1,
+} from '../osV2Logic';
+import OsV2Dock from '../OsV2Dock';
+import OsV2EmployeeSpace from '../OsV2EmployeeSpace';
+import OsV2EmployeeMultiTaskCanvas from '../OsV2EmployeeMultiTaskCanvas';
+import OsV2TaskFocusCanvas from '../OsV2TaskFocusCanvas';
+import OsV2Shell from '../OsV2Shell';
+import OsV2SettingsSpace from '../OsV2SettingsSpace';
+import AppearanceSettings from '@/components/settings/AppearanceSettings';
+import Sidebar from '@/components/layout/Sidebar';
+import type { EmployeePost } from '@/hooks/useEmployees';
+import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+
+const mockGetSessionFiles = vi.fn();
+const mockRevealSessionPath = vi.fn();
+const mockEmployeesState = {
+  employees: [] as EmployeePost[],
+  loading: false,
+  error: null as string | null,
+  reload: vi.fn(),
+};
+const mockWorkbenchSessionsState = {
+  sessions: [] as WorkbenchSession[],
+  loading: false,
+  error: null as string | null,
+  reload: vi.fn(),
+};
+const mockModalQueueState = {
+  queue: [] as Array<{
+    id: string;
+    employeeId: string;
+    sessionId: string;
+    sourceType: 'main' | 'worker';
+    triggerKind: 'stop_card';
+  }>,
+  activeItem: null as {
+    id: string;
+    employeeId: string;
+    sessionId: string;
+    sourceType: 'main' | 'worker';
+    triggerKind: 'stop_card';
+  } | null,
+  decided: false,
+  decisionSummary: '',
+  decidedAt: '',
+  notice: '',
+  remainingMs: 0,
+  durationSec: 15,
+  transitionPhase: 'idle' as const,
+  openHead: vi.fn(),
+  closeModal: vi.fn(),
+  markDecided: vi.fn(),
+  clearBySessionId: vi.fn(),
+  setTimerPaused: vi.fn(),
+};
+
+vi.mock('@/api', async () => {
+  const actual = await vi.importActual<typeof import('@/api')>('@/api');
+  return {
+    ...actual,
+    getSessionFiles: (...args: unknown[]) => mockGetSessionFiles(...args),
+    revealSessionPath: (...args: unknown[]) => mockRevealSessionPath(...args),
+  };
+});
+
+// SettingsPage 挂载时会静默拉取徽标接口，在单测中轻量拦截防止网络报错
+vi.mock('@/api/client', async () => {
+  const actual = await vi.importActual<typeof import('@/api/client')>('@/api/client');
+  return {
+    ...actual,
+    getProfiles: vi.fn().mockResolvedValue({ profiles: [] }),
+    getModelRankings: vi.fn().mockResolvedValue({ items: [], unavailable_items: [], summary: {} }),
+    getTaskIngestion: vi.fn().mockResolvedValue({ enabled: false, channels: [], available_recipes: [] }),
+    getHookReviewStatus: vi.fn().mockResolvedValue({ enabled: true, lightagent: { status: 'enabled' } }),
+    getInitStatus: vi.fn().mockResolvedValue({
+      init_completed: true,
+      current_frago_version: '0.9.99-test',
+    }),
+  };
+});
+
+vi.mock('@/hooks/useEmployees', () => ({
+  useEmployeeList: () => mockEmployeesState,
+}));
+
+vi.mock('@/hooks/useWorkbenchSessions', async () => {
+  const actual = await vi.importActual<typeof import('@/hooks/useWorkbenchSessions')>(
+    '@/hooks/useWorkbenchSessions'
+  );
+  return {
+    ...actual,
+    useWorkbenchSessions: () => mockWorkbenchSessionsState,
+  };
+});
+
+vi.mock('@/hooks/useEmployeeSessions', () => ({
+  useEmployeeSessions: () => ({
+    sessions: [],
+    total: 0,
+    loading: false,
+    loadingMore: false,
+    hasMore: false,
+    error: null,
+    loadMore: vi.fn(),
+    reload: vi.fn(),
+  }),
+}));
+
+vi.mock('@/hooks/useEmployeeModalQueue', () => ({
+  useEmployeeModalQueue: () => mockModalQueueState,
+}));
+
+vi.mock('@/hooks/useDecisionInbox', () => ({
+  useDecisionInbox: () => ({
+    items: [],
+    counts: { pending: 0, schedule: 0, session: 0, snoozed: 0 },
+    loading: false,
+    error: null,
+    refresh: vi.fn().mockResolvedValue(undefined),
+  }),
+}));
+
+vi.mock('@/hooks/useSessionLaunch', () => ({
+  useSessionLaunch: () => ({
+    launch: null,
+    begin: vi.fn(),
+    dismiss: vi.fn(),
+  }),
+}));
+
+vi.mock('@/hooks/useClaudeUsage', () => ({
+  useClaudeUsage: () => null,
+}));
+
+vi.mock('@/hooks/useTmuxSessions', () => ({
+  useTmuxSessionCount: () => ({ total: 0, totalMemoryMb: 0 }),
+}));
+
+vi.mock('@/hooks/useEnvironment', () => ({
+  countAttention: () => 0,
+  useEnvironment: () => ({ data: null, loading: false, reload: vi.fn() }),
+  useEnvironmentUpgrade: () => ({ busy: false, run: vi.fn() }),
+}));
+
+vi.mock('@/hooks/useAutoRefresh', () => ({
+  useAutoRefresh: () => {},
+}));
+
+vi.mock('@/hooks/useWorkbenchRecords', async () => {
+  const actual = await vi.importActual<typeof import('@/hooks/useWorkbenchRecords')>(
+    '@/hooks/useWorkbenchRecords'
+  );
+  return {
+    ...actual,
+    useWorkbenchRecords: (sid: string | null) => ({
+      records: [],
+      recordsSessionId: sid,
+      loading: false,
+      loadingOlder: false,
+      hasOlder: false,
+      error: null,
+      loadOlder: vi.fn(),
+      reload: vi.fn().mockResolvedValue(undefined),
+      awaitingAgent: false,
+      outbound: [],
+      trails: [],
+      deliveredAt: null,
+    }),
+  };
+});
+
+vi.mock('@/hooks/useSessionQueue', () => ({
+  useSessionQueue: () => ({
+    items: [],
+    blockedByCard: false,
+    queueSuspended: false,
+    blockReason: null,
+    resuming: false,
+    enqueue: vi.fn(),
+    remove: vi.fn(),
+    move: vi.fn(),
+    resume: vi.fn(),
+    reload: vi.fn().mockResolvedValue(undefined),
+  }),
+}));
+
+vi.mock('@/hooks/useDecisionCards', () => ({
+  useDecisionCards: () => ({
+    host: {
+      sessionId: '',
+      answer: null,
+      submitCard: vi.fn(),
+    },
+    answer: null,
+    onSendStart: vi.fn(),
+    onSendFailed: vi.fn(),
+  }),
+}));
+
+vi.mock('@/hooks/useSessionObserver', () => ({
+  useSessionObserver: () => ({
+    state: null,
+    loading: false,
+    error: null,
+  }),
+}));
+
+vi.mock('@/components/sessionWorkbench/RecordStream', () => ({
+  default: ({ sessionId }: { sessionId: string }) => (
+    <div data-testid="mock-record-stream" data-session-id={sessionId} />
+  ),
+}));
+
+vi.mock('@/components/sessionWorkbench/Composer', () => ({
+  default: ({ sessionId, running }: { sessionId: string; running: boolean }) => (
+    <div data-testid="mock-composer" data-session-id={sessionId} data-running={String(running)} />
+  ),
+}));
+
+vi.mock('@/components/sessionWorkbench/NewSessionModal', () => ({
+  default: ({ isOpen, onClose }: { isOpen: boolean; onClose: () => void }) =>
+    isOpen ? (
+      <div data-testid="new-session-inline">
+        <button type="button" data-testid="mock-new-session-close" onClick={onClose}>
+          close
+        </button>
+      </div>
+    ) : null,
+}));
+
+vi.mock('@/components/github/GitHubGuardBanner', () => ({ default: () => null }));
+vi.mock('@/components/init', () => ({ UnconfiguredModelBanner: () => null }));
+vi.mock('@/components/layout/AutoUpdateBanner', () => ({ default: () => null }));
+vi.mock('@/components/layout/AutoUpdateRestartModal', () => ({ default: () => null }));
+vi.mock('@/components/sessionWorkbench/SessionSearchPalette', () => ({ default: () => null }));
+vi.mock('@/components/employees/EmployeeDetailDialog', () => ({ default: () => null }));
+vi.mock('@/components/employees/EmployeeAvatarModal', () => ({ default: () => null }));
+vi.mock('@/components/employees/EmployeeInteractiveModal', () => ({
+  default: ({
+    activeItem,
+    onClose,
+  }: {
+    activeItem: { id: string; sessionId: string } | null;
+    onClose: (dismissToCapsule?: boolean) => void;
+  }) =>
+    activeItem ? (
+      <div
+        data-testid="mock-employee-interactive-modal"
+        data-active-session-id={activeItem.sessionId}
+      >
+        <button
+          type="button"
+          data-testid="mock-employee-interactive-modal-close"
+          onClick={() => onClose(true)}
+        >
+          close
+        </button>
+      </div>
+    ) : null,
+}));
+
+beforeAll(async () => {
+  await i18n.changeLanguage('zh');
+});
+
+beforeEach(() => {
+  localStorage.clear();
+  window.history.replaceState(null, '', '/#/employees');
+  useUiVersionStore.setState({ uiVersion: DEFAULT_UI_VERSION, v2BgPreset: 'aurora' });
+  usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null, promotedTodayIds: [] });
+  document.documentElement.setAttribute('data-ui-version', DEFAULT_UI_VERSION);
+  document.documentElement.setAttribute('data-v2-bg', 'aurora');
+  mockGetSessionFiles.mockReset().mockResolvedValue([]);
+  mockRevealSessionPath.mockReset().mockResolvedValue(undefined);
+  mockEmployeesState.employees = [];
+  mockWorkbenchSessionsState.sessions = [];
+  mockModalQueueState.queue = [];
+  mockModalQueueState.activeItem = null;
+  mockModalQueueState.decided = false;
+  mockModalQueueState.openHead.mockReset();
+  mockModalQueueState.closeModal.mockReset();
+  mockModalQueueState.markDecided.mockReset();
+  mockModalQueueState.clearBySessionId.mockReset();
+  mockModalQueueState.setTimerPaused.mockReset();
+});
+
+function makeEmployee(overrides: Partial<EmployeePost> & { member_post_id: string }): EmployeePost {
+  return {
+    title: overrides.member_post_id,
+    agent_kernel: 'claude',
+    description: '岗位职责说明',
+    work_scope: '负责前端研发',
+    cwd: '/tmp',
+    knowledge_domains: [],
+    recipes: [],
+    data_slots: [],
+    schedule_ids: [],
+    active_session_ids: [],
+    allowed_commands: [],
+    created_at: '2026-12-01T00:00:00Z',
+    updated_at: '2026-12-19T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeSession(overrides: Partial<WorkbenchSession> & { session_id: string }): WorkbenchSession {
+  return {
+    title: overrides.session_id,
+    family: 'claude',
+    status: 'idle',
+    lifecycle_state: 'idle',
+    need_decision: false,
+    updated_at: Date.now(),
+    ...overrides,
+  } as WorkbenchSession;
+}
+
+describe('uiVersionStore: URL & localStorage persistence', () => {
+  it('parses ?ui=v2 from location.search and hash query string', () => {
+    expect(parseUiOverridesFromLocation('?ui=v2&bg=twilight-prism', '#/employees')).toEqual({
+      ui: 'v2',
+      bg: 'prism',
+      persist: true,
+    });
+
+    expect(parseUiOverridesFromLocation('', '#/settings?tab=models&ui=v1&persist=0')).toEqual({
+      ui: 'v1',
+      bg: null,
+      persist: false,
+    });
+  });
+
+  it('normalizes prototype alias presets to canonical preset keys', () => {
+    expect(normalizeV2BgPreset('aurora-slate')).toBe('aurora');
+    expect(normalizeV2BgPreset('twilight-prism')).toBe('prism');
+    expect(normalizeV2BgPreset('forest-nebula')).toBe('nebula');
+    expect(normalizeV2BgPreset('serene-pure')).toBe('minimal');
+    expect(normalizeV2BgPreset('invalid-preset')).toBeNull();
+  });
+
+  it('persists uiVersion and v2BgPreset to localStorage and documentElement', () => {
+    useUiVersionStore.getState().setUiVersion('v2');
+    expect(localStorage.getItem(UI_VERSION_STORAGE_KEY)).toBe('v2');
+    expect(document.documentElement.getAttribute('data-ui-version')).toBe('v2');
+
+    useUiVersionStore.getState().setV2BgPreset('nebula');
+    expect(localStorage.getItem(V2_BG_PRESET_STORAGE_KEY)).toBe('nebula');
+    expect(document.documentElement.getAttribute('data-v2-bg')).toBe('nebula');
+
+    useUiVersionStore.getState().setUiVersion('v1', { persist: false });
+    expect(useUiVersionStore.getState().uiVersion).toBe('v1');
+    expect(localStorage.getItem(UI_VERSION_STORAGE_KEY)).toBe('v2');
+  });
+});
+
+describe('OsV2SwitchMap: 1.0 <-> 2.0 bidirectional context mapping', () => {
+  it('maps v1 pages to corresponding v2 spaces and L3 sessions', () => {
+    expect(
+      mapV1PageToV2State({ currentPage: 'session_workbench', workbenchSessionId: 'sid-123' })
+    ).toMatchObject({
+      space: 'employee',
+      employeeLevel: 'l3',
+      sessionId: 'sid-123',
+    });
+
+    expect(
+      mapV1PageToV2State({ currentPage: 'employees', workbenchSessionId: null })
+    ).toMatchObject({ space: 'employee', employeeLevel: 'l1' });
+
+    expect(
+      mapV1PageToV2State({ currentPage: 'data_repo', workbenchSessionId: null })
+    ).toMatchObject({ space: 'files_data', filesTab: 'data_repo' });
+
+    expect(
+      mapV1PageToV2State({ currentPage: 'schedules', workbenchSessionId: null })
+    ).toMatchObject({ space: 'todo_schedule', todoScheduleTab: 'schedules' });
+
+    expect(
+      mapV1PageToV2State({ currentPage: 'settings', workbenchSessionId: null })
+    ).toMatchObject({ space: 'settings' });
+
+    expect(
+      mapV1PageToV2State({ currentPage: 'desktop', workbenchSessionId: null })
+    ).toMatchObject({ space: 'desktop' });
+  });
+
+  it('maps v2 states back to exact v1 pages and sub-ids', () => {
+    const emptySnap = {
+      currentRecipeName: null,
+      currentRecipeAppId: null,
+      currentTodoId: null,
+      currentScheduleId: null,
+    };
+
+    expect(
+      mapV2StateToV1Target(
+        {
+          ...DEFAULT_OS_V2_NAV_STATE,
+          space: 'employee',
+          employeeLevel: 'l3',
+          sessionId: 'sid-999',
+        },
+        emptySnap
+      )
+    ).toEqual({ page: 'session_workbench', id: 'sid-999' });
+
+    expect(
+      mapV2StateToV1Target(
+        { ...DEFAULT_OS_V2_NAV_STATE, space: 'employee', employeeLevel: 'l2' },
+        emptySnap
+      )
+    ).toEqual({ page: 'employees' });
+
+    expect(
+      mapV2StateToV1Target(
+        { ...DEFAULT_OS_V2_NAV_STATE, space: 'recipes' },
+        { ...emptySnap, currentRecipeName: 'stock_dual_pool_plan' }
+      )
+    ).toEqual({ page: 'recipe_detail', id: 'stock_dual_pool_plan' });
+
+    expect(
+      mapV2StateToV1Target(
+        { ...DEFAULT_OS_V2_NAV_STATE, space: 'settings' },
+        emptySnap
+      )
+    ).toEqual({ page: 'settings', preserveSettingsHash: true });
+  });
+});
+
+describe('osV2Logic: C-1 mutually exclusive L1 buckets, P1-3 L2 adaptive columns, C-4 quick switcher', () => {
+  it('C-1: classifies every employee into exactly one bucket whose sum equals total', () => {
+    const eDecisionAndRunning = makeEmployee({
+      member_post_id: 'pm',
+      title: 'PM',
+      session_counts: { active: 2, total: 5 },
+    });
+    const eRunningOnly = makeEmployee({
+      member_post_id: 'dev',
+      title: 'Dev',
+      session_counts: { active: 1, total: 3 },
+    });
+    const eRecentOnly = makeEmployee({
+      member_post_id: 'qa',
+      title: 'QA',
+      session_counts: { active: 0, total: 4 },
+    });
+    const eZero = makeEmployee({
+      member_post_id: 'newbie',
+      title: 'Newbie',
+      session_counts: { active: 0, total: 0 },
+    });
+
+    const employees = [eZero, eRecentOnly, eRunningOnly, eDecisionAndRunning];
+    const sessionsByEmployee = new Map<string, WorkbenchSession[]>([
+      ['pm', [makeSession({ session_id: 's1', need_decision: true, status: 'idle' })]],
+      ['dev', [makeSession({ session_id: 's2', status: 'running' })]],
+      ['qa', [makeSession({ session_id: 's3', status: 'idle' })]],
+    ]);
+    const pendingSet = new Set<string>(['pm']);
+
+    expect(classifyEmployeeBucket(eDecisionAndRunning, sessionsByEmployee.get('pm')!, pendingSet)).toBe(
+      'decision'
+    );
+
+    const counts = computeL1BucketCounts(employees, sessionsByEmployee, pendingSet);
+    expect(counts).toEqual({ all: 4, decision: 1, running: 1, recent: 1, zero: 1 });
+    expect(counts.decision + counts.running + counts.recent + counts.zero).toBe(counts.all);
+
+    const sorted = sortEmployeesForL1(employees, sessionsByEmployee, pendingSet);
+    expect(sorted.map((e) => e.member_post_id)).toEqual(['pm', 'dev', 'qa', 'newbie']);
+  });
+
+  it('P1-3: collapses empty L2 columns into cols-3 / cols-2 / grid-expanded / empty', () => {
+    const sDec = makeSession({ session_id: 'd1', need_decision: true, status: 'idle' });
+    const sRun = makeSession({ session_id: 'r1', status: 'running' });
+    const sDone = makeSession({ session_id: 'c1', status: 'idle' });
+
+    const p3 = partitionL2Columns([sDec, sRun, sDone]);
+    expect(p3.layoutMode).toBe('cols-3');
+    expect(p3.emptyColumns).toEqual([]);
+
+    const p2 = partitionL2Columns([sRun, sDone]);
+    expect(p2.layoutMode).toBe('cols-2');
+    expect(p2.emptyColumns).toEqual(['decision']);
+
+    const p1 = partitionL2Columns([sDone]);
+    expect(p1.layoutMode).toBe('grid-expanded');
+    expect(p1.emptyColumns).toEqual(['decision', 'running']);
+
+    const p0 = partitionL2Columns([]);
+    expect(p0.layoutMode).toBe('empty');
+  });
+
+  it('C-4: keeps active employee in quick switcher and trims to 3 on narrow viewports', () => {
+    const list = ['e1', 'e2', 'e3', 'e4', 'e5'].map((id) => makeEmployee({ member_post_id: id }));
+    const narrow = computeQuickSwitcherEmployees(list, 'e5', 3);
+    expect(narrow.map((e) => e.member_post_id)).toEqual(['e5', 'e1', 'e2']);
+
+    const wide = computeQuickSwitcherEmployees(list, 'e4', 4);
+    expect(wide.map((e) => e.member_post_id)).toEqual(['e4', 'e1', 'e2', 'e3']);
+  });
+});
+
+describe('UI Components: Dock, Sidebar switch, Appearance v1/v2 guard, Settings 7 tabs', () => {
+  it('renders strict 4-item Dock order', () => {
+    const onSelect = vi.fn();
+    render(
+      <OsV2Dock
+        activeSpace="employee"
+        pendingDecisionCount={2}
+        runningTaskCount={3}
+        onSelectSpace={onSelect}
+      />
+    );
+    const dock = screen.getByTestId('v2-dock');
+    const buttons = dock.querySelectorAll('button');
+    expect(buttons.length).toBe(4);
+    expect(buttons[0].getAttribute('data-testid')).toBe('v2-dock-employee');
+    expect(buttons[1].getAttribute('data-testid')).toBe('v2-dock-recipes');
+    expect(buttons[2].getAttribute('data-testid')).toBe('v2-dock-files');
+    expect(buttons[3].getAttribute('data-testid')).toBe('v2-dock-todo-schedule');
+    expect(screen.getByTestId('v2-dock-decision-badge').textContent).toBe('2');
+  });
+
+  it('Sidebar renders switch-to-v2-btn and switches uiVersion to v2 on click', () => {
+    render(<Sidebar />);
+    const btn = screen.getByTestId('switch-to-v2-btn');
+    expect(btn).toBeTruthy();
+    fireEvent.click(btn);
+    expect(useUiVersionStore.getState().uiVersion).toBe('v2');
+  });
+
+  it('AppearanceSettings hides v2-bg-preset-section in v1 and reveals 4 presets in v2', () => {
+    useDataStore.setState({
+      config: {
+        theme: 'dark',
+        language: 'zh',
+        agent_language: '',
+      } as ReturnType<typeof useDataStore.getState>['config'],
+    });
+
+    useUiVersionStore.setState({ uiVersion: 'v1', v2BgPreset: 'aurora' });
+    const { rerender } = render(<AppearanceSettings />);
+    expect(screen.queryByTestId('v2-bg-preset-section')).toBeNull();
+
+    useUiVersionStore.setState({ uiVersion: 'v2', v2BgPreset: 'aurora' });
+    rerender(<AppearanceSettings />);
+    expect(screen.getByTestId('v2-bg-preset-section')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('v2-bg-preset-prism'));
+    expect(useUiVersionStore.getState().v2BgPreset).toBe('prism');
+  });
+
+  it('OsV2SettingsSpace mounts full SettingsPage with all 7 tabs and setup flow button', () => {
+    const onWizard = vi.fn();
+    render(<OsV2SettingsSpace onOpenInitWizard={onWizard} />);
+    const tabIds = ['capability', 'general', 'models', 'desktop', 'channels', 'appearance', 'about'];
+    for (const id of tabIds) {
+      expect(screen.getByTestId(`settings-nav-${id}`)).toBeTruthy();
+    }
+    const setupBtn = screen.getByTestId('settings-open-setup-flow');
+    fireEvent.click(setupBtn);
+    expect(onWizard).toHaveBeenCalledTimes(1);
+  });
+
+  it('OsV2EmployeeSpace displays mutually exclusive filter counts and enters L2 on card click', () => {
+    const e1 = makeEmployee({ member_post_id: 'emp-a', title: 'Alpha', session_counts: { active: 1, total: 2 } });
+    const e2 = makeEmployee({ member_post_id: 'emp-b', title: 'Beta', session_counts: { active: 0, total: 0 } });
+    const onSelectEmployee = vi.fn();
+
+    render(
+      <OsV2EmployeeSpace
+        sortedEmployees={[e1, e2]}
+        sessionsByEmployee={new Map()}
+        pendingDecisionEmployeeIds={new Set()}
+        independentCount={4}
+        loading={false}
+        error={null}
+        onSelectEmployee={onSelectEmployee}
+        onOpenIndependent={vi.fn()}
+        onCreateEmployee={vi.fn()}
+        onEditEmployee={vi.fn()}
+        onChangeAvatar={vi.fn()}
+        onReload={vi.fn()}
+      />
+    );
+
+    expect(screen.getByTestId('v2-l1-count-all').textContent).toBe('2');
+    expect(screen.getByTestId('v2-l1-count-running').textContent).toBe('1');
+    expect(screen.getByTestId('v2-l1-count-zero').textContent).toBe('1');
+
+    fireEvent.click(screen.getByTestId('v2-emp-card-emp-a'));
+    expect(onSelectEmployee).toHaveBeenCalledWith('emp-a');
+  });
+});
+
+describe('Blue-Team #3 High-Risk Regressions (P0-1, P0-2, P0-3, P1-2)', () => {
+  it('P0-1: external jump (⌘K / tmux / history) to L3 after L1 -> L2 is never swallowed', async () => {
+    const emp = makeEmployee({
+      member_post_id: 'emp-alpha',
+      title: 'Alpha Developer',
+      session_counts: { active: 1, total: 1 },
+    });
+    const extSession = makeSession({
+      session_id: 'sid-cmdk-target',
+      title: '外部 ⌘K 跳转会话',
+      employee_id: 'emp-alpha',
+      status: 'running',
+    });
+    mockEmployeesState.employees = [emp];
+    mockWorkbenchSessionsState.sessions = [extSession];
+    usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null });
+
+    render(<OsV2Shell />);
+
+    // 1. 从 L1 点击进入 L2（与当前 store 同为 employees，旧布尔 ref 会永久卡死在 true）
+    fireEvent.click(screen.getByTestId('v2-emp-card-emp-alpha'));
+    expect(screen.getByTestId('v2-l2-employee-canvas')).toBeTruthy();
+
+    // 2. 模拟 ⌘K / tmux / Todo / Schedule 外部触发 switchPage 跳转 L3 会话
+    act(() => {
+      usePageStore.getState().switchPage('session_workbench', 'sid-cmdk-target');
+    });
+
+    await waitFor(() => {
+      const l3 = screen.getByTestId('v2-l3-focus-canvas');
+      expect(l3.getAttribute('data-session-id')).toBe('sid-cmdk-target');
+    });
+  });
+
+  it('P0-2: switching to v1 under ?ui=v2 cleans URL param and subsequent route change never snaps back', () => {
+    window.history.replaceState(null, '', '/?ui=v2#/employees');
+    useUiVersionStore.getState().syncFromLocation();
+    expect(useUiVersionStore.getState().uiVersion).toBe('v2');
+
+    // 模拟 App.tsx 的按变更消费监听逻辑
+    let lastRaw = readRawLocationUiParams();
+    const onUrlChange = () => {
+      const nextRaw = readRawLocationUiParams();
+      const uiChanged = nextRaw.ui !== lastRaw.ui;
+      const bgChanged = nextRaw.bg !== lastRaw.bg;
+      lastRaw = nextRaw;
+      if (!uiChanged && !bgChanged) return;
+      useUiVersionStore.getState().syncFromLocation({ applyUi: uiChanged, applyBg: bgChanged });
+    };
+    window.addEventListener('hashchange', onUrlChange);
+    window.addEventListener('popstate', onUrlChange);
+
+    try {
+      // 用户点击「切换 1.0」
+      useUiVersionStore.getState().setUiVersion('v1');
+      expect(useUiVersionStore.getState().uiVersion).toBe('v1');
+      expect(localStorage.getItem(UI_VERSION_STORAGE_KEY)).toBe('v1');
+      // 地址栏中的 ?ui=v2 已被 replaceState 清理
+      expect(window.location.search).toBe('');
+
+      // 切换任意页面路由并派发 hashchange / popstate，绝不被弹回 v2
+      usePageStore.getState().switchPage('recipes');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      expect(useUiVersionStore.getState().uiVersion).toBe('v1');
+      expect(localStorage.getItem(UI_VERSION_STORAGE_KEY)).toBe('v1');
+
+      // 即使静态残留 ?ui=v2 未被清理，同一参数值下的 hashchange 也不重复消费
+      window.history.replaceState(null, '', '/?ui=v2#/recipes');
+      lastRaw = readRawLocationUiParams();
+      usePageStore.getState().switchPage('todos');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      expect(useUiVersionStore.getState().uiVersion).toBe('v1');
+    } finally {
+      window.removeEventListener('hashchange', onUrlChange);
+      window.removeEventListener('popstate', onUrlChange);
+    }
+  });
+
+  it('P0-3: clicking "+ 新建任务" in L2 renders NewSessionModal inside a document.body Portal dialog with Esc close', () => {
+    const emp = makeEmployee({
+      member_post_id: 'emp-beta',
+      title: 'Beta Designer',
+      session_counts: { active: 0, total: 1 },
+    });
+
+    const { container } = render(
+      <OsV2EmployeeMultiTaskCanvas
+        employee={emp}
+        workbenchSessions={[makeSession({ session_id: 's-b1', employee_id: 'emp-beta' })]}
+        onSelectSession={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByTestId('v2-new-task-portal')).toBeNull();
+    fireEvent.click(screen.getByTestId('v2-l2-new-task-btn'));
+
+    const portal = screen.getByTestId('v2-new-task-portal');
+    expect(portal.parentElement).toBe(document.body);
+    expect(container.contains(portal)).toBe(false);
+    expect(portal.getAttribute('role')).toBe('dialog');
+    expect(portal.getAttribute('aria-modal')).toBe('true');
+    expect(portal.className).toContain('fixed');
+    expect(portal.className).toContain('inset-0');
+    expect(portal.className).toContain('z-[1100]');
+    expect(screen.getByTestId('new-session-inline')).toBeTruthy();
+
+    // 按 Esc 关闭弹窗
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('v2-new-task-portal')).toBeNull();
+  });
+
+  it('P1-2: L3 getSessionFiles failure requests exactly once and never enters an infinite retry loop', async () => {
+    mockGetSessionFiles.mockRejectedValue(new Error('HTTP 404: session files not ready'));
+
+    render(
+      <OsV2TaskFocusCanvas
+        sessionId="sid-err-once"
+        session={makeSession({ session_id: 'sid-err-once', title: '空文件会话' })}
+        siblingSessions={[]}
+        isIndependent={false}
+        onSelectSibling={vi.fn()}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('HTTP 404: session files not ready')).toBeTruthy();
+    });
+
+    // 等待额外宏任务周期，确认绝无二次自动重试死循环
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(mockGetSessionFiles).toHaveBeenCalledTimes(1);
+    expect(mockGetSessionFiles).toHaveBeenCalledWith('sid-err-once');
+  });
+
+  it('Stage 4 UX Polish #1: never auto-opens EmployeeInteractiveModal on v2 mount or L1/L2 switch; opens only when clicking top pulse decision button', () => {
+    const emp = makeEmployee({
+      member_post_id: 'emp-decision',
+      title: '产品架构与体验负责人',
+      session_counts: { active: 1, total: 2 },
+    });
+    const pendingSession = makeSession({
+      session_id: 'sid-need-decision',
+      title: 'Frago OS 2.0 放行拍板',
+      employee_id: 'emp-decision',
+      status: 'idle',
+      need_decision: true,
+    });
+    const queueItem = {
+      id: 'item-1',
+      employeeId: 'emp-decision',
+      sessionId: 'sid-need-decision',
+      sourceType: 'main' as const,
+      triggerKind: 'stop_card' as const,
+    };
+
+    mockEmployeesState.employees = [emp];
+    mockWorkbenchSessionsState.sessions = [pendingSession];
+    mockModalQueueState.queue = [queueItem];
+    // 模拟 useEmployeeModalQueue 后台扫描到待拍板项后自动设置了 activeItem
+    mockModalQueueState.activeItem = queueItem;
+    mockModalQueueState.openHead.mockImplementation(() => {
+      mockModalQueueState.activeItem = queueItem;
+    });
+    mockModalQueueState.closeModal.mockImplementation(() => {
+      mockModalQueueState.activeItem = null;
+    });
+
+    usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null });
+
+    const { rerender } = render(<OsV2Shell />);
+
+    // 1. 首次切入 2.0（L1）：绝不自动弹出 EmployeeInteractiveModal 遮挡画布，且已静默收起队列激活态
+    expect(screen.queryByTestId('mock-employee-interactive-modal')).toBeNull();
+    expect(mockModalQueueState.closeModal).toHaveBeenCalledWith(true);
+
+    // 2. 切入 L2 再返回 L1：依然绝不自动弹出
+    fireEvent.click(screen.getByTestId('v2-emp-card-emp-decision'));
+    expect(screen.getByTestId('v2-l2-employee-canvas')).toBeTruthy();
+    expect(screen.queryByTestId('mock-employee-interactive-modal')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('v2-l2-back-btn'));
+    expect(screen.queryByTestId('mock-employee-interactive-modal')).toBeNull();
+
+    // 3. 显式点击顶栏「待拍板」脉搏按钮后才弹出 EmployeeInteractiveModal
+    fireEvent.click(screen.getByTestId('v2-pulse-decision-btn'));
+    expect(mockModalQueueState.openHead).toHaveBeenCalledTimes(1);
+    rerender(<OsV2Shell />);
+
+    const modal = screen.getByTestId('mock-employee-interactive-modal');
+    expect(modal.getAttribute('data-active-session-id')).toBe('sid-need-decision');
+
+    // 4. 关闭浮窗后干净收回
+    fireEvent.click(screen.getByTestId('mock-employee-interactive-modal-close'));
+    rerender(<OsV2Shell />);
+    expect(screen.queryByTestId('mock-employee-interactive-modal')).toBeNull();
+  });
+});

@@ -316,6 +316,7 @@ class StateManager:
                 "path": r.path,
                 "source": r.source,
                 "runtime": r.runtime,
+                "has_page": bool(r.has_page),
             }
             for r in self._state.recipes
         ]

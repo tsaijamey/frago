@@ -74,6 +74,8 @@ import re
 import shutil
 import stat
 import sys
+import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -146,6 +148,15 @@ class View:
     #: recipe able to rewrite it could grant itself any directory it liked.
     platform_owned: tuple[Path, ...] = ()
 
+    #: Single files granted strictly read-only by exact resolved realpath.
+    #: Rendered as SBPL ``(literal ...)`` on macOS and ``--ro-bind-try <file>``
+    #: on Linux so sibling files and parent directories remain completely hidden.
+    readable_files: tuple[Path, ...] = ()
+
+    #: Per-run isolated private temporary directory (assigned to TMPDIR/TEMP/TMP
+    #: and cleaned up when the run exits). Replaces global shared /tmp & $TMPDIR.
+    run_tmpdir: Path | None = None
+
     #: Why this run must not start, or empty. Carried on the view because the
     #: view is what both doors into starting a recipe hand to ``wrap``; a
     #: refusal kept anywhere else would be honoured by one door and not the
@@ -160,6 +171,8 @@ class View:
     def sees(self, path: Path) -> bool:
         """Whether this view reaches ``path`` at all."""
         target = Path(path)
+        if target in self.readable_files:
+            return True
         return any(
             target == root or target.is_relative_to(root)
             for root in (*self.writable, *self.readable)
@@ -167,6 +180,8 @@ class View:
 
     def may_write(self, path: Path) -> bool:
         target = Path(path)
+        if target in self.readable_files:
+            return False
         if any(
             target == held or target.is_relative_to(held)
             for held in (*self.shared, *self.platform_owned)
@@ -295,6 +310,7 @@ def _system_readable() -> list[Path]:
             "/usr", "/bin", "/sbin", "/System", "/Library", "/opt",
             "/private/etc", "/private/var/db", "/private/var/select",
             "/Applications",
+            *_resolv_conf_targets(),
         )
     return _existing(
         "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc", "/opt",
@@ -426,20 +442,83 @@ def _interpreter_readable() -> list[Path]:
 def _interpreter_writable() -> list[Path]:
     """The scratch space that same interpreter cannot run without.
 
-    uv writes the environment it builds; python writes bytecode and temporary
-    files. Nothing anybody's data lives in, and separated from the read-only
-    list so the distinction stays visible rather than being folded into one
-    permissive blob.
+    uv writes the environment it builds; ``/dev`` provides null/tty devices.
+    Global shared ``/tmp``, ``/var/tmp`` and the host's ``$TMPDIR`` are
+    deliberately EXCLUDED here — each run gets its own private isolated
+    ``run_tmpdir`` (passed via ``view_for(..., run_tmpdir=...)`` and injected
+    into ``TMPDIR``/``TEMP``/``TMP``) so shared temp directories can never be
+    used to launder files out of protected directories across the sandbox.
     """
     home = Path.home()
-    uv_cache = os.environ.get("UV_CACHE_DIR") or (home / ".cache" / "uv")
-    return _existing(
+    uv_cache = Path(os.environ.get("UV_CACHE_DIR") or (home / ".cache" / "uv")).expanduser()
+    found = _existing(
         uv_cache,
         home / ".local" / "share" / "uv",
-        os.environ.get("TMPDIR"),
-        "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
         "/dev",
     )
+    # On a brand-new machine (or fresh HOME) before uv has ever run, uv_cache
+    # may not exist yet. Keep its logical + resolved path in writable so the
+    # very first `uv run` can initialize its cache cleanly inside the sandbox.
+    for spelling in (uv_cache, uv_cache.resolve()):
+        if spelling not in found:
+            found.append(spelling)
+    return found
+
+
+def run_tmp_root() -> Path:
+    """Root directory holding per-run isolated private TMPDIR folders."""
+    override = (os.environ.get("FRAGO_RUN_TMP_ROOT") or "").strip()
+    base = Path(override).expanduser() if override else (Path.home() / ".frago" / "tmp" / "runs")
+    base.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(base, 0o700)
+    return base
+
+
+def create_run_tmpdir(run_id: str = "run") -> Path:
+    """Create a fresh 0700 per-run private temporary directory and return its realpath."""
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "-", (run_id or "run").strip())[:48] or "run"
+    root = run_tmp_root()
+    run_dir = root / f"{safe_id}-{uuid.uuid4().hex[:8]}"
+    run_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    with contextlib.suppress(OSError):
+        os.chmod(run_dir, 0o700)
+    return run_dir.resolve()
+
+
+def cleanup_run_tmpdir(run_tmpdir: Path | None) -> None:
+    """Best-effort removal of a per-run private temporary directory."""
+    if run_tmpdir is None:
+        return
+    with contextlib.suppress(OSError):
+        shutil.rmtree(run_tmpdir, ignore_errors=True)
+
+
+def cleanup_orphan_run_tmpdirs(max_age_seconds: float = 3600.0) -> int:
+    """Remove stale per-run private TMPDIR folders left behind by crashed runs."""
+    root = run_tmp_root()
+    now = time.time()
+    removed = 0
+    with contextlib.suppress(OSError):
+        for child in root.iterdir():
+            if not child.is_dir():
+                continue
+            try:
+                age = now - child.stat().st_mtime
+            except OSError:
+                continue
+            if age >= max_age_seconds:
+                shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+    return removed
+
+
+def apply_run_tmpdir_env(env: dict[str, str], run_tmpdir: Path) -> None:
+    """Override TMPDIR/TEMP/TMP in a child environment to the per-run private dir."""
+    resolved = str(run_tmpdir.resolve() if run_tmpdir.exists() else run_tmpdir)
+    env["TMPDIR"] = resolved
+    env["TEMP"] = resolved
+    env["TMP"] = resolved
 
 
 def _platform_cli_paths() -> tuple[list[Path], list[Path]]:
@@ -511,6 +590,8 @@ def view_for(
     uses_frago_cli: bool = False,
     granted: dict[str, list[Path]] | None = None,
     granted_writable: dict[str, list[Path]] | None = None,
+    readable_files: list[Path] | tuple[Path, ...] | None = None,
+    run_tmpdir: Path | None = None,
     refusal: str = "",
 ) -> View:
     """The view one run gets, assembled from what this run actually is.
@@ -579,6 +660,18 @@ def view_for(
     writable += note([own_tree], "本模块自己的机器级目录")
 
     writable += note(_interpreter_writable(), "解释器要用的暂存")
+    resolved_run_tmpdir: Path | None = None
+    if run_tmpdir is not None:
+        raw_tmp = Path(run_tmpdir).expanduser()
+        tmp_spellings: list[Path] = [raw_tmp]
+        with contextlib.suppress(OSError):
+            rp = raw_tmp.resolve()
+            resolved_run_tmpdir = rp
+            if rp not in tmp_spellings:
+                tmp_spellings.append(rp)
+        if resolved_run_tmpdir is None:
+            resolved_run_tmpdir = raw_tmp
+        writable += note(tmp_spellings, "本次运行私有临时目录 (TMPDIR)")
     readable += note(_system_readable(), "操作系统")
     readable += note(_interpreter_readable(), "解释器")
     # The base class every recipe is built on. The runner puts this directory on
@@ -625,6 +718,21 @@ def view_for(
     platform_owned = [own_tree / GRANTS_FILE]
     note(platform_owned, "平台记录的命令放行登记（配方只读）")
 
+    # Single-file controlled read-only grants (exact realpath only; never widens
+    # parent directories or sibling files).
+    resolved_readable_files: list[Path] = []
+    for one in readable_files or ():
+        raw_str = str(one)
+        if _has_unsafe_sbpl_chars(raw_str):
+            raise ValueError(f"受控单文件路径含非法控制字符，拒绝纳入沙盒视图：{raw_str!r}")
+        real_f = Path(os.path.realpath(os.path.expanduser(raw_str)))
+        if _has_unsafe_sbpl_chars(str(real_f)):
+            raise ValueError(f"解析后的单文件路径含非法控制字符，拒绝纳入沙盒视图：{real_f!r}")
+        if real_f not in resolved_readable_files:
+            resolved_readable_files.append(real_f)
+    if resolved_readable_files:
+        note(resolved_readable_files, "本次运行受控放行的单文件（只读）")
+
     # A path already inside a writable root is writable: the narrower statement
     # would be the read-only one, and a run that cannot write its own landing
     # spot because some machinery rule also named it fails in a way nobody could
@@ -640,6 +748,8 @@ def view_for(
         readable=tuple(dict.fromkeys(readable)),
         shared=tuple(dict.fromkeys(shared_roots)),
         platform_owned=tuple(platform_owned),
+        readable_files=tuple(resolved_readable_files),
+        run_tmpdir=resolved_run_tmpdir,
         refusal=refusal,
         because=because,
     )
@@ -661,8 +771,15 @@ class Backend:
         raise NotImplementedError
 
 
-def _sbpl_quote(path: Path) -> str:
-    return '"' + str(path).replace("\\", "\\\\").replace('"', '\\"') + '"'
+def _has_unsafe_sbpl_chars(raw: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+
+
+def _sbpl_quote(path: Path | str) -> str:
+    text = str(path)
+    if _has_unsafe_sbpl_chars(text):
+        raise ValueError(f"SBPL path contains forbidden control character: {text!r}")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 class SandboxExec(Backend):
@@ -713,13 +830,17 @@ class SandboxExec(Backend):
                 [*extra, *(f"(require-not (subpath {_sbpl_quote(p)}))" for p in paths)]
             ) + ")"
 
+        read_extras: list[str] = ['(require-not (literal "/"))']
+        for rf in view.readable_files:
+            read_extras.append(f"(require-not (literal {_sbpl_quote(rf)}))")
+
         lines = [
             "(version 1)",
             "(allow default)",
             # The root directory itself stays readable: without it every process
             # aborts before its first line.
             f"(deny file-read-data file-read-xattr{tag} "
-            + outside([*view.readable, *writable], '(require-not (literal "/"))')
+            + outside([*view.readable, *writable], *read_extras)
             + ")",
             f"(deny file-write*{tag} " + outside(writable) + ")" if writable
             else f"(deny file-write*{tag})",
@@ -734,6 +855,12 @@ class SandboxExec(Backend):
             lines.append(
                 f"(deny file-write*{tag} "
                 + " ".join(f"(subpath {_sbpl_quote(p)})" for p in held)
+                + ")"
+            )
+        if view.readable_files:
+            lines.append(
+                f"(deny file-write*{tag} "
+                + " ".join(f"(literal {_sbpl_quote(rf)})" for rf in view.readable_files)
                 + ")"
             )
         return "\n".join(lines) + "\n"
@@ -786,7 +913,17 @@ class Bubblewrap(Backend):
     #: ``/proc`` stays bwrap's own. The run keeps its own pid namespace, which
     #: is not a resource restriction but lifetime: when the recipe ends, every
     #: process it started ends with it.
-    FURNISHED = frozenset({Path("/proc"), Path("/dev")})
+    #: Global temp directories (/tmp, /var/tmp) are also furnished privately by
+    #: bwrap itself so host /tmp or /var/tmp can never be bind-mounted over the
+    #: isolated scratch space.
+    FURNISHED = frozenset({
+        Path("/proc"),
+        Path("/dev"),
+        Path("/tmp"),
+        Path("/private/tmp"),
+        Path("/var/tmp"),
+        Path("/private/var/tmp"),
+    })
 
     @staticmethod
     def _system_services() -> list[str]:
@@ -819,10 +956,21 @@ class Bubblewrap(Backend):
         # ``frago recipe validate`` asks for views of recipes nobody is
         # starting.
         for root in view.writable:
+            if root in self.FURNISHED:
+                continue
             _made(root)
 
+        if view.run_tmpdir is not None:
+            _made(view.run_tmpdir)
+            tmp_args = [
+                "--bind", str(view.run_tmpdir), "/tmp",
+                "--bind", str(view.run_tmpdir), "/var/tmp",
+            ]
+        else:
+            tmp_args = ["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"]
+
         argv = ["bwrap", "--die-with-parent", "--unshare-pid", "--proc", "/proc",
-                "--dev-bind", "/dev", "/dev", "--tmpfs", "/tmp"]
+                "--dev-bind", "/dev", "/dev", *tmp_args]
         for path in self._system_services():
             argv += ["--bind-try", path, path]
         # usrmerge 根级符号链接（/bin -> usr/bin、/lib -> usr/lib、/lib64 -> usr/lib64 等）：
@@ -872,6 +1020,8 @@ class Bubblewrap(Backend):
         # absent here and cannot be written into at all.
         for path in view.platform_owned:
             argv += ["--ro-bind-try", str(path), str(path)]
+        for rf in view.readable_files:
+            argv += ["--ro-bind-try", str(rf), str(rf)]
         if cwd is not None:
             argv += ["--chdir", str(cwd)]
         return [*argv, "--", *cmd]

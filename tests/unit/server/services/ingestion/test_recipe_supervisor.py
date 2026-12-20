@@ -279,3 +279,98 @@ def test_should_restart_matrix():
     assert sup("on-failure")._should_restart(0) is False
     assert sup("on-failure")._should_restart(1) is True
     assert sup("on-failure")._should_restart(None) is True  # spawn failure → restart
+
+
+@pytest.mark.asyncio
+async def test_graceful_stop_event_logs_info_and_skips_refusal_report(monkeypatch, caplog):
+    """#158: stop_event shutdown logs INFO (not WARNING) and does not call explain_refusals."""
+    from frago.recipes import isolation
+
+    called: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        isolation,
+        "explain_refusals",
+        lambda marker, since: called.append((marker, since)) or "misleading bwrap hint",
+    )
+
+    spec = SupervisedRecipe(
+        recipe="feishu_stream_messages",
+        restart_policy="always",
+        initial_backoff=0,
+        max_backoff=0,
+        startup_delay=0,
+    )
+    stop_event = asyncio.Event()
+
+    class _BlockingStream:
+        async def readline(self) -> bytes:
+            await asyncio.sleep(3600)
+            return b""
+
+    proc = _FakeProc(returncode=None)
+    proc.stdout = _BlockingStream()
+    proc.stderr = _FakeStream([])
+
+    sup = RecipeSupervisor(spec, LogSink("x"), runner=object(), stop_event=stop_event)
+    sup._marker = "frago-run-daemon-x-1"
+    sup._spawned_at = time.time()
+
+    async def fake_spawn():
+        return proc
+
+    sup._spawn = fake_spawn  # type: ignore[method-assign]
+
+    async def stopper():
+        await asyncio.sleep(0.05)
+        stop_event.set()
+
+    with caplog.at_level("INFO", logger="frago.server.services.recipe_supervisor"):
+        await asyncio.gather(asyncio.wait_for(sup.run(), timeout=2), stopper())
+        await asyncio.sleep(0)
+
+    assert called == []
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert warnings == []
+    assert any(r.levelname == "INFO" and "stopped" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_sigterm_and_sigint_exit_downgrade_log_and_skip_refusals(monkeypatch, caplog):
+    """#158: SIGTERM/SIGINT exits downgrade to INFO and skip Linux sandbox refusal hints."""
+    import signal
+
+    from frago.recipes import isolation
+
+    called: list[tuple[str, float]] = []
+    monkeypatch.setattr(
+        isolation,
+        "explain_refusals",
+        lambda marker, since: called.append((marker, since)) or "misleading bwrap hint",
+    )
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        caplog.clear()
+        spec = SupervisedRecipe(
+            recipe="feishu_stream_messages",
+            restart_policy="never",
+            initial_backoff=0,
+            max_backoff=0,
+            startup_delay=0,
+        )
+        proc = _FakeProc(returncode=-int(sig))
+        sup = _supervisor(spec, [proc])
+        sup._marker = "frago-run-daemon-x-2"
+        sup._spawned_at = time.time()
+
+        with caplog.at_level("INFO", logger="frago.server.services.recipe_supervisor"):
+            await asyncio.wait_for(sup.run(), timeout=2)
+            await sup._report_refusals(proc)
+
+        assert called == []
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert warnings == []
+        assert any(
+            r.levelname == "INFO" and "termination signal" in r.getMessage()
+            for r in caplog.records
+        )
+

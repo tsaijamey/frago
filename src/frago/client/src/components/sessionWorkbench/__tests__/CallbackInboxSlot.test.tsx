@@ -12,11 +12,15 @@
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import i18n from '@/i18n';
 import type { CallbackInboxSummary } from '@/types/api';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
-import { useCallbackInbox } from '@/hooks/useCallbackInbox';
+import {
+  CALLBACK_INBOX_RELOAD_DEBOUNCE_MS,
+  useCallbackInbox,
+} from '@/hooks/useCallbackInbox';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import CallbackInboxSlot from '../CallbackInboxSlot';
 import Composer from '../Composer';
 import SessionItem from '../SessionItem';
@@ -378,6 +382,15 @@ describe('SessionItem 左侧会话栏低饱和回执角标', () => {
 });
 
 describe('useCallbackInbox Hook', () => {
+  beforeEach(() => {
+    useSessionLedgerStore.getState().reset();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
   it('拉取接口数据，失败时优雅回退 initialSummary', async () => {
     const mockFetch = vi.fn(async () => ({
       ok: true,
@@ -419,5 +432,260 @@ describe('useCallbackInbox Hook', () => {
     await waitFor(() => {
       expect(screen.getByTestId('hook-out').getAttribute('data-count')).toBe('2');
     });
+  });
+
+  it('P0-1 防风暴：SESSION_RECORDS_APPEND（recordMaxSeq 推进）与跨会话信号不再触发 GET /callback-inbox', async () => {
+    const mockFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        sid: SID,
+        count: 0,
+        blocked_reason: null,
+        items: [],
+        inbox_rev: 1,
+      }),
+    }));
+    vi.stubGlobal('fetch', mockFetch);
+
+    const store = useSessionLedgerStore.getState();
+    store.setActiveSession(SID);
+    store.applyRecordsSnapshot(
+      SID,
+      [
+        {
+          id: 'r-1',
+          session_id: SID,
+          group_id: null,
+          seq: 1,
+          ts: 1000,
+          kind: 'user.say',
+          agent_path: [],
+          payload: { text: '开始执行' },
+          raw_available: false,
+        },
+      ],
+      { reset: true }
+    );
+
+    renderHook(() => useCallbackInbox(SID));
+
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    vi.useFakeTimers();
+
+    // 模拟流式输出连续追加 10 块 SESSION_RECORDS_APPEND 以及其他会话触发全局 decisionInboxVersion
+    act(() => {
+      for (let seq = 2; seq <= 11; seq += 1) {
+        useSessionLedgerStore.getState().appendPushedRecords(SID, [
+          {
+            id: `r-${seq}`,
+            session_id: SID,
+            group_id: null,
+            seq,
+            ts: 1000 + seq * 100,
+            kind: 'agent.say',
+            agent_path: [],
+            payload: { text: `chunk-${seq}` },
+            raw_available: false,
+          },
+        ]);
+      }
+      useSessionLedgerStore.getState().bumpDecisionInboxVersion();
+      useSessionLedgerStore.getState().bumpDecisionInboxVersion();
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS * 3);
+    });
+
+    // 仍只有初始挂载的 1 次请求，流式记录推进与跨会话噪声 0 触发
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('P0-1 防抖与单飞：本会话连续队列/轮次/更新事件合并为单次请求，并发 reload 严格单飞去重', async () => {
+    let releaseSecond!: () => void;
+    let callCount = 0;
+    const mockFetch = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 2) {
+        await new Promise<void>((resolve) => {
+          releaseSecond = resolve;
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sid: SID,
+          count: callCount,
+          blocked_reason: null,
+          items: [],
+          inbox_rev: callCount,
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    useSessionLedgerStore.getState().setActiveSession(SID);
+    const { result } = renderHook(() => useCallbackInbox(SID));
+
+    await waitFor(() => {
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    vi.useFakeTimers();
+
+    // 短时间连续发生队列变动 + 轮次完成 + 会话更新 -> 应防抖合并为仅发 1 次请求（call #2）
+    act(() => {
+      const s = useSessionLedgerStore.getState();
+      s.applyQueueSnapshot(SID, { items: [], queueRev: 1 });
+      s.bumpSessionCallbackSignal(SID);
+      s.bumpSessionCallbackSignal(SID);
+      s.applyQueueSnapshot(SID, { items: [], queueRev: 2 });
+    });
+
+    // 防抖窗口未到期前不发请求
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS + 10);
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    // call #2 仍在飞期间，并发调用 reload(SID) 应严格单飞去重，不发 call #3
+    let pA!: Promise<void>;
+    let pB!: Promise<void>;
+    act(() => {
+      pA = result.current.reload(SID);
+      pB = result.current.reload(SID);
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      releaseSecond();
+      await Promise.all([pA, pB]);
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(result.current.inbox.count).toBe(2);
+  });
+
+  it('MED-4 回归（尾部补刷）：切会话 A->B->A 或外部显式 reload 命中在途请求时，窗口结束后自动补刷最新状态', async () => {
+    vi.useFakeTimers();
+    let releaseFirstA!: () => void;
+    let callsA = 0;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/sess-A/callback-inbox')) {
+        callsA += 1;
+        const currentCall = callsA;
+        if (currentCall === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstA = resolve;
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sid: 'sess-A',
+            count: currentCall === 1 ? 0 : 2,
+            blocked_reason: null,
+            items: [],
+            inbox_rev: currentCall,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sid: 'sess-B',
+          count: 0,
+          blocked_reason: null,
+          items: [],
+          inbox_rev: 1,
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    const { result, rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useCallbackInbox(sid),
+      { initialProps: { sid: 'sess-A' as string | null } }
+    );
+
+    // sess-A 请求 #1 正在飞
+    expect(callsA).toBe(1);
+
+    // 快速切到 sess-B 再切回 sess-A：命中 sess-A 在途请求 #1，登记尾部补刷但不并发发第二条
+    rerender({ sid: 'sess-B' });
+    rerender({ sid: 'sess-A' });
+    expect(callsA).toBe(1);
+
+    // 放行请求 #1（返回飞行前旧态 count=0），随后推进防抖窗口自动触发补刷拿到最新态 count=2
+    await act(async () => {
+      releaseFirstA();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(callsA).toBe(1);
+    expect(result.current.inbox.count).toBe(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS + 10);
+    });
+    expect(callsA).toBe(2);
+    expect(result.current.inbox.count).toBe(2);
+    expect(result.current.inbox.inbox_rev).toBe(2);
+  });
+
+  it('MED-4 回归（切空重置）：sessionId 切 null 再切回原会话且期间 queueRev 推进，不触发多余二次拉取', async () => {
+    vi.useFakeTimers();
+    let callsA = 0;
+    const mockFetch = vi.fn(async () => {
+      callsA += 1;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          sid: 'sess-A',
+          count: 1,
+          blocked_reason: null,
+          items: [],
+          inbox_rev: callsA,
+        }),
+      };
+    });
+    vi.stubGlobal('fetch', mockFetch);
+
+    useSessionLedgerStore.getState().applyQueueSnapshot('sess-A', { items: [], queueRev: 1 });
+
+    const { rerender } = renderHook(
+      ({ sid }: { sid: string | null }) => useCallbackInbox(sid),
+      { initialProps: { sid: 'sess-A' as string | null } }
+    );
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(callsA).toBe(1);
+
+    // 切到空会话 null，期间 sess-A 后台 queueRev 推进至 2
+    rerender({ sid: null });
+    act(() => {
+      useSessionLedgerStore.getState().applyQueueSnapshot('sess-A', { items: [], queueRev: 2 });
+    });
+
+    // 切回 sess-A：仅由首屏 reload 发 1 次请求，绝不再额外触发 scheduleReload 二次拉取
+    rerender({ sid: 'sess-A' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(CALLBACK_INBOX_RELOAD_DEBOUNCE_MS * 3);
+    });
+    expect(callsA).toBe(2);
   });
 });

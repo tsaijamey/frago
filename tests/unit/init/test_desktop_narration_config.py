@@ -103,7 +103,7 @@ class TestDesktopNarrationEndpoints:
         config_manager.set_desktop_narration_mode("silent")
 
         client = TestClient(
-            create_app(), follow_redirects=False, client=("127.0.0.1", 50000)
+            create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000)
         )
         res = client.get("/app/agent_os/config.json")
         assert res.status_code == 200
@@ -121,7 +121,7 @@ class TestDesktopNarrationEndpoints:
         from frago.server.app import create_app
 
         client = TestClient(
-            create_app(), follow_redirects=False, client=("127.0.0.1", 50000)
+            create_app(), follow_redirects=False, base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000)
         )
         # 带代理头且无 token 的请求不得绕过服务端鉴权读写配置
         unauth_get = client.get(
@@ -149,3 +149,114 @@ class TestDesktopNarrationEndpoints:
         owner_get = client.get("/api/workbench/desktop-voice/narration-mode")
         assert owner_get.status_code == 200
         assert owner_get.json() == {"narration_mode": "silent"}
+
+
+class TestDesktopSettingsPersistenceAndRoutes:
+    def test_desktop_config_defaults_and_normalization(self, isolated_config: Path):
+        cfg = config_manager.get_desktop_settings()
+        assert cfg.narration_mode == "broadcast"
+        assert cfg.continuous_listening is False
+        assert cfg.resolution == "1920×1080"
+        assert cfg.fps == 30
+        assert cfg.operator_agent is None
+
+        updated = config_manager.update_desktop_settings(
+            {
+                "narration_mode": "mute_audio",
+                "continuous_listening": True,
+                "resolution": "1440x900",
+                "fps": "60 fps",
+                "operator_agent": "codex",
+            }
+        )
+        assert updated.narration_mode == "mute_audio"
+        assert updated.continuous_listening is True
+        assert updated.resolution == "1440×900"
+        assert updated.fps == 60
+        assert updated.operator_agent == "codex"
+
+        raw = json.loads(isolated_config.read_text(encoding="utf-8"))
+        assert raw["desktop"]["narration_mode"] == "mute_audio"
+        assert raw["desktop"]["continuous_listening"] is True
+        assert raw["desktop"]["resolution"] == "1440×900"
+        assert raw["desktop"]["fps"] == 60
+        assert raw["desktop"]["operator_agent"] == "codex"
+
+        # 切回跟随全局主操作员：follow / None 均归一为 None，不留副本
+        followed = config_manager.update_desktop_settings({"operator_agent": "follow"})
+        assert followed.operator_agent is None
+
+    def test_settings_desktop_http_get_put_and_auth(
+        self, isolated_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        from frago.server.app import create_app
+
+        monkeypatch.setattr(app_state, "APP_STATE_DIR", tmp_path / "app-state")
+        client = TestClient(
+            create_app(),
+            follow_redirects=False,
+            base_url="http://127.0.0.1:8093",
+            client=("127.0.0.1", 50000),
+        )
+
+        # 未鉴权远端代理头拒绝
+        unauth = client.put(
+            "/api/settings/desktop",
+            headers={"X-Forwarded-For": "203.0.113.9"},
+            json={"continuous_listening": True},
+        )
+        assert unauth.status_code == 401
+
+        # 读取默认
+        r0 = client.get("/api/settings/desktop")
+        assert r0.status_code == 200
+        assert r0.json() == {
+            "narration_mode": "broadcast",
+            "continuous_listening": False,
+            "resolution": "1920×1080",
+            "fps": 30,
+            "operator_agent": None,
+        }
+
+        # 部分更新并持久化
+        r1 = client.put(
+            "/api/settings/desktop",
+            json={
+                "narration_mode": "silent",
+                "continuous_listening": True,
+                "resolution": "1280×720",
+                "fps": 15,
+                "operator_agent": "claude",
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.json() == {
+            "narration_mode": "silent",
+            "continuous_listening": True,
+            "resolution": "1280×720",
+            "fps": 15,
+            "operator_agent": "claude",
+        }
+
+        # /app/agent_os/config.json 同步注入全部桌面配置
+        cfg_res = client.get("/app/agent_os/config.json")
+        assert cfg_res.status_code == 200
+        body = cfg_res.json()
+        assert body["narrationMode"] == "silent"
+        assert body["continuousListening"] is True
+        assert body["resolution"] == "1280×720"
+        assert body["fps"] == 15
+        assert body["operatorAgent"] == "claude"
+        assert body["desktop"] == {"w": 1280, "h": 720}
+
+        # 非法字段值返回 422 且不覆写既有持久化配置
+        bad_fps = client.put("/api/settings/desktop", json={"fps": 99})
+        assert bad_fps.status_code == 422
+        bad_res = client.put("/api/settings/desktop", json={"resolution": "800×600"})
+        assert bad_res.status_code == 422
+        bad_op = client.put("/api/settings/desktop", json={"operator_agent": "unknown_agent"})
+        assert bad_op.status_code == 422
+        assert config_manager.get_desktop_settings().fps == 15
+        assert config_manager.get_desktop_settings().resolution == "1280×720"
+        assert config_manager.get_desktop_settings().operator_agent == "claude"
+

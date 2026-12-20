@@ -1,0 +1,975 @@
+// @vitest-environment node
+/**
+ * Gate 1：前端本体公理自省测试（PM-RELEASE-20261216-SESSION-LEDGER-3）。
+ * 纯 Node 环境零 DOM/React/Zustand/IndexedDB/fetch 依赖运行。
+ */
+
+import { describe, expect, it } from 'vitest';
+import runtimeSource from '../runtime.ts?raw';
+import readonlyProjectionSource from '../readonlyProjection.ts?raw';
+import {
+  CLIENT_ONTOLOGY_SCHEMA,
+  INTENT_LIFECYCLE_STATES,
+  LEDGER_MAX_BYTES,
+  LEDGER_MAX_RECORD_TAILS,
+  LEDGER_MAX_SESSIONS,
+  LEDGER_TOOL_RESULT_MAX_BYTES,
+  NOTICE_ARBITRATION_STATES,
+  QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS,
+  RECONCILE_MAX_BATCH_SESSIONS,
+  STALLED_SOFT_THRESHOLD_MS,
+  TERMINAL_INTENT_LIFECYCLE_STATES,
+  acceptMonotonicReadonlySnapshot,
+  applyAuthoritativeDelta,
+  applyReadOnlyReconcileCheckOutcome,
+  arbitrateWorkbenchNotice,
+  buildReconcileBatches,
+  canTransitionIntentLifecycle,
+  emptyReadonlyWatermark,
+  emptyWatermark,
+  evictLedgerGc,
+  getIntentLifecycleState,
+  isHarnessOfficiallySubscribed,
+  isQueueCircuitBreakerBlockReason,
+  mergeHarnessSubscriptionItems,
+  partitionModelRankingItems,
+  reconcileCausalInvariant,
+  sanitizeDiagnosticText,
+  sanitizeEndpointHost,
+  sanitizeMaskedApiKey,
+  sanitizeRecordForCache,
+  submitOptimisticIntent,
+  type LedgerGcCandidate,
+  type MinimalRecordLike,
+  type OptimisticIntent,
+} from '../runtime';
+
+function mkIntent(over: Partial<OptimisticIntent> = {}): OptimisticIntent {
+  return {
+    clientIntentId: 'ci-1',
+    sessionId: 's-1',
+    kind: 'outbound',
+    text: '继续推进',
+    lifecycleState: 'in_flight',
+    baselineRecordMaxSeq: 10,
+    baselineAbortEpoch: 0,
+    baselineServerBootId: 'boot-1',
+    createdAt: 10_000,
+    updatedAt: 10_000,
+    ...over,
+  };
+}
+
+describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
+  it('严格维持 3 个 +R 刚性对象、演进为 4 个 ~R 反刚性态与 4 条动力学契约，并绑定 Rev.3 放行号', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.release_ref).toBe('PM-RELEASE-20261216-SESSION-LEDGER-3');
+    const rigidIds = CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity.map((c) => c.class_id);
+    const stateIds = CLIENT_ONTOLOGY_SCHEMA.domain_classes.QualityState.map((c) => c.class_id);
+    const actionIds = CLIENT_ONTOLOGY_SCHEMA.kinetic_action_contracts.map((c) => c.action_id);
+
+    expect(rigidIds).toEqual(['SessionProjection', 'OptimisticIntent', 'BrowserLedgerStore']);
+    expect(stateIds).toEqual([
+      'ProjectionSyncState',
+      'CacheRetentionState',
+      'IntentLifecycleState',
+      'NoticeArbitrationState',
+    ]);
+    expect(actionIds).toEqual([
+      'apply_authoritative_delta',
+      'submit_optimistic_intent',
+      'reconcile_causal_invariant',
+      'evict_ledger_gc',
+    ]);
+    expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity.every((c) => c.rigidity === '+R')).toBe(
+      true
+    );
+    expect(
+      CLIENT_ONTOLOGY_SCHEMA.domain_classes.QualityState.every((c) => c.rigidity === '~R')
+    ).toBe(true);
+
+    const intentStateSchema = CLIENT_ONTOLOGY_SCHEMA.domain_classes.QualityState.find(
+      (c) => c.class_id === 'IntentLifecycleState'
+    );
+    const noticeStateSchema = CLIENT_ONTOLOGY_SCHEMA.domain_classes.QualityState.find(
+      (c) => c.class_id === 'NoticeArbitrationState'
+    );
+    expect(intentStateSchema?.allowed_values).toEqual([...INTENT_LIFECYCLE_STATES]);
+    expect(noticeStateSchema?.allowed_values).toEqual([...NOTICE_ARBITRATION_STATES]);
+  });
+
+  it('静态依赖检查：ontology/ 运行时与只读投影零反向导入 React / Zustand / IndexedDB / 网络 / DOM', () => {
+    const forbiddenImportRe =
+      /from\s+['"](react|zustand|@\/stores|@\/hooks|@\/components|@\/api)/g;
+    for (const src of [runtimeSource, readonlyProjectionSource]) {
+      expect(src.match(forbiddenImportRe)).toBeNull();
+      expect(src).not.toMatch(/\b(indexedDB|window\.|document\.|fetch\()\b/);
+    }
+  });
+
+  it('v2.1.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏守卫通过自省', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.1.0');
+    expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe('PM-RELEASE-20261219-MODEL-RANKING');
+    expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
+    const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
+    expect(projIds).toEqual(['HarnessSubscriptionProjection', 'ModelRankingProjection']);
+
+    // 1) 单调水标拦截慢回包 & server_boot_id 变更重置
+    const d1 = acceptMonotonicReadonlySnapshot(null, null, {
+      serverBootId: 'boot-A',
+      rev: 5,
+      payload: { tag: 'ws-rev-5' },
+    });
+    expect(d1.accepted).toBe(true);
+    expect(d1.watermark).toEqual({ serverBootId: 'boot-A', rev: 5 });
+
+    const dStale = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-A',
+      rev: 4,
+      payload: { tag: 'slow-http-rev-4' },
+    });
+    expect(dStale.accepted).toBe(false);
+    expect(dStale.reason).toBe('stale_rev');
+    expect(dStale.payload).toEqual({ tag: 'ws-rev-5' });
+
+    const dReset = acceptMonotonicReadonlySnapshot(d1.watermark, d1.payload, {
+      serverBootId: 'boot-B',
+      rev: 1,
+      payload: { tag: 'restarted-rev-1' },
+    });
+    expect(dReset.accepted).toBe(true);
+    expect(dReset.bootReset).toBe(true);
+    expect(dReset.watermark).toEqual({ serverBootId: 'boot-B', rev: 1 });
+    expect(emptyReadonlyWatermark()).toEqual({ serverBootId: null, rev: 0 });
+
+    // 2) 订阅判定铁律：仅 subscribed + has_official_subscription===true 才算已订阅
+    expect(
+      isHarnessOfficiallySubscribed({
+        subscription_status: 'subscribed',
+        has_official_subscription: true,
+      }),
+    ).toBe(true);
+    expect(
+      isHarnessOfficiallySubscribed({
+        subscription_status: 'api_key_only',
+        has_official_subscription: false,
+      }),
+    ).toBe(false);
+    expect(
+      isHarnessOfficiallySubscribed({
+        subscription_status: 'probe_timeout',
+        has_official_subscription: true,
+      }),
+    ).toBe(false);
+
+    // 3) 单行局部重试合并：仅更新目标行，绝不拖垮其他健康行
+    const baseSubs = [
+      { agent_type: 'claude', subscription_status: 'subscribed', has_official_subscription: true },
+      { agent_type: 'agy', subscription_status: 'probe_timeout', has_official_subscription: false },
+    ];
+    const mergedPartial = mergeHarnessSubscriptionItems(
+      baseSubs,
+      [{ agent_type: 'agy', subscription_status: 'subscribed', has_official_subscription: true }],
+      true,
+    );
+    expect(mergedPartial).toHaveLength(2);
+    expect(mergedPartial[0].agent_type).toBe('claude');
+    expect(mergedPartial[0].subscription_status).toBe('subscribed');
+    expect(mergedPartial[1].agent_type).toBe('agy');
+    expect(mergedPartial[1].subscription_status).toBe('subscribed');
+
+    // 4) 未订阅 / workbuddy / ASR / 缺密钥硬隔离 + 双层 API Key 脱敏兜底
+    const leakedKey = 'sk-ant-api03-SUPERSECRETPLAINTEXTKEY99887766';
+    const part = partitionModelRankingItems(
+      [
+        {
+          candidate_key: 'official:claude:sonnet',
+          display_name: 'Claude Sonnet',
+          model_id: 'claude-sonnet-4-6',
+          source_kind: 'official_subscription',
+          primary_harness: 'claude',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'official:codex:gpt',
+          display_name: 'Codex GPT',
+          model_id: 'gpt-5.3-codex',
+          source_kind: 'official_subscription',
+          primary_harness: 'codex',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'profile:wb:ds',
+          display_name: 'WorkBuddy Legacy',
+          model_id: 'ds-legacy',
+          source_kind: 'profile_api',
+          profile_kind: 'workbuddy',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'profile:asr:whisper',
+          display_name: 'Whisper ASR',
+          model_id: 'whisper-large',
+          source_kind: 'profile_api',
+          category: 'asr_excluded',
+          health_status: 'verified',
+        },
+        {
+          candidate_key: 'profile:or:deepseek',
+          display_name: 'OpenRouter DeepSeek',
+          model_id: 'deepseek-v4.1-flash',
+          source_kind: 'profile_api',
+          health_status: 'verified',
+          api_key_masked: leakedKey,
+        },
+      ],
+      undefined,
+      new Set(['claude']),
+    );
+    expect(part.readyItems.map((i) => i.candidate_key)).toEqual([
+      'official:claude:sonnet',
+      'profile:or:deepseek',
+    ]);
+    expect(part.unavailableItems.map((u) => [u.candidate_key, u.unavailable_reason_code])).toEqual([
+      ['official:codex:gpt', 'unsubscribed'],
+      ['profile:wb:ds', 'retired'],
+      ['profile:asr:whisper', 'asr_excluded'],
+    ]);
+    expect(part.forcedRedactionCount).toBe(1);
+    expect(part.readyItems[1].api_key_masked).not.toContain('SUPERSECRET');
+    expect(part.readyItems[1].api_key_masked).toBe('sk-a****7766');
+
+    expect(sanitizeMaskedApiKey('sk-o****9048')).toEqual({
+      masked: 'sk-o****9048',
+      forcedRedaction: false,
+    });
+    expect(sanitizeDiagnosticText(`auth failed with ${leakedKey}`)).not.toContain('SUPERSECRET');
+    expect(sanitizeEndpointHost('https://user:pass@openrouter.ai/api?api_key=RAWTOKEN#frag')).toBe(
+      'openrouter.ai/api',
+    );
+  });
+});
+
+describe('Rev.3 Gate 1 · 契约 1 apply_authoritative_delta（单调闸门 + 跨会话记录隔离）', () => {
+  it('拦截慢 HTTP 回包（rev=1 < rev=2）并在 boot_id 变化时重置水标', () => {
+    const wm0 = { ...emptyWatermark(), serverBootId: 'boot-1', queueRev: 0 };
+
+    const afterWs = applyAuthoritativeDelta(wm0, [], {
+      targetSessionId: 's-1',
+      serverBootId: 'boot-1',
+      nowMs: 1000,
+      queue: { queueRev: 2, items: [] },
+    });
+    expect(afterWs.acceptedSlices).toContain('queue');
+    expect(afterWs.watermark.queueRev).toBe(2);
+
+    const afterStaleHttp = applyAuthoritativeDelta(afterWs.watermark, [], {
+      targetSessionId: 's-1',
+      serverBootId: 'boot-1',
+      nowMs: 1200,
+      queue: {
+        queueRev: 1,
+        items: [{ id: 'q-stale', text: '停止监控', created_at: 900 }],
+      },
+    });
+    expect(afterStaleHttp.rejectedSlices).toContain('queue');
+    expect(afterStaleHttp.queue).toBeUndefined();
+    expect(afterStaleHttp.watermark.queueRev).toBe(2);
+
+    const afterRestart = applyAuthoritativeDelta(afterWs.watermark, [], {
+      targetSessionId: 's-1',
+      serverBootId: 'boot-2',
+      nowMs: 2000,
+      queue: { queueRev: 0, items: [] },
+    });
+    expect(afterRestart.bootReset).toBe(true);
+    expect(afterRestart.watermark.serverBootId).toBe('boot-2');
+    expect(afterRestart.watermark.queueRev).toBe(0);
+  });
+
+  it('跨会话记录归属隔离硬不变量：异会话记录在本体闸门直接拦截，绝不污染目标会话投影与水标', () => {
+    const childSeed: MinimalRecordLike[] = [
+      {
+        id: 'child-r1',
+        session_id: '1dfc716f',
+        seq: 1,
+        ts: 1000,
+        kind: 'user.say',
+        agent_path: [],
+        payload: { text: '子会话原始消息' },
+      },
+    ];
+    const wm = {
+      ...emptyWatermark(),
+      serverBootId: 'boot-1',
+      recordMaxSeq: 1,
+      recordTailId: 'child-r1',
+    };
+
+    // 活跃父会话 e6930012 的增量误投至子会话 1dfc716f：全量拦截，records 切片被拒，水标不动
+    const pureForeign = applyAuthoritativeDelta(wm, childSeed, {
+      targetSessionId: '1dfc716f',
+      serverBootId: 'boot-1',
+      nowMs: 2000,
+      records: {
+        items: [
+          {
+            id: 'parent-r99',
+            session_id: 'e6930012',
+            seq: 99,
+            ts: 2000,
+            kind: 'agent.say',
+            agent_path: [],
+            payload: { text: '父会话活跃输出' },
+          },
+        ],
+      },
+    });
+    expect(pureForeign.rejectedSlices).toContain('records');
+    expect(pureForeign.rejectedForeignRecordCount).toBe(1);
+    expect(pureForeign.rejectedForeignRecordIds).toEqual(['parent-r99']);
+    expect(pureForeign.records).toBeUndefined();
+    expect(pureForeign.watermark.recordMaxSeq).toBe(1);
+
+    // 混合批次中仅放行归属 1dfc716f 的记录，过滤掉 e6930012
+    const mixed = applyAuthoritativeDelta(wm, childSeed, {
+      targetSessionId: '1dfc716f',
+      serverBootId: 'boot-1',
+      nowMs: 3000,
+      records: {
+        items: [
+          {
+            id: 'parent-r100',
+            session_id: 'e6930012',
+            seq: 100,
+            ts: 2500,
+            kind: 'agent.say',
+            agent_path: [],
+            payload: { text: '父会话串台消息' },
+          },
+          {
+            id: 'child-r2',
+            session_id: '1dfc716f',
+            seq: 2,
+            ts: 2600,
+            kind: 'agent.say',
+            agent_path: [],
+            payload: { text: '子会话正常收尾' },
+          },
+        ],
+      },
+    });
+    expect(mixed.acceptedSlices).toContain('records');
+    expect(mixed.rejectedForeignRecordCount).toBe(1);
+    expect(mixed.records?.map((r) => r.id)).toEqual(['child-r1', 'child-r2']);
+    expect(mixed.watermark.recordMaxSeq).toBe(2);
+  });
+});
+
+describe('Rev.3 Gate 1 · 单调流转矩阵与终态严格不可逆（R3-C4）', () => {
+  it('终态 settled / superseded_or_aborted / failed 严禁流转回任何其他状态或被迟到回包/错误倒盖', () => {
+    for (const terminal of TERMINAL_INTENT_LIFECYCLE_STATES) {
+      for (const next of INTENT_LIFECYCLE_STATES) {
+        expect(canTransitionIntentLifecycle(terminal, next)).toBe(false);
+      }
+    }
+
+    // 正常单调推进：queued_local -> in_flight -> settled
+    const s1 = submitOptimisticIntent([], {
+      type: 'add',
+      intent: mkIntent({ clientIntentId: 'ci-mono', lifecycleState: 'queued_local' }),
+    });
+    const s2 = submitOptimisticIntent(s1.intents, {
+      type: 'transition',
+      clientIntentId: 'ci-mono',
+      to: 'in_flight',
+      nowMs: 10_500,
+    });
+    const s3 = submitOptimisticIntent(s2.intents, {
+      type: 'transition',
+      clientIntentId: 'ci-mono',
+      to: 'settled',
+      nowMs: 12_000,
+    });
+    expect(getIntentLifecycleState(s3.intents[0])).toBe('settled');
+
+    // 迟到的 HTTP 500 尝试覆写为 failed -> 被严格拒绝
+    const lateFail = submitOptimisticIntent(s3.intents, {
+      type: 'transition',
+      clientIntentId: 'ci-mono',
+      to: 'failed',
+      errorCode: 'server_unavailable',
+      nowMs: 25_000,
+    });
+    expect(lateFail.rejectedClientIntentIds).toEqual(['ci-mono']);
+    expect(getIntentLifecycleState(lateFail.intents[0])).toBe('settled');
+
+    // 迟到的 add 尝试用同 ID 复活 -> 被严格拒绝
+    const lateReAdd = submitOptimisticIntent(s3.intents, {
+      type: 'add',
+      intent: mkIntent({ clientIntentId: 'ci-mono', lifecycleState: 'in_flight' }),
+    });
+    expect(lateReAdd.rejectedClientIntentIds).toEqual(['ci-mono']);
+    expect(getIntentLifecycleState(lateReAdd.intents[0])).toBe('settled');
+
+    // stalled_checkable 严禁倒退回 in_flight 或 queued_local
+    expect(canTransitionIntentLifecycle('stalled_checkable', 'in_flight')).toBe(false);
+    expect(canTransitionIntentLifecycle('stalled_checkable', 'queued_local')).toBe(false);
+    expect(canTransitionIntentLifecycle('stalled_checkable', 'settled')).toBe(true);
+    expect(canTransitionIntentLifecycle('stalled_checkable', 'failed')).toBe(true);
+    expect(canTransitionIntentLifecycle('stalled_checkable', 'superseded_or_aborted')).toBe(true);
+  });
+});
+
+describe('Rev.3 Gate 1 · 五类运行边界独立纯函数单测（R3-C2 / R3-C4）', () => {
+  it('边界 ①：慢后端 30s 存活锁零误报 + 45s 软阈值转 stalled_checkable + 一键只读核对三态落点', () => {
+    const start = 100_000;
+    const base = submitOptimisticIntent([], {
+      type: 'add',
+      intent: mkIntent({
+        clientIntentId: 'ci-slow',
+        kind: 'decision_answer',
+        text: '【answer】A · 先打样',
+        lifecycleState: 'in_flight',
+        createdAt: start,
+      }),
+    }).intents;
+
+    // 30s（远超旧 5s 阈值）仍持有存活锁：零误报、不转 stalled、不转 failed
+    const at30s = submitOptimisticIntent(base, {
+      type: 'sweep_stalled',
+      nowMs: start + 30_000,
+      aliveIntentIds: new Set(['ci-slow']),
+      stallThresholdMs: STALLED_SOFT_THRESHOLD_MS,
+    });
+    expect(at30s.stalled).toHaveLength(0);
+    expect(at30s.orphaned).toHaveLength(0);
+    expect(getIntentLifecycleState(at30s.intents[0])).toBe('in_flight');
+
+    // 45s 达到软阈值：平稳转 stalled_checkable（原草稿与拍板卡锁态均不提前丢失）
+    const at45s = submitOptimisticIntent(at30s.intents, {
+      type: 'sweep_stalled',
+      nowMs: start + STALLED_SOFT_THRESHOLD_MS,
+      aliveIntentIds: new Set(['ci-slow']),
+      stallThresholdMs: STALLED_SOFT_THRESHOLD_MS,
+    });
+    expect(at45s.stalled).toHaveLength(1);
+    expect(getIntentLifecycleState(at45s.intents[0])).toBe('stalled_checkable');
+
+    // 核对落点 A：服务端已落盘 -> settled 静默收口
+    const resSettled = applyReadOnlyReconcileCheckOutcome(
+      at45s.intents,
+      ['ci-slow'],
+      'settled',
+      start + 46_000
+    );
+    expect(resSettled.escalateOfflineReconciling).toBe(false);
+    expect(getIntentLifecycleState(resSettled.intents[0])).toBe('settled');
+
+    // 核对落点 B：只读对账证实服务端未收到 -> failed + reconcile_unconfirmed（保留草稿/解锁卡片）
+    const resMissing = applyReadOnlyReconcileCheckOutcome(
+      at45s.intents,
+      ['ci-slow'],
+      'confirmed_missing',
+      start + 46_000
+    );
+    expect(resMissing.escalateOfflineReconciling).toBe(false);
+    expect(getIntentLifecycleState(resMissing.intents[0])).toBe('failed');
+    expect(resMissing.intents[0].errorCode).toBe('reconcile_unconfirmed');
+
+    // 核对落点 C：只读对账本身断连 -> 严禁谎报失败，升格 P2 offline_reconciling
+    const resOffline = applyReadOnlyReconcileCheckOutcome(
+      at45s.intents,
+      ['ci-slow'],
+      'reconcile_offline',
+      start + 46_000
+    );
+    expect(resOffline.escalateOfflineReconciling).toBe(true);
+    expect(getIntentLifecycleState(resOffline.intents[0])).toBe('stalled_checkable');
+  });
+
+  it('边界 ②：用户主动中断（abort_epoch 推进）将在途直发/拍板意图收口为 superseded_or_aborted 且不可逆', () => {
+    const intents = [
+      mkIntent({
+        clientIntentId: 'ci-abort',
+        sessionId: 's-1',
+        kind: 'outbound',
+        lifecycleState: 'in_flight',
+        baselineAbortEpoch: 2,
+      }),
+      mkIntent({
+        clientIntentId: 'ci-q',
+        sessionId: 's-1',
+        kind: 'queue_add',
+        lifecycleState: 'accepted_queued',
+        baselineAbortEpoch: 2,
+      }),
+    ];
+
+    const aborted = submitOptimisticIntent(intents, {
+      type: 'abort_epoch_advanced',
+      sessionId: 's-1',
+      abortEpoch: 3,
+      nowMs: 20_000,
+    });
+    expect(aborted.superseded.map((it) => it.clientIntentId)).toEqual(['ci-abort']);
+    expect(getIntentLifecycleState(aborted.intents[0])).toBe('superseded_or_aborted');
+    // 人工队列条目不受本次中止影响
+    expect(getIntentLifecycleState(aborted.intents[1])).toBe('accepted_queued');
+
+    // 迟到的失败回包不得把 superseded_or_aborted 改写成 failed
+    const lateErr = submitOptimisticIntent(aborted.intents, {
+      type: 'transition',
+      clientIntentId: 'ci-abort',
+      to: 'failed',
+      errorCode: 'network_error',
+      nowMs: 22_000,
+    });
+    expect(lateErr.rejectedClientIntentIds).toEqual(['ci-abort']);
+    expect(getIntentLifecycleState(lateErr.intents[0])).toBe('superseded_or_aborted');
+  });
+
+  it('边界 ③：页面刷新冷接续（存活锁丢失）识别为 orphaned，不盲判失败，交由只读对账裁决', () => {
+    const persisted = [
+      mkIntent({
+        clientIntentId: 'ci-reloaded',
+        lifecycleState: 'in_flight',
+        createdAt: 10_000,
+      }),
+    ];
+    // 刷新后浏览器内存 aliveIntentIds 为空
+    const swept = submitOptimisticIntent(persisted, {
+      type: 'sweep_stalled',
+      nowMs: 14_000,
+      aliveIntentIds: new Set<string>(),
+    });
+    expect(swept.orphaned.map((it) => it.clientIntentId)).toEqual(['ci-reloaded']);
+    expect(getIntentLifecycleState(swept.intents[0])).toBe('in_flight');
+
+    // 只读对账后若证实服务端未收到，才转 failed 保留草稿
+    const missing = applyReadOnlyReconcileCheckOutcome(
+      swept.intents,
+      ['ci-reloaded'],
+      'confirmed_missing',
+      15_000
+    );
+    expect(getIntentLifecycleState(missing.intents[0])).toBe('failed');
+    expect(missing.intents[0].text).toBe('继续推进');
+  });
+
+  it('边界 ④：多标签页/他处已答替代将本地在途拍板意图转为 superseded_or_aborted', () => {
+    const intents = [
+      mkIntent({
+        clientIntentId: 'ci-card-tabA',
+        sessionId: 's-1',
+        kind: 'decision_answer',
+        text: '【answer】A · 先打样',
+        lifecycleState: 'in_flight',
+        baselineRecordMaxSeq: 5,
+      }),
+    ];
+
+    // 另一标签页已答复，记录流落入他处答复且卡片已关闭
+    const causal = reconcileCausalInvariant({
+      records: [
+        {
+          id: 'r6',
+          session_id: 's-1',
+          seq: 6,
+          ts: 15_000,
+          kind: 'user.say',
+          agent_path: [],
+          payload: { text: '【answer】B · 直接上线' },
+        },
+      ],
+      queueItems: [],
+      optimisticIntents: intents,
+      hasPendingCard: false,
+      lastObservedUserSeq: 5,
+    });
+    expect(causal.supersededIntentIds).toEqual(['ci-card-tabA']);
+    expect(causal.pendingDecisionAnswer).toBeNull();
+
+    // 同理通过显式多标签页广播动作也可立刻收口
+    const superseded = submitOptimisticIntent(intents, {
+      type: 'supersede_decision_answers',
+      sessionId: 's-1',
+      nowMs: 15_100,
+    });
+    expect(superseded.superseded.map((it) => it.clientIntentId)).toEqual(['ci-card-tabA']);
+    expect(getIntentLifecycleState(superseded.intents[0])).toBe('superseded_or_aborted');
+  });
+
+  it('边界 ⑤：服务实例重启（server_boot_id 变更）触发水标重置并标出需重对账在途意图', () => {
+    const intents = [
+      mkIntent({
+        clientIntentId: 'ci-before-restart',
+        baselineServerBootId: 'boot-old',
+        baselineRecordMaxSeq: 12,
+      }),
+    ];
+
+    const causal = reconcileCausalInvariant({
+      records: [],
+      queueItems: [],
+      optimisticIntents: intents,
+      hasPendingCard: false,
+      lastObservedUserSeq: 0,
+      serverBootId: 'boot-new',
+    });
+    expect(causal.needsReconcileIntentIds).toEqual(['ci-before-restart']);
+    expect(causal.matchedIntentIds).toEqual([]);
+  });
+});
+
+describe('Rev.3 Gate 1 · 直发/拍板通道防误核销护栏（R3-C3）与六级互斥仲裁（R3-C1）', () => {
+  it('R3-C3：严禁历史相同短文本误核销（必须 record.seq > baselineRecordMaxSeq），同文多意图严格 FIFO 一对一核销', () => {
+    const records: MinimalRecordLike[] = [
+      {
+        id: 'r-hist',
+        session_id: 's-1',
+        seq: 5,
+        ts: 5_000,
+        kind: 'user.say',
+        agent_path: [],
+        payload: { text: '继续' },
+      },
+      {
+        id: 'r-new-1',
+        session_id: 's-1',
+        seq: 11,
+        ts: 11_000,
+        kind: 'user.say',
+        agent_path: [],
+        payload: { text: '继续' },
+      },
+    ];
+
+    // 历史 seq=5 不能核销 baselineRecordMaxSeq=10 的新意图；
+    // 只有一条新记录 seq=11 时，仅按 FIFO 核销第一条 ci-1，绝不同时核销 ci-2
+    const res = reconcileCausalInvariant({
+      records,
+      queueItems: [],
+      optimisticIntents: [
+        mkIntent({
+          clientIntentId: 'ci-2',
+          text: '继续',
+          baselineRecordMaxSeq: 10,
+          createdAt: 10_200,
+        }),
+        mkIntent({
+          clientIntentId: 'ci-1',
+          text: '继续',
+          baselineRecordMaxSeq: 10,
+          createdAt: 10_100,
+        }),
+      ],
+      hasPendingCard: false,
+      lastObservedUserSeq: 5,
+    });
+    expect(res.matchedIntentIds).toEqual(['ci-1']);
+    expect(res.matchedRecordByIntentId['ci-1']).toEqual({ id: 'r-new-1', seq: 11, ts: 11_000 });
+    expect(res.matchedRecordByIntentId['ci-2']).toBeUndefined();
+
+    // 当记录流没有任何 seq > 10 的新消息时，即使历史有 seq=5「继续」，也绝不误核销
+    const noNew = reconcileCausalInvariant({
+      records: [records[0]],
+      queueItems: [],
+      optimisticIntents: [
+        mkIntent({
+          clientIntentId: 'ci-only',
+          text: '继续',
+          baselineRecordMaxSeq: 10,
+          createdAt: 10_100,
+        }),
+      ],
+      hasPendingCard: false,
+      lastObservedUserSeq: 5,
+    });
+    expect(noNew.matchedIntentIds).toEqual([]);
+
+    // P1-5：直发转排队（accepted_queued）条目被人工撤销后，自动归入 supersededIntentIds 不留僵尸信封
+    const cancelledQueued = reconcileCausalInvariant({
+      records: [],
+      queueItems: [],
+      queueLoaded: true,
+      optimisticIntents: [
+        mkIntent({
+          clientIntentId: 'ci-queued-cancelled',
+          kind: 'outbound',
+          lifecycleState: 'accepted_queued',
+          acceptedQueueItemId: 'q-removed-by-user',
+          baselineRecordMaxSeq: 5,
+        }),
+      ],
+      hasPendingCard: false,
+      lastObservedUserSeq: 5,
+    });
+    expect(cancelledQueued.supersededIntentIds).toEqual(['ci-queued-cancelled']);
+  });
+
+  it('R3-C1：六级互斥优先级全组合覆盖（failed > offline_reconciling > decision_blocked > stalled_checkable > delivering > idle）', () => {
+    const failedIntent = mkIntent({
+      clientIntentId: 'ci-fail',
+      lifecycleState: 'failed',
+      errorCode: 'send_rejected',
+    });
+    const stalledIntent = mkIntent({
+      clientIntentId: 'ci-stall',
+      lifecycleState: 'stalled_checkable',
+    });
+    const deliveringIntent = mkIntent({
+      clientIntentId: 'ci-live',
+      lifecycleState: 'in_flight',
+    });
+
+    // P1 failed 压过一切，且压过 branchNotice
+    const p1 = arbitrateWorkbenchNotice({
+      intents: [deliveringIntent, stalledIntent, failedIntent],
+      wsConnected: false,
+      wsReconciling: true,
+      effectiveBlockedByCard: true,
+      hasActiveDecisionAnswer: false,
+      checkingStalled: false,
+    });
+    expect(p1.state).toBe('failed');
+    expect(p1.composerSlot).toBe('error');
+    expect(p1.overridesBranchNotice).toBe(true);
+    expect(p1.errorCode).toBe('send_rejected');
+
+    // P2 offline_reconciling 压过 decision_blocked / stalled / delivering，且压过 branchNotice
+    const p2 = arbitrateWorkbenchNotice({
+      intents: [deliveringIntent, stalledIntent],
+      wsConnected: false,
+      wsReconciling: false,
+      effectiveBlockedByCard: true,
+      hasActiveDecisionAnswer: false,
+      checkingStalled: false,
+    });
+    expect(p2.state).toBe('offline_reconciling');
+    expect(p2.composerSlot).toBe('plain');
+    expect(p2.overridesBranchNotice).toBe(true);
+
+    // P3 decision_blocked 压过 stalled_checkable 与 delivering
+    const p3 = arbitrateWorkbenchNotice({
+      intents: [deliveringIntent, stalledIntent],
+      wsConnected: true,
+      wsReconciling: false,
+      effectiveBlockedByCard: true,
+      hasActiveDecisionAnswer: false,
+      checkingStalled: false,
+    });
+    expect(p3.state).toBe('decision_blocked');
+    expect(p3.composerSlot).toBe('plain');
+
+    // P4 stalled_checkable（当已有在途拍板答复或无卡阻塞时）
+    const p4 = arbitrateWorkbenchNotice({
+      intents: [deliveringIntent, stalledIntent],
+      wsConnected: true,
+      wsReconciling: false,
+      effectiveBlockedByCard: true,
+      hasActiveDecisionAnswer: true,
+      checkingStalled: true,
+    });
+    expect(p4.state).toBe('stalled_checkable');
+    expect(p4.composerSlot).toBe('plain');
+    expect(p4.stalledIntentIds).toEqual(['ci-stall']);
+    expect(p4.checkingStalled).toBe(true);
+
+    // P5 delivering：严禁占 ComposerNotice（composerSlot === 'none'），不压过 branchNotice
+    const p5 = arbitrateWorkbenchNotice({
+      intents: [deliveringIntent],
+      wsConnected: true,
+      wsReconciling: false,
+      effectiveBlockedByCard: false,
+      hasActiveDecisionAnswer: false,
+      checkingStalled: false,
+    });
+    expect(p5.state).toBe('delivering');
+    expect(p5.composerSlot).toBe('none');
+    expect(p5.overridesBranchNotice).toBe(false);
+    expect(p5.deliveringCount).toBe(1);
+
+    // P6 idle：静默零输出
+    const p6 = arbitrateWorkbenchNotice({
+      intents: [],
+      wsConnected: true,
+      wsReconciling: false,
+      effectiveBlockedByCard: false,
+      hasActiveDecisionAnswer: false,
+      checkingStalled: false,
+    });
+    expect(p6.state).toBe('idle');
+    expect(p6.composerSlot).toBe('none');
+  });
+
+  it('契约 3 既有护栏回归：案例 A 新 user.say 触发队列对账；案例 B 队首【answer】放行卡片阻塞且锁卡', () => {
+    const recordsA: MinimalRecordLike[] = [
+      { id: 'r1', seq: 1, ts: 1000, kind: 'agent.say', agent_path: [], payload: { text: '已派发' } },
+      {
+        id: 'r2',
+        seq: 2,
+        ts: 2000,
+        kind: 'user.say',
+        agent_path: [],
+        payload: { text: '停止监控，整理今天事务' },
+      },
+    ];
+    const resA = reconcileCausalInvariant({
+      records: recordsA,
+      queueItems: [{ id: 'q-1', text: '停止监控，整理今天事务', created_at: 1500 }],
+      optimisticIntents: [],
+      hasPendingCard: false,
+      lastObservedUserSeq: 0,
+    });
+    expect(resA.needsQueueReconcile).toBe(true);
+    expect(resA.matchedQueueItemIds).toEqual(['q-1']);
+
+    const recordsB: MinimalRecordLike[] = [
+      {
+        id: 'c1',
+        seq: 1,
+        ts: 1000,
+        kind: 'tool.result',
+        agent_path: [],
+        payload: { status: 'ok', body: '{"frago_ui_component":"decision-card"}' },
+      },
+      { id: 'c2', seq: 2, ts: 1100, kind: 'agent.say', agent_path: [], payload: { text: '请拍板' } },
+    ];
+    const resB = reconcileCausalInvariant({
+      records: recordsB,
+      queueItems: [{ id: 'q-ans', text: '【answer】A · 先打样', created_at: 2000 }],
+      optimisticIntents: [],
+      hasPendingCard: true,
+      lastObservedUserSeq: 0,
+    });
+    expect(resB.headIsCardAnswer).toBe(true);
+    expect(resB.effectiveBlockedByCard).toBe(false);
+    expect(resB.unansweredHostIds).toEqual(['c1', 'c2']);
+    expect(resB.pendingDecisionAnswer).toEqual({ text: '【answer】A · 先打样', at: 2000 });
+  });
+
+  it('契约 4 evict_ledger_gc、32KB 裁剪禁区与超 30 场优先级分片', () => {
+    const mk = (id: string, over: Partial<LedgerGcCandidate> = {}): LedgerGcCandidate => ({
+      sessionId: id,
+      dayKey: '2026-12-16',
+      viewedDayKey: null,
+      lastViewedAt: 1000,
+      running: false,
+      hasRunningWorker: false,
+      needDecision: false,
+      queueCount: 0,
+      inboxCount: 0,
+      hasDraftOrOptimistic: false,
+      isActiveSession: false,
+      hasRecordTail: true,
+      tailBytes: 1024,
+      ...over,
+    });
+
+    const plan = evictLedgerGc(
+      [
+        mk('old-normal', { dayKey: '2026-12-15' }),
+        mk('old-need-decision', { dayKey: '2026-12-15', needDecision: true }),
+        mk('old-draft', { dayKey: '2026-12-15', hasDraftOrOptimistic: true }),
+        mk('old-viewed-today', { dayKey: '2026-12-10', viewedDayKey: '2026-12-16' }),
+        mk('today-big-old', { lastViewedAt: 100, tailBytes: 20 * 1024 * 1024 }),
+        mk('today-big-new', { lastViewedAt: 900, tailBytes: 15 * 1024 * 1024 }),
+      ],
+      {
+        todayKey: '2026-12-16',
+        maxSessions: LEDGER_MAX_SESSIONS,
+        maxRecordTails: LEDGER_MAX_RECORD_TAILS,
+        maxTailBytes: LEDGER_MAX_BYTES,
+      }
+    );
+    expect(plan.deleteSessionIds).toEqual(['old-normal']);
+    expect(plan.retentionBySession['old-need-decision']).toBe('pinned_active');
+    expect(plan.retentionBySession['old-draft']).toBe('pinned_active');
+    expect(plan.retentionBySession['old-viewed-today']).toBe('viewed_today');
+    expect(plan.evictTailSessionIds).toEqual(['today-big-old']);
+
+    const huge = 'X'.repeat(LEDGER_TOOL_RESULT_MAX_BYTES + 2048);
+    const toolRec: MinimalRecordLike = {
+      id: 't1',
+      seq: 1,
+      ts: 1,
+      kind: 'tool.result',
+      agent_path: [],
+      payload: { body: huge },
+    };
+    const cardRec: MinimalRecordLike = {
+      id: 'c1',
+      seq: 2,
+      ts: 2,
+      kind: 'tool.result',
+      agent_path: [],
+      payload: { body: `{"frago_ui_component":"decision-card","pad":"${huge}"}` },
+    };
+    const userRec: MinimalRecordLike = {
+      id: 'u1',
+      seq: 3,
+      ts: 3,
+      kind: 'user.say',
+      agent_path: [],
+      payload: { text: huge },
+    };
+    expect(sanitizeRecordForCache(toolRec).payload._cache_truncated).toBe(true);
+    expect(sanitizeRecordForCache(cardRec).payload._cache_truncated).toBeUndefined();
+    expect(sanitizeRecordForCache(userRec).payload.text).toBe(huge);
+
+    const cands = Array.from({ length: 35 }, (_, i) => ({
+      sessionId: `s-${i}`,
+      isActiveSession: i === 34,
+      running: i === 20,
+      hasRunningWorker: false,
+      needDecision: i === 15,
+      queueCount: 0,
+      inboxCount: 0,
+      hasOptimistic: false,
+      lastViewedAt: i * 100,
+    }));
+    const batches = buildReconcileBatches(cands, RECONCILE_MAX_BATCH_SESSIONS);
+    expect(batches).toHaveLength(2);
+    expect(batches[0]).toHaveLength(30);
+    expect(batches[1]).toHaveLength(5);
+    expect(batches[0][0]).toBe('s-34');
+  });
+
+  it('PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1-FE：只读识别故障熔断阻断码且 queue_resume 意图不误匹配对话记录', () => {
+    expect([...QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS]).toEqual([
+      'submit_view_drifted',
+      'queue_retry_circuit_open',
+    ]);
+    expect(isQueueCircuitBreakerBlockReason('submit_view_drifted')).toBe(true);
+    expect(isQueueCircuitBreakerBlockReason('queue_retry_circuit_open')).toBe(true);
+    expect(isQueueCircuitBreakerBlockReason('queue_suspended')).toBe(false);
+    expect(isQueueCircuitBreakerBlockReason(null)).toBe(false);
+    expect(isQueueCircuitBreakerBlockReason(undefined)).toBe(false);
+
+    const resumeIntent = mkIntent({
+      clientIntentId: 'res-1',
+      kind: 'queue_resume',
+      text: '',
+      baselineRecordMaxSeq: 1,
+    });
+    const res = reconcileCausalInvariant({
+      records: [
+        {
+          id: 'u-2',
+          seq: 2,
+          ts: 20_000,
+          kind: 'user.say',
+          agent_path: [],
+          payload: { text: '' },
+        },
+      ],
+      queueItems: [],
+      optimisticIntents: [resumeIntent],
+      hasPendingCard: false,
+      lastObservedUserSeq: 1,
+      serverBootId: 'boot-1',
+      abortEpoch: 0,
+    });
+    expect(res.matchedIntentIds).not.toContain('res-1');
+  });
+});

@@ -1525,6 +1525,7 @@ def agent_run(
             tmux_env.setdefault(inherit_key, inherit_val.strip())
 
     from frago.session.async_dispatch import (
+        TargetSessionBusyError,
         dispatch_worker_turn_async,
         format_dispatched_receipt,
         resolve_caller_session_id,
@@ -1556,6 +1557,27 @@ def agent_run(
                 or raw_sid
             )
 
+        env_pairs = [f"{k}={v}" for k, v in tmux_env.items()]
+        try:
+            job = dispatch_worker_turn_async(
+                mode="resume" if (resume_session_id or existing_native) else "new",
+                caller_session_id=caller_sid,
+                caller_cwd=os.getcwd(),
+                target_session_id=dispatch_sid,
+                agent=agent_type,
+                cwd=os.getcwd(),
+                prompt=prompt_text,
+                task_summary=prompt_text,
+                resume=dispatch_sid if (resume_session_id or existing_native) else None,
+                model=launch_model,
+                profile_id=kernel_profile_id,
+                timeout=timeout if timeout > 0 else None,
+                env_list=env_pairs,
+            )
+        except TargetSessionBusyError as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(1)
+
         with contextlib.suppress(Exception):
             from frago.session.session_origin import record_relation
 
@@ -1568,22 +1590,6 @@ def agent_run(
                 prompt_head=prompt_text,
             )
 
-        env_pairs = [f"{k}={v}" for k, v in tmux_env.items()]
-        job = dispatch_worker_turn_async(
-            mode="resume" if (resume_session_id or existing_native) else "new",
-            caller_session_id=caller_sid,
-            caller_cwd=os.getcwd(),
-            target_session_id=dispatch_sid,
-            agent=agent_type,
-            cwd=os.getcwd(),
-            prompt=prompt_text,
-            task_summary=prompt_text,
-            resume=dispatch_sid if (resume_session_id or existing_native) else None,
-            model=launch_model,
-            profile_id=kernel_profile_id,
-            timeout=timeout if timeout > 0 else None,
-            env_list=env_pairs,
-        )
         click.echo(
             format_dispatched_receipt(
                 job,
@@ -1797,9 +1803,14 @@ def agent_attach(files: str | None, dirs: str | None, conv_key: str | None) -> N
         click.echo("Error: nothing to attach — pass --files and/or --dirs.", err=True)
         sys.exit(1)
 
+    from frago.recipes.attachment_security import AttachmentSecurityError
     from frago.server.services import pa_outbox
 
-    records = pa_outbox.append(key, files=file_list, dirs=dir_list)
+    try:
+        records = pa_outbox.append(key, files=file_list, dirs=dir_list)
+    except AttachmentSecurityError as err:
+        click.echo(f"Error: {err}", err=True)
+        sys.exit(1)
     click.echo(f"Attached {len(records)} artifact(s) to conv {key!r}.")
     for rec in records:
         click.echo(f"  {rec['kind']}\t{rec['path']}")

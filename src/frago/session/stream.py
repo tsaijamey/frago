@@ -496,18 +496,31 @@ class SessionStream:
                                 observed_error=err_msg,
                             )
                         else:
-                            for r in new_records:
-                                step_type = self._map_record_to_step_type(r.kind)
-                                payload = r.payload if isinstance(r.payload, dict) else {}
-                                tool_name = (
-                                    payload.get("tool_name") if isinstance(payload, dict) else None
+                            cur_rec = self._ontology_service.get_session(session_id)
+                            if (
+                                cur_rec is not None
+                                and getattr(cur_rec, "lifecycle_state", None) in TERMINAL_STATES
+                            ):
+                                logger.debug(
+                                    "SessionStream skipping ontology steps for terminal session %s "
+                                    "(state=%s, has_active_work=%s)",
+                                    session_id,
+                                    getattr(cur_rec, "lifecycle_state", None),
+                                    has_active_work,
                                 )
-                                self._ontology_service.record_session_step(
-                                    session_id=session_id,
-                                    step_type=step_type,
-                                    payload_dict=payload,
-                                    tool_name=tool_name,
-                                )
+                            else:
+                                for r in new_records:
+                                    step_type = self._map_record_to_step_type(r.kind)
+                                    payload = r.payload if isinstance(r.payload, dict) else {}
+                                    tool_name = (
+                                        payload.get("tool_name") if isinstance(payload, dict) else None
+                                    )
+                                    self._ontology_service.record_session_step(
+                                        session_id=session_id,
+                                        step_type=step_type,
+                                        payload_dict=payload,
+                                        tool_name=tool_name,
+                                    )
                     except Exception:
                         logger.exception(
                             "SessionStream failed to record ontology steps for session %s",

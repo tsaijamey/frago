@@ -378,6 +378,7 @@ def send_when_idle(
     poll_s: float = 0.1,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    propagate_hard_error: bool = False,
 ) -> Literal["landed", "handed", "not_now"]:
     """替别人往这场会话里投一段话：**会话空闲才送，送完看记录确认进去了**。
 
@@ -445,12 +446,16 @@ def send_when_idle(
             **submit_kwargs,
         )
     except TmuxSendError as exc:
+        err_kind = getattr(exc, "error_kind", "other")
         logger.warning(
-            "send_when_idle 遭遇驱动拒绝或忙态（session=%s, agent=%s）：%s",
+            "send_when_idle 遭遇驱动拒绝或忙态（session=%s, agent=%s, kind=%s）：%s",
             session_id,
             target.agent_type,
+            err_kind,
             exc,
         )
+        if propagate_hard_error and err_kind in ("view_drifted", "submit_unconfirmed"):
+            raise
         return "not_now"
     if outcome == "landed":
         _mark_ontology_turn_started(session_id, target.family)
@@ -464,6 +469,22 @@ _USER_ERROR_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"Guard\s*2\s+violation|borrowed\s+terminal\s+MUST\s+NOT", re.IGNORECASE),
         "当前终端由外部窗口托管，不支持自动强行重启；请等待当前轮结束或在原终端手动停下后再发送。",
+    ),
+    (
+        re.compile(r"切入代理分栏视图|偏离原对话视图|Agent\s+View", re.IGNORECASE),
+        "当前终端画面已切离原对话（进入列表分栏或新建屏），已自动拦截投递以免误新建会话；请先恢复原对话终端后再重试。",
+    ),
+    (
+        re.compile(r"正在(?:初始化或)?执行前台生成|暂不可输入", re.IGNORECASE),
+        "会话终端正在处理上一条内容，暂不可输入；已保留原内容，可稍后重试或改用排队发送。",
+    ),
+    (
+        re.compile(r"(?:消息|首句)投喂未落地", re.IGNORECASE),
+        "消息已发送到终端但未确认进入当前对话记录，已清空输入框防止错发；请确认终端状态后再试。",
+    ),
+    (
+        re.compile(r"进程在(?:首句)?投喂期间已意外退出", re.IGNORECASE),
+        "会话终端进程在发送期间意外退出，消息未送达，请重试或重新打开会话。",
     ),
     (
         re.compile(r"Interrupt\s+reinjection\s+failed\s+to\s+land", re.IGNORECASE),
@@ -888,6 +909,58 @@ def _interrupt_and_reinject_impl(
     }
 
 
+def try_rebuild_drifted_harness(
+    session_id: str,
+    *,
+    cwd_hint: str | None = None,
+    is_borrowed_harness: bool = False,
+) -> tuple[bool, str]:
+    """受控重建已偏离原对话视图的自托管终端承载（PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1 方案 A 收窄版）。
+
+    仅在同时满足以下刚性条件时停杀偏离承载并驱逐池句柄，让下一次投喂重新拉起干净单栏对话：
+    1. 非借住承载（严格复用三路合取，且 tmux 名必须以 ``frago-agent-`` 开头，100% 豁免外部/借住终端）；
+    2. 具备可验证原生续接能力（``_can_resume_same_session`` 为 True）。
+    """
+    from frago.server.services import tmux_sessions_service, ui_session_runner
+
+    sid = (session_id or "").strip()
+    if not sid:
+        return False, "empty_session_id"
+    target = resolve_target(sid, cwd_hint=cwd_hint)
+    if target.family == "coreagent":
+        return False, "coreagent_no_tmux_harness"
+
+    can_resume, no_binding_reason = _can_resume_same_session(sid, target.family)
+    if not can_resume:
+        return False, no_binding_reason or "no_binding_to_resume"
+
+    runner = ui_session_runner.get_runner()
+    pooled = runner._pool.peek(sid)
+    link = tmux_sessions_service.find_for_session(sid)
+    tmux_name = (
+        getattr(pooled, "tmux_name", None)
+        or (link.name if link is not None else None)
+    )
+    borrowed = bool(
+        is_borrowed_harness
+        or _has_borrowed_tmux_target(pooled)
+        or (link is not None and not link.name.startswith("frago-agent-"))
+        or (not tmux_name or not str(tmux_name).startswith("frago-agent-"))
+    )
+    if borrowed:
+        return False, "borrowed_terminal_protected"
+
+    runner.evict(sid)
+    tmux_sessions_service.close_sessions([str(tmux_name)])
+    logger.warning(
+        "已受控重建切偏自托管终端承载（session=%s, family=%s, tmux=%s）",
+        sid,
+        target.family,
+        tmux_name,
+    )
+    return True, "rebuilt"
+
+
 def build_session_send_runtime_hooks(
     *,
     prompt_override: str | None = None,
@@ -960,7 +1033,15 @@ def build_session_send_runtime_hooks(
         display_text = raw_text if raw_text is not None else message
         img_paths, doc_paths = _extract_attachment_paths(attachments)
         is_card_answer = isinstance(display_text, str) and display_text.lstrip().startswith("【answer】")
-        if is_card_answer and queue_suspended:
+        from frago.ontology.runtime import CIRCUIT_BREAKER_BLOCK_REASONS
+
+        live_ctrl = workbench_queue.get_queue_control_state(session_id)
+        effective_block_reason = block_reason or live_ctrl.get("block_reason")
+        if (
+            is_card_answer
+            and queue_suspended
+            and effective_block_reason not in CIRCUIT_BREAKER_BLOCK_REASONS
+        ):
             workbench_queue.resume_queue(session_id)
             queue_suspended = False
             if block_reason == "queue_suspended":
@@ -977,10 +1058,13 @@ def build_session_send_runtime_hooks(
             prepend=is_card_answer,
         )
         items = workbench_queue.list_queue(session_id)
+        ctrl = workbench_queue.get_queue_control_state(session_id)
         return {
             "status": "queued",
             "queue_position": len(items),
             "items": items,
+            "queue_rev": int(ctrl.get("queue_rev") or 0),
+            "abort_epoch": int(ctrl.get("abort_epoch") or 0),
             "block_reason": block_reason,
             "queue_suspended": queue_suspended,
         }
@@ -1018,7 +1102,13 @@ def build_session_send_runtime_hooks(
     ) -> dict[str, Any]:
         items: list[dict[str, Any]] = []
         with contextlib.suppress(record_reader.UnknownSessionFamily):
-            if workbench_queue.get_queue_control_state(session_id).get("queue_suspended"):
+            from frago.ontology.runtime import CIRCUIT_BREAKER_BLOCK_REASONS
+
+            ctrl_post = workbench_queue.get_queue_control_state(session_id)
+            if (
+                ctrl_post.get("queue_suspended")
+                and ctrl_post.get("block_reason") not in CIRCUIT_BREAKER_BLOCK_REASONS
+            ):
                 workbench_queue.resume_queue(session_id)
             items = workbench_queue.list_queue(session_id)
         return {"items": items}

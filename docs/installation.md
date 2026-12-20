@@ -1,146 +1,178 @@
 # Installation
 
-[简体中文](installation.zh-CN.md)
+[简体中文](installation.zh-CN.md) · [Back to README](../README.md)
 
-frago installs as a command-line tool; the web UI it serves (`frago server start`, then http://127.0.0.1:8093) is the interface for people. Requires Python 3.13+ to install.
+frago is a local Agent OS with resident digital employees. One command installs the runtime, starts the local service, and opens the cockpit with two built-in employees: `hr` and `personal-assistant`.
 
-> There is no desktop app. The installers attached to older GitHub Releases are no longer maintained.
+## Install in 30 Seconds
 
-### Requirements
-
-| Dependency | Version | Purpose |
-|------------|---------|---------|
-| **Python** | 3.13+ | Core runtime |
-| **Node.js** | 20+ | Claude Code integration |
-| **Microsoft Edge** | Latest | Default browser for automation (Chromium/Chrome non-Stable also work as fallbacks) |
-
-### Quick Install
+macOS and Linux:
 
 ```bash
-# macOS/Linux
 curl -fsSL https://frago.ai/install.sh | sh
-
-# Windows
-powershell -c "irm https://frago.ai/install.ps1 | iex"
 ```
 
-<details>
-<summary><b>Manual Installation</b></summary>
-
-```bash
-# 1. Install uv (package manager)
-curl -LsSf https://astral.sh/uv/install.sh | sh      # macOS/Linux
-powershell -c "irm https://astral.sh/uv/install.ps1 | iex"  # Windows
-
-# 2. Install frago
-uv tool install frago-cli
-
-# 3. Initialize
-frago init
-
-# 4. Start server
-frago server start
-```
-
-</details>
-
-### Verify
-
-```bash
-frago --version
-frago recipe list
-```
-
-### Upgrade / Uninstall
-
-```bash
-uv tool upgrade frago-cli    # Upgrade
-uv tool uninstall frago-cli  # Uninstall
-```
-
----
-
-<details>
-<summary><b>Linux Prerequisites</b></summary>
-
-```bash
-# Ubuntu/Debian
-sudo apt update && sudo apt install -y python3 python3-pip curl git
-curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | sudo gpg --dearmor -o /usr/share/keyrings/microsoft.gpg
-echo "deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/edge stable main" | sudo tee /etc/apt/sources.list.d/microsoft-edge.list
-sudo apt update && sudo apt install -y microsoft-edge-stable
-
-# Fedora/RHEL
-sudo dnf install -y python3 python3-pip curl git
-sudo rpm --import https://packages.microsoft.com/keys/microsoft.asc
-sudo dnf config-manager --add-repo https://packages.microsoft.com/yumrepos/edge
-sudo dnf install -y microsoft-edge-stable
-
-# Arch Linux
-sudo pacman -S python python-pip curl git
-yay -S microsoft-edge-stable
-```
-
-</details>
-
-<details>
-<summary><b>macOS Prerequisites</b></summary>
-
-```bash
-# Install Xcode Command Line Tools
-xcode-select --install
-
-# Edge may need manual installation — microsoft.com/edge
-```
-
-</details>
-
-<details>
-<summary><b>Windows Prerequisites</b></summary>
-
-> **Important**: install Node.js manually before running the install script. The
-> Windows installer does not add Node.js for you — it stops with an error when
-> `node` is missing.
+Windows (PowerShell):
 
 ```powershell
-# Install Python
-winget install Python.Python.3.13
-
-# Install Node.js (REQUIRED before frago init)
-winget install OpenJS.NodeJS.LTS
-
-# Edge ships with Windows 10/11; install it explicitly if removed
-winget install Microsoft.Edge
+irm https://frago.ai/install.ps1 | iex
 ```
+
+Optional flags for `install.sh`:
+
+```bash
+curl -fsSL https://frago.ai/install.sh | sh -s -- --cn        # mainland China mirrors
+curl -fsSL https://frago.ai/install.sh | sh -s -- --official  # global official sources
+curl -fsSL https://frago.ai/install.sh | sh -s -- --no-start  # install and verify only
+```
+
+On Windows, pass `-Source cn|official` or `-NoStart` to `install.ps1`.
+
+What happens after the command:
+
+1. The script installs `git`, `tmux`, `ffmpeg`, `uv`, Python 3.13, and `frago-cli`. The built-in CoreAgent needs no external CLI agent, and the script does not check for Node.js.
+2. It starts the local service at `http://127.0.0.1:8093`.
+3. It opens the cockpit. On first visit, `http://127.0.0.1:8093` enters the `#setup` wizard.
+
+The `#setup` wizard covers three things: interface language, model provider and API key with a read-only connectivity test, and hook review. It does not cover the Feishu channel wizard, Chrome for Testing pre-download, or boot autostart.
+
+- Boot autostart: run `frago autostart enable`.
+- Feishu channel setup, headless initialization, or pre-pulling Chrome for Testing: run `frago init` on demand. The first `frago browser start` also fetches Chrome for Testing when needed.
+
+## Verify and Diagnose
+
+```bash
+frago --version            # installed version
+frago doctor               # read-only environment check
+frago doctor --json        # machine-readable report
+frago server status        # service status and bind address
+```
+
+`frago doctor` checks the runtime, `frago-core`, model profiles, port 8093, autostart, proxy settings, and browser availability. Run it first when something does not work.
+
+## Daily Use
+
+`frago start` starts the local service and opens the cockpit in a Chrome app mode window without browser chrome. If Chrome app mode is unavailable, it falls back to your default browser. `frago server start` starts the background daemon only and opens nothing.
+
+Open `http://127.0.0.1:8093` at any time. The sidebar has ten sections: Tasks, Desktop, Pairs, Employees, Recipes, Todos, Schedules, Data, Files, and Settings. Start with the Employees page.
+
+## Setup Wizard and frago init
+
+Use this rule to choose the right entry:
+
+- `#setup` handles language, model provider and API key, the read-only connectivity test, and hook review.
+- `frago autostart enable` handles boot autostart. Check it with `frago autostart status`.
+- `frago init` handles the Feishu channel wizard, headless initialization, and Chrome for Testing pre-download. It also seeds `hr` and `personal-assistant`.
+
+`frago init` options:
+
+```bash
+frago init                     # interactive setup
+frago init --non-interactive   # accept defaults
+frago init --skip-deps         # skip browser pre-download
+frago init --show-config       # print resolved configuration
+frago init --reset             # reset configuration and rerun
+```
+
+`frago init` checks that `frago-core` is present and reports `claude-code`, `node`, and `tmux` as optional. It never installs Claude Code or another external CLI kernel.
+
+## Upgrade and Uninstall
+
+```bash
+frago update                 # upgrade frago-cli from PyPI
+frago update --check         # check for a newer release without installing
+frago update --repo          # install the latest code from the GitHub repository
+uv tool upgrade frago-cli    # upgrade through uv
+uv tool uninstall frago-cli  # uninstall
+```
+
+Re-running the one-line installer also upgrades an existing install.
+
+## Advanced Reference
+
+<details>
+<summary><b>Claude Code plugin or manual install (2 paths)</b></summary>
+
+Claude Code plugin method:
+
+```bash
+/plugin marketplace add tsaijamey/how-to-install-frago
+```
+
+Manual install with `uv`:
+
+```bash
+# 1. Install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. Install frago-cli
+uv tool install frago-cli
+
+# 3. Initialize what you need
+frago init
+
+# 4. Start the service and open the cockpit
+frago start
+```
+
+Dependencies:
+
+| Dependency | Version | Notes |
+|---|---|---|
+| Python | 3.13+ | Managed by uv; the one-line installer installs it |
+| Node.js | 20+ | Optional; only for the external Claude Code kernel |
+| Chrome for Testing | Latest | Fetched by frago into `~/.frago/tools/chrome-for-testing/`; falls back to installed Edge, Chromium, or Chrome |
+| bubblewrap (`bwrap`) | System package | Linux only; required for recipe filesystem isolation |
 
 </details>
 
----
+<details>
+<summary><b>frago init and server start responsibilities (2 scopes)</b></summary>
 
-## What `frago init` Does
+`frago init` handles interactive setup that the web wizard does not cover:
 
-1. **Checks dependencies** — Claude Code CLI is the only one reported and acted on;
-   Node.js 20+ is checked alongside it but not installed for you
-2. **Auto-installs Claude Code** — through the official installer; `frago init` does
-   not install Node.js on any platform
-3. **Configures a model profile** — official endpoint or custom (DeepSeek, proxies, local models)
-4. **Installs the prompting engine** — deploys `frago-core` and registers hooks
-   (static rules + LightAgent) for Claude Code and opencode
-5. **Offers autostart** — optionally starts the server on system boot
+1. Checks dependencies: `frago-core` is required; `claude-code`, `node`, and `tmux` are optional and reported only.
+2. Runs the optional channel wizard for external task sources such as Feishu.
+3. Seeds the built-in employees `hr` and `personal-assistant`.
+4. Initializes the browser environment and pre-pulls Chrome for Testing unless `--skip-deps` is passed.
+5. Offers boot autostart; change it later with `frago autostart enable|disable|status`.
 
-### Init Options
+Server start is separate. When `frago server start` or `frago start` launches the service, the startup hook:
 
-```bash
-frago init --show-config      # Show current config
-frago init --reset            # Reset and re-initialize
-frago init --skip-deps        # Skip dependency checks
-frago init --non-interactive  # Non-interactive mode (defaults, CI/CD friendly)
-```
+1. Writes bundled knowledge into `~/.frago/`: handbook topics, constitution and agent disciplines, hook rules, and CoreAgent instructions.
+2. Deploys `frago-core` and registers hooks for Claude Code, OpenCode, Codex, and Antigravity.
+3. Seeds the built-in employees if they are missing.
+4. Cleans legacy hook scripts, slash commands, and skills left in `~/.claude/` by older versions.
 
-## Development Setup
+</details>
+
+<details>
+<summary><b>Source build and desktop shell note</b></summary>
+
+To run from source, see [Developer Docs](developer.md):
 
 ```bash
 git clone https://github.com/tsaijamey/frago.git
 cd frago
 uv sync --all-extras --dev
 ```
+
+`desktop/src-tauri/` contains the source of a Tauri v2 desktop shell. It is not yet distributed as an official installer package on GitHub Releases. `frago start` is the daily entry on every platform.
+
+</details>
+
+<details>
+<summary><b>Install troubleshooting (6 common cases)</b></summary>
+
+| Symptom | First check | Fix |
+|---|---|---|
+| Command not found after install | Open a new terminal, then run `frago --version` | Add the uv tool bin directory to `PATH` |
+| Port 8093 already in use | `frago server status` | Stop the old process or run `frago server restart` |
+| Cockpit asks for a model | `frago doctor` | Finish `#setup` or run `frago init --reset` |
+| Chrome for Testing cannot download | `frago browser check` | Install Edge, Chromium, or Chrome as fallback |
+| Recipes refuse to run on Linux | `which bwrap` | Install `bubblewrap` with your package manager |
+| Autostart not active | `frago autostart status` | Run `frago autostart enable` |
+
+</details>
+
+Next: [User Guide](user-guide.md) · [Server Deployment](server-deployment.md)

@@ -159,3 +159,53 @@ def test_submit_still_presses_enter_on_a_live_tui(monkeypatch):
     session = _FakePane(LIVE_INPUT_BOX_PANE)
     claude_mod._submit(session, "干活")
     assert ("Enter",) in session.keys
+
+
+# ── #174: 防误杀护栏（裸 unauthorized / 工具与思考输出行 / 底部切片 / 忙碌抑制）──
+
+
+def test_go_http_status_unauthorized_code_does_not_false_trigger():
+    """读取含 http.StatusUnauthorized 等 Go/HTTP 代码不再误触发 needs_input（#174）。"""
+    samples = [
+        "if !ok {\n    w.WriteHeader(http.StatusUnauthorized)\n}",
+        "assert resp.status == StatusUnauthorized",
+        "⏺ Read(server/auth.go)\n  ⎿ 42 │   http.Error(w, msg, http.StatusUnauthorized)\n❯ ",
+        "  ⎿ ErrUnauthorized = errors.New(\"unauthorized\")\n❯ ",
+    ]
+    for pane in samples:
+        assert not _match(pane), f"code output should not trigger needs_input: {pane!r}"
+
+
+def test_tool_and_thought_lines_filtered_from_needs_input():
+    """工具输出（⎿/行号）与助手/思考行（⏺/○ Thought）中的鉴权词不触发阻断门。"""
+    pane = (
+        "⏺ Checking auth handler test cases\n"
+        "  ⎿ Authentication failed: expected 401\n"
+        "  18 │ assert err == 'Invalid API key'\n"
+        "  ○ Thought: avoid authentication failed regressions\n"
+        "❯ "
+    )
+    assert not _match(pane)
+
+
+def test_busy_pane_suppresses_needs_input():
+    """忙碌态（spinner 或 esc to interrupt）抑制阻断门，防止运行中途误杀。"""
+    busy_with_spinner = (
+        "Error: Unauthorized (401)\n"
+        "✻ Brewing…\n"
+        "❯ "
+    )
+    busy_with_interrupt = (
+        "Authentication failed\n"
+        "esc to interrupt\n"
+    )
+    assert not _match(busy_with_spinner)
+    assert not _match(busy_with_interrupt)
+
+
+def test_old_scrollback_error_above_control_tail_ignored():
+    """滚屏顶部超过底部控制区窗口的历史报错文本不再触发阻断门。"""
+    scrollback = "Error: Unauthorized (401)\n" + "\n".join(
+        f"normal output line {i}" for i in range(20)
+    ) + "\n❯ "
+    assert not _match(scrollback)

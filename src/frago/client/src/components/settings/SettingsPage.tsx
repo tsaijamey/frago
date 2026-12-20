@@ -10,7 +10,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Gauge,
   KeyRound,
+  Monitor,
   Inbox,
   Palette,
   Rocket,
@@ -19,19 +21,75 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 
-import GeneralSettings from './GeneralSettings';
+import GeneralSettings, { type GeneralSubTab } from './GeneralSettings';
+import ModelEfficiencySettings from './ModelEfficiencySettings';
+import DesktopSettings from './DesktopSettings';
 import AppearanceSettings from './AppearanceSettings';
 import AboutSettings from './AboutSettings';
 import TaskIngestionPanel from './TaskIngestionPanel';
 import PromptCapabilitySettings from './PromptCapabilitySettings';
 import PageHeader from '@/components/layout/PageHeader';
-import { getHookReviewStatus, getInitStatus, getProfiles, getTaskIngestion } from '../../api/client';
+import {
+  getHookReviewStatus,
+  getInitStatus,
+  getModelRankings,
+  getProfiles,
+  getTaskIngestion,
+} from '../../api/client';
+import { partitionModelRankingItems } from '@/ontology/readonlyProjection';
 
 interface SettingsPageProps {
   onOpenInitWizard?: () => void;
 }
 
-type TabId = 'capability' | 'general' | 'channels' | 'appearance' | 'about';
+type TabId = 'capability' | 'general' | 'models' | 'desktop' | 'channels' | 'appearance' | 'about';
+
+const VALID_TABS = new Set<TabId>([
+  'capability',
+  'general',
+  'models',
+  'desktop',
+  'channels',
+  'appearance',
+  'about',
+]);
+
+const VALID_GENERAL_SUBS = new Set<GeneralSubTab>(['harnesses', 'sidecar', 'profiles']);
+
+function parseSettingsHashRoute(): { tab: TabId | null; sub: GeneralSubTab | null } {
+  if (typeof window === 'undefined') return { tab: null, sub: null };
+  const rawHash = window.location.hash || '';
+  const cleaned = rawHash.replace(/^#/, '');
+  const [pathPart, queryPart] = cleaned.split('?');
+
+  let tab: TabId | null = null;
+  let sub: GeneralSubTab | null = null;
+
+  if (queryPart) {
+    const params = new URLSearchParams(queryPart);
+    const qTab = params.get('tab')?.trim();
+    if (qTab && VALID_TABS.has(qTab as TabId)) {
+      tab = qTab as TabId;
+    }
+    const qSub = params.get('sub')?.trim();
+    if (qSub && VALID_GENERAL_SUBS.has(qSub as GeneralSubTab)) {
+      sub = qSub as GeneralSubTab;
+    }
+  }
+
+  // 兼容 #/settings/desktop 或 #settings/general/sidecar 形态
+  if (!tab && pathPart) {
+    const parts = pathPart.split('/').filter(Boolean);
+    if (parts[0] === 'settings' && parts[1] && VALID_TABS.has(parts[1] as TabId)) {
+      tab = parts[1] as TabId;
+      if (!sub && parts[2] && VALID_GENERAL_SUBS.has(parts[2] as GeneralSubTab)) {
+        sub = parts[2] as GeneralSubTab;
+      }
+    }
+  }
+
+  return { tab, sub };
+}
 
 /** What each panel gets to render with — page props plus the cross-panel wiring. */
 interface PanelContext extends SettingsPageProps {
@@ -40,6 +98,12 @@ interface PanelContext extends SettingsPageProps {
   /** Bumped each time that jump happens, so the general panel can open its
    *  profile dialog on arrival instead of leaving the user to find it. */
   profileSignal: number;
+  /** Optional target sub-tab request for GeneralSettings (e.g. sidecar / harnesses). */
+  generalSubTabSignal: { tab: GeneralSubTab; seq: number } | null;
+  /** Jump from Desktop or Models settings into a specific sub-tab of General settings. */
+  onOpenGeneralSubTab: (sub: GeneralSubTab) => void;
+  /** Keep the left nav active-model badge in sync when the Models panel refreshes. */
+  onActiveModelCountChange: (count: number) => void;
 }
 
 interface TabDef {
@@ -61,7 +125,29 @@ const TABS: TabDef[] = [
   {
     id: 'general',
     Icon: KeyRound,
-    render: ({ profileSignal }) => <GeneralSettings openProfilesSignal={profileSignal} />,
+    render: ({ profileSignal, generalSubTabSignal }) => (
+      <GeneralSettings
+        openProfilesSignal={profileSignal}
+        subTabSignal={generalSubTabSignal}
+      />
+    ),
+  },
+  {
+    id: 'models',
+    Icon: Gauge,
+    render: ({ onOpenGeneralSubTab, onActiveModelCountChange }) => (
+      <ModelEfficiencySettings
+        onOpenGeneralSubTab={onOpenGeneralSubTab}
+        onActiveModelCountChange={onActiveModelCountChange}
+      />
+    ),
+  },
+  {
+    id: 'desktop',
+    Icon: Monitor,
+    render: ({ onOpenGeneralSubTab }) => (
+      <DesktopSettings onOpenGeneralSubTab={onOpenGeneralSubTab} />
+    ),
   },
   { id: 'channels', Icon: Inbox, render: () => <TaskIngestionPanel /> },
   { id: 'appearance', Icon: Palette, render: () => <AppearanceSettings /> },
@@ -71,22 +157,88 @@ const TABS: TabDef[] = [
 export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
   const { t, i18n } = useTranslation();
   const isZh = i18n.language?.startsWith('zh');
-  const [active, setActive] = useState<TabId>('capability');
+  const [active, setActive] = useState<TabId>(() => parseSettingsHashRoute().tab ?? 'capability');
   const [profileSignal, setProfileSignal] = useState(0);
+  const [generalSubTabSignal, setGeneralSubTabSignal] = useState<{
+    tab: GeneralSubTab;
+    seq: number;
+  } | null>(() => {
+    const initial = parseSettingsHashRoute();
+    return initial.tab === 'general' && initial.sub ? { tab: initial.sub, seq: 1 } : null;
+  });
   const [profileCount, setProfileCount] = useState<number | null>(null);
+  const [modelCount, setModelCount] = useState<number | null>(null);
   const [channelCount, setChannelCount] = useState<number | null>(null);
   const [capabilityWarn, setCapabilityWarn] = useState(false);
 
+  const selectTab = useCallback((nextTab: TabId, sub?: GeneralSubTab) => {
+    setActive(nextTab);
+    if (nextTab === 'general' && sub) {
+      setGeneralSubTabSignal((prev) => ({ tab: sub, seq: (prev?.seq ?? 0) + 1 }));
+    }
+    if (typeof window !== 'undefined') {
+      const nextHash =
+        nextTab === 'general' && sub
+          ? `#/settings?tab=general&sub=${sub}`
+          : `#/settings?tab=${nextTab}`;
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${window.location.search}${nextHash}`
+        );
+      }
+    }
+  }, []);
+
+  // 响应外部通过 #/settings?tab=desktop 或 #/settings?tab=general&sub=sidecar 发起的跳转
+  useEffect(() => {
+    const syncFromHash = () => {
+      const { tab, sub } = parseSettingsHashRoute();
+      if (tab) {
+        setActive(tab);
+        if (tab === 'general' && sub) {
+          setGeneralSubTabSignal((prev) => ({ tab: sub, seq: (prev?.seq ?? 0) + 1 }));
+        }
+      }
+    };
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+      window.removeEventListener('popstate', syncFromHash);
+    };
+  }, []);
+
   const handleConfigureProfile = () => {
     setProfileSignal((n) => n + 1);
-    setActive('general');
+    selectTab('general');
   };
+
+  const handleOpenGeneralSubTab = useCallback(
+    (sub: GeneralSubTab) => {
+      selectTab('general', sub);
+    },
+    [selectTab]
+  );
 
   const activeTab = TABS.find((tab) => tab.id === active) ?? TABS[0];
 
   const refreshNavBadges = useCallback(() => {
     getProfiles()
       .then((res) => setProfileCount(res.profiles.length))
+      .catch(() => {});
+    getModelRankings()
+      .then((res) => {
+        const partitioned = partitionModelRankingItems(
+          res.items ?? [],
+          res.unavailable_items ?? [],
+          Array.isArray(res.summary?.subscribed_harnesses)
+            ? res.summary.subscribed_harnesses
+            : null,
+        );
+        setModelCount(partitioned.readyItems.length);
+      })
       .catch(() => {});
     getTaskIngestion()
       .then((res) => setChannelCount(res.channels.length))
@@ -121,6 +273,7 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
 
   const badgeFor = (id: TabId): number | null => {
     if (id === 'general') return profileCount;
+    if (id === 'models') return modelCount;
     if (id === 'channels') return channelCount;
     return null;
   };
@@ -159,7 +312,7 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
                 type="button"
                 className={`settings-nav-item ${tab.id === active ? 'active' : ''}`}
                 data-testid={`settings-nav-${tab.id}`}
-                onClick={() => setActive(tab.id)}
+                onClick={() => selectTab(tab.id)}
                 /* 描述搬到了右侧面板的标题下面。这里留一份 title，
                    鼠标停住时仍然读得到，不必先点进去才知道这一项管什么。 */
                 title={t(`settings.tabDesc.${tab.id}`)}
@@ -193,6 +346,9 @@ export default function SettingsPage({ onOpenInitWizard }: SettingsPageProps) {
                 onOpenInitWizard,
                 onConfigureProfile: handleConfigureProfile,
                 profileSignal,
+                generalSubTabSignal,
+                onOpenGeneralSubTab: handleOpenGeneralSubTab,
+                onActiveModelCountChange: setModelCount,
               })}
             </div>
           </div>

@@ -13,6 +13,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { abortSessionActiveIntents } from '@/commands/sessionCommands';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
@@ -105,6 +106,9 @@ export function useStopSessionRun(sessionId: string | null): StopSessionRunState
   const run = useCallback(
     async (force: boolean): Promise<StopPhase> => {
       if (!sessionId) return 'idle';
+      if (force) {
+        abortSessionActiveIntents(sessionId);
+      }
       setPhase('stopping');
       setError(null);
       let next: StopPhase;
@@ -116,7 +120,10 @@ export function useStopSessionRun(sessionId: string | null): StopSessionRunState
         else if (!result.stopped) {
           next = 'failed';
           message = result.error;
-        } else next = 'stopped';
+        } else {
+          abortSessionActiveIntents(sessionId);
+          next = 'stopped';
+        }
       } catch (e) {
         next = 'failed';
         message = e instanceof Error ? e.message : String(e);

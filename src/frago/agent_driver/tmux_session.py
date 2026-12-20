@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import platform
 import re
@@ -70,6 +71,8 @@ _KERNEL_ERROR_LINE_RE = re.compile(
     r"connection\s+reset|timed?\s*out)\b"
 )
 DEFAULT_TURN_NO_WORK_GRACE_S = 180.0
+DEFAULT_NEEDS_INPUT_CONFIRM_POLLS = 3
+DEFAULT_NEEDS_INPUT_TRANSCRIPT_QUIET_S = 1.5
 
 
 def _turn_no_work_grace_s() -> float:
@@ -77,11 +80,35 @@ def _turn_no_work_grace_s() -> float:
     if raw:
         try:
             val = float(raw)
-            if val >= 0:
+            if math.isfinite(val) and val >= 0:
                 return val
         except ValueError:
             pass
     return DEFAULT_TURN_NO_WORK_GRACE_S
+
+
+def _needs_input_confirm_polls() -> int:
+    raw = os.environ.get("FRAGO_NEEDS_INPUT_CONFIRM_POLLS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 1:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_NEEDS_INPUT_CONFIRM_POLLS
+
+
+def _needs_input_transcript_quiet_s() -> float:
+    raw = os.environ.get("FRAGO_NEEDS_INPUT_TRANSCRIPT_QUIET_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_NEEDS_INPUT_TRANSCRIPT_QUIET_S
 
 
 def kernel_error_excerpt(pane: str, *, max_lines: int = 2, max_chars: int = 240) -> str:
@@ -161,10 +188,10 @@ class TmuxTextEncodingError(RuntimeError):
 
 
 class TmuxSendError(RuntimeError):
-    """投喂消息给 agent TUI 确认未落地（重试耗尽仍未进入会话记录）。
+    """投喂消息给 agent TUI 确认未落地（重试耗尽仍未进入会话记录）或前置闸门拒绝。
 
-    用于阻止驱动在确认提交失败时静默落入完成轮询并伪装已发送，让调用方与页面
-    立即收到明确错误，而不是把未送达的消息静默耗尽超时。
+    用于阻止驱动在确认提交失败或终端视图偏离时静默落入完成轮询并伪装已发送，让调用方、
+    队列熔断器与页面立即收到结构化明确错误，而不是把未送达的消息静默耗尽超时或反复盲投。
     """
 
     def __init__(
@@ -175,12 +202,14 @@ class TmuxSendError(RuntimeError):
         tmux_name: str = "",
         attempts: int = 0,
         tail: str = "",
+        error_kind: Literal["busy", "view_drifted", "submit_unconfirmed", "other"] = "other",
     ) -> None:
         self.session_id = session_id
         self.reason = reason
         self.tmux_name = tmux_name
         self.attempts = attempts
         self.tail = tail
+        self.error_kind = error_kind
         super().__init__(reason)
 
 
@@ -454,7 +483,17 @@ class TmuxAgentSession:
         # 派生。认领到真编号之后窗口会被改名（见 rename_tmux），名字自此与 session_id 分家；
         # 下一个进程要重新绑上它，只能靠先前记下的那个名字。与 borrow 语义的 tmux_target
         # 分开：这一个不改变"会话归谁所有"，close() 照旧收得走。
-        self.tmux_name = tmux_name or (tmux_target or tmux_name_for(session_id))
+        #
+        # 统一身份归位：若调用方未显式指定 tmux_name / tmux_target，且 driver 侧已绑定
+        # 真实原生会话编号（如 agy / codex / opencode 渠道老会话续接），直接以该真实编号
+        # 派生 tmux_name（``frago-agent-<真编号>``），与首次认领后的 rename_tmux 保持同一形状，
+        # 避免窗口名与真实编号分家导致巡检失配或重启后重复拉窗。
+        bound_native_id = (
+            None if (tmux_name or tmux_target) else self.bound_native_session_id()
+        )
+        self.tmux_name = tmux_name or (
+            tmux_target or tmux_name_for(bound_native_id or session_id)
+        )
         self._run = runner or _default_runner
         # 是否真在驱动本机那个 tmux 客户端二进制。只有这种时候才需要迁就客户端自己的
         # 毛病（如 win32 移植版按 ANSI 代码页收窄 argv）；调用方塞了 fake runner 的
@@ -480,6 +519,11 @@ class TmuxAgentSession:
         # 这一场是被接管来的（tmux 里本来就活着），而不是本进程冷启动出来的。调用方
         # 据此如实报告"这一轮到底有没有付冷启动的代价"，NEVER 把接管说成冷启动。
         self.adopted = False
+        # 本承载是否刚由本进程经 open() 冷启动就绪（非池复用、非 adopted），且尚未投递首条消息。
+        # 跨进程冷启动的新承载物理上不可能继承前序已死亡进程的后台任务；
+        # 首次投递或转录相对冷启动基线增长后即刻清零（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）。
+        self._cold_start_pending_first_turn: bool = False
+        self._cold_start_transcript_size: int | None = None
         # 该活会话在「本池实例」里自己的最后活动时间（wall clock）。open() 与每轮 send()
         # 结束时刷新。空闲回收据此算 idle 时长——NEVER 用 transcript 时间戳：--resume 一个
         # 旧 transcript 时它的最后记录可能是几小时前，会让刚预热的会话被秒判「闲了几小时」回收。
@@ -487,6 +531,26 @@ class TmuxAgentSession:
         # Windows 冷态钉 default-shell 时撑住 server 用的一次性引导会话名；
         # None = 没建过（server 本来就在 / 已拆 / 非 Windows）。open() 建起真会话后拆。
         self._boot_session: str | None = None
+
+    # ── 身份归位辅助 ─────────────────────────────────────────────────
+    def bound_native_session_id(self) -> str | None:
+        """通过 driver 公共契约只读查询已绑定的真实原生会话编号；未绑定或不支持时返回 None。"""
+        if self.native_session_id:
+            return self.session_id
+        source_factory = getattr(self.driver, "transcript_source", None)
+        if not callable(source_factory):
+            return None
+        try:
+            source = source_factory(self)
+        except Exception:  # noqa: BLE001 — 探测失败静默回退，不阻断会话构造
+            return None
+        if source is None:
+            return None
+        try:
+            native_id = getattr(source, "native_session_id", None)
+        except Exception:  # noqa: BLE001
+            return None
+        return native_id if isinstance(native_id, str) and native_id.strip() else None
 
     # ── tmux 三件套 ────────────────────────────────────────────────
     def _tmux(self, *args: str) -> str:
@@ -780,6 +844,10 @@ class TmuxAgentSession:
 
         if self.driver.agent_type in _KERNEL_ENV_KEYS:
             merged_env.setdefault("FRAGO_CLI_AGENT", self.driver.agent_type)
+        if self.driver.agent_type == "agy":
+            # agy 1.5.2+ 在 macOS 上默认开启 Option-as-Alt 快捷键映射，中文左双引号 “（Option+[）
+            # 会被劫持为 alt+[ 并直接切入 Agent View 分栏；默认注入官方关闭开关，保留显式覆写口。
+            merged_env.setdefault("AGY_CLI_MAC_OPTION_AS_ALT", "0")
         if self._own_listed_id():
             merged_env.setdefault("FRAGO_SESSION_ID", self._own_listed_id())
         elif self.session_id and (
@@ -893,6 +961,46 @@ class TmuxAgentSession:
         self.status = "ready"
         self.adopted = False
         self.last_active_at = datetime.now(UTC)
+        self._mark_fresh_cold_start()
+
+    def _current_transcript_size(self) -> int | None:
+        """查询当前会话转录文件大小（字节），用于检测冷启动后是否已发生外部/并发写入。"""
+        family = getattr(self.driver, "agent_type", None)
+        if not family:
+            return None
+        try:
+            from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
+
+            adapter = get_kernel_session_adapter(family)
+            sid = self.bound_native_session_id() or self.session_id
+            transcript = adapter.locate_transcript(sid)
+            if transcript is None or not transcript.is_file():
+                return 0
+            return int(transcript.stat().st_size)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _mark_fresh_cold_start(self) -> None:
+        """标记本次刚完成冷启动 open()、尚未投递首条消息，并记录转录基线大小。"""
+        self._cold_start_pending_first_turn = True
+        self._cold_start_transcript_size = self._current_transcript_size()
+
+    def consume_cold_start_exemption(self) -> None:
+        """一次性消费并清零冷启动首拍豁免标记，确保绝不泄露给后续回合。"""
+        self._cold_start_pending_first_turn = False
+        self._cold_start_transcript_size = None
+
+    def is_cold_start_pending_first_turn(self) -> bool:
+        """判断是否仍处于刚冷启动且尚未写入新轮次的首拍窗口。"""
+        if not self._cold_start_pending_first_turn or self.adopted:
+            return False
+        baseline = self._cold_start_transcript_size
+        if baseline is not None:
+            cur_size = self._current_transcript_size()
+            if cur_size is not None and cur_size > baseline:
+                self.consume_cold_start_exemption()
+                return False
+        return True
 
     def _enter_target(self, ctx: LaunchCtx, env: dict[str, str]) -> None:
         """借住模式的起步：确认会话在、前台空闲，再把启动命令打进那个 shell。"""
@@ -1137,7 +1245,10 @@ class TmuxAgentSession:
 
         try:
             with self._submit_lock:
-                self.driver.submit(self, prompt)
+                try:
+                    self.driver.submit(self, prompt)
+                finally:
+                    self.consume_cold_start_exemption()
         except subprocess.CalledProcessError:
             # 投喂本身退非零：会话若已消失，与轮询期消失同等处理；仍活着说明是别的
             # tmux 故障，原样上抛不掩盖。
@@ -1154,12 +1265,34 @@ class TmuxAgentSession:
         saw_work = False
         no_work_grace_s = _turn_no_work_grace_s() if self.driver.work_before_done else 0.0
 
+        # 跨驱动通用 needs_input 多帧防抖与活跃 transcript 跨源抑制（#150 / #174）：
+        # 提交后即锚定 transcript 进度基线；只要 transcript 仍在活跃增长或处于静默冷却窗内，
+        # 以及终端处于忙碌态时，一律抑制 needs_input 并清零连击；真实阻断须连续命中 N 帧。
+        ts_progress_probe = self._build_transcript_progress_probe()
+        last_ts_token = ts_progress_probe()
+        last_probe_marker = baseline_marker
+        last_transcript_progress_at: float | None = None
+        needs_input_streak = 0
+        confirm_polls = _needs_input_confirm_polls()
+        transcript_quiet_s = _needs_input_transcript_quiet_s()
+
+        def _check_transcript_progress() -> bool:
+            nonlocal last_ts_token, last_transcript_progress_at, needs_input_streak
+            token = ts_progress_probe()
+            if token is not None and token != last_ts_token:
+                last_ts_token = token
+                last_transcript_progress_at = self._clock()
+                needs_input_streak = 0
+                return True
+            return False
+
         def _ok(pane: str) -> bool:
-            nonlocal saw_work
+            nonlocal saw_work, last_probe_marker, last_transcript_progress_at, needs_input_streak
             if self.driver.is_busy is not None:
                 with contextlib.suppress(Exception):
                     if self.driver.is_busy(pane):
                         saw_work = True
+                        needs_input_streak = 0
             if probe is None:
                 return self.driver.done_signal.matches(pane)
             try:
@@ -1169,23 +1302,52 @@ class TmuxAgentSession:
             if verdict is None:
                 if not self.driver.done_signal.matches(pane):
                     return False
-                if self.driver.work_before_done and not saw_work:
-                    # 内核尚未开工（可能前置校验失败停在就绪屏）：有界观察窗口内继续等，
-                    # 避免把拒收误判为瞬间答完，窗口用尽后按空答收口绝不永挂。
-                    if (self._clock() - start) < no_work_grace_s:
-                        return False
-                return True
+                # 内核尚未开工（可能前置校验失败停在就绪屏）：有界观察窗口内继续等，
+                # 避免把拒收误判为瞬间答完，窗口用尽后按空答收口绝不永挂。
+                return not (
+                    self.driver.work_before_done
+                    and not saw_work
+                    and (self._clock() - start) < no_work_grace_s
+                )
             if verdict.marker != baseline_marker:
                 saw_work = True
+            if verdict.marker is not None and verdict.marker != last_probe_marker:
+                last_probe_marker = verdict.marker
+                last_transcript_progress_at = self._clock()
+                needs_input_streak = 0
             if verdict.done and verdict.marker != baseline_marker:
                 probe_box["verdict"] = verdict
                 return True
             return False
 
+        def _needs_input_debounced(pane: str) -> bool:
+            nonlocal needs_input_streak
+            assert needs_input is not None
+            if self.driver.is_busy is not None:
+                busy_now = False
+                with contextlib.suppress(Exception):
+                    busy_now = bool(self.driver.is_busy(pane))
+                if busy_now:
+                    needs_input_streak = 0
+                    return False
+            if _check_transcript_progress():
+                return False
+            if (
+                last_transcript_progress_at is not None
+                and (self._clock() - last_transcript_progress_at) < transcript_quiet_s
+            ):
+                needs_input_streak = 0
+                return False
+            if not needs_input.matches(pane):
+                needs_input_streak = 0
+                return False
+            needs_input_streak += 1
+            return needs_input_streak >= confirm_polls
+
         outcome = self._wait_for_any(
             {
                 "ok": _ok,
-                **({"needs_input": needs_input.matches} if needs_input else {}),
+                **({"needs_input": _needs_input_debounced} if needs_input else {}),
             },
             timeout_s,
         )
@@ -1264,6 +1426,63 @@ class TmuxAgentSession:
             canonical_session_id=self.canonical_session_id(),
             tmux_name=self.tmux_name,
         )
+
+    def _build_transcript_progress_probe(self) -> Callable[[], tuple[object, ...] | None]:
+        """构建跨驱动通用的 transcript 活跃进度探针（零 agent 分支，#150 / #174）。
+
+        优先通过 ``transcript_source`` 暴露的文件路径做 O(1) ``stat``（``st_size`` + ``st_mtime_ns``）；
+        对无单一路径的非文件来源（如 SQLite 来源）回退到轻量 ``poll_once()`` 增量计数。
+        """
+        source_factory = getattr(self.driver, "transcript_source", None)
+        if not callable(source_factory):
+            return lambda: None
+        try:
+            source = source_factory(self)
+        except Exception:  # noqa: BLE001 — 探测失败静默降级，不阻断主轮询
+            return lambda: None
+        if source is None:
+            return lambda: None
+
+        resolve_fn = getattr(source, "_resolve_path", None)
+        has_path_attr = callable(resolve_fn) or hasattr(source, "path")
+        if has_path_attr:
+
+            def _file_token() -> tuple[object, ...] | None:
+                try:
+                    p = resolve_fn() if callable(resolve_fn) else getattr(source, "path", None)
+                except Exception:  # noqa: BLE001
+                    return None
+                if not isinstance(p, Path):
+                    return None
+                try:
+                    st = p.stat()
+                except OSError:
+                    return None
+                return ("file", str(p), int(st.st_size), int(st.st_mtime_ns))
+
+            return _file_token
+
+        poll_once = getattr(source, "poll_once", None)
+        if callable(poll_once):
+            seek_to_end = getattr(source, "seek_to_end", None)
+            if callable(seek_to_end):
+                with contextlib.suppress(Exception):
+                    seek_to_end()
+            polled_count = 0
+
+            def _poll_token() -> tuple[object, ...] | None:
+                nonlocal polled_count
+                try:
+                    items = poll_once()
+                except Exception:  # noqa: BLE001
+                    return None
+                if items:
+                    polled_count += len(items)
+                return ("poll", polled_count) if polled_count > 0 else None
+
+            return _poll_token
+
+        return lambda: None
 
     # ── 轮询辅助 ───────────────────────────────────────────────────
     def _wait_for(

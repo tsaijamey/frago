@@ -23,6 +23,8 @@
 凭证只走 FRAGO_SECRETS 这一条路，由平台注入。
 """
 
+# ruff: noqa: UP017
+import contextlib
 import json
 import os
 import re
@@ -31,7 +33,6 @@ import sys
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
 
 from frago_recipe import BusUnavailable, Recipe, RecipeFailed, export
 
@@ -244,9 +245,22 @@ class FeishuStreamMessages(Recipe):
     """飞书长连接消息流：命中的消息一行 JSON 打到真 stdout，进程常驻。"""
 
     name = "feishu_stream_messages"
-    version = "2.0.0"
+    version = "2.1.0"
 
     default_mode = "stream"
+
+    #: 仅用于历史查询模式（read_group_messages）的参数；未传 mode 时若携带则拦截，
+    #: 避免误落入常驻 stream 长连接拖死调用并抢占飞书事件流（#171）。
+    _QUERY_ONLY_PARAMS = (
+        "chat_id",
+        "days",
+        "max_pages_per_chat",
+        "page_size",
+        "save_snapshot",
+        "limit",
+        "sort_type",
+        "max_pages",
+    )
 
     #: 只读读取控制台策略（底座未就绪或控制台未运行时自动降级默认策略）。
     imports = {
@@ -265,6 +279,19 @@ class FeishuStreamMessages(Recipe):
 
     def mode_stream(self) -> dict:
         """订阅 im.message.receive_v1 与 card.action.trigger，进程常驻。"""
+        raw_mode = str(self.params.get("mode") or "").strip()
+        if not raw_mode:
+            matched_query_params = [
+                k
+                for k in self._QUERY_ONLY_PARAMS
+                if k in self.params and self.params[k] not in (None, "")
+            ]
+            if matched_query_params:
+                raise self.fail(
+                    f"未指定 mode 但传入了历史查询参数 {', '.join(matched_query_params)}，"
+                    '已拦截以避免误启动常驻 stream 长连接；请显式指定 "mode": "read_group_messages"。'
+                )
+
         landing = self.data_dir
 
         app_id, app_secret = self._load_credentials()
@@ -550,11 +577,168 @@ class FeishuStreamMessages(Recipe):
         return live
 
     @staticmethod
-    def _extract_history_text(msg_type: str, raw_content: str) -> str:
-        """从 im/v1/messages 返回的消息体中提取可读纯文本或占位摘要。"""
+    def _strip_feishu_font_tags(text: str) -> str:
+        return re.sub(r"</?font[^>]*>", "", str(text or "")).strip()
+
+    @classmethod
+    def _extract_text_obj(cls, obj) -> str:
+        if isinstance(obj, str):
+            return cls._strip_feishu_font_tags(obj)
+        if isinstance(obj, dict):
+            raw = obj.get("content")
+            if raw is None:
+                raw = obj.get("text")
+            if raw is None:
+                raw = obj.get("user_name")
+            return cls._strip_feishu_font_tags(raw or "")
+        return ""
+
+    @classmethod
+    def _walk_card_elements(cls, elements, out_lines: list[str]) -> None:
+        if not isinstance(elements, list):
+            return
+        for item in elements:
+            if isinstance(item, list):
+                # 飞书 im/v1/messages 历史接口有时会把卡片拍平为 [[{tag, text}, ...]]
+                segs: list[str] = []
+                for sub in item:
+                    if not isinstance(sub, dict):
+                        continue
+                    sub_tag = str(sub.get("tag") or "").lower()
+                    sub_txt = cls._extract_text_obj(sub)
+                    if not sub_txt:
+                        continue
+                    if sub_tag == "button":
+                        segs.append(f"[按钮: {sub_txt}]")
+                    else:
+                        segs.append(sub_txt)
+                joined = " ".join(segs).strip()
+                if joined:
+                    out_lines.append(joined)
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            tag = str(item.get("tag") or "").lower()
+
+            if tag in ("markdown", "lark_md", "plain_text", "text"):
+                txt = cls._extract_text_obj(item)
+                if txt:
+                    out_lines.append(txt)
+            elif tag == "div":
+                txt = cls._extract_text_obj(item.get("text"))
+                if txt:
+                    out_lines.append(txt)
+                for field in item.get("fields") or []:
+                    if isinstance(field, dict):
+                        ft = cls._extract_text_obj(field.get("text"))
+                        if ft:
+                            out_lines.append(ft)
+            elif tag == "table":
+                cols = [c for c in (item.get("columns") or []) if isinstance(c, dict)]
+                col_order = [
+                    (str(c.get("name") or ""), str(c.get("display_name") or c.get("name") or ""))
+                    for c in cols
+                    if c.get("name")
+                ]
+                for row in item.get("rows") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    cells: list[str] = []
+                    if col_order:
+                        for cname, dname in col_order:
+                            val = cls._extract_text_obj(row.get(cname))
+                            if val:
+                                cells.append(f"{dname}: {val}" if dname else val)
+                    else:
+                        for k, v in row.items():
+                            val = cls._extract_text_obj(v)
+                            if val:
+                                cells.append(f"{k}: {val}")
+                    if cells:
+                        out_lines.append(" | ".join(cells))
+            elif tag == "collapsible_panel":
+                p_header = item.get("header")
+                if isinstance(p_header, dict):
+                    p_title = cls._extract_text_obj(p_header.get("title"))
+                    if p_title:
+                        out_lines.append(p_title)
+                cls._walk_card_elements(item.get("elements") or [], out_lines)
+            elif tag == "button":
+                btn_txt = cls._extract_text_obj(item.get("text")) or cls._extract_text_obj(item)
+                if btn_txt:
+                    out_lines.append(f"[按钮: {btn_txt}]")
+            elif tag == "column_set":
+                for col in item.get("columns") or []:
+                    if isinstance(col, dict):
+                        cls._walk_card_elements(col.get("elements") or [], out_lines)
+            elif tag == "action":
+                cls._walk_card_elements(item.get("actions") or [], out_lines)
+            elif tag in ("column", "note", "form", "container"):
+                cls._walk_card_elements(item.get("elements") or [], out_lines)
+            else:
+                if isinstance(item.get("elements"), list):
+                    cls._walk_card_elements(item.get("elements"), out_lines)
+                else:
+                    txt = cls._extract_text_obj(item)
+                    if txt:
+                        out_lines.append(txt)
+
+    @classmethod
+    def _extract_interactive_card_text(cls, body: dict) -> str:
+        """解析飞书 interactive 卡片（兼容 Card 2.0、Card 1.0 与历史接口拍平格式）。"""
+        lines: list[str] = []
+
+        header = body.get("header")
+        if isinstance(header, dict):
+            h_title = cls._extract_text_obj(header.get("title"))
+            h_sub = cls._extract_text_obj(header.get("subtitle"))
+            if h_title:
+                lines.append(h_title)
+            if h_sub:
+                lines.append(h_sub)
+        elif body.get("title"):
+            top_title = cls._extract_text_obj(body.get("title"))
+            if top_title:
+                lines.append(top_title)
+
+        card_body = body.get("body")
+        if isinstance(card_body, dict) and isinstance(card_body.get("elements"), list):
+            cls._walk_card_elements(card_body.get("elements"), lines)
+
+        if isinstance(body.get("elements"), list):
+            cls._walk_card_elements(body.get("elements"), lines)
+
+        i18n_els = body.get("i18n_elements")
+        if isinstance(i18n_els, dict):
+            chosen = i18n_els.get("zh_cn")
+            if not isinstance(chosen, list):
+                chosen = next((v for v in i18n_els.values() if isinstance(v, list)), None)
+            if isinstance(chosen, list):
+                cls._walk_card_elements(chosen, lines)
+
+        result = "\n".join(ln for ln in lines if ln).strip()
+        return result or "[interactive]"
+
+    @classmethod
+    def _extract_history_text(cls, msg_type: str, raw_content: str) -> str:
+        """从 im/v1/messages 返回的消息体中提取可读纯文本或占位摘要（含 Card 2.0/1.0 还原）。"""
+        if msg_type == "interactive":
+            try:
+                body = json.loads(raw_content or "")
+            except (json.JSONDecodeError, TypeError):
+                return "[interactive]"
+            if not isinstance(body, dict) or not body:
+                return "[interactive]"
+            try:
+                return cls._extract_interactive_card_text(body)
+            except Exception:  # noqa: BLE001
+                return "[interactive]"
+
         try:
             body = json.loads(raw_content or "{}")
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, TypeError):
             body = {}
         if not isinstance(body, dict):
             return str(raw_content or "")
@@ -622,10 +806,8 @@ class FeishuStreamMessages(Recipe):
                     body = json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as http_err:
                 detail = ""
-                try:
+                with contextlib.suppress(Exception):
                     detail = http_err.read().decode("utf-8", errors="ignore")[:300]
-                except Exception:
-                    pass
                 raise RuntimeError(
                     f"HTTP {http_err.code} 读取群消息失败（请确认应用已开通 im:message.group_msg 权限）：{detail}"
                 ) from http_err
@@ -847,10 +1029,8 @@ class FeishuStreamMessages(Recipe):
         if app_id and prev_app_id and prev_app_id != app_id:
             # 检测到应用切换，先备份旧账本再从空账本记录新组织会话
             ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            try:
+            with contextlib.suppress(RecipeFailed, OSError):
                 self.store.write_json(book, f"directory.legacy.{ts}.json")
-            except (RecipeFailed, OSError):
-                pass
             book = {"app_id": app_id, "chats": [], "senders": []}
 
         chats: dict[str, dict] = {}
@@ -1032,6 +1212,10 @@ class FeishuStreamMessages(Recipe):
                     return "", f"[文件: {p}]", paths
             return "", f"[文件: {self._safe_name(file_name, 'unknown')}]", paths
 
+        if msg_type == "interactive":
+            extracted = self._extract_history_text("interactive", content_str)
+            return (extracted, "", paths) if extracted != "[interactive]" else ("", "[interactive]", paths)
+
         return "", PLACEHOLDER_MAP.get(msg_type, f"[{msg_type}]"), paths
 
     def _quoted_text(self, message_id: str):
@@ -1099,12 +1283,40 @@ class FeishuStreamMessages(Recipe):
         if not (mentions and self._bot_open_id):
             return False
         for m in mentions:
+            if not isinstance(m, dict):
+                continue
             mid = m.get("id", {})
             if isinstance(mid, dict):
-                if mid.get("open_id") == self._bot_open_id:
+                if _safe_str(mid.get("open_id")) == self._bot_open_id:
                     return True
-            elif mid == self._bot_open_id:
+            elif _safe_str(mid) == self._bot_open_id:
                 return True
+        return False
+
+    @staticmethod
+    def _is_valid_explicit_mention(mention: object) -> bool:
+        """判断单条飞书 mention 是否构成有效显式提及（含 @其他机器人、@成员、@所有人）。"""
+        if not isinstance(mention, dict):
+            return False
+        if _safe_str(mention.get("key")) == "@_all":
+            return True
+        mid = mention.get("id")
+        if isinstance(mid, dict):
+            return any(_safe_str(mid.get(field)) for field in ("open_id", "user_id", "union_id"))
+        return bool(_safe_str(mid))
+
+    def _has_other_explicit_mention(self, mentions: list) -> bool:
+        """检查是否存在指向非本机器人的有效显式提及（不含空占位对象）。"""
+        if not mentions:
+            return False
+        for m in mentions:
+            if not self._is_valid_explicit_mention(m):
+                continue
+            mid = m.get("id")
+            open_id = _safe_str(mid.get("open_id")) if isinstance(mid, dict) else _safe_str(mid)
+            if self._bot_open_id and open_id == self._bot_open_id:
+                continue
+            return True
         return False
 
     def _strip_mentions(self, text: str, mentions: list) -> str:
@@ -1200,11 +1412,9 @@ class FeishuStreamMessages(Recipe):
 
     def _group_allowed(self, chat_id: str) -> bool:
         binding = self._chat_bindings.get(chat_id) if chat_id else None
-        if isinstance(binding, dict) and binding.get("whitelisted") is False:
-            return False
-        return True
+        return not (isinstance(binding, dict) and binding.get("whitelisted") is False)
 
-    def _p2p_allowed(self, chat_id: str, sender_id: str) -> bool:
+    def _p2p_allowed(self, chat_id: str, sender_id: str) -> bool:  # noqa: ARG002
         if not self._p2p_policy.get("enabled", True):
             return False
         wl_mode = self._p2p_policy.get("whitelist_mode", "open")
@@ -1267,20 +1477,35 @@ class FeishuStreamMessages(Recipe):
             open_id=sender_id if chat_type == "p2p" else "",
         )
 
+        mentions = self._mentions_of(msg)
+        needs_keyword = self._needs_keyword(chat_type, chat_id, sender_id)
+        bot_mentioned = self._bot_mentioned(mentions)
+
+        # J3（P2 前置排他拦截）｜群聊显式 @ 了非本机器人（含 @其他机器人、@群成员、@所有人）
+        # 且未 @ 本通道时，严格拦截，放弃 frago 关键词唤醒，不下载附件、不投递、不打表情（#175）。
+        if (
+            needs_keyword
+            and chat_type != "p2p"
+            and not bot_mentioned
+            and self._has_other_explicit_mention(mentions)
+        ):
+            self.log(
+                f"{msg_id} 显式 @ 非本机器人（未命中本通道 {self._bot_open_id}），"
+                "放弃 frago 关键词唤醒，不投递、不打表情"
+            )
+            return
+
         # 正文和附件。
         body_text, placeholder, attachments = self._extract(
             msg_type, msg.content or "{}", msg_id
         )
-        mentions = self._mentions_of(msg)
 
-        # J3｜群聊必须 @机器人 或出现 frago；1v1 私聊默认直接放行（除非配置了 require_keyword）。
-        bot_mentioned = self._bot_mentioned(mentions)
+        # J3（P1/P3/P4）｜群聊按三档互斥优先级判定；1v1 私聊默认直接放行（除非配置了 require_keyword）。
         frago_keyword_hit = bool(body_text and re.search(r"frago", body_text, re.IGNORECASE))
         bare_frago_mention = bool(body_text and re.search(r"@frago", body_text, re.IGNORECASE))
-        if self._needs_keyword(chat_type, chat_id, sender_id):
-            if not (bot_mentioned or frago_keyword_hit):
-                self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递")
-                return
+        if needs_keyword and not (bot_mentioned or frago_keyword_hit):
+            self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递")
+            return
 
         # J5｜不是 system、不是撤回提示；仅有 @ 没正文时不能丢弃，交给 Agent 结合本群上下文回复。
         if msg_type == "system":

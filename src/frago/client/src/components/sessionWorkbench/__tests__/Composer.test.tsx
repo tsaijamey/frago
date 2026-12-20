@@ -12,7 +12,9 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { SendTrail } from '@/hooks/useWorkbenchRecords';
 import Composer, { blockReason } from '../Composer';
 import i18n from '@/i18n';
-import { CONFIRM_WINDOW_MS } from '@/hooks/useSendToSession';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { resetSessionSyncEngine } from '@/services/sessionSyncEngine';
+import { resetInFlightRegistry } from '@/commands/inFlightRegistry';
 
 /**
  * 界面上的字全部走词表了，用例断言的是中文那一份，所以先把语言切到中文。
@@ -90,11 +92,17 @@ async function pasteImage(name?: string, expectTotal = 1) {
 let fetchMock: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
+  useSessionLedgerStore.getState().reset();
+  resetInFlightRegistry();
+  resetSessionSyncEngine();
   fetchMock = vi.fn(async () => okResponse());
   vi.stubGlobal('fetch', fetchMock);
 });
 
 afterEach(() => {
+  useSessionLedgerStore.getState().reset();
+  resetInFlightRegistry();
+  resetSessionSyncEngine();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -190,7 +198,9 @@ describe('Composer 输入区', () => {
     fireEvent.click(screen.getByTestId('composer-send'));
 
     await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
-    expect(screen.getByTestId('composer-error').textContent).toContain('tmux 会话没起来');
+    // R3-C5：报错条走结构化错误码映射的大白话，不暴露底层原始异常细节或 HTTP 状态码
+    expect(screen.getByTestId('composer-error').textContent).toContain('没发出去');
+    expect(screen.getByTestId('composer-error').textContent).not.toMatch(/HTTP\s*\d+/i);
     // 报错条交代原文去哪了：退回了下面的输入框
     expect(screen.getByTestId('composer-kept').textContent).toContain('退回下面的输入框');
     expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('这段话不许丢');
@@ -241,7 +251,7 @@ describe('Composer 输入区', () => {
   it('一场会话都没选时同样闸死，理由是让人先挑一场', () => {
     render(<Composer sessionId={null} family={null} onSent={NOOP} />);
 
-    expect(screen.getByTestId('composer-blocked').textContent).toContain('挑一场会话');
+    expect(screen.getByTestId('composer-blocked').textContent).toContain('挑一项任务');
     expect(isDisabled('composer-send')).toBe(true);
   });
 
@@ -409,143 +419,92 @@ describe('服务器重启，等整轮的那条请求断在半路', () => {
     expect(onSendFailed).not.toHaveBeenCalled();
   });
 
-  it('还没见送达就断：先不判失败，服务器回来后记录里出现了就算发成', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const dropConnection = stubDroppableSend();
-      const onSendFailed = vi.fn();
-      const { rerender } = render(
-        <Composer sessionId={SID} family="claude-code" onSent={NOOP} onSendFailed={onSendFailed} deliveredAt={null} />
-      );
-      const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-      fireEvent.change(input, { target: { value: '接着改' } });
-      fireEvent.click(screen.getByTestId('composer-send'));
-      await waitFor(() => expect(input.value).toBe(''));
-      await dropConnection();
+  it('同步引擎未启动时连接断开立即按大白话提示失败并完整退回原话（绝不暴露底层 Failed to fetch）', async () => {
+    useSessionLedgerStore.getState().reset();
+    resetInFlightRegistry();
+    resetSessionSyncEngine();
+    const dropConnection = stubDroppableSend();
+    const onSendFailed = vi.fn();
+    render(
+      <Composer sessionId={SID} family="claude-code" onSent={NOOP} onSendFailed={onSendFailed} deliveredAt={null} />
+    );
+    const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '这句真没出去' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+    await waitFor(() => expect(input.value).toBe(''));
+    await dropConnection();
 
-      expect(screen.queryByTestId('composer-error')).toBeNull();
-      expect(input.value).toBe('');
-
-      await act(async () => {
-        vi.advanceTimersByTime(5_000);
-      });
-      rerender(
-        <Composer sessionId={SID} family="claude-code" onSent={NOOP} onSendFailed={onSendFailed} deliveredAt={Date.now()} />
-      );
-      await act(async () => {
-        vi.advanceTimersByTime(CONFIRM_WINDOW_MS);
-      });
-
-      expect(screen.queryByTestId('composer-error')).toBeNull();
-      expect(input.value).toBe('');
-      expect(onSendFailed).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    expect(screen.getByTestId('composer-error').textContent).not.toContain('Failed to fetch');
+    expect(input.value).toBe('这句真没出去');
+    expect(onSendFailed).toHaveBeenCalledTimes(1);
   });
 
-  it('还没见送达就断、等满也没见到：这才判失败，原话退回并给重试', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const dropConnection = stubDroppableSend();
-      const onSendFailed = vi.fn();
-      render(
-        <Composer sessionId={SID} family="claude-code" onSent={NOOP} onSendFailed={onSendFailed} deliveredAt={null} />
-      );
-      const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-      fireEvent.change(input, { target: { value: '这句真没出去' } });
-      fireEvent.click(screen.getByTestId('composer-send'));
-      await waitFor(() => expect(input.value).toBe(''));
-      await dropConnection();
+  it('会话 A 发起请求后切到会话 B 撰写 prompt，A 的连接断开绝不污染 B，在 B 点发送只发 B 自己的草稿', async () => {
+    useSessionLedgerStore.getState().reset();
+    resetInFlightRegistry();
+    resetSessionSyncEngine();
+    let dropSessionA: (() => void) | null = null;
+    const calls: Array<{ url: string; body: { text: string } }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? '{}')) as { text: string };
+        calls.push({ url, body });
+        if (url.includes('/sessions/session-a/send')) {
+          return new Promise<Response>((_, reject) => {
+            dropSessionA = () => reject(new TypeError('Failed to fetch'));
+          });
+        }
+        return Promise.resolve(okResponse());
+      })
+    );
 
-      await act(async () => {
-        vi.advanceTimersByTime(CONFIRM_WINDOW_MS);
-      });
+    const onSendFailed = vi.fn();
+    const { rerender } = render(
+      <Composer
+        sessionId="session-a"
+        family="claude-code"
+        onSent={NOOP}
+        onSendFailed={onSendFailed}
+        deliveredAt={null}
+        answer={{
+          text: '【answer】A · 立即重启 8093 服务生效 —— 执行 uv run frago server restart',
+          at: 1,
+        }}
+      />
+    );
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0].url).toContain('/sessions/session-a/send');
 
-      expect(screen.getByTestId('composer-error').textContent).toContain('Failed to fetch');
-      expect(input.value).toBe('这句真没出去');
-      expect(onSendFailed).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    rerender(
+      <Composer
+        sessionId="session-b"
+        family="claude-code"
+        onSent={NOOP}
+        onSendFailed={onSendFailed}
+        deliveredAt={null}
+        answer={null}
+      />
+    );
+    const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '我在会话 B 里撰写的 prompt' } });
 
-  it('会话 A 发起重启后切到会话 B 撰写 prompt，服务重启断开 A 的连接并过完 20 秒核对窗：绝不污染 B，在 B 点发送只发 B 自己的草稿', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      let dropSessionA: (() => void) | null = null;
-      const calls: Array<{ url: string; body: { text: string } }> = [];
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-          const url = String(input);
-          const body = JSON.parse(String(init?.body ?? '{}')) as { text: string };
-          calls.push({ url, body });
-          if (url.includes('/sessions/session-a/send')) {
-            return new Promise<Response>((_, reject) => {
-              dropSessionA = () => reject(new TypeError('Failed to fetch'));
-            });
-          }
-          return Promise.resolve(okResponse());
-        })
-      );
+    await act(async () => {
+      dropSessionA?.();
+      await Promise.resolve();
+    });
 
-      const onSendFailed = vi.fn();
-      const { rerender } = render(
-        <Composer
-          sessionId="session-a"
-          family="claude-code"
-          onSent={NOOP}
-          onSendFailed={onSendFailed}
-          deliveredAt={null}
-          answer={{
-            text: '【answer】A · 立即重启 8093 服务生效 —— 执行 uv run frago server restart',
-            at: 1,
-          }}
-        />
-      );
-      await waitFor(() => expect(calls).toHaveLength(1));
-      expect(calls[0].url).toContain('/sessions/session-a/send');
+    expect(screen.queryByTestId('composer-error')).toBeNull();
+    expect(screen.queryByTestId('composer-kept')).toBeNull();
+    expect(input.value).toBe('我在会话 B 里撰写的 prompt');
+    expect(onSendFailed).not.toHaveBeenCalled();
 
-      // 用户切到会话 B 并开始撰写新 prompt（此时会话 A 的请求仍在飞）
-      rerender(
-        <Composer
-          sessionId="session-b"
-          family="claude-code"
-          onSent={NOOP}
-          onSendFailed={onSendFailed}
-          deliveredAt={null}
-          answer={null}
-        />
-      );
-      const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
-      fireEvent.change(input, { target: { value: '我在会话 B 里撰写的 prompt' } });
-
-      // 会话 A 触发了 8093 重启，导致刚才挂着的 session-a 请求断连
-      await act(async () => {
-        dropSessionA?.();
-        await Promise.resolve();
-      });
-
-      // 跑满 20 秒核对窗
-      await act(async () => {
-        vi.advanceTimersByTime(CONFIRM_WINDOW_MS + 1000);
-      });
-
-      // 会话 B 不得出现报错条、不得暂存 A 的失败单，输入框里的草稿完好无损
-      expect(screen.queryByTestId('composer-error')).toBeNull();
-      expect(screen.queryByTestId('composer-kept')).toBeNull();
-      expect(input.value).toBe('我在会话 B 里撰写的 prompt');
-      expect(onSendFailed).not.toHaveBeenCalled();
-
-      // 用户在会话 B 点发送，发出去的必须是会话 B 自己的草稿，绝不是会话 A 的【answer】
-      fireEvent.click(screen.getByTestId('composer-send'));
-      await waitFor(() => expect(calls).toHaveLength(2));
-      expect(calls[1].url).toContain('/sessions/session-b/send');
-      expect(calls[1].body.text).toBe('我在会话 B 里撰写的 prompt');
-    } finally {
-      vi.useRealTimers();
-    }
+    fireEvent.click(screen.getByTestId('composer-send'));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1].url).toContain('/sessions/session-b/send');
+    expect(calls[1].body.text).toBe('我在会话 B 里撰写的 prompt');
   });
 });
 
@@ -1070,8 +1029,8 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     );
     fireEvent.click(screen.getByTestId('composer-interrupt-btn'));
     const dialogN = screen.getByTestId('composer-interrupt-confirm');
-    expect(dialogN.textContent).toContain('队列中仍有 2 条待执行任务');
-    expect(dialogN.textContent).toContain('已排队的 2 条「排队下一任务」会完整保留');
+    expect(dialogN.textContent).toContain('队列中仍有 2 条排队消息');
+    expect(dialogN.textContent).toContain('已排队的 2 条排队消息会完整保留');
 
     fireEvent.click(screen.getByTestId('composer-interrupt-exec'));
     await waitFor(() => expect(onInterruptSent).toHaveBeenCalledTimes(1));
@@ -1244,8 +1203,231 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
     fireEvent.change(input, { target: { value: '失败后应回滚的草稿' } });
     fireEvent.click(screen.getByTestId('composer-send'));
-    await waitFor(() => expect(screen.getByTestId('composer-queue-error')).toBeTruthy());
-    expect(screen.getByTestId('composer-queue-error').textContent).toContain('网络抖动');
-    expect(input.value).toBe('失败后应回滚的草稿');
+    await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(input.value).toBe('失败后应回滚的草稿'));
+    // P0-3 / R3-C5：排队失败由 L3 账本 + 单一 ComposerNotice 统一承接，不在 Composer 内叠出第二条错误条
+    expect(screen.queryByTestId('composer-queue-error')).toBeNull();
+  });
+
+  it('PM-RELEASE-20261218-AGY-QUEUE-CIRCUIT-1-FE：故障熔断态复用 ComposerNotice 与队列条暂停文案，不裸露英文码、不叠双条、不增队列条按钮', async () => {
+    const onResume = vi.fn();
+    const q1 = {
+      id: 'q-fault-1',
+      text: '待投递队首消息',
+      skills: [],
+      attachments: 0,
+      created_at: 1000,
+    };
+
+    const notice = {
+      text: i18n.t('workbench.composer.blockReasons.submit_view_drifted'),
+      tone: 'error' as const,
+      actionLabel: i18n.t('workbench.notice.resumeQueueAction'),
+      onAction: onResume,
+    };
+
+    const { rerender } = render(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        notice={notice}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="submit_view_drifted"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+
+    // 1. ComposerNotice 展示中文大白话与「恢复队列」动作按钮，绝不暴露英文内部码
+    const noticeEl = screen.getByTestId('composer-notice');
+    expect(noticeEl.getAttribute('data-tone')).toBe('error');
+    expect(noticeEl.textContent).toContain(
+      '当前终端画面切到了列表分栏，已暂停自动投递以免误操作。可点击右侧恢复重试，或在下方撤销队首消息。'
+    );
+    expect(noticeEl.textContent).not.toContain('submit_view_drifted');
+    const actionBtn = screen.getByTestId('composer-notice-action');
+    expect(actionBtn.textContent).toBe('恢复队列');
+    fireEvent.click(actionBtn);
+    expect(onResume).toHaveBeenCalledTimes(1);
+
+    // 2. 既有 ComposerNotice 已承接时，上方不再叠出第二条 composer-server-block-reason
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+
+    // 3. 队列条顶栏文案替换为「投递异常，队列已暂停保护」，且队列条内仅保留原有撤销按钮（零新增按钮/标签）
+    const queueStatus = screen.getByTestId('session-queue-status');
+    expect(queueStatus.textContent).toBe('投递异常，队列已暂停保护');
+    const queueBar = screen.getByTestId('session-message-queue');
+    expect(queueBar.querySelectorAll('button')).toHaveLength(1);
+    expect(screen.getByTestId('session-queue-delete')).toBeTruthy();
+
+    // 4. queue_retry_circuit_open 同样展示保护文案，普通 queue_suspended 保持原「打断消息」提示
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="queue_retry_circuit_open"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+    expect(screen.getByTestId('session-queue-status').textContent).toBe(
+      '投递异常，队列已暂停保护'
+    );
+    // 即使单独渲染不传 notice，也不会裸露英文内部码
+    const fallbackBlock = screen.getByTestId('composer-server-block-reason');
+    expect(fallbackBlock.textContent).toBe(
+      '队首消息连续投递未成功，队列已自动暂停保护。可点击右侧恢复重试，或在下方撤销该消息以继续后续队列。'
+    );
+    expect(fallbackBlock.textContent).not.toContain('queue_retry_circuit_open');
+
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="queue_suspended"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+    expect(screen.getByTestId('session-queue-status').textContent).toBe(
+      '已暂停自动发送，等待当前打断消息完成'
+    );
+
+    // 5. 切英文验证顶栏与大白话文案
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    rerender(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        notice={{
+          text: i18n.t('workbench.composer.blockReasons.queue_retry_circuit_open'),
+          tone: 'error',
+          actionLabel: i18n.t('workbench.notice.resumeQueueAction'),
+          onAction: onResume,
+        }}
+        queueItems={[q1]}
+        queueSuspended
+        queueBlockReason="queue_retry_circuit_open"
+        onRemoveQueueItem={NOOP}
+      />
+    );
+    expect(screen.getByTestId('session-queue-status').textContent).toBe(
+      'Delivery issue — queue paused for protection'
+    );
+    expect(screen.getByTestId('composer-notice-action').textContent).toBe('Resume Queue');
+    await act(async () => {
+      await i18n.changeLanguage('zh');
+    });
+  });
+
+  it('PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1：三类 409 直发失败精细展示受控文案、不叠出队列熔断条、且未知 block_reason 绝不裸显英文码', async () => {
+    // 1. busy (409 + block_reason=running + error_kind=busy)
+    fetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: 'RAW_DETAIL_SHOULD_NOT_LEAK',
+            block_reason: 'running',
+            error_kind: 'busy',
+          }),
+        }) as unknown as Response
+    );
+    const { unmount } = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '忙态保留草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    const busyErrText = screen.getByTestId('composer-error').textContent ?? '';
+    expect(busyErrText).toContain('没发出去：会话终端正在处理上一条内容，已保留输入，可稍后重试或改用排队发送');
+    expect(busyErrText).not.toContain('RAW_DETAIL_SHOULD_NOT_LEAK');
+    expect(busyErrText).not.toContain('消息已加入排队');
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('忙态保留草稿');
+    unmount();
+
+    // 2. view_drifted (409 + block_reason=submit_view_drifted + error_kind=view_drifted)
+    useSessionLedgerStore.getState().reset();
+    fetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: 'RAW_DRIFT_DETAIL',
+            block_reason: 'submit_view_drifted',
+            error_kind: 'view_drifted',
+          }),
+        }) as unknown as Response
+    );
+    const viewRender = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '视图偏离保留草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    const driftErrText = screen.getByTestId('composer-error').textContent ?? '';
+    expect(driftErrText).toContain(
+      '没发出去：终端画面已切离原对话，已拦截发送以免串号并保留输入；请切回原对话或重开终端后再试'
+    );
+    expect(driftErrText).not.toContain('RAW_DRIFT_DETAIL');
+    expect(driftErrText).not.toContain('submit_view_drifted');
+    expect(driftErrText).not.toContain('恢复重试');
+    // 直发失败时严禁叠出第二条 composer-server-block-reason，也严禁借壳弹出队列熔断文案
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('视图偏离保留草稿');
+    viewRender.unmount();
+
+    // 3. submit_unconfirmed (409 + block_reason=null + error_kind=submit_unconfirmed)
+    useSessionLedgerStore.getState().reset();
+    fetchMock.mockImplementationOnce(
+      async () =>
+        ({
+          ok: false,
+          status: 409,
+          json: async () => ({
+            detail: 'RAW_UNCONFIRMED_DETAIL',
+            block_reason: null,
+            error_kind: 'submit_unconfirmed',
+          }),
+        }) as unknown as Response
+    );
+    const unconfRender = render(<Composer sessionId={SID} family="agy" onSent={NOOP} />);
+    fireEvent.change(screen.getByTestId('composer-input'), { target: { value: '未确认保留草稿' } });
+    fireEvent.click(screen.getByTestId('composer-send'));
+
+    await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+    const unconfErrText = screen.getByTestId('composer-error').textContent ?? '';
+    expect(unconfErrText).toContain(
+      '没发出去：内容已送至终端但未确认进入对话记录，已保留输入；请确认终端状态后再试'
+    );
+    expect(unconfErrText).not.toContain('submit_unconfirmed');
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('未确认保留草稿');
+    unconfRender.unmount();
+
+    // 4. 任何未登记的英文 block_reason 都绝不裸显在界面上
+    useSessionLedgerStore.getState().reset();
+    const unknownBlockRender = render(
+      <Composer
+        sessionId={SID}
+        family="agy"
+        onSent={NOOP}
+        queueBlockReason="unregistered_internal_block_code"
+      />
+    );
+    expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+    expect(unknownBlockRender.container.textContent).not.toContain(
+      'unregistered_internal_block_code'
+    );
+    unknownBlockRender.unmount();
   });
 });

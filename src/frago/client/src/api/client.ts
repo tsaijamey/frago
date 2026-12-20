@@ -94,6 +94,25 @@ import type {
   HarnessBinding,
   HarnessModelsResponse,
   HarnessNativeModelOption,
+  HarnessSubscriptionStatus,
+  HarnessSubscriptionCapability,
+  HarnessQuotaGroup,
+  HarnessSubscriptionSummary,
+  HarnessSubscriptionItem,
+  HarnessSubscriptionsResponse,
+  RefreshHarnessSubscriptionsRequest,
+  ModelRankingSourceKind,
+  ModelRankingHealthStatus,
+  ModelRankingScene,
+  ModelCapabilityBreakdown,
+  ModelRankingItem,
+  ModelRankingUnavailableItem,
+  ModelRankingSummary,
+  ModelRankingRecommendations,
+  ModelRankingsResponse,
+  RefreshModelRankingsRequest,
+  ModelRankingRefreshResponse,
+  ModelRankingStatusResponse,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -236,6 +255,25 @@ export type {
   HarnessBinding,
   HarnessModelsResponse,
   HarnessNativeModelOption,
+  HarnessSubscriptionStatus,
+  HarnessSubscriptionCapability,
+  HarnessQuotaGroup,
+  HarnessSubscriptionSummary,
+  HarnessSubscriptionItem,
+  HarnessSubscriptionsResponse,
+  RefreshHarnessSubscriptionsRequest,
+  ModelRankingSourceKind,
+  ModelRankingHealthStatus,
+  ModelRankingScene,
+  ModelCapabilityBreakdown,
+  ModelRankingItem,
+  ModelRankingUnavailableItem,
+  ModelRankingSummary,
+  ModelRankingRecommendations,
+  ModelRankingsResponse,
+  RefreshModelRankingsRequest,
+  ModelRankingRefreshResponse,
+  ModelRankingStatusResponse,
   AgentDefaultsResponse,
   ActivationTarget,
   ActivationTargetListResponse,
@@ -1677,6 +1715,56 @@ export async function saveCurrentAsProfile(name: string): Promise<ApiResponse> {
 }
 
 // ============================================================
+// Harness Subscription Probe & Daily Model Rankings API
+// ============================================================
+
+export async function getHarnessSubscriptions(): Promise<HarnessSubscriptionsResponse> {
+  return fetchApi<HarnessSubscriptionsResponse>('/settings/harnesses/subscriptions');
+}
+
+export async function refreshHarnessSubscriptions(
+  payload: RefreshHarnessSubscriptionsRequest = {},
+): Promise<HarnessSubscriptionsResponse> {
+  return fetchApi<HarnessSubscriptionsResponse>('/settings/harnesses/subscriptions/refresh', {
+    method: 'POST',
+    body: JSON.stringify({
+      harnesses: payload.harnesses ?? null,
+      wait: payload.wait ?? false,
+    }),
+  });
+}
+
+export async function getModelRankings(params?: {
+  scene?: string;
+  source?: string;
+  harness?: string;
+}): Promise<ModelRankingsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.scene) qs.set('scene', params.scene);
+  if (params?.source) qs.set('source', params.source);
+  if (params?.harness) qs.set('harness', params.harness);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return fetchApi<ModelRankingsResponse>(`/settings/model-rankings${suffix}`);
+}
+
+export async function refreshModelRankings(
+  payload: RefreshModelRankingsRequest = {},
+): Promise<ModelRankingRefreshResponse> {
+  return fetchApi<ModelRankingRefreshResponse>('/settings/model-rankings/refresh', {
+    method: 'POST',
+    body: JSON.stringify({
+      include_endpoint_probe: payload.include_endpoint_probe ?? true,
+      harnesses: payload.harnesses ?? null,
+      force: payload.force ?? false,
+    }),
+  });
+}
+
+export async function getModelRankingStatus(): Promise<ModelRankingStatusResponse> {
+  return fetchApi<ModelRankingStatusResponse>('/settings/model-rankings/status');
+}
+
+// ============================================================
 // Guide API
 // ============================================================
 
@@ -2348,6 +2436,43 @@ export async function drainSessionCallbackInbox(
   );
 }
 
+export type DesktopResolution = '1920×1080' | '1440×900' | '1280×720';
+export type DesktopFps = 15 | 30 | 60;
+
+export interface DesktopSettings {
+  narration_mode: DesktopNarrationMode;
+  continuous_listening: boolean;
+  resolution: DesktopResolution;
+  fps: DesktopFps;
+  operator_agent: string | null;
+}
+
+export type DesktopSettingsPatch = Partial<DesktopSettings>;
+
+export const DESKTOP_SETTINGS_UPDATED_EVENT = 'frago:desktop-settings-updated';
+
+export function emitDesktopSettingsUpdated(settings: DesktopSettings): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent<DesktopSettings>(DESKTOP_SETTINGS_UPDATED_EVENT, { detail: settings }));
+}
+
+/** 读取全局「设置 → 桌面」持久化配置。 */
+export async function getDesktopSettings(): Promise<DesktopSettings> {
+  return fetchApi<DesktopSettings>('/settings/desktop');
+}
+
+/** 更新并持久化全局「设置 → 桌面」配置，同步广播给保活的桌面页。 */
+export async function updateDesktopSettings(
+  patch: DesktopSettingsPatch
+): Promise<DesktopSettings> {
+  const updated = await fetchApi<DesktopSettings>('/settings/desktop', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+  emitDesktopSettingsUpdated(updated);
+  return updated;
+}
+
 /** 读取虚拟桌面旁白播报模式（broadcast / mute_audio / silent）。 */
 export async function getDesktopNarrationMode(): Promise<DesktopNarrationModeResponse> {
   return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode');
@@ -2360,6 +2485,67 @@ export async function setDesktopNarrationMode(
   return fetchApi<DesktopNarrationModeResponse>('/workbench/desktop-voice/narration-mode', {
     method: 'PUT',
     body: JSON.stringify({ narration_mode }),
+  });
+}
+
+export interface DesktopVoiceCapabilities {
+  active_tier: 'tier0_local_or_browser' | 'tier1_profile_asr_tts' | 'tier2_realtime_duplex';
+  stt_backend: string;
+  tier1_profile_configured: boolean;
+  tier1_model?: string;
+  local_stt: {
+    available: boolean;
+    backend: string;
+    model?: string;
+    model_cached?: boolean;
+    cache_dir?: string;
+  };
+  browser_speech_fallback: boolean;
+  tts_primary: string;
+  tts_local_fallback: {
+    available: boolean;
+    backend: string;
+    reason?: string;
+  };
+  echo_window_sec: number;
+  barge_in_supported: boolean;
+  streaming_captions_supported: boolean;
+  cache_dir?: string;
+}
+
+/** 查询虚拟桌面三档自适应语音前厅能力（Tier 0 零密钥离线/浏览器 + Tier 1 连接档）。 */
+export async function getDesktopVoiceCapabilities(): Promise<DesktopVoiceCapabilities> {
+  return fetchApi<DesktopVoiceCapabilities>('/workbench/desktop-voice/capabilities');
+}
+
+export interface DesktopVoiceInterruptResult {
+  ok: boolean;
+  session_id?: string | null;
+  elapsed_ms?: number;
+  scene_preserved?: boolean;
+  broker?: Record<string, unknown>;
+  session?: Record<string, unknown>;
+}
+
+/** 亚秒级急停桌面活动批处理、静音语音队列并温和停轮（绝不销毁终端与浏览器现场）。 */
+export async function interruptDesktopExecution(params?: {
+  session_id?: string | null;
+  reason?: string;
+  abort_batch?: boolean;
+  stop_speech?: boolean;
+  interrupt_session?: boolean;
+  follow_up_text?: string | null;
+}): Promise<DesktopVoiceInterruptResult> {
+  return fetchApi<DesktopVoiceInterruptResult>('/workbench/desktop-voice/interrupt', {
+    method: 'POST',
+    body: JSON.stringify({
+      session_id: params?.session_id ?? null,
+      reason: params?.reason ?? 'toolbar_emergency_stop',
+      abort_batch: params?.abort_batch ?? true,
+      stop_speech: params?.stop_speech ?? true,
+      interrupt_session: params?.interrupt_session ?? true,
+      follow_up_text: params?.follow_up_text ?? null,
+    }),
   });
 }
 

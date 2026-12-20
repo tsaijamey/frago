@@ -359,7 +359,7 @@ class SessionOntologyStore:
         with self._cache_lock:
             if self._cache_records is not None and self._cache_sig == sig:
                 return self._cache_records
-        with self._locked():
+        with self._locked(exclusive=False):
             sig = self._stat_signature()
             with self._cache_lock:
                 if self._cache_records is not None and self._cache_sig == sig:
@@ -377,9 +377,9 @@ class SessionOntologyStore:
         return lock_path_for(self.store_path)
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, exclusive: bool = True) -> Iterator[None]:
         """Cross-thread and cross-process safe file locking context via file_guard."""
-        with locked_file(self.store_path, exclusive=True):
+        with locked_file(self.store_path, exclusive=exclusive):
             yield
 
     def _load_json_with_lkg(

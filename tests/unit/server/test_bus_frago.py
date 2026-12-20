@@ -32,7 +32,7 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(bus, "edges_path", lambda: tmp_path / "bus-edges.jsonl")
     from frago.server.app import create_app
 
-    return TestClient(create_app(), client=("127.0.0.1", 5555))
+    return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 5555))
 
 
 def run(client, argv, timeout=30):

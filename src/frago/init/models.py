@@ -225,6 +225,8 @@ class WebuiSessionsConfig(BaseModel):
     wedged_grace_secs: int = 1800
     # 确认真死锁前连续观测到终端窗格文本哈希不变的最少巡检次数，默认 3 次
     wedged_min_unchanged_scans: int = 3
+    # 卡死取证现场（frago-wedged-*）最长保留时长（秒），默认 86400 秒（24 小时）；<=0 表示不自动清理
+    wedged_forensic_ttl_secs: int = 86400
 
 
 class HookReviewConfig(BaseModel):
@@ -303,13 +305,62 @@ class DaemonsConfig(BaseModel):
 NarrationMode = Literal["broadcast", "mute_audio", "silent"]
 DESKTOP_NARRATION_MODES: tuple[str, ...] = ("broadcast", "mute_audio", "silent")
 
+DesktopResolution = Literal["1920×1080", "1440×900", "1280×720"]
+DESKTOP_RESOLUTIONS: tuple[str, ...] = ("1920×1080", "1440×900", "1280×720")
+
+DesktopFps = Literal[15, 30, 60]
+DESKTOP_FPS_VALUES: tuple[int, ...] = (15, 30, 60)
+
 
 class DesktopConfig(BaseModel):
-    """虚拟桌面（Agent OS）设备级运行配置（~/.frago/config.json -> desktop）。"""
+    """虚拟桌面（Agent OS）设备级运行配置（~/.frago/config.json -> desktop）。
+
+    operator_agent 为 None 时表示跟随全局默认主操作员（绝不复制主操作员副本，
+    避免全局主操作员切换后桌面配置漂移）。
+    """
 
     model_config = ConfigDict(extra="allow")
 
     narration_mode: NarrationMode = "broadcast"
+    continuous_listening: bool = False
+    resolution: DesktopResolution = "1920×1080"
+    fps: DesktopFps = 30
+    operator_agent: str | None = None
+
+    @field_validator("resolution", mode="before")
+    @classmethod
+    def _normalize_resolution(cls, v: object) -> object:
+        if isinstance(v, str):
+            clean = v.strip().replace("x", "×").replace("X", "×").replace(" ", "")
+            return clean
+        return v
+
+    @field_validator("fps", mode="before")
+    @classmethod
+    def _normalize_fps(cls, v: object) -> object:
+        if isinstance(v, bool):
+            raise ValueError(f"Invalid desktop fps {v!r}; expected one of {DESKTOP_FPS_VALUES}")
+        if isinstance(v, str):
+            clean = v.strip().lower().removesuffix("fps").strip()
+            if clean.isdigit():
+                return int(clean)
+            raise ValueError(f"Invalid desktop fps {v!r}; expected one of {DESKTOP_FPS_VALUES}")
+        return v
+
+    @field_validator("operator_agent", mode="before")
+    @classmethod
+    def _normalize_operator_agent(cls, v: object) -> str | None:
+        if v is None:
+            return None
+        clean = str(v).strip().lower()
+        if not clean or clean in ("follow", follow_main_sentinel()):
+            return None
+        allowed = known_agent_cores()
+        if clean not in allowed:
+            raise ValueError(
+                f"Unknown desktop operator_agent {v!r}; expected None/follow or one of {sorted(allowed)}"
+            )
+        return clean
 
 
 class Config(BaseModel):

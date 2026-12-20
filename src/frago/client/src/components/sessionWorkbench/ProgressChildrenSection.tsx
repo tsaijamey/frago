@@ -29,6 +29,7 @@ import type {
   SessionLaunchedBy,
 } from '@/types/api';
 import {
+  aggregateChildProcesses,
   buildChildSessionTree,
   cleanCommandPreview,
   clipTitle,
@@ -155,7 +156,10 @@ export function ProgressDelegationSection({
     () => dedupChildSessions(data?.child_sessions ?? []),
     [data?.child_sessions]
   );
-  const childProcesses = data?.child_processes ?? [];
+  const childProcesses = useMemo(
+    () => aggregateChildProcesses(data?.child_processes ?? []),
+    [data?.child_processes]
+  );
   const hasExternal = Boolean(summary?.external_host_alive);
   const hasRunning = Boolean(summary?.has_running);
   const isActive = hasRunning || hasExternal;
@@ -438,6 +442,9 @@ export function ProgressDelegationSection({
                   isZh
                 );
 
+                const subprocesses = proc.subprocesses ?? [];
+                const subprocessCount = Math.max(proc.subprocess_count ?? 0, subprocesses.length);
+
                 return (
                   <div
                     key={procKey}
@@ -497,6 +504,14 @@ export function ProgressDelegationSection({
                       ) : null}
                       {elapsedText ? <span aria-hidden="true">·</span> : null}
                       <span>{sourceText}</span>
+                      {subprocessCount > 0 ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="tabular-nums">
+                            {t('workbench.children.subprocessCount', { count: subprocessCount })}
+                          </span>
+                        </>
+                      ) : null}
                     </div>
 
                     {detailsOpen ? (
@@ -512,6 +527,26 @@ export function ProgressDelegationSection({
                         <div className="w-proc-tech-cmd">
                           {cleanCommandPreview(proc.command)}
                         </div>
+                        {subprocesses.length > 0 ? (
+                          <div className="w-proc-tech-subs">
+                            <div className="w-proc-tech-subs-hd">
+                              {t('workbench.children.subprocessesLabel', {
+                                count: subprocesses.length,
+                              })}
+                            </div>
+                            {subprocesses.map((sub) => (
+                              <div key={sub.pid} className="w-proc-tech-sub-item">
+                                <span className="w-proc-tech-sub-meta">
+                                  PID {sub.pid} · {sub.comm}
+                                  {sub.elapsed ? ` · ${sub.elapsed}` : ''}
+                                </span>
+                                <span className="w-proc-tech-sub-cmd">
+                                  {cleanCommandPreview(sub.command)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
                     ) : null}
                   </div>

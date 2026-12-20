@@ -394,14 +394,55 @@ def _collect_session_processes(
         seen_roots.add(pid)
         agent_root_pids.append(pid)
 
-    # 4. 沿进程树遍历全部派生子进程
+    # 4. 沿进程树按「顶层命令」收口归并：每条由会话拉起的独立命令记为 1 项，
+    # 其衍生的管道段、并行 worker（如 vitest/esbuild）等孙子进程折叠收入 subprocesses 明细。
     collected: list[dict[str, Any]] = []
     visited_child_pids: set[int] = set(seen_roots)
     linked_sids: set[str] = set()
     tmux_label = tmux_names[0] if tmux_names else None
     source = "tmux_pane" if tmux_names else ("coreagent_runner" if snap is not None else "process_tree")
 
-    def _walk(pid: int, direct_parent_pid: int, is_direct_from_agent: bool, root_comm: str) -> None:
+    def _collect_descendants(
+        parent_pid: int,
+        out_subprocesses: list[dict[str, Any]],
+        out_linked: list[str],
+    ) -> None:
+        for child_pid in children_by_pid.get(parent_pid, []):
+            if child_pid in visited_child_pids or child_pid == self_pid:
+                continue
+            child_proc = procs.get(child_pid)
+            if child_proc is None or _is_zombie(child_proc.state):
+                continue
+            if child_proc.comm in _PROBE_COMMS and (
+                "pid=,ppid=" in child_proc.args or "list-panes" in child_proc.args
+            ):
+                continue
+            visited_child_pids.add(child_pid)
+
+            sub_linked_sid = _extract_linked_sid(child_proc.args, target_sid)
+            if sub_linked_sid:
+                linked_sids.add(sub_linked_sid)
+                out_linked.append(sub_linked_sid)
+
+            out_subprocesses.append(
+                {
+                    "pid": child_proc.pid,
+                    "ppid": child_proc.ppid,
+                    "comm": child_proc.comm,
+                    "command": child_proc.args,
+                    "elapsed": child_proc.etime,
+                    "state": child_proc.state,
+                    "kind": _classify_process_kind(child_proc),
+                    "linked_session_id": sub_linked_sid,
+                }
+            )
+            _collect_descendants(child_pid, out_subprocesses, out_linked)
+
+    def _collect_top_command(
+        pid: int,
+        direct_parent_pid: int,
+        root_comm: str,
+    ) -> None:
         if pid in visited_child_pids or pid == self_pid:
             return
         proc = procs.get(pid)
@@ -415,24 +456,26 @@ def _collect_session_processes(
         parent_proc = procs.get(direct_parent_pid)
         parent_comm = parent_proc.comm if parent_proc else root_comm
         clipped_host = _clip_title(host_title)
-        if is_direct_from_agent:
-            if is_main_session:
-                launched_by_label = f"由当前会话主进程 ({parent_comm} · PID {direct_parent_pid}) 启动"
-            else:
-                launched_by_label = (
-                    f"由子会话「{clipped_host}」主进程 ({parent_comm} · PID {direct_parent_pid}) 启动"
-                )
+        if is_main_session:
+            launched_by_label = f"由当前会话主进程 ({parent_comm} · PID {direct_parent_pid}) 启动"
         else:
-            if is_main_session:
-                launched_by_label = f"由子进程 {parent_comm} (PID {direct_parent_pid}) 启动"
-            else:
-                launched_by_label = (
-                    f"由子会话「{clipped_host}」子进程 {parent_comm} (PID {direct_parent_pid}) 启动"
-                )
+            launched_by_label = (
+                f"由子会话「{clipped_host}」主进程 ({parent_comm} · PID {direct_parent_pid}) 启动"
+            )
+
+        subprocesses: list[dict[str, Any]] = []
+        descendant_linked: list[str] = []
+        _collect_descendants(pid, subprocesses, descendant_linked)
 
         linked_sid = _extract_linked_sid(proc.args, target_sid)
         if linked_sid:
             linked_sids.add(linked_sid)
+        elif descendant_linked:
+            linked_sid = descendant_linked[0]
+
+        kind = _classify_process_kind(proc)
+        if kind == "subshell" and any(sp["kind"] == "agent_cli" for sp in subprocesses):
+            kind = "agent_cli"
 
         collected.append(
             {
@@ -443,7 +486,7 @@ def _collect_session_processes(
                 "elapsed": proc.etime,
                 "state": proc.state,
                 "is_running": True,
-                "kind": _classify_process_kind(proc),
+                "kind": kind,
                 "source": source,
                 "tmux_name": tmux_label,
                 "host_session_id": target_sid,
@@ -452,19 +495,19 @@ def _collect_session_processes(
                 "launched_by_session_id": target_sid,
                 "launched_by_label": launched_by_label,
                 "linked_session_id": linked_sid,
+                "subprocess_count": len(subprocesses),
+                "subprocesses": subprocesses,
             }
         )
-        for next_pid in children_by_pid.get(pid, []):
-            _walk(next_pid, pid, False, root_comm)
 
     for root_pid in agent_root_pids:
         root_proc = procs.get(root_pid)
         root_comm = root_proc.comm if root_proc else "agent"
         for cid in children_by_pid.get(root_pid, []):
-            _walk(cid, root_pid, True, root_comm)
+            _collect_top_command(cid, root_pid, root_comm)
 
     for cid, lpid, lcomm in extra_child_seeds:
-        _walk(cid, lpid, True, lcomm)
+        _collect_top_command(cid, lpid, lcomm)
 
     if external_host_alive:
         host_mode = "external_cli"
@@ -701,7 +744,11 @@ def probe_session_children(sid: str) -> dict[str, Any]:
     # 5. 组装 child_sessions 并探测活跃子会话的进程树
     child_sessions: list[dict[str, Any]] = []
     all_processes: list[dict[str, Any]] = list(main_procs)
-    seen_proc_pids: set[int] = {p["pid"] for p in all_processes}
+    seen_proc_pids: set[int] = set()
+    for p in all_processes:
+        seen_proc_pids.add(p["pid"])
+        for sp in p.get("subprocesses") or ():
+            seen_proc_pids.add(sp["pid"])
 
     def _job_rank(job: Any) -> tuple[int, int]:
         st = (getattr(job, "status", None) or "").strip().lower()
@@ -732,6 +779,8 @@ def probe_session_children(sid: str) -> dict[str, Any]:
         for cp in child_procs:
             if cp["pid"] not in seen_proc_pids:
                 seen_proc_pids.add(cp["pid"])
+                for sp in cp.get("subprocesses") or ():
+                    seen_proc_pids.add(sp["pid"])
                 all_processes.append(cp)
 
         alive = bool(

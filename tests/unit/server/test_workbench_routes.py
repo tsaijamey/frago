@@ -78,7 +78,7 @@ def client():
 
     # Loopback seat: the workbench is the owner's own UI. Non-local callers hit
     # the access-zone middleware first (see test_security.py).
-    return TestClient(create_app(), client=("127.0.0.1", 50000))
+    return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 @pytest.fixture

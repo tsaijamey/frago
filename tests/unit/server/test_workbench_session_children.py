@@ -49,7 +49,7 @@ def _card(
 def client():
     from frago.server.app import create_app
 
-    return TestClient(create_app(), client=("127.0.0.1", 50000))
+    return TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
 
 
 def _patch_clean_env(monkeypatch, cards: list[SessionCard]):
@@ -209,16 +209,22 @@ class TestSessionChildrenProbe:
         assert body["summary"]["host_alive"] is True
         assert body["summary"]["host_mode"] == "external_cli"
         assert body["summary"]["external_host_alive"] is True
-        assert body["summary"]["running_processes"] == 2
+        assert body["summary"]["running_processes"] == 1
+        assert body["summary"]["total_processes"] == 1
         assert body["summary"]["has_running"] is True
 
-        proc_by_pid = {p["pid"]: p for p in body["child_processes"]}
-        assert set(proc_by_pid.keys()) == {2001, 2002}
-        assert proc_by_pid[2001]["is_running"] is True
-        assert proc_by_pid[2001]["kind"] == "subshell"
-        assert "claude · PID 2000" in proc_by_pid[2001]["launched_by_label"]
-        assert proc_by_pid[2002]["linked_session_id"] == CHILD_SID
-        assert "bash (PID 2001)" in proc_by_pid[2002]["launched_by_label"]
+        assert len(body["child_processes"]) == 1
+        root = body["child_processes"][0]
+        assert root["pid"] == 2001
+        assert root["is_running"] is True
+        assert root["kind"] == "subshell"
+        assert "claude · PID 2000" in root["launched_by_label"]
+        assert root["linked_session_id"] == CHILD_SID
+        assert root["subprocess_count"] == 1
+        assert len(root["subprocesses"]) == 1
+        assert root["subprocesses"][0]["pid"] == 2002
+        assert root["subprocesses"][0]["ppid"] == 2001
+        assert root["subprocesses"][0]["linked_session_id"] == CHILD_SID
 
     def test_tmux_pane_host_child_processes_detected(self, client, monkeypatch):
         cards = [_card(PARENT_SID, title="Tmux 会话", status="running")]
@@ -448,3 +454,86 @@ class TestSessionChildrenProbe:
         assert by_id[chain[1]]["status"] == "error"
         assert by_id[chain[2]]["status"] == "awaiting_input"
         assert by_id[chain[2]]["lifecycle_state"] == "awaiting_input"
+
+    def test_pipeline_and_parallel_vitest_workers_aggregated_by_top_command(self, client, monkeypatch):
+        """单条管道命令与并行测试 worker 树按顶层命令归并：每条命令只计 1 项，后代折叠入 subprocesses。"""
+        cards = [_card(PARENT_SID, title="排查会话串台现象", status="running")]
+        _patch_clean_env(monkeypatch, cards)
+        monkeypatch.setattr(
+            session_origin,
+            "load_origin_index",
+            lambda: OriginIndex(parents={}, workers=frozenset()),
+        )
+
+        Proc = session_children._ProcInfo
+        Pane = session_children._PaneInfo
+        tname = session_children.tmux_name_for(PARENT_SID)
+
+        # 场景 1：单条管道命令（zsh + curl + python3 + head = 4 个 OS 进程）只算 1 条
+        pipe_procs = {
+            7000: Proc(7000, 1, "Ss", "30:00", "zsh", "-zsh"),
+            7001: Proc(7001, 7000, "S+", "29:00", "agy", f"agy --conversation {PARENT_SID}"),
+            7010: Proc(7010, 7001, "Ss+", "00:05", "zsh", "zsh -c curl -s http://127.0.0.1:8093/api | python3 -m json.tool | head -n 140"),
+            7011: Proc(7011, 7010, "S+", "00:05", "curl", "curl -s http://127.0.0.1:8093/api"),
+            7012: Proc(7012, 7010, "S+", "00:05", "Python", "python3 -m json.tool"),
+            7013: Proc(7013, 7010, "S+", "00:05", "head", "head -n 140"),
+        }
+        pipe_children = {
+            7000: [7001],
+            7001: [7010],
+            7010: [7011, 7012, 7013],
+        }
+        monkeypatch.setattr(
+            session_children,
+            "_tmux_panes",
+            lambda: {tname: [Pane(session_name=tname, pane_pid=7000, pane_command="agy")]},
+        )
+        monkeypatch.setattr(session_children, "_snapshot_processes", lambda: (pipe_procs, pipe_children))
+
+        resp_pipe = client.get(f"/api/workbench/sessions/{PARENT_SID}/children")
+        assert resp_pipe.status_code == 200
+        body_pipe = resp_pipe.json()
+        assert body_pipe["summary"]["total_processes"] == 1
+        assert body_pipe["summary"]["running_processes"] == 1
+        assert len(body_pipe["child_processes"]) == 1
+        assert body_pipe["child_processes"][0]["pid"] == 7010
+        assert body_pipe["child_processes"][0]["subprocess_count"] == 3
+        assert [sp["pid"] for sp in body_pipe["child_processes"][0]["subprocesses"]] == [7011, 7012, 7013]
+
+        # 场景 2：并发执行 2 条独立命令（tsc 2 进程 + vitest 含 esbuild 与 6 个并行 worker 共 10 进程）只算 2 条
+        concurrent_procs = {
+            7000: Proc(7000, 1, "Ss", "30:00", "zsh", "-zsh"),
+            7001: Proc(7001, 7000, "S+", "29:00", "agy", f"agy --conversation {PARENT_SID}"),
+            8001: Proc(8001, 7001, "S", "00:12", "zsh", "zsh -c npx tsc --noEmit"),
+            8002: Proc(8002, 8001, "R", "00:11", "node", "node ./node_modules/.bin/tsc --noEmit"),
+            8100: Proc(8100, 7001, "S", "00:25", "zsh", "zsh -c npx vitest run src/hooks/__tests__/useWorkbenchRecords.test.ts"),
+            8101: Proc(8101, 8100, "S", "00:24", "node", "node ./node_modules/.bin/vitest run"),
+            8102: Proc(8102, 8101, "S", "00:07", "esbuild", "/path/esbuild --service=0.25.0"),
+            **{
+                8103 + idx: Proc(8103 + idx, 8101, "R", f"00:0{idx + 1}", "node", f"node vitest-worker-{idx}")
+                for idx in range(7)
+            },
+        }
+        concurrent_children = {
+            7000: [7001],
+            7001: [8001, 8100],
+            8001: [8002],
+            8100: [8101],
+            8101: [8102, *(8103 + idx for idx in range(7))],
+        }
+        monkeypatch.setattr(
+            session_children,
+            "_snapshot_processes",
+            lambda: (concurrent_procs, concurrent_children),
+        )
+
+        resp_multi = client.get(f"/api/workbench/sessions/{PARENT_SID}/children")
+        assert resp_multi.status_code == 200
+        body_multi = resp_multi.json()
+        assert body_multi["summary"]["total_processes"] == 2
+        assert body_multi["summary"]["running_processes"] == 2
+        by_pid = {p["pid"]: p for p in body_multi["child_processes"]}
+        assert set(by_pid.keys()) == {8001, 8100}
+        assert by_pid[8001]["subprocess_count"] == 1
+        assert by_pid[8100]["subprocess_count"] == 9
+        assert any(sp["comm"] == "esbuild" for sp in by_pid[8100]["subprocesses"])

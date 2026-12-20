@@ -26,6 +26,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -285,6 +286,21 @@ class AgentHarnessLifecycleCoordinator:
         now = time.time()
         discovered = self.discover_harnesses()
         results: list[dict[str, Any]] = []
+
+        raw_forensic_ttl = getattr(cfg, "wedged_forensic_ttl_secs", 86400)
+        wedged_forensic_ttl_secs = (
+            float(raw_forensic_ttl)
+            if isinstance(raw_forensic_ttl, (int, float))
+            and not isinstance(raw_forensic_ttl, bool)
+            else 86400.0
+        )
+        if wedged_forensic_ttl_secs > 0:
+            results.extend(
+                self._reap_expired_wedged_forensic_sessions(
+                    now=now,
+                    ttl_secs=wedged_forensic_ttl_secs,
+                )
+            )
 
         idle_timeout_secs = float(getattr(cfg, "idle_timeout_secs", 1800))
         worker_timeout_secs = float(getattr(cfg, "worker_idle_timeout_secs", 300))
@@ -1089,6 +1105,66 @@ class AgentHarnessLifecycleCoordinator:
                 )
                 return candidate
         return harness.name
+
+    _WEDGED_PREFIX = "frago-wedged-"
+    _WEDGED_TS_RE = re.compile(r"-(\d{9,11})(?:-\d+)?$")
+
+    def _reap_expired_wedged_forensic_sessions(
+        self, *, now: float, ttl_secs: float
+    ) -> list[dict[str, Any]]:
+        """清理超期且无人附着的 ``frago-wedged-*`` 取证现场，防止长期堆积耗尽资源。"""
+        if ttl_secs <= 0:
+            return []
+        lines = _run_tmux(
+            "list-sessions",
+            "-F",
+            "#{session_name} #{session_created} #{session_attached}",
+        ).splitlines()
+        reaped: list[dict[str, Any]] = []
+        for line in lines:
+            parts = line.strip().split()
+            if len(parts) < 3:
+                continue
+            name, created_str, attached_str = parts[0], parts[1], parts[2]
+            if not name.startswith(self._WEDGED_PREFIX):
+                continue
+            try:
+                attached_count = int(attached_str)
+            except ValueError:
+                attached_count = 0
+            if attached_count > 0:
+                continue
+
+            wedged_ts: float | None = None
+            m = self._WEDGED_TS_RE.search(name[len(self._WEDGED_PREFIX) :])
+            if m:
+                with contextlib.suppress(ValueError):
+                    wedged_ts = float(m.group(1))
+            if wedged_ts is None:
+                try:
+                    wedged_ts = float(created_str)
+                except ValueError:
+                    continue
+
+            age = now - wedged_ts
+            if age < ttl_secs:
+                continue
+            killed, _ = _run_tmux_checked("kill-session", "-t", name)
+            if killed:
+                logger.info(
+                    "已清理超期卡死取证现场 %s（age=%.0fs >= ttl=%.0fs）",
+                    name,
+                    age,
+                    ttl_secs,
+                )
+                reaped.append(
+                    {
+                        "harness": name,
+                        "status": "wedged_forensic_expired_reaped",
+                        "age_secs": int(age),
+                    }
+                )
+        return reaped
 
     def _is_async_dispatch_active(self, session_id: str) -> bool:
         """检查会话作为 caller 或 target 是否有未决未送达的异步派发任务。"""

@@ -386,6 +386,20 @@ def validate_metadata(metadata: RecipeMetadata) -> None:
     for param_name, param_def in metadata.inputs.items():
         if 'type' not in param_def or 'required' not in param_def:
             errors.append(f"Input parameter '{param_name}' is missing 'type' or 'required' field")
+        path_access = param_def.get('path_access')
+        if path_access is not None:
+            if path_access != 'read_file':
+                errors.append(
+                    f"Input parameter '{param_name}' has invalid path_access: {path_access!r} "
+                    "(only 'read_file' is allowed for controlled single-file read grants)"
+                )
+            expected_type = str(param_def.get('type') or '')
+            type_options = {t.strip() for t in expected_type.split('|') if t.strip()}
+            if 'string' not in type_options:
+                errors.append(
+                    f"Input parameter '{param_name}' declares path_access='read_file' "
+                    f"but its type is {expected_type!r} (must include 'string')"
+                )
 
     # Validate secrets
     for secret_name, secret_def in metadata.secrets.items():
@@ -532,6 +546,22 @@ def check_param_constraints(
             errors.append(f"Parameter '{param_name}' is above the maximum {high}")
 
     return errors
+
+
+def read_file_input_names(metadata: RecipeMetadata | None) -> tuple[str, ...]:
+    """Return input parameter names that explicitly declare ``path_access: read_file``.
+
+    Only parameters declared here are eligible for automatic single-file
+    read-only sandbox grants during owner CLI/runner calls (subject to the
+    outbound sensitive-path blacklist and regular-file validation).
+    """
+    if metadata is None or not isinstance(getattr(metadata, "inputs", None), dict):
+        return ()
+    names: list[str] = []
+    for param_name, param_def in metadata.inputs.items():
+        if isinstance(param_def, dict) and param_def.get("path_access") == "read_file":
+            names.append(param_name)
+    return tuple(names)
 
 
 def check_param_type(param_name: str, value: Any, expected_type: str) -> list[str]:

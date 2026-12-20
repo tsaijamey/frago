@@ -24,10 +24,10 @@ from typing import Any
 
 from frago.server.services.pa_prompts import (
     PA_SYSTEM_PROMPT as PRIMARY_AGENT_SYSTEM_PROMPT,
-    build_pa_system_prompt,
 )
 from frago.server.services.pa_prompts import (
     SUB_AGENT_PROMPT_TEMPLATE,
+    build_pa_system_prompt,
 )
 from frago.server.services.task_lifecycle import TaskLifecycle
 
@@ -180,6 +180,9 @@ class PrimaryAgentService:
         # 撞门后标记，会话原样停住、不重入队列、不 rotate；用户下一条消息透传进同一
         # conv 把门推过后由 ok 分支清除。仅作可观测与防御性 guard，不驱动调度。
         self._suspended_convs: set[str | None] = set()
+
+        # Per-conversation consecutive reply_failed counter for anti-loop circuit breaker.
+        self._reply_failed_depth: dict[str, int] = {}
 
         # Task lifecycle coordinator
         self._lifecycle = TaskLifecycle()
@@ -342,16 +345,19 @@ class PrimaryAgentService:
             channel = str(route_cache.get("channel") or "").strip() or channel_from_conv_key(conv_key)
             reply_ctx = self._reply_context_cache.get(f"conv:{conv_key}") or {}
             resolved = resolver.resolve(channel, conv_key, reply_ctx)
-            if prev_meta.get("fingerprint") and prev_meta.get("fingerprint") != resolved.fingerprint:
-                if self._is_truly_idle(conv_key):
-                    logger.info(
-                        "Channel route changed for idle conv=%s; evicting old session for rebuild",
-                        conv_key,
-                    )
-                    runner.evict(conv_key)
-                    self._conv_session_meta.pop(conv_key, None)
-                    self._last_delivered_marker.pop(conv_key, None)
-                    self._watch_mtime.pop(conv_key, None)
+            if (
+                prev_meta.get("fingerprint")
+                and prev_meta.get("fingerprint") != resolved.fingerprint
+                and self._is_truly_idle(conv_key)
+            ):
+                logger.info(
+                    "Channel route changed for idle conv=%s; evicting old session for rebuild",
+                    conv_key,
+                )
+                runner.evict(conv_key)
+                self._conv_session_meta.pop(conv_key, None)
+                self._last_delivered_marker.pop(conv_key, None)
+                self._watch_mtime.pop(conv_key, None)
 
     def _build_bootstrap_prompt(self, thread_id: str | None = None, create_reason: str | None = None) -> tuple[str, str]:
         """Build bootstrap context (board view + conversation history + knowledge).
@@ -390,19 +396,22 @@ class PrimaryAgentService:
 
     # -- message queue --
 
-    async def enqueue_message(self, msg: dict[str, Any]) -> None:
-        """Enqueue a message for PA consumption."""
+    async def enqueue_message(self, msg: dict[str, Any]) -> bool:
+        """Enqueue a message for PA consumption. Returns True if accepted, False if rejected."""
         ok, error = _validate_queue_message(msg)
         if not ok:
             logger.warning("Rejected invalid queue message: %s (msg: %s)", error, msg)
-            return
+            return False
 
         # Phase 3: cache the inbound reply_context keyed by conv_key (and by
         # channel, for the by-channel online-notification lookup) so the outbound
         # deliver path routes without any board read. Freshest message wins.
         reply_ctx = msg.get("reply_context")
-        conv_key = msg.get("conv_key")
+        conv_key = msg.get("conv_key") or msg.get("thread_id")
         channel = msg.get("channel")
+        if msg.get("type") == "user_message" and conv_key:
+            # A fresh human message resets consecutive reply_failed circuit-breaker depth.
+            self._reply_failed_depth.pop(str(conv_key), None)
         if reply_ctx:
             if conv_key:
                 self._reply_context_cache[f"conv:{conv_key}"] = reply_ctx
@@ -411,12 +420,20 @@ class PrimaryAgentService:
 
         # Phase 6: 持续转发器投递时需要一份完整 route（channel + conv_key +
         # reply_context）。入队即缓存，转发器按 conv_key 取它做 deliver 的 route，
-        # 不必再回溯入队消息。最新消息覆盖（reply 目标随新消息更新）。
-        if conv_key and channel:
-            self._conv_route_cache[str(conv_key)] = {
+        # 不必再回溯入队消息。最新消息覆盖（reply 目标随新消息更新），但内部告警
+        # 或空 reply_context 不得冲掉已有更完整的群聊 reply_context。
+        if conv_key and channel and channel not in NON_DELIVERABLE_CHANNELS:
+            ck = str(conv_key)
+            existing = self._conv_route_cache.get(ck) or {}
+            merged_ctx = (
+                reply_ctx
+                if (isinstance(reply_ctx, dict) and reply_ctx)
+                else (existing.get("reply_context") or {})
+            )
+            self._conv_route_cache[ck] = {
                 "channel": channel,
-                "conv_key": str(conv_key),
-                "reply_context": reply_ctx or {},
+                "conv_key": ck,
+                "reply_context": merged_ctx,
             }
 
         await self._message_queue.put(msg)
@@ -429,6 +446,7 @@ class PrimaryAgentService:
                 "channel": msg.get("channel", ""),
                 "prompt": msg.get("prompt", ""),
             })
+        return True
 
     async def enqueue_worker_done(
         self,
@@ -452,7 +470,7 @@ class PrimaryAgentService:
         send/peek），目前服务端无统一的 worker 完成监听器；本方法提供重入入口，实际
         由谁在 worker 退出时调用它待后续 wiring（旧 executor 板任务监听已随账本退役）。
         """
-        await self.enqueue_message({
+        payload: dict[str, Any] = {
             "type": "worker_done",
             "conv_key": conv_key,
             "channel": channel,
@@ -463,7 +481,10 @@ class PrimaryAgentService:
             "output_files": output_files or [],
             "reply_context": reply_context or {},
             "received_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        })
+        }
+        if conv_key:
+            payload["thread_id"] = conv_key
+        await self.enqueue_message(payload)
 
     # 队列路由/按 conv 派发已抽到 primary/dispatcher.py（接 svc 自由函数）；门面委托。
     async def _queue_consumer_loop(self) -> None:
@@ -535,7 +556,6 @@ class PrimaryAgentService:
                 from frago.server.services.routing.channel_route_resolver import (
                     get_channel_route_resolver,
                 )
-
                 from frago.server.services.routing.conv_key import channel_from_conv_key
 
                 route_cache = self._conv_route_cache.get(conv_key) or {}
@@ -646,9 +666,11 @@ class PrimaryAgentService:
         """Push agent text back to source channel (delegates to delivery)."""
         await pa_delivery.deliver(self, text, route)
 
-    def _writeback_schedules(self, group: list[dict]) -> None:
-        """Mark scheduled_task entries handled (delegates to dispatcher)."""
-        pa_dispatcher.writeback_schedules(self, group)
+    def _writeback_schedules(
+        self, group: list[dict], *, status: str = "dispatched"
+    ) -> None:
+        """Record scheduled_task outcomes for this group (delegates to dispatcher)."""
+        pa_dispatcher.writeback_schedules(self, group, status=status)
 
 
     # -- helpers --

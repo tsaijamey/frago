@@ -861,6 +861,8 @@
     "tabs": {
       "capability": "Prompting",
       "general": "General",
+      "models": "Models & Efficiency",
+      "desktop": "Desktop",
       "agents": "CLI Agents",
       "channels": "Channels",
       "resources": "Resources",
@@ -875,12 +877,236 @@
     "tabDesc": {
       "capability": "Before each turn, LightAgent reviews recent context and returns one line of guidance.",
       "general": "Manage external Harness CLIs, built-in & sidecar AI roles, and AI providers & model routing.",
+      "models": "Live local Harness official subscription probes, masked Profile connections, daily model capability & efficiency rankings, and Employee clone dispatch guidance.",
+      "desktop": "Default sound mode, continuous listening, display resolution & frame rate, and default desktop operator.",
       "agents": "Detected CLI Agent clients on this machine and their client-specific settings",
       "channels": "Background recipes that poll external sources and turn new items into tasks.",
       "resources": "Official commands & skills sync",
       "appearance": "Interface language and the language agents must reply in.",
       "init": "Setup status and wizard",
       "about": "Running version, resource pack, and license."
+    },
+    "models": {
+      "loading": "Loading local subscription snapshot and daily model rankings…",
+      "retry": "Retry",
+      "dismiss": "Dismiss",
+      "copy": "Copy",
+      "copied": "Copied",
+      "meta": {
+        "scheduleLabel": "Daily scheduled update",
+        "lastLabel": "Last:",
+        "neverUpdated": "Not evaluated yet",
+        "officialSubs": "Official subs",
+        "availableProfiles": "Profiles",
+        "rankedModels": "Ranked models",
+        "refreshBtn": "Re-probe & evaluate now",
+        "refreshingBtn": "Probing & evaluating…",
+        "refreshDone": "Local subscription probes and daily model rankings updated.",
+        "degradedBanner": "Some official subscriptions could not be verified ({{names}}): excluded from the ready ranking table; Employee clones will automatically use verified channels.",
+        "staleNotice": "Snapshot is older than 24 hours or configuration changed; click refresh to re-evaluate."
+      },
+      "errors": {
+        "loadFailed": "Failed to load model rankings and subscription snapshot. Check local service connection and retry.",
+        "refreshFailedSwr": "Refresh failed. Your previous valid snapshot has been preserved; please try again later.",
+        "pollTimeoutSwr": "Background evaluation is taking longer than expected. Current snapshot is preserved and will update automatically upon completion.",
+        "probeFailedRow": "Single-harness retry failed; other harness statuses remain unaffected."
+      },
+      "status": {
+        "probing": "Running probe command…",
+        "subscribed": "Subscribed · Verified",
+        "unsubscribed": "Unsubscribed",
+        "apiKeyOnly": "API key only · No sub",
+        "notInstalled": "Not installed",
+        "probeTimeout": "Probe timeout · Unverified",
+        "probeError": "Probe error · Unverified"
+      },
+      "binding": {
+        "official": "Official subscription",
+        "officialUnverified": "Official (unverified)",
+        "profileApi": "Profile API",
+        "unbound": "Unbound",
+        "followProfile": "Local Profile",
+        "unboundApiProfile": "No API Profile bound"
+      },
+      "harnesses": {
+        "title": "Local Harness Official Subscription Probes & Bindings",
+        "subtitle": "Verification rule: only harnesses verified by their own CLI commands count as subscribed; click any card to inspect the sanitized command receipt.",
+        "adjustLink": "Adjust Harness bindings",
+        "retryRow": "Retry",
+        "expandReceipt": "Receipt",
+        "collapseReceipt": "Hide receipt",
+        "noReceiptYet": "Not verified yet — click refresh above to run the first check.",
+        "noReceiptExpanded": "No local probe has run yet. Click \"Re-probe & evaluate now\" above to view the sanitized command receipt here.",
+        "summary": {
+          "neverProbed": "Not verified yet — click refresh above to check official subscription.",
+          "neverProbedNotInstalled": "Not installed on this machine; install and sign in to verify.",
+          "subscribed": "Official subscription verified; official models are included in today's ranking.",
+          "subscribedWithCount": "Official subscription verified ({{count}} official models included in today's ranking).",
+          "apiKeyOnly": "API key mode only — no official subscription verified; excluded from official pool.",
+          "unsubscribed": "No official subscription found; clones will route via available local API profiles.",
+          "notInstalled": "Not installed on this machine; excluded from official pool.",
+          "probeTimeout": "Verification timed out; treated as unverified — click Retry to check again.",
+          "probeError": "Verification did not complete; treated as unverified — click Retry to check again."
+        },
+        "weeklyQuotaPct": "{{pct}}% weekly left",
+        "empty": "No external harness probe records yet. Run the first probe above.",
+        "builtinBadge": "Built-in kernel",
+        "builtinDesc": "No native official subscription; runs strictly on local API Profiles for daily sessions and fast clones"
+      },
+      "ranking": {
+        "title": "Daily Model Capability & Efficiency Rankings",
+        "subtitle": "Combines capability scores with measured throughput and TTFT into an efficiency score. Click any row to expand the 4-dimension breakdown and clone CLI.",
+        "filterAria": "Filter by model source",
+        "sortAria": "Sort rankings",
+        "filterAll": "All",
+        "filterOfficial": "Official subs",
+        "filterProfile": "Profile API",
+        "sortEfficiency": "By efficiency",
+        "sortCapability": "By capability",
+        "sortSpeed": "By speed",
+        "colModel": "Model & source",
+        "colCapability": "Capability",
+        "colSpeed": "Speed / latency",
+        "colEfficiency": "Efficiency",
+        "colTier": "Clone tier",
+        "officialTag": "Official",
+        "supportsVision": "Supports vision / multimodal",
+        "cloneCmdLabel": "Employee clone command:",
+        "probedAt": "Measured at {{time}}",
+        "effTag": {
+          "champion": "Top efficiency",
+          "T1": "Fast & lean",
+          "T2": "Balanced",
+          "T3": "Heavy reasoning",
+          "T4": "Long context"
+        },
+        "tiers": {
+          "T1": "Fast lookup & sidecar",
+          "T2": "Daily coding & delivery",
+          "T3": "Architecture & review",
+          "T4": "Long-context synthesis"
+        },
+        "dims": {
+          "coding": "Coding & engineering",
+          "reasoning": "Architecture & reasoning",
+          "coding_reasoning": "Coding & architecture",
+          "tool_use": "Tool-use accuracy",
+          "long_context": "Long-context following",
+          "latency_stability": "Latency stability"
+        }
+      },
+      "unavailable": {
+        "title": "Unsubscribed or unavailable ({{count}})",
+        "ironRuleHint": "Strictly excluded from the ready table above",
+        "configure": "Configure",
+        "reasons": {
+          "unsubscribed": "No official subscription",
+          "api_key_only": "API key only (not official sub)",
+          "not_installed": "CLI not installed",
+          "probe_timeout": "Probe timed out",
+          "probe_error": "Probe failed",
+          "no_key": "Missing API key",
+          "retired": "Retired (migrate required)",
+          "asr_excluded": "Speech-to-text only (non-chat)",
+          "unreachable": "Endpoint unreachable",
+          "other": "Unavailable"
+        }
+      },
+      "empty": {
+        "zeroConfigTitle": "No verified official subscriptions or API profiles yet",
+        "zeroConfigDesc": "Add an AI provider under General ▸ AI Providers, or sign in to a local Harness CLI and run your first probe.",
+        "runFirstProbe": "Run first probe & evaluation",
+        "gotoProfiles": "Configure AI Providers",
+        "allUnsubscribedTitle": "No verified official subscriptions and no ready API models",
+        "allUnsubscribedDesc": "Only command-verified subscriptions enter the ready table. Unsubscribed harnesses are isolated below; sign in to a CLI or add an API profile.",
+        "filteredTitle": "No ready models match this filter",
+        "filteredDesc": "Switch back to All to view other available channels, or configure this source."
+      },
+      "profiles": {
+        "title": "Local Profile Connections (Masked Credentials)",
+        "subtitle": "Displays masked key prefixes and last four characters only (0600 local file). Plaintext secrets are never sent to the UI; healthy endpoints enter the daily ranking pool automatically.",
+        "manageLink": "Manage AI Providers",
+        "empty": "No local API profiles configured yet. Add one under General ▸ AI Providers.",
+        "colProfile": "Profile & endpoint",
+        "colKey": "Masked key",
+        "colProtocol": "Protocols",
+        "colStatus": "Availability",
+        "colRoles": "Roles & ranked models",
+        "retiredKey": "Encrypted / retired",
+        "missingKey": "No key",
+        "statusReadyLatency": "Ready · {{latency}}",
+        "statusReady": "Ready",
+        "statusRetired": "Retired · Migrate",
+        "statusNoKey": "Missing key",
+        "statusUntested": "Not probed",
+        "modelCountChip": "{{count}} models",
+        "notRanked": "Excluded",
+        "roleLightAgent": "LightAgent",
+        "roleObserver": "Observer",
+        "roleAsr": "Speech-to-text"
+      },
+      "dispatch": {
+        "title": "Employee Clone Dispatch Reference",
+        "subtitle": "When dispatching parallel clones (frago employee clone), employees match task complexity to the highest capability-to-speed path. Click a card to highlight it above.",
+        "statCap": "Cap",
+        "statSpeed": "Speed",
+        "statEff": "Eff",
+        "noModelAvailable": "No ready model available yet. Sign in to an official CLI or add an AI provider.",
+        "tiers": {
+          "tierS": "Tier S · Capability first",
+          "tierA": "Tier A · Best overall",
+          "tierAPlus": "Tier A+ · Efficiency leader",
+          "tierB": "Tier B · Long window / fast"
+        },
+        "slots": {
+          "strongest_reasoning": {
+            "title": "Heavy reasoning · Architecture & review",
+            "why": "Trades slightly longer TTFT for maximum accuracy on ontology modeling, code audits, and root-cause decisions."
+          },
+          "best_efficiency": {
+            "title": "Balanced workhorse · Daily coding & docs",
+            "why": "Balances reliable one-shot delivery with smooth responsiveness for everyday feature work."
+          },
+          "fastest_lookup": {
+            "title": "High-concurrency · Parallel research clones",
+            "why": "Maximizes capability-per-second throughput when fanning out 3–5 parallel clones."
+          },
+          "long_context": {
+            "title": "Long context · Repo-wide synthesis & lookup",
+            "why": "Prioritizes large context windows and steady output for multi-file reviews and trajectory synthesis."
+          }
+        }
+      },
+      "footbar": {
+        "cacheAndCli": "Read-only cache: ~/.frago/model-ranking/latest.json · CLI: frago model-ranking list --json",
+        "readOnlyNote": "Read-only evaluation view — edit credentials or bindings under General"
+      }
+    },
+    "desktop": {
+      "saveFailed": "The setting could not be saved; previous value kept.",
+      "audioCardTitle": "Sound & Voice",
+      "defaultSoundMode": "Default sound mode",
+      "defaultSoundModeDesc": "Sound and caption preference when opening the desktop; can be switched anytime in the desktop header.",
+      "continuousListening": "Continuous listening",
+      "continuousListeningDesc": "Keep listening without clicking the bottom-right voice icon each time; pauses automatically after silence.",
+      "voiceConnection": "Speech recognition",
+      "voiceConnectionDesc": "Turns your spoken words into text in real time; connection settings are maintained in General.",
+      "voiceReady": "Ready · Live recognition available",
+      "voiceLocalReady": "Ready · Live recognition available",
+      "voiceNotConfigured": "Not configured",
+      "gotoGeneralModify": "Edit in General →",
+      "gotoGeneral": "Open General →",
+      "displayCardTitle": "Display & Performance",
+      "resolution": "Desktop resolution",
+      "resolutionDesc": "Sets virtual canvas clarity and workspace width; scales automatically to fit your browser window.",
+      "fps": "Frame rate",
+      "fpsDesc": "Controls refresh smoothness. 30 fps is recommended for daily use; raise to 60 fps for fast motion.",
+      "operatorCardTitle": "Operator",
+      "defaultOperator": "Default desktop operator",
+      "defaultOperatorDesc": "The assistant that operates apps and the browser on the virtual desktop; follows the global main operator by default.",
+      "followMainOperator": "Follow global main operator (currently {{name}})",
+      "operatorUnset": "Not set",
+      "operatorUnavailableWarn": "The global main operator is currently unavailable. Check General settings or pick another operator here."
     },
     "cliAgents": {
       "loadFailed": "Failed to read CLI agent client status.",
@@ -2151,6 +2377,8 @@
       "expandAllFinished": "{{count}} more finished · Show all",
       "collapseFinished": "Collapse finished",
       "nestedCount": "{{count}} nested",
+      "subprocessCount": "{{count}} subprocess(es)",
+      "subprocessesLabel": "Subprocesses ({{count}})",
       "processDetailsToggle": "Process & command details",
       "processDetailsHide": "Hide details",
       "sessionsSection": "Derived child sessions",
@@ -2806,6 +3034,37 @@
       "noMatch": "No skill matches what you typed",
       "remove": "Remove {{name}}"
     },
+    "recipes": {
+      "menuTitle": "frago recipes · Pick a UI recipe in empty input to open overlay, or quote in message",
+      "noMatch": "No recipe matches what you typed",
+      "remove": "Remove recipe {{name}}",
+      "badgeUi": "UI",
+      "badgeCli": "CLI",
+      "openFromPlus": "Open recipe"
+    },
+    "recipeOverlay": {
+      "returnPill": "Back to recipe · {{name}}",
+      "returnPillTitle": "Restore the minimized recipe overlay kept alive in this session",
+      "statusBound": "Bound to session",
+      "statusBusy": "Agent working…",
+      "statusUpdated": "Synced latest agent update",
+      "dirtyRefreshHint": "Agent updated recipe data",
+      "dirtyRefreshBtn": "Refresh",
+      "kbdHint": "⌘J Ask · ⌘V Paste image · Alt+Space Voice",
+      "firstTip": "Select text, paste a screenshot (⌘V), or press ⌘J anytime to ask this session",
+      "askTitle": "Ask this session (⌘J)",
+      "askPlaceholder": "Ask or instruct this session…",
+      "askFrom": "From {{name}}",
+      "micTitle": "Voice command this session (Alt+Space)",
+      "upgradeDesktop": "Open in Desktop",
+      "upgradeDesktopTitle": "Hand off this recipe to full virtual desktop",
+      "minimizeTitle": "Minimize to session (keep state alive)",
+      "closeTitle": "Close recipe overlay",
+      "stopAction": "Stop",
+      "voiceListening": "Listening… (Double Esc to abort)",
+      "voiceTranscribing": "Transcribing…",
+      "voiceStopped": "Aborted"
+    },
     "employees": {
       "menuTitle": "Employees managed by frago · ↑↓ to move, Enter or Tab to pick, Esc to close",
       "noMatch": "No employee matches what you typed",
@@ -2817,7 +3076,25 @@
       "collapse": "Collapse",
       "sessionBadge": "Quoted passage",
       "lineCount": "{{n}} lines",
-      "charCount": "~{{n}} chars"
+      "charCount": "~{{n}} chars",
+      "cardLabel": "Quote",
+      "cardLabelIndexed": "Quote #{{n}}",
+      "pairedTitle": "Paired quotes · {{count}}",
+      "pairedNoted": "({{noted}}/{{total}} noted · collapsible)",
+      "pairedNotedCompact": "({{noted}}/{{total}} noted)",
+      "trayCollapse": "Collapse",
+      "trayExpand": "Expand all",
+      "clearAll": "Clear",
+      "addNote": "+ Note",
+      "addNoteTitle": "Add a note for this quote",
+      "notePlaceholder": "Note for {{label}} (optional · Enter newline · Tab next)",
+      "noNote": "No note",
+      "foldCard": "Fold card",
+      "unfoldCard": "Expand card",
+      "fromStack": "Stack",
+      "fromStackTitle": "Synced from Stack",
+      "fromFileTitle": "From file annotation",
+      "summaryLabel": "Overall instruction"
     },
     "composer": {
       "blockedNoSession": "Pick a task on the left, then say something here",
@@ -2842,6 +3119,8 @@
       "stopTitle": "Stop current run",
       "stopFailed": "Failed to stop, please try again",
       "addAttachment": "Add an image or a document",
+      "plusMenuAria": "Add attachment or open recipe",
+      "plusMenuTitle": "Add attachment or open recipe (#)",
       "removeFile": "Remove {{name}}",
       "sent": "Sent",
       "queued": "Queued",
@@ -2892,7 +3171,9 @@
         "inject_locked": "Session is busy switching; please try again shortly",
         "session_missing": "Target session was not found",
         "no_binding_to_resume": "Session context is not ready to resume yet; please wait for the initial turn",
-        "borrowed_terminal_protected": "This terminal is managed in an external window and cannot be interrupted from here"
+        "borrowed_terminal_protected": "This terminal is managed in an external window and cannot be interrupted from here",
+        "submit_view_drifted": "The terminal view drifted away from the conversation. Auto-delivery is paused for safety. Click Resume Queue to retry, or cancel the first queued item below.",
+        "queue_retry_circuit_open": "Delivery failed repeatedly for the first queued message, so the queue was paused for protection. Click Resume Queue to retry, or cancel the item below to continue."
       }
     },
     "queue": {
@@ -2904,6 +3185,7 @@
       "blockedByCard": "Interactive card detected in the last turn · auto-injection paused",
       "readyToInject": "Sending earliest message shortly",
       "suspendedHint": "Auto-send paused until the interrupting message completes",
+      "circuitBreakerPausedHint": "Delivery issue — queue paused for protection",
       "moveUp": "Move up",
       "moveDown": "Move down",
       "remove": "Cancel",
@@ -3099,7 +3381,34 @@
       "waitTimeout": "Waited too long and still no session id",
       "launchFailed": "This one didn't start",
       "imageUnreadable": "Couldn't read the image",
-      "sendFailed": "The message didn't go out (HTTP {{status}})"
+      "sendFailed": "That message didn't go through — your text is kept so you can retry"
+    },
+    "notice": {
+      "offlineReconciling": "Live connection dropped — reconnecting and syncing latest progress…",
+      "decisionBlocked": "There is a decision card waiting above — please respond to it first",
+      "stalledCheckable": "Taking longer than usual to deliver — you can check its status",
+      "stalledChecking": "Checking delivery status…",
+      "checkStatusAction": "Check status",
+      "checkingStatusAction": "Checking…",
+      "retryAction": "Retry",
+      "resumeQueueAction": "Resume Queue",
+      "resumingQueueAction": "Resuming…",
+      "errors": {
+        "send_rejected": "That message didn't go through — your text is kept so you can retry",
+        "session_not_found": "Couldn't find this task — please refresh and try again",
+        "session_conflict": "This task can't accept messages right now — your text is kept to retry",
+        "session_busy": "The session terminal is still busy with the previous turn — your text is kept so you can retry shortly or queue it instead",
+        "terminal_view_drifted": "The terminal view moved away from this conversation, so sending was blocked to avoid cross-talk — your text is kept. Switch back to the original conversation or reopen the terminal and retry",
+        "submit_unconfirmed": "Your message was sent to the terminal but hasn't appeared in the conversation yet — your text is kept. Check the terminal and try again",
+        "server_unavailable": "The service didn't respond — your text is kept so you can retry",
+        "network_error": "Connection dropped — your text is kept so you can retry",
+        "reconcile_unconfirmed": "Checked — that message hasn't arrived yet. Your text is kept to retry",
+        "queue_add_failed": "Couldn't add that queued message — your text is kept so you can retry",
+        "queue_delete_failed": "Couldn't remove that queued message — please try again",
+        "queue_resume_failed": "Couldn't resume the queue — please try again",
+        "decision_submit_failed": "Your choice didn't go through — please confirm again",
+        "unknown_error": "That action didn't go through — your text is kept so you can retry"
+      }
     },
     "launch": {
       "title": "Starting a {{name}} task",
@@ -3120,6 +3429,7 @@
       "railWarming": "Running",
       "railFailed": "Failed to start — click to view",
       "composerWaitHint": "You can follow up once the session is ready",
+      "composerDraftPlaceholder": "Draft your next message here…",
       "composerWaitBtn": "Waiting…",
       "composerDraftReadyHint": "You can draft a follow-up while the session gets ready",
       "detailSettings": "Settings"
@@ -3723,41 +4033,33 @@
   "desktop": {
     "agentStale": "Default {{name}} unavailable",
     "agentGotoSettings": "Open settings",
-    "agentTemp": "Switched for this session · back to {{name}} next time",
-    "agentRevert": "Back to default",
-    "subtitle": "Virtual desktop for the agent to work in",
     "statusDisconnected": "Disconnected",
     "statusLoading": "Loading",
     "statusError": "Failed to load",
     "statusConnected": "Connected",
-    "resolution": "Resolution",
-    "fps": "FPS",
-    "narratorHint": "Toggle SpeechSummarizerDaemon narrator",
-    "controlMode": "Control mode",
-    "observe": "Observe",
-    "takeover": "Takeover",
+    "soundModeLabel": "Sound mode",
+    "soundModeBroadcast": "Sound + Captions",
+    "soundModeBroadcastHint": "Sound + Captions: hear live voice along with on-screen captions",
+    "soundModeMute": "Captions only",
+    "soundModeMuteHint": "Captions only: mute audio while keeping on-screen captions",
+    "soundModeSilent": "Quiet mode",
+    "soundModeSilentHint": "Quiet mode: turn off both sound and captions",
     "reload": "Reload desktop",
-    "virtualAppSwitcher": "Virtual app view",
-    "agentLabel": "Agent",
-    "operatorAgent": "Operator Agent",
-    "operatorAgentHint": "Select desktop-operator agent kernel",
-    "agentsLoading": "Probing agents…",
-    "agentAuto": "Auto",
-    "noAgentAvailable": "No available agent",
+    "openSettings": "Desktop settings",
+    "openSettingsAria": "Open desktop settings",
+    "voiceSpeaking": "Speaking…",
+    "voiceListening": "Listening — go ahead and speak",
+    "voiceTranscribing": "Recognizing…",
+    "voicePlaying": "Speaking…",
+    "voiceActing": "Working…",
+    "voiceStop": "Stop",
+    "voiceStopHint": "Stop current action and mute (double-tap Esc)",
     "offlineTitle": "Desktop is not connected",
+    "offlineDesc": "Waiting for the local service. It will reconnect automatically once running.",
     "errorTitle": "The desktop did not load",
     "loadingTitle": "Starting the desktop…",
     "errorDesc": "Try reloading; if it keeps failing, check that the local service is running.",
-    "loadingDesc": "The canvas appears here as soon as it is ready.",
-    "apps": {
-      "all": "All",
-      "term": "Terminal",
-      "browser": "Browser",
-      "image": "Preview",
-      "video": "Player",
-      "slide": "Slide",
-      "overlay": "Overlay"
-    }
+    "loadingDesc": "The canvas appears here as soon as it is ready."
   },
   "autoUpdate": {
     "rail": {
@@ -3848,6 +4150,120 @@
       "unknownError": "network or install issue",
       "retryBtn": "Retry now",
       "retrying": "Retrying…"
+    }
+  },
+  "osV2": {
+    "switchToV2": "Frago OS 2.0",
+    "switchToV2Tooltip": "Switch to Frago OS 2.0 Spatial Canvas",
+    "switchToV1": "Switch to 1.0",
+    "switchToV1Tooltip": "Switch back to classic sidebar 1.0 (preserves context)",
+    "moreTools": "More Tools",
+    "settings": "Settings",
+    "searchPlaceholder": "Search tasks & sessions…",
+    "themeToLight": "Switch to light theme",
+    "themeToDark": "Switch to dark theme",
+    "dock": {
+      "employee": "Employee",
+      "recipes": "Recipes",
+      "filesData": "Files & Data",
+      "todoSchedule": "Todo & Schedule"
+    },
+    "pulse": {
+      "runningTasks": "{{n}} running",
+      "pendingDecisions": "{{n}} awaiting decision",
+      "allCalm": "All ready"
+    },
+    "more": {
+      "spacesTitle": "Extended Spaces",
+      "desktop": "Virtual Desktop",
+      "vibeTeaming": "Pairs",
+      "toolsTitle": "System Tools",
+      "environment": "Environment Check",
+      "tmux": "tmux Sessions",
+      "usageTitle": "Claude Subscription Usage"
+    },
+    "l1": {
+      "all": "All",
+      "decision": "Needs Decision",
+      "running": "Running",
+      "recent": "Recent",
+      "zero": "No Sessions",
+      "searchPlaceholder": "Filter employees or roles…",
+      "independentSessions": "Independent ({{n}})",
+      "newEmployee": "New Employee",
+      "editPost": "Edit Role",
+      "changeAvatar": "Change Avatar",
+      "syncLedger": "Sync Ledger",
+      "syncingLedger": "Syncing…",
+      "syncDone": "Synced ledger for {{title}}",
+      "syncFailed": "Ledger sync failed: {{reason}}",
+      "statusDecision": "Decision",
+      "statusRunning": "Running",
+      "statusRecent": "Idle",
+      "statusZero": "New",
+      "sessionSummary": "{{active}} active · {{total}} total",
+      "noSessionsYet": "No tasks yet",
+      "emptyMatch": "No matching employees"
+    },
+    "l2": {
+      "allEmployees": "All Employees",
+      "allPicker": "All ({{n}})",
+      "pickerSearch": "Search employees…",
+      "newTask": "New Task",
+      "win24h": "Last 24h",
+      "winAll": "All",
+      "colDecision": "Needs Decision",
+      "colRunning": "Running",
+      "colCompleted": "Completed",
+      "emptyColZero": "{{label}} 0",
+      "loadMore": "Load More",
+      "loadingMore": "Loading…",
+      "crossCallFrom": "From {{caller}}",
+      "emptyTitle": "No tasks yet",
+      "emptyDesc": "Click “New Task” above to assign work to this employee",
+      "independentTitle": "Independent Sessions",
+      "independentSub": "Direct and cross-channel sessions not bound to an employee"
+    },
+    "l3": {
+      "independentCrumb": "Independent",
+      "observerTitle": "Observer Summary",
+      "observerEmpty": "No observer summary yet (updates automatically as work progresses)",
+      "observerUnbound": "Observer AI is unbound — enable it under Settings → General → Sidecar AI",
+      "phaseGoal": "Phase Goal",
+      "currentTail": "Current Progress",
+      "decisionNeed": "Needs Decision",
+      "happened": "Completed Milestones",
+      "filesTitle": "Session Files",
+      "filesEmpty": "No files modified in this session",
+      "siblingsTitle": "Other Tasks by Employee",
+      "siblingsIndependentTitle": "Other Independent Sessions",
+      "noSiblings": "No other related tasks"
+    },
+    "spaces": {
+      "recipesList": "Recipes",
+      "recipesPinned": "Pinned Apps",
+      "filesBrowser": "Files",
+      "dataRepo": "Data Backup",
+      "todoOverview": "Split Overview",
+      "todoList": "Todos",
+      "scheduleList": "Schedules",
+      "backToEmployees": "Back to Employees"
+    },
+    "appearance": {
+      "themeMode": "Theme Mode",
+      "themeModeDesc": "Switch between dark and light themes across 1.0 and 2.0",
+      "themeDark": "Dark",
+      "themeLight": "Light",
+      "uiVersion": "Interface Version",
+      "uiVersionDesc": "Switch seamlessly between classic 1.0 sidebar and Frago OS 2.0",
+      "versionV1": "1.0 Classic Sidebar",
+      "versionV2": "Frago OS 2.0",
+      "v2BgPreset": "2.0 Ambient Backdrop",
+      "v2BgPresetDesc": "Applies only in Frago OS 2.0 and adapts to dark and light themes",
+      "bgAurora": "Aurora Slate",
+      "bgPrism": "Twilight Prism",
+      "bgNebula": "Forest Nebula",
+      "bgMinimal": "Serene Minimal"
     }
   }
 }

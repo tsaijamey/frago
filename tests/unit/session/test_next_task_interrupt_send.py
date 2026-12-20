@@ -67,6 +67,8 @@ class TestGate1And2OntologyAndProbes:
         expected_reasons = lifecycle_spec["block_reason_codes"]
         assert "session_cancelled" in SESSION_BLOCK_REASONS
         assert "single_writer_locked" in SESSION_BLOCK_REASONS
+        assert "submit_view_drifted" in SESSION_BLOCK_REASONS
+        assert "queue_retry_circuit_open" in SESSION_BLOCK_REASONS
         assert set(SESSION_BLOCK_REASONS) == set(expected_reasons)
 
     def test_capability_matrix_covers_five_kernels_and_upgrades_opencode_probe(self):
@@ -511,7 +513,7 @@ class TestQueueFenceGuard2AndRoutes:
         workbench_queue.enqueue(CC_SID, text="旧任务 1", prompt="旧任务 1", auto_schedule=False)
         workbench_queue.enqueue(CC_SID, text="旧任务 2", prompt="旧任务 2", auto_schedule=False)
 
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         resp = client.post(
             f"/api/workbench/sessions/{CC_SID}/interrupt-send",
             json={"text": "立即切换方向"},
@@ -1024,7 +1026,7 @@ class TestQueueFenceGuard2AndRoutes:
             "frago.session.service.get_default_session_service",
             lambda: _JargonFailingService(),
         )
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         resp = client.post(
             f"/api/workbench/sessions/{CC_SID}/interrupt-send",
             json={"text": "立即切换"},

@@ -16,6 +16,21 @@ from frago.server.services.primary.helpers import NON_DELIVERABLE_CHANNELS
 
 logger = logging.getLogger(__name__)
 
+# Maximum consecutive reply_failed re-enqueues per conversation before circuit-breaking.
+# Depth 1 means: first delivery failure notifies the original session once; if the
+# session's follow-up reply ALSO fails to deliver, circuit-break immediately instead
+# of entering an infinite failure/explanation loop (SEC-E02).
+MAX_REPLY_FAILED_DEPTH = 1
+_FALLBACK_SESSION_KEY = "__fallback__"
+
+
+def _reply_failed_depth_map(svc: Any) -> dict[str, int]:
+    depth_map = getattr(svc, "_reply_failed_depth", None)
+    if not isinstance(depth_map, dict):
+        depth_map = {}
+        svc._reply_failed_depth = depth_map
+    return depth_map
+
 
 def route_for_group(group: list[dict]) -> dict[str, Any]:
     """Pick the representative inbound message that carries the reply target.
@@ -105,10 +120,10 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
 
     # Phase 8（spec 20260627 交付即核心）：转发 pane 文本前 drain 该 conv 的
     # outbox——agent 经 ``frago agent attach`` 登记的文件作真附件随文本一起送达。
-    # 兜底：扫正文里「像文件路径却没进 outbox」的，记日志（frago-core 现无 Stop
-    # 事件接「收尾校验」，先放交付层观测；自动补救为后续 follow-up）。
+    # 兜底会话 (__fallback__) 严禁读取或跨群静默代发业务附件（SEC-E01）。
+    is_fallback = (not conv_key) or (str(conv_key) == _FALLBACK_SESSION_KEY)
     attachments: list[dict[str, Any]] = []
-    if conv_key:
+    if conv_key and str(conv_key) != _FALLBACK_SESSION_KEY:
         from frago.server.services import pa_outbox
 
         attachments = await asyncio.to_thread(pa_outbox.drain, conv_key)
@@ -133,28 +148,52 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             )
             outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
 
-    reply_params: dict[str, Any] = {"text": clean_text}
-    if outbound_card is not None:
-        reply_params["decision_card"] = outbound_card
+    from frago.server.services.primary.outbound_formatter import format_outbound_reply
 
-    result = await asyncio.to_thread(
-        svc._lifecycle.deliver,
-        channel,
-        reply_params,
-        reply_context=reply_context,
+    plan = await asyncio.to_thread(
+        format_outbound_reply,
+        channel=channel,
+        text=clean_text,
         attachments=attachments,
-        task_id=task_id,
-        msg_id=msg_id,
+        decision_card=outbound_card,
+        reply_context=reply_context if isinstance(reply_context, dict) else None,
+        is_fallback_session=is_fallback,
     )
 
-    reply_text_summary = clean_text or (str((outbound_card or {}).get("question") or "").strip())
+    try:
+        result = await asyncio.to_thread(
+            svc._lifecycle.deliver,
+            channel,
+            plan.reply_params,
+            reply_context=reply_context,
+            attachments=plan.attachments,
+            task_id=task_id,
+            msg_id=msg_id,
+        )
+    finally:
+        plan.cleanup_staging()
+
+    formatted_text = str(plan.reply_params.get("text") or "").strip()
+    reply_text_summary = formatted_text or clean_text or (str((outbound_card or {}).get("question") or "").strip())
+    actual_render_format = str(
+        result.get("actual_render_format") or plan.requested_format
+    )
+    degraded_flag = bool(result.get("degraded") or plan.degraded)
+    depth_map = _reply_failed_depth_map(svc)
+    depth_key = str(conv_key) if conv_key else f"channel:{channel}"
+    effective_tid = str(conv_key) if (conv_key and str(conv_key) != _FALLBACK_SESSION_KEY) else None
 
     if result.get("status") == "ok":
+        depth_map.pop(depth_key, None)
         _reply_data = {
             "task_id": task_id or "",
             "msg_id": msg_id or "",
             "channel": channel or "",
             "reply_text": reply_text_summary,
+            "requested_format": plan.requested_format,
+            "actual_render_format": actual_render_format,
+            "degraded": degraded_flag,
+            "overflow_mode": plan.overflow_mode,
         }
         await svc._broadcast_pa_event("pa_reply", _reply_data)
         from frago.telemetry.trace import trace as _trace
@@ -162,27 +201,104 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
                data={"event_type": "pa_reply", **_reply_data})
         trace_entry(
             origin="internal", subkind="pa", data_type="action_result",
-            thread_id=None, task_id=task_id or None,
-            data={"action": "reply", "status": "ok",
-                  "channel": channel, "text_len": len(reply_text_summary)},
+            thread_id=effective_tid, task_id=task_id or None,
+            data={
+                "action": "reply",
+                "status": "ok",
+                "channel": channel,
+                "text_len": len(reply_text_summary),
+                "requested_format": plan.requested_format,
+                "actual_render_format": actual_render_format,
+                "degraded": degraded_flag,
+                "overflow_mode": plan.overflow_mode,
+            },
             msg_id=msg_id or None,
             event=f"reply 成功: {channel}",
         )
     elif result.get("status") == "error":
         error_detail = result.get("error", "unknown")
+        sent_atts = list(result.get("sent_attachments") or [])
+        failed_atts = list(result.get("failed_attachments") or [])
+        skipped_atts = list(result.get("skipped_attachments") or [])
+        text_delivered = bool(result.get("text_delivered", False))
+
         trace_entry(
             origin="internal", subkind="pa", data_type="action_result",
-            thread_id=None, task_id=task_id or None,
-            data={"action": "reply", "status": "failed",
-                  "reason": "send_failed", "detail": error_detail,
-                  "channel": channel},
+            thread_id=effective_tid, task_id=task_id or None,
+            data={
+                "action": "reply",
+                "status": "failed",
+                "reason": "send_failed",
+                "detail": error_detail,
+                "channel": channel,
+                "conv_key": effective_tid,
+                "text_delivered": text_delivered,
+                "sent_attachments_count": len(sent_atts),
+                "failed_attachments_count": len(failed_atts),
+            },
             msg_id=msg_id or None,
             event=f"reply 失败: {error_detail[:80]}",
         )
-        await svc.enqueue_message({
+
+        # Anti-loop circuit breaker (SEC-E02): if a previous reply_failed alert
+        # already triggered a follow-up turn whose delivery ALSO failed, stop
+        # re-enqueuing to prevent infinite feedback loops.
+        route_depth = int(route.get("reply_failed_depth") or 0)
+        current_depth = max(route_depth, int(depth_map.get(depth_key, 0)))
+        if current_depth >= MAX_REPLY_FAILED_DEPTH:
+            logger.error(
+                "deliver: reply_failed circuit-breaker tripped (conv=%s, channel=%s, "
+                "depth=%d >= max=%d); dropping further reply_failed enqueue: %s",
+                effective_tid or _FALLBACK_SESSION_KEY,
+                channel,
+                current_depth,
+                MAX_REPLY_FAILED_DEPTH,
+                error_detail[:200],
+            )
+            trace_entry(
+                origin="internal",
+                subkind="pa",
+                data_type="error",
+                thread_id=effective_tid,
+                task_id=task_id or None,
+                data={
+                    "action": "reply_failed_circuit_break",
+                    "channel": channel,
+                    "conv_key": effective_tid,
+                    "depth": current_depth,
+                    "max_depth": MAX_REPLY_FAILED_DEPTH,
+                    "detail": error_detail[:300],
+                },
+                msg_id=msg_id or None,
+                event=f"reply_failed 触发防环熔断 (depth={current_depth})",
+            )
+            return
+
+        next_depth = current_depth + 1
+        depth_map[depth_key] = next_depth
+
+        fail_msg: dict[str, Any] = {
             "type": "reply_failed",
             "task_id": task_id,
             "channel": channel,
             "error": error_detail,
             "original_text": reply_text_summary,
-        })
+            "text_delivered": text_delivered,
+            "reply_failed_depth": next_depth,
+        }
+        if effective_tid:
+            fail_msg["thread_id"] = effective_tid
+            fail_msg["conv_key"] = effective_tid
+            if isinstance(reply_context, dict) and reply_context:
+                fail_msg["reply_context"] = dict(reply_context)
+            fail_msg["sent_attachments"] = sent_atts
+            fail_msg["failed_attachments"] = failed_atts
+            if skipped_atts:
+                fail_msg["skipped_attachments"] = skipped_atts
+        else:
+            # Unattributed system failure heading to __fallback__: NEVER expose
+            # private business attachment lists for cross-group resending (SEC-E01).
+            fail_msg["allow_cross_group_attachments"] = False
+            fail_msg["failed_attachments_count"] = len(failed_atts)
+
+        await svc.enqueue_message(fail_msg)

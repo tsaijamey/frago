@@ -70,6 +70,7 @@ async def pa_chat(request: ChatRequest) -> dict:
         raise HTTPException(503, "PA is not running")
 
     msg_id = f"cli_{uuid4().hex[:8]}"
+    cli_conv_key = f"cli:{request.cli_session_id}" if request.cli_session_id else None
     msg = {
         "type": "user_message",
         "msg_id": msg_id,
@@ -78,6 +79,9 @@ async def pa_chat(request: ChatRequest) -> dict:
         "prompt": request.prompt,
         "reply_context": {"cli_session_id": request.cli_session_id},
     }
+    if cli_conv_key:
+        msg["conv_key"] = cli_conv_key
+        msg["thread_id"] = cli_conv_key
     await pa.enqueue_message(msg)
     return {"status": "ok", "msg_id": msg_id}
 

@@ -542,7 +542,7 @@ class TestCallbackInboxRestAndStaleRecovery:
     def test_workbench_callback_inbox_routes_and_drain(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from frago.server.app import create_app
 
-        client = TestClient(create_app(), client=("127.0.0.1", 50000))
+        client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
         _make_queued_job("disp-rest-01", snippet="REST 摘要", task_summary="REST 任务")
 
         turn_records = [

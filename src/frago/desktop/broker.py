@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import io
 import json
 import mimetypes
@@ -27,6 +28,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2572,6 +2574,9 @@ class Stage:
     # 语义执行而非纯坐标命中——一两像素的误差不该让点击落空。
     # 纯坐标 cursor 会把它清空，退回坐标命中。
     hover: dict | None = None
+    # 本体单源运行态字段：当前活动批处理 ID 与语音通道互斥状态（DesktopVoiceChannelState）
+    active_batch_id: str | None = None
+    voice_channel_state: str = "idle"
     # UI 每上报一次 layout 就 +1。窗口动作的"生效"信号就是它——几何由 UI 算，
     # broker 等它把新几何报回来，才算这次布局变更真的落在了画面上。
     layout_seq: int = 0
@@ -5861,6 +5866,21 @@ def build_app(cfg: dict) -> FastAPI:
                 asyncio.create_task(
                     op_stage_reset({"session_id": str(msg.get("sessionId") or "")})
                 )
+            elif kind == "human.barge_in":
+                # 开口插话 / 按下麦键毫秒级静音：仅掐停当前语音队列，绝不销毁终端与浏览器现场
+                reason = str(msg.get("reason") or "human.barge_in")
+                await speech_interrupt(reason, keep_queue=False)
+                await broadcast({"t": "voice.barge_in", "reason": reason, "ts": time.time()})
+            elif kind == "human.abort":
+                # 急停：中止活动批次后续步骤（保留 ALWAYS_OPS 收尾）并掐停语音队列，绝不毁坏现场
+                reason = str(msg.get("reason") or "human.abort")
+                stop_sp = bool(msg.get("stop_speech", True))
+                await abort_active_batches(reason=reason, stop_speech=stop_sp)
+            elif kind == "human.voice.state":
+                next_state = str(msg.get("state") or "").strip()
+                if next_state in VOICE_CHANNEL_STATES:
+                    stage.voice_channel_state = next_state
+                    await broadcast({"t": "voice.state", "state": next_state, "ts": time.time()})
 
     # ── 语音 ──
     #
@@ -6383,13 +6403,48 @@ def build_app(cfg: dict) -> FastAPI:
                 step.get("rate", "+0%"), step.get("volume", "+0%"),
                 step.get("pitch", "+0Hz"))
         except (voice.VoiceUnavailable, voice.VoiceFailed) as exc:
-            # 退回只显示字幕，照常往下走，但回执里写明这句没出声。整批停下来
-            # 代价太大（一句旁白没声音不至于让整条动线作废），闷声吞掉更坏。
-            ms = int(step.get("ms") or 2600)
-            await broadcast({"t": "say", "text": text, "ms": ms})
-            return {"said": text, "spoken": False, "channel": channel, "error": str(exc),
-                    "note": "这句没出声：合成没做成，只显示了字幕（按 "
-                            f"{ms} 毫秒计时）。录制音轨里也没有这一句。"}
+            # ambient 旁路语音或显式 fallback_tts=True 时，Edge TTS 断流自动降级：
+            # 1) 先尝试本机系统离线 TTS 合成标准 MP3；
+            # 2) 若本机无系统语音/编码器，则在字幕广播中带 browser_tts=True 交由浏览器 speechSynthesis 兜底。
+            # 录制 narration 通道（默认）严守既有契约，不混入未知音频，退回字幕并写明没出声。
+            allow_fallback = bool(step.get("fallback_tts")) or channel == "ambient"
+            if allow_fallback and isinstance(exc, voice.VoiceFailed):
+                try:
+                    syn = await voice.synthesize_local_fallback(
+                        text,
+                        step.get("voice") or voice.DEFAULT_VOICE,
+                        step.get("rate", "+0%"),
+                        step.get("volume", "+0%"),
+                        step.get("pitch", "+0Hz"),
+                    )
+                except Exception:
+                    ms = int(step.get("ms") or voice._estimate_duration_ms(text))
+                    await broadcast(
+                        {
+                            "t": "say",
+                            "text": text,
+                            "ms": ms,
+                            "browser_tts": True,
+                            "lang": voice.detect_language(text),
+                            "channel": channel,
+                        }
+                    )
+                    return {
+                        "said": text,
+                        "spoken": True,
+                        "channel": channel,
+                        "fallback": "browser_speech_synthesis",
+                        "primary_error": str(exc),
+                        "note": "Edge 合成断流，已自动切换浏览器本地语音兜底播报。",
+                    }
+            else:
+                # 退回只显示字幕，照常往下走，但回执里写明这句没出声。整批停下来
+                # 代价太大（一句旁白没声音不至于让整条动线作废），闷声吞掉更坏。
+                ms = int(step.get("ms") or 2600)
+                await broadcast({"t": "say", "text": text, "ms": ms})
+                return {"said": text, "spoken": False, "channel": channel, "error": str(exc),
+                        "note": "这句没出声：合成没做成，只显示了字幕（按 "
+                                f"{ms} 毫秒计时）。录制音轨里也没有这一句。"}
         # 若在等待合成期间舞台刚刚开启录制且本条为 ambient，同样直接拦截不入队
         if recorder.recording and channel == "ambient":
             return {
@@ -6992,8 +7047,37 @@ def build_app(cfg: dict) -> FastAPI:
         await broadcast({"t": "overlay.clear", "id": oid})
         return {"cleared": oid or "all"}
 
+    VOICE_CHANNEL_STATES = frozenset(
+        {"idle", "listening_ptt", "listening_continuous", "speaking", "ducked", "muted", "silent"}
+    )
+
+    _current_batch_cancel: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+        "desktop_batch_cancel_evt", default=None
+    )
+
+    class _BatchAborted(Exception):
+        """内部信号：活动批次在异步等待期间收到取消指令。"""
+
+    async def _sleep_cancellable(seconds: float) -> bool:
+        """可被活动批次取消信号毫秒级唤醒的等待。返回 True 表示因取消提前结束。"""
+        if seconds <= 0:
+            return False
+        evt = _current_batch_cancel.get()
+        if evt is None:
+            await asyncio.sleep(seconds)
+            return False
+        if evt.is_set():
+            return True
+        try:
+            await asyncio.wait_for(evt.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
     async def op_sleep(step: dict) -> Any:
-        await asyncio.sleep(int(step.get("ms", 500)) / 1000)
+        cancelled = await _sleep_cancellable(int(step.get("ms", 500)) / 1000)
+        if cancelled:
+            raise _BatchAborted("sleep interrupted by batch abort")
         return {}
 
     # ── 开录门禁 ──
@@ -7331,6 +7415,63 @@ def build_app(cfg: dict) -> FastAPI:
     # 任何步骤也可以自己声明 always=true 加入这一档。
     ALWAYS_OPS = {"record.stop"}
 
+    # 活动批处理登记表（映射 DesktopBatchExecutionProcess 本体过程：batch_id -> meta）
+    active_batches: dict[str, dict[str, Any]] = {}
+
+    async def abort_active_batches(
+        *,
+        reason: str = "batch_aborted",
+        batch_id: str | None = None,
+        stop_speech: bool = True,
+    ) -> dict[str, Any]:
+        """中止正在运行的 /control 批处理（保留 ALWAYS_OPS 收尾，绝不销毁终端与浏览器现场）。"""
+        targets = (
+            [active_batches[batch_id]]
+            if batch_id and batch_id in active_batches
+            else list(active_batches.values())
+        )
+        aborted_ids: list[str] = []
+        for entry in targets:
+            entry["state"] = "cancelling"
+            entry["cancel_reason"] = reason
+            entry["cancel_evt"].set()
+            aborted_ids.append(entry["batch_id"])
+
+        speech_res = None
+        if stop_speech:
+            speech_res = await speech_interrupt(reason, keep_queue=False)
+
+        await broadcast(
+            {
+                "t": "batch.aborted",
+                "batch_ids": aborted_ids,
+                "reason": reason,
+                "speech_stopped": bool(stop_speech),
+                "ts": time.time(),
+            }
+        )
+        return {
+            "ok": True,
+            "aborted_batches": aborted_ids,
+            "reason": reason,
+            "speech_stopped": bool(stop_speech),
+            "speech": speech_res,
+            "scene_preserved": True,
+        }
+
+    @app.post("/control/abort")
+    async def control_abort(body: dict | None = None) -> JSONResponse:
+        payload = body if isinstance(body, dict) else {}
+        reason = str(payload.get("reason") or "control_abort")
+        target_batch = payload.get("batch_id")
+        stop_speech = bool(payload.get("stop_speech", True))
+        res = await abort_active_batches(
+            reason=reason,
+            batch_id=str(target_batch) if target_batch else None,
+            stop_speech=stop_speech,
+        )
+        return JSONResponse(res)
+
     @app.post("/control")
     async def control(body: dict) -> JSONResponse:
         steps = body.get("steps") or [body]
@@ -7361,80 +7502,124 @@ def build_app(cfg: dict) -> FastAPI:
                  "results": []},
                 status_code=400)
 
+        batch_id = str(body.get("batch_id") or f"batch_{uuid.uuid4().hex[:10]}")
+        cancel_evt = asyncio.Event()
+        batch_entry: dict[str, Any] = {
+            "batch_id": batch_id,
+            "state": "running",
+            "cancel_evt": cancel_evt,
+            "cancel_reason": "",
+            "started_at": time.time(),
+            "total_steps": len(steps),
+        }
+        active_batches[batch_id] = batch_entry
+        stage.active_batch_id = batch_id
+        token = _current_batch_cancel.set(cancel_evt)
+
         results: list[dict] = []
         failure: dict | None = None      # 第一条失败，决定回执的措辞与状态码
-        aborted_at: int | None = None    # 从第几步起不再往下走
+        aborted_at: int | None = None    # 从第几步起不再往下走（错误中断）
+        user_aborted = False             # 是否被外部 /control/abort 或 human.abort 中止
 
-        for i, step in enumerate(steps):
-            op = step["op"]
-            if aborted_at is not None and not (step.get("always")
-                                               or op in ALWAYS_OPS):
-                # **"没轮到"必须与"跑了但没记"分得开。** 原来的回执在失败那条
-                # 就断了，后面的步骤在数组里一条都没有——看不出是没执行、
-                # 还是执行了而回执丢了。这一条就是把它说出来。
-                results.append({
-                    "index": i, "op": op, "status": "not_reached",
-                    "why": f"第 {aborted_at} 步失败，同批余下步骤不再执行"
-                           "（on_error=stop）",
-                })
-                continue
-            # 观察 MUST 在 handler 之前采。这是本段唯一不能调换的顺序：
-            # 挪到 handler 之后拿到的是结果不是观察，而两者长得一模一样，
-            # 记反了从日志里完全看不出来。
-            # 只在录制期间采（record.start 例外——它要留下开录那一刻的现场，
-            # 而 recorder.recording 要等它自己跑完才为真）。
-            observation = None
-            if recorder.recording or op == "record.start":
-                observation = await observe()
-            t_start = time.time()
-            try:
-                outcome = await OPS[op](step) or {}
-                if not (op == "say" and isinstance(outcome, dict) and outcome.get("suppressed")):
-                    recorder.note(op, step, outcome, t_start, observation=observation)
-                entry = {"index": i, "op": op, "status": "ok", **outcome}
-                if aborted_at is not None:
-                    # 收尾步骤是在"整批已经作废"之后跑的，别让它看起来像
-                    # 一切正常走到了这里。
-                    entry["ran_as"] = "teardown"
-                results.append(entry)
-            except Exception as exc:
-                recorder.note(op, step, None, t_start,
-                              error=f"{type(exc).__name__}: {exc}",
-                              observation=observation)
-                # 带上异常类型：asyncio.TimeoutError 的 str() 是空字符串，
-                # 只拼 {exc} 会报出「navigate 失败: 」这种毫无线索的错误。
-                entry = {"index": i, "op": op, "status": "failed"}
-                if isinstance(exc, GateError):
-                    # 门禁不是"执行失败"，是"不让执行"，所以措辞与载荷都单列：
-                    # 每条带 how_to_fix，照抄就能改对；照抄不了才需要 --force。
-                    entry["error"] = ("开录门禁未通过，拒绝开录（"
-                                      + "、".join(c["item"] for c in exc.checks)
-                                      + "）")
-                    entry["gate"] = exc.checks
-                    entry["how_to_fix"] = [c["how_to_fix"] for c in exc.checks]
-                    entry["bypass"] = (
-                        "确实要录残缺画面（比如就是要拍故障现场）时，"
-                        "用 frago desktop rec start --name <n> --force；"
-                        "绕过会写进回执和 broker.log。")
-                    entry["http_status"] = 409
-                else:
-                    detail = f"{type(exc).__name__}: {exc}".rstrip(": ")
-                    entry["error"] = f"{op} 失败 — {detail}"
-                    entry["http_status"] = 500
-                    if isinstance(exc, RefError):
-                        # 只说"没找到"是没法自救的，把现在能点什么一并带回去。
-                        entry["available"] = exc.available
-                    if isinstance(exc, CameraError):
-                        # 同理：把算出来的构图摆出来，让调用方看得出是该降倍率
-                        # 还是该先把元素挪到画面中间。
-                        entry["camera"] = exc.detail
-                results.append(entry)
-                if failure is None:
-                    failure = entry
-                if on_error == "stop" and aborted_at is None:
-                    aborted_at = i
+        try:
+            for i, step in enumerate(steps):
+                op = step["op"]
+                is_teardown_op = bool(step.get("always") or op in ALWAYS_OPS)
+                if cancel_evt.is_set():
+                    user_aborted = True
+                    batch_entry["state"] = "aborted"
+                    if not is_teardown_op:
+                        results.append({
+                            "index": i,
+                            "op": op,
+                            "status": "aborted",
+                            "why": f"批次已被外部急停中止（{batch_entry['cancel_reason'] or 'control_abort'}）",
+                        })
+                        continue
+                if aborted_at is not None and not is_teardown_op:
+                    # **"没轮到"必须与"跑了但没记"分得开。** 原来的回执在失败那条
+                    # 就断了，后面的步骤在数组里一条都没有——看不出是没执行、
+                    # 还是执行了而回执丢了。这一条就是把它说出来。
+                    results.append({
+                        "index": i, "op": op, "status": "not_reached",
+                        "why": f"第 {aborted_at} 步失败，同批余下步骤不再执行"
+                               "（on_error=stop）",
+                    })
+                    continue
+                # 观察 MUST 在 handler 之前采。这是本段唯一不能调换的顺序：
+                # 挪到 handler 之后拿到的是结果不是观察，而两者长得一模一样，
+                # 记反了从日志里完全看不出来。
+                # 只在录制期间采（record.start 例外——它要留下开录那一刻的现场，
+                # 而 recorder.recording 要等它自己跑完才为真）。
+                observation = None
+                if recorder.recording or op == "record.start":
+                    observation = await observe()
+                t_start = time.time()
+                try:
+                    outcome = await OPS[op](step) or {}
+                    if not (op == "say" and isinstance(outcome, dict) and outcome.get("suppressed")):
+                        recorder.note(op, step, outcome, t_start, observation=observation)
+                    entry = {"index": i, "op": op, "status": "ok", **outcome}
+                    if aborted_at is not None or user_aborted:
+                        # 收尾步骤是在"整批已经作废或中止"之后跑的，别让它看起来像
+                        # 一切正常走到了这里。
+                        entry["ran_as"] = "teardown"
+                    results.append(entry)
+                except _BatchAborted:
+                    user_aborted = True
+                    batch_entry["state"] = "aborted"
+                    results.append({
+                        "index": i,
+                        "op": op,
+                        "status": "aborted",
+                        "why": f"步骤执行期间被急停中止（{batch_entry['cancel_reason'] or 'control_abort'}）",
+                    })
+                except Exception as exc:
+                    recorder.note(op, step, None, t_start,
+                                  error=f"{type(exc).__name__}: {exc}",
+                                  observation=observation)
+                    # 带上异常类型：asyncio.TimeoutError 的 str() 是空字符串，
+                    # 只拼 {exc} 会报出「navigate 失败: 」这种毫无线索的错误。
+                    entry = {"index": i, "op": op, "status": "failed"}
+                    if isinstance(exc, GateError):
+                        # 门禁不是"执行失败"，是"不让执行"，所以措辞与载荷都单列：
+                        # 每条带 how_to_fix，照抄就能改对；照抄不了才需要 --force。
+                        entry["error"] = ("开录门禁未通过，拒绝开录（"
+                                          + "、".join(c["item"] for c in exc.checks)
+                                          + "）")
+                        entry["gate"] = exc.checks
+                        entry["how_to_fix"] = [c["how_to_fix"] for c in exc.checks]
+                        entry["bypass"] = (
+                            "确实要录残缺画面（比如就是要拍故障现场）时，"
+                            "用 frago desktop rec start --name <n> --force；"
+                            "绕过会写进回执和 broker.log。")
+                        entry["http_status"] = 409
+                    else:
+                        detail = f"{type(exc).__name__}: {exc}".rstrip(": ")
+                        entry["error"] = f"{op} 失败 — {detail}"
+                        entry["http_status"] = 500
+                        if isinstance(exc, RefError):
+                            # 只说"没找到"是没法自救的，把现在能点什么一并带回去。
+                            entry["available"] = exc.available
+                        if isinstance(exc, CameraError):
+                            # 同理：把算出来的构图摆出来，让调用方看得出是该降倍率
+                            # 还是该先把元素挪到画面中间。
+                            entry["camera"] = exc.detail
+                    results.append(entry)
+                    if failure is None:
+                        failure = entry
+                    if on_error == "stop" and aborted_at is None:
+                        aborted_at = i
+        finally:
+            _current_batch_cancel.reset(token)
+            if not user_aborted:
+                batch_entry["state"] = "completed"
+            active_batches.pop(batch_id, None)
+            if stage.active_batch_id == batch_id:
+                stage.active_batch_id = next(iter(active_batches), None)
 
-        summary = {
+        aborted_count = sum(1 for r in results if r["status"] == "aborted")
+        summary: dict[str, Any] = {
             "total": len(steps),
             "executed": sum(1 for r in results if r["status"] == "ok"),
             "failed": sum(1 for r in results if r["status"] == "failed"),
@@ -7442,11 +7627,26 @@ def build_app(cfg: dict) -> FastAPI:
             "failed_at": failure["index"] if failure else None,
             "on_error": on_error,
         }
+        if user_aborted or aborted_count > 0:
+            summary["aborted"] = aborted_count
+        teardown = [r["op"] for r in results if r.get("ran_as") == "teardown"]
         if failure is None:
-            return JSONResponse({"ok": True, "steps": summary,
-                                 "results": results})
+            resp_ok: dict[str, Any] = {
+                "ok": not user_aborted,
+                "batch_id": batch_id,
+                "aborted": user_aborted,
+                "steps": summary,
+                "results": results,
+            }
+            if user_aborted:
+                resp_ok["abort_reason"] = batch_entry["cancel_reason"] or "control_abort"
+            if teardown:
+                resp_ok["teardown_ran"] = teardown
+            return JSONResponse(resp_ok)
         payload: dict = {
             "ok": False,
+            "batch_id": batch_id,
+            "aborted": user_aborted,
             "error": failure["error"],
             # 失败之后 results 恒是**整批**，不再截到失败那条为止：三类步骤
             # （跑了的 / 失败的那条 / 根本没轮到的）各带 status，一眼分得开。
@@ -7456,7 +7656,6 @@ def build_app(cfg: dict) -> FastAPI:
         for k in ("gate", "how_to_fix", "bypass", "available", "camera"):
             if k in failure:
                 payload[k] = failure[k]
-        teardown = [r["op"] for r in results if r.get("ran_as") == "teardown"]
         if teardown:
             payload["teardown_ran"] = teardown
         return JSONResponse(payload,
@@ -7509,6 +7708,12 @@ def build_app(cfg: dict) -> FastAPI:
             ],
             "focus": stage.focus,
             "z_order": list(stage.z_order),
+            "active_batch_id": stage.active_batch_id,
+            "active_batches": [
+                {"batch_id": b["batch_id"], "state": b["state"], "total_steps": b["total_steps"]}
+                for b in active_batches.values()
+            ],
+            "voice_channel_state": stage.voice_channel_state,
             # 三个程序各自开着没有。与 content_rects 分开报：那边答的是
             # "窗口摆在哪"，关掉的程序在那儿是个 null，看不出是关了还是
             # 收起来了，而两者的补救动作不同（window open vs window restore）。

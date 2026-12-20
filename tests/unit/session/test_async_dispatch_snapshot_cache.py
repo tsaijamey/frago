@@ -156,3 +156,82 @@ def test_lru_bucket_eviction_and_thread_safety(tmp_path: Path, monkeypatch: pyte
 
     assert errors == []
     assert len(async_dispatch.list_dispatch_jobs(active_only=False)) == 30
+
+
+def test_refresh_bucket_clear_mid_scan_does_not_clobber_new_bucket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HIGH-2 路径 A 回归验证：扫描中途发生 clear_dispatch_cache + 新写入时，旧扫描不得覆写新桶或复活已删条目。"""
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    async_dispatch.clear_dispatch_cache()
+    old_path = async_dispatch.save_dispatch_job(_make_job("job-old"))
+
+    scan_entered = threading.Event()
+    resume_scan = threading.Event()
+    real_read = async_dispatch._read_dispatch_job_file
+
+    def _paused_read(path: Path):
+        if path.name == "job-old.json" and not scan_entered.is_set():
+            scan_entered.set()
+            resume_scan.wait(timeout=3.0)
+        return real_read(path)
+
+    # 先清缓存，让下一次 _refresh_dispatch_bucket 必然触发 _read_dispatch_job_file("job-old.json")
+    async_dispatch.clear_dispatch_cache()
+    monkeypatch.setattr(async_dispatch, "_read_dispatch_job_file", _paused_read)
+
+    def _stale_scanner() -> None:
+        async_dispatch.list_dispatch_jobs(active_only=False)
+
+    t = threading.Thread(target=_stale_scanner)
+    t.start()
+    assert scan_entered.wait(timeout=3.0)
+
+    # 扫描暂停期间：清桶、删旧文件、写通新任务单
+    async_dispatch.clear_dispatch_cache()
+    old_path.unlink()
+    async_dispatch.save_dispatch_job(_make_job("job-new"))
+    resume_scan.set()
+    t.join(timeout=3.0)
+
+    ids = [j.job_id for j in async_dispatch.list_dispatch_jobs(active_only=False)]
+    assert ids == ["job-new"], f"旧扫描不得覆盖新桶或复活已删条目，实得：{ids}"
+
+
+def test_load_dispatch_job_delete_gen_prevents_resurrection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HIGH-2 路径 C 回归验证：load_dispatch_job 删除缺失文件后记录 deleted_gen，并发旧扫描不得复活已删条目。"""
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+    async_dispatch.clear_dispatch_cache()
+    path_a = async_dispatch.save_dispatch_job(_make_job("job-a"))
+    async_dispatch.save_dispatch_job(_make_job("job-b"))
+
+    # 先清缓存使扫描重读文件，在读 job-b 时停住，期间删除 job-a 并经 load_dispatch_job 触发 pop + deleted_gen
+    async_dispatch.clear_dispatch_cache()
+    scan_entered = threading.Event()
+    resume_scan = threading.Event()
+    real_read = async_dispatch._read_dispatch_job_file
+
+    def _paused_read(path: Path):
+        if path.name == "job-b.json" and not scan_entered.is_set():
+            scan_entered.set()
+            resume_scan.wait(timeout=3.0)
+        return real_read(path)
+
+    monkeypatch.setattr(async_dispatch, "_read_dispatch_job_file", _paused_read)
+    t = threading.Thread(target=lambda: async_dispatch.list_dispatch_jobs(active_only=False))
+    t.start()
+    assert scan_entered.wait(timeout=3.0)
+
+    path_a.unlink()
+    assert async_dispatch.load_dispatch_job("job-a") is None
+    resume_scan.set()
+    t.join(timeout=3.0)
+
+    # 检查桶内缓存已被 deleted_gen 清理，不含复活的 job-a
+    root_key = str(async_dispatch.dispatch_store_dir().resolve())
+    bucket = async_dispatch._DISPATCH_INDEX_BUCKETS.get(root_key)
+    assert bucket is not None
+    assert "job-a.json" not in bucket.entries
+    assert "job-b.json" in bucket.entries
