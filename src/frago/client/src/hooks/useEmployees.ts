@@ -21,8 +21,25 @@ import type {
   EmployeeAvatarSpec,
 } from '@/utils/employeeAvatar';
 import type { EmployeeItem } from '@/types/api';
+import type {
+  EmployeeActivityState,
+  EmployeeActiveTaskProjection,
+  EmployeeWorkSource,
+  EmployeeWorkSourceCounts,
+  EmployeeWorkSummaryProjection,
+  EmployeesGlobalSummaryProjection,
+} from '@/ontology/runtime';
 
-export type { EmployeeAvatarResolved, EmployeeAvatarSpec };
+export type {
+  EmployeeAvatarResolved,
+  EmployeeAvatarSpec,
+  EmployeeActivityState,
+  EmployeeWorkSource,
+  EmployeeWorkSourceCounts,
+};
+export type EmployeeActiveTask = EmployeeActiveTaskProjection;
+export type EmployeeWorkSummary = EmployeeWorkSummaryProjection;
+export type EmployeesGlobalSummary = EmployeesGlobalSummaryProjection;
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
@@ -58,6 +75,8 @@ export interface EmployeePost {
     active: number;
     total: number;
   };
+  /** 后端权威本体单口径实时工作投影（含活动状态、各来源计数与最多在办任务明细）。轻视图 `?view=picker` 省略此字段。 */
+  work_summary?: EmployeeWorkSummary;
   /** 清单接口顺带给的一行总览：几个槽位、每个槽位几项、合计几项。轻视图 `?view=picker` 省略此字段。 */
   data_summary?: {
     slot_count: number;
@@ -197,7 +216,15 @@ export interface FetchEmployeesOptions {
   signal?: AbortSignal;
 }
 
-export async function fetchEmployees(options?: FetchEmployeesOptions): Promise<EmployeePost[]> {
+export interface FetchEmployeesResult {
+  employees: EmployeePost[];
+  total: number;
+  summary: EmployeesGlobalSummary | null;
+}
+
+export async function fetchEmployeesWithSummary(
+  options?: FetchEmployeesOptions
+): Promise<FetchEmployeesResult> {
   const qs = options?.view === 'picker' ? '?view=picker' : '';
   const url = `${API_BASE_URL}/api/employees${qs}`;
   const res = options?.signal ? await fetch(url, { signal: options.signal }) : await fetch(url);
@@ -206,8 +233,22 @@ export async function fetchEmployees(options?: FetchEmployeesOptions): Promise<E
       await readError(res, i18n.t('employees.errors.listFailed', { status: res.status }))
     );
   }
-  const body = (await res.json()) as { employees?: EmployeePost[] };
-  return body.employees ?? [];
+  const body = (await res.json()) as {
+    employees?: EmployeePost[];
+    total?: number;
+    summary?: EmployeesGlobalSummary | null;
+  };
+  const employees = body.employees ?? [];
+  return {
+    employees,
+    total: typeof body.total === 'number' ? body.total : employees.length,
+    summary: body.summary ?? null,
+  };
+}
+
+export async function fetchEmployees(options?: FetchEmployeesOptions): Promise<EmployeePost[]> {
+  const result = await fetchEmployeesWithSummary(options);
+  return result.employees;
 }
 
 export interface FetchEmployeeOptions {
@@ -332,6 +373,7 @@ function normalizeEmployeePost(item: EmployeeItem): EmployeePost {
     updated_at: post.updated_at ?? '',
     last_used_at: item.last_used_at ?? null,
     session_counts: post.session_counts,
+    work_summary: post.work_summary ?? item.work_summary,
     data_summary: post.data_summary,
   };
 }
@@ -473,6 +515,7 @@ export async function resetEmployeeAvatar(memberPostId: string): Promise<Employe
 
 export interface EmployeeListState {
   employees: EmployeePost[];
+  summary?: EmployeesGlobalSummary | null;
   loading: boolean;
   loaded: boolean;
   error: string | null;
@@ -507,6 +550,7 @@ export function useEmployeeList(
   );
 
   const [fullEmployees, setFullEmployees] = useState<EmployeePost[]>([]);
+  const [fullSummary, setFullSummary] = useState<EmployeesGlobalSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -550,14 +594,15 @@ export function useEmployeeList(
       }, timeoutMs);
     }
 
-    fetchEmployees({ view, signal: controller.signal })
-      .then((list) => {
+    fetchEmployeesWithSummary({ view, signal: controller.signal })
+      .then((res) => {
         if (settled || seq !== reqSeqRef.current) return;
         settled = true;
         if (timerId !== null) window.clearTimeout(timerId);
-        useDataStore.getState().setEmployees(list);
+        useDataStore.getState().setEmployees(res.employees);
         if (view === 'full') {
-          setFullEmployees(list);
+          setFullEmployees(res.employees);
+          setFullSummary(res.summary);
         }
         setLoaded(true);
         setError(null);
@@ -609,5 +654,13 @@ export function useEmployeeList(
     };
   }
 
-  return { employees: fullEmployees, loading, loaded, error, timedOut, reload };
+  return {
+    employees: fullEmployees,
+    summary: fullSummary,
+    loading,
+    loaded,
+    error,
+    timedOut,
+    reload,
+  };
 }

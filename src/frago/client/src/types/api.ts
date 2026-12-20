@@ -10,6 +10,7 @@ import type {
   EmployeeAvatarResolved,
   EmployeeAvatarSpec,
 } from '@/utils/employeeAvatar';
+import type { EmployeeWorkSummaryProjection } from '@/ontology/runtime';
 
 export interface ServerInfo {
   name: string;
@@ -207,6 +208,7 @@ export interface EmployeeItem {
   avatar?: EmployeeAvatarSpec | null;
   avatar_resolved?: EmployeeAvatarResolved | null;
   last_used_at?: string | null;
+  work_summary?: EmployeeWorkSummaryProjection;
 }
 
 export interface GhRateLimit {

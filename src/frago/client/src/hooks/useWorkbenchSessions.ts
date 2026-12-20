@@ -17,6 +17,7 @@ import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type { CallbackInboxSummary } from '@/types/api';
+import type { EmployeeWorkSource } from '@/ontology/runtime';
 import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
 import { pageCache } from './pageCache';
 import { useAutoRefresh } from './useAutoRefresh';
@@ -183,6 +184,24 @@ export interface WorkbenchSession {
   tool_aborted?: boolean;
   /** 异常中断说明（如 process_terminated_mid_turn 或阻塞摘要）。 */
   abort_reason?: string | null;
+  /** 后端权威本体 EmployeeWorkSourceState 枚举值（human | dispatch | channel | schedule | clone）。 */
+  work_source?: EmployeeWorkSource | null;
+  /** 后端统一下发的普通人可读工作来源短标（你安排的 / 来自 <调用方> / 飞书群 / 定时巡检 / 分身）。 */
+  work_source_label?: string | null;
+  /** 外部渠道人类可读名称（如 飞书群 / 飞书私聊），非渠道会话为 null。 */
+  channel_label?: string | null;
+  /** 关联的定时排程 ID（如 sch_03a9a743）。 */
+  schedule_id?: string | null;
+  /** 关联的定时排程名称。 */
+  schedule_name?: string | null;
+  /** 仅对无岗位后台子 Worker（origin=worker 且 employee_id=null）沿父链追溯命中的归属员工 ID。 */
+  attributed_employee_id?: string | null;
+  /** 无岗位后台子 Worker 追溯命中的归属员工父会话 ID。 */
+  attributed_parent_session_id?: string | null;
+  /** 该会话名下正在运行的无岗位后台子 Worker 数（含多层嵌套去重）。 */
+  running_worker_count?: number;
+  /** 该会话派出的正在运行的跨岗协同子会话数。 */
+  running_collab_count?: number;
 }
 
 /**

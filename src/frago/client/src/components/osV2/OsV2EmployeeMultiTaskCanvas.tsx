@@ -146,6 +146,32 @@ export default function OsV2EmployeeMultiTaskCanvas({
     const title = cleanV2SessionTitle(s);
     const errored = colKey === 'completed' && isV2SessionError(s);
     const callerLabel = s.caller_employee_title || s.caller_employee_id;
+    const workSource = s.work_source ?? null;
+    const sourceLabel =
+      (s.work_source_label || '').trim() ||
+      (callerLabel ? t('osV2.l2.crossCallFrom', { caller: callerLabel }) : '');
+    const sourceMod =
+      workSource === 'dispatch'
+        ? 'is-collab'
+        : workSource === 'channel'
+          ? 'is-channel'
+          : workSource === 'schedule'
+            ? 'is-schedule'
+            : workSource === 'clone'
+              ? 'is-sub'
+              : callerLabel
+                ? 'is-collab'
+                : 'is-human';
+    const sourceGlyph =
+      workSource === 'dispatch' || (!workSource && callerLabel)
+        ? '↳'
+        : workSource === 'channel'
+          ? '◎'
+          : workSource === 'schedule'
+            ? '◷'
+            : null;
+    const collabCount = s.running_collab_count ?? 0;
+    const workerCount = s.running_worker_count ?? 0;
 
     return (
       <button
@@ -181,16 +207,37 @@ export default function OsV2EmployeeMultiTaskCanvas({
             <span className="v2-badge">{t('osV2.l2.colCompleted')}</span>
           )}
 
-          {callerLabel ? (
-            <span className="v2-badge">
-              {t('osV2.l2.crossCallFrom', { caller: callerLabel })}
+          {sourceLabel ? (
+            <span className={`v2-src-tag ${sourceMod}`}>
+              {workSource === 'clone' ? (
+                <span className="v2-sub-dot" aria-hidden="true" />
+              ) : sourceGlyph ? (
+                <span className="v2-src-glyph" aria-hidden="true">
+                  {sourceGlyph}
+                </span>
+              ) : null}
+              <span>{sourceLabel}</span>
+            </span>
+          ) : null}
+
+          {collabCount > 0 ? (
+            <span className="v2-src-tag is-sub">
+              <span className="v2-sub-dot" aria-hidden="true" />
+              <span>{t('osV2.l1.subCollab', { n: collabCount })}</span>
+            </span>
+          ) : null}
+
+          {workerCount > 0 ? (
+            <span className="v2-src-tag is-sub">
+              <span className="v2-sub-dot" aria-hidden="true" />
+              <span>{t('osV2.l1.subWorker', { n: workerCount })}</span>
             </span>
           ) : null}
         </div>
 
         <div className="v2-task-foot">
           <span className="mono" style={{ opacity: 0.72 }}>
-            {s.family || s.origin || 'session'}
+            {s.family || 'session'}
           </span>
           <span>{shortAge(activityTs(s))}</span>
         </div>

@@ -4168,6 +4168,8 @@
       "todoSchedule": "Todo 和 Schedule"
     },
     "pulse": {
+      "runningEmployees": "{{n}} 位运转中",
+      "activeTasks": "{{n}} 项在办",
       "runningTasks": "{{n}} 任务运转中",
       "pendingDecisions": "{{n}} 项待拍板",
       "allCalm": "全员就绪"
@@ -4187,7 +4189,11 @@
       "running": "运转中",
       "recent": "近期活跃",
       "zero": "零会话",
-      "searchPlaceholder": "筛选员工或职责…",
+      "sourceAll": "全部来源",
+      "sourceDirect": "我直派",
+      "sourceDispatch": "跨岗协同",
+      "sourceChannelSchedule": "渠道/巡检",
+      "searchPlaceholder": "筛选员工、任务或来源…",
       "independentSessions": "独立会话 ({{n}})",
       "newEmployee": "新建员工",
       "editPost": "编辑岗位",
@@ -4200,9 +4206,41 @@
       "statusRunning": "运转中",
       "statusRecent": "待命",
       "statusZero": "未开张",
+      "activeBadge": "{{n}} 在办",
+      "decisionBadge": "{{n}} 待拍板",
+      "sectionActive": "正在运转 · {{employees}} 位员工（{{tasks}} 项在办）",
+      "sectionActiveWithDecision": "正在运转 · {{employees}} 位员工（{{tasks}} 项在办 · {{decisions}} 项待拍板）",
+      "sectionStandby": "待命与近期活跃 · {{count}} 位员工（静默名片态 · 无假绿标）",
+      "sectionStandbyMeta": "近期活跃 {{recent}} · 零会话 {{zero}}",
+      "overflowMoreTasks": "+{{n}} 项",
       "sessionSummary": "{{active}} 在办 · 共 {{total}} 场",
+      "totalSessionsOnly": "共 {{total}} 场",
       "noSessionsYet": "尚未发起任务",
-      "emptyMatch": "没有匹配的员工"
+      "emptyMatch": "没有匹配的员工",
+      "sourceTag": {
+        "human": "你安排的",
+        "dispatch": "跨岗协同",
+        "channel": "外部渠道",
+        "schedule": "定时巡检",
+        "clone": "分身"
+      },
+      "subCollab": "+{{n}} 协同中",
+      "subWorker": "+{{n}} 后台在跑",
+      "footCount": {
+        "direct": "直派 {{n}}",
+        "dispatch": "协同 {{n}}",
+        "channel": "渠道 {{n}}",
+        "schedule": "巡检 {{n}}",
+        "clone": "分身 {{n}}",
+        "worker": "后台 {{n}}"
+      },
+      "secSource": {
+        "direct": "直派 {{n}}",
+        "dispatch": "跨岗协同 {{n}}",
+        "channel": "外部渠道 {{n}}",
+        "schedule": "定时巡检 {{n}}",
+        "clone": "分身 {{n}}"
+      }
     },
     "l2": {
       "allEmployees": "全部 Employee",

@@ -16,6 +16,7 @@ export interface OsV2DockProps {
   activeSpace: OsV2SpaceId;
   pendingDecisionCount: number;
   runningTaskCount: number;
+  runningEmployeeCount?: number;
   onSelectSpace: (space: 'employee' | 'recipes' | 'files_data' | 'todo_schedule') => void;
 }
 
@@ -23,9 +24,11 @@ export default function OsV2Dock({
   activeSpace,
   pendingDecisionCount,
   runningTaskCount,
+  runningEmployeeCount,
   onSelectSpace,
 }: OsV2DockProps) {
   const { t } = useTranslation();
+  const runningBadgeCount = runningEmployeeCount ?? runningTaskCount;
 
   const items: Array<{
     id: 'employee' | 'recipes' | 'files_data' | 'todo_schedule';
@@ -79,9 +82,9 @@ export default function OsV2Dock({
                 <span className="v2-dock-badge amber" data-testid="v2-dock-decision-badge">
                   {pendingDecisionCount}
                 </span>
-              ) : item.id === 'employee' && runningTaskCount > 0 ? (
+              ) : item.id === 'employee' && runningBadgeCount > 0 ? (
                 <span className="v2-dock-badge green" data-testid="v2-dock-running-badge">
-                  {runningTaskCount}
+                  {runningBadgeCount}
                 </span>
               ) : null}
             </button>

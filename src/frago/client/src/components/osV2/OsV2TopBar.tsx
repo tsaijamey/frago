@@ -30,6 +30,7 @@ export interface OsV2TopBarProps {
   sortedEmployees: EmployeePost[];
   activeEmployee: EmployeePost | null;
   activeSessionTitle: string | null;
+  activeEmployeeCount?: number;
   runningTaskCount: number;
   pendingDecisionCount: number;
   theme: 'dark' | 'light';
@@ -64,6 +65,7 @@ export default function OsV2TopBar({
   sortedEmployees,
   activeEmployee,
   activeSessionTitle,
+  activeEmployeeCount,
   runningTaskCount,
   pendingDecisionCount,
   theme,
@@ -242,6 +244,8 @@ export default function OsV2TopBar({
     }
 
     // L1 或其他空间：品牌脉搏胶囊
+    const hasPulseActivity =
+      (activeEmployeeCount ?? 0) > 0 || runningTaskCount > 0 || pendingDecisionCount > 0;
     return (
       <div className="v2-pill" style={{ cursor: 'default' }} data-testid="v2-top-pulse">
         <img src="/icons/logo-32.png" alt="" className="v2-brand-logo" />
@@ -249,14 +253,34 @@ export default function OsV2TopBar({
         {nav.space === 'employee' ? (
           <>
             <span className="v2-pulse-sep">·</span>
-            {runningTaskCount > 0 || pendingDecisionCount > 0 ? (
+            {hasPulseActivity ? (
               <>
-                <span className="v2-pulse-link" style={{ cursor: 'default' }}>
-                  <span className={`v2-dot ${runningTaskCount > 0 ? 'green' : 'muted'}`} />
-                  <span data-testid="v2-pulse-running">
-                    {t('osV2.pulse.runningTasks', { n: runningTaskCount })}
+                {typeof activeEmployeeCount === 'number' ? (
+                  <>
+                    <span className="v2-pulse-link is-stat" style={{ cursor: 'default' }}>
+                      <span
+                        className={`v2-dot ${activeEmployeeCount > 0 ? 'green' : 'muted'}`}
+                      />
+                      <span data-testid="v2-pulse-running-employees">
+                        {t('osV2.pulse.runningEmployees', { n: activeEmployeeCount })}
+                      </span>
+                    </span>
+                    <span className="v2-pulse-sep">·</span>
+                    <span
+                      className="v2-pulse-sub"
+                      data-testid="v2-pulse-running"
+                    >
+                      {t('osV2.pulse.activeTasks', { n: runningTaskCount })}
+                    </span>
+                  </>
+                ) : (
+                  <span className="v2-pulse-link" style={{ cursor: 'default' }}>
+                    <span className={`v2-dot ${runningTaskCount > 0 ? 'green' : 'muted'}`} />
+                    <span data-testid="v2-pulse-running">
+                      {t('osV2.pulse.runningTasks', { n: runningTaskCount })}
+                    </span>
                   </span>
-                </span>
+                )}
                 {pendingDecisionCount > 0 ? (
                   <button
                     type="button"

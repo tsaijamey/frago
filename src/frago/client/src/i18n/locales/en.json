@@ -4168,6 +4168,8 @@
       "todoSchedule": "Todo & Schedule"
     },
     "pulse": {
+      "runningEmployees": "{{n}} active",
+      "activeTasks": "{{n}} tasks",
       "runningTasks": "{{n}} running",
       "pendingDecisions": "{{n}} awaiting decision",
       "allCalm": "All ready"
@@ -4187,7 +4189,11 @@
       "running": "Running",
       "recent": "Recent",
       "zero": "No Sessions",
-      "searchPlaceholder": "Filter employees or roles…",
+      "sourceAll": "All Sources",
+      "sourceDirect": "Direct",
+      "sourceDispatch": "Cross-Post",
+      "sourceChannelSchedule": "Channel / Sched",
+      "searchPlaceholder": "Filter employees, tasks, or sources…",
       "independentSessions": "Independent ({{n}})",
       "newEmployee": "New Employee",
       "editPost": "Edit Role",
@@ -4200,9 +4206,41 @@
       "statusRunning": "Running",
       "statusRecent": "Idle",
       "statusZero": "New",
+      "activeBadge": "{{n}} active",
+      "decisionBadge": "{{n}} decision",
+      "sectionActive": "Active Now · {{employees}} employees ({{tasks}} tasks)",
+      "sectionActiveWithDecision": "Active Now · {{employees}} employees ({{tasks}} tasks · {{decisions}} decision)",
+      "sectionStandby": "Standby & Recent · {{count}} employees (quiet cards · no stale badges)",
+      "sectionStandbyMeta": "Recent {{recent}} · No sessions {{zero}}",
+      "overflowMoreTasks": "+{{n}} more",
       "sessionSummary": "{{active}} active · {{total}} total",
+      "totalSessionsOnly": "{{total}} total",
       "noSessionsYet": "No tasks yet",
-      "emptyMatch": "No matching employees"
+      "emptyMatch": "No matching employees",
+      "sourceTag": {
+        "human": "Direct",
+        "dispatch": "Cross-post",
+        "channel": "Channel",
+        "schedule": "Scheduled",
+        "clone": "Clone"
+      },
+      "subCollab": "+{{n}} collab",
+      "subWorker": "+{{n}} bg running",
+      "footCount": {
+        "direct": "Direct {{n}}",
+        "dispatch": "Collab {{n}}",
+        "channel": "Channel {{n}}",
+        "schedule": "Sched {{n}}",
+        "clone": "Clone {{n}}",
+        "worker": "BG {{n}}"
+      },
+      "secSource": {
+        "direct": "Direct {{n}}",
+        "dispatch": "Cross-post {{n}}",
+        "channel": "Channel {{n}}",
+        "schedule": "Scheduled {{n}}",
+        "clone": "Clone {{n}}"
+      }
     },
     "l2": {
       "allEmployees": "All Employees",

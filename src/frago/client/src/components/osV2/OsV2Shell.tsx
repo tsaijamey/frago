@@ -18,7 +18,11 @@ import { useAppStore } from '@/stores/appStore';
 import { usePageStore } from '@/stores/pageStore';
 import { useUIStore } from '@/stores/uiStore';
 import { useUiVersionStore } from '@/stores/uiVersionStore';
-import { useEmployeeList, type EmployeePost } from '@/hooks/useEmployees';
+import {
+  useEmployeeList,
+  type EmployeeActiveTask,
+  type EmployeePost,
+} from '@/hooks/useEmployees';
 import { useWorkbenchSessions, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { useEmployeeModalQueue } from '@/hooks/useEmployeeModalQueue';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
@@ -66,6 +70,7 @@ import {
 } from './OsV2SwitchMap';
 import {
   cleanV2SessionTitle,
+  computeOsV2PulseSummary,
   isV2SessionRunning,
   partitionSessionsByOwnership,
   sortEmployeesForL1,
@@ -204,18 +209,10 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     [employees, sessionsByEmployee, pendingDecisionEmployeeIds]
   );
 
-  // C-1: 顶栏脉搏按任务粒度统计
-  const runningTaskCount = useMemo(
-    () =>
-      workbenchState.sessions.filter(
-        (s) => s.origin !== 'worker' && isV2SessionRunning(s)
-      ).length,
-    [workbenchState.sessions]
-  );
-
-  const pendingDecisionCount = useMemo(() => {
+  // 单一真源脉冲统计：顶栏脉搏、状态筛选条、分区抬头、卡片徽标与 Dock 100% 口径对齐
+  const fallbackPendingDecisionCount = useMemo(() => {
     const waitingFromSessions = workbenchState.sessions.filter(
-      (s) => s.origin !== 'worker' && !isV2SessionRunning(s) && s.need_decision
+      (s) => !(s.origin === 'worker' && !s.employee_id) && !isV2SessionRunning(s) && s.need_decision
     ).length;
     const inboxPending = decisionInbox.counts.pending ?? 0;
     const inboxSessionPending = decisionInbox.counts.session ?? 0;
@@ -231,6 +228,21 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     decisionInbox.counts.pending,
     decisionInbox.counts.session,
   ]);
+
+  const pulseSummary = useMemo(
+    () =>
+      computeOsV2PulseSummary(
+        employees,
+        sessionsByEmployee,
+        pendingDecisionEmployeeIds,
+        fallbackPendingDecisionCount
+      ),
+    [employees, sessionsByEmployee, pendingDecisionEmployeeIds, fallbackPendingDecisionCount]
+  );
+
+  const activeEmployeeCount = pulseSummary.activeEmployees;
+  const runningTaskCount = pulseSummary.activeTasks;
+  const pendingDecisionCount = pulseSummary.pendingDecisions;
 
   // L3 会话对象与归属员工解析（统一承接员工会话与独立会话，24h 外历史会话由 cachedSelectedSession 兜底）
   const sessionById = useMemo(() => {
@@ -417,6 +429,57 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
       syncV1PageSilently('session_workbench', sessionId);
     },
     [promoteSessionToToday, syncV1PageSilently]
+  );
+
+  const handleOpenActiveTaskFromL1 = useCallback(
+    (sessionId: string, employeeId: string, task?: EmployeeActiveTask) => {
+      const existing = sessionById.get(sessionId);
+      if (existing) {
+        handleOpenSessionL3(sessionId, employeeId, existing);
+        return;
+      }
+      const emp = employeeById.get(employeeId);
+      const snapshot: WorkbenchSession | null = task
+        ? {
+            session_id: task.session_id,
+            family: 'coreagent',
+            title: task.title,
+            directory: emp?.cwd || '',
+            created_at: task.last_active_at || Date.now(),
+            last_active_at: task.last_active_at || Date.now(),
+            last_reply_at: task.last_active_at || null,
+            agent_paths: [],
+            status:
+              task.status === 'running' ||
+              task.status === 'error' ||
+              task.status === 'done' ||
+              task.status === 'idle'
+                ? task.status
+                : 'running',
+            digest_done: null,
+            digest_stuck: null,
+            origin: task.origin === 'worker' ? 'worker' : 'human',
+            parent_session_id: null,
+            employee_id: employeeId,
+            employee_title: emp?.title ?? employeeId,
+            need_decision: task.need_decision,
+            lifecycle_state: task.lifecycle_state,
+            work_source: task.work_source,
+            work_source_label: task.work_source_label,
+            caller_employee_id: task.caller_employee_id ?? null,
+            caller_employee_title: task.caller_employee_title ?? null,
+            channel_label: task.channel_label ?? null,
+            clone_label: task.clone_label ?? null,
+            schedule_id: task.schedule_id ?? null,
+            schedule_name: task.schedule_name ?? null,
+            has_running_worker: Boolean(task.has_running_worker),
+            running_worker_count: task.running_worker_count,
+            running_collab_count: task.running_collab_count,
+          }
+        : null;
+      handleOpenSessionL3(sessionId, employeeId, snapshot);
+    },
+    [sessionById, employeeById, handleOpenSessionL3]
   );
 
   // P0-3: 在 OsV2Shell 层托管 useSessionLaunch，确保 L2 → L3 切入不断裂启动认领、warming 探错与失败重试
@@ -612,6 +675,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         sortedEmployees={sortedEmployees}
         activeEmployee={activeEmployee}
         activeSessionTitle={activeSession ? cleanV2SessionTitle(activeSession) : nav.sessionId}
+        activeEmployeeCount={activeEmployeeCount}
         runningTaskCount={runningTaskCount}
         pendingDecisionCount={pendingDecisionCount}
         theme={theme}
@@ -704,6 +768,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             loading={empLoading}
             error={empError}
             onSelectEmployee={handleSelectEmployeeL2}
+            onSelectTask={handleOpenActiveTaskFromL1}
             onOpenIndependent={handleOpenIndependentL2}
             onCreateEmployee={() => setCreatingEmployee(true)}
             onEditEmployee={(emp) => setDetailFor(emp)}
@@ -841,6 +906,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         activeSpace={nav.space}
         pendingDecisionCount={pendingDecisionCount}
         runningTaskCount={runningTaskCount}
+        runningEmployeeCount={activeEmployeeCount}
         onSelectSpace={handleSelectDockSpace}
       />
 

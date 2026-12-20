@@ -1,15 +1,33 @@
 /**
- * osV2Logic — Frago OS 2.0 空间画布纯函数逻辑层。
+ * osV2Logic — Frago OS 2.0 空间画布纯函数逻辑层（PM-RELEASE-20261220-OS2-EMP-CARDS-A1）。
  *
- * 严格落实蓝队 #2 工程条件与 100% 真数据铁律：
+ * 严格落实单一真源与方案 A「动态工位条」核心契约：
+ * - 单一真源：优先直接消费后端 `employee.work_summary`（基于 `EmployeeActivityState` / `EmployeeWorkSourceState`），
+ *   彻底移除 `active_session_ids.length > 0` 假绿标兜底；
+ * - 全来源归属：`partitionSessionsByOwnership` 仅排除无岗位临时后台子 Worker（`origin === 'worker' && !employee_id`），
+ *   不再一刀切丢弃携带显式 `employee_id` 的跨岗协同（`dispatch`）与分身（`clone`）会话；
  * - C-1: L1 四组状态筛选（待拍板 / 运转中 / 近期活跃 / 零会话）严格互斥归桶，四组之和恒等于员工总数；
- * - P1-3: L2 空列自适应收敛（3 列均分 / 2 列 50:50 + 空列灰标 / 单列展开 3 列网格 / 空态）；
- * - C-4: L2 快切条宽屏直显 4 位、<=1360px 窄屏收敛至 3 位，保证当前选中员工必在直显列；
- * - P1-4: 100% 消费真实后端字段，零假进度、零假紧急度、零虚构数据。
+ * - 三处口径恒等：顶栏脉搏、状态筛选条计数、分区抬头与卡片徽标共享同一纯函数口径；
+ * - P1-3: L2 空列自适应收敛；C-4: L2 快切条宽窄屏收敛。
  */
 
-import type { EmployeePost } from '@/hooks/useEmployees';
+import type {
+  EmployeeActiveTask,
+  EmployeeActivityState,
+  EmployeePost,
+  EmployeeWorkSource,
+  EmployeeWorkSourceCounts,
+} from '@/hooks/useEmployees';
 import { activityTs, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import {
+  deriveEmployeeActivityState,
+  emptyEmployeeWorkSourceCounts,
+  isEmployeeActivityState,
+  isEmployeeWorkSource,
+  matchesEmployeeSourceCountsFilter,
+  matchesTaskSourceFilter,
+  type EmployeeSourceFilterBucket,
+} from '@/ontology/runtime';
 import {
   isSessionWaitingDecision,
   resolveSessionEmployeeOwner,
@@ -19,6 +37,7 @@ import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 
 export type L1EmployeeBucket = 'decision' | 'running' | 'recent' | 'zero';
 export type L1EmployeeFilter = 'all' | L1EmployeeBucket;
+export type L1SourceFilter = EmployeeSourceFilterBucket;
 
 export interface L1BucketCounts {
   all: number;
@@ -26,6 +45,20 @@ export interface L1BucketCounts {
   running: number;
   recent: number;
   zero: number;
+}
+
+export interface OsV2PulseSummary {
+  counts: L1BucketCounts;
+  /** 顶部「正在运转」分区员工总数（待拍板 + 运转中）。 */
+  activeEmployees: number;
+  runningEmployees: number;
+  awaitingDecisionEmployees: number;
+  /** 全部在办任务总数（与各卡在办数之和 100% 恒等）。 */
+  activeTasks: number;
+  /** 全部待拍板项数。 */
+  pendingDecisions: number;
+  /** 全部在办任务按来源拆解计数。 */
+  activeSourceCounts: EmployeeWorkSourceCounts;
 }
 
 export type L2ColumnKey = 'decision' | 'running' | 'completed';
@@ -45,11 +78,22 @@ export interface L2AdaptivePartition {
 }
 
 export function isV2SessionRunning(s: WorkbenchSession): boolean {
+  const hasActiveSub =
+    Boolean(s.has_running_worker) ||
+    (s.running_worker_count ?? 0) > 0 ||
+    (s.running_collab_count ?? 0) > 0;
+  if (
+    s.lifecycle_state === 'completed' ||
+    s.lifecycle_state === 'error' ||
+    s.lifecycle_state === 'cancelled'
+  ) {
+    return hasActiveSub;
+  }
   return (
     s.status === 'running' ||
     s.lifecycle_state === 'running' ||
     s.lifecycle_state === 'queued' ||
-    Boolean(s.has_running_worker)
+    hasActiveSub
   );
 }
 
@@ -57,26 +101,145 @@ export function isV2SessionError(s: WorkbenchSession): boolean {
   return s.status === 'error' || s.lifecycle_state === 'error';
 }
 
+export function cleanV2TextTitle(rawTitle: string | null | undefined, fallback: string): string {
+  const raw = rawTitle ?? '';
+  const cleaned = stripTextQuoteBlocks(stripWebBridgeContext(raw));
+  return (cleaned || raw || fallback).trim();
+}
+
 export function cleanV2SessionTitle(s: WorkbenchSession): string {
-  const cleaned = stripTextQuoteBlocks(stripWebBridgeContext(s.title));
-  return (cleaned || s.title || s.session_id).trim();
+  return cleanV2TextTitle(s.title, s.session_id);
+}
+
+function inferFallbackWorkSource(s: WorkbenchSession): EmployeeWorkSource {
+  if (isEmployeeWorkSource(s.work_source)) return s.work_source;
+  if (s.relation?.kind === 'clone' || (s.clone_depth ?? 0) >= 1) return 'clone';
+  if (s.schedule_id || s.schedule_name) return 'schedule';
+  if (s.channel_label) return 'channel';
+  if (s.caller_employee_id || s.caller_employee_title || s.relation?.kind === 'dispatch') {
+    return 'dispatch';
+  }
+  return 'human';
+}
+
+function sessionToFallbackActiveTask(s: WorkbenchSession): EmployeeActiveTask {
+  const workSource = inferFallbackWorkSource(s);
+  return {
+    session_id: s.session_id,
+    title: s.title || s.session_id,
+    status: s.status,
+    lifecycle_state: s.lifecycle_state || s.status,
+    need_decision: isSessionWaitingDecision(s),
+    work_source: workSource,
+    work_source_label: s.work_source_label || '',
+    origin: s.origin,
+    caller_employee_id: s.caller_employee_id ?? null,
+    caller_employee_title: s.caller_employee_title ?? null,
+    channel_label: s.channel_label ?? null,
+    clone_label: s.clone_label ?? null,
+    schedule_id: s.schedule_id ?? null,
+    schedule_name: s.schedule_name ?? null,
+    has_running_worker: Boolean(s.has_running_worker),
+    running_worker_count: s.running_worker_count ?? 0,
+    running_collab_count: s.running_collab_count ?? 0,
+    last_active_at: activityTs(s),
+  };
 }
 
 export function getEmployeeTotalSessions(
   emp: EmployeePost,
   sessions: WorkbenchSession[]
 ): number {
+  if (emp.work_summary) {
+    return Math.max(0, emp.work_summary.total_session_count);
+  }
   const reported = emp.session_counts?.total ?? 0;
   return Math.max(reported, sessions.length);
 }
 
+/**
+ * 严禁使用滞留 `active_session_ids.length` 兜底制造假绿标。
+ * 优先直接读取后端权威 `work_summary.active_task_count`。
+ */
 export function getEmployeeActiveSessions(
   emp: EmployeePost,
   sessions: WorkbenchSession[]
 ): number {
-  const liveRunning = sessions.filter(isV2SessionRunning).length;
-  const reported = emp.session_counts?.active ?? emp.active_session_ids?.length ?? 0;
-  return Math.max(reported, liveRunning);
+  if (emp.work_summary) {
+    return Math.max(0, emp.work_summary.active_task_count);
+  }
+  const liveActive = sessions.filter(
+    (s) => isSessionWaitingDecision(s) || isV2SessionRunning(s)
+  ).length;
+  const reported = emp.session_counts?.active ?? 0;
+  return Math.max(reported, liveActive);
+}
+
+export function getEmployeePendingDecisionCount(
+  emp: EmployeePost,
+  sessions: WorkbenchSession[],
+  pendingDecisionEmployeeIds?: Set<string>
+): number {
+  if (emp.work_summary) {
+    return Math.max(0, emp.work_summary.pending_decision_count);
+  }
+  const waitingCount = sessions.filter((s) => isSessionWaitingDecision(s)).length;
+  if (waitingCount > 0) return waitingCount;
+  return pendingDecisionEmployeeIds?.has(emp.member_post_id) ? 1 : 0;
+}
+
+export function getEmployeeActiveTasks(
+  emp: EmployeePost,
+  sessions: WorkbenchSession[]
+): EmployeeActiveTask[] {
+  if (emp.work_summary) {
+    return emp.work_summary.active_tasks ?? [];
+  }
+  return sessions
+    .filter((s) => isSessionWaitingDecision(s) || isV2SessionRunning(s))
+    .sort((a, b) => {
+      const aDec = isSessionWaitingDecision(a) ? 1 : 0;
+      const bDec = isSessionWaitingDecision(b) ? 1 : 0;
+      if (aDec !== bDec) return bDec - aDec;
+      return activityTs(b) - activityTs(a);
+    })
+    .map(sessionToFallbackActiveTask);
+}
+
+export function getEmployeeActiveSourceCounts(
+  emp: EmployeePost,
+  sessions: WorkbenchSession[]
+): EmployeeWorkSourceCounts {
+  if (emp.work_summary?.active_source_counts) {
+    const src = emp.work_summary.active_source_counts;
+    return {
+      human: src.human ?? 0,
+      dispatch: src.dispatch ?? 0,
+      channel: src.channel ?? 0,
+      schedule: src.schedule ?? 0,
+      clone: src.clone ?? 0,
+    };
+  }
+  const counts = emptyEmployeeWorkSourceCounts();
+  for (const task of getEmployeeActiveTasks(emp, sessions)) {
+    if (isEmployeeWorkSource(task.work_source)) {
+      counts[task.work_source] += 1;
+    }
+  }
+  return counts;
+}
+
+export function getEmployeeRunningWorkerCount(
+  emp: EmployeePost,
+  sessions: WorkbenchSession[]
+): number {
+  if (emp.work_summary) {
+    return Math.max(0, emp.work_summary.running_worker_count ?? 0);
+  }
+  return getEmployeeActiveTasks(emp, sessions).reduce(
+    (acc, t) => acc + Math.max(0, t.running_worker_count ?? 0),
+    0
+  );
 }
 
 export function getEmployeeLatestActivityMs(
@@ -84,6 +247,13 @@ export function getEmployeeLatestActivityMs(
   sessions: WorkbenchSession[]
 ): number {
   let maxMs = 0;
+  if (emp.work_summary?.active_tasks) {
+    for (const task of emp.work_summary.active_tasks) {
+      if (typeof task.last_active_at === 'number' && task.last_active_at > maxMs) {
+        maxMs = task.last_active_at;
+      }
+    }
+  }
   for (const s of sessions) {
     const ts = activityTs(s);
     if (ts > maxMs) maxMs = ts;
@@ -96,6 +266,46 @@ export function getEmployeeLatestActivityMs(
 }
 
 /**
+ * 推导员工权威活跃质量态（EmployeeActivityState）。
+ * 优先直接读取后端 `work_summary.activity_state`，严禁拿滞留 `active_session_ids` 兜底。
+ */
+export function getEmployeeActivityState(
+  emp: EmployeePost,
+  sessions: WorkbenchSession[],
+  pendingDecisionEmployeeIds: Set<string>
+): EmployeeActivityState {
+  if (emp.work_summary && isEmployeeActivityState(emp.work_summary.activity_state)) {
+    return emp.work_summary.activity_state;
+  }
+  const pendingDecisionCount = getEmployeePendingDecisionCount(
+    emp,
+    sessions,
+    pendingDecisionEmployeeIds
+  );
+  const activeTaskCount = getEmployeeActiveSessions(emp, sessions);
+  const totalSessionCount =
+    getEmployeeTotalSessions(emp, sessions) || (emp.last_used_at ? 1 : 0);
+  return deriveEmployeeActivityState({
+    pendingDecisionCount,
+    activeTaskCount,
+    totalSessionCount,
+  });
+}
+
+function activityStateToL1Bucket(state: EmployeeActivityState): L1EmployeeBucket {
+  switch (state) {
+    case 'awaiting_decision':
+      return 'decision';
+    case 'running':
+      return 'running';
+    case 'recent_active':
+      return 'recent';
+    default:
+      return 'zero';
+  }
+}
+
+/**
  * C-1: 严格互斥归桶。每个员工只属于一个主桶：
  * decision > running > recent > zero
  */
@@ -104,24 +314,44 @@ export function classifyEmployeeBucket(
   sessions: WorkbenchSession[],
   pendingDecisionEmployeeIds: Set<string>
 ): L1EmployeeBucket {
-  const hasDecision =
-    pendingDecisionEmployeeIds.has(emp.member_post_id) ||
-    sessions.some((s) => isSessionWaitingDecision(s));
-  if (hasDecision) return 'decision';
+  return activityStateToL1Bucket(
+    getEmployeeActivityState(emp, sessions, pendingDecisionEmployeeIds)
+  );
+}
 
-  const hasRunning =
-    sessions.some(isV2SessionRunning) ||
-    (emp.session_counts?.active ?? 0) > 0 ||
-    (emp.active_session_ids?.length ?? 0) > 0;
-  if (hasRunning) return 'running';
+/**
+ * 轻量来源筛选匹配（基于后端本体 `EmployeeWorkSourceState.filter_buckets` 投影）。
+ */
+export function matchesEmployeeSourceFilter(
+  emp: EmployeePost,
+  sessions: WorkbenchSession[],
+  sourceFilter: L1SourceFilter
+): boolean {
+  if (sourceFilter === 'all') return true;
+  const counts = getEmployeeActiveSourceCounts(emp, sessions);
+  return matchesEmployeeSourceCountsFilter(counts, sourceFilter);
+}
 
-  const hasHistory =
-    sessions.length > 0 ||
-    (emp.session_counts?.total ?? 0) > 0 ||
-    Boolean(emp.last_used_at);
-  if (hasHistory) return 'recent';
-
-  return 'zero';
+/**
+ * 在启用来源筛选时，将命中该来源的任务排至前 2 条展示槽位，同时保留后端原始排序权重。
+ */
+export function orderActiveTasksForSourceFilter(
+  tasks: readonly EmployeeActiveTask[],
+  sourceFilter: L1SourceFilter
+): EmployeeActiveTask[] {
+  if (sourceFilter === 'all' || tasks.length <= 1) {
+    return [...tasks];
+  }
+  const matched: EmployeeActiveTask[] = [];
+  const rest: EmployeeActiveTask[] = [];
+  for (const task of tasks) {
+    if (matchesTaskSourceFilter(task.work_source, sourceFilter)) {
+      matched.push(task);
+    } else {
+      rest.push(task);
+    }
+  }
+  return [...matched, ...rest];
 }
 
 /**
@@ -148,6 +378,57 @@ export function computeL1BucketCounts(
     counts[bucket] += 1;
   }
   return counts;
+}
+
+/**
+ * 计算顶栏脉搏、筛选条、分区抬头、卡片徽标与 Dock 共享的唯一真源统计。
+ * 保证三处数字 100% 严丝合缝。
+ */
+export function computeOsV2PulseSummary(
+  employees: EmployeePost[],
+  sessionsByEmployee: Map<string, WorkbenchSession[]>,
+  pendingDecisionEmployeeIds: Set<string>,
+  fallbackPendingDecisions = 0
+): OsV2PulseSummary {
+  const counts = computeL1BucketCounts(
+    employees,
+    sessionsByEmployee,
+    pendingDecisionEmployeeIds
+  );
+  const hasAnyWorkSummary = employees.some((emp) => Boolean(emp.work_summary));
+  let activeTasks = 0;
+  let pendingDecisions = 0;
+  const activeSourceCounts = emptyEmployeeWorkSourceCounts();
+
+  for (const emp of employees) {
+    const empSessions = sessionsByEmployee.get(emp.member_post_id) ?? [];
+    activeTasks += getEmployeeActiveSessions(emp, empSessions);
+    pendingDecisions += getEmployeePendingDecisionCount(
+      emp,
+      empSessions,
+      pendingDecisionEmployeeIds
+    );
+    const src = getEmployeeActiveSourceCounts(emp, empSessions);
+    activeSourceCounts.human += src.human;
+    activeSourceCounts.dispatch += src.dispatch;
+    activeSourceCounts.channel += src.channel;
+    activeSourceCounts.schedule += src.schedule;
+    activeSourceCounts.clone += src.clone;
+  }
+
+  if (!hasAnyWorkSummary) {
+    pendingDecisions = Math.max(pendingDecisions, fallbackPendingDecisions);
+  }
+
+  return {
+    counts,
+    activeEmployees: counts.decision + counts.running,
+    runningEmployees: counts.running,
+    awaitingDecisionEmployees: counts.decision,
+    activeTasks,
+    pendingDecisions,
+    activeSourceCounts,
+  };
 }
 
 const BUCKET_RANK: Record<L1EmployeeBucket, number> = {
@@ -181,7 +462,11 @@ export function sortEmployeesForL1(
 }
 
 /**
- * 从全局 workbenchSessions 提取不归属任何数字员工的独立会话（排除纯后台 worker）。
+ * 按归属拆分全局会话：
+ * - 携带显式 `employee_id` 的跨岗协同（`origin === 'worker'` 且 `work_source === 'dispatch'`）与分身（`clone`）
+ *   正常归入目标员工名下，绝不再被 `origin === 'worker'` 一刀切丢弃；
+ * - 仅排除 `origin === 'worker' && !employee_id` 的无岗位临时后台子 Worker（由后端汇总至父任务 `running_worker_count`）；
+ * - 未归属任何数字员工的非 Worker 会话归入 `independentSessions`。
  */
 export function partitionSessionsByOwnership(
   allSessions: WorkbenchSession[],
@@ -199,13 +484,22 @@ export function partitionSessionsByOwnership(
   }
 
   for (const s of allSessions) {
-    if (s.origin === 'worker') continue;
+    // 仅跳过无岗位临时后台子 Worker；携带显式 employee_id 的跨岗派单/分身必须完整保留
+    if (s.origin === 'worker' && !s.employee_id) continue;
+
+    if (s.employee_id && (knownEmployeeIds.size === 0 || knownEmployeeIds.has(s.employee_id))) {
+      const list = sessionsByEmployee.get(s.employee_id);
+      if (list) list.push(s);
+      else sessionsByEmployee.set(s.employee_id, [s]);
+      continue;
+    }
+
     const owner = resolveSessionEmployeeOwner(s, byId);
     if (owner && (knownEmployeeIds.size === 0 || knownEmployeeIds.has(owner.employeeId))) {
       const list = sessionsByEmployee.get(owner.employeeId);
       if (list) list.push(s);
       else sessionsByEmployee.set(owner.employeeId, [s]);
-    } else {
+    } else if (s.origin !== 'worker') {
       independentSessions.push(s);
     }
   }

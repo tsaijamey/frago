@@ -31,8 +31,10 @@ import {
 import {
   classifyEmployeeBucket,
   computeL1BucketCounts,
+  computeOsV2PulseSummary,
   computeQuickSwitcherEmployees,
   partitionL2Columns,
+  partitionSessionsByOwnership,
   sortEmployeesForL1,
 } from '../osV2Logic';
 import OsV2Dock from '../OsV2Dock';
@@ -826,5 +828,302 @@ describe('Blue-Team #3 High-Risk Regressions (P0-1, P0-2, P0-3, P1-2)', () => {
     fireEvent.click(screen.getByTestId('mock-employee-interactive-modal-close'));
     rerender(<OsV2Shell />);
     expect(screen.queryByTestId('mock-employee-interactive-modal')).toBeNull();
+  });
+});
+
+describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」验收回归', () => {
+  it('假绿标彻底清零：滞留 active_session_ids 不再制造运转中假象，以 work_summary.activity_state 为唯一真源', () => {
+    const staleEmp = makeEmployee({
+      member_post_id: 'paper-writer',
+      title: '学术主笔与图表叙事专员',
+      active_session_ids: ['stale-finished-1', 'stale-finished-2'],
+      session_counts: { active: 0, total: 12 },
+      work_summary: {
+        activity_state: 'recent_active',
+        active_task_count: 0,
+        pending_decision_count: 0,
+        total_session_count: 12,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 0, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [],
+      },
+    });
+
+    expect(classifyEmployeeBucket(staleEmp, [], new Set())).toBe('recent');
+
+    // 即便旧契约缺省 work_summary，也不再拿 active_session_ids.length > 0 当 running
+    const legacyStaleEmp = makeEmployee({
+      member_post_id: 'legacy-stale',
+      title: '历史滞留员工',
+      active_session_ids: ['stale-only'],
+      session_counts: { active: 0, total: 3 },
+    });
+    expect(classifyEmployeeBucket(legacyStaleEmp, [], new Set())).toBe('recent');
+  });
+
+  it('全来源归属修复：保留显式 employee_id 的跨岗派单与定时巡检，同时折叠无岗位临时后台子 Worker', () => {
+    const knownIds = new Set(['paper-pi', 'paper-blue-team', 'frago-pm']);
+    const dispatchSession = makeSession({
+      session_id: 'sid-dispatch-blue',
+      origin: 'worker',
+      employee_id: 'paper-blue-team',
+      work_source: 'dispatch',
+      work_source_label: '来自 Paper PI',
+      caller_employee_id: 'paper-pi',
+      caller_employee_title: 'Paper PI',
+      status: 'running',
+    });
+    const scheduleSession = makeSession({
+      session_id: 'sid-schedule-pi',
+      origin: 'human',
+      employee_id: 'paper-pi',
+      work_source: 'schedule',
+      work_source_label: '定时巡检',
+      schedule_id: 'sch_03a9a743',
+      schedule_name: '每 30 分钟论文进度巡检追踪',
+      status: 'running',
+    });
+    const ephemeralWorker = makeSession({
+      session_id: 'sid-ephemeral-worker',
+      origin: 'worker',
+      employee_id: null,
+      attributed_employee_id: 'frago-pm',
+      parent_session_id: 'sid-pm-main',
+      status: 'running',
+    });
+    const independentHuman = makeSession({
+      session_id: 'sid-indep-1',
+      origin: 'human',
+      employee_id: null,
+      status: 'idle',
+    });
+
+    const { sessionsByEmployee, independentSessions } = partitionSessionsByOwnership(
+      [dispatchSession, scheduleSession, ephemeralWorker, independentHuman],
+      knownIds
+    );
+
+    expect(sessionsByEmployee.get('paper-blue-team')?.map((s) => s.session_id)).toEqual([
+      'sid-dispatch-blue',
+    ]);
+    expect(sessionsByEmployee.get('paper-pi')?.map((s) => s.session_id)).toEqual([
+      'sid-schedule-pi',
+    ]);
+    // 无岗位后台子 Worker 既不进员工顶层列表，也不进独立会话
+    expect(sessionsByEmployee.get('frago-pm')).toBeUndefined();
+    expect(independentSessions.map((s) => s.session_id)).toEqual(['sid-indep-1']);
+  });
+
+  it('方案 A 完整闭环：真运转置顶分区、动态工位条（2 条 +N 项收口）、全来源微标与筛选联动、三处数字 100% 对齐与两级点击直达', async () => {
+    const now = Date.now();
+    const paperPi = makeEmployee({
+      member_post_id: 'paper-pi',
+      title: '学术首席协调官（Paper PI）',
+      active_session_ids: ['sid-pi-main', 'sid-pi-sched'],
+      session_counts: { active: 2, total: 13 },
+      work_summary: {
+        activity_state: 'running',
+        active_task_count: 2,
+        pending_decision_count: 0,
+        total_session_count: 13,
+        running_worker_count: 0,
+        running_collab_count: 2,
+        active_source_counts: { human: 0, dispatch: 1, channel: 0, schedule: 1, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 'sid-pi-main',
+            title: '三期双支柱论文立项与审门 1 推进',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'dispatch',
+            work_source_label: '来自 大助理',
+            origin: 'worker',
+            caller_employee_id: 'personal-assistant',
+            caller_employee_title: '大助理',
+            running_worker_count: 0,
+            running_collab_count: 2,
+            last_active_at: now - 10_000,
+          },
+          {
+            session_id: 'sid-pi-sched',
+            title: '每 30 分钟论文进度巡检追踪',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'schedule',
+            work_source_label: '定时巡检',
+            origin: 'schedule',
+            schedule_id: 'sch_03a9a743',
+            schedule_name: '每 30 分钟论文进度巡检追踪',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: now - 20_000,
+          },
+        ],
+      },
+    });
+
+    const bigAssistant = makeEmployee({
+      member_post_id: 'personal-assistant',
+      title: '大助理',
+      active_session_ids: ['sid-pa-1', 'sid-pa-2', 'sid-pa-3'],
+      session_counts: { active: 3, total: 102 },
+      work_summary: {
+        activity_state: 'running',
+        active_task_count: 3,
+        pending_decision_count: 0,
+        total_session_count: 102,
+        running_worker_count: 1,
+        running_collab_count: 3,
+        active_source_counts: { human: 2, dispatch: 0, channel: 1, schedule: 0, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 'sid-pa-1',
+            title: 'Frago 价值论文推进与蓝队',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'channel',
+            work_source_label: '飞书群',
+            channel_label: '飞书群',
+            running_worker_count: 0,
+            running_collab_count: 3,
+            last_active_at: now - 5_000,
+          },
+          {
+            session_id: 'sid-pa-2',
+            title: 'WebUI 2.0 员工卡片视觉确认',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'human',
+            work_source_label: '你安排的',
+            running_worker_count: 1,
+            running_collab_count: 0,
+            last_active_at: now - 15_000,
+          },
+          {
+            session_id: 'sid-pa-3',
+            title: '晚间待办收口整理',
+            status: 'running',
+            lifecycle_state: 'running',
+            need_decision: false,
+            work_source: 'human',
+            work_source_label: '你安排的',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: now - 25_000,
+          },
+        ],
+      },
+    });
+
+    const standbyWriter = makeEmployee({
+      member_post_id: 'paper-writer',
+      title: '学术主笔与图表叙事专员',
+      active_session_ids: ['stale-old'],
+      session_counts: { active: 0, total: 2 },
+      work_summary: {
+        activity_state: 'recent_active',
+        active_task_count: 0,
+        pending_decision_count: 0,
+        total_session_count: 2,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 0, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [],
+      },
+    });
+
+    const zeroEmp = makeEmployee({
+      member_post_id: 'fresh-emp',
+      title: '新入职专员',
+      session_counts: { active: 0, total: 0 },
+      work_summary: {
+        activity_state: 'idle',
+        active_task_count: 0,
+        pending_decision_count: 0,
+        total_session_count: 0,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 0, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [],
+      },
+    });
+
+    const allEmps = [paperPi, bigAssistant, standbyWriter, zeroEmp];
+    const pulse = computeOsV2PulseSummary(allEmps, new Map(), new Set());
+    expect(pulse.activeEmployees).toBe(2);
+    expect(pulse.activeTasks).toBe(5);
+    expect(pulse.counts).toEqual({ all: 4, decision: 0, running: 2, recent: 1, zero: 1 });
+
+    mockEmployeesState.employees = allEmps;
+    mockWorkbenchSessionsState.sessions = [
+      makeSession({
+        session_id: 'sid-pi-main',
+        title: '三期双支柱论文立项与审门 1 推进',
+        origin: 'worker',
+        employee_id: 'paper-pi',
+        status: 'running',
+        work_source: 'dispatch',
+        work_source_label: '来自 大助理',
+      }),
+    ];
+    usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null });
+
+    render(<OsV2Shell />);
+
+    // 1. 顶栏脉搏、状态筛栏、分区抬头、卡片徽标与 Dock 五处数字 100% 对齐
+    expect(screen.getByTestId('v2-pulse-running-employees').textContent).toBe('2 位运转中');
+    expect(screen.getByTestId('v2-pulse-running').textContent).toBe('5 项在办');
+    expect(screen.getByTestId('v2-dock-running-badge').textContent).toBe('2');
+    expect(screen.getByTestId('v2-l1-count-all').textContent).toBe('4');
+    expect(screen.getByTestId('v2-l1-count-decision').textContent).toBe('0');
+    expect(screen.getByTestId('v2-l1-count-running').textContent).toBe('2');
+    expect(screen.getByTestId('v2-l1-count-recent').textContent).toBe('1');
+    expect(screen.getByTestId('v2-l1-count-zero').textContent).toBe('1');
+
+    // 2. 真运转置顶分区 vs 下方待命静默分区
+    const activeSection = screen.getByTestId('v2-l1-active-section');
+    const standbySection = screen.getByTestId('v2-l1-standby-section');
+    expect(activeSection.querySelector('[data-testid="v2-emp-card-paper-pi"]')).toBeTruthy();
+    expect(activeSection.querySelector('[data-testid="v2-emp-card-personal-assistant"]')).toBeTruthy();
+    expect(standbySection.querySelector('[data-testid="v2-emp-card-paper-writer"]')).toBeTruthy();
+    expect(standbySection.querySelector('[data-testid="v2-emp-card-fresh-emp"]')).toBeTruthy();
+
+    // 3. 动态工位条：大助理 3 条在办最多显 2 条 +「+1 项」收口；微标均为纯普通人语言
+    expect(screen.getByTestId('v2-emp-task-sid-pi-main').textContent).toContain('来自 大助理');
+    expect(screen.getByTestId('v2-emp-task-sid-pi-main').textContent).toContain('+2 协同中');
+    expect(screen.getByTestId('v2-emp-task-sid-pi-sched').textContent).toContain('定时巡检');
+    expect(screen.getByTestId('v2-emp-task-sid-pa-1').textContent).toContain('飞书群');
+    expect(screen.getByTestId('v2-emp-task-sid-pa-2').textContent).toContain('你安排的');
+    expect(screen.getByTestId('v2-emp-task-sid-pa-2').textContent).toContain('+1 后台在跑');
+    expect(screen.queryByTestId('v2-emp-task-sid-pa-3')).toBeNull();
+    expect(screen.getByTestId('v2-emp-task-more-personal-assistant').textContent).toContain('+1 项');
+    expect(activeSection.textContent).not.toMatch(/origin=worker|local_ops/i);
+
+    // 4. 轻量来源筛选胶囊与状态计数联动
+    fireEvent.click(screen.getByTestId('v2-l1-source-dispatch'));
+    expect(screen.getByTestId('v2-l1-count-all').textContent).toBe('1');
+    expect(screen.getByTestId('v2-l1-count-running').textContent).toBe('1');
+    expect(screen.queryByTestId('v2-emp-card-paper-pi')).toBeTruthy();
+    expect(screen.queryByTestId('v2-emp-card-personal-assistant')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('v2-l1-source-all'));
+    expect(screen.getByTestId('v2-l1-count-all').textContent).toBe('4');
+
+    // 5. 两级点击直达：点击具体任务行直达 L3 会话（绝不误入 L2）
+    fireEvent.click(screen.getByTestId('v2-emp-task-sid-pi-main'));
+    await waitFor(() => {
+      const l3 = screen.getByTestId('v2-l3-focus-canvas');
+      expect(l3.getAttribute('data-session-id')).toBe('sid-pi-main');
+    });
+
+    // 返回 L1 后点击卡片本体进入 L2 多任务画布
+    fireEvent.click(screen.getByTestId('v2-l3-crumb-l1'));
+    fireEvent.click(screen.getByTestId('v2-emp-card-paper-pi'));
+    expect(screen.getByTestId('v2-l2-employee-canvas')).toBeTruthy();
   });
 });

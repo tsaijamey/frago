@@ -9,6 +9,9 @@ import runtimeSource from '../runtime.ts?raw';
 import readonlyProjectionSource from '../readonlyProjection.ts?raw';
 import {
   CLIENT_ONTOLOGY_SCHEMA,
+  EMPLOYEE_ACTIVITY_STATES,
+  EMPLOYEE_SOURCE_FILTER_MAP,
+  EMPLOYEE_WORK_SOURCES,
   INTENT_LIFECYCLE_STATES,
   LEDGER_MAX_BYTES,
   LEDGER_MAX_RECORD_TAILS,
@@ -25,12 +28,15 @@ import {
   arbitrateWorkbenchNotice,
   buildReconcileBatches,
   canTransitionIntentLifecycle,
+  deriveEmployeeActivityState,
   emptyReadonlyWatermark,
   emptyWatermark,
   evictLedgerGc,
   getIntentLifecycleState,
   isHarnessOfficiallySubscribed,
   isQueueCircuitBreakerBlockReason,
+  matchesEmployeeSourceCountsFilter,
+  matchesTaskSourceFilter,
   mergeHarnessSubscriptionItems,
   partitionModelRankingItems,
   reconcileCausalInvariant,
@@ -106,12 +112,81 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.1.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏守卫通过自省', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.1.0');
-    expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe('PM-RELEASE-20261219-MODEL-RANKING');
+  it('v2.2.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位守卫通过自省', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.2.0');
+    expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
+      'PM-RELEASE-20261220-OS2-EMP-CARDS-A1',
+    );
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
     const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
-    expect(projIds).toEqual(['HarnessSubscriptionProjection', 'ModelRankingProjection']);
+    expect(projIds).toEqual([
+      'HarnessSubscriptionProjection',
+      'ModelRankingProjection',
+      'EmployeeWorkSummaryProjection',
+    ]);
+
+    const empProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'EmployeeWorkSummaryProjection',
+    ) as
+      | {
+          allowed_work_sources?: string[];
+          allowed_activity_states?: string[];
+          source_filter_buckets?: Record<string, string[]>;
+        }
+      | undefined;
+    expect(empProj?.allowed_work_sources).toEqual([...EMPLOYEE_WORK_SOURCES]);
+    expect(empProj?.allowed_activity_states).toEqual([...EMPLOYEE_ACTIVITY_STATES]);
+    expect(empProj?.source_filter_buckets).toEqual(EMPLOYEE_SOURCE_FILTER_MAP);
+
+    expect(
+      deriveEmployeeActivityState({
+        pendingDecisionCount: 1,
+        activeTaskCount: 2,
+        totalSessionCount: 5,
+      }),
+    ).toBe('awaiting_decision');
+    expect(
+      deriveEmployeeActivityState({
+        pendingDecisionCount: 0,
+        activeTaskCount: 1,
+        totalSessionCount: 5,
+      }),
+    ).toBe('running');
+    expect(
+      deriveEmployeeActivityState({
+        pendingDecisionCount: 0,
+        activeTaskCount: 0,
+        totalSessionCount: 5,
+      }),
+    ).toBe('recent_active');
+    expect(
+      deriveEmployeeActivityState({
+        pendingDecisionCount: 0,
+        activeTaskCount: 0,
+        totalSessionCount: 0,
+      }),
+    ).toBe('idle');
+
+    expect(
+      matchesEmployeeSourceCountsFilter(
+        { human: 0, dispatch: 1, channel: 0, schedule: 1, clone: 0 },
+        'dispatch',
+      ),
+    ).toBe(true);
+    expect(
+      matchesEmployeeSourceCountsFilter(
+        { human: 0, dispatch: 1, channel: 0, schedule: 1, clone: 0 },
+        'channel_or_schedule',
+      ),
+    ).toBe(true);
+    expect(
+      matchesEmployeeSourceCountsFilter(
+        { human: 0, dispatch: 1, channel: 0, schedule: 1, clone: 0 },
+        'direct',
+      ),
+    ).toBe(false);
+    expect(matchesTaskSourceFilter('clone', 'direct')).toBe(true);
+    expect(matchesTaskSourceFilter('schedule', 'channel_or_schedule')).toBe(true);
 
     // 1) 单调水标拦截慢回包 & server_boot_id 变更重置
     const d1 = acceptMonotonicReadonlySnapshot(null, null, {

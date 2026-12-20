@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.1.0",
+  "ontology_version": "2.2.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261219-MODEL-RANKING",
+  "projection_release_ref": "PM-RELEASE-20261220-OS2-EMP-CARDS-A1",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -199,6 +199,40 @@
         "Unsubscribed official models, no_key profiles, retired workbuddy entries, ASR non-chat channels, and unreachable items NEVER enter the primary ready ranking table.",
         "Scene recommendations (best_efficiency / fastest_lookup / strongest_reasoning / long_context) are projected from backend authority; refresh failures preserve last valid snapshot (SWR).",
         "API credentials displayed on profile or ranking rows MUST pass double-layer masking; stale HTTP responses with lower monotonic revision under the same server_boot_id MUST be rejected."
+      ]
+    },
+    {
+      "projection_id": "EmployeeWorkSummaryProjection",
+      "authority_source": "src/frago/ontology/frago.json#EmployeePostResource",
+      "projected_states": [
+        "src/frago/ontology/frago.json#EmployeeWorkSourceState",
+        "src/frago/ontology/frago.json#EmployeeActivityState"
+      ],
+      "release_ref": "PM-RELEASE-20261220-OS2-EMP-CARDS-A1",
+      "mode": "read_only_snapshot",
+      "allowed_work_sources": [
+        "human",
+        "dispatch",
+        "channel",
+        "schedule",
+        "clone"
+      ],
+      "allowed_activity_states": [
+        "awaiting_decision",
+        "running",
+        "recent_active",
+        "idle"
+      ],
+      "source_filter_buckets": {
+        "all": ["human", "dispatch", "channel", "schedule", "clone"],
+        "direct": ["human", "clone"],
+        "dispatch": ["dispatch"],
+        "channel_or_schedule": ["channel", "schedule"]
+      },
+      "invariants": [
+        "Employee activity state MUST be projected from backend work_summary.activity_state (awaiting_decision > running > recent_active > idle); client NEVER uses active_session_ids.length > 0 as a running fallback.",
+        "Cross-post dispatch and clone sessions carrying an explicit employee_id MUST NOT be dropped by origin === 'worker'; ephemeral background workers with employee_id === null stay folded into parent running_worker_count.",
+        "Top-bar pulse, status filter counts, section headers, and card badges MUST align 100% from one unified work_summary projection without fabricating fake green badges or exposing raw technical terms."
       ]
     }
   ]

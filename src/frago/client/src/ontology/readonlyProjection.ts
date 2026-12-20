@@ -444,3 +444,155 @@ export function partitionModelRankingItems<
     demotedCount,
   };
 }
+
+/* ============================================================================
+ * EmployeeWorkSummaryProjection (v2.2.0 · PM-RELEASE-20261220-OS2-EMP-CARDS-A1)
+ *
+ * 只读投影后端权威本体 `EmployeeWorkSourceState` 与 `EmployeeActivityState`：
+ * - 严禁硬编码任何面向界面的中文/英文提示文案，仅输出受控枚举、计数与筛选判定；
+ * - 严禁使用滞留的 active_session_ids 推断员工运转态。
+ * ============================================================================ */
+
+export const EMPLOYEE_WORK_SOURCES = [
+  'human',
+  'dispatch',
+  'channel',
+  'schedule',
+  'clone',
+] as const;
+export type EmployeeWorkSource = (typeof EMPLOYEE_WORK_SOURCES)[number];
+
+export const EMPLOYEE_ACTIVITY_STATES = [
+  'awaiting_decision',
+  'running',
+  'recent_active',
+  'idle',
+] as const;
+export type EmployeeActivityState = (typeof EMPLOYEE_ACTIVITY_STATES)[number];
+
+export const EMPLOYEE_SOURCE_FILTER_BUCKETS = [
+  'all',
+  'direct',
+  'dispatch',
+  'channel_or_schedule',
+] as const;
+export type EmployeeSourceFilterBucket = (typeof EMPLOYEE_SOURCE_FILTER_BUCKETS)[number];
+
+export const EMPLOYEE_SOURCE_FILTER_MAP: Readonly<
+  Record<EmployeeSourceFilterBucket, readonly EmployeeWorkSource[]>
+> = {
+  all: ['human', 'dispatch', 'channel', 'schedule', 'clone'],
+  direct: ['human', 'clone'],
+  dispatch: ['dispatch'],
+  channel_or_schedule: ['channel', 'schedule'],
+};
+
+const EMPLOYEE_WORK_SOURCE_SET: ReadonlySet<string> = new Set(EMPLOYEE_WORK_SOURCES);
+const EMPLOYEE_ACTIVITY_STATE_SET: ReadonlySet<string> = new Set(EMPLOYEE_ACTIVITY_STATES);
+
+export interface EmployeeWorkSourceCounts {
+  human: number;
+  dispatch: number;
+  channel: number;
+  schedule: number;
+  clone: number;
+}
+
+export interface EmployeeActiveTaskProjection {
+  session_id: string;
+  title: string;
+  status: string;
+  lifecycle_state: string;
+  need_decision: boolean;
+  work_source: EmployeeWorkSource;
+  work_source_label: string;
+  origin?: string | null;
+  caller_employee_id?: string | null;
+  caller_employee_title?: string | null;
+  channel_label?: string | null;
+  clone_label?: string | null;
+  schedule_id?: string | null;
+  schedule_name?: string | null;
+  has_running_worker?: boolean;
+  running_worker_count: number;
+  running_collab_count: number;
+  last_active_at: number;
+}
+
+export interface EmployeeWorkSummaryProjection {
+  activity_state: EmployeeActivityState;
+  active_task_count: number;
+  pending_decision_count: number;
+  total_session_count: number;
+  running_worker_count: number;
+  running_collab_count: number;
+  active_source_counts: EmployeeWorkSourceCounts;
+  active_tasks: EmployeeActiveTaskProjection[];
+}
+
+export interface EmployeesGlobalSummaryProjection {
+  total_employees: number;
+  awaiting_decision_employees: number;
+  running_employees: number;
+  recent_active_employees: number;
+  idle_employees: number;
+  active_task_count: number;
+  pending_decision_count: number;
+  active_source_counts: EmployeeWorkSourceCounts;
+}
+
+export function isEmployeeWorkSource(value: unknown): value is EmployeeWorkSource {
+  return typeof value === 'string' && EMPLOYEE_WORK_SOURCE_SET.has(value);
+}
+
+export function isEmployeeActivityState(value: unknown): value is EmployeeActivityState {
+  return typeof value === 'string' && EMPLOYEE_ACTIVITY_STATE_SET.has(value);
+}
+
+export function emptyEmployeeWorkSourceCounts(): EmployeeWorkSourceCounts {
+  return {
+    human: 0,
+    dispatch: 0,
+    channel: 0,
+    schedule: 0,
+    clone: 0,
+  };
+}
+
+/**
+ * 依据后端本体四档互斥优先级推导员工活跃质量态：
+ * awaiting_decision > running > recent_active > idle
+ */
+export function deriveEmployeeActivityState(input: {
+  pendingDecisionCount: number;
+  activeTaskCount: number;
+  totalSessionCount: number;
+}): EmployeeActivityState {
+  if (input.pendingDecisionCount > 0) return 'awaiting_decision';
+  if (input.activeTaskCount > 0) return 'running';
+  if (input.totalSessionCount > 0) return 'recent_active';
+  return 'idle';
+}
+
+export function isActiveEmployeeState(state: EmployeeActivityState): boolean {
+  return state === 'awaiting_decision' || state === 'running';
+}
+
+export function matchesTaskSourceFilter(
+  workSource: EmployeeWorkSource | string | null | undefined,
+  filter: EmployeeSourceFilterBucket
+): boolean {
+  if (filter === 'all') return true;
+  if (!isEmployeeWorkSource(workSource)) return false;
+  return EMPLOYEE_SOURCE_FILTER_MAP[filter].includes(workSource);
+}
+
+export function matchesEmployeeSourceCountsFilter(
+  counts: Partial<EmployeeWorkSourceCounts> | null | undefined,
+  filter: EmployeeSourceFilterBucket
+): boolean {
+  if (filter === 'all') return true;
+  if (!counts) return false;
+  const allowed = EMPLOYEE_SOURCE_FILTER_MAP[filter];
+  return allowed.some((src) => (counts[src] ?? 0) > 0);
+}
