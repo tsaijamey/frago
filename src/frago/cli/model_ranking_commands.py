@@ -8,8 +8,11 @@ import sys
 import click
 
 from frago.cli.agent_friendly import AgentFriendlyCommand, AgentFriendlyGroup
+from frago.ontology.runtime import is_kernel_disabled
 from frago.ranking import (
     RefreshAlreadyRunningError,
+    build_routing_overview,
+    clear_quota_signals,
     filter_ranking_items,
     get_snapshot_status_summary,
     is_snapshot_stale,
@@ -35,7 +38,7 @@ def model_ranking_group() -> None:
 @click.option(
     "--harness",
     default=None,
-    help="按兼容 Harness 过滤（claude | codex | opencode | agy | coreagent）",
+    help="按兼容 Harness 过滤（agy | codex | opencode | coreagent）",
 )
 @click.option(
     "--source",
@@ -56,6 +59,9 @@ def cmd_list(
     as_json: bool,
 ) -> None:
     """只读查看当日模型能力与效能比排名（直接读取 latest.json，<30ms）。"""
+    if harness and is_kernel_disabled(harness):
+        click.echo(f"Error: {harness} 当前已临时禁用。", err=True)
+        sys.exit(2)
     snap = load_latest_snapshot()
     items = filter_ranking_items(
         snap,
@@ -129,13 +135,18 @@ def cmd_recommend(
     as_json: bool,
 ) -> None:
     """按任务档位（T1–T4）推荐 Top-N 最优分身调度组合。"""
+    if harness and is_kernel_disabled(harness):
+        click.echo(f"Error: {harness} 当前已临时禁用。", err=True)
+        sys.exit(2)
     snap = load_latest_snapshot()
+    overview = build_routing_overview(snap)
     picks = recommend_for_tier(
         snap,
         tier=tier,
         harness=harness,
         vision_only=vision_only,
         top=top,
+        routing_overview=overview,
     )
     if as_json:
         click.echo(
@@ -144,6 +155,11 @@ def cmd_recommend(
                     "tier": tier.upper(),
                     "vision_only": vision_only,
                     "has_snapshot": snap is not None,
+                    "main_harness": overview["main_harness"],
+                    "routing_mode": overview["routing_mode"],
+                    "routing_reason_code": overview["routing_reason_code"],
+                    "routing_reason": overview["routing_reason"],
+                    "quota_signals": overview["quota_signals"],
                     "recommendations": picks,
                 },
                 ensure_ascii=False,
@@ -152,6 +168,12 @@ def cmd_recommend(
         )
         return
 
+    click.echo(
+        f"当前路由模式：{overview['routing_mode']}（主底座：{overview['main_harness']}）"
+        f" — {overview['routing_reason']}"
+    )
+    if overview["quota_signals"]:
+        click.echo(f"活跃运行期冷却信号：{len(overview['quota_signals'])} 条（可用 `frago model-ranking clear-cooldown` 清除）")
     if not picks:
         click.echo(f"当前无满足 {tier.upper()} 条件的可用模型。")
         return
@@ -167,9 +189,13 @@ def cmd_recommend(
 @model_ranking_group.command(name="subscriptions", cls=AgentFriendlyCommand)
 @click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出")
 def cmd_subscriptions(as_json: bool) -> None:
-    """只读查看 5 大 Harness 官方订阅探测实况。"""
+    """只读查看活跃 Harness 官方订阅探测实况。"""
     snap = load_latest_snapshot()
-    subs = (snap or {}).get("harness_subscriptions") or []
+    subs = [
+        s
+        for s in ((snap or {}).get("harness_subscriptions") or [])
+        if isinstance(s, dict) and not is_kernel_disabled(str(s.get("agent_type") or ""))
+    ]
     if as_json:
         click.echo(
             json.dumps(
@@ -201,8 +227,15 @@ def cmd_subscriptions(as_json: bool) -> None:
 @model_ranking_group.command(name="status", cls=AgentFriendlyCommand)
 @click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出")
 def cmd_status(as_json: bool) -> None:
-    """只读查看最近一次排名刷新状态、覆盖率与下次定时排程时间。"""
+    """只读查看最近一次排名刷新状态、当前路由模式、冷却信号与下次定时排程时间。"""
     info = get_snapshot_status_summary()
+    overview = build_routing_overview()
+    info["main_harness"] = overview["main_harness"]
+    info["disabled_harnesses"] = overview["disabled_harnesses"]
+    info["routing_mode"] = overview["routing_mode"]
+    info["routing_reason_code"] = overview["routing_reason_code"]
+    info["routing_reason"] = overview["routing_reason"]
+    info["quota_signals"] = overview["quota_signals"]
     if as_json:
         click.echo(json.dumps(info, ensure_ascii=False, indent=2))
         return
@@ -211,6 +244,61 @@ def cmd_status(as_json: bool) -> None:
         f"日期: {info.get('snapshot_date') or '-'} | "
         f"过期: {info.get('stale')} | "
         f"下次排程: {info.get('next_scheduled_at')}"
+    )
+    click.echo(
+        f"路由状态: {overview['routing_mode']} (主底座: {overview['main_harness']}) | "
+        f"活跃冷却信号: {len(overview['quota_signals'])} 条"
+    )
+    click.echo(f"判定说明: {overview['routing_reason']}")
+
+
+@model_ranking_group.command(name="clear-cooldown", cls=AgentFriendlyCommand)
+@click.option("--harness", default=None, help="仅清除指定活跃底座的冷却信号（agy | codex | opencode | coreagent）")
+@click.option("--group", "model_group", default=None, help="配合 --harness 仅清除指定模型组冷却")
+@click.option("--signal-id", "signal_id", default=None, help="精确清除指定 signal_id")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出")
+def cmd_clear_cooldown(
+    harness: str | None,
+    model_group: str | None,
+    signal_id: str | None,
+    as_json: bool,
+) -> None:
+    """一键清除运行期 429/配额耗尽冷却信号（与 WebUI 同源 Gate 3 契约）。"""
+    from frago.ontology.contracts import ActionContractError, ontological_action
+    from frago.ontology.runtime import build_clear_runtime_quota_signals_contract
+
+    contract = build_clear_runtime_quota_signals_contract()
+
+    @ontological_action(contract)
+    def _exec(*, harness: str | None, model_group: str | None, signal_id: str | None) -> dict:
+        cleared, remaining = clear_quota_signals(
+            signal_id=signal_id,
+            harness=harness,
+            model_group=model_group,
+        )
+        overview = build_routing_overview(quota_signals=remaining)
+        return {
+            "ok": True,
+            "cleared_count": cleared,
+            "main_harness": overview["main_harness"],
+            "routing_mode": overview["routing_mode"],
+            "routing_reason_code": overview["routing_reason_code"],
+            "routing_reason": overview["routing_reason"],
+            "quota_signals": overview["quota_signals"],
+        }
+
+    try:
+        res = _exec(harness=harness, model_group=model_group, signal_id=signal_id)
+    except ActionContractError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(2)
+
+    if as_json:
+        click.echo(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    click.echo(
+        f"[OK] 已清除 {res['cleared_count']} 条冷却信号；"
+        f"当前路由模式：{res['routing_mode']} — {res['routing_reason']}"
     )
 
 

@@ -484,10 +484,8 @@ def test_timed_out_session_is_treated_as_busy_by_submit_when_idle_and_idle_age(m
 
 def test_turn_finished_releases_ontology_settled_error_only_on_ready_idle_pane(monkeypatch):
     """P0-1：选项 A 将死锁轮次收口为本体 error 后，仅当新继承会话窗格已就绪且空闲时放行。"""
-    from frago.agent_driver.driver import load_driver
+    from frago.agent_driver.drivers.claude import CLAUDE_DRIVER as claude_driver
     from frago.server.services import ui_session_runner as usr
-
-    claude_driver = load_driver("claude")
 
     class _Adapter:
         def probe_turn_completion(self, _sid):

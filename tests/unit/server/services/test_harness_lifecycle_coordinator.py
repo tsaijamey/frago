@@ -894,6 +894,14 @@ def test_wedged_backstop_option_a_e2e_preserves_tmux_and_delivers_queue_and_call
     if shutil.which("tmux") is None:
         pytest.skip("tmux not installed")
 
+    # 本 E2E 测试通过假 claude 可执行脚本验证 wedged tmux 恢复链，临时解除禁用总闸并注册 CLAUDE_DRIVER
+    import frago.ontology.runtime as ont_runtime
+    from frago.agent_driver import driver as drv_mod
+    from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
+
+    monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset())
+    monkeypatch.setitem(drv_mod._REGISTRY, "claude", CLAUDE_DRIVER)
+
     from frago.agent_driver import tmux_session as tmux_session_mod
     from frago.agent_driver.pool import WarmSessionPool
     from frago.server.services import (

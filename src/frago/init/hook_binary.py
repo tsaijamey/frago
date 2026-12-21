@@ -329,7 +329,14 @@ def sync_hook_events(hook_path: str) -> None:
 
     Only touches frago entries — other hooks are left untouched.
     Matcher values come from frago-core itself (source of truth).
+    Skipped completely while Claude Code is disabled via ontology killswitch.
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled("claude"):
+        logger.debug("Skipping Claude Code hook sync (claude is temporarily disabled)")
+        return
+
     from frago.init.configurator import CLAUDE_SETTINGS_PATH, load_claude_settings
 
     supported = query_supported_events(hook_path)

@@ -117,6 +117,13 @@ async def install_dependency(name: Literal["node", "claude-code"]):
     Note: Node.js installation on Windows is not supported.
     The response will include installation guide for manual install.
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if name == "claude-code" and is_kernel_disabled("claude"):
+        raise HTTPException(
+            status_code=410,
+            detail="Claude Code 当前已临时禁用，暂不支持安装。",
+        )
     try:
         result = InitService.install_dependency(name)
 

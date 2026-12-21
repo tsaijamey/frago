@@ -216,8 +216,8 @@ class TestDefault:
         monkeypatch.setattr(
             "frago.init.config_manager.get_main_agent_kernel", lambda: "codex", raising=False
         )
-        # codex 没装，退到清单里第一个能挑的（claude）。
-        assert workbench_agents.default_agent() == "claude"
+        # codex 没装，退到清单里第一个能挑的（coreagent）。
+        assert workbench_agents.default_agent() == "coreagent"
 
     def test_一家都挑不了时不摆一个必错的默认值(self, monkeypatch):
         drivers = {
@@ -249,8 +249,8 @@ class TestDefault:
         assert decision.agent_kernel == "codex"
         assert decision.blocked is True
         assert decision.block_reason == "agent.defaultNotInstalled"
-        # 安全兜底那份仍然给一个跑得起来的答案。
-        assert workbench_agents.default_agent() == "claude"
+        # 安全兜底那份仍然给一个跑得起来的答案（coreagent 在 _PREFERRED_ORDER 第一位）。
+        assert workbench_agents.default_agent() == "coreagent"
 
 
 class TestRequireSelectable:

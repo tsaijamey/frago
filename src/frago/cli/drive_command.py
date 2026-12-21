@@ -352,22 +352,58 @@ def _stop_kernel_worker(entry: DriveEntry) -> None:
 
 
 @click.command("start")
-@click.argument("agent_type")
+@click.argument("agent_type", required=False, default=None)
+@click.option(
+    "--harness",
+    "harness_opt",
+    default=None,
+    help="Target AgentKernel (alias for positional agent_type; omit to follow Settings default).",
+)
 @click.option(
     "--name", default=None, help="Session name (default: agent_type, auto-suffixed if taken)."
 )
 @click.option(
     "--use-profile",
+    "--profile",
+    "use_profile",
     default=None,
-    help="Saved profile (name or id) whose endpoint/model this session runs on.",
+    help="Saved profile (name or id) or 'official' whose endpoint/model this session runs on.",
 )
-def drive_start(agent_type: str, name: str | None, use_profile: str | None) -> None:
+@click.option(
+    "--model",
+    "model_opt",
+    default=None,
+    help="Explicit model override for this resident session.",
+)
+@click.option(
+    "--vision",
+    "requires_vision",
+    is_flag=True,
+    help="Session requires image/vision input; blocks pure-text models.",
+)
+def drive_start(
+    agent_type: str | None,
+    harness_opt: str | None,
+    name: str | None,
+    use_profile: str | None,
+    model_opt: str | None,
+    requires_vision: bool,
+) -> None:
     """Start a resident session and wait until the driver's ready_signal fires."""
     from frago.employee.service import (
         CloneRecursionForbiddenError,
+        CloneRoutingError,
         ExecutionRoleDispatchForbiddenError,
         check_execution_role_worker_dispatch_guard,
+        resolve_and_validate_session_routing,
     )
+    from frago.init.agent_core import (
+        AgentKernelUnavailable,
+        enforce_role_kernel,
+        role_kernel_decision,
+    )
+    from frago.init.profile_manager import OFFICIAL_ID, WORKER_ROLE
+    from frago.ontology.runtime import ROLE_MAIN, is_kernel_disabled
 
     try:
         check_execution_role_worker_dispatch_guard()
@@ -375,23 +411,59 @@ def drive_start(agent_type: str, name: str | None, use_profile: str | None) -> N
         click.echo(exc.message, err=True)
         sys.exit(3)
 
+    explicit_kernel = (harness_opt or agent_type or "").strip() or None
+    if explicit_kernel and is_kernel_disabled(explicit_kernel):
+        click.echo(
+            f"Error: {explicit_kernel} 当前已临时禁用，请改用其他活跃底座（agy / codex / opencode / coreagent）。",
+            err=True,
+        )
+        sys.exit(2)
+
+    if not explicit_kernel:
+        try:
+            decision = role_kernel_decision(ROLE_MAIN)
+            agent_type = enforce_role_kernel(decision)
+        except AgentKernelUnavailable as exc:
+            click.echo(f"Error: {exc}", err=True)
+            sys.exit(3)
+    else:
+        agent_type = explicit_kernel
+
     # agent_type 无 driver → 列出已注册 agent_type（负反馈）。
     try:
-        load_driver(agent_type)
+        driver = load_driver(agent_type)
     except KeyError:
         click.echo(f"Error: no driver registered for agent_type {agent_type!r}.", err=True)
         click.echo(f"  Known agent types: {', '.join(_known_agent_types()) or '<none>'}", err=True)
         sys.exit(1)
 
-    # profile 翻译与一次性路径同源（同一个 driver.profile_env），常驻会话因此能选模型。
-    # 局部导入：agent_command 反过来引用本模块的 DRIVE_SUBCOMMANDS，模块级会成环。
-    # profile 名不存在时 _resolve_profile_env 自己打可读错误并非零退出，NEVER 静默按
-    # 无 profile 起会话——那正是逼 agent 去改用户 opencode 配置的那个缺口。
-    session_env: dict[str, str] = {}
-    if use_profile:
-        from frago.cli.agent_command import _resolve_profile_env
+    # 公共会话级路由防呆（支持 official / 按名匹配 / 通道校验 / --vision 防呆 / WORKER_ROLE 绑定）
+    try:
+        routing = resolve_and_validate_session_routing(
+            target_harness=agent_type,
+            requested_profile=use_profile,
+            explicit_model=model_opt,
+            requires_vision=requires_vision,
+            default_role=WORKER_ROLE,
+        )
+    except CloneRoutingError as exc:
+        click.echo(exc.message, err=True)
+        sys.exit(2)
 
-        session_env.update(_resolve_profile_env(use_profile, agent_type))
+    session_env: dict[str, str] = {}
+    resolved_prof_obj = routing.get("profile_obj")
+    if routing.get("profile_id") == OFFICIAL_ID:
+        from frago.init.subscription_probe import CLEAN_ENV_STRIP_KEYS
+
+        for k in CLEAN_ENV_STRIP_KEYS:
+            session_env.pop(k, None)
+    elif resolved_prof_obj is not None and driver.profile_env is not None:
+        session_env.update(driver.profile_env(resolved_prof_obj))
+
+    effective_model = routing.get("model")
+    if effective_model:
+        session_env["ANTHROPIC_MODEL"] = str(effective_model)
+
     # 子会话必须自知是 worker：CLAUDE.md 角色判定靠这个变量阻断 worker 再拉 worker 的
     # 递归。最后落键，profile 翻译结果 NEVER 覆盖它。
     session_env["FRAGO_AGENT_ROLE"] = "worker"
@@ -408,7 +480,13 @@ def drive_start(agent_type: str, name: str | None, use_profile: str | None) -> N
     runner = make_runner()
     pool = WarmSessionPool(runner=runner)
     try:
-        session = pool.acquire(agent_type, resolved, cwd, env=session_env)
+        session = pool.acquire(
+            agent_type,
+            resolved,
+            cwd,
+            env=session_env,
+            model=str(effective_model) if effective_model else None,
+        )
     except FileNotFoundError:
         click.echo(
             "Error: tmux not found. Please install tmux first (e.g. brew install tmux).", err=True

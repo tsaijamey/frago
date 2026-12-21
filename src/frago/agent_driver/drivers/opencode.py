@@ -118,7 +118,28 @@ _PERMISSION_MENU = (
 # 不静默挂到超时。只认带明确失败语义的组合——NEVER 放裸 ``login`` / ``sign in``
 # 这类良性提示词，它们会出现在启动横幅与普通答案正文里，当帧误判会让本轮在刚
 # 提交时就以 needs_input 提前返回（claude 侧 20260717 已实证过这个坑）。
-_NEEDS_INPUT = PaneMatcher(
+class _OpencodeNeedsInput(PaneMatcher):
+    """OpenCode 阻断门：仅在隔离底部控制区命中限流/配额耗尽时安全回流运行期冷却信号。"""
+
+    def matches(self, text: str) -> bool:
+        m = self.regex.search(text)
+        if m is None:
+            return False
+        tail_lines = [ln for ln in text.splitlines() if ln.strip()][-12:]
+        tail_block = "\n".join(tail_lines)
+        if self.regex.search(tail_block):
+            try:
+                from frago.ranking.store import observe_runtime_quota_text
+
+                observe_runtime_quota_text(
+                    "opencode", tail_block, model_group="default", source="driver_pane"
+                )
+            except Exception:
+                pass
+        return True
+
+
+_NEEDS_INPUT = _OpencodeNeedsInput(
     name="opencode-needs-input",
     pattern=(
         r"(?i:invalid api key|api key.*(?:invalid|expired)"

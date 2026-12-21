@@ -45,17 +45,20 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from frago.init.profile_manager import APIProfile
 
-# Order is the order the UI lists them in. claude first: it is the target
-# activation has always meant, and the default when a caller names none.
-# coreagent is last because it is the odd one out in landing spot, not in
-# concept: activating it binds the connection on frago's own store instead of
-# writing a file. It belongs here because the person switching a connection
-# means it for every kernel they run, and the built-in one was the only kernel
-# left out — which is how its window declaration never reached it.
-AGENT_TARGETS: tuple[str, ...] = ("claude", "opencode", "codex", "agy", "coreagent")
+from frago.ontology.runtime import is_kernel_disabled
 
-# Built-in CoreAgent plus all four external Harness CLIs managed on the Settings -> General matrix.
-HARNESS_TARGETS: tuple[str, ...] = ("coreagent", "claude", "codex", "opencode", "agy")
+_ALL_AGENT_TARGETS: tuple[str, ...] = ("claude", "opencode", "codex", "agy", "coreagent")
+_ALL_HARNESS_TARGETS: tuple[str, ...] = ("coreagent", "claude", "codex", "opencode", "agy")
+
+# Active activation targets (excluding temporarily disabled kernels).
+AGENT_TARGETS: tuple[str, ...] = tuple(
+    t for t in _ALL_AGENT_TARGETS if not is_kernel_disabled(t)
+)
+
+# Built-in CoreAgent plus active external Harness CLIs managed on the Settings -> General matrix.
+HARNESS_TARGETS: tuple[str, ...] = tuple(
+    t for t in _ALL_HARNESS_TARGETS if not is_kernel_disabled(t)
+)
 
 DISPLAY_NAMES: dict[str, str] = {
     "coreagent": "CoreAgent",
@@ -81,10 +84,18 @@ HARNESS_PROTOCOLS: dict[str, tuple[str, str]] = {
     "agy": ("gemini", "Gemini / 厂商 CLI"),
 }
 
-# What activation meant before targets existed. Callers that name no targets
-# (the CLI, older API clients, re-applying an edited profile) keep getting
-# exactly the old behavior.
-DEFAULT_TARGETS: tuple[str, ...] = ("claude",)
+# Default activation target when caller names none: never implicitly touch disabled ~/.claude/settings.json.
+DEFAULT_TARGETS: tuple[str, ...] = ("coreagent",)
+
+
+def active_agent_targets() -> tuple[str, ...]:
+    """Return active AGENT_TARGETS respecting dynamic DISABLED_AGENT_KERNELS changes."""
+    return tuple(t for t in _ALL_AGENT_TARGETS if not is_kernel_disabled(t))
+
+
+def active_harness_targets() -> tuple[str, ...]:
+    """Return active HARNESS_TARGETS respecting dynamic DISABLED_AGENT_KERNELS changes."""
+    return tuple(t for t in _ALL_HARNESS_TARGETS if not is_kernel_disabled(t))
 
 
 @dataclass(frozen=True)
@@ -186,6 +197,8 @@ _PROTOCOL_NAMES = {
 
 def can_apply_to(profile: APIProfile, agent_type: str) -> bool:
     """Whether ``profile`` can be applied to ``agent_type``'s local configuration."""
+    if is_kernel_disabled(agent_type):
+        return False
     from frago.init.profile_manager import KIND_ENDPOINT, KIND_VENDOR_CLI, profile_channel
 
     if agent_type in ("coreagent", "claude", "opencode"):
@@ -250,8 +263,8 @@ def check_codex_profile_readiness(profile: APIProfile) -> dict[str, object]:
 
 
 def list_targets() -> list[TargetStatus]:
-    """Every known agent CLI, offerable or not, in display order."""
-    return [target_status(agent_type) for agent_type in AGENT_TARGETS]
+    """Every active agent CLI, offerable or not, in display order."""
+    return [target_status(agent_type) for agent_type in active_agent_targets()]
 
 
 def selectable_targets() -> list[str]:
@@ -260,17 +273,7 @@ def selectable_targets() -> list[str]:
 
 
 def resolve_targets(requested: Sequence[str] | None) -> list[str]:
-    """Validate a requested target list, or fall back to the historical default.
-
-    ``None`` means the caller has no opinion, and gets what activation has
-    always done: Claude Code, without an installed check. That check is skipped
-    deliberately — writing settings.json for a claude that is not on PATH is
-    what frago did for its whole life, and failing there would break profile
-    switching for anyone whose claude lives somewhere the search misses.
-
-    An explicit list is held to both halves, and each rejection says which half
-    failed, because "opencode cannot be activated" is not actionable and
-    "opencode is not installed on this machine" is.
+    """Validate a requested target list, or fall back to safe active default.
 
     Raises:
         ValueError: With a message meant to be shown to the user as-is.
@@ -284,12 +287,18 @@ def resolve_targets(requested: Sequence[str] | None) -> list[str]:
     if not asked:
         raise ValueError("Pick at least one agent CLI to activate this profile on")
 
-    unknown = sorted(asked - set(AGENT_TARGETS))
+    for raw_t in sorted(asked):
+        if is_kernel_disabled(raw_t):
+            name = DISPLAY_NAMES.get(raw_t, raw_t)
+            raise ValueError(f"{name} 当前已临时禁用，无法作为配置激活目标")
+
+    active_targets = active_agent_targets()
+    unknown = sorted(asked - set(active_targets))
     if unknown:
-        known = ", ".join(AGENT_TARGETS)
+        known = ", ".join(active_targets)
         raise ValueError(f"Unknown agent CLI {unknown[0]!r} (expected one of: {known})")
 
-    for agent_type in AGENT_TARGETS:
+    for agent_type in active_targets:
         if agent_type not in asked:
             continue
         status = target_status(agent_type)
@@ -302,26 +311,13 @@ def resolve_targets(requested: Sequence[str] | None) -> list[str]:
                 "install it first, or leave it unchecked"
             )
 
-    return [t for t in AGENT_TARGETS if t in asked]
+    return [t for t in active_targets if t in asked]
 
 
 def apply_profile(profile: APIProfile, targets: Sequence[str]) -> None:
-    """Write this profile into each target's own config.
-
-    A native kernel has no config of its own to write: its configuration *is*
-    the store, and the connection is already in it. Putting one on it is a
-    binding, which the caller records on the store it is already holding —
-    there is nothing this function could do to the filesystem for it, and
-    inventing a file here would create a second source of truth for what
-    connection the built-in kernel runs on.
-
-    A target whose driver cannot apply is skipped rather than raising: the
-    caller has already been through ``resolve_targets`` for anything the person
-    chose, and the remaining path here is frago re-applying its own stored
-    target list after that CLI stopped being supported.
-    """
+    """Write this profile into each target's own config (skipping disabled/native kernels)."""
     for agent_type in targets:
-        if is_native_kernel(agent_type):
+        if is_kernel_disabled(agent_type) or is_native_kernel(agent_type):
             continue
         try:
             apply = _driver(agent_type).profile_apply
@@ -332,24 +328,14 @@ def apply_profile(profile: APIProfile, targets: Sequence[str]) -> None:
 
 
 def revert_targets(targets: Sequence[str]) -> None:
-    """Undo activation on each target, restoring what was there before frago.
-
-    A native kernel has nothing to hand back: no file was written for it, and
-    the binding is cleared by the caller on the store.
-
-    Reverting is best-effort per target: one CLI's config being unwritable must
-    not leave the others stuck in a half-activated state, so a failure is
-    carried and re-raised only after every target has had its turn.
-    """
+    """Undo activation on each target, restoring what was there before frago."""
     first_error: Exception | None = None
     for agent_type in targets:
-        if is_native_kernel(agent_type):
+        if is_kernel_disabled(agent_type) or is_native_kernel(agent_type):
             continue
         try:
             revert = _driver(agent_type).profile_revert
         except KeyError:
-            # An agent type recorded by an older/newer build that this one does
-            # not know. Nothing to revert, and nothing worth failing over.
             continue
         if revert is None:
             continue
@@ -376,10 +362,10 @@ def clear_native_models_cache(agent_type: str | None = None) -> None:
 def apply_native_model(agent_type: str, model: str | None) -> None:
     """Write or clear the top-level native ``model`` key in ``agent_type``'s CLI config.
 
-    Never writes third-party provider / API Key / BASE_URL. No-op for native kernels
-    (e.g. ``coreagent``) or drivers without ``native_model_apply``.
+    Never writes third-party provider / API Key / BASE_URL. No-op for disabled/native kernels
+    or drivers without ``native_model_apply``.
     """
-    if is_native_kernel(agent_type):
+    if is_kernel_disabled(agent_type) or is_native_kernel(agent_type):
         return
     try:
         driver = _driver(agent_type)
@@ -392,7 +378,7 @@ def apply_native_model(agent_type: str, model: str | None) -> None:
 
 def read_native_model(agent_type: str) -> str | None:
     """Read-only probe of ``agent_type``'s persistent CLI config top-level ``model``."""
-    if is_native_kernel(agent_type):
+    if is_kernel_disabled(agent_type) or is_native_kernel(agent_type):
         return None
     try:
         driver = _driver(agent_type)
@@ -417,7 +403,7 @@ def list_native_models_with_source(
     Caches live results per ``agent_type`` for 60s so switching tabs in Settings
     does not repeatedly spawn CLI subprocesses.
     """
-    if is_native_kernel(agent_type):
+    if is_kernel_disabled(agent_type) or is_native_kernel(agent_type):
         return [], "fallback"
     try:
         driver = _driver(agent_type)

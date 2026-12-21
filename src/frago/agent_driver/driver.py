@@ -538,6 +538,10 @@ def has_native_transcript(agent_type: str) -> bool:
     """
     if runs_on_kernel(agent_type):
         return True
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled(agent_type):
+        return True
     try:
         return load_driver(agent_type).has_native_transcript
     except KeyError:
@@ -548,31 +552,42 @@ _REGISTRY: dict[str, AgentDriver] = {}
 
 
 def register_driver(driver: AgentDriver) -> None:
-    """注册一个 driver；重复注册同 agent_type 覆盖旧值。"""
+    """注册一个 driver；重复注册同 agent_type 覆盖旧值。代码层临时禁用的内核自动忽略。"""
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled(driver.agent_type):
+        return
     _REGISTRY[driver.agent_type] = driver
 
 
 def registered_drivers() -> dict[str, AgentDriver]:
-    """已注册的全部 driver（agent_type → driver）的快照。
+    """已注册的全部活跃 driver（agent_type → driver）的快照。
 
     "本机支持哪几家"只有这一份判据。上层要列客户端时照着它遍历，NEVER 另写一张
     名单——两张名单迟早各走各的，那时新接的一家在界面上根本不出现，而接它的人
-    在 driver 侧看不出少了什么。
+    在 driver 侧看不出少了什么。代码层临时禁用的内核在此统一过滤。
     """
     import frago.agent_driver.drivers  # noqa: F401 — 触发各 driver 自注册
+    from frago.ontology.runtime import is_kernel_disabled
 
-    return dict(_REGISTRY)
+    return {k: v for k, v in _REGISTRY.items() if not is_kernel_disabled(k)}
 
 
 def load_driver(agent_type: str) -> AgentDriver:
-    """按 agent key 加载 driver；未注册抛 KeyError。"""
+    """按 agent key 加载 driver；代码层临时禁用或未注册均抛 KeyError。"""
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled(agent_type):
+        raise KeyError(f"agent_type={agent_type!r} is temporarily disabled")
+
     # 延迟导入触发各 driver 模块自注册，避免循环依赖。
     import frago.agent_driver.drivers  # noqa: F401
 
     try:
         return _REGISTRY[agent_type]
     except KeyError as exc:
-        known = ", ".join(sorted(_REGISTRY)) or "<none>"
+        active = registered_drivers()
+        known = ", ".join(sorted(active)) or "<none>"
         raise KeyError(
             f"no driver registered for agent_type={agent_type!r} (known: {known})"
         ) from exc

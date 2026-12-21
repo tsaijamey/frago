@@ -15,9 +15,12 @@ from frago.session.models import ACTIVE_AGENT_TYPES
 
 class TestKnownAgentCores:
     def test_returns_only_active_five_cores_excluding_reserved_placeholders(self) -> None:
+        from frago.ontology.runtime import active_agent_kernels
+
         cores = known_agent_cores()
         assert cores == {t.value for t in ACTIVE_AGENT_TYPES}
-        assert cores == {"claude", "opencode", "codex", "coreagent", "agy"}
+        assert cores == set(active_agent_kernels())
+        assert "claude" not in cores
         assert "cursor" not in cores
         assert "cline" not in cores
 

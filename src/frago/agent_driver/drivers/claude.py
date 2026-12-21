@@ -1175,8 +1175,7 @@ def _list_native_models() -> list[dict[str, str]]:
     return [{"id": mid, "label": label} for mid, label in _CLAUDE_NATIVE_MODELS]
 
 
-register_driver(
-    AgentDriver(
+CLAUDE_DRIVER = AgentDriver(
         agent_type="claude",
         launch_command=_launch,
         display_name="Claude Code",
@@ -1217,4 +1216,5 @@ register_driver(
         is_busy=is_terminal_busy,
         profile_mode="file_and_env",
     )
-)
+
+register_driver(CLAUDE_DRIVER)

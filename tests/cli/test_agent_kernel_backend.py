@@ -61,11 +61,21 @@ def fake_kernel(monkeypatch):
 @pytest.fixture
 def fake_profiles(monkeypatch):
     """把 profiles.json 换成一个只有一条的假 store（名字与 id 不同，便于查翻译）。"""
-    store = SimpleNamespace(
-        profiles=[SimpleNamespace(name=PROFILE_NAME, id=PROFILE_ID)],
+    import frago.init.profile_manager as pm
+    from frago.init.profile_manager import APIProfile, ProfileStore
+
+    store = ProfileStore(
+        profiles=[
+            APIProfile(
+                id=PROFILE_ID,
+                name=PROFILE_NAME,
+                endpoint_type="deepseek",
+                api_key="sk-test-kernel",
+                default_model="glm-5.3",
+            )
+        ],
         active_profile_id=PROFILE_ID,
     )
-    import frago.init.profile_manager as pm
 
     monkeypatch.setattr(pm, "load_profiles", lambda: store)
     return store

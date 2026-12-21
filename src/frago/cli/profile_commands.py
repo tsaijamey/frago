@@ -156,7 +156,7 @@ def _kernel_availability_suffix(decision) -> str:
     "targets",
     multiple=True,
     help="main only: which cli-agents to write it into (repeatable). "
-         "Omit to keep frago's historical default (claude).",
+         "Omit to use frago's default active target (coreagent).",
 )
 def profile_bind(role: str, connection: str, targets: tuple[str, ...]):
     """把一个角色指向一条连接。CONNECTION 填 profile 名、id，或 official。

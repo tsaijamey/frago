@@ -33,20 +33,20 @@ class _FakePool:
 
 def test_warm_acquires_when_absent():
     pool = _FakePool()
-    runner = PaTmuxRunner(pool=pool)
+    runner = PaTmuxRunner(pool=pool, agent_type="codex")
     assert runner.warm("conv-x") is True
     assert pool.acquired == ["conv-x"]
 
 
 def test_warm_skips_alive():
     pool = _FakePool(present={"conv-y": _FakeSession(alive=True)})
-    runner = PaTmuxRunner(pool=pool)
+    runner = PaTmuxRunner(pool=pool, agent_type="codex")
     assert runner.warm("conv-y") is False
     assert pool.acquired == []
 
 
 def test_warm_rebuilds_dead():
     pool = _FakePool(present={"conv-z": _FakeSession(alive=False)})
-    runner = PaTmuxRunner(pool=pool)
+    runner = PaTmuxRunner(pool=pool, agent_type="codex")
     assert runner.warm("conv-z") is True
     assert pool.acquired == ["conv-z"]

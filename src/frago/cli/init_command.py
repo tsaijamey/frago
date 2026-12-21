@@ -409,7 +409,10 @@ def _check_and_install_dependencies(non_interactive: bool = False) -> bool:
         else:
             reporter.item_error("frago-core", core_result.error or "not found")
 
-    for opt_name in ("claude-code", "node", "tmux"):
+    from frago.ontology.runtime import is_kernel_disabled
+
+    opt_names = ("node", "tmux") if is_kernel_disabled("claude") else ("claude-code", "node", "tmux")
+    for opt_name in opt_names:
         opt_result = results.get(opt_name)
         if opt_result and opt_result.installed:
             reporter.item_added(opt_name, f"{opt_result.version or 'installed'} (optional)")
@@ -505,7 +508,9 @@ def _handle_missing_dependencies(
         click.echo()
         return
 
-    if "claude-code" in missing:
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if "claude-code" in missing and not is_kernel_disabled("claude"):
         _install_claude_code_with_progress()
 
 

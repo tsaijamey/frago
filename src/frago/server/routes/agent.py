@@ -49,6 +49,14 @@ async def start_agent(request: AgentStartRequest) -> TaskItemResponse:
         HTTPException: 500 if agent fails to start
     """
     from datetime import datetime
+    from frago.init.agent_core import role_kernel_decision
+    from frago.ontology.runtime import ROLE_MAIN, is_kernel_disabled
+
+    if request.agent_type and is_kernel_disabled(request.agent_type):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{request.agent_type} 当前已临时禁用，请改用其他活跃底座。",
+        )
 
     result = AgentService.start_task(
         prompt=request.prompt,
@@ -70,12 +78,13 @@ async def start_agent(request: AgentStartRequest) -> TaskItemResponse:
     # Schedule delayed refresh to update task list
     asyncio.create_task(_delayed_refresh())
 
+    resolved_agent = result.get("agent_type") or role_kernel_decision(ROLE_MAIN).resolved_kernel
     return TaskItemResponse(
         id=result.get("id", ""),
         title=result.get("title", request.prompt),
         status="running",
         project_path=result.get("project_path") or request.project_path,
-        agent_type=result.get("agent_type", "claude"),
+        agent_type=resolved_agent,
         started_at=started_at,
         completed_at=None,
         duration_ms=None,

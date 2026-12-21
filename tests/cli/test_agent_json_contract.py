@@ -39,8 +39,9 @@ def run_agent(monkeypatch):
 
     def _run(outcome, *args: str):
         _install(outcome)
+        extra = [] if ("--agent-type" in args or "--harness" in args) else ["--agent-type", "codex"]
         return CliRunner().invoke(
-            agent, ["--session-id", SID, "--no-monitor", *args, "ping"]
+            agent, ["--session-id", SID, "--no-monitor", *extra, *args, "ping"]
         )
 
     return _run

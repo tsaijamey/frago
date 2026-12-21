@@ -507,7 +507,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 89
+        assert len(base_reg.classes) == 92
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -720,7 +720,10 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 89
+        assert len(reg.classes) == 92
+        assert "HarnessQuotaStatus" in reg.classes
+        assert "RuntimeQuotaSignal" in reg.classes
+        assert "ModelRoutingModeState" in reg.classes
         assert "EmployeeWorkSourceState" in reg.classes
         assert "EmployeeActivityState" in reg.classes
         assert "ChannelRenderingCapability" in reg.classes
@@ -1812,7 +1815,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         record, proj = svc.hire(
             "ops-sentinel",
             title="运维巡检固定员工",
-            agent_kernel="claude",
+            agent_kernel="agy",
             description="负责服务器巡检知识域与监控配方",
             knowledge_domains=["ops-runbook"],
             recipes=["server_health"],
@@ -1823,7 +1826,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         assert proj.post.ontological_id() == "post:ops-sentinel"
         assert (
             proj.employee_role.ontological_id()
-            == "DomainEmployeeRole:kernel:claude@post:ops-sentinel"
+            == "DomainEmployeeRole:kernel:agy@post:ops-sentinel"
         )
 
         # Switching AgentKernel (~R) preserves EmployeePostResource (+R) identity
@@ -1971,7 +1974,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         record = ensure_builtin_stock_employee()
         assert record.member_post_id == "stock"
         assert record.title == DEFAULT_STOCK_EMPLOYEE_SPEC["title"]
-        assert record.agent_kernel == "claude"
+        assert record.agent_kernel == "coreagent"
         assert record.role_type == "execution"
         assert (emp_dir / "stock.json").is_file()
         assert "证券投研" in record.work_scope
@@ -2064,7 +2067,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         # 5. 业务语境块：三段齐全，且带上真实目录清单（内置 stock 职能类型为 execution）
         block = svc.build_business_context_block("stock")
         assert block.startswith(
-            '<frago-employee id="stock" title="Stock 投研与策略专员" kernel="claude" role_type="execution">'
+            '<frago-employee id="stock" title="Stock 投研与策略专员" kernel="coreagent" role_type="execution">'
         )
         assert block.rstrip().endswith("</frago-employee>")
         assert "【员工身份与工作范畴】" in block
@@ -2078,7 +2081,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         assert "【自动挂载的 ~/.frago/data 业务数据底账】" in block
 
         # 没绑任何领地的岗位：只剩身份那一段，不出现空的数据/工具标题
-        svc.hire("bare-post", title="空岗位", agent_kernel="claude")
+        svc.hire("bare-post", title="空岗位", agent_kernel="coreagent")
         bare_block = svc.build_business_context_block("bare-post")
         assert "【员工身份与工作范畴】" in bare_block
         assert "【自动挂载的 ~/.frago/data 业务数据底账】" not in bare_block
@@ -2520,7 +2523,7 @@ class TestEmployeeLedgerProactiveSweep:
         assert wrapped.endswith("跑一下 DMA")
 
         # 没有账本的岗位：语境块照常给身份，但不出现空的账本标题
-        svc.hire("bare-post", title="空岗位", agent_kernel="claude")
+        svc.hire("bare-post", title="空岗位", agent_kernel="coreagent")
         bare = svc.build_business_context_block("bare-post", auto_sync=False)
         assert "【本岗位业务词汇与隐含语义速查】" not in bare
         assert "【近期活跃事项与最新结论】" not in bare
@@ -3232,7 +3235,7 @@ class TestEmployeeLedgerProactiveSweep:
         svc.hire(
             "stock",
             title="Stock 投研与策略专员",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="execution",
             description="专门负责股票与 ETF 全场景投研工作：标的调研、策略验证与归因分析。",
             work_scope="负责股票与 ETF 的证券投研全场景，含 DMA 类信号与波动率因子。",
@@ -3777,7 +3780,14 @@ class TestAgentKernelOntologyAndProjector:
         )
 
         all_kernels = list_agent_kernels()
-        assert set(all_kernels) == {"claude", "agy", "opencode", "codex", "coreagent"}
+        assert set(all_kernels) == {"agy", "opencode", "codex", "coreagent"}
+        assert set(list_agent_kernels(include_disabled=True)) == {
+            "claude",
+            "agy",
+            "opencode",
+            "codex",
+            "coreagent",
+        }
 
         claude_meta = get_agent_kernel_metadata("claude")
         assert claude_meta["name"] == "claude"

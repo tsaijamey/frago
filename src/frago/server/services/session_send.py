@@ -208,8 +208,14 @@ def resolve_target(session_id: str, *, cwd_hint: str | None = None) -> SendTarge
         )
 
     if family == "claude-code":
+        from frago.ontology.runtime import is_kernel_disabled
+
         transcript = tc.locate_transcript(session_id)
         if transcript is not None:
+            if is_kernel_disabled("claude"):
+                raise SessionNotResumable(
+                    "Claude Code 当前已临时禁用，历史会话仅支持只读查阅，无法续聊"
+                )
             recorded = _recorded_cwd(transcript)
             return SendTarget(
                 session_id,
@@ -218,12 +224,21 @@ def resolve_target(session_id: str, *, cwd_hint: str | None = None) -> SendTarge
                 _fallback_cwd(recorded, cwd_hint),
                 is_new=False,
             )
+        # 历史已同步落盘在 ~/.frago/sessions/claude/<sid> 或 claude-misc/<sid> 的也属于历史 Claude 会话
+        if is_kernel_disabled("claude"):
+            import os
+
+            raw_home = os.environ.get("FRAGO_HOME", "").strip()
+            frago_home = Path(raw_home).expanduser() if raw_home else (Path.home() / ".frago")
+            for bucket in ("claude", "claude-misc"):
+                d = frago_home / "sessions" / bucket / session_id
+                if d.is_dir() or (d / "raw.jsonl").is_file():
+                    raise SessionNotResumable(
+                        "Claude Code 当前已临时禁用，历史会话仅支持只读查阅，无法续聊"
+                    )
         live = _coreagent_cwd(session_id)
         if live:
             return SendTarget(session_id, "coreagent", COREAGENT_AGENT, live, is_new=False)
-        # 档案里没有这个裸 UUID：本机唯一能保证一定存在的内置内核是 CoreAgent，且它原生支持
-        # ``--session-id`` 建新会话；首轮落盘到 ``~/.frago/coreagent/sessions/`` 后，下一次
-        # ``detect_family`` 与会话清单都会直接认出它是 CoreAgent 会话。
         return SendTarget(session_id, "coreagent", COREAGENT_AGENT, cwd_hint, is_new=True)
 
     if family == "codex":

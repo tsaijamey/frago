@@ -74,7 +74,7 @@ def _fresh_pa() -> PrimaryAgentService:
 def test_runner_reuses_session_and_injects_bootstrap_once():
     """同一 session_key 连发两条：首轮 bootstrap 独立一轮 + 消息一轮，次轮只发 prompt、复用同一会话。"""
     pool = FakePool()
-    runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
 
     runner.run("thread-A", "msg-1", bootstrap="BOOT")
     runner.run("thread-A", "msg-2", bootstrap="BOOT")
@@ -88,7 +88,7 @@ def test_runner_reuses_session_and_injects_bootstrap_once():
 
 def test_runner_fallback_key_when_no_thread():
     pool = FakePool()
-    runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     runner.run(None, "msg", bootstrap="BOOT")
     assert pool.runs[0][0] == PaTmuxRunner.FALLBACK_KEY
 
@@ -96,7 +96,7 @@ def test_runner_fallback_key_when_no_thread():
 def test_runner_evict_rebuilds_with_bootstrap():
     """evict 后下一轮 run 重新注入 bootstrap（会话已不在）。"""
     pool = FakePool()
-    runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     runner.run("thread-A", "msg-1", bootstrap="BOOT")  # runs: BOOT, msg-1
     assert runner.evict("thread-A") is True
     runner.run("thread-A", "msg-2", bootstrap="BOOT")  # 会话已驱逐 → 重注入: BOOT, msg-2
@@ -114,7 +114,7 @@ def test_ok_branch_does_not_deliver_delivery_decoupled(monkeypatch):
     svc = _fresh_pa()
     pool = FakePool()
     pool.reply_text = "你好，已经查好了。"
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
 
     # bootstrap 构建走真实路径成本高且依赖 board；mock 成轻量返回。
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("BOOT", "route"))  # noqa: ARG005
@@ -139,7 +139,7 @@ def test_runner_returns_full_turnresult():
     pool.reply_text = "hi"
     pool.status = "needs_input"
     pool.raw_delta = "menu"
-    runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     res = runner.run("thread-A", "msg")
     assert isinstance(res, TurnResult)
     assert res.text == "hi"
@@ -158,7 +158,7 @@ def test_run_sets_no_wall_clock_by_default():
     挤掉，一轮的工具调用与后台 worker 连同产出一起丢。
     """
     pool = FakePool()
-    runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
 
     runner.run("thread-A", "msg-1", bootstrap="BOOT")
 
@@ -169,10 +169,10 @@ def test_run_sets_no_wall_clock_by_default():
 def test_run_and_warm_inject_bootstrap_with_the_same_cap():
     """同一件事（注入 bootstrap）在 run / warm 两条路上 MUST 是同一个值。"""
     run_pool = FakePool()
-    PaTmuxRunner(pool=run_pool, cwd="/tmp").run("conv-x", "msg", bootstrap="BOOT")
+    PaTmuxRunner(pool=run_pool, cwd="/tmp", agent_type="codex").run("conv-x", "msg", bootstrap="BOOT")
 
     warm_pool = FakePool()
-    PaTmuxRunner(pool=warm_pool, cwd="/tmp").warm("conv-x", bootstrap="BOOT")
+    PaTmuxRunner(pool=warm_pool, cwd="/tmp", agent_type="codex").warm("conv-x", bootstrap="BOOT")
 
     assert run_pool.runs[0][1] == warm_pool.runs[0][1] == "BOOT"
     assert run_pool.timeouts[0] == warm_pool.timeouts[0] is None
@@ -181,7 +181,7 @@ def test_run_and_warm_inject_bootstrap_with_the_same_cap():
 def test_run_still_honours_an_explicit_cap():
     """显式传正数的调用方（探活之类）不受影响——opt-in 的卡表一点没少。"""
     pool = FakePool()
-    runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
 
     runner.run("thread-A", "msg", timeout_s=30.0)
 
@@ -192,7 +192,7 @@ def test_dispatch_does_not_impose_a_wall_clock(monkeypatch):
     """真实派发路径不传 timeout —— 落到缺省，也就是不设上限。"""
     svc = _fresh_pa()
     pool = FakePool()
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("BOOT", "route"))  # noqa: ARG005
 
     async def _deliver(text, route):  # noqa: ARG001
@@ -212,7 +212,7 @@ def test_needs_input_delivers_prompt_and_suspends_without_requeue(monkeypatch):
     pool = FakePool()
     pool.status = "needs_input"
     pool.raw_delta = "╭────────╮\n│ Do you want to proceed?\n│ ❯ 1. Yes\n│   2. No\n╰────────╯"
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("BOOT", "route"))  # noqa: ARG005
 
     rotated: list[str | None] = []
@@ -254,7 +254,7 @@ def test_failed_turn_records_failed_schedule_and_redacted_diagnostics(monkeypatc
     secret = "pa-secret-value-123"
     long_tail = "x" * 260
     pool.reply_text = f"startup empty exit; api_key={secret}; {long_tail}"
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
     scheduler = Mock()
     svc._scheduler_service = scheduler
@@ -312,7 +312,7 @@ def test_consecutive_error_turns_keep_failure_count_and_evict_session(monkeypatc
     pool = FakePool()
     pool.status = "error"
     pool.reply_text = "idle-empty-exit"
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
     monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)  # noqa: ARG005
 
@@ -338,7 +338,7 @@ def test_startup_error_and_circuit_breaker_writeback_failed_schedules(monkeypatc
 
     svc = _fresh_pa()
     pool = FakePool()
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
     monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)  # noqa: ARG005
     scheduler = Mock()
@@ -385,7 +385,7 @@ def test_failed_turn_routes_through_svc_writeback_schedules(monkeypatch):
     pool = FakePool()
     pool.status = "error"
     pool.reply_text = "failed turn"
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("", "route"))  # noqa: ARG005
     monkeypatch.setattr("frago.telemetry.trace.trace_entry", lambda **kw: None)  # noqa: ARG005
     called: list[tuple[list[dict], str]] = []
@@ -407,7 +407,7 @@ def test_ok_status_clears_suspended(monkeypatch):
     svc = _fresh_pa()
     pool = FakePool()
     pool.reply_text = "好的，处理完了。"
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     svc._suspended_convs.add("thread-A")
     monkeypatch.setattr(svc, "_build_bootstrap_prompt", lambda **kw: ("BOOT", "route"))  # noqa: ARG005
 
@@ -430,7 +430,7 @@ def test_rotation_evicts_resident_session_and_resets_counter():
     svc = _fresh_pa()
     pool = FakePool()
     pool.live.add("thread-A")  # 假装会话已活
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     svc._accumulated_tokens["thread-A"] = pa_mod.ROTATION_TOKEN_THRESHOLD + 1
     svc._rotation_count["thread-A"] = 2
 
@@ -496,7 +496,7 @@ def test_compact_idle_sends_slash_compact_and_keeps_session_alive(monkeypatch):
     sess = _IdleSession(idle=True)
     pool = _CompactPool(session=sess)
     pool.live.add("thread-A")
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     svc._accumulated_tokens["thread-A"] = 999
     svc._total_turns["thread-A"] = 7
     svc._rotation_count["thread-A"] = 2
@@ -523,7 +523,7 @@ def test_compact_busy_skips_without_kill(monkeypatch):
     sess = _IdleSession(idle=False)
     pool = _CompactPool(session=sess)
     pool.live.add("thread-A")
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     svc._accumulated_tokens["thread-A"] = 999
     svc._rotation_count["thread-A"] = 2
 
@@ -546,7 +546,7 @@ def test_compact_no_live_session_resets_counters_only(monkeypatch):
     """无活会话：不发 /compact、不 evict，仅复位计数（下条消息走 --resume 重建）。"""
     svc = _fresh_pa()
     pool = _CompactPool(session=None)
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     svc._accumulated_tokens["thread-A"] = 999
     svc._rotation_count["thread-A"] = 5
 
@@ -564,7 +564,7 @@ def test_watcher_skips_compacting_conv(monkeypatch):
     svc = _fresh_pa()
     pool = _CompactPool(session=_IdleSession())
     pool.live.add("thread-A")
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
     svc._conv_route_cache["thread-A"] = {"channel": "lark", "conv_key": "thread-A", "reply_context": {}}
     svc._compacting_convs.add("thread-A")
 

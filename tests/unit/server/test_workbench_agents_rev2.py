@@ -32,12 +32,6 @@ def fake_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.unit.server.test_workbench_agents import _driver
 
     drivers = {
-        "claude": _driver(
-            "claude",
-            display_name="Claude Code",
-            locate=lambda: "/usr/local/bin/claude",
-            accepts_session_id=True,
-        ),
         "codex": _driver(
             "codex", display_name="Codex CLI", locate=lambda: None, accepts_session_id=False
         ),
@@ -68,24 +62,25 @@ def client() -> TestClient:
 class TestAgentsEndpointRev2:
     def test_reports_both_role_defaults_and_availability(self, client: TestClient) -> None:
         config_manager.save_config(
-            Config(main_agent_kernel="claude", worker_agent_kernel="coreagent")
+            Config(main_agent_kernel="opencode", worker_agent_kernel="coreagent")
         )
 
         body = client.get("/api/workbench/agents").json()
 
-        assert body["main_default"]["agent_kernel"] == "claude"
+        assert body["main_default"]["agent_kernel"] == "opencode"
         assert body["main_default"]["blocked"] is False
         assert body["worker_default"]["agent_kernel"] == "coreagent"
         assert body["worker_default"]["follows_main"] is False
-        assert "claude" in body["availability"]
+        assert "opencode" in body["availability"]
+        assert "claude" not in body["availability"]
 
     def test_worker_slot_left_alone_reports_following_main(self, client: TestClient) -> None:
-        config_manager.save_config(Config(main_agent_kernel="claude"))
+        config_manager.save_config(Config(main_agent_kernel="opencode"))
 
         body = client.get("/api/workbench/agents").json()
 
         assert body["worker_default"]["follows_main"] is True
-        assert body["worker_default"]["agent_kernel"] == "claude"
+        assert body["worker_default"]["agent_kernel"] == "opencode"
 
     def test_a_stale_default_is_reported_and_not_swapped(self, client: TestClient) -> None:
         """配好的默认那家后来被卸载：如实报失效，``default`` 仍给一个能挑的。"""
@@ -115,8 +110,8 @@ class TestAgentsEndpointRev2:
         assert body["main_default"]["agent_kernel"] == "agy"
         assert body["main_default"]["blocked"] is True
         assert body["main_default"]["block_reason"] == "agent.defaultNotInstalled"
-        # 兜底那份仍给一个跑得起来的答案（agy 没装，清单里第一个能挑的是 claude）。
-        assert body["default"] == "claude"
+        # 兜底那份仍给一个跑得起来的答案（agy 没装，清单里第一个能挑的是 coreagent）。
+        assert body["default"] == "coreagent"
 
     def test_availability_comes_from_the_single_probe(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -127,7 +122,7 @@ class TestAgentsEndpointRev2:
         body = client.get("/api/workbench/agents").json()
 
         assert body["availability"]["agy"] == "not_installed"
-        assert body["availability"]["claude"] == "ready"
+        assert body["availability"]["opencode"] == "ready"
 
     def test_a_kernel_without_a_connection_is_reported_as_such(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch

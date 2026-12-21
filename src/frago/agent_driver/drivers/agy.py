@@ -340,12 +340,34 @@ class _AgyNeedsInput:
         if not candidate_lines:
             return False
         filtered = "\n".join(candidate_lines)
+        matched = False
+        matched_snippet = ""
         if not _READY.matches(text):
-            return bool(_NEEDS_INPUT_PATTERN.search(filtered))
-        return any(
-            _NEEDS_INPUT_PATTERN.search(ln) and _NEEDS_INPUT_STRUCTURED_LINE.match(ln)
-            for ln in candidate_lines
-        )
+            if _NEEDS_INPUT_PATTERN.search(filtered):
+                matched = True
+                matched_snippet = filtered
+        else:
+            hit_lines = [
+                ln
+                for ln in candidate_lines
+                if _NEEDS_INPUT_PATTERN.search(ln) and _NEEDS_INPUT_STRUCTURED_LINE.match(ln)
+            ]
+            if hit_lines:
+                matched = True
+                matched_snippet = "\n".join(hit_lines)
+        if matched and matched_snippet:
+            try:
+                from frago.ranking.store import observe_runtime_quota_text
+
+                observe_runtime_quota_text(
+                    "agy",
+                    matched_snippet,
+                    model_group="default",
+                    source="driver_pane",
+                )
+            except Exception:
+                pass
+        return matched
 
 
 _NEEDS_INPUT = _AgyNeedsInput()

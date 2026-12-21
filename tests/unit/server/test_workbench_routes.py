@@ -109,6 +109,8 @@ class TestSessionList:
         assert set(row) == {
             "session_id",
             "family",
+            "readonly",
+            "readonly_reason",
             "title",
             "raw_title",
             "custom_title",

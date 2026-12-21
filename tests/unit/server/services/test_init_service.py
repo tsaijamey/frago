@@ -175,18 +175,11 @@ class TestInitServiceInstallDependency:
         assert "successfully" in result["message"]
 
     def test_installs_claude_code_successfully(self):
-        """Should install Claude Code."""
-        with (
-            patch("platform.system", return_value="Linux"),
-            patch(
-                "frago.server.services.init_service.install_claude_code",
-                return_value=(True, None),
-            ),
-        ):
-            result = InitService.install_dependency("claude-code")
+        """Claude Code 已临时禁用，install_dependency('claude-code') 必须明确拒绝安装。"""
+        result = InitService.install_dependency("claude-code")
 
-        assert result["status"] == "ok"
-        assert "successfully" in result["message"]
+        assert result["status"] == "error"
+        assert result.get("error_code") == "KERNEL_DISABLED"
 
     def test_handles_installation_failure(self):
         """Should handle installation failure gracefully."""

@@ -81,7 +81,7 @@ def _isolate_frago_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 class TestOntologyV130FourGates:
     def test_gate1_schema_version_and_integrity(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.3.0"
+        assert insp.schema["ontology_version"] == "1.3.1"
         assert insp.validate_schema_integrity() == []
         assert "subscription_probe" in AGENT_ORTHOGONAL_FACETS
         for kernel in ("claude", "agy", "codex", "opencode", "coreagent"):
@@ -89,6 +89,9 @@ class TestOntologyV130FourGates:
         assert AGENT_CAPABILITY_MATRIX["coreagent"]["subscription_probe"] == "unsupported"
         for cid in (
             "HarnessSubscriptionState",
+            "HarnessQuotaStatus",
+            "RuntimeQuotaSignal",
+            "ModelRoutingModeState",
             "ModelCandidateEvaluation",
             "ModelRankingRefreshProcess",
             "ModelRankingSnapshot",
@@ -251,6 +254,14 @@ class TestHarnessSubscriptionProbe:
     def test_claude_all_states_oauth_expired_apikey_unlogged_garbage_timeout(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from frago.ontology import runtime as onto_runtime
+
+        # Default WP-0 killswitch blocks probing claude outright without spawning subprocess
+        with pytest.raises(ValueError, match="temporarily disabled"):
+            sp.probe_single_harness("claude")
+
+        # When rollback disables the killswitch, all 6 claude parser states remain intact
+        monkeypatch.setattr(onto_runtime, "DISABLED_AGENT_KERNELS", frozenset())
         monkeypatch.setattr(sp, "_locate_harness", lambda h: "/usr/local/bin/claude")
 
         # 1. Valid OAuth firstParty -> subscribed
@@ -609,7 +620,7 @@ class TestDailyModelRankingEngine:
         )
         assert snap["items"] == []
         assert snap["guidance"]
-        assert len(snap["unavailable_items"]) == 4  # 4 external harnesses unavailable
+        assert len(snap["unavailable_items"]) == 3  # 3 active external harnesses unavailable (claude disabled)
         assert load_latest_snapshot() is not None
 
     def test_exclusions_429_timeout_isolation_agy_quota_penalty_and_zero_secrets(self) -> None:
@@ -699,7 +710,7 @@ class TestDailyModelRankingEngine:
         assert "p-wb" not in active_ids
         assert "p-nokey" not in active_ids
         unavail_codes = {u["unavailable_reason_code"] for u in snap["unavailable_items"]}
-        assert {"asr_excluded", "retired", "no_key", "api_key_only", "unsubscribed"}.issubset(unavail_codes)
+        assert {"asr_excluded", "retired", "no_key", "api_key_only"}.issubset(unavail_codes)
 
         # 3. Single-endpoint 429 / timeout isolated: verified models still ranked on top
         by_key = {it["candidate_key"]: it for it in snap["items"]}
@@ -742,13 +753,13 @@ class TestDailyModelRankingEngine:
         assert len(s1["items"]) == 1
         assert s1["items"][0]["source_kind"] == "profile_api"
 
-        # Official only (no API profiles)
+        # Official only (no API profiles): claude excluded by WP-0, agy official 2 models active
         s2 = refresh_model_ranking(
             include_endpoint_probe=False,
             store=ProfileStore(profiles=[]),
             subscription_prober=lambda **kw: _make_fake_subs(agy_subscribed=True, claude_subscribed=True),
         )
-        assert len(s2["items"]) == 3
+        assert len(s2["items"]) == 2
         assert all(it["source_kind"] == "official_subscription" for it in s2["items"])
 
     def test_concurrency_lock_failure_preserves_lkg_and_corrupted_file_recovers_lkg(self) -> None:
@@ -875,7 +886,8 @@ class TestSettingsModelRankingRestApi:
         assert sub_body["server_boot_id"]
         assert sub_body["probe_rev"] >= 1
         assert sub_body["never_probed"] is False
-        assert len(sub_body["harnesses"]) == 5
+        assert len(sub_body["harnesses"]) == 4
+        assert all(h["agent_type"] != "claude" for h in sub_body["harnesses"])
 
         # 3. GET /api/settings/model-rankings aligns frozen contract fields
         r_rank = client.get("/api/settings/model-rankings")
@@ -884,7 +896,7 @@ class TestSettingsModelRankingRestApi:
         assert rank_body["server_boot_id"] == sub_body["server_boot_id"]
         assert rank_body["ranking_rev"] >= 1
         assert "best_efficiency" in rank_body["recommendations"]
-        assert len(rank_body["unavailable_items"]) >= 3
+        assert len(rank_body["unavailable_items"]) >= 2
         api_item = next(it for it in rank_body["items"] if it["profile_id"] == "p-api")
         assert api_item["api_key_masked"] == "sk-o****abcd"
         assert "supports_vision" in api_item
@@ -895,13 +907,13 @@ class TestSettingsModelRankingRestApi:
         monkeypatch.setattr(
             "frago.ranking.engine.probe_all_harnesses",
             lambda harnesses=None, **kw: [
-                s for s in _make_fake_subs(agy_subscribed=True, claude_subscribed=True)
+                s for s in _make_fake_subs(agy_subscribed=True, claude_subscribed=False)
                 if not harnesses or s["agent_type"] in harnesses
             ],
         )
         r_sub_ref = client.post(
             "/api/settings/harnesses/subscriptions/refresh",
-            json={"harnesses": ["claude"], "wait": True},
+            json={"harnesses": ["agy"], "wait": True},
         )
         assert r_sub_ref.status_code == 200
         assert r_sub_ref.json()["probe_rev"] > sub_body["probe_rev"]
@@ -1001,7 +1013,7 @@ class TestEmployeeContextAndCloneRouting:
         )
 
         store = ProfileStore(
-            worker_harness_profiles={"claude": "p-worker"},
+            worker_harness_profiles={"opencode": "p-worker"},
             profiles=[
                 APIProfile(
                     id="p-anth-only",
@@ -1054,8 +1066,20 @@ class TestEmployeeContextAndCloneRouting:
             )
         assert exc1.value.error_code == "COREAGENT_OFFICIAL_FORBIDDEN"
 
-        # 2. Unsubscribed claude + official -> blocked
+        # 2. Unsubscribed codex + official -> blocked; disabled claude -> blocked
         with pytest.raises(CloneRoutingError) as exc2:
+            resolve_and_validate_clone_routing(
+                caller_session_id="s1",
+                employee_id="frago-developer",
+                caller_role_type="execution",
+                caller_clone_depth=0,
+                target_harness="codex",
+                requested_profile="official",
+                store=store,
+                ranking_snapshot=snap,
+            )
+        assert exc2.value.error_code == "HARNESS_UNSUBSCRIBED"
+        with pytest.raises(CloneRoutingError) as exc_dis:
             resolve_and_validate_clone_routing(
                 caller_session_id="s1",
                 employee_id="frago-developer",
@@ -1066,7 +1090,7 @@ class TestEmployeeContextAndCloneRouting:
                 store=store,
                 ranking_snapshot=snap,
             )
-        assert exc2.value.error_code == "HARNESS_UNSUBSCRIBED"
+        assert exc_dis.value.error_code == "HARNESS_DISABLED"
 
         # 3. Subscribed agy + official -> allowed
         ok_agy = resolve_and_validate_clone_routing(
@@ -1118,14 +1142,14 @@ class TestEmployeeContextAndCloneRouting:
             employee_id="frago-developer",
             caller_role_type="execution",
             caller_clone_depth=0,
-            target_harness="claude",
+            target_harness="opencode",
             requested_profile=None,
-            explicit_model="claude-opus-4-6",
+            explicit_model="deepseek-v4.1-flash-override",
             store=store,
             ranking_snapshot=snap,
         )
         assert default_res["profile_id"] == "p-worker"
-        assert default_res["model"] == "claude-opus-4-6"
+        assert default_res["model"] == "deepseek-v4.1-flash-override"
 
     def test_clone_profile_injection_never_mutates_profiles_or_claude_settings(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1162,7 +1186,7 @@ class TestEmployeeContextAndCloneRouting:
 
         monkeypatch.setattr("frago.agent_driver.SessionLauncher", _FakeLauncher)
         sid, status, text = emp_cli._run_agent_turn_for_employee(
-            "claude",
+            "opencode",
             "hello",
             cwd=str(tmp_path),
             employee_id="dev-exec",
@@ -1173,7 +1197,8 @@ class TestEmployeeContextAndCloneRouting:
         assert status == "ok"
         assert text == "done"
         assert captured["model"] == "explicit-override-model"
-        assert captured["env"]["ANTHROPIC_BASE_URL"] == "https://session-only.example.com"
+        assert "OPENCODE_CONFIG_CONTENT" in captured["env"]
+        assert "https://session-only.example.com" in captured["env"]["OPENCODE_CONFIG_CONTENT"]
         # Byte-for-byte zero mutation of global profiles.json and ~/.claude/settings.json
         assert pm.PROFILES_PATH.read_bytes() == original_profiles_bytes
         assert fake_claude_settings.read_text(encoding="utf-8") == original_claude_bytes
@@ -1228,7 +1253,7 @@ class TestModelRankingCli:
 
         r_sub = runner.invoke(model_ranking_group, ["subscriptions", "--json"])
         assert r_sub.exit_code == 0
-        assert len(json.loads(r_sub.output)["harnesses"]) == 5
+        assert len(json.loads(r_sub.output)["harnesses"]) == 4
 
         r_st = runner.invoke(model_ranking_group, ["status", "--json"])
         assert r_st.exit_code == 0
@@ -1295,13 +1320,19 @@ class TestModelRankingCli:
         assert r_ca_off.exit_code == 3
         assert json.loads(r_ca_off.output)["error_code"] == "COREAGENT_OFFICIAL_FORBIDDEN"
 
-        # 3. Unsubscribed claude + --profile official -> exit code 3
-        r_cl_off = runner.invoke(
+        # 3. Unsubscribed codex + --profile official -> exit code 3; disabled claude -> exit code 2
+        r_cx_off = runner.invoke(
+            employee_group,
+            ["clone", "do task", "--harness", "codex", "--profile", "official", "--json"],
+        )
+        assert r_cx_off.exit_code == 3
+        assert json.loads(r_cx_off.output)["error_code"] == "HARNESS_UNSUBSCRIBED"
+
+        r_cl_dis = runner.invoke(
             employee_group,
             ["clone", "do task", "--harness", "claude", "--profile", "official", "--json"],
         )
-        assert r_cl_off.exit_code == 3
-        assert json.loads(r_cl_off.output)["error_code"] == "HARNESS_UNSUBSCRIBED"
+        assert r_cl_dis.exit_code == 2
 
         # 4. Pure-text model + --vision -> exit code 3
         r_vis = runner.invoke(

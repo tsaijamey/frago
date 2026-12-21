@@ -439,6 +439,9 @@ SPAWN_INCOMPLETE_NOTICE = (
 def _launch_employee_session(
     record: Any,
     query_or_task: str,
+    *,
+    profile_id: str | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """为 CLI `frago employee invoke` 拉起真实会话，完整挂载员工语境、默认技能与三角色舞台编排。"""
     import time
@@ -462,6 +465,8 @@ def _launch_employee_session(
         cwd_path.mkdir(parents=True, exist_ok=True)
 
     effective_skills = list(getattr(record, "skills", None) or [])
+    clean_profile = (profile_id or "").strip()
+    clean_model = (model or "").strip()
 
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         import urllib.error
@@ -469,15 +474,18 @@ def _launch_employee_session(
 
         server_port = os.environ.get("FRAGO_SERVER_PORT", "8093")
         api_base = f"http://127.0.0.1:{server_port}/api/workbench/sessions"
-        payload = json.dumps(
-            {
-                "agent": record.agent_kernel,
-                "cwd": session_cwd,
-                "text": query_or_task.strip(),
-                "employee": record.member_post_id,
-                "skills": effective_skills,
-            }
-        ).encode("utf-8")
+        req_body: dict[str, Any] = {
+            "agent": record.agent_kernel,
+            "cwd": session_cwd,
+            "text": query_or_task.strip(),
+            "employee": record.member_post_id,
+            "skills": effective_skills,
+        }
+        if clean_profile:
+            req_body["profile"] = clean_profile
+        if clean_model:
+            req_body["model"] = clean_model
+        payload = json.dumps(req_body).encode("utf-8")
         req = urllib.request.Request(
             api_base,
             data=payload,
@@ -539,11 +547,14 @@ def _launch_employee_session(
         loaded = load_skills(effective_skills)
         prompt = embed_skills(prompt, loaded, user_text=query_or_task)
 
+    start_kwargs: dict[str, Any] = {"session_id": launch_id}
+    if clean_profile:
+        start_kwargs["profile"] = clean_profile
     launch = workbench_new_session.start_with_id(
         record.agent_kernel,
         session_cwd,
         prompt,
-        session_id=launch_id,
+        **start_kwargs,
     )
     workbench_new_session.bind_employee(launch.handle, record.member_post_id)
 
@@ -720,6 +731,13 @@ def _run_agent_turn_for_employee(
         chosen_profile = None
         if clean_profile_id:
             chosen_profile = get_profile(clean_profile_id)
+            if chosen_profile is None:
+                from frago.init.profile_manager import load_profiles as _load_profs
+
+                for _p in _load_profs().profiles:
+                    if _p.name.strip().lower() == clean_profile_id.lower():
+                        chosen_profile = _p
+                        break
         elif is_clone:
             worker_conn = resolve_worker_profile(agent_kernel)
             if worker_conn is not None and worker_conn.id != OFFICIAL_ID:
@@ -971,11 +989,21 @@ def _dispatch_employee_async_turn(
             prompt_head=query_or_task,
         )
 
-    from frago.init.profile_manager import MAIN_ROLE, resolve_harness_effective_model
+    from frago.init.profile_manager import MAIN_ROLE, OFFICIAL_ID, get_profile, resolve_harness_effective_model
 
-    resolved_model = (model or "").strip() or resolve_harness_effective_model(
-        record.agent_kernel, role=MAIN_ROLE
-    )
+    clean_pid = (profile_id or "").strip() or None
+    clean_model = (model or "").strip() or None
+    if clean_model is not None:
+        resolved_model = clean_model
+    elif clean_pid and clean_pid != OFFICIAL_ID:
+        # 显式指定了外部 API Profile 但未传 --model：优先保留目标 Profile 的 default_model，
+        # 绝不用 MAIN_ROLE 模型覆盖目标 Profile。
+        prof = get_profile(clean_pid)
+        resolved_model = (prof.default_model or "").strip() or None if prof is not None else None
+    else:
+        resolved_model = resolve_harness_effective_model(
+            record.agent_kernel, role=MAIN_ROLE
+        )
     job = dispatch_employee_turn_async(
         mode=mode,
         caller_session_id=caller_session_id,
@@ -988,7 +1016,7 @@ def _dispatch_employee_async_turn(
         task_summary=query_or_task,
         resume=None,
         model=resolved_model,
-        profile_id=(profile_id or "").strip() or None,
+        profile_id=clean_pid,
     )
     receipt_text = format_dispatched_receipt(job, output_format="text")
     return {
@@ -1027,6 +1055,14 @@ def _employee_record_with_resolved_kernel(record: Any, explicit_agent_type: str 
         enforce_role_kernel,
         role_kernel_decision,
     )
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if explicit_agent_type and is_kernel_disabled(explicit_agent_type):
+        click.echo(
+            f"Error: {explicit_agent_type} 当前已临时禁用，请改用其他活跃底座（agy / codex / opencode / coreagent）。",
+            err=True,
+        )
+        sys.exit(2)
 
     try:
         resolved = enforce_role_kernel(
@@ -1043,6 +1079,32 @@ def _employee_record_with_resolved_kernel(record: Any, explicit_agent_type: str 
     if resolved == getattr(record, "agent_kernel", None):
         return record
     return dataclasses.replace(record, agent_kernel=resolved)
+
+
+def _resolve_peer_routing(
+    rec: Any,
+    *,
+    profile_opt: str | None,
+    model_opt: str | None,
+    requires_vision: bool,
+) -> tuple[str | None, str | None]:
+    """公共会话级路由防呆（供 `employee invoke` 与 `employee ask` 共用）。"""
+    if not profile_opt and not requires_vision:
+        return profile_opt, model_opt
+    from frago.employee.service import CloneRoutingError, resolve_and_validate_session_routing
+    from frago.init.profile_manager import MAIN_ROLE
+
+    try:
+        plan = resolve_and_validate_session_routing(
+            target_harness=rec.agent_kernel,
+            requested_profile=profile_opt,
+            explicit_model=model_opt,
+            requires_vision=requires_vision,
+            default_role=MAIN_ROLE,
+        )
+    except CloneRoutingError as exc:
+        raise click.ClickException(exc.message) from None
+    return plan["profile_id"], plan["model"]
 
 
 @employee_group.command(name="invoke", cls=AgentFriendlyCommand)
@@ -1101,12 +1163,13 @@ def _employee_record_with_resolved_kernel(record: Any, explicit_agent_type: str 
     "--agent-type",
     "agent_type",
     default=None,
-    help="Run this one invocation on a specific AgentKernel (claude/codex/opencode/agy/coreagent). "
+    help="Run this one invocation on a specific AgentKernel (codex/opencode/agy/coreagent). "
          "Affects only this call; never rewrites the post's own kernel setting.",
 )
 @click.option("--harness", "harness", default=None, help="Alias for --agent-type")
-@click.option("--profile", "profile_opt", default=None, help="Session-scoped profile override ('official' or profile ID)")
+@click.option("--profile", "profile_opt", default=None, help="Session-scoped profile override ('official' or profile ID/name)")
 @click.option("--model", "model_opt", default=None, help="Explicit model override for this invocation only")
+@click.option("--vision", "requires_vision", is_flag=True, help="Task requires image/vision input; blocks pure-text models")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def employee_invoke(
     member_post_id: str,
@@ -1123,6 +1186,7 @@ def employee_invoke(
     harness: str | None,
     profile_opt: str | None,
     model_opt: str | None,
+    requires_vision: bool,
     as_json: bool,
 ) -> None:
     """Invoke a domain employee guarded by the `invoke_domain_employee` kinetic contract."""
@@ -1145,6 +1209,15 @@ def employee_invoke(
         sys.exit(3)
 
     merged_kernel = _merge_harness_and_agent_type(agent_type, harness)
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if merged_kernel and is_kernel_disabled(merged_kernel):
+        click.echo(
+            f"Error: {merged_kernel} 当前已临时禁用，请改用其他活跃底座（agy / codex / opencode / coreagent）。",
+            err=True,
+        )
+        sys.exit(2)
+
     svc = EmployeeOntologyService()
     in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
     caller_sid = resolve_caller_session_id(callback_session_id)
@@ -1164,29 +1237,65 @@ def employee_invoke(
                 if caller_context_id != "cli:owner"
                 else f"session:{caller_sid}"
             )
-            launcher = lambda rec, q: _dispatch_employee_async_turn(  # noqa: E731
-                _employee_record_with_resolved_kernel(rec, merged_kernel),
-                q,
-                mode="invoke",
-                caller_session_id=caller_sid,
-                caller_context_id=effective_caller_ctx,
-                timeout_s=timeout_s,
-                profile_id=profile_opt,
-                model=model_opt,
-            )
+
+            def _async_launcher(rec: Any, q: str) -> dict[str, Any]:
+                resolved_rec = _employee_record_with_resolved_kernel(rec, merged_kernel)
+                eff_prof, eff_model = _resolve_peer_routing(
+                    resolved_rec,
+                    profile_opt=profile_opt,
+                    model_opt=model_opt,
+                    requires_vision=requires_vision,
+                )
+                return _dispatch_employee_async_turn(
+                    resolved_rec,
+                    q,
+                    mode="invoke",
+                    caller_session_id=caller_sid,
+                    caller_context_id=effective_caller_ctx,
+                    timeout_s=timeout_s,
+                    profile_id=eff_prof,
+                    model=eff_model,
+                )
+
+            launcher = _async_launcher
         elif wait_for_answer or (not in_pytest and not force_spawn):
-            launcher = lambda rec, q: _execute_employee_sync_turn(  # noqa: E731
-                _employee_record_with_resolved_kernel(rec, merged_kernel),
-                q,
-                caller_context_id=caller_context_id,
-                timeout_s=timeout_s,
-                profile_id=profile_opt,
-                model=model_opt,
-            )
+
+            def _sync_launcher(rec: Any, q: str) -> dict[str, Any]:
+                resolved_rec = _employee_record_with_resolved_kernel(rec, merged_kernel)
+                eff_prof, eff_model = _resolve_peer_routing(
+                    resolved_rec,
+                    profile_opt=profile_opt,
+                    model_opt=model_opt,
+                    requires_vision=requires_vision,
+                )
+                return _execute_employee_sync_turn(
+                    resolved_rec,
+                    q,
+                    caller_context_id=caller_context_id,
+                    timeout_s=timeout_s,
+                    profile_id=eff_prof,
+                    model=eff_model,
+                )
+
+            launcher = _sync_launcher
         elif force_spawn:
-            launcher = lambda rec, q: _launch_employee_session(  # noqa: E731
-                _employee_record_with_resolved_kernel(rec, merged_kernel), q
-            )
+
+            def _spawn_launcher(rec: Any, q: str) -> dict[str, Any]:
+                resolved_rec = _employee_record_with_resolved_kernel(rec, merged_kernel)
+                eff_prof, eff_model = _resolve_peer_routing(
+                    resolved_rec,
+                    profile_opt=profile_opt,
+                    model_opt=model_opt,
+                    requires_vision=requires_vision,
+                )
+                return _launch_employee_session(
+                    resolved_rec,
+                    q,
+                    profile_id=eff_prof,
+                    model=eff_model,
+                )
+
+            launcher = _spawn_launcher
     try:
         receipt = svc.invoke(
             member_post_id,
@@ -1269,8 +1378,9 @@ def employee_invoke(
          "never rewrites the post's own kernel setting.",
 )
 @click.option("--harness", "harness", default=None, help="Alias for --agent-type")
-@click.option("--profile", "profile_opt", default=None, help="Session-scoped profile override ('official' or profile ID)")
+@click.option("--profile", "profile_opt", default=None, help="Session-scoped profile override ('official' or profile ID/name)")
 @click.option("--model", "model_opt", default=None, help="Explicit model override for this question only")
+@click.option("--vision", "requires_vision", is_flag=True, help="Question requires image/vision input; blocks pure-text models")
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def employee_ask(
     member_post_id: str,
@@ -1285,6 +1395,7 @@ def employee_ask(
     harness: str | None,
     profile_opt: str | None,
     model_opt: str | None,
+    requires_vision: bool,
     as_json: bool,
 ) -> None:
     """向同侪领域员工发起协查提问（在会话内默认非阻塞派发并自动回投结果至当前会话流，加 `--wait` 转为同步等待）。"""
@@ -1307,6 +1418,15 @@ def employee_ask(
         sys.exit(3)
 
     merged_kernel = _merge_harness_and_agent_type(agent_type, harness)
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if merged_kernel and is_kernel_disabled(merged_kernel):
+        click.echo(
+            f"Error: {merged_kernel} 当前已临时禁用，请改用其他活跃底座（agy / codex / opencode / coreagent）。",
+            err=True,
+        )
+        sys.exit(2)
+
     svc = EmployeeOntologyService()
     caller_sid = resolve_caller_session_id(callback_session_id)
     if should_dispatch_employee_async(
@@ -1323,25 +1443,47 @@ def employee_ask(
             if caller_context_id != "employee:peer"
             else f"session:{caller_sid}"
         )
-        launcher = lambda rec, q: _dispatch_employee_async_turn(  # noqa: E731
-            _employee_record_with_resolved_kernel(rec, merged_kernel),
-            q,
-            mode="ask",
-            caller_session_id=caller_sid,
-            caller_context_id=effective_caller_ctx,
-            timeout_s=timeout_s,
-            profile_id=profile_opt,
-            model=model_opt,
-        )
+
+        def _ask_async_launcher(rec: Any, q: str) -> dict[str, Any]:
+            resolved_rec = _employee_record_with_resolved_kernel(rec, merged_kernel)
+            eff_prof, eff_model = _resolve_peer_routing(
+                resolved_rec,
+                profile_opt=profile_opt,
+                model_opt=model_opt,
+                requires_vision=requires_vision,
+            )
+            return _dispatch_employee_async_turn(
+                resolved_rec,
+                q,
+                mode="ask",
+                caller_session_id=caller_sid,
+                caller_context_id=effective_caller_ctx,
+                timeout_s=timeout_s,
+                profile_id=eff_prof,
+                model=eff_model,
+            )
+
+        launcher = _ask_async_launcher
     else:
-        launcher = lambda rec, q: _execute_employee_sync_turn(  # noqa: E731
-            _employee_record_with_resolved_kernel(rec, merged_kernel),
-            q,
-            caller_context_id=caller_context_id,
-            timeout_s=timeout_s,
-            profile_id=profile_opt,
-            model=model_opt,
-        )
+
+        def _ask_sync_launcher(rec: Any, q: str) -> dict[str, Any]:
+            resolved_rec = _employee_record_with_resolved_kernel(rec, merged_kernel)
+            eff_prof, eff_model = _resolve_peer_routing(
+                resolved_rec,
+                profile_opt=profile_opt,
+                model_opt=model_opt,
+                requires_vision=requires_vision,
+            )
+            return _execute_employee_sync_turn(
+                resolved_rec,
+                q,
+                caller_context_id=caller_context_id,
+                timeout_s=timeout_s,
+                profile_id=eff_prof,
+                model=eff_model,
+            )
+
+        launcher = _ask_sync_launcher
     try:
         receipt = svc.invoke(
             member_post_id,

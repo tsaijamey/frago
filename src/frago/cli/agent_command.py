@@ -1207,9 +1207,11 @@ def agent() -> None:
 )
 @click.option(
     "--use-profile",
+    "--profile",
+    "use_profile",
     type=str,
     default=None,
-    help="Run with a saved API profile's endpoint/model/key (by profile name or id). "
+    help="Run with 'official' subscription or a saved API profile (by profile name or id). "
          "Injected into the session env; --endpoint/--api-key still override it."
 )
 @click.option(
@@ -1223,10 +1225,18 @@ def agent() -> None:
 )
 @click.option(
     "--agent-type",
+    "--harness",
+    "agent_type",
     type=str,
     default=None,
-    help="Run this one turn on a specific cli-agent (claude / opencode / codex). "
-         "Omit to use the core selected in the WebUI wizard (claude when unset)."
+    help="Run this one turn on a specific AgentKernel (agy / codex / opencode / coreagent). "
+         "Omit to use the configured default."
+)
+@click.option(
+    "--vision",
+    "requires_vision",
+    is_flag=True,
+    help="Task requires image/vision input; blocks pure-text models before launch."
 )
 @click.option(
     "--tmux-target",
@@ -1276,7 +1286,8 @@ def agent_run(
     use_profile: str | None,
     wire: str | None,
     agent_type: str | None,
-    tmux_target: str | None,
+    requires_vision: bool = False,
+    tmux_target: str | None = None,
     wait_for_answer: bool = False,
     force_async: bool = False,
     callback_session_id: str | None = None,
@@ -1348,6 +1359,16 @@ def agent_run(
         click.echo("Error: --session-id and --resume are mutually exclusive", err=True)
         raise click.Abort()
 
+    # 显式指定代码层临时禁用的底座（如 claude）立即 Fail-Fast 退出码 2
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if agent_type and is_kernel_disabled(agent_type):
+        click.echo(
+            f"Error: {agent_type} 当前已临时禁用，请改用其他活跃底座（agy / codex / opencode / coreagent）。",
+            err=True,
+        )
+        sys.exit(2)
+
     target_sid = resume_session_id or session_id
     detected_agent_type: str | None = None
     existing_native = False
@@ -1357,6 +1378,12 @@ def agent_run(
         )
         if not agent_type and detected_agent_type:
             agent_type = detected_agent_type
+        if agent_type and is_kernel_disabled(agent_type):
+            click.echo(
+                f"Error: {agent_type} 当前已临时禁用，历史会话仅支持只读查阅，无法续聊。",
+                err=True,
+            )
+            sys.exit(2)
 
     # 显式 --use-profile 是"这一轮跑哪条连接"，没给就看设置里绑给 worker 的那一条。
     # 若调用方显式传了内联密钥（--api-key 或 FRAGO_KERNEL_API_KEY），则直接按内联连接跑，
@@ -1437,25 +1464,56 @@ def agent_run(
         if not quiet:
             click.echo(f"[OK] Using CCR: http://{host}:{port}", err=json_out)
 
+    # 公共会话级路由防呆（支持 --profile official / 按名匹配 / 通道校验 / --vision 纯文本防呆）
+    routing_plan: dict[str, object] | None = None
+    if (use_profile or requires_vision) and not has_inline_creds:
+        from frago.employee.service import CloneRoutingError, resolve_and_validate_session_routing
+        from frago.init.profile_manager import WORKER_ROLE
+
+        try:
+            routing_plan = resolve_and_validate_session_routing(
+                target_harness=agent_type,
+                requested_profile=use_profile,
+                explicit_model=model,
+                requires_vision=requires_vision,
+                default_role=WORKER_ROLE,
+            )
+        except CloneRoutingError as exc:
+            if json_out:
+                click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
+            else:
+                click.echo(exc.message, err=True)
+            sys.exit(2)
+
     # profile → "这一轮跑哪条连接"，两条后端各收各的形状：
-    #   三家 CLI（tmux 后端）→ driver 翻译出来的会话环境变量（ANTHROPIC_* 等），
+    #   外部 CLI（tmux 后端）→ driver 翻译出来的会话环境变量，
     #   内核（kernel 后端）→ ``--as-profile <id>``，它读 profiles.json、不认 ANTHROPIC_*。
-    # 判据在后端（runs_on_kernel），两条路二选一，NEVER 两边都塞——塞了内核也读不到，
-    # 结果是"点名要某个模型"静默失效。
+    from frago.init.profile_manager import OFFICIAL_ID
+
+    is_official_profile = bool(use_profile and use_profile.strip().lower() == OFFICIAL_ID)
+    resolved_prof_obj = routing_plan.get("profile_obj") if routing_plan else None
     kernel_profile_id: str | None = None
     if on_kernel:
-        if use_profile:
+        if resolved_prof_obj is not None:
+            kernel_profile_id = getattr(resolved_prof_obj, "id", None)
+        elif use_profile and not is_official_profile:
             kernel_profile_id = _resolve_profile_id(use_profile)
         elif worker_connection is not None and worker_connection.api_key:
-            # 端点型连接才有内核能用的东西。厂商 CLI 型走的是它自己的账号，内核没法拿它
-            # 当一条 Anthropic 线，故不给 id、让它退回自己那条默认连接。
             kernel_profile_id = worker_connection.id
         profile_env: dict[str, str] = {}
+    elif is_official_profile:
+        from frago.init.subscription_probe import CLEAN_ENV_STRIP_KEYS
+
+        profile_env = {}
+        for k in CLEAN_ENV_STRIP_KEYS:
+            tmux_env.pop(k, None)
+    elif resolved_prof_obj is not None:
+        profile_env = _profile_env_via_driver(
+            resolved_prof_obj, agent_type, label=f"--profile {use_profile!r}"
+        )
     elif use_profile:
         profile_env = _resolve_profile_env(use_profile, agent_type)
     elif worker_connection is not None and worker_connection.api_key:
-        # 端点型连接才有可注入的东西。厂商 CLI 型走的是它自己的账号，没有 frago
-        # 能递给它的密钥，模型另经启动开关（见下面的 launch_model）。
         profile_env = _profile_env_via_driver(
             worker_connection, agent_type, label=f"worker 绑定的连接 {worker_connection.name!r}"
         )
@@ -1464,18 +1522,17 @@ def agent_run(
     tmux_env.update(profile_env)
 
     if on_kernel and use_ccr_mode:
-        # CCR 是把 ANTHROPIC_BASE_URL 指到本地代理；内核不读 ANTHROPIC_*，起不了作用。
         click.echo(
             "[!] 内核不走 CCR：--use-ccr 这一轮不生效，跑在内核自己挑的那条连接上。",
             err=True,
         )
 
-    # 只认启动开关、不认 ANTHROPIC_MODEL 的内核从这里拿模型；认环境变量
-    # 的内核忽略它，模型仍从下面的 ANTHROPIC_MODEL 走，两条路不会打架。
     if model:
         launch_model: str | None = model
-    elif use_profile:
+    elif use_profile and not is_official_profile:
         launch_model = None
+    elif routing_plan and routing_plan.get("model"):
+        launch_model = str(routing_plan["model"])
     elif worker_connection is not None:
         launch_model = worker_connection.default_model
     else:

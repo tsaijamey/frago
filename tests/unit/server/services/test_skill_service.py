@@ -29,7 +29,8 @@ class TestSkillServiceGetSkills:
 
     def test_loads_valid_skill(self, mock_home):
         """Should load skill with valid SKILL.md."""
-        skills_dir = mock_home / ".claude" / "skills"
+        skills_dir = mock_home / ".agents" / "skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
         skill_dir = skills_dir / "test-skill"
         skill_dir.mkdir()
         (skill_dir / "SKILL.md").write_text(
@@ -48,11 +49,12 @@ description: A test skill
         assert result[0]["name"] == "test-skill"
         assert result[0]["description"] == "A test skill"
         assert result[0]["file_path"].endswith(".frago/skills/test-skill/SKILL.md")
-        assert result[0]["agents"] == ["claude-code", "opencode", "coreagent"]
+        assert result[0]["agents"] == ["codex", "coreagent"]
 
     def test_uses_dir_name_as_fallback(self, mock_home):
         """Should use directory name if SKILL.md has no frontmatter."""
-        skills_dir = mock_home / ".claude" / "skills"
+        skills_dir = mock_home / ".agents" / "skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
         skill_dir = skills_dir / "fallback-skill"
         skill_dir.mkdir()
         # Create invalid YAML
@@ -84,7 +86,8 @@ description: A test skill
 
     def test_loads_multiple_skills(self, mock_home):
         """Should load multiple skills."""
-        skills_dir = mock_home / ".claude" / "skills"
+        skills_dir = mock_home / ".agents" / "skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
 
         for name in ["alpha", "beta", "gamma"]:
             skill_dir = skills_dir / f"{name}-skill"
@@ -107,7 +110,8 @@ description: {name} skill
 
     def test_force_reload_parameter_ignored(self, mock_home):
         """force_reload parameter should be ignored (always fresh load)."""
-        skills_dir = mock_home / ".claude" / "skills"
+        skills_dir = mock_home / ".agents" / "skills"
+        skills_dir.mkdir(parents=True, exist_ok=True)
         skill_dir = skills_dir / "test"
         skill_dir.mkdir()
         (skill_dir / "SKILL.md").write_text(

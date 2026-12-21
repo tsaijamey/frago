@@ -39,13 +39,13 @@ def test_oneshot_worker_registered_during_run_then_removed(drive_dir, monkeypatc
 
     monkeypatch.setattr(agent_driver_mod, "SessionLauncher", _FakeLauncher)
     res = CliRunner().invoke(
-        agent, ["--session-id", SID, "--no-monitor", "--quiet", "ping"]
+        agent, ["--agent-type", "codex", "--session-id", SID, "--no-monitor", "--quiet", "ping"]
     )
     assert res.exit_code == 0, res.stderr
     during = seen["during"]
     assert during is not None
     assert during.tmux_name == f"frago-agent-{SID}"
-    assert during.agent_type == "claude"
+    assert during.agent_type == "codex"
     # 跑完（会话已关）→ 名册不留死条目
     assert drive_command._read_entry(SID) is None
 
@@ -57,7 +57,7 @@ def test_oneshot_worker_removed_when_driver_errors(drive_dir, monkeypatch):
 
     monkeypatch.setattr(agent_driver_mod, "SessionLauncher", _FakeLauncher)
     res = CliRunner().invoke(
-        agent, ["--session-id", SID, "--no-monitor", "--json", "ping"]
+        agent, ["--agent-type", "codex", "--session-id", SID, "--no-monitor", "--json", "ping"]
     )
     assert res.exit_code == 3, res.stderr
     assert drive_command._read_entry(SID) is None
@@ -71,7 +71,7 @@ def test_borrowed_tmux_target_is_not_registered(drive_dir, monkeypatch):
     monkeypatch.setattr(agent_driver_mod, "SessionLauncher", _FakeLauncher)
     res = CliRunner().invoke(
         agent,
-        ["--session-id", SID, "--no-monitor", "--quiet", "--tmux-target", "frago-stage", "ping"],
+        ["--agent-type", "codex", "--session-id", SID, "--no-monitor", "--quiet", "--tmux-target", "frago-stage", "ping"],
     )
     assert res.exit_code == 0, res.stderr
     # 借住别人的会话不该进名册——那不是我们能 `stop` 的东西。

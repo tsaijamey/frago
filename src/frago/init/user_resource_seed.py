@@ -279,13 +279,29 @@ def seed_user_resources(home: Path | None = None) -> SeedReport:
 
 
 def ensure_book_dir(home: Path | None = None) -> Path:
-    """Return ``~/.frago/book``, seeding it first when it does not exist yet.
+    """Return ``~/.frago/book``, seeding/backfilling it when missing, version-upgraded, or missing bundled topics.
 
     The command-line tools read the book without going through the server, so
     seeding cannot live only in the server's startup path.
     """
     root = home or FRAGO_HOME
     book_dir = root / "book"
-    if not book_dir.is_dir():
+    needs_seed = not book_dir.is_dir()
+
+    if not needs_seed:
+        manifest = _read_manifest(root / MANIFEST_NAME)
+        if manifest is None or manifest.get("version") != _package_version():
+            needs_seed = True
+        else:
+            try:
+                base = pkg_files("frago.resources")
+                for _child, key in _pairs(base, "book", "book"):
+                    if not (root / key).is_file():
+                        needs_seed = True
+                        break
+            except Exception:
+                pass
+
+    if needs_seed:
         seed_user_resources(root)
     return book_dir

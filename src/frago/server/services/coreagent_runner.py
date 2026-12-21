@@ -805,6 +805,18 @@ def _read_loop(sess: _Session) -> None:
                     continue
                 sess.last_result.clear()
                 sess.last_result.update(found)
+                if found.get("is_error") or str(found.get("status") or "").lower() == "error":
+                    err_snippet = str(found.get("error") or found.get("text") or "")[:300]
+                    if err_snippet:
+                        with contextlib.suppress(Exception):
+                            from frago.ranking.store import observe_runtime_quota_text
+
+                            observe_runtime_quota_text(
+                                "coreagent",
+                                err_snippet,
+                                model_group=str(sess.profile_id or "default"),
+                                source="coreagent_runner",
+                            )
                 now = time.time()
                 sess.touched_at = now
                 sess.last_progress_at = now

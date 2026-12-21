@@ -113,12 +113,14 @@ def test_resolve_profile_coreagent_endpoint_and_incompat(fake_profiles):
 
 
 def test_resolve_profile_claude_endpoint_env_and_model(fake_profiles):
-    spec = resolve_kernel_profile_launch("claude", "DeepSeek-V3")
+    # Claude Code 已临时禁用，resolve_kernel_profile_launch 拒绝 claude 并对活跃内核 opencode 正常解析
+    with pytest.raises(ProfileLaunchError):
+        resolve_kernel_profile_launch("claude", "DeepSeek-V3")
+
+    spec = resolve_kernel_profile_launch("opencode", "DeepSeek-V3")
     assert spec.profile_id == "p-ds"
     assert spec.kernel_profile_id is None
     assert spec.model == "deepseek-chat"
-    assert spec.env["ANTHROPIC_MODEL"] == "deepseek-chat"
-    assert "ANTHROPIC_BASE_URL" in spec.env
 
 
 def test_resolve_profile_codex_missing_responses_channel(fake_profiles):
@@ -132,7 +134,7 @@ def test_resolve_profile_vendor_cli_compatibility(fake_profiles):
     assert ok_spec.model == "gemini-3-pro"
 
     with pytest.raises(ProfileLaunchError, match="仅适用于 'agy'"):
-        resolve_kernel_profile_launch("claude", "p-agy")
+        resolve_kernel_profile_launch("opencode", "p-agy")
 
 
 def test_resolve_profile_unsupported_driver_mode(fake_profiles, monkeypatch):
@@ -266,7 +268,7 @@ def test_workbench_new_session_forwards_profile_to_coreagent_and_tmux(
     monkeypatch.setattr("frago.server.services.ui_session_runner.get_runner", lambda: SpyUiRunner())
 
     l1 = workbench_new_session.start_with_id("coreagent", "/tmp", "hi core", session_id=None, profile="p-ds")
-    l2 = workbench_new_session.start_with_id("claude", "/tmp", "hi claude", session_id=None, profile="p-ds")
+    l2 = workbench_new_session.start_with_id("opencode", "/tmp", "hi opencode", session_id=None, profile="p-ds")
     for th in threading.enumerate():
         if th.name.startswith(("webui-new-coreagent-", "webui-new-session-")):
             th.join(timeout=5)
@@ -274,7 +276,6 @@ def test_workbench_new_session_forwards_profile_to_coreagent_and_tmux(
     assert core_calls[0]["profile_id"] == "p-ds"
     assert l1.profile_id == "p-ds"
     assert tmux_calls[0]["model"] == "deepseek-chat"
-    assert tmux_calls[0]["profile_env"]["ANTHROPIC_MODEL"] == "deepseek-chat"
     assert l2.profile_id == "p-ds"
 
 
@@ -315,7 +316,7 @@ def test_post_workbench_sessions_profile_validation_and_forwarding(
 
     bad_missing = client.post(
         "/api/workbench/sessions",
-        json={"agent": "claude", "cwd": str(tmp_path), "text": "hello", "profile": "no-such-profile"},
+        json={"agent": "opencode", "cwd": str(tmp_path), "text": "hello", "profile": "no-such-profile"},
     )
     assert bad_missing.status_code == 400
 
@@ -327,7 +328,7 @@ def test_post_workbench_sessions_profile_validation_and_forwarding(
 
     ok_resp = client.post(
         "/api/workbench/sessions",
-        json={"agent": "claude", "cwd": str(tmp_path), "text": "hello", "profile": "p-ds"},
+        json={"agent": "opencode", "cwd": str(tmp_path), "text": "hello", "profile": "p-ds"},
     )
     assert ok_resp.status_code == 201
     assert received[-1]["profile"] == "p-ds"

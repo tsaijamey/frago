@@ -264,7 +264,7 @@ class TestForYouSignals:
             patch.object(svc, "_transcript_tail", return_value=("end_turn", "2026-09-24T13:11:00+00:00", "A or B?")),
         ):
             (row,) = svc.list_waiting()
-        assert row.awaiting_input is True
+        assert row.awaiting_input is None
         assert row.last_stop_at == "2026-09-24T13:11:00+00:00"
         assert row.closing_text == "A or B?"
 

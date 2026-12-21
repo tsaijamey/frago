@@ -106,7 +106,7 @@ def test_agent_json_short_answer_has_backward_compatible_offload_metadata(
         agent,
         [
             "--agent-type",
-            "claude",
+            "codex",
             "--session-id",
             "11111111-2222-3333-4444-555555555555",
             "--no-monitor",
@@ -148,7 +148,7 @@ def test_agent_json_long_output_offloads_readonly_report_tmux_driver(
         agent,
         [
             "--agent-type",
-            "claude",
+            "codex",
             "--session-id",
             "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             "--no-monitor",

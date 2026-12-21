@@ -82,8 +82,16 @@ def session_id_for_conv_kernel(conv_key: str, agent_kernel: str) -> str:
 
 
 def _resolve_fallback_kernel(configured_pref: str | None = None) -> str:
-    """零配置兜底内核：优先偏好（若已装），否则回退 ``resolve_agent_core`` / 可用内核 / ``coreagent``。"""
-    pref = (configured_pref or config_manager.get_agent_core() or "claude").strip()
+    """零配置兜底内核：优先偏好（若活跃且已装），否则回退 ``role_kernel_decision`` / ``resolve_agent_core`` / ``coreagent``。"""
+    from frago.init.agent_core import role_kernel_decision
+    from frago.ontology.runtime import ROLE_MAIN, is_kernel_disabled
+
+    pref = (configured_pref or config_manager.get_agent_core() or "").strip()
+    if not pref or is_kernel_disabled(pref):
+        decision = role_kernel_decision(ROLE_MAIN, main_agent_kernel=pref or None)
+        if core_installed(decision.resolved_kernel):
+            return decision.resolved_kernel
+        pref = decision.resolved_kernel
     resolved, _note = resolve_agent_core(pref)
     if core_installed(resolved):
         return resolved
@@ -436,16 +444,36 @@ class ChannelRouteResolver:
         )
         emp_record = _load_employee_record(employee_id) if employee_id else None
 
+        from frago.ontology.runtime import is_kernel_disabled
+
         emp_pinned_kernel = (
             emp_record.agent_kernel
             if emp_record is not None
             and getattr(emp_record, "kernel_mode", "follow_main") == "pinned"
             and emp_record.agent_kernel
+            and not is_kernel_disabled(emp_record.agent_kernel)
             else None
         )
+        raw_binding_kernel = matched_binding.agent_kernel if matched_binding else None
+        raw_ch_kernel = ch.default_agent_kernel if ch else None
+        if raw_binding_kernel and is_kernel_disabled(raw_binding_kernel):
+            logger.warning(
+                "Channel binding kernel %r is temporarily disabled (conv=%s); falling back to active main kernel",
+                raw_binding_kernel,
+                conv_key,
+            )
+            raw_binding_kernel = None
+        if raw_ch_kernel and is_kernel_disabled(raw_ch_kernel):
+            logger.warning(
+                "Channel default_agent_kernel %r is temporarily disabled (conv=%s); falling back to active main kernel",
+                raw_ch_kernel,
+                conv_key,
+            )
+            raw_ch_kernel = None
+
         agent_kernel = (
-            (matched_binding.agent_kernel if matched_binding else None)
-            or (ch.default_agent_kernel if ch else None)
+            raw_binding_kernel
+            or raw_ch_kernel
             or emp_pinned_kernel
             or _resolve_fallback_kernel(config.main_agent_kernel or config.agent_core)
         )

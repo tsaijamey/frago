@@ -1009,7 +1009,6 @@ def test_desktop_operator_agent_priority_and_fallback(monkeypatch):
 
     assert so.DESKTOP_OPERATOR_AGENT_PRIORITY == (
         "coreagent",
-        "claude",
         "codex",
         "agy",
         "opencode",
@@ -1037,7 +1036,7 @@ def test_desktop_operator_agent_priority_and_fallback(monkeypatch):
     ]
     chosen, ordered = so.resolve_desktop_operator_agent(agents=agents_all)
     assert chosen == "coreagent"
-    assert [a.agent_type for a in ordered] == ["coreagent", "claude", "codex", "agy", "opencode"]
+    assert [a.agent_type for a in ordered] == ["coreagent", "codex", "agy", "opencode", "claude"]
 
     # Case 2: coreagent 未配置连接时，按优先级自动降级到 claude
     agents_no_conn = [
@@ -1048,7 +1047,7 @@ def test_desktop_operator_agent_priority_and_fallback(monkeypatch):
         _make_agent("opencode", "OpenCode", True),
     ]
     chosen2, _ = so.resolve_desktop_operator_agent(agents=agents_no_conn)
-    assert chosen2 == "claude"
+    assert chosen2 == "codex"
 
     # Case 3: coreagent 与 claude 都不可用，自动降级到 codex -> agy -> opencode
     agents_codex = [

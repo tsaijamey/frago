@@ -20,16 +20,26 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator,
 
 
 def known_agent_cores() -> set[str]:
-    """合法的活跃内核取值，与 `session.models.ACTIVE_AGENT_TYPES` 对齐。
+    """合法的活跃内核取值，与本体 ``active_agent_kernels()`` 及 ``session.models`` 对齐。
 
-    仅返回 5 大活跃内核（claude/opencode/codex/coreagent/agy），排除仅供旧 JSON
-    反序列化兼容的保留占位符（cursor/cline）。Config 的字段校验、HTTP 写接口、
-    可用性字典与 CLI 都从这里取，NEVER 各写一张白名单。
-    延迟 import 是为了不让 init/ 在模块加载期就拉起 session/。
+    自动排除代码层临时禁用的内核（如 ``claude``）及保留占位符（``cursor``/``cline``）。
+    HTTP 写接口、可用性字典与 CLI 写入闸从这里取，NEVER 各写一张白名单。
     """
-    from frago.session.models import ACTIVE_AGENT_TYPES
+    from frago.ontology.runtime import is_kernel_disabled
+    from frago.session.models import DESERIALIZABLE_AGENT_TYPES
 
-    return {t.value for t in ACTIVE_AGENT_TYPES}
+    return {t.value for t in DESERIALIZABLE_AGENT_TYPES if not is_kernel_disabled(t.value)}
+
+
+def known_deserializable_agent_cores() -> set[str]:
+    """反序列化读取存量配置时宽容允许的内核集合（活跃内核 ∪ 代码层临时禁用内核）。
+
+    保障老用户 `~/.frago/config.json` 中历史落盘的已禁用内核（如 ``"claude"``）
+    在 `load_config()` 时绝不抛 `ValidationError` 或触发损坏备份清空，交由运行期做优雅回退。
+    """
+    from frago.ontology.runtime import DISABLED_AGENT_KERNELS
+
+    return known_agent_cores() | set(DISABLED_AGENT_KERNELS)
 
 
 def follow_main_sentinel() -> str:
@@ -96,10 +106,10 @@ class ChannelSessionBinding(BaseModel):
     def _valid_kernel(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        allowed = known_agent_cores()
+        allowed = known_deserializable_agent_cores()
         if v not in allowed:
             raise ValueError(
-                f"Unknown agent_kernel {v!r}; expected one of {sorted(allowed)}"
+                f"Unknown agent_kernel {v!r}; expected one of {sorted(known_agent_cores())}"
             )
         return v
 
@@ -151,10 +161,10 @@ class TaskIngestionChannel(BaseModel):
     def _valid_default_kernel(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        allowed = known_agent_cores()
+        allowed = known_deserializable_agent_cores()
         if v not in allowed:
             raise ValueError(
-                f"Unknown default_agent_kernel {v!r}; expected one of {sorted(allowed)}"
+                f"Unknown default_agent_kernel {v!r}; expected one of {sorted(known_agent_cores())}"
             )
         return v
 
@@ -355,10 +365,10 @@ class DesktopConfig(BaseModel):
         clean = str(v).strip().lower()
         if not clean or clean in ("follow", follow_main_sentinel()):
             return None
-        allowed = known_agent_cores()
+        allowed = known_deserializable_agent_cores()
         if clean not in allowed:
             raise ValueError(
-                f"Unknown desktop operator_agent {v!r}; expected None/follow or one of {sorted(allowed)}"
+                f"Unknown desktop operator_agent {v!r}; expected None/follow or one of {sorted(known_agent_cores())}"
             )
         return clean
 
@@ -479,44 +489,44 @@ class Config(BaseModel):
     @field_validator("agent_core")
     @classmethod
     def _known_agent_core(cls, v: str) -> str:
-        """合法内核取值与 ACTIVE_AGENT_TYPES 对齐（见 `known_agent_cores`）。"""
-        allowed = known_agent_cores()
+        """反序列化允许存量已禁用内核（防损坏清空），写入闸仍由 known_agent_cores() 拦截。"""
+        allowed = known_deserializable_agent_cores()
         if v not in allowed:
             raise ValueError(
-                f"Unknown agent core {v!r}; expected one of {sorted(allowed)}"
+                f"Unknown agent core {v!r}; expected one of {sorted(known_agent_cores())}"
             )
         return v
 
     @field_validator("main_agent_kernel")
     @classmethod
     def _known_main_agent_kernel(cls, v: str | None) -> str | None:
-        """主槽位的合法取值与 `agent_core` 同一张白名单。"""
+        """主槽位反序列化宽容读入存量已禁用内核；写入闸仍拦截。"""
         if v is None:
             return None
         cleaned = str(v).strip()
         if not cleaned:
             return None
-        allowed = known_agent_cores()
+        allowed = known_deserializable_agent_cores()
         if cleaned not in allowed:
             raise ValueError(
-                f"Unknown main_agent_kernel {cleaned!r}; expected one of {sorted(allowed)}"
+                f"Unknown main_agent_kernel {cleaned!r}; expected one of {sorted(known_agent_cores())}"
             )
         return cleaned
 
     @field_validator("worker_agent_kernel")
     @classmethod
     def _known_worker_agent_kernel(cls, v: str | None) -> str | None:
-        """Worker 槽位要么是「跟随」（归一成 None），要么是白名单里的一家。"""
+        """Worker 槽位要么是「跟随」（归一成 None），要么是白名单里的一家（反序列化宽容读入存量已禁用内核）。"""
         if v is None:
             return None
         cleaned = str(v).strip().lower()
         if not cleaned or cleaned == follow_main_sentinel():
             return None
-        allowed = known_agent_cores()
+        allowed = known_deserializable_agent_cores()
         if cleaned not in allowed:
             raise ValueError(
                 f"Unknown worker_agent_kernel {cleaned!r}; expected one of "
-                f"{sorted(allowed)}, or {follow_main_sentinel()!r} to follow the main Agent"
+                f"{sorted(known_agent_cores())}, or {follow_main_sentinel()!r} to follow the main Agent"
             )
         return cleaned
 

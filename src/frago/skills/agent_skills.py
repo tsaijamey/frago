@@ -124,35 +124,50 @@ def _claude_synced_roots(home: Path) -> list[SkillRoot]:
 
 
 def agent_skill_inputs(home: Path | None = None) -> list[AgentSkillInput]:
-    """枚举四家 agent 的 skill 原生输入方式与默认安装路径。"""
+    """枚举活跃 agent 的 skill 原生输入方式与默认安装路径（自动跳过代码层临时禁用的内核）。"""
+    from frago.ontology.runtime import is_kernel_disabled
+
     home = home or Path.home()
     codex_home = _codex_home(home)
-    claude_roots = (
-        SkillRoot(home / ".claude" / "skills"),
-        *_claude_plugin_roots(home),
-        *_claude_synced_roots(home),
-    )
+    claude_disabled = is_kernel_disabled("claude")
     codex_roots = (
         SkillRoot(codex_home / "skills"),
         SkillRoot(codex_home / "skills" / ".system"),
         SkillRoot(home / ".agents" / "skills"),
     )
     opencode_roots = (
-        SkillRoot(home / ".config" / "opencode" / "skills"),
-        SkillRoot(home / ".config" / "opencode" / "skill"),
-        SkillRoot(home / ".claude" / "skills"),
+        (
+            SkillRoot(home / ".config" / "opencode" / "skills"),
+            SkillRoot(home / ".config" / "opencode" / "skill"),
+        )
+        if claude_disabled
+        else (
+            SkillRoot(home / ".config" / "opencode" / "skills"),
+            SkillRoot(home / ".config" / "opencode" / "skill"),
+            SkillRoot(home / ".claude" / "skills"),
+        )
     )
-    return [
-        AgentSkillInput(
-            family="claude-code",
-            label="Claude Code",
-            native_syntax="/<skill 名> [要求]",
-            native_how=(
-                "输入框里敲斜杠加 skill 名当命令调用，后面可跟要求；插件带的写成 "
-                "/<插件>:<skill 名>。模型也会按 skill 说明自己调用 Skill 工具。"
-            ),
-            roots=claude_roots,
-        ),
+    inputs: list[AgentSkillInput] = []
+    claude_roots: tuple[SkillRoot, ...] = ()
+    if not claude_disabled:
+        claude_roots = (
+            SkillRoot(home / ".claude" / "skills"),
+            *_claude_plugin_roots(home),
+            *_claude_synced_roots(home),
+        )
+        inputs.append(
+            AgentSkillInput(
+                family="claude-code",
+                label="Claude Code",
+                native_syntax="/<skill 名> [要求]",
+                native_how=(
+                    "输入框里敲斜杠加 skill 名当命令调用，后面可跟要求；插件带的写成 "
+                    "/<插件>:<skill 名>。模型也会按 skill 说明自己调用 Skill 工具。"
+                ),
+                roots=claude_roots,
+            )
+        )
+    inputs.extend([
         AgentSkillInput(
             family="codex",
             label="Codex",
@@ -189,7 +204,8 @@ def agent_skill_inputs(home: Path | None = None) -> list[AgentSkillInput]:
                 SkillRoot(home / ".config" / "opencode" / "skill"),
             ),
         ),
-    ]
+    ])
+    return inputs
 
 
 @dataclass

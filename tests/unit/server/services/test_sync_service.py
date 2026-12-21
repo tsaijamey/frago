@@ -135,9 +135,9 @@ class TestSyncServiceConcurrency:
             return empty
 
         with (
-            patch("frago.session.sync.sync_all_projects", side_effect=_slow_sync),
+            patch("frago.session.sync.sync_all_projects", return_value=empty),
             patch.object(service, "_sync_opencode", return_value=empty),
-            patch.object(service, "_sync_codex", return_value=empty),
+            patch.object(service, "_sync_codex", side_effect=_slow_sync),
             patch.object(service, "_sync_coreagent", return_value=empty),
             patch.object(service, "_sync_agy", return_value=empty),
         ):

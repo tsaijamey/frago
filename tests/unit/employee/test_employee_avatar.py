@@ -112,7 +112,7 @@ def test_ontology_schema_includes_avatar_and_stores_without_sidecar(env_dirs: Pa
     assert "src/frago/employee/avatar.py" in emp_schema["current_code_locations"]
 
     svc = EmployeeOntologyService(base_dir=env_dirs)
-    rec, projection = svc.hire("frago-pm", title="产品经理", agent_kernel="claude", description="统筹产品演进")
+    rec, projection = svc.hire("frago-pm", title="产品经理", agent_kernel="agy", description="统筹产品演进")
     assert projection.post.ontological_id()
     assert rec.avatar["kind"] == "default"
     assert rec.avatar["seed"] == "frago-pm"
@@ -125,7 +125,7 @@ def test_ontology_schema_includes_avatar_and_stores_without_sidecar(env_dirs: Pa
             {
                 "member_post_id": "frago-pm",
                 "title": "产品经理",
-                "agent_kernel": "claude",
+                "agent_kernel": "agy",
                 "avatar": {"kind": "upload", "file_name": "../../etc/passwd", "mime_type": "image/png"},
             }
         )

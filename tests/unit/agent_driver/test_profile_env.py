@@ -156,9 +156,12 @@ def _legacy_claude_env(profile: APIProfile) -> dict[str, str]:
     return {k: str(v) for k, v in env.items()}
 
 
+from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
+
+
 def test_claude_profile_env_matches_legacy_for_every_endpoint_type() -> None:
     """真实预设端点各一条 + 自定义端点，逐键与改造前一致。"""
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     cases = [
         _profile(endpoint_type="deepseek"),
@@ -184,7 +187,7 @@ def test_claude_profile_env_matches_legacy_for_every_endpoint_type() -> None:
 
 def test_claude_auth_token_endpoint_uses_authorization_variable() -> None:
     """授权头端点把凭据放 ANTHROPIC_AUTH_TOKEN 并把 API_KEY 清空。"""
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     env = driver.profile_env(_profile(endpoint_type="tencent_maas"))
     assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-test"
@@ -201,7 +204,7 @@ def test_claude_api_key_endpoint_blanks_the_authorization_variable() -> None:
     拿去当 Bearer 发给新端点。2026-10-16 实测：DeepSeek profile 的会话因此回 401，
     整轮拿不到回复。置空后 claude 回落到密钥头（同日实测空 AUTH_TOKEN 可用）。
     """
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     env = driver.profile_env(_profile(endpoint_type="deepseek"))
     assert env["ANTHROPIC_API_KEY"] == "sk-test"
@@ -211,7 +214,7 @@ def test_claude_api_key_endpoint_blanks_the_authorization_variable() -> None:
 # ── 上下文窗口 ─────────────────────────────────────────────────────
 def test_claude_context_window_sets_the_declared_window_and_compact_point() -> None:
     """陌生模型 ID 的两把开关成对给：声明真实窗口，同时移动压缩点。"""
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     env = driver.profile_env(_profile(context_window=1_000_000))
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "1000000"
@@ -220,7 +223,7 @@ def test_claude_context_window_sets_the_declared_window_and_compact_point() -> N
 
 def test_claude_window_below_the_compact_range_is_declared_alone() -> None:
     """CLAUDE_CODE_AUTO_COMPACT_WINDOW 只认十万到一百万，范围外不写这一把。"""
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     env = driver.profile_env(_profile(context_window=64_000))
     assert env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "64000"
@@ -228,7 +231,7 @@ def test_claude_window_below_the_compact_range_is_declared_alone() -> None:
 
 
 def test_claude_without_a_window_writes_neither_variable() -> None:
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     env = driver.profile_env(_profile())
     assert "CLAUDE_CODE_MAX_CONTEXT_TOKENS" not in env
@@ -237,7 +240,7 @@ def test_claude_without_a_window_writes_neither_variable() -> None:
 
 def test_claude_has_no_session_env() -> None:
     """claude 不需要基线环境变量（权限确认靠启动开关）。"""
-    assert load_driver("claude").session_env is None
+    assert CLAUDE_DRIVER.session_env is None
 
 
 # ── opencode 注入配置 ──────────────────────────────────────────────
@@ -396,7 +399,7 @@ def test_opencode_never_duplicates_an_existing_version_segment() -> None:
 def test_claude_base_url_keeps_profile_address_untouched() -> None:
     """同一条 profile 在 claude 侧地址一个字不动：它自己补 ``/v1/messages``，
     翻译层再补一次就成了 ``/v1/v1/messages``，会把现在正常的配置弄坏。"""
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     for profile, expected in (
         (_profile(endpoint_type="deepseek"), "https://api.deepseek.com/anthropic"),
@@ -433,7 +436,7 @@ def test_opencode_openrouter_profile_gets_authorization_header() -> None:
 def test_claude_openrouter_profile_gets_authorization_variable() -> None:
     """同一条 profile 在 claude 侧也走授权头：凭据进 ANTHROPIC_AUTH_TOKEN，
     ANTHROPIC_API_KEY 清空——改前给的是密钥头，那份配置本来就是错的。"""
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     assert driver.profile_env is not None
     env = driver.profile_env(_openrouter_profile())
     assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-or-v1-secret"
