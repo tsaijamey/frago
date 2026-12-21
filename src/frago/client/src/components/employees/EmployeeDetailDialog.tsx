@@ -52,6 +52,7 @@ import {
   type EmployeePost,
 } from '@/hooks/useEmployees';
 import { agentReasonText, useAgentClients } from '@/hooks/useAgentClients';
+import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import { useDataStore } from '@/stores/dataStore';
 
 interface EmployeeDetailDialogProps {
@@ -139,7 +140,7 @@ export default function EmployeeDetailDialog({
 
   const [memberPostId, setMemberPostId] = useState('');
   const [title, setTitle] = useState('');
-  const [kernel, setKernel] = useState('claude');
+  const [kernel, setKernel] = useState('');
   /** 岗位绑定方式：`follow_main` 随设置页的「默认主 Agent」联动，`pinned` 长期固定。 */
   const [kernelMode, setKernelMode] = useState<'follow_main' | 'pinned'>('follow_main');
   const [color, setColor] = useState<EmployeeColorId>('ocean');
@@ -186,15 +187,32 @@ export default function EmployeeDetailDialog({
   const [dataNote, setDataNote] = useState<string | null>(null);
 
   const clients = useAgentClients(open);
-  // 内核候选以服务端认得的那几家为准。认得的清单取不到时退回编制里那个值，至少不会让人
-  // 看见一个空的下拉。
+  const preferredDefaultKernel = useMemo(
+    () =>
+      clients.mainDefault?.agent_kernel ||
+      clients.fallbackDefault ||
+      clients.agents.find((a) => a.selectable)?.agent_type ||
+      clients.agents[0]?.agent_type ||
+      '',
+    [clients.agents, clients.fallbackDefault, clients.mainDefault?.agent_kernel],
+  );
+  // 内核候选以服务端认得的那几家为准；若存量员工历史固定为已停用内核，仅作只读回显置于首位
   const kernelOptions = useMemo(() => {
     const known = clients.agents.map((a) => a.agent_type);
-    if (activePost && !known.includes(activePost.agent_kernel)) {
+    if (activePost?.agent_kernel && !known.includes(activePost.agent_kernel)) {
       return [activePost.agent_kernel, ...known];
     }
-    return known.length ? known : [kernel || 'claude'];
+    if (known.length > 0) return known;
+    return kernel ? [kernel] : [];
   }, [clients.agents, activePost, kernel]);
+
+  const isSelectedKernelDisabled = useMemo(() => {
+    if (!kernel) return false;
+    return (
+      isHarnessDisabled(kernel, clients.disabledHarnesses) ||
+      clients.availability[kernel] === 'disabled'
+    );
+  }, [clients.availability, clients.disabledHarnesses, kernel]);
 
   /** 把内核代号说成人看得懂的名字。清单里没有它时原样显示代号——总比留空强。 */
   const displayNameOf = useCallback(
@@ -205,9 +223,18 @@ export default function EmployeeDetailDialog({
 
   /** 岗位专配选中的那一家此刻能不能跑。判不出（unknown）时按能跑算——见 agentReasonText 的取舍。 */
   const pinnedUsable = useMemo(() => {
+    if (isSelectedKernelDisabled) return false;
     const status = clients.availability[kernel] ?? 'unknown';
     return status === 'ready' || status === 'unknown';
-  }, [clients.availability, kernel]);
+  }, [clients.availability, isSelectedKernelDisabled, kernel]);
+
+  // 新建态或空内核态，当服务端可用列表就绪时自动落到默认主底座
+  useEffect(() => {
+    if (!open || !preferredDefaultKernel) return;
+    if (isCreate && (!kernel || isHarnessDisabled(kernel, clients.disabledHarnesses))) {
+      setKernel(preferredDefaultKernel);
+    }
+  }, [clients.disabledHarnesses, isCreate, kernel, open, preferredDefaultKernel]);
 
   // 换一个员工就把整块重建：上一个人的领地路径留在框里，人一按保存就把它写到新的那个
   // 员工名下了。
@@ -240,7 +267,8 @@ export default function EmployeeDetailDialog({
       setDetailError(null);
       setMemberPostId('');
       setTitle('');
-      setKernel('claude');
+      setKernel(preferredDefaultKernel);
+      setKernelMode('follow_main');
       setColor('ocean');
       setColorTouched(false);
       setDescription('');
@@ -294,7 +322,12 @@ export default function EmployeeDetailDialog({
     };
   }, [open, activePost, t]);
 
-  const canSave = !saving && title.trim().length > 0 && (isCreate ? memberPostId.trim().length > 0 : true);
+  const pinnedDisabledBlocked = kernelMode === 'pinned' && isSelectedKernelDisabled;
+  const canSave =
+    !saving &&
+    !pinnedDisabledBlocked &&
+    title.trim().length > 0 &&
+    (isCreate ? memberPostId.trim().length > 0 : true);
 
   const handleSave = async () => {
     if (!canSave) return;
@@ -758,28 +791,41 @@ export default function EmployeeDetailDialog({
                   >
                     {kernelOptions.map((k) => {
                       const client = clients.agents.find((a) => a.agent_type === k);
-                      const status = clients.availability[k] ?? 'unknown';
-                      const usable = status === 'ready' || status === 'unknown';
+                      const disabledByPolicy =
+                        isHarnessDisabled(k, clients.disabledHarnesses) ||
+                        clients.availability[k] === 'disabled';
+                      const status = disabledByPolicy
+                        ? 'disabled'
+                        : (clients.availability[k] ?? 'unknown');
+                      const usable = !disabledByPolicy && (status === 'ready' || status === 'unknown');
                       const isCurrent = k === kernel;
                       return (
-                        <option key={k} value={k} disabled={!usable && !isCurrent}>
+                        <option key={k} value={k} disabled={disabledByPolicy || (!usable && !isCurrent)}>
                           {client?.display_name ?? k}
                           {usable
                             ? ''
-                            : t(
-                                isCurrent
-                                  ? status === 'no_connection'
-                                    ? 'settings.general.agentDefaults.staleSuffixNoConnection'
-                                    : 'settings.general.agentDefaults.staleSuffixNotInstalled'
-                                  : status === 'no_connection'
-                                    ? 'settings.general.agentDefaults.noConnectionSuffix'
-                                    : 'settings.general.agentDefaults.notInstalledSuffix'
-                              )}
+                            : status === 'disabled'
+                              ? t('settings.general.agentDefaults.staleSuffixDisabled')
+                              : t(
+                                  isCurrent
+                                    ? status === 'no_connection'
+                                      ? 'settings.general.agentDefaults.staleSuffixNoConnection'
+                                      : 'settings.general.agentDefaults.staleSuffixNotInstalled'
+                                    : status === 'no_connection'
+                                      ? 'settings.general.agentDefaults.noConnectionSuffix'
+                                      : 'settings.general.agentDefaults.notInstalledSuffix'
+                                )}
                         </option>
                       );
                     })}
                   </select>
-                  {!pinnedUsable ? (
+                  {isSelectedKernelDisabled ? (
+                    <p className="hint" data-testid="emp-kernel-pinned-disabled">
+                      {t('employees.detail.kernelPinnedDisabledNote', {
+                        name: displayNameOf(kernel),
+                      })}
+                    </p>
+                  ) : !pinnedUsable ? (
                     <p className="hint" data-testid="emp-kernel-pinned-stale">
                       {t('employees.detail.kernelPinnedStaleNote', {
                         name: displayNameOf(kernel),

@@ -167,8 +167,12 @@ export interface RoleKernelDefault {
   availability: string;
   /** 命中历史失效默认。true 时界面回显该失效值并亮警示条，而不是把它藏起来。 */
   blocked: boolean;
-  /** 失效原因代号（agent.defaultNotInstalled / agent.defaultNoConnection）。 */
+  /** 失效原因代号（agent.defaultNotInstalled / agent.defaultNoConnection / agent.defaultDisabled）。 */
   block_reason: string | null;
+  /** 若由已临时禁用的存量默认回退而来，记录原内核名（如 claude）。 */
+  fallback_from?: string | null;
+  /** 服务端附带的只读说明。 */
+  note?: string | null;
 }
 
 export interface AgentClientsState {
@@ -181,6 +185,8 @@ export interface AgentClientsState {
   workerDefault: RoleKernelDefault | null;
   /** 每一家活跃内核的可用性，供下拉把用不了的项置灰。 */
   availability: Record<string, string>;
+  /** 后端代码层临时禁用的客户端清单（唯一权威真源，如 ["claude"]）。 */
+  disabledHarnesses: string[];
   loading: boolean;
   error: string | null;
 }
@@ -191,6 +197,7 @@ export interface AgentsResponse {
   main_default?: RoleKernelDefault | null;
   worker_default?: RoleKernelDefault | null;
   availability?: Record<string, string>;
+  disabled_harnesses?: string[];
 }
 
 export async function fetchAgents(options?: { refresh?: boolean }): Promise<AgentsResponse> {
@@ -438,6 +445,31 @@ export async function warmupAgentClients(options?: {
   }
 }
 
+/** 只读读取最近一次从服务端缓存到的代码层禁用底座清单，供跨组件无侵入协同。 */
+export function getCachedDisabledHarnesses(): string[] {
+  const warm = getWarmAgentClients();
+  return Array.isArray(warm?.disabled_harnesses) ? warm.disabled_harnesses : [];
+}
+
+/** 订阅客户端清单缓存更新（用于跨 Hook 同步 disabled_harnesses）。 */
+export function subscribeAgentClientsCache(listener: () => void): () => void {
+  _agentClientsListeners.add(listener);
+  return () => {
+    _agentClientsListeners.delete(listener);
+  };
+}
+
+/** 轻量只读 Hook：订阅全局客户端清单缓存中的 disabled_harnesses（不额外触发 HTTP 请求）。 */
+export function useDisabledHarnesses(): string[] {
+  const [disabled, setDisabled] = useState<string[]>(() => getCachedDisabledHarnesses());
+  useEffect(() => {
+    const sync = () => setDisabled(getCachedDisabledHarnesses());
+    sync();
+    return subscribeAgentClientsCache(sync);
+  }, []);
+  return disabled;
+}
+
 /** 重置客户端内存与持久化快照缓存（设置页变更默认内核/连接后及单测隔离使用）。 */
 export function resetAgentClientsCache(): void {
   _cachedAgentClients = null;
@@ -474,6 +506,9 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
   const [availability, setAvailability] = useState<Record<string, string>>(
     () => initialWarm?.availability ?? {}
   );
+  const [disabledHarnesses, setDisabledHarnesses] = useState<string[]>(
+    () => initialWarm?.disabled_harnesses ?? []
+  );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -486,6 +521,7 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
       setMainDefault(snap.main_default ?? null);
       setWorkerDefault(snap.worker_default ?? null);
       setAvailability(snap.availability ?? {});
+      setDisabledHarnesses(snap.disabled_harnesses ?? []);
       setLoading(false);
       setError(null);
     };
@@ -506,6 +542,7 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
       setMainDefault(warm.main_default ?? null);
       setWorkerDefault(warm.worker_default ?? null);
       setAvailability(warm.availability ?? {});
+      setDisabledHarnesses(warm.disabled_harnesses ?? []);
       setLoading(false);
     } else {
       setLoading(true);
@@ -530,11 +567,12 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
         setMainDefault(body.main_default ?? null);
         setWorkerDefault(body.worker_default ?? null);
         setAvailability(body.availability ?? {});
+        setDisabledHarnesses(body.disabled_harnesses ?? []);
       })
       .catch((e: unknown) => {
         if (!alive) return;
         if (hasWarmCache) return;
-        // 取不到就明说取不到。悄悄退回"只有 claude"会让人以为本机只装了这一家。
+        // 取不到就明说取不到。悄悄退回单一底座会让人以为本机只装了这一家。
         setError(e instanceof Error ? e.message : i18n.t('workbench.errors.agentsFetchFailedPlain'));
         setAgents([]);
       })
@@ -546,7 +584,16 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
     };
   }, [enabled]);
 
-  return { agents, fallbackDefault, mainDefault, workerDefault, availability, loading, error };
+  return {
+    agents,
+    fallbackDefault,
+    mainDefault,
+    workerDefault,
+    availability,
+    disabledHarnesses,
+    loading,
+    error,
+  };
 }
 
 /**

@@ -14,7 +14,8 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { Eye, FileCode2, Layers, Loader2 } from 'lucide-react';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
-import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { isHarnessDisabled, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { useDisabledHarnesses } from '@/hooks/useAgentClients';
 import {
   createStableWorkbenchNoticeSelector,
   selectLatestFailedIntent,
@@ -73,6 +74,7 @@ export default function OsV2TaskFocusCanvas({
 }: OsV2TaskFocusCanvasProps) {
   const { t } = useTranslation();
   const showToast = useUIStore((s) => s.showToast);
+  const disabledHarnesses = useDisabledHarnesses();
 
   const baseRunning = session ? isV2SessionRunning(session) : false;
   const live = session ? isSessionAlive(session) || baseRunning : true;
@@ -315,6 +317,10 @@ export default function OsV2TaskFocusCanvas({
                 <Composer
                   sessionId={sessionId}
                   family={session?.family ?? null}
+                  readOnly={Boolean(
+                    session?.read_only ||
+                      (session && isHarnessDisabled(session.family, disabledHarnesses))
+                  )}
                   launchPending={Boolean(
                     pendingLaunch && !sessionId && pendingLaunch.phase !== 'failed'
                   )}

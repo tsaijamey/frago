@@ -596,3 +596,346 @@ export function matchesEmployeeSourceCountsFilter(
   const allowed = EMPLOYEE_SOURCE_FILTER_MAP[filter];
   return allowed.some((src) => (counts[src] ?? 0) > 0);
 }
+
+/* ============================================================================
+ * ModelRoutingLampProjection (v2.4.0 · PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE)
+ *
+ * 只读投影后端权威本体 `ModelRoutingModeState`、`HarnessQuotaStatus`、`RuntimeQuotaSignal`
+ * 与 `AgentKernel.disabled_values`：
+ * - 100% 采信服务端权威下发的 routing_mode 与 routing_reason_code，绝不在前端私自重算；
+ * - 严禁硬编码面向用户的中文/英文提示文案，仅输出受控枚举、脱敏摘要与结构化投影；
+ * - 旧版后端缺失 routing_mode 字段时返回 null 静默降级，零报错、零伪造状态灯。
+ * ============================================================================ */
+
+export const MODEL_ROUTING_MODES = [
+  'subscription_first',
+  'hybrid_overflow',
+  'api_fallback',
+] as const;
+export type ModelRoutingMode = (typeof MODEL_ROUTING_MODES)[number];
+
+export const MODEL_ROUTING_REASON_CODES = [
+  'routing.subscriptionAbundant',
+  'routing.primaryQuotaTight',
+  'routing.primaryQuotaExhausted',
+  'routing.runtimeCooldownActive',
+  'routing.noActiveSubscription',
+  'routing.allSubscriptionsExhausted',
+  'routing.neverProbed',
+] as const;
+export type ModelRoutingReasonCode = (typeof MODEL_ROUTING_REASON_CODES)[number];
+
+export const HARNESS_QUOTA_STATUSES = [
+  'abundant',
+  'tight',
+  'exhausted',
+  'unsubscribed',
+] as const;
+export type HarnessQuotaStatus = (typeof HARNESS_QUOTA_STATUSES)[number];
+
+export const RUNTIME_QUOTA_SIGNAL_KINDS = [
+  'rate_limited',
+  'quota_exhausted',
+] as const;
+export type RuntimeQuotaSignalKind = (typeof RUNTIME_QUOTA_SIGNAL_KINDS)[number];
+
+const MODEL_ROUTING_MODE_SET: ReadonlySet<string> = new Set(MODEL_ROUTING_MODES);
+const MODEL_ROUTING_REASON_CODE_SET: ReadonlySet<string> = new Set(MODEL_ROUTING_REASON_CODES);
+const HARNESS_QUOTA_STATUS_SET: ReadonlySet<string> = new Set(HARNESS_QUOTA_STATUSES);
+const RUNTIME_QUOTA_SIGNAL_KIND_SET: ReadonlySet<string> = new Set(RUNTIME_QUOTA_SIGNAL_KINDS);
+
+export const QUOTA_WEEKLY_TIGHT_THRESHOLD = 20;
+export const QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD = 15;
+export const QUOTA_EXHAUSTED_THRESHOLD = 5;
+
+export function isModelRoutingMode(value: unknown): value is ModelRoutingMode {
+  return typeof value === 'string' && MODEL_ROUTING_MODE_SET.has(value);
+}
+
+export function isModelRoutingReasonCode(value: unknown): value is ModelRoutingReasonCode {
+  return typeof value === 'string' && MODEL_ROUTING_REASON_CODE_SET.has(value);
+}
+
+export function isHarnessQuotaStatus(value: unknown): value is HarnessQuotaStatus {
+  return typeof value === 'string' && HARNESS_QUOTA_STATUS_SET.has(value);
+}
+
+export function isRuntimeQuotaSignalKind(value: unknown): value is RuntimeQuotaSignalKind {
+  return typeof value === 'string' && RUNTIME_QUOTA_SIGNAL_KIND_SET.has(value);
+}
+
+/**
+ * 将前端会话家族或工具代号归一为后端标准内核标识（如 claude-code -> claude）。
+ */
+export function normalizeHarnessId(raw: string | null | undefined): string {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'claude-code' || s === 'claude_code') return 'claude';
+  return s;
+}
+
+/**
+ * 依据后端权威下发的 disabled_harnesses 判定某工具或会话家族是否处于临时禁用态。
+ * 前端严禁自建第二套硬编码黑名单。
+ */
+export function isHarnessDisabled(
+  harnessOrFamily: string | null | undefined,
+  disabledHarnesses: readonly string[] | null | undefined,
+): boolean {
+  if (!harnessOrFamily || !disabledHarnesses || disabledHarnesses.length === 0) {
+    return false;
+  }
+  const target = normalizeHarnessId(harnessOrFamily);
+  if (!target) return false;
+  return disabledHarnesses.some((item) => normalizeHarnessId(item) === target);
+}
+
+/**
+ * 统一低水位告警判定（对齐后端双窗口径：周 < 20% 或 5h 短窗 < 15%）。
+ */
+export function isQuotaGroupLow(
+  weeklyPct: number | null | undefined,
+  shortWindowPct?: number | null | undefined,
+): boolean {
+  const weeklyLow =
+    typeof weeklyPct === 'number' &&
+    Number.isFinite(weeklyPct) &&
+    weeklyPct < QUOTA_WEEKLY_TIGHT_THRESHOLD;
+  const shortLow =
+    typeof shortWindowPct === 'number' &&
+    Number.isFinite(shortWindowPct) &&
+    shortWindowPct < QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD;
+  return weeklyLow || shortLow;
+}
+
+export function isQuotaPctExhausted(pct: number | null | undefined): boolean {
+  return typeof pct === 'number' && Number.isFinite(pct) && pct <= QUOTA_EXHAUSTED_THRESHOLD;
+}
+
+export interface HarnessQuotaGroupProjection {
+  group_name: string;
+  weekly_remaining_pct: number | null;
+  short_window_remaining_pct: number | null;
+  effective_remaining_pct: number | null;
+  quota_status: HarnessQuotaStatus;
+  reset_at: string | null;
+}
+
+export interface HarnessQuotaProjection {
+  agent_type: string;
+  display_name: string;
+  installed: boolean;
+  subscription_status: string;
+  quota_status: HarnessQuotaStatus;
+  effective_remaining_pct: number | null;
+  weekly_remaining_pct: number | null;
+  short_window_remaining_pct: number | null;
+  reset_at: string | null;
+  quota_source: string;
+  active_signal_count: number;
+  quota_groups: HarnessQuotaGroupProjection[];
+}
+
+export interface RuntimeQuotaSignalProjection {
+  signal_id: string;
+  harness: string;
+  display_name: string;
+  model_group: string | null;
+  kind: RuntimeQuotaSignalKind;
+  source: string;
+  observed_at: string | null;
+  cooldown_until: string | null;
+  remaining_seconds: number | null;
+  hit_count: number;
+  summary: string;
+}
+
+export interface ModelRoutingLampProjectionState {
+  main_harness: string;
+  disabled_harnesses: string[];
+  routing_mode: ModelRoutingMode;
+  routing_reason_code: ModelRoutingReasonCode | null;
+  routing_reason: string;
+  harness_quotas: HarnessQuotaProjection[];
+  quota_signals: RuntimeQuotaSignalProjection[];
+}
+
+export interface RawHarnessQuotaGroupLike {
+  group_name?: string | null;
+  weekly_remaining_pct?: number | null;
+  short_window_remaining_pct?: number | null;
+  effective_remaining_pct?: number | null;
+  quota_status?: string | null;
+  reset_at?: string | null;
+}
+
+export interface RawHarnessQuotaLike {
+  agent_type?: string | null;
+  display_name?: string | null;
+  installed?: boolean;
+  subscription_status?: string | null;
+  quota_status?: string | null;
+  effective_remaining_pct?: number | null;
+  weekly_remaining_pct?: number | null;
+  short_window_remaining_pct?: number | null;
+  reset_at?: string | null;
+  quota_source?: string | null;
+  active_signal_count?: number | null;
+  quota_groups?: readonly RawHarnessQuotaGroupLike[] | null;
+}
+
+export interface RawRuntimeQuotaSignalLike {
+  signal_id?: string | null;
+  harness?: string | null;
+  display_name?: string | null;
+  model_group?: string | null;
+  kind?: string | null;
+  source?: string | null;
+  observed_at?: string | null;
+  cooldown_until?: string | null;
+  remaining_seconds?: number | null;
+  hit_count?: number | null;
+  summary?: string | null;
+}
+
+export interface RawModelRoutingEnvelopeLike {
+  main_harness?: string | null;
+  disabled_harnesses?: readonly string[] | null;
+  routing_mode?: string | null;
+  routing_reason_code?: string | null;
+  routing_reason?: string | null;
+  harness_quotas?: readonly RawHarnessQuotaLike[] | null;
+  quota_signals?: readonly RawRuntimeQuotaSignalLike[] | null;
+}
+
+function toFinitePct(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function toSafeNonNegInt(val: unknown, fallback = 0): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(0, Math.floor(val));
+}
+
+/**
+ * 路由状态灯只读投影纯函数：
+ * 1) 严格要求后端提供合法闭集 routing_mode；旧后端缺省时返回 null 静默降级；
+ * 2) 过滤非法/禁用底座条目与畸形冷却信号；
+ * 3) 对 routing_reason 与 quota_signals[].summary 施加二次脱敏清洗，绝不外泄凭据。
+ */
+export function projectModelRoutingLamp(
+  raw: RawModelRoutingEnvelopeLike | null | undefined,
+): ModelRoutingLampProjectionState | null {
+  if (!raw || !isModelRoutingMode(raw.routing_mode)) {
+    return null;
+  }
+
+  const disabledHarnesses = Array.isArray(raw.disabled_harnesses)
+    ? Array.from(
+        new Set(
+          raw.disabled_harnesses
+            .map((h) => normalizeHarnessId(h))
+            .filter((h) => h.length > 0),
+        ),
+      )
+    : [];
+
+  const mainHarness = normalizeHarnessId(raw.main_harness);
+  const reasonCode = isModelRoutingReasonCode(raw.routing_reason_code)
+    ? raw.routing_reason_code
+    : null;
+  const reasonText = sanitizeDiagnosticText(raw.routing_reason, 240);
+
+  const harnessQuotas: HarnessQuotaProjection[] = [];
+  if (Array.isArray(raw.harness_quotas)) {
+    for (const h of raw.harness_quotas) {
+      const agentType = normalizeHarnessId(h?.agent_type);
+      if (!agentType || isHarnessDisabled(agentType, disabledHarnesses)) continue;
+      const qStatus: HarnessQuotaStatus = isHarnessQuotaStatus(h.quota_status)
+        ? h.quota_status
+        : 'unsubscribed';
+      const groups: HarnessQuotaGroupProjection[] = [];
+      if (Array.isArray(h.quota_groups)) {
+        for (const g of h.quota_groups) {
+          const gName = typeof g?.group_name === 'string' ? g.group_name.trim() : '';
+          if (!gName) continue;
+          groups.push({
+            group_name: gName,
+            weekly_remaining_pct: toFinitePct(g.weekly_remaining_pct),
+            short_window_remaining_pct: toFinitePct(g.short_window_remaining_pct),
+            effective_remaining_pct: toFinitePct(g.effective_remaining_pct),
+            quota_status: isHarnessQuotaStatus(g.quota_status) ? g.quota_status : qStatus,
+            reset_at: typeof g.reset_at === 'string' && g.reset_at.trim() ? g.reset_at.trim() : null,
+          });
+        }
+      }
+      harnessQuotas.push({
+        agent_type: agentType,
+        display_name:
+          typeof h.display_name === 'string' && h.display_name.trim()
+            ? h.display_name.trim()
+            : agentType,
+        installed: Boolean(h.installed),
+        subscription_status:
+          typeof h.subscription_status === 'string' ? h.subscription_status : 'unsubscribed',
+        quota_status: qStatus,
+        effective_remaining_pct: toFinitePct(h.effective_remaining_pct),
+        weekly_remaining_pct: toFinitePct(h.weekly_remaining_pct),
+        short_window_remaining_pct: toFinitePct(h.short_window_remaining_pct),
+        reset_at: typeof h.reset_at === 'string' && h.reset_at.trim() ? h.reset_at.trim() : null,
+        quota_source: typeof h.quota_source === 'string' ? h.quota_source : 'none',
+        active_signal_count: toSafeNonNegInt(h.active_signal_count, 0),
+        quota_groups: groups,
+      });
+    }
+  }
+
+  const quotaSignals: RuntimeQuotaSignalProjection[] = [];
+  const seenSignalIds = new Set<string>();
+  if (Array.isArray(raw.quota_signals)) {
+    for (const s of raw.quota_signals) {
+      const signalId = typeof s?.signal_id === 'string' ? s.signal_id.trim() : '';
+      const harness = normalizeHarnessId(s?.harness);
+      if (!signalId || !harness || !isRuntimeQuotaSignalKind(s?.kind)) continue;
+      if (isHarnessDisabled(harness, disabledHarnesses)) continue;
+      if (seenSignalIds.has(signalId)) continue;
+      seenSignalIds.add(signalId);
+
+      const remSec =
+        typeof s.remaining_seconds === 'number' && Number.isFinite(s.remaining_seconds)
+          ? Math.max(0, Math.floor(s.remaining_seconds))
+          : null;
+      quotaSignals.push({
+        signal_id: signalId,
+        harness,
+        display_name:
+          typeof s.display_name === 'string' && s.display_name.trim()
+            ? s.display_name.trim()
+            : harness,
+        model_group:
+          typeof s.model_group === 'string' && s.model_group.trim() ? s.model_group.trim() : null,
+        kind: s.kind,
+        source: typeof s.source === 'string' && s.source.trim() ? s.source.trim() : 'runtime',
+        observed_at:
+          typeof s.observed_at === 'string' && s.observed_at.trim() ? s.observed_at.trim() : null,
+        cooldown_until:
+          typeof s.cooldown_until === 'string' && s.cooldown_until.trim()
+            ? s.cooldown_until.trim()
+            : null,
+        remaining_seconds: remSec,
+        hit_count: Math.max(1, toSafeNonNegInt(s.hit_count, 1)),
+        summary: sanitizeDiagnosticText(s.summary, 200),
+      });
+    }
+  }
+
+  return {
+    main_harness: mainHarness,
+    disabled_harnesses: disabledHarnesses,
+    routing_mode: raw.routing_mode,
+    routing_reason_code: reasonCode,
+    routing_reason: reasonText,
+    harness_quotas: harnessQuotas,
+    quota_signals: quotaSignals,
+  };
+}

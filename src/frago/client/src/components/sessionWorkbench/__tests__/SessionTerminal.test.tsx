@@ -136,13 +136,20 @@ describe('SessionTerminal 空状态与本体映射', () => {
     expect(errSpec.errorSummary).toBe('API 401');
   });
 
-  it('buildTerminalSnippet 在无历史时降级为目录命令，CoreAgent 不重复拼 --cwd', () => {
-    const claude = makeSession({ directory: '/tmp/my dir' });
-    expect(buildTerminalSnippet(claude, true)).toEqual({
+  it('buildTerminalSnippet 在无历史或历史已停用底座时降级为目录命令，CoreAgent 不重复拼 --cwd', () => {
+    const codex = makeSession({ family: 'codex', directory: '/tmp/my dir' });
+    expect(buildTerminalSnippet(codex, true)).toEqual({
       mode: 'resume',
-      command: "cd '/tmp/my dir' && claude --resume 11111111-2222-4333-8444-555555555555",
+      command: "cd '/tmp/my dir' && codex resume 11111111-2222-4333-8444-555555555555",
     });
-    expect(buildTerminalSnippet(claude, false)).toEqual({
+    expect(buildTerminalSnippet(codex, false)).toEqual({
+      mode: 'cd',
+      command: "cd '/tmp/my dir'",
+    });
+
+    // 历史 claude-code 会话隐藏续接命令，仅保留目录命令
+    const claude = makeSession({ family: 'claude-code', directory: '/tmp/my dir' });
+    expect(buildTerminalSnippet(claude, true)).toEqual({
       mode: 'cd',
       command: "cd '/tmp/my dir'",
     });
@@ -167,7 +174,7 @@ describe('SessionTerminal 空状态与本体映射', () => {
       <SessionTerminal
         sessionId="11111111-2222-4333-8444-555555555555"
         open
-        session={makeSession()}
+        session={makeSession({ family: 'codex' })}
         usage={null}
         recordCounts={{ all: 12, talk: 5 }}
         onSwitchToTalk={onSwitchToTalk}
@@ -183,7 +190,7 @@ describe('SessionTerminal 空状态与本体映射', () => {
 
     // 元数据诚实降级
     const grid = screen.getByTestId('terminal-session-snapshot');
-    expect(grid.textContent).toContain('Claude Code');
+    expect(grid.textContent).toContain('codex');
     expect(grid.textContent).toContain('模型未记录');
     expect(grid.textContent).toContain('12 条记录 · 5 条对话');
     expect(grid.textContent).toContain('上下文 未记录');
@@ -195,7 +202,7 @@ describe('SessionTerminal 空状态与本体映射', () => {
 
     fireEvent.click(screen.getByTestId('terminal-empty-copy-cmd'));
     expect(writeText).toHaveBeenCalledWith(
-      'cd /Users/frago/Repos/frago && claude --resume 11111111-2222-4333-8444-555555555555'
+      'cd /Users/frago/Repos/frago && codex resume 11111111-2222-4333-8444-555555555555'
     );
 
     fireEvent.click(screen.getByTestId('terminal-empty-switch-talk'));

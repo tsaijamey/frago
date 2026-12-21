@@ -223,6 +223,10 @@ export interface ComposerProps {
   layout?: 'floating' | 'embedded';
   /** 新建会话提交后的 1–3s 准备空窗期（sessionId 尚为 null）：保持真实输入框可打字草拟，就绪后自动放行。 */
   launchPending?: boolean;
+  /** 历史已停用底座归档会话只读态：复用既有中性 ComposerNotice 温和拦截续发与入队，不新增第三套视觉容器。 */
+  readOnly?: boolean;
+  /** 只读态自定义温和提示文案（缺省时走双语词表默认只读文案）。 */
+  readOnlyNoticeText?: string | null;
   /** 空输入框选中带界面配方时原地展开留背影保活浮层。 */
   onOpenRecipeOverlay?: (recipe: RecipeItem) => void;
 }
@@ -389,11 +393,22 @@ export default function Composer({
   callbackHolding = false,
   layout = 'floating',
   launchPending = false,
+  readOnly = false,
+  readOnlyNoticeText = null,
   onOpenRecipeOverlay,
 }: ComposerProps) {
   const { t, i18n } = useTranslation();
   const { familyLabel } = useWorkbenchLabels();
-  const blocked = blockReason(sessionId);
+  const blocked = readOnly ? 'workbench.composer.readOnlyDisabledHarness' : blockReason(sessionId);
+  const effectiveNotice: ComposerNotice | null = useMemo(() => {
+    if (readOnly) {
+      return {
+        text: readOnlyNoticeText || t('workbench.composer.readOnlyDisabledHarness'),
+        tone: 'plain',
+      };
+    }
+    return notice ?? null;
+  }, [notice, readOnly, readOnlyNoticeText, t]);
   const composerBusy = Boolean(running);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [interruptConfirmOpen, setInterruptConfirmOpen] = useState(false);
@@ -1184,39 +1199,40 @@ export default function Composer({
         ) : null}
 
         {/* 单一提示槽位（R3-C1 / P0-3）：若上方已有直发或停止错误条，严禁叠出第二条 error 态 ComposerNotice */}
-        {notice && !((error || queueError) && notice.tone === 'error') ? (
+        {effectiveNotice && !((error || queueError) && effectiveNotice.tone === 'error') ? (
           <p
             data-testid="composer-notice"
-            data-tone={notice.tone ?? 'plain'}
+            data-tone={effectiveNotice.tone ?? 'plain'}
+            data-readonly={readOnly ? 'true' : undefined}
             className={`flex min-w-0 items-center gap-1.5 text-[11px] ${
-              notice.tone === 'error' ? 'text-accent-error' : 'text-text-muted'
+              effectiveNotice.tone === 'error' ? 'text-accent-error' : 'text-text-muted'
             }`}
           >
             <GitBranch size={12} className="shrink-0" />
-            <span className="min-w-0 truncate" title={notice.text}>
-              {notice.text}
+            <span className="min-w-0 truncate" title={effectiveNotice.text}>
+              {effectiveNotice.text}
             </span>
-            {notice.actionLabel ? (
+            {effectiveNotice.actionLabel ? (
               <>
                 <span aria-hidden>·</span>
                 <button
                   type="button"
                   data-testid="composer-notice-action"
-                  disabled={!notice.onAction}
-                  onClick={notice.onAction}
+                  disabled={!effectiveNotice.onAction}
+                  onClick={effectiveNotice.onAction}
                   className="shrink-0 text-text-secondary underline-offset-2 hover:text-text-primary hover:underline disabled:cursor-default disabled:opacity-60 disabled:no-underline"
                 >
-                  {notice.actionLabel}
+                  {effectiveNotice.actionLabel}
                 </button>
               </>
             ) : null}
-            {notice.onDismiss ? (
+            {effectiveNotice.onDismiss ? (
               <button
                 type="button"
                 data-testid="composer-notice-dismiss"
                 aria-label={t('workbench.branch.dismiss')}
                 title={t('workbench.branch.dismiss')}
-                onClick={notice.onDismiss}
+                onClick={effectiveNotice.onDismiss}
                 className="ml-auto flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] text-text-muted hover:text-text-primary"
               >
                 <X size={11} />

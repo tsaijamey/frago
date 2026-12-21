@@ -831,8 +831,8 @@ export const checkVSCode = withMode(
 );
 
 export const openConfigInVSCode = withMode(
-  (agentType?: string): Promise<ApiResponse> => httpApi.openConfigInVSCode(agentType),
-  (_agentType?: string): Promise<ApiResponse> => Promise.resolve({ status: 'error', error: 'Not supported in pywebview mode' }),
+  (agentType: string): Promise<ApiResponse> => httpApi.openConfigInVSCode(agentType),
+  (_agentType: string): Promise<ApiResponse> => Promise.resolve({ status: 'error', error: 'Not supported in pywebview mode' }),
 );
 
 

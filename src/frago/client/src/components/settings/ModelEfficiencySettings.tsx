@@ -16,6 +16,7 @@ import { AlertTriangle, CheckCircle2, Clock, RefreshCw, X } from 'lucide-react';
 import type { GeneralSubTab } from './GeneralSettings';
 import { useModelEfficiency } from './useModelEfficiency';
 import HarnessSubscriptionSection from './HarnessSubscriptionSection';
+import ModelRoutingLampBar from './ModelRoutingLampBar';
 import ModelRankingTableSection from './ModelRankingTableSection';
 import ProfileConnectionsSection from './ProfileConnectionsSection';
 import CloneDispatchSection from './CloneDispatchSection';
@@ -35,12 +36,16 @@ export default function ModelEfficiencySettings({
     loading,
     refreshing,
     probingHarnesses,
+    clearingSignalKeys,
     initialLoadErrorCode,
     refreshErrorCode,
+    cooldownErrorCode,
+    cooldownClearFeedback,
     harnessErrorCodes,
     refreshCompletedAt,
     subscriptions,
     rankings,
+    routingLamp,
     connections,
     readyItems,
     unavailableItems,
@@ -54,7 +59,9 @@ export default function ModelEfficiencySettings({
     reloadAll,
     triggerFullRefresh,
     retryHarnessProbe,
+    clearQuotaSignals,
     dismissRefreshNotice,
+    dismissCooldownNotice,
   } = useModelEfficiency();
 
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
@@ -204,7 +211,7 @@ export default function ModelEfficiencySettings({
           <span className="mrank-meta-item">
             <span>{t('settings.models.meta.officialSubs')}</span>
             <b data-testid="mrank-meta-sub-count">
-              {subscribedCount} / {totalExternalCount || 4}
+              {totalExternalCount > 0 ? `${subscribedCount} / ${totalExternalCount}` : '—'}
             </b>
           </span>
           <span className="mrank-meta-sep" aria-hidden="true" />
@@ -235,10 +242,26 @@ export default function ModelEfficiencySettings({
         </button>
       </div>
 
+      {/* Runtime Model Routing Status Lamp (Top Bar下方, Zone A 上方) */}
+      <ModelRoutingLampBar
+        routingLamp={routingLamp}
+        recommendations={rankings?.recommendations}
+        readyItems={readyItems}
+        neverProbed={isNeverProbed}
+        isZeroConfig={isZeroConfig}
+        clearingSignalKeys={clearingSignalKeys}
+        cooldownErrorCode={cooldownErrorCode}
+        cooldownClearFeedback={cooldownClearFeedback}
+        onClearSignals={(target) => void clearQuotaSignals(target)}
+        onDismissCooldownNotice={dismissCooldownNotice}
+        onJumpToProfiles={() => onOpenGeneralSubTab('profiles')}
+      />
+
       {/* Zone A */}
       <HarnessSubscriptionSection
         externalHarnesses={externalHarnesses}
         builtinHarness={builtinHarness}
+        mainHarness={routingLamp?.main_harness}
         harnessBindings={connections?.harnesses}
         roleBindings={connections?.bindings}
         neverProbed={isNeverProbed}

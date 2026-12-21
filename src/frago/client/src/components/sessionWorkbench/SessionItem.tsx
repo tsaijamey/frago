@@ -70,9 +70,13 @@ export function shellArg(value: string): string {
  *   需自己 `cd` 过去——与其余三家「在哪儿粘都行」不同，故这条注释留个记号。
  */
 export function resumeCommand(session: WorkbenchSession): string | null {
+  if (session.read_only) {
+    return null;
+  }
   switch (session.family) {
     case 'claude-code':
-      return `claude --resume ${session.session_id}`;
+      // Claude Code 当前代码层临时禁用，历史归档会话隐藏终端续接命令，避免误导用户拉起已停用客户端
+      return null;
     case 'opencode':
       return `opencode -s ${session.session_id}`;
     case 'codex':

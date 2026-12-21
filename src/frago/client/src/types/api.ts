@@ -856,6 +856,9 @@ export interface HarnessQuotaGroup {
   weekly_reset_at?: string | null;
   short_window_remaining_pct?: number | null;
   short_window_reset_at?: string | null;
+  effective_remaining_pct?: number | null;
+  quota_status?: 'abundant' | 'tight' | 'exhausted' | 'unsubscribed' | string;
+  reset_at?: string | null;
 }
 
 export interface HarnessSubscriptionSummary {
@@ -887,6 +890,9 @@ export interface HarnessSubscriptionItem {
   probed_at?: string | null;
   account_summary?: string | null;
   quota_groups?: HarnessQuotaGroup[];
+  quota_status?: 'abundant' | 'tight' | 'exhausted' | 'unsubscribed' | string;
+  effective_remaining_pct?: number | null;
+  active_signal_count?: number;
   official_models_count?: number;
   official_models_sample?: HarnessNativeModelOption[];
   free_tier_models_count?: number;
@@ -988,16 +994,92 @@ export interface ModelRankingSummary {
   active_count?: number;
 }
 
+export type ModelRoutingModeType = 'subscription_first' | 'hybrid_overflow' | 'api_fallback';
+
+export type ModelRoutingReasonCodeType =
+  | 'routing.subscriptionAbundant'
+  | 'routing.primaryQuotaTight'
+  | 'routing.primaryQuotaExhausted'
+  | 'routing.runtimeCooldownActive'
+  | 'routing.noActiveSubscription'
+  | 'routing.allSubscriptionsExhausted'
+  | 'routing.neverProbed';
+
+export type HarnessQuotaStatusType = 'abundant' | 'tight' | 'exhausted' | 'unsubscribed';
+export type RuntimeQuotaSignalKindType = 'rate_limited' | 'quota_exhausted';
+
+export interface HarnessQuotaGroupItem {
+  group_name: string;
+  weekly_remaining_pct?: number | null;
+  short_window_remaining_pct?: number | null;
+  effective_remaining_pct?: number | null;
+  quota_status?: HarnessQuotaStatusType | string;
+  reset_at?: string | null;
+}
+
+export interface HarnessQuotaItem {
+  agent_type: string;
+  display_name?: string;
+  installed?: boolean;
+  subscription_status?: HarnessSubscriptionStatus | string;
+  quota_status: HarnessQuotaStatusType | string;
+  effective_remaining_pct?: number | null;
+  weekly_remaining_pct?: number | null;
+  short_window_remaining_pct?: number | null;
+  reset_at?: string | null;
+  quota_source?: string;
+  active_signal_count?: number;
+  quota_groups?: HarnessQuotaGroupItem[];
+}
+
+export interface RuntimeQuotaSignalItem {
+  signal_id: string;
+  harness: string;
+  display_name?: string;
+  model_group?: string | null;
+  kind: RuntimeQuotaSignalKindType | string;
+  source?: string;
+  observed_at?: string | null;
+  cooldown_until?: string | null;
+  remaining_seconds?: number | null;
+  hit_count?: number;
+  summary?: string | null;
+}
+
+export interface ClearQuotaSignalsRequest {
+  signal_id?: string;
+  harness?: string;
+  model_group?: string;
+}
+
+export interface ClearQuotaSignalsResponse {
+  ok: boolean;
+  cleared_count: number;
+  server_boot_id?: string | null;
+  ranking_rev?: number;
+  probe_rev?: number;
+  main_harness?: string;
+  disabled_harnesses?: string[];
+  routing_mode?: ModelRoutingModeType | string;
+  routing_reason_code?: ModelRoutingReasonCodeType | string;
+  routing_reason?: string;
+  harness_quotas?: HarnessQuotaItem[];
+  quota_signals?: RuntimeQuotaSignalItem[];
+}
+
 export interface ModelRankingRecommendations {
   best_efficiency: string | null;
   fastest_lookup: string | null;
   strongest_reasoning: string | null;
   long_context: string | null;
+  concrete_execution?: string | null;
+  hybrid_overflow_api?: string | null;
 }
 
 export interface ModelRankingsResponse {
   server_boot_id?: string | null;
   ranking_rev?: number;
+  probe_rev?: number;
   schema_version?: string;
   snapshot_date: string | null;
   generated_at: string | null;
@@ -1007,6 +1089,13 @@ export interface ModelRankingsResponse {
   refreshing?: boolean;
   next_scheduled_at?: string | null;
   schedule_id?: string | null;
+  main_harness?: string;
+  disabled_harnesses?: string[];
+  routing_mode?: ModelRoutingModeType | string;
+  routing_reason_code?: ModelRoutingReasonCodeType | string;
+  routing_reason?: string;
+  harness_quotas?: HarnessQuotaItem[];
+  quota_signals?: RuntimeQuotaSignalItem[];
   summary: ModelRankingSummary;
   recommendations: ModelRankingRecommendations;
   items: ModelRankingItem[];
@@ -1079,8 +1168,12 @@ export interface RoleKernelDefaultView {
   availability: string;
   /** 命中历史失效默认。true 时界面回显该失效值并亮警示条，而不是把它藏起来。 */
   blocked: boolean;
-  /** 失效原因代号，见 `agent.defaultNotInstalled` / `agent.defaultNoConnection`。 */
+  /** 失效原因代号，见 `agent.defaultNotInstalled` / `agent.defaultNoConnection` / `agent.defaultDisabled`。 */
   block_reason: string | null;
+  /** 若由已临时禁用的存量默认优雅回退而来，标明原默认内核（如 `claude`）。 */
+  fallback_from?: string | null;
+  /** 服务端附带的只读说明。 */
+  note?: string | null;
 }
 
 export interface AgentDefaultsResponse {
@@ -1379,6 +1472,7 @@ export interface ClaudeUsageBucket {
  */
 export interface ClaudeUsage {
   available: boolean;
+  disabled?: boolean;
   session: ClaudeUsageBucket | null;
   week_all: ClaudeUsageBucket | null;
   week_model: ClaudeUsageBucket | null;

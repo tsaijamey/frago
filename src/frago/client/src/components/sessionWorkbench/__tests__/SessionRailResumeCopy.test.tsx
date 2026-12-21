@@ -46,8 +46,8 @@ function session(
 }
 
 describe('复制续接命令', () => {
-  it('五家各给自己那一种写法', () => {
-    expect(resumeCommand(session({ session_id: 'abc-123' }))).toBe('claude --resume abc-123');
+  it('活跃四家各给自己那一种写法，历史 claude-code 隐藏续接命令返回 null', () => {
+    expect(resumeCommand(session({ session_id: 'abc-123' }))).toBeNull();
     expect(resumeCommand(session({ session_id: 'ses_09', family: 'opencode' }))).toBe(
       'opencode -s ses_09'
     );
@@ -60,6 +60,8 @@ describe('复制续接命令', () => {
     expect(resumeCommand(session({ session_id: 'core_0a1b', family: 'coreagent' }))).toBe(
       'frago-core --resume core_0a1b --cwd /Users/frago/Repos/frago'
     );
+    // 任意带 read_only 标记的历史会话也隐藏续接命令
+    expect(resumeCommand(session({ session_id: 'cx-ro', family: 'codex', read_only: true }))).toBeNull();
   });
 
   it('antigravity NEVER 退回 claude 那一种', () => {
@@ -94,7 +96,7 @@ describe('复制续接命令', () => {
     ).toBe("frago-core --resume core_0a1b --cwd '/Users/a b/项目'");
   });
 
-  it('「…」菜单里这一项跟着命令走', () => {
+  it('「…」菜单里这一项跟着命令走（历史 claude-code 隐藏，活跃底座展示）', () => {
     const { rerender } = render(
       <SessionItem
         session={session({ session_id: 'abc-123' })}
@@ -105,10 +107,10 @@ describe('复制续接命令', () => {
       />
     );
     fireEvent.click(screen.getByTestId('session-menu-button'));
-    expect(screen.getByTestId('copy-resume')).toBeTruthy();
+    expect(screen.queryByTestId('copy-resume')).toBeNull();
     fireEvent.click(screen.getByTestId('session-menu-button'));
 
-    // CoreAgent 带得出目录，这一项就在——它从前是这页里唯一不长这一项的一家。
+    // 活跃底座（codex / coreagent）带得出命令，这一项就在
     rerender(
       <SessionItem
         session={session({ session_id: 'core_0a1b', family: 'coreagent' })}

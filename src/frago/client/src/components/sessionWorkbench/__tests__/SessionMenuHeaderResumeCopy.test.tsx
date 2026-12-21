@@ -70,11 +70,14 @@ vi.mock('../RecordStream', () => ({
   default: () => <div data-testid="fake-stream" />,
 }));
 
-function session(id: string): WorkbenchSession {
+function session(
+  id: string,
+  family: WorkbenchSession['family'] = 'codex',
+): WorkbenchSession {
   const now = Date.now();
   return {
     session_id: id,
-    family: 'claude-code',
+    family,
     title: `title ${id.slice(0, 4)}`,
     directory: '/Users/frago/Repos/frago',
     created_at: now - 3_600_000,
@@ -132,7 +135,20 @@ describe('详情页头的复制续接命令', () => {
       fireEvent.click(screen.getByTestId('copy-resume'));
     });
 
-    expect(writeText).toHaveBeenCalledWith(`claude --resume ${MAIN}`);
+    expect(writeText).toHaveBeenCalledWith(`codex resume ${MAIN}`);
+  });
+
+  it('历史 claude-code 会话在页头菜单隐藏复制终端续接命令', async () => {
+    page.sessions = [session(MAIN, 'claude-code')];
+    const view = await mountOn(MAIN);
+
+    const headerMenu = view.container.querySelector(
+      'button[data-testid="session-menu-button"][data-variant="header"]'
+    );
+    expect(headerMenu).toBeTruthy();
+    fireEvent.click(headerMenu!);
+
+    expect(screen.queryByTestId('copy-resume')).toBeNull();
   });
 
   it('菜单里没有复制裸会话 ID 的项', async () => {
