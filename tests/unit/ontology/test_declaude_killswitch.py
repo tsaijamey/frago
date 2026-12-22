@@ -268,6 +268,80 @@ class TestLegacyConfigAndEmployeeGracefulFallback:
             assert body["worker_default"]["agent_kernel"] == "agy"
             assert body["worker_default"]["fallback_from"] is None
 
+    def test_settings_agent_defaults_propagates_fallback_from(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg_file = tmp_path / "config.json"
+        client = _make_client(tmp_path, monkeypatch)
+        monkeypatch.setattr(config_manager, "_MIGRATION_PERFORMED_FLAG", tmp_path / ".migrated")
+        monkeypatch.setattr(
+            agent_core,
+            "kernel_availability_map",
+            lambda: {"agy": KERNEL_READY, "codex": KERNEL_READY, "coreagent": KERNEL_READY},
+        )
+        raw_legacy = json.dumps(
+            {
+                "agent_core": "claude",
+                "main_agent_kernel": "claude",
+                "worker_agent_kernel": "claude",
+                "webui_sessions": {},
+            },
+            indent=2,
+        )
+        cfg_file.write_text(raw_legacy, encoding="utf-8")
+
+        # 1. 存量 main/worker 均为 claude 时，GET /api/settings/agent-defaults 完整透传 fallback_from
+        res = client.get("/api/settings/agent-defaults")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["main"]["agent_kernel"] == "claude"
+        assert body["main"]["follows_main"] is False
+        assert body["main"]["effective_kernel"] == "agy"
+        assert body["main"]["blocked"] is False
+        assert body["main"]["fallback_from"] == "claude"
+        assert body["worker"]["agent_kernel"] == "claude"
+        assert body["worker"]["follows_main"] is False
+        assert body["worker"]["effective_kernel"] == "agy"
+        assert body["worker"]["blocked"] is False
+        assert body["worker"]["fallback_from"] == "claude"
+        # 读接口绝不静默改写磁盘 config.json，也不触发损坏备份
+        assert cfg_file.read_text(encoding="utf-8") == raw_legacy
+        assert list(tmp_path.glob("config.json.corrupt*")) == []
+
+        # 2. 存量仅 main 为 claude（worker 跟随 main）时，main 与 worker 均返回 fallback_from="claude"
+        cfg_file.write_text(
+            json.dumps({"agent_core": "claude", "main_agent_kernel": "claude"}, indent=2),
+            encoding="utf-8",
+        )
+        res_follow = client.get("/api/settings/agent-defaults")
+        assert res_follow.status_code == 200
+        body_follow = res_follow.json()
+        assert body_follow["main"]["fallback_from"] == "claude"
+        assert body_follow["main"]["effective_kernel"] == "agy"
+        assert body_follow["worker"]["follows_main"] is True
+        assert body_follow["worker"]["effective_kernel"] == "agy"
+        assert body_follow["worker"]["fallback_from"] == "claude"
+
+        # 3. 经 PUT 切回活跃内核后，PUT 响应与后续 GET 响应均返回 fallback_from=None
+        res_put = client.put(
+            "/api/settings/agent-defaults",
+            json={"role": "main", "agent_kernel": "agy"},
+        )
+        assert res_put.status_code == 200
+        body_put = res_put.json()
+        assert body_put["main"]["agent_kernel"] == "agy"
+        assert body_put["main"]["effective_kernel"] == "agy"
+        assert body_put["main"]["fallback_from"] is None
+        assert body_put["worker"]["follows_main"] is True
+        assert body_put["worker"]["effective_kernel"] == "agy"
+        assert body_put["worker"]["fallback_from"] is None
+
+        res_after = client.get("/api/settings/agent-defaults")
+        assert res_after.status_code == 200
+        body_after = res_after.json()
+        assert body_after["main"]["fallback_from"] is None
+        assert body_after["worker"]["fallback_from"] is None
+
     def test_init_help_omits_legacy_claude_code_installer_copy(self) -> None:
         from click.testing import CliRunner
 

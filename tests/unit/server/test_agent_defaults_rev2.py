@@ -142,7 +142,31 @@ class TestAgentDefaultsEndpoint:
         assert body["main"]["effective_kernel"] == "agy"
         assert body["main"]["blocked"] is True
         assert body["main"]["block_reason"] == "agent.defaultNotInstalled"
+        assert body["main"]["fallback_from"] is None
         assert body["availability"]["agy"] == "not_installed"
+
+    def test_legacy_disabled_claude_default_exposes_fallback_from(
+        self, client: TestClient
+    ) -> None:
+        """存量配置原设为已临时禁用的 claude：响应透传 fallback_from 供设置页展示提示条。"""
+        config_manager.save_config(Config(main_agent_kernel="claude"))
+
+        body = client.get("/api/settings/agent-defaults").json()
+
+        assert body["main"]["agent_kernel"] == "claude"
+        assert body["main"]["effective_kernel"] == "agy"
+        assert body["main"]["blocked"] is False
+        assert body["main"]["fallback_from"] == "claude"
+        assert body["worker"]["follows_main"] is True
+        assert body["worker"]["effective_kernel"] == "agy"
+        assert body["worker"]["fallback_from"] == "claude"
+
+        # 改选活跃内核后 PUT 响应与后续 GET 均归 None
+        put_body = client.put(
+            "/api/settings/agent-defaults", json={"role": "main", "agent_kernel": "agy"}
+        ).json()
+        assert put_body["main"]["fallback_from"] is None
+        assert put_body["worker"]["fallback_from"] is None
 
 
 # ============================================================
