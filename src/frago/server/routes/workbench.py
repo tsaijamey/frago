@@ -1651,6 +1651,8 @@ async def _finalize_workbench_rows(
                 **card_data,
                 "readonly": is_readonly_family,
                 "readonly_reason": REASON_KERNEL_DISABLED if is_readonly_family else None,
+                "read_only": is_readonly_family,
+                "read_only_reason_code": "kernel_disabled" if is_readonly_family else None,
                 "origin": effective_origin,
                 "work_source": work_source,
                 "work_source_label": work_source_label,
