@@ -379,7 +379,7 @@ export default function ScheduleEditPane({
   const empDisplayKernel =
     selectedEmployee?.agent_kernel ||
     (schedule?.employee_id === employeeId ? schedule?.employee_kernel : null) ||
-    'claude';
+    t('employees.detail.kernelModeFollow');
   const empDisplayCwd =
     selectedEmployee?.cwd ||
     (schedule?.employee_id === employeeId ? schedule?.employee_cwd : null);

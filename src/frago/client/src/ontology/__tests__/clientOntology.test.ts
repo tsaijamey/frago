@@ -12,14 +12,18 @@ import {
   EMPLOYEE_ACTIVITY_STATES,
   EMPLOYEE_SOURCE_FILTER_MAP,
   EMPLOYEE_WORK_SOURCES,
+  HARNESS_QUOTA_STATUSES,
   INTENT_LIFECYCLE_STATES,
   LEDGER_MAX_BYTES,
   LEDGER_MAX_RECORD_TAILS,
   LEDGER_MAX_SESSIONS,
   LEDGER_TOOL_RESULT_MAX_BYTES,
+  MODEL_ROUTING_MODES,
+  MODEL_ROUTING_REASON_CODES,
   NOTICE_ARBITRATION_STATES,
   QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS,
   RECONCILE_MAX_BATCH_SESSIONS,
+  RUNTIME_QUOTA_SIGNAL_KINDS,
   STALLED_SOFT_THRESHOLD_MS,
   TERMINAL_INTENT_LIFECYCLE_STATES,
   acceptMonotonicReadonlySnapshot,
@@ -33,12 +37,16 @@ import {
   emptyWatermark,
   evictLedgerGc,
   getIntentLifecycleState,
+  isHarnessDisabled,
   isHarnessOfficiallySubscribed,
+  isQuotaGroupLow,
   isQueueCircuitBreakerBlockReason,
   matchesEmployeeSourceCountsFilter,
   matchesTaskSourceFilter,
   mergeHarnessSubscriptionItems,
+  normalizeHarnessId,
   partitionModelRankingItems,
+  projectModelRoutingLamp,
   reconcileCausalInvariant,
   sanitizeDiagnosticText,
   sanitizeEndpointHost,
@@ -112,10 +120,10 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.2.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位守卫通过自省', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.2.0');
+  it('v2.4.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/路由状态灯守卫通过自省', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.4.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261220-OS2-EMP-CARDS-A1',
+      'PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
     const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
@@ -123,7 +131,89 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'HarnessSubscriptionProjection',
       'ModelRankingProjection',
       'EmployeeWorkSummaryProjection',
+      'ModelRoutingLampProjection',
     ]);
+
+    const routingProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'ModelRoutingLampProjection',
+    ) as
+      | {
+          allowed_routing_modes?: string[];
+          allowed_routing_reason_codes?: string[];
+          allowed_quota_statuses?: string[];
+          allowed_signal_kinds?: string[];
+        }
+      | undefined;
+    expect(routingProj?.allowed_routing_modes).toEqual([...MODEL_ROUTING_MODES]);
+    expect(routingProj?.allowed_routing_reason_codes).toEqual([...MODEL_ROUTING_REASON_CODES]);
+    expect(routingProj?.allowed_quota_statuses).toEqual([...HARNESS_QUOTA_STATUSES]);
+    expect(routingProj?.allowed_signal_kinds).toEqual([...RUNTIME_QUOTA_SIGNAL_KINDS]);
+
+    // 旧后端缺省 routing_mode 或非法枚举静默降级为 null
+    expect(projectModelRoutingLamp(null)).toBeNull();
+    expect(projectModelRoutingLamp({ main_harness: 'agy' })).toBeNull();
+    expect(projectModelRoutingLamp({ routing_mode: 'invalid_mode' })).toBeNull();
+
+    // 禁用底座过滤、家族归一与敏感凭据二次脱敏
+    expect(normalizeHarnessId('claude-code')).toBe('claude');
+    expect(isHarnessDisabled('claude-code', ['claude'])).toBe(true);
+    expect(isHarnessDisabled('agy', ['claude'])).toBe(false);
+
+    // 统一双窗告警阈值（周 < 20% 或 5h < 15%）
+    expect(isQuotaGroupLow(60, 12)).toBe(true);
+    expect(isQuotaGroupLow(18, 90)).toBe(true);
+    expect(isQuotaGroupLow(20, 15)).toBe(false);
+
+    const projected = projectModelRoutingLamp({
+      main_harness: 'agy',
+      disabled_harnesses: ['claude'],
+      routing_mode: 'hybrid_overflow',
+      routing_reason_code: 'routing.runtimeCooldownActive',
+      routing_reason: '捕获 Bearer sk-secret-token-12345678901234 触发限流',
+      harness_quotas: [
+        {
+          agent_type: 'claude',
+          display_name: 'Claude Code',
+          quota_status: 'abundant',
+          effective_remaining_pct: 99,
+        },
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          subscription_status: 'subscribed',
+          quota_status: 'tight',
+          effective_remaining_pct: 12,
+          weekly_remaining_pct: 38,
+          short_window_remaining_pct: 12,
+        },
+      ],
+      quota_signals: [
+        {
+          signal_id: 'claude:default:rate_limited',
+          harness: 'claude',
+          kind: 'rate_limited',
+          summary: 'should be filtered out',
+        },
+        {
+          signal_id: 'agy:gemini:rate_limited',
+          harness: 'agy',
+          display_name: 'Antigravity CLI',
+          model_group: 'gemini',
+          kind: 'rate_limited',
+          hit_count: 2,
+          remaining_seconds: 1200,
+          summary: '429 with api_key=sk-abcdef1234567890',
+        },
+      ],
+    });
+    expect(projected).not.toBeNull();
+    expect(projected?.routing_mode).toBe('hybrid_overflow');
+    expect(projected?.routing_reason).not.toContain('sk-secret-token-12345678901234');
+    expect(projected?.harness_quotas.map((h) => h.agent_type)).toEqual(['agy']);
+    expect(projected?.quota_signals).toHaveLength(1);
+    expect(projected?.quota_signals[0].signal_id).toBe('agy:gemini:rate_limited');
+    expect(projected?.quota_signals[0].summary).not.toContain('sk-abcdef1234567890');
 
     const empProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
       (p) => p.projection_id === 'EmployeeWorkSummaryProjection',

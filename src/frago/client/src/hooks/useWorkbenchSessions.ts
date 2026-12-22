@@ -168,6 +168,10 @@ export interface WorkbenchSession {
   has_running_worker?: boolean;
   /** 该会话此刻是否真正存在需要人类拍板的未决事项（服务端收敛判定）。 */
   need_decision?: boolean;
+  /** 历史已停用底座归档会话只读标记（服务端下发，前端据此温和拦截续发并隐藏续接命令）。 */
+  read_only?: boolean;
+  /** 只读原因结构化枚举（如 `kernel_disabled`）。 */
+  read_only_reason_code?: string | null;
   /** 本体六态生命周期（queued | running | awaiting_input | completed | error | cancelled）。 */
   lifecycle_state?:
     | 'queued'

@@ -27,7 +27,8 @@ import { useWorkbenchSessions, type WorkbenchSession } from '@/hooks/useWorkbenc
 import { useEmployeeModalQueue } from '@/hooks/useEmployeeModalQueue';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
 import { useSessionLaunch } from '@/hooks/useSessionLaunch';
-import type { PendingLaunch } from '@/hooks/useAgentClients';
+import { useDisabledHarnesses, type PendingLaunch } from '@/hooks/useAgentClients';
+import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 import { useClaudeUsage } from '@/hooks/useClaudeUsage';
 import { useTmuxSessionCount } from '@/hooks/useTmuxSessions';
@@ -150,8 +151,10 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
   useAutoRefresh(reloadAll, { intervalMs: REFRESH_MS });
 
-  // 更多工具数据（环境检查、tmux、Claude 用量）
-  const claudeUsage = useClaudeUsage();
+  // 更多工具数据（环境检查、tmux、Claude 用量——后端禁用时静默跳过并清零小红点）
+  const disabledHarnesses = useDisabledHarnesses();
+  const claudeDisabled = isHarnessDisabled('claude', disabledHarnesses);
+  const claudeUsage = useClaudeUsage({ disabled: claudeDisabled });
   const { total: tmuxTotal, totalMemoryMb: tmuxMemoryMb } = useTmuxSessionCount();
   const environment = useEnvironment();
   const refreshAfterUpgrade = useCallback(() => {
@@ -161,11 +164,11 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   const envAttentionCount = countAttention(environment.data);
 
   const claudeHot = useMemo(() => {
-    if (!claudeUsage?.available) return false;
+    if (claudeDisabled || !claudeUsage?.available || claudeUsage.disabled) return false;
     return [claudeUsage.week_model, claudeUsage.week_all, claudeUsage.session].some(
       (b) => b && b.percent >= 80
     );
-  }, [claudeUsage]);
+  }, [claudeDisabled, claudeUsage]);
 
   const hasMoreToolsAlert = claudeHot || envAttentionCount > 0;
 

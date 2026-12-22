@@ -733,8 +733,6 @@
     "picker": {
       "searchPlaceholder": "搜索员工 @id、职责、配方…",
       "all": "全部",
-      "claude": "Claude 内核",
-      "nonclaude": "Codex / Agy / Core",
       "hasDomains": "绑定知识域",
       "empty": "没有匹配的数字员工。"
     },
@@ -948,10 +946,106 @@
           "probeTimeout": "本次核实超时，暂按未查得处理，可点击右侧重试。",
           "probeError": "本次核实未完成，暂按未查得处理，可点击右侧重试。"
         },
+        "mainHarnessBadge": "主底座",
         "weeklyQuotaPct": "周余 {{pct}}%",
+        "shortQuotaPct": "5h {{pct}}%",
+        "dualQuotaPct": "周余 {{weekly}}% · 5h {{short}}%",
         "empty": "尚未检测到外部 Harness 订阅记录，可点击上方按钮执行首次探测。",
         "builtinBadge": "内置自治内核",
         "builtinDesc": "无原生官方订阅登录，仅使用本地 Profile API 驱动日常任务与高效分身"
+      },
+      "routing": {
+        "modes": {
+          "subscription_first": {
+            "title": "运行时路由状态 · 订阅充裕",
+            "badge": "订阅充裕 · 常态优先",
+            "desc": "当前官方订阅额度充足，攻坚、指挥与具体执行活均优先使用已付费官方订阅。"
+          },
+          "hybrid_overflow": {
+            "title": "运行时路由状态 · 额度紧张",
+            "badge": "额度紧张 · 混合分流",
+            "desc": "主订阅额度紧张或触发限流冷却：攻坚与读图优先保留订阅，具体纯文本执行活自动分流至高性价比外部接口。"
+          },
+          "api_fallback": {
+            "title": "运行时路由状态 · 兜底通道",
+            "badge": "兜底态 · 外部健康接口",
+            "desc": "当前无可用官方订阅或订阅已进入耗尽冷却，全员已平滑切换至可用外部接口兜底。"
+          }
+        },
+        "meta": {
+          "defaultHarnessQuota": "默认主底座与有效余量",
+          "effectivePct": "有效 {{pct}}%",
+          "weeklyWindow": "周周期余量",
+          "shortWindow": "5 小时短窗",
+          "unknownHarness": "未指定主底座",
+          "triggerReasonLabel": "触发原因：",
+          "noPctQuotaSummary": "{{harness}} 当前不提供实时百分比余量，系统将结合运行期限流信号自动判定状态。",
+          "quotaRuleAbundant": "判定口径：取周余量与 5 小时短窗较小值，高于警戒线时常态优先用满已付费订阅。",
+          "quotaRuleHybrid": "判定口径：周余量低于 20%、5 小时短窗低于 15% 或捕获运行期限流时开启混合分流。",
+          "quotaRuleHybridReset": "判定口径：周余量低于 20% 或 5 小时短窗低于 15% 时开启混合分流，预计 {{time}} 重置。",
+          "quotaRuleFallback": "判定口径：无可用官方订阅或有效余量触及 5% 以下耗尽线时自动切至健康外部接口兜底。",
+          "quotaRuleFallbackReset": "判定口径：有效余量触及耗尽线后自动切至外部接口兜底，预计 {{time}} 恢复。",
+          "neverProbedTitle": "尚未核验本机订阅与额度",
+          "neverProbedBadge": "等待首次核验",
+          "neverProbedHint": "尚未完成本机工具订阅与模型探测，点击上方「立即重新探测与评测」即可展示实时路由策略。",
+          "zeroConfigTitle": "暂未配置可用模型通道",
+          "zeroConfigBadge": "待配置",
+          "zeroConfigHint": "本机尚未检测到可用官方订阅或外部 AI 服务商，请先前往 AI 服务商完成连接配置。",
+          "goConfigureProviders": "前往配置 AI 服务商"
+        },
+        "lanes": {
+          "keepOfficialBadge": "保官方订阅",
+          "subscription_first": {
+            "heading": "当前全员用模策略（订阅优先）",
+            "tag": "已付费订阅第一顺位",
+            "primaryLabel": "攻坚 / 指挥 / 读图",
+            "secondaryLabel": "具体明确执行活",
+            "note": "优先用满已付费官方订阅，外部按量接口与免费通道仅在额度紧张或旁路速查时介入。"
+          },
+          "hybrid_overflow": {
+            "heading": "当前双通道分流策略（保攻坚 · 卸纯文本）",
+            "tag": "混用减压中",
+            "primaryLabel": "攻坚 / 指挥 / 读图",
+            "secondaryLabel": "具体纯文本执行活",
+            "note": "珍贵订阅余量留给攻坚与读图；指挥到位的纯文本具体活自动卸载至低成本外部接口。"
+          },
+          "api_fallback": {
+            "heading": "当前兜底分派策略（外部健康接口）",
+            "tag": "纯文本 + 视觉防呆",
+            "primaryLabel": "攻坚与具体纯文本活",
+            "secondaryLabel": "必须读图任务（防呆）",
+            "note": "自动拦截纯文本接口承接读图任务；官方订阅周期重置后无需手工干预即可恢复。"
+          }
+        },
+        "reasons": {
+          "subscriptionAbundant": "默认主底座 {{harness}} 订阅余量充裕，常态优先使用官方订阅模型。",
+          "primaryQuotaTight": "主底座 {{harness}} 有效余量偏紧（当前 {{pct}}%），系统已保留订阅给攻坚与读图，并将具体纯文本活分流至外部健康接口。",
+          "primaryQuotaExhausted": "主底座 {{harness}} 周期额度接近耗尽（当前 {{pct}}%），已开启分流保护，周期重置后自动恢复。",
+          "runtimeCooldownActive": "运行期捕获 {{count}} 条限流或配额冷却信号，系统已临时开启混合分流保护，到期后自动恢复。",
+          "noActiveSubscription": "本机暂无已核验的可用官方订阅，当前由本地可用外部接口稳定兜底。",
+          "allSubscriptionsExhausted": "本机已订阅底座当前均已进入耗尽冷却，已平滑切换至健康外部接口兜底，周期重置后自动回切。",
+          "neverProbed": "尚未执行本机订阅核验与模型评测。"
+        },
+        "cooldowns": {
+          "barSummary": "运行期冷却标记 {{count}} 条：{{harness}} · {{kind}}",
+          "toggleShow": "查看冷却明细 ({{count}})",
+          "toggleHide": "收起冷却明细",
+          "clearOne": "清除",
+          "clearAll": "一键清除冷却",
+          "clearing": "清除中…",
+          "kindRateLimited": "速率限流冷却",
+          "kindExhausted": "周期耗尽冷却",
+          "hitCount": "命中 {{count}} 次",
+          "expiresAt": "预计 {{time}} 自愈",
+          "remainingMins": "约 {{count}} 分钟后自愈",
+          "remainingHours": "约 {{hours}} 小时后自愈",
+          "remainingHoursMins": "约 {{hours}} 小时 {{mins}} 分钟后自愈",
+          "clearedNotice": "已清除 {{count}} 条运行期冷却标记，路由策略与榜单推荐已即时同步。",
+          "clearedStillTightNotice": "已清除 {{count}} 条运行期冷却标记，但底层余量百分比仍低于警戒线，当前维持保护态直至周期重置。"
+        },
+        "errors": {
+          "clearFailed": "清除冷却标记失败，已保留当前冷却列表，请稍后重试。"
+        }
       },
       "ranking": {
         "title": "每日模型能力与效能比排名榜",
@@ -1397,13 +1491,17 @@
         "followMain": "跟随默认主 Agent",
         "notInstalledSuffix": "（未安装）",
         "noConnectionSuffix": "（未配置连接）",
+        "disabledSuffix": "（已临时停用）",
         "fixInstall": "检查安装环境",
         "fixConnection": "前往 AI 服务商",
         "saveFailed": "没存下：{{reason}}",
         "staleSuffixNotInstalled": "（已失效 · 未安装）",
         "staleSuffixNoConnection": "（已失效 · 未配置连接）",
+        "staleSuffixDisabled": "（已临时停用）",
         "staleBannerNotInstalled": "上次设为默认的 {{name}} 当前未在本机安装，新会话将无法自动启动，请安装或更换默认。",
-        "staleBannerNoConnection": "上次设为默认的 {{name}} 当前缺少可用模型连接，后台派活将无法自动启动，请前往 AI 服务商完成配置或更换默认。"
+        "staleBannerNoConnection": "上次设为默认的 {{name}} 当前缺少可用模型连接，后台派活将无法自动启动，请前往 AI 服务商完成配置或更换默认。",
+        "staleBannerDisabled": "上次设为默认的 {{name}} 当前已临时停用，请更换其他可用工具作为默认。",
+        "disabledFallbackBanner": "原默认工具 {{from}} 当前已临时停用，系统已自动回退至 {{to}} 保障正常使用；如需固定新默认，请在上方下拉重新选择。"
       }
     },
     "profiles": {
@@ -3097,6 +3195,7 @@
     },
     "composer": {
       "blockedNoSession": "从左边挑一项任务，再在这里说话",
+      "readOnlyDisabledHarness": "该工具当前已临时停用，历史会话仅供只读查阅或删除，无法继续发送消息。",
       "sendFailed": "没发出去：{{reason}}",
       "retry": "重试",
       "removeImage": "移除 {{name}}",
@@ -3785,6 +3884,8 @@
     "noConnection": "还没给 CoreAgent 配连接，去设置页的连接里给它挑一个，它才调得动模型",
     "defaultNotInstalled": "本机没装它了。装回来，或在设置页换一家默认。",
     "defaultNoConnection": "本机没给它配连接。去设置页的连接里给它挑一个，或在设置页换一家默认。",
+    "defaultDisabled": "该工具当前已临时停用，请在设置页换选其他可用工具作为默认。",
+    "temporarilyDisabled": "该工具当前已临时停用。",
     "noSelectable": "本机一家都用不了。跑一次 frago init 补齐内核，或装一家 CLI。"
   },
   "employees": {
@@ -4002,6 +4103,7 @@
       "kernelFollowNote": "自动使用「设置 ▸ 常规 ▸ Harness 工具」中的默认主 Agent（当前：{{name}}）。",
       "kernelPinnedNote": "这个岗位长期固定用下面选定的那一家人，不随默认主 Agent 变动。",
       "kernelPinnedStaleNote": "岗位专配的 {{name}} 当前不可用（{{reason}}），这个岗位的会话起不来。请改选其他工具，或切回「跟随默认主 Agent」。",
+      "kernelPinnedDisabledNote": "岗位专配的 {{name}} 当前已临时停用，请切回「跟随默认主 Agent」或改选其他可用工具后再保存。",
       "kernelLegacyNote": "历史记录为 {{old}}；如需长期固定请切为「岗位专配固定」。"
     },
     "colors": {

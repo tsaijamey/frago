@@ -98,11 +98,11 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     supports_native_login: false,
   },
   {
-    agent_type: 'claude',
-    display_name: 'Claude Code',
-    protocol: 'anthropic',
-    protocol_label: 'Anthropic',
-    config_path: '~/.claude/settings.json',
+    agent_type: 'agy',
+    display_name: 'Antigravity CLI',
+    protocol: 'gemini',
+    protocol_label: 'Gemini / 厂商 CLI',
+    config_path: '~/.gemini/antigravity-cli/settings.json',
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
@@ -125,17 +125,6 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     protocol: 'anthropic',
     protocol_label: 'Anthropic',
     config_path: '~/.config/opencode/opencode.json',
-    installed: true,
-    main_profile_id: 'official',
-    worker_profile_id: 'follow',
-    supports_native_login: true,
-  },
-  {
-    agent_type: 'agy',
-    display_name: 'Antigravity CLI',
-    protocol: 'gemini',
-    protocol_label: 'Gemini / 厂商 CLI',
-    config_path: '~/.gemini/antigravity-cli/settings.json',
     installed: true,
     main_profile_id: 'official',
     worker_profile_id: 'follow',
@@ -259,6 +248,13 @@ function AgentDefaultsCard({
    */
   const suffixFor = (agentType: string, stale: boolean): string => {
     const status = statusOf(agentType);
+    if (status === 'disabled') {
+      return t(
+        stale
+          ? 'settings.general.agentDefaults.staleSuffixDisabled'
+          : 'settings.general.agentDefaults.disabledSuffix'
+      );
+    }
     if (status === 'not_installed') {
       return t(
         stale
@@ -332,6 +328,9 @@ function AgentDefaultsCard({
     const staleReason = showStale
       ? t(`agent.${String(view.block_reason).replace(/^agent\./, '')}`)
       : null;
+    const showDisabledFallback = Boolean(
+      !showStale && view.fallback_from && !(role === 'worker' && view.follows_main),
+    );
     return (
       <div className="flex flex-col gap-2" data-testid={`agent-default-slot-${role}`}>
         <label className="flex items-baseline gap-2 text-[13px] font-medium text-text-primary">
@@ -355,6 +354,19 @@ function AgentDefaultsCard({
         >
           {renderOptions(view.agent_kernel, role === 'worker')}
         </select>
+        {showDisabledFallback ? (
+          <div
+            data-testid={`agent-default-fallback-${role}`}
+            className="flex flex-col gap-1 rounded-[8px] border border-accent-warning-border bg-accent-warning-10 px-2.5 py-2 text-[12px] leading-relaxed text-text-secondary"
+          >
+            <span>
+              {t('settings.general.agentDefaults.disabledFallbackBanner', {
+                from: view.fallback_from,
+                to: view.effective_kernel,
+              })}
+            </span>
+          </div>
+        ) : null}
         {staleReason ? (
           <div
             data-testid={`agent-default-stale-${role}`}
@@ -362,9 +374,11 @@ function AgentDefaultsCard({
           >
             <span>
               {t(
-                statusOf(view.effective_kernel) === 'no_connection'
-                  ? 'settings.general.agentDefaults.staleBannerNoConnection'
-                  : 'settings.general.agentDefaults.staleBannerNotInstalled',
+                statusOf(view.effective_kernel) === 'disabled'
+                  ? 'settings.general.agentDefaults.staleBannerDisabled'
+                  : statusOf(view.effective_kernel) === 'no_connection'
+                    ? 'settings.general.agentDefaults.staleBannerNoConnection'
+                    : 'settings.general.agentDefaults.staleBannerNotInstalled',
                 { name: view.effective_kernel, reason: staleReason }
               )}
             </span>
@@ -447,8 +461,21 @@ export default function GeneralSettings({
   const [customModelDraft, setCustomModelDraft] = useState<Record<string, string>>({});
   const [nativeModelNotice, setNativeModelNotice] = useState<Record<string, string>>({});
 
-  // Danger Zone state
-  const [selectedDangerAgent, setSelectedDangerAgent] = useState<string>('claude');
+  // Danger Zone state (initial empty; auto-syncs to first available external harness)
+  const [selectedDangerAgent, setSelectedDangerAgent] = useState<string>('');
+  const externalDangerHarnesses = useMemo(
+    () => harnesses.filter((h) => h.agent_type !== 'coreagent'),
+    [harnesses],
+  );
+  useEffect(() => {
+    if (externalDangerHarnesses.length === 0) {
+      if (selectedDangerAgent !== '') setSelectedDangerAgent('');
+      return;
+    }
+    if (!externalDangerHarnesses.some((h) => h.agent_type === selectedDangerAgent)) {
+      setSelectedDangerAgent(externalDangerHarnesses[0].agent_type);
+    }
+  }, [externalDangerHarnesses, selectedDangerAgent]);
 
   // Sidecar inline Why tooltip/card toggle
   const [openWhyKey, setOpenWhyKey] = useState<SidecarRoleKey | null>(null);
@@ -546,7 +573,7 @@ export default function GeneralSettings({
               h.agent_type === 'coreagent'
                 ? coreRoleBinding?.profile_id || 'official'
                 : profileData.active_profile_id &&
-                    (profileData.active_targets ?? ['claude']).includes(h.agent_type)
+                    (profileData.active_targets ?? []).includes(h.agent_type)
                   ? profileData.active_profile_id
                   : 'official',
             worker_profile_id:
@@ -923,18 +950,21 @@ export default function GeneralSettings({
   };
 
   const handleOpenInVSCode = async () => {
+    const targetAgent = selectedDangerAgent || externalDangerHarnesses[0]?.agent_type || '';
+    if (!targetAgent) return;
     setError(null);
     setVscodeNotice(null);
     try {
       const targetHarness =
-        harnesses.find((h) => h.agent_type === selectedDangerAgent) ?? harnesses[0];
-      const result = await openConfigInVSCode(selectedDangerAgent);
+        externalDangerHarnesses.find((h) => h.agent_type === targetAgent) ??
+        externalDangerHarnesses[0];
+      const result = await openConfigInVSCode(targetAgent);
       if (result.status === 'error') {
         setError(result.error || t('settings.general.failedToOpenVSCode'));
       } else {
         setVscodeNotice(
           t('settings.general.danger.openedNotice', {
-            name: targetHarness?.display_name ?? selectedDangerAgent,
+            name: targetHarness?.display_name ?? targetAgent,
             path: targetHarness?.config_path ?? '',
           }),
         );
@@ -1384,7 +1414,6 @@ export default function GeneralSettings({
                                 }
                                 if (
                                   (h.agent_type === 'coreagent' ||
-                                    h.agent_type === 'claude' ||
                                     h.agent_type === 'opencode') &&
                                   !hasProtocolChannel(p, 'anthropic')
                                 ) {
@@ -1543,7 +1572,6 @@ export default function GeneralSettings({
                                 }
                                 if (
                                   (h.agent_type === 'coreagent' ||
-                                    h.agent_type === 'claude' ||
                                     h.agent_type === 'opencode') &&
                                   !hasProtocolChannel(p, 'anthropic')
                                 ) {
@@ -1627,31 +1655,32 @@ export default function GeneralSettings({
             </div>
           </div>
 
-          {/* 单行多工具 Danger Zone */}
-          <div className="dzone-bar" data-testid="zone-danger">
-            <div className="dzone-bar-l">
-              <b>
-                <AlertTriangle size={13} />
-                {t('settings.general.danger.title')}
-              </b>
-              <span>{t('settings.general.danger.desc')}</span>
-            </div>
-            <div className="dzone-bar-r">
-              <select
-                className="sselect"
-                aria-label={t('settings.general.danger.selectAria')}
-                title={
-                  (() => {
-                    const target = harnesses.find((x) => x.agent_type === selectedDangerAgent);
-                    return target ? `${target.display_name} · ${target.config_path}` : undefined;
-                  })()
-                }
-                value={selectedDangerAgent}
-                onChange={(e) => setSelectedDangerAgent(e.target.value)}
-              >
-                {harnesses
-                  .filter((h) => h.agent_type !== 'coreagent')
-                  .map((h) => (
+          {/* 单行多工具 Danger Zone（仅存在可用外部工具时显示） */}
+          {externalDangerHarnesses.length > 0 && (
+            <div className="dzone-bar" data-testid="zone-danger">
+              <div className="dzone-bar-l">
+                <b>
+                  <AlertTriangle size={13} />
+                  {t('settings.general.danger.title')}
+                </b>
+                <span>{t('settings.general.danger.desc')}</span>
+              </div>
+              <div className="dzone-bar-r">
+                <select
+                  className="sselect"
+                  aria-label={t('settings.general.danger.selectAria')}
+                  title={
+                    (() => {
+                      const target = externalDangerHarnesses.find(
+                        (x) => x.agent_type === selectedDangerAgent,
+                      );
+                      return target ? `${target.display_name} · ${target.config_path}` : undefined;
+                    })()
+                  }
+                  value={selectedDangerAgent}
+                  onChange={(e) => setSelectedDangerAgent(e.target.value)}
+                >
+                  {externalDangerHarnesses.map((h) => (
                     <option
                       key={h.agent_type}
                       value={h.agent_type}
@@ -1660,18 +1689,19 @@ export default function GeneralSettings({
                       {h.display_name} · {shortConfigFilename(h.config_path)}
                     </option>
                   ))}
-              </select>
-              <button
-                type="button"
-                className="ui-danger-pill"
-                onClick={handleOpenInVSCode}
-                data-testid="open-in-vscode-btn"
-              >
-                <Code size={13} />
-                {t('settings.general.danger.openBtn')}
-              </button>
+                </select>
+                <button
+                  type="button"
+                  className="ui-danger-pill"
+                  onClick={handleOpenInVSCode}
+                  data-testid="open-in-vscode-btn"
+                >
+                  <Code size={13} />
+                  {t('settings.general.danger.openBtn')}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
         </>
       )}
 

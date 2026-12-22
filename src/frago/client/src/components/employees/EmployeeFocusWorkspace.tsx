@@ -14,7 +14,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Loader2, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
-import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { isHarnessDisabled, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { useDisabledHarnesses } from '@/hooks/useAgentClients';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
@@ -93,6 +94,7 @@ function InlineSessionPane({
   const live = session ? isSessionAlive(session) || running : launchingActive;
 
   const { t } = useTranslation();
+  const disabledHarnesses = useDisabledHarnesses();
   const {
     records,
     recordsSessionId,
@@ -298,6 +300,10 @@ function InlineSessionPane({
             <Composer
               sessionId={activeSessionId}
               family={session?.family ?? null}
+              readOnly={Boolean(
+                session?.read_only ||
+                  (session && isHarnessDisabled(session.family, disabledHarnesses))
+              )}
               launchPending={Boolean(pendingLaunch && !activeSessionId && !launchFailed)}
               running={running}
               onSendStart={cards.onSendStart}

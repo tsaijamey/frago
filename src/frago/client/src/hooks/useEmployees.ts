@@ -357,7 +357,7 @@ function normalizeEmployeePost(item: EmployeeItem): EmployeePost {
   return {
     member_post_id: item.member_post_id,
     title: item.title ?? item.member_post_id,
-    agent_kernel: item.agent_kernel ?? 'claude',
+    agent_kernel: item.agent_kernel ?? '',
     description: item.description ?? '',
     work_scope: item.work_scope ?? '',
     cwd: item.cwd ?? '',

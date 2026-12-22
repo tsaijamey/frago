@@ -82,14 +82,19 @@ import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
-import { isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import { isHarnessDisabled, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import { prefetchEmployeePicker } from '@/hooks/useEmployees';
-import { fetchPending, handoffSession, waitForSession } from '@/hooks/useAgentClients';
+import {
+  fetchPending,
+  handoffSession,
+  useDisabledHarnesses,
+  waitForSession,
+} from '@/hooks/useAgentClients';
 import {
   closeBranch,
   generateSessionTitle,
@@ -1617,6 +1622,11 @@ export default function SessionWorkbenchPage() {
       ? sessionQueue.blockReason
       : null;
 
+  const disabledHarnesses = useDisabledHarnesses();
+  const isSelectedReadOnly = Boolean(
+    selected?.read_only || (selected && isHarnessDisabled(selected.family, disabledHarnesses)),
+  );
+
   const composerNotice = useMemo<ComposerNotice | null>(
     () =>
       resolveComposerNotice({
@@ -2440,7 +2450,11 @@ export default function SessionWorkbenchPage() {
                 if (anchor) setPendingQuotes((prev) => [...prev, anchor]);
               }}
               onStack={(anchor, note) => marks.addMark({ kind: 'stack', ...anchor, note })}
-              onBranch={(anchor, note, extras) => void onBranch(anchor, note, extras)}
+              onBranch={
+                isSelectedReadOnly
+                  ? undefined
+                  : (anchor, note, extras) => void onBranch(anchor, note, extras)
+              }
               onOpenBranch={openSession}
               onCloseBranch={(mark) => {
                 if (selectedId && mark.child_session_id) {
@@ -2541,6 +2555,7 @@ export default function SessionWorkbenchPage() {
         <Composer
           sessionId={selectedId}
           family={selected?.family ?? null}
+          readOnly={isSelectedReadOnly}
           launchPending={Boolean(showLaunch && launch && !selectedId && launch.phase !== 'failed')}
           // 上沿那条线上的小人跟着这一场走：会话在跑、或者刚发出去还没等到 agent 开口，
           // 他就在线上踱步；两样都落下他才坐下。

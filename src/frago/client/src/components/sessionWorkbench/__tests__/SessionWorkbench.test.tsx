@@ -2506,17 +2506,16 @@ describe('SessionRail 左栏', () => {
     expect(screen.getByText('你想让它做什么？')).toBeTruthy();
   });
 
-  it('每张卡都能复制恢复命令，两家各按自己的形状', async () => {
+  it('活跃底座卡可复制恢复命令，历史 claude-code 隐藏续接命令', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     render(<TestRail state={railState()} selectedId={null} onSelect={NOOP} />);
-    // 复制续接命令收进了「…」菜单第一段
+    // 历史 claude-code 会话在菜单中隐藏「复制续接命令」
     const [ccMenu, ocMenu] = screen.getAllByTestId('session-menu-button');
     fireEvent.click(ccMenu);
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('copy-resume'));
-    });
-    expect(writeText).toHaveBeenCalledWith(`claude --resume ${SID}`);
+    expect(screen.queryByTestId('copy-resume')).toBeNull();
+    fireEvent.click(ccMenu);
+    // 活跃 opencode 会话可正常复制续接命令
     fireEvent.click(ocMenu);
     await act(async () => {
       fireEvent.click(screen.getByTestId('copy-resume'));
@@ -2531,7 +2530,8 @@ describe('SessionRail 左栏', () => {
       configurable: true,
     });
     render(<TestRail state={railState()} selectedId={null} onSelect={onSelect} />);
-    fireEvent.click(screen.getAllByTestId('session-menu-button')[0]);
+    // 使用活跃的 opencode 卡（第 2 张）触发复制续接命令
+    fireEvent.click(screen.getAllByTestId('session-menu-button')[1]);
     await act(async () => {
       fireEvent.click(screen.getByTestId('copy-resume'));
     });

@@ -40,6 +40,7 @@ const mocks = vi.hoisted(() => ({
   getModelRankings: vi.fn(),
   refreshModelRankings: vi.fn(),
   getModelRankingStatus: vi.fn(),
+  clearModelRankingQuotaSignals: vi.fn(),
   getConnections: vi.fn(),
   getProfiles: vi.fn(),
   getTaskIngestion: vi.fn(),
@@ -57,6 +58,7 @@ vi.mock('@/api/client', async () => {
     getModelRankings: mocks.getModelRankings,
     refreshModelRankings: mocks.refreshModelRankings,
     getModelRankingStatus: mocks.getModelRankingStatus,
+    clearModelRankingQuotaSignals: mocks.clearModelRankingQuotaSignals,
     getConnections: mocks.getConnections,
     getProfiles: mocks.getProfiles,
     getTaskIngestion: mocks.getTaskIngestion,
@@ -1135,6 +1137,280 @@ describe('ModelEfficiencySettings · 全边界态与交互契约单测', () => {
       '未绑定 API Profile',
     );
     expect(coreRow.textContent).not.toContain('Official subscription');
+  });
+
+  it('PM-RELEASE-20261221：旧后端缺省 routing_mode 静默隐藏状态灯，且生产页严禁渲染「三态预览」分段器', async () => {
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    expect(await screen.findByTestId('mrank-zone-harnesses')).toBeInTheDocument();
+    expect(screen.queryByTestId('mrank-routing-lamp')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mrank-lamp-preview-seg')).not.toBeInTheDocument();
+  });
+
+  it('PM-RELEASE-20261221：三态路由状态灯（订阅充裕 / 混合分流 + 冷却展开单条与全量清除 / 兜底态）与 Zone A 5h 短窗联动', async () => {
+    const declaudeSubs: HarnessSubscriptionsResponse = {
+      server_boot_id: 'boot-20261221',
+      probe_rev: 5,
+      probing: false,
+      snapshot_at: '2026-12-21T19:40:00+08:00',
+      never_probed: false,
+      harnesses: [
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          protocol_label: 'Gemini',
+          subscription_capability: 'native',
+          subscription_status: 'subscribed',
+          has_official_subscription: true,
+          binding_mode: 'official_subscription',
+          bound_model: 'gemini-4-neon-xhigh',
+          official_models_count: 3,
+          quota_status: 'tight',
+          effective_remaining_pct: 12,
+          active_signal_count: 1,
+          quota_groups: [
+            {
+              group_name: 'Gemini Models',
+              weekly_remaining_pct: 38,
+              short_window_remaining_pct: 12,
+            },
+          ],
+        },
+        {
+          agent_type: 'codex',
+          display_name: 'Codex CLI',
+          installed: true,
+          protocol_label: 'Responses',
+          subscription_capability: 'native',
+          subscription_status: 'api_key_only',
+          has_official_subscription: false,
+          binding_mode: 'profile_api',
+        },
+        {
+          agent_type: 'opencode',
+          display_name: 'opencode',
+          installed: true,
+          protocol_label: 'Anthropic',
+          subscription_capability: 'native',
+          subscription_status: 'unsubscribed',
+          has_official_subscription: false,
+          binding_mode: 'unbound',
+        },
+        {
+          agent_type: 'coreagent',
+          display_name: 'CoreAgent',
+          installed: true,
+          subscription_capability: 'unsupported',
+          subscription_status: 'probe_unsupported',
+          has_official_subscription: false,
+          binding_mode: 'profile_api',
+          bound_profile_id: 'p-or',
+          bound_profile_name: 'OpenRouter',
+        },
+      ],
+    };
+
+    const hybridRankings: ModelRankingsResponse = {
+      server_boot_id: 'boot-20261221',
+      ranking_rev: 12,
+      probe_rev: 5,
+      snapshot_date: '2026-12-21',
+      generated_at: '2026-12-21T19:40:00+08:00',
+      status: 'completed',
+      stale: false,
+      refreshing: false,
+      main_harness: 'agy',
+      disabled_harnesses: ['claude'],
+      routing_mode: 'hybrid_overflow',
+      routing_reason_code: 'routing.runtimeCooldownActive',
+      routing_reason: '主底座 5h 短窗偏低且捕获运行期 429 冷却',
+      harness_quotas: [
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          subscription_status: 'subscribed',
+          quota_status: 'tight',
+          effective_remaining_pct: 12,
+          weekly_remaining_pct: 38,
+          short_window_remaining_pct: 12,
+          reset_at: '2026-12-21T22:00:00+08:00',
+          quota_source: 'official_usage',
+          active_signal_count: 1,
+        },
+      ],
+      quota_signals: [
+        {
+          signal_id: 'agy:gemini:rate_limited',
+          harness: 'agy',
+          display_name: 'Antigravity CLI',
+          model_group: 'gemini',
+          kind: 'rate_limited',
+          source: 'driver_pane',
+          observed_at: '2026-12-21T19:35:00+08:00',
+          cooldown_until: '2026-12-21T20:05:00+08:00',
+          remaining_seconds: 1200,
+          hit_count: 2,
+          summary: '运行期捕获 429 速率限制',
+        },
+      ],
+      summary: {
+        total_candidates: 2,
+        verified_count: 2,
+        degraded_count: 0,
+        unreachable_count: 0,
+        subscribed_harnesses: ['agy'],
+        profile_count: 1,
+        active_count: 2,
+      },
+      recommendations: {
+        best_efficiency: 'profile:p-or:deepseek-v4.1-flash',
+        fastest_lookup: 'profile:p-or:deepseek-v4.1-flash',
+        strongest_reasoning: 'official:agy:gemini-4-neon-xhigh',
+        long_context: 'official:agy:gemini-4-neon-xhigh',
+        concrete_execution: 'profile:p-or:deepseek-v4.1-flash',
+        hybrid_overflow_api: 'profile:p-or:deepseek-v4.1-flash',
+      },
+      items: [
+        {
+          candidate_key: 'official:agy:gemini-4-neon-xhigh',
+          rank: 1,
+          display_name: 'Gemini 4 Neon',
+          model_id: 'gemini-4-neon-xhigh',
+          source_kind: 'official_subscription',
+          source_label: 'agy',
+          primary_harness: 'agy',
+          health_status: 'verified',
+          supports_vision: true,
+          capability_score: 96,
+          speed_score: 88,
+          ttft_ms: 480,
+          tps: 84,
+          efficiency_score: 92,
+        },
+        {
+          candidate_key: 'profile:p-or:deepseek-v4.1-flash',
+          rank: 2,
+          display_name: 'DeepSeek v4.1 Flash',
+          model_id: 'deepseek-v4.1-flash',
+          source_kind: 'profile_api',
+          source_label: 'OpenRouter',
+          profile_id: 'p-or',
+          profile_name: 'OpenRouter',
+          primary_harness: 'coreagent',
+          health_status: 'verified',
+          supports_vision: false,
+          capability_score: 88,
+          speed_score: 95,
+          ttft_ms: 310,
+          tps: 120,
+          efficiency_score: 91,
+        },
+      ],
+      unavailable_items: [],
+    };
+
+    mocks.getHarnessSubscriptions.mockResolvedValue(declaudeSubs);
+    mocks.getModelRankings.mockResolvedValue(hybridRankings);
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    const lamp = await screen.findByTestId('mrank-routing-lamp');
+    expect(lamp).toHaveAttribute('data-routing-mode', 'hybrid_overflow');
+    // 严禁渲染原型评审用三态预览分段器
+    expect(screen.queryByTestId('mrank-lamp-preview-seg')).not.toBeInTheDocument();
+    // De-Claude 洁净计数（1 / 3，不含 claude）
+    expect(screen.getByTestId('mrank-meta-sub-count')).toHaveTextContent('1 / 3');
+    expect(screen.queryByTestId('harness-card-claude')).not.toBeInTheDocument();
+    expect(screen.getByTestId('harness-main-badge-agy')).toBeInTheDocument();
+    // Zone A 同步展示周余量与 5h 短窗余量，且短窗 12% < 15% 触发 .is-low 告警态
+    const agyQuotaChip = screen.getByTestId('harness-quota-agy-Gemini Models');
+    expect(agyQuotaChip).toHaveTextContent('周余 38% · 5h 12%');
+    expect(agyQuotaChip.className).toContain('is-low');
+
+    // 展开冷却明细并点击单条清除（失败路径先验证原样保留）
+    fireEvent.click(screen.getByTestId('mrank-cool-toggle-btn'));
+    expect(screen.getByTestId('mrank-cool-detail')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-cool-item-agy:gemini:rate_limited')).toBeInTheDocument();
+
+    mocks.clearModelRankingQuotaSignals.mockRejectedValueOnce(new Error('network down'));
+    fireEvent.click(screen.getByTestId('mrank-cool-clear-one-agy:gemini:rate_limited'));
+    expect(await screen.findByTestId('mrank-cool-error-notice')).toBeInTheDocument();
+    // 失败时原样保留冷却列表（绝不假清除）
+    expect(screen.getByTestId('mrank-cool-item-agy:gemini:rate_limited')).toBeInTheDocument();
+
+    // 服务端确认清除成功：仍因短窗 12% 维持 hybrid_overflow，展示克制回执并移除冷却条
+    const clearedRankings: ModelRankingsResponse = {
+      ...hybridRankings,
+      ranking_rev: 13,
+      routing_reason_code: 'routing.primaryQuotaTight',
+      quota_signals: [],
+    };
+    mocks.clearModelRankingQuotaSignals.mockResolvedValueOnce({
+      ok: true,
+      cleared_count: 1,
+      server_boot_id: 'boot-20261221',
+      ranking_rev: 13,
+      probe_rev: 5,
+      main_harness: 'agy',
+      disabled_harnesses: ['claude'],
+      routing_mode: 'hybrid_overflow',
+      routing_reason_code: 'routing.primaryQuotaTight',
+      routing_reason: '底层 5h 短窗余量仍低于警戒线',
+      harness_quotas: hybridRankings.harness_quotas,
+      quota_signals: [],
+    });
+    mocks.getModelRankings.mockResolvedValue(clearedRankings);
+
+    fireEvent.click(screen.getByTestId('mrank-cool-clear-all-btn'));
+    await waitFor(() => {
+      expect(mocks.clearModelRankingQuotaSignals).toHaveBeenLastCalledWith({});
+      expect(screen.getByTestId('mrank-cool-cleared-notice')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('mrank-cool-bar')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mrank-cool-cleared-notice')).toHaveTextContent('底层余量百分比仍低于警戒线');
+
+    // WebSocket 增量推送驱动路由灯无刷新切换至 api_fallback
+    const fallbackRankings: ModelRankingsResponse = {
+      ...clearedRankings,
+      ranking_rev: 14,
+      routing_mode: 'api_fallback',
+      routing_reason_code: 'routing.allSubscriptionsExhausted',
+      harness_quotas: [
+        {
+          ...hybridRankings.harness_quotas![0],
+          quota_status: 'exhausted',
+          effective_remaining_pct: 3,
+          weekly_remaining_pct: 3,
+          short_window_remaining_pct: 0,
+        },
+      ],
+    };
+    mocks.getModelRankings.mockResolvedValue(fallbackRankings);
+
+    act(() => {
+      for (const h of mocks.wsHandlers.get(MessageType.DATA_MODEL_RANKING_UPDATED) ?? []) {
+        h({
+          type: MessageType.DATA_MODEL_RANKING_UPDATED,
+          timestamp: '2026-12-21T20:00:00Z',
+          data: {
+            server_boot_id: 'boot-20261221',
+            ranking_rev: 14,
+            routing_mode: 'api_fallback',
+            routing_reason_code: 'routing.allSubscriptionsExhausted',
+            active_signal_count: 0,
+            event_reason: 'quota_signal_recorded',
+          },
+        });
+      }
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mrank-routing-lamp')).toHaveAttribute(
+        'data-routing-mode',
+        'api_fallback',
+      );
+    });
   });
 });
 

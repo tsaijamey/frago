@@ -216,8 +216,14 @@ describe('Plan 1A Schedule Native Employee Binding', () => {
     expect(screen.getByTestId('sc-command-warn')).toBeTruthy();
     fireEvent.click(screen.getByTestId('sc-kind-employee'));
 
-    // Filter non-Claude employees & search
-    fireEvent.click(screen.getByTestId('sc-emp-filter-nonclaude'));
+    // De-Claude: claude / nonclaude 筛选芯片已彻底移除，仅保留「全部」与「绑定知识域」
+    expect(screen.queryByTestId('sc-emp-filter-claude')).toBeNull();
+    expect(screen.queryByTestId('sc-emp-filter-nonclaude')).toBeNull();
+    fireEvent.click(screen.getByTestId('sc-emp-filter-has_domains'));
+    expect(screen.getByTestId('sc-emp-row-frago-pm')).toBeTruthy();
+    expect(screen.queryByTestId('sc-emp-row-quant-researcher')).toBeNull();
+    fireEvent.click(screen.getByTestId('sc-emp-filter-all'));
+    fireEvent.change(screen.getByTestId('sc-emp-search'), { target: { value: 'quant' } });
     expect(screen.queryByTestId('sc-emp-row-frago-pm')).toBeNull();
     expect(screen.getByTestId('sc-emp-row-quant-researcher')).toBeTruthy();
 

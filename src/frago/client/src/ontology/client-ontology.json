@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.2.0",
+  "ontology_version": "2.4.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261220-OS2-EMP-CARDS-A1",
+  "projection_release_ref": "PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -233,6 +233,52 @@
         "Employee activity state MUST be projected from backend work_summary.activity_state (awaiting_decision > running > recent_active > idle); client NEVER uses active_session_ids.length > 0 as a running fallback.",
         "Cross-post dispatch and clone sessions carrying an explicit employee_id MUST NOT be dropped by origin === 'worker'; ephemeral background workers with employee_id === null stay folded into parent running_worker_count.",
         "Top-bar pulse, status filter counts, section headers, and card badges MUST align 100% from one unified work_summary projection without fabricating fake green badges or exposing raw technical terms."
+      ]
+    },
+    {
+      "projection_id": "ModelRoutingLampProjection",
+      "authority_source": "src/frago/ontology/frago.json#ModelRoutingModeState",
+      "projected_states": [
+        "src/frago/ontology/frago.json#ModelRoutingModeState",
+        "src/frago/ontology/frago.json#HarnessQuotaStatus",
+        "src/frago/ontology/frago.json#RuntimeQuotaSignal",
+        "src/frago/ontology/frago.json#AgentKernel"
+      ],
+      "release_ref": "PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "ranking_rev"
+      ],
+      "allowed_routing_modes": [
+        "subscription_first",
+        "hybrid_overflow",
+        "api_fallback"
+      ],
+      "allowed_routing_reason_codes": [
+        "routing.subscriptionAbundant",
+        "routing.primaryQuotaTight",
+        "routing.primaryQuotaExhausted",
+        "routing.runtimeCooldownActive",
+        "routing.noActiveSubscription",
+        "routing.allSubscriptionsExhausted",
+        "routing.neverProbed"
+      ],
+      "allowed_quota_statuses": [
+        "abundant",
+        "tight",
+        "exhausted",
+        "unsubscribed"
+      ],
+      "allowed_signal_kinds": [
+        "rate_limited",
+        "quota_exhausted"
+      ],
+      "invariants": [
+        "Client MUST trust backend authoritative routing_mode and routing_reason_code 100%; client NEVER recomputes routing_mode from quota percentages or cooldown counts.",
+        "Clearing runtime quota signals MUST use server-confirmed mode via POST /api/settings/model-rankings/quota-signals/clear (never optimistic fake clear), advancing (server_boot_id, ranking_rev) watermark and silently refreshing recommendations.",
+        "Cooldown summaries and fallback reason text MUST pass sanitizeDiagnosticText secondary redaction; state layer stores only controlled enums and error codes without localized UI strings.",
+        "Legacy backends omitting routing_mode degrade silently to null without errors; disabled_harnesses is projected solely from backend authority without creating a duplicate frontend kill-switch."
       ]
     }
   ]

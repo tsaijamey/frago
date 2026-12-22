@@ -57,6 +57,8 @@ import { useUiVersionStore } from '@/stores/uiVersionStore';
 import { splitRecipeAppId, useRecipeAppPins } from '@/stores/recipeAppPins';
 import { filePinLabel, useFilePins } from '@/stores/filePins';
 import { useClaudeUsage } from '@/hooks/useClaudeUsage';
+import { useDisabledHarnesses } from '@/hooks/useAgentClients';
+import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import { useTmuxSessionCount } from '@/hooks/useTmuxSessions';
 import { countAttention, useEnvironment, useEnvironmentUpgrade } from '@/hooks/useEnvironment';
 import TmuxSessionsModal from './TmuxSessionsModal';
@@ -259,9 +261,11 @@ function readExpanded(): boolean {
  */
 function UsageBars({ expanded }: { expanded: boolean }) {
   const { t } = useTranslation();
-  const usage = useClaudeUsage();
+  const disabledHarnesses = useDisabledHarnesses();
+  const claudeDisabled = isHarnessDisabled('claude', disabledHarnesses);
+  const usage = useClaudeUsage({ disabled: claudeDisabled });
 
-  if (!usage?.available) return null;
+  if (claudeDisabled || !usage?.available || usage.disabled) return null;
 
   /* 每一档有两个名字。行里的名字只有 62px 宽，长名一定被切掉，所以行里用短名；
      鼠标停下来时空间不要钱，tooltip 用把话说全的那个。 */

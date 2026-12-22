@@ -18,6 +18,7 @@ import type { HarnessBinding, HarnessSubscriptionItem, RoleBinding } from '@/typ
 import {
   isHarnessOfficiallySubscribed,
   isHarnessProbeDegraded,
+  isQuotaGroupLow,
 } from '@/ontology/readonlyProjection';
 import { buildExpandedProbeReceipt } from './modelEfficiencyHelpers';
 import type { ModelEfficiencyErrorCode } from './useModelEfficiency';
@@ -25,6 +26,7 @@ import type { ModelEfficiencyErrorCode } from './useModelEfficiency';
 interface HarnessSubscriptionSectionProps {
   externalHarnesses: HarnessSubscriptionItem[];
   builtinHarness: HarnessSubscriptionItem | null;
+  mainHarness?: string | null;
   harnessBindings?: HarnessBinding[];
   roleBindings?: RoleBinding[];
   neverProbed?: boolean;
@@ -37,6 +39,7 @@ interface HarnessSubscriptionSectionProps {
 export default function HarnessSubscriptionSection({
   externalHarnesses,
   builtinHarness,
+  mainHarness,
   harnessBindings,
   roleBindings,
   neverProbed = false,
@@ -273,6 +276,14 @@ export default function HarnessSubscriptionSection({
                 >
                   <div className="mrank-hcard-top">
                     <span className="mrank-hcard-nm">{item.display_name}</span>
+                    {mainHarness && item.agent_type === mainHarness && (
+                      <span
+                        className="mrank-cap-badge is-route-keep"
+                        data-testid={`harness-main-badge-${item.agent_type}`}
+                      >
+                        {t('settings.models.harnesses.mainHarnessBadge')}
+                      </span>
+                    )}
                     {protocolLabel && <span className="s-kind">{protocolLabel}</span>}
                     {renderStatusPill(item, isProbing)}
                   </div>
@@ -314,17 +325,33 @@ export default function HarnessSubscriptionSection({
                   {item.quota_groups && item.quota_groups.length > 0 && (
                     <div className="mrank-quota-row">
                       {item.quota_groups.map((q) => {
-                        const pct = q.weekly_remaining_pct;
-                        const low = typeof pct === 'number' && pct < 20;
+                        const weeklyPct = q.weekly_remaining_pct;
+                        const shortPct = q.short_window_remaining_pct;
+                        const hasWeekly = typeof weeklyPct === 'number' && Number.isFinite(weeklyPct);
+                        const hasShort = typeof shortPct === 'number' && Number.isFinite(shortPct);
+                        const low = isQuotaGroupLow(weeklyPct, shortPct);
+                        const quotaText =
+                          hasWeekly && hasShort
+                            ? t('settings.models.harnesses.dualQuotaPct', {
+                                weekly: Math.round(weeklyPct),
+                                short: Math.round(shortPct),
+                              })
+                            : hasWeekly
+                              ? t('settings.models.harnesses.weeklyQuotaPct', {
+                                  pct: Math.round(weeklyPct),
+                                })
+                              : hasShort
+                                ? t('settings.models.harnesses.shortQuotaPct', {
+                                    pct: Math.round(shortPct),
+                                  })
+                                : '—';
                         return (
                           <span
                             key={q.group_name}
                             className={`mrank-quota-chip${low ? ' is-low' : ''}`}
+                            data-testid={`harness-quota-${item.agent_type}-${q.group_name}`}
                           >
-                            {q.group_name}:{' '}
-                            {typeof pct === 'number'
-                              ? t('settings.models.harnesses.weeklyQuotaPct', { pct })
-                              : '—'}
+                            {q.group_name}: {quotaText}
                           </span>
                         );
                       })}
