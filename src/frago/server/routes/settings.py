@@ -2105,6 +2105,8 @@ class RoleKernelDefaultView(BaseModel):
     blocked: bool
     #: 失效原因代号（``agent.defaultNotInstalled`` / ``agent.defaultNoConnection``）。
     block_reason: str | None
+    #: 存量原设内核因代码层临时禁用自动回退时，记录原内核名（如 ``"claude"``）；非回退态为 None。
+    fallback_from: str | None = None
 
 
 class AgentDefaultsResponse(BaseModel):
@@ -2142,6 +2144,7 @@ def _role_kernel_view(role: str) -> RoleKernelDefaultView:
         availability=decision.availability,
         blocked=decision.blocked,
         block_reason=decision.block_reason,
+        fallback_from=decision.fallback_from,
     )
 
 
