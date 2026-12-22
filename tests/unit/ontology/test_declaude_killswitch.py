@@ -108,6 +108,14 @@ class TestDeClaudeSingleSourceKillswitch:
         assert "claude" in body_subs["disabled_harnesses"]
         assert all(h["agent_type"] != "claude" for h in body_subs["harnesses"])
 
+        res_conn = client.get("/api/settings/connections")
+        assert res_conn.status_code == 200
+        body_conn = res_conn.json()
+        assert body_conn["disabled_harnesses"] == ["claude"]
+        assert all(h["agent_type"] != "claude" for h in body_conn["harnesses"])
+        for key in ("connections", "bindings", "vendor_cores", "harnesses", "disabled_harnesses"):
+            assert key in body_conn
+
     def test_probes_and_cli_discovery_short_circuit_without_subprocesses(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -203,6 +211,72 @@ class TestLegacyConfigAndEmployeeGracefulFallback:
         )
         assert decision_explicit.blocked is True
         assert decision_explicit.block_reason == REASON_KERNEL_DISABLED
+
+    def test_workbench_agents_endpoints_propagate_fallback_from(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "agent_core": "claude",
+                    "main_agent_kernel": "claude",
+                    "worker_agent_kernel": "claude",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        client = _make_client(tmp_path, monkeypatch)
+        monkeypatch.setattr(config_manager, "_MIGRATION_PERFORMED_FLAG", tmp_path / ".migrated")
+        monkeypatch.setattr(
+            "frago.server.services.workbench_agents.derive_availability_from_agents",
+            lambda _agents: {"agy": KERNEL_READY, "coreagent": KERNEL_READY},
+        )
+
+        for path in ("/api/workbench/agents", "/api/workbench/agent-clients"):
+            res = client.get(path)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["disabled_harnesses"] == ["claude"]
+            assert body["main_default"]["agent_kernel"] == "agy"
+            assert body["main_default"]["resolution_source"] == RESOLUTION_DISABLED_FALLBACK
+            assert body["main_default"]["blocked"] is False
+            assert body["main_default"]["fallback_from"] == "claude"
+            assert body["worker_default"]["agent_kernel"] == "agy"
+            assert body["worker_default"]["resolution_source"] == RESOLUTION_DISABLED_FALLBACK
+            assert body["worker_default"]["blocked"] is False
+            assert body["worker_default"]["fallback_from"] == "claude"
+
+        # 非回退态下 main_default / worker_default 的 fallback_from 均为 None
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "agent_core": "agy",
+                    "main_agent_kernel": "agy",
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        for path in ("/api/workbench/agents", "/api/workbench/agent-clients"):
+            res = client.get(path)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["main_default"]["agent_kernel"] == "agy"
+            assert body["main_default"]["fallback_from"] is None
+            assert body["worker_default"]["agent_kernel"] == "agy"
+            assert body["worker_default"]["fallback_from"] is None
+
+    def test_init_help_omits_legacy_claude_code_installer_copy(self) -> None:
+        from click.testing import CliRunner
+
+        from frago.cli.init_command import init
+
+        result = CliRunner().invoke(init, ["--help"])
+        assert result.exit_code == 0
+        assert "Claude Code" not in result.output
+        assert "frago-core" in result.output
 
     def test_legacy_pinned_claude_employee_loads_and_degrades_gracefully(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
