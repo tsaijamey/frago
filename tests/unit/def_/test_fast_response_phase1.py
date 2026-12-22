@@ -119,7 +119,7 @@ class TestW11FourLayerAlignment:
         svc.hire(
             "desktop-operator",
             title="桌面操作员",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="execution",
             description="操控虚拟桌面。",
         )

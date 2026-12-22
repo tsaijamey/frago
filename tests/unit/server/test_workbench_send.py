@@ -616,7 +616,7 @@ class TestSendRoute:
         assert response.status_code == 500
         detail = response.json()["detail"]
         assert "没发出去" in detail
-        assert "codex 消息投喂未落地" in detail
+        assert "未确认进入当前对话记录" in detail
 
 
 class TestSendCacheInvalidation:
