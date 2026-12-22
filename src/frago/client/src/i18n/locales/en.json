@@ -2248,6 +2248,7 @@
       "typePlaceholder": "Type the answer",
       "writeOwn": "Or write your own",
       "answer": "Answer",
+      "deliveryFailed": "Could not confirm delivery. Check the session before trying again.",
       "answerPicked": "Answer with {{count}} picked",
       "pickAtLeastOne": "Pick at least one",
       "suggested": "Suggestions",

@@ -4,14 +4,15 @@
  * 严格单源：
  * - 物理移除局部 `pending` 双轨状态，卡片锁态统一由 L3 `useSessionLedgerStore` 中活跃的
  *   `decision_answer` 意图、权威排队【answer】及已落盘 `repliesAfter(records)` 单源派生；
- * - 生产工作台走 L2 `submitDecisionCard` 直发，确保存活锁、45s 软核对与失败解锁三端（内嵌卡/浮窗/队列条）完全同源。
+ * - 生产工作台走 L2 `submitDecisionCard` 直发，确保存活锁、45s 软核对与失败解锁三端（内嵌卡/浮窗/队列条）完全同源；
+ * - 发送失败后按账本该卡最新一笔 `decision_answer` 意图的行内失败态提示，重新作答即清除。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { submitDecisionCard } from '@/commands/sessionCommands';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { DecisionAnswer, DecisionCardHost } from '@/components/sessionWorkbench/DecisionCard';
-import { isIntentActive } from '@/ontology/runtime';
+import { getIntentLifecycleState, isIntentActive } from '@/ontology/runtime';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 import { isCardAnswer } from '@/utils/decisionBlock';
@@ -184,6 +185,19 @@ export function useDecisionCards({
     [replies, activeLedgerAnswer, queuedCardAnswer, unansweredHostIds]
   );
 
+  const deliveryFailed = useCallback(
+    (recordId: string) => {
+      if (replies.has(recordId) || !ledgerEntry) return false;
+      for (let i = ledgerEntry.optimistic.length - 1; i >= 0; i -= 1) {
+        const it = ledgerEntry.optimistic[i];
+        if (it.kind !== 'decision_answer' || it.recordId !== recordId) continue;
+        return getIntentLifecycleState(it) === 'failed';
+      }
+      return false;
+    },
+    [replies, ledgerEntry]
+  );
+
   const onAnswerSubmittedRef = useRef(onAnswerSubmitted);
   onAnswerSubmittedRef.current = onAnswerSubmitted;
   const startRef = useRef(onSendStart);
@@ -277,8 +291,8 @@ export function useDecisionCards({
   }, []);
 
   const host = useMemo<DecisionCardHost>(
-    () => ({ canAnswer: !blockedReason, blockedReason, answerOf, answer: answerCard }),
-    [blockedReason, answerOf, answerCard]
+    () => ({ canAnswer: !blockedReason, blockedReason, answerOf, deliveryFailed, answer: answerCard }),
+    [blockedReason, answerOf, deliveryFailed, answerCard]
   );
 
   const answer =

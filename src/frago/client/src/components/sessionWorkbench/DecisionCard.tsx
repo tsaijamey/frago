@@ -82,6 +82,8 @@ export interface DecisionCardHost {
   blockedReason: string | null;
   /** 这张卡答过没有、怎么答的。按记录判，刷新后仍在。 */
   answerOf: (recordId: string) => DecisionAnswer | null;
+  /** 这张卡的上一单是否未能确认送达。 */
+  deliveryFailed?: (recordId: string) => boolean;
   /** 把一句答复交给输入区整句投出（附带卡片来源会话编号，防止跨会话串发）。 */
   answer: (recordId: string, text: string, recordSessionId?: string | null) => void;
 }
@@ -662,6 +664,11 @@ export function DecisionCard({
       {suggestions}
       {actions}
       {confirmBar}
+      {!done && host?.deliveryFailed?.(recordId) ? (
+        <p role="alert" className="text-[12px] text-accent-error">
+          {t('workbench.decision.deliveryFailed')}
+        </p>
+      ) : null}
       {foot}
     </div>
   );

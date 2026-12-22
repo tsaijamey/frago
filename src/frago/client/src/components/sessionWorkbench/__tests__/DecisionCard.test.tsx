@@ -8,8 +8,9 @@
  */
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import i18n from '@/i18n';
+import { useDecisionCards } from '@/hooks/useDecisionCards';
 import {
   DecisionCard,
   DecisionCardContext,
@@ -48,6 +49,37 @@ function renderCard(id: string, h: DecisionCardHost | null = host()) {
 
 const options = () => screen.getAllByTestId('decision-option');
 const answerBtn = () => screen.getByTestId('decision-answer') as HTMLButtonElement;
+
+it('shows an inline warning only for this card’s failed delivery and clears it on a new attempt', () => {
+  const onSendStart = vi.fn(() => 'card-outbound');
+  const { result } = renderHook(() =>
+    useDecisionCards({ sessionId: 's', records: [], blockedReason: null, onSendStart })
+  );
+  const card = () => (
+    <DecisionCardContext.Provider value={result.current.host}>
+      <DecisionCard block={blocks['single-choice']} recordId="r1" />
+    </DecisionCardContext.Provider>
+  );
+  const view = render(card());
+
+  fireEvent.click(options()[0]);
+  fireEvent.click(answerBtn());
+  act(() => {
+    result.current.onSendStart(result.current.answer!.text, 0);
+    result.current.onSendFailed('unrelated-outbound');
+  });
+  view.rerender(card());
+  expect(screen.queryByRole('alert')).toBeNull();
+
+  act(() => result.current.onSendFailed('card-outbound'));
+  view.rerender(card());
+  expect(screen.getByRole('alert').textContent).toContain('Could not confirm delivery');
+  expect(onSendStart).toHaveBeenCalledTimes(1);
+
+  fireEvent.click(answerBtn());
+  view.rerender(card());
+  expect(screen.queryByRole('alert')).toBeNull();
+});
 
 describe('4 型点选后交出的原文', () => {
   it('single-choice：点选项仅选中不立即发送，带可选输入框，点 Answer 按钮才发送', () => {
