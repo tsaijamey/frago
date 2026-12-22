@@ -127,11 +127,11 @@ class TestResolveWorkerAgentCore:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(agent_core, "core_installed", lambda t: t == "coreagent")
-        config_manager.save_config(Config(main_agent_kernel="claude"))
+        config_manager.save_config(Config(main_agent_kernel="agy"))
 
         with pytest.raises(agent_core.AgentKernelUnavailable) as excinfo:
             agent_command._resolve_worker_agent_core(None, None)
-        assert excinfo.value.kernel == "claude"
+        assert excinfo.value.kernel == "agy"
 
     def test_rebinds_the_connection_to_the_kernel_that_actually_runs(
         self, monkeypatch: pytest.MonkeyPatch
@@ -169,7 +169,7 @@ class TestCliAgentRunFailsLoudly:
     def test_exits_3_when_the_default_core_is_not_installed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        config_manager.save_config(Config(main_agent_kernel="claude"))
+        config_manager.save_config(Config(main_agent_kernel="agy"))
 
         def _not_driver(*_args, **_kwargs):
             raise AssertionError("默认内核不可用时不该走到驱动层")
@@ -181,7 +181,7 @@ class TestCliAgentRunFailsLoudly:
         res = CliRunner().invoke(agent_command.agent_run, ["hello"])
 
         assert res.exit_code == _EXIT_ERROR
-        assert "claude" in res.stderr
+        assert "agy" in res.stderr
         assert "--agent-type" in res.stderr
 
     def test_runs_the_configured_worker_slot_when_it_is_installed(

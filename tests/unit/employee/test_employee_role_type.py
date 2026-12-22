@@ -156,7 +156,7 @@ class TestRoleTypeOntologyAndStore:
         rec, _ = svc.hire(
             "pm-post",
             title="产品经理",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="management",
             description="统筹产品方向",
         )
@@ -165,7 +165,7 @@ class TestRoleTypeOntologyAndStore:
         updated, _ = svc.hire(
             "pm-post",
             title="产品负责人",
-            agent_kernel="claude",
+            agent_kernel="agy",
             description="统筹产品与验收",
         )
         assert updated.role_type == "management"
@@ -191,7 +191,7 @@ class TestExecutionRoleDispatchGuard:
         exec_rec, _ = svc.hire(
             "frago-developer",
             title="frago Developer",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="execution",
             description="系统研发执行岗",
         )
@@ -201,14 +201,14 @@ class TestExecutionRoleDispatchGuard:
         svc.hire(
             "frago-pm",
             title="frago 产品负责人",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="management",
             description="产品统筹管理岗",
         )
         svc.hire(
             "legacy-post",
             title="历史未配置岗",
-            agent_kernel="claude",
+            agent_kernel="agy",
             description="缺 role_type 的老员工",
         )
 
@@ -253,7 +253,7 @@ class TestExecutionRoleDispatchGuard:
         assert "禁止派发 Worker" in res_wait.output
 
         # 4. frago agent start 与 frago agent send 均拦截
-        res_start = runner.invoke(drive_start, ["claude"])
+        res_start = runner.invoke(drive_start, ["agy"])
         assert res_start.exit_code == 3
         assert "禁止派发 Worker" in res_start.output
 
@@ -424,7 +424,7 @@ class TestContextBlockAndNudgeIsolation:
         svc.hire(
             "dev-exec",
             title="研发执行岗",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="execution",
             description="亲自编码与验证",
             knowledge_domains=["frago-dev"],
@@ -433,7 +433,7 @@ class TestContextBlockAndNudgeIsolation:
         svc.hire(
             "pm-mgmt",
             title="产品管理岗",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="management",
             description="统筹产品需求与验收",
             knowledge_domains=["product-rules"],
@@ -442,7 +442,7 @@ class TestContextBlockAndNudgeIsolation:
         svc.hire(
             "old-unset",
             title="历史过渡岗",
-            agent_kernel="claude",
+            agent_kernel="agy",
             description="尚未设置职能",
             knowledge_domains=["legacy-kb"],
         )
@@ -630,7 +630,7 @@ class TestMissingRoleTypeMigrationAndAskGuard:
         rec, _ = svc.hire(
             "legacy-dev",
             title="老研发岗",
-            agent_kernel="claude",
+            agent_kernel="agy",
             description="历史研发岗位",
             work_scope="负责后端模块与单测",
             cwd=str(tmp_path),

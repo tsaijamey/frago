@@ -238,9 +238,13 @@ AGENT_KERNEL_METADATA: dict[str, dict[str, Any]] = {
 }
 
 
-def list_agent_kernels() -> tuple[str, ...]:
-    """Return all declared AgentKernel identifiers in ontological order."""
-    return tuple(AGENT_KERNEL_METADATA.keys())
+def list_agent_kernels(*, include_disabled: bool = False) -> tuple[str, ...]:
+    """Return declared AgentKernel identifiers in ontological order (excluding disabled kernels by default)."""
+    if include_disabled:
+        return tuple(AGENT_KERNEL_METADATA.keys())
+    from frago.ontology.runtime import is_kernel_disabled
+
+    return tuple(k for k in AGENT_KERNEL_METADATA if not is_kernel_disabled(k))
 
 
 def get_agent_kernel_metadata(kernel: str) -> dict[str, Any]:
@@ -533,6 +537,15 @@ RESOLUTION_EMPLOYEE_PINNED: str = "employee_pinned"
 RESOLUTION_WORKER_DEFAULT: str = "worker_default"
 RESOLUTION_MAIN_DEFAULT: str = "main_default"
 RESOLUTION_BUILTIN_FALLBACK: str = "builtin_fallback"
+RESOLUTION_DISABLED_FALLBACK: str = "disabled_kernel_fallback"
+
+#: 存量主底座/岗位底座已临时禁用时的优雅回退优先级。
+DISABLED_KERNEL_FALLBACK_PRIORITY: tuple[str, ...] = (
+    "agy",
+    "codex",
+    "opencode",
+    "coreagent",
+)
 
 #: 拦下来的原因代号。与 `workbench_agents.REASON_*` 同一条规矩：这一层说
 #: 「是哪一种情况」，界面负责「这件事用当前语言怎么说」。
@@ -588,6 +601,30 @@ class RoleKernelDecision:
     #: 槽位解析过程中的说明：worker 跟随了 main、或员工岗位是跟随档因而落到主默认。
     #: 它**不是错误**，只是「为什么是这一家」的来路；界面用它写那句轻提示。
     note: str | None
+    #: 存量配置或岗位原设内核被代码层临时禁用而自动回退时，记录原内核名（如 ``"claude"``）。
+    fallback_from: str | None = None
+
+
+def _pick_disabled_kernel_fallback(
+    avail: Mapping[str, str],
+    *,
+    builtin: str,
+) -> str:
+    """从活跃内核优先级中选出首个就绪底座，均未就绪则回退内置内核。"""
+    from frago.ontology.runtime import KERNEL_READY, is_kernel_disabled
+
+    for candidate in DISABLED_KERNEL_FALLBACK_PRIORITY:
+        if is_kernel_disabled(candidate):
+            continue
+        st = str(avail.get(candidate, KERNEL_UNKNOWN)).strip().lower() or KERNEL_UNKNOWN
+        if st == KERNEL_READY:
+            return candidate
+    if not is_kernel_disabled(builtin):
+        return builtin
+    for candidate in DISABLED_KERNEL_FALLBACK_PRIORITY:
+        if not is_kernel_disabled(candidate):
+            return candidate
+    return builtin
 
 
 def project_role_kernel_decision(
@@ -617,25 +654,44 @@ def project_role_kernel_decision(
         W3 跟随默认主 Agent（worker 槽位为空或 'follow_main'）
         →  以上都没有 / 都没设：自带内核
 
-    **显式指定的那一路不做可用性拦截**：人点名要跑在某一家上，那是他的选择，
-    这一层只把可用性原样带出去让调用方处置。拦下来的是**默认**——用户没点名，
-    系统替他挑了一个跑不起来的东西，这时候静默换一家等于骗他。被拦下时
-    ``resolved_kernel`` 仍是那个不可用的内核，不是替代品。
-
-    ``availability`` 的值取 :data:`KERNEL_READY` / :data:`KERNEL_NOT_INSTALLED` /
-    :data:`KERNEL_NO_CONNECTION` / :data:`KERNEL_UNKNOWN`。表里没有、或整张表没传，
-    一律按 :data:`KERNEL_UNKNOWN` 处理并**放行**：判不出的代价是一台配好的机器用不了，
-    放行的代价只是启动那一刻报错，两害相权取其轻（与 ``workbench_agents`` 同一条取舍）。
+    **显式指定的那一路不做可用性拦截（除代码层临时禁用内核外）**：人点名要跑在某一家上，
+    那是他的选择，这一层只把可用性原样带出去让调用方处置；但若点名的是代码层已临时禁用的
+    内核（如 ``claude``），统一拦截并返回 ``REASON_KERNEL_DISABLED``。
+    对于存量配置/岗位中原先落盘的已禁用内核，按已批准的产品兼容口径做优雅自动回退，
+    并通过 ``fallback_from`` 与 ``note`` 显式告知（不静默改写磁盘配置）。
     """
+    from frago.ontology.runtime import (
+        KERNEL_DISABLED,
+        REASON_KERNEL_DISABLED,
+        is_kernel_disabled,
+        normalize_kernel_id,
+    )
+
     normalized_role = normalize_role_id(role)
     avail: Mapping[str, str] = availability if availability is not None else {}
     builtin = str(builtin_kernel or "").strip().lower() or "coreagent"
 
     def _status(kernel: str) -> str:
+        if is_kernel_disabled(kernel):
+            return KERNEL_DISABLED
         return str(avail.get(kernel, KERNEL_UNKNOWN)).strip().lower() or KERNEL_UNKNOWN
 
-    explicit = str(explicit_kernel or "").strip().lower()
+    def _display(kernel: str) -> str:
+        return str(get_agent_kernel_metadata(kernel).get("display_name") or kernel)
+
+    explicit = normalize_kernel_id(explicit_kernel)
     if explicit:
+        if is_kernel_disabled(explicit):
+            return RoleKernelDecision(
+                role=normalized_role,
+                resolved_kernel=explicit,
+                resolution_source=RESOLUTION_EXPLICIT,
+                blocked=True,
+                block_reason=REASON_KERNEL_DISABLED,
+                availability=KERNEL_DISABLED,
+                note=f"{_display(explicit)} 当前已临时禁用。",
+                fallback_from=None,
+            )
         return RoleKernelDecision(
             role=normalized_role,
             resolved_kernel=explicit,
@@ -644,30 +700,76 @@ def project_role_kernel_decision(
             block_reason=None,
             availability=_status(explicit),
             note=None,
+            fallback_from=None,
         )
 
-    main_default = str(main_agent_kernel or "").strip().lower() or builtin
-    worker_default = normalize_worker_default(worker_agent_kernel)
+    main_default = normalize_kernel_id(main_agent_kernel) or builtin
+    worker_default_raw = normalize_worker_default(worker_agent_kernel)
+    worker_default = normalize_kernel_id(worker_default_raw) if worker_default_raw else None
     mode = normalize_kernel_mode(employee_kernel_mode)
-    pinned_kernel = str(employee_kernel or "").strip().lower()
+    pinned_kernel = normalize_kernel_id(employee_kernel)
 
     note: str | None = None
+    fallback_from: str | None = None
+
+    def _resolve_active_main() -> tuple[str, str, str | None, str | None]:
+        if is_kernel_disabled(main_default):
+            picked = _pick_disabled_kernel_fallback(avail, builtin=builtin)
+            return (
+                picked,
+                RESOLUTION_DISABLED_FALLBACK,
+                (
+                    f"原默认主 Agent（{_display(main_default)}）已临时禁用，"
+                    f"当前自动回退至 {picked}；请前往设置页更新默认主 Agent。"
+                ),
+                main_default,
+            )
+        src = (
+            RESOLUTION_MAIN_DEFAULT
+            if str(main_agent_kernel or "").strip()
+            else RESOLUTION_BUILTIN_FALLBACK
+        )
+        n = (
+            None
+            if str(main_agent_kernel or "").strip()
+            else "本机还没设过默认主 Agent，落到自带内核"
+        )
+        return main_default, src, n, None
+
     if normalized_role == ROLE_WORKER:
         if worker_default is not None:
-            candidate, source = worker_default, RESOLUTION_WORKER_DEFAULT
+            if is_kernel_disabled(worker_default):
+                picked, _m_src, _m_note, _m_fb = _resolve_active_main()
+                candidate = picked
+                source = RESOLUTION_DISABLED_FALLBACK
+                fallback_from = worker_default
+                note = (
+                    f"原默认 Worker（{_display(worker_default)}）已临时禁用，"
+                    f"当前自动跟随主底座 {picked}；请前往设置页更新默认配置。"
+                )
+            else:
+                candidate, source = worker_default, RESOLUTION_WORKER_DEFAULT
         else:
-            candidate, source = main_default, RESOLUTION_MAIN_DEFAULT
-            note = "worker 槽位未单独指定，跟随默认主 Agent"
+            candidate, source, main_note, fallback_from = _resolve_active_main()
+            note = main_note or "worker 槽位未单独指定，跟随默认主 Agent"
     elif mode == KERNEL_MODE_PINNED and pinned_kernel:
-        candidate, source = pinned_kernel, RESOLUTION_EMPLOYEE_PINNED
+        if is_kernel_disabled(pinned_kernel):
+            picked, _m_src, _m_note, _m_fb = _resolve_active_main()
+            candidate = picked
+            source = RESOLUTION_DISABLED_FALLBACK
+            fallback_from = pinned_kernel
+            note = (
+                f"岗位原固定底座（{_display(pinned_kernel)}）已临时禁用，"
+                f"当前自动回退至 {picked}；建议前往岗位设置更新底座或改为跟随主底座。"
+            )
+        else:
+            candidate, source = pinned_kernel, RESOLUTION_EMPLOYEE_PINNED
     else:
-        candidate, source = main_default, RESOLUTION_MAIN_DEFAULT
-        if mode == KERNEL_MODE_FOLLOW_MAIN and pinned_kernel:
+        candidate, source, main_note, fallback_from = _resolve_active_main()
+        if main_note:
+            note = main_note
+        elif mode == KERNEL_MODE_FOLLOW_MAIN and pinned_kernel:
             note = "岗位为跟随档，本次落到全局默认主 Agent"
-
-    if source == RESOLUTION_MAIN_DEFAULT and not str(main_agent_kernel or "").strip():
-        source = RESOLUTION_BUILTIN_FALLBACK
-        note = note or "本机还没设过默认主 Agent，落到自带内核"
 
     status = _status(candidate)
     blocked = status in (KERNEL_NOT_INSTALLED, KERNEL_NO_CONNECTION)
@@ -687,6 +789,7 @@ def project_role_kernel_decision(
         block_reason=block_reason,
         availability=status,
         note=note,
+        fallback_from=fallback_from,
     )
 
 
@@ -2866,3 +2969,248 @@ def project_model_ranking_snapshot_dict(
         evaluations=tuple(evaluations),
         graph=g,
     )
+
+
+# ============================================================================
+# Harness Quota Status, Runtime Quota Signal & Model Routing Mode (v1.3.1 ~R)
+# ============================================================================
+
+HARNESS_QUOTA_STATES: tuple[str, ...] = (
+    "abundant",
+    "tight",
+    "exhausted",
+    "unsubscribed",
+)
+
+RUNTIME_QUOTA_SIGNAL_KINDS: tuple[str, ...] = (
+    "rate_limited",
+    "quota_exhausted",
+)
+
+MODEL_ROUTING_MODES: tuple[str, ...] = (
+    "subscription_first",
+    "hybrid_overflow",
+    "api_fallback",
+)
+
+ROUTING_REASON_CODES: tuple[str, ...] = (
+    "routing.subscriptionAbundant",
+    "routing.primaryQuotaTight",
+    "routing.primaryQuotaExhausted",
+    "routing.runtimeCooldownActive",
+    "routing.noActiveSubscription",
+    "routing.allSubscriptionsExhausted",
+    "routing.neverProbed",
+)
+
+QUOTA_WEEKLY_TIGHT_THRESHOLD_PCT: int = 20
+QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT: int = 15
+QUOTA_EXHAUSTED_THRESHOLD_PCT: int = 5
+
+
+def derive_harness_quota_status(
+    *,
+    subscription_status: str | None,
+    weekly_remaining_pct: int | None = None,
+    short_window_remaining_pct: int | None = None,
+    active_signals: Sequence[Mapping[str, Any]] = (),
+) -> tuple[str, int | None]:
+    """Pure Gate 2 projection: derive ``(quota_status, effective_remaining_pct)`` for one harness.
+
+    Merges official dual-window percentages (``min(weekly, short_window)``) with
+    active runtime cooldown signals (``rate_limited`` / ``quota_exhausted``).
+    Never reads disk or spawns subprocesses.
+    """
+    sub = str(subscription_status or "").strip().lower()
+    if sub != "subscribed":
+        return "unsubscribed", None
+
+    pct_values: list[int] = []
+    if weekly_remaining_pct is not None:
+        pct_values.append(int(weekly_remaining_pct))
+    if short_window_remaining_pct is not None:
+        pct_values.append(int(short_window_remaining_pct))
+    eff_pct: int | None = min(pct_values) if pct_values else None
+
+    has_exhausted_signal = any(
+        str(sig.get("kind") or "").strip().lower() == "quota_exhausted"
+        for sig in active_signals
+        if isinstance(sig, Mapping)
+    )
+    has_rate_limit_signal = any(
+        str(sig.get("kind") or "").strip().lower() == "rate_limited"
+        for sig in active_signals
+        if isinstance(sig, Mapping)
+    )
+
+    if has_exhausted_signal:
+        return "exhausted", eff_pct
+    if eff_pct is not None and eff_pct <= QUOTA_EXHAUSTED_THRESHOLD_PCT:
+        return "exhausted", eff_pct
+
+    if has_rate_limit_signal:
+        return "tight", eff_pct
+    if short_window_remaining_pct is not None and int(short_window_remaining_pct) < QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT:
+        return "tight", eff_pct
+    if eff_pct is not None and eff_pct < QUOTA_WEEKLY_TIGHT_THRESHOLD_PCT:
+        return "tight", eff_pct
+
+    return "abundant", eff_pct
+
+
+def derive_model_routing_mode(
+    *,
+    main_harness: str,
+    harness_quotas: Sequence[Mapping[str, Any]],
+    has_snapshot: bool = True,
+) -> tuple[str, str, str]:
+    """Pure Gate 2 projection: derive ``(routing_mode, routing_reason_code, routing_reason)``.
+
+    Single authoritative decision shared by WebUI routing lamp, WS broadcast,
+    CLI (`status`/`recommend`), and Employee runtime context block (Gate 4).
+    """
+    norm_main = str(main_harness or "").strip().lower()
+    by_agent: dict[str, Mapping[str, Any]] = {
+        str(q.get("agent_type") or "").strip().lower(): q
+        for q in harness_quotas
+        if isinstance(q, Mapping) and q.get("agent_type")
+    }
+    subscribed = [
+        q
+        for q in harness_quotas
+        if isinstance(q, Mapping)
+        and str(q.get("subscription_status") or "").strip().lower() == "subscribed"
+    ]
+
+    if not has_snapshot and not subscribed:
+        return (
+            "api_fallback",
+            "routing.neverProbed",
+            "尚未完成本机订阅与模型效能比探测，当前暂按外部接口兜底；建议刷新快照以启用订阅优先路由。",
+        )
+
+    if not subscribed:
+        return (
+            "api_fallback",
+            "routing.noActiveSubscription",
+            "本机当前无活跃官方订阅底座，自动采用健康外部 API 接口按效能比路由。",
+        )
+
+    main_q = by_agent.get(norm_main)
+    main_is_sub = (
+        main_q is not None
+        and str(main_q.get("subscription_status") or "").strip().lower() == "subscribed"
+    )
+    abundant_subs = [
+        q for q in subscribed if str(q.get("quota_status") or "") == "abundant"
+    ]
+    tight_subs = [
+        q for q in subscribed if str(q.get("quota_status") or "") == "tight"
+    ]
+
+    if not abundant_subs and not tight_subs:
+        return (
+            "api_fallback",
+            "routing.allSubscriptionsExhausted",
+            "本机全部官方订阅底座均处于配额耗尽或运行期冷却中，当前切至外部健康 API 接口兜底。",
+        )
+
+    def _pct_hint(q: Mapping[str, Any]) -> str:
+        eff = q.get("effective_remaining_pct")
+        return f"（有效余量 {eff}%）" if eff is not None else ""
+
+    if main_is_sub and main_q is not None:
+        m_status = str(main_q.get("quota_status") or "abundant")
+        m_name = str(main_q.get("display_name") or norm_main)
+        m_signals = int(main_q.get("active_signal_count") or 0)
+        groups = main_q.get("quota_groups") or []
+        any_group_tight = any(
+            isinstance(g, Mapping) and str(g.get("quota_status") or "") in ("tight", "exhausted")
+            for g in groups
+        )
+        if m_status == "abundant" and not any_group_tight:
+            return (
+                "subscription_first",
+                "routing.subscriptionAbundant",
+                f"默认主底座 {m_name} 订阅余量充裕{_pct_hint(main_q)}，优先使用官方订阅模型。",
+            )
+        if m_signals > 0 and m_status in ("tight", "exhausted"):
+            return (
+                "hybrid_overflow",
+                "routing.runtimeCooldownActive",
+                f"默认主底座 {m_name} 运行期触发限流/配额冷却，当前进入混合分流：珍贵订阅保攻坚与读图，具体纯文本活分流至外部高性价比接口。",
+            )
+        if m_status == "exhausted":
+            return (
+                "hybrid_overflow",
+                "routing.primaryQuotaExhausted",
+                f"默认主底座 {m_name} 订阅周期额度告罄{_pct_hint(main_q)}，当前进入混合分流（优先低成本健康外部接口，必要时跨其他订阅底座）。",
+            )
+        return (
+            "hybrid_overflow",
+            "routing.primaryQuotaTight",
+            f"默认主底座 {m_name} 订阅余量紧张{_pct_hint(main_q)}，当前进入混合分流：订阅额度优先保攻坚与读图，具体纯文本活分流至外部高性价比接口。",
+        )
+
+    # Default main harness is not subscribed, but another active harness has a subscription
+    if abundant_subs:
+        first_sub = abundant_subs[0]
+        s_name = str(first_sub.get("display_name") or first_sub.get("agent_type") or "")
+        return (
+            "subscription_first",
+            "routing.subscriptionAbundant",
+            f"本机已订阅底座 {s_name} 余量充裕{_pct_hint(first_sub)}，优先使用官方订阅模型。",
+        )
+
+    # Only tight subscriptions remain
+    first_tight = tight_subs[0]
+    t_name = str(first_tight.get("display_name") or first_tight.get("agent_type") or "")
+    t_signals = int(first_tight.get("active_signal_count") or 0)
+    if t_signals > 0:
+        return (
+            "hybrid_overflow",
+            "routing.runtimeCooldownActive",
+            f"已订阅底座 {t_name} 处于运行期限流冷却中，当前进入混合分流模式。",
+        )
+    return (
+        "hybrid_overflow",
+        "routing.primaryQuotaTight",
+        f"已订阅底座 {t_name} 余量紧张{_pct_hint(first_tight)}，当前进入混合分流模式。",
+    )
+
+
+def project_quota_signals_dict(
+    raw_signals: Sequence[Mapping[str, Any]],
+    *,
+    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    graph: OntologyGraph | None = None,
+) -> tuple[tuple[QualityState, ...], OntologyGraph]:
+    """Project active runtime quota signal dicts into `RuntimeQuotaSignal` (~R) ontology states."""
+    g = graph if graph is not None else OntologyGraph()
+    states: list[QualityState] = []
+    for sig in raw_signals:
+        if not isinstance(sig, Mapping):
+            continue
+        harness = str(sig.get("harness") or "").strip().lower()
+        kind = str(sig.get("kind") or "").strip().lower()
+        model_group = str(sig.get("model_group") or "default").strip().lower() or "default"
+        if harness not in SESSION_VALID_KERNELS:
+            raise ProjectionValidationError(
+                f"RuntimeQuotaSignal invalid harness '{harness}'."
+            )
+        if kind not in RUNTIME_QUOTA_SIGNAL_KINDS:
+            raise ProjectionValidationError(
+                f"RuntimeQuotaSignal invalid kind '{kind}'; expected one of {RUNTIME_QUOTA_SIGNAL_KINDS}."
+            )
+        kernel = registry.create("AgentKernel", uid=f"kernel:{harness}")
+        assert isinstance(kernel, Actor)
+        st = registry.create(
+            "RuntimeQuotaSignal",
+            bearer_id=kernel.ontological_id(),
+            context_id=f"quota_signal:{harness}:{model_group}:{kind}",
+            value=kind,
+        )
+        assert isinstance(st, QualityState)
+        g.link(kernel, "exhibits_state", st)
+        states.append(st)
+    return tuple(states), g

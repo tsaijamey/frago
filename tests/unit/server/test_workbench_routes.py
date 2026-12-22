@@ -100,6 +100,27 @@ class TestSessionList:
         body = client.get("/api/workbench/sessions").json()
         assert [row["family"] for row in body] == ["opencode", "claude-code"]
 
+    def test_disabled_claude_code_session_exposes_readonly_aliases(self, client, monkeypatch):
+        """历史 claude-code 会话须同时返回 read_only / read_only_reason_code 与兼容旧键 readonly / readonly_reason。"""
+        monkeypatch.setattr(
+            record_reader,
+            "list_sessions",
+            lambda: [_card(OC_SID, "opencode", 3000), _card(CC_SID, "claude-code", 2000)],
+        )
+        rows = {row["session_id"]: row for row in client.get("/api/workbench/sessions").json()}
+
+        cc = rows[CC_SID]
+        assert cc["read_only"] is True
+        assert cc["read_only_reason_code"] == "kernel_disabled"
+        assert cc["readonly"] is True
+        assert cc["readonly_reason"] == "agent.temporarilyDisabled"
+
+        oc = rows[OC_SID]
+        assert oc["read_only"] is False
+        assert oc["read_only_reason_code"] is None
+        assert oc["readonly"] is False
+        assert oc["readonly_reason"] is None
+
     def test_every_row_carries_the_family(self, client, monkeypatch):
         """界面要按家族分样式，缺了这个字段就只能靠编号形状去猜。"""
         monkeypatch.setattr(
@@ -109,6 +130,10 @@ class TestSessionList:
         assert set(row) == {
             "session_id",
             "family",
+            "readonly",
+            "readonly_reason",
+            "read_only",
+            "read_only_reason_code",
             "title",
             "raw_title",
             "custom_title",

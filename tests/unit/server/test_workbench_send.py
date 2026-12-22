@@ -194,10 +194,9 @@ class TestResolveTarget:
     """判家族与查目录：一处判完，谁都不再猜第二遍。"""
 
     def test_claude_session_keeps_the_cwd_from_its_transcript(self, three_families):
-        target = session_send.resolve_target(CC_SID)
-        assert (target.family, target.agent_type) == ("claude-code", "claude")
-        assert target.cwd == "/repos/claude-repo"
-        assert target.is_new is False
+        # Claude Code 当前已临时禁用，历史已落盘会话在 resolve_target 强拦禁续聊
+        with pytest.raises(session_send.SessionNotResumable, match="临时禁用"):
+            session_send.resolve_target(CC_SID)
 
     def test_codex_session_goes_to_the_codex_driver(self, three_families):
         target = session_send.resolve_target(CODEX_SID)
@@ -262,8 +261,8 @@ class TestResolveTarget:
 
     def test_a_page_supplied_directory_never_overrides_the_recorded_one(self, three_families):
         """同一场会话换个目录续接，等于把 agent 挪进另一个仓库。档案里的目录说了算。"""
-        target = session_send.resolve_target(CC_SID, cwd_hint="/somewhere/else")
-        assert target.cwd == "/repos/claude-repo"
+        target = session_send.resolve_target(CODEX_SID, cwd_hint="/somewhere/else")
+        assert target.cwd == "/repos/codex-repo"
 
     def test_deleted_codex_session_is_refused_not_silently_restarted(
         self, three_families, monkeypatch
@@ -303,11 +302,11 @@ class TestResolveTarget:
         assert session_send.resolve_target(CODEX_SID, cwd_hint="/repos/codex-hint").cwd == "/repos/codex-hint"
         assert session_send.resolve_target(CODEX_SID).cwd == str(Path.home())
 
-        # 3. claude-code（转录文件存在但无 cwd 字段）
+        # 3. claude-code（历史转录文件存在时已临时禁用，强拦禁续聊）
         no_cwd_transcript = tmp_path / f"{CC_SID}.jsonl"
         no_cwd_transcript.write_text('{"type": "user"}\n', encoding="utf-8")
-        assert session_send.resolve_target(CC_SID, cwd_hint="/repos/cc-hint").cwd == "/repos/cc-hint"
-        assert session_send.resolve_target(CC_SID).cwd == str(Path.home())
+        with pytest.raises(session_send.SessionNotResumable, match="临时禁用"):
+            session_send.resolve_target(CC_SID, cwd_hint="/repos/cc-hint")
 
         # 4. coreagent（会话文件存在但无 cwd 字段）
         coreagent_record.write_text(
@@ -360,9 +359,11 @@ class TestSendRoute:
         return client.post(f"/api/workbench/sessions/{sid}/send", json={"text": "接着干", **body})
 
     def test_claude_session_is_driven_by_claude(self, client, runner, three_families):
-        assert self._send(client, CC_SID).status_code == 200
-        assert runner.calls[0]["agent_type"] == "claude"
-        assert runner.calls[0]["cwd"] == "/repos/claude-repo"
+        # Claude Code 临时禁用期间，历史 claude-code 会话禁续聊并返回 409
+        res = self._send(client, CC_SID)
+        assert res.status_code == 409
+        assert "临时禁用" in res.json()["detail"]
+        assert runner.calls == []
 
     def test_codex_session_is_driven_by_codex(self, client, runner, three_families):
         assert self._send(client, CODEX_SID).status_code == 200
@@ -517,7 +518,7 @@ class TestSendRoute:
         assert prompt.endswith("接着干")
 
     def test_只挑skill不写字也发得出去(self, client, runner, three_families, skill_store):
-        res = self._send(client, CC_SID, text="", skills=["git-push"])
+        res = self._send(client, CODEX_SID, text="", skills=["git-push"])
         assert res.status_code == 200
         assert runner.calls[0]["text"].endswith("</must-use-skill>")
 

@@ -105,6 +105,7 @@ def test_watch_poll_short_circuits_on_unchanged_mtime(tmp_path, monkeypatch):
     monkeypatch.setattr(tc_mod, "evaluate_file", _spy)
 
     svc = PrimaryAgentService()
+    svc._conv_session_meta["c1"] = {"agent_kernel": "claude", "cwd": str(tmp_path)}
     mt, _ = svc._watch_poll("c1", None)          # 首次（since None）→ 解析
     assert mt is not None and calls["n"] == 1
     mt2, tc2 = svc._watch_poll("c1", mt)         # since==mtime → 短路，不解析

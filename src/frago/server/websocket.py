@@ -333,9 +333,20 @@ async def broadcast_recipe_ui_action(
 
 async def broadcast_model_ranking_updated(
     snapshot: dict[str, Any] | None = None,
+    *,
+    event_reason: str = "ranking_refresh",
+    routing_overview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """广播每日模型能力排名快照更新事件（含单调 ranking_rev 与 server_boot_id）。"""
+    """广播每日模型能力排名快照与路由状态灯更新事件（含单调 ranking_rev 与 server_boot_id）。"""
     snap = snapshot or {}
+    overview = routing_overview
+    if overview is None:
+        try:
+            from frago.ranking import build_routing_overview
+
+            overview = build_routing_overview(snap if snap else None)
+        except Exception:
+            overview = {}
     payload: dict[str, Any] = {
         "server_boot_id": get_server_boot_id(),
         "ranking_rev": int(snap.get("ranking_rev") or 0),
@@ -343,6 +354,10 @@ async def broadcast_model_ranking_updated(
         "snapshot_date": snap.get("snapshot_date"),
         "generated_at": snap.get("generated_at"),
         "status": snap.get("status") or "completed",
+        "routing_mode": overview.get("routing_mode", "api_fallback"),
+        "routing_reason_code": overview.get("routing_reason_code", "routing.neverProbed"),
+        "active_signal_count": len(overview.get("quota_signals") or ()),
+        "event_reason": event_reason,
     }
     message = create_message(MessageType.DATA_MODEL_RANKING_UPDATED, payload)
     await manager.broadcast(message)

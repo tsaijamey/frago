@@ -186,7 +186,7 @@ class VSCodeStatusResponse(BaseModel):
 
 class OpenInVSCodeRequest(BaseModel):
     """Request to open a specific harness configuration file in VSCode."""
-    agent_type: str = "claude"
+    agent_type: str = ""
 
 
 class VersionInfoResponse(BaseModel):
@@ -360,17 +360,29 @@ async def gh_auth_login_web_cancel() -> ApiResponse:
 async def get_main_config() -> MainConfigResponse:
     """Get main configuration.
 
-    API config is read from ~/.claude/settings.json (source of truth).
     Other config is read from ~/.frago/config.json via cache.
+    Does not touch ~/.claude/settings.json while Claude Code is disabled.
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
+    state_manager = StateManager.get_instance()
+    config = state_manager.get_config()
+
+    if is_kernel_disabled("claude"):
+        return MainConfigResponse(
+            working_directory=config.get("working_directory_display", "~/.frago"),
+            auth_method=config.get("auth_method", "official"),
+            api_endpoint=None,
+            resources_installed=config.get("resources_installed", True),
+            resources_version=config.get("resources_version"),
+            init_completed=config.get("init_completed", True),
+        )
+
     from frago.init.configurator import (
         PRESET_ENDPOINTS,
         get_auth_method_from_settings,
         parse_api_config_from_claude_settings,
     )
-
-    state_manager = StateManager.get_instance()
-    config = state_manager.get_config()
 
     # Get actual auth_method from settings.json (source of truth)
     actual_auth_method = get_auth_method_from_settings()
@@ -435,14 +447,14 @@ async def update_main_config(request: MainConfigUpdateRequest) -> MainConfigResp
 
 @router.post("/settings/update-auth", response_model=ApiResponse)
 async def update_auth(request: AuthUpdateRequest) -> ApiResponse:
-    """Update authentication method and API endpoint.
+    """Update authentication method and API endpoint."""
+    from frago.ontology.runtime import is_kernel_disabled
 
-    When auth_method is 'custom', creates ~/.claude/settings.json with the API config.
-    API config is ONLY stored in settings.json, NOT in config.json.
-    When auth_method is 'official', clears API env vars from settings.json.
-
-    If api_key is not provided but an existing config exists, the existing API key is preserved.
-    """
+    if is_kernel_disabled("claude"):
+        return ApiResponse(
+            status="error",
+            error="Claude Code 当前已临时禁用，请通过「连接与模型」管理活跃底座的连接配置。",
+        )
     from frago.init.configurator import load_claude_settings
 
     try:
@@ -582,21 +594,24 @@ async def open_path(request: OpenPathRequest) -> ApiResponse:
 
 @router.get("/settings/vscode-status", response_model=VSCodeStatusResponse)
 async def check_vscode() -> VSCodeStatusResponse:
-    """Check if VSCode is installed and inspect each harness CLI's config file."""
+    """Check if VSCode is installed and inspect each active harness CLI's config file."""
     from frago.init.profile_targets import HARNESS_CONFIG_PATHS
+    from frago.ontology.runtime import is_kernel_disabled
 
     vscode_path = SystemService.find_vscode()
     configs: dict[str, dict[str, Any]] = {}
     for agent_type, raw_path in HARNESS_CONFIG_PATHS.items():
+        if is_kernel_disabled(agent_type):
+            continue
         expanded = os.path.expanduser(raw_path)
         configs[agent_type] = {
             "path": raw_path,
             "exists": os.path.exists(expanded),
         }
-    claude_exists = configs.get("claude", {}).get("exists", False)
+    any_exists = any(cfg.get("exists") for cfg in configs.values())
 
     return VSCodeStatusResponse(
-        available=vscode_path is not None and bool(claude_exists),
+        available=vscode_path is not None and bool(any_exists),
         vscode_installed=vscode_path is not None,
         configs=configs,
     )
@@ -606,11 +621,16 @@ async def check_vscode() -> VSCodeStatusResponse:
 async def open_in_vscode(
     request: OpenInVSCodeRequest | None = Body(default=None),
 ) -> ApiResponse:
-    """Open a harness CLI's native configuration file in VSCode."""
+    """Open an active harness CLI's native configuration file in VSCode."""
     from frago.init.profile_targets import HARNESS_CONFIG_PATHS
+    from frago.ontology.runtime import is_kernel_disabled
 
     try:
-        agent_type = (request.agent_type if request and request.agent_type else "claude").strip()
+        agent_type = (request.agent_type if request and request.agent_type else "").strip()
+        if not agent_type:
+            return ApiResponse(status="error", error="请指定要打开配置的活跃底座（agent_type）")
+        if is_kernel_disabled(agent_type):
+            return ApiResponse(status="error", error=f"{agent_type} 当前已临时禁用")
         raw_path = HARNESS_CONFIG_PATHS.get(agent_type)
         if not raw_path:
             return ApiResponse(status="error", error=f"Unknown harness: {agent_type}")
@@ -1483,6 +1503,7 @@ class ConnectionsResponse(BaseModel):
     bindings: list[RoleBindingResponse]
     vendor_cores: list[VendorCoreResponse]
     harnesses: list[HarnessBindingResponse] = []
+    disabled_harnesses: list[str] = []
 
 
 class BindRoleRequest(BaseModel):
@@ -1550,7 +1571,7 @@ async def get_connections() -> ConnectionsResponse:
         DISPLAY_NAMES,
         HARNESS_CONFIG_PATHS,
         HARNESS_PROTOCOLS,
-        HARNESS_TARGETS,
+        active_harness_targets,
         read_native_model,
         target_status,
     )
@@ -1583,7 +1604,7 @@ async def get_connections() -> ConnectionsResponse:
 
     harnesses: list[HarnessBindingResponse] = []
     by_id = {p.id: p for p in store.profiles}
-    for agent_type in HARNESS_TARGETS:
+    for agent_type in active_harness_targets():
         proto, proto_label = HARNESS_PROTOCOLS.get(agent_type, ("anthropic", "Anthropic"))
         try:
             if agent_type == "coreagent":
@@ -1641,11 +1662,14 @@ async def get_connections() -> ConnectionsResponse:
             )
         )
 
+    from frago.ontology.runtime import DISABLED_AGENT_KERNELS
+
     return ConnectionsResponse(
         connections=connections,
         bindings=bindings,
         vendor_cores=_vendor_cores(),
         harnesses=harnesses,
+        disabled_harnesses=sorted(DISABLED_AGENT_KERNELS),
     )
 
 
@@ -1659,12 +1683,14 @@ async def get_harness_models_endpoint(
     """List available native-login models for a harness CLI (offloaded via to_thread)."""
     import asyncio
 
-    from frago.init.profile_targets import HARNESS_TARGETS, list_native_models_with_source
+    from frago.init.profile_targets import active_harness_targets, list_native_models_with_source
+    from frago.ontology.runtime import is_kernel_disabled
 
-    if agent_type not in HARNESS_TARGETS:
+    active_targets = active_harness_targets()
+    if is_kernel_disabled(agent_type) or agent_type not in active_targets:
         raise HTTPException(
             status_code=404,
-            detail=f"Unknown harness '{agent_type}' (expected one of: {', '.join(HARNESS_TARGETS)})",
+            detail=f"Unknown or disabled harness '{agent_type}' (expected one of: {', '.join(active_targets)})",
         )
     items, source = await asyncio.to_thread(
         list_native_models_with_source, agent_type, force_refresh=refresh
@@ -1747,8 +1773,16 @@ async def bind_role_endpoint(role: str, request: BindRoleRequest) -> ApiResponse
 
 
 @router.post("/settings/profiles/from-current", response_model=ApiResponse)
+@router.post("/settings/profiles/import-current", response_model=ApiResponse)
 async def save_current_as_profile(request: SaveCurrentAsProfileRequest) -> ApiResponse:
     """Save current ~/.claude/settings.json configuration as a new profile."""
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled("claude"):
+        raise HTTPException(
+            status_code=410,
+            detail="Claude Code 当前已临时禁用，暂不支持从 Claude Code 导入配置。",
+        )
     from frago.init.profile_manager import create_profile_from_current
 
     try:
@@ -2071,6 +2105,8 @@ class RoleKernelDefaultView(BaseModel):
     blocked: bool
     #: 失效原因代号（``agent.defaultNotInstalled`` / ``agent.defaultNoConnection``）。
     block_reason: str | None
+    #: 存量原设内核因代码层临时禁用自动回退时，记录原内核名（如 ``"claude"``）；非回退态为 None。
+    fallback_from: str | None = None
 
 
 class AgentDefaultsResponse(BaseModel):
@@ -2108,6 +2144,7 @@ def _role_kernel_view(role: str) -> RoleKernelDefaultView:
         availability=decision.availability,
         blocked=decision.blocked,
         block_reason=decision.block_reason,
+        fallback_from=decision.fallback_from,
     )
 
 
@@ -2165,7 +2202,7 @@ async def put_agent_defaults(
 # CLI Agent Clients & OpenCode Background Service
 # ============================================================
 
-_CLI_AGENT_ORDER: tuple[str, ...] = ("claude", "codex", "opencode", "agy")
+_CLI_AGENT_ORDER: tuple[str, ...] = ("codex", "opencode", "agy")
 
 
 class OpencodeServiceStatus(BaseModel):
@@ -2235,10 +2272,13 @@ def _cli_agents_status() -> CliAgentsStatusResponse:
     二进制路径仍通过 ``driver.locate()`` 探测以供展示。
     """
     from frago.agent_driver.driver import registered_drivers
+    from frago.ontology.runtime import is_kernel_disabled
     from frago.server.services.workbench_agents import FAMILY_BY_AGENT_TYPE
 
     items: list[CliAgentClientStatus] = []
     for agent_type, driver in registered_drivers().items():
+        if is_kernel_disabled(agent_type):
+            continue
         path: str | None = None
         if driver.locate is not None:
             try:
@@ -2440,6 +2480,14 @@ class ModelRankingRefreshRequest(BaseModel):
     force: bool = False
 
 
+class ClearQuotaSignalsRequest(BaseModel):
+    """Request body for `POST /api/settings/model-rankings/quota-signals/clear`."""
+
+    signal_id: str | None = None
+    harness: str | None = None
+    model_group: str | None = None
+
+
 _model_ranking_active_task: asyncio.Task[Any] | None = None
 _model_ranking_active_run_id: str | None = None
 
@@ -2457,30 +2505,45 @@ def _build_subscriptions_response_payload() -> dict[str, Any]:
         get_harness_main_binding,
         load_profiles,
     )
-    from frago.init.profile_targets import DISPLAY_NAMES, HARNESS_TARGETS, target_status
+    from frago.init.profile_targets import (
+        DISPLAY_NAMES,
+        active_harness_targets,
+        target_status,
+    )
     from frago.ontology.projectors import (
         AGENT_CAPABILITY_MATRIX,
         CAPABILITY_UNSUPPORTED,
         derive_harness_binding_mode,
         supports_native_login,
     )
-    from frago.ranking import get_harness_subscription_status_map, load_latest_snapshot
+    from frago.ranking import (
+        build_routing_overview,
+        get_harness_subscription_status_map,
+        load_latest_snapshot,
+    )
     from frago.server.websocket import get_server_boot_id
 
     snap = load_latest_snapshot()
     sub_map = get_harness_subscription_status_map(snap)
+    overview = build_routing_overview(snap)
+    quotas_by_h = {
+        str(q.get("agent_type") or "").lower(): q
+        for q in (overview.get("harness_quotas") or ())
+        if isinstance(q, dict)
+    }
     store = load_profiles()
     by_id = {p.id: p for p in store.profiles}
     never_probed = snap is None or not sub_map
 
     rows: list[dict[str, Any]] = []
-    for agent_type in HARNESS_TARGETS:
+    for agent_type in active_harness_targets():
         main_binding = get_harness_main_binding(store, agent_type)
         bound_name = (
             "Official subscription"
             if main_binding == OFFICIAL_ID
             else (by_id[main_binding].name if main_binding in by_id else main_binding)
         )
+        q_info = quotas_by_h.get(agent_type) or {}
         cached = sub_map.get(agent_type)
         if cached is not None:
             row = dict(cached)
@@ -2494,6 +2557,11 @@ def _build_subscriptions_response_payload() -> dict[str, Any]:
             row["has_official_subscription"] = (
                 row.get("subscription_status") == "subscribed"
             )
+            row["quota_status"] = q_info.get("quota_status", "unsubscribed")
+            row["effective_remaining_pct"] = q_info.get("effective_remaining_pct")
+            row["active_signal_count"] = int(q_info.get("active_signal_count") or 0)
+            if q_info.get("quota_groups"):
+                row["quota_groups"] = q_info["quota_groups"]
             rows.append(row)
         else:
             try:
@@ -2534,7 +2602,10 @@ def _build_subscriptions_response_payload() -> dict[str, Any]:
                         if agent_type == "coreagent"
                         else ("本机未安装该工具" if not installed else "尚未探测官方订阅")
                     ),
-                    "quota_groups": [],
+                    "quota_status": q_info.get("quota_status", "unsubscribed"),
+                    "effective_remaining_pct": q_info.get("effective_remaining_pct"),
+                    "active_signal_count": int(q_info.get("active_signal_count") or 0),
+                    "quota_groups": q_info.get("quota_groups") or [],
                     "official_models_count": 0,
                     "official_models": [],
                     "official_models_sample": [],
@@ -2552,6 +2623,7 @@ def _build_subscriptions_response_payload() -> dict[str, Any]:
         "probing": _is_ranking_bg_running(),
         "snapshot_at": (snap or {}).get("snapshot_at") or (snap or {}).get("generated_at"),
         "never_probed": never_probed,
+        "disabled_harnesses": overview["disabled_harnesses"],
         "harnesses": rows,
     }
 
@@ -2564,17 +2636,22 @@ def _build_model_rankings_response_payload(
     vision_only: bool = False,
 ) -> dict[str, Any]:
     """Read-only projection for `GET /api/settings/model-rankings` (<25ms, zero subprocesses)."""
+    from frago.ontology.runtime import is_kernel_disabled
     from frago.ranking import (
         MODEL_RANKING_SCHEDULE_ID,
         SCHEMA_VERSION,
+        build_routing_overview,
         compute_next_scheduled_at,
         filter_ranking_items,
         is_snapshot_stale,
         load_latest_snapshot,
     )
+    from frago.ranking.store import next_revisions
     from frago.server.websocket import get_server_boot_id
 
     snap = load_latest_snapshot()
+    overview = build_routing_overview(snap)
+    cur_probe_rev, cur_ranking_rev = next_revisions(snap, bump_probe=False, bump_ranking=False)
     items = filter_ranking_items(
         snap,
         scene=scene,
@@ -2585,8 +2662,8 @@ def _build_model_rankings_response_payload(
     if not snap:
         return {
             "server_boot_id": get_server_boot_id(),
-            "ranking_rev": 0,
-            "probe_rev": 0,
+            "ranking_rev": cur_ranking_rev,
+            "probe_rev": cur_probe_rev,
             "schema_version": SCHEMA_VERSION,
             "snapshot_date": None,
             "generated_at": None,
@@ -2597,6 +2674,13 @@ def _build_model_rankings_response_payload(
             "next_scheduled_at": compute_next_scheduled_at(),
             "schedule_id": MODEL_RANKING_SCHEDULE_ID,
             "guidance": "尚未生成每日模型排名快照，点击「立即刷新」完成本机订阅与效能比评估。",
+            "main_harness": overview["main_harness"],
+            "disabled_harnesses": overview["disabled_harnesses"],
+            "routing_mode": overview["routing_mode"],
+            "routing_reason_code": overview["routing_reason_code"],
+            "routing_reason": overview["routing_reason"],
+            "harness_quotas": overview["harness_quotas"],
+            "quota_signals": overview["quota_signals"],
             "summary": {
                 "total_candidates": 0,
                 "verified_count": 0,
@@ -2606,20 +2690,32 @@ def _build_model_rankings_response_payload(
                 "subscribed_harnesses": [],
                 "profile_count": 0,
             },
-            "recommendations": {
-                "best_efficiency": None,
-                "fastest_lookup": None,
-                "strongest_reasoning": None,
-                "long_context": None,
-            },
+            "recommendations": overview["recommendations"],
             "items": [],
             "unavailable_items": [],
         }
 
+    # Filter out disabled harnesses from historical snapshot unavailable_items & summary
+    raw_unavail = snap.get("unavailable_items") or []
+    clean_unavail = [
+        u
+        for u in raw_unavail
+        if isinstance(u, dict)
+        and not is_kernel_disabled(str(u.get("primary_harness") or ""))
+    ]
+    raw_summary = dict(snap.get("summary") or {})
+    if isinstance(raw_summary.get("subscribed_harnesses"), list):
+        raw_summary["subscribed_harnesses"] = [
+            h
+            for h in raw_summary["subscribed_harnesses"]
+            if not is_kernel_disabled(str(h))
+        ]
+    raw_summary["unavailable_count"] = len(clean_unavail)
+
     return {
         "server_boot_id": get_server_boot_id(),
-        "ranking_rev": int(snap.get("ranking_rev") or 0),
-        "probe_rev": int(snap.get("probe_rev") or 0),
+        "ranking_rev": cur_ranking_rev,
+        "probe_rev": cur_probe_rev,
         "schema_version": snap.get("schema_version") or SCHEMA_VERSION,
         "snapshot_date": snap.get("snapshot_date"),
         "generated_at": snap.get("generated_at"),
@@ -2630,16 +2726,17 @@ def _build_model_rankings_response_payload(
         "next_scheduled_at": snap.get("next_scheduled_at") or compute_next_scheduled_at(),
         "schedule_id": snap.get("schedule_id") or MODEL_RANKING_SCHEDULE_ID,
         "guidance": snap.get("guidance"),
-        "summary": snap.get("summary") or {},
-        "recommendations": snap.get("recommendations")
-        or {
-            "best_efficiency": None,
-            "fastest_lookup": None,
-            "strongest_reasoning": None,
-            "long_context": None,
-        },
+        "main_harness": overview["main_harness"],
+        "disabled_harnesses": overview["disabled_harnesses"],
+        "routing_mode": overview["routing_mode"],
+        "routing_reason_code": overview["routing_reason_code"],
+        "routing_reason": overview["routing_reason"],
+        "harness_quotas": overview["harness_quotas"],
+        "quota_signals": overview["quota_signals"],
+        "summary": raw_summary,
+        "recommendations": overview["recommendations"],
         "items": items,
-        "unavailable_items": snap.get("unavailable_items") or [],
+        "unavailable_items": clean_unavail,
     }
 
 
@@ -2667,14 +2764,19 @@ async def _run_background_ranking_refresh(
             run_id=run_id,
         )
         await broadcast_harness_subscriptions_updated(snapshot)
-        await broadcast_model_ranking_updated(snapshot)
+        await broadcast_model_ranking_updated(
+            snapshot,
+            event_reason=(
+                "ranking_refresh" if include_endpoint_probe else "subscription_refresh"
+            ),
+        )
     except Exception as exc:
         logger.warning("Background model ranking refresh (%s) failed: %s", run_id, exc)
 
 
 @router.get("/settings/harnesses/subscriptions")
 async def get_harness_subscriptions_endpoint() -> dict[str, Any]:
-    """Read-only snapshot of all 5 harnesses' official subscription probe states."""
+    """Read-only snapshot of active harnesses' official subscription probe & quota states."""
     return _build_subscriptions_response_payload()
 
 
@@ -2707,7 +2809,9 @@ async def refresh_harness_subscriptions_endpoint(
             refresh_subscriptions_only, harnesses=target_harnesses
         )
         await broadcast_harness_subscriptions_updated(snapshot)
-        await broadcast_model_ranking_updated(snapshot)
+        await broadcast_model_ranking_updated(
+            snapshot, event_reason="subscription_refresh"
+        )
         return _build_subscriptions_response_payload()
 
     response.status_code = 202
@@ -2807,13 +2911,92 @@ async def refresh_model_rankings_endpoint(
     }
 
 
+@router.post("/settings/model-rankings/quota-signals/clear")
+async def clear_model_ranking_quota_signals_endpoint(
+    request: ClearQuotaSignalsRequest | None = None,
+) -> dict[str, Any]:
+    """Clear active runtime 429/quota cooldown signals under Gate 3 contract (idempotent)."""
+    from frago.ontology.contracts import ActionContractError, ontological_action
+    from frago.ontology.runtime import build_clear_runtime_quota_signals_contract
+    from frago.ranking import (
+        build_routing_overview,
+        clear_quota_signals,
+        load_latest_snapshot,
+    )
+    from frago.ranking.store import next_revisions
+    from frago.server.websocket import broadcast_model_ranking_updated, get_server_boot_id
+
+    body = request or ClearQuotaSignalsRequest()
+    contract = build_clear_runtime_quota_signals_contract()
+
+    @ontological_action(contract)
+    def _exec(
+        *,
+        harness: str | None,
+        model_group: str | None,
+        signal_id: str | None,
+    ) -> dict[str, Any]:
+        cleared, remaining = clear_quota_signals(
+            signal_id=signal_id,
+            harness=harness,
+            model_group=model_group,
+        )
+        snap = load_latest_snapshot()
+        probe_rev, ranking_rev = next_revisions(snap, bump_probe=False, bump_ranking=True)
+        overview = build_routing_overview(snap, quota_signals=remaining)
+        return {
+            "ok": True,
+            "cleared_count": cleared,
+            "server_boot_id": get_server_boot_id(),
+            "ranking_rev": ranking_rev,
+            "probe_rev": probe_rev,
+            "main_harness": overview["main_harness"],
+            "routing_mode": overview["routing_mode"],
+            "routing_reason_code": overview["routing_reason_code"],
+            "routing_reason": overview["routing_reason"],
+            "harness_quotas": overview["harness_quotas"],
+            "quota_signals": overview["quota_signals"],
+            "_snap": snap,
+            "_overview": overview,
+        }
+
+    try:
+        result = await asyncio.to_thread(
+            _exec,
+            harness=body.harness,
+            model_group=body.model_group,
+            signal_id=body.signal_id,
+        )
+    except ActionContractError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    snap = result.pop("_snap", None) or {}
+    overview = result.pop("_overview", None)
+    ws_snap = dict(snap)
+    ws_snap["ranking_rev"] = result["ranking_rev"]
+    ws_snap["probe_rev"] = result["probe_rev"]
+    await broadcast_model_ranking_updated(
+        ws_snap,
+        event_reason="quota_signal_cleared",
+        routing_overview=overview,
+    )
+    return result
+
+
 @router.get("/settings/model-rankings/status")
 async def get_model_rankings_status_endpoint() -> dict[str, Any]:
     """Read-only refresh progress status and snapshot metadata."""
-    from frago.ranking import get_snapshot_status_summary
+    from frago.ranking import build_routing_overview, get_snapshot_status_summary
     from frago.server.websocket import get_server_boot_id
 
     summary = get_snapshot_status_summary()
+    overview = build_routing_overview()
     summary["server_boot_id"] = get_server_boot_id()
     summary["refreshing"] = _is_ranking_bg_running()
+    summary["main_harness"] = overview["main_harness"]
+    summary["disabled_harnesses"] = overview["disabled_harnesses"]
+    summary["routing_mode"] = overview["routing_mode"]
+    summary["routing_reason_code"] = overview["routing_reason_code"]
+    summary["routing_reason"] = overview["routing_reason"]
+    summary["quota_signals"] = overview["quota_signals"]
     return summary

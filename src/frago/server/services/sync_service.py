@@ -134,18 +134,25 @@ class SyncService:
         Returns:
             Sync result dictionary
         """
+        from frago.ontology.runtime import is_kernel_disabled
         from frago.session.sync import sync_all_projects
 
         with self._sync_lock:
             totals = {"synced": 0, "updated": 0, "skipped": 0, "errors": []}
 
-            for label, run in (
-                ("claude", lambda: sync_all_projects(mtime_cache=self._session_mtimes)),
+            sync_jobs = [
                 ("opencode", self._sync_opencode),
                 ("codex", self._sync_codex),
                 ("coreagent", self._sync_coreagent),
                 ("agy", self._sync_agy),
-            ):
+            ]
+            if not is_kernel_disabled("claude"):
+                sync_jobs.insert(
+                    0,
+                    ("claude", lambda: sync_all_projects(mtime_cache=self._session_mtimes)),
+                )
+
+            for label, run in sync_jobs:
                 try:
                     result = run()
                 except Exception as e:
@@ -198,6 +205,7 @@ class SyncService:
         Returns:
             Sync result dictionary
         """
+        from frago.ontology.runtime import is_kernel_disabled
         from frago.session.agy_sync import sync_agy_sessions
         from frago.session.codex_sync import sync_codex_sessions
         from frago.session.coreagent_sync import sync_coreagent_sessions
@@ -213,14 +221,17 @@ class SyncService:
         }
         succeeded = False
 
-        # Every core runs; one failing NEVER stops the others.
-        for label, run in (
-            ("claude", sync_all_projects),
+        sync_jobs = [
             ("opencode", sync_opencode_sessions),
             ("codex", sync_codex_sessions),
             ("coreagent", sync_coreagent_sessions),
             ("agy", sync_agy_sessions),
-        ):
+        ]
+        if not is_kernel_disabled("claude"):
+            sync_jobs.insert(0, ("claude", sync_all_projects))
+
+        # Every active core runs; one failing NEVER stops the others.
+        for label, run in sync_jobs:
             try:
                 result = run()
             except Exception as e:

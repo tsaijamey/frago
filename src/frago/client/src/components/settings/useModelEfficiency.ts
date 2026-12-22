@@ -12,6 +12,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  clearModelRankingQuotaSignals,
   getConnections,
   getHarnessSubscriptions,
   getModelRankings,
@@ -21,6 +22,7 @@ import {
 } from '@/api/client';
 import { getWebSocketClient, MessageType } from '@/api/websocket';
 import type {
+  ClearQuotaSignalsRequest,
   ConnectionsResponse,
   HarnessSubscriptionItem,
   HarnessSubscriptionsResponse,
@@ -31,13 +33,17 @@ import type {
 } from '@/types/api';
 import {
   acceptMonotonicReadonlySnapshot,
+  isHarnessDisabled,
   isHarnessOfficiallySubscribed,
   isHarnessProbeDegraded,
   mergeHarnessSubscriptionItems,
   partitionModelRankingItems,
+  projectModelRoutingLamp,
   sanitizeDiagnosticText,
   sanitizeEndpointHost,
   sanitizeMaskedApiKey,
+  type ModelRoutingLampProjectionState,
+  type ModelRoutingMode,
   type ReadonlySnapshotWatermark,
 } from '@/ontology/readonlyProjection';
 
@@ -45,7 +51,15 @@ export type ModelEfficiencyErrorCode =
   | 'load_failed'
   | 'refresh_failed'
   | 'poll_timeout'
-  | 'probe_failed';
+  | 'probe_failed'
+  | 'clear_cooldown_failed';
+
+export interface CooldownClearFeedback {
+  clearedCount: number;
+  stillTightOrFallback: boolean;
+  mode: ModelRoutingMode | null;
+  at: number;
+}
 
 const POLL_INTERVAL_MS = 2_500;
 const POLL_MAX_ATTEMPTS = 36; // ~90s bounded ceiling
@@ -54,13 +68,18 @@ export interface UseModelEfficiencyResult {
   loading: boolean;
   refreshing: boolean;
   probingHarnesses: ReadonlySet<string>;
+  clearingSignalKeys: ReadonlySet<string>;
   initialLoadErrorCode: ModelEfficiencyErrorCode | null;
   refreshErrorCode: ModelEfficiencyErrorCode | null;
+  cooldownErrorCode: ModelEfficiencyErrorCode | null;
+  cooldownClearFeedback: CooldownClearFeedback | null;
   harnessErrorCodes: Record<string, ModelEfficiencyErrorCode>;
   refreshCompletedAt: number | null;
   refreshStatus: ModelRankingStatusResponse | null;
   subscriptions: HarnessSubscriptionsResponse | null;
   rankings: ModelRankingsResponse | null;
+  routingLamp: ModelRoutingLampProjectionState | null;
+  disabledHarnesses: string[];
   connections: ConnectionsResponse | null;
   readyItems: ModelRankingItem[];
   unavailableItems: ModelRankingUnavailableItem[];
@@ -74,7 +93,9 @@ export interface UseModelEfficiencyResult {
   reloadAll: () => Promise<void>;
   triggerFullRefresh: () => Promise<void>;
   retryHarnessProbe: (agentType?: string) => Promise<void>;
+  clearQuotaSignals: (target?: ClearQuotaSignalsRequest) => Promise<void>;
   dismissRefreshNotice: () => void;
+  dismissCooldownNotice: () => void;
 }
 
 function sanitizeConnectionsSnapshot(raw: ConnectionsResponse): ConnectionsResponse {
@@ -101,10 +122,15 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [probingHarnesses, setProbingHarnesses] = useState<Set<string>>(() => new Set());
+  const [clearingSignalKeys, setClearingSignalKeys] = useState<Set<string>>(() => new Set());
   const [initialLoadErrorCode, setInitialLoadErrorCode] =
     useState<ModelEfficiencyErrorCode | null>(null);
   const [refreshErrorCode, setRefreshErrorCode] =
     useState<ModelEfficiencyErrorCode | null>(null);
+  const [cooldownErrorCode, setCooldownErrorCode] =
+    useState<ModelEfficiencyErrorCode | null>(null);
+  const [cooldownClearFeedback, setCooldownClearFeedback] =
+    useState<CooldownClearFeedback | null>(null);
   const [harnessErrorCodes, setHarnessErrorCodes] = useState<
     Record<string, ModelEfficiencyErrorCode>
   >({});
@@ -122,6 +148,7 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
   const rankWatermarkRef = useRef<ReadonlySnapshotWatermark | null>(null);
   const refreshingRef = useRef(false);
   const probingRef = useRef<Set<string>>(new Set());
+  const clearingRef = useRef<Set<string>>(new Set());
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollAttemptsRef = useRef(0);
 
@@ -397,9 +424,85 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     [commitRankings, commitSubscriptions],
   );
 
+  const clearQuotaSignals = useCallback(
+    async (target: ClearQuotaSignalsRequest = {}) => {
+      const lockKey = target.signal_id || target.harness || '__all__';
+      if (clearingRef.current.has(lockKey) || clearingRef.current.has('__all__')) {
+        return;
+      }
+
+      const nextSet = new Set(clearingRef.current);
+      nextSet.add(lockKey);
+      clearingRef.current = nextSet;
+      setClearingSignalKeys(new Set(nextSet));
+      setCooldownErrorCode(null);
+
+      try {
+        // 严格服务端确认模式（非乐观假清除）：成功后再推进水标并静默同步推荐
+        const res = await clearModelRankingQuotaSignals(target);
+        if (!mountedRef.current) return;
+
+        const currentRank = rankingsRef.current;
+        if (currentRank) {
+          const mergedRank: ModelRankingsResponse = {
+            ...currentRank,
+            server_boot_id: res.server_boot_id ?? currentRank.server_boot_id,
+            ranking_rev: res.ranking_rev ?? currentRank.ranking_rev,
+            probe_rev: res.probe_rev ?? currentRank.probe_rev,
+            main_harness: res.main_harness ?? currentRank.main_harness,
+            disabled_harnesses: res.disabled_harnesses ?? currentRank.disabled_harnesses,
+            routing_mode: res.routing_mode ?? currentRank.routing_mode,
+            routing_reason_code: res.routing_reason_code ?? currentRank.routing_reason_code,
+            routing_reason: res.routing_reason ?? currentRank.routing_reason,
+            harness_quotas: res.harness_quotas ?? currentRank.harness_quotas,
+            quota_signals: res.quota_signals ?? [],
+          };
+          commitRankings(mergedRank);
+        }
+
+        const projectedAfter = projectModelRoutingLamp(res);
+        setCooldownClearFeedback({
+          clearedCount: typeof res.cleared_count === 'number' ? res.cleared_count : 0,
+          stillTightOrFallback: Boolean(
+            projectedAfter && projectedAfter.routing_mode !== 'subscription_first',
+          ),
+          mode: projectedAfter?.routing_mode ?? null,
+          at: Date.now(),
+        });
+
+        // 静默拉一次最新排名与推荐，确保 Zone B / Zone D 分身推荐即时同步回正
+        try {
+          const latestRankings = await getModelRankings();
+          if (mountedRef.current) {
+            commitRankings(latestRankings);
+          }
+        } catch {
+          // 保留上面已确认的高水标合并态
+        }
+      } catch {
+        if (!mountedRef.current) return;
+        // 清除失败：原样保留冷却列表（绝不丢失现状），输出结构化错误码
+        setCooldownErrorCode('clear_cooldown_failed');
+      } finally {
+        const cleaned = new Set(clearingRef.current);
+        cleaned.delete(lockKey);
+        clearingRef.current = cleaned;
+        if (mountedRef.current) {
+          setClearingSignalKeys(new Set(cleaned));
+        }
+      }
+    },
+    [commitRankings],
+  );
+
   const dismissRefreshNotice = useCallback(() => {
     setRefreshErrorCode(null);
     setRefreshCompletedAt(null);
+  }, []);
+
+  const dismissCooldownNotice = useCallback(() => {
+    setCooldownErrorCode(null);
+    setCooldownClearFeedback(null);
   }, []);
 
   // Initial mount load
@@ -450,9 +553,23 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     };
   }, [commitRankings, commitSubscriptions, fetchAllSnapshots, stopPolling]);
 
+  const routingLamp = useMemo(() => projectModelRoutingLamp(rankings), [rankings]);
+
+  const disabledHarnesses = useMemo(() => {
+    if (routingLamp?.disabled_harnesses && routingLamp.disabled_harnesses.length > 0) {
+      return routingLamp.disabled_harnesses;
+    }
+    if (Array.isArray(rankings?.disabled_harnesses)) {
+      return rankings.disabled_harnesses;
+    }
+    return [];
+  }, [rankings?.disabled_harnesses, routingLamp?.disabled_harnesses]);
+
   const { externalHarnesses, builtinHarness, subscribedSet, subscribedCount, degradedHarnesses } =
     useMemo(() => {
-      const list = subscriptions?.harnesses ?? [];
+      const list = (subscriptions?.harnesses ?? []).filter(
+        (h) => !isHarnessDisabled(h.agent_type, disabledHarnesses),
+      );
       const builtin =
         list.find(
           (h) => h.agent_type === 'coreagent' || h.subscription_capability === 'unsupported',
@@ -467,7 +584,9 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
       // If subscriptions snapshot hasn't loaded yet, fall back to rankings.summary.subscribed_harnesses
       if (list.length === 0 && rankings?.summary?.subscribed_harnesses) {
         for (const agent of rankings.summary.subscribed_harnesses) {
-          subSet.add(agent);
+          if (!isHarnessDisabled(agent, disabledHarnesses)) {
+            subSet.add(agent);
+          }
         }
       }
       const degraded = external.filter((h) => isHarnessProbeDegraded(h));
@@ -478,7 +597,7 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
         subscribedCount: subSet.size,
         degradedHarnesses: degraded,
       };
-    }, [rankings?.summary?.subscribed_harnesses, subscriptions?.harnesses]);
+    }, [disabledHarnesses, rankings?.summary?.subscribed_harnesses, subscriptions?.harnesses]);
 
   const partitioned = useMemo(() => {
     const rawItems = rankings?.items ?? [];
@@ -530,13 +649,18 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     loading,
     refreshing,
     probingHarnesses,
+    clearingSignalKeys,
     initialLoadErrorCode,
     refreshErrorCode,
+    cooldownErrorCode,
+    cooldownClearFeedback,
     harnessErrorCodes,
     refreshCompletedAt,
     refreshStatus,
     subscriptions,
     rankings,
+    routingLamp,
+    disabledHarnesses,
     connections,
     readyItems: partitioned.readyItems,
     unavailableItems: partitioned.unavailableItems,
@@ -550,6 +674,8 @@ export function useModelEfficiency(): UseModelEfficiencyResult {
     reloadAll,
     triggerFullRefresh,
     retryHarnessProbe,
+    clearQuotaSignals,
     dismissRefreshNotice,
+    dismissCooldownNotice,
   };
 }

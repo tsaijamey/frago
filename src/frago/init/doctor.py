@@ -280,10 +280,27 @@ def _check_apparmor_userns() -> dict[str, Any]:
 
 
 def _check_optional_tools() -> dict[str, Any]:
+    from frago.ontology.runtime import is_kernel_disabled
+
     tmux_res = check_tmux()
     git_found, git_path, git_ver = _probe_command_version(["git", "--version"])
     node_found, node_path, node_ver = _probe_command_version(["node", "--version"])
-    claude_found, claude_path, claude_ver = _probe_command_version(["claude", "--version"])
+    if is_kernel_disabled("claude"):
+        claude_entry: dict[str, Any] = {
+            "required": False,
+            "installed": False,
+            "disabled": True,
+            "path": None,
+            "version": None,
+        }
+    else:
+        claude_found, claude_path, claude_ver = _probe_command_version(["claude", "--version"])
+        claude_entry = {
+            "required": False,
+            "installed": claude_found,
+            "path": claude_path,
+            "version": claude_ver,
+        }
     return {
         "git": {"required": False, "installed": git_found, "path": git_path, "version": git_ver},
         "tmux": {
@@ -293,12 +310,7 @@ def _check_optional_tools() -> dict[str, Any]:
             "version": tmux_res.version,
         },
         "node": {"required": False, "installed": node_found, "path": node_path, "version": node_ver},
-        "claude_code": {
-            "required": False,
-            "installed": claude_found,
-            "path": claude_path,
-            "version": claude_ver,
-        },
+        "claude_code": claude_entry,
     }
 
 

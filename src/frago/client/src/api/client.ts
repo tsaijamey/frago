@@ -111,6 +111,8 @@ import type {
   ModelRankingRecommendations,
   ModelRankingsResponse,
   RefreshModelRankingsRequest,
+  ClearQuotaSignalsRequest,
+  ClearQuotaSignalsResponse,
   ModelRankingRefreshResponse,
   ModelRankingStatusResponse,
   AgentDefaultsResponse,
@@ -272,6 +274,8 @@ export type {
   ModelRankingRecommendations,
   ModelRankingsResponse,
   RefreshModelRankingsRequest,
+  ClearQuotaSignalsRequest,
+  ClearQuotaSignalsResponse,
   ModelRankingRefreshResponse,
   ModelRankingStatusResponse,
   AgentDefaultsResponse,
@@ -1209,7 +1213,7 @@ export async function checkVSCode(): Promise<VSCodeStatus> {
   return fetchApi<VSCodeStatus>('/settings/vscode-status');
 }
 
-export async function openConfigInVSCode(agentType: string = 'claude'): Promise<ApiResponse> {
+export async function openConfigInVSCode(agentType: string): Promise<ApiResponse> {
   return fetchApi<ApiResponse>('/settings/open-in-vscode', {
     method: 'POST',
     body: JSON.stringify({ agent_type: agentType }),
@@ -1762,6 +1766,15 @@ export async function refreshModelRankings(
 
 export async function getModelRankingStatus(): Promise<ModelRankingStatusResponse> {
   return fetchApi<ModelRankingStatusResponse>('/settings/model-rankings/status');
+}
+
+export async function clearModelRankingQuotaSignals(
+  payload: ClearQuotaSignalsRequest = {},
+): Promise<ClearQuotaSignalsResponse> {
+  return fetchApi<ClearQuotaSignalsResponse>('/settings/model-rankings/quota-signals/clear', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 // ============================================================

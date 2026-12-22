@@ -99,9 +99,9 @@ const FALLBACK_PRESETS: BuiltinPresetFallback[] = [
   },
   {
     id: 'openrouter',
-    display_name: 'OpenRouter (anthropic/claude-sonnet-4)',
+    display_name: 'OpenRouter (deepseek/deepseek-chat)',
     base_url: 'https://openrouter.ai/api',
-    default_model: 'anthropic/claude-sonnet-4',
+    default_model: 'deepseek/deepseek-chat',
     responses_url: null,
     responses_models: [],
   },

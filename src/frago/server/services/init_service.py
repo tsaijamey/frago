@@ -292,6 +292,15 @@ class InitService:
             - warning: Optional warning message
         """
         from frago.init.exceptions import CommandError
+        from frago.ontology.runtime import is_kernel_disabled
+
+        if name == "claude-code" and is_kernel_disabled("claude"):
+            return {
+                "status": "error",
+                "message": "Claude Code 当前已临时禁用，暂不支持安装。",
+                "requires_restart": False,
+                "error_code": "KERNEL_DISABLED",
+            }
 
         # Validate dependency name
         if name not in ("node", "claude-code"):

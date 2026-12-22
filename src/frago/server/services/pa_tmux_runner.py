@@ -46,7 +46,7 @@ class PaTmuxRunner:
         *,
         pool: WarmSessionPool | None = None,
         cwd: str | None = None,
-        agent_type: str = "claude",
+        agent_type: str | None = None,
     ) -> None:
         if pool is None:
             pool = WarmSessionPool()
@@ -56,6 +56,15 @@ class PaTmuxRunner:
         self._session_fingerprints: dict[str, str] = {}
         self._session_meta: dict[str, dict[str, Any]] = {}
         self._coreagent_keys: set[str] = set()
+
+    def _default_kernel(self, agent_type: str | None) -> str:
+        from frago.init.agent_core import role_kernel_decision
+        from frago.ontology.runtime import ROLE_MAIN, is_kernel_disabled
+
+        cand = (agent_type or self._agent_type or "").strip()
+        if cand and not is_kernel_disabled(cand):
+            return cand
+        return role_kernel_decision(ROLE_MAIN).resolved_kernel
 
     def _key(self, session_key: str | None) -> str:
         return session_key or self.FALLBACK_KEY
@@ -221,7 +230,7 @@ class PaTmuxRunner:
     ) -> TurnResult:
         """取/建该 key 的常驻会话，投喂一轮，返回完整 ``TurnResult``。"""
         key = self._key(session_key)
-        eff_kernel = (agent_type or self._agent_type or "claude").strip()
+        eff_kernel = self._default_kernel(agent_type)
         eff_cwd = cwd or self._cwd
 
         if binding_fingerprint is not None:
@@ -298,7 +307,7 @@ class PaTmuxRunner:
     ) -> bool:
         """预热该 key 的常驻会话（重启后预热用）。已活则直接复用、不重建，返回 ``False``。"""
         key = self._key(session_key)
-        eff_kernel = (agent_type or self._agent_type or "claude").strip()
+        eff_kernel = self._default_kernel(agent_type)
         eff_cwd = cwd or self._cwd
 
         if binding_fingerprint is not None:

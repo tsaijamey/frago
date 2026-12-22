@@ -330,6 +330,16 @@ def update_desktop_settings(updates: dict[str, Any]) -> DesktopConfig:
         raise ValueError(
             f"Invalid continuous_listening {clean_updates['continuous_listening']!r}; expected bool"
         )
+    if "operator_agent" in clean_updates:
+        raw_op = clean_updates["operator_agent"]
+        if raw_op is not None:
+            from frago.ontology.runtime import is_kernel_disabled
+
+            cleaned_op = str(raw_op).strip().lower()
+            if cleaned_op and is_kernel_disabled(cleaned_op):
+                raise ValueError(
+                    f"desktop operator_agent {raw_op!r} 当前已临时禁用，请选择其他可用内核。"
+                )
 
     with locked_file(CONFIG_PATH, exclusive=True):
         config = load_config(raise_on_error=True)

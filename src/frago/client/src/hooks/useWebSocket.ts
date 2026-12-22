@@ -17,6 +17,8 @@ import { getApiMode } from '@/api';
 interface UseWebSocketOptions {
   /** Auto-connect on mount (default: true) */
   autoConnect?: boolean;
+  /** Whether subscription is enabled (default: true) */
+  enabled?: boolean;
   /** Message types to subscribe to */
   messageTypes?: MessageTypeValue[];
   /** Callback when message received */
@@ -40,7 +42,7 @@ interface UseWebSocketReturn {
  * Hook for WebSocket connection and real-time updates
  */
 export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketReturn {
-  const { autoConnect = true, messageTypes, onMessage } = options;
+  const { autoConnect = true, enabled = true, messageTypes, onMessage } = options;
   const [isConnected, setIsConnected] = useState(false);
   const [lastMessage, setLastMessage] = useState<WebSocketMessage | null>(null);
   const onMessageRef = useRef(onMessage);
@@ -52,6 +54,9 @@ export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketRet
 
   // Connect on mount if in HTTP mode
   useEffect(() => {
+    if (!enabled) {
+      return;
+    }
     // Only use WebSocket in HTTP mode
     if (getApiMode() !== 'http') {
       return;
@@ -100,7 +105,7 @@ export function useWebSocket(options: UseWebSocketOptions = {}): UseWebSocketRet
       unsubDisconnect();
       unsubscribers.forEach((unsub) => unsub());
     };
-  }, [autoConnect, messageTypes]);
+  }, [autoConnect, enabled, messageTypes]);
 
   const connect = useCallback(() => {
     if (getApiMode() === 'http') {

@@ -132,13 +132,13 @@ class TestPrototypeGuardrailContextInjection:
         svc.hire(
             "frago-pm",
             title="产品负责人",
-            agent_kernel="claude",
+            agent_kernel="agy",
             data_slots=["~/.frago/data/frago-webui"],
         )
         svc.hire(
             "ui-designer",
             title="前端 UI 视觉主审",
-            agent_kernel="claude",
+            agent_kernel="agy",
             data_slots=["~/.frago/data/frago-webui"],
         )
 
@@ -174,7 +174,7 @@ class TestPrototypeGuardrailContextInjection:
         svc.hire(
             "personal-assistant",
             title="个人助理",
-            agent_kernel="claude",
+            agent_kernel="agy",
             knowledge_domains=["web-ui"],
         )
         svc.hire(
@@ -273,7 +273,7 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
         svc.hire(
             "general-specialist",
             title="通用业务专员",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="management",
             description="处理通用分析与业务协同。",
             knowledge_domains=["ops-notes"],
@@ -328,7 +328,7 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
         svc.hire(
             "exec-specialist",
             title="执行专员",
-            agent_kernel="claude",
+            agent_kernel="agy",
             role_type="execution",
             description="亲自完成本领域调研与交付。",
             knowledge_domains=["ops-notes"],
@@ -346,7 +346,7 @@ class TestDirectAnswerVsWorkerAndTerminalDelivery:
         svc.hire(
             "legacy-specialist",
             title="历史专员",
-            agent_kernel="claude",
+            agent_kernel="agy",
             description="历史存量岗位。",
         )
         legacy_block = svc.build_business_context_block("legacy-specialist", auto_sync=False)

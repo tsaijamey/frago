@@ -242,12 +242,12 @@ export const PROVIDER_KEY_GUIDES: Record<string, ProviderKeyGuide> = {
     consoleLabelZh: '',
     consoleLabelEn: '',
     stepsZh: [
-      '打开你所用 AI 平台的「接口文档 / 快速开始 / 接入 Claude Code」页面。',
+      '打开你所用 AI 平台的「接口文档 / 快速开始（Anthropic 兼容接口）」页面。',
       '复制平台提供的接口地址（Base URL / ANTHROPIC_BASE_URL）和准确模型代号（Model ID）。',
       '在平台后台创建一把 API 密钥并粘贴到上方输入框。',
     ],
     stepsEn: [
-      'Open your provider documentation ("Quick Start" or "Anthropic / Claude Code API").',
+      'Open your provider documentation ("Quick Start" or "Anthropic-compatible API").',
       'Copy the Base URL and exact Model ID into the fields below.',
       'Create an API key in your provider dashboard and paste it above.',
     ],

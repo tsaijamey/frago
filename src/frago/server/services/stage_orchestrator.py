@@ -2356,7 +2356,6 @@ def cleanup_all_speech_summarizers() -> list[str]:
 
 DESKTOP_OPERATOR_AGENT_PRIORITY: tuple[str, ...] = (
     "coreagent",
-    "claude",
     "codex",
     "agy",
     "opencode",

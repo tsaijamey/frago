@@ -159,8 +159,8 @@ EMPLOYEE_POST_SCHEMA: dict[str, Any] = {
         {
             "name": "agent_kernel",
             "type": "enum",
-            "enum": list(VALID_AGENT_KERNELS),
-            "default": "claude",
+            "enum": [k for k in VALID_AGENT_KERNELS if k != "claude"],
+            "default": "coreagent",
             "rigidity": "~R",
             "description": "AgentKernel currently playing DomainEmployeeRole on this post.",
         },
@@ -356,7 +356,7 @@ class EmployeePostRecord:
 
     member_post_id: str
     title: str
-    agent_kernel: str = "claude"
+    agent_kernel: str = "coreagent"
     #: 岗位绑定方式。缺省 ``follow_main``：本岗位随设置页的「默认主 Agent」联动。
     #: 显式设 ``pinned`` 才长期固定用 ``agent_kernel`` 指名的那一家。
     #:
@@ -463,7 +463,7 @@ class EmployeePostRecord:
         return cls(
             member_post_id=str(raw.get("member_post_id", "")),
             title=str(raw.get("title", "") or raw.get("member_post_id", "")),
-            agent_kernel=str(raw.get("agent_kernel", "claude")),
+            agent_kernel=str(raw.get("agent_kernel", "coreagent")),
             # 缺字段 = 历史文件 = 跟随默认主 Agent（见字段注释）。
             kernel_mode=str(raw.get("kernel_mode") or KERNEL_MODE_FOLLOW_MAIN),
             # 缺字段 = 未配置（None），严禁静默赋默认值。

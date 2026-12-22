@@ -733,8 +733,6 @@
     "picker": {
       "searchPlaceholder": "Search employee @id, title, duty, recipe…",
       "all": "All",
-      "claude": "Claude kernel",
-      "nonclaude": "Codex / Agy / Core",
       "hasDomains": "Has domains",
       "empty": "No matching employees found."
     },
@@ -948,10 +946,106 @@
           "probeTimeout": "Verification timed out; treated as unverified — click Retry to check again.",
           "probeError": "Verification did not complete; treated as unverified — click Retry to check again."
         },
+        "mainHarnessBadge": "Main",
         "weeklyQuotaPct": "{{pct}}% weekly left",
+        "shortQuotaPct": "5h {{pct}}%",
+        "dualQuotaPct": "{{weekly}}% weekly · 5h {{short}}%",
         "empty": "No external harness probe records yet. Run the first probe above.",
         "builtinBadge": "Built-in kernel",
         "builtinDesc": "No native official subscription; runs strictly on local API Profiles for daily sessions and fast clones"
+      },
+      "routing": {
+        "modes": {
+          "subscription_first": {
+            "title": "Runtime Routing · Subscription Abundant",
+            "badge": "Abundant · Subscription First",
+            "desc": "Official subscription quota is healthy; heavy reasoning and concrete execution both prioritize your paid subscription."
+          },
+          "hybrid_overflow": {
+            "title": "Runtime Routing · Quota Tight",
+            "badge": "Tight · Hybrid Overflow",
+            "desc": "Primary subscription quota is tight or cooling down: reasoning and vision stay on subscription while concrete text tasks offload to cost-effective API providers."
+          },
+          "api_fallback": {
+            "title": "Runtime Routing · API Fallback",
+            "badge": "Fallback · Healthy External API",
+            "desc": "No active official subscription is currently available; all sessions smoothly route through healthy external API providers."
+          }
+        },
+        "meta": {
+          "defaultHarnessQuota": "Default main harness & effective quota",
+          "effectivePct": "{{pct}}% effective",
+          "weeklyWindow": "Weekly quota",
+          "shortWindow": "5h window",
+          "unknownHarness": "Unassigned main harness",
+          "triggerReasonLabel": "Trigger reason: ",
+          "noPctQuotaSummary": "{{harness}} does not report live percentage quotas; routing adapts automatically from runtime rate-limit signals.",
+          "quotaRuleAbundant": "Rule: uses the lower of weekly and 5h windows; above threshold, paid subscriptions always take priority.",
+          "quotaRuleHybrid": "Rule: switches to hybrid overflow when weekly < 20%, 5h window < 15%, or a runtime rate-limit cooldown is active.",
+          "quotaRuleHybridReset": "Rule: hybrid overflow active when weekly < 20% or 5h < 15%; expected reset at {{time}}.",
+          "quotaRuleFallback": "Rule: falls back to healthy external APIs when no subscription is active or effective quota reaches <= 5%.",
+          "quotaRuleFallbackReset": "Rule: external API fallback active after exhaustion threshold; expected recovery at {{time}}.",
+          "neverProbedTitle": "Subscriptions & quotas not verified yet",
+          "neverProbedBadge": "Pending probe",
+          "neverProbedHint": "Local harnesses have not been probed yet. Click \"Re-probe & evaluate now\" above to show live routing status.",
+          "zeroConfigTitle": "No usable model channels configured",
+          "zeroConfigBadge": "Needs setup",
+          "zeroConfigHint": "No verified official subscription or external AI provider is configured on this machine yet.",
+          "goConfigureProviders": "Configure AI providers"
+        },
+        "lanes": {
+          "keepOfficialBadge": "Keep subscription",
+          "subscription_first": {
+            "heading": "Active routing policy (Subscription first)",
+            "tag": "Paid subscription priority",
+            "primaryLabel": "Reasoning / Lead / Vision",
+            "secondaryLabel": "Concrete execution",
+            "note": "Prioritizes paid official subscriptions first; metered APIs and free tiers only step in when quota is tight."
+          },
+          "hybrid_overflow": {
+            "heading": "Active split policy (Preserve reasoning · Offload text)",
+            "tag": "Hybrid relief active",
+            "primaryLabel": "Reasoning / Lead / Vision",
+            "secondaryLabel": "Concrete text tasks",
+            "note": "Preserves scarce subscription quota for complex reasoning and vision; well-scoped text work offloads to cost-effective external APIs."
+          },
+          "api_fallback": {
+            "heading": "Active fallback policy (Healthy external APIs)",
+            "tag": "Text + Vision guard",
+            "primaryLabel": "Reasoning & concrete text",
+            "secondaryLabel": "Vision tasks (guarded)",
+            "note": "Blocks text-only endpoints from vision tasks; switches back automatically once subscription quotas reset."
+          }
+        },
+        "reasons": {
+          "subscriptionAbundant": "Main harness {{harness}} has abundant subscription quota; official subscription models take priority.",
+          "primaryQuotaTight": "Main harness {{harness}} quota is tight ({{pct}}% remaining); subscription is preserved for reasoning & vision while concrete text tasks offload to healthy APIs.",
+          "primaryQuotaExhausted": "Main harness {{harness}} quota is nearly exhausted ({{pct}}% remaining); overflow protection is active until reset.",
+          "runtimeCooldownActive": "{{count}} active runtime rate-limit or quota cooldown signal(s) detected; hybrid relief is active until automatic recovery.",
+          "noActiveSubscription": "No verified official subscription is active on this machine; routing uses available external API providers.",
+          "allSubscriptionsExhausted": "All subscribed harnesses are currently in exhaustion cooldown; routing uses healthy external APIs until quotas reset.",
+          "neverProbed": "Local subscription probe and model evaluation have not run yet."
+        },
+        "cooldowns": {
+          "barSummary": "{{count}} active runtime cooldown(s): {{harness}} · {{kind}}",
+          "toggleShow": "View cooldowns ({{count}})",
+          "toggleHide": "Hide cooldowns",
+          "clearOne": "Clear",
+          "clearAll": "Clear all cooldowns",
+          "clearing": "Clearing…",
+          "kindRateLimited": "Rate-limit cooldown",
+          "kindExhausted": "Quota exhausted",
+          "hitCount": "{{count}} hits",
+          "expiresAt": "Auto-recovers {{time}}",
+          "remainingMins": "~{{count}}m left",
+          "remainingHours": "~{{hours}}h left",
+          "remainingHoursMins": "~{{hours}}h {{mins}}m left",
+          "clearedNotice": "Cleared {{count}} runtime cooldown signal(s); routing policy and rankings have synced.",
+          "clearedStillTightNotice": "Cleared {{count}} runtime cooldown signal(s), but underlying quota percentage is still below threshold until the next cycle reset."
+        },
+        "errors": {
+          "clearFailed": "Failed to clear cooldown signal(s). Existing cooldown items were preserved — please retry."
+        }
       },
       "ranking": {
         "title": "Daily Model Capability & Efficiency Rankings",
@@ -1397,13 +1491,17 @@
         "followMain": "Follow the default main Agent",
         "notInstalledSuffix": " (not installed)",
         "noConnectionSuffix": " (no connection)",
+        "disabledSuffix": " (temporarily disabled)",
         "fixInstall": "Check installation",
         "fixConnection": "Open AI providers",
         "saveFailed": "Not saved: {{reason}}",
         "staleSuffixNotInstalled": " (stale · not installed)",
         "staleSuffixNoConnection": " (stale · no connection)",
+        "staleSuffixDisabled": " (temporarily disabled)",
         "staleBannerNotInstalled": "The {{name}} you set as default is not installed on this machine, so new sessions cannot start automatically. Install it or change the default.",
-        "staleBannerNoConnection": "The {{name}} you set as default has no usable model connection, so background dispatch cannot start automatically. Configure one under AI providers or change the default."
+        "staleBannerNoConnection": "The {{name}} you set as default has no usable model connection, so background dispatch cannot start automatically. Configure one under AI providers or change the default.",
+        "staleBannerDisabled": "The {{name}} you set as default is temporarily disabled. Please choose another available tool as default.",
+        "disabledFallbackBanner": "Your previous default tool ({{from}}) is temporarily disabled; Frago automatically fell back to {{to}} so your workflow stays uninterrupted. Choose a new default above whenever ready."
       }
     },
     "profiles": {
@@ -3097,6 +3195,7 @@
     },
     "composer": {
       "blockedNoSession": "Pick a task on the left, then say something here",
+      "readOnlyDisabledHarness": "This tool is temporarily disabled. Historical sessions remain readable and deletable, but new messages cannot be sent.",
       "sendFailed": "Didn't go out: {{reason}}",
       "retry": "Retry",
       "removeImage": "Remove {{name}}",
@@ -3785,6 +3884,8 @@
     "noConnection": "CoreAgent has no connection yet — pick one for it under connections in settings, or it can't reach a model",
     "defaultNotInstalled": "It is no longer installed on this machine. Reinstall it, or pick another default in settings.",
     "defaultNoConnection": "No connection is configured for it. Pick one under settings ▸ connections, or choose another default.",
+    "defaultDisabled": "This tool is temporarily disabled. Pick another available default in settings.",
+    "temporarilyDisabled": "This tool is temporarily disabled.",
     "noSelectable": "Nothing on this machine can run. Run frago init to restore the built-in kernel, or install a CLI."
   },
   "employees": {
@@ -4002,6 +4103,7 @@
       "kernelFollowNote": "Uses the default main Agent from Settings ▸ General ▸ Harness tools (currently: {{name}}).",
       "kernelPinnedNote": "This post always runs on the kernel selected below, regardless of the default main Agent.",
       "kernelPinnedStaleNote": "The pinned {{name}} is unavailable ({{reason}}), so sessions for this post cannot start. Pick another tool, or switch back to following the default main Agent.",
+      "kernelPinnedDisabledNote": "The pinned {{name}} is temporarily disabled. Switch back to \"Follow the default main Agent\" or pick another available tool before saving.",
       "kernelLegacyNote": "Historically recorded as {{old}}; switch to \"Pinned to this post\" to keep it fixed."
     },
     "colors": {

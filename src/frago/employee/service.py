@@ -132,8 +132,8 @@ def _context_block_fingerprint(
     ranking_sig = (
         _path_sig(home / "config.json"),
         _path_sig(home / "profiles.json"),
-        _path_sig(home / "model_ranking" / "latest.json"),
-        _path_sig(home / "model_ranking" / "snapshot.json"),
+        _path_sig(home / "model-ranking" / "latest.json"),
+        _path_sig(home / "model-ranking" / "quota-signals.json"),
     )
     return (
         post_sig,
@@ -186,7 +186,7 @@ class EmployeeOntologyService:
         member_post_id: str,
         *,
         title: str,
-        agent_kernel: str = "claude",
+        agent_kernel: str = "coreagent",
         kernel_mode: str | None = None,
         role_type: str | None = None,
         description: str = "",
@@ -206,6 +206,12 @@ class EmployeeOntologyService:
         ``work_scope``、``cwd``、``allowed_commands``、``skills``、``color`` 与 ``avatar`` 给 ``None`` 表示「这一栏不动」，
         沿用磁盘上已有的值：改一条领地绑定不该顺手把岗位的工作范畴、默认技能或自定义头像抹掉。
         """
+        from frago.ontology.runtime import is_kernel_disabled
+
+        if is_kernel_disabled(agent_kernel):
+            raise ValueError(
+                f"agent_kernel '{agent_kernel}' 当前已临时禁用，请选择其他可用底座（如 agy / codex / opencode / coreagent）。"
+            )
         existing = get_post(member_post_id, base_dir=self._base_dir)
         record = EmployeePostRecord(
             member_post_id=member_post_id,
@@ -1535,7 +1541,7 @@ class EmployeeOntologyService:
             # Create an unbound role entity so Ring 3 precondition reports exact contract violation
             created_role = self._registry.create(
                 "DomainEmployeeRole",
-                bearer_id="kernel:claude",
+                bearer_id="kernel:coreagent",
                 context_id=f"unbound:{member_post_id}",
             )
             assert isinstance(created_role, Role)
@@ -1938,7 +1944,7 @@ _STOCK_WORK_SCOPE = (
 DEFAULT_STOCK_EMPLOYEE_SPEC: dict[str, Any] = {
     "member_post_id": "stock",
     "title": "Stock 投研与策略专员",
-    "agent_kernel": "claude",
+    "agent_kernel": "coreagent",
     "role_type": ROLE_TYPE_EXECUTION,
     "description": (
         "专门负责股票与 ETF 全场景投研工作：涵盖日常对答、标的与行业调研、策略研究、"
@@ -2037,7 +2043,7 @@ def ensure_builtin_desktop_operator_employee(
         from frago.agent_driver.driver import registered_drivers
 
         drivers = registered_drivers()
-        for candidate in ("coreagent", "claude", "codex", "agy", "opencode"):
+        for candidate in ("coreagent", "codex", "agy", "opencode"):
             drv = drivers.get(candidate)
             if (
                 drv is not None
@@ -2451,9 +2457,11 @@ def render_model_ranking_context_block(
     role_type: str | None = None,
     max_tokens: int = EMPLOYEE_RANKING_CONTEXT_MAX_TOKENS,
 ) -> str:
-    """Render a compact, zero-secret, disk-only Harness & daily model ranking summary
+    """Render a compact, zero-secret, disk-only Harness & daily model ranking action header
     strictly bounded within ``max_tokens`` (default 550 tokens).
 
+    Consumes Gate 4 authoritative ``build_routing_overview()`` so Employee runtime context,
+    WebUI routing lamp, WS broadcast, and CLI stay 100% consistent.
     NEVER spawns subprocesses or makes network requests.
     """
     try:
@@ -2462,9 +2470,10 @@ def render_model_ranking_context_block(
             get_harness_main_binding,
             load_profiles,
         )
-        from frago.init.profile_targets import HARNESS_TARGETS
+        from frago.init.profile_targets import active_harness_targets
         from frago.ranking import (
-            get_harness_subscription_status_map,
+            build_routing_overview,
+            filter_ranking_items,
             load_latest_snapshot,
         )
     except Exception:
@@ -2475,35 +2484,61 @@ def render_model_ranking_context_block(
     except Exception:
         snap = None
 
+    try:
+        overview = build_routing_overview(snap)
+    except Exception:
+        overview = {
+            "main_harness": "coreagent",
+            "routing_mode": "api_fallback",
+            "routing_reason_code": "routing.neverProbed",
+            "harness_quotas": [],
+            "quota_signals": [],
+            "recommendations": {},
+        }
+
+    mode = str(overview.get("routing_mode") or "api_fallback")
+    main_h = str(overview.get("main_harness") or "coreagent")
+    mode_zh = {
+        "subscription_first": "订阅优先(充裕)",
+        "hybrid_overflow": "额度紧张·混合分流",
+        "api_fallback": "外部接口兜底",
+    }.get(mode, mode)
+    recs = overview.get("recommendations") or {}
+    active_items = filter_ranking_items(snap, scene="efficiency") if snap else []
+    by_key = {
+        str(it.get("candidate_key") or ""): it
+        for it in active_items
+        if isinstance(it, Mapping)
+    }
+
     if slim_context:
         if not snap:
             return (
-                "【本机模型效能比】尚未生成快照，按需运行 `frago model-ranking list` / `refresh`。"
+                f"【用模路由】主底座 `{main_h}`｜策略:{mode_zh}｜暂无日榜（`frago model-ranking refresh`；细则 `frago book model-routing-guide`）。"
             )
-        recs = snap.get("recommendations") or {}
-        by_key = {
-            str(it.get("candidate_key") or ""): it
-            for it in (snap.get("items") or ())
-            if isinstance(it, Mapping)
-        }
-        best = by_key.get(str(recs.get("best_efficiency") or ""))
+        best = by_key.get(str(recs.get("concrete_execution") or recs.get("best_efficiency") or ""))
         best_desc = (
             f"{best.get('primary_harness')}+{best.get('profile_id')}/{best.get('model_id')}"
             if best
             else "待刷新"
         )
         text = (
-            f"【本机模型效能比】快照 {snap.get('snapshot_date')}｜首选 `{best_desc}`"
-            "（详查 `frago model-ranking list`）。"
+            f"【用模路由】主底座 `{main_h}`｜策略:{mode_zh}｜首选 `{best_desc}`"
+            "（`frago book model-routing-guide`）。"
         )
-        return text
+        max_chars = int(max_tokens * 1.5)
+        return text if len(text) <= max_chars else text[: max_chars - 1].rstrip() + "…"
 
     try:
         store = load_profiles()
     except Exception:
         store = None
     by_profile_id = {p.id: p.name for p in store.profiles} if store is not None else {}
-    sub_map = get_harness_subscription_status_map(snap)
+    quotas_by_h = {
+        str(q.get("agent_type") or "").lower(): q
+        for q in (overview.get("harness_quotas") or ())
+        if isinstance(q, Mapping)
+    }
 
     snap_label = (
         f"{snap.get('snapshot_date')} {str(snap.get('generated_at') or '')[11:16]}"
@@ -2511,56 +2546,50 @@ def render_model_ranking_context_block(
         else "未生成"
     ).strip()
     lines: list[str] = [
-        f"【本机 Harness 与当日模型效能比速览】（快照：{snap_label}，脱敏只读）"
+        f"【用模路由与当日模型效能比】（快照：{snap_label}，脱敏只读）"
     ]
 
-    # 1. Compact Harness subscription & binding line(s)
+    # Line 1: Main harness + routing mode lamp + active harness summary
     status_zh = {
-        "subscribed": "已订阅",
-        "unsubscribed": "未订阅",
-        "api_key_only": "仅APIKey",
+        "subscribed": "订阅",
+        "unsubscribed": "未订",
+        "api_key_only": "API",
         "not_installed": "未装",
         "probe_timeout": "超时",
         "probe_unsupported": "内置",
         "probe_error": "异常",
     }
     h_parts: list[str] = []
-    for h in HARNESS_TARGETS:
-        sub = sub_map.get(h)
-        st_code = str(sub.get("subscription_status") or ("probe_unsupported" if h == "coreagent" else "unsubscribed")) if sub else ("probe_unsupported" if h == "coreagent" else "未探")
+    for h in active_harness_targets():
+        q = quotas_by_h.get(h) or {}
+        st_code = str(q.get("subscription_status") or ("probe_unsupported" if h == "coreagent" else "unsubscribed"))
         st_lbl = status_zh.get(st_code, st_code)
         bound_id = get_harness_main_binding(store, h) if store is not None else OFFICIAL_ID
-        bound_lbl = "official" if bound_id == OFFICIAL_ID else (by_profile_id.get(bound_id) or bound_id)[:18]
-        quota_hint = ""
-        if sub and h == "agy" and sub.get("quota_groups"):
-            q_bits = []
-            for g in (sub.get("quota_groups") or [])[:2]:
-                wp = g.get("weekly_remaining_pct")
-                if wp is not None:
-                    gn = str(g.get("group_name") or "").split()[0]
-                    q_bits.append(f"{gn}{wp}%")
-            if q_bits:
-                quota_hint = f"({'/'.join(q_bits)})"
-        h_parts.append(f"`{h}`:{st_lbl}{quota_hint}→{bound_lbl}")
-    lines.append("1. 底座：" + "；".join(h_parts))
+        bound_lbl = "official" if bound_id == OFFICIAL_ID else (by_profile_id.get(bound_id) or bound_id)[:12]
+        eff_pct = q.get("effective_remaining_pct")
+        sig_cnt = int(q.get("active_signal_count") or 0)
+        q_hint = ""
+        if eff_pct is not None:
+            q_hint = f"(余{eff_pct}%)"
+        elif sig_cnt > 0:
+            q_hint = "(冷却)"
+        h_parts.append(f"`{h}`:{st_lbl}{q_hint}→{bound_lbl}")
+    lines.append(f"1. 主底座:`{main_h}`｜策略:{mode_zh}｜" + "；".join(h_parts))
 
-    # 2. Top recommendations
-    if snap and (snap.get("items") or []):
-        by_key = {
-            str(it.get("candidate_key") or ""): it
-            for it in (snap.get("items") or ())
-            if isinstance(it, Mapping)
-        }
-        recs = snap.get("recommendations") or {}
-        slot_labels = (
-            ("best_efficiency", "综合"),
-            ("fastest_lookup", "极速"),
+    # Line 2: Tiered actionable recommendations (deduplicated)
+    if by_key:
+        slot_specs: list[tuple[str, str]] = [
             ("strongest_reasoning", "攻坚"),
-            ("long_context", "长文"),
-        )
+            ("concrete_execution", "具体活"),
+        ]
+        if mode in ("hybrid_overflow", "api_fallback"):
+            slot_specs.append(("hybrid_overflow_api", "混用分流"))
+        elif recs.get("fastest_lookup"):
+            slot_specs.append(("fastest_lookup", "极速"))
+
         pick_bits: list[str] = []
         seen_picks: set[str] = set()
-        for slot_key, slot_zh in slot_labels:
+        for slot_key, slot_zh in slot_specs:
             ck = str(recs.get(slot_key) or "")
             it = by_key.get(ck)
             if not it or ck in seen_picks:
@@ -2574,18 +2603,24 @@ def render_model_ranking_context_block(
             pick_bits.append(f"[{slot_zh}]`{h_name}`+`{p_id}`/`{m_id}`(效{eff},{vis})")
         if pick_bits:
             lines.append("2. 推荐：" + "；".join(pick_bits))
+        else:
+            lines.append("2. 推荐：暂无可用候选（请运行 `frago model-ranking refresh`）。")
     else:
         lines.append("2. 推荐：暂无日榜快照（可跑 `frago model-ranking refresh`）。")
 
-    # 3. Dispatch routing discipline
+    # Line 3: Four rules + commander discipline
+    lines.append(
+        "3. 准则：默认守主底座，主理人点名最高优先，读图避纯文本；订阅充裕优先用满订阅，紧张时具体纯文本活分流低价外部API；派具体活前须写清「单目标/全坐标/死红线/明验收」。"
+    )
+
+    # Line 4: Role-specific command template + book pointer
     if role_type == ROLE_TYPE_EXECUTION:
         lines.append(
-            "3. 分身路由：`frago employee clone --label <签> --harness <h> --profile <official|id> --model <m> --prompt-file <单>`。"
-            "主理人显式指定模型最高优先；轻查选极速、攻坚选强推理、读图避开纯文本、agy余量<20%切API；全榜 `frago model-ranking list`。"
+            "4. 派活：`frago employee clone --label <签> [--harness <h> --profile <official|id> --model <m> --vision] --prompt-file <单>`｜细则 `frago book model-routing-guide`｜查榜 `frago model-ranking recommend`"
         )
     else:
         lines.append(
-            "3. 选型参考：详查 `frago model-ranking list` / `recommend --tier T1..T4`；主理人显式指定模型最高优先，读图任务避开纯文本模型。"
+            "4. 派活：`frago employee invoke/ask` 或 `frago agent [--harness <h> --profile <official|id> --model <m> --vision]`｜细则 `frago book model-routing-guide`｜查榜 `frago model-ranking recommend`"
         )
 
     # Hard token budget clamp (<= max_tokens under conservative Tok/1.5)
@@ -2675,40 +2710,39 @@ def _validate_clone_routing_via_contract(
     )
 
 
-def resolve_and_validate_clone_routing(
+def resolve_and_validate_session_routing(
     *,
-    caller_session_id: str,
-    employee_id: str,
-    caller_role_type: str,
-    caller_clone_depth: int,
     target_harness: str,
     requested_profile: str | None = None,
     explicit_model: str | None = None,
     requires_vision: bool = False,
+    default_role: str | None = None,
     store: Any | None = None,
     ranking_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Resolve and Fail-Fast validate session-scoped routing for `frago employee clone`.
+    """公共会话级路由解析与防呆校验（供 `clone` / `invoke` / `ask` / `agent` / `agent start` 共用）。
 
     Rules enforced:
+    0. Disabled harness (e.g. ``claude``) -> Fail-Fast rejected.
     1. ``coreagent`` + ``--profile official`` -> rejected (no official subscription).
     2. ``--profile official`` on any harness whose verified subscription state != ``subscribed`` -> rejected.
-    3. ``--profile <id|name>`` on a harness missing the required channel (e.g. codex lacking responses) -> rejected.
-    4. Retired ``workbuddy`` profile -> rejected.
-    5. When ``requires_vision=True`` and resolved model has ``supports_vision == False`` -> rejected with vision-capable alternatives.
-    6. When ``requested_profile`` is None -> defaults to ``WORKER_ROLE`` binding (never hardcoded ``MAIN_ROLE``).
-    7. ``explicit_model`` always takes highest priority (respects explicit human/caller model choice).
+    3. ``--profile <id|name>`` matches by ID or case-insensitive name; rejects missing, retired ``workbuddy``, or incompatible protocol channel.
+    4. When ``requires_vision=True`` and resolved model has ``supports_vision == False`` -> rejected with vision-capable alternatives.
+    5. When ``requested_profile`` is None -> defaults to ``default_role`` binding (``WORKER_ROLE`` for clone/worker, ``MAIN_ROLE`` for invoke/ask).
+    6. ``explicit_model`` ALWAYS takes highest priority (respects explicit human/caller model choice).
     """
     from frago.init.profile_manager import (
         KIND_WORKBUDDY,
+        MAIN_ROLE,
         OFFICIAL_ID,
         WORKER_ROLE,
+        get_harness_main_binding,
         load_profiles,
         resolve_harness_effective_model,
         resolve_worker_profile,
     )
-    from frago.init.profile_targets import can_apply_to, missing_channel_reason
-    from frago.ontology.contracts import ActionContractError
+    from frago.init.profile_targets import DISPLAY_NAMES, can_apply_to, missing_channel_reason
+    from frago.ontology.runtime import is_kernel_disabled, normalize_kernel_id
     from frago.ranking import (
         get_harness_subscription_status_map,
         load_latest_snapshot,
@@ -2716,7 +2750,15 @@ def resolve_and_validate_clone_routing(
         resolve_model_benchmark,
     )
 
-    norm_harness = str(target_harness or "").strip().lower()
+    norm_harness = normalize_kernel_id(target_harness)
+    if is_kernel_disabled(norm_harness):
+        display = DISPLAY_NAMES.get(norm_harness, target_harness)
+        raise CloneRoutingError(
+            f"【已拒绝：{display} 当前已临时禁用】请选择其他活跃底座（如 agy / codex / opencode / coreagent）。",
+            error_code="HARNESS_DISABLED",
+        )
+
+    eff_role = default_role or WORKER_ROLE
     prof_store = store if store is not None else load_profiles()
     snap = ranking_snapshot if ranking_snapshot is not None else load_latest_snapshot()
     sub_map = get_harness_subscription_status_map(snap)
@@ -2769,12 +2811,23 @@ def resolve_and_validate_clone_routing(
                 )
             resolved_profile_id = resolved_profile_obj.id
     else:
-        # Default (when --profile omitted): prefer WORKER_ROLE binding over MAIN_ROLE
-        worker_conn = resolve_worker_profile(norm_harness)
-        if worker_conn is not None and worker_conn.kind != OFFICIAL_ID and worker_conn.id != OFFICIAL_ID:
-            resolved_profile_obj = worker_conn
-            resolved_profile_id = worker_conn.id
-            channel_compatible = can_apply_to(worker_conn, norm_harness)
+        if eff_role == WORKER_ROLE:
+            worker_conn = resolve_worker_profile(norm_harness)
+            if (
+                worker_conn is not None
+                and worker_conn.kind != OFFICIAL_ID
+                and worker_conn.id != OFFICIAL_ID
+            ):
+                resolved_profile_obj = worker_conn
+                resolved_profile_id = worker_conn.id
+                channel_compatible = can_apply_to(worker_conn, norm_harness)
+        elif eff_role == MAIN_ROLE:
+            main_bid = get_harness_main_binding(prof_store, norm_harness)
+            if main_bid and main_bid != OFFICIAL_ID:
+                for p in prof_store.profiles:
+                    if p.id == main_bid:
+                        resolved_profile_obj = p
+                        break
 
     # Resolve effective model: explicit_model ALWAYS wins (human/caller sovereignty)
     clean_explicit_model = (explicit_model or "").strip() or None
@@ -2782,13 +2835,9 @@ def resolve_and_validate_clone_routing(
         resolved_model = clean_explicit_model
     elif resolved_profile_obj is not None:
         resolved_model = (resolved_profile_obj.default_model or "").strip() or None
-    elif resolved_profile_id == OFFICIAL_ID:
-        resolved_model = resolve_harness_effective_model(
-            norm_harness, role=WORKER_ROLE, explicit_model=None
-        )
     else:
         resolved_model = resolve_harness_effective_model(
-            norm_harness, role=WORKER_ROLE, explicit_model=None
+            norm_harness, role=eff_role, explicit_model=None
         )
 
     # Vision capability guard: refuse pure-text models for explicit vision tasks
@@ -2812,24 +2861,9 @@ def resolve_and_validate_clone_routing(
                 alt_hint = f" 可改派支持读图的模型：{alts}。"
             raise CloneRoutingError(
                 f"【已拒绝：纯文本模型防呆拦截】目标模型 `{resolved_model}` 不支持读图（supports_vision=false），"
-                f"禁止派发含读图要求的分身任务。{alt_hint}",
+                f"禁止派发含读图要求的任务。{alt_hint}",
                 error_code="VISION_UNSUPPORTED",
             )
-
-    try:
-        _validate_clone_routing_via_contract(
-            caller_session_id=caller_session_id or "sync:local",
-            employee_id=employee_id,
-            caller_role_type=caller_role_type,
-            caller_clone_depth=caller_clone_depth,
-            target_harness=norm_harness,
-            target_profile_id=resolved_profile_id,
-            target_model=resolved_model,
-            harness_subscription_state=sub_state,
-            profile_channel_compatible=channel_compatible,
-        )
-    except ActionContractError as exc:
-        raise CloneRoutingError(str(exc), error_code="ONTOLOGY_CONTRACT_VIOLATION") from exc
 
     return {
         "harness": norm_harness,
@@ -2837,6 +2871,58 @@ def resolve_and_validate_clone_routing(
         "profile_obj": resolved_profile_obj,
         "model": resolved_model,
         "subscription_state": sub_state,
+        "channel_compatible": channel_compatible,
+    }
+
+
+def resolve_and_validate_clone_routing(
+    *,
+    caller_session_id: str,
+    employee_id: str,
+    caller_role_type: str,
+    caller_clone_depth: int,
+    target_harness: str,
+    requested_profile: str | None = None,
+    explicit_model: str | None = None,
+    requires_vision: bool = False,
+    store: Any | None = None,
+    ranking_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve and Fail-Fast validate session-scoped routing for `frago employee clone`."""
+    from frago.init.profile_manager import WORKER_ROLE
+    from frago.ontology.contracts import ActionContractError
+
+    plan = resolve_and_validate_session_routing(
+        target_harness=target_harness,
+        requested_profile=requested_profile,
+        explicit_model=explicit_model,
+        requires_vision=requires_vision,
+        default_role=WORKER_ROLE,
+        store=store,
+        ranking_snapshot=ranking_snapshot,
+    )
+
+    try:
+        _validate_clone_routing_via_contract(
+            caller_session_id=caller_session_id or "sync:local",
+            employee_id=employee_id,
+            caller_role_type=caller_role_type,
+            caller_clone_depth=caller_clone_depth,
+            target_harness=plan["harness"],
+            target_profile_id=plan["profile_id"],
+            target_model=plan["model"],
+            harness_subscription_state=plan["subscription_state"],
+            profile_channel_compatible=plan["channel_compatible"],
+        )
+    except ActionContractError as exc:
+        raise CloneRoutingError(str(exc), error_code="ONTOLOGY_CONTRACT_VIOLATION") from exc
+
+    return {
+        "harness": plan["harness"],
+        "profile_id": plan["profile_id"],
+        "profile_obj": plan["profile_obj"],
+        "model": plan["model"],
+        "subscription_state": plan["subscription_state"],
     }
 
 

@@ -36,7 +36,8 @@ def captured_env(monkeypatch):
     )
 
     def _run(*args: str):
-        result = CliRunner().invoke(agent, list(args))
+        extra = [] if ("--agent-type" in args or "--harness" in args) else ["--agent-type", "codex"]
+        result = CliRunner().invoke(agent, [*extra, *args])
         assert result.exit_code == 0, result.output
         return seen
 
@@ -59,7 +60,8 @@ def invoke_tmux(monkeypatch):
     )
 
     def _run(*args: str):
-        result = CliRunner().invoke(agent, list(args))
+        extra = [] if ("--agent-type" in args or "--harness" in args) else ["--agent-type", "codex"]
+        result = CliRunner().invoke(agent, [*extra, *args])
         return result, seen
 
     return _run

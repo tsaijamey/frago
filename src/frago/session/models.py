@@ -20,11 +20,13 @@ from pydantic import BaseModel, Field
 class AgentType(str, Enum):
     """Agent tool type identifier.
 
-    Active AgentKernel values (5): ``claude``, ``opencode``, ``codex``, ``coreagent``, ``agy``.
+    Declared AgentKernel values (5): ``claude``, ``opencode``, ``codex``, ``coreagent``, ``agy``.
+    ``ACTIVE_AGENT_TYPES`` dynamically reflects ``frago.ontology.runtime.DISABLED_AGENT_KERNELS``
+    (currently excluding temporarily disabled ``claude``).
     Reserved unimplemented placeholders kept solely for legacy JSON deserialization: ``cursor``, ``cline``.
     """
 
-    CLAUDE = "claude"  # Claude Code
+    CLAUDE = "claude"  # Claude Code (kept for legacy deserialization; gated by DISABLED_AGENT_KERNELS)
     OPENCODE = "opencode"  # opencode (tmux-driven)
     CODEX = "codex"  # OpenAI Codex CLI (tmux-driven)
     COREAGENT = "coreagent"  # frago 自己的 CoreAgent
@@ -33,13 +35,24 @@ class AgentType(str, Enum):
     CLINE = "cline"  # Reserved (unimplemented, not in AgentKernel ontology)
 
 
-ACTIVE_AGENT_TYPES: tuple[AgentType, ...] = (
+DESERIALIZABLE_AGENT_TYPES: tuple[AgentType, ...] = (
     AgentType.CLAUDE,
     AgentType.OPENCODE,
     AgentType.CODEX,
     AgentType.COREAGENT,
     AgentType.AGY,
 )
+
+
+def _compute_active_and_disabled_agent_types() -> tuple[tuple[AgentType, ...], tuple[AgentType, ...]]:
+    from frago.ontology.runtime import is_kernel_disabled
+
+    active = tuple(t for t in DESERIALIZABLE_AGENT_TYPES if not is_kernel_disabled(t.value))
+    disabled = tuple(t for t in DESERIALIZABLE_AGENT_TYPES if is_kernel_disabled(t.value))
+    return active, disabled
+
+
+ACTIVE_AGENT_TYPES, DISABLED_AGENT_TYPES = _compute_active_and_disabled_agent_types()
 RESERVED_AGENT_TYPES: tuple[AgentType, ...] = (AgentType.CURSOR, AgentType.CLINE)
 
 

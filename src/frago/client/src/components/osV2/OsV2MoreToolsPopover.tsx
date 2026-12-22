@@ -66,7 +66,7 @@ export default function OsV2MoreToolsPopover({
   if (!open) return null;
 
   const usageRows: Array<{ key: string; name: string; bucket: ClaudeUsageBucket }> = [];
-  if (claudeUsage?.available) {
+  if (claudeUsage?.available && !claudeUsage.disabled) {
     if (claudeUsage.week_model) {
       usageRows.push({
         key: 'week_model',

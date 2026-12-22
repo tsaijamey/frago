@@ -149,7 +149,7 @@ def test_route_priority_order_and_cli_prefix(isolated_g3_env: dict[str, Any]) ->
             {
                 "match_chat_id": "oc_chat_1",
                 "employee_id": "ops-bot",
-                "agent_kernel": "claude",
+                "agent_kernel": "opencode",
                 "profile_id": "p-ds",
             },
             {
@@ -195,7 +195,7 @@ def test_route_priority_order_and_cli_prefix(isolated_g3_env: dict[str, Any]) ->
     )
     assert r_chat.matched_by == "chat_id"
     assert r_chat.employee_id == "ops-bot"
-    assert r_chat.agent_kernel == "claude"
+    assert r_chat.agent_kernel == "opencode"
     assert r_chat.model == "deepseek-chat"
 
     # 3. sender_id 第三优先级

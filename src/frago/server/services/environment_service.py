@@ -91,8 +91,13 @@ def catalog() -> list[Item]:
                 "github_release:containers/bubblewrap",
             )
         )
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if not is_kernel_disabled("claude"):
+        items.append(
+            Item("claude", "Claude Code", GROUP_AGENT, False, "npm:@anthropic-ai/claude-code")
+        )
     items += [
-        Item("claude", "Claude Code", GROUP_AGENT, False, "npm:@anthropic-ai/claude-code"),
         Item("codex", "codex", GROUP_AGENT, False, "npm:@openai/codex"),
         Item("opencode", "opencode", GROUP_AGENT, False, "npm:opencode-ai"),
     ]

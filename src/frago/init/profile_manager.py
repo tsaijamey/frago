@@ -1077,7 +1077,7 @@ def _bind_harness_locked(
                 raise ValueError(
                     "CoreAgent 为内置内核，需绑定带 API 密钥的 AI 服务商（无法借用厂商 CLI 登录）"
                 )
-            if not can_apply_to(profile, "claude"):
+            if not can_apply_to(profile, "coreagent"):
                 raise ValueError("所选服务商缺少 Anthropic 协议通道")
             store.coreagent_profile_id = profile.id
             store.harness_profiles["coreagent"] = profile.id
@@ -1101,7 +1101,7 @@ def _bind_harness_locked(
             raise ValueError(
                 "CoreAgent 为内置内核，需绑定带 API 密钥的 AI 服务商（无法借用厂商 CLI 登录）"
             )
-        if not can_apply_to(profile, "claude"):
+        if not can_apply_to(profile, "coreagent"):
             raise ValueError("所选服务商缺少 Anthropic 协议通道")
         store.worker_harness_profiles["coreagent"] = profile.id
         save_profiles(store)
@@ -1349,7 +1349,7 @@ def bind_role(
         )
         store.worker_harness_profiles["coreagent"] = (
             connection.id
-            if connection.kind == KIND_ENDPOINT and can_apply_to(connection, "claude")
+            if connection.kind == KIND_ENDPOINT and can_apply_to(connection, "coreagent")
             else "follow"
         )
         save_profiles(store)

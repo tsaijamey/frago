@@ -227,7 +227,28 @@ _DONE = _CodexDone()
 # ``zsh: command not found: 这句话不该被打进``。也就是说错误行在就绪判定的那一刻还没
 # 上屏，就绪那道闸对这个时序无能为力。这道门是在**轮询里**反复看的，所以错误行一上屏
 # 就命中，本轮以 needs_input 收场（几百毫秒），而不是空等到十分钟超时。
-_NEEDS_INPUT = PaneMatcher(
+class _CodexNeedsInput(PaneMatcher):
+    """Codex 阻断门：仅在隔离底部控制区命中限流/配额耗尽时安全回流运行期冷却信号。"""
+
+    def matches(self, text: str) -> bool:
+        m = self.regex.search(text)
+        if m is None:
+            return False
+        tail_lines = [ln for ln in text.splitlines() if ln.strip()][-12:]
+        tail_block = "\n".join(tail_lines)
+        if self.regex.search(tail_block):
+            try:
+                from frago.ranking.store import observe_runtime_quota_text
+
+                observe_runtime_quota_text(
+                    "codex", tail_block, model_group="default", source="driver_pane"
+                )
+            except Exception:
+                pass
+        return True
+
+
+_NEEDS_INPUT = _CodexNeedsInput(
     name="codex-needs-input",
     pattern=(
         r"(?i:invalid api key|api key.*(?:invalid|expired)"

@@ -1644,8 +1644,15 @@ async def _finalize_workbench_rows(
                 else None
             )
 
+            from frago.ontology.runtime import REASON_KERNEL_DISABLED, is_kernel_disabled
+
+            is_readonly_family = is_kernel_disabled(card.family)
             row = {
                 **card_data,
+                "readonly": is_readonly_family,
+                "readonly_reason": REASON_KERNEL_DISABLED if is_readonly_family else None,
+                "read_only": is_readonly_family,
+                "read_only_reason_code": "kernel_disabled" if is_readonly_family else None,
                 "origin": effective_origin,
                 "work_source": work_source,
                 "work_source_label": work_source_label,
@@ -1980,6 +1987,7 @@ async def _collect_workbench_session_rows_impl(
 
 
 @router.get("/workbench/agents")
+@router.get("/workbench/agent-clients")
 async def list_workbench_agents(refresh: bool = False) -> dict[str, Any]:
     """新建会话时能挑哪几家 CLI，各是什么状况。
 
@@ -2026,7 +2034,7 @@ class CreateSessionRequest(BaseModel):
     起来之后再补发一次。允许文字为空但带附件。
     """
 
-    agent: str
+    agent: str = ""
     cwd: str
     text: str = ""
     images: list[str] = []
@@ -2162,17 +2170,32 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         if not cwd_path.is_dir():
             raise HTTPException(status_code=400, detail=f"起始目录不是文件夹：{session_cwd}")
 
+    from frago.init.agent_core import AgentKernelUnavailable, enforce_role_kernel, role_kernel_decision
+    from frago.ontology.runtime import ROLE_MAIN
     from frago.server.services.profile_launch import (
         ProfileLaunchError,
         resolve_kernel_profile_launch,
     )
     from frago.server.services.ui_session_runner import _accepts_kw
 
+    effective_agent = (request.agent or "").strip()
+    if not effective_agent:
+        try:
+            decision = await asyncio.to_thread(
+                role_kernel_decision,
+                ROLE_MAIN,
+                employee_kernel=employee_record.agent_kernel if employee_record is not None else None,
+                employee_kernel_mode=employee_record.kernel_mode if employee_record is not None else None,
+            )
+            effective_agent = enforce_role_kernel(decision)
+        except AgentKernelUnavailable as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+
     if request.profile.strip():
         try:
-            await asyncio.to_thread(workbench_agents.require_selectable, request.agent)
+            await asyncio.to_thread(workbench_agents.require_selectable, effective_agent)
             await asyncio.to_thread(
-                resolve_kernel_profile_launch, request.agent, request.profile
+                resolve_kernel_profile_launch, effective_agent, request.profile
             )
         except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
@@ -2217,7 +2240,7 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
             start_kwargs["employee_id"] = employee_record.member_post_id
         launch = await asyncio.to_thread(
             workbench_new_session.start_with_id,
-            request.agent,
+            effective_agent,
             session_cwd,
             prompt,
             **start_kwargs,

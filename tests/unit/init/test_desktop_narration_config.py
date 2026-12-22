@@ -226,7 +226,7 @@ class TestDesktopSettingsPersistenceAndRoutes:
                 "continuous_listening": True,
                 "resolution": "1280×720",
                 "fps": 15,
-                "operator_agent": "claude",
+                "operator_agent": "agy",
             },
         )
         assert r1.status_code == 200
@@ -235,7 +235,7 @@ class TestDesktopSettingsPersistenceAndRoutes:
             "continuous_listening": True,
             "resolution": "1280×720",
             "fps": 15,
-            "operator_agent": "claude",
+            "operator_agent": "agy",
         }
 
         # /app/agent_os/config.json 同步注入全部桌面配置
@@ -246,7 +246,7 @@ class TestDesktopSettingsPersistenceAndRoutes:
         assert body["continuousListening"] is True
         assert body["resolution"] == "1280×720"
         assert body["fps"] == 15
-        assert body["operatorAgent"] == "claude"
+        assert body["operatorAgent"] == "agy"
         assert body["desktop"] == {"w": 1280, "h": 720}
 
         # 非法字段值返回 422 且不覆写既有持久化配置
@@ -258,5 +258,5 @@ class TestDesktopSettingsPersistenceAndRoutes:
         assert bad_op.status_code == 422
         assert config_manager.get_desktop_settings().fps == 15
         assert config_manager.get_desktop_settings().resolution == "1280×720"
-        assert config_manager.get_desktop_settings().operator_agent == "claude"
+        assert config_manager.get_desktop_settings().operator_agent == "agy"
 

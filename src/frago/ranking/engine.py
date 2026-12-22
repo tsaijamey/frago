@@ -22,13 +22,25 @@ from frago.init.profile_manager import (
     load_profiles,
     profile_channel,
 )
-from frago.init.profile_targets import DISPLAY_NAMES, HARNESS_TARGETS, can_apply_to
+from frago.init.profile_targets import DISPLAY_NAMES, HARNESS_TARGETS, active_harness_targets, can_apply_to
 from frago.init.subscription_probe import (
     probe_all_harnesses,
     sanitize_diagnostic_note,
 )
 from frago.ontology.contracts import ontological_action
-from frago.ontology.runtime import build_refresh_model_ranking_snapshot_contract
+from frago.ontology.projectors import (
+    QUOTA_EXHAUSTED_THRESHOLD_PCT,
+    QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT,
+    QUOTA_WEEKLY_TIGHT_THRESHOLD_PCT,
+    derive_harness_quota_status,
+    derive_model_routing_mode,
+)
+from frago.ontology.runtime import (
+    DISABLED_AGENT_KERNELS,
+    ROLE_MAIN,
+    build_refresh_model_ranking_snapshot_contract,
+    is_kernel_disabled,
+)
 from frago.ranking.benchmarks import (
     load_benchmark_table,
     resolve_model_benchmark,
@@ -36,11 +48,14 @@ from frago.ranking.benchmarks import (
 from frago.ranking.store import (
     SCHEMA_VERSION,
     benchmarks_cache_path,
+    clear_quota_signals,
     is_snapshot_stale,
     load_latest_snapshot,
+    load_quota_signals,
     load_refresh_status,
     mask_api_key,
     next_revisions,
+    record_quota_signal,
     save_refresh_status,
     save_snapshot,
     try_acquire_refresh_lock,
@@ -173,18 +188,26 @@ def compute_cost_score(
     *,
     quota_remaining_pct: int | None = None,
 ) -> float:
-    if cost_tier == "free":
-        return 100.0
+    """Compute cost efficiency score enforcing subscription-first hierarchy.
+
+    Paid official subscription (abundant) scores strictly highest (100.0), above
+    free channels (86.0) and low-cost APIs (84.0), so free/API channels never
+    displace an abundant subscription in normal mode. When subscription quota
+    drops below threshold, its cost score drops so hybrid overflow kicks in.
+    """
     if cost_tier == "subscription":
-        base = 88.0
-        if (
-            quota_remaining_pct is not None
-            and int(quota_remaining_pct) < _AGY_LOW_QUOTA_THRESHOLD_PCT
-        ):
-            return round(base * _AGY_LOW_QUOTA_PENALTY, 1)
+        base = 100.0
+        if quota_remaining_pct is not None:
+            pct = int(quota_remaining_pct)
+            if pct <= QUOTA_EXHAUSTED_THRESHOLD_PCT:
+                return 20.0
+            if pct < _AGY_LOW_QUOTA_THRESHOLD_PCT:
+                return round(base * 0.55, 1)
         return base
+    if cost_tier == "free":
+        return 86.0
     if cost_tier == "low_cost_api":
-        return 88.0
+        return 84.0
     if cost_tier == "premium_api":
         return 60.0
     return 75.0
@@ -245,7 +268,7 @@ def _safe_endpoint_host(url: str | None) -> str | None:
 
 def _compatible_harnesses_for_profile(profile: APIProfile) -> list[str]:
     compat: list[str] = []
-    for h in HARNESS_TARGETS:
+    for h in active_harness_targets():
         try:
             if can_apply_to(profile, h):
                 compat.append(h)
@@ -255,36 +278,84 @@ def _compatible_harnesses_for_profile(profile: APIProfile) -> list[str]:
 
 
 def _primary_harness_for_profile(compatible: Sequence[str]) -> str:
-    for pref in ("coreagent", "claude", "codex", "opencode", "agy"):
-        if pref in compatible:
+    for pref in ("coreagent", "codex", "opencode", "agy"):
+        if pref in compatible and not is_kernel_disabled(pref):
             return pref
-    return compatible[0] if compatible else "coreagent"
+    for h in compatible:
+        if not is_kernel_disabled(h):
+            return h
+    return "coreagent"
+
+
+def _match_agy_quota_info(
+    model_id: str,
+    quota_groups: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Match an `agy` model against `quota_groups` using dual-window ``min(weekly, short_window)``.
+
+    NOTE: Matching ``"claude"`` / ``"gpt"`` / ``"3p"`` here identifies Antigravity's
+    hosted 3P quota bucket ``"Claude and GPT models"`` (NOT the Claude Code CLI) and
+    MUST be preserved under WP-0.
+    """
+    empty: dict[str, Any] = {
+        "group_name": None,
+        "weekly_remaining_pct": None,
+        "short_window_remaining_pct": None,
+        "effective_remaining_pct": None,
+        "reset_at": None,
+    }
+    if not quota_groups:
+        return empty
+
+    def _extract(grp: Mapping[str, Any]) -> dict[str, Any]:
+        wp = grp.get("weekly_remaining_pct")
+        sp = grp.get("short_window_remaining_pct")
+        wp_i = int(wp) if wp is not None else None
+        sp_i = int(sp) if sp is not None else None
+        vals = [v for v in (wp_i, sp_i) if v is not None]
+        eff = min(vals) if vals else None
+        reset_at = (
+            grp.get("short_window_reset_at")
+            if (sp_i is not None and (wp_i is None or sp_i <= wp_i))
+            else None
+        ) or grp.get("reset_at") or grp.get("weekly_reset_at")
+        return {
+            "group_name": grp.get("group_name"),
+            "weekly_remaining_pct": wp_i,
+            "short_window_remaining_pct": sp_i,
+            "effective_remaining_pct": eff,
+            "reset_at": str(reset_at) if reset_at else None,
+        }
+
+    low = (model_id or "").lower()
+    want_gemini = "gemini" in low
+    want_3p = any(tok in low for tok in ("claude", "gpt", "openai", "o3", "o4"))
+    for grp in quota_groups:
+        if not isinstance(grp, Mapping):
+            continue
+        gname = str(grp.get("group_name") or "").lower()
+        info = _extract(grp)
+        if info["effective_remaining_pct"] is None:
+            continue
+        if want_gemini and "gemini" in gname:
+            return info
+        if want_3p and ("claude" in gname or "gpt" in gname or "3p" in gname):
+            return info
+    for grp in quota_groups:
+        if not isinstance(grp, Mapping):
+            continue
+        info = _extract(grp)
+        if info["effective_remaining_pct"] is not None:
+            return info
+    return empty
 
 
 def _match_agy_quota_pct(
     model_id: str,
     quota_groups: Sequence[Mapping[str, Any]],
 ) -> int | None:
-    if not quota_groups:
-        return None
-    low = (model_id or "").lower()
-    want_gemini = "gemini" in low
-    want_3p = any(tok in low for tok in ("claude", "gpt", "openai", "o3", "o4"))
-    for grp in quota_groups:
-        gname = str(grp.get("group_name") or "").lower()
-        pct = grp.get("weekly_remaining_pct")
-        if pct is None:
-            continue
-        if want_gemini and "gemini" in gname:
-            return int(pct)
-        if want_3p and ("claude" in gname or "gpt" in gname or "3p" in gname):
-            return int(pct)
-    # Fallback to first group with numeric weekly percentage
-    for grp in quota_groups:
-        pct = grp.get("weekly_remaining_pct")
-        if pct is not None:
-            return int(pct)
-    return None
+    """Return dual-window effective remaining percentage ``min(weekly, short_window)`` for `agy`."""
+    return _match_agy_quota_info(model_id, quota_groups).get("effective_remaining_pct")
 
 
 def _extract_profile_models(profile: APIProfile) -> list[tuple[str, str]]:
@@ -718,11 +789,12 @@ def _assemble_candidates(
                     source_kind="official_subscription",
                     benchmark_table=benchmark_table,
                 )
-                quota_pct = (
-                    _match_agy_quota_pct(mid, quota_groups)
+                quota_info = (
+                    _match_agy_quota_info(mid, quota_groups)
                     if agent_type == "agy"
-                    else None
+                    else {}
                 )
+                quota_pct = quota_info.get("effective_remaining_pct") if agent_type == "agy" else None
                 ttft_ms = bm["prior_ttft_ms"]
                 tps = bm["prior_tps"]
                 speed_score = compute_speed_score(ttft_ms, tps)
@@ -945,8 +1017,9 @@ def refresh_model_ranking(
             }
             for s in probed_subs:
                 merged_by_agent[str(s["agent_type"]).lower()] = dict(s)
+            active_targets = active_harness_targets()
             ordered_subs = [
-                merged_by_agent[h] for h in HARNESS_TARGETS if h in merged_by_agent
+                merged_by_agent[h] for h in active_targets if h in merged_by_agent
             ]
 
             save_refresh_status(
@@ -1142,6 +1215,279 @@ def refresh_subscriptions_only(
     )
 
 
+def _sanitize_item_for_active_kernels(item: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Read-exit anti-leak filter: strip disabled kernels from loaded historical snapshots."""
+    primary = str(item.get("primary_harness") or "").strip().lower()
+    source_kind = str(item.get("source_kind") or "").strip().lower()
+    if primary and is_kernel_disabled(primary):
+        if source_kind in ("official_subscription", "official_free"):
+            return None
+        compat_raw = [
+            str(x).strip().lower()
+            for x in (item.get("compatible_harnesses") or ())
+            if str(x).strip() and not is_kernel_disabled(str(x).strip().lower())
+        ]
+        if not compat_raw:
+            return None
+        cleaned = dict(item)
+        cleaned["compatible_harnesses"] = compat_raw
+        cleaned["primary_harness"] = _primary_harness_for_profile(compat_raw)
+        cleaned["clone_cli_example"] = _build_clone_cli_example(cleaned)
+        return cleaned
+
+    cleaned = dict(item)
+    if "compatible_harnesses" in cleaned and isinstance(cleaned["compatible_harnesses"], list):
+        cleaned["compatible_harnesses"] = [
+            str(x).strip().lower()
+            for x in cleaned["compatible_harnesses"]
+            if str(x).strip() and not is_kernel_disabled(str(x).strip().lower())
+        ]
+    return cleaned
+
+
+def _resolve_active_main_harness() -> str:
+    try:
+        from frago.init.agent_core import role_kernel_decision
+
+        return role_kernel_decision(ROLE_MAIN).resolved_kernel
+    except Exception:
+        return "coreagent"
+
+
+def _is_concrete_execution_model(item: Mapping[str, Any]) -> bool:
+    mid = str(item.get("model_id") or "").lower()
+    fam = str(item.get("model_family") or "").lower()
+    return any(tok in mid or tok in fam for tok in ("helium", "hydrogen", "deepseek", "flash", "mini", "haiku"))
+
+
+def build_routing_overview(
+    snapshot: Mapping[str, Any] | None = None,
+    *,
+    main_harness: str | None = None,
+    now_utc: datetime | None = None,
+    quota_signals: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Single authoritative read-only routing overview (Gate 4: WebUI / WS / CLI / Employee).
+
+    Computes ``main_harness``, ``disabled_harnesses``, ``routing_mode``,
+    ``routing_reason_code``, ``routing_reason``, ``harness_quotas``, ``quota_signals``,
+    and enhanced ``recommendations`` (preserving all 4 existing keys plus
+    ``concrete_execution`` and ``hybrid_overflow_api``). Zero subprocesses.
+    """
+    snap = snapshot if snapshot is not None else load_latest_snapshot()
+    eff_main = (main_harness or _resolve_active_main_harness()).strip().lower() or "coreagent"
+    sub_map = get_harness_subscription_status_map(snap)
+    signals = (
+        [dict(s) for s in quota_signals]
+        if quota_signals is not None
+        else load_quota_signals(now_utc=now_utc)
+    )
+    signals_by_harness: dict[str, list[dict[str, Any]]] = {}
+    for sig in signals:
+        h = str(sig.get("harness") or "").strip().lower()
+        if h and not is_kernel_disabled(h):
+            signals_by_harness.setdefault(h, []).append(sig)
+
+    harness_quotas: list[dict[str, Any]] = []
+    quota_status_by_harness: dict[str, str] = {}
+    for agent_type in active_harness_targets():
+        sub = sub_map.get(agent_type)
+        sub_status = (
+            str(sub.get("subscription_status") or "").strip().lower()
+            if sub
+            else ("probe_unsupported" if agent_type == "coreagent" else "unsubscribed")
+        )
+        installed = bool(sub.get("installed")) if sub else (agent_type == "coreagent")
+        h_signals = signals_by_harness.get(agent_type, [])
+
+        raw_groups = (sub.get("quota_groups") or []) if sub else []
+        norm_groups: list[dict[str, Any]] = []
+        weekly_vals: list[int] = []
+        short_vals: list[int] = []
+        earliest_reset: str | None = None
+
+        for grp in raw_groups:
+            if not isinstance(grp, Mapping):
+                continue
+            wp = grp.get("weekly_remaining_pct")
+            sp = grp.get("short_window_remaining_pct")
+            wp_i = int(wp) if wp is not None else None
+            sp_i = int(sp) if sp is not None else None
+            if wp_i is not None:
+                weekly_vals.append(wp_i)
+            if sp_i is not None:
+                short_vals.append(sp_i)
+            gname = str(grp.get("group_name") or "").strip()
+            g_low = gname.lower()
+            g_signals = [
+                s
+                for s in h_signals
+                if s.get("model_group") in ("default", g_low)
+                or (s.get("model_group") == "gemini" and "gemini" in g_low)
+                or (
+                    s.get("model_group") in ("claude", "gpt", "3p")
+                    and ("claude" in g_low or "gpt" in g_low or "3p" in g_low)
+                )
+            ]
+            g_status, g_eff = derive_harness_quota_status(
+                subscription_status=sub_status,
+                weekly_remaining_pct=wp_i,
+                short_window_remaining_pct=sp_i,
+                active_signals=g_signals,
+            )
+            g_reset = (
+                grp.get("short_window_reset_at")
+                if (sp_i is not None and (wp_i is None or sp_i <= wp_i))
+                else None
+            ) or grp.get("reset_at") or grp.get("weekly_reset_at")
+            g_reset_str = str(g_reset) if g_reset else None
+            if g_reset_str and earliest_reset is None:
+                earliest_reset = g_reset_str
+            norm_groups.append(
+                {
+                    "group_name": gname,
+                    "weekly_remaining_pct": wp_i,
+                    "short_window_remaining_pct": sp_i,
+                    "effective_remaining_pct": g_eff,
+                    "quota_status": g_status,
+                    "reset_at": g_reset_str,
+                }
+            )
+
+        min_weekly = min(weekly_vals) if weekly_vals else None
+        min_short = min(short_vals) if short_vals else None
+        q_status, eff_pct = derive_harness_quota_status(
+            subscription_status=sub_status,
+            weekly_remaining_pct=min_weekly,
+            short_window_remaining_pct=min_short,
+            active_signals=h_signals,
+        )
+        if h_signals:
+            q_source = "runtime_signal" if not norm_groups else "official_usage+runtime_signal"
+        elif norm_groups and eff_pct is not None:
+            q_source = "official_usage"
+        else:
+            q_source = "none"
+
+        quota_status_by_harness[agent_type] = q_status
+        harness_quotas.append(
+            {
+                "agent_type": agent_type,
+                "display_name": DISPLAY_NAMES.get(agent_type, agent_type),
+                "installed": installed,
+                "subscription_status": sub_status,
+                "quota_status": q_status,
+                "effective_remaining_pct": eff_pct,
+                "weekly_remaining_pct": min_weekly,
+                "short_window_remaining_pct": min_short,
+                "reset_at": earliest_reset,
+                "quota_source": q_source,
+                "active_signal_count": len(h_signals),
+                "quota_groups": norm_groups,
+            }
+        )
+
+    routing_mode, routing_reason_code, routing_reason = derive_model_routing_mode(
+        main_harness=eff_main,
+        harness_quotas=harness_quotas,
+        has_snapshot=bool(snap),
+    )
+
+    # Compute enhanced recommendations (preserving 4 legacy keys + adding concrete_execution & hybrid_overflow_api)
+    active_items = filter_ranking_items(snap, scene="efficiency")
+    by_key = {str(it.get("candidate_key") or ""): it for it in active_items}
+    raw_recs = dict((snap or {}).get("recommendations") or {})
+    recs: dict[str, Any] = {
+        "best_efficiency": raw_recs.get("best_efficiency") if raw_recs.get("best_efficiency") in by_key else None,
+        "fastest_lookup": raw_recs.get("fastest_lookup") if raw_recs.get("fastest_lookup") in by_key else None,
+        "strongest_reasoning": raw_recs.get("strongest_reasoning") if raw_recs.get("strongest_reasoning") in by_key else None,
+        "long_context": raw_recs.get("long_context") if raw_recs.get("long_context") in by_key else None,
+        "concrete_execution": None,
+        "hybrid_overflow_api": None,
+    }
+
+    healthy_items = [it for it in active_items if it.get("health_status") != "unreachable"]
+    if healthy_items:
+        # Fill legacy slots if a disabled claude model previously held one
+        if recs["best_efficiency"] is None:
+            recs["best_efficiency"] = str(healthy_items[0]["candidate_key"])
+        if recs["fastest_lookup"] is None:
+            fast_list = filter_ranking_items(snap, scene="fast")
+            recs["fastest_lookup"] = next(
+                (str(x["candidate_key"]) for x in fast_list if x.get("health_status") != "unreachable"),
+                None,
+            )
+        if recs["strongest_reasoning"] is None:
+            reason_list = filter_ranking_items(snap, scene="reasoning")
+            recs["strongest_reasoning"] = next(
+                (str(x["candidate_key"]) for x in reason_list if x.get("health_status") != "unreachable"),
+                None,
+            )
+        if recs["long_context"] is None:
+            long_list = filter_ranking_items(snap, scene="long_context")
+            recs["long_context"] = next(
+                (str(x["candidate_key"]) for x in long_list if x.get("health_status") != "unreachable"),
+                None,
+            )
+
+        # Pick low-cost healthy external API target (deepseek / low_cost_api first)
+        api_healthy = [
+            it for it in healthy_items if it.get("source_kind") == "profile_api"
+        ]
+        api_healthy.sort(
+            key=lambda x: (
+                0 if "deepseek" in str(x.get("model_id") or "").lower() else (1 if x.get("cost_tier") == "low_cost_api" else 2),
+                -float(x.get("efficiency_score") or 0.0),
+                str(x.get("candidate_key") or ""),
+            )
+        )
+        top_api = api_healthy[0] if api_healthy else None
+
+        # Pick subscription concrete execution target (helium / hydrogen / efficient subscription)
+        sub_healthy = [
+            it
+            for it in healthy_items
+            if it.get("source_kind") == "official_subscription"
+            and quota_status_by_harness.get(str(it.get("primary_harness") or "").lower(), "abundant") != "exhausted"
+        ]
+        sub_concrete = sorted(
+            sub_healthy,
+            key=lambda x: (
+                0 if str(x.get("primary_harness") or "").lower() == eff_main else 1,
+                0 if _is_concrete_execution_model(x) else 1,
+                -float(x.get("efficiency_score") or 0.0),
+                str(x.get("candidate_key") or ""),
+            ),
+        )
+
+        if routing_mode == "subscription_first":
+            if sub_concrete:
+                recs["concrete_execution"] = str(sub_concrete[0]["candidate_key"])
+            elif top_api is not None:
+                recs["concrete_execution"] = str(top_api["candidate_key"])
+            recs["hybrid_overflow_api"] = None
+        else:
+            if top_api is not None:
+                recs["hybrid_overflow_api"] = str(top_api["candidate_key"])
+                recs["concrete_execution"] = str(top_api["candidate_key"])
+            elif sub_concrete:
+                recs["concrete_execution"] = str(sub_concrete[0]["candidate_key"])
+            else:
+                recs["concrete_execution"] = recs["best_efficiency"]
+
+    return {
+        "main_harness": eff_main,
+        "disabled_harnesses": sorted(DISABLED_AGENT_KERNELS),
+        "routing_mode": routing_mode,
+        "routing_reason_code": routing_reason_code,
+        "routing_reason": routing_reason,
+        "harness_quotas": harness_quotas,
+        "quota_status_by_harness": quota_status_by_harness,
+        "quota_signals": signals,
+        "recommendations": recs,
+    }
+
+
 def filter_ranking_items(
     snapshot: Mapping[str, Any] | None,
     *,
@@ -1151,7 +1497,7 @@ def filter_ranking_items(
     vision_only: bool = False,
     top: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Pure read-only filter/sort over a loaded `ModelRankingSnapshot`."""
+    """Pure read-only filter/sort over a loaded `ModelRankingSnapshot` (with disabled-kernel net filter)."""
     if not snapshot:
         return []
     raw_items = snapshot.get("items") or []
@@ -1161,25 +1507,30 @@ def filter_ranking_items(
 
     filtered: list[dict[str, Any]] = []
     h_norm = (harness or "").strip().lower()
+    if h_norm and is_kernel_disabled(h_norm):
+        return []
     src_norm = (source or "all").strip().lower()
 
     for it in raw_items:
         if not isinstance(it, Mapping):
             continue
+        sanitized = _sanitize_item_for_active_kernels(it)
+        if sanitized is None:
+            continue
         if h_norm:
-            compat = [str(x).lower() for x in (it.get("compatible_harnesses") or ())]
-            if h_norm not in compat and str(it.get("primary_harness") or "").lower() != h_norm:
+            compat = [str(x).lower() for x in (sanitized.get("compatible_harnesses") or ())]
+            if h_norm not in compat and str(sanitized.get("primary_harness") or "").lower() != h_norm:
                 continue
-        if src_norm == "official" and it.get("source_kind") not in (
+        if src_norm == "official" and sanitized.get("source_kind") not in (
             "official_subscription",
             "official_free",
         ):
             continue
-        if src_norm == "profile" and it.get("source_kind") != "profile_api":
+        if src_norm == "profile" and sanitized.get("source_kind") != "profile_api":
             continue
-        if vision_only and not bool(it.get("supports_vision")):
+        if vision_only and not bool(sanitized.get("supports_vision")):
             continue
-        filtered.append(dict(it))
+        filtered.append(sanitized)
 
     filtered.sort(
         key=lambda x: (
@@ -1199,8 +1550,17 @@ def recommend_for_tier(
     harness: str | None = None,
     vision_only: bool = False,
     top: int = 3,
+    routing_overview: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Return top-N recommended `(harness, profile, model)` combinations for task tier T1..T4."""
+    """Return top-N recommended `(harness, profile, model)` combinations for task tier T1..T4.
+
+    Enforces two-stage routing:
+    - ``subscription_first``: official subscription strictly first (preferring main harness on ties).
+    - ``hybrid_overflow``: T3 reasoning & vision tasks preserve remaining subscription first;
+      T1/T2 pure-text concrete tasks prefer low-cost healthy external API (e.g. deepseek) first,
+      falling back to another non-exhausted subscription only if no healthy external API exists.
+    - ``api_fallback``: prefers healthy external API / free channels and avoids exhausted subscriptions.
+    """
     tier_norm = (tier or "T2").strip().upper()
     scene_map = {
         "T1": "fast",
@@ -1216,20 +1576,87 @@ def recommend_for_tier(
         vision_only=vision_only,
     )
     healthy = [c for c in candidates if c.get("health_status") != "unreachable"]
+    if not healthy:
+        return []
+
+    overview = (
+        routing_overview
+        if routing_overview is not None
+        else build_routing_overview(snapshot)
+    )
+    mode = str(overview.get("routing_mode") or "subscription_first")
+    main_h = str(overview.get("main_harness") or "").lower()
+    q_by_h = overview.get("quota_status_by_harness") or {}
+
+    def _bucket(it: Mapping[str, Any]) -> int:
+        sk = str(it.get("source_kind") or "")
+        ph = str(it.get("primary_harness") or "").lower()
+        q_st = str(q_by_h.get(ph, "abundant"))
+        is_low_api = sk == "profile_api" and (
+            it.get("cost_tier") == "low_cost_api"
+            or "deepseek" in str(it.get("model_id") or "").lower()
+        )
+        if mode == "subscription_first":
+            if sk == "official_subscription" and q_st != "exhausted":
+                return 0 if ph == main_h else 1
+            if sk == "profile_api":
+                return 2
+            if sk == "official_free":
+                return 3
+            return 4
+        if mode == "hybrid_overflow":
+            if tier_norm == "T3" or vision_only:
+                # Preserve precious subscription for complex reasoning & vision
+                if sk == "official_subscription" and q_st != "exhausted":
+                    return 0 if ph == main_h else 1
+                if sk == "profile_api":
+                    return 2
+                return 3
+            # T1/T2 pure-text concrete work -> low-cost healthy external API first
+            if is_low_api:
+                return 0
+            if sk == "profile_api":
+                return 1
+            if sk == "official_free":
+                return 2
+            if sk == "official_subscription" and q_st != "exhausted":
+                return 3
+            return 4
+        # api_fallback
+        if is_low_api:
+            return 0
+        if sk == "profile_api":
+            return 1
+        if sk == "official_free":
+            return 2
+        if sk == "official_subscription" and q_st != "exhausted":
+            return 3
+        return 4
+
+    healthy.sort(
+        key=lambda x: (
+            _bucket(x),
+            int((x.get("scene_ranks") or {}).get(scene, x.get("rank") or 9999)),
+            str(x.get("candidate_key") or ""),
+        )
+    )
     return healthy[: max(1, top)]
 
 
 def get_harness_subscription_status_map(
     snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return `{agent_type: subscription_record}` from loaded (or on-disk) snapshot."""
+    """Return `{agent_type: subscription_record}` for active harnesses (excluding disabled kernels)."""
     snap = snapshot if snapshot is not None else load_latest_snapshot()
     if not snap:
         return {}
     out: dict[str, dict[str, Any]] = {}
     for entry in snap.get("harness_subscriptions") or ():
         if isinstance(entry, Mapping) and entry.get("agent_type"):
-            out[str(entry["agent_type"]).lower()] = dict(entry)
+            at = str(entry["agent_type"]).lower()
+            if is_kernel_disabled(at):
+                continue
+            out[at] = dict(entry)
     return out
 
 

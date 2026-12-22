@@ -851,9 +851,8 @@ class TestEmployeeScheduleExecution:
         claude_emp = EmployeePostRecord(
             member_post_id="claude-stock-emp",
             title="A股盘前调研专员",
-            description="使用 claude 执行定时调研",
-            # 同上：岗位专配固定，才验得到 claude 那条路。
-            agent_kernel="claude",
+            description="使用 codex 执行定时调研",
+            agent_kernel="codex",
             kernel_mode="pinned",
             cwd=str(isolated_emp["cwd"]),
             skills=[],
@@ -950,9 +949,8 @@ class TestEmployeeScheduleExecution:
             member_post_id="claude-timeout-emp",
             title="超时清理专员",
             description="验证精确句柄清理",
-            # 岗位专配固定：这条用例验的是 claude 那条 tmux 执行路径。缺省（跟随档）
-            # 会让它随设置页的默认主 Agent 走，那就不是这条用例要测的东西了。
-            agent_kernel="claude",
+            # 岗位专配固定：验证非 coreagent 的 tmux 执行路径。
+            agent_kernel="codex",
             kernel_mode="pinned",
             cwd=str(isolated_emp["cwd"]),
             skills=[],

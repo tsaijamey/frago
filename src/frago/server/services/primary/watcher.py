@@ -24,16 +24,19 @@ def _resolve_conv_transcript_target(svc: Any, conv_key: str) -> tuple[str, str]:
     命中显式绑定或渠道默认配置（或该 conv 已在路由缓存且非默认 claude 回退）时采纳解析结果，
     否则回退为 ``("claude", str(Path.home()))`` 以兼容既有单测桩行为。
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
+    default_kernel = "coreagent" if is_kernel_disabled("claude") else "claude"
     meta = getattr(svc, "_conv_session_meta", {}).get(conv_key)
     if meta:
-        return str(meta.get("agent_kernel") or "claude"), str(
+        return str(meta.get("agent_kernel") or default_kernel), str(
             meta.get("cwd") or str(Path.home())
         )
     runner = getattr(svc, "_pa_tmux_runner", None)
     if runner is not None and hasattr(runner, "session_meta"):
         rmeta = runner.session_meta(conv_key)
         if rmeta:
-            return str(rmeta.get("agent_kernel") or "claude"), str(
+            return str(rmeta.get("agent_kernel") or default_kernel), str(
                 rmeta.get("cwd") or str(Path.home())
             )
     try:
@@ -51,12 +54,12 @@ def _resolve_conv_transcript_target(svc: Any, conv_key: str) -> tuple[str, str]:
         )
         if resolved.matched_by != "fallback" or (
             conv_key in getattr(svc, "_conv_route_cache", {})
-            and resolved.agent_kernel != "claude"
+            and resolved.agent_kernel != default_kernel
         ):
             return resolved.agent_kernel, resolved.cwd or str(Path.home())
     except Exception:  # noqa: BLE001
         logger.debug("Resolve conv transcript target failed for %s", conv_key, exc_info=True)
-    return "claude", str(Path.home())
+    return default_kernel, str(Path.home())
 
 
 def _verdict_to_turn_completion(
