@@ -187,6 +187,8 @@ export interface AgentClientsState {
   availability: Record<string, string>;
   /** 后端代码层临时禁用的客户端清单（唯一权威真源，如 ["claude"]）。 */
   disabledHarnesses: string[];
+  /** 首帧是否已就绪（命中内存/localStorage 缓存，或首次服务端请求已返回）。 */
+  ready: boolean;
   loading: boolean;
   error: string | null;
 }
@@ -338,6 +340,7 @@ interface PersistedAgentClientsSnapshot {
 
 let _cachedAgentClients: AgentsResponse | null = null;
 let _cachedAt = 0;
+let _hasLoadedAgentClients = false;
 let _inflightFetch: Promise<AgentsResponse> | null = null;
 const _agentClientsListeners = new Set<() => void>();
 
@@ -411,6 +414,7 @@ function loadAgentClients(options?: { refresh?: boolean }): Promise<AgentsRespon
     .then((body) => {
       _cachedAgentClients = body;
       _cachedAt = Date.now();
+      _hasLoadedAgentClients = true;
       writePersistedAgentClients(body);
       notifyAgentClientsListeners();
       return body;
@@ -445,18 +449,37 @@ export async function warmupAgentClients(options?: {
   }
 }
 
-/** 只读读取最近一次从服务端缓存到的代码层禁用底座清单，供跨组件无侵入协同。 */
-export function getCachedDisabledHarnesses(): string[] {
-  const warm = getWarmAgentClients();
-  return Array.isArray(warm?.disabled_harnesses) ? warm.disabled_harnesses : [];
+/**
+ * 当前是否已拿到至少一份客户端清单快照（命中内存/localStorage 缓存，或首次服务端请求已返回）。
+ * 全新浏览器冷启动首帧在首次请求返回前为 false，用于门控下游 Hook 避免竞态请求。
+ */
+export function isAgentClientsReady(): boolean {
+  return _hasLoadedAgentClients || getWarmAgentClients() !== null;
 }
 
-/** 订阅客户端清单缓存更新（用于跨 Hook 同步 disabled_harnesses）。 */
+/** 只读读取最近一次从服务端缓存到的代码层禁用底座清单，供跨组件无侵入协同。 */
+export function getCachedDisabledHarnesses(): string[] {
+  const snap = _cachedAgentClients ?? getWarmAgentClients();
+  return Array.isArray(snap?.disabled_harnesses) ? snap.disabled_harnesses : [];
+}
+
+/** 订阅客户端清单缓存更新（用于跨 Hook 同步 disabled_harnesses 与就绪态）。 */
 export function subscribeAgentClientsCache(listener: () => void): () => void {
   _agentClientsListeners.add(listener);
   return () => {
     _agentClientsListeners.delete(listener);
   };
+}
+
+/** 轻量只读 Hook：订阅全局客户端清单缓存是否已完成首帧就绪（不额外触发 HTTP 请求）。 */
+export function useAgentClientsReady(): boolean {
+  const [ready, setReady] = useState<boolean>(() => isAgentClientsReady());
+  useEffect(() => {
+    const sync = () => setReady(isAgentClientsReady());
+    sync();
+    return subscribeAgentClientsCache(sync);
+  }, []);
+  return ready;
 }
 
 /** 轻量只读 Hook：订阅全局客户端清单缓存中的 disabled_harnesses（不额外触发 HTTP 请求）。 */
@@ -474,6 +497,7 @@ export function useDisabledHarnesses(): string[] {
 export function resetAgentClientsCache(): void {
   _cachedAgentClients = null;
   _cachedAt = 0;
+  _hasLoadedAgentClients = false;
   _inflightFetch = null;
   if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined') {
     try {
@@ -507,21 +531,26 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
     () => initialWarm?.availability ?? {}
   );
   const [disabledHarnesses, setDisabledHarnesses] = useState<string[]>(
-    () => initialWarm?.disabled_harnesses ?? []
+    () => initialWarm?.disabled_harnesses ?? _cachedAgentClients?.disabled_harnesses ?? []
   );
+  const [ready, setReady] = useState<boolean>(() => isAgentClientsReady());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const syncFromCache = () => {
       const snap = _cachedAgentClients;
-      if (!snap) return;
+      if (!snap) {
+        setReady(isAgentClientsReady());
+        return;
+      }
       setAgents(snap.agents ?? []);
       setFallbackDefault(snap.default ?? null);
       setMainDefault(snap.main_default ?? null);
       setWorkerDefault(snap.worker_default ?? null);
       setAvailability(snap.availability ?? {});
       setDisabledHarnesses(snap.disabled_harnesses ?? []);
+      setReady(true);
       setLoading(false);
       setError(null);
     };
@@ -543,6 +572,16 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
       setWorkerDefault(warm.worker_default ?? null);
       setAvailability(warm.availability ?? {});
       setDisabledHarnesses(warm.disabled_harnesses ?? []);
+      setReady(true);
+      setLoading(false);
+    } else if (_hasLoadedAgentClients && _cachedAgentClients) {
+      setAgents(_cachedAgentClients.agents ?? []);
+      setFallbackDefault(_cachedAgentClients.default ?? null);
+      setMainDefault(_cachedAgentClients.main_default ?? null);
+      setWorkerDefault(_cachedAgentClients.worker_default ?? null);
+      setAvailability(_cachedAgentClients.availability ?? {});
+      setDisabledHarnesses(_cachedAgentClients.disabled_harnesses ?? []);
+      setReady(true);
       setLoading(false);
     } else {
       setLoading(true);
@@ -568,6 +607,7 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
         setWorkerDefault(body.worker_default ?? null);
         setAvailability(body.availability ?? {});
         setDisabledHarnesses(body.disabled_harnesses ?? []);
+        setReady(true);
       })
       .catch((e: unknown) => {
         if (!alive) return;
@@ -591,6 +631,7 @@ export function useAgentClients(enabled: boolean): AgentClientsState {
     workerDefault,
     availability,
     disabledHarnesses,
+    ready,
     loading,
     error,
   };
