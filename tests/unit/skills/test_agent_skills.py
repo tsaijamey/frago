@@ -39,14 +39,13 @@ class TestInputMethods:
     def test_四家都列出来_coreagent原生扫描frago数据目录与各家目录(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
         rows = {a.family: a for a in agent_skill_inputs(home)}
-        assert set(rows) == {"claude-code", "codex", "opencode", "coreagent"}
-        assert rows["claude-code"].native_syntax.startswith("/")
+        assert set(rows) == {"codex", "opencode", "coreagent"}
         assert rows["codex"].native_syntax.startswith("$")
         assert rows["opencode"].native_syntax is None
         assert rows["coreagent"].native_syntax.startswith("/")
         core_paths = [r.path for r in rows["coreagent"].roots]
         assert core_paths[0] == home / ".frago" / "skills"
-        assert home / ".claude" / "skills" in core_paths
+        assert home / ".claude" / "skills" not in core_paths
         assert home / ".codex" / "skills" in core_paths
         assert home / ".agents" / "skills" in core_paths
         assert home / ".config" / "opencode" / "skills" in core_paths
@@ -76,20 +75,18 @@ class TestDiscover:
         _skill(home / ".agents/skills/remotion", "remotion")
 
         names = {s.name for s in discover(agent_skill_inputs(home))}
+        # Claude Code 临时禁用期间不扫描 ~/.claude/skills 与 ~/.claude/plugins
         assert names == {
-            "git-push",
-            "anthropic-skills:docs",
-            "superpowers:brainstorming",
             "imagegen",
             "remotion",
         }
 
     def test_多家共读的目录只算一份_各家都记上(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        _skill(home / ".claude/skills/git-push", "git-push")
+        _skill(home / ".agents/skills/git-push", "git-push")
         found = discover(agent_skill_inputs(home))
         assert len(found) == 1
-        assert found[0].agents == ["claude-code", "opencode", "coreagent"]
+        assert found[0].agents == ["codex", "coreagent"]
 
     def test_frago数据目录下的原生skill可被coreagent直接扫出(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
@@ -105,14 +102,14 @@ class TestDiscover:
 
     def test_同名的包只收第一份(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        first = _skill(home / ".claude/skills/skill-creator", "skill-creator")
-        _skill(home / ".codex/skills/skill-creator", "skill-creator")
+        first = _skill(home / ".codex/skills/skill-creator", "skill-creator")
+        _skill(home / ".agents/skills/skill-creator", "skill-creator")
         found = discover(agent_skill_inputs(home))
         assert [f.source_dir for f in found] == [first.resolve()]
 
     def test_没有前言时名字退回目录名(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        bare = home / ".claude/skills/bare"
+        bare = home / ".agents/skills/bare"
         bare.mkdir(parents=True)
         (bare / "SKILL.md").write_text("# 没有前言", encoding="utf-8")
         assert [f.name for f in discover(agent_skill_inputs(home))] == ["bare"]
@@ -124,17 +121,17 @@ class TestStore:
 
     def test_新包复制进来_附属文件一起带上_版本库不带(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        _skill(home / ".claude/skills/git-push", "git-push", extra={"scripts/run.sh": "echo", ".git/HEAD": "x"})
+        _skill(home / ".agents/skills/git-push", "git-push", extra={"scripts/run.sh": "echo", ".git/HEAD": "x"})
         store = ManagedSkillStore(tmp_path / "store")
         report = store.sync(discover(agent_skill_inputs(home)))
         assert report.added == ["git-push"]
         assert (store.root / "git-push/scripts/run.sh").is_file()
         assert not (store.root / "git-push/.git").exists()
-        assert store.get("git-push").agents == ["claude-code", "opencode", "coreagent"]
+        assert store.get("git-push").agents == ["codex", "coreagent"]
 
     def test_原件没变就不动(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        _skill(home / ".claude/skills/git-push", "git-push")
+        _skill(home / ".agents/skills/git-push", "git-push")
         store = ManagedSkillStore(tmp_path / "store")
         store.sync(discover(agent_skill_inputs(home)))
         report = store.sync(discover(agent_skill_inputs(home)))
@@ -142,7 +139,7 @@ class TestStore:
 
     def test_原件改了就整包替换_不留备份(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        src = _skill(home / ".claude/skills/git-push", "git-push", extra={"old.md": "旧"})
+        src = _skill(home / ".agents/skills/git-push", "git-push", extra={"old.md": "旧"})
         store = ManagedSkillStore(tmp_path / "store")
         store.sync(discover(agent_skill_inputs(home)))
 
@@ -161,7 +158,7 @@ class TestStore:
 
     def test_原件卸掉了副本跟着删_人手放的目录不碰(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        src = _skill(home / ".claude/skills/git-push", "git-push")
+        src = _skill(home / ".agents/skills/git-push", "git-push")
         store = ManagedSkillStore(tmp_path / "store")
         store.sync(discover(agent_skill_inputs(home)))
         (store.root / "hand-made").mkdir()
@@ -178,7 +175,7 @@ class TestStore:
 
     def test_默认集中目录与coreagent扫描目录重合时_外部卸载照删_原生包照留(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
-        ext = _skill(home / ".claude/skills/git-push", "git-push")
+        ext = _skill(home / ".agents/skills/git-push", "git-push")
         _skill(home / ".frago/skills/native-only", "native-only")
         store = ManagedSkillStore(home / ".frago/skills")
 

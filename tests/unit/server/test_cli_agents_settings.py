@@ -44,15 +44,17 @@ def test_cli_agents_status_orders_detected_first_and_reads_opencode_service(
         lambda: {
             "codex": _fake_driver("codex", "Codex CLI", None),
             "opencode": _fake_driver("opencode", "opencode", "/opt/homebrew/bin/opencode"),
+            "agy": _fake_driver("agy", "Antigravity CLI", "/Users/test/.local/bin/agy"),
             "claude": _fake_driver("claude", "Claude Code", "/usr/local/bin/claude"),
         },
     )
 
     resp = settings_route._cli_agents_status()
 
-    assert [a.agent_type for a in resp.agents] == ["claude", "opencode", "codex"]
+    # claude is filtered out by WP-0 killswitch; installed active CLIs ordered before uninstalled
+    assert [a.agent_type for a in resp.agents] == ["opencode", "agy", "codex"]
     assert [a.installed for a in resp.agents] == [True, True, False]
-    oc = resp.agents[1]
+    oc = resp.agents[0]
     assert oc.opencode_service is not None
     assert oc.opencode_service.supported is True
     assert oc.opencode_service.disabled is True

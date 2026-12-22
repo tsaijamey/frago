@@ -325,9 +325,9 @@ def test_ensure_trusted_never_raises(tmp_path, monkeypatch):
 
 
 def load_claude_driver() -> AgentDriver:
-    from frago.agent_driver.driver import load_driver
+    from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
 
-    return load_driver("claude")
+    return CLAUDE_DRIVER
 
 
 def test_ensure_trusted_keys_by_forward_slash_on_windows(tmp_path, monkeypatch):
@@ -585,7 +585,7 @@ def test_launch_wires_the_custom_api_key_pre_write(tmp_path, monkeypatch):
         claude_driver, "_ensure_custom_api_key_approved", lambda env: seen.append(dict(env))
     )
 
-    load_driver("claude").launch_command(
+    load_claude_driver().launch_command(
         LaunchCtx(cwd=str(tmp_path), session_id="s1", env={"ANTHROPIC_API_KEY": "sk-x"})
     )
 

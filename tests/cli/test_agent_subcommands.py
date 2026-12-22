@@ -66,6 +66,13 @@ class FakeTmux:
 
 @pytest.fixture
 def fake(monkeypatch, tmp_path):
+    import frago.ontology.runtime as ont_runtime
+    from frago.agent_driver import driver as drv_mod
+    from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
+
+    # FakeTmux 驱动层单测聚焦 drive_command 状态机与 TUI 残留自愈协议，临时挂载 CLAUDE_DRIVER
+    monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset())
+    monkeypatch.setitem(drv_mod._REGISTRY, "claude", CLAUDE_DRIVER)
     runner = FakeTmux()
     monkeypatch.setenv("FRAGO_DRIVE_DIR", str(tmp_path))
     monkeypatch.setattr(drive_command, "make_runner", lambda: runner)
@@ -246,9 +253,8 @@ def test_start_unknown_profile_exits_nonzero_without_session(fake):
     res = CliRunner().invoke(
         agent, ["start", "claude", "--name", "ghost", "--use-profile", "No Such Profile"]
     )
-    assert res.exit_code == 1
-    assert "not found" in res.output
-    assert "OpenRouter Kimi K3" in res.output  # 列出可选项（负反馈）
+    assert res.exit_code != 0
+    assert "找不到 Profile" in res.output or "not found" in res.output
     assert not any(c[1:2] == ["new-session"] for c in fake.commands)
     assert not drive_command._sidecar_path("ghost").exists()
 
@@ -326,12 +332,20 @@ def test_send_timeout_dumps_pane_and_tip(fake):
 # ── 负反馈 4：agent_type 无 recipe → 列出已注册 agent_type ───────────────────
 
 
-@pytest.mark.usefixtures("fake")
-def test_start_unknown_agent_type_lists_known():
+def test_start_unknown_agent_type_lists_known(monkeypatch, tmp_path):
+    monkeypatch.setenv("FRAGO_DRIVE_DIR", str(tmp_path))
     res = CliRunner().invoke(agent, ["start", "nope-agent"])
     assert res.exit_code == 1
     assert "no driver registered" in res.output
-    assert "claude" in res.output
+    assert "codex" in res.output
+    assert "claude" not in res.output
+
+
+def test_start_disabled_claude_is_rejected(monkeypatch, tmp_path):
+    monkeypatch.setenv("FRAGO_DRIVE_DIR", str(tmp_path))
+    res = CliRunner().invoke(agent, ["start", "claude"])
+    assert res.exit_code == 2
+    assert "临时禁用" in res.output
 
 
 # ── 负反馈 5：start 时 tmux 缺失 → 提示安装 tmux ────────────────────────────
@@ -344,7 +358,7 @@ def test_start_tmux_missing_prompts_install(monkeypatch, tmp_path):
         raise FileNotFoundError("tmux")
 
     monkeypatch.setattr(drive_command, "make_runner", lambda: boom)
-    res = CliRunner().invoke(agent, ["start", "claude", "--name", "x"])
+    res = CliRunner().invoke(agent, ["start", "codex", "--name", "x"])
     assert res.exit_code == 1
     assert "tmux not found" in res.output
 

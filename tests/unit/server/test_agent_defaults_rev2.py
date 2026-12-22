@@ -61,20 +61,20 @@ class TestAgentDefaultsEndpoint:
         assert body["worker"]["follows_main"] is True
         assert body["worker"]["effective_kernel"] == "coreagent"
         assert body["follow_main_value"] == "follow_main"
-        assert set(body["availability"]) == {"claude", "codex", "opencode", "agy", "coreagent"}
+        assert set(body["availability"]) == {"codex", "opencode", "agy", "coreagent"}
 
     def test_two_slots_are_independent(self, client: TestClient) -> None:
-        client.put("/api/settings/agent-defaults", json={"role": "main", "agent_kernel": "claude"})
+        client.put("/api/settings/agent-defaults", json={"role": "main", "agent_kernel": "agy"})
         body = client.put(
             "/api/settings/agent-defaults", json={"role": "worker", "agent_kernel": "codex"}
         ).json()
 
-        assert body["main"]["agent_kernel"] == "claude"
+        assert body["main"]["agent_kernel"] == "agy"
         assert body["worker"]["agent_kernel"] == "codex"
         assert body["worker"]["follows_main"] is False
 
     def test_worker_can_go_back_to_following(self, client: TestClient) -> None:
-        client.put("/api/settings/agent-defaults", json={"role": "main", "agent_kernel": "claude"})
+        client.put("/api/settings/agent-defaults", json={"role": "main", "agent_kernel": "agy"})
         client.put("/api/settings/agent-defaults", json={"role": "worker", "agent_kernel": "codex"})
         body = client.put(
             "/api/settings/agent-defaults",
@@ -83,7 +83,7 @@ class TestAgentDefaultsEndpoint:
 
         assert body["worker"]["agent_kernel"] is None
         assert body["worker"]["follows_main"] is True
-        assert body["worker"]["effective_kernel"] == "claude"
+        assert body["worker"]["effective_kernel"] == "agy"
 
     def test_main_cannot_follow_itself(self, client: TestClient) -> None:
         resp = client.put(

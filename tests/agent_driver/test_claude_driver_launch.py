@@ -11,13 +11,12 @@ import stat
 # 触发 driver 注册
 from pathlib import Path
 
-import frago.agent_driver.drivers.claude as claude_driver  # noqa: F401
-from frago.agent_driver import load_driver
+import frago.agent_driver.drivers.claude as claude_driver
 from frago.agent_driver.driver import LaunchCtx
 
 
 def test_launch_command_includes_skip_permissions() -> None:
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(LaunchCtx(cwd="/tmp", session_id="s1"))
     assert "--dangerously-skip-permissions" in cmd
     assert cmd.startswith("claude")
@@ -25,7 +24,7 @@ def test_launch_command_includes_skip_permissions() -> None:
 
 def test_launch_derives_uuid5_by_default() -> None:
     """默认（非 native）：frago 标识经 uuid5 派生成合法 claude 会话 id。"""
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(LaunchCtx(cwd="/tmp", session_id="thread-xyz"))
     derived = claude_driver.claude_session_uuid("thread-xyz")
     assert f"--session-id {derived}" in cmd
@@ -49,7 +48,7 @@ def test_launch_resumes_when_transcript_exists(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(tc, "locate_transcript", _locate)
 
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(LaunchCtx(cwd="/home/u", session_id="thread-xyz"))
     assert f"--resume {derived}" in cmd
     assert "--session-id" not in cmd
@@ -61,7 +60,7 @@ def test_launch_session_id_when_transcript_absent(monkeypatch) -> None:
 
     monkeypatch.setattr(tc, "locate_transcript", lambda *_a, **_k: None)
 
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     derived = claude_driver.claude_session_uuid("thread-new")
     cmd = driver.launch_command(LaunchCtx(cwd="/home/u", session_id="thread-new"))
     assert f"--session-id {derived}" in cmd
@@ -79,7 +78,7 @@ def test_launch_resumes_raw_id_when_native_and_transcript_exists(monkeypatch) ->
     monkeypatch.setattr(tc, "locate_transcript", lambda *_a, **_k: Path("/tmp/x.jsonl"))
 
     real_sid = "7f3c2a10-0b1d-4e2f-9a8b-1c2d3e4f5a6b"
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(
         LaunchCtx(cwd="/tmp", session_id=real_sid, native_session_id=True)
     )
@@ -100,7 +99,7 @@ def test_launch_creates_raw_id_when_native_and_no_transcript(monkeypatch) -> Non
     monkeypatch.setattr(tc, "locate_transcript", lambda *_a, **_k: None)
 
     fresh_sid = "1c9e5d84-77aa-4a31-8f60-2b5d9c3e7a04"
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(
         LaunchCtx(cwd="/tmp", session_id=fresh_sid, native_session_id=True)
     )
@@ -116,7 +115,7 @@ def test_launch_without_profile_env_has_no_settings_flag() -> None:
     只有会话身份（FRAGO_*）那几项时不加 ``--settings``：它们与 settings.json 不同名，
     照旧走会话环境。
     """
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(
         LaunchCtx(cwd="/tmp", session_id="s1", env={"FRAGO_CONV_KEY": "x"})
     )
@@ -132,7 +131,7 @@ def test_launch_passes_profile_env_through_settings_file(monkeypatch, tmp_path) 
     """
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     cmd = driver.launch_command(
         LaunchCtx(
             cwd="/tmp",
@@ -162,7 +161,7 @@ def test_launch_settings_file_is_overwritten_per_session(monkeypatch, tmp_path) 
     """同一场会话重新拉起时，设置文件被这一轮的值覆盖，不留上一轮的残留。"""
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
 
-    driver = load_driver("claude")
+    driver = claude_driver.CLAUDE_DRIVER
     for key in ("first-key", "second-key"):
         driver.launch_command(
             LaunchCtx(

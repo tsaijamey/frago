@@ -557,10 +557,16 @@ def probe_single_harness(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Probe one harness's official subscription status in an isolated clean environment."""
+    from frago.init.profile_targets import active_harness_targets
+    from frago.ontology.runtime import is_kernel_disabled
+
     norm_agent = str(agent_type or "").strip().lower()
-    if norm_agent not in HARNESS_TARGETS:
+    if is_kernel_disabled(norm_agent):
+        raise ValueError(f"Harness '{agent_type}' is temporarily disabled")
+    active_targets = active_harness_targets()
+    if norm_agent not in active_targets:
         raise ValueError(
-            f"Unknown harness '{agent_type}' (expected one of: {', '.join(HARNESS_TARGETS)})"
+            f"Unknown harness '{agent_type}' (expected one of: {', '.join(active_targets)})"
         )
 
     eff_timeout_ms = int(
@@ -753,18 +759,23 @@ def probe_all_harnesses(
     previous_by_agent: Mapping[str, Mapping[str, Any]] | None = None,
     store: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """Concurrently probe selected (or all 5) harnesses with per-harness failure isolation."""
+    """Concurrently probe selected (or all active) harnesses with per-harness failure isolation."""
+    from frago.init.profile_targets import active_harness_targets
+    from frago.ontology.runtime import is_kernel_disabled
+
+    active_targets = active_harness_targets()
     if harnesses:
         targets = [
             str(h).strip().lower()
             for h in harnesses
-            if str(h).strip().lower() in HARNESS_TARGETS
+            if str(h).strip().lower() in active_targets
+            and not is_kernel_disabled(str(h).strip().lower())
         ]
         # Preserve canonical display order and deduplicate
         target_set = set(targets)
-        ordered = [h for h in HARNESS_TARGETS if h in target_set]
+        ordered = [h for h in active_targets if h in target_set]
     else:
-        ordered = list(HARNESS_TARGETS)
+        ordered = list(active_targets)
 
     if not ordered:
         return []

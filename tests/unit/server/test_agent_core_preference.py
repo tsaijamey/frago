@@ -159,13 +159,13 @@ class TestAgentCoreEndpoint:
         monkeypatch.setattr(agent_core, "core_installed", lambda _t: False)
         avail_from_init = settings_routes._agent_core_availability()
         assert set(avail_from_init.keys()) == {
-            "claude",
             "opencode",
             "codex",
             "coreagent",
             "agy",
         }
         assert all(v is False for v in avail_from_init.values())
+        assert "claude" not in avail_from_init
         assert "cursor" not in avail_from_init
         assert "cline" not in avail_from_init
 
@@ -174,7 +174,6 @@ class TestAgentCoreEndpoint:
         monkeypatch.setattr(settings_routes, "core_installed", lambda _t: False)
         avail_from_settings = settings_routes._agent_core_availability()
         assert set(avail_from_settings.keys()) == {
-            "claude",
             "opencode",
             "codex",
             "coreagent",
@@ -201,7 +200,6 @@ class TestAgentCoreEndpoint:
         body = resp.json()
         assert body["agent_core"] == target_core
         assert set(body["available"].keys()) == {
-            "claude",
             "opencode",
             "codex",
             "coreagent",
@@ -250,7 +248,7 @@ class TestResolveAgentType:
         config_manager.save_config(Config(agent_core="opencode"))
 
         assert AgentSession("id-1", "/tmp").agent_type == "opencode"
-        assert AgentSession("id-2", "/tmp", agent_type="claude").agent_type == "claude"
+        assert AgentSession("id-2", "/tmp", agent_type="codex").agent_type == "codex"
 
 
 class TestStartEndpointsPassCore:
@@ -358,13 +356,13 @@ class TestCliDefault:
         config_manager.save_config(Config(agent_core="opencode"))
         assert self._run(monkeypatch, ["hello"])["agent_type"] == "opencode"
 
-        config_manager.save_config(Config(agent_core="claude"))
-        assert self._run(monkeypatch, ["hello"])["agent_type"] == "claude"
+        config_manager.save_config(Config(agent_core="codex"))
+        assert self._run(monkeypatch, ["hello"])["agent_type"] == "codex"
 
     def test_explicit_flag_overrides_config(self, monkeypatch: pytest.MonkeyPatch):
         config_manager.save_config(Config(agent_core="opencode"))
-        seen = self._run(monkeypatch, ["hello", "--agent-type", "claude"])
-        assert seen["agent_type"] == "claude"
+        seen = self._run(monkeypatch, ["hello", "--agent-type", "codex"])
+        assert seen["agent_type"] == "codex"
 
 
 # ============================================================
@@ -387,16 +385,16 @@ class TestFallBackToBuiltInCore:
     def test_keeps_the_preference_when_it_is_installed(self, monkeypatch: pytest.MonkeyPatch):
         from frago.init.agent_core import resolve_agent_core
 
-        self._stub(monkeypatch, {"claude"})
-        assert resolve_agent_core("claude") == ("claude", None)
+        self._stub(monkeypatch, {"codex"})
+        assert resolve_agent_core("codex") == ("codex", None)
 
     def test_falls_back_and_explains_when_missing(self, monkeypatch: pytest.MonkeyPatch):
         from frago.init.agent_core import resolve_agent_core
 
         self._stub(monkeypatch, set())
-        core, note = resolve_agent_core("claude")
+        core, note = resolve_agent_core("codex")
         assert core == "coreagent"
-        assert note and "claude" in note and "coreagent" in note
+        assert note and "codex" in note and "coreagent" in note
 
     def test_built_in_core_missing_stays_put_for_a_specific_error(
         self, monkeypatch: pytest.MonkeyPatch
@@ -422,7 +420,7 @@ class TestFallBackToBuiltInCore:
 
         self._stub(monkeypatch, set())
         monkeypatch.setattr(agent_command, "_worker_bound_connection", lambda _a=None: None)
-        config_manager.save_config(Config(main_agent_kernel="claude"))
+        config_manager.save_config(Config(main_agent_kernel="codex"))
 
         def _not_driver(*_args, **_kwargs):
             raise AssertionError("默认内核没装时不该走到驱动层")
@@ -432,7 +430,7 @@ class TestFallBackToBuiltInCore:
         res = CliRunner().invoke(agent_command.agent_run, ["hello"])
 
         assert res.exit_code == 3
-        assert "claude" in res.stderr
+        assert "codex" in res.stderr
 
     def test_availability_includes_the_built_in_core(self, monkeypatch: pytest.MonkeyPatch):
         from frago.init import agent_core
@@ -692,7 +690,7 @@ class TestTmuxSessionStillEmitsTheSameEvents:
         from frago.server.services.agent_service import AgentSession
         from frago.session.parser import ParsedRecord
 
-        session = AgentSession("i-1", "/tmp", agent_type="claude")
+        session = AgentSession("i-1", "/tmp", agent_type="codex")
         await session._emit_record(
             ParsedRecord(
                 uuid="u1",

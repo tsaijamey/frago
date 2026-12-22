@@ -101,11 +101,11 @@ class TestMainRolePriority:
     def test_p3_global_default_when_the_post_follows_main(self) -> None:
         d = project_role_kernel_decision(
             role=ROLE_MAIN,
-            main_agent_kernel="claude",
+            main_agent_kernel="codex",
             employee_kernel="agy",
             employee_kernel_mode="follow_main",
         )
-        assert d.resolved_kernel == "claude"
+        assert d.resolved_kernel == "codex"
         assert d.resolution_source == RESOLUTION_MAIN_DEFAULT
 
     def test_legacy_post_without_kernel_mode_follows_the_global_default(self) -> None:
@@ -166,10 +166,10 @@ class TestWorkerRolePriority:
     def test_w3_follows_the_main_default_when_the_slot_is_unset(self, blank) -> None:
         d = project_role_kernel_decision(
             role=ROLE_WORKER,
-            main_agent_kernel="claude",
+            main_agent_kernel="agy",
             worker_agent_kernel=blank,
         )
-        assert d.resolved_kernel == "claude"
+        assert d.resolved_kernel == "agy"
         assert d.resolution_source == RESOLUTION_MAIN_DEFAULT
         assert d.note is not None
 
@@ -177,11 +177,11 @@ class TestWorkerRolePriority:
         # 员工岗位专配只在主会话那一侧有意义：Worker 派活不认员工岗位。
         d = project_role_kernel_decision(
             role=ROLE_WORKER,
-            main_agent_kernel="claude",
+            main_agent_kernel="codex",
             employee_kernel="agy",
             employee_kernel_mode="pinned",
         )
-        assert d.resolved_kernel == "claude"
+        assert d.resolved_kernel == "codex"
         assert d.resolution_source == RESOLUTION_MAIN_DEFAULT
 
 
@@ -336,12 +336,12 @@ class TestSetRoleAgentKernelContract:
         result = runtime.set_role_kernel(
             owner,
             role_id=ROLE_MAIN,
-            agent_kernel_id="claude",
-            available_kernels={"claude": KERNEL_READY},
+            agent_kernel_id="agy",
+            available_kernels={"agy": KERNEL_READY},
             apply=lambda role, kernel: applied.append((role, kernel)),
         )
         assert result["status"] == "ok"
-        assert applied == [(ROLE_MAIN, "claude")]
+        assert applied == [(ROLE_MAIN, "agy")]
 
     def test_worker_may_follow_main(
         self, runtime: RoleKernelDefaultRuntime, owner: Actor
@@ -422,7 +422,7 @@ class TestSetRoleAgentKernelContract:
         result = runtime.set_role_kernel(
             owner,
             role_id=ROLE_MAIN,
-            agent_kernel_id="claude",
+            agent_kernel_id="agy",
             available_kernels={},
             apply=lambda _role, _kernel: None,
         )

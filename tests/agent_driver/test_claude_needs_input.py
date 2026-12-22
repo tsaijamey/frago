@@ -7,11 +7,10 @@ MUST 不误命中正常空输入框 ``_READY_BOX``（``❯ `` 行尾为空）与
 from __future__ import annotations
 
 import frago.agent_driver.drivers.claude as claude_mod
-from frago.agent_driver.driver import load_driver
 
 
 def test_claude_registers_needs_input_signal():
-    driver = load_driver("claude")
+    driver = claude_mod.CLAUDE_DRIVER
     assert driver.needs_input_signal is not None
     assert driver.needs_input_signal.name == "claude-needs-input"
 

@@ -129,6 +129,11 @@ class GovernanceProfile(StrEnum):
 GOVERNANCE_PROFILE_MINIMAL_GUARDRAIL: str = GovernanceProfile.MINIMAL_GUARDRAIL.value
 GOVERNANCE_PROFILE_WORKBENCH_ORCHESTRATED: str = GovernanceProfile.WORKBENCH_ORCHESTRATED.value
 
+#: 代码层临时禁用的 AgentKernel 闭集（单一权威总闸）。
+#: 未来需要恢复支持时，仅需将此集合置空 frozenset() 并同步 frago.json 的 disabled_values 即可全链路无损复原。
+DISABLED_AGENT_KERNELS: frozenset[str] = frozenset({"claude"})
+
+#: 全量历史声明过的内核闭集（保留供历史记录反序列化与溯源）。
 SESSION_VALID_KERNELS: tuple[str, ...] = (
     "claude",
     "codex",
@@ -136,6 +141,45 @@ SESSION_VALID_KERNELS: tuple[str, ...] = (
     "agy",
     "coreagent",
 )
+
+#: 当前代码层启用、允许识别/探测/展示/启动/派活的活跃内核闭集。
+ACTIVE_AGENT_KERNELS: tuple[str, ...] = tuple(
+    k for k in SESSION_VALID_KERNELS if k not in DISABLED_AGENT_KERNELS
+)
+
+
+def normalize_kernel_id(raw: str | None) -> str:
+    """将内核名或历史家族名归一化为规范 AgentKernel 标识（如 ``claude-code`` -> ``claude``）。"""
+    s = str(raw or "").strip().lower()
+    return "claude" if s in ("claude-code", "claude_code") else s
+
+
+def is_kernel_disabled(kernel: str | None) -> bool:
+    """检查内核是否处于代码层临时禁用总闸内（动态读取 ``DISABLED_AGENT_KERNELS`` 以便可测与回滚）。"""
+    norm = normalize_kernel_id(kernel)
+    return bool(norm) and norm in DISABLED_AGENT_KERNELS
+
+
+def active_agent_kernels() -> tuple[str, ...]:
+    """返回当前活跃可用的 AgentKernel 闭集（动态排除 ``DISABLED_AGENT_KERNELS``）。"""
+    return tuple(k for k in SESSION_VALID_KERNELS if k not in DISABLED_AGENT_KERNELS)
+
+
+#: 一家内核在本机的可用性五态。``unknown`` = 判不出，按放行处理；``disabled`` = 代码层临时禁用。
+KERNEL_READY: str = "ready"
+KERNEL_NOT_INSTALLED: str = "not_installed"
+KERNEL_NO_CONNECTION: str = "no_connection"
+KERNEL_DISABLED: str = "disabled"
+KERNEL_UNKNOWN: str = "unknown"
+KERNEL_UNAVAILABLE_STATES: tuple[str, ...] = (
+    KERNEL_NOT_INSTALLED,
+    KERNEL_NO_CONNECTION,
+    KERNEL_DISABLED,
+)
+
+#: 代码层禁用原因代号增量。
+REASON_DEFAULT_DISABLED: str = "agent.defaultDisabled"
+REASON_KERNEL_DISABLED: str = "agent.temporarilyDisabled"
 
 #: 本机机器级「默认内核」角色的两个子角色。与 ``frago.json`` 里
 #: ``MachineKernelDefaultRole.subroles`` 同名，这里只是给代码一个说得出口的常量。
@@ -156,13 +200,6 @@ EMPLOYEE_KERNEL_MODES: tuple[str, ...] = (KERNEL_MODE_FOLLOW_MAIN, KERNEL_MODE_P
 ROLE_TYPE_MANAGEMENT: str = "management"
 ROLE_TYPE_EXECUTION: str = "execution"
 EMPLOYEE_ROLE_TYPES: tuple[str, ...] = (ROLE_TYPE_MANAGEMENT, ROLE_TYPE_EXECUTION)
-
-#: 一家内核在本机的可用性四态。``unknown`` = 判不出，按放行处理。
-KERNEL_READY: str = "ready"
-KERNEL_NOT_INSTALLED: str = "not_installed"
-KERNEL_NO_CONNECTION: str = "no_connection"
-KERNEL_UNKNOWN: str = "unknown"
-KERNEL_UNAVAILABLE_STATES: tuple[str, ...] = (KERNEL_NOT_INSTALLED, KERNEL_NO_CONNECTION)
 
 SESSION_VALID_LIFECYCLE_STATES: tuple[str, ...] = tuple(s.value for s in SessionLifecycleState)
 SESSION_VALID_ORIGINS: tuple[str, ...] = tuple(s.value for s in SessionOriginState)
@@ -1070,12 +1107,12 @@ def build_set_role_agent_kernel_contract(
             ),
             ConditionCheck(
                 description=(
-                    "agent_kernel_id MUST be one of the five AgentKernel values, or 'follow_main' "
+                    "agent_kernel_id MUST be one of the active AgentKernel values, or 'follow_main' "
                     "on the worker role only (the main role is the thing being followed; it cannot follow itself)."
                 ),
                 predicate=lambda args: (
                     (kernel := str(args.get("agent_kernel_id", "")).strip().lower())
-                    in SESSION_VALID_KERNELS
+                    in active_agent_kernels()
                     or (
                         kernel == FOLLOW_MAIN_SENTINEL
                         and str(args.get("role_id", "")).strip().lower() == ROLE_WORKER
@@ -3270,7 +3307,7 @@ def build_probe_harness_subscription_contract(
         preconditions=(
             ConditionCheck(
                 description="agent_kernel_id MUST belong to the active AgentKernel closed set.",
-                predicate=lambda args: str(args.get("agent_kernel_id") or "").strip().lower() in SESSION_VALID_KERNELS,
+                predicate=lambda args: str(args.get("agent_kernel_id") or "").strip().lower() in active_agent_kernels(),
             ),
             ConditionCheck(
                 description="clean_env_verified MUST be True.",
@@ -3401,7 +3438,7 @@ def build_dispatch_employee_clone_with_routing_contract(
             ),
             ConditionCheck(
                 description="target_harness MUST belong to active AgentKernel closed set.",
-                predicate=lambda args: str(args.get("target_harness") or "").strip().lower() in SESSION_VALID_KERNELS,
+                predicate=lambda args: str(args.get("target_harness") or "").strip().lower() in active_agent_kernels(),
             ),
             ConditionCheck(
                 description="Official routing requires non-coreagent subscribed harness; API profile routing requires channel compatibility.",
@@ -3421,6 +3458,52 @@ def build_dispatch_employee_clone_with_routing_contract(
                     isinstance(ctx.get("result"), Mapping)
                     and ctx["result"].get("routing_validated") is True
                 ),
+            ),
+        ),
+    )
+
+
+def build_clear_runtime_quota_signals_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `clear_runtime_quota_signals` kinetic action contract (v1.3.1 Gate 3)."""
+
+    def _valid_optional_harness(args: Mapping[str, Any]) -> bool:
+        raw = args.get("harness")
+        if raw is None or not str(raw).strip():
+            return True
+        return normalize_kernel_id(str(raw)) in active_agent_kernels()
+
+    def _post_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        return (
+            res.get("ok") is True
+            and isinstance(res.get("cleared_count"), int)
+            and int(res["cleared_count"]) >= 0
+            and isinstance(res.get("quota_signals"), list)
+        )
+
+    insp = introspector if introspector is not None else OntologyIntrospector()
+    return insp.build_action_contract(
+        "clear_runtime_quota_signals",
+        preconditions=(
+            ConditionCheck(
+                description="harness (when supplied) MUST belong to the active AgentKernel closed set.",
+                predicate=_valid_optional_harness,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Clearing runtime quota signals NEVER mutates profiles.json or config.json.",
+                predicate=lambda args: args.get("mutates_global_config") is not True,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns ok=True, non-negative cleared_count, and updated quota_signals list.",
+                predicate=_post_ok,
             ),
         ),
     )

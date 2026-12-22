@@ -32,7 +32,7 @@ def test_single_pass_probe_ttl_cache_config_invalidation_and_refresh(
 ) -> None:
     cfg_path = tmp_path / "config.json"
     prof_path = tmp_path / "profiles.json"
-    cfg_path.write_text('{"main_agent_kernel": "claude"}\n', encoding="utf-8")
+    cfg_path.write_text('{"main_agent_kernel": "agy"}\n', encoding="utf-8")
     prof_path.write_text('{"profiles": []}\n', encoding="utf-8")
 
     monkeypatch.setattr(config_manager, "CONFIG_PATH", cfg_path)
@@ -42,7 +42,6 @@ def test_single_pass_probe_ttl_cache_config_invalidation_and_refresh(
 
     calls: dict[str, int] = {}
     drivers = {
-        "claude": _fake_driver("claude", calls, "/usr/local/bin/claude"),
         "codex": _fake_driver("codex", calls, "/usr/local/bin/codex"),
         "agy": _fake_driver("agy", calls, "/usr/local/bin/agy"),
         "opencode": _fake_driver("opencode", calls, None),
@@ -62,30 +61,30 @@ def test_single_pass_probe_ttl_cache_config_invalidation_and_refresh(
     r1 = client.get("/api/workbench/agents")
     assert r1.status_code == 200
     body1 = r1.json()
-    assert calls == {"claude": 1, "codex": 1, "agy": 1, "opencode": 1}
-    assert body1["availability"]["claude"] == "ready"
+    assert calls == {"codex": 1, "agy": 1, "opencode": 1}
+    assert body1["availability"]["agy"] == "ready"
     assert body1["availability"]["opencode"] == "not_installed"
     assert body1["availability"]["coreagent"] == "ready"
 
     # 2. 短 TTL 内二次请求：命中缓存，0 次额外探测
     r2 = client.get("/api/workbench/agents")
     assert r2.status_code == 200
-    assert calls == {"claude": 1, "codex": 1, "agy": 1, "opencode": 1}
+    assert calls == {"codex": 1, "agy": 1, "opencode": 1}
 
     # 3. 配置文件发生变更（模拟设置页或外部 CLI 修改 config.json）：缓存自动失效并重新单次探测
     cfg_path.write_text('{"main_agent_kernel": "codex", "updated": true}\n', encoding="utf-8")
     r3 = client.get("/api/workbench/agents")
     assert r3.status_code == 200
-    assert calls == {"claude": 2, "codex": 2, "agy": 2, "opencode": 2}
+    assert calls == {"codex": 2, "agy": 2, "opencode": 2}
 
     # 4. 显式 ?refresh=1 强制绕过缓存重探
     r4 = client.get("/api/workbench/agents?refresh=1")
     assert r4.status_code == 200
-    assert calls == {"claude": 3, "codex": 3, "agy": 3, "opencode": 3}
+    assert calls == {"codex": 3, "agy": 3, "opencode": 3}
 
     # 5. invalidate_agents_cache() 显式清空后下一次请求立即重探
     workbench_agents.invalidate_agents_cache()
     r5 = client.get("/api/workbench/agents")
     assert r5.status_code == 200
-    assert calls == {"claude": 4, "codex": 4, "agy": 4, "opencode": 4}
+    assert calls == {"codex": 4, "agy": 4, "opencode": 4}
     workbench_agents.invalidate_agents_cache()

@@ -171,8 +171,12 @@ def find_agent_cli(agent_type: str) -> str | None:
     claude keeps its deep Node-version-manager search (npm-installed); agy
     checks ``~/.local/bin/agy`` first; other agents fall back to PATH plus
     common system/Homebrew locations. Returns the full path, or None if not
-    found.
+    found (or temporarily disabled via ontology killswitch).
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled(agent_type):
+        return None
     if agent_type == "claude":
         return find_claude_cli()
     if agent_type == "agy":
@@ -194,10 +198,14 @@ def find_agent_cli(agent_type: str) -> str | None:
 def find_claude_cli() -> str | None:
     """Find claude CLI executable path.
 
-    Returns full path to claude executable, or None if not found.
+    Returns full path to claude executable, or None if not found (or temporarily disabled).
     Searches common npm global install locations if not in PATH,
     including Node version managers (nvm, fnm, volta, asdf) and pnpm.
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled("claude"):
+        return None
     # Try PATH first
     path = shutil.which("claude")
     if path:

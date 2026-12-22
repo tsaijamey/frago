@@ -84,6 +84,361 @@ def status_file_path() -> Path:
     return ranking_dir() / "refresh_status.json"
 
 
+def quota_signals_path() -> Path:
+    return ranking_dir() / "quota-signals.json"
+
+
+QUOTA_SIGNAL_RATE_LIMIT_COOLDOWN_S: int = 30 * 60
+QUOTA_SIGNAL_EXHAUSTED_COOLDOWN_S: int = 2 * 3600
+QUOTA_SIGNAL_ESCALATE_WINDOW_S: int = 15 * 60
+QUOTA_SIGNAL_WS_THROTTLE_S: float = 5.0
+
+_QUOTA_SIGNAL_LOCK = threading.Lock()
+_LAST_SIGNAL_BROADCAST: dict[tuple[str, str, str], float] = {}
+_LAST_AGY_REFRESH_TRIGGER: float = 0.0
+
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"(?i:quota\s+exceeded|insufficient\s+(?:credit|balance|quota)"
+    r"|you\s+have\s+reached\s+your\s+(?:usage\s+)?limit"
+    r"|usage\s+limit\s+(?:reached|exceeded)"
+    r"|credit\s+balance\s+is\s+too\s+low)"
+)
+_RATE_LIMIT_RE = re.compile(
+    r"(?i:\b(?:http\s*)?429\b|rate[_\s-]*limit(?:ed|s)?|too\s+many\s+requests|resource_exhausted)"
+)
+
+
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+    except ValueError:
+        return None
+
+
+def load_quota_signals(
+    *,
+    now_utc: datetime | None = None,
+    prune_expired: bool = True,
+) -> list[dict[str, Any]]:
+    """Load active, non-expired `RuntimeQuotaSignal` records from `quota-signals.json`.
+
+    Automatically filters out expired cooldowns and disabled harnesses (auto-healing).
+    """
+    from frago.init.profile_targets import DISPLAY_NAMES
+    from frago.ontology.runtime import is_kernel_disabled
+
+    path = quota_signals_path()
+    if not path.is_file():
+        return []
+
+    ref = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    try:
+        raw_data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    entries = raw_data.get("signals") if isinstance(raw_data, dict) else (raw_data if isinstance(raw_data, list) else [])
+    if not isinstance(entries, list):
+        return []
+
+    active: list[dict[str, Any]] = []
+    dirty = False
+    for item in entries:
+        if not isinstance(item, Mapping):
+            dirty = True
+            continue
+        harness = str(item.get("harness") or "").strip().lower()
+        kind = str(item.get("kind") or "").strip().lower()
+        if not harness or kind not in ("rate_limited", "quota_exhausted") or is_kernel_disabled(harness):
+            dirty = True
+            continue
+        cd_dt = _parse_iso_utc(str(item.get("cooldown_until") or ""))
+        if cd_dt is None or cd_dt <= ref:
+            dirty = True
+            continue
+        remaining_s = max(0, int((cd_dt - ref).total_seconds()))
+        model_group = str(item.get("model_group") or "default").strip().lower() or "default"
+        sig_id = str(item.get("signal_id") or f"{harness}:{model_group}:{kind}").strip()
+        active.append(
+            {
+                "signal_id": sig_id,
+                "harness": harness,
+                "display_name": DISPLAY_NAMES.get(harness, harness),
+                "model_group": model_group,
+                "kind": kind,
+                "source": str(item.get("source") or "driver_pane"),
+                "observed_at": str(item.get("observed_at") or ""),
+                "cooldown_until": str(item.get("cooldown_until") or ""),
+                "remaining_seconds": remaining_s,
+                "hit_count": max(1, int(item.get("hit_count") or 1)),
+                "summary": str(item.get("summary") or "")[:180],
+            }
+        )
+
+    if dirty and prune_expired:
+        with contextlib.suppress(Exception):
+            with locked_file(path, exclusive=True, timeout_s=1.0):
+                payload = {
+                    "schema_version": SCHEMA_VERSION,
+                    "updated_at": ref.isoformat(timespec="seconds"),
+                    "signals": active,
+                }
+                atomic_write_text(
+                    path,
+                    json.dumps(sanitize_snapshot_secrets(payload), ensure_ascii=False, indent=2) + "\n",
+                    save_lkg=False,
+                )
+
+    return active
+
+
+def record_quota_signal(
+    harness: str,
+    *,
+    kind: str = "rate_limited",
+    model_group: str = "default",
+    source: str = "driver_pane",
+    summary: str | None = None,
+    reset_at: str | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Atomically record a sanitized runtime 429 / quota-exhausted signal.
+
+    Returns ``(recorded_signal, should_broadcast)``. Deduplicates by
+    ``(harness, model_group)`` and escalates 2 consecutive ``rate_limited`` hits
+    within 15 minutes to ``quota_exhausted``.
+    """
+    import time as _time
+
+    from frago.init.profile_targets import DISPLAY_NAMES
+    from frago.ontology.runtime import active_agent_kernels, is_kernel_disabled, normalize_kernel_id
+
+    norm_h = normalize_kernel_id(harness)
+    norm_kind = str(kind or "rate_limited").strip().lower()
+    norm_grp = str(model_group or "default").strip().lower() or "default"
+    if not norm_h or is_kernel_disabled(norm_h) or norm_h not in active_agent_kernels():
+        return None, False
+    if norm_kind not in ("rate_limited", "quota_exhausted"):
+        return None, False
+
+    ref = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    ref_local = ref.astimezone()
+    path = quota_signals_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with _QUOTA_SIGNAL_LOCK:
+        with locked_file(path, exclusive=True, timeout_s=2.0):
+            existing_active = load_quota_signals(now_utc=ref, prune_expired=False)
+            remaining: list[dict[str, Any]] = []
+            prev: dict[str, Any] | None = None
+            for item in existing_active:
+                if item["harness"] == norm_h and item["model_group"] == norm_grp:
+                    prev = item
+                else:
+                    remaining.append(item)
+
+            prev_kind = prev["kind"] if prev else None
+            hit_count = int(prev["hit_count"]) + 1 if prev else 1
+            effective_kind = norm_kind
+
+            if prev is not None and prev_kind == "quota_exhausted":
+                effective_kind = "quota_exhausted"
+            elif prev is not None and prev_kind == "rate_limited" and norm_kind == "rate_limited":
+                prev_obs = _parse_iso_utc(prev.get("observed_at"))
+                if prev_obs is not None and (ref - prev_obs).total_seconds() <= QUOTA_SIGNAL_ESCALATE_WINDOW_S:
+                    effective_kind = "quota_exhausted"
+
+            # Compute cooldown_until
+            reset_dt = _parse_iso_utc(reset_at)
+            if effective_kind == "quota_exhausted":
+                if reset_dt is not None and reset_dt > ref:
+                    cd_dt = reset_dt
+                else:
+                    cd_dt = ref + timedelta(seconds=QUOTA_SIGNAL_EXHAUSTED_COOLDOWN_S)
+            else:
+                cd_dt = ref + timedelta(seconds=QUOTA_SIGNAL_RATE_LIMIT_COOLDOWN_S)
+
+            default_summary = (
+                "运行期捕获周期配额耗尽信号，已进入冷却与混合分流"
+                if effective_kind == "quota_exhausted"
+                else "运行期捕获 429 速率限制，已临时进入混合分流冷却"
+            )
+            clean_summary = str(sanitize_snapshot_secrets((summary or default_summary).strip()))[:180]
+            sig_id = f"{norm_h}:{norm_grp}:{effective_kind}"
+            record: dict[str, Any] = {
+                "signal_id": sig_id,
+                "harness": norm_h,
+                "display_name": DISPLAY_NAMES.get(norm_h, norm_h),
+                "model_group": norm_grp,
+                "kind": effective_kind,
+                "source": str(source or "driver_pane"),
+                "observed_at": ref_local.isoformat(timespec="seconds"),
+                "cooldown_until": cd_dt.astimezone().isoformat(timespec="seconds"),
+                "remaining_seconds": max(0, int((cd_dt - ref).total_seconds())),
+                "hit_count": hit_count,
+                "summary": clean_summary,
+            }
+            remaining.append(record)
+
+            payload = sanitize_snapshot_secrets(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "updated_at": ref_local.isoformat(timespec="seconds"),
+                    "signals": remaining,
+                }
+            )
+            atomic_write_text(
+                path,
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                save_lkg=False,
+            )
+
+        # Broadcast on first record or escalation, with 5s throttle on repeated same-kind hits
+        now_mono = _time.monotonic()
+        bkey = (norm_h, norm_grp, effective_kind)
+        is_new_or_escalated = prev is None or prev_kind != effective_kind
+        last_sent = _LAST_SIGNAL_BROADCAST.get(bkey, 0.0)
+        should_broadcast = is_new_or_escalated or (now_mono - last_sent) >= QUOTA_SIGNAL_WS_THROTTLE_S
+        if should_broadcast:
+            _LAST_SIGNAL_BROADCAST[bkey] = now_mono
+            with contextlib.suppress(Exception):
+                next_revisions(load_latest_snapshot(), bump_ranking=True)
+
+    return record, should_broadcast
+
+
+def clear_quota_signals(
+    *,
+    signal_id: str | None = None,
+    harness: str | None = None,
+    model_group: str | None = None,
+    now_utc: datetime | None = None,
+) -> tuple[int, list[dict[str, Any]]]:
+    """Atomically clear matching active runtime quota signals (idempotent).
+
+    Match priority: ``signal_id`` > ``harness`` (+ optional ``model_group``) > clear all.
+    Returns ``(cleared_count, remaining_active_signals)``.
+    """
+    from frago.ontology.runtime import normalize_kernel_id
+
+    ref = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+    path = quota_signals_path()
+    clean_sig_id = (signal_id or "").strip()
+    clean_harness = normalize_kernel_id(harness) if harness and harness.strip() else ""
+    clean_group = (model_group or "").strip().lower()
+
+    with _QUOTA_SIGNAL_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with locked_file(path, exclusive=True, timeout_s=2.0):
+            active = load_quota_signals(now_utc=ref, prune_expired=False)
+            kept: list[dict[str, Any]] = []
+            cleared = 0
+            for item in active:
+                matched = False
+                if clean_sig_id:
+                    matched = item.get("signal_id") == clean_sig_id
+                elif clean_harness:
+                    matched = item.get("harness") == clean_harness and (
+                        not clean_group or item.get("model_group") == clean_group
+                    )
+                else:
+                    matched = True
+                if matched:
+                    cleared += 1
+                else:
+                    kept.append(item)
+
+            payload = sanitize_snapshot_secrets(
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "updated_at": ref.astimezone().isoformat(timespec="seconds"),
+                    "signals": kept,
+                }
+            )
+            atomic_write_text(
+                path,
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                save_lkg=False,
+            )
+
+        if cleared > 0:
+            _LAST_SIGNAL_BROADCAST.clear()
+
+    return cleared, kept
+
+
+def observe_runtime_quota_text(
+    harness: str,
+    control_text: str,
+    *,
+    model_group: str = "default",
+    source: str = "driver_pane",
+    trigger_agy_refresh: bool = True,
+) -> dict[str, Any] | None:
+    """Classify an isolated driver control-area snippet and record a runtime quota signal if matched.
+
+    MUST ONLY be called on isolated control-region / error-status lines (NEVER arbitrary assistant prose).
+    """
+    if not control_text or not control_text.strip():
+        return None
+    kind: str | None = None
+    if _QUOTA_EXHAUSTED_RE.search(control_text):
+        kind = "quota_exhausted"
+    elif _RATE_LIMIT_RE.search(control_text):
+        kind = "rate_limited"
+    if kind is None:
+        return None
+
+    try:
+        recorded, should_broadcast = record_quota_signal(
+            harness,
+            kind=kind,
+            model_group=model_group,
+            source=source,
+        )
+    except Exception:
+        return None
+
+    if (
+        recorded is not None
+        and should_broadcast
+        and trigger_agy_refresh
+        and recorded.get("harness") == "agy"
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    ):
+        _maybe_trigger_agy_sub_refresh_async()
+    return recorded
+
+
+def _maybe_trigger_agy_sub_refresh_async() -> None:
+    """On first live `agy` 429/quota hit, trigger one lightweight `agy`-only subscription probe."""
+    global _LAST_AGY_REFRESH_TRIGGER
+    import time as _time
+
+    now = _time.monotonic()
+    with _QUOTA_SIGNAL_LOCK:
+        if (now - _LAST_AGY_REFRESH_TRIGGER) < 60.0:
+            return
+        _LAST_AGY_REFRESH_TRIGGER = now
+
+    def _bg() -> None:
+        with contextlib.suppress(Exception):
+            from frago.ranking.engine import refresh_subscriptions_only
+
+            refresh_subscriptions_only(harnesses=["agy"])
+
+    threading.Thread(target=_bg, name="agy-quota-sub-refresh", daemon=True).start()
+
+
 def mask_api_key(api_key: str | None) -> str | None:
     """Return a strictly masked representation (e.g. ``sk-c****3998``) or None."""
     raw = (api_key or "").strip()

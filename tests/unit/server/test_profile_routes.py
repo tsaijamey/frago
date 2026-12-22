@@ -163,10 +163,9 @@ class TestUpdatingAProfile:
             )
 
         assert result.status == "ok"
-        mock_save.assert_called_once()
-        assert mock_build.call_args.kwargs["default_model"] == (
-            "deepseek-v4-flash-vision-exp"
-        )
+        # Claude Code 已临时禁用，编辑连接不再写入 ~/.claude/settings.json
+        mock_save.assert_not_called()
+        assert mock_build.call_count == 0
 
 
 class TestActivationTargets:
@@ -177,22 +176,22 @@ class TestActivationTargets:
         response = await get_activation_targets()
 
         by_type = {t.agent_type: t for t in response.targets}
-        assert set(by_type) == {"claude", "opencode", "codex", "agy", "coreagent"}
+        assert set(by_type) == {"opencode", "codex", "agy", "coreagent"}
+        assert "claude" not in by_type
         # codex 接得了，但只吃 profile 的 Responses 通道——页面据此逐条 profile 判能不能勾。
         assert by_type["codex"].supported is True
         assert by_type["codex"].protocol == "responses"
-        assert by_type["claude"].protocol == "anthropic"
         # 内置内核也在这份名单里：它没有自己的配置文件，但同样是「把这条连接写进
         # 内核下次会读的地方」的一个落点，人切连接时得能勾上它。
         assert by_type["coreagent"].supported is True
         assert by_type["coreagent"].protocol == "anthropic"
-        assert response.default_targets == ["claude"]
+        assert response.default_targets == ["coreagent"]
 
     @pytest.mark.asyncio
     async def test_activating_without_a_body_keeps_the_old_behavior(
         self, saved_profile
     ):
-        """旧客户端不带 body 发过来，仍然只写 Claude Code。"""
+        """不带 body 激活时，走非禁用的默认目标 coreagent，不再触碰 ~/.claude/settings.json。"""
         with (
             patch("frago.init.configurator.build_claude_env_config", return_value={}),
             patch("frago.init.configurator.save_claude_settings") as mock_save,
@@ -205,8 +204,8 @@ class TestActivationTargets:
             result = await activate_profile_endpoint(saved_profile)
 
         assert result.status == "ok"
-        mock_save.assert_called_once()
-        assert load_profiles().active_targets == ["claude"]
+        mock_save.assert_not_called()
+        assert load_profiles().active_targets == ["coreagent"]
 
     @pytest.mark.asyncio
     async def test_activating_on_a_named_target_records_it(self, saved_profile):
@@ -538,10 +537,10 @@ class TestConnectionsAndBindings:
                 "codex", BindHarnessRequest(role="main", profile_id="p_or")
             )
             res_vendor_err = await bind_harness_endpoint(
-                "claude", BindHarnessRequest(role="main", profile_id="p_v")
+                "opencode", BindHarnessRequest(role="main", profile_id="p_v")
             )
 
-            assert res1.status == "ok"
+            assert res1.status == "error"
             assert res2.status == "ok"
             assert res3.status == "ok"
             assert res_core_main.status == "ok"
@@ -556,10 +555,9 @@ class TestConnectionsAndBindings:
 
             conns = await get_connections()
             by_h = {h.agent_type: h for h in conns.harnesses}
-            assert set(by_h) == {"coreagent", "claude", "codex", "opencode", "agy"}
+            assert set(by_h) == {"coreagent", "codex", "opencode", "agy"}
             assert by_h["coreagent"].main_profile_id == "p_ds"
             assert by_h["coreagent"].worker_profile_id == "p_or"
-            assert by_h["claude"].main_profile_id == "p_ds"
             assert by_h["opencode"].main_profile_id == "p_or"
             assert by_h["codex"].main_profile_id == "official"
             assert by_h["codex"].worker_profile_id == "p_ds"
@@ -588,7 +586,7 @@ class TestConnectionsAndBindings:
             status = await check_vscode()
             assert status.vscode_installed is True
             assert status.configs["codex"]["exists"] is True
-            assert status.configs["claude"]["exists"] is False
+            assert "claude" not in status.configs
 
             opened = await open_in_vscode(OpenInVSCodeRequest(agent_type="codex"))
             assert opened.status == "ok"

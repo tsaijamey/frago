@@ -84,7 +84,7 @@ def _hire_sample_posts() -> None:
     svc.hire(
         "dev-exec",
         title="研发执行专员",
-        agent_kernel="claude",
+        agent_kernel="agy",
         role_type="execution",
         description="负责后端与本体研发任务。",
         work_scope="严守本体红线，按单执行并回读验证。",
@@ -95,7 +95,7 @@ def _hire_sample_posts() -> None:
     svc.hire(
         "pm-mgr",
         title="产品管理负责人",
-        agent_kernel="claude",
+        agent_kernel="agy",
         role_type="management",
         description="负责产品统筹与方案把关。",
         work_scope="只路由分工与验货，不亲自下场改代码。",

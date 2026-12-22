@@ -125,7 +125,7 @@ def test_employee_invoke_and_ask_default_nonblocking_with_session_stream_callbac
     risk_rec, _ = svc.hire(
         "risk-observer",
         title="风险观察员",
-        agent_kernel="claude",
+        agent_kernel="agy",
         description="负责代理风险与脱敏巡检",
         work_scope="审查代理出口与仓库敏感信息",
     )
@@ -242,7 +242,7 @@ def test_employee_worker_dispatch_new_and_resume_nonblocking_with_callback(
     emp_rec, _ = svc.hire(
         "frago-developer",
         title="frago开发专家",
-        agent_kernel="claude",
+        agent_kernel="agy",
         description="负责 frago 核心研发",
         work_scope="管理 frago 源码与测试",
     )
@@ -294,7 +294,7 @@ def test_employee_worker_dispatch_new_and_resume_nonblocking_with_callback(
     # 1. 新开 Worker：默认非阻塞返回 [dispatched]
     res_new = runner.invoke(
         agent_cli.agent,
-        ["--prompt-file", str(task_md), "--agent-type", "claude"],
+        ["--prompt-file", str(task_md), "--agent-type", "codex"],
     )
     assert res_new.exit_code == 0, res_new.output
     assert "[dispatched]" in res_new.output
@@ -314,7 +314,7 @@ def test_employee_worker_dispatch_new_and_resume_nonblocking_with_callback(
     existing_worker_sid = job_new.target_session_id
     res_resume = runner.invoke(
         agent_cli.agent,
-        ["--resume", existing_worker_sid, "--prompt-file", str(task_md), "--agent-type", "claude"],
+        ["--resume", existing_worker_sid, "--prompt-file", str(task_md), "--agent-type", "codex"],
     )
     assert res_resume.exit_code == 0, res_resume.output
     assert "[dispatched]" in res_resume.output
@@ -350,7 +350,7 @@ def test_multihop_cascade_barrier_waits_for_child_worker_before_employee_callbac
     才将最终结论回投给发起方员工 A，绝不会把员工 B 中间的 `[dispatched]` 过渡消息误当成最终结论回传给 A。
     """
     svc = EmployeeOntologyService()
-    svc.hire("emp-a", title="员工A", agent_kernel="claude")
+    svc.hire("emp-a", title="员工A", agent_kernel="agy")
     svc.hire("emp-b", title="员工B", agent_kernel="agy")
 
     sid_a = "sess-emp-a-100"

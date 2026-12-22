@@ -281,16 +281,21 @@ def _client_alive(command: str | None) -> bool | None:
 
 
 def _awaiting_input(
-    pane_ansi: str, alive: bool | None, kernel: str = "claude", *, session_id: str | None = None
+    pane_ansi: str, alive: bool | None, kernel: str = "coreagent", *, session_id: str | None = None
 ) -> bool | None:
     """客户端退了就不可能在等人（False）；前台问不出就判不出（None）。
 
     优先通过驱动契约（driver.awaiting_input）与 CoreAgent 适配器契约多态调用，
-    解耦服务层对单一具体驱动文件的依赖。
+    解耦服务层对单一具体驱动文件的依赖。代码层临时禁用的内核返回 None（不认领）。
     """
     if alive is not True:
         return None if alive is None else False
     try:
+        from frago.ontology.runtime import is_kernel_disabled
+
+        if is_kernel_disabled(kernel):
+            return None
+
         if kernel == "coreagent":
             from frago.server.services import coreagent_runner
             from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
@@ -307,6 +312,8 @@ def _awaiting_input(
         if driver is not None and driver.awaiting_input is not None:
             return driver.awaiting_input(pane_ansi)
 
+        if is_kernel_disabled("claude"):
+            return None
         from frago.agent_driver.drivers import claude as claude_driver
 
         return claude_driver.awaiting_input(pane_ansi)

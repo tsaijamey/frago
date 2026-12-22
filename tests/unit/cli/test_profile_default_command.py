@@ -37,13 +37,13 @@ def _invoke(*args: str):
 
 class TestProfileDefaultCommand:
     def test_read_only_reports_both_slots(self) -> None:
-        config_manager.save_config(Config(main_agent_kernel="claude"))
+        config_manager.save_config(Config(main_agent_kernel="agy"))
 
         res = _invoke()
 
         assert res.exit_code == 0
         assert "默认主 Agent" in res.output
-        assert "claude" in res.output
+        assert "agy" in res.output
         assert "跟随默认主 Agent" in res.output
 
     def test_setting_main_persists_through_the_contract(self, isolated_config: Path) -> None:
@@ -57,7 +57,7 @@ class TestProfileDefaultCommand:
         assert raw["main_agent_kernel"] == "codex"
 
     def test_worker_follow_stores_nothing(self, isolated_config: Path) -> None:
-        _invoke("main", "claude")
+        _invoke("main", "agy")
         _invoke("worker", "codex")
         assert config_manager.get_worker_agent_kernel() == "codex"
 

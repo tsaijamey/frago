@@ -121,6 +121,10 @@
   category: better
   brief: "server restart 前先检查活跃任务，有任务时禁止自行 --force"
 
+- name: model-routing-guide
+  category: better
+  brief: "数字员工运行时用模路由与指挥准则：四条原则（默认守主底座/按次覆盖/分级用模配指挥到位四要素/订阅优先额度不足混合分流）、T1-T4 选型、读图 --vision 防呆、路由状态灯与 clear-cooldown"
+
 - name: hook-rules-authoring
   category: better
   brief: "观察到重复路由模式时用 frago hook-rules add 沉淀为数据化规则，不改 Rust；hook 引擎里所有会变的内容都在文件里，改哪一样都不用重建引擎——判读说明书、闸门信号表、随包规则在 ~/.frago/hook/，用户规则与代理纪律在 ~/.frago 顶层"

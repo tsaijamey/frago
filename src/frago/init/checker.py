@@ -152,6 +152,8 @@ def check_claude_code(
     Returns:
         DependencyCheckResult containing check results
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
     result = DependencyCheckResult(
         name="claude-code",
         required_version=min_version,
@@ -159,6 +161,11 @@ def check_claude_code(
         # external Claude Code CLI is an on-demand optional kernel.
         optional=True,
     )
+
+    if is_kernel_disabled("claude"):
+        result.installed = False
+        result.error = "Claude Code 当前已临时禁用，无需安装或检测。"
+        return result
 
     # Check if claude command exists
     claude_path = shutil.which("claude")
@@ -293,21 +300,33 @@ def parallel_dependency_check() -> Dict[str, DependencyCheckResult]:
     Check runtime and optional dependencies in parallel.
 
     Required bare-machine runtime: frago-core.
-    Optional external capabilities: node, claude-code, tmux.
+    Optional external capabilities: node, tmux (claude-code skipped while disabled).
 
     Returns:
         Dict[str, DependencyCheckResult]: Mapping from dependency name to check result
     """
+    from frago.ontology.runtime import is_kernel_disabled
+
     results: Dict[str, DependencyCheckResult] = {}
+    claude_disabled = is_kernel_disabled("claude")
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         # Submit check tasks
         future_to_name = {
             executor.submit(check_frago_core): "frago-core",
             executor.submit(check_node): "node",
-            executor.submit(check_claude_code): "claude-code",
             executor.submit(check_tmux): "tmux",
         }
+        if not claude_disabled:
+            future_to_name[executor.submit(check_claude_code)] = "claude-code"
+        else:
+            results["claude-code"] = DependencyCheckResult(
+                name="claude-code",
+                installed=False,
+                optional=True,
+                required_version=DEFAULT_CLAUDE_CODE_MIN_VERSION,
+                error="Claude Code 当前已临时禁用。",
+            )
 
         default_versions = {
             "frago-core": (DEFAULT_FRAGO_CORE_MIN_VERSION, False),

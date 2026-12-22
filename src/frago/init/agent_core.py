@@ -66,6 +66,10 @@ def core_installed(agent_type: str) -> bool:
     - ``opencode``：二进制未命中时额外兼容 ``opencode_plugin.is_opencode_present()``（配置目录或 PATH 二进制）。
     """
     from frago.agent_driver.driver import registered_drivers, runs_on_kernel
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled(agent_type):
+        return False
 
     if runs_on_kernel(agent_type):
         return kernel_installed()
@@ -104,6 +108,22 @@ def resolve_agent_core(preference: str) -> tuple[str, str | None]:
     策略在 :func:`role_kernel_decision`：它按调用角色区分显式指定与默认，
     并在默认不可用时**拦下而不是换掉**。新调用方走那一条。
     """
+    from frago.ontology.projectors import DISABLED_KERNEL_FALLBACK_PRIORITY
+    from frago.ontology.runtime import is_kernel_disabled
+
+    if is_kernel_disabled(preference):
+        for candidate in DISABLED_KERNEL_FALLBACK_PRIORITY:
+            if not is_kernel_disabled(candidate) and core_installed(candidate):
+                return (
+                    candidate,
+                    f"偏好内核 {preference!r} 当前已临时禁用，这一轮自动回退至 {candidate!r}。",
+                )
+        fallback = built_in_core()
+        return (
+            fallback,
+            f"偏好内核 {preference!r} 当前已临时禁用，这一轮自动回退至自带内核 {fallback!r}。",
+        )
+
     if core_installed(preference):
         return preference, None
 

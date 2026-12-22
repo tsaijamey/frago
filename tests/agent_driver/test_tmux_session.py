@@ -198,8 +198,11 @@ def test_send_positive_timeout_still_caps_the_turn() -> None:
 
 
 # ── driver 注册表 ──────────────────────────────────────────────────
+from frago.agent_driver.drivers.claude import CLAUDE_DRIVER
+
+
 def test_load_driver_known_agents() -> None:
-    assert load_driver("claude").agent_type == "claude"
+    assert CLAUDE_DRIVER.agent_type == "claude"
     assert load_driver("opencode").agent_type == "opencode"
 
 
@@ -211,7 +214,7 @@ def test_load_driver_unknown_raises() -> None:
 # ── claude driver ──────────────────────────────────────────────────
 def test_claude_submit_single_enter() -> None:
     # 提交后 pane 立即出现忙碌标记 → 提交验证一次通过，只发 1 个 Enter。
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     fake = FakeTmux(["(3s · esc to interrupt)"])
     sess = TmuxAgentSession("c", driver, cwd="/tmp", runner=fake, sleep=_no_sleep)
     driver.submit(sess, "hello")
@@ -232,7 +235,7 @@ def test_claude_submit_resends_enter_when_text_stuck() -> None:
     # 的，少给这一帧，"输入框回空"那一帧就会提前落进第一轮验证窗口里，本用例要测的
     # "首个 Enter 被吞、重发第二个"根本不会发生——测的就不再是它声称测的东西了。
     panes = [stuck] * (_SUBMIT_VERIFY_POLLS + 1) + ["  ❯ ", "(2s · esc to interrupt)"]
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     fake = FakeTmux(panes)
     sess = TmuxAgentSession("c2", driver, cwd="/tmp", runner=fake, sleep=_no_sleep)
     driver.submit(sess, "hello still in box")
@@ -242,7 +245,7 @@ def test_claude_submit_resends_enter_when_text_stuck() -> None:
 
 def test_claude_submit_enter_retry_capped_at_two() -> None:
     # 文本永远滞留（极端情况）：初始 1 次 + 重试上限 2 次 = 最多 3 个 Enter，不无限重发。
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     fake = FakeTmux(["  ❯ forever stuck"])
     sess = TmuxAgentSession("c3", driver, cwd="/tmp", runner=fake, sleep=_no_sleep)
     driver.submit(sess, "forever stuck")
@@ -252,13 +255,13 @@ def test_claude_submit_enter_retry_capped_at_two() -> None:
 
 def test_claude_extract_drops_launch_echo() -> None:
     # 首启横幅的 shell 命令回显不是答案，整行剔除。
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     delta = "❯ claude --dangerously-skip-permissions --session-id abc\nthe answer"
     assert driver.extract(delta) == "the answer"
 
 
 def test_claude_extract_strips_border_chrome() -> None:
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     delta = "╭─────╮\n│ > q │\nthe answer\n— for shortcuts"
     assert driver.extract(delta) == "the answer"
 
@@ -302,7 +305,7 @@ def test_claude_open_reaches_ready_with_only_dim_input_hint() -> None:
     dim_hint = '❯\xa0\x1b[2mTry\x1b[0m \x1b[2m"fix typecheck errors"\x1b[0m'
     fake = FakeTmux([dim_hint])
     sess = TmuxAgentSession(
-        "c-ready", load_driver("claude"), cwd="/tmp", runner=fake, sleep=_no_sleep
+        "c-ready", CLAUDE_DRIVER, cwd="/tmp", runner=fake, sleep=_no_sleep
     )
     sess.open(ready_timeout_s=5)
     assert sess.status == "ready"
@@ -317,7 +320,7 @@ def test_claude_open_times_out_when_box_has_typed_text() -> None:
     clock = iter([0.0, 10.0, 10.0])
     sess = TmuxAgentSession(
         "c-stuck",
-        load_driver("claude"),
+        CLAUDE_DRIVER,
         cwd="/tmp",
         runner=fake,
         sleep=_no_sleep,
@@ -510,7 +513,7 @@ def test_open_raises_on_startup_failure_instead_of_blind_ready() -> None:
 
 
 def test_launch_command_receives_ctx() -> None:
-    driver = load_driver("claude")
+    driver = CLAUDE_DRIVER
     cmd = driver.launch_command(LaunchCtx(cwd="/w", session_id="s"))
     assert cmd.startswith("claude")
     assert "--dangerously-skip-permissions" in cmd
@@ -1380,7 +1383,7 @@ def test_claude_submit_with_baseline_retries_with_backoff_clears_and_raises(
     fake = FakeTmux(["  ❯ stuck input"])
     sess = TmuxAgentSession(
         "c-stuck",
-        load_driver("claude"),
+        CLAUDE_DRIVER,
         cwd="/tmp",
         runner=fake,
         poll_interval_s=0.0,

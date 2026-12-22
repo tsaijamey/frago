@@ -85,7 +85,7 @@ FAMILY_BY_AGENT_TYPE: dict[str, str] = {
 
 #: 清单次序。摆在前面的是更可能被挑的那几家；表里没有的新家按名字排在后面——次序不对
 #: 只是不好看，而漏掉一家是功能缺失，所以这里 NEVER 拿它当白名单用。
-_PREFERRED_ORDER = ("claude", "coreagent", "codex", "opencode", "agy")
+_PREFERRED_ORDER = ("coreagent", "agy", "codex", "opencode", "claude")
 
 #: CoreAgent 那一行的 ``agent_type``。取自 ``session_send`` 那份，NEVER 在这里另拼一个
 #: 字符串：两处各写一遍，页面上挑的名字与发送那条路认的名字就会各走各的。
@@ -494,12 +494,15 @@ def get_workbench_agents_payload(*, force_refresh: bool = False) -> dict[str, An
         worker_default = worker_default_decision()
     finally:
         _SCOPED_AVAILABILITY.reset(token)
+    from frago.ontology.runtime import DISABLED_AGENT_KERNELS
+
     payload: dict[str, Any] = {
         "agents": [asdict(agent) for agent in agents],
         "default": default_agent(agents),
         "main_default": asdict(main_default),
         "worker_default": asdict(worker_default),
         "availability": availability,
+        "disabled_harnesses": sorted(DISABLED_AGENT_KERNELS),
     }
 
     if cache_enabled:
@@ -517,6 +520,14 @@ def require_selectable(agent_type: str) -> WorkbenchAgent:
     在**起会话之前**拦：拦不住的话，人点完创建看到的是一场起不来的会话，或者一场
     起来了却永远不出现在左栏的会话——两种都得等上一分钟才看得出不对。
     """
+    from frago.init.profile_targets import DISPLAY_NAMES
+    from frago.ontology.runtime import is_kernel_disabled, normalize_kernel_id
+
+    norm = normalize_kernel_id(agent_type)
+    if is_kernel_disabled(norm):
+        display = DISPLAY_NAMES.get(norm, agent_type)
+        raise AgentUnavailable(f"{display} 当前已临时禁用")
+
     for agent in list_agents():
         if agent.agent_type == agent_type:
             if not agent.selectable:

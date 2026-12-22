@@ -8,9 +8,8 @@
 
 from __future__ import annotations
 
-import frago.agent_driver.drivers.claude  # noqa: F401  触发注册
-from frago.agent_driver import load_driver
-from frago.agent_driver.drivers.claude import _BUSY, _DONE, _READY_BOX, _read_answer
+import frago.agent_driver.drivers.claude  # noqa: F401
+from frago.agent_driver.drivers.claude import _BUSY, _DONE, _READY, _READY_BOX, CLAUDE_DRIVER, _read_answer
 
 # 思考中：空输入框 ``❯ `` 已在，但 spinner 行在其上方 → 仍忙碌，未完成。
 _BUSY_PANE = """❯ Reply with exactly: PINGZ
@@ -76,7 +75,7 @@ def test_ready_box_rejects_shell_echo_of_launch_command() -> None:
 # 它是暗色字、不是人打进去的；不带颜色读屏它像框里有字，``_READY_BOX`` 永不命中、
 # 30 秒后误判启动失败。ready_signal 走带颜色读屏（open() 按 ready_signal_ansi 带 -e
 # 抓屏）：先 ``blank_dim_runs`` 抹空暗色字再判空，启动失败字样在纯文本上认。
-_CLAUDE_READY = load_driver("claude").ready_signal
+_CLAUDE_READY = _READY
 
 # 刚启动：整句提示都包在 SGR 2 暗色里（主控实抓 p1.ansi 的形状）。
 _DIM_HINT_PANE = '❯\xa0\x1b[2mTry\x1b[0m \x1b[2m"fix typecheck errors"\x1b[0m'
@@ -130,7 +129,7 @@ def test_read_answer_handles_nbsp_in_prompt_echo() -> None:
 
 
 def test_recipe_wires_read_answer() -> None:
-    assert load_driver("claude").read_answer is _read_answer
+    assert CLAUDE_DRIVER.read_answer is _read_answer
 
 
 def test_ready_box_accepts_the_empty_input_placeholder_hint() -> None:

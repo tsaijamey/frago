@@ -23,7 +23,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.delenv("CODEX_HOME", raising=False)
     home = tmp_path / "home"
     for name in ("git-push", "pypi-publish"):
-        d = home / ".claude/skills" / name
+        d = home / ".agents/skills" / name
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text(
             f"---\nname: {name}\ndescription: 说明\n---\n\n# {name} 正文第一行\n最后一行",
