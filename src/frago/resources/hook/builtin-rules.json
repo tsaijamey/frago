@@ -709,7 +709,8 @@
           "team",
           "verify",
           "--for-hook"
-        ]
+        ],
+        "execute_on_user_prompt": true
       },
       "dedup_scope": "always",
       "priority": 195,

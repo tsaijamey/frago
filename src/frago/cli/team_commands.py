@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import json as jsonlib
+import os
+import sys
 
 import click
 
@@ -268,6 +270,39 @@ def list_cmd() -> None:
         )
 
 
+def _read_hook_stdin_json() -> dict[str, object]:
+    """容错读取 Hook stdin JSON 载荷（非 JSON、空 stdin 或 TTY 均静默返回空字典）。"""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return {}
+        raw = sys.stdin.read()
+    except Exception:  # noqa: BLE001
+        return {}
+    if not raw or not raw.strip():
+        return {}
+    try:
+        parsed = jsonlib.loads(raw)
+    except jsonlib.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _extract_prompt_from_payload(payload: dict[str, object]) -> str | None:
+    for key in ("prompt", "user_prompt", "userPrompt", "text"):
+        val = payload.get(key)
+        if isinstance(val, str) and val:
+            return val
+    return None
+
+
+def _extract_session_id_from_payload(payload: dict[str, object]) -> str | None:
+    for key in ("session_id", "sessionId", "conversationId"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 @team_group.command("verify")
 @click.option("--team-code", "code", default=None, help="消息末尾那行里写的连接码")
 @click.option("--message", "message_id", default=None, help="消息末尾那行里写的消息编号")
@@ -283,17 +318,33 @@ def verify_cmd(code, message_id, for_hook) -> None:
     """
     state = load_state()
     if for_hook:
-        mine: str | None = None
-        try:
-            from frago.session.self_id import resolve_self
+        # 显式传入连接码与消息编号时免读 stdin，避免非交互子进程管道未关闭造成阻塞。
+        stdin_payload = {} if (code and message_id) else _read_hook_stdin_json()
+        effective_prompt = (
+            _extract_prompt_from_payload(stdin_payload)
+            or os.environ.get("FRAGO_HOOK_PROMPT")
+            or None
+        )
+        mine: str | None = (
+            _extract_session_id_from_payload(stdin_payload)
+            or (os.environ.get("FRAGO_SESSION_ID") or "").strip()
+            or None
+        )
+        if not mine:
+            try:
+                from frago.session.self_id import resolve_self
 
-            me = resolve_self()
-            mine = me.session_id if me and me.certain else None
-        except Exception:  # noqa: BLE001
-            mine = None
+                me = resolve_self()
+                mine = me.session_id if me and me.certain else None
+            except Exception:  # noqa: BLE001
+                mine = None
         click.echo(
             team_sync.verify_for_hook(
-                state, code=code, message_id=message_id, session_id=mine
+                state,
+                code=code,
+                message_id=message_id,
+                prompt=effective_prompt,
+                session_id=mine,
             )
         )
         return

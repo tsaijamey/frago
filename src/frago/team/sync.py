@@ -30,6 +30,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from frago.session import record_reader
+from frago.session.session_index import _BOOKKEEPING_KINDS
 from frago.team.relay import RelayClient, RelayError, RelayUnreachable
 from frago.team.state import (
     DEFAULT_PUSH_BATCH,
@@ -312,8 +313,134 @@ def verify_message(state: TeamState, code: str, message_id: str) -> Verdict:
 _VERIFY_LINE_RE = re.compile(r"--team-code\s+(\S+)\s+--message\s+([^\s）]+)")
 
 
+def _is_main_record(rec: Any) -> bool:
+    """是否属于主对话（排除子代理轨迹记录，兼容 UnifiedRecord 与测试桩）。"""
+    return not getattr(rec, "agent_path", None)
+
+
+def _record_payload(rec: Any) -> dict[str, Any]:
+    payload = getattr(rec, "payload", None)
+    return payload if isinstance(payload, dict) else {}
+
+
+def _record_call_id(rec: Any) -> str | None:
+    payload = _record_payload(rec)
+    raw = payload.get("call_id") or payload.get("id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _has_unclosed_tool_calls(turn_records: list[Any]) -> bool:
+    """判断本轮主对话记录中是否存在尚未闭合的工具调用。
+
+    优先按 ``call_id`` 精确抵消；对新版 AGY ``generic`` 等编号不重合的孤立
+    ``tool.result`` 按先进先出顺序抵消同轮最早的未闭合调用，确保 AGY 进行中
+    轮次放行、已完成轮次归零拦截跨轮重放。
+    """
+    open_calls: list[str | None] = []
+    for rec in turn_records:
+        if rec.kind == "tool.call":
+            open_calls.append(_record_call_id(rec))
+        elif rec.kind == "tool.result":
+            if not open_calls:
+                continue
+            cid = _record_call_id(rec)
+            if cid is not None and cid in open_calls:
+                open_calls.remove(cid)
+            else:
+                open_calls.pop(0)
+    return bool(open_calls)
+
+
+def _has_unclosed_turn_envelope(
+    records: list[Any], last_user_idx: int, prev_user_idx: int
+) -> bool:
+    """判断本轮主对话是否存在未闭合的 ``call.envelope(phase='start')``。
+
+    窗口限定在上一条主对话 ``user.say`` 之后至末尾：
+    - 从 ``last_user_idx - 1`` 逆序回扫，仅捕获紧贴当轮 ``user.say`` 之前的当轮前置
+      起始信封（兼容 Codex ``task_started`` 位于 ``user.say`` 之前），遇到上一轮任何
+      实质记录或 ``finish`` 信封即停；若该前置信封带有 ``group_id`` 且与本轮后续记录
+      出现的 ``group_id`` 不一致，则视为上一轮残余予以隔离，防止 OpenCode 历史缺尾
+      信封污染本轮判定。
+    - 再正序配对 ``last_user_idx`` 之后主对话的 ``start`` / ``finish`` 信封。
+    """
+    after_records = [rec for rec in records[last_user_idx + 1 :] if _is_main_record(rec)]
+    after_groups = {
+        gid
+        for rec in after_records
+        if isinstance((gid := getattr(rec, "group_id", None)), str) and gid.strip()
+    }
+
+    pre_starts: list[str | None] = []
+    for idx in range(last_user_idx - 1, prev_user_idx, -1):
+        rec = records[idx]
+        if not _is_main_record(rec):
+            continue
+        if rec.kind == "call.envelope":
+            phase = _record_payload(rec).get("phase")
+            if phase == "start":
+                gid = getattr(rec, "group_id", None)
+                gid_clean = gid.strip() if isinstance(gid, str) and gid.strip() else None
+                if gid_clean is None or not after_groups or gid_clean in after_groups:
+                    pre_starts.append(gid_clean)
+                continue
+            if phase == "finish":
+                break
+            continue
+        if rec.kind in _BOOKKEEPING_KINDS:
+            continue
+        break
+
+    open_envelopes: list[str | None] = list(reversed(pre_starts))
+    for rec in after_records:
+        if rec.kind != "call.envelope":
+            continue
+        phase = _record_payload(rec).get("phase")
+        gid = getattr(rec, "group_id", None)
+        gid_clean = gid.strip() if isinstance(gid, str) and gid.strip() else None
+        if phase == "start":
+            open_envelopes.append(gid_clean)
+        elif phase == "finish":
+            if not open_envelopes:
+                continue
+            if gid_clean is not None and gid_clean in open_envelopes:
+                open_envelopes.remove(gid_clean)
+            else:
+                open_envelopes.pop(0)
+    return bool(open_envelopes)
+
+
+def _is_last_turn_completed(
+    records: list[Any], last_user_idx: int, prev_user_idx: int
+) -> bool:
+    """判断以 ``last_user_idx`` 开头的主对话末轮是否已经完成或终止。"""
+    turn_records = [rec for rec in records[last_user_idx + 1 :] if _is_main_record(rec)]
+    if not turn_records:
+        return False
+    if _has_unclosed_turn_envelope(records, last_user_idx, prev_user_idx):
+        return False
+
+    has_agent_say = False
+    last_substantive_kind: str | None = None
+    for rec in turn_records:
+        if rec.kind == "agent.say":
+            has_agent_say = True
+        if rec.kind not in _BOOKKEEPING_KINDS:
+            last_substantive_kind = rec.kind
+
+    if last_substantive_kind in ("error", "interrupt"):
+        return True
+    if not has_agent_say:
+        return False
+    if _has_unclosed_tool_calls(turn_records):
+        return False
+    return last_substantive_kind == "agent.say"
+
+
 def _answered_text_and_current_prompt(session_id: str) -> tuple[str, str | None]:
-    """读会话尾部记录，返回（已被 agent 回答过的历史 user.say 拼接文本，当前未回答的 user.say 文本）。"""
+    """读会话尾部记录，返回（已完成历史轮次的 user.say 拼接文本，当前未完成轮次的 user.say 文本）。"""
     try:
         records = record_reader.read_records(
             session_id, tail=True, limit=record_reader.MAX_LIMIT
@@ -323,29 +450,29 @@ def _answered_text_and_current_prompt(session_id: str) -> tuple[str, str | None]
     if not records:
         return "", None
 
-    last_agent_idx = -1
-    for idx in range(len(records) - 1, -1, -1):
-        rec = records[idx]
-        if rec.kind == "agent.say" and not getattr(rec, "agent_path", None):
-            last_agent_idx = idx
-            break
+    user_indices = [
+        idx
+        for idx, rec in enumerate(records)
+        if rec.kind == "user.say" and _is_main_record(rec)
+    ]
+    if not user_indices:
+        return "", None
 
-    answered_parts: list[str] = []
-    if last_agent_idx >= 0:
-        for rec in records[:last_agent_idx]:
-            if rec.kind == "user.say":
-                answered_parts.append(str(rec.payload.get("text") or ""))
+    last_user_idx = user_indices[-1]
+    prev_user_idx = user_indices[-2] if len(user_indices) >= 2 else -1
 
-    current_prompt: str | None = None
-    for idx in range(len(records) - 1, last_agent_idx, -1):
-        rec = records[idx]
-        if rec.kind == "user.say":
-            text = str(rec.payload.get("text") or "")
-            if text:
-                current_prompt = text
-                break
+    answered_parts = [
+        str(_record_payload(records[idx]).get("text") or "")
+        for idx in user_indices[:-1]
+    ]
+    last_text = str(_record_payload(records[last_user_idx]).get("text") or "")
 
-    return "\n".join(answered_parts), current_prompt
+    if _is_last_turn_completed(records, last_user_idx, prev_user_idx):
+        if last_text:
+            answered_parts.append(last_text)
+        return "\n".join(answered_parts), None
+
+    return "\n".join(answered_parts), (last_text or None)
 
 
 def verify_for_hook(
@@ -370,12 +497,11 @@ def verify_for_hook(
         [b for b in active if b.session_id == session_id] if session_id else []
     ) or active
 
-    answered_blob = ""
+    answered_by_session: dict[str, str] = {}
     if not code or not message_id:
         for binding in target_bindings:
             answered, current = _answered_text_and_current_prompt(binding.session_id)
-            if answered:
-                answered_blob += "\n" + answered
+            answered_by_session[binding.session_id] = answered
             if current and (not code or not message_id):
                 match = _VERIFY_LINE_RE.search(current)
                 if match:
@@ -384,8 +510,12 @@ def verify_for_hook(
     if code and message_id:
         verdict = verify_message(state, code, message_id)
         mid_clean = message_id.strip()
-        if verdict.genuine and not answered_blob and verdict.session_id:
-            answered_blob, _ = _answered_text_and_current_prompt(verdict.session_id)
+        answered_blob = ""
+        if verdict.genuine and verdict.session_id:
+            if verdict.session_id in answered_by_session:
+                answered_blob = answered_by_session[verdict.session_id]
+            else:
+                answered_blob, _ = _answered_text_and_current_prompt(verdict.session_id)
         if verdict.genuine and mid_clean in answered_blob:
             verdict = Verdict(
                 False,
