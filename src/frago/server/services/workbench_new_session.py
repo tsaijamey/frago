@@ -65,12 +65,21 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
+from frago.ontology import (
+    SESSION_LAUNCH_STAGE_LABELS_ZH,
+    SESSION_LAUNCH_STAGES,
+    SessionLaunchStage,
+    classify_launch_failure_reason,
+)
 from frago.server.services import workbench_agents
 
 logger = logging.getLogger(__name__)
 
+#: WebSocket 广播事件名：新建会话准备期阶段进展变化或活体闸门激活。
+WS_SESSION_LAUNCH_STAGE = "session_launch_stage"
 #: WebSocket 广播事件名：新建会话把手认领到真编号或启动失败。
 WS_SESSION_LAUNCH_RESOLVED = "session_launch_resolved"
 
@@ -86,11 +95,17 @@ _RETENTION_S = 30 * 60
 #: 在任务仍在跑时把会话标成 idle，更不能在收尾时把活会话当场杀掉。
 _FIRST_TURN_TIMEOUT_S = 0.0
 
-#: 认领型内核从启动到认领出真实 session_id 的独立有界超时（秒）。
-#: 与 ``_FIRST_TURN_TIMEOUT_S = 0.0`` 严格解耦：只约束「建窗 + 投首句 + 认领出真编号」
-#: 这一段；一旦认领成功，整轮长任务运行绝不被此超时截断。
+#: 认领型内核在「首句投喂完毕（claiming）」之后认领出真实 session_id 的独立有界超时（秒）。
+#: 与 ``_FIRST_TURN_TIMEOUT_S = 0.0`` 以及启动期 ``open()`` 30s 就绪等待严格解耦：
+#: 仅从进入 ``claiming`` 起算，不再把冷启动与高负载就绪等待塞进同一个 40s 桶里误杀活会话。
 DEFAULT_CLAIM_TIMEOUT_S = 40.0
 _CLAIM_POLL_INTERVAL_S = 0.25
+#: 进入 claiming 后主动调用认领（claim_and_bind）的节流间隔（秒）。
+_ACTIVE_CLAIM_INTERVAL_S = 1.0
+#: 活体闸门（窗格正在生成或盘上已有本把手转录）拦截强杀后的最大延展等待上限（秒）。
+DEFAULT_LIVENESS_EXTEND_S = 120.0
+#: launching / submitting 阶段防驱动永久吊死的极端兜底上限（秒，远高于 open() 的 30s）。
+DEFAULT_LAUNCH_HARD_TIMEOUT_S = 120.0
 #: 纯冷启动且确认 transcript 零落地（0 副作用重投风险）时的最大自动重建重试次数。
 _COLD_START_MAX_RETRIES = 1
 _RAW_STACK_OR_CLASS_RE = re.compile(
@@ -112,6 +127,70 @@ def _claim_timeout_s() -> float:
         except ValueError:
             pass
     return DEFAULT_CLAIM_TIMEOUT_S
+
+
+def _liveness_extend_timeout_s() -> float:
+    """读取活体闸门拦截强杀后的最大延展认领等待上限（秒，默认 120s）。"""
+    raw = os.environ.get("FRAGO_NEW_SESSION_LIVENESS_EXTEND_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_LIVENESS_EXTEND_S
+
+
+def _launch_hard_timeout_s(claim_timeout_s: float) -> float:
+    """读取 launching/submitting 阶段的防吊死极端兜底上限（秒）。"""
+    raw = os.environ.get("FRAGO_NEW_SESSION_LAUNCH_HARD_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                return val
+        except ValueError:
+            pass
+    return max(DEFAULT_LAUNCH_HARD_TIMEOUT_S, claim_timeout_s * 3.0)
+
+
+def _allow_disk_active_claim(agent_type: str) -> bool:
+    """判断是否允许访问磁盘执行主动认领或转录探活（生产恒真；单测未隔离主目录时防误扫本机）。"""
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    try:
+        if agent_type == "agy":
+            from frago.session import agy_store
+
+            if os.environ.get("FRAGO_AGY_APP_DIR"):
+                return True
+            if agy_store.BINDINGS_PATH != agy_store._DEFAULT_BINDINGS_PATH:
+                return True
+            if getattr(agy_store.claim_and_bind, "__module__", "") != "frago.session.agy_store":
+                return True
+            if getattr(agy_store.find_transcript_by_handle, "__module__", "") != "frago.session.agy_store":
+                return True
+            if getattr(agy_store.brain_root, "__module__", "") != "frago.session.agy_store":
+                return True
+            return False
+        if agent_type == "opencode":
+            from frago.session import opencode_store
+
+            return (
+                getattr(opencode_store.claim_and_bind, "__module__", "")
+                != "frago.session.opencode_store"
+            )
+        if agent_type == "codex":
+            from frago.session import codex_store
+
+            return (
+                getattr(codex_store.claim_session, "__module__", "")
+                != "frago.session.codex_store"
+            )
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def _format_claim_timeout_error(display_name: str, timeout_s: float) -> str:
@@ -157,6 +236,15 @@ def _has_zero_transcript_side_effect(launch: PendingLaunch) -> bool:
         return False
     claimed = _resolve_claimed(launch.agent_type, launch.handle)
     if claimed is None:
+        if launch.agent_type == "agy" and _allow_disk_active_claim("agy"):
+            with contextlib.suppress(Exception):
+                from frago.session import agy_store
+
+                since_ms = int((launch.created_at - 2.0) * 1000)
+                if agy_store.find_transcript_by_handle(
+                    launch.handle, since_ms=since_ms, directory=launch.cwd
+                ):
+                    return False
         return True
     try:
         if launch.agent_type == "agy":
@@ -187,7 +275,7 @@ def _reset_cold_start_retry_state(launch: PendingLaunch) -> None:
 
 @dataclass
 class PendingLaunch:
-    """一次"新建会话"从点下去到认到编号之间的全部状态。"""
+    """一次"新建会话"从点下去到认到编号之间的全部状态（对齐唯一本体 SessionLaunchStage）。"""
 
     handle: str
     agent_type: str
@@ -203,11 +291,96 @@ class PendingLaunch:
     employee_id: str = ""
     #: 这一场指定的模型档案 ID（空串表示沿用默认配置）。
     profile_id: str = ""
+    #: 结构化受控失败原因码（取自本体 SESSION_LAUNCH_FAILURE_CODES，未失败为 None）。
+    error_code: str | None = None
+    #: 准备期阶段质量态（取自本体 SessionLaunchStage：launching / submitting / claiming / ready / failed）。
+    stage: str = SessionLaunchStage.LAUNCHING.value
+    #: 当前阶段起始墙钟时间戳（UTC 毫秒整数）。
+    stage_started_at: int = field(default_factory=lambda: int(time.time() * 1000))
+    #: 认领预算秒数（认领型内核默认 40.0；调用方编号型为 0.0）。
+    claim_budget_s: float = field(default_factory=_claim_timeout_s)
+    #: 强杀前活体闸门当前是否处于激活保活态。
+    liveness_guard_active: bool = False
     #: 认领型内核是否在认领窗口内超时收口（内部协调标志，避免并发收尾重复覆写与误认领）。
     claim_timed_out: bool = False
     #: 认领超时或其他终止分支是否已广播过终态事件。
     resolved_broadcasted: bool = False
+    #: 内部协同：runner 是否支持 on_stage 阶段回调（旧测试替身不支持时回退起算以保向后兼容）。
+    stage_callbacks_enabled: bool = False
+    #: 内部协同：首句尾段摘要（供 opencode 等非载体型认领做线索匹配）。
+    prompt_tail: str = ""
     created_at: float = field(default_factory=time.time)
+    created_mono: float = field(default_factory=time.monotonic)
+    stage_started_mono: float = field(default_factory=time.monotonic)
+    claim_started_mono: float | None = None
+    resolved_mono: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.error:
+            self.stage = SessionLaunchStage.FAILED.value
+            if not self.error_code:
+                self.error_code = classify_launch_failure_reason(
+                    message=self.error, claim_timed_out=self.claim_timed_out
+                )
+            if self.resolved_mono is None:
+                self.resolved_mono = self.stage_started_mono
+        elif self.session_id is not None and self.stage == SessionLaunchStage.LAUNCHING.value:
+            self.stage = SessionLaunchStage.READY.value
+            if self.resolved_mono is None:
+                self.resolved_mono = self.stage_started_mono
+        if self.stage not in SESSION_LAUNCH_STAGES:
+            self.stage = SessionLaunchStage.LAUNCHING.value
+
+    def to_projection(self, *, now_mono: float | None = None) -> dict[str, Any]:
+        """导出严格符合本体 ``SessionLaunchStage.projection_fields`` 的只读阶段投影字典。"""
+        with _lock:
+            now = time.monotonic() if now_mono is None else float(now_mono)
+            stage_val = self.stage
+            if self.error:
+                stage_val = SessionLaunchStage.FAILED.value
+            elif self.session_id is not None and stage_val not in (
+                SessionLaunchStage.READY.value,
+                SessionLaunchStage.FAILED.value,
+            ):
+                stage_val = SessionLaunchStage.READY.value
+
+            end_mono = self.resolved_mono if self.resolved_mono is not None else now
+            elapsed_ms = max(0, int(round((end_mono - self.created_mono) * 1000)))
+            stage_elapsed_ms = max(0, int(round((end_mono - self.stage_started_mono) * 1000)))
+            if self.claim_started_mono is not None:
+                claim_elapsed_ms: int | None = max(
+                    0, int(round((end_mono - self.claim_started_mono) * 1000))
+                )
+            else:
+                claim_elapsed_ms = None
+
+            err_code = self.error_code
+            if self.error and not err_code:
+                err_code = classify_launch_failure_reason(
+                    message=self.error, claim_timed_out=self.claim_timed_out
+                )
+
+            return {
+                "handle": self.handle,
+                "agent": self.agent_type,
+                "display_name": self.display_name,
+                "cwd": self.cwd,
+                "session_id": self.session_id,
+                "stage": stage_val,
+                "stage_label": SESSION_LAUNCH_STAGE_LABELS_ZH.get(
+                    stage_val, SESSION_LAUNCH_STAGE_LABELS_ZH[SessionLaunchStage.LAUNCHING.value]
+                ),
+                "stage_started_at": self.stage_started_at,
+                "elapsed_ms": elapsed_ms,
+                "stage_elapsed_ms": stage_elapsed_ms,
+                "claim_budget_s": self.claim_budget_s,
+                "claim_elapsed_ms": claim_elapsed_ms,
+                "liveness_guard_active": bool(self.liveness_guard_active),
+                "error": self.error,
+                "error_code": err_code,
+                "finished": bool(self.finished),
+                "employee_id": self.employee_id,
+            }
 
 
 _launches: dict[str, PendingLaunch] = {}
@@ -218,6 +391,150 @@ def _prune_locked() -> None:
     cutoff = time.time() - _RETENTION_S
     for handle in [h for h, launch in _launches.items() if launch.created_at < cutoff]:
         del _launches[handle]
+
+
+def _set_launch_stage(
+    launch: PendingLaunch,
+    new_stage: str,
+    *,
+    broadcast: bool = True,
+    reset_claim_timer: bool = False,
+    liveness_guard_active: bool | None = None,
+) -> bool:
+    """锁内推进准备期阶段状态；进入 claiming 时起算 40s 认领预算并按需广播阶段事件。"""
+    if new_stage not in SESSION_LAUNCH_STAGES:
+        return False
+    changed = False
+    now_mono = time.monotonic()
+    now_ms = int(time.time() * 1000)
+    with _lock:
+        if launch.session_id is not None and new_stage not in (
+            SessionLaunchStage.READY.value,
+            SessionLaunchStage.FAILED.value,
+        ):
+            return False
+        if launch.error is not None and new_stage != SessionLaunchStage.FAILED.value:
+            return False
+        if launch.stage != new_stage:
+            launch.stage = new_stage
+            launch.stage_started_at = now_ms
+            launch.stage_started_mono = now_mono
+            changed = True
+        if reset_claim_timer:
+            launch.claim_started_mono = None
+            if launch.liveness_guard_active:
+                launch.liveness_guard_active = False
+                changed = True
+        if new_stage == SessionLaunchStage.CLAIMING.value and launch.claim_started_mono is None:
+            launch.claim_started_mono = now_mono
+            changed = True
+        if liveness_guard_active is not None and launch.liveness_guard_active != liveness_guard_active:
+            launch.liveness_guard_active = liveness_guard_active
+            changed = True
+        if new_stage in (SessionLaunchStage.READY.value, SessionLaunchStage.FAILED.value):
+            launch.liveness_guard_active = False
+            if launch.resolved_mono is None:
+                launch.resolved_mono = now_mono
+    if changed and broadcast and new_stage not in (
+        SessionLaunchStage.READY.value,
+        SessionLaunchStage.FAILED.value,
+    ):
+        _broadcast_launch_stage(launch)
+    return changed
+
+
+def _active_claim(launch: PendingLaunch) -> str | None:
+    """主动触发一次认领落盘（而非干等 hook 被动写 agy-sessions.json）。"""
+    existing = _resolve_claimed(launch.agent_type, launch.handle)
+    if existing:
+        return existing
+    if not _allow_disk_active_claim(launch.agent_type):
+        return None
+    since_ms = int((launch.created_at - 2.0) * 1000)
+    try:
+        if launch.agent_type == "agy":
+            from frago.session import agy_store
+
+            # agy 长提示词经 spool 写入载体文件后正文不含原始 prompt_tail，仅传 handle + cwd + since_ms
+            # 即可凭精确载体把手或摘要库因果匹配认领，避免与 spool 文本产生假矛盾。
+            return agy_store.claim_and_bind(
+                launch.handle,
+                launch.cwd,
+                since_ms,
+                prompt_tail=None,
+            )
+        if launch.agent_type == "opencode":
+            from frago.session import opencode_store
+
+            return opencode_store.claim_and_bind(
+                launch.handle,
+                launch.cwd,
+                since_ms,
+                launch.prompt_tail,
+            )
+        if launch.agent_type == "codex":
+            from frago.session import codex_store
+
+            claimed = codex_store.claim_session(launch.cwd, since_ms)
+            if claimed:
+                codex_store.put_binding(launch.handle, claimed, launch.cwd)
+                return claimed
+    except Exception:  # noqa: BLE001 — 主动认领失败只代表本拍未认到，不阻断主流程
+        logger.debug(
+            "主动认领 %s 会话失败（handle=%s）",
+            launch.agent_type,
+            launch.handle,
+            exc_info=True,
+        )
+    return None
+
+
+def _probe_launch_liveness(launch: PendingLaunch) -> tuple[bool, str]:
+    """强杀前活体闸门（Liveness Guard）：探测该把手对应的会话是否实际已存活并开始工作。
+
+    任一实证成立即拦截 ``_retire()`` 强杀：
+    1. 窗格活体：通过 ``runner.peek(handle)`` 获取在途会话，确认进程存活且 ``driver.is_busy(pane)`` 为真；
+    2. 转录活体（agy）：通过纯只读 ``agy_store.find_transcript_by_handle`` 确认盘上已落盘含本把手的非空转录。
+    """
+    # 1. 窗格活体：正交委托 AgentDriver.is_busy 契约（四家驱动均已统一注册）
+    try:
+        from frago.server.services.ui_session_runner import get_runner
+
+        runner = get_runner()
+        peek_fn = getattr(runner, "peek", None)
+        session = peek_fn(launch.handle) if callable(peek_fn) else None
+        if session is not None:
+            is_alive_fn = getattr(session, "is_alive", None)
+            alive = bool(is_alive_fn()) if callable(is_alive_fn) else True
+            has_live_fn = getattr(session, "has_live_agent", None)
+            agent_live = bool(has_live_fn()) if callable(has_live_fn) else True
+            if alive and agent_live:
+                capture_fn = getattr(session, "capture_pane", None)
+                pane = capture_fn() if callable(capture_fn) else ""
+                driver = getattr(session, "driver", None)
+                is_busy_fn = getattr(driver, "is_busy", None)
+                if pane and callable(is_busy_fn) and bool(is_busy_fn(pane)):
+                    return True, "pane_busy"
+    except Exception:  # noqa: BLE001
+        logger.debug("活体闸门窗格探测异常（handle=%s）", launch.handle, exc_info=True)
+
+    # 2. 转录活体（agy 纯只读把手探活，零独占锁、零摘要全表扫描）
+    if launch.agent_type == "agy" and _allow_disk_active_claim("agy"):
+        try:
+            from frago.session import agy_store
+
+            since_ms = int((launch.created_at - 2.0) * 1000)
+            cid = agy_store.find_transcript_by_handle(
+                launch.handle,
+                since_ms=since_ms,
+                directory=launch.cwd,
+            )
+            if cid:
+                return True, f"transcript_present:{cid}"
+        except Exception:  # noqa: BLE001
+            logger.debug("活体闸门转录探测异常（handle=%s）", launch.handle, exc_info=True)
+
+    return False, ""
 
 
 def _resolve_claimed(agent_type: str, handle: str) -> str | None:
@@ -316,6 +633,9 @@ def start_with_id(
         session_id=session_id,
         employee_id=clean_emp_id,
         profile_id=launch_spec.profile_id,
+        stage=SessionLaunchStage.READY.value if native else SessionLaunchStage.LAUNCHING.value,
+        claim_budget_s=0.0 if native else _claim_timeout_s(),
+        prompt_tail=(prompt or "").strip()[-120:],
     )
     with _lock:
         _prune_locked()
@@ -391,8 +711,11 @@ def _start_coreagent(
         cwd=cwd,
         employee_id=employee_id,
         profile_id=profile_id or "",
+        stage=SessionLaunchStage.READY.value,
+        claim_budget_s=0.0,
     )
     launch.session_id = launch.handle
+    launch.resolved_mono = launch.stage_started_mono
     with _lock:
         _prune_locked()
         _launches[launch.handle] = launch
@@ -434,7 +757,14 @@ def _run_coreagent_first_turn(
             kwargs["extra_env"] = extra_env
         coreagent_runner.send(launch.handle, prompt, **kwargs)
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
-        launch.error = f"{launch.display_name} 没起来：{e}"
+        now_mono = time.monotonic()
+        with _lock:
+            launch.error = f"{launch.display_name} 没起来：{e}"
+            launch.error_code = classify_launch_failure_reason(e, message=launch.error)
+            launch.stage = SessionLaunchStage.FAILED.value
+            launch.stage_started_at = int(time.time() * 1000)
+            launch.stage_started_mono = now_mono
+            launch.resolved_mono = now_mono
         logger.warning("新建 CoreAgent 会话失败（session=%s）", launch.handle, exc_info=True)
     finally:
         launch.finished = True
@@ -457,6 +787,14 @@ def _run_first_turn(
     """
     from frago.server.services.ui_session_runner import _accepts_kw, get_runner
 
+    runner = get_runner()
+    supports_stage_callbacks = (not native) and _accepts_kw(runner.send, "on_stage")
+    with _lock:
+        launch.stage_callbacks_enabled = supports_stage_callbacks
+        if not native and not supports_stage_callbacks and launch.claim_started_mono is None:
+            # 兼容未声明 on_stage 的旧测试替身：无法切分启动期与认领期时退化从创建时刻起算
+            launch.claim_started_mono = launch.created_mono
+
     watcher: threading.Thread | None = None
     if not native:
         watcher = threading.Thread(
@@ -468,7 +806,6 @@ def _run_first_turn(
         watcher.start()
 
     try:
-        runner = get_runner()
         send_kwargs: dict[str, object] = {
             "agent_type": launch.agent_type,
             "cwd": launch.cwd,
@@ -479,6 +816,10 @@ def _run_first_turn(
             send_kwargs["profile_env"] = profile_env
         if model and _accepts_kw(runner.send, "model"):
             send_kwargs["model"] = model
+        if supports_stage_callbacks:
+            send_kwargs["on_stage"] = lambda stage_name: _set_launch_stage(
+                launch, stage_name, broadcast=True
+            )
 
         max_attempts = (1 + _COLD_START_MAX_RETRIES) if not native else 1
         for attempt in range(max_attempts):
@@ -508,14 +849,31 @@ def _run_first_turn(
                     exc,
                 )
                 _reset_cold_start_retry_state(launch)
+                _set_launch_stage(
+                    launch,
+                    SessionLaunchStage.LAUNCHING.value,
+                    broadcast=True,
+                    reset_claim_timer=True,
+                )
     except Exception as e:  # noqa: BLE001 — 起不来照实记下，页面据此停下来报
         if not launch.claim_timed_out:
-            launch.error = _humanize_launch_error(launch.display_name, e)
+            human_err = _humanize_launch_error(launch.display_name, e)
+            err_code = classify_launch_failure_reason(e, message=human_err)
+            now_mono = time.monotonic()
+            with _lock:
+                if not launch.claim_timed_out:
+                    launch.error = human_err
+                    launch.error_code = err_code
+                    launch.stage = SessionLaunchStage.FAILED.value
+                    launch.stage_started_at = int(time.time() * 1000)
+                    launch.stage_started_mono = now_mono
+                    launch.resolved_mono = now_mono
+                    launch.liveness_guard_active = False
         logger.warning("新建会话失败（handle=%s）", launch.handle, exc_info=True)
         claimed_sid = launch.session_id
         if not claimed_sid and not native and not launch.claim_timed_out:
             with contextlib.suppress(Exception):
-                if _adopt_claimed(launch):
+                if _adopt_claimed(launch, allow_active_claim=True):
                     claimed_sid = launch.session_id
         if claimed_sid and claimed_sid != launch.handle:
             with contextlib.suppress(Exception):
@@ -548,12 +906,23 @@ def _run_first_turn(
                     if not launch.resolved_broadcasted:
                         launch.resolved_broadcasted = True
                         should_broadcast = True
-            elif not _adopt_claimed(launch):
+            elif not _adopt_claimed(launch, allow_active_claim=True):
                 # 整轮结束仍未认到真编号（多半是启动即失败），才清掉无主的把手窗口。
                 # 已认到真编号的会话窗口已改名为 frago-agent-<真编号> 且登记了别名，
                 # 留在池里保活，避免强杀正在跑后台任务或自动续写的会话。
                 should_retire = True
                 with _lock:
+                    if launch.stage != SessionLaunchStage.FAILED.value:
+                        now_mono = time.monotonic()
+                        launch.stage = SessionLaunchStage.FAILED.value
+                        launch.stage_started_at = int(time.time() * 1000)
+                        launch.stage_started_mono = now_mono
+                        launch.resolved_mono = now_mono
+                        launch.liveness_guard_active = False
+                        if not launch.error_code:
+                            launch.error_code = classify_launch_failure_reason(
+                                message=launch.error
+                            )
                     if not launch.resolved_broadcasted:
                         launch.resolved_broadcasted = True
                         should_broadcast = True
@@ -569,34 +938,124 @@ def _run_first_turn(
 
 
 def _watch_claim(launch: PendingLaunch) -> None:
-    """首轮跑着的时候盯着认领映射，认到就登记别名并记进 launch；超认领窗口则有界快败并回收孤儿 tmux。
+    """首轮跑着的时候盯着认领映射，认到就登记别名并记进 launch；超认领窗口则主动认领+活体闸门拦截，确属无活体孤儿才回收。
 
-    与长任务整轮无上限（``_FIRST_TURN_TIMEOUT_S = 0.0``）严格解耦：
-    - 一旦在认领窗口内认领到真实 ``session_id``，本看守线程立即返回，绝不干预整轮长任务；
-    - 仅当超过独立认领超时（默认 40s）仍未认领到任何真实编号时，写入经人话清洗的 ``launch.error``、
-      立即广播 ``WS_SESSION_LAUNCH_RESOLVED`` 并调用 ``_retire(launch)`` 强制回收孤儿 tmux。
+    与启动期 ``open()``（30s）及长任务整轮无上限（``_FIRST_TURN_TIMEOUT_S = 0.0``）严格解耦：
+    - 40s 认领预算仅在首句投喂完毕进入 ``claiming`` 阶段后起算；
+    - ``claiming`` 期间按节流间隔主动触发 ``claim_and_bind``，不再干等 hook 被动写盘；
+    - 到达 40s 临界点先执行主动认领复核，再执行活体闸门（窗格忙碌 / 盘上已有本把手转录）探测；
+      只要任一活体证据成立，即标记 ``liveness_guard_active=True`` 并严禁强杀，继续延展保活认领；
+    - 仅当确认既未认领、又无任何活体证据（或延展保活期也耗尽仍无认领），才以 ``claim_timeout`` 收口并回收孤儿 tmux。
     """
-    timeout_s = _claim_timeout_s()
-    deadline = time.monotonic() + timeout_s
+    timeout_s = launch.claim_budget_s if launch.claim_budget_s > 0 else _claim_timeout_s()
+    hard_launch_timeout_s = _launch_hard_timeout_s(timeout_s)
+    liveness_extend_s = _liveness_extend_timeout_s()
+    last_active_claim_mono = 0.0
+    liveness_deadline_mono: float | None = None
+
     while not launch.finished and launch.session_id is None:
         if _adopt_claimed(launch):
             return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+
+        now_mono = time.monotonic()
+        with _lock:
+            claim_started = launch.claim_started_mono
+            created_mono = launch.created_mono
+
+        if claim_started is not None:
+            # 进入 claiming 后定期主动认领，缩短等待
+            if now_mono - last_active_claim_mono >= _ACTIVE_CLAIM_INTERVAL_S:
+                last_active_claim_mono = now_mono
+                if _adopt_claimed(launch, allow_active_claim=True):
+                    return
+
+            remaining = (claim_started + timeout_s) - now_mono
+            if remaining <= 0:
+                # 临界点 1：立即再执行一次主动按把手认领
+                last_active_claim_mono = now_mono
+                if _adopt_claimed(launch, allow_active_claim=True):
+                    return
+                # 临界点 2：强杀前活体闸门探测
+                is_live, live_reason = _probe_launch_liveness(launch)
+                if is_live and liveness_extend_s > 0:
+                    if liveness_deadline_mono is None:
+                        liveness_deadline_mono = now_mono + liveness_extend_s
+                        logger.warning(
+                            "webui 新建会话到达 %.1fs 认领临界点但命中活体闸门（reason=%s），"
+                            "拦截强杀并延展保活认领最多 %.1fs（handle=%s, agent=%s）",
+                            timeout_s,
+                            live_reason,
+                            liveness_extend_s,
+                            launch.handle,
+                            launch.agent_type,
+                        )
+                    _set_launch_stage(
+                        launch,
+                        SessionLaunchStage.CLAIMING.value,
+                        broadcast=True,
+                        liveness_guard_active=True,
+                    )
+                    if live_reason.startswith("transcript_present:"):
+                        # 盘上转录已存在，再立刻补一次主动认领争取当拍转 ready
+                        if _adopt_claimed(launch, allow_active_claim=True):
+                            return
+                    if now_mono < liveness_deadline_mono:
+                        time.sleep(min(_CLAIM_POLL_INTERVAL_S, max(0.01, liveness_deadline_mono - now_mono)))
+                        continue
+                break
+
+            time.sleep(min(_CLAIM_POLL_INTERVAL_S, max(0.01, remaining)))
+            continue
+
+        # 尚在 launching / submitting 阶段：40s 认领预算尚未开始计时，仅受防吊死硬上限保护
+        hard_remaining = (created_mono + hard_launch_timeout_s) - now_mono
+        if hard_remaining <= 0:
+            if _adopt_claimed(launch, allow_active_claim=True):
+                return
+            is_live, live_reason = _probe_launch_liveness(launch)
+            if is_live and liveness_extend_s > 0:
+                if liveness_deadline_mono is None:
+                    liveness_deadline_mono = now_mono + liveness_extend_s
+                    logger.warning(
+                        "webui 新建会话启动等待到达兜底上限 %.1fs 但命中活体闸门（reason=%s），"
+                        "拦截强杀并继续保活认领（handle=%s, agent=%s）",
+                        hard_launch_timeout_s,
+                        live_reason,
+                        launch.handle,
+                        launch.agent_type,
+                    )
+                _set_launch_stage(
+                    launch,
+                    SessionLaunchStage.CLAIMING.value,
+                    broadcast=True,
+                    liveness_guard_active=True,
+                )
+                if now_mono < liveness_deadline_mono:
+                    time.sleep(min(_CLAIM_POLL_INTERVAL_S, max(0.01, liveness_deadline_mono - now_mono)))
+                    continue
             break
-        time.sleep(min(_CLAIM_POLL_INTERVAL_S, remaining))
+
+        time.sleep(min(_CLAIM_POLL_INTERVAL_S, max(0.01, hard_remaining)))
 
     if launch.session_id is not None or launch.finished:
         return
-    # 边界最后复核一次，防止刚好在 deadline 瞬间落盘被误杀
-    if _adopt_claimed(launch):
+    # 边界最后复核一次（含主动认领），防止刚好在 deadline 瞬间落盘被误杀
+    if _adopt_claimed(launch, allow_active_claim=True):
         return
 
     timed_out_here = False
+    now_mono = time.monotonic()
+    now_ms = int(time.time() * 1000)
     with _lock:
         if launch.session_id is None and not launch.finished:
             launch.claim_timed_out = True
             launch.error = _format_claim_timeout_error(launch.display_name, timeout_s)
+            launch.error_code = classify_launch_failure_reason(claim_timed_out=True)
+            launch.stage = SessionLaunchStage.FAILED.value
+            launch.stage_started_at = now_ms
+            launch.stage_started_mono = now_mono
+            launch.resolved_mono = now_mono
+            launch.liveness_guard_active = False
             launch.finished = True
             launch.resolved_broadcasted = True
             timed_out_here = True
@@ -647,7 +1106,7 @@ def bind_employee(handle: str, employee_id: str) -> None:
 _adopt_lock = threading.Lock()
 
 
-def _adopt_claimed(launch: PendingLaunch) -> bool:
+def _adopt_claimed(launch: PendingLaunch, *, allow_active_claim: bool = False) -> bool:
     """认到编号就记下来，并让池里那一场也认这个名字。认到返回 True。"""
     if launch.session_id is not None:
         return True
@@ -659,18 +1118,36 @@ def _adopt_claimed(launch: PendingLaunch) -> bool:
         if launch.claim_timed_out:
             return False
         claimed = _resolve_claimed(launch.agent_type, launch.handle)
+        if claimed is None and allow_active_claim:
+            claimed = _active_claim(launch)
         if claimed is None:
             return False
         try:
             from frago.server.services.ui_session_runner import get_runner
 
-            get_runner().alias(claimed, launch.handle)
+            runner = get_runner()
+            runner.alias(claimed, launch.handle)
+            # 若先于驱动 _claim_once 认领成功，顺手把 tmux 窗口改名为真编号以保障跨重启无损接管
+            peek_fn = getattr(runner, "peek", None)
+            if callable(peek_fn):
+                session_obj = peek_fn(launch.handle)
+                rename_fn = getattr(session_obj, "rename_tmux", None)
+                if callable(rename_fn):
+                    with contextlib.suppress(Exception):
+                        rename_fn(claimed)
         except Exception:  # noqa: BLE001 — 别名登记失败只影响下一句话要不要冷启动
             logger.debug("登记别名 %s → %s 失败", claimed, launch.handle, exc_info=True)
+        now_mono = time.monotonic()
+        now_ms = int(time.time() * 1000)
         with _lock:
             if launch.claim_timed_out:
                 return False
             launch.session_id = claimed
+            launch.stage = SessionLaunchStage.READY.value
+            launch.stage_started_at = now_ms
+            launch.stage_started_mono = now_mono
+            launch.resolved_mono = now_mono
+            launch.liveness_guard_active = False
     if launch.employee_id:
         _record_employee_session(launch.employee_id, claimed)
         if launch.employee_id == "desktop-operator":
@@ -690,9 +1167,8 @@ def _adopt_claimed(launch: PendingLaunch) -> bool:
     return True
 
 
-def _broadcast_launch_resolved(launch: PendingLaunch) -> None:
-    """通过现有 WebSocket 通道推送新建会话认领成功/失败事件，减少前端轮询空等。"""
-    launch.resolved_broadcasted = True
+def _broadcast_launch_event(event_type: str, launch: PendingLaunch) -> None:
+    """通过现有 WebSocket 通道推送新建会话阶段进展或终态事件（与 HTTP 投影同构）。"""
     try:
         from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
         from frago.server.websocket import create_message, manager
@@ -704,22 +1180,25 @@ def _broadcast_launch_resolved(launch: PendingLaunch) -> None:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return
-        msg = create_message(
-            WS_SESSION_LAUNCH_RESOLVED,
-            {
-                "handle": launch.handle,
-                "session_id": launch.session_id,
-                "error": launch.error,
-                "employee_id": launch.employee_id,
-                "agent_type": launch.agent_type,
-                "display_name": launch.display_name,
-                "cwd": launch.cwd,
-                "finished": launch.finished,
-            },
-        )
+        payload = {
+            **launch.to_projection(),
+            "agent_type": launch.agent_type,
+        }
+        msg = create_message(event_type, payload)
         asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
     except Exception:  # noqa: BLE001 — 广播失败不阻断新建会话主流程，前端仍有轮询兜底
-        logger.debug("广播新建会话认领事件失败（handle=%s）", launch.handle, exc_info=True)
+        logger.debug("广播新建会话事件 %s 失败（handle=%s）", event_type, launch.handle, exc_info=True)
+
+
+def _broadcast_launch_stage(launch: PendingLaunch) -> None:
+    """广播准备期阶段进展（launching / submitting / claiming 或活体闸门激活）。"""
+    _broadcast_launch_event(WS_SESSION_LAUNCH_STAGE, launch)
+
+
+def _broadcast_launch_resolved(launch: PendingLaunch) -> None:
+    """通过现有 WebSocket 通道推送新建会话认领成功/失败事件，减少前端轮询空等。"""
+    launch.resolved_broadcasted = True
+    _broadcast_launch_event(WS_SESSION_LAUNCH_RESOLVED, launch)
 
 
 def _retire(launch: PendingLaunch) -> None:

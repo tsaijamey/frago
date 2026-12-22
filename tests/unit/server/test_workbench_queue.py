@@ -164,17 +164,68 @@ class TestTailTurnsInteractiveCardCheck:
         assert workbench_queue.has_interactive_card_in_tail_turns(records) is False
 
     def test_empty_agent_say_does_not_count_as_substantive_last_turn(self):
-        """若末尾只有空文本的 agent.say，不构成实际内容轮次，最后一轮仍为含交互卡的那一轮。"""
+        """若末尾只有空文本的 agent.say（无人类答复），不构成实际内容轮次，最后一轮仍为含交互卡的那一轮。"""
         records: list[UnifiedRecord] = [
             _rec(1, "user.say", {"text": "帮我准备发布"}),
             _rec(2, "agent.say", {"text": DECISION_FENCE}, group_id="grp-card"),
-            _rec(3, "user.say", {"text": "追问一句"}),
-            _rec(4, "agent.say", {"text": "   "}, group_id="grp-empty"),
+            _rec(3, "agent.say", {"text": "   "}, group_id="grp-empty"),
         ]
         turns = workbench_queue.segment_main_turns(records)
         assert len(turns) == 1
         assert workbench_queue.has_interactive_card_in_tail_turns(records) is True
         assert workbench_queue.detect_stop_turn_id(records) is None
+
+    def test_answered_card_before_assistant_reply_clears_immediately_during_7s_gap(self):
+        """PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：答复落盘至助手吐出首句正文间的空窗内，立即清除未答卡阻塞并与列表侧同源。"""
+        from frago.server.services import session_observer
+
+        records: list[UnifiedRecord] = [
+            _rec(1, "user.say", {"text": "请评估新建任务弹窗刷新修复方案"}),
+            _rec(2, "agent.say", {"text": DECISION_FENCE}, group_id="grp-card"),
+            _rec(3, "user.say", {"text": "【answer】A · 立即发布 —— 推送并打标签"}),
+            _rec(4, "agent.think", {"text": "用户已确认方案 A，准备开始执行..."}, group_id="grp-next"),
+        ]
+        # 纯 user.say + agent.think 尚未构成新有效轮次，但队列侧与列表侧必须同时立即返回 False
+        assert len(workbench_queue.segment_main_turns(records)) == 1
+        assert workbench_queue.has_interactive_card_in_tail_turns(records) is False
+        assert session_observer.records_have_trailing_unanswered_card(records) is False
+
+    def test_human_plain_reply_after_card_clears_immediately_while_command_and_subagent_do_not(self):
+        """卡片后出现主会话非命令人类发言立即清零；命令型 user.say 与子代理记录不得误清未答卡。"""
+        # 1. 普通主会话人类追问/改指令（尚未等到新 agent.say）-> 立即返回 False
+        plain_reply_records: list[UnifiedRecord] = [
+            _rec(1, "user.say", {"text": "帮我准备发布"}),
+            _rec(2, "agent.say", {"text": DECISION_FENCE}, group_id="grp-card"),
+            _rec(3, "user.say", {"text": "先别发布，改一下方案"}),
+            _rec(4, "agent.say", {"text": "   "}, group_id="grp-empty"),
+        ]
+        assert workbench_queue.has_interactive_card_in_tail_turns(plain_reply_records) is False
+
+        # 2. 命令型 user.say（payload.command 为真）-> 不应清除未答卡
+        command_records: list[UnifiedRecord] = [
+            _rec(1, "user.say", {"text": "帮我准备发布"}),
+            _rec(2, "agent.say", {"text": DECISION_FENCE}, group_id="grp-card"),
+            _rec(3, "user.say", {"text": "/status", "command": "/status"}),
+        ]
+        assert workbench_queue.has_interactive_card_in_tail_turns(command_records) is True
+
+        # 3. 子代理路径上的 user.say（agent_path 非空）-> 不应清除主会话未答卡
+        subagent_reply = UnifiedRecord(
+            id="rec-sub-3",
+            session_id="00a02979-7eb4-5c70-94ae-867c8281e3f6",
+            group_id=None,
+            seq=3,
+            ts=1_700_000_003_000,
+            kind="user.say",
+            agent_path=["subagent-1"],
+            payload={"text": "【answer】A"},
+        )
+        subagent_records: list[UnifiedRecord] = [
+            _rec(1, "user.say", {"text": "帮我准备发布"}),
+            _rec(2, "agent.say", {"text": DECISION_FENCE}, group_id="grp-card"),
+            subagent_reply,
+        ]
+        assert workbench_queue.has_interactive_card_in_tail_turns(subagent_records) is True
 
     def test_card_answered_by_human_no_longer_blocks(self):
         """若交互卡已被人类通过【answer】回复确认，后续 stop 轮次不再被该旧卡阻断。"""

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import threading
 import time
@@ -272,12 +273,16 @@ class WarmSessionPool:
         env: dict[str, str] | None = None,
         model: str | None = None,
         origin: Literal["human", "worker"] | None = None,
+        on_stage: Callable[[str], None] | None = None,
     ) -> TurnResult:
         """取活会话 → 投喂一轮；会话保活留待复用。
 
         ``timeout_s`` 缺省 None = 这一轮不设时间上限（见 ``TmuxAgentSession.send``）；
         调用方要墙钟上限就自己传一个正数。
         """
+        if on_stage is not None:
+            with contextlib.suppress(Exception):
+                on_stage("launching")
         session = self.acquire(
             agent_type,
             session_id,
@@ -289,6 +294,26 @@ class WarmSessionPool:
             model=model,
             origin=origin,
         )
+        if on_stage is not None:
+            with contextlib.suppress(Exception):
+                on_stage("submitting")
+            supports_on_submitted = False
+            with contextlib.suppress(TypeError, ValueError):
+                sig = inspect.signature(session.send)
+                supports_on_submitted = "on_submitted" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            if supports_on_submitted:
+                return session.send(
+                    prompt,
+                    timeout_s=timeout_s,
+                    on_submitted=lambda: on_stage("claiming"),
+                )
+            result = session.send(prompt, timeout_s=timeout_s)
+            with contextlib.suppress(Exception):
+                on_stage("claiming")
+            return result
         return session.send(prompt, timeout_s=timeout_s)
 
     # ── 生命周期 ─────────────────────────────────────────────────────

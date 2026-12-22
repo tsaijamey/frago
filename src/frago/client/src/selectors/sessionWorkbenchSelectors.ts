@@ -235,3 +235,62 @@ export function selectDecisionAnswerState(
     abortEpoch: entry?.watermark.abortEpoch ?? 0,
   });
 }
+
+const EMPTY_OPTIMISTIC_INTENTS_MAP: Readonly<Record<string, readonly OptimisticIntent[]>> =
+  Object.freeze({});
+
+/**
+ * 静默吸收门控（Stability Gate）for 列表/看板乐观态投影：
+ * 仅当某个会话携带 `decision_answer` / `outbound` 意图且其 `optimistic` 数组引用发生变化时才返回新映射，
+ * 确保记录流高频增量推送、心跳与后台对账下引用严格恒等（===），零多余重渲染。
+ */
+export function createStableOptimisticIntentsMapSelector(): (
+  sessionsById: Record<string, SessionLedgerEntry>
+) => Readonly<Record<string, readonly OptimisticIntent[]>> {
+  let prevMap: Readonly<Record<string, readonly OptimisticIntent[]>> =
+    EMPTY_OPTIMISTIC_INTENTS_MAP;
+  let prevKeyCount = 0;
+
+  return (
+    sessionsById: Record<string, SessionLedgerEntry>
+  ): Readonly<Record<string, readonly OptimisticIntent[]>> => {
+    let matchedCount = 0;
+    let same = true;
+    let draft: Record<string, readonly OptimisticIntent[]> | null = null;
+
+    for (const [sid, entry] of Object.entries(sessionsById)) {
+      const opt = entry?.optimistic;
+      if (!opt || opt.length === 0) continue;
+      let hasRelevant = false;
+      for (let i = 0; i < opt.length; i += 1) {
+        const k = opt[i].kind;
+        if (k === 'decision_answer' || k === 'outbound') {
+          hasRelevant = true;
+          break;
+        }
+      }
+      if (!hasRelevant) continue;
+      matchedCount += 1;
+      if (same && prevMap[sid] !== opt) {
+        same = false;
+      }
+      if (!draft) draft = {};
+      draft[sid] = opt;
+    }
+
+    if (matchedCount === 0) {
+      if (prevKeyCount === 0) return prevMap;
+      prevMap = EMPTY_OPTIMISTIC_INTENTS_MAP;
+      prevKeyCount = 0;
+      return prevMap;
+    }
+
+    if (same && matchedCount === prevKeyCount) {
+      return prevMap;
+    }
+
+    prevMap = draft!;
+    prevKeyCount = matchedCount;
+    return prevMap;
+  };
+}

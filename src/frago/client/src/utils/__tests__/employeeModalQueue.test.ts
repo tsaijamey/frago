@@ -138,7 +138,7 @@ describe('employeeModalQueue 本体归属与触发判定', () => {
     expect(answered).toBeNull();
   });
 
-  it('会话仍在运行中（running）时即使 need_decision 为真也不提前弹浮窗，停稳后才允许入队', () => {
+  it('会话仍在运行中或有活跃子任务/跨岗协作时不进待拍板，且 awaiting_input+need_decision=false 绝不误判为待拍板', () => {
     expect(
       isSessionWaitingDecision(
         makeSession({ status: 'running', lifecycle_state: 'running', need_decision: true })
@@ -146,7 +146,55 @@ describe('employeeModalQueue 本体归属与触发判定', () => {
     ).toBe(false);
     expect(
       isSessionWaitingDecision(
+        makeSession({ status: 'idle', lifecycle_state: 'queued', need_decision: true })
+      )
+    ).toBe(false);
+    expect(
+      isSessionWaitingDecision(
         makeSession({ status: 'running', lifecycle_state: 'awaiting_input', need_decision: true })
+      )
+    ).toBe(false);
+    // 带活跃子任务/跨岗协作（截图 2 涉事会话 bbea7c59 形态）-> 归运行中，绝不进待拍板
+    expect(
+      isSessionWaitingDecision(
+        makeSession({
+          status: 'done',
+          lifecycle_state: 'awaiting_input',
+          need_decision: false,
+          has_running_worker: true,
+          running_collab_count: 1,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isSessionWaitingDecision(
+        makeSession({
+          status: 'done',
+          lifecycle_state: 'awaiting_input',
+          need_decision: true,
+          running_collab_count: 2,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isSessionWaitingDecision(
+        makeSession({
+          status: 'done',
+          lifecycle_state: 'awaiting_input',
+          need_decision: true,
+          running_worker_count: 1,
+        })
+      )
+    ).toBe(false);
+    // 普通人类会话回合结束（awaiting_input + need_decision: false，如 waiting_reason=end_turn）-> 绝不误进待拍板
+    expect(
+      isSessionWaitingDecision(
+        makeSession({
+          status: 'done',
+          lifecycle_state: 'awaiting_input',
+          need_decision: false,
+          waiting_reason: 'end_turn',
+        })
       )
     ).toBe(false);
     expect(

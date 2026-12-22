@@ -1957,6 +1957,100 @@ def _iter_fresh_unclaimed_transcripts(
     return fresh
 
 
+def find_transcript_by_handle(
+    handle: str,
+    *,
+    since_ms: int | None = None,
+    directory: str | None = None,
+) -> str | None:
+    """纯只读把手转录探活：不加写锁、不扫摘要全表，检查盘上是否已有含精确把手的原生转录落地。
+
+    供新建会话强杀前活体闸门（Liveness Guard）及快速认领探测使用：
+    - 若 ``handle`` 已在 ``agy-sessions.json`` 存在绑定且对应转录非空，直接 O(1) 返回；
+    - 否则按 ``since_ms`` 时间剪枝扫描 ``brain/`` 近期活跃目录，仅打开极少数新建转录核对首条
+      ``USER_INPUT`` 是否精确携带本 ``handle`` 载体标识；
+    - 全程零副作用、不抛异常，未命中或存在歧义返回 None。
+    """
+    raw_handle = str(handle or "").strip()
+    if not raw_handle:
+        return None
+    safe_handle = "".join(c if (c.isalnum() or c in "_-") else "_" for c in raw_handle)
+    if len(safe_handle) < 6:
+        return None
+
+    with contextlib.suppress(Exception):
+        existing = get_binding(raw_handle)
+        if existing:
+            t_existing = transcript_path(existing)
+            if t_existing.is_file() and t_existing.stat().st_size > 0:
+                return existing
+
+    root = brain_root()
+    if not root.is_dir():
+        return None
+
+    since_s = (since_ms / 1000.0) if since_ms is not None else 0.0
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return None
+
+    hits: list[tuple[float, str]] = []
+    for dentry in entries:
+        if not dentry.is_dir():
+            continue
+        cid = dentry.name
+        t_path = transcript_path(cid)
+        try:
+            st = t_path.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0:
+            continue
+        if since_s > 0 and st.st_mtime + 1.0 < since_s:
+            continue
+        first_ts, first_content = _first_user_input_from_transcript(t_path)
+        if not first_content:
+            continue
+        if since_s > 0 and first_ts is not None and first_ts + 1.0 < since_s:
+            continue
+        embedded = _embedded_spool_handles(first_content)
+        if embedded:
+            if safe_handle not in embedded:
+                continue
+        elif safe_handle not in first_content:
+            continue
+        moment = first_ts if first_ts is not None else st.st_mtime
+        hits.append((moment, cid))
+
+    if not hits:
+        return None
+
+    hit_ids = [cid for _moment, cid in hits]
+    convs_by_id: dict[str, AgyConversation] = {}
+    with contextlib.suppress(Exception):
+        convs_by_id = {c.conversation_id: c for c in list_conversations_by_ids(hit_ids)}
+
+    candidates = (
+        {directory, normalize_directory(directory)}
+        if directory and directory.strip()
+        else None
+    )
+    filtered: list[tuple[float, str]] = []
+    for moment, cid in hits:
+        conv = convs_by_id.get(cid)
+        if conv is not None:
+            if conv.is_native_subagent:
+                continue
+            if candidates and conv.workspace and not _ws_in_candidates(conv.workspace, candidates):
+                continue
+        filtered.append((moment, cid))
+
+    if len(filtered) == 1:
+        return filtered[0][1]
+    return None
+
+
 def claim_conversation(
     directory: str,
     since_ms: int,

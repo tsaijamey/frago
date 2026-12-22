@@ -144,6 +144,8 @@ class TestSessionList:
             "agent_paths",
             "status",
             "lifecycle_state",
+            # 本体 awaiting_input 细分等待原因只读投影（end_turn / pending_decision_card / needs_input，非 awaiting_input 为 None）。
+            "waiting_reason",
             # 只读派生字段：末帧事件类型、工具中途异常中止标志及中止原因（不新增本体终态）。
             "last_kind",
             "tool_aborted",
@@ -1538,6 +1540,113 @@ class TestCrossEmployeeAttributionAndCaller:
         assert clone_row["clone_label"] == "APEXP-5143"
         assert clone_row["caller_employee_id"] is None
         assert clone_row["caller_employee_title"] is None
+
+
+class TestWaitingReasonProjection:
+    """PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：列表接口原样透出本体 waiting_reason 只读投影。"""
+
+    def test_sessions_list_projects_waiting_reason_only_when_awaiting_input(
+        self, client, monkeypatch, tmp_path
+    ):
+        from frago.agent_driver.tmux_session import tmux_name_for
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import coreagent_runner
+        from frago.server.services import tmux_sessions_service as tsvc
+        from frago.session import service as session_service_mod
+        from frago.session.service import SessionOntologyService
+        from frago.session.store import SessionOntologyStore
+
+        sid_end_turn = "aaaaaaaa-1111-4111-8111-111111111111"
+        sid_card = "bbbbbbbb-2222-4222-8222-222222222222"
+        sid_completed = "cccccccc-3333-4333-8333-333333333333"
+
+        store = SessionOntologyStore(store_path=tmp_path / "session-ontology-store.json")
+        onto_svc = SessionOntologyService(store=store)
+
+        onto_svc.start_turn(sid_end_turn, agent_kernel_id="claude", origin="web")
+        onto_svc.yield_awaiting_input(session_id=sid_end_turn, waiting_reason="end_turn")
+
+        onto_svc.start_turn(sid_card, agent_kernel_id="claude", origin="web")
+        onto_svc.yield_awaiting_input(
+            session_id=sid_card, waiting_reason="pending_decision_card"
+        )
+
+        onto_svc.start_turn(sid_completed, agent_kernel_id="claude", origin="web")
+        onto_svc.terminate_agent_session(
+            session_id=sid_completed, terminal_status="completed"
+        )
+        # 即使底层对象残留非空 waiting_reason，非 awaiting_input 态对外也必须收敛为 None
+        completed_rec = store.get(sid_completed)
+        assert completed_rec is not None
+        completed_rec.waiting_reason = "end_turn"
+        store.save(completed_rec)
+
+        now_ms = int(time.time() * 1000)
+        cards = [
+            SessionCard(
+                session_id=sid_end_turn,
+                family="claude-code",
+                title="普通存活待续聊会话",
+                directory=str(tmp_path),
+                created_at=now_ms - 5_000,
+                last_active_at=now_ms - 1_000,
+                last_reply_at=now_ms - 1_000,
+                status="done",
+                origin="human",
+            ),
+            SessionCard(
+                session_id=sid_card,
+                family="claude-code",
+                title="挂未答决策卡会话",
+                directory=str(tmp_path),
+                created_at=now_ms - 5_000,
+                last_active_at=now_ms - 1_000,
+                last_reply_at=now_ms - 1_000,
+                status="done",
+                origin="human",
+            ),
+            SessionCard(
+                session_id=sid_completed,
+                family="claude-code",
+                title="已终态历史会话",
+                directory=str(tmp_path),
+                created_at=now_ms - 10_000,
+                last_active_at=now_ms - 5_000,
+                last_reply_at=now_ms - 5_000,
+                status="done",
+                origin="human",
+            ),
+        ]
+
+        monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: onto_svc)
+        monkeypatch.setattr(
+            tsvc,
+            "open_session_names",
+            lambda: {tmux_name_for(sid_end_turn), tmux_name_for(sid_card)},
+        )
+        monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+        monkeypatch.setattr(record_reader, "list_sessions", lambda **_kw: cards)
+        monkeypatch.setattr(record_reader, "read_records", lambda _sid, **_kw: [])
+        monkeypatch.setattr(
+            wb_route,
+            "_has_trailing_unanswered_card",
+            lambda sid, _last_ms: sid == sid_card,
+        )
+
+        rows = {r["session_id"]: r for r in client.get("/api/workbench/sessions").json()}
+
+        assert rows[sid_end_turn]["lifecycle_state"] == "awaiting_input"
+        assert rows[sid_end_turn]["waiting_reason"] == "end_turn"
+        assert rows[sid_end_turn]["need_decision"] is False
+
+        assert rows[sid_card]["lifecycle_state"] == "awaiting_input"
+        assert rows[sid_card]["waiting_reason"] == "pending_decision_card"
+        assert rows[sid_card]["need_decision"] is True
+
+        assert rows[sid_completed]["lifecycle_state"] == "completed"
+        assert rows[sid_completed]["waiting_reason"] is None
+        assert rows[sid_completed]["need_decision"] is False
+
 
 
 

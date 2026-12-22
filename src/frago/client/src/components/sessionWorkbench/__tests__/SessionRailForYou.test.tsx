@@ -11,7 +11,8 @@
 
 import { useState } from 'react';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
 import { TestRail, fakeForYou, fakeViews } from './railTestKit';
 import { placeHeld, slotOf, type RailSections } from '../SessionRail';
@@ -446,5 +447,50 @@ describe('另外两个标记', () => {
     fireEvent.click(screen.getAllByTestId('session-item')[0]);
     expect(views.markViewed).toHaveBeenCalledWith('a');
     expect(onSelect).toHaveBeenCalledWith('a');
+  });
+
+  it('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：1.0 左栏列表消费轻本体乐观态，点选卡片作答后立即切为 Running 并在失败后无条件回退', () => {
+    useSessionLedgerStore.setState({ sessionsById: {} });
+    const snapTs = NOW - 60_000;
+    const waitingRow = session('dec-1', {
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      last_active_at: snapTs,
+      last_reply_at: snapTs,
+    });
+    render(<TestRail state={railState([waitingRow])} selectedId={null} onSelect={NOOP} />);
+
+    expect(screen.getByTestId('session-lifecycle').getAttribute('data-lifecycle')).toBe('waiting');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('1');
+
+    const submitTs = Date.now();
+    act(() => {
+      useSessionLedgerStore.getState().addOptimisticIntent({
+        clientIntentId: 'rail-dec-1',
+        sessionId: 'dec-1',
+        kind: 'decision_answer',
+        text: '【answer】A',
+        lifecycleState: 'in_flight',
+        createdAt: submitTs,
+        updatedAt: submitTs,
+      });
+    });
+
+    expect(screen.getByTestId('session-lifecycle').getAttribute('data-lifecycle')).toBe('running');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('0');
+
+    act(() => {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent('dec-1', 'rail-dec-1', 'failed', {
+          errorCode: 'server_unavailable',
+          nowMs: submitTs + 100,
+        });
+    });
+
+    expect(screen.getByTestId('session-lifecycle').getAttribute('data-lifecycle')).toBe('waiting');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('1');
+    useSessionLedgerStore.setState({ sessionsById: {} });
   });
 });

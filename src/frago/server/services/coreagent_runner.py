@@ -880,11 +880,7 @@ def _read_loop(sess: _Session) -> None:
                                         origin=resolved_origin,
                                         extra_env=sess.extra_env,
                                     )
-                                    has_card = (
-                                        _coreagent_has_unanswered_card(sess.session_id)
-                                        if is_bg
-                                        else False
-                                    )
+                                    has_card = _coreagent_has_unanswered_card(sess.session_id)
                                     if is_bg and not has_card:
                                         if onto_turn_seq is not None:
                                             onto_svc.complete_turn_if_current(
@@ -897,18 +893,22 @@ def _read_loop(sess: _Session) -> None:
                                                 session_id=sess.session_id,
                                                 terminal_status="completed",
                                             )
-                                    elif onto_turn_seq is not None:
-                                        onto_svc.complete_turn_if_current(
-                                            sess.session_id,
-                                            turn_seq=onto_turn_seq,
-                                            target_state="awaiting_input",
-                                            waiting_reason="end_turn",
-                                        )
                                     else:
-                                        onto_svc.yield_awaiting_input(
-                                            session_id=sess.session_id,
-                                            waiting_reason="end_turn",
+                                        resolved_waiting_reason = (
+                                            "pending_decision_card" if has_card else "end_turn"
                                         )
+                                        if onto_turn_seq is not None:
+                                            onto_svc.complete_turn_if_current(
+                                                sess.session_id,
+                                                turn_seq=onto_turn_seq,
+                                                target_state="awaiting_input",
+                                                waiting_reason=resolved_waiting_reason,
+                                            )
+                                        else:
+                                            onto_svc.yield_awaiting_input(
+                                                session_id=sess.session_id,
+                                                waiting_reason=resolved_waiting_reason,
+                                            )
                 try:
                     import inspect
 

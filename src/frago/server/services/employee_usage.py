@@ -842,12 +842,21 @@ def _compute_usage_counts_and_work_summary(
                 else None
             )
 
+            raw_waiting_reason = (
+                getattr(onto_rec, "waiting_reason", None)
+                if onto_rec is not None and resolved_lifecycle == "awaiting_input"
+                else None
+            )
+            waiting_reason = (
+                str(raw_waiting_reason).strip() or None if raw_waiting_reason else None
+            )
             active_tasks_by_emp.setdefault(emp_id, []).append(
                 {
                     "session_id": sid,
                     "title": effective_title,
                     "status": resolved_status,
                     "lifecycle_state": resolved_lifecycle,
+                    "waiting_reason": waiting_reason,
                     "need_decision": need_decision,
                     "work_source": work_source,
                     "work_source_label": work_source_label,
@@ -974,16 +983,26 @@ def _compute_usage_counts_and_work_summary(
                             if w_source == "channel"
                             else None
                         )
+                        unflushed_lc = (
+                            str(getattr(onto_rec, "lifecycle_state", "running"))
+                            if onto_rec is not None
+                            else "running"
+                        )
+                        unflushed_raw_wr = (
+                            getattr(onto_rec, "waiting_reason", None)
+                            if onto_rec is not None and unflushed_lc == "awaiting_input"
+                            else None
+                        )
+                        unflushed_waiting_reason = (
+                            str(unflushed_raw_wr).strip() or None if unflushed_raw_wr else None
+                        )
                         active_tasks_by_emp.setdefault(emp_id, []).append(
                             {
                                 "session_id": sid,
                                 "title": u_title,
                                 "status": "running",
-                                "lifecycle_state": (
-                                    str(getattr(onto_rec, "lifecycle_state", "running"))
-                                    if onto_rec is not None
-                                    else "running"
-                                ),
+                                "lifecycle_state": unflushed_lc,
+                                "waiting_reason": unflushed_waiting_reason,
                                 "need_decision": False,
                                 "work_source": w_source,
                                 "work_source_label": format_employee_work_source_label(

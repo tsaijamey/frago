@@ -16,6 +16,10 @@
 
 import { useEffect, useState } from 'react';
 import i18n from '@/i18n';
+import type {
+  SessionLaunchFailureCode,
+  SessionLaunchStage,
+} from '@/ontology/runtime';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
@@ -142,8 +146,26 @@ export interface PendingLaunch {
   cwd: string;
   /** 认到编号没有。null = 还在等。 */
   session_id: string | null;
+  /** 后端权威准备期阶段枚举（launching / submitting / claiming / ready / failed）。 */
+  stage?: SessionLaunchStage;
+  /** 后端权威中文阶段文案（取自本体 stage_labels_zh）。 */
+  stage_label?: string | null;
+  /** 当前阶段起始时间戳（UTC epoch 毫秒整数）。 */
+  stage_started_at?: number;
+  /** 发起创建至今总耗时毫秒数（进入 ready/failed 后冻结）。 */
+  elapsed_ms?: number;
+  /** 当前阶段已持续耗时毫秒数（进入 ready/failed 后冻结）。 */
+  stage_elapsed_ms?: number;
+  /** 认领阶段独立预算秒数（认领型默认 40.0；caller 型为 0.0）。 */
+  claim_budget_s?: number;
+  /** 进入 claiming 后已消耗的认领计时毫秒数；尚未进入 claiming 或 caller 型时为 null。 */
+  claim_elapsed_ms?: number | null;
+  /** 活体闸门当前是否激活（true 表示已拦截强杀并进入保活认领）。 */
+  liveness_guard_active?: boolean;
   /** 起会话这条路上出的错。有值就别再等了。 */
   error: string | null;
+  /** 受控闭集失败原因码（11 码之一）；未失败时为 null。 */
+  error_code?: SessionLaunchFailureCode | null;
   finished: boolean;
   /** 若由员工岗位发起，附带岗位编号、标题与主题色，供左栏启动卡即刻渲染色条。 */
   employee_id?: string | null;

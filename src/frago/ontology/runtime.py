@@ -113,6 +113,14 @@ class EmployeeActivityState(StrEnum):
     IDLE = "idle"
 
 
+class SessionLaunchStage(StrEnum):
+    LAUNCHING = "launching"
+    SUBMITTING = "submitting"
+    CLAIMING = "claiming"
+    READY = "ready"
+    FAILED = "failed"
+
+
 class DeliverySurfaceState(StrEnum):
     WEBUI_WORKBENCH = "webui_workbench"
     NATIVE_TERMINAL = "native_terminal"
@@ -215,6 +223,39 @@ EMPLOYEE_WORK_SOURCES: tuple[str, ...] = tuple(
 EMPLOYEE_ACTIVITY_STATES: tuple[str, ...] = tuple(
     DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeActivityState").get("allowed_values")
     or tuple(s.value for s in EmployeeActivityState)
+)
+SESSION_LAUNCH_STAGES: tuple[str, ...] = tuple(
+    DEFAULT_DOMAIN_REGISTRY.get_spec("SessionLaunchStage").get("allowed_values")
+    or tuple(s.value for s in SessionLaunchStage)
+)
+SESSION_LAUNCH_STAGE_LABELS_ZH: Mapping[str, str] = {
+    str(k): str(v)
+    for k, v in (
+        DEFAULT_DOMAIN_REGISTRY.get_spec("SessionLaunchStage").get("stage_labels_zh")
+        or {
+            "launching": "正在启动会话进程",
+            "submitting": "正在发送首条消息",
+            "claiming": "正在认领会话编号",
+            "ready": "会话已就绪",
+            "failed": "会话启动失败",
+        }
+    ).items()
+}
+SESSION_LAUNCH_FAILURE_CODES: tuple[str, ...] = tuple(
+    DEFAULT_DOMAIN_REGISTRY.get_spec("SessionLaunchStage").get("failure_reason_codes")
+    or (
+        "claim_timeout",
+        "startup_not_ready",
+        "startup_auth_required",
+        "startup_trust_required",
+        "submit_view_drifted",
+        "submit_unconfirmed",
+        "terminal_busy",
+        "process_terminated_mid_turn",
+        "upstream_stream_error",
+        "kernel_unavailable",
+        "launch_failed",
+    )
 )
 EMPLOYEE_WORK_SOURCE_FILTER_BUCKETS: Mapping[str, tuple[str, ...]] = {
     str(k): tuple(str(x) for x in v)
@@ -455,6 +496,127 @@ def resolve_employee_activity_state(
     if int(total_session_count or 0) > 0:
         return EmployeeActivityState.RECENT_ACTIVE.value
     return EmployeeActivityState.IDLE.value
+
+
+def classify_launch_failure_reason(
+    exc: BaseException | None = None,
+    *,
+    message: str | None = None,
+    claim_timed_out: bool = False,
+) -> str:
+    """依据唯一本体 `SessionLaunchStage.failure_reason_codes` 归类启动/首轮失败的结构化原因码。
+
+    保持本体层零业务包侵入：仅检查异常类名、结构化属性（`error_kind`/`tail`）与错误原文。
+    """
+    if claim_timed_out:
+        return "claim_timeout"
+
+    if exc is not None:
+        cls_name = type(exc).__name__
+        if cls_name == "TmuxSendError":
+            kind = str(getattr(exc, "error_kind", "") or "").strip().lower()
+            if kind == "view_drifted":
+                return "submit_view_drifted"
+            if kind == "submit_unconfirmed":
+                return "submit_unconfirmed"
+            if kind == "busy":
+                return "terminal_busy"
+        elif cls_name == "TmuxStartupError":
+            tail_low = str(getattr(exc, "tail", "") or "").lower()
+            if any(
+                k in tail_low
+                for k in ("login", "sign in", "unauthorized", "api key", "auth")
+            ):
+                return "startup_auth_required"
+            if "trust" in tail_low:
+                return "startup_trust_required"
+            return "startup_not_ready"
+        elif cls_name in {"AgentUnavailable", "ProfileLaunchError"}:
+            return "kernel_unavailable"
+
+    raw = (
+        str(message).strip()
+        if message is not None and str(message).strip()
+        else (str(exc).strip() if exc is not None else "")
+    )
+    low = raw.lower()
+    if not low:
+        return "launch_failed"
+    if any(
+        k in low
+        for k in (
+            "claim_timeout",
+            "启动超时",
+            "认领超时",
+            "仍未建立会话",
+        )
+    ):
+        return "claim_timeout"
+    if any(
+        k in low
+        for k in (
+            "process_terminated_mid_turn",
+            "disappeared mid-turn",
+            "terminal gone",
+            "意外退出",
+            "进程已退出",
+        )
+    ):
+        return "process_terminated_mid_turn"
+    if any(
+        k in low
+        for k in (
+            "unexpected eof",
+            "stream reading error",
+            "stream was interrupted",
+            "connection reset",
+            "tls",
+            "api error",
+            "upstream",
+        )
+    ):
+        return "upstream_stream_error"
+    if any(k in low for k in ("view_drifted", "agent view", "分栏视图")):
+        return "submit_view_drifted"
+    if any(k in low for k in ("submit_unconfirmed", "未能送达", "投喂未落地")):
+        return "submit_unconfirmed"
+    if any(k in low for k in ("终端当前正忙", "暂不可输入", "terminal_busy")):
+        return "terminal_busy"
+    if any(
+        k in low
+        for k in (
+            "登录",
+            "鉴权",
+            "unauthorized",
+            "api key",
+            "authentication failed",
+            "not logged in",
+        )
+    ):
+        return "startup_auth_required"
+    if any(k in low for k in ("目录信任", "do you trust", "trust_required")):
+        return "startup_trust_required"
+    if any(
+        k in low
+        for k in (
+            "未能在启动阶段进入就绪状态",
+            "never reached ready signal",
+            "startup_not_ready",
+        )
+    ):
+        return "startup_not_ready"
+    if any(
+        k in low
+        for k in (
+            "没配连接",
+            "未安装",
+            "not installed",
+            "unavailable",
+            "kernel_unavailable",
+        )
+    ):
+        return "kernel_unavailable"
+    return "launch_failed"
 
 
 def derive_delivery_surface_state(

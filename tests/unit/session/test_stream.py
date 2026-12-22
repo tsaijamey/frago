@@ -431,3 +431,237 @@ def test_terminal_session_reopens_and_records_when_active_work_arrives(
     assert after_rec.lifecycle_state == "running"
     assert after_rec.step_count >= 1
 
+
+class TestWaitingReasonOnTurnCompletion:
+    """PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：三类流/Runner 在回合结束时准确区分 pending_decision_card 与 end_turn。"""
+
+    def test_session_stream_sets_pending_decision_card_vs_end_turn_waiting_reason(
+        self, watch_dir, tmp_path, monkeypatch
+    ):
+        from frago.session.adapters import claude_code_records
+        from frago.session.adapters.kernel_adapters import TurnCompletionVerdict
+        from frago.session.service import SessionOntologyService, SessionOntologyStore
+        from frago.session.unified_record import UnifiedRecord
+
+        ont = SessionOntologyService(SessionOntologyStore(tmp_path / "ont-wr.json"))
+
+        sid_card = "33333333-4444-4555-8666-777777777771"
+        sid_plain = "33333333-4444-4555-8666-777777777772"
+        p_card = watch_dir / f"{sid_card}.jsonl"
+        p_plain = watch_dir / f"{sid_plain}.jsonl"
+        _write_session(p_card, 1)
+        _write_session(p_plain, 1)
+
+        ont.start_turn(sid_card, agent_kernel_id="claude", origin="web")
+        ont.start_turn(sid_plain, agent_kernel_id="claude", origin="web")
+
+        done_flag = {"done": False}
+
+        class _FakeAdapter:
+            def read_unified_records(self, sid: str, *, path=None):
+                if sid == sid_card:
+                    return [
+                        UnifiedRecord(
+                            id="r1",
+                            session_id=sid,
+                            group_id="g1",
+                            seq=1,
+                            ts=1000.0,
+                            kind="agent.say",
+                            payload={
+                                "text": (
+                                    "```answer-needed-by-human\n"
+                                    "type: single-choice\n"
+                                    "question: 选哪个？\n"
+                                    "options:\n"
+                                    "  - key: A\n"
+                                    "    label: 方案A\n"
+                                    "    effect: 立即执行\n"
+                                    "```"
+                                )
+                            },
+                        )
+                    ]
+                return [
+                    UnifiedRecord(
+                        id="r2",
+                        session_id=sid,
+                        group_id="g2",
+                        seq=1,
+                        ts=1000.0,
+                        kind="agent.say",
+                        payload={"text": "本轮处理完毕，请查收。"},
+                    )
+                ]
+
+            def probe_turn_completion(self, _sid: str, *, path=None):
+                return TurnCompletionVerdict(done=done_flag["done"], stop_reason="end_turn")
+
+        monkeypatch.setattr(stream_mod, "get_kernel_session_adapter", lambda _fam: _FakeAdapter())
+        monkeypatch.setattr(claude_code_records, "to_unified", lambda _p: [])
+
+        stream = SessionStream(
+            project_path="/tmp/proj",
+            debounce_seconds=0.05,
+            ontology_service=ont,
+        )
+        stream.watch_session(sid_card, watch_file=p_card)
+        stream.watch_session(sid_plain, watch_file=p_plain)
+        stream._preexisting = set()  # noqa: SLF001
+
+        # 第一遍：回合尚未完成（建立 prev_done=False 基线）
+        stream._process_file(str(p_card))  # noqa: SLF001
+        stream._process_file(str(p_plain))  # noqa: SLF001
+
+        # 第二遍：回合翻面为 done=True
+        done_flag["done"] = True
+        stream._process_file(str(p_card))  # noqa: SLF001
+        stream._process_file(str(p_plain))  # noqa: SLF001
+
+        rec_card = ont.get_session(sid_card)
+        rec_plain = ont.get_session(sid_plain)
+        assert rec_card is not None
+        assert rec_card.lifecycle_state == "awaiting_input"
+        assert rec_card.waiting_reason == "pending_decision_card"
+
+        assert rec_plain is not None
+        assert rec_plain.lifecycle_state == "awaiting_input"
+        assert rec_plain.waiting_reason == "end_turn"
+
+    def test_opencode_stream_sets_pending_decision_card_vs_end_turn_waiting_reason(
+        self, tmp_path, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        from frago.session import opencode_stream as oc_mod
+        from frago.session.opencode_stream import OpencodeStream
+        from frago.session.service import SessionOntologyService, SessionOntologyStore
+        from frago.session.unified_record import UnifiedRecord
+
+        ont = SessionOntologyService(SessionOntologyStore(tmp_path / "ont-oc-wr.json"))
+        sid_card = "ses_waiting_card_001"
+        sid_plain = "ses_waiting_plain_002"
+        ont.start_turn(sid_card, agent_kernel_id="opencode", origin="web")
+        ont.start_turn(sid_plain, agent_kernel_id="opencode", origin="web")
+
+        done_flag = {"done": False}
+        records_by_sid = {
+            sid_card: [
+                UnifiedRecord(
+                    id="oc1",
+                    session_id=sid_card,
+                    group_id="g1",
+                    seq=1,
+                    ts=1000.0,
+                    kind="agent.say",
+                    payload={
+                        "text": (
+                            "```answer-needed-by-human\n"
+                            "type: single-choice\n"
+                            "question: 是否继续？\n"
+                            "options:\n"
+                            "  - key: A\n"
+                            "    label: 继续\n"
+                            "    effect: 继续执行\n"
+                            "```"
+                        )
+                    },
+                )
+            ],
+            sid_plain: [
+                UnifiedRecord(
+                    id="oc2",
+                    session_id=sid_plain,
+                    group_id="g2",
+                    seq=1,
+                    ts=1000.0,
+                    kind="agent.say",
+                    payload={"text": "普通结束回复。"},
+                )
+            ],
+        }
+
+        monkeypatch.setattr(oc_mod, "_safe_translate", lambda sid: list(records_by_sid[sid]))
+        monkeypatch.setattr(
+            oc_mod,
+            "latest_turn",
+            lambda _sid: SimpleNamespace(done=done_flag["done"]),
+        )
+
+        stream = OpencodeStream(ontology_service=ont)
+        stream.watch_session(sid_card)
+        stream.watch_session(sid_plain)
+
+        # 首轮对齐 prev_done=False
+        stream._process_session(sid_card)  # noqa: SLF001
+        stream._process_session(sid_plain)  # noqa: SLF001
+
+        # 翻面 done=True
+        done_flag["done"] = True
+        stream._process_session(sid_card)  # noqa: SLF001
+        stream._process_session(sid_plain)  # noqa: SLF001
+
+        rec_card = ont.get_session(sid_card)
+        rec_plain = ont.get_session(sid_plain)
+        assert rec_card is not None
+        assert rec_card.lifecycle_state == "awaiting_input"
+        assert rec_card.waiting_reason == "pending_decision_card"
+
+        assert rec_plain is not None
+        assert rec_plain.lifecycle_state == "awaiting_input"
+        assert rec_plain.waiting_reason == "end_turn"
+
+    def test_coreagent_runner_sets_pending_decision_card_vs_end_turn_waiting_reason(
+        self, tmp_path, monkeypatch
+    ):
+        import io
+        from types import SimpleNamespace
+
+        from frago.server.services import coreagent_runner, workbench_queue
+        from frago.session.service import SessionOntologyService
+        from frago.session.store import SessionOntologyStore
+
+        store = SessionOntologyStore(store_path=tmp_path / "ont-core-wr.json")
+        svc = SessionOntologyService(store=store)
+        monkeypatch.setattr("frago.session.service.get_default_session_service", lambda: svc)
+        monkeypatch.setattr(workbench_queue, "schedule_auto_inject_after_settle", lambda *_a, **_k: None)
+
+        sid_card = "core_wr_card_001"
+        sid_plain = "core_wr_plain_002"
+        t1 = svc.start_turn(sid_card, agent_kernel_id="coreagent", origin="web")
+        t2 = svc.start_turn(sid_plain, agent_kernel_id="coreagent", origin="web")
+
+        monkeypatch.setattr(
+            coreagent_runner,
+            "_coreagent_has_unanswered_card",
+            lambda sid: sid == sid_card,
+        )
+
+        for sid, onto_seq in ((sid_card, t1.turn_seq), (sid_plain, t2.turn_seq)):
+            fake_stdout = io.StringIO(
+                json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok"})
+                + "\n"
+            )
+            sess = coreagent_runner._Session(
+                session_id=sid,
+                cwd=str(tmp_path),
+                state="busy",
+                proc=SimpleNamespace(stdout=fake_stdout),
+                in_flight=1,
+                turn_seq=1,
+                in_flight_turns=[1],
+                onto_turn_seqs={1: onto_seq},
+            )
+            coreagent_runner._read_loop(sess)
+
+        rec_card = store.get(sid_card)
+        rec_plain = store.get(sid_plain)
+        assert rec_card is not None
+        assert rec_card.lifecycle_state == "awaiting_input"
+        assert rec_card.waiting_reason == "pending_decision_card"
+
+        assert rec_plain is not None
+        assert rec_plain.lifecycle_state == "awaiting_input"
+        assert rec_plain.waiting_reason == "end_turn"
+
+

@@ -14,10 +14,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Loader2, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
-import { isHarnessDisabled, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import {
+  isHarnessDisabled,
+  isQueueCircuitBreakerBlockReason,
+  projectSessionWithOptimistic,
+} from '@/ontology/runtime';
 import { useDisabledHarnesses } from '@/hooks/useAgentClients';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { useOptimisticSessionIntents, useProjectedSessionList } from '@/hooks/useOptimisticSessionProjection';
 import { resolveComposerNotice } from '@/utils/workbenchNoticeCopy';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import { useEmployeeSessions } from '@/hooks/useEmployeeSessions';
@@ -43,11 +48,22 @@ import EmployeeAvatar from './EmployeeAvatar';
 type SessionTimeWindow = '24h' | 'all';
 
 function isSessionRunning(s: WorkbenchSession): boolean {
+  const hasActiveSub =
+    Boolean(s.has_running_worker) ||
+    (s.running_worker_count ?? 0) > 0 ||
+    (s.running_collab_count ?? 0) > 0;
+  if (
+    s.lifecycle_state === 'completed' ||
+    s.lifecycle_state === 'error' ||
+    s.lifecycle_state === 'cancelled'
+  ) {
+    return hasActiveSub;
+  }
   return (
     s.status === 'running' ||
     s.lifecycle_state === 'running' ||
     s.lifecycle_state === 'queued' ||
-    Boolean(s.has_running_worker)
+    hasActiveSub
   );
 }
 
@@ -86,12 +102,24 @@ function InlineSessionPane({
   onRecordsReady,
   onSessionReplied,
 }: InlineSessionPaneProps) {
-  const activeSessionId = session?.session_id ?? pendingLaunch?.sessionId ?? null;
+  const { intentsBySession, nowMs: optimisticNowMs } = useOptimisticSessionIntents();
+  const projectedSession = useMemo(
+    () =>
+      session
+        ? projectSessionWithOptimistic(
+            session,
+            intentsBySession[session.session_id],
+            optimisticNowMs
+          )
+        : null,
+    [session, intentsBySession, optimisticNowMs]
+  );
+  const activeSessionId = projectedSession?.session_id ?? pendingLaunch?.sessionId ?? null;
   const launchingActive = Boolean(pendingLaunch && pendingLaunch.phase !== 'failed');
   const launchFailed = Boolean(pendingLaunch && pendingLaunch.phase === 'failed');
-  const running = session ? isSessionRunning(session) : launchingActive;
-  const errored = session ? !running && isSessionError(session) : launchFailed;
-  const live = session ? isSessionAlive(session) || running : launchingActive;
+  const running = projectedSession ? isSessionRunning(projectedSession) : launchingActive;
+  const errored = projectedSession ? !running && isSessionError(projectedSession) : launchFailed;
+  const live = projectedSession ? isSessionAlive(projectedSession) || running : launchingActive;
 
   const { t } = useTranslation();
   const disabledHarnesses = useDisabledHarnesses();
@@ -236,9 +264,9 @@ function InlineSessionPane({
     setScrollTarget({ recordId, at: Date.now() });
   }, []);
 
-  const title = session ? cleanTitle(session) : pendingLaunch ? launchTitle(pendingLaunch) : '';
-  const relTime = session
-    ? shortAge(activityTs(session))
+  const title = projectedSession ? cleanTitle(projectedSession) : pendingLaunch ? launchTitle(pendingLaunch) : '';
+  const relTime = projectedSession
+    ? shortAge(activityTs(projectedSession))
     : pendingLaunch
       ? shortAge(pendingLaunch.at)
       : '';
@@ -252,7 +280,7 @@ function InlineSessionPane({
               ? 'is-run'
               : errored
                 ? 'is-err is-fail'
-                : session?.need_decision
+                : projectedSession?.need_decision
                   ? 'is-wait'
                   : ''
           }`}
@@ -265,7 +293,7 @@ function InlineSessionPane({
                 ? launchFailed
                   ? '启动失败'
                   : '异常'
-                : session?.need_decision
+                : projectedSession?.need_decision
                   ? '待拍板'
                   : '已完成'}
         </span>
@@ -299,10 +327,11 @@ function InlineSessionPane({
           <div className="empf-composer" data-testid="emp-focus-composer">
             <Composer
               sessionId={activeSessionId}
-              family={session?.family ?? null}
+              family={projectedSession?.family ?? session?.family ?? null}
               readOnly={Boolean(
-                session?.read_only ||
-                  (session && isHarnessDisabled(session.family, disabledHarnesses))
+                (projectedSession ?? session)?.read_only ||
+                  ((projectedSession ?? session) &&
+                    isHarnessDisabled((projectedSession ?? session)!.family, disabledHarnesses))
               )}
               launchPending={Boolean(pendingLaunch && !activeSessionId && !launchFailed)}
               running={running}
@@ -379,7 +408,7 @@ export default function EmployeeFocusWorkspace({
   }>({ sessionId: null, count: 0 });
 
   // 合并员工接口返回的会话与全局 workbench 最新快照（去重并按活跃时间倒序）
-  const allSessions = useMemo(() => {
+  const rawAllSessions = useMemo(() => {
     const map = new Map<string, WorkbenchSession>();
     for (const s of empSessionsState.sessions) {
       map.set(s.session_id, s);
@@ -394,6 +423,7 @@ export default function EmployeeFocusWorkspace({
       return activityTs(b) - activityTs(a);
     });
   }, [empSessionsState.sessions, workbenchSessions]);
+  const allSessions = useProjectedSessionList(rawAllSessions);
 
   const handleReloadAll = useCallback(() => {
     void empSessionsState.reload();

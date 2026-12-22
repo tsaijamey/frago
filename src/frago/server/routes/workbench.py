@@ -129,7 +129,7 @@ _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
 
 
 def _invalidate_session_rows_cache() -> None:
-    """在置顶、今日捡回等工作台状态变更后将快照标旧并异步触发后台重算，避免下次刷新被迫同步冷算。"""
+    """在置顶、今日捡回、发信答复等工作台状态变更后将快照标旧并异步触发后台重算，避免下次刷新被迫同步冷算。"""
     with _ROUTE_CACHE_LOCK:
         for key, (_ts, rows, total_count) in list(_SESSION_ROWS_CACHE.items()):
             _SESSION_ROWS_CACHE[key] = (0.0, rows, total_count)
@@ -145,6 +145,49 @@ def _invalidate_session_rows_cache() -> None:
             include_ids=None,
         )
         bg_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+
+
+def _resolve_session_employee_id_for_cache(sid: str) -> str | None:
+    """轻量解析会话归属员工 ID（用于发信与答复后失效对应员工看板缓存）。"""
+    clean_sid = str(sid or "").strip()
+    if not clean_sid:
+        return None
+    employee_id: str | None = None
+    with contextlib.suppress(Exception):
+        employee_id = resolve_session_employee_id(clean_sid)
+    if not employee_id:
+        with contextlib.suppress(Exception):
+            with workbench_new_session._lock:
+                for launch in workbench_new_session._launches.values():
+                    if launch.employee_id and (
+                        launch.session_id == clean_sid or launch.handle == clean_sid
+                    ):
+                        employee_id = launch.employee_id
+                        break
+    return employee_id.strip() if isinstance(employee_id, str) and employee_id.strip() else None
+
+
+async def _invalidate_caches_after_send(session_ids: Sequence[str]) -> None:
+    """发信或答复决策卡成功落盘/派发后，主动失效尾卡、会话列表与归属员工看板三层短缓存。"""
+    clean_sids: list[str] = []
+    for raw_sid in session_ids:
+        s = str(raw_sid or "").strip()
+        if s and s not in clean_sids:
+            clean_sids.append(s)
+    if clean_sids:
+        with _ROUTE_CACHE_LOCK:
+            for s in clean_sids:
+                _TRAILING_CARD_CACHE.pop(s, None)
+    _invalidate_session_rows_cache()
+    emp_id: str | None = None
+    for s in clean_sids:
+        emp_id = await asyncio.to_thread(_resolve_session_employee_id_for_cache, s)
+        if emp_id:
+            break
+    if emp_id:
+        from frago.server.services.employee_usage import invalidate_employee_usage_cache
+
+        invalidate_employee_usage_cache(emp_id)
 
 
 def start_session_rows_warmer() -> None:
@@ -1104,7 +1147,7 @@ async def _finalize_workbench_rows(
                     seed_sids.add(sid)
             early_keep_sids = _expand_window_family_sids(seed_sids, parent_map)
 
-        states: list[tuple[Any, str, bool, str, bool, str, bool, str | None]] = []
+        states: list[tuple[Any, str, bool, str, bool, str, str | None, bool, str | None]] = []
         worker_parents: set[str] = set()
         target_ids: set[str] = set()
         heals: list[tuple[Any, ...]] = []
@@ -1178,6 +1221,14 @@ async def _finalize_workbench_rows(
                 or (getattr(onto_rec, "summary", None) if onto_rec is not None else None)
                 or getattr(card, "digest_stuck", None)
             ) if lifecycle_state == "error" else None
+            resolved_lc_str = str(lifecycle_state or "completed")
+            if resolved_lc_str == "awaiting_input":
+                raw_wr = ev.heal_waiting_reason or (
+                    getattr(onto_rec, "waiting_reason", None) if onto_rec is not None else None
+                )
+                waiting_reason = str(raw_wr).strip() or None if raw_wr else None
+            else:
+                waiting_reason = None
             states.append(
                 (
                     card,
@@ -1185,7 +1236,8 @@ async def _finalize_workbench_rows(
                     alive,
                     status,
                     is_alive,
-                    str(lifecycle_state or "completed"),
+                    resolved_lc_str,
+                    waiting_reason,
                     bool(ev.tool_aborted),
                     str(abort_reason).strip() or None if abort_reason else None,
                 )
@@ -1359,6 +1411,7 @@ async def _finalize_workbench_rows(
             st,
             _is_alive,
             lc_state,
+            _waiting_reason,
             _tool_aborted,
             _abort_reason,
         ) in computed_states:
@@ -1438,6 +1491,7 @@ async def _finalize_workbench_rows(
             status,
             is_alive,
             lifecycle_state,
+            waiting_reason,
             tool_aborted,
             abort_reason,
         ) in computed_states:
@@ -1669,6 +1723,7 @@ async def _finalize_workbench_rows(
                     if status == "error"
                     else ("running" if status == "running" else "completed")
                 ),
+                "waiting_reason": waiting_reason,
                 "last_kind": last_kind_val,
                 "tool_aborted": tool_aborted,
                 "abort_reason": abort_reason,
@@ -2615,7 +2670,10 @@ async def read_pending_session(handle: str) -> dict[str, Any]:
 
 
 def _launch_payload(launch: workbench_new_session.PendingLaunch) -> dict[str, Any]:
-    """一次新建的对外形状。两条路共用一份，NEVER 各拍各的。"""
+    """一次新建的对外形状（严格对齐唯一本体 SessionLaunchStage.projection_fields）。"""
+    to_projection = getattr(launch, "to_projection", None)
+    if callable(to_projection):
+        return to_projection()
     return {
         "handle": launch.handle,
         "agent": launch.agent_type,
@@ -3790,6 +3848,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
                 cwd=request.cwd,
             )
             _ensure_watching(dispatch_res["session_id"])
+            await _invalidate_caches_after_send((sid, dispatch_res["session_id"]))
             return {
                 "sid": dispatch_res["session_id"],
                 "status": "queued",
@@ -3850,6 +3909,8 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
 
+    resolved_sid = res.get("session_id", sid)
+    await _invalidate_caches_after_send((sid, resolved_sid))
     if res.get("mode") == "queued" or res.get("status") == "queued":
         return {
             "sid": sid,
@@ -3863,7 +3924,7 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
             "queue_suspended": bool(res.get("queue_suspended", False)),
         }
     return {
-        "sid": res.get("session_id", sid),
+        "sid": resolved_sid,
         "status": res.get("status", "activating"),
         "text": res.get("text", ""),
         "items": res.get("items", []),
@@ -3984,6 +4045,7 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         friendly = session_send.sanitize_user_facing_error(str(e))
         raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from e
 
+    await _invalidate_caches_after_send((sid, res.get("session_id", sid)))
     return {
         "sid": sid,
         "status": "ok",

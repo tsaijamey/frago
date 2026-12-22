@@ -121,6 +121,8 @@ class MessageType:
     SESSION_RECORDS_APPEND = "session_records_append"
     SESSION_TURN_DONE = "session_turn_done"
     SESSION_QUEUE_UPDATE = "session_queue_update"
+    # 新建会话准备期阶段进展播报（launching / submitting / claiming / liveness_guard）
+    SESSION_LAUNCH_STAGE = "session_launch_stage"
     # 新建会话把手认领到真编号或启动失败：毫秒级推送给前端，消除轮询空等
     SESSION_LAUNCH_RESOLVED = "session_launch_resolved"
     # 会话页右栏：旁路 AI 改完了一场会话的槽位

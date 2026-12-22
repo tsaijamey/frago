@@ -21,9 +21,14 @@ import {
   MODEL_ROUTING_MODES,
   MODEL_ROUTING_REASON_CODES,
   NOTICE_ARBITRATION_STATES,
+  OPTIMISTIC_LIST_SETTLE_GUARD_MS,
   QUEUE_CIRCUIT_BREAKER_BLOCK_REASONS,
   RECONCILE_MAX_BATCH_SESSIONS,
   RUNTIME_QUOTA_SIGNAL_KINDS,
+  SESSION_LAUNCH_FAILURE_CODES,
+  SESSION_LAUNCH_PROJECTION_FIELDS,
+  SESSION_LAUNCH_REALTIME_EVENTS,
+  SESSION_LAUNCH_STAGES,
   STALLED_SOFT_THRESHOLD_MS,
   TERMINAL_INTENT_LIFECYCLE_STATES,
   acceptMonotonicReadonlySnapshot,
@@ -37,6 +42,8 @@ import {
   emptyWatermark,
   evictLedgerGc,
   getIntentLifecycleState,
+  getNextOptimisticProjectionExpiryMs,
+  hasOptimisticRunningProjection,
   isHarnessDisabled,
   isHarnessOfficiallySubscribed,
   isQuotaGroupLow,
@@ -45,8 +52,13 @@ import {
   matchesTaskSourceFilter,
   mergeHarnessSubscriptionItems,
   normalizeHarnessId,
+  normalizeSessionLaunchProjection,
   partitionModelRankingItems,
+  projectEmployeeWorkSummaryWithOptimistic,
+  projectLaunchStepStates,
   projectModelRoutingLamp,
+  projectSessionWithOptimistic,
+  projectSessionsWithOptimistic,
   reconcileCausalInvariant,
   sanitizeDiagnosticText,
   sanitizeEndpointHost,
@@ -120,7 +132,7 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.4.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/路由状态灯守卫通过自省', () => {
+  it('v2.4.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/会话启动 17 字段/路由状态灯守卫通过自省', () => {
     expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.4.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
       'PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE',
@@ -131,6 +143,7 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'HarnessSubscriptionProjection',
       'ModelRankingProjection',
       'EmployeeWorkSummaryProjection',
+      'SessionLaunchStageProjection',
       'ModelRoutingLampProjection',
     ]);
 
@@ -214,6 +227,99 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     expect(projected?.quota_signals).toHaveLength(1);
     expect(projected?.quota_signals[0].signal_id).toBe('agy:gemini:rate_limited');
     expect(projected?.quota_signals[0].summary).not.toContain('sk-abcdef1234567890');
+
+    const launchProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'SessionLaunchStageProjection',
+    ) as
+      | {
+          allowed_stages?: string[];
+          allowed_failure_codes?: string[];
+          projection_fields?: string[];
+          realtime_events?: string[];
+        }
+      | undefined;
+    expect(launchProj?.allowed_stages).toEqual([...SESSION_LAUNCH_STAGES]);
+    expect(launchProj?.allowed_failure_codes).toEqual([...SESSION_LAUNCH_FAILURE_CODES]);
+    expect(launchProj?.projection_fields).toEqual([...SESSION_LAUNCH_PROJECTION_FIELDS]);
+    expect(launchProj?.projection_fields).toHaveLength(17);
+    expect(launchProj?.allowed_failure_codes).toHaveLength(11);
+    expect(launchProj?.realtime_events).toEqual([...SESSION_LAUNCH_REALTIME_EVENTS]);
+
+    // 严格只读投影：原样采信服务端 stage 与 error_code，绝不靠正则从 error 文本猜 error_code
+    const normalized = normalizeSessionLaunchProjection({
+      handle: 'webui-abc',
+      agent: 'agy',
+      display_name: 'Antigravity CLI',
+      cwd: '/Users/frago/repos/frago',
+      session_id: null,
+      stage: 'claiming',
+      stage_label: '正在认领会话编号',
+      stage_started_at: 1797834300123,
+      elapsed_ms: 41200,
+      stage_elapsed_ms: 40100,
+      claim_budget_s: 40,
+      claim_elapsed_ms: 40100,
+      liveness_guard_active: true,
+      error: null,
+      error_code: null,
+      finished: false,
+      employee_id: 'frago-developer',
+    });
+    expect(normalized).toEqual({
+      handle: 'webui-abc',
+      agent: 'agy',
+      display_name: 'Antigravity CLI',
+      cwd: '/Users/frago/repos/frago',
+      session_id: null,
+      stage: 'claiming',
+      stage_label: '正在认领会话编号',
+      stage_started_at: 1797834300123,
+      elapsed_ms: 41200,
+      stage_elapsed_ms: 40100,
+      claim_budget_s: 40,
+      claim_elapsed_ms: 40100,
+      liveness_guard_active: true,
+      error: null,
+      error_code: null,
+      finished: false,
+      employee_id: 'frago-developer',
+    });
+
+    // 非法/未受控 error_code 即使 error 含 "login / timeout" 字样也绝不靠正则猜码
+    const unknownCodeProj = normalizeSessionLaunchProjection({
+      handle: 'webui-err',
+      stage: 'failed',
+      error: 'login required timeout',
+      error_code: 'not_in_closed_set',
+    });
+    expect(unknownCodeProj?.stage).toBe('failed');
+    expect(unknownCodeProj?.error_code).toBeNull();
+
+    expect(projectLaunchStepStates('launching')).toMatchObject({
+      step1: 'active',
+      step2: 'waiting',
+      step3: 'waiting',
+      activeStepIndex: 1,
+    });
+    expect(projectLaunchStepStates('submitting')).toMatchObject({
+      step1: 'done',
+      step2: 'active',
+      step3: 'waiting',
+      activeStepIndex: 2,
+    });
+    expect(projectLaunchStepStates('claiming')).toMatchObject({
+      step1: 'done',
+      step2: 'done',
+      step3: 'active',
+      activeStepIndex: 3,
+    });
+    expect(projectLaunchStepStates('failed', 'submitting', 'submit_unconfirmed')).toMatchObject({
+      step1: 'done',
+      step2: 'failed',
+      step3: 'waiting',
+      line12: 'failed',
+      activeStepIndex: 2,
+    });
 
     const empProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
       (p) => p.projection_id === 'EmployeeWorkSummaryProjection',
@@ -1136,5 +1242,130 @@ describe('Rev.3 Gate 1 · 直发/拍板通道防误核销护栏（R3-C3）与六
       abortEpoch: 0,
     });
     expect(res.matchedIntentIds).not.toContain('res-1');
+  });
+
+  it('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：列表与员工工位轻本体乐观态投影（活跃态、短收敛保护窗、新快照收敛与失败无条件撤回）', () => {
+    const snapTs = 100_000;
+    const submitTs = 105_000;
+    const settledTs = 105_400;
+    const baseSession = {
+      session_id: 'sid-card',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      last_active_at: snapTs,
+      last_reply_at: snapTs,
+    };
+
+    // 1. 活跃 decision_answer 意图 -> 立即投影为 running 且 need_decision: false
+    const inFlightIntent = mkIntent({
+      clientIntentId: 'dec-1',
+      sessionId: 'sid-card',
+      kind: 'decision_answer',
+      lifecycleState: 'in_flight',
+      createdAt: submitTs,
+      updatedAt: submitTs,
+    });
+    expect(hasOptimisticRunningProjection([inFlightIntent], snapTs, submitTs + 200)).toBe(true);
+    const projActive = projectSessionWithOptimistic(baseSession, [inFlightIntent], submitTs + 200);
+    expect(projActive.status).toBe('running');
+    expect(projActive.lifecycle_state).toBe('running');
+    expect(projActive.need_decision).toBe(false);
+
+    // 2. 刚 settled 且提交时间晚于旧快照 last_active_at（30s 收敛保护窗内）-> 保持运转中吸收 SWR 旧快照
+    const settledIntent: OptimisticIntent = {
+      ...inFlightIntent,
+      lifecycleState: 'settled',
+      updatedAt: settledTs,
+    };
+    expect(hasOptimisticRunningProjection([settledIntent], snapTs, settledTs + 5_000)).toBe(true);
+    expect(
+      getNextOptimisticProjectionExpiryMs({ 'sid-card': [settledIntent] }, settledTs + 5_000)
+    ).toBe(OPTIMISTIC_LIST_SETTLE_GUARD_MS - 5_000);
+
+    // 3. 后端新快照到达（last_active_at >= createdAt）-> 无条件撤回，完全以服务端真源为准
+    const freshServerSnapshot = {
+      ...baseSession,
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: false,
+      waiting_reason: 'end_turn',
+      last_active_at: submitTs + 100,
+      last_reply_at: submitTs + 100,
+    };
+    const afterFresh = projectSessionWithOptimistic(
+      freshServerSnapshot,
+      [settledIntent],
+      settledTs + 5_000
+    );
+    expect(afterFresh).toBe(freshServerSnapshot);
+    expect(afterFresh.status).toBe('done');
+    expect(afterFresh.need_decision).toBe(false);
+
+    // 4. 超过 30s 收敛保护窗 -> 无条件撤回
+    const afterExpiry = projectSessionWithOptimistic(
+      baseSession,
+      [settledIntent],
+      settledTs + OPTIMISTIC_LIST_SETTLE_GUARD_MS + 1
+    );
+    expect(afterExpiry).toBe(baseSession);
+
+    // 5. 意图失败（failed）或中止（superseded_or_aborted）-> 无条件撤回，保持待拍板真相
+    const failedIntent: OptimisticIntent = {
+      ...inFlightIntent,
+      lifecycleState: 'failed',
+      errorCode: 'server_unavailable',
+      updatedAt: settledTs,
+    };
+    const afterFailed = projectSessionWithOptimistic(baseSession, [failedIntent], settledTs + 100);
+    expect(afterFailed).toBe(baseSession);
+    expect(afterFailed.need_decision).toBe(true);
+
+    // 6. 列表投影无命中时严格原数组引用返回
+    const list = [baseSession];
+    expect(projectSessionsWithOptimistic(list, {}, submitTs)).toBe(list);
+
+    // 7. L1 work_summary 乐观态投影：扣减 pending_decision_count，将 awaiting_decision 转为 running
+    const summary = {
+      activity_state: 'awaiting_decision' as const,
+      active_task_count: 1,
+      pending_decision_count: 1,
+      total_session_count: 4,
+      running_worker_count: 0,
+      running_collab_count: 0,
+      active_source_counts: { human: 1, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+      active_tasks: [
+        {
+          session_id: 'sid-card',
+          title: '新建任务弹窗刷新修复',
+          status: 'done',
+          lifecycle_state: 'awaiting_input',
+          need_decision: true,
+          work_source: 'human' as const,
+          work_source_label: '你安排的',
+          running_worker_count: 0,
+          running_collab_count: 0,
+          last_active_at: snapTs,
+        },
+      ],
+    };
+    const projectedSummary = projectEmployeeWorkSummaryWithOptimistic(
+      summary,
+      { 'sid-card': [settledIntent] },
+      { nowMs: settledTs + 1_000 }
+    );
+    expect(projectedSummary.activity_state).toBe('running');
+    expect(projectedSummary.pending_decision_count).toBe(0);
+    expect(projectedSummary.active_task_count).toBe(1);
+    expect(projectedSummary.active_tasks[0].need_decision).toBe(false);
+    expect(projectedSummary.active_tasks[0].status).toBe('running');
+
+    // 提交失败时 work_summary 原引用返回（回退到 awaiting_decision）
+    const revertedSummary = projectEmployeeWorkSummaryWithOptimistic(
+      summary,
+      { 'sid-card': [failedIntent] },
+      { nowMs: settledTs + 1_000 }
+    );
+    expect(revertedSummary).toBe(summary);
   });
 });

@@ -32,6 +32,7 @@ import {
   isSessionWaitingDecision,
   resolveSessionEmployeeOwner,
 } from '@/utils/employeeModalQueue';
+import { sessionLifecycleOf } from '@/components/sessionWorkbench/SessionItem';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 
@@ -63,6 +64,9 @@ export interface OsV2PulseSummary {
 
 export type L2ColumnKey = 'decision' | 'running' | 'completed';
 
+/** L2「异常与中断」分组默认展开上限（超过 5 条默认折叠，可一键展开其余）。 */
+export const L2_ABNORMAL_COLLAPSE_LIMIT = 5;
+
 export interface L2ColumnGroup {
   key: L2ColumnKey;
   sessions: WorkbenchSession[];
@@ -71,6 +75,8 @@ export interface L2ColumnGroup {
 export interface L2AdaptivePartition {
   decision: WorkbenchSession[];
   running: WorkbenchSession[];
+  /** 异常与中断会话（tool_aborted / error，独立归置于左栏下方，绝不混入 completed）。 */
+  abnormal: WorkbenchSession[];
   completed: WorkbenchSession[];
   nonEmptyColumns: L2ColumnGroup[];
   emptyColumns: L2ColumnKey[];
@@ -78,27 +84,16 @@ export interface L2AdaptivePartition {
 }
 
 export function isV2SessionRunning(s: WorkbenchSession): boolean {
-  const hasActiveSub =
-    Boolean(s.has_running_worker) ||
-    (s.running_worker_count ?? 0) > 0 ||
-    (s.running_collab_count ?? 0) > 0;
-  if (
-    s.lifecycle_state === 'completed' ||
-    s.lifecycle_state === 'error' ||
-    s.lifecycle_state === 'cancelled'
-  ) {
-    return hasActiveSub;
-  }
-  return (
-    s.status === 'running' ||
-    s.lifecycle_state === 'running' ||
-    s.lifecycle_state === 'queued' ||
-    hasActiveSub
-  );
+  return sessionLifecycleOf(s).key === 'running';
+}
+
+export function isV2SessionAborted(s: WorkbenchSession): boolean {
+  const life = sessionLifecycleOf(s);
+  return life.key === 'error' && life.aborted === true;
 }
 
 export function isV2SessionError(s: WorkbenchSession): boolean {
-  return s.status === 'error' || s.lifecycle_state === 'error';
+  return sessionLifecycleOf(s).key === 'error';
 }
 
 export function cleanV2TextTitle(rawTitle: string | null | undefined, fallback: string): string {
@@ -515,26 +510,38 @@ export function partitionSessionsByOwnership(
 }
 
 /**
- * P1-3: L2 空列自适应收敛分区。
- * - 3 列有数 → `cols-3`（三等分）
- * - 2 列有数 → `cols-2`（50:50，空列顶部灰标）
- * - 1 列有数 → `grid-expanded`（单列自动展开为 3 列卡片网格，空列顶部灰标）
- * - 0 列有数 → `empty`
+ * P1-3 + PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1: L2 空列自适应收敛与异常显性分流。
+ * - 复用 1.0 `sessionLifecycleOf` 统一生命周期语义（`tool_aborted` 优先于完成态）；
+ * - 凡 `key === 'error'`（含 `tool_aborted` 与普通失败）一律归入 `abnormal`（渲染在左栏下方），严禁混入 `completed`；
+ * - 当存在启动占位卡（`activeLaunchCount > 0`）或存在异常会话（`abnormal.length > 0`）时，左栏「运转中/异常」区强制保持可见；
+ * - 3 列有数 → `cols-3`；2 列有数 → `cols-2`；1 列有数 → `grid-expanded`（仅有已完成或待拍板时展开 3 列网格）；0 列 → `empty`。
  */
-export function partitionL2Columns(sessions: WorkbenchSession[]): L2AdaptivePartition {
+export function partitionL2Columns(
+  sessions: WorkbenchSession[],
+  options?: { activeLaunchCount?: number }
+): L2AdaptivePartition {
   const decision: WorkbenchSession[] = [];
   const running: WorkbenchSession[] = [];
+  const abnormal: WorkbenchSession[] = [];
   const completed: WorkbenchSession[] = [];
 
   for (const s of sessions) {
-    if (isSessionWaitingDecision(s)) {
+    const life = sessionLifecycleOf(s);
+    if (isSessionWaitingDecision(s) && life.key !== 'running' && life.key !== 'error') {
       decision.push(s);
-    } else if (isV2SessionRunning(s)) {
+    } else if (life.key === 'running') {
       running.push(s);
+    } else if (life.key === 'error') {
+      abnormal.push(s);
+    } else if (life.key === 'waiting') {
+      decision.push(s);
     } else {
       completed.push(s);
     }
   }
+
+  const hasLaunchSlots = (options?.activeLaunchCount ?? 0) > 0;
+  const hasRunningColumnContent = running.length > 0 || hasLaunchSlots || abnormal.length > 0;
 
   const ordered: L2ColumnGroup[] = [
     { key: 'decision', sessions: decision },
@@ -542,17 +549,28 @@ export function partitionL2Columns(sessions: WorkbenchSession[]): L2AdaptivePart
     { key: 'completed', sessions: completed },
   ];
 
-  const nonEmptyColumns = ordered.filter((col) => col.sessions.length > 0);
-  const emptyColumns = ordered.filter((col) => col.sessions.length === 0).map((col) => col.key);
+  const nonEmptyColumns = ordered.filter((col) =>
+    col.key === 'running' ? hasRunningColumnContent : col.sessions.length > 0
+  );
+  const emptyColumns = ordered
+    .filter((col) => !(col.key === 'running' ? hasRunningColumnContent : col.sessions.length > 0))
+    .map((col) => col.key);
 
   let layoutMode: L2AdaptivePartition['layoutMode'] = 'empty';
   if (nonEmptyColumns.length === 3) layoutMode = 'cols-3';
   else if (nonEmptyColumns.length === 2) layoutMode = 'cols-2';
-  else if (nonEmptyColumns.length === 1) layoutMode = 'grid-expanded';
+  else if (nonEmptyColumns.length === 1) {
+    // 若唯一非空列是 running 且包含启动占位卡或异常分组，使用两栏/单栈布局避免卡片被挤成 3 列窄格
+    layoutMode =
+      nonEmptyColumns[0].key === 'running' && (hasLaunchSlots || abnormal.length > 0)
+        ? 'cols-2'
+        : 'grid-expanded';
+  }
 
   return {
     decision,
     running,
+    abnormal,
     completed,
     nonEmptyColumns,
     emptyColumns,

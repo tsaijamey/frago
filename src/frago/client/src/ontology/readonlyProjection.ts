@@ -504,6 +504,7 @@ export interface EmployeeActiveTaskProjection {
   status: string;
   lifecycle_state: string;
   need_decision: boolean;
+  waiting_reason?: string | null;
   work_source: EmployeeWorkSource;
   work_source_label: string;
   origin?: string | null;
@@ -937,5 +938,295 @@ export function projectModelRoutingLamp(
     routing_reason: reasonText,
     harness_quotas: harnessQuotas,
     quota_signals: quotaSignals,
+  };
+}
+
+/* ============================================================================
+ * SessionLaunchStageProjection (v2.3.0 · PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1)
+ *
+ * 只读投影后端权威本体 `SessionLaunchStage`（5 阶段 + 11 受控错误码 + 17 标准投影字段）：
+ * - 严禁重算服务端 `stage` 或通过正则匹配 `error` 文本猜 `error_code`；
+ * - 严禁硬编码面向用户的中/英文提示文案，只输出受控状态枚举、步进态与结构化投影。
+ * ============================================================================ */
+
+export const SESSION_LAUNCH_STAGES = [
+  'launching',
+  'submitting',
+  'claiming',
+  'ready',
+  'failed',
+] as const;
+export type SessionLaunchStage = (typeof SESSION_LAUNCH_STAGES)[number];
+
+export const SESSION_LAUNCH_FAILURE_CODES = [
+  'claim_timeout',
+  'startup_not_ready',
+  'startup_auth_required',
+  'startup_trust_required',
+  'submit_view_drifted',
+  'submit_unconfirmed',
+  'terminal_busy',
+  'process_terminated_mid_turn',
+  'upstream_stream_error',
+  'kernel_unavailable',
+  'launch_failed',
+] as const;
+export type SessionLaunchFailureCode = (typeof SESSION_LAUNCH_FAILURE_CODES)[number];
+
+export const SESSION_LAUNCH_PROJECTION_FIELDS = [
+  'handle',
+  'agent',
+  'display_name',
+  'cwd',
+  'session_id',
+  'stage',
+  'stage_label',
+  'stage_started_at',
+  'elapsed_ms',
+  'stage_elapsed_ms',
+  'claim_budget_s',
+  'claim_elapsed_ms',
+  'liveness_guard_active',
+  'error',
+  'error_code',
+  'finished',
+  'employee_id',
+] as const;
+
+export const SESSION_LAUNCH_REALTIME_EVENTS = [
+  'session_launch_stage',
+  'session_launch_resolved',
+] as const;
+
+export type LaunchProgressStage = 'launching' | 'submitting' | 'claiming';
+export type LaunchStepVisualState = 'waiting' | 'active' | 'done' | 'failed';
+
+const SESSION_LAUNCH_STAGE_SET: ReadonlySet<string> = new Set(SESSION_LAUNCH_STAGES);
+const SESSION_LAUNCH_FAILURE_CODE_SET: ReadonlySet<string> = new Set(
+  SESSION_LAUNCH_FAILURE_CODES
+);
+
+export function isSessionLaunchStage(value: unknown): value is SessionLaunchStage {
+  return typeof value === 'string' && SESSION_LAUNCH_STAGE_SET.has(value);
+}
+
+export function isSessionLaunchFailureCode(value: unknown): value is SessionLaunchFailureCode {
+  return typeof value === 'string' && SESSION_LAUNCH_FAILURE_CODE_SET.has(value);
+}
+
+export function isLaunchProgressStage(value: unknown): value is LaunchProgressStage {
+  return value === 'launching' || value === 'submitting' || value === 'claiming';
+}
+
+export interface SessionLaunchPayloadLike {
+  handle?: unknown;
+  agent?: unknown;
+  agent_type?: unknown;
+  display_name?: unknown;
+  cwd?: unknown;
+  session_id?: unknown;
+  stage?: unknown;
+  stage_label?: unknown;
+  stage_started_at?: unknown;
+  elapsed_ms?: unknown;
+  stage_elapsed_ms?: unknown;
+  claim_budget_s?: unknown;
+  claim_elapsed_ms?: unknown;
+  liveness_guard_active?: unknown;
+  error?: unknown;
+  error_code?: unknown;
+  finished?: unknown;
+  employee_id?: unknown;
+  employee_title?: unknown;
+  employee_color?: unknown;
+}
+
+export interface SessionLaunchReadonlyProjection {
+  handle: string;
+  agent: string;
+  display_name: string;
+  cwd: string;
+  session_id: string | null;
+  stage: SessionLaunchStage;
+  stage_label: string | null;
+  stage_started_at: number | null;
+  elapsed_ms: number | null;
+  stage_elapsed_ms: number | null;
+  claim_budget_s: number | null;
+  claim_elapsed_ms: number | null;
+  liveness_guard_active: boolean;
+  error: string | null;
+  error_code: SessionLaunchFailureCode | null;
+  finished: boolean;
+  employee_id: string;
+}
+
+function asTrimmedStringOrNull(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asNonNegativeNumberOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  return value;
+}
+
+/**
+ * 严格按服务端权威契约归一 17 字段启动投影（WebSocket 实时事件与 HTTP 轮询共用）：
+ * - 当服务端显式下发合法 `stage` 时 100% 原样采信，严禁前端重新推断或覆盖；
+ * - 仅在旧版服务端缺省 `stage` 字段时，按 `error != null -> failed` / `session_id != null -> ready` / `claiming` 做最简向后兼容；
+ * - 严格按受控 11 码闭集校验 `error_code`，严禁对 `error` 文本跑正则猜错误码。
+ */
+export function normalizeSessionLaunchProjection(
+  raw: SessionLaunchPayloadLike | null | undefined
+): SessionLaunchReadonlyProjection | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const handle = asTrimmedStringOrNull(raw.handle);
+  if (!handle) return null;
+
+  const sessionId = asTrimmedStringOrNull(raw.session_id);
+  const error = asTrimmedStringOrNull(raw.error);
+  const errorCode = isSessionLaunchFailureCode(raw.error_code) ? raw.error_code : null;
+  const stage: SessionLaunchStage = isSessionLaunchStage(raw.stage)
+    ? raw.stage
+    : error
+      ? 'failed'
+      : sessionId
+        ? 'ready'
+        : 'claiming';
+
+  return {
+    handle,
+    agent: asTrimmedStringOrNull(raw.agent) ?? asTrimmedStringOrNull(raw.agent_type) ?? '',
+    display_name: asTrimmedStringOrNull(raw.display_name) ?? '',
+    cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+    session_id: sessionId,
+    stage,
+    stage_label: asTrimmedStringOrNull(raw.stage_label),
+    stage_started_at: asNonNegativeNumberOrNull(raw.stage_started_at),
+    elapsed_ms: asNonNegativeNumberOrNull(raw.elapsed_ms),
+    stage_elapsed_ms: asNonNegativeNumberOrNull(raw.stage_elapsed_ms),
+    claim_budget_s: asNonNegativeNumberOrNull(raw.claim_budget_s),
+    claim_elapsed_ms:
+      raw.claim_elapsed_ms === null ? null : asNonNegativeNumberOrNull(raw.claim_elapsed_ms),
+    liveness_guard_active: Boolean(raw.liveness_guard_active),
+    error,
+    error_code: errorCode,
+    finished: Boolean(raw.finished),
+    employee_id: typeof raw.employee_id === 'string' ? raw.employee_id.trim() : '',
+  };
+}
+
+/** 仅依据受控 error_code 枚举（非文本正则）映射失败所属的准备步进阶段，供缺失前序 stage 时兜底。 */
+export function inferFailedStepStageFromCode(
+  errorCode: SessionLaunchFailureCode | null | undefined
+): LaunchProgressStage {
+  switch (errorCode) {
+    case 'startup_not_ready':
+    case 'startup_auth_required':
+    case 'startup_trust_required':
+    case 'kernel_unavailable':
+      return 'launching';
+    case 'submit_view_drifted':
+    case 'submit_unconfirmed':
+    case 'terminal_busy':
+      return 'submitting';
+    default:
+      return 'claiming';
+  }
+}
+
+export interface LaunchThreeStepProjection {
+  step1: LaunchStepVisualState;
+  step2: LaunchStepVisualState;
+  step3: LaunchStepVisualState;
+  line12: 'idle' | 'done' | 'failed';
+  line23: 'idle' | 'done' | 'failed';
+  activeStepIndex: 1 | 2 | 3;
+}
+
+/**
+ * 将服务端权威 `SessionLaunchStage` 投影为 3 段式准备进度条结构态（零文案）：
+ * ① launching（启动进程） → ② submitting（发送首句） → ③ claiming（认领会话）。
+ */
+export function projectLaunchStepStates(
+  stage: SessionLaunchStage,
+  lastProgressStage?: LaunchProgressStage | null,
+  errorCode?: SessionLaunchFailureCode | null
+): LaunchThreeStepProjection {
+  if (stage === 'launching') {
+    return {
+      step1: 'active',
+      step2: 'waiting',
+      step3: 'waiting',
+      line12: 'idle',
+      line23: 'idle',
+      activeStepIndex: 1,
+    };
+  }
+  if (stage === 'submitting') {
+    return {
+      step1: 'done',
+      step2: 'active',
+      step3: 'waiting',
+      line12: 'done',
+      line23: 'idle',
+      activeStepIndex: 2,
+    };
+  }
+  if (stage === 'claiming') {
+    return {
+      step1: 'done',
+      step2: 'done',
+      step3: 'active',
+      line12: 'done',
+      line23: 'done',
+      activeStepIndex: 3,
+    };
+  }
+  if (stage === 'ready') {
+    return {
+      step1: 'done',
+      step2: 'done',
+      step3: 'done',
+      line12: 'done',
+      line23: 'done',
+      activeStepIndex: 3,
+    };
+  }
+
+  // failed：优先使用受控 error_code 精确归属，否则回退到失败前记录的权威阶段
+  const failAt: LaunchProgressStage = errorCode
+    ? inferFailedStepStageFromCode(errorCode)
+    : lastProgressStage ?? 'claiming';
+
+  if (failAt === 'launching') {
+    return {
+      step1: 'failed',
+      step2: 'waiting',
+      step3: 'waiting',
+      line12: 'failed',
+      line23: 'idle',
+      activeStepIndex: 1,
+    };
+  }
+  if (failAt === 'submitting') {
+    return {
+      step1: 'done',
+      step2: 'failed',
+      step3: 'waiting',
+      line12: 'failed',
+      line23: 'idle',
+      activeStepIndex: 2,
+    };
+  }
+  return {
+    step1: 'done',
+    step2: 'done',
+    step3: 'failed',
+    line12: 'done',
+    line23: 'failed',
+    activeStepIndex: 3,
   };
 }

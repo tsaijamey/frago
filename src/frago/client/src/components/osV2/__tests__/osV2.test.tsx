@@ -23,6 +23,7 @@ import {
 } from '@/stores/uiVersionStore';
 import { useDataStore } from '@/stores/dataStore';
 import { usePageStore } from '@/stores/pageStore';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import {
   DEFAULT_OS_V2_NAV_STATE,
   mapV1PageToV2State,
@@ -276,15 +277,24 @@ vi.mock('@/components/employees/EmployeeInteractiveModal', () => ({
   default: ({
     activeItem,
     onClose,
+    onDecided,
   }: {
     activeItem: { id: string; sessionId: string } | null;
     onClose: (dismissToCapsule?: boolean) => void;
+    onDecided?: (summary: string, expectedItemId?: string) => void;
   }) =>
     activeItem ? (
       <div
         data-testid="mock-employee-interactive-modal"
         data-active-session-id={activeItem.sessionId}
       >
+        <button
+          type="button"
+          data-testid="mock-employee-interactive-modal-decide"
+          onClick={() => onDecided?.('A · 已确认', activeItem.id)}
+        >
+          decide
+        </button>
         <button
           type="button"
           data-testid="mock-employee-interactive-modal-close"
@@ -305,12 +315,15 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/#/employees');
   useUiVersionStore.setState({ uiVersion: DEFAULT_UI_VERSION, v2BgPreset: 'aurora' });
   usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null, promotedTodayIds: [] });
+  useSessionLedgerStore.setState({ sessionsById: {} });
   document.documentElement.setAttribute('data-ui-version', DEFAULT_UI_VERSION);
   document.documentElement.setAttribute('data-v2-bg', 'aurora');
   mockGetSessionFiles.mockReset().mockResolvedValue([]);
   mockRevealSessionPath.mockReset().mockResolvedValue(undefined);
   mockEmployeesState.employees = [];
+  mockEmployeesState.reload.mockReset();
   mockWorkbenchSessionsState.sessions = [];
+  mockWorkbenchSessionsState.reload.mockReset();
   mockModalQueueState.queue = [];
   mockModalQueueState.activeItem = null;
   mockModalQueueState.decided = false;
@@ -559,12 +572,44 @@ describe('UI Components: Dock, Sidebar switch, Appearance v1/v2 guard, Settings 
     expect(screen.getByTestId('v2-dock-decision-badge').textContent).toBe('2');
   });
 
-  it('Sidebar renders switch-to-v2-btn and switches uiVersion to v2 on click', () => {
-    render(<Sidebar />);
-    const btn = screen.getByTestId('switch-to-v2-btn');
-    expect(btn).toBeTruthy();
-    fireEvent.click(btn);
-    expect(useUiVersionStore.getState().uiVersion).toBe('v2');
+  it('Sidebar renders switch-to-v2-btn with Try 2.0 / Beta copy across locales and collapsed state, and switches uiVersion to v2 on click', async () => {
+    const prevLang = i18n.language;
+    try {
+      // 展开态英文
+      localStorage.setItem('sidebar-expanded', '1');
+      await act(async () => {
+        await i18n.changeLanguage('en');
+      });
+      const { unmount } = render(<Sidebar />);
+      const btnEn = screen.getByTestId('switch-to-v2-btn');
+      expect(btnEn.querySelector('.rail-v2-switch-label')?.textContent).toBe('Try 2.0');
+      expect(btnEn.querySelector('.rail-v2-switch-pill')?.textContent).toBe('Beta');
+      expect(btnEn.getAttribute('title')).toBe('Try Frago OS 2.0 (Beta) — switch back to 1.0 anytime');
+      expect(btnEn.getAttribute('aria-label')).toBe('Try Frago OS 2.0 (Beta) — switch back to 1.0 anytime');
+
+      // 展开态中文
+      await act(async () => {
+        await i18n.changeLanguage('zh');
+      });
+      expect(btnEn.querySelector('.rail-v2-switch-label')?.textContent).toBe('试用 2.0');
+      expect(btnEn.querySelector('.rail-v2-switch-pill')?.textContent).toBe('Beta');
+      expect(btnEn.getAttribute('title')).toBe('试用 Frago OS 2.0（Beta）— 可随时一键切回经典 1.0');
+      expect(btnEn.getAttribute('aria-label')).toBe('试用 Frago OS 2.0（Beta）— 可随时一键切回经典 1.0');
+      unmount();
+
+      // 折叠态 β 角标与点击切换
+      localStorage.setItem('sidebar-expanded', '0');
+      render(<Sidebar />);
+      const btnCollapsed = screen.getByTestId('switch-to-v2-btn');
+      expect(btnCollapsed.querySelector('.rail-v2-switch-badge')?.textContent).toBe('β');
+      expect(btnCollapsed.querySelector('.rail-v2-switch-pill')).toBeNull();
+      fireEvent.click(btnCollapsed);
+      expect(useUiVersionStore.getState().uiVersion).toBe('v2');
+    } finally {
+      await act(async () => {
+        await i18n.changeLanguage(prevLang);
+      });
+    }
   });
 
   it('AppearanceSettings hides v2-bg-preset-section in v1 and reveals 4 presets in v2', () => {
@@ -1125,5 +1170,271 @@ describe('PM-RELEASE-20261220-OS2-EMP-CARDS-A1 · 方案 A「动态工位条」�
     fireEvent.click(screen.getByTestId('v2-l3-crumb-l1'));
     fireEvent.click(screen.getByTestId('v2-emp-card-paper-pi'));
     expect(screen.getByTestId('v2-l2-employee-canvas')).toBeTruthy();
+  });
+});
+
+describe('PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1 · 待拍板真源统一与列表/看板轻本体乐观态投影', () => {
+  it('P0：awaiting_input+need_decision=false 不误进待拍板，带活跃跨岗协作/子任务归入运行中列', () => {
+    const collabSession = makeSession({
+      session_id: 'bbea7c59',
+      title: '● 新建任务弹窗刷新修复',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: false,
+      waiting_reason: 'end_turn',
+      has_running_worker: true,
+      running_collab_count: 1,
+    });
+    const normalIdleTurn = makeSession({
+      session_id: '7fd982a9',
+      title: '● 1221·每日待办盘点与简报',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: false,
+      waiting_reason: 'end_turn',
+      has_running_worker: false,
+      running_collab_count: 0,
+    });
+    const trueDecision = makeSession({
+      session_id: 'true-dec',
+      title: '真正待拍板任务',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      waiting_reason: 'pending_decision_card',
+      has_running_worker: false,
+      running_collab_count: 0,
+    });
+
+    const part = partitionL2Columns([collabSession, normalIdleTurn, trueDecision]);
+    expect(part.decision.map((s) => s.session_id)).toEqual(['true-dec']);
+    expect(part.running.map((s) => s.session_id)).toEqual(['bbea7c59']);
+    expect(part.completed.map((s) => s.session_id)).toEqual(['7fd982a9']);
+  });
+
+  it('P1：点选卡片作答后 L1 看板、顶栏/Dock、L2 看板即时撤出待拍板并转运转中，随新快照收敛并在失败时无条件回退', () => {
+    const snapTs = Date.now() - 60_000;
+    const pmEmp = makeEmployee({
+      member_post_id: 'frago-pm',
+      title: 'frago产品负责人',
+      session_counts: { active: 1, total: 5 },
+      work_summary: {
+        activity_state: 'awaiting_decision',
+        active_task_count: 1,
+        pending_decision_count: 1,
+        total_session_count: 5,
+        running_worker_count: 0,
+        running_collab_count: 0,
+        active_source_counts: { human: 1, dispatch: 0, channel: 0, schedule: 0, clone: 0 },
+        active_tasks: [
+          {
+            session_id: 'sid-pm-card',
+            title: '新建任务弹窗刷新修复',
+            status: 'done',
+            lifecycle_state: 'awaiting_input',
+            need_decision: true,
+            work_source: 'human',
+            work_source_label: '你安排的',
+            running_worker_count: 0,
+            running_collab_count: 0,
+            last_active_at: snapTs,
+          },
+        ],
+      },
+    });
+    const pmSession = makeSession({
+      session_id: 'sid-pm-card',
+      title: '新建任务弹窗刷新修复',
+      employee_id: 'frago-pm',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      last_active_at: snapTs,
+      last_reply_at: snapTs,
+    });
+
+    mockEmployeesState.employees = [pmEmp];
+    mockWorkbenchSessionsState.sessions = [pmSession];
+    usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null });
+
+    const { rerender } = render(<OsV2Shell />);
+
+    // 1. 初始态：L1 卡片、筛栏计数、Dock 徽标均显示 1 项待拍板
+    expect(screen.getByTestId('v2-l1-count-decision').textContent).toBe('1');
+    expect(screen.getByTestId('v2-l1-count-running').textContent).toBe('0');
+    expect(screen.getByTestId('v2-emp-card-frago-pm').getAttribute('data-bucket')).toBe('decision');
+    expect(screen.getByTestId('v2-dock-decision-badge').textContent).toBe('1');
+
+    // 2. 点选卡片作答写入轻本体（in_flight -> settled 保护窗内，提交时间晚于快照 last_active_at）
+    const submitTs = Date.now();
+    act(() => {
+      useSessionLedgerStore.getState().addOptimisticIntent({
+        clientIntentId: 'dec-pm-1',
+        sessionId: 'sid-pm-card',
+        kind: 'decision_answer',
+        text: '【answer】A · 协同根治',
+        lifecycleState: 'in_flight',
+        createdAt: submitTs,
+        updatedAt: submitTs,
+      });
+    });
+
+    expect(screen.getByTestId('v2-l1-count-decision').textContent).toBe('0');
+    expect(screen.getByTestId('v2-l1-count-running').textContent).toBe('1');
+    expect(screen.getByTestId('v2-emp-card-frago-pm').getAttribute('data-bucket')).toBe('running');
+    expect(screen.queryByTestId('v2-dock-decision-badge')).toBeNull();
+
+    // HTTP 200 返回 settled 后，后端列表仍是旧快照（snapTs < submitTs），保护窗内维持运转中不回弹
+    act(() => {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent('sid-pm-card', 'dec-pm-1', 'settled', {
+          nowMs: submitTs + 200,
+        });
+    });
+    expect(screen.getByTestId('v2-l1-count-decision').textContent).toBe('0');
+    expect(screen.getByTestId('v2-emp-card-frago-pm').getAttribute('data-bucket')).toBe('running');
+
+    // 进入 L2 看板：单列展开为 running（is-running），待拍板列已收敛为空列灰标
+    fireEvent.click(screen.getByTestId('v2-emp-card-frago-pm'));
+    expect(screen.getByTestId('v2-l2-grid-expanded')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-empty-chip-decision')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).toContain('is-running');
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).not.toContain('is-decision');
+
+    // 3. 后端新快照到达（last_active_at >= submitTs，本轮已完成且无未答卡）-> 乐观态无条件撤回，L2 收敛为 completed
+    const freshTs = submitTs + 1_000;
+    mockWorkbenchSessionsState.sessions = [
+      {
+        ...pmSession,
+        status: 'done',
+        lifecycle_state: 'awaiting_input',
+        need_decision: false,
+        waiting_reason: 'end_turn',
+        last_active_at: freshTs,
+        last_reply_at: freshTs,
+      },
+    ];
+    rerender(<OsV2Shell />);
+    expect(screen.getByTestId('v2-l2-grid-expanded')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-empty-chip-decision')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-empty-chip-running')).toBeTruthy();
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).not.toContain('is-running');
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).not.toContain('is-decision');
+
+    // 4. 提交失败场景：无条件撤回，恢复为待拍板真源
+    useSessionLedgerStore.setState({ sessionsById: {} });
+    mockWorkbenchSessionsState.sessions = [pmSession];
+    rerender(<OsV2Shell />);
+    const failSubmitTs = Date.now() + 2_000;
+    act(() => {
+      useSessionLedgerStore.getState().addOptimisticIntent({
+        clientIntentId: 'dec-pm-fail',
+        sessionId: 'sid-pm-card',
+        kind: 'decision_answer',
+        text: '【answer】A',
+        lifecycleState: 'in_flight',
+        createdAt: failSubmitTs,
+        updatedAt: failSubmitTs,
+      });
+    });
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).toContain('is-running');
+    act(() => {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent('sid-pm-card', 'dec-pm-fail', 'failed', {
+          errorCode: 'server_unavailable',
+          nowMs: failSubmitTs + 100,
+        });
+    });
+    expect(screen.getByTestId('v2-l2-task-sid-pm-card').className).toContain('is-decision');
+  });
+
+  it('P1：交互大浮窗裁决回调（onDecided）同步触发 reloadEmployees() 与 workbenchState.reload()', () => {
+    const emp = makeEmployee({
+      member_post_id: 'emp-dec-reload',
+      title: '裁决刷新验证员',
+      session_counts: { active: 1, total: 1 },
+    });
+    const pendingSession = makeSession({
+      session_id: 'sid-dec-reload',
+      title: '等待浮窗拍板',
+      employee_id: 'emp-dec-reload',
+      status: 'idle',
+      need_decision: true,
+    });
+    const queueItem = {
+      id: 'item-reload-1',
+      employeeId: 'emp-dec-reload',
+      sessionId: 'sid-dec-reload',
+      sourceType: 'main' as const,
+      triggerKind: 'stop_card' as const,
+    };
+
+    mockEmployeesState.employees = [emp];
+    mockWorkbenchSessionsState.sessions = [pendingSession];
+    mockModalQueueState.queue = [queueItem];
+    mockModalQueueState.activeItem = null;
+    mockModalQueueState.openHead.mockImplementation(() => {
+      mockModalQueueState.activeItem = queueItem;
+    });
+    usePageStore.setState({ currentPage: 'employees', workbenchSessionId: null });
+
+    const { rerender } = render(<OsV2Shell />);
+    fireEvent.click(screen.getByTestId('v2-pulse-decision-btn'));
+    rerender(<OsV2Shell />);
+
+    fireEvent.click(screen.getByTestId('mock-employee-interactive-modal-decide'));
+    expect(mockModalQueueState.markDecided).toHaveBeenCalledWith('A · 已确认', 'item-reload-1');
+    expect(mockWorkbenchSessionsState.reload).toHaveBeenCalledTimes(1);
+    expect(mockEmployeesState.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('P1：L3 右侧同属任务条消费轻本体乐观态，点选作答后任务点即时由 amber 转为 green', () => {
+    const snapTs = Date.now() - 30_000;
+    const current = makeSession({
+      session_id: 'sid-l3-cur',
+      title: '当前详情任务',
+      status: 'running',
+      last_active_at: snapTs,
+    });
+    const waitingSib = makeSession({
+      session_id: 'sid-l3-sib',
+      title: '同属待拍板任务',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      last_active_at: snapTs,
+      last_reply_at: snapTs,
+    });
+
+    render(
+      <OsV2TaskFocusCanvas
+        sessionId="sid-l3-cur"
+        session={current}
+        siblingSessions={[current, waitingSib]}
+        isIndependent={false}
+        onSelectSibling={vi.fn()}
+      />
+    );
+
+    const siblingsCard = screen.getByTestId('v2-l3-siblings-card');
+    expect(siblingsCard.querySelector('.v2-dot.amber')).toBeTruthy();
+
+    const submitTs = Date.now();
+    act(() => {
+      useSessionLedgerStore.getState().addOptimisticIntent({
+        clientIntentId: 'l3-sib-dec-1',
+        sessionId: 'sid-l3-sib',
+        kind: 'decision_answer',
+        text: '【answer】A',
+        lifecycleState: 'in_flight',
+        createdAt: submitTs,
+        updatedAt: submitTs,
+      });
+    });
+
+    expect(siblingsCard.querySelector('.v2-dot.amber')).toBeNull();
+    expect(siblingsCard.querySelectorAll('.v2-dot.green')).toHaveLength(2);
   });
 });

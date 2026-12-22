@@ -1,69 +1,65 @@
 /**
- * useSessionLaunch — 新建会话从「点了创建」到「它在界面上真的存在」之间的那段路。
+ * useSessionLaunch — 新建会话从「点了创建」到「它在界面上真的存在」之间的多槽位投影钩子。
  *
- * 这段路从前是一片空白：对话框一关就什么都没有了，人要等将近十秒才看见左栏多出一行。
- * 那十秒里界面纹丝不动，人分不出是没建成、还是在起——只好再点一次，于是起了两场。
- *
- * 路上有两个真实的档，它们不是同一件事：
- *
- * | 档 | 此刻在等什么 | 谁会经过 |
- * |---|---|---|
- * | 正在认领编号 | 会话进程刚起，还没报出自己的编号 | codex / opencode |
- * | 正在启动 | 编号有了，但它还没往档案里写下第一笔 | 三家都要经过 |
- *
- * claude 的编号是页面这边定的，点完创建当场就有，所以它直接从第二档起步。
- *
- * 走完的判据有两条，谁先到算谁：**它出现在会话清单里**（左栏那一行长出来了），或者
- * **记录流里有它写的东西了**（中栏有内容了）。任一成立，这块启动状态就该消失——它的
- * 全部意义就是替一场还看不见的会话站着，会话看得见了它就该让位。
- *
- * **这两条 NEVER 换成"等 agent 开口"。** 换过一次，代价是这块卡会挂死：新起的那一场
- * 在清单里还不算"在跑"，记录流因此既不轮询也没人推，agent 说没说话这件事这一侧根本
- * 问不到，卡就一直站在中栏挡着不走。判据只能挂在这一侧自己看得见的事实上——清单里有
- * 没有那一行、手上有没有记录——不能挂在一条可能整场沉默的通道上。
- *
- * 没起来那一档不自己消失：原因要留在人眼前，连同他刚打的那句话，由人自己收掉。
+ * 严格遵循 PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1 与前端轻本体只读投影红线：
+ * - 多槽位按 `handle` 独立索引（`launches`），同时向后兼容保留单一主视角 `launch`；
+ * - 完整消费后端 `SessionLaunchStage` 17 字段契约（5 阶段 + 11 受控错误码 + 活体保活闸门），
+ *   严禁前端重算 `stage` 或通过正则匹配 `error` 文本猜测 `error_code`；
+ * - WebSocket 实时事件（`session_launch_stage` / `session_launch_resolved`）与 HTTP 轮询
+ *   （`GET /api/workbench/sessions/pending/{handle}`）共享同一套只读投影归约函数；
+ * - 活体闸门激活（`liveness_guard_active === true`）时自动放宽前端兜底上限至 180s，
+ *   绝不提前打断后端保活认领；
+ * - 支持由宿主注入 `shouldRetireWhenPresent` 策略，确保 2.0 跨页就绪态温和停留而不强跳。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import i18n from '@/i18n';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '@/api/websocket';
-import { fetchPending, waitForSession, type PendingLaunch } from '@/hooks/useAgentClients';
+import { fetchPending, type PendingLaunch } from '@/hooks/useAgentClients';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
+import {
+  isLaunchProgressStage,
+  normalizeSessionLaunchProjection,
+  type LaunchProgressStage,
+  type SessionLaunchFailureCode,
+  type SessionLaunchPayloadLike,
+  type SessionLaunchStage,
+} from '@/ontology/runtime';
 
-/**
- * 编号有了之后，隔多久重取一次会话清单。
- *
- * 新会话的档案是 agent 自己写的，写完才扫得到，所以第一次重取多半扫了个空。间隔越拉
- * 越长：起得快的一两秒就进清单，起得慢的（冷启动、装载大目录）要十几秒。
- */
+/** 编号有了之后，隔多久重取一次会话清单并复核把手状态。 */
 const LAUNCH_RELOAD_STEPS = [1500, 3000, 6000, 12000];
 
-/**
- * 「正在启动」最多挂多久。
- *
- * 到点还没在清单里也没写下第一笔就不再空等：起失败的会话由服务端在后台记着手把里，问过
- * 好几拍都问不到，就按「可能没起来」停下来报——挂着一个永远在启动的东西，比不提示还糟；
- * 但让卡悄悄消失更糟，失败要留在人眼前由他自己收。会话本身不受影响，它该在的时候还是会
- * 出现在左栏。
- */
+/** 认领阶段渐进轮询节拍（WS 瞬断时的同构兜底通道）。 */
+const CLAIM_POLL_STEPS = [
+  700, 700, 1000, 1000, 1500, 1500, 2000, 2000, 3000, 3000,
+  5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000,
+  5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000, 5000,
+  5000, 5000, 5000, 5000, 5000, 5000,
+];
+
+/** 常规兜底超时（90s）。 */
 export const LAUNCH_CEILING_MS = 90_000;
 
-/** 这场新会话此刻走到哪一档。 */
+/** 后端活体保活闸门激活时的延展兜底上限（180s，覆盖后端 40s + 120s 保活窗口）。 */
+export const LAUNCH_LIVENESS_CEILING_MS = 180_000;
+
+/** 兼容 1.0 视图的三档大阶段：claiming（准备/投喂/认领）| warming（已拿真编号等待入流）| failed。 */
 export type LaunchPhase = 'claiming' | 'warming' | 'failed';
 
-/** 一场正在起的会话。界面照着它画启动卡。 */
+/** 一场正在起的会话。按 handle 独立索引，多槽位并存。 */
 export interface SessionLaunch {
   /** 这次新建的把手。问「编号报出来没有」用的就是它。 */
   handle: string;
-  /** 哪一家起的，用显示名（codex / opencode / Claude Code）。 */
+  /** 内核标识（agy / claude / codex / opencode / coreagent）。 */
+  agent?: string;
+  /** 哪一家起的，用显示名（codex / opencode / Claude Code / Antigravity CLI）。 */
   agentName: string;
   /** 在哪个目录起的。 */
   cwd: string;
   /** 建它时打的第一句话。这句已经发出去了，摆出来人才知道自己等的是什么。 */
   text: string;
-  /** 认到编号没有。null = 还在认领那一档。 */
+  /** 认到编号没有。null = 还在准备/认领期。 */
   sessionId: string | null;
   /** 员工岗位编号（若是员工会话）。 */
   employeeId?: string | null;
@@ -71,21 +67,49 @@ export interface SessionLaunch {
   employeeTitle?: string | null;
   /** 员工岗位色板标识。 */
   employeeColor?: string | null;
+  /** 兼容 1.0 的三档状态。 */
   phase: LaunchPhase;
-  /** 没起来的原因，照抄服务端的说法。 */
+  /** 后端权威 5 阶段枚举（launching / submitting / claiming / ready / failed）。 */
+  stage?: SessionLaunchStage;
+  /** 最近一次非终态阶段（用于失败时 3 步条标红叉）。 */
+  lastNonFailedStage?: LaunchProgressStage;
+  /** 后端权威中文阶段文案（取自本体 stage_labels_zh，无则 null）。 */
+  stageLabel?: string | null;
+  /** 当前阶段起始时间戳（UTC epoch 毫秒整数）。 */
+  stageStartedAt?: number;
+  /** 发起创建至今总耗时毫秒数（终态冻结）。 */
+  elapsedMs?: number;
+  /** 当前阶段已持续耗时毫秒数（终态冻结）。 */
+  stageElapsedMs?: number;
+  /** 认领阶段独立预算秒数。 */
+  claimBudgetS?: number;
+  /** 进入 claiming 后已消耗的认领计时毫秒数；尚未进入或 caller 型为 null。 */
+  claimElapsedMs?: number | null;
+  /** 活体保活闸门是否激活（true 表示后端检测到在生成/有转录，已拦截强杀并保活认领）。 */
+  livenessGuardActive?: boolean;
+  /** 没起来的原因，照抄服务端清洗后的中文文案。 */
   error: string | null;
+  /** 受控闭集失败原因码（11 码之一）。 */
+  errorCode?: SessionLaunchFailureCode | null;
+  /** 后台首轮是否已结束。 */
+  finished?: boolean;
+  /** 进入 ready / failed 终态的本地时刻（供时钟定格）。 */
+  resolvedAt?: number | null;
   /** 提交时的完整草稿与附件，供启动态展示附件及启动失败后「编辑重发」无损回填。 */
   draft?: NewSessionDraft;
+  /** 发起时间戳（ms）。 */
   at: number;
 }
 
 export interface SessionLaunchState {
-  /** 正在起的那一场；没有就是 null。 */
+  /** 兼容 1.0 的主视角启动槽位（多槽位时优先指向最新失败或最新进行中/就绪项）。 */
   launch: SessionLaunch | null;
+  /** 按 handle 独立索引的全部在途/就绪/失败启动槽位（按发起倒序）。 */
+  launches: SessionLaunch[];
   /** 对话框建完那一刻调它，把这次新建接过来。 */
   begin: (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => void;
-  /** 人把没起来的那张卡收掉。 */
-  dismiss: () => void;
+  /** 收掉某个槽位（传 handle 精准移除；不传时移除当前主 launch）。 */
+  dismiss: (handle?: string) => void;
 }
 
 export interface UseSessionLaunchOptions {
@@ -93,233 +117,583 @@ export interface UseSessionLaunchOptions {
   sessions: WorkbenchSession[];
   /** 重取清单。 */
   reload: () => void | Promise<void>;
-  /** 认到编号那一刻。页面据此把中栏切到这一场。 */
+  /** 认到编号那一刻。1.0 据此切中栏，2.0 据此刷新列表而不强跳。 */
   onReady: (sessionId: string) => void;
   /**
+   * 当已认领会话出现在清单或记录流中时，是否自动让位清除槽位。
+   * 缺省一律返回 true（100% 兼容 1.0）；2.0 跨页态下可返回 false 让「已就绪」条停留在顶部等待用户主动点击进入。
+   */
+  shouldRetireWhenPresent?: (launch: SessionLaunch) => boolean;
+  /**
    * 中栏手上这批记录是哪一场的，以及有几条。两者一起答"它写下第一笔了没有"。
-   *
-   * NEVER 换成"中栏此刻开着哪一场"。中栏切到新编号的那一次渲染里，手上还是上一场的记录，
-   * 清空要等下一拍——拿"开着哪一场"配上一场的条数，卡一挂上就被当成"已经写下第一笔"撤掉，
-   * 人从一场有内容的会话里点新建，永远看不见这块卡。
    */
   recordsSessionId?: string | null;
   recordCount?: number;
+}
+
+function stageToPhase(stage: SessionLaunchStage, sessionId: string | null): LaunchPhase {
+  if (stage === 'failed') return 'failed';
+  if (stage === 'ready' || Boolean(sessionId)) return 'warming';
+  return 'claiming';
+}
+
+export function createInitialSessionLaunch(
+  pending: PendingLaunch,
+  text: string,
+  draft?: NewSessionDraft,
+  nowMs = Date.now()
+): SessionLaunch {
+  const proj = normalizeSessionLaunchProjection(pending);
+  const stage: SessionLaunchStage = proj
+    ? proj.stage
+    : pending.error
+      ? 'failed'
+      : pending.session_id
+        ? 'ready'
+        : 'claiming';
+  const sessionId = proj?.session_id ?? pending.session_id ?? null;
+  const phase = stageToPhase(stage, sessionId);
+  const lastNonFailedStage: LaunchProgressStage = isLaunchProgressStage(stage)
+    ? stage
+    : sessionId
+      ? 'claiming'
+      : 'launching';
+
+  return {
+    handle: pending.handle,
+    agent: proj?.agent || pending.agent || '',
+    agentName: proj?.display_name || pending.display_name || pending.agent || '',
+    cwd: proj?.cwd || pending.cwd || '',
+    text: text.trim(),
+    sessionId,
+    employeeId:
+      (pending.employee_id && pending.employee_id.trim()) ||
+      (proj?.employee_id ? proj.employee_id : null),
+    employeeTitle: pending.employee_title ?? null,
+    employeeColor: pending.employee_color ?? null,
+    phase,
+    stage,
+    lastNonFailedStage,
+    stageLabel: proj?.stage_label ?? null,
+    stageStartedAt: proj?.stage_started_at ?? nowMs,
+    elapsedMs: proj?.elapsed_ms ?? 0,
+    stageElapsedMs: proj?.stage_elapsed_ms ?? 0,
+    claimBudgetS: proj?.claim_budget_s ?? (sessionId ? 0 : 40),
+    claimElapsedMs: proj?.claim_elapsed_ms ?? null,
+    livenessGuardActive: proj?.liveness_guard_active ?? false,
+    error: proj?.error ?? pending.error ?? null,
+    errorCode: proj?.error_code ?? null,
+    finished: proj?.finished ?? Boolean(pending.finished),
+    resolvedAt: stage === 'ready' || stage === 'failed' ? nowMs : null,
+    draft,
+    at: nowMs,
+  };
+}
+
+/**
+ * 同构只读投影归约函数：WebSocket (`session_launch_stage` / `session_launch_resolved`) 与
+ * HTTP 轮询 (`GET /api/workbench/sessions/pending/{handle}`) 共用。
+ */
+export function applyServerLaunchProjection(
+  prev: SessionLaunch,
+  rawPayload: SessionLaunchPayloadLike,
+  nowMs = Date.now()
+): { next: SessionLaunch; becameReadySid: string | null } {
+  const proj = normalizeSessionLaunchProjection(rawPayload);
+  if (!proj || proj.handle !== prev.handle) {
+    return { next: prev, becameReadySid: null };
+  }
+
+  const nextSessionId = proj.session_id ?? prev.sessionId;
+  const hasExplicitStage =
+    typeof rawPayload.stage === 'string' && rawPayload.stage.trim().length > 0;
+  let nextStage: SessionLaunchStage = proj.stage;
+
+  // 单调防倒退护栏：一旦已通过 WS 或前次轮询认领到真编号进入 ready，迟到的旧轮询回包（无 session_id 的中间态）
+  // 绝不允许把 stage 倒退回 launching/submitting/claiming 或重新激活 livenessGuardActive。
+  if (prev.sessionId && prev.stage === 'ready' && !proj.error && nextStage !== 'failed') {
+    nextStage = 'ready';
+  }
+
+  // 若服务端显式发来 finished=true 但无 session_id 且无 error，收敛为 failed（向后兼容旧契约）
+  let nextError = proj.error;
+  if (!nextError && !nextSessionId && proj.finished && !hasExplicitStage) {
+    nextStage = 'failed';
+    nextError = i18n.t('workbench.errors.launchFailed');
+  }
+
+  const nextPhase = stageToPhase(nextStage, nextSessionId);
+  const nextLastNonFailedStage: LaunchProgressStage = isLaunchProgressStage(nextStage)
+    ? nextStage
+    : prev.lastNonFailedStage ?? 'launching';
+  const isTerminal = nextStage === 'ready' || nextStage === 'failed';
+  const nextResolvedAt = isTerminal ? (prev.resolvedAt ?? nowMs) : null;
+  const nextElapsedMs =
+    proj.elapsed_ms !== null
+      ? proj.elapsed_ms
+      : isTerminal
+        ? Math.max(prev.elapsedMs ?? 0, Math.max(0, (nextResolvedAt ?? nowMs) - prev.at))
+        : Math.max(0, nowMs - prev.at);
+
+  const next: SessionLaunch = {
+    ...prev,
+    agent: proj.agent || prev.agent || '',
+    agentName: proj.display_name || prev.agentName,
+    cwd: proj.cwd || prev.cwd,
+    sessionId: nextSessionId,
+    employeeId: proj.employee_id || prev.employeeId || null,
+    phase: nextPhase,
+    stage: nextStage,
+    lastNonFailedStage: nextLastNonFailedStage,
+    stageLabel:
+      nextStage === 'ready' && proj.stage !== 'ready'
+        ? (prev.stageLabel ?? null)
+        : (proj.stage_label ?? (nextStage === prev.stage ? (prev.stageLabel ?? null) : null)),
+    stageStartedAt:
+      proj.stage_started_at !== null
+        ? proj.stage_started_at
+        : nextStage !== prev.stage
+          ? nowMs
+          : (prev.stageStartedAt ?? prev.at),
+    elapsedMs: nextElapsedMs,
+    stageElapsedMs: proj.stage_elapsed_ms ?? prev.stageElapsedMs ?? 0,
+    claimBudgetS: proj.claim_budget_s ?? prev.claimBudgetS ?? 40,
+    claimElapsedMs:
+      rawPayload.claim_elapsed_ms !== undefined ? proj.claim_elapsed_ms : (prev.claimElapsedMs ?? null),
+    livenessGuardActive:
+      isTerminal || nextStage === 'launching'
+        ? false
+        : rawPayload.liveness_guard_active !== undefined
+          ? proj.liveness_guard_active
+          : Boolean(prev.livenessGuardActive),
+    error: nextStage === 'failed' ? (nextError ?? prev.error) : null,
+    errorCode: nextStage === 'failed' ? (proj.error_code ?? prev.errorCode ?? null) : null,
+    finished: proj.finished,
+    resolvedAt: nextResolvedAt,
+  };
+
+  const becameReadySid = !prev.sessionId && next.sessionId && next.phase !== 'failed'
+    ? next.sessionId
+    : null;
+
+  return { next, becameReadySid };
+}
+
+function isSameLaunchSnapshot(a: SessionLaunch, b: SessionLaunch): boolean {
+  return (
+    a.sessionId === b.sessionId &&
+    a.phase === b.phase &&
+    a.stage === b.stage &&
+    a.stageLabel === b.stageLabel &&
+    a.stageStartedAt === b.stageStartedAt &&
+    a.elapsedMs === b.elapsedMs &&
+    a.claimElapsedMs === b.claimElapsedMs &&
+    a.livenessGuardActive === b.livenessGuardActive &&
+    a.error === b.error &&
+    a.errorCode === b.errorCode &&
+    a.finished === b.finished
+  );
 }
 
 export function useSessionLaunch({
   sessions,
   reload,
   onReady,
+  shouldRetireWhenPresent,
   recordsSessionId = null,
   recordCount = 0,
 }: UseSessionLaunchOptions): SessionLaunchState {
-  const [launch, setLaunch] = useState<SessionLaunch | null>(null);
-  const launchRef = useRef<SessionLaunch | null>(launch);
-  launchRef.current = launch;
-  // 这两个回调每渲染都是新的，放进 ref 让效应不必跟着它们重跑。
+  const [launches, setLaunches] = useState<SessionLaunch[]>([]);
+  const launchesRef = useRef<SessionLaunch[]>(launches);
+  launchesRef.current = launches;
+
   const reloadRef = useRef(reload);
   reloadRef.current = reload;
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
+  const shouldRetireRef = useRef(shouldRetireWhenPresent);
+  shouldRetireRef.current = shouldRetireWhenPresent;
 
-  const begin = useCallback(
-    (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => {
-      setLaunch({
-        handle: pending.handle,
-        agentName: pending.display_name,
-        cwd: pending.cwd,
-        text: text.trim(),
-        sessionId: pending.session_id,
-        employeeId: pending.employee_id ?? null,
-        employeeTitle: pending.employee_title ?? null,
-        employeeColor: pending.employee_color ?? null,
-        // 编号当场就有的（claude）直接进第二档：它没有"认领"这一段可等。
-        phase: pending.session_id ? 'warming' : 'claiming',
-        error: null,
-        draft,
-        at: Date.now(),
+  // 记录已触发过 onReady 通知的 handle，避免 WS 与轮询并发重复触发
+  const notifiedReadyHandlesRef = useRef<Set<string>>(new Set());
+
+  const applyProjectionForHandle = useCallback(
+    (rawPayload: SessionLaunchPayloadLike) => {
+      const handle = typeof rawPayload.handle === 'string' ? rawPayload.handle.trim() : '';
+      if (!handle) return;
+
+      // 基于 launchesRef 同步判定是否首次认领到真编号，避免 React 18 批处理延迟执行 updater 导致回调漏发
+      const existing = launchesRef.current.find((item) => item.handle === handle);
+      if (!existing) return;
+      const preview = applyServerLaunchProjection(existing, rawPayload);
+      const shouldFireReady = Boolean(
+        preview.becameReadySid && !notifiedReadyHandlesRef.current.has(handle)
+      );
+      if (shouldFireReady && preview.becameReadySid) {
+        notifiedReadyHandlesRef.current.add(handle);
+      }
+
+      setLaunches((prevList) => {
+        const idx = prevList.findIndex((item) => item.handle === handle);
+        if (idx < 0) return prevList;
+        const cur = prevList[idx];
+        const { next } = applyServerLaunchProjection(cur, rawPayload);
+        if (isSameLaunchSnapshot(cur, next)) return prevList;
+        const out = [...prevList];
+        out[idx] = next;
+        return out;
       });
-      if (pending.session_id) onReadyRef.current(pending.session_id);
+
+      if (shouldFireReady && preview.becameReadySid) {
+        onReadyRef.current(preview.becameReadySid);
+        void reloadRef.current();
+      }
     },
     []
   );
 
-  const dismiss = useCallback(() => setLaunch(null), []);
+  const begin = useCallback(
+    (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => {
+      const item = createInitialSessionLaunch(pending, text, draft);
+      notifiedReadyHandlesRef.current.delete(item.handle);
+      const nextList = [item, ...launchesRef.current.filter((x) => x.handle !== item.handle)];
+      launchesRef.current = nextList;
+      setLaunches(nextList);
+      if (item.sessionId && item.phase !== 'failed') {
+        notifiedReadyHandlesRef.current.add(item.handle);
+        onReadyRef.current(item.sessionId);
+      }
+    },
+    []
+  );
 
-  // 实时通道监听：后端认领到真编号或启动失败时，毫秒级推送 session_launch_resolved，减少轮询空等。
+  const dismiss = useCallback((handle?: string) => {
+    const prev = launchesRef.current;
+    if (prev.length === 0) return;
+    let next: SessionLaunch[];
+    if (handle) {
+      notifiedReadyHandlesRef.current.delete(handle);
+      next = prev.filter((item) => item.handle !== handle);
+    } else {
+      const primary = prev[0];
+      if (primary) notifiedReadyHandlesRef.current.delete(primary.handle);
+      next = prev.slice(1);
+    }
+    launchesRef.current = next;
+    setLaunches(next);
+  }, []);
+
+  // 1. 实时通道监听：同时订阅 session_launch_stage 与 session_launch_resolved（全槽位同构投影）
+  const activeWsKey = useMemo(
+    () =>
+      launches
+        .filter((l) => l.phase !== 'failed')
+        .map((l) => l.handle)
+        .sort()
+        .join('|'),
+    [launches]
+  );
+
   useEffect(() => {
-    if (!launch || launch.phase === 'failed') return;
-    const handle = launch.handle;
+    if (!activeWsKey) return;
     const ws = getWebSocketClient();
-    const unsub = ws.on(MessageType.SESSION_LAUNCH_RESOLVED, (msg: WebSocketMessage) => {
+    const handleEvent = (msg: WebSocketMessage) => {
       const data = msg.data;
-      if (!data || data.handle !== handle) return;
-      const err = typeof data.error === 'string' && data.error.trim() ? data.error : null;
-      const sid = typeof data.session_id === 'string' && data.session_id.trim() ? data.session_id : null;
-      const finished = Boolean(data.finished);
-
-      if (err) {
-        setLaunch((cur) =>
-          cur && cur.handle === handle ? { ...cur, phase: 'failed', error: err } : cur
-        );
-        return;
-      }
-      if (sid) {
-        const cur = launchRef.current;
-        const shouldNotifyReady = Boolean(cur && cur.handle === handle && !cur.sessionId);
-        setLaunch((prev) => {
-          if (!prev || prev.handle !== handle) return prev;
-          if (prev.sessionId === sid && prev.phase === 'warming') return prev;
-          return { ...prev, sessionId: sid, phase: 'warming', error: null };
-        });
-        if (shouldNotifyReady) {
-          onReadyRef.current(sid);
-        }
-        void reloadRef.current();
-        return;
-      }
-      if (finished) {
-        setLaunch((cur) =>
-          cur && cur.handle === handle && !cur.sessionId
-            ? { ...cur, phase: 'failed', error: i18n.t('workbench.errors.launchFailed') }
-            : cur
-        );
-      }
-    });
+      if (!data || typeof data.handle !== 'string') return;
+      applyProjectionForHandle(data as SessionLaunchPayloadLike);
+    };
+    const unsubStage = ws.on(MessageType.SESSION_LAUNCH_STAGE, handleEvent);
+    const unsubResolved = ws.on(MessageType.SESSION_LAUNCH_RESOLVED, handleEvent);
     return () => {
-      unsub();
+      unsubStage();
+      unsubResolved();
     };
-  }, [launch?.handle, launch?.phase]);
+  }, [activeWsKey, applyProjectionForHandle]);
 
-  // 认领编号那一档：问到编号就转进「正在启动」，问不到就照实说没起来。
+  // 2. 认领期轮询兜底（多槽位按 handle 隔离管理，WS 瞬断时照样推送全部 17 字段与活体闸门）
+  const claimPollControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const claimingHandlesKey = useMemo(
+    () =>
+      launches
+        .filter((l) => l.phase === 'claiming')
+        .map((l) => l.handle)
+        .sort()
+        .join('|'),
+    [launches]
+  );
+
   useEffect(() => {
-    if (!launch || launch.phase !== 'claiming') return;
-    const handle = launch.handle;
-    let cancelled = false;
-    const controller = new AbortController();
-
-    void (async () => {
-      try {
-        const sid = await waitForSession(handle, { signal: controller.signal });
-        if (cancelled) return;
-        setLaunch((cur) =>
-          cur && cur.handle === handle ? { ...cur, sessionId: sid, phase: 'warming' } : cur
-        );
-        onReadyRef.current(sid);
-      } catch (e) {
-        if (cancelled) return;
-        const reason = e instanceof Error ? e.message : i18n.t('workbench.errors.launchFailed');
-        setLaunch((cur) =>
-          cur && cur.handle === handle ? { ...cur, phase: 'failed', error: reason } : cur
-        );
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [launch]);
-
-  // 编号有了就反复重取清单，同时照认领那一档的做法问服务端「起失败没有」。两件事同一套
-  // 节奏：新会话的档案是 agent 自己写的，写完才扫得到；起失败是后台线程在写，error 也是
-  // 写完才问得到——都要等一拍。问到手把里有了 error 就停下来报，NEVER 继续等一个明说了
-  // 没起来的会话。
-  useEffect(() => {
-    if (!launch || launch.phase !== 'warming') return;
-    const handle = launch.handle;
-    let cancelled = false;
-
-    const checkPending = async () => {
-      try {
-        const pending = await fetchPending(handle);
-        if (cancelled) return;
-        if (pending.error) {
-          setLaunch((cur) =>
-            cur && cur.handle === handle ? { ...cur, phase: 'failed', error: pending.error } : cur
-          );
-        }
-      } catch (e) {
-        if (cancelled) return;
-        // 问不到（手把过期回 404、服务重启）照认领那一档「跟丢了」的口径办：不无限问
-        // 一个没有答案的手把。
-        const reason = e instanceof Error ? e.message : i18n.t('workbench.errors.launchFailed');
-        setLaunch((cur) =>
-          cur && cur.handle === handle ? { ...cur, phase: 'failed', error: reason } : cur
-        );
-      }
-    };
-
-    void (async () => {
-      for (const delay of LAUNCH_RELOAD_STEPS) {
-        await new Promise((r) => setTimeout(r, delay));
-        if (cancelled) return;
-        await checkPending();
-        await reloadRef.current();
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-    // 这一串重取只在转进「正在启动」那一刻起跑一次：这一档里 launch 本身不再变，
-    // 盯着整个对象不会把它重启。
-  }, [launch]);
-
-  // 它在界面上真的存在了（进了清单，或写下了第一笔），这块启动状态就让位。
-  // 即使此前因等待超时先转入了 failed，只要真会话随后出现在清单或记录流里，报错卡也自动让位。
-  useEffect(() => {
-    if (!launch || !launch.sessionId) return;
-    const inList = sessions.some((s) => s.session_id === launch.sessionId);
-    const wrote = recordsSessionId === launch.sessionId && recordCount > 0;
-    if (inList || wrote) setLaunch(null);
-  }, [launch, sessions, recordsSessionId, recordCount]);
-
-  // 若认领阶段因前端等待超时先进入了 failed（此时 sessionId 为 null），但后台随后完成了认领并刷进
-  // 左栏清单，在清单更新时顺手复核一次把手：一旦服务端已认到 session_id 且无 error，补齐编号并切过去，
-  // 交由上方判据自动收起假超时报错卡。
-  useEffect(() => {
-    if (!launch || launch.phase !== 'failed' || launch.sessionId) return;
-    const handle = launch.handle;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const pending = await fetchPending(handle);
-        if (cancelled || !pending.session_id || pending.error) return;
-        setLaunch((cur) =>
-          cur && cur.handle === handle ? { ...cur, sessionId: pending.session_id } : cur
-        );
-        onReadyRef.current(pending.session_id);
-      } catch {
-        // 复核失败时保持原报错卡不动
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [launch, sessions]);
-
-  // 等太久就按「没起来」收，不再悄悄撤掉：到点还不在清单里也没写下第一笔，失败的原因
-  // 和那句话要留在人眼前，由他自己收。会话本身不受影响，该出现时还是会出现在左栏。
-  useEffect(() => {
-    if (!launch || launch.phase === 'failed') return;
-    const timer = setTimeout(
-      () =>
-        setLaunch((cur) =>
-          cur && cur.handle === launch.handle
-            ? {
-                ...cur,
-                phase: 'failed',
-                error: i18n.t('workbench.launch.ceilingTimeout', {
-                  seconds: Math.round(LAUNCH_CEILING_MS / 1000),
-                }),
-              }
-            : cur
-        ),
-      Math.max(0, launch.at + LAUNCH_CEILING_MS - Date.now())
+    const activeClaimHandles = new Set(
+      claimingHandlesKey ? claimingHandlesKey.split('|') : []
     );
-    return () => clearTimeout(timer);
-  }, [launch]);
 
-  return { launch, begin, dismiss };
+    // 取消已离开 claiming 状态的旧轮询器
+    for (const [handle, ctrl] of claimPollControllersRef.current.entries()) {
+      if (!activeClaimHandles.has(handle)) {
+        ctrl.abort();
+        claimPollControllersRef.current.delete(handle);
+      }
+    }
+
+    // 为新增的 claiming handle 启动独立渐进轮询
+    for (const handle of activeClaimHandles) {
+      if (claimPollControllersRef.current.has(handle)) continue;
+      const ctrl = new AbortController();
+      claimPollControllersRef.current.set(handle, ctrl);
+
+      void (async () => {
+        try {
+          for (const delay of CLAIM_POLL_STEPS) {
+            await new Promise((r) => setTimeout(r, delay));
+            if (ctrl.signal.aborted) return;
+            const pending = await fetchPending(handle);
+            if (ctrl.signal.aborted) return;
+            applyProjectionForHandle(pending);
+            if (pending.session_id || pending.error || pending.stage === 'failed') {
+              return;
+            }
+            if (pending.finished && !pending.session_id) {
+              setLaunches((prev) =>
+                prev.map((item) =>
+                  item.handle === handle && item.phase === 'claiming'
+                    ? {
+                        ...item,
+                        phase: 'failed',
+                        stage: 'failed',
+                        error: i18n.t('workbench.errors.noSessionId', {
+                          name: pending.display_name || item.agentName,
+                        }),
+                        errorCode: pending.error_code ?? 'launch_failed',
+                        finished: true,
+                        resolvedAt: Date.now(),
+                      }
+                    : item
+                )
+              );
+              return;
+            }
+          }
+          if (!ctrl.signal.aborted) {
+            setLaunches((prev) =>
+              prev.map((item) =>
+                item.handle === handle && item.phase === 'claiming'
+                  ? {
+                      ...item,
+                      phase: 'failed',
+                      stage: 'failed',
+                      error: i18n.t('workbench.errors.waitTimeout'),
+                      errorCode: 'claim_timeout',
+                      resolvedAt: Date.now(),
+                    }
+                  : item
+              )
+            );
+          }
+        } catch (e) {
+          if (ctrl.signal.aborted) return;
+          const reason = e instanceof Error ? e.message : i18n.t('workbench.errors.launchFailed');
+          setLaunches((prev) =>
+            prev.map((item) =>
+              item.handle === handle && item.phase === 'claiming'
+                ? {
+                    ...item,
+                    phase: 'failed',
+                    stage: 'failed',
+                    error: reason,
+                    errorCode: item.errorCode ?? 'launch_failed',
+                    resolvedAt: Date.now(),
+                  }
+                : item
+            )
+          );
+        } finally {
+          if (claimPollControllersRef.current.get(handle) === ctrl) {
+            claimPollControllersRef.current.delete(handle);
+          }
+        }
+      })();
+    }
+  }, [claimingHandlesKey, applyProjectionForHandle]);
+
+  useEffect(() => {
+    const map = claimPollControllersRef.current;
+    return () => {
+      for (const ctrl of map.values()) ctrl.abort();
+      map.clear();
+    };
+  }, []);
+
+  // 3. 预热期（已拿真编号）：渐进重取会话清单并复核把手是否报错
+  const warmingPollControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const warmingHandlesKey = useMemo(
+    () =>
+      launches
+        .filter((l) => l.phase === 'warming')
+        .map((l) => l.handle)
+        .sort()
+        .join('|'),
+    [launches]
+  );
+
+  useEffect(() => {
+    const activeWarmHandles = new Set(
+      warmingHandlesKey ? warmingHandlesKey.split('|') : []
+    );
+
+    for (const [handle, ctrl] of warmingPollControllersRef.current.entries()) {
+      if (!activeWarmHandles.has(handle)) {
+        ctrl.abort();
+        warmingPollControllersRef.current.delete(handle);
+      }
+    }
+
+    for (const handle of activeWarmHandles) {
+      if (warmingPollControllersRef.current.has(handle)) continue;
+      const ctrl = new AbortController();
+      warmingPollControllersRef.current.set(handle, ctrl);
+
+      void (async () => {
+        try {
+          for (const delay of LAUNCH_RELOAD_STEPS) {
+            await new Promise((r) => setTimeout(r, delay));
+            if (ctrl.signal.aborted) return;
+            try {
+              const pending = await fetchPending(handle);
+              if (ctrl.signal.aborted) return;
+              applyProjectionForHandle(pending);
+              if (pending.error || pending.stage === 'failed') return;
+            } catch (e) {
+              if (ctrl.signal.aborted) return;
+              const reason =
+                e instanceof Error ? e.message : i18n.t('workbench.errors.launchFailed');
+              setLaunches((prev) =>
+                prev.map((item) =>
+                  item.handle === handle && item.phase === 'warming'
+                    ? {
+                        ...item,
+                        phase: 'failed',
+                        stage: 'failed',
+                        error: reason,
+                        errorCode: item.errorCode ?? 'launch_failed',
+                        resolvedAt: Date.now(),
+                      }
+                    : item
+                )
+              );
+              return;
+            }
+            await reloadRef.current();
+          }
+        } finally {
+          if (warmingPollControllersRef.current.get(handle) === ctrl) {
+            warmingPollControllersRef.current.delete(handle);
+          }
+        }
+      })();
+    }
+  }, [warmingHandlesKey, applyProjectionForHandle]);
+
+  useEffect(() => {
+    const map = warmingPollControllersRef.current;
+    return () => {
+      for (const ctrl of map.values()) ctrl.abort();
+      map.clear();
+    };
+  }, []);
+
+  // 4. 退场判据：会话进了清单或记录流里写下第一笔后，按宿主策略决定自动让位（1.0 默认立即让位，2.0 跨页就绪保留等待主动进入）
+  useEffect(() => {
+    if (launches.length === 0) return;
+    const sessionIds = new Set(sessions.map((s) => s.session_id));
+    const shouldRetire = shouldRetireRef.current;
+
+    const toRetire = new Set<string>();
+    for (const item of launches) {
+      if (!item.sessionId) continue;
+      const inList = sessionIds.has(item.sessionId);
+      const wrote = recordsSessionId === item.sessionId && recordCount > 0;
+      if (!inList && !wrote) continue;
+      if (!shouldRetire || shouldRetire(item)) {
+        toRetire.add(item.handle);
+      }
+    }
+    if (toRetire.size === 0) return;
+    setLaunches((prev) => prev.filter((item) => !toRetire.has(item.handle)));
+    for (const h of toRetire) {
+      notifiedReadyHandlesRef.current.delete(h);
+    }
+  }, [launches, sessions, recordsSessionId, recordCount]);
+
+  // 5. 假超时自愈复核：若某槽位先进入了 failed 且尚无 sessionId，清单刷新时顺手复核一次把手
+  useEffect(() => {
+    const candidates = launchesRef.current.filter(
+      (item) => item.phase === 'failed' && !item.sessionId
+    );
+    if (candidates.length === 0) return;
+    let cancelled = false;
+    void (async () => {
+      for (const item of candidates) {
+        try {
+          const pending = await fetchPending(item.handle);
+          if (cancelled || !pending.session_id || pending.error) continue;
+          applyProjectionForHandle(pending);
+        } catch {
+          // 复核失败保持原报错卡不动
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [sessions, applyProjectionForHandle]);
+
+  // 6. 前端兜底超时（常规 90s；后端激活活体保活闸门时自动放宽至 180s 绝不提前误杀）
+  const ceilingSignature = useMemo(
+    () =>
+      launches
+        .filter((l) => l.phase !== 'failed')
+        .map((l) => `${l.handle}:${l.at}:${l.livenessGuardActive ? 1 : 0}`)
+        .join('|'),
+    [launches]
+  );
+
+  useEffect(() => {
+    if (!ceilingSignature) return;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    const now = Date.now();
+    for (const item of launchesRef.current) {
+      if (item.phase === 'failed') continue;
+      const ceilingMs = item.livenessGuardActive
+        ? LAUNCH_LIVENESS_CEILING_MS
+        : LAUNCH_CEILING_MS;
+      const remaining = Math.max(0, item.at + ceilingMs - now);
+      const handle = item.handle;
+      const seconds = Math.round(ceilingMs / 1000);
+      const timer = setTimeout(() => {
+        setLaunches((prev) =>
+          prev.map((cur) =>
+            cur.handle === handle && cur.phase !== 'failed'
+              ? {
+                  ...cur,
+                  phase: 'failed',
+                  stage: 'failed',
+                  error: i18n.t('workbench.launch.ceilingTimeout', { seconds }),
+                  errorCode: cur.errorCode ?? 'claim_timeout',
+                  resolvedAt: Date.now(),
+                }
+              : cur
+          )
+        );
+      }, remaining);
+      timers.push(timer);
+    }
+    return () => {
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, [ceilingSignature]);
+
+  // 主视角 launch：兼容 1.0，多槽位时返回数组首项（最新发起的槽位）
+  const launch = launches[0] ?? null;
+
+  return { launch, launches, begin, dismiss };
 }

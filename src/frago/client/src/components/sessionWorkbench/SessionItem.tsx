@@ -5,7 +5,7 @@
  * | 行 | 内容 |
  * |---|---|
  * | `.si-r1` | 单行标题（CSS 省略 + title 悬停）+ `.pin`（若置顶）+ 悬停 `...` 菜单 |
- * | `.si-r2` | 员工名 / 分支标识 · 最高优先级状态（Waiting decision / Callback / Error / Running / For you / 时间）|
+ * | `.si-r2` | 员工名 / 分支标识 · 最高优先级活跃状态（Waiting decision / Callback / Running / For you / 时间；异常态静默退回列表历史态，不再展示红字/红点）|
  */
 
 import type { ReactNode } from 'react';
@@ -239,7 +239,7 @@ export function sessionLifecycleOf(
   const meta = session as SessionMetaExtra;
   const ontoState =
     typeof meta.lifecycle_state === 'string' ? meta.lifecycle_state.toLowerCase() : '';
-  // 1. 当前轮次正在发送/接手/运行中（含子任务在跑）：优先判定为 Running，
+  // 1. 当前轮次正在发送/接手/运行中（含子任务或跨岗协同在跑）：优先判定为 Running，
   //    避免上一轮遗留的 status === 'error' 在新一轮启动后仍残留红色 Error 标签。
   if (
     opts.sending ||
@@ -247,6 +247,8 @@ export function sessionLifecycleOf(
     session.status === 'running' ||
     opts.hasRunningWorker ||
     meta.has_running_worker ||
+    (meta.running_worker_count ?? 0) > 0 ||
+    (meta.running_collab_count ?? 0) > 0 ||
     ((ontoState === 'running' || ontoState === 'queued') &&
       session.status !== 'done' &&
       session.status !== 'idle' &&
@@ -275,8 +277,13 @@ export function sessionLifecycleOf(
   ) {
     return { key: 'waiting', label: 'Waiting decision' };
   }
-  // 3b. 本体 awaiting_input（无决策卡、且非 For you / 非服务端明确 need_decision === false）→ 严禁折叠为 Completed / Idle
-  if (ontoState === 'awaiting_input' && !opts.forYou && meta.need_decision !== false) {
+  // 3b. 本体 awaiting_input（无决策卡、且非 For you / 非服务端明确 need_decision === false / 非普通回合收尾 end_turn）→ 严禁折叠为 Completed / Idle
+  if (
+    ontoState === 'awaiting_input' &&
+    !opts.forYou &&
+    meta.need_decision !== false &&
+    meta.waiting_reason !== 'end_turn'
+  ) {
     return { key: 'waiting', label: 'Awaiting input' };
   }
   // 4. 排队等待投递的异步回调（Tier 3）→ Callback queued
@@ -458,13 +465,11 @@ export default function SessionItem({
       ? 'running'
       : life.key === 'waiting'
         ? 'waiting'
-        : life.key === 'error'
-          ? 'error'
-          : life.key === 'callback'
-            ? 'callback'
-            : isForYou
-              ? 'foryou'
-              : 'completed';
+        : life.key === 'callback'
+          ? 'callback'
+          : isForYou
+            ? 'foryou'
+            : 'completed';
 
   const cleanTitle =
     stripTextQuoteBlocks(stripWebBridgeContext(session.title || '')) || session.title;
@@ -482,7 +487,6 @@ export default function SessionItem({
     progress ||
       life.key === 'waiting' ||
       life.key === 'callback' ||
-      life.key === 'error' ||
       life.key === 'running' ||
       isForYou
   );
@@ -690,15 +694,6 @@ export default function SessionItem({
                         ? t('workbench.rail.callbackBadge', { n: effectiveCallbackCount })
                         : t('workbench.status.callbackQueued')}
                     </span>
-                  ) : life.key === 'error' ? (
-                    <span
-                      data-testid="session-lifecycle"
-                      data-lifecycle="error"
-                      data-tool-aborted={life.aborted ? 'true' : undefined}
-                      className="st-err shrink-0 whitespace-nowrap font-medium text-accent-error"
-                    >
-                      {life.aborted ? t('workbench.status.toolAborted') : t('workbench.status.error')}
-                    </span>
                   ) : life.key === 'running' ? (
                     <span
                       data-testid="session-lifecycle"
@@ -734,7 +729,6 @@ export default function SessionItem({
                   {showAge ? (
                     <>
                       {life.key === 'waiting' ||
-                      life.key === 'error' ||
                       (employeeFilterActive && life.key === 'running') ||
                       isForYou ? (
                         <span aria-hidden="true" className="shrink-0 text-text-dim">

@@ -2,16 +2,21 @@
  * EmployeeSessionsPanel 单测与 24h 历史会话左栏可见性回归验证。
  */
 
-import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import EmployeeSessionsPanel from '../EmployeeSessionsPanel';
 import i18n from '@/i18n';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import { withinToday, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { usePageStore } from '@/stores/pageStore';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 
 beforeAll(async () => {
   await i18n.changeLanguage('zh');
+});
+
+beforeEach(() => {
+  useSessionLedgerStore.setState({ sessionsById: {} });
 });
 
 const SAMPLE_EMP: EmployeePost = {
@@ -115,6 +120,13 @@ describe('EmployeeSessionsPanel', () => {
         need_decision: true,
       }),
       makeSession({
+        session_id: 's-wait',
+        title: '等待拍板的任务',
+        status: 'idle',
+        lifecycle_state: 'awaiting_input',
+        need_decision: true,
+      }),
+      makeSession({
         session_id: 's-err',
         title: '出错的会话',
         status: 'error',
@@ -134,8 +146,8 @@ describe('EmployeeSessionsPanel', () => {
         employee={SAMPLE_EMP}
         sessions={list}
         total={12}
-        activeCount={1}
-        completedCount={11}
+        activeCount={2}
+        completedCount={10}
         hasMore
         filter="all"
         onFilterChange={onFilterChange}
@@ -151,11 +163,18 @@ describe('EmployeeSessionsPanel', () => {
     );
 
     expect(screen.getByTestId('session-filter-all').textContent).toBe('全部 12');
-    expect(screen.getByTestId('session-filter-active').textContent).toBe('进行中 1');
-    expect(screen.getByTestId('session-filter-completed').textContent).toBe('已结束 11');
+    expect(screen.getByTestId('session-filter-active').textContent).toBe('进行中 2');
+    expect(screen.getByTestId('session-filter-completed').textContent).toBe('已结束 10');
 
-    expect(screen.getByText('进行中')).toBeTruthy();
-    expect(screen.getByText('待拍板')).toBeTruthy();
+    // 运行中任务即使残留 need_decision: true 也绝不并列双标（只渲染「进行中」）
+    const runRow = screen.getByTestId('employee-session-row-s-run');
+    expect(runRow.querySelector('.st-badge.running')?.textContent).toContain('进行中');
+    expect(runRow.querySelector('.st-badge.decision')).toBeNull();
+
+    // 停稳待拍板任务渲染「待拍板」
+    const waitRow = screen.getByTestId('employee-session-row-s-wait');
+    expect(waitRow.querySelector('.st-badge.decision')?.textContent).toContain('待拍板');
+
     expect(screen.getByText('异常')).toBeTruthy();
     expect(screen.getByText('已结束')).toBeTruthy();
     expect(screen.getByText('构建报错 exit code 1')).toBeTruthy();
@@ -164,12 +183,44 @@ describe('EmployeeSessionsPanel', () => {
     expect(onFilterChange).toHaveBeenCalledWith('active');
 
     const moreBtn = screen.getByTestId('employee-sessions-load-more');
-    expect(moreBtn.textContent).toContain('剩余 9 场');
+    expect(moreBtn.textContent).toContain('剩余 8 场');
     fireEvent.click(moreBtn);
     expect(onLoadMore).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByTestId('enter-session-s-done'));
     expect(onOpenSession).toHaveBeenCalledWith('s-done');
+
+    // 轻本体乐观态投影：点选卡片作答后 s-wait 即时切为「进行中」，提交失败后无条件回退「待拍板」
+    const now = Date.now();
+    act(() => {
+      useSessionLedgerStore.getState().addOptimisticIntent({
+        clientIntentId: 'dec-panel-1',
+        sessionId: 's-wait',
+        kind: 'decision_answer',
+        text: '【answer】A',
+        lifecycleState: 'in_flight',
+        createdAt: now + 5_000,
+        updatedAt: now + 5_000,
+      });
+    });
+    expect(
+      screen.getByTestId('employee-session-row-s-wait').querySelector('.st-badge.running')?.textContent
+    ).toContain('进行中');
+    expect(
+      screen.getByTestId('employee-session-row-s-wait').querySelector('.st-badge.decision')
+    ).toBeNull();
+
+    act(() => {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent('s-wait', 'dec-panel-1', 'failed', {
+          errorCode: 'server_unavailable',
+          nowMs: now + 5_500,
+        });
+    });
+    expect(
+      screen.getByTestId('employee-session-row-s-wait').querySelector('.st-badge.decision')?.textContent
+    ).toContain('待拍板');
   });
 
   it('超过 24 小时的历史会话切入会话工作台后豁免 withinToday 窗口过滤保持左栏可见', () => {

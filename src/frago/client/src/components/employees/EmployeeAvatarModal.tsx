@@ -65,10 +65,15 @@ export default function EmployeeAvatarModal({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const employeeId = employee?.member_post_id ?? null;
+  const employeeRef = useRef<EmployeeAvatarTarget | null>(employee);
+  employeeRef.current = employee;
 
-  // 打开弹窗或切换员工时初始化草稿，关闭时彻底重置。
+  // 打开弹窗或切换员工（按 member_post_id 身份边界）时初始化草稿，关闭时彻底重置；
+  // 同员工后台刷新产生新对象引用时绝不覆写用户未保存的头像草稿。
   useEffect(() => {
-    if (!employee) {
+    const currentEmployee = employeeRef.current;
+    if (!employeeId || !currentEmployee) {
       setDraft(null);
       setActiveStyle('micah');
       setBatch(0);
@@ -77,18 +82,21 @@ export default function EmployeeAvatarModal({
       setToastMsg(null);
       return;
     }
-    const initDraft = avatarDraftFromResolved(employee.member_post_id, employee.avatar_resolved);
+    const initDraft = avatarDraftFromResolved(
+      currentEmployee.member_post_id,
+      currentEmployee.avatar_resolved
+    );
     setDraft(initDraft);
     setActiveStyle(initDraft.kind === 'preset' ? initDraft.packId : 'micah');
     setBatch(0);
     setSaving(false);
     setErrorMsg(null);
     setToastMsg(null);
-  }, [employee]);
+  }, [employeeId]);
 
   // ESC 键关闭弹窗且不污染原状态。
   useEffect(() => {
-    if (!employee) return;
+    if (!employeeId) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving) {
         e.preventDefault();
@@ -98,12 +106,12 @@ export default function EmployeeAvatarModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [employee, saving, onClose]);
+  }, [employeeId, saving, onClose]);
 
   const candidates = useMemo<AvatarCandidate[]>(() => {
-    if (!employee) return [];
-    return generateShuffleBatch(employee.member_post_id, batch);
-  }, [employee, batch]);
+    if (!employeeId) return [];
+    return generateShuffleBatch(employeeId, batch);
+  }, [employeeId, batch]);
 
   const handleFileChange = useCallback(
     async (e: ChangeEvent<HTMLInputElement>) => {

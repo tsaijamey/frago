@@ -92,6 +92,37 @@ export interface DataSlice {
   toggleGitHubStar: () => Promise<void>;
 }
 
+type SkillLike = SkillItem & { source_path?: string | null; agents?: string[] };
+
+/** 轻量结构比对技能列表：内容未变时复用原数组引用，避免 WebSocket 重连触发全站无意义重渲染。 */
+function areSkillsEqual(prev: SkillItem[], next: SkillItem[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i] as SkillLike;
+    const b = next[i] as SkillLike;
+    if (a === b) continue;
+    if (
+      a.name !== b.name ||
+      a.description !== b.description ||
+      a.file_path !== b.file_path ||
+      a.icon !== b.icon ||
+      a.source_path !== b.source_path
+    ) {
+      return false;
+    }
+    const aAgents = a.agents;
+    const bAgents = b.agents;
+    if (aAgents !== bAgents) {
+      if (!aAgents || !bAgents || aAgents.length !== bAgents.length) return false;
+      for (let j = 0; j < aAgents.length; j += 1) {
+        if (aAgents[j] !== bAgents[j]) return false;
+      }
+    }
+  }
+  return true;
+}
+
 // Apply theme to DOM and persist to localStorage for FOUC prevention.
 //
 // 这里曾经无视入参一律钉死 dark。那一行让浅色主题整套变量成了死代码：设置里改得动、
@@ -269,7 +300,10 @@ export const useDataStore = create<DataSlice>((set, get) => ({
     try {
       if (typeof api.getSkills !== 'function') return;
       const skills = await api.getSkills();
-      set({ skills, skillsLoaded: true });
+      set((state) => ({
+        skills: areSkillsEqual(state.skills, skills) ? state.skills : skills,
+        skillsLoaded: true,
+      }));
     } catch (error) {
       console.error('Failed to load skills:', error);
     }
@@ -336,7 +370,7 @@ export const useDataStore = create<DataSlice>((set, get) => ({
   },
 
   setSkills: (skills) => {
-    set({ skills });
+    set((state) => (areSkillsEqual(state.skills, skills) ? state : { skills }));
   },
 
   setEmployees: (employees) => {
@@ -436,7 +470,7 @@ export const useDataStore = create<DataSlice>((set, get) => ({
     if (data.communityRecipes) {
       updates.communityRecipes = data.communityRecipes;
     }
-    if (data.skills) {
+    if (data.skills && !areSkillsEqual(get().skills, data.skills)) {
       updates.skills = data.skills;
     }
 

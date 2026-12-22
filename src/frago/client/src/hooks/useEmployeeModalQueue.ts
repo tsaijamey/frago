@@ -11,6 +11,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { hasOptimisticRunningProjection } from '@/ontology/runtime';
 import { isCardAnswer, loadYaml, yamlNow } from '@/utils/decisionBlock';
 import {
   EMQ_DEFAULT_DURATION_SEC,
@@ -420,17 +421,18 @@ export function useEmployeeModalQueue({
     }> = [];
 
     for (const s of sessions) {
-      // 只检查停驻等待拍板的会话（need_decision / awaiting_input），避免对全量历史会话发风暴请求
+      // 只检查停驻等待拍板的会话（严格以 need_decision === true 为唯一真源），避免对全量历史会话发风暴请求
       if (!isSessionWaitingDecision(s)) {
         checkedSignatureRef.current.delete(s.session_id);
         continue;
       }
       const owner = resolveSessionEmployeeOwner(s, byId);
       if (!owner) continue;
-      // 与 L1 统一状态层同源校验：若该会话已在会话页内嵌卡片或队列中提交【answer】，跳过重复弹窗
+      // 与 L1 统一状态层同源校验：若该会话在轻本体中存在活跃或收敛保护窗内的作答/发信意图，或队列中已有【answer】，跳过重复弹窗
       const ledgerEntry = useSessionLedgerStore.getState().sessionsById[s.session_id];
+      const snapTs = Math.max(s.last_active_at || 0, s.last_reply_at || 0);
       const alreadyAnsweredInLedger = Boolean(
-        ledgerEntry?.optimistic.some((opt) => opt.kind === 'decision_answer') ||
+        hasOptimisticRunningProjection(ledgerEntry?.optimistic, snapTs) ||
           ledgerEntry?.queue.items.some(
             (q) => typeof q.text === 'string' && isCardAnswer(q.text.trimStart())
           )

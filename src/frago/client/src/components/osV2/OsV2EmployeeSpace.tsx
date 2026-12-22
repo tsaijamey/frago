@@ -545,6 +545,15 @@ export default function OsV2EmployeeSpace({
               const glyph = sourceTagGlyph(task.work_source);
               const tagMod = sourceTagModifier(task.work_source);
 
+              const taskRunning =
+                task.status === 'running' ||
+                task.lifecycle_state === 'running' ||
+                task.lifecycle_state === 'queued' ||
+                Boolean(task.has_running_worker) ||
+                task.running_worker_count > 0 ||
+                task.running_collab_count > 0;
+              const taskWaitingDecision = !taskRunning && task.need_decision === true;
+
               return (
                 <button
                   key={task.session_id}
@@ -568,7 +577,7 @@ export default function OsV2EmployeeSpace({
                 >
                   <div className="v2-live-task-top">
                     <span
-                      className={`v2-live-task-dot ${task.need_decision ? 'amber' : 'green'}`}
+                      className={`v2-live-task-dot ${taskWaitingDecision ? 'amber' : 'green'}`}
                       aria-hidden="true"
                     />
                     <span className="v2-live-task-title" title={taskTitle}>

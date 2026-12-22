@@ -1775,12 +1775,34 @@ def segment_main_turns(
     return valid_turns
 
 
+def _is_human_reply_record(rec: UnifiedRecord | dict[str, Any]) -> bool:
+    """判断单条记录是否为主会话人类答复（交互卡 ``【answer】`` 或非命令人类发言 ``user.say``）。"""
+    agent_path = _record_field(rec, "agent_path") or []
+    if agent_path:
+        return False
+    if is_card_answer_record(rec):
+        return True
+    if _record_field(rec, "kind") != "user.say":
+        return False
+    payload = _record_field(rec, "payload") or {}
+    if not isinstance(payload, dict) or payload.get("command"):
+        return False
+    from frago.server.services import session_observer
+
+    return session_observer.spoken_text(payload) is not None
+
+
 def has_interactive_card_in_tail_turns(
     records: Sequence[UnifiedRecord | dict[str, Any]],
     *,
     window: int = TAIL_TURN_WINDOW,
 ) -> bool:
-    """检查最后一轮实际内容会话（默认 ``window=1``）中是否存在未作答的交互卡。"""
+    """检查最后一轮实际内容会话（默认 ``window=1``）中是否存在未作答的交互卡。
+
+    与 :func:`frago.server.services.session_observer.records_have_trailing_unanswered_card`
+    保持同源：若最后有效轮次之后（或同轮卡片之后）已出现主会话人类答复（``is_card_answer_record``
+    或非命令 ``user.say``），立即返回 ``False``，消除答复落盘至助手吐出首句正文间的短时口径分裂。
+    """
     turns = segment_main_turns(records)
     if not turns:
         return False
@@ -1790,9 +1812,17 @@ def has_interactive_card_in_tail_turns(
         for rec in turn:
             if record_has_interactive_card(rec, records):
                 has_unanswered_card = True
-            elif has_unanswered_card and is_card_answer_record(rec):
+            elif has_unanswered_card and _is_human_reply_record(rec):
                 has_unanswered_card = False
-    return has_unanswered_card
+    if not has_unanswered_card:
+        return False
+    last_turn_end = turns[-1][-1]
+    for rec in reversed(records):
+        if rec is last_turn_end:
+            break
+        if _is_human_reply_record(rec):
+            return False
+    return True
 
 
 def detect_stop_turn_id(

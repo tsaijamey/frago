@@ -307,11 +307,15 @@ class OpencodeStream:
                         origin=self._observed_origin(session_id),
                     )
                     if getattr(cur_rec, "lifecycle_state", None) not in TERMINAL_STATES:
-                        if is_background_session(
-                            cur_rec
-                        ) and not session_has_unanswered_interactive_card(
-                            session_id, records=records
-                        ):
+                        try:
+                            has_unanswered_card = session_has_unanswered_interactive_card(
+                                session_id, records=records
+                            )
+                        except TypeError:
+                            has_unanswered_card = session_has_unanswered_interactive_card(
+                                session_id
+                            )
+                        if is_background_session(cur_rec) and not has_unanswered_card:
                             self._ontology_service.terminate_agent_session(
                                 session_id=session_id,
                                 terminal_status="completed",
@@ -319,7 +323,9 @@ class OpencodeStream:
                         else:
                             self._ontology_service.yield_awaiting_input(
                                 session_id=session_id,
-                                waiting_reason="end_turn",
+                                waiting_reason=(
+                                    "pending_decision_card" if has_unanswered_card else "end_turn"
+                                ),
                             )
                 except Exception:
                     logger.exception(

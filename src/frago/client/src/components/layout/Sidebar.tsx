@@ -544,10 +544,10 @@ export default function Sidebar() {
           {expanded ? (
             <>
               <span className="rail-v2-switch-label">{t('osV2.switchToV2')}</span>
-              <span className="rail-v2-switch-pill">2.0</span>
+              <span className="rail-v2-switch-pill">{t('osV2.switchToV2Pill')}</span>
             </>
           ) : (
-            <span className="rail-v2-switch-badge">2.0</span>
+            <span className="rail-v2-switch-badge">{t('osV2.switchToV2Badge')}</span>
           )}
         </button>
         <UsageBars expanded={expanded} />

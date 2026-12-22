@@ -58,6 +58,41 @@ describe('dataStore — direct setters', () => {
     expect(s.skills).toEqual([{ name: 's' }]);
   });
 
+  it('setSkills / loadSkills / setDataFromPush preserve array reference when skill contents are unchanged', async () => {
+    const first = [
+      { name: 'git-push', description: 'push', icon: null, file_path: '/a/SKILL.md' },
+    ];
+    useDataStore.getState().setSkills(first);
+    const ref1 = useDataStore.getState().skills;
+
+    // 传入结构完全一致的新数组引用 → 复用原引用
+    useDataStore.getState().setSkills([
+      { name: 'git-push', description: 'push', icon: null, file_path: '/a/SKILL.md' },
+    ]);
+    expect(useDataStore.getState().skills).toBe(ref1);
+
+    // loadSkills 返回结构一致的数据 → 复用原引用
+    vi.mocked(api.getSkills).mockResolvedValue([
+      { name: 'git-push', description: 'push', icon: null, file_path: '/a/SKILL.md' },
+    ]);
+    await useDataStore.getState().loadSkills();
+    expect(useDataStore.getState().skills).toBe(ref1);
+
+    // setDataFromPush 推送结构一致的 skills → 复用原引用
+    useDataStore.getState().setDataFromPush({
+      version: 2,
+      skills: [{ name: 'git-push', description: 'push', icon: null, file_path: '/a/SKILL.md' }],
+    });
+    expect(useDataStore.getState().skills).toBe(ref1);
+
+    // 内容实际变更时正常替换新数组引用
+    useDataStore.getState().setSkills([
+      { name: 'git-push', description: 'updated', icon: null, file_path: '/a/SKILL.md' },
+    ]);
+    expect(useDataStore.getState().skills).not.toBe(ref1);
+    expect(useDataStore.getState().skills[0].description).toBe('updated');
+  });
+
   it('setVersionInfo / setUpdateStatus store the value', () => {
     useDataStore.getState().setVersionInfo({ tag: '1' } as never);
     useDataStore.getState().setUpdateStatus({ status: 'idle' } as never);

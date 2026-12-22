@@ -252,17 +252,24 @@ export function removeModalItemsBySession(
 }
 
 /**
- * 判定一条会话当前是否处于「已停稳、等待人类决策/输入」状态（唯一真源口径）。
+ * 判定一条会话当前是否处于「已停稳、等待人类拍板」状态（全站唯一布尔真源口径）。
  *
- * 仍在运行中（`status === 'running'` 或 `lifecycle_state === 'running'`）的会话尚未收尾：
- * 即使 `frago app ask` 工具结果刚落盘，也必须等本轮真正停稳后再弹出浮窗，
- * 避免用户在 Agent 尚未收尾时提前拍板、随后在队列里干等数十秒。
+ * 1. 先排除全部运转中及存在活跃后台子任务/跨岗协同的会话（与 `isV2SessionRunning` 保持同一口径）；
+ * 2. 待拍板严格以服务端 `need_decision === true` 为唯一布尔真源，严禁将普通对话回合收尾的
+ *    `lifecycle_state === 'awaiting_input'`（如 `waiting_reason === 'end_turn'`）误判为待拍板。
  */
 export function isSessionWaitingDecision(session: WorkbenchSession): boolean {
-  if (session.status === 'running' || session.lifecycle_state === 'running') {
+  if (
+    session.status === 'running' ||
+    session.lifecycle_state === 'running' ||
+    session.lifecycle_state === 'queued' ||
+    Boolean(session.has_running_worker) ||
+    (session.running_worker_count ?? 0) > 0 ||
+    (session.running_collab_count ?? 0) > 0
+  ) {
     return false;
   }
-  return Boolean(session.need_decision || session.lifecycle_state === 'awaiting_input');
+  return session.need_decision === true;
 }
 
 /** 将指定条目移至队尾并递增 `requeuedCount`。 */

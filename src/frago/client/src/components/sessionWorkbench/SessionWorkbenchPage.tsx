@@ -29,7 +29,7 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { AlertTriangle, ChevronLeft, Crosshair, Layers, Loader2, Pencil, RotateCcw, Star } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, Layers, Loader2, Pencil, Star } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import EmployeeAvatarModal, {
@@ -113,7 +113,7 @@ export interface DetailTrackLayout {
   gutterR: number;
 }
 
-export type HeadLifecyclePill = 'running' | 'abort' | 'wait' | 'done' | null;
+export type HeadLifecyclePill = 'running' | 'wait' | 'done' | null;
 
 /**
  * 复用左栏 `sessionLifecycleOf` 单一状态机计算右栏页头生命周期胶囊：
@@ -146,7 +146,7 @@ export function resolveHeadLifecyclePill(params: {
     hasDecisionCard,
   });
   if (life.key === 'running') return 'running';
-  if (isToolAborted) return 'abort';
+  if (isToolAborted) return null;
   const onto = (selected.lifecycle_state ?? '').toLowerCase();
   if (onto === 'awaiting_input' && !hasForYou) return 'wait';
   if (
@@ -525,12 +525,10 @@ export default function SessionWorkbenchPage() {
     setCardQuestion(foundQuestion ? { sid: selectedId, question: foundQuestion } : null);
   }, [records, recordsSessionId, selectedId, yamlReady]);
 
-  /** 输入区「Show」或异常中断「定位中断点」要把记录流滚到的那一条。 */
+  /** 输入区「Show」要把记录流滚到的那一条。 */
   const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
-  const [abortLocateSeq, setAbortLocateSeq] = useState(0);
   useEffect(() => {
     setScrollTarget(null);
-    setAbortLocateSeq(0);
   }, [selectedId]);
 
   /**
@@ -607,7 +605,7 @@ export default function SessionWorkbenchPage() {
           abortedToolInfo !== null))
   );
 
-  const headLifecyclePill = useMemo<'running' | 'abort' | 'wait' | 'done' | null>(
+  const headLifecyclePill = useMemo<HeadLifecyclePill>(
     () =>
       resolveHeadLifecyclePill({
         selected,
@@ -620,23 +618,6 @@ export default function SessionWorkbenchPage() {
       }),
     [selected, sessionRunning, isToolAborted, selectedForYou, sendingId, busyId, cardQuestion]
   );
-
-  const handleLocateAbort = useCallback(() => {
-    setAbortLocateSeq((n) => n + 1);
-    if (abortedToolInfo?.id) {
-      setScrollTarget({ recordId: abortedToolInfo.id, at: Date.now() });
-    }
-  }, [abortedToolInfo?.id]);
-
-  const handleResumeFromAbort = useCallback(() => {
-    if (!selectedId) return;
-    const draft = abortedToolInfo?.name
-      ? t('workbench.abort.resumeDraft', { tool: abortedToolInfo.name })
-      : t('workbench.abort.resumeDraftGeneric');
-    useSessionLedgerStore.getState().queueDraftPrefill(selectedId, draft, 'replace');
-    document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.focus();
-    showToast(t('workbench.abort.resumeReady'), 'info');
-  }, [selectedId, abortedToolInfo?.name, showToast, t]);
 
   const headStatus = useMemo(() => {
     // 原型里这一串是「For you 标签 + 正文」：标签单独一枚（见下面渲染），正文只说 waiting / answered，
@@ -2148,17 +2129,6 @@ export default function SessionWorkbenchPage() {
                     </span>
                     <span aria-hidden className="wb-meta-sep">·</span>
                   </>
-                ) : headLifecyclePill === 'abort' ? (
-                  <>
-                    <span
-                      data-testid="hdr-status-abort"
-                      className="wb-status-pill abort"
-                    >
-                      <span aria-hidden className="pill-dot" />
-                      <span>{t('workbench.status.toolAborted')}</span>
-                    </span>
-                    <span aria-hidden className="wb-meta-sep">·</span>
-                  </>
                 ) : headLifecyclePill === 'wait' ? (
                   <>
                     <span
@@ -2365,51 +2335,6 @@ export default function SessionWorkbenchPage() {
           data-testid="detail-stream-col"
           className="wb-detail-stream-col flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
         >
-        {!showLaunch && isToolAborted && selected ? (
-          <div
-            role="alert"
-            data-testid="top5-abort-alert"
-            className="abort-alert-bar"
-          >
-            <div className="abort-alert-main">
-              <AlertTriangle size={15} className="abort-alert-ic" aria-hidden="true" />
-              <div className="abort-alert-copy">
-                <div className="abort-alert-title">{t('workbench.abort.bannerTitle')}</div>
-                <div className="abort-alert-desc">
-                  {selected.abort_reason &&
-                  selected.abort_reason !== 'process_terminated_mid_turn'
-                    ? selected.abort_reason
-                    : abortedToolInfo?.name
-                      ? t('workbench.abort.bannerDescTool', { tool: abortedToolInfo.name })
-                      : t('workbench.abort.bannerDescDefault')}
-                </div>
-              </div>
-            </div>
-            <div className="abort-alert-actions">
-              {abortedToolInfo?.id ? (
-                <button
-                  type="button"
-                  data-testid="top5-locate-abort"
-                  onClick={handleLocateAbort}
-                  className="abort-btn"
-                >
-                  <Crosshair size={13} aria-hidden="true" />
-                  <span>{t('workbench.abort.locate')}</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                data-testid="top5-resume-turn"
-                onClick={handleResumeFromAbort}
-                className="abort-btn primary"
-              >
-                <RotateCcw size={13} aria-hidden="true" />
-                <span>{t('workbench.abort.resume')}</span>
-              </button>
-            </div>
-          </div>
-        ) : null}
-
         <div className="min-h-0 flex-1">
             <DecisionCardContext.Provider value={cards.host}>
             <RecordStream
@@ -2443,7 +2368,6 @@ export default function SessionWorkbenchPage() {
               trails={trails}
               scrollTarget={scrollTarget}
               abortedToolCallId={isToolAborted ? (abortedToolInfo?.id ?? null) : null}
-              abortLocateSeq={abortLocateSeq}
               onQuote={(text, anchor) => {
                 setQuote({ text, at: (quoteSeq.current += 1) });
                 // 这一刻只记成待发出，发出成功才留痕——见 `pendingQuotes`。

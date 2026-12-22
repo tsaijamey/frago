@@ -8,6 +8,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import i18n from '@/i18n';
+import { useProjectedSessionList } from './useOptimisticSessionProjection';
 import type { WorkbenchSession } from './useWorkbenchSessions';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
@@ -254,8 +255,10 @@ export function useEmployeeSessions(
     }
   }, [employeeId, status, pageSize, loading, loadingMore, hasMore, sessions.length]);
 
+  const projectedSessions = useProjectedSessionList(sessions);
+
   return {
-    sessions,
+    sessions: projectedSessions,
     total,
     activeCount,
     completedCount,

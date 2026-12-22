@@ -617,3 +617,161 @@ class TestSendRoute:
         detail = response.json()["detail"]
         assert "没发出去" in detail
         assert "codex 消息投喂未落地" in detail
+
+
+class TestSendCacheInvalidation:
+    """PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：发信/答复决策卡后主动失效三层短缓存。"""
+
+    def test_send_decision_answer_invalidates_trailing_card_rows_and_employee_usage_caches(
+        self, client, runner, three_families, monkeypatch
+    ):
+        """POST /send 成功后必须清理尾卡缓存、标旧会话列表缓存并失效归属员工看板缓存。"""
+        import time
+
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import decision_send_guard, employee_usage
+
+        cache_key = (None, 24.0, frozenset())
+        invalidated_emps: list[str | None] = []
+        monkeypatch.setattr(
+            decision_send_guard,
+            "validate_and_claim_decision_answer",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(wb_route, "resolve_session_employee_id", lambda sid: "frago-pm" if sid == OC_SID else None)
+        monkeypatch.setattr(
+            employee_usage,
+            "invalidate_employee_usage_cache",
+            lambda emp_id=None: invalidated_emps.append(emp_id),
+        )
+
+        with wb_route._ROUTE_CACHE_LOCK:
+            wb_route._TRAILING_CARD_CACHE[OC_SID] = (1_700_000_000_000, True)
+            wb_route._SESSION_ROWS_CACHE[cache_key] = (
+                time.monotonic(),
+                [{"session_id": OC_SID, "need_decision": True}],
+                1,
+            )
+
+        try:
+            res = client.post(
+                f"/api/workbench/sessions/{OC_SID}/send",
+                json={"text": "【answer】A · 确认按 A 方案推进"},
+            )
+            assert res.status_code == 200
+            with wb_route._ROUTE_CACHE_LOCK:
+                assert OC_SID not in wb_route._TRAILING_CARD_CACHE
+                entry = wb_route._SESSION_ROWS_CACHE.get(cache_key)
+                assert entry is not None and entry[0] == 0.0
+            assert invalidated_emps == ["frago-pm"]
+        finally:
+            with wb_route._ROUTE_CACHE_LOCK:
+                wb_route._TRAILING_CARD_CACHE.pop(OC_SID, None)
+                wb_route._SESSION_ROWS_CACHE.pop(cache_key, None)
+
+    def test_interrupt_send_invalidates_three_layer_caches(
+        self, client, three_families, monkeypatch
+    ):
+        """POST /interrupt-send 成功后同样必须失效三层短缓存。"""
+        import time
+
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import decision_send_guard, employee_usage, workbench_queue
+        from frago.session import service as session_service_mod
+
+        class _FakeOntoSvc:
+            def interrupt_and_restart_send(self, **kwargs):
+                return {
+                    "session_id": kwargs["session_id"],
+                    "mode": "interrupted_and_dispatched",
+                    "interrupted": True,
+                    "abort_epoch": 2,
+                    "preserved_queue_count": 0,
+                    "queue_suspended": False,
+                    "block_reason": None,
+                }
+
+        cache_key = (None, 24.0, frozenset())
+        invalidated_emps: list[str | None] = []
+        monkeypatch.setattr(
+            decision_send_guard,
+            "validate_and_claim_decision_answer",
+            lambda *_a, **_k: None,
+        )
+        monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: _FakeOntoSvc())
+        monkeypatch.setattr(workbench_queue, "list_queue", lambda _sid: [])
+        monkeypatch.setattr(wb_route, "resolve_session_employee_id", lambda sid: "frago-pm" if sid == CC_SID else None)
+        monkeypatch.setattr(
+            employee_usage,
+            "invalidate_employee_usage_cache",
+            lambda emp_id=None: invalidated_emps.append(emp_id),
+        )
+
+        with wb_route._ROUTE_CACHE_LOCK:
+            wb_route._TRAILING_CARD_CACHE[CC_SID] = (1_700_000_000_000, True)
+            wb_route._SESSION_ROWS_CACHE[cache_key] = (
+                time.monotonic(),
+                [{"session_id": CC_SID, "need_decision": True}],
+                1,
+            )
+
+        try:
+            res = client.post(
+                f"/api/workbench/sessions/{CC_SID}/interrupt-send",
+                json={"text": "【answer】A · 立即打断并按新指令执行"},
+            )
+            assert res.status_code == 200
+            with wb_route._ROUTE_CACHE_LOCK:
+                assert CC_SID not in wb_route._TRAILING_CARD_CACHE
+                entry = wb_route._SESSION_ROWS_CACHE.get(cache_key)
+                assert entry is not None and entry[0] == 0.0
+            assert invalidated_emps == ["frago-pm"]
+        finally:
+            with wb_route._ROUTE_CACHE_LOCK:
+                wb_route._TRAILING_CARD_CACHE.pop(CC_SID, None)
+                wb_route._SESSION_ROWS_CACHE.pop(cache_key, None)
+
+    def test_failed_send_does_not_invalidate_caches(
+        self, client, runner, three_families, monkeypatch
+    ):
+        """发送失败（驱动异常）时不得误清三层缓存。"""
+        import time
+
+        from frago.server.routes import workbench as wb_route
+        from frago.server.services import employee_usage
+
+        def boom(*_a, **_k):
+            raise RuntimeError("tmux 注入失败")
+
+        cache_key = (None, 24.0, frozenset())
+        now_ts = time.monotonic()
+        invalidated_emps: list[str | None] = []
+        monkeypatch.setattr(runner, "send", boom)
+        monkeypatch.setattr(wb_route, "resolve_session_employee_id", lambda _sid: "frago-pm")
+        monkeypatch.setattr(
+            employee_usage,
+            "invalidate_employee_usage_cache",
+            lambda emp_id=None: invalidated_emps.append(emp_id),
+        )
+
+        with wb_route._ROUTE_CACHE_LOCK:
+            wb_route._TRAILING_CARD_CACHE[OC_SID] = (1_700_000_000_000, True)
+            wb_route._SESSION_ROWS_CACHE[cache_key] = (
+                now_ts,
+                [{"session_id": OC_SID, "need_decision": True}],
+                1,
+            )
+
+        try:
+            res = client.post(f"/api/workbench/sessions/{OC_SID}/send", json={"text": "接着做"})
+            assert res.status_code == 500
+            with wb_route._ROUTE_CACHE_LOCK:
+                assert OC_SID in wb_route._TRAILING_CARD_CACHE
+                entry = wb_route._SESSION_ROWS_CACHE.get(cache_key)
+                assert entry is not None and entry[0] == now_ts
+            assert invalidated_emps == []
+        finally:
+            with wb_route._ROUTE_CACHE_LOCK:
+                wb_route._TRAILING_CARD_CACHE.pop(OC_SID, None)
+                wb_route._SESSION_ROWS_CACHE.pop(cache_key, None)
+

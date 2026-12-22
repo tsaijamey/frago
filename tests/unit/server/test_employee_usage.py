@@ -740,3 +740,135 @@ def test_get_employee_detail_reuses_loaded_ledger_and_supports_include_available
     assert "<frago-employee" in body_lite["business_context_block"]
 
 
+def test_employee_work_summary_active_tasks_projects_waiting_reason(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1：员工看板 active_tasks 透出 waiting_reason 且保持 need_decision 正交。"""
+    from frago.session import service as session_service_mod
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    save_post(EmployeePostRecord(member_post_id="pm-bot", title="PM"))
+    save_post(EmployeePostRecord(member_post_id="dev-bot", title="Dev"))
+
+    store = SessionOntologyStore(store_path=tmp_path / "session-ontology-store.json")
+    onto_svc = SessionOntologyService(store=store)
+
+    sid_collab_parent = "emp-parent-end-turn-001"
+    sid_collab_child = "emp-child-running-002"
+    sid_pending_card = "emp-pending-card-003"
+    sid_running = "emp-running-004"
+
+    onto_svc.start_turn(sid_collab_parent, agent_kernel_id="agy", origin="web")
+    onto_svc.yield_awaiting_input(session_id=sid_collab_parent, waiting_reason="end_turn")
+
+    onto_svc.start_turn(sid_collab_child, agent_kernel_id="agy", origin="worker")
+
+    onto_svc.start_turn(sid_pending_card, agent_kernel_id="agy", origin="web")
+    onto_svc.yield_awaiting_input(
+        session_id=sid_pending_card, waiting_reason="pending_decision_card"
+    )
+
+    onto_svc.start_turn(sid_running, agent_kernel_id="agy", origin="web")
+
+    cards = [
+        SessionCard(
+            session_id=sid_collab_parent,
+            family="agy",
+            title="已选A并派发协同",
+            directory=str(tmp_path),
+            created_at=1_700_000_100_000,
+            last_active_at=1_700_000_500_000,
+            status="done",
+            lifecycle_state="awaiting_input",
+            employee_id="pm-bot",
+        ),
+        SessionCard(
+            session_id=sid_collab_child,
+            family="agy",
+            title="后端协查子任务",
+            directory=str(tmp_path),
+            created_at=1_700_000_200_000,
+            last_active_at=1_700_000_600_000,
+            status="running",
+            lifecycle_state="running",
+            origin="worker",
+            parent_session_id=sid_collab_parent,
+            employee_id="dev-bot",
+        ),
+        SessionCard(
+            session_id=sid_pending_card,
+            family="agy",
+            title="真实待拍板会话",
+            directory=str(tmp_path),
+            created_at=1_700_000_110_000,
+            last_active_at=1_700_000_400_000,
+            status="done",
+            lifecycle_state="awaiting_input",
+            employee_id="pm-bot",
+        ),
+        SessionCard(
+            session_id=sid_running,
+            family="agy",
+            title="直接运行中会话",
+            directory=str(tmp_path),
+            created_at=1_700_000_120_000,
+            last_active_at=1_700_000_700_000,
+            status="running",
+            lifecycle_state="running",
+            employee_id="pm-bot",
+        ),
+    ]
+
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: onto_svc)
+    monkeypatch.setattr(
+        tmux_sessions_service,
+        "open_session_names",
+        lambda: {
+            tmux_name_for(sid_collab_parent),
+            tmux_name_for(sid_collab_child),
+            tmux_name_for(sid_pending_card),
+            tmux_name_for(sid_running),
+        },
+    )
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+    monkeypatch.setattr(record_reader, "list_sessions", lambda **_kw: cards)
+    monkeypatch.setattr(
+        workbench_routes,
+        "_observer_slots_state",
+        lambda _sid, _fam: (False, False),
+    )
+    monkeypatch.setattr(
+        workbench_routes,
+        "_session_needs_decision",
+        lambda card, **kwargs: (
+            card.session_id == sid_pending_card and not kwargs.get("has_running_worker")
+        ),
+    )
+
+    res = client.get("/api/employees")
+    assert res.status_code == 200
+    by_emp = {e["member_post_id"]: e for e in res.json()["employees"]}
+    pm_summary = by_emp["pm-bot"]["work_summary"]
+    tasks_by_sid = {t["session_id"]: t for t in pm_summary["active_tasks"]}
+
+    # 1. 普通回合结束但挂着 +1 collab：lifecycle_state=awaiting_input, waiting_reason=end_turn, need_decision=False
+    assert tasks_by_sid[sid_collab_parent]["lifecycle_state"] == "awaiting_input"
+    assert tasks_by_sid[sid_collab_parent]["waiting_reason"] == "end_turn"
+    assert tasks_by_sid[sid_collab_parent]["need_decision"] is False
+    assert tasks_by_sid[sid_collab_parent]["running_collab_count"] == 1
+
+    # 2. 真实挂未答决策卡：lifecycle_state=awaiting_input, waiting_reason=pending_decision_card, need_decision=True
+    assert tasks_by_sid[sid_pending_card]["lifecycle_state"] == "awaiting_input"
+    assert tasks_by_sid[sid_pending_card]["waiting_reason"] == "pending_decision_card"
+    assert tasks_by_sid[sid_pending_card]["need_decision"] is True
+
+    # 3. 正在运行：waiting_reason 必须为 None
+    assert tasks_by_sid[sid_running]["lifecycle_state"] == "running"
+    assert tasks_by_sid[sid_running]["waiting_reason"] is None
+    assert tasks_by_sid[sid_running]["need_decision"] is False
+
+
+

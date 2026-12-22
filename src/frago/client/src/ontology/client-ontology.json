@@ -236,6 +236,60 @@
       ]
     },
     {
+      "projection_id": "SessionLaunchStageProjection",
+      "authority_source": "src/frago/ontology/frago.json#SessionLaunchStage",
+      "release_ref": "PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1",
+      "mode": "read_only_snapshot",
+      "allowed_stages": [
+        "launching",
+        "submitting",
+        "claiming",
+        "ready",
+        "failed"
+      ],
+      "allowed_failure_codes": [
+        "claim_timeout",
+        "startup_not_ready",
+        "startup_auth_required",
+        "startup_trust_required",
+        "submit_view_drifted",
+        "submit_unconfirmed",
+        "terminal_busy",
+        "process_terminated_mid_turn",
+        "upstream_stream_error",
+        "kernel_unavailable",
+        "launch_failed"
+      ],
+      "projection_fields": [
+        "handle",
+        "agent",
+        "display_name",
+        "cwd",
+        "session_id",
+        "stage",
+        "stage_label",
+        "stage_started_at",
+        "elapsed_ms",
+        "stage_elapsed_ms",
+        "claim_budget_s",
+        "claim_elapsed_ms",
+        "liveness_guard_active",
+        "error",
+        "error_code",
+        "finished",
+        "employee_id"
+      ],
+      "realtime_events": [
+        "session_launch_stage",
+        "session_launch_resolved"
+      ],
+      "invariants": [
+        "Client MUST treat backend stage, stage_label, error_code, and liveness_guard_active as the single authoritative source of truth; client NEVER recomputes stage or guesses error_code via regex over error strings.",
+        "WebSocket events (session_launch_stage / session_launch_resolved) and HTTP polling (GET /api/workbench/sessions/pending/{handle}) MUST feed the exact same read-only projection reducer keyed by handle.",
+        "Multiple concurrent launch handles MUST remain isolated by handle without overwriting each other, and cross-page ready notifications MUST NOT forcibly hijack the user's current route."
+      ]
+    },
+    {
       "projection_id": "ModelRoutingLampProjection",
       "authority_source": "src/frago/ontology/frago.json#ModelRoutingModeState",
       "projected_states": [

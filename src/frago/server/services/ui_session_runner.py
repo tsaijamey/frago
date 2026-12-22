@@ -107,6 +107,7 @@ class UiSessionRunner:
         native_session_id: bool = True,
         profile_env: dict[str, str] | None = None,
         model: str | None = None,
+        on_stage: Callable[[str], None] | None = None,
     ) -> SessionActivation:
         """向该 session_id 的常驻会话投喂一轮，返回激活态。
 
@@ -140,6 +141,8 @@ class UiSessionRunner:
             run_kwargs["env"] = merged_env
         if model and _accepts_kw(self._pool.run, "model"):
             run_kwargs["model"] = model
+        if on_stage is not None and _accepts_kw(self._pool.run, "on_stage"):
+            run_kwargs["on_stage"] = on_stage
         try:
             result = self._pool.run(text, **run_kwargs)
         except TmuxSendError as exc:
@@ -297,6 +300,13 @@ class UiSessionRunner:
     def has(self, session_id: str) -> bool:
         """该会话当前是否常驻。"""
         return self._pool.has(session_id)
+
+    def peek(self, session_id: str) -> TmuxAgentSession | None:
+        """只读获取池中已常驻的会话对象（不触发重建、不刷新 LRU）。无则 None。"""
+        peek_fn = getattr(self._pool, "peek", None)
+        if callable(peek_fn):
+            return peek_fn(session_id)
+        return None
 
     def alias(self, alias_id: str, session_id: str) -> bool:
         """让认领来的原生编号也指向那一场常驻会话（见 ``WarmSessionPool.alias``）。"""

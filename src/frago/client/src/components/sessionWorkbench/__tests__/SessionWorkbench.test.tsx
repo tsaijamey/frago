@@ -2363,8 +2363,8 @@ describe('SessionRail 左栏', () => {
     expect(oneItem.querySelector('[data-testid=session-preview]')).toBeNull();
     expect(oneItem.querySelector('[data-testid=session-origin]')).toBeNull();
     expect(oneItem.querySelector('[data-testid=session-badges]')).toBeNull();
-    expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('出错');
-    expect(oneItem.querySelector('[data-testid=session-lifecycle]')?.className).toContain('text-accent-error');
+    expect(oneItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
+    expect(oneItem.querySelector('.st-err')).toBeNull();
     expect(pairItem.querySelector('[data-testid=session-origin]')).toBeNull();
     expect(pairItem.querySelector('[data-testid=session-lifecycle]')?.textContent).toBe('在跑');
     expect(cronItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();

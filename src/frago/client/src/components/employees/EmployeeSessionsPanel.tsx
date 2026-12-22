@@ -13,6 +13,7 @@ import { ArrowRight, Image, Loader2, Pencil, Plus, RotateCw } from 'lucide-react
 import type { EmployeePost } from '@/hooks/useEmployees';
 import EmployeeAvatar from './EmployeeAvatar';
 import type { EmployeeSessionFilter } from '@/hooks/useEmployeeSessions';
+import { useProjectedSessionList } from '@/hooks/useOptimisticSessionProjection';
 import { activityTs, type SessionFamily, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { FAMILY_ICON, shortAge } from '@/components/sessionWorkbench/SessionItem';
 import { withTilde } from '@/components/sessionWorkbench/filePaths';
@@ -35,11 +36,22 @@ function sessionFamilyLabel(family: SessionFamily | string): string {
 }
 
 function isSessionRunning(s: WorkbenchSession): boolean {
+  const hasActiveSub =
+    Boolean(s.has_running_worker) ||
+    (s.running_worker_count ?? 0) > 0 ||
+    (s.running_collab_count ?? 0) > 0;
+  if (
+    s.lifecycle_state === 'completed' ||
+    s.lifecycle_state === 'error' ||
+    s.lifecycle_state === 'cancelled'
+  ) {
+    return hasActiveSub;
+  }
   return (
     s.status === 'running' ||
     s.lifecycle_state === 'running' ||
     s.lifecycle_state === 'queued' ||
-    Boolean(s.has_running_worker)
+    hasActiveSub
   );
 }
 
@@ -95,11 +107,12 @@ export default function EmployeeSessionsPanel({
   firstEnterButtonRef,
 }: EmployeeSessionsPanelProps) {
   const { t } = useTranslation();
+  const projectedSessions = useProjectedSessionList(sessions);
 
   if (!employee) return null;
 
   const totalAll = activeCount + completedCount;
-  const remaining = Math.max(0, total - sessions.length);
+  const remaining = Math.max(0, total - projectedSessions.length);
 
   return (
     <section
@@ -219,7 +232,7 @@ export default function EmployeeSessionsPanel({
                 {t('common.retry', { defaultValue: 'Retry' })}
               </button>
             </div>
-          ) : loading && sessions.length === 0 ? (
+          ) : loading && projectedSessions.length === 0 ? (
             <p
               className="flex items-center gap-2 py-6 text-[12px] text-text-muted"
               data-testid="employee-sessions-loading"
@@ -227,7 +240,7 @@ export default function EmployeeSessionsPanel({
               <Loader2 size={14} className="cs-spin" />
               {t('common.loading')}
             </p>
-          ) : sessions.length === 0 ? (
+          ) : projectedSessions.length === 0 ? (
             <div className="emp-empty-state" data-testid="empty-sessions-state">
               <div className="emp-empty-title">
                 {totalAll > 0
@@ -242,7 +255,7 @@ export default function EmployeeSessionsPanel({
             </div>
           ) : (
             <>
-              {sessions.map((s, idx) => {
+              {projectedSessions.map((s, idx) => {
                 const running = isSessionRunning(s);
                 const errored = !running && isSessionError(s);
                 const ts = activityTs(s);
@@ -276,7 +289,7 @@ export default function EmployeeSessionsPanel({
                           <span className="st-badge error">
                             {t('employees.sessions.error')}
                           </span>
-                        ) : s.need_decision ? (
+                        ) : s.need_decision === true ? (
                           <span className="st-badge decision">
                             {t('employees.sessions.needDecision')}
                           </span>
@@ -285,12 +298,6 @@ export default function EmployeeSessionsPanel({
                             {t('employees.sessions.completed')}
                           </span>
                         )}
-
-                        {running && s.need_decision ? (
-                          <span className="st-badge decision">
-                            {t('employees.sessions.needDecision')}
-                          </span>
-                        ) : null}
 
                         <span className="sc-title" title={cleanedTitle}>
                           {cleanedTitle}

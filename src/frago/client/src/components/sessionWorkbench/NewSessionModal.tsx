@@ -177,6 +177,43 @@ export interface NewSessionDraft {
   agent?: string | null;
 }
 
+function areNewSessionDraftsEqual(
+  a: NewSessionDraft | null | undefined,
+  b: NewSessionDraft | null | undefined
+): boolean {
+  const normA = a ?? null;
+  const normB = b ?? null;
+  if (normA === normB) return true;
+  if (!normA || !normB) return false;
+  if (
+    normA.text !== normB.text ||
+    (normA.cwd ?? '') !== (normB.cwd ?? '') ||
+    (normA.agent ?? null) !== (normB.agent ?? null)
+  ) {
+    return false;
+  }
+  if (normA.images.length !== normB.images.length) return false;
+  for (let i = 0; i < normA.images.length; i += 1) {
+    const ia = normA.images[i];
+    const ib = normB.images[i];
+    if (ia.id !== ib.id || ia.name !== ib.name || ia.dataUrl !== ib.dataUrl) return false;
+  }
+  if (normA.documents.length !== normB.documents.length) return false;
+  for (let i = 0; i < normA.documents.length; i += 1) {
+    const da = normA.documents[i];
+    const db = normB.documents[i];
+    if (
+      da.id !== db.id ||
+      da.name !== db.name ||
+      da.size !== db.size ||
+      da.dataUrl !== db.dataUrl
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 interface NewSessionModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -213,8 +250,25 @@ export default function NewSessionModal({
 }: NewSessionModalProps) {
   const { t } = useTranslation();
   const isLocked = Boolean(lockedEmployee);
+  const lockedEmployeeId = lockedEmployee?.member_post_id ?? null;
+  const lockedEmployeeCwd = lockedEmployee?.cwd ?? '';
   const switchPage = usePageStore((s) => s.switchPage);
   const allSkills = useDataStore((s) => s.skills);
+  const lockedEmployeeRef = useRef<EmployeePost | null>(lockedEmployee);
+  lockedEmployeeRef.current = lockedEmployee;
+  const allSkillsRef = useRef<SkillItem[]>(allSkills);
+  allSkillsRef.current = allSkills;
+  const prevInitRef = useRef<{
+    wasOpen: boolean;
+    lockedEmployeeId: string | null;
+    initialDraft: NewSessionDraft | null;
+  }>({
+    wasOpen: false,
+    lockedEmployeeId: null,
+    initialDraft: null,
+  });
+  const prevLockedCwdRef = useRef<string>(lockedEmployeeCwd);
+  const dirLoadSeqRef = useRef(0);
   const [choices, setChoices] = useState<DirChoice[]>([]);
   const [dir, setDir] = useState('');
   const [text, setText] = useState('');
@@ -583,18 +637,50 @@ export default function NewSessionModal({
   }, [kernelMenuOpen]);
 
   useEffect(() => {
+    return () => {
+      dirLoadSeqRef.current += 1;
+    };
+  }, []);
+
+  // 严格按生命周期边界初始化：仅在弹窗从关到开、锁定员工身份切换、或显式传入新重试草稿时重置表单；
+  // 后台 30 秒刷新产生新的 lockedEmployee 对象引用或 allSkills 数组刷新绝不覆写 L1 未提交用户输入。
+  useEffect(() => {
     if (!isOpen) {
+      dirLoadSeqRef.current += 1;
+      prevInitRef.current = {
+        wasOpen: false,
+        lockedEmployeeId: null,
+        initialDraft: null,
+      };
       setSkeletonShownAt(null);
       setSlowHintVisible(false);
       setEnterFromSkeleton(false);
       setPlainFallback(false);
       return;
     }
+
+    const prev = prevInitRef.current;
+    const openedNow = !prev.wasOpen;
+    const lockedChanged = prev.lockedEmployeeId !== lockedEmployeeId;
+    const draftChanged = !areNewSessionDraftsEqual(prev.initialDraft, initialDraft);
+    if (!openedNow && !lockedChanged && !draftChanged) {
+      return;
+    }
+    prevInitRef.current = {
+      wasOpen: true,
+      lockedEmployeeId,
+      initialDraft,
+    };
+
+    const currentLocked = lockedEmployeeRef.current;
+    const currentAllSkills = allSkillsRef.current;
+    prevLockedCwdRef.current = currentLocked?.cwd ?? '';
+
     setText(initialDraft?.text ?? '');
     setSkills(
-      lockedEmployee
-        ? (lockedEmployee.skills ?? []).map((name) => {
-            const matched = allSkills.find((s) => s.name === name);
+      currentLocked
+        ? (currentLocked.skills ?? []).map((name) => {
+            const matched = currentAllSkills.find((s) => s.name === name);
             return matched ?? { name, description: '', file_path: '' };
           })
         : []
@@ -606,7 +692,7 @@ export default function NewSessionModal({
     setBrowsing(false);
     setListing(null);
     setFilter('');
-    setSelectedEmployeeId(lockedEmployee ? lockedEmployee.member_post_id : null);
+    setSelectedEmployeeId(currentLocked ? currentLocked.member_post_id : null);
     setEmpDetail(null);
     setEmpDetailLoading(false);
     setEmpDetailError(null);
@@ -633,13 +719,13 @@ export default function NewSessionModal({
     }
     if (initialDraft?.cwd) {
       setDir(initialDraft.cwd);
-    } else if (lockedEmployee) {
-      setDir(lockedEmployee.cwd || DEFAULT_EMPLOYEE_CWD);
+    } else if (currentLocked) {
+      setDir(currentLocked.cwd || DEFAULT_EMPLOYEE_CWD);
     } else {
       setDir('');
     }
 
-    let cancelled = false;
+    const seq = ++dirLoadSeqRef.current;
 
     const load = async () => {
       const recent = getRecentDirectories().map((r) => ({ path: r.path, hint: 'recent' }));
@@ -658,16 +744,48 @@ export default function NewSessionModal({
       const seen = new Set(recent.map((r) => r.path));
       const merged = [...recent, ...system.filter((s) => !seen.has(s.path))];
 
-      if (cancelled) return;
+      if (seq !== dirLoadSeqRef.current) return;
       setChoices(merged);
-      setDir((prev) => prev || merged[0]?.path || '');
+      setDir((prevDir) => prevDir || merged[0]?.path || '');
     };
 
-    load();
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, clear, restore, lockedEmployee, initialDraft, allSkills]);
+    void load();
+  }, [isOpen, lockedEmployeeId, initialDraft, clear, restore]);
+
+  // 细粒度无损同步 1：技能目录异步到位或推送后，仅原地补齐已有技能标签缺失的描述与路径，
+  // 绝不覆盖用户手动增删的技能，也绝不触碰正文、附件、内核或目录。
+  useEffect(() => {
+    if (!isOpen || allSkills.length === 0) return;
+    const byName = new Map(allSkills.map((s) => [s.name, s]));
+    setSkills((prev) => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map((item) => {
+        if (item.description && item.file_path) return item;
+        const matched = byName.get(item.name);
+        if (!matched) return item;
+        const nextDesc = item.description || matched.description || '';
+        const nextPath = item.file_path || matched.file_path || '';
+        if (nextDesc === item.description && nextPath === item.file_path) return item;
+        changed = true;
+        return { ...item, description: nextDesc, file_path: nextPath };
+      });
+      return changed ? next : prev;
+    });
+  }, [isOpen, allSkills]);
+
+  // 细粒度无损同步 2：锁定员工模式下，若用户在弹窗内点 Settings 改了该员工默认目录，
+  // 仅当用户尚未手动修改目录且默认目录字符串真正变化时温和同步 dir，绝不清空草稿与附件。
+  useEffect(() => {
+    if (!isOpen || !lockedEmployeeId) {
+      prevLockedCwdRef.current = lockedEmployeeCwd;
+      return;
+    }
+    if (prevLockedCwdRef.current === lockedEmployeeCwd) return;
+    prevLockedCwdRef.current = lockedEmployeeCwd;
+    if (userTouchedDirRef.current || initialDraft?.cwd) return;
+    setDir(lockedEmployeeCwd || DEFAULT_EMPLOYEE_CWD);
+  }, [isOpen, lockedEmployeeId, lockedEmployeeCwd, initialDraft?.cwd]);
 
   /**
    * 员工列表加载完成后，默认选中上次挑过的员工（或第一位员工）。
@@ -713,21 +831,22 @@ export default function NewSessionModal({
         }
       }
     }
-  }, [isOpen, empState.loaded, empState.error, selectedEmployeeId, orderedEmployees, applyEmployee]);
+  }, [isOpen, isLocked, empState.loaded, empState.error, selectedEmployeeId, orderedEmployees, applyEmployee]);
 
   /**
    * C5 按需详情加载：
    * - 默认折叠态（`ctxOpen === false`）发 0 次 `GET /api/employees/{id}` 请求；
    * - 仅在用户主动展开业务语境预览时按需拉取 `?include_available=false`（复用弹窗内缓存 + AbortController + 单调序号防竞态）。
    */
+  const selectedEmployeeIdForDetail = selectedEmployee?.member_post_id ?? null;
   useEffect(() => {
-    if (!isOpen || !selectedEmployee) {
+    if (!isOpen || !selectedEmployeeIdForDetail) {
       setEmpDetail(null);
       setEmpDetailLoading(false);
       setEmpDetailError(null);
       return;
     }
-    const memberPostId = selectedEmployee.member_post_id;
+    const memberPostId = selectedEmployeeIdForDetail;
     const cached = detailCacheRef.current.get(memberPostId) ?? null;
     if (!ctxOpen) {
       setEmpDetail(cached);
@@ -763,7 +882,7 @@ export default function NewSessionModal({
     return () => {
       controller.abort();
     };
-  }, [isOpen, ctxOpen, selectedEmployee, t]);
+  }, [isOpen, ctxOpen, selectedEmployeeIdForDetail, t]);
 
   /**
    * 清单一到就把默认那一家选上这件事，已经并进上面那个 `effectiveAgent` 的渲染期计算里，
@@ -1819,7 +1938,11 @@ export default function NewSessionModal({
                       type="button"
                       data-testid="browse-up"
                       disabled={!listing?.parent || browseLoading}
-                      onClick={() => listing?.parent && void openFolder(listing.parent)}
+                      onClick={() => {
+                        if (!listing?.parent) return;
+                        userTouchedDirRef.current = true;
+                        void openFolder(listing.parent);
+                      }}
                       title={t('workbench.newSession.cwdUp')}
                       aria-label={t('workbench.newSession.cwdUp')}
                       className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-border-color bg-bg-primary px-2.5 text-[12px] text-text-secondary transition-colors hover:bg-bg-hover hover:text-text-primary disabled:opacity-40"

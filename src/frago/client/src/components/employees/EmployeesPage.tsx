@@ -171,6 +171,7 @@ export default function EmployeesPage() {
           onSessionReplied={(sid) => {
             modalQueue.clearBySessionId(sid);
             workbenchState.reload();
+            reloadEmployees();
           }}
         />
       ) : (
@@ -301,6 +302,7 @@ export default function EmployeesPage() {
         onDecided={(summary, expectedItemId) => {
           modalQueue.markDecided(summary, expectedItemId);
           workbenchState.reload();
+          reloadEmployees();
         }}
         onClose={modalQueue.closeModal}
       />

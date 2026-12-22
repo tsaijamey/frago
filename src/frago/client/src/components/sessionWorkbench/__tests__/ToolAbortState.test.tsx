@@ -1,12 +1,11 @@
 /**
- * Wave A · Top5 方案 5A 前端自动化回归测试（对照唯一权威主原型 `#sessions/top5-abort`）。
+ * Wave A · Top5 方案 5A + PM-RELEASE-20261222-V1-SESSION-LIST-NO-ERROR-V2 前端自动化回归测试。
  *
  * 覆盖：
- * 1. `sessionLifecycleOf()` 三态及边界（tool_aborted / awaiting_input / completed / ordinary error）；
- * 2. 左栏 `SessionItem` 三态清晰区隔；
- * 3. `RecordStream` + `ToolRun` 自动展开含中断工具框、标红 `.tool-aborted` 与「异常中断 · 未返回结果」；
- * 4. 跨镜头「定位中断点」（talk → all 自动切换并滚动聚焦中断工具行）；
- * 5. 正文顶部警示条 `.abort-alert-bar` 交互与「从断点续跑」预填草稿。
+ * 1. `sessionLifecycleOf()` 真实生命周期投影不变（tool_aborted / awaiting_input / completed / ordinary error）；
+ * 2. UI 1.0 左栏 `SessionItem` 彻底去错标与去红点（人工/员工/定时任务均安静退回历史态），保留等待输入/拍板/运行中等活跃态；
+ * 3. `RecordStream` 全部镜头下中断工具框自动展开与跨镜头定位，且默认对话流零顶部大红横幅、零末尾额外提示条；
+ * 4. 页头 `resolveHeadLifecyclePill` 在中断态返回 null（不亮红胶囊也不冒充已完成）。
  */
 
 import { beforeAll, describe, expect, it, vi } from 'vitest';
@@ -121,12 +120,28 @@ describe('Wave A Top5 5A · sessionLifecycleOf & SessionItem 三态区隔', () =
     });
   });
 
-  it('左栏 SessionItem 明确区分工具中断、等待输入与已完成', () => {
-    const abortSession = makeSession({
-      session_id: 's-abort',
+  it('UI 1.0 左栏 SessionItem 彻底移除异常/中断红标与头像红点，保留等待输入/运行中等活跃态', () => {
+    const abortEmpSession = makeSession({
+      session_id: 's-abort-emp',
       status: 'error',
       lifecycle_state: 'error',
       tool_aborted: true,
+      employee_id: 'recipe-builder',
+      employee_title: '配方构建师',
+    });
+    const plainErrSession = makeSession({
+      session_id: 's-err-human',
+      status: 'error',
+      lifecycle_state: 'error',
+      tool_aborted: false,
+    });
+    const scheduleErrSession = makeSession({
+      session_id: 's-err-cron',
+      origin: 'schedule' as WorkbenchSession['origin'],
+      status: 'error',
+      lifecycle_state: 'error',
+      employee_id: 'paper-pi',
+      employee_title: '学术首席协调官',
     });
     const waitSession = makeSession({
       session_id: 's-wait',
@@ -141,19 +156,49 @@ describe('Wave A Top5 5A · sessionLifecycleOf & SessionItem 三态区隔', () =
       tool_aborted: false,
     });
 
-    const { rerender } = render(
+    const { rerender, container } = render(
       <SessionItem
-        session={abortSession}
+        session={abortEmpSession}
         selected={false}
         copied={false}
         onSelect={NOOP}
         onCopy={NOOP}
       />
     );
-    const abortChip = screen.getByTestId('session-lifecycle');
-    expect(abortChip.getAttribute('data-lifecycle')).toBe('error');
-    expect(abortChip.getAttribute('data-tool-aborted')).toBe('true');
-    expect(abortChip.textContent).toContain('异常中断（未完成）');
+    expect(screen.queryByTestId('session-lifecycle')).toBeNull();
+    expect(container.querySelector('.st-err')).toBeNull();
+    expect(container.querySelector('.st-error')).toBeNull();
+    expect(container.querySelector('[data-status-badge="completed"]')).toBeTruthy();
+    expect(screen.getByTestId('session-status').textContent).not.toContain('异常中断');
+    expect(screen.getByTestId('session-status').textContent).not.toContain('Aborted');
+    expect(screen.getByTestId('session-status').textContent).toContain('配方构建师');
+
+    rerender(
+      <SessionItem
+        session={plainErrSession}
+        selected={false}
+        copied={false}
+        onSelect={NOOP}
+        onCopy={NOOP}
+      />
+    );
+    expect(screen.queryByTestId('session-lifecycle')).toBeNull();
+    expect(screen.getByTestId('session-status').textContent).not.toContain('出错');
+    expect(screen.getByTestId('session-status').textContent).not.toContain('Error');
+    expect(screen.getByTestId('session-status').textContent?.trim().startsWith('·')).toBe(false);
+
+    rerender(
+      <SessionItem
+        session={scheduleErrSession}
+        selected={false}
+        copied={false}
+        onSelect={NOOP}
+        onCopy={NOOP}
+      />
+    );
+    expect(screen.queryByTestId('session-lifecycle')).toBeNull();
+    expect(container.querySelector('.st-error')).toBeNull();
+    expect(container.querySelector('[data-status-badge="completed"]')).toBeTruthy();
 
     rerender(
       <SessionItem
@@ -181,7 +226,7 @@ describe('Wave A Top5 5A · sessionLifecycleOf & SessionItem 三态区隔', () =
     expect(screen.queryByTestId('session-lifecycle')).toBeNull();
   });
 
-  it('主会话停在 awaiting_input 但名下有后台 worker 在跑时，右栏页头与左栏一致显示 running 而非等待输入', async () => {
+  it('主会话停在 awaiting_input 但名下有后台 worker 在跑时，右栏页头与左栏一致显示 running 而非等待输入；中断态页头不亮红标也不冒充完成', async () => {
     const { resolveHeadLifecyclePill } = await import('../SessionWorkbenchPage');
     const s = makeSession({
       status: 'done',
@@ -211,6 +256,20 @@ describe('Wave A Top5 5A · sessionLifecycleOf & SessionItem 三态区隔', () =
         hasForYou: false,
       })
     ).toBe('wait');
+
+    const aborted = makeSession({
+      status: 'done',
+      lifecycle_state: 'error',
+      tool_aborted: true,
+    });
+    expect(
+      resolveHeadLifecyclePill({
+        selected: aborted,
+        sessionRunning: false,
+        isToolAborted: true,
+        hasForYou: false,
+      })
+    ).toBeNull();
   });
 });
 
@@ -329,5 +388,23 @@ describe('Wave A Top5 5A · RecordStream 中断工具行自动展开与跨镜头
     // 自动切至 all 镜头、展开工具框并滚动到中断行
     expect(screen.getByTestId('tool-aborted-badge').textContent).toContain('异常中断 · 未返回结果');
     expect(scrollIntoViewMock).toHaveBeenCalled();
+  });
+
+  it('默认对话镜头下不渲染任何顶部报错横幅或末尾提示条', () => {
+    const { container } = render(
+      <RecordStream
+        sessionId="sess-top5-demo"
+        records={abortRecords}
+        loading={false}
+        loadingOlder={false}
+        hasOlder={false}
+        error={null}
+        onLoadOlder={NOOP}
+        abortedToolCallId="rec-tc-abort"
+      />
+    );
+    expect(screen.queryByTestId('top5-abort-alert')).toBeNull();
+    expect(screen.queryByTestId('session-tail-notice')).toBeNull();
+    expect(container.querySelector('.abort-alert-bar')).toBeNull();
   });
 });

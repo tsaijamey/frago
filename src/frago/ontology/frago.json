@@ -1025,6 +1025,63 @@
           "src/frago/server/routes/employees.py"
         ],
         "description": "数字员工岗位的实时活跃聚合质量态（awaiting_decision 待拍板 / running 运转中 / recent_active 近期活跃 / idle 零会话待命）。完全由经过状态机与实时存活收敛且计入后台子任务与跨岗协同联动的在办投影决定，与 session_counts、work_summary.active_tasks 及全局 summary 严格单口径恒等，严禁由滞留的 active_session_ids 触发假运转状态。"
+      },
+      {
+        "class_id": "SessionLaunchStage",
+        "pillar": "1. 会话伴侣 / 3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "AgentSessionProcess | AgentHarness",
+        "allowed_values": ["launching", "submitting", "claiming", "ready", "failed"],
+        "stage_labels_zh": {
+          "launching": "正在启动会话进程",
+          "submitting": "正在发送首条消息",
+          "claiming": "正在认领会话编号",
+          "ready": "会话已就绪",
+          "failed": "会话启动失败"
+        },
+        "failure_reason_codes": [
+          "claim_timeout",
+          "startup_not_ready",
+          "startup_auth_required",
+          "startup_trust_required",
+          "submit_view_drifted",
+          "submit_unconfirmed",
+          "terminal_busy",
+          "process_terminated_mid_turn",
+          "upstream_stream_error",
+          "kernel_unavailable",
+          "launch_failed"
+        ],
+        "projection_fields": [
+          "handle",
+          "agent",
+          "display_name",
+          "cwd",
+          "session_id",
+          "stage",
+          "stage_label",
+          "stage_started_at",
+          "elapsed_ms",
+          "stage_elapsed_ms",
+          "claim_budget_s",
+          "claim_elapsed_ms",
+          "liveness_guard_active",
+          "error",
+          "error_code",
+          "finished",
+          "employee_id"
+        ],
+        "realtime_events": [
+          "session_launch_stage",
+          "session_launch_resolved"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#SessionLaunchStage",
+          "src/frago/server/services/workbench_new_session.py",
+          "src/frago/server/routes/workbench.py",
+          "src/frago/server/websocket.py"
+        ],
+        "description": "工作台新建会话准备期的只读阶段投影质量态（~R，通过 exhibits_state 挂载于待认领或刚启动的 AgentSessionProcess / AgentHarness）：严格划分为 launching（进程冷启动与就绪等待，受 open() 30s 超时约束）、submitting（首句投喂与落地确认）、claiming（认领原生会话编号，40s 认领预算仅从此阶段起算且强杀前受主动认领与活体闸门保护）、ready（已获真实编号就绪）与 failed（启动/投喂/认领失败）。配合结构化受控闭集 failure_reason_codes（error_code / abort_reason_code）及耗时投影与实时事件，支撑前端醒目展示准备进度并在启动失败或认领后秒错时直出确凿原因，严禁前端臆造报错归因。"
       }
     ],
     "Occurrent.Process": [

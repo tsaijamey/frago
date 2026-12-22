@@ -15,10 +15,10 @@
 import { describe, expect, it, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 
-import NewSessionModal from '../NewSessionModal';
+import NewSessionModal, { type NewSessionDraft } from '../NewSessionModal';
 import { useDataStore } from '@/stores/dataStore';
 import { resetAgentClientsCache } from '@/hooks/useAgentClients';
-import { resetEmployeePickerPrefetch } from '@/hooks/useEmployees';
+import { resetEmployeePickerPrefetch, type EmployeePost } from '@/hooks/useEmployees';
 import i18n from '@/i18n';
 
 /**
@@ -1266,5 +1266,387 @@ describe('NewSessionModal — W7-1 五态防闪现、全局缓存 SWR、C2/C3/C5
 
     expect(screen.getByTestId('new-session-employee-section')).toBeTruthy();
     expect(screen.queryByTestId('new-session-employee-error')).toBeNull();
+  });
+});
+
+describe('NewSessionModal — 后台刷新不清空用户输入（PM-RELEASE-20261221-NEW-TASK-MODAL-REFRESH-1）', () => {
+  const LOCKED_DEV: EmployeePost = {
+    ...EMPLOYEES[0],
+  } as unknown as EmployeePost;
+
+  const LOCKED_STOCK: EmployeePost = {
+    ...EMPLOYEES[1],
+  } as unknown as EmployeePost;
+
+  beforeEach(() => {
+    useDataStore.setState({
+      skills: [
+        {
+          name: 'frago-local-deploy',
+          description: '构建前端并重启本机服务',
+          file_path: '/skills/frago-local-deploy/SKILL.md',
+        },
+        {
+          name: 'git-push',
+          description: '分组提交并推送改动',
+          file_path: '/skills/git-push/SKILL.md',
+        },
+      ] as never,
+    });
+  });
+
+  it('用例 1（锁定模式后台刷新保护）：新 lockedEmployee 引用到达时 100% 保留正文、图片、文档、内核、目录与技能', async () => {
+    const { rerender } = render(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_DEV }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    await waitForAgentsReady('Claude Code');
+
+    // 1. 输入正文
+    const input = screen.getByTestId('new-session-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '请帮我排查 8093 弹窗刷新问题' } });
+
+    // 2. 附加图片与文档
+    fireEvent.paste(input, {
+      clipboardData: {
+        files: [
+          new File(['fake-png-bytes'], 'bug.png', { type: 'image/png' }),
+          new File(['report content'], 'spec.md', { type: 'text/markdown' }),
+        ],
+      },
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1);
+      expect(screen.getAllByTestId('new-session-doc')).toHaveLength(1);
+    });
+
+    // 3. 临时切换内核到 Codex CLI
+    await openKernelMenu();
+    fireEvent.click(screen.getByTestId('agent-codex'));
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Codex CLI');
+    expect(screen.getByTestId('new-session-temp-switch-badge')).toBeTruthy();
+
+    // 4. 展开工作目录抽屉并手动更改目录
+    openCwdDrawer();
+    const cwdInput = screen.getByPlaceholderText('/absolute/path') as HTMLInputElement;
+    fireEvent.change(cwdInput, { target: { value: '/Users/frago/Repos/custom-dir' } });
+
+    // 5. 手动通过 / 追加技能标签
+    fireEvent.focus(input);
+    fireEvent.change(input, {
+      target: { value: '请帮我排查 8093 弹窗刷新问题 /git', selectionStart: 23 },
+    });
+    await screen.findByTestId('skill-menu');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByTestId('new-session-skills').textContent).toContain('/frago-local-deploy');
+    expect(screen.getByTestId('new-session-skills').textContent).toContain('/git-push');
+    const draftAfterSkill = input.value;
+
+    // 模拟每 30 秒轮询 / 窗口重新聚焦 / 关闭系统文件选择器后传入全新对象引用的同员工
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_DEV, skills: [...(LOCKED_DEV.skills ?? [])] }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+
+    // 断言全部输入与选态 100% 保留，且目录抽屉未意外折叠
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe(
+      draftAfterSkill
+    );
+    expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1);
+    expect(screen.getAllByTestId('new-session-doc')).toHaveLength(1);
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Codex CLI');
+    expect(screen.getByTestId('new-session-temp-switch-badge')).toBeTruthy();
+    expect(screen.getByTestId('ns-cwd-drawer')).toBeTruthy();
+    expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
+      '/Users/frago/Repos/custom-dir'
+    );
+    expect(screen.getByTestId('new-session-skills').textContent).toContain('/frago-local-deploy');
+    expect(screen.getByTestId('new-session-skills').textContent).toContain('/git-push');
+
+    // 若 Settings 修改了该员工默认目录，但用户已手动改过目录，也不覆盖用户手改值
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_DEV, cwd: '/Users/frago/Repos/updated-default' }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
+      '/Users/frago/Repos/custom-dir'
+    );
+  });
+
+  it('用例 1b（细粒度无损同步）：用户未改目录时，员工默认目录经 Settings 变更会温和同步且不丢草稿', async () => {
+    const { rerender } = render(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_DEV }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    await waitForAgentsReady('Claude Code');
+    const input = screen.getByTestId('new-session-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '正在编辑的任务说明' } });
+
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_DEV, cwd: '/Users/frago/Repos/new-emp-cwd' }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe(
+      '正在编辑的任务说明'
+    );
+    expect(screen.getByTestId('ns-cwd-toggle').textContent).toContain('~/Repos/new-emp-cwd');
+  });
+
+  it('用例 2（技能目录刷新保护）：锁定模式与全局模式下 setSkills 推送新数组引用不清空正文、附件与选态', async () => {
+    // 场景 A：锁定员工模式（初始技能目录为空，模拟敲 / 懒加载或 WS 推送补齐）
+    useDataStore.setState({ skills: [] });
+    const lockedView = render(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_DEV }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    await waitForAgentsReady('Claude Code');
+
+    const lockedInput = screen.getByTestId('new-session-input') as HTMLTextAreaElement;
+    fireEvent.change(lockedInput, { target: { value: '锁定模式下正在输入的正文 /' } });
+    fireEvent.paste(lockedInput, {
+      clipboardData: { files: [new File(['img'], 'locked.png', { type: 'image/png' })] },
+    });
+    await waitFor(() => expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1));
+
+    await openKernelMenu();
+    fireEvent.click(screen.getByTestId('agent-codex'));
+    openCwdDrawer();
+    fireEvent.change(screen.getByPlaceholderText('/absolute/path'), {
+      target: { value: '/Users/frago/Repos/locked-manual' },
+    });
+
+    // 模拟 WS DATA_SKILLS / 敲 / 懒加载写入全新技能数组
+    act(() => {
+      useDataStore.getState().setSkills([
+        {
+          name: 'frago-local-deploy',
+          description: '异步补齐的部署说明',
+          file_path: '/skills/frago-local-deploy/SKILL.md',
+          icon: null,
+        },
+        {
+          name: 'git-push',
+          description: '异步补齐的推送说明',
+          file_path: '/skills/git-push/SKILL.md',
+          icon: null,
+        },
+      ]);
+    });
+
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe(
+      '锁定模式下正在输入的正文 /'
+    );
+    expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1);
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Codex CLI');
+    expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
+      '/Users/frago/Repos/locked-manual'
+    );
+    expect(screen.getByTestId('new-session-skills').textContent).toContain('/frago-local-deploy');
+
+    lockedView.unmount();
+
+    // 场景 B：全局模式（选中员工、改内核改目录、输入正文与附件后收到技能目录推送）
+    fetchMock.mockImplementation(async (url: string) => {
+      const u = String(url);
+      if (isEmployeesListUrl(u)) {
+        return jsonResponse({ employees: EMPLOYEES });
+      }
+      if (u.endsWith('/api/workbench/agents')) {
+        return jsonResponse({ agents: AGENTS, default: 'claude' });
+      }
+      throw new Error(`unexpected: ${u}`);
+    });
+    useDataStore.setState({ skills: [], employees: [], employeesLoaded: false, employeesVersion: 0 });
+    resetEmployeePickerPrefetch();
+
+    render(<NewSessionModal isOpen onClose={vi.fn()} onCreated={vi.fn()} />);
+    await waitForAgentsReady('Claude Code');
+    const stockBtn = await screen.findByTestId('new-session-employee-stock');
+    fireEvent.click(stockBtn);
+    expect(stockBtn.getAttribute('aria-checked')).toBe('true');
+
+    const globalInput = screen.getByTestId('new-session-input') as HTMLTextAreaElement;
+    fireEvent.change(globalInput, { target: { value: '全局模式下正在输入的提示词' } });
+    fireEvent.paste(globalInput, {
+      clipboardData: { files: [new File(['img'], 'global.png', { type: 'image/png' })] },
+    });
+    await waitFor(() => expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1));
+
+    await openKernelMenu();
+    fireEvent.click(screen.getByTestId('agent-codex'));
+    openCwdDrawer();
+    fireEvent.change(screen.getByPlaceholderText('/absolute/path'), {
+      target: { value: '/Users/frago/Repos/global-manual' },
+    });
+
+    act(() => {
+      useDataStore.getState().setDataFromPush({
+        version: 99,
+        skills: [
+          {
+            name: 'brand-new-skill',
+            description: '新推送的技能',
+            file_path: '/skills/brand-new/SKILL.md',
+            icon: null,
+          },
+        ],
+      });
+    });
+
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe(
+      '全局模式下正在输入的提示词'
+    );
+    expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1);
+    expect(screen.getByTestId('new-session-employee-stock').getAttribute('aria-checked')).toBe(
+      'true'
+    );
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Codex CLI');
+    expect((screen.getByPlaceholderText('/absolute/path') as HTMLInputElement).value).toBe(
+      '/Users/frago/Repos/global-manual'
+    );
+  });
+
+  it('用例 3（真实切换仍干净重置）：关闭重开、切换锁定员工与传入新 initialDraft 均干净重置且不跨员工串稿', async () => {
+    const { rerender } = render(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={LOCKED_DEV}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    await waitForAgentsReady('Claude Code');
+
+    const input = screen.getByTestId('new-session-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '发给 Developer 的旧草稿' } });
+    fireEvent.paste(input, {
+      clipboardData: { files: [new File(['img'], 'old.png', { type: 'image/png' })] },
+    });
+    await waitFor(() => expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1));
+    await openKernelMenu();
+    fireEvent.click(screen.getByTestId('agent-codex'));
+
+    // 3a. 关闭再重开（isOpen: true → false → true）→ 干净重置
+    rerender(
+      <NewSessionModal
+        isOpen={false}
+        lockedEmployee={LOCKED_DEV}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={LOCKED_DEV}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    await waitForAgentsReady('Claude Code');
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.queryByTestId('new-session-thumb')).toBeNull();
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Claude Code');
+    expect(screen.queryByTestId('new-session-temp-switch-badge')).toBeNull();
+
+    // 3b. 再次输入草稿并附图片后，切换到另一位员工（member_post_id 变化）→ 干净重置，不跨员工串稿
+    fireEvent.change(screen.getByTestId('new-session-input'), {
+      target: { value: '切员工前的残留草稿' },
+    });
+    fireEvent.paste(screen.getByTestId('new-session-input'), {
+      clipboardData: { files: [new File(['img'], 'bleed.png', { type: 'image/png' })] },
+    });
+    await waitFor(() => expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1));
+
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={LOCKED_STOCK}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe('');
+    expect(screen.queryByTestId('new-session-thumb')).toBeNull();
+    expect(screen.getByTestId('ns-cwd-toggle').textContent).toContain('~/.frago/data/stock');
+    expect(screen.queryByTestId('new-session-skills')).toBeNull();
+
+    // 3c. 传入新 initialDraft（启动失败「编辑重发」）→ 完整回填草稿与附件
+    const retryDraft: NewSessionDraft = {
+      text: '失败重试的原话',
+      images: [{ id: 'retry-img-1', name: 'retry.png', dataUrl: 'data:image/png;base64,AA==' }],
+      documents: [
+        {
+          id: 'retry-doc-1',
+          name: 'brief.md',
+          size: 128,
+          dataUrl: 'data:text/markdown;base64,IyBoZWxsbw==',
+        },
+      ],
+      cwd: '/Users/frago/Repos/retry-cwd',
+      agent: 'codex',
+    };
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={LOCKED_STOCK}
+        initialDraft={retryDraft}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe(
+      '失败重试的原话'
+    );
+    expect(screen.getAllByTestId('new-session-thumb')).toHaveLength(1);
+    expect(screen.getAllByTestId('new-session-doc')).toHaveLength(1);
+    expect(screen.getByTestId('ns-cwd-toggle').textContent).toContain('~/Repos/retry-cwd');
+    expect(screen.getByTestId('ns-kernel-trigger').textContent).toContain('Codex CLI');
+
+    // 3d. 在编辑重发草稿上继续编辑后，即使父组件重渲染传入同内容新引用的 initialDraft，也不回滚用户新编辑
+    fireEvent.change(screen.getByTestId('new-session-input'), {
+      target: { value: '失败重试的原话 + 补充说明' },
+    });
+    rerender(
+      <NewSessionModal
+        isOpen
+        lockedEmployee={{ ...LOCKED_STOCK }}
+        initialDraft={{
+          ...retryDraft,
+          images: [...retryDraft.images],
+          documents: [...retryDraft.documents],
+        }}
+        onClose={vi.fn()}
+        onCreated={vi.fn()}
+      />
+    );
+    expect((screen.getByTestId('new-session-input') as HTMLTextAreaElement).value).toBe(
+      '失败重试的原话 + 补充说明'
+    );
   });
 });

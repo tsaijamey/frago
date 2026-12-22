@@ -21,6 +21,7 @@ import type { EmployeeWorkSource } from '@/ontology/runtime';
 import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
 import { pageCache } from './pageCache';
 import { useAutoRefresh } from './useAutoRefresh';
+import { useProjectedSessionList } from './useOptimisticSessionProjection';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
@@ -172,6 +173,8 @@ export interface WorkbenchSession {
   read_only?: boolean;
   /** 只读原因结构化枚举（如 `kernel_disabled`）。 */
   read_only_reason_code?: string | null;
+  /** 本体 awaiting_input 下的等待原因只读投影（如 end_turn / pending_decision_card / needs_input）。 */
+  waiting_reason?: string | null;
   /** 本体六态生命周期（queued | running | awaiting_input | completed | error | cancelled）。 */
   lifecycle_state?:
     | 'queued'
@@ -882,6 +885,9 @@ export function useWorkbenchSessions(
     void load(true);
   }, [missingIncludeKey, load]);
 
+  // 轻本体只读乐观态展示投影：不改 raw sessions 与账本水标，仅在读取边界投影在途/刚落盘交互态
+  const projectedSessions = useProjectedSessionList(sessions);
+
   /**
    * 今天这一道，判据全在 `withinToday` 里（见它的注释）。
    *
@@ -889,8 +895,8 @@ export function useWorkbenchSessions(
    * 跨过零点不会断崖清空。捡回来的名单由页面那一层持有（见 `useSessionToday`）。
    */
   const inToday = useMemo(
-    () => withinToday(sessions, pickedToday, Date.now(), isForYou),
-    [sessions, pickedToday, isForYou]
+    () => withinToday(projectedSessions, pickedToday, Date.now(), isForYou),
+    [projectedSessions, pickedToday, isForYou]
   );
 
   const counts = useMemo<ListCounts>(
@@ -907,10 +913,10 @@ export function useWorkbenchSessions(
   );
 
   return {
-    sessions,
+    sessions: projectedSessions,
     todaySessions: inToday,
     visible,
-    totalCount: totalCount ?? sessions.length,
+    totalCount: totalCount ?? projectedSessions.length,
     hasFullHistory,
     loadingHistory,
     loadFullHistory,

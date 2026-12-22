@@ -1460,4 +1460,314 @@ export function buildReconcileBatches(
   return batches;
 }
 
+import type {
+  EmployeeActiveTaskProjection,
+  EmployeeWorkSummaryProjection,
+} from './readonlyProjection';
+import { deriveEmployeeActivityState } from './readonlyProjection';
+
+export const OPTIMISTIC_LIST_SETTLE_GUARD_MS = 30_000;
+
+export interface SessionListSnapshotLike {
+  session_id: string;
+  status: string;
+  lifecycle_state?: string | null;
+  need_decision?: boolean;
+  waiting_reason?: string | null;
+  last_active_at?: number | null;
+  last_reply_at?: number | null;
+}
+
+export interface ExtraEmployeeSessionProjectionLike extends SessionListSnapshotLike {
+  has_running_worker?: boolean;
+  running_worker_count?: number;
+  running_collab_count?: number;
+}
+
+function normalizeSnapshotTsMs(ts: number | null | undefined): number {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return 0;
+  return ts;
+}
+
+function snapshotActivityTsMs(session: SessionListSnapshotLike): number {
+  return Math.max(
+    normalizeSnapshotTsMs(session.last_active_at),
+    normalizeSnapshotTsMs(session.last_reply_at)
+  );
+}
+
+function isListProjectionIntent(intent: OptimisticIntent): boolean {
+  return intent.kind === 'decision_answer' || intent.kind === 'outbound';
+}
+
+function isSnapshotRunningOrSubActive(
+  session: Pick<
+    ExtraEmployeeSessionProjectionLike,
+    | 'status'
+    | 'lifecycle_state'
+    | 'has_running_worker'
+    | 'running_worker_count'
+    | 'running_collab_count'
+  >
+): boolean {
+  const hasActiveSub =
+    Boolean(session.has_running_worker) ||
+    (session.running_worker_count ?? 0) > 0 ||
+    (session.running_collab_count ?? 0) > 0;
+  if (
+    session.lifecycle_state === 'completed' ||
+    session.lifecycle_state === 'error' ||
+    session.lifecycle_state === 'cancelled'
+  ) {
+    return hasActiveSub;
+  }
+  return (
+    session.status === 'running' ||
+    session.lifecycle_state === 'running' ||
+    session.lifecycle_state === 'queued' ||
+    hasActiveSub
+  );
+}
+
+/**
+ * 纯函数展示投影 Overlay（PM-RELEASE-20261221-ANSWERED-CARD-STATUS-1）：
+ * 仅复用既有 SessionProjection + OptimisticIntent，不扩 +R、不覆写后端权威水标。
+ *
+ * 判定规则：
+ * 1. 若会话存在任意活跃的 `decision_answer` / `outbound` 意图（queued_local / in_flight / accepted_queued / stalled_checkable），
+ *    列表/看板立即投影为运转中（非待拍板）；
+ * 2. 若无活跃意图，取最近一条 `decision_answer` / `outbound` 意图：
+ *    - 若为 `failed` 或 `superseded_or_aborted`，无条件撤回（以服务端真源为准）；
+ *    - 若刚 `settled` 且位于短收敛保护窗内（默认 30s）且提交时间严格晚于列表快照 `last_active_at`，
+ *      维持运转中投影以吸收后端 SWR 旧快照回弹；一旦后端新快照到达（last_active_at >= createdAt）或超时，立即无条件撤回。
+ */
+export function hasOptimisticRunningProjection(
+  intents: readonly OptimisticIntent[] | null | undefined,
+  snapshotLastActiveAt: number | null | undefined,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): boolean {
+  if (!intents || intents.length === 0) return false;
+
+  let latestRelevant: OptimisticIntent | null = null;
+  for (const it of intents) {
+    if (!isListProjectionIntent(it)) continue;
+    if (isIntentActive(it)) {
+      return true;
+    }
+    if (
+      !latestRelevant ||
+      it.createdAt > latestRelevant.createdAt ||
+      (it.createdAt === latestRelevant.createdAt &&
+        (it.updatedAt ?? it.createdAt) >= (latestRelevant.updatedAt ?? latestRelevant.createdAt))
+    ) {
+      latestRelevant = it;
+    }
+  }
+
+  if (!latestRelevant) return false;
+  if (getIntentLifecycleState(latestRelevant) !== 'settled') {
+    return false;
+  }
+
+  const submittedAt = latestRelevant.createdAt;
+  const settledAt = latestRelevant.updatedAt ?? latestRelevant.createdAt;
+  const snapTs = normalizeSnapshotTsMs(snapshotLastActiveAt);
+  if (submittedAt <= snapTs) {
+    return false;
+  }
+  const elapsed = Math.max(0, nowMs - settledAt);
+  return elapsed <= Math.max(0, settleGuardMs);
+}
+
+/**
+ * 计算所有会话中最早到期的 `settled` 收敛保护窗剩余毫秒数（供展示层单一定时器按需唤醒，零空转轮询）。
+ */
+export function getNextOptimisticProjectionExpiryMs(
+  intentsBySessionId: Readonly<Record<string, readonly OptimisticIntent[] | undefined>>,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): number | null {
+  let earliestRemaining: number | null = null;
+  const guardMs = Math.max(0, settleGuardMs);
+
+  for (const intents of Object.values(intentsBySessionId)) {
+    if (!intents || intents.length === 0) continue;
+    let hasActive = false;
+    let latestRelevant: OptimisticIntent | null = null;
+    for (const it of intents) {
+      if (!isListProjectionIntent(it)) continue;
+      if (isIntentActive(it)) {
+        hasActive = true;
+        break;
+      }
+      if (
+        !latestRelevant ||
+        it.createdAt > latestRelevant.createdAt ||
+        (it.createdAt === latestRelevant.createdAt &&
+          (it.updatedAt ?? it.createdAt) >= (latestRelevant.updatedAt ?? latestRelevant.createdAt))
+      ) {
+        latestRelevant = it;
+      }
+    }
+    if (hasActive || !latestRelevant) continue;
+    if (getIntentLifecycleState(latestRelevant) !== 'settled') continue;
+
+    const settledAt = latestRelevant.updatedAt ?? latestRelevant.createdAt;
+    const remaining = settledAt + guardMs - nowMs;
+    if (remaining >= 0) {
+      if (earliestRemaining === null || remaining < earliestRemaining) {
+        earliestRemaining = remaining;
+      }
+    }
+  }
+
+  return earliestRemaining;
+}
+
+/**
+ * 单条会话快照的只读乐观态展示投影（无命中时严格原引用返回）。
+ */
+export function projectSessionWithOptimistic<T extends SessionListSnapshotLike>(
+  session: T,
+  intents: readonly OptimisticIntent[] | null | undefined,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): T {
+  const snapTs = snapshotActivityTsMs(session);
+  if (!hasOptimisticRunningProjection(intents, snapTs, nowMs, settleGuardMs)) {
+    return session;
+  }
+  if (
+    session.status === 'running' &&
+    session.lifecycle_state === 'running' &&
+    session.need_decision === false
+  ) {
+    return session;
+  }
+  return {
+    ...session,
+    status: 'running',
+    lifecycle_state: 'running',
+    need_decision: false,
+  };
+}
+
+/**
+ * 会话列表只读乐观态展示投影（无任何变更时严格原数组引用返回，保证零多余重渲染）。
+ */
+export function projectSessionsWithOptimistic<T extends SessionListSnapshotLike>(
+  sessions: readonly T[],
+  intentsBySessionId: Readonly<Record<string, readonly OptimisticIntent[] | undefined>>,
+  nowMs = Date.now(),
+  settleGuardMs = OPTIMISTIC_LIST_SETTLE_GUARD_MS
+): T[] {
+  if (sessions.length === 0) return sessions as T[];
+  let changed = false;
+  const out = new Array<T>(sessions.length);
+  for (let i = 0; i < sessions.length; i += 1) {
+    const s = sessions[i];
+    const projected = projectSessionWithOptimistic(
+      s,
+      intentsBySessionId[s.session_id],
+      nowMs,
+      settleGuardMs
+    );
+    out[i] = projected;
+    if (projected !== s) changed = true;
+  }
+  return changed ? out : (sessions as T[]);
+}
+
+/**
+ * 员工 L1 `work_summary` 只读乐观态展示投影：
+ * 当员工名下某条待拍板或空闲任务在本地已点选作答/发信且处于活跃或短收敛保护窗内时，
+ * 立即在展示层将其投影为运转中、扣减 `pending_decision_count` 并通过 `deriveEmployeeActivityState` 重算互斥活跃态；
+ * 无命中或后端新快照到达/意图失败时无条件返回原始 `work_summary` 引用。
+ */
+export function projectEmployeeWorkSummaryWithOptimistic(
+  summary: EmployeeWorkSummaryProjection,
+  intentsBySessionId: Readonly<Record<string, readonly OptimisticIntent[] | undefined>>,
+  options?: {
+    extraSessions?: readonly ExtraEmployeeSessionProjectionLike[];
+    nowMs?: number;
+    settleGuardMs?: number;
+  }
+): EmployeeWorkSummaryProjection {
+  const nowMs = options?.nowMs ?? Date.now();
+  const settleGuardMs = options?.settleGuardMs ?? OPTIMISTIC_LIST_SETTLE_GUARD_MS;
+
+  const handledSessionIds = new Set<string>();
+  let clearedDecisionCount = 0;
+  let tasksChanged = false;
+  const nextTasks: EmployeeActiveTaskProjection[] = summary.active_tasks.map((task) => {
+    handledSessionIds.add(task.session_id);
+    const intents = intentsBySessionId[task.session_id];
+    if (!hasOptimisticRunningProjection(intents, task.last_active_at, nowMs, settleGuardMs)) {
+      return task;
+    }
+    if (task.need_decision === true && !isSnapshotRunningOrSubActive(task)) {
+      clearedDecisionCount += 1;
+    }
+    if (
+      task.status === 'running' &&
+      task.lifecycle_state === 'running' &&
+      task.need_decision === false
+    ) {
+      return task;
+    }
+    tasksChanged = true;
+    return {
+      ...task,
+      status: 'running',
+      lifecycle_state: 'running',
+      need_decision: false,
+    };
+  });
+
+  let addedRunningCount = 0;
+  if (options?.extraSessions && options.extraSessions.length > 0) {
+    for (const s of options.extraSessions) {
+      if (handledSessionIds.has(s.session_id)) continue;
+      handledSessionIds.add(s.session_id);
+      const intents = intentsBySessionId[s.session_id];
+      if (!hasOptimisticRunningProjection(intents, snapshotActivityTsMs(s), nowMs, settleGuardMs)) {
+        continue;
+      }
+      const wasRunning = isSnapshotRunningOrSubActive(s);
+      const wasWaiting = !wasRunning && s.need_decision === true;
+      if (wasWaiting) {
+        clearedDecisionCount += 1;
+      } else if (!wasRunning) {
+        addedRunningCount += 1;
+      }
+    }
+  }
+
+  if (!tasksChanged && clearedDecisionCount === 0 && addedRunningCount === 0) {
+    return summary;
+  }
+
+  const nextPendingDecisionCount = Math.max(0, summary.pending_decision_count - clearedDecisionCount);
+  const nextActiveTaskCount = Math.max(
+    summary.active_task_count + addedRunningCount,
+    nextTasks.length
+  );
+  const nextTotalSessionCount = Math.max(summary.total_session_count, nextActiveTaskCount);
+  const nextActivityState = deriveEmployeeActivityState({
+    pendingDecisionCount: nextPendingDecisionCount,
+    activeTaskCount: nextActiveTaskCount,
+    totalSessionCount: nextTotalSessionCount,
+  });
+
+  return {
+    ...summary,
+    activity_state: nextActivityState,
+    active_task_count: nextActiveTaskCount,
+    pending_decision_count: nextPendingDecisionCount,
+    total_session_count: nextTotalSessionCount,
+    active_tasks: tasksChanged ? nextTasks : summary.active_tasks,
+  };
+}
+
 export * from './readonlyProjection';

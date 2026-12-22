@@ -12,8 +12,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { useTranslation } from 'react-i18next';
-import { AlertCircle, Loader2, RotateCcw, X } from 'lucide-react';
 import { useAppStore } from '@/stores/appStore';
 import { usePageStore } from '@/stores/pageStore';
 import { useUIStore } from '@/stores/uiStore';
@@ -26,15 +24,23 @@ import {
 import { useWorkbenchSessions, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { useEmployeeModalQueue } from '@/hooks/useEmployeeModalQueue';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
-import { useSessionLaunch } from '@/hooks/useSessionLaunch';
+import { useOptimisticSessionIntents } from '@/hooks/useOptimisticSessionProjection';
+import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
+import {
+  hasOptimisticRunningProjection,
+  projectEmployeeWorkSummaryWithOptimistic,
+  projectSessionsWithOptimistic,
+} from '@/ontology/runtime';
 import { useDisabledHarnesses, type PendingLaunch } from '@/hooks/useAgentClients';
 import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import type { NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
+import { extractLaunchPromptPreview } from '@/utils/launchCopy';
 import { useClaudeUsage } from '@/hooks/useClaudeUsage';
 import { useTmuxSessionCount } from '@/hooks/useTmuxSessions';
 import { countAttention, useEnvironment, useEnvironmentUpgrade } from '@/hooks/useEnvironment';
 import { useAutoRefresh } from '@/hooks/useAutoRefresh';
 import {
+  isSessionWaitingDecision,
   resolveSessionEmployeeOwner,
   type EmployeeModalQueueItem,
 } from '@/utils/employeeModalQueue';
@@ -58,6 +64,7 @@ import OsV2Dock from './OsV2Dock';
 import OsV2EmployeeSpace from './OsV2EmployeeSpace';
 import OsV2EmployeeMultiTaskCanvas from './OsV2EmployeeMultiTaskCanvas';
 import OsV2TaskFocusCanvas from './OsV2TaskFocusCanvas';
+import { OsV2CrossLaunchBanner } from './OsV2LaunchUI';
 import OsV2RecipesSpace from './OsV2RecipesSpace';
 import OsV2FilesDataSpace from './OsV2FilesDataSpace';
 import OsV2TodoScheduleSpace from './OsV2TodoScheduleSpace';
@@ -72,7 +79,6 @@ import {
 import {
   cleanV2SessionTitle,
   computeOsV2PulseSummary,
-  isV2SessionRunning,
   partitionSessionsByOwnership,
   sortEmployeesForL1,
 } from './osV2Logic';
@@ -84,7 +90,6 @@ export interface OsV2ShellProps {
 }
 
 export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
-  const { t } = useTranslation();
   const config = useAppStore((s) => s.config);
   const setTheme = useAppStore((s) => s.setTheme);
   const theme: 'dark' | 'light' = config?.theme === 'light' ? 'light' : 'dark';
@@ -172,75 +177,168 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
 
   const hasMoreToolsAlert = claudeHot || envAttentionCount > 0;
 
+  // 轻本体只读乐观态投影（仅订阅 decision_answer / outbound 意图，带 Stability Gate）
+  const { intentsBySession: optimisticIntentsBySession, nowMs: optimisticNowMs } =
+    useOptimisticSessionIntents();
+
+  const rawKnownEmployeeIds = useMemo(
+    () => new Set(employees.map((e) => e.member_post_id)),
+    [employees]
+  );
+
+  const rawSessionById = useMemo(() => {
+    const map = new Map<string, WorkbenchSession>();
+    for (const s of workbenchState.sessions) map.set(s.session_id, s);
+    return map;
+  }, [workbenchState.sessions]);
+
+  const { sessionsByEmployee: rawSessionsByEmployee } = useMemo(
+    () => partitionSessionsByOwnership(workbenchState.sessions, rawKnownEmployeeIds),
+    [workbenchState.sessions, rawKnownEmployeeIds]
+  );
+
+  const projectedWorkbenchSessions = useMemo(
+    () =>
+      projectSessionsWithOptimistic(
+        workbenchState.sessions,
+        optimisticIntentsBySession,
+        optimisticNowMs
+      ),
+    [workbenchState.sessions, optimisticIntentsBySession, optimisticNowMs]
+  );
+
+  const projectedEmployees = useMemo(() => {
+    if (employees.length === 0) return employees;
+    let changed = false;
+    const out = employees.map((emp) => {
+      if (!emp.work_summary) return emp;
+      const nextSummary = projectEmployeeWorkSummaryWithOptimistic(
+        emp.work_summary,
+        optimisticIntentsBySession,
+        {
+          extraSessions: rawSessionsByEmployee.get(emp.member_post_id),
+          nowMs: optimisticNowMs,
+        }
+      );
+      if (nextSummary === emp.work_summary) return emp;
+      changed = true;
+      return { ...emp, work_summary: nextSummary };
+    });
+    return changed ? out : employees;
+  }, [employees, rawSessionsByEmployee, optimisticIntentsBySession, optimisticNowMs]);
+
   // 员工索引与会话归属
   const employeeById = useMemo(() => {
     const map = new Map<string, EmployeePost>();
-    for (const e of employees) map.set(e.member_post_id, e);
+    for (const e of projectedEmployees) map.set(e.member_post_id, e);
     return map;
-  }, [employees]);
+  }, [projectedEmployees]);
 
   const employeeTitles = useMemo(() => {
     const map = new Map<string, string>();
-    for (const e of employees) map.set(e.member_post_id, e.title);
+    for (const e of projectedEmployees) map.set(e.member_post_id, e.title);
     return map;
-  }, [employees]);
+  }, [projectedEmployees]);
 
   const knownEmployeeIds = useMemo(() => new Set(employeeById.keys()), [employeeById]);
 
   const { sessionsByEmployee, independentSessions } = useMemo(
-    () => partitionSessionsByOwnership(workbenchState.sessions, knownEmployeeIds),
-    [workbenchState.sessions, knownEmployeeIds]
+    () => partitionSessionsByOwnership(projectedWorkbenchSessions, knownEmployeeIds),
+    [projectedWorkbenchSessions, knownEmployeeIds]
   );
 
   // 多员工交互队列（待拍板 FIFO 浮窗）
   const modalQueue = useEmployeeModalQueue({
-    sessions: workbenchState.sessions,
+    sessions: projectedWorkbenchSessions,
     employeeTitles,
     enabled: true,
   });
 
+  const activeModalQueueItems = useMemo(
+    () =>
+      modalQueue.queue.filter((item) => {
+        const raw = rawSessionById.get(item.sessionId);
+        const snapTs = raw ? Math.max(raw.last_active_at || 0, raw.last_reply_at || 0) : 0;
+        return !hasOptimisticRunningProjection(
+          optimisticIntentsBySession[item.sessionId],
+          snapTs,
+          optimisticNowMs
+        );
+      }),
+    [modalQueue.queue, rawSessionById, optimisticIntentsBySession, optimisticNowMs]
+  );
+
   const pendingDecisionEmployeeIds = useMemo(() => {
     const set = new Set<string>();
-    for (const item of modalQueue.queue) {
+    for (const item of activeModalQueueItems) {
       if (item.employeeId) set.add(item.employeeId);
     }
     return set;
-  }, [modalQueue.queue]);
+  }, [activeModalQueueItems]);
 
   const sortedEmployees = useMemo(
-    () => sortEmployeesForL1(employees, sessionsByEmployee, pendingDecisionEmployeeIds),
-    [employees, sessionsByEmployee, pendingDecisionEmployeeIds]
+    () => sortEmployeesForL1(projectedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds),
+    [projectedEmployees, sessionsByEmployee, pendingDecisionEmployeeIds]
   );
 
   // 单一真源脉冲统计：顶栏脉搏、状态筛选条、分区抬头、卡片徽标与 Dock 100% 口径对齐
   const fallbackPendingDecisionCount = useMemo(() => {
-    const waitingFromSessions = workbenchState.sessions.filter(
-      (s) => !(s.origin === 'worker' && !s.employee_id) && !isV2SessionRunning(s) && s.need_decision
+    const waitingFromSessions = projectedWorkbenchSessions.filter(
+      (s) => !(s.origin === 'worker' && !s.employee_id) && isSessionWaitingDecision(s)
     ).length;
-    const inboxPending = decisionInbox.counts.pending ?? 0;
-    const inboxSessionPending = decisionInbox.counts.session ?? 0;
+    let clearedInboxPending = 0;
+    let clearedInboxSessionPending = 0;
+    for (const item of decisionInbox.items) {
+      if (item.status !== 'pending' || !item.session_id) continue;
+      const raw = rawSessionById.get(item.session_id);
+      const snapTs = raw ? Math.max(raw.last_active_at || 0, raw.last_reply_at || 0) : 0;
+      if (
+        hasOptimisticRunningProjection(
+          optimisticIntentsBySession[item.session_id],
+          snapTs,
+          optimisticNowMs
+        )
+      ) {
+        clearedInboxPending += 1;
+        if (item.source === 'session') clearedInboxSessionPending += 1;
+      }
+    }
+    const inboxPending = Math.max(0, (decisionInbox.counts.pending ?? 0) - clearedInboxPending);
+    const inboxSessionPending = Math.max(
+      0,
+      (decisionInbox.counts.session ?? 0) - clearedInboxSessionPending
+    );
     return Math.max(
-      modalQueue.queue.length,
+      activeModalQueueItems.length,
       waitingFromSessions,
       inboxPending,
       inboxSessionPending
     );
   }, [
-    workbenchState.sessions,
-    modalQueue.queue.length,
+    projectedWorkbenchSessions,
+    activeModalQueueItems.length,
+    decisionInbox.items,
     decisionInbox.counts.pending,
     decisionInbox.counts.session,
+    rawSessionById,
+    optimisticIntentsBySession,
+    optimisticNowMs,
   ]);
 
   const pulseSummary = useMemo(
     () =>
       computeOsV2PulseSummary(
-        employees,
+        projectedEmployees,
         sessionsByEmployee,
         pendingDecisionEmployeeIds,
         fallbackPendingDecisionCount
       ),
-    [employees, sessionsByEmployee, pendingDecisionEmployeeIds, fallbackPendingDecisionCount]
+    [
+      projectedEmployees,
+      sessionsByEmployee,
+      pendingDecisionEmployeeIds,
+      fallbackPendingDecisionCount,
+    ]
   );
 
   const activeEmployeeCount = pulseSummary.activeEmployees;
@@ -250,9 +348,9 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
   // L3 会话对象与归属员工解析（统一承接员工会话与独立会话，24h 外历史会话由 cachedSelectedSession 兜底）
   const sessionById = useMemo(() => {
     const map = new Map<string, WorkbenchSession>();
-    for (const s of workbenchState.sessions) map.set(s.session_id, s);
+    for (const s of projectedWorkbenchSessions) map.set(s.session_id, s);
     return map;
-  }, [workbenchState.sessions]);
+  }, [projectedWorkbenchSessions]);
 
   const activeSession = nav.sessionId
     ? sessionById.get(nav.sessionId) ??
@@ -485,7 +583,11 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     [sessionById, employeeById, handleOpenSessionL3]
   );
 
-  // P0-3: 在 OsV2Shell 层托管 useSessionLaunch，确保 L2 → L3 切入不断裂启动认领、warming 探错与失败重试
+  // P0-3 + PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1:
+  // 在 OsV2Shell 层托管多槽位 useSessionLaunch：
+  // 1) 按 handle 独立追踪多路并发启动，绝不互相覆盖；
+  // 2) 认领成功后严禁强行抢跳当前页面：目标员工 L2 原位呈现「进入会话 ›」并在会话入表后让位，
+  //    切离目标员工页时在顶栏下方展示跨页「已就绪 · 不抢跳」提醒条，等待用户主动点击进入。
   const [l3RecordInfo, setL3RecordInfo] = useState<{ sessionId: string | null; count: number }>({
     sessionId: null,
     count: 0,
@@ -501,59 +603,171 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     seq: number;
   } | null>(null);
   const launchRetrySeqRef = useRef(0);
-  const launchOwnerRef = useRef<string | null>(null);
+  // 记录用户在跨页提醒条手动点 × 隐藏的进行中 handle（若后续转入 ready/failed 自动解除隐藏）
+  const [mutedBannerByHandle, setMutedBannerByHandle] = useState<Record<string, string>>({});
+
+  const isViewingLaunchTarget = useCallback((item: SessionLaunch, curNav: OsV2NavigationState) => {
+    if (curNav.space !== 'employee') return false;
+    if (curNav.employeeLevel === 'l3' && curNav.sessionId && item.sessionId === curNav.sessionId) {
+      return true;
+    }
+    const targetEmpId = item.employeeId || null;
+    if (targetEmpId) {
+      return curNav.employeeLevel === 'l2' && curNav.employeeId === targetEmpId;
+    }
+    return curNav.employeeLevel === 'l2_independent';
+  }, []);
 
   const sessionLaunch = useSessionLaunch({
     sessions: workbenchState.sessions,
     reload: reloadAll,
-    onReady: (sid) => {
-      const ownerId =
-        launchOwnerRef.current && employeeById.has(launchOwnerRef.current)
-          ? launchOwnerRef.current
-          : null;
-      handleOpenSessionL3(sid, ownerId);
+    onReady: () => {
+      // 严禁在后台认领成功时强制劫持当前页面路由；只刷新列表，由占位卡或跨页提醒条承接主动进入。
+      reloadAll();
+    },
+    shouldRetireWhenPresent: (item) => {
+      // 只有当用户正停留在目标员工 L2 或目标 L3 时，真实会话进表后占位卡才自动让位；
+      // 若用户处于跨页浏览态，保留「已就绪」槽位供跨页提醒条展示，等待用户主动点击进入或关闭。
+      return isViewingLaunchTarget(item, navRef.current);
     },
     recordsSessionId: l3RecordInfo.sessionId,
     recordCount: l3RecordInfo.count,
   });
   const beginSessionLaunch = sessionLaunch.begin;
+  const dismissSessionLaunch = sessionLaunch.dismiss;
+  const allLaunches = useMemo<SessionLaunch[]>(
+    () =>
+      Array.isArray(sessionLaunch.launches)
+        ? sessionLaunch.launches
+        : sessionLaunch.launch
+          ? [sessionLaunch.launch]
+          : [],
+    [sessionLaunch.launches, sessionLaunch.launch]
+  );
+
+  // 当用户从跨页切回目标员工 L2 或进入目标 L3 时，若已就绪会话已出现在清单中则自动清理占位槽位
+  useEffect(() => {
+    if (allLaunches.length === 0) return;
+    const sessionIds = new Set(workbenchState.sessions.map((s) => s.session_id));
+    for (const item of allLaunches) {
+      if (!item.sessionId || item.phase === 'failed') continue;
+      if (isViewingLaunchTarget(item, nav) && sessionIds.has(item.sessionId)) {
+        dismissSessionLaunch(item.handle);
+      }
+    }
+  }, [allLaunches, workbenchState.sessions, nav, isViewingLaunchTarget, dismissSessionLaunch]);
+
+  // 清理已不存在或状态已跃迁至 ready/failed 的静音标记
+  useEffect(() => {
+    setMutedBannerByHandle((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next: Record<string, string> = {};
+      const byHandle = new Map(allLaunches.map((l) => [l.handle, l]));
+      for (const h of keys) {
+        const cur = byHandle.get(h);
+        const curKey = cur ? (cur.stage ?? cur.phase) : null;
+        if (!cur || curKey !== prev[h]) {
+          changed = true;
+          continue;
+        }
+        next[h] = prev[h];
+      }
+      return changed ? next : prev;
+    });
+  }, [allLaunches]);
 
   const handleBeginLaunch = useCallback(
     (pending: PendingLaunch, text: string, draft?: NewSessionDraft) => {
-      launchOwnerRef.current =
-        pending.employee_id ??
-        (navRef.current.employeeLevel === 'l2' ? navRef.current.employeeId : null);
-      beginSessionLaunch(pending, text, draft);
+      const resolvedEmpId =
+        pending.employee_id ||
+        (navRef.current.space === 'employee' && navRef.current.employeeLevel === 'l2'
+          ? navRef.current.employeeId
+          : null);
+      const emp = resolvedEmpId ? employeeById.get(resolvedEmpId) : null;
+      const enrichedPending: PendingLaunch = {
+        ...pending,
+        employee_id: resolvedEmpId ?? pending.employee_id ?? null,
+        employee_title: pending.employee_title ?? emp?.title ?? null,
+      };
+      beginSessionLaunch(enrichedPending, text, draft);
     },
-    [beginSessionLaunch]
+    [beginSessionLaunch, employeeById]
   );
 
-  const handleEditRetryLaunch = useCallback(() => {
-    const curLaunch = sessionLaunch.launch;
-    if (!curLaunch) return;
-    const draft: NewSessionDraft = curLaunch.draft ?? {
-      text: curLaunch.text,
-      images: [],
-      documents: [],
-      cwd: curLaunch.cwd,
-    };
-    const targetEmpId =
-      curLaunch.employeeId && employeeById.has(curLaunch.employeeId)
-        ? curLaunch.employeeId
-        : null;
-    sessionLaunch.dismiss();
-    launchRetrySeqRef.current += 1;
-    setLaunchRetryRequest({
-      employeeId: targetEmpId,
-      draft,
-      seq: launchRetrySeqRef.current,
-    });
-    if (targetEmpId) {
-      handleSelectEmployeeL2(targetEmpId);
-    } else {
-      handleOpenIndependentL2();
-    }
-  }, [sessionLaunch, employeeById, handleSelectEmployeeL2, handleOpenIndependentL2]);
+  const handleOpenLaunchedSession = useCallback(
+    (sessionId: string, item: SessionLaunch) => {
+      const ownerId =
+        item.employeeId && employeeById.has(item.employeeId) ? item.employeeId : null;
+      const snap = sessionById.get(sessionId) ?? null;
+      if (snap) {
+        dismissSessionLaunch(item.handle);
+      }
+      handleOpenSessionL3(sessionId, ownerId, snap);
+    },
+    [employeeById, sessionById, dismissSessionLaunch, handleOpenSessionL3]
+  );
+
+  const handleEditRetryLaunch = useCallback(
+    (target?: SessionLaunch | null) => {
+      const curLaunch = target ?? allLaunches.find((l) => l.phase === 'failed') ?? allLaunches[0];
+      if (!curLaunch) return;
+      const draft: NewSessionDraft = curLaunch.draft ?? {
+        text: curLaunch.text,
+        images: [],
+        documents: [],
+        cwd: curLaunch.cwd,
+      };
+      const targetEmpId =
+        curLaunch.employeeId && employeeById.has(curLaunch.employeeId)
+          ? curLaunch.employeeId
+          : null;
+      dismissSessionLaunch(curLaunch.handle);
+      launchRetrySeqRef.current += 1;
+      setLaunchRetryRequest({
+        employeeId: targetEmpId,
+        draft,
+        seq: launchRetrySeqRef.current,
+      });
+      if (targetEmpId) {
+        handleSelectEmployeeL2(targetEmpId);
+      } else {
+        handleOpenIndependentL2();
+      }
+    },
+    [allLaunches, employeeById, dismissSessionLaunch, handleSelectEmployeeL2, handleOpenIndependentL2]
+  );
+
+  const handleJumpToLaunchOwnerL2 = useCallback(
+    (item: SessionLaunch) => {
+      if (item.employeeId && employeeById.has(item.employeeId)) {
+        handleSelectEmployeeL2(item.employeeId);
+      } else {
+        handleOpenIndependentL2();
+      }
+    },
+    [employeeById, handleSelectEmployeeL2, handleOpenIndependentL2]
+  );
+
+  const handleDismissCrossBanner = useCallback(
+    (handle: string) => {
+      const item = allLaunches.find((l) => l.handle === handle);
+      if (!item) return;
+      const isTerminal =
+        item.phase === 'failed' ||
+        item.stage === 'failed' ||
+        item.stage === 'ready' ||
+        Boolean(item.sessionId);
+      if (isTerminal) {
+        dismissSessionLaunch(handle);
+      } else {
+        // 进行中仅隐藏顶部跨页条，不毁掉 L2 占位追踪槽位；就绪或失败时会自动重新提醒
+        setMutedBannerByHandle((prev) => ({ ...prev, [handle]: item.stage ?? item.phase }));
+      }
+    },
+    [allLaunches, dismissSessionLaunch]
+  );
 
   const handleOpenDecisionQueue = useCallback(() => {
     if (modalQueue.queue.length > 0) {
@@ -654,13 +868,41 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     ? employeeById.get(modalQueue.activeItem.employeeId) ?? null
     : null;
 
-  const isLaunchInActiveL3 = Boolean(
-    sessionLaunch.launch &&
-      nav.space === 'employee' &&
-      nav.employeeLevel === 'l3' &&
-      nav.sessionId &&
-      sessionLaunch.launch.sessionId === nav.sessionId
+  const activeL3PendingLaunch = useMemo(() => {
+    if (nav.space !== 'employee' || nav.employeeLevel !== 'l3' || !nav.sessionId) return null;
+    return allLaunches.find((item) => item.sessionId === nav.sessionId) ?? null;
+  }, [allLaunches, nav.space, nav.employeeLevel, nav.sessionId]);
+
+  const activeL2LaunchSlots = useMemo(() => {
+    if (nav.space !== 'employee') return [];
+    if (nav.employeeLevel === 'l2' && activeEmployee) {
+      return allLaunches.filter((item) => item.employeeId === activeEmployee.member_post_id);
+    }
+    if (nav.employeeLevel === 'l2_independent') {
+      return allLaunches.filter((item) => !item.employeeId);
+    }
+    return [];
+  }, [allLaunches, nav.space, nav.employeeLevel, activeEmployee]);
+
+  // 仅切离目标员工 L2（且不在对应 L3）时才展示跨页提醒条；停留在目标 L2 时由占位卡全权承接绝不重复叠放
+  const crossPageLaunches = useMemo(
+    () =>
+      allLaunches.filter(
+        (item) =>
+          !isViewingLaunchTarget(item, nav) &&
+          mutedBannerByHandle[item.handle] !== (item.stage ?? item.phase)
+      ),
+    [allLaunches, nav, isViewingLaunchTarget, mutedBannerByHandle]
   );
+
+  const resolvedTopBarSessionTitle = useMemo(() => {
+    if (activeSession) return cleanV2SessionTitle(activeSession);
+    if (activeL3PendingLaunch) {
+      const preview = extractLaunchPromptPreview(activeL3PendingLaunch.text, 64);
+      if (preview) return preview;
+    }
+    return nav.sessionId;
+  }, [activeSession, activeL3PendingLaunch, nav.sessionId]);
 
   return (
     <div
@@ -677,7 +919,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         nav={nav}
         sortedEmployees={sortedEmployees}
         activeEmployee={activeEmployee}
-        activeSessionTitle={activeSession ? cleanV2SessionTitle(activeSession) : nav.sessionId}
+        activeSessionTitle={resolvedTopBarSessionTitle}
         activeEmployeeCount={activeEmployeeCount}
         runningTaskCount={runningTaskCount}
         pendingDecisionCount={pendingDecisionCount}
@@ -698,64 +940,30 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
         }}
       />
 
-      {/* C-5: 全局守卫横幅轻量化悬浮槽位（含 P0-3 启动认领/失败重试态反馈条） */}
+      {/* C-5: 全局守卫横幅轻量化悬浮槽位 */}
       <div className="v2-banner-slot" data-testid="v2-banner-slot">
         <GitHubGuardBanner />
         <UnconfiguredModelBanner onOpenInitWizard={onOpenInitWizard ?? (() => {})} />
         <AutoUpdateBanner />
-        {sessionLaunch.launch && !isLaunchInActiveL3 ? (
-          <div
-            className={`v2-launch-banner ${sessionLaunch.launch.phase === 'failed' ? 'is-failed' : ''}`}
-            data-testid="v2-launch-status-banner"
-            data-launch-phase={sessionLaunch.launch.phase}
-          >
-            <div className="v2-launch-banner-main">
-              {sessionLaunch.launch.phase === 'failed' ? (
-                <AlertCircle size={15} strokeWidth={1.7} className="v2-launch-banner-icon danger" />
-              ) : (
-                <Loader2 size={15} strokeWidth={1.7} className="cs-spin v2-launch-banner-icon" />
-              )}
-              <span className="v2-launch-banner-title">
-                {sessionLaunch.launch.phase === 'failed'
-                  ? t('workbench.launch.failedTitle')
-                  : t('workbench.launch.title', {
-                      name:
-                        sessionLaunch.launch.employeeTitle || sessionLaunch.launch.agentName,
-                    })}
-              </span>
-              <span className="v2-launch-banner-detail">
-                {sessionLaunch.launch.phase === 'failed'
-                  ? sessionLaunch.launch.error || t('workbench.launch.railFailed')
-                  : sessionLaunch.launch.phase === 'claiming'
-                    ? t('workbench.launch.railClaiming')
-                    : t('workbench.launch.railWarming')}
-              </span>
-            </div>
-            {sessionLaunch.launch.phase === 'failed' ? (
-              <div className="v2-launch-banner-actions">
-                <button
-                  type="button"
-                  className="v2-btn primary"
-                  data-testid="v2-launch-retry-btn"
-                  onClick={handleEditRetryLaunch}
-                >
-                  <RotateCcw size={13} strokeWidth={1.7} />
-                  <span>{t('workbench.launch.backToEdit')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="v2-btn"
-                  data-testid="v2-launch-dismiss-btn"
-                  onClick={sessionLaunch.dismiss}
-                >
-                  <X size={13} strokeWidth={1.7} />
-                  <span>{t('workbench.launch.dismiss')}</span>
-                </button>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
       </div>
+
+      {/* 切离目标员工页时的高对比三态跨页提醒条（1320px 齐边，不受深灰 !important 覆盖） */}
+      {crossPageLaunches.length > 0 ? (
+        <OsV2CrossLaunchBanner
+          launches={crossPageLaunches}
+          employeeById={employeeById}
+          onWatchProgress={handleJumpToLaunchOwnerL2}
+          onEnterReadySession={(item) => {
+            if (item.sessionId) {
+              handleOpenLaunchedSession(item.sessionId, item);
+            } else {
+              handleJumpToLaunchOwnerL2(item);
+            }
+          }}
+          onReviewFailed={handleJumpToLaunchOwnerL2}
+          onDismissBanner={handleDismissCrossBanner}
+        />
+      ) : null}
 
       {/* 主画布区（严格区分可滚动与固定单滚动容器，底部留出 Dock 安全距离） */}
       <main
@@ -785,10 +993,14 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             key={activeEmployee.member_post_id}
             employee={activeEmployee}
             workbenchSessions={sessionsByEmployee.get(activeEmployee.member_post_id) ?? []}
+            launchSlots={activeL2LaunchSlots}
             onSelectSession={(sid, snap) =>
               handleOpenSessionL3(sid, activeEmployee.member_post_id, snap)
             }
             onBeginLaunch={handleBeginLaunch}
+            onOpenLaunchedSession={handleOpenLaunchedSession}
+            onEditRetryLaunch={handleEditRetryLaunch}
+            onDismissLaunch={dismissSessionLaunch}
             retryRequest={
               launchRetryRequest &&
               launchRetryRequest.employeeId === activeEmployee.member_post_id
@@ -809,8 +1021,12 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             key="__independent__"
             employee={null}
             workbenchSessions={independentSessions}
+            launchSlots={activeL2LaunchSlots}
             onSelectSession={(sid, snap) => handleOpenSessionL3(sid, null, snap)}
             onBeginLaunch={handleBeginLaunch}
+            onOpenLaunchedSession={handleOpenLaunchedSession}
+            onEditRetryLaunch={handleEditRetryLaunch}
+            onDismissLaunch={dismissSessionLaunch}
             retryRequest={
               launchRetryRequest && launchRetryRequest.employeeId === null
                 ? { draft: launchRetryRequest.draft, seq: launchRetryRequest.seq }
@@ -831,9 +1047,11 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             session={activeSession}
             siblingSessions={l3SiblingSessions}
             isIndependent={!activeEmployee}
-            pendingLaunch={isLaunchInActiveL3 ? sessionLaunch.launch : null}
-            onDismissLaunch={sessionLaunch.dismiss}
-            onEditRetryLaunch={handleEditRetryLaunch}
+            pendingLaunch={activeL3PendingLaunch}
+            onDismissLaunch={() => {
+              if (activeL3PendingLaunch) dismissSessionLaunch(activeL3PendingLaunch.handle);
+            }}
+            onEditRetryLaunch={() => handleEditRetryLaunch(activeL3PendingLaunch)}
             onRecordsChange={handleL3RecordsChange}
             onSelectSibling={(sid) =>
               handleOpenSessionL3(
@@ -845,6 +1063,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
             onSessionReplied={(sid) => {
               modalQueue.clearBySessionId(sid);
               workbenchState.reload();
+              reloadEmployees();
               void decisionInbox.refresh();
             }}
           />
@@ -989,6 +1208,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
           onDecided={(summary, expectedItemId) => {
             modalQueue.markDecided(summary, expectedItemId);
             workbenchState.reload();
+            reloadEmployees();
             void decisionInbox.refresh();
           }}
           onClose={handleCloseDecisionModal}

@@ -9,7 +9,12 @@
 
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LAUNCH_CEILING_MS, useSessionLaunch } from '../useSessionLaunch';
+import {
+  LAUNCH_CEILING_MS,
+  LAUNCH_LIVENESS_CEILING_MS,
+  useSessionLaunch,
+} from '../useSessionLaunch';
+import { getWebSocketClient, MessageType } from '@/api/websocket';
 import type { PendingLaunch } from '../useAgentClients';
 import type { WorkbenchSession } from '../useWorkbenchSessions';
 import i18n from '@/i18n';
@@ -308,5 +313,180 @@ describe('新会话正在启动', () => {
 
     await waitFor(() => expect(result.current.launch).toBeNull(), { timeout: 4000 });
     expect(onReady).toHaveBeenCalledWith(SID);
+  });
+
+  it('支持多槽位按 handle 并存互不覆盖，独立消费 session_launch_stage（含冷启动回退与活体保活）并独立 dismiss', () => {
+    const handlers = new Map<string, Set<(msg: { type: string; timestamp: string; data?: Record<string, unknown> }) => void>>();
+    const ws = getWebSocketClient();
+    const onSpy = vi.spyOn(ws, 'on').mockImplementation((type, cb) => {
+      const key = String(type);
+      if (!handlers.has(key)) handlers.set(key, new Set());
+      handlers.get(key)!.add(cb as never);
+      return () => {
+        handlers.get(key)?.delete(cb as never);
+      };
+    });
+    const emit = (type: string, data: Record<string, unknown>) => {
+      handlers.get(type)?.forEach((fn) => fn({ type, timestamp: '2026-12-21T14:55:00Z', data }));
+    };
+
+    try {
+      const onReady = vi.fn();
+      const { result } = renderHook(() =>
+        useSessionLaunch({ sessions: [], reload: () => {}, onReady })
+      );
+
+      act(() => {
+        result.current.begin(
+          pending({ handle: 'webui-a', agent: 'agy', display_name: 'Antigravity CLI', stage: 'launching', stage_label: '正在启动会话进程', employee_id: 'frago-developer' }),
+          '第一项任务'
+        );
+        result.current.begin(
+          pending({ handle: 'webui-b', agent: 'agy', display_name: 'Antigravity CLI', stage: 'launching', stage_label: '正在启动会话进程', employee_id: 'frago-pm' }),
+          '第二项任务'
+        );
+      });
+
+      expect(result.current.launches).toHaveLength(2);
+      expect(result.current.launches.map((l) => l.handle)).toEqual(['webui-b', 'webui-a']);
+
+      // 推进 webui-a：launching -> submitting -> claiming(活体保活) -> 回退 launching -> failed(受控错误码)
+      act(() => {
+        emit(MessageType.SESSION_LAUNCH_STAGE, {
+          handle: 'webui-a',
+          agent: 'agy',
+          display_name: 'Antigravity CLI',
+          cwd: '/Users/frago/Repos/frago',
+          session_id: null,
+          stage: 'submitting',
+          stage_label: '正在发送首条消息',
+          stage_started_at: 1000,
+          elapsed_ms: 5000,
+          stage_elapsed_ms: 200,
+          claim_budget_s: 40,
+          claim_elapsed_ms: null,
+          liveness_guard_active: false,
+          error: null,
+          error_code: null,
+          finished: false,
+          employee_id: 'frago-developer',
+        });
+      });
+      const slotA1 = result.current.launches.find((l) => l.handle === 'webui-a')!;
+      expect(slotA1.stage).toBe('submitting');
+      expect(slotA1.stageLabel).toBe('正在发送首条消息');
+
+      act(() => {
+        emit(MessageType.SESSION_LAUNCH_STAGE, {
+          handle: 'webui-a',
+          stage: 'claiming',
+          stage_label: '正在认领会话编号',
+          claim_elapsed_ms: 40200,
+          liveness_guard_active: true,
+        });
+      });
+      const slotA2 = result.current.launches.find((l) => l.handle === 'webui-a')!;
+      expect(slotA2.stage).toBe('claiming');
+      expect(slotA2.livenessGuardActive).toBe(true);
+      expect(slotA2.claimElapsedMs).toBe(40200);
+
+      // webui-b 不受影响仍停留在 launching
+      expect(result.current.launches.find((l) => l.handle === 'webui-b')?.stage).toBe('launching');
+
+      // webui-b 独立失败，webui-a 独立认领成功
+      act(() => {
+        emit(MessageType.SESSION_LAUNCH_RESOLVED, {
+          handle: 'webui-b',
+          stage: 'failed',
+          error: '终端漂移已拦截',
+          error_code: 'submit_view_drifted',
+          finished: true,
+        });
+        emit(MessageType.SESSION_LAUNCH_RESOLVED, {
+          handle: 'webui-a',
+          stage: 'ready',
+          stage_label: '会话已就绪',
+          session_id: SID,
+          elapsed_ms: 42300,
+          finished: false,
+        });
+      });
+
+      const slotB = result.current.launches.find((l) => l.handle === 'webui-b')!;
+      expect(slotB.phase).toBe('failed');
+      expect(slotB.errorCode).toBe('submit_view_drifted');
+      expect(result.current.launches.find((l) => l.handle === 'webui-a')?.sessionId).toBe(SID);
+      expect(onReady).toHaveBeenCalledWith(SID);
+
+      // 按 handle 精准移除失败槽位，保留另一槽位
+      act(() => {
+        result.current.dismiss('webui-b');
+      });
+      expect(result.current.launches.map((l) => l.handle)).toEqual(['webui-a']);
+    } finally {
+      onSpy.mockRestore();
+    }
+  });
+
+  it('活体保活激活（liveness_guard_active=true）时放宽 90s 前端兜底上限至 180s，且支持跨页就绪保留不自动清除', async () => {
+    vi.useFakeTimers();
+    stubPending(() =>
+      pending({
+        handle: 'webui-live',
+        stage: 'claiming',
+        liveness_guard_active: true,
+        claim_elapsed_ms: 41000,
+      })
+    );
+
+    const { result, rerender } = renderHook(
+      ({ sessions, retire }: { sessions: WorkbenchSession[]; retire: boolean }) =>
+        useSessionLaunch({
+          sessions,
+          reload: () => {},
+          onReady: () => {},
+          shouldRetireWhenPresent: () => retire,
+        }),
+      { initialProps: { sessions: [] as WorkbenchSession[], retire: false } }
+    );
+
+    act(() => {
+      result.current.begin(
+        pending({
+          handle: 'webui-live',
+          stage: 'claiming',
+          liveness_guard_active: true,
+        }),
+        '长思考任务'
+      );
+    });
+
+    // 超过 90s 时因活体闸门激活，绝不提前误报超时
+    act(() => {
+      vi.advanceTimersByTime(LAUNCH_CEILING_MS + 5_000);
+    });
+    expect(result.current.launches[0].phase).toBe('claiming');
+
+    // 直到 180s 保活上限才兜底收敛
+    act(() => {
+      vi.advanceTimersByTime(LAUNCH_LIVENESS_CEILING_MS - LAUNCH_CEILING_MS);
+    });
+    expect(result.current.launches[0].phase).toBe('failed');
+
+    // 另起一条就绪槽位：在跨页态（shouldRetireWhenPresent=false）下，即便 sessions 刷出也不被清除
+    act(() => {
+      result.current.dismiss('webui-live');
+      result.current.begin(
+        pending({ handle: 'webui-ready', session_id: SID, stage: 'ready' }),
+        '跨页就绪测试'
+      );
+    });
+    rerender({ sessions: [session(SID)], retire: false });
+    expect(result.current.launches).toHaveLength(1);
+    expect(result.current.launches[0].stage).toBe('ready');
+
+    // 当用户切回目标页（retire=true）后自动让位
+    rerender({ sessions: [session(SID)], retire: true });
+    expect(result.current.launches).toHaveLength(0);
   });
 });

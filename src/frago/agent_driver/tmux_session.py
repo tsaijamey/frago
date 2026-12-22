@@ -1169,7 +1169,13 @@ class TmuxAgentSession:
         return command not in _SHELL_COMMANDS
 
     # ── 通用原语：发送前快照 → 提交 → 轮询完成 → 取 delta ──────────────
-    def send(self, prompt: str, *, timeout_s: float | None = None) -> TurnResult:
+    def send(
+        self,
+        prompt: str,
+        *,
+        timeout_s: float | None = None,
+        on_submitted: Callable[[], None] | None = None,
+    ) -> TurnResult:
         """投喂一轮并等到它停下来。
 
         ``timeout_s=None``（缺省）或 ``<=0`` = **本轮不设时间上限**：一直等到答完 /
@@ -1187,6 +1193,7 @@ class TmuxAgentSession:
                 start=start,
                 started_wall=started_wall,
                 timeout_s=timeout_s,
+                on_submitted=on_submitted,
             )
         except _SessionVanished as vanished:
             # 会话在本轮途中消失（agent 崩溃 / 被外部 kill）。这一轮没有答案，但它是
@@ -1230,6 +1237,7 @@ class TmuxAgentSession:
         start: float,
         started_wall: datetime,
         timeout_s: float | None,
+        on_submitted: Callable[[], None] | None = None,
     ) -> TurnResult:
         pre_snapshot = self._capture_resilient()
 
@@ -1255,6 +1263,10 @@ class TmuxAgentSession:
             if self.is_alive():
                 raise
             raise _SessionVanished(self._last_pane or "", self._last_pane is not None) from None
+
+        if on_submitted is not None:
+            with contextlib.suppress(Exception):
+                on_submitted()
 
         # 轮询直到本轮答完 / 撞上 needs_input 门（认证墙、权限门、澄清门）/ 超时。
         needs_input = self.driver.needs_input_signal

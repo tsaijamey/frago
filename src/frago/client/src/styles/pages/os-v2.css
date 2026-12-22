@@ -28,7 +28,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 7px;
+  gap: 3px;
   width: 38px;
   height: 32px;
   margin: 0 auto 6px;
@@ -45,22 +45,40 @@
   transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
 }
 
+.rail-v2-switch svg {
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  transition: color 0.16s ease;
+}
+
 .rail-v2-switch:hover {
   background: var(--bg-active);
-  border-color: var(--accent-primary);
+  border-color: var(--text-muted);
+}
+
+.rail-v2-switch:hover svg,
+.rail-v2-switch:hover .rail-v2-switch-pill,
+.rail-v2-switch:hover .rail-v2-switch-badge {
+  color: var(--text-primary);
+}
+
+.rail-v2-switch:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring-inset);
 }
 
 .rail-v2-switch-badge {
-  font-size: 9.5px;
-  font-weight: 700;
+  font-size: 11px;
+  font-weight: 600;
   line-height: 1;
-  letter-spacing: -0.02em;
-  color: var(--accent-primary);
+  color: var(--text-secondary);
+  transition: color 0.16s ease;
 }
 
 .rail--expanded .rail-v2-switch {
   width: 100%;
   justify-content: flex-start;
+  gap: 7px;
   padding: 0 10px;
   height: 34px;
   font-size: 12.5px;
@@ -74,12 +92,17 @@
 
 .rail--expanded .rail-v2-switch-pill {
   margin-left: auto;
+  flex-shrink: 0;
   font-size: 10px;
-  font-weight: 700;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(21, 179, 77, 0.14);
-  color: var(--accent-primary);
+  border: 1px solid var(--border-color);
+  background: var(--bg-active);
+  color: var(--text-secondary);
+  transition: color 0.16s ease, border-color 0.16s ease, background 0.16s ease;
 }
 
 /* ==========================================================================
@@ -569,6 +592,11 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
 
 .v2-dot.danger {
   background: var(--v2-danger);
+  box-shadow: 0 0 6px rgba(244, 93, 106, 0.58);
+}
+
+[data-theme='light'] .osv2-shell .v2-dot.danger {
+  box-shadow: none;
 }
 
 .v2-alert-dot {
@@ -742,6 +770,955 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
   border: 1px solid var(--border-strong) !important;
   backdrop-filter: blur(18px);
   box-shadow: 0 10px 28px -12px rgba(0, 0, 0, 0.35);
+}
+
+/* ==========================================================================
+ * PM-RELEASE-20261221-OS2-LAUNCH-AND-ABORT-FE-1
+ * 1. Cross-Page Launch Strip (1320px aligned, 3-state high-contrast)
+ * 2. L2 Multi-Slot Launch Placeholder Card (3-step rail + liveness guard + inline failed recovery)
+ * 3. L2 Interrupted & Failed Section (never mixed into Completed, >5 collapse toggle)
+ * 4. L3 Crimson Aborted / Error Recovery Banner, Warming Stream Card & Aside Red Dots
+ * ========================================================================== */
+@keyframes v2LaunchSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes v2LaunchRailSlide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@keyframes v2LaunchPulseSoft {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.8);
+  }
+}
+
+.osv2-shell .v2-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 2px solid rgba(22, 196, 90, 0.24);
+  border-top-color: #16c45a;
+  border-right-color: rgba(22, 196, 90, 0.56);
+  animation: v2LaunchSpin 0.85s linear infinite;
+}
+
+[data-theme='light'] .osv2-shell .v2-spinner {
+  border-color: rgba(11, 143, 56, 0.24);
+  border-top-color: #087a2f;
+  border-right-color: rgba(11, 143, 56, 0.58);
+}
+
+.osv2-shell .v2-spinner.is-sm {
+  width: 12px;
+  height: 12px;
+  border-width: 1.9px;
+}
+
+/* 1. Cross-Page Launch Strip */
+.osv2-shell .v2-xlaunch-wrap {
+  position: relative;
+  z-index: calc(var(--v2-z-chrome) - 4);
+  padding: 2px 26px 8px;
+  display: flex;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-xlaunch-bar {
+  width: 100%;
+  max-width: 1320px;
+  min-height: 46px;
+  padding: 7px 12px 7px 13px;
+  border-radius: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  position: relative;
+  overflow: hidden;
+  background: rgba(11, 34, 27, 0.96);
+  border: 1px solid rgba(22, 196, 90, 0.48);
+  box-shadow: 0 12px 30px -12px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(110, 231, 183, 0.14);
+  color: #ecfdf5;
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-bar {
+  background: #eafaf0;
+  border-color: rgba(11, 143, 56, 0.36);
+  box-shadow: 0 10px 26px -12px rgba(11, 94, 39, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  color: #0b4a20;
+}
+
+.osv2-shell .v2-xlaunch-bar.is-ready {
+  background: rgba(12, 40, 29, 0.97);
+  border-color: rgba(22, 196, 90, 0.62);
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-bar.is-ready {
+  background: #e1f8ea;
+  border-color: rgba(11, 143, 56, 0.46);
+}
+
+.osv2-shell .v2-xlaunch-bar.is-failed {
+  background: rgba(58, 19, 25, 0.96);
+  border-color: rgba(244, 93, 106, 0.50);
+  color: #ffe4e7;
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-bar.is-failed {
+  background: #fef2f2;
+  border-color: rgba(207, 47, 64, 0.36);
+  color: #8f1d2b;
+}
+
+.osv2-shell .v2-xlaunch-rail {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 2px;
+  background: rgba(22, 196, 90, 0.14);
+  overflow: hidden;
+}
+
+.osv2-shell .v2-xlaunch-rail::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 38%;
+  background: linear-gradient(90deg, transparent, var(--v2-brand-green), transparent);
+  animation: v2LaunchRailSlide 2.1s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.osv2-shell .v2-xlaunch-l {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.osv2-shell .v2-xlaunch-ico {
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-xlaunch-who {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-xlaunch-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: rgba(22, 196, 90, 0.20);
+  color: #6ee7b7;
+  border: 1px solid rgba(22, 196, 90, 0.36);
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-stage {
+  background: rgba(11, 143, 56, 0.13);
+  color: #087a2f;
+  border-color: rgba(11, 143, 56, 0.30);
+}
+
+.osv2-shell .v2-xlaunch-bar.is-failed .v2-xlaunch-stage {
+  background: rgba(244, 93, 106, 0.22);
+  color: #ff99a2;
+  border-color: rgba(244, 93, 106, 0.42);
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-bar.is-failed .v2-xlaunch-stage {
+  background: rgba(207, 47, 64, 0.12);
+  color: #b42334;
+  border-color: rgba(207, 47, 64, 0.28);
+}
+
+.osv2-shell .v2-xlaunch-prompt {
+  font-size: 12.5px;
+  opacity: 0.88;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.osv2-shell .v2-xlaunch-r {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-xlaunch-timer {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.86;
+}
+
+.osv2-shell .v2-xlaunch-more {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.10);
+  color: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-more {
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+.osv2-shell .v2-xlaunch-cta {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  background: rgba(22, 196, 90, 0.18);
+  color: #d1fae5;
+  border: 1px solid rgba(22, 196, 90, 0.44);
+  transition: filter 0.14s ease, background 0.14s ease;
+}
+
+.osv2-shell .v2-xlaunch-cta:hover {
+  filter: brightness(1.12);
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-cta {
+  background: #ffffff;
+  color: #087a2f;
+  border-color: rgba(11, 143, 56, 0.36);
+}
+
+.osv2-shell .v2-xlaunch-cta.is-solid {
+  background: var(--v2-brand-green);
+  color: #04130a;
+  border-color: transparent;
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-cta.is-solid {
+  background: var(--v2-brand-green);
+  color: #ffffff;
+}
+
+.osv2-shell .v2-xlaunch-cta.is-danger {
+  background: #e04858;
+  color: #ffffff;
+  border-color: transparent;
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-cta.is-danger {
+  background: #cf2f40;
+  color: #ffffff;
+}
+
+.osv2-shell .v2-xlaunch-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.72;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: opacity 0.14s ease, background 0.14s ease;
+}
+
+.osv2-shell .v2-xlaunch-close:hover {
+  opacity: 1;
+  background: rgba(255, 255, 255, 0.10);
+}
+
+[data-theme='light'] .osv2-shell .v2-xlaunch-close:hover {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+/* 2. L2 Launch Placeholder Card */
+.osv2-shell .v2-launch-card {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  text-align: left;
+  padding: 14px 16px 13px;
+  border-radius: 15px;
+  background: rgba(14, 32, 27, 0.86);
+  border: 1px solid rgba(22, 196, 90, 0.44);
+  box-shadow: 0 12px 28px -14px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(110, 231, 183, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-card {
+  background: rgba(238, 252, 243, 0.94);
+  border-color: rgba(11, 143, 56, 0.36);
+  box-shadow: 0 10px 24px -12px rgba(11, 94, 39, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+.osv2-shell .v2-launch-card.is-failed {
+  background: rgba(48, 18, 24, 0.86);
+  border-color: rgba(244, 93, 106, 0.48);
+  box-shadow: 0 12px 28px -14px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 160, 170, 0.10);
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-card.is-failed {
+  background: rgba(254, 244, 245, 0.97);
+  border-color: rgba(207, 47, 64, 0.36);
+  box-shadow: 0 10px 24px -12px rgba(180, 35, 52, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+.osv2-shell .v2-launch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.osv2-shell .v2-launch-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #5eead4;
+}
+
+.osv2-shell .v2-launch-status.is-green {
+  color: #4ade80;
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-status.is-green {
+  color: #087a2f;
+}
+
+.osv2-shell .v2-launch-status.is-danger {
+  color: #ff8f99;
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-status.is-danger {
+  color: #b42334;
+}
+
+.osv2-shell .v2-launch-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.osv2-shell .v2-launch-clock.is-danger {
+  color: var(--v2-danger);
+}
+
+.osv2-shell .v2-launch-prompt {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.osv2-shell .v2-launch-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(7, 13, 21, 0.44);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-steps {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+.osv2-shell .v2-lstep {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.osv2-shell .v2-lstep-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  background: rgba(148, 163, 184, 0.16);
+  color: var(--text-muted);
+}
+
+.osv2-shell .v2-lstep.is-done {
+  color: var(--text-secondary);
+}
+
+.osv2-shell .v2-lstep.is-done .v2-lstep-dot {
+  background: var(--v2-brand-green);
+  color: #04130a;
+}
+
+[data-theme='light'] .osv2-shell .v2-lstep.is-done .v2-lstep-dot {
+  color: #ffffff;
+}
+
+.osv2-shell .v2-lstep.is-active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.osv2-shell .v2-lstep.is-active .v2-lstep-dot {
+  background: var(--v2-brand-green-soft);
+  color: var(--v2-brand-green);
+  border: 1.5px solid var(--v2-brand-green);
+}
+
+.osv2-shell .v2-lstep.is-active .v2-lstep-dot::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--v2-brand-green);
+  animation: v2LaunchPulseSoft 1.4s ease-in-out infinite;
+}
+
+.osv2-shell .v2-lstep.is-fail {
+  color: #ff8f99;
+  font-weight: 600;
+}
+
+[data-theme='light'] .osv2-shell .v2-lstep.is-fail {
+  color: #b42334;
+}
+
+.osv2-shell .v2-lstep.is-fail .v2-lstep-dot {
+  background: #e04858;
+  color: #ffffff;
+}
+
+[data-theme='light'] .osv2-shell .v2-lstep.is-fail .v2-lstep-dot {
+  background: #cf2f40;
+}
+
+.osv2-shell .v2-lstep-line {
+  flex: 1;
+  height: 1px;
+  min-width: 10px;
+  background: rgba(148, 163, 184, 0.24);
+}
+
+.osv2-shell .v2-lstep-line.is-done {
+  background: rgba(22, 196, 90, 0.55);
+}
+
+[data-theme='light'] .osv2-shell .v2-lstep-line.is-done {
+  background: rgba(11, 143, 56, 0.45);
+}
+
+.osv2-shell .v2-lstep-line.is-fail {
+  background: rgba(244, 93, 106, 0.48);
+}
+
+[data-theme='light'] .osv2-shell .v2-lstep-line.is-fail {
+  background: rgba(207, 47, 64, 0.36);
+}
+
+.osv2-shell .v2-launch-liveness {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  background: rgba(22, 196, 90, 0.12);
+  border: 1px solid rgba(22, 196, 90, 0.28);
+  color: #a7f3d0;
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-liveness {
+  background: rgba(11, 143, 56, 0.08);
+  border-color: rgba(11, 143, 56, 0.24);
+  color: #087a2f;
+}
+
+.osv2-shell .v2-launch-reason {
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.48;
+  background: rgba(244, 93, 106, 0.12);
+  border: 1px solid rgba(244, 93, 106, 0.28);
+  color: #f3c4c9;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.osv2-shell .v2-launch-reason-hint {
+  opacity: 0.85;
+  font-size: 11.5px;
+}
+
+[data-theme='light'] .osv2-shell .v2-launch-reason {
+  background: rgba(207, 47, 64, 0.08);
+  border-color: rgba(207, 47, 64, 0.22);
+  color: #7f2430;
+}
+
+.osv2-shell .v2-launch-ft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.osv2-shell .v2-launch-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.osv2-shell .v2-launch-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-launch-open-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: transparent;
+  border: none;
+  padding: 2px 4px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v2-brand-green);
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-launch-open-link:hover {
+  text-decoration: underline;
+}
+
+/* 3. L2 Interrupted & Failed Section */
+.osv2-shell .v2-col-sec-gap {
+  margin-top: 20px;
+}
+
+.osv2-shell .v2-col-head.is-danger,
+.osv2-shell .v2-col-title.is-danger {
+  color: #ff8f99;
+}
+
+[data-theme='light'] .osv2-shell .v2-col-head.is-danger,
+[data-theme='light'] .osv2-shell .v2-col-title.is-danger {
+  color: #b42334;
+}
+
+.osv2-shell .v2-col-count.is-danger {
+  color: var(--v2-danger);
+  font-weight: 600;
+}
+
+.osv2-shell .v2-col-note {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  margin-left: 2px;
+}
+
+.osv2-shell .v2-task-card.is-aborted {
+  background: rgba(44, 17, 22, 0.78);
+  border-color: rgba(244, 93, 106, 0.42);
+}
+
+.osv2-shell .v2-task-card.is-aborted:hover {
+  border-color: rgba(244, 93, 106, 0.64);
+  background: rgba(54, 20, 26, 0.86);
+}
+
+[data-theme='light'] .osv2-shell .v2-task-card.is-aborted {
+  background: rgba(255, 246, 246, 0.96);
+  border-color: rgba(207, 47, 64, 0.32);
+}
+
+[data-theme='light'] .osv2-shell .v2-task-card.is-aborted:hover {
+  border-color: rgba(207, 47, 64, 0.50);
+  background: #fff1f2;
+}
+
+.osv2-shell .v2-l2-aborted-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.osv2-shell .v2-l2-aborted-age {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--v2-danger);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.osv2-shell .v2-l2-abort-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e2b9bf;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+[data-theme='light'] .osv2-shell .v2-l2-abort-desc {
+  color: #7f2b35;
+}
+
+.osv2-shell .v2-l2-resume-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #ff8f99;
+}
+
+[data-theme='light'] .osv2-shell .v2-l2-resume-link {
+  color: #cf2f40;
+}
+
+.osv2-shell .v2-abnormal-toggle-btn {
+  margin-top: 10px;
+  width: 100%;
+  height: 32px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  background: rgba(244, 93, 106, 0.10);
+  border: 1px dashed rgba(244, 93, 106, 0.34);
+  color: #ffb3ba;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.osv2-shell .v2-abnormal-toggle-btn:hover {
+  background: rgba(244, 93, 106, 0.18);
+  border-color: rgba(244, 93, 106, 0.52);
+}
+
+[data-theme='light'] .osv2-shell .v2-abnormal-toggle-btn {
+  background: #fff5f5;
+  border-color: rgba(207, 47, 64, 0.30);
+  color: #b42334;
+}
+
+[data-theme='light'] .osv2-shell .v2-abnormal-toggle-btn:hover {
+  background: #fee2e2;
+}
+
+/* 4. L3 Crimson Aborted / Error Recovery Banner */
+.osv2-shell .v2-abort-banner {
+  margin: 12px 16px 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  background: rgba(66, 20, 27, 0.94);
+  border: 1px solid rgba(244, 93, 106, 0.46);
+  box-shadow: 0 8px 24px -12px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 160, 170, 0.12);
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-banner {
+  background: #fef2f2;
+  border-color: rgba(207, 47, 64, 0.34);
+  box-shadow: 0 8px 20px -12px rgba(180, 35, 52, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+.osv2-shell .v2-abort-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.osv2-shell .v2-abort-ico {
+  color: #ff7b88;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-ico {
+  color: #cf2f40;
+}
+
+.osv2-shell .v2-abort-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: #ff8f99;
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-title {
+  color: #b42334;
+}
+
+.osv2-shell .v2-abort-desc {
+  font-size: 12px;
+  line-height: 1.48;
+  color: #e7bcc2;
+  margin-top: 3px;
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-desc {
+  color: #7f2b35;
+}
+
+.osv2-shell .v2-abort-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-abort-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  background: rgba(244, 93, 106, 0.12);
+  color: #ffb3ba;
+  border: 1px solid rgba(244, 93, 106, 0.36);
+  transition: filter 0.14s ease, background 0.14s ease;
+}
+
+.osv2-shell .v2-abort-btn.sm {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
+.osv2-shell .v2-abort-btn:hover {
+  background: rgba(244, 93, 106, 0.22);
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-btn {
+  background: #ffffff;
+  color: #b42334;
+  border-color: rgba(207, 47, 64, 0.32);
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-btn:hover {
+  background: #fff5f5;
+}
+
+.osv2-shell .v2-abort-btn.primary {
+  background: #e04858;
+  color: #ffffff;
+  border-color: transparent;
+  box-shadow: 0 6px 18px -6px rgba(224, 72, 88, 0.65);
+}
+
+.osv2-shell .v2-abort-btn.primary:hover {
+  filter: brightness(1.08);
+}
+
+[data-theme='light'] .osv2-shell .v2-abort-btn.primary {
+  background: #cf2f40;
+  color: #ffffff;
+  box-shadow: 0 6px 16px -6px rgba(207, 47, 64, 0.45);
+}
+
+.osv2-shell .v2-l3-resume-toast {
+  margin-bottom: 6px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  background: var(--v2-brand-green-soft);
+  border: 1px solid var(--v2-brand-green-border);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--v2-brand-green);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.osv2-shell .v2-l3-composer-wrap.is-resumed-highlight {
+  border-top-color: var(--v2-brand-green-border);
+}
+
+/* 5. L3 Warming Stream Card & Clock */
+.osv2-shell .v2-l3-warm-clock {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v2-brand-green);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.osv2-shell .v2-warm-stream {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+}
+
+.osv2-shell .v2-warm-user-msg {
+  padding: 12px 15px;
+  border-radius: 13px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.osv2-shell .v2-warm-user-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.osv2-shell .v2-warm-user-text {
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.osv2-shell .v2-warm-card {
+  position: relative;
+  overflow: hidden;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(14, 32, 27, 0.72);
+  border: 1px solid rgba(22, 196, 90, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+[data-theme='light'] .osv2-shell .v2-warm-card {
+  background: rgba(238, 252, 243, 0.90);
+  border-color: rgba(11, 143, 56, 0.30);
+}
+
+.osv2-shell .v2-warm-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* 6. L3 Sibling Row Danger Linkage */
+.osv2-shell .v2-sibling-row.is-danger {
+  color: #ffb3ba;
+}
+
+[data-theme='light'] .osv2-shell .v2-sibling-row.is-danger {
+  color: #b42334;
+}
+
+.osv2-shell .v2-sibling-row.is-danger.active {
+  background: rgba(244, 93, 106, 0.14);
+  border: 1px solid rgba(244, 93, 106, 0.30);
+}
+
+[data-theme='light'] .osv2-shell .v2-sibling-row.is-danger.active {
+  background: #fef2f2;
+  border: 1px solid rgba(207, 47, 64, 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .osv2-shell .v2-spinner,
+  .osv2-shell .v2-xlaunch-rail::after,
+  .osv2-shell .v2-lstep.is-active .v2-lstep-dot::after {
+    animation: none;
+  }
 }
 
 /* P0-3: Shell 层会话启动认领/失败重试悬浮条 */

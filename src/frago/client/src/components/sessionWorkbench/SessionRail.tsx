@@ -38,6 +38,7 @@ import SessionItem, {
 } from './SessionItem';
 import NewSessionModal from './NewSessionModal';
 import { useSessionPins, type SessionPinsState } from '@/hooks/useSessionPins';
+import { useProjectedSessionList } from '@/hooks/useOptimisticSessionProjection';
 import type { SessionTodayState } from '@/hooks/useSessionToday';
 import type { SessionViewsState } from '@/hooks/useSessionViews';
 import type { ForYouState } from '@/hooks/useForYou';
@@ -178,7 +179,19 @@ export default function SessionRail({
   isInboxOpen = false,
   onOpenInbox,
 }: SessionRailProps) {
-  const { sessions, todaySessions, visible, loading, error, filter, setFilter, reload } = state;
+  const {
+    sessions: rawSessions,
+    todaySessions: rawTodaySessions,
+    visible: rawVisible,
+    loading,
+    error,
+    filter,
+    setFilter,
+    reload,
+  } = state;
+  const sessions = useProjectedSessionList(rawSessions);
+  const todaySessions = useProjectedSessionList(rawTodaySessions);
+  const visible = useProjectedSessionList(rawVisible);
   const { t } = useTranslation();
   const showToast = useAppStore((s) => s.showToast);
   const openSearch = useUIStore((s) => s.setSessionSearchOpen);

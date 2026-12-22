@@ -31,7 +31,7 @@
  * 自己纳管的槽位）。这一侧 NEVER 自己拼路径去写——那正是契约要拦的那件事。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Check, ChevronDown, ChevronRight, FolderPlus, Image, Loader2, RefreshCw, X } from 'lucide-react';
 import DialogShell from './DialogShell';
@@ -133,6 +133,9 @@ export default function EmployeeDetailDialog({
   /** 宿主没接手时，新建成功就由这里自己把弹窗切成详情态。 */
   const [createdPost, setCreatedPost] = useState<EmployeePost | null>(null);
   const activePost = post ?? createdPost;
+  const activePostId = activePost?.member_post_id ?? null;
+  const activePostRef = useRef<EmployeePost | null>(activePost);
+  activePostRef.current = activePost;
   const isCreate = activePost === null;
 
   const [detail, setDetail] = useState<EmployeeDetail | null>(null);
@@ -236,14 +239,14 @@ export default function EmployeeDetailDialog({
     }
   }, [clients.disabledHarnesses, isCreate, kernel, open, preferredDefaultKernel]);
 
-  // 换一个员工就把整块重建：上一个人的领地路径留在框里，人一按保存就把它写到新的那个
-  // 员工名下了。
+  // 换一个员工（按 member_post_id 身份边界）才把整块重建；同员工后台刷新产生新对象引用时绝不覆写未保存编辑。
   useEffect(() => {
     if (!open) {
       // 窗关了就丢掉「刚建好」的标记：下次再开这个窗是另一件事，不该还挂着上一轮的提示。
       setJustCreatedId(null);
       return;
     }
+    const currentPost = activePostRef.current;
     setSaveError(null);
     setSavedNote(null);
     setDataError(null);
@@ -262,7 +265,7 @@ export default function EmployeeDetailDialog({
     setCustomRecipe('');
     setCustomSkill('');
 
-    if (!activePost) {
+    if (!currentPost) {
       setDetail(null);
       setDetailError(null);
       setMemberPostId('');
@@ -284,28 +287,28 @@ export default function EmployeeDetailDialog({
 
     setDetail(null);
     setDetailError(null);
-    setMemberPostId(activePost.member_post_id);
-    setTitle(activePost.title);
-    setKernel(activePost.agent_kernel);
+    setMemberPostId(currentPost.member_post_id);
+    setTitle(currentPost.title);
+    setKernel(currentPost.agent_kernel);
     // 缺字段的历史员工一律按跟随档解——那正是服务端读出来的值，界面照它显示。
-    setKernelMode(activePost.kernel_mode === 'pinned' ? 'pinned' : 'follow_main');
-    setColor(resolveEmployeeColor(activePost.color, activePost.member_post_id));
+    setKernelMode(currentPost.kernel_mode === 'pinned' ? 'pinned' : 'follow_main');
+    setColor(resolveEmployeeColor(currentPost.color, currentPost.member_post_id));
     setColorTouched(true);
-    setDescription(activePost.description);
-    setWorkScope(activePost.work_scope);
-    setCwd(activePost.cwd);
-    setSlotList([...activePost.data_slots]);
-    setDomainList([...activePost.knowledge_domains]);
-    setRecipeList([...activePost.recipes]);
-    setSkillList([...(activePost.skills ?? [])]);
-  }, [open, activePost]);
+    setDescription(currentPost.description);
+    setWorkScope(currentPost.work_scope);
+    setCwd(currentPost.cwd);
+    setSlotList([...currentPost.data_slots]);
+    setDomainList([...currentPost.knowledge_domains]);
+    setRecipeList([...currentPost.recipes]);
+    setSkillList([...(currentPost.skills ?? [])]);
+  }, [open, activePostId]);
 
   // 详情只在窗开着、且正看着某个员工时取。取不到时上半部分照常可编（编制本来就在 `post`
   // 里），只有领地那一段说取不到——整块拦下来会让人连改个说明都做不成。
   useEffect(() => {
-    if (!open || !activePost) return;
+    if (!open || !activePostId) return;
     let alive = true;
-    fetchEmployee(activePost.member_post_id)
+    fetchEmployee(activePostId)
       .then((d) => {
         if (!alive) return;
         setDetail(d);
@@ -320,7 +323,7 @@ export default function EmployeeDetailDialog({
     return () => {
       alive = false;
     };
-  }, [open, activePost, t]);
+  }, [open, activePostId, t]);
 
   const pinnedDisabledBlocked = kernelMode === 'pinned' && isSelectedKernelDisabled;
   const canSave =
