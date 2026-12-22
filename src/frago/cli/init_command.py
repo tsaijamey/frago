@@ -2,8 +2,7 @@
 frago init command implementation
 
 Provides interactive environment initialization features:
-- Parallel dependency checking (Node.js, Claude Code)
-- Smart installation of missing components
+- Parallel dependency checking (built-in frago-core and optional tools such as Node.js and tmux)
 - Authentication method configuration (official vs custom endpoint)
 - Configuration persistence and updates
 """
@@ -134,10 +133,11 @@ def init(
     non_interactive: bool = False,
 ) -> None:
     """
-    Initialize Frago development environment
+    Initialize Frago environment
 
-    Check and install Claude Code via the official installer, then configure
-    authentication and channel setup.
+    Check the built-in frago-core runtime and optional CLI dependencies for
+    active agent harnesses, then configure authentication, channel setup, and
+    browser environment.
     """
     # Show configuration only
     if show_config:
@@ -155,7 +155,7 @@ def init(
     # Load existing configuration
     existing_config = load_config() if config_exists() else None
 
-    # 1. Dependency check (Claude Code)
+    # 1. Dependency check (built-in frago-core and optional tools)
     deps_satisfied = True
     if not skip_deps:
         deps_satisfied = _check_and_install_dependencies(non_interactive)

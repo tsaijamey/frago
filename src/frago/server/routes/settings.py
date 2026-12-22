@@ -1503,6 +1503,7 @@ class ConnectionsResponse(BaseModel):
     bindings: list[RoleBindingResponse]
     vendor_cores: list[VendorCoreResponse]
     harnesses: list[HarnessBindingResponse] = []
+    disabled_harnesses: list[str] = []
 
 
 class BindRoleRequest(BaseModel):
@@ -1570,7 +1571,7 @@ async def get_connections() -> ConnectionsResponse:
         DISPLAY_NAMES,
         HARNESS_CONFIG_PATHS,
         HARNESS_PROTOCOLS,
-        HARNESS_TARGETS,
+        active_harness_targets,
         read_native_model,
         target_status,
     )
@@ -1600,8 +1601,6 @@ async def get_connections() -> ConnectionsResponse:
 
     ranking_snap = load_latest_snapshot()
     sub_by_agent = get_harness_subscription_status_map(ranking_snap)
-
-    from frago.init.profile_targets import active_harness_targets
 
     harnesses: list[HarnessBindingResponse] = []
     by_id = {p.id: p for p in store.profiles}
@@ -1663,11 +1662,14 @@ async def get_connections() -> ConnectionsResponse:
             )
         )
 
+    from frago.ontology.runtime import DISABLED_AGENT_KERNELS
+
     return ConnectionsResponse(
         connections=connections,
         bindings=bindings,
         vendor_cores=_vendor_cores(),
         harnesses=harnesses,
+        disabled_harnesses=sorted(DISABLED_AGENT_KERNELS),
     )
 
 

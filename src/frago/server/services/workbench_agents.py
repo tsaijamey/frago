@@ -352,6 +352,8 @@ class RoleKernelDefault:
     blocked: bool
     #: 失效原因代号，见 :data:`REASON_*` 与本体层的 ``REASON_DEFAULT_*``。
     block_reason: str | None
+    #: 当存量配置命中代码层临时禁用内核并优雅自动回退时，透传被回退的原内核 ID（如 ``"claude"``）；非回退态为 None。
+    fallback_from: str | None = None
 
 
 def _role_default(role: str) -> RoleKernelDefault:
@@ -373,6 +375,7 @@ def _role_default(role: str) -> RoleKernelDefault:
         availability=decision.availability,
         blocked=decision.blocked,
         block_reason=decision.block_reason,
+        fallback_from=decision.fallback_from,
     )
 
 
