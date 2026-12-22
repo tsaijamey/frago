@@ -76,6 +76,8 @@ describe('useAgentClients 快照缓存、请求合并与预热', () => {
     const warmPromise = warmupAgentClients();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(h1.result.current.ready).toBe(false);
+    expect(h2.result.current.ready).toBe(false);
     expect(h1.result.current.loading).toBe(true);
     expect(h2.result.current.loading).toBe(true);
 
@@ -85,6 +87,8 @@ describe('useAgentClients 快照缓存、请求合并与预热', () => {
     });
 
     await waitFor(() => {
+      expect(h1.result.current.ready).toBe(true);
+      expect(h2.result.current.ready).toBe(true);
       expect(h1.result.current.loading).toBe(false);
       expect(h2.result.current.loading).toBe(false);
     });
@@ -111,6 +115,7 @@ describe('useAgentClients 快照缓存、请求合并与预热', () => {
 
     const { result } = renderHook(() => useAgentClients(true));
     // 首帧即已有完整清单且非 loading，无需干等后端探测返回
+    expect(result.current.ready).toBe(true);
     expect(result.current.loading).toBe(false);
     expect(result.current.agents.map((a) => a.agent_type)).toEqual(['claude', 'agy']);
 

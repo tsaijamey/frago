@@ -9,11 +9,16 @@
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import i18n from '@/i18n';
 import Composer from '@/components/sessionWorkbench/Composer';
 import { useClaudeUsage } from '@/hooks/useClaudeUsage';
-import { resetAgentClientsCache, warmupAgentClients } from '@/hooks/useAgentClients';
+import {
+  isAgentClientsReady,
+  resetAgentClientsCache,
+  useAgentClients,
+  warmupAgentClients,
+} from '@/hooks/useAgentClients';
 
 const apiMocks = vi.hoisted(() => ({
   getClaudeUsage: vi.fn(),
@@ -58,14 +63,18 @@ vi.mock('@/api/client', async (importOriginal) => {
   };
 });
 
-vi.mock('@/hooks/useWebSocket', () => ({
-  useWebSocket: vi.fn(() => ({
+const wsMock = vi.hoisted(() => ({
+  useWebSocket: vi.fn((_options?: { enabled?: boolean; messageTypes?: unknown; onMessage?: unknown }) => ({
     isConnected: false,
     lastMessage: null,
     connect: vi.fn(),
     disconnect: vi.fn(),
     send: vi.fn(),
   })),
+}));
+
+vi.mock('@/hooks/useWebSocket', () => ({
+  useWebSocket: wsMock.useWebSocket,
 }));
 
 vi.mock('@/hooks/useEmployees', async (importOriginal) => {
@@ -139,6 +148,139 @@ describe('De-Claude 全前端收敛与历史只读兼容', () => {
     const { result: cacheDisabled } = renderHook(() => useClaudeUsage());
     expect(cacheDisabled.current).toBeNull();
     expect(apiMocks.getClaudeUsage).not.toHaveBeenCalled();
+  });
+
+  it('全新无 localStorage 缓存冷启动首帧（agent-clients pending 期间）零 /api/system/claude-usage 请求且不订阅 WS，就绪后按 disabled_harnesses 放行或拦截', async () => {
+    localStorage.clear();
+    resetAgentClientsCache();
+
+    const sampleUsage = {
+      available: true,
+      session: { percent: 42, resets_at: '22:00' },
+      week_all: null,
+      week_model: null,
+      checked_at: '2026-12-22T03:00:00Z',
+      error: null,
+    };
+    apiMocks.getClaudeUsage.mockResolvedValue(sampleUsage);
+
+    // 场景 1：冷启动首帧 agent-clients 请求悬而未决，随后返回 disabled_harnesses: ['claude']
+    let resolveDisabledFetch!: (res: unknown) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveDisabledFetch = resolve;
+          }),
+      ),
+    );
+
+    expect(isAgentClientsReady()).toBe(false);
+    const clientsHook = renderHook(() => useAgentClients(true));
+    const usageHook = renderHook(() => useClaudeUsage({ disabled: false }));
+
+    // pending 期间：未就绪、0 次 HTTP 请求、WS 订阅保持关闭
+    expect(clientsHook.result.current.ready).toBe(false);
+    expect(usageHook.result.current).toBeNull();
+    expect(apiMocks.getClaudeUsage).not.toHaveBeenCalled();
+    expect(wsMock.useWebSocket).toHaveBeenCalled();
+    expect(
+      wsMock.useWebSocket.mock.calls.every((call) => call[0]?.enabled === false),
+    ).toBe(true);
+
+    // agent-clients 返回 claude 已禁用：就绪态翻 true，仍保持 0 次 HTTP 请求与 WS 关闭
+    await act(async () => {
+      resolveDisabledFetch({
+        ok: true,
+        json: async () => ({
+          agents: [
+            {
+              agent_type: 'agy',
+              display_name: 'Antigravity CLI',
+              installed: true,
+              path: '/usr/local/bin/agy',
+              family: 'agy',
+              selectable: true,
+              reason: null,
+              id_origin: 'claimed',
+            },
+          ],
+          default: 'agy',
+          disabled_harnesses: ['claude'],
+        }),
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(clientsHook.result.current.ready).toBe(true);
+    });
+    expect(isAgentClientsReady()).toBe(true);
+    expect(usageHook.result.current).toBeNull();
+    expect(apiMocks.getClaudeUsage).not.toHaveBeenCalled();
+    expect(
+      wsMock.useWebSocket.mock.calls.every((call) => call[0]?.enabled === false),
+    ).toBe(true);
+
+    clientsHook.unmount();
+    usageHook.unmount();
+
+    // 场景 2：冷启动首帧 pending 期间同样 0 请求；待返回 claude 未禁用时才发起 1 次请求并启用 WS 订阅
+    vi.clearAllMocks();
+    apiMocks.getClaudeUsage.mockResolvedValue(sampleUsage);
+    localStorage.clear();
+    resetAgentClientsCache();
+
+    let resolveEnabledFetch!: (res: unknown) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveEnabledFetch = resolve;
+          }),
+      ),
+    );
+
+    const enabledUsageHook = renderHook(() => useClaudeUsage({ disabled: false }));
+    const warmPromise = warmupAgentClients();
+
+    expect(isAgentClientsReady()).toBe(false);
+    expect(apiMocks.getClaudeUsage).not.toHaveBeenCalled();
+    expect(
+      wsMock.useWebSocket.mock.calls.every((call) => call[0]?.enabled === false),
+    ).toBe(true);
+
+    await act(async () => {
+      resolveEnabledFetch({
+        ok: true,
+        json: async () => ({
+          agents: [
+            {
+              agent_type: 'claude',
+              display_name: 'Claude Code',
+              installed: true,
+              path: '/usr/local/bin/claude',
+              family: 'claude-code',
+              selectable: true,
+              reason: null,
+              id_origin: 'caller',
+            },
+          ],
+          default: 'claude',
+          disabled_harnesses: [],
+        }),
+      });
+      await warmPromise;
+    });
+
+    await waitFor(() => {
+      expect(apiMocks.getClaudeUsage).toHaveBeenCalledTimes(1);
+      expect(enabledUsageHook.result.current).toEqual(sampleUsage);
+    });
+    const lastWsCall = wsMock.useWebSocket.mock.calls[wsMock.useWebSocket.mock.calls.length - 1];
+    expect(lastWsCall?.[0]?.enabled).toBe(true);
   });
 
   it('GeneralSettings 洁净 4 行连接表、Danger Zone 自动选中可用外部底座，且展示存量默认回退提示条', async () => {

@@ -4,9 +4,11 @@
  * **界面不轮询。** 探测本身要跑一次 claude、花三秒钟，那是服务端每十分钟做一次的事；
  * 这边打开时读一次缓存，之后等服务端在数变了时推过来。
  *
- * **代码层禁用态静默跳过**：当后端 `disabled_harnesses` 包含 `claude`（或调用方显式传入
- * `disabled: true`）时，直接跳过网络请求并忽略 WS 推送，返回 `null`，确保侧边栏与 OS 2.0
- * 零残留、零小红点、零无效请求。
+ * **首帧就绪与代码层禁用双门控**：
+ * - 在全新无 localStorage 缓存的浏览器冷启动首帧，等待 `useAgentClients` 完成首次就绪
+ *   （命中缓存或首次 `/api/workbench/agents` 返回）后再决定是否拉取，避免冷启动竞态抢跑请求；
+ * - 当 `disabled: true`、后端 `disabled_harnesses` 包含 `claude` 或客户端清单尚未就绪时，
+ *   既不发起 `/api/system/claude-usage` HTTP 请求，也不订阅对应 WS 事件。
  */
 
 import { useCallback, useEffect, useState } from 'react';
@@ -15,6 +17,7 @@ import { MessageType } from '@/api/websocket';
 import { useWebSocket } from './useWebSocket';
 import {
   getCachedDisabledHarnesses,
+  isAgentClientsReady,
   subscribeAgentClientsCache,
 } from './useAgentClients';
 import { isHarnessDisabled } from '@/ontology/readonlyProjection';
@@ -28,24 +31,32 @@ export interface UseClaudeUsageOptions {
 }
 
 export function useClaudeUsage(options?: UseClaudeUsageOptions): ClaudeUsage | null {
-  const [cacheDisabled, setCacheDisabled] = useState<boolean>(() =>
-    isHarnessDisabled('claude', getCachedDisabledHarnesses()),
-  );
+  const [clientsGate, setClientsGate] = useState<{ ready: boolean; disabled: boolean }>(() => ({
+    ready: isAgentClientsReady(),
+    disabled: isHarnessDisabled('claude', getCachedDisabledHarnesses()),
+  }));
   const [usage, setUsage] = useState<ClaudeUsage | null>(null);
 
   useEffect(() => {
     const sync = () => {
-      setCacheDisabled(isHarnessDisabled('claude', getCachedDisabledHarnesses()));
+      const ready = isAgentClientsReady();
+      const disabled = isHarnessDisabled('claude', getCachedDisabledHarnesses());
+      setClientsGate((prev) =>
+        prev.ready === ready && prev.disabled === disabled ? prev : { ready, disabled },
+      );
     };
     sync();
     return subscribeAgentClientsCache(sync);
   }, []);
 
-  const isDisabled = Boolean(options?.disabled || cacheDisabled);
+  const isDisabled = Boolean(options?.disabled || clientsGate.disabled);
+  const canLoad = !isDisabled && clientsGate.ready;
 
   useEffect(() => {
-    if (isDisabled) {
-      setUsage(null);
+    if (!canLoad) {
+      if (isDisabled) {
+        setUsage(null);
+      }
       return;
     }
     let alive = true;
@@ -65,11 +76,11 @@ export function useClaudeUsage(options?: UseClaudeUsageOptions): ClaudeUsage | n
     return () => {
       alive = false;
     };
-  }, [isDisabled]);
+  }, [canLoad, isDisabled]);
 
   const onMessage = useCallback(
     (message: { data?: Record<string, unknown> }) => {
-      if (isDisabled) return;
+      if (!canLoad) return;
       const data = message.data?.data as ClaudeUsage | undefined;
       if (!data) return;
       if (data.disabled || !data.available) {
@@ -78,10 +89,10 @@ export function useClaudeUsage(options?: UseClaudeUsageOptions): ClaudeUsage | n
         setUsage(data);
       }
     },
-    [isDisabled],
+    [canLoad],
   );
 
-  useWebSocket({ messageTypes: USAGE_TYPES, onMessage, enabled: !isDisabled });
+  useWebSocket({ messageTypes: USAGE_TYPES, onMessage, enabled: canLoad });
 
   return isDisabled ? null : usage;
 }
