@@ -70,15 +70,118 @@ from frago.ontology import (
     TriplePattern,
     project_employee_post_dict,
 )
+from frago.ontology.runtime import (
+    REPORTING_MAX_INTERNAL_NOTICE_CHARS,
+    REPORTING_MAX_RENDERED_CHARS,
+    REPORTING_MAX_SLIM_CHARS,
+    ReportingAudienceState,
+    derive_reporting_audience_state,
+    get_reporting_archetype_policy,
+    normalize_reporting_profile,
+    reporting_policy_signature,
+)
 
 _UNSET: Any = object()
+
+_INTERNAL_COLLAB_NOTICE: str = (
+    "【内部协同】免强求对人汇报腔，保持简洁精确、便于下游消费（安全与交接卡照旧）。"
+)
+_HUMAN_BRIEF_TAIL: str = "本轮为无人值守定时简报，禁调 `frago app ask`。"
+_EXTERNAL_CLIENT_HEADER_RULE: str = (
+    "隔离红线高于通用规范，禁露 `file://`、本机路径、内部工具、知识域或同侪名录。"
+)
+
+
+def _render_reporting_guidance_lines(
+    record: EmployeePostRecord,
+    *,
+    effective_audience: str,
+    slim_context: bool,
+) -> list[str]:
+    """Render audience-aware reporting guidance (≤300 chars direct/brief/client, ≤45 chars internal, ≤40 chars slim)."""
+    if effective_audience == ReportingAudienceState.INTERNAL_COLLAB.value:
+        return [_INTERNAL_COLLAB_NOTICE[:REPORTING_MAX_INTERNAL_NOTICE_CHARS]]
+
+    profile = record.reporting_profile
+    is_brief = effective_audience == ReportingAudienceState.HUMAN_BRIEF.value
+    is_external = effective_audience == ReportingAudienceState.EXTERNAL_CLIENT.value
+
+    if profile is None:
+        if slim_context:
+            if is_external:
+                return ["【客户隔离】禁露内部痕迹，仅答成品"]
+            if is_brief:
+                return ["【定时简报】禁调 frago app ask"]
+            return []
+        if is_external:
+            return [f"【外部客户隔离】{_EXTERNAL_CLIENT_HEADER_RULE}"]
+        if is_brief:
+            return [f"【受众态】{_HUMAN_BRIEF_TAIL}"]
+        return []
+
+    arch = get_reporting_archetype_policy(profile.get("archetype"))
+    label = arch["label"] if arch else str(profile.get("archetype") or "")
+    lead_with = profile.get("lead_with") or (arch["lead_with"] if arch else "")
+    must_include = profile.get("must_include") or (arch["must_include"] if arch else [])
+    avoid = profile.get("avoid") or (arch["avoid"] if arch else [])
+    evidence = profile.get("evidence_standard") or (arch["evidence_standard"] if arch else "")
+    custom_note = profile.get("custom_note") or ""
+
+    if slim_context:
+        if is_external:
+            return ["【客户隔离】禁露内部痕迹；先讲成品结论"[:REPORTING_MAX_SLIM_CHARS]]
+        if is_brief:
+            return [f"【定时简报】{label}；禁交互卡"[:REPORTING_MAX_SLIM_CHARS]]
+        compact = f"【汇报】{label}；先讲{lead_with}"
+        return [compact[:REPORTING_MAX_SLIM_CHARS]]
+
+    header = "【对人汇报语言（仅面向人类/客户交付时生效）】"
+    top_lines = [header]
+    if is_external:
+        top_lines.append(_EXTERNAL_CLIENT_HEADER_RULE)
+    tail_lines = [_HUMAN_BRIEF_TAIL] if is_brief else []
+
+    body_candidates: list[str] = []
+    if lead_with:
+        body_candidates.append(f"先讲：{lead_with}")
+    if must_include:
+        body_candidates.append(f"必含：{'、'.join(must_include)}")
+    if avoid:
+        body_candidates.append(f"忌：{'、'.join(avoid)}")
+    if evidence:
+        body_candidates.append(f"证据：{evidence}")
+    if custom_note:
+        body_candidates.append(f"要点：{custom_note}")
+
+    fixed_overhead = len("\n".join(top_lines + tail_lines))
+    budget = max(0, REPORTING_MAX_RENDERED_CHARS - fixed_overhead - 1)
+    chosen_body: list[str] = []
+    used = 0
+    for seg in body_candidates:
+        sep = 1 if chosen_body else 0
+        if used + sep + len(seg) <= budget:
+            chosen_body.append(seg)
+            used += sep + len(seg)
+        else:
+            remain = budget - used - sep
+            if remain >= 8:
+                chosen_body.append(seg[: remain - 1] + "…")
+                used += sep + remain
+            break
+
+    rendered_lines = top_lines + chosen_body + tail_lines
+    joined = "\n".join(rendered_lines)
+    if len(joined) > REPORTING_MAX_RENDERED_CHARS:
+        joined = joined[:REPORTING_MAX_RENDERED_CHARS]
+    return joined.splitlines()
+
 
 _CONTEXT_BLOCK_CACHE_LOCK = threading.Lock()
 _CONTEXT_BLOCK_CACHE_MAX = 64
 _CONTEXT_BLOCK_CACHE_TTL_S = 30.0
-# key=(abs_emp_dir, post_id, limit_per_slot, slim_context) -> (cached_mono, fingerprint, block_str)
+# key=(abs_emp_dir, post_id, limit_per_slot, slim_context, effective_audience) -> (cached_mono, fingerprint, block_str)
 _CONTEXT_BLOCK_CACHE: OrderedDict[
-    tuple[str, str, int, bool], tuple[float, tuple[Any, ...], str]
+    tuple[str, str, int, bool, str], tuple[float, tuple[Any, ...], str]
 ] = OrderedDict()
 
 
@@ -135,6 +238,7 @@ def _context_block_fingerprint(
         _path_sig(home / "model-ranking" / "latest.json"),
         _path_sig(home / "model-ranking" / "quota-signals.json"),
     )
+    policy_sig = reporting_policy_signature()
     return (
         post_sig,
         ledger_sig,
@@ -142,6 +246,7 @@ def _context_block_fingerprint(
         peer_sigs,
         slot_sigs,
         ranking_sig,
+        policy_sig,
     )
 
 
@@ -200,11 +305,13 @@ class EmployeeOntologyService:
         skills: Sequence[str] | None = None,
         color: str | None = None,
         avatar: dict[str, Any] | None = None,
+        reporting_profile: dict[str, Any] | None = None,
+        clear_reporting_profile: bool = False,
     ) -> tuple[EmployeePostRecord, EmployeePostProjection]:
         """Create or update an employee post after validating its ontology shadow projection.
 
-        ``work_scope``、``cwd``、``allowed_commands``、``skills``、``color`` 与 ``avatar`` 给 ``None`` 表示「这一栏不动」，
-        沿用磁盘上已有的值：改一条领地绑定不该顺手把岗位的工作范畴、默认技能或自定义头像抹掉。
+        ``work_scope``、``cwd``、``allowed_commands``、``skills``、``color``、``avatar`` 与 ``reporting_profile``
+        给 ``None`` 表示「这一栏不动」，沿用磁盘上已有的值；显式清空汇报档案须传 ``clear_reporting_profile=True``。
         """
         from frago.ontology.runtime import is_kernel_disabled
 
@@ -229,6 +336,16 @@ class EmployeeOntologyService:
                 role_type
                 if role_type is not None
                 else (existing.role_type if existing else None)
+            ),
+            # None = 这一栏不动，防旧版前端保存时清空；显式清空须传 clear_reporting_profile=True。
+            reporting_profile=(
+                None
+                if clear_reporting_profile
+                else (
+                    normalize_reporting_profile(reporting_profile)
+                    if reporting_profile is not None
+                    else (existing.reporting_profile if existing else None)
+                )
             ),
             description=description,
             work_scope=(
@@ -296,11 +413,14 @@ class EmployeeOntologyService:
         allowed_commands: Sequence[str] = (),
         skills: Sequence[str] = (),
         color: str | None = None,
+        reporting_profile: dict[str, Any] | None = None,
+        clear_reporting_profile: bool = False,
     ) -> tuple[EmployeePostRecord, EmployeePostProjection]:
         """Bind additional territory assets or switch the `AgentKernel` (~R) on an existing post (+R).
 
         ``work_scope`` 与 ``cwd`` 只有显式给了值才覆盖：其余几栏都是「追加」，这两栏是
-        「整体替换」，``None`` 与空串的区别在这里必须保住。
+        「整体替换」，``None`` 与空串的区别在这里必须保住。``reporting_profile`` 同样
+        ``None`` = 不动；显式清空须传 ``clear_reporting_profile=True``。
         """
         post_id = validate_post_id(member_post_id)
         record = get_post(post_id, base_dir=self._base_dir)
@@ -310,6 +430,10 @@ class EmployeeOntologyService:
             record.agent_kernel = agent_kernel
         if role_type is not None:
             record.role_type = role_type
+        if clear_reporting_profile:
+            record.reporting_profile = None
+        elif reporting_profile is not None:
+            record.reporting_profile = normalize_reporting_profile(reporting_profile)
         if work_scope is not None:
             record.work_scope = work_scope
         if cwd is not None:
@@ -843,6 +967,7 @@ class EmployeeOntologyService:
         record: EmployeePostRecord | None = None,
         ledger: EmployeeLedger | None | Any = _UNSET,
         slim_context: bool = False,
+        reporting_audience: str | None = None,
     ) -> str:
         """Render the block prepended to the first message of a new conversation for this post.
 
@@ -870,11 +995,21 @@ class EmployeeOntologyService:
         if record is None:
             raise KeyError(f"Employee post '{post_id}' does not exist.")
 
-        cache_key: tuple[str, str, int, bool] | None = None
+        effective_audience = derive_reporting_audience_state(
+            reporting_profile=record.reporting_profile,
+            explicit_audience=reporting_audience,
+        )
+        cache_key: tuple[str, str, int, bool, str] | None = None
         cache_fp: tuple[Any, ...] | None = None
         if use_cache:
             emp_dir = employees_dir(self._base_dir)
-            cache_key = (os.path.abspath(emp_dir), post_id, int(limit_per_slot), bool(slim_context))
+            cache_key = (
+                os.path.abspath(emp_dir),
+                post_id,
+                int(limit_per_slot),
+                bool(slim_context),
+                effective_audience,
+            )
             cache_fp = _context_block_fingerprint(
                 emp_dir, post_id, record, slim_context=slim_context
             )
@@ -902,7 +1037,8 @@ class EmployeeOntologyService:
         slim_attr = ' context_mode="slim"' if slim_context else ""
         lines: list[str] = [
             f'<frago-employee id="{record.member_post_id}" title="{record.title}" '
-            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}"{slim_attr}>'
+            f'kernel="{record.agent_kernel}" role_type="{role_type_attr}" '
+            f'audience="{effective_audience}"{slim_attr}>'
         ]
 
         lines.append("【员工身份与工作范畴】")
@@ -931,6 +1067,14 @@ class EmployeeOntologyService:
                 "均按本岗位的执行准则、数据底账与配方工具链推进；但必须死守**职责围栏**——"
                 "「非我职责绝对不由我来处理，遇到非本岗问题应移交下方花名册中的对口同侪处理」。"
             )
+        reporting_lines = _render_reporting_guidance_lines(
+            record,
+            effective_audience=effective_audience,
+            slim_context=slim_context,
+        )
+        if reporting_lines:
+            lines.append("")
+            lines.extend(reporting_lines)
         lines.append("")
         if record.member_post_id == "desktop-operator":
             lines.append("【桌面主操作员核心范式：像人类使用操作系统一样使用 Agent OS（最捷径原则与两层硬边界）】")
@@ -1317,10 +1461,12 @@ class EmployeeOntologyService:
         model_attr = f' model="{model.strip()}"' if model and model.strip() else ""
         lines: list[str] = [
             f'<frago-employee-clone id="{record.member_post_id}" '
-            f'parent_session="{clean_parent}" depth="1" role_type="execution"'
+            f'parent_session="{clean_parent}" depth="1" role_type="execution" '
+            f'audience="internal_collab"'
             f"{label_attr}{harness_attr}{profile_attr}{model_attr}>"
         ]
         lines.append("【同岗分身身份与执行纪律（depth=1 封顶）】")
+        lines.append(_INTERNAL_COLLAB_NOTICE[:REPORTING_MAX_INTERNAL_NOTICE_CHARS])
         lines.append(
             f"你是 `{record.member_post_id}`（{record.title}）的 1 层同岗分身（父会话：`{clean_parent or 'unknown'}`），"
             "完整继承本岗专业职责、红线、知识域、配方与数据槽位："
@@ -1960,6 +2106,11 @@ DEFAULT_STOCK_EMPLOYEE_SPEC: dict[str, Any] = {
     "recipes": [],
     "data_slots": [],
     "schedule_ids": [],
+    "reporting_profile": {
+        "archetype": "research_and_evidence",
+        "audience": "owner",
+        "custom_note": "区分信号有效与历史拟合，标明本地数据/配方出处与失效边界。",
+    },
 }
 
 
@@ -1995,6 +2146,7 @@ def ensure_builtin_stock_employee(
         recipes=DEFAULT_STOCK_EMPLOYEE_SPEC["recipes"],
         data_slots=DEFAULT_STOCK_EMPLOYEE_SPEC["data_slots"],
         schedule_ids=DEFAULT_STOCK_EMPLOYEE_SPEC["schedule_ids"],
+        reporting_profile=DEFAULT_STOCK_EMPLOYEE_SPEC.get("reporting_profile"),
     )
     return record
 
@@ -2023,6 +2175,11 @@ DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC: dict[str, Any] = {
     "recipes": [],
     "data_slots": [],
     "schedule_ids": [],
+    "reporting_profile": {
+        "archetype": "operations_and_org",
+        "audience": "owner",
+        "custom_note": "汇报桌面实际所见与终态，遵循 ambient/narration 双层语音规范。",
+    },
 }
 
 
@@ -2063,6 +2220,7 @@ def ensure_builtin_desktop_operator_employee(
         agent_kernel=resolved_kernel,
         role_type=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["role_type"],
         description=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["description"],
+        reporting_profile=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC.get("reporting_profile"),
         work_scope=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["work_scope"],
         knowledge_domains=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["knowledge_domains"],
         recipes=DEFAULT_DESKTOP_OPERATOR_EMPLOYEE_SPEC["recipes"],

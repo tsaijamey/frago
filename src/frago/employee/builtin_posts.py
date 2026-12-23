@@ -56,6 +56,10 @@ BUILTIN_STARTER_EMPLOYEE_SPECS: tuple[dict[str, Any], ...] = (
         "schedule_ids": [],
         "allowed_commands": [],
         "skills": [],
+        "reporting_profile": {
+            "archetype": "operations_and_org",
+            "audience": "owner",
+        },
     },
     {
         "member_post_id": "personal-assistant",
@@ -78,6 +82,11 @@ BUILTIN_STARTER_EMPLOYEE_SPECS: tuple[dict[str, Any], ...] = (
         "schedule_ids": [],
         "allowed_commands": [],
         "skills": [],
+        "reporting_profile": {
+            "archetype": "executive_coordination",
+            "audience": "owner",
+            "custom_note": "六列标准表与五档状态硬分流；无人值守定时简报禁发交互决策卡。",
+        },
     },
 )
 
@@ -196,6 +205,7 @@ def seed_builtin_employees(
                 schedule_ids=list(spec.get("schedule_ids", ())),
                 allowed_commands=list(spec.get("allowed_commands", ())),
                 skills=list(spec.get("skills", ())),
+                reporting_profile=spec.get("reporting_profile"),
             )
             seeded_ids[post_id] = {
                 "status": SEED_STATUS_SEEDED,

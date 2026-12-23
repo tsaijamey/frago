@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "ontology_id": "frago-agent-os-ontology",
-  "ontology_version": "1.3.1",
+  "ontology_version": "1.4.0",
   "description": "frago Agent OS 操作型本体（Operational Ontology）全量原始数据模型：覆盖五根支柱与全部 26 个子系统目录的业务概念，基于三轴正交超类、OntoClean 刚性公理、一等公民关系代数与三层同心圆动作契约。",
   "orthogonal_axes": {
     "mereotemporality": {
@@ -422,6 +422,9 @@
         "allowed_role_types": [
           "management",
           "execution"
+        ],
+        "optional_fields": [
+          "reporting_profile"
         ],
         "work_summary_fields": [
           "activity_state",
@@ -938,6 +941,25 @@
         "description": "会话实例的交互载体面状态（webui_workbench 受管网页工作台、native_terminal 纯终端原生、headless_worker 后台子任务工作者、desktop_stage 虚拟桌面舞台、external_channel 外部消息渠道交互面），通过 exhibits_state 函数性边挂载，驱动治理轨道、Hook 规则载体隔离与渠道专属排版分流。"
       },
       {
+        "class_id": "ReportingAudienceState",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "AgentSessionProcess | CallbackDeliveryProcess",
+        "allowed_values": [
+          "human_direct",
+          "human_brief",
+          "external_client",
+          "internal_collab"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#ReportingAudienceState",
+          "src/frago/ontology/runtime.py#derive_reporting_audience_state",
+          "src/frago/employee/service.py",
+          "src/frago/session/async_dispatch.py"
+        ],
+        "description": "单轮交互或异步回传的真实受众状态（human_direct 本机主人直连对话、human_brief 无人值守定时简报、external_client 面向外部客户隔离交付、internal_collab 员工间协查/分身/后台 Worker 内部协同）。决定是否注入本岗对人汇报语言块及异步回传文案口径：仅前三态启用职能汇报语言，internal_collab 免强求对人汇报腔仅附 1 行免强求声明；安全/隐私/交接卡约束全回合恒定生效。"
+      },
+      {
         "class_id": "DecisionInboxState",
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "~R",
@@ -1146,6 +1168,9 @@
           "elapsed_since_update_s",
           "grace_s",
           "failure_kind"
+        ],
+        "optional_fields": [
+          "caller_audience"
         ],
         "delivery_channels": ["idle_batch", "hook_piggyback"],
         "inbox_projection_states": ["queued", "delivering"],
@@ -1640,6 +1665,118 @@
           "src/frago/server/services/task_lifecycle.py"
         ],
         "description": "外部消息渠道投递格式与阅读体验治理策略：冻结 render_mode（auto|card|post|text）与 actual_render_format（card_v2|rich_post|plain_text|decision_card|file|image）枚举，声明 L1 card_v2 → L2 rich_post → L3 plain_text 三级平滑降级链、本地 file:// 路径清洗与隐私脱敏规则、超长正文优先写固定群云文档/缺权优先转 PDF 附件再回落 .md 附件分流策略，以及 external_channel 交互面对 WebUI Hook 规则的隔离门控。"
+      },
+      {
+        "class_id": "ReportingArchetypePolicy",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "+R",
+        "mutability": "versioned_immutable",
+        "audience_modes": ["owner", "external_client"],
+        "max_custom_note_chars": 160,
+        "max_list_items": 6,
+        "max_rendered_chars": 300,
+        "max_slim_chars": 40,
+        "max_internal_notice_chars": 45,
+        "archetypes": {
+          "executive_coordination": {
+            "label": "统筹决策与主理人汇报",
+            "default_audience": "owner",
+            "lead_with": "业务目标进展、当前卡点与需拍板的选项",
+            "must_include": ["当前状态分档", "关键取舍/利弊", "下一步归属与节点"],
+            "avoid": ["堆砌底层实现与代码符号", "无结论流水账", "替人越权拍板"],
+            "evidence_standard": "汇总自对口执行岗的一手回执与账本游标（标清来源）",
+            "benchmark_ref": "PM 简报、任务台账、大助理六列表、制片五门禁汇报、PI 四审门进度"
+          },
+          "engineering_delivery": {
+            "label": "工程研发、交付与运维",
+            "default_audience": "owner",
+            "lead_with": "改前业务问题与改后行为（不拿代码符号开头）",
+            "must_include": ["真源与读取链路", "全量对照盘点（已改/保留/无问题）", "核心产物无损展示（适用时）", "真实环境实证数字", "作业边界与交付坐标"],
+            "avoid": ["函数名/变量名/行号开头当解释", "只报局部补丁漏交代未改项", "越界宣称已上线"],
+            "evidence_standard": "单测/构建/只读实库演练真实数字 + 独立 worktree 核验结果",
+            "benchmark_ref": "step1-fix-report.md（6 要素标杆）、前端双语映射交付单、部署/运维核验报告"
+          },
+          "qa_audit_gate": {
+            "label": "独立质检、审计与风控闸门",
+            "default_audience": "owner",
+            "lead_with": "明确裁决结论（通过 / 打回 / 阻断级别）与致命缺陷",
+            "must_include": ["可复现证据链", "影响范围", "噪声/误报剥离", "精确按责打回项"],
+            "avoid": ["拿 Mock 冒充实网", "越权代改业务代码/稿件/数据", "泄露敏感凭据原文"],
+            "evidence_standard": "真实隔离容器/实网多角色复测结果、脱敏抓包与三次全过率基线",
+            "benchmark_ref": "OrbStack 容器验收单、SIT/UAT 实网复测单、蓝队审计单、脱敏风险报告"
+          },
+          "research_and_evidence": {
+            "label": "深度调研、投研、学术实证与知产",
+            "default_audience": "owner",
+            "lead_with": "核心发现/研究结论与其成立边界",
+            "must_include": ["一手信源与二手推演分栏", "冲突切面或失效边界", "可核查编号/引用/对照矩阵"],
+            "avoid": ["二手转引充一手", "野引用/编造政策数字", "隐瞒失败样本或过拟合风险"],
+            "evidence_standard": "一手抓取原文/DOI/BibTeX/本地回测脚本输出/专利法条出处",
+            "benchmark_ref": "一手事实总档、ETF 回测归因报告、论文手稿与溯源表、专利权利要求预评"
+          },
+          "film_studio_craft": {
+            "label": "影视制片厂专业工种",
+            "default_audience": "owner",
+            "lead_with": "本环节创作意图、核心情绪/视觉/声音决策与本工种交付物",
+            "must_include": ["关键参数/连续性核验", "已完成资产坐标", "需人类拍板或协作的卡点"],
+            "avoid": ["越界代写他岗专业方案", "空泛形容词替代可执行调度", "未过本工种质检就报完成"],
+            "evidence_standard": "剧本/分镜/定妆母图/白模/声场分轨/粗精剪预览与质检凭证",
+            "benchmark_ref": "导演阐述、Fountain 剧本、摄影机位光比单、美术定妆板、D/M/E 混音单"
+          },
+          "design_content_narrative": {
+            "label": "视觉设计、提案宣发与内容创作",
+            "default_audience": "owner",
+            "lead_with": "受众第一眼感受、核心主张与成稿/成品亮点",
+            "must_include": ["成品预览或链接", "关键审美/调性取舍", "适配场景与受众视角自检"],
+            "avoid": ["自夸套话与 AI 模板腔", "只讲参数不讲受众感受", "未实拍生效即宣称完工"],
+            "evidence_standard": "双主题/多视口实拍图、成品稿与机械门禁核验结果、演示录屏实片",
+            "benchmark_ref": "主原型前后对比、KV 邀请函、PPT Proposal、公众号/长图文、推特演示视频、小说/伴读札记"
+          },
+          "commercial_and_bidding": {
+            "label": "商业化与外包拓展",
+            "default_audience": "owner",
+            "lead_with": "机会/定价/策略的核心判断与客户匹配度",
+            "must_include": ["原始事实底稿（金额/预算/账号/配额明细）", "投入产出与风险", "待人类批准动作"],
+            "avoid": ["用漂亮话术抹掉原始事实", "未获确认私自外发报价/投递/花钱"],
+            "evidence_standard": "真实客户历史/预算字段、测算公式与成本底稿",
+            "benchmark_ref": "商业测算账本、Upwork 寻标筛选单、定制化竞标提案"
+          },
+          "operations_and_org": {
+            "label": "雇员招募与桌面操作",
+            "default_audience": "owner",
+            "lead_with": "已完成的具体动作与真实可见终态",
+            "must_include": ["涉及的对象/编制/窗口", "实测所见结果", "留存或待确认事项"],
+            "avoid": ["复述元状态废话", "隐瞒阻塞或半途停滞"],
+            "evidence_standard": "实际落盘档案回读（如 JSON 与清单）或真实桌面截图/画面状态",
+            "benchmark_ref": "员工建档/更新回执、桌面操作结果与解说记录"
+          },
+          "fast_lookup": {
+            "label": "极速只读直答",
+            "default_audience": "owner",
+            "lead_with": "首行直接给答案结论与精准位置链接",
+            "must_include": ["最小必要事实证据", "跨岗承接提示（若超出只读查询）"],
+            "avoid": ["长篇铺垫", "背景复述", "多段套话", "擅自改写或转派他人"],
+            "evidence_standard": "当场只读命令查到的真实路径、状态或原句",
+            "benchmark_ref": "极速查询直答卡"
+          },
+          "external_client_service": {
+            "label": "外部客户隔离交付",
+            "default_audience": "external_client",
+            "lead_with": "直接面向客户的成品结论、方案或交付物",
+            "must_include": ["客户需求逐项回应", "可执行建议与下一步配合项"],
+            "avoid": ["本机路径、`file://`、知识域、配方名、同侪名录", "历史会话、凭据、内部过程痕迹"],
+            "evidence_standard": "仅基于客户授权资料核实后的对外可用结论",
+            "benchmark_ref": "对外客户方案与成品交付"
+          }
+        },
+        "current_code_locations": [
+          "src/frago/ontology/runtime.py#REPORTING_ARCHETYPE_POLICIES",
+          "src/frago/ontology/runtime.py#normalize_reporting_profile",
+          "src/frago/ontology/projectors.py#project_employee_post_dict",
+          "src/frago/employee/store.py",
+          "src/frago/employee/service.py"
+        ],
+        "description": "全机数字员工 10 个正交「职能汇报簇」权威默认契约（单一真源）：单份员工档案仅引用 archetype 簇名并按需提供轻量覆写（reporting_profile），严禁在 48 份档案间重复抄写大段汇报套话。"
       }
     ],
     "NormativeEntity.Contract": [

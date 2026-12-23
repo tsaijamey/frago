@@ -34,11 +34,35 @@ from frago.employee import (
     resolve_session_employee_id,
 )
 from frago.ontology import ContractViolationError
+from frago.ontology.runtime import (
+    REPORTING_AUDIENCE_STATES,
+    derive_reporting_audience_state,
+    normalize_reporting_profile,
+)
 
 from .agent_friendly import AgentFriendlyCommand, AgentFriendlyGroup
 
 _KERNEL_CHOICE = click.Choice(list(VALID_AGENT_KERNELS))
 _ROLE_TYPE_CHOICE = click.Choice(list(VALID_EMPLOYEE_ROLE_TYPES), case_sensitive=False)
+_AUDIENCE_CHOICE = click.Choice(list(REPORTING_AUDIENCE_STATES), case_sensitive=False)
+
+
+def _parse_reporting_profile_option(raw: str | None) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        raise click.ClickException("--reporting-profile must be a valid JSON object.")
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise click.ClickException(f"Invalid --reporting-profile JSON: {exc}") from None
+    if not isinstance(parsed, dict):
+        raise click.ClickException("--reporting-profile must be a JSON object.")
+    try:
+        return normalize_reporting_profile(parsed)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
 _ASSET_KIND_CHOICE = click.Choice(
     ["knowledge_domain", "recipe", "data_slot", "schedule"]
 )
@@ -115,6 +139,10 @@ def employee_show(member_post_id: str, as_json: bool) -> None:
     )
     if record.description:
         click.echo(f"Description: {record.description}")
+    if record.reporting_profile:
+        rp_arch = record.reporting_profile.get("archetype", "-")
+        rp_aud = record.reporting_profile.get("audience") or "owner"
+        click.echo(f"Reporting:   {rp_arch} (audience={rp_aud})")
     if record.work_scope:
         click.echo(f"WorkScope:   {record.work_scope}")
     if record.cwd:
@@ -204,6 +232,18 @@ def employee_show(member_post_id: str, as_json: bool) -> None:
     help="Default Skill name automatically mounted when starting a session (repeatable)",
 )
 @click.option(
+    "--reporting-profile",
+    "reporting_profile_json",
+    default=None,
+    help="Optional JSON object referencing a ReportingArchetypePolicy archetype with lightweight overrides",
+)
+@click.option(
+    "--clear-reporting-profile",
+    "clear_reporting_profile",
+    is_flag=True,
+    help="Explicitly clear reporting_profile back to None",
+)
+@click.option(
     "--no-schedule",
     "skip_schedule",
     is_flag=True,
@@ -225,11 +265,14 @@ def employee_hire(
     schedule_ids: tuple[str, ...],
     allowed_commands: tuple[str, ...],
     skills: tuple[str, ...],
+    reporting_profile_json: str | None,
+    clear_reporting_profile: bool,
     skip_schedule: bool,
     as_json: bool,
 ) -> None:
     """Create or update an employee post (+R) and bind its AgentKernel role (~R)."""
     svc = EmployeeOntologyService()
+    parsed_reporting_profile = _parse_reporting_profile_option(reporting_profile_json)
     try:
         record, proj = svc.hire(
             member_post_id,
@@ -246,6 +289,8 @@ def employee_hire(
             schedule_ids=schedule_ids,
             allowed_commands=allowed_commands if allowed_commands else None,
             skills=skills if skills else None,
+            reporting_profile=parsed_reporting_profile,
+            clear_reporting_profile=clear_reporting_profile,
         )
     except (ValueError, ContractViolationError) as exc:
         raise click.ClickException(str(exc)) from None
@@ -339,6 +384,18 @@ def employee_hire(
     multiple=True,
     help="Additional default Skill name to bind (repeatable)",
 )
+@click.option(
+    "--reporting-profile",
+    "reporting_profile_json",
+    default=None,
+    help="Optional JSON object referencing a ReportingArchetypePolicy archetype with lightweight overrides",
+)
+@click.option(
+    "--clear-reporting-profile",
+    "clear_reporting_profile",
+    is_flag=True,
+    help="Explicitly clear reporting_profile back to None",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
 def employee_bind(
     member_post_id: str,
@@ -352,11 +409,14 @@ def employee_bind(
     schedule_ids: tuple[str, ...],
     allowed_commands: tuple[str, ...],
     skills: tuple[str, ...],
+    reporting_profile_json: str | None,
+    clear_reporting_profile: bool,
     as_json: bool,
 ) -> None:
     """Bind territory assets or reassign the AgentKernel (~R) without changing post identity (+R)."""
     svc = EmployeeOntologyService()
     normalized_role_type = role_type.lower() if role_type else None
+    parsed_reporting_profile = _parse_reporting_profile_option(reporting_profile_json)
     try:
         record, proj = svc.bind_territory(
             member_post_id,
@@ -370,6 +430,8 @@ def employee_bind(
             schedule_ids=schedule_ids,
             allowed_commands=allowed_commands,
             skills=skills,
+            reporting_profile=parsed_reporting_profile,
+            clear_reporting_profile=clear_reporting_profile,
         )
     except (KeyError, ValueError, ContractViolationError) as exc:
         raise click.ClickException(str(exc)) from None
@@ -802,6 +864,7 @@ def _build_employee_peer_prompt(
     query_or_task: str,
     *,
     caller_context_id: str = "cli:owner",
+    reporting_audience: str | None = None,
 ) -> tuple[str, str]:
     """装配目标员工的工作目录与完整 `<frago-employee>` 语境提示词。"""
     from pathlib import Path
@@ -821,7 +884,15 @@ def _build_employee_peer_prompt(
     if resolved_cwd == frago_root or frago_root in resolved_cwd.parents:
         cwd_path.mkdir(parents=True, exist_ok=True)
 
-    context_block = svc.build_business_context_block(record.member_post_id)
+    eff_audience = derive_reporting_audience_state(
+        reporting_profile=getattr(record, "reporting_profile", None),
+        explicit_audience=reporting_audience,
+        caller_context_id=caller_context_id,
+    )
+    context_block = svc.build_business_context_block(
+        record.member_post_id,
+        reporting_audience=eff_audience,
+    )
     prompt = (
         f"{context_block}\n\n"
         f"【跨域同侪协查请求（调用方: {caller_context_id}）】\n"
@@ -1016,6 +1087,16 @@ def _dispatch_employee_async_turn(
         profile_obj=prof_obj,
         resolved_model=resolved_model,
     )
+    caller_emp_id = (os.environ.get("FRAGO_EMPLOYEE_ID") or "").strip()
+    caller_emp_profile = None
+    if caller_emp_id:
+        with contextlib.suppress(Exception):
+            caller_rec = get_post(caller_emp_id)
+            if caller_rec is not None:
+                caller_emp_profile = caller_rec.reporting_profile
+    caller_audience = derive_reporting_audience_state(
+        reporting_profile=caller_emp_profile,
+    )
     job = dispatch_employee_turn_async(
         mode=mode,
         caller_session_id=caller_session_id,
@@ -1035,6 +1116,7 @@ def _dispatch_employee_async_turn(
         prompt_file=None,
         user_prompt=query_or_task,
         expects_callback=True,
+        caller_audience=caller_audience,
     )
     receipt_text = format_dispatched_receipt(job, output_format="text")
     return {
@@ -1992,6 +2074,9 @@ def employee_clone(
                 user_prompt=task_text,
                 expects_callback=True,
                 timeout=int(timeout_s) if timeout_s > 0 else None,
+                caller_audience=derive_reporting_audience_state(
+                    reporting_profile=getattr(resolved_record, "reporting_profile", None),
+                ),
             )
         except TargetSessionBusyError as exc:
             click.echo(f"Error: {exc}", err=True)
@@ -2088,18 +2173,37 @@ def employee_govern(
 
 @employee_group.command(name="context", cls=AgentFriendlyCommand)
 @click.argument("member_post_id")
+@click.option(
+    "--audience",
+    "reporting_audience",
+    type=_AUDIENCE_CHOICE,
+    default=None,
+    help="Read-only preview for a specific ReportingAudienceState (human_direct|human_brief|external_client|internal_collab)",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output as JSON")
-def employee_context(member_post_id: str, as_json: bool) -> None:
+def employee_context(
+    member_post_id: str,
+    reporting_audience: str | None,
+    as_json: bool,
+) -> None:
     """Print the business context block this post injects into a new conversation's first message."""
     svc = EmployeeOntologyService()
+    eff_arg = reporting_audience.lower() if reporting_audience else None
     try:
-        block = svc.build_business_context_block(member_post_id)
+        block = svc.build_business_context_block(
+            member_post_id,
+            reporting_audience=eff_arg,
+        )
     except (KeyError, ValueError) as exc:
         raise click.ClickException(str(exc)) from None
     if as_json:
         click.echo(
             json.dumps(
-                {"member_post_id": member_post_id, "business_context_block": block},
+                {
+                    "member_post_id": member_post_id,
+                    "reporting_audience": eff_arg,
+                    "business_context_block": block,
+                },
                 ensure_ascii=False,
                 indent=2,
             )

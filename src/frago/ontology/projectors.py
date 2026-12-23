@@ -75,6 +75,7 @@ from frago.ontology.runtime import (
     AgentFivePartDecomposition,
     compute_desktop_content_id,
     decompose_agent_session,
+    normalize_reporting_profile,
     normalize_session_lifecycle_state,
     normalize_session_origin,
 )
@@ -2498,6 +2499,8 @@ class EmployeePostProjection:
     schedules: tuple[Specification, ...]
     active_sessions: tuple[Process, ...]
     graph: OntologyGraph
+    #: 可选轻覆写汇报档案（引用 `ReportingArchetypePolicy` 10 簇之一，缺省保持 `None`）。
+    reporting_profile: dict[str, Any] | None = None
 
 
 def project_employee_post_dict(
@@ -2552,6 +2555,13 @@ def project_employee_post_dict(
                 f"got '{raw_role_type}'."
             )
         projected_role_type = cleaned_role_type
+
+    try:
+        projected_reporting_profile = normalize_reporting_profile(
+            raw_post.get("reporting_profile")
+        )
+    except ValueError as exc:
+        raise ProjectionValidationError(str(exc)) from exc
 
     kernel_spec = registry.get_spec("AgentKernel")
     allowed_kernels = set(kernel_spec.get("allowed_values") or ())
@@ -2796,6 +2806,7 @@ def project_employee_post_dict(
         schedules=tuple(schedules),
         active_sessions=tuple(active_sessions),
         graph=g,
+        reporting_profile=projected_reporting_profile,
     )
 
 

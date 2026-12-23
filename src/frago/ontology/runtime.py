@@ -32,6 +32,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -129,6 +130,13 @@ class DeliverySurfaceState(StrEnum):
     EXTERNAL_CHANNEL = "external_channel"
 
 
+class ReportingAudienceState(StrEnum):
+    HUMAN_DIRECT = "human_direct"
+    HUMAN_BRIEF = "human_brief"
+    EXTERNAL_CLIENT = "external_client"
+    INTERNAL_COLLAB = "internal_collab"
+
+
 class GovernanceProfile(StrEnum):
     MINIMAL_GUARDRAIL = "norm:governance:minimal_guardrail"
     WORKBENCH_ORCHESTRATED = "norm:governance:workbench_orchestrated"
@@ -208,6 +216,264 @@ EMPLOYEE_KERNEL_MODES: tuple[str, ...] = (KERNEL_MODE_FOLLOW_MAIN, KERNEL_MODE_P
 ROLE_TYPE_MANAGEMENT: str = "management"
 ROLE_TYPE_EXECUTION: str = "execution"
 EMPLOYEE_ROLE_TYPES: tuple[str, ...] = (ROLE_TYPE_MANAGEMENT, ROLE_TYPE_EXECUTION)
+
+#: 单轮交互/异步回传受众状态闭集与汇报簇策略真源（来自 `frago.json`）。
+REPORTING_AUDIENCE_STATES: tuple[str, ...] = tuple(
+    DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingAudienceState").get("allowed_values")
+    or tuple(s.value for s in ReportingAudienceState)
+)
+_REPORTING_POLICY_SPEC: Mapping[str, Any] = DEFAULT_DOMAIN_REGISTRY.get_spec(
+    "ReportingArchetypePolicy"
+)
+REPORTING_PROFILE_AUDIENCES: tuple[str, ...] = tuple(
+    str(x)
+    for x in (_REPORTING_POLICY_SPEC.get("audience_modes") or ("owner", "external_client"))
+)
+REPORTING_ARCHETYPE_POLICIES: Mapping[str, Mapping[str, Any]] = {
+    str(k): dict(v)
+    for k, v in (_REPORTING_POLICY_SPEC.get("archetypes") or {}).items()
+    if isinstance(v, Mapping)
+}
+REPORTING_ARCHETYPE_IDS: tuple[str, ...] = tuple(REPORTING_ARCHETYPE_POLICIES.keys())
+REPORTING_MAX_CUSTOM_NOTE_CHARS: int = int(
+    _REPORTING_POLICY_SPEC.get("max_custom_note_chars") or 160
+)
+REPORTING_MAX_LIST_ITEMS: int = int(_REPORTING_POLICY_SPEC.get("max_list_items") or 6)
+REPORTING_MAX_RENDERED_CHARS: int = int(
+    _REPORTING_POLICY_SPEC.get("max_rendered_chars") or 300
+)
+REPORTING_MAX_SLIM_CHARS: int = int(_REPORTING_POLICY_SPEC.get("max_slim_chars") or 40)
+REPORTING_MAX_INTERNAL_NOTICE_CHARS: int = int(
+    _REPORTING_POLICY_SPEC.get("max_internal_notice_chars") or 45
+)
+
+_HUMAN_CALLER_CONTEXT_PREFIXES: tuple[str, ...] = (
+    "cli:owner",
+    "human:",
+    "web:",
+    "webui:",
+)
+
+
+def reporting_policy_signature() -> str:
+    """Return a deterministic content signature for `ReportingArchetypePolicy` (cache invalidation)."""
+    spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingArchetypePolicy")
+    canonical = json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def get_reporting_archetype_policy(archetype_id: str | None) -> dict[str, Any] | None:
+    """Return a copy of the canonical archetype default contract, or None if unknown."""
+    key = str(archetype_id or "").strip()
+    if not key:
+        return None
+    spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingArchetypePolicy")
+    archetypes = spec.get("archetypes") or {}
+    raw = archetypes.get(key)
+    if not isinstance(raw, Mapping):
+        return None
+    return {
+        "archetype_id": key,
+        "label": str(raw.get("label") or key),
+        "default_audience": str(raw.get("default_audience") or "owner"),
+        "lead_with": str(raw.get("lead_with") or ""),
+        "must_include": [str(x) for x in (raw.get("must_include") or ())],
+        "avoid": [str(x) for x in (raw.get("avoid") or ())],
+        "evidence_standard": str(raw.get("evidence_standard") or ""),
+        "benchmark_ref": str(raw.get("benchmark_ref") or ""),
+    }
+
+
+def _dedup_str_list_capped(
+    raw: Any,
+    *,
+    field_name: str,
+    max_items: int,
+) -> list[str]:
+    if not isinstance(raw, list):
+        raise ValueError(
+            f"reporting_profile.{field_name} must be a list of strings, got {type(raw).__name__}."
+        )
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(
+                f"reporting_profile.{field_name} items must be strings, got {type(item).__name__}."
+            )
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            result.append(cleaned)
+    if len(result) > max_items:
+        raise ValueError(
+            f"reporting_profile.{field_name} allows at most {max_items} unique items, got {len(result)}."
+        )
+    return result
+
+
+def normalize_reporting_profile(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize `EmployeePostResource.reporting_profile`.
+
+    ``None`` stays ``None`` (never backfills defaults on legacy posts).
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"reporting_profile must be a mapping or None, got {type(raw).__name__}."
+        )
+    spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingArchetypePolicy")
+    valid_archetypes = tuple((spec.get("archetypes") or {}).keys()) or REPORTING_ARCHETYPE_IDS
+    valid_audiences = tuple(spec.get("audience_modes") or REPORTING_PROFILE_AUDIENCES)
+    max_note = int(spec.get("max_custom_note_chars") or REPORTING_MAX_CUSTOM_NOTE_CHARS)
+    max_items = int(spec.get("max_list_items") or REPORTING_MAX_LIST_ITEMS)
+
+    archetype_raw = raw.get("archetype")
+    if not isinstance(archetype_raw, str) or not archetype_raw.strip():
+        raise ValueError(
+            f"reporting_profile.archetype is required and must be one of {list(valid_archetypes)}."
+        )
+    archetype = archetype_raw.strip()
+    if archetype not in valid_archetypes:
+        raise ValueError(
+            f"Invalid reporting_profile.archetype '{archetype}'; must be one of {list(valid_archetypes)}."
+        )
+
+    normalized: dict[str, Any] = {"archetype": archetype}
+
+    audience_raw = raw.get("audience")
+    if audience_raw is not None:
+        if not isinstance(audience_raw, str):
+            raise ValueError(
+                f"reporting_profile.audience must be a string in {list(valid_audiences)}, got {type(audience_raw).__name__}."
+            )
+        audience = audience_raw.strip().lower()
+        if audience:
+            if audience not in valid_audiences:
+                raise ValueError(
+                    f"Invalid reporting_profile.audience '{audience_raw}'; must be one of {list(valid_audiences)}."
+                )
+            normalized["audience"] = audience
+
+    for str_field in ("lead_with", "evidence_standard", "custom_note"):
+        val = raw.get(str_field)
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            raise ValueError(
+                f"reporting_profile.{str_field} must be a string, got {type(val).__name__}."
+            )
+        cleaned = val.strip()
+        if not cleaned:
+            continue
+        if str_field == "custom_note" and len(cleaned) > max_note:
+            raise ValueError(
+                f"reporting_profile.custom_note exceeds max length {max_note} chars (got {len(cleaned)})."
+            )
+        normalized[str_field] = cleaned
+
+    for list_field in ("must_include", "avoid"):
+        val = raw.get(list_field)
+        if val is None:
+            continue
+        deduped = _dedup_str_list_capped(val, field_name=list_field, max_items=max_items)
+        if deduped:
+            normalized[list_field] = deduped
+
+    return normalized
+
+
+def _resolve_profile_default_audience(reporting_profile: Mapping[str, Any] | None) -> str:
+    if not isinstance(reporting_profile, Mapping):
+        return "owner"
+    explicit = str(reporting_profile.get("audience") or "").strip().lower()
+    if explicit in REPORTING_PROFILE_AUDIENCES:
+        return explicit
+    arch = get_reporting_archetype_policy(str(reporting_profile.get("archetype") or ""))
+    if arch and arch.get("default_audience") in REPORTING_PROFILE_AUDIENCES:
+        return str(arch["default_audience"])
+    return "owner"
+
+
+def _is_internal_env(env: Mapping[str, str]) -> bool:
+    role = str(env.get("FRAGO_AGENT_ROLE") or "").strip().lower()
+    if role in {"worker", "employee_clone"}:
+        return True
+    raw_depth = str(env.get("FRAGO_CLONE_DEPTH") or "").strip()
+    if raw_depth:
+        try:
+            if int(raw_depth) >= 1:
+                return True
+        except ValueError:
+            pass
+    return str(env.get("FRAGO_ASYNC_DISPATCH_CHILD") or "").strip() == "1"
+
+
+def derive_reporting_audience_state(
+    *,
+    reporting_profile: Mapping[str, Any] | None = None,
+    explicit_audience: str | None = None,
+    caller_context_id: str | None = None,
+    env: Mapping[str, str] | None = None,
+    is_clone: bool = False,
+    clone_depth: int = 0,
+) -> str:
+    """Derive canonical `ReportingAudienceState` from explicit override, env, caller context, and post profile."""
+    if explicit_audience is not None and str(explicit_audience).strip():
+        cleaned = str(explicit_audience).strip().lower()
+        if cleaned not in REPORTING_AUDIENCE_STATES:
+            raise ValueError(
+                f"Invalid reporting_audience '{explicit_audience}'; must be one of {list(REPORTING_AUDIENCE_STATES)}."
+            )
+        return cleaned
+
+    if is_clone or int(clone_depth or 0) >= 1:
+        return ReportingAudienceState.INTERNAL_COLLAB.value
+
+    effective_env = os.environ if env is None else env
+    if _is_internal_env(effective_env):
+        return ReportingAudienceState.INTERNAL_COLLAB.value
+
+    if caller_context_id is not None and str(caller_context_id).strip():
+        norm_ctx = str(caller_context_id).strip().lower()
+        is_human_caller = norm_ctx == "cli:owner" or norm_ctx.startswith(
+            _HUMAN_CALLER_CONTEXT_PREFIXES
+        )
+        if not is_human_caller:
+            return ReportingAudienceState.INTERNAL_COLLAB.value
+
+    if _resolve_profile_default_audience(reporting_profile) == "external_client":
+        return ReportingAudienceState.EXTERNAL_CLIENT.value
+
+    origin = str(effective_env.get("FRAGO_SESSION_ORIGIN") or "").strip().lower()
+    if origin == "schedule":
+        return ReportingAudienceState.HUMAN_BRIEF.value
+
+    return ReportingAudienceState.HUMAN_DIRECT.value
+
+
+def resolve_callback_receiver_audience(
+    caller_audience: str | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve effective audience when rendering `<frago-async-callback>`.
+
+    Honors explicit `caller_audience` snapshotted on dispatch; for legacy in-flight
+    jobs with `caller_audience=None`, falls back safely to receiver env vars.
+    """
+    if caller_audience is not None and str(caller_audience).strip():
+        cleaned = str(caller_audience).strip().lower()
+        if cleaned in REPORTING_AUDIENCE_STATES:
+            return cleaned
+    effective_env = os.environ if env is None else env
+    if _is_internal_env(effective_env):
+        return ReportingAudienceState.INTERNAL_COLLAB.value
+    origin = str(effective_env.get("FRAGO_SESSION_ORIGIN") or "").strip().lower()
+    if origin == "schedule":
+        return ReportingAudienceState.HUMAN_BRIEF.value
+    return ReportingAudienceState.HUMAN_DIRECT.value
 
 SESSION_VALID_LIFECYCLE_STATES: tuple[str, ...] = tuple(s.value for s in SessionLifecycleState)
 SESSION_VALID_ORIGINS: tuple[str, ...] = tuple(s.value for s in SessionOriginState)

@@ -602,6 +602,7 @@ class AsyncDispatchJob:
     grace_s: float | None = None
     blocked_reason: str | None = None
     blocked_hint: str | None = None
+    caller_audience: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -3161,6 +3162,85 @@ def _mark_job_blocked_by_decision_card(
     return hint
 
 
+def _snapshot_caller_audience(explicit: str | None = None) -> str:
+    """Snapshot caller's `ReportingAudienceState` at dispatch time for callback wording."""
+    from frago.ontology.runtime import derive_reporting_audience_state
+
+    return derive_reporting_audience_state(explicit_audience=explicit)
+
+
+def _callback_closing_instructions(
+    job: AsyncDispatchJob,
+    *,
+    kind: str,
+) -> tuple[str, str]:
+    """Return `(receiver_audience, closing_instruction_block)` for `<frago-async-callback>`."""
+    from frago.ontology.runtime import (
+        ReportingAudienceState,
+        resolve_callback_receiver_audience,
+    )
+
+    audience = resolve_callback_receiver_audience(getattr(job, "caller_audience", None))
+    if audience == ReportingAudienceState.INTERNAL_COLLAB.value:
+        if kind == "clone":
+            return (
+                audience,
+                "当前为内部协同环节，免强求对人汇报腔，直接把可核验事实、结论与交接项回传上游调用方。\n"
+                f"如需对该分身补充返工，可使用 `frago employee clone --resume {job.target_session_id} ...` 续跑。\n",
+            )
+        if kind == "worker":
+            return (
+                audience,
+                "当前为内部协同环节，免强求对人汇报腔，直接把可核验事实、结论与交接项回传上游调用方。\n"
+                f"如需补充验证，可继续向该 Worker（`frago agent --resume {job.target_session_id} ...`）追派任务书。\n",
+            )
+        return (
+            audience,
+            "当前为内部协同环节，免强求对人汇报腔，直接把可核验事实、结论与交接项回传上游调用方。\n",
+        )
+
+    if audience == ReportingAudienceState.HUMAN_BRIEF.value:
+        tail = "本轮为无人值守定时简报，整合后按本岗对人汇报语言收口，禁调 `frago app ask`。\n"
+    elif audience == ReportingAudienceState.EXTERNAL_CLIENT.value:
+        tail = "面向外部客户交付，隔离红线高于一切通用汇报规范，剥离全部内部路径、工具与同侪痕迹后收口。\n"
+    else:
+        tail = ""
+
+    if kind == "clone":
+        if audience == ReportingAudienceState.HUMAN_BRIEF.value:
+            line1 = (
+                "1. 若结论清晰完整，请整合后按本岗对人汇报语言统一收口；"
+                "本轮为无人值守定时简报，禁调 `frago app ask`。\n"
+            )
+        elif audience == ReportingAudienceState.EXTERNAL_CLIENT.value:
+            line1 = (
+                "1. 若结论清晰完整，请剥离全部内部路径、工具与同侪痕迹"
+                "（隔离红线高于通用汇报规范），按对外交付口径统一收口。\n"
+            )
+        else:
+            line1 = "1. 若结论清晰完整，请整合后按本岗对人汇报语言向人类统一收口；\n"
+        return (
+            audience,
+            "请基于上述同岗分身回传结果汇总验货：\n"
+            f"{line1}"
+            f"2. 若需对该分身补充返工，可使用 `frago employee clone --resume {job.target_session_id} ...` 续跑。\n",
+        )
+    if kind == "employee":
+        return (
+            audience,
+            "请基于上述同侪员工回传结论，结合你掌握的领域背景与事务围栏进行复核：\n"
+            "若结论已向人类汇报且内容一致，仅需一句话确认收口，严禁全文复述；"
+            f"否则请精炼提炼要点并按本岗对人汇报语言向人类给出最终结果与决策建议。\n{tail}",
+        )
+    return (
+        audience,
+        "请作为管理者（Employee）结合领域知识与执行准则审核上述 Worker 产出：\n"
+        "1. 若结论已向人类汇报且内容一致，仅需一句话确认收口，严禁全文复述；"
+        f"否则请精炼提炼要点并按本岗对人汇报语言向人类给出最终结果与决策建议；\n{tail}"
+        f"2. 若发现遗漏或需补充验证，可继续向该 Worker（`frago agent --resume {job.target_session_id} ...`）追派任务书。\n",
+    )
+
+
 def format_callback_prompt(job: AsyncDispatchJob) -> str:
     """将子任务（同侪员工或下属 Worker）的最终产出封装为回投给父会话的结构化报文。"""
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
@@ -3205,11 +3285,12 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
             extra_attrs += f' cwd="{safe_cwd}"'
         if safe_report:
             extra_attrs += f' report_file="{safe_report}"'
+        recv_audience, closing_text = _callback_closing_instructions(job, kind="clone")
         return (
             f"<frago-async-callback kind=\"clone\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
             f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs}{blocked_attr} "
-            f"status=\"{status_label}\">\n"
+            f"caller_audience=\"{recv_audience}\" status=\"{status_label}\">\n"
             f"【同岗分身异步回传】来自 `{job.employee_id}` 的 1 层同岗分身（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
             f"{label_line}"
@@ -3220,18 +3301,18 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
             f"### 同岗分身交付结果\n"
             f"{body}\n\n"
             f"---\n"
-            f"请基于上述同岗分身回传结果汇总验货：\n"
-            f"1. 若结论清晰完整，请整合后在当前会话统一向人类汇报收口；\n"
-            f"2. 若需对该分身补充返工，可使用 `frago employee clone --resume {job.target_session_id} ...` 续跑。\n"
+            f"{closing_text}"
             f"</frago-async-callback>"
         )
 
     if job.kind == "employee":
         mode_zh = "任务移交 (invoke)" if job.mode == "invoke" else "协查提问 (ask)"
+        recv_audience, closing_text = _callback_closing_instructions(job, kind="employee")
         return (
             f"<frago-async-callback kind=\"employee\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\"{blocked_attr} status=\"{status_label}\">\n"
+            f"session_id=\"{job.target_session_id}\"{blocked_attr} "
+            f"caller_audience=\"{recv_audience}\" status=\"{status_label}\">\n"
             f"【同侪员工异步回传】来自 `{job.employee_id}`（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
             f"- 原始诉求：{job.task_summary}\n"
@@ -3241,9 +3322,7 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
             f"### 同侪员工返回结论\n"
             f"{body}\n\n"
             f"---\n"
-            f"请基于上述同侪员工回传结论，结合你掌握的领域背景与事务围栏进行复核：\n"
-            f"若结论已向人类汇报且内容一致，仅需一句话确认收口，严禁全文复述；"
-            f"否则请精炼提炼要点并向人类给出最终结果与决策建议。\n"
+            f"{closing_text}"
             f"</frago-async-callback>"
         )
 
@@ -3252,10 +3331,11 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         "resume": "复用已有 Worker 续跑",
         "send": "驱动已有 Worker 会话",
     }.get(job.mode, job.mode)
+    recv_audience, closing_text = _callback_closing_instructions(job, kind="worker")
     return (
         f"<frago-async-callback kind=\"worker\" mode=\"{job.mode}\" "
         f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\"{blocked_attr} "
-        f"status=\"{status_label}\">\n"
+        f"caller_audience=\"{recv_audience}\" status=\"{status_label}\">\n"
         f"【下属 Worker 异步回传】来自 Worker 会话 `{job.target_session_id}`（模式：{mode_zh}，内核：`{job.agent}`）\n"
         f"- 派发单号：`{job.job_id}`\n"
         f"- 任务摘要：{job.task_summary}\n"
@@ -3265,10 +3345,7 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         f"### Worker 交付结果\n"
         f"{body}\n\n"
         f"---\n"
-        f"请作为管理者（Employee）结合领域知识与执行准则审核上述 Worker 产出：\n"
-        f"1. 若结论已向人类汇报且内容一致，仅需一句话确认收口，严禁全文复述；"
-        f"否则请精炼提炼要点并向人类给出最终结果与决策建议；\n"
-        f"2. 若发现遗漏或需补充验证，可继续向该 Worker（`frago agent --resume {job.target_session_id} ...`）追派任务书。\n"
+        f"{closing_text}"
         f"</frago-async-callback>"
     )
 
@@ -3814,12 +3891,14 @@ def dispatch_employee_turn_async(
     caller_tool_call_id: str | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
+    caller_audience: str | None = None,
 ) -> AsyncDispatchJob:
     """登记同侪员工异步派发任务并拉起后台 watcher。"""
     from frago.employee.service import check_clone_recursion_guard
 
     check_clone_recursion_guard(caller_session_id, action=f"frago employee {mode}")
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
+    eff_caller_audience = _snapshot_caller_audience(caller_audience)
     clean_key = (supersede_key or "").strip() or None
     jump_ready = not _is_claim_based_new_dispatch(agent, mode, resume)
     clean_tool_call_id = (
@@ -3868,6 +3947,7 @@ def dispatch_employee_turn_async(
             ),
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
+            caller_audience=eff_caller_audience,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -3918,12 +3998,14 @@ def dispatch_employee_clone_async(
     timeout: int | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
+    caller_audience: str | None = None,
 ) -> AsyncDispatchJob:
     """登记执行岗 1 层同岗分身（clone）异步派发任务并拉起后台 watcher。"""
     from frago.employee.service import check_employee_clone_dispatch_guard
     from frago.session.session_origin import record_relation
 
     check_employee_clone_dispatch_guard(caller_session_id)
+    eff_caller_audience = _snapshot_caller_audience(caller_audience)
     clean_key = (supersede_key or "").strip() or None
     clean_label = (label or "").strip() or None
     jump_ready = not _is_claim_based_new_dispatch(agent, mode, resume)
@@ -3976,6 +4058,7 @@ def dispatch_employee_clone_async(
             ),
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
+            caller_audience=eff_caller_audience,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -4033,12 +4116,14 @@ def dispatch_worker_turn_async(
     env_list: list[str] | None = None,
     supersede_key: str | None = None,
     replace_active: bool = False,
+    caller_audience: str | None = None,
 ) -> AsyncDispatchJob:
     """登记下属 Worker 异步派发任务并拉起后台 watcher。"""
     from frago.employee.service import check_execution_role_worker_dispatch_guard
 
     check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
+    eff_caller_audience = _snapshot_caller_audience(caller_audience)
     clean_key = (supersede_key or "").strip() or None
     jump_ready = not _is_claim_based_new_dispatch(agent, mode, resume)
     clean_tool_call_id = (
@@ -4088,6 +4173,7 @@ def dispatch_worker_turn_async(
             ),
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
+            caller_audience=eff_caller_audience,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -4135,12 +4221,14 @@ def dispatch_drive_send_async(
     timeout: float = 600.0,
     supersede_key: str | None = None,
     replace_active: bool = False,
+    caller_audience: str | None = None,
 ) -> AsyncDispatchJob:
     """登记 ``frago agent send`` 异步派发任务并拉起后台 watcher。"""
     from frago.employee.service import check_execution_role_worker_dispatch_guard
 
     check_execution_role_worker_dispatch_guard(caller_session_id)
     _, caller_emp_id = is_employee_caller_session(caller_session_id)
+    eff_caller_audience = _snapshot_caller_audience(caller_audience)
     clean_key = (supersede_key or "").strip() or None
     clean_tool_call_id = (
         (caller_tool_call_id or "").strip()
@@ -4187,6 +4275,7 @@ def dispatch_drive_send_async(
             ),
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
+            caller_audience=eff_caller_audience,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)

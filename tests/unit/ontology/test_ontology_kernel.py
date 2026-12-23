@@ -507,7 +507,7 @@ class TestOntologyIntrospector:
         # Missing user dir does not fail and returns the builtin domain classes
         absent_dir = tmp_path / "nonexistent_ontology_dir"
         base_reg = DomainClassRegistry(user_ontology_dir=absent_dir)
-        assert len(base_reg.classes) == 95
+        assert len(base_reg.classes) == 97
         assert getattr(base_reg.get_class("AgentKernel"), "source", None) == "builtin"
 
         # User overlay in ~/.frago/ontology/user-ontology.json + domains/*.json
@@ -720,9 +720,11 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
 
     def test_all_63_domain_classes_compile_and_enforce_bearer_types(self) -> None:
         reg = DomainClassRegistry()
-        assert len(reg.classes) == 95
+        assert len(reg.classes) == 97
         assert "DispatchRunProcess" in reg.classes
         assert "DispatchRunState" in reg.classes
+        assert "ReportingAudienceState" in reg.classes
+        assert "ReportingArchetypePolicy" in reg.classes
         assert "HarnessQuotaStatus" in reg.classes
         assert "RuntimeQuotaSignal" in reg.classes
         assert "ModelRoutingModeState" in reg.classes
@@ -2002,6 +2004,7 @@ class TestEmployeeDomainOntologyEndToEnd:
             "recipes",
             "data_slots",
             "schedule_ids",
+            "reporting_profile",
         }
 
         # 换成这台机器上真实存在的槽位路径，其余编制照内置规格
@@ -2070,7 +2073,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         # 5. 业务语境块：三段齐全，且带上真实目录清单（内置 stock 职能类型为 execution）
         block = svc.build_business_context_block("stock")
         assert block.startswith(
-            '<frago-employee id="stock" title="Stock 投研与策略专员" kernel="coreagent" role_type="execution">'
+            '<frago-employee id="stock" title="Stock 投研与策略专员" kernel="coreagent" role_type="execution" audience="human_direct">'
         )
         assert block.rstrip().endswith("</frago-employee>")
         assert "【员工身份与工作范畴】" in block

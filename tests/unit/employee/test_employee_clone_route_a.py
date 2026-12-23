@@ -324,7 +324,7 @@ class TestContextIsolationAndLedgerProtection:
         )
         # 绝不触发主账本 auto_sync
         assert not ledger_file.exists()
-        assert '<frago-employee-clone id="dev-exec" parent_session="parent-exec-001" depth="1" role_type="execution" label="APEXP-5143">' in block
+        assert '<frago-employee-clone id="dev-exec" parent_session="parent-exec-001" depth="1" role_type="execution" audience="internal_collab" label="APEXP-5143">' in block
         assert "</frago-employee-clone>" in block
         assert "frago-dev" in block
         assert "frago_access_console" in block

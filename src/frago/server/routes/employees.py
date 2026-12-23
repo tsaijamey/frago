@@ -66,6 +66,9 @@ class EmployeeUpsertRequest(BaseModel):
     kernel_mode: str | None = None
     #: 岗位刚性职能类型：``management`` | ``execution``；``None`` = 这一栏不动，沿用磁盘已有值。
     role_type: str | None = None
+    #: 岗位汇报语言档案（引用本体 10 簇之一）；``None`` = 这一栏不动（防旧版前端保存清空）。
+    reporting_profile: dict[str, Any] | None = None
+    clear_reporting_profile: bool = False
     description: str = ""
     work_scope: str | None = None
     cwd: str | None = None
@@ -384,6 +387,8 @@ async def _upsert(member_post_id: str, request: EmployeeUpsertRequest) -> dict[s
             agent_kernel=request.agent_kernel,
             kernel_mode=request.kernel_mode,
             role_type=request.role_type,
+            reporting_profile=request.reporting_profile,
+            clear_reporting_profile=request.clear_reporting_profile,
             description=request.description,
             work_scope=request.work_scope,
             cwd=request.cwd,

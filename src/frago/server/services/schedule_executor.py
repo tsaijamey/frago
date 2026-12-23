@@ -1127,7 +1127,10 @@ def _build_employee_schedule_prompt(
     from frago.skills.skill_prompt import embed_skills, load_skills
 
     svc = EmployeeOntologyService()
-    context_block = svc.build_business_context_block(record.member_post_id)
+    context_block = svc.build_business_context_block(
+        record.member_post_id,
+        reporting_audience="human_brief",
+    )
     body = (task_prompt or "").strip() or "请按你的岗位职责执行例行巡检并汇报关键结果。"
     task_section = f"{previous_block([pending])}{body}" if pending else body
     prompt = (

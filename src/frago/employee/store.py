@@ -50,8 +50,13 @@ from frago.ontology.runtime import (
     EMPLOYEE_ROLE_TYPES,
     KERNEL_MODE_FOLLOW_MAIN,
     KERNEL_MODE_PINNED,
+    REPORTING_ARCHETYPE_IDS,
+    REPORTING_MAX_CUSTOM_NOTE_CHARS,
+    REPORTING_MAX_LIST_ITEMS,
+    REPORTING_PROFILE_AUDIENCES,
     ROLE_TYPE_EXECUTION,
     ROLE_TYPE_MANAGEMENT,
+    normalize_reporting_profile,
 )
 
 _logger = logging.getLogger(__name__)
@@ -98,6 +103,12 @@ KERNEL_MODE_PINNED: str = KERNEL_MODE_PINNED
 VALID_EMPLOYEE_ROLE_TYPES: tuple[str, ...] = EMPLOYEE_ROLE_TYPES
 ROLE_TYPE_MANAGEMENT: str = ROLE_TYPE_MANAGEMENT
 ROLE_TYPE_EXECUTION: str = ROLE_TYPE_EXECUTION
+
+#: 岗位汇报语言档案受控闭集与长度上限（唯一真源：`frago.json#ReportingArchetypePolicy`）。
+VALID_REPORTING_ARCHETYPES: tuple[str, ...] = REPORTING_ARCHETYPE_IDS
+VALID_REPORTING_AUDIENCES: tuple[str, ...] = REPORTING_PROFILE_AUDIENCES
+REPORTING_PROFILE_MAX_CUSTOM_NOTE_CHARS: int = REPORTING_MAX_CUSTOM_NOTE_CHARS
+REPORTING_PROFILE_MAX_LIST_ITEMS: int = REPORTING_MAX_LIST_ITEMS
 
 VALID_EMPLOYEE_COLORS: tuple[str, ...] = (
     "ocean",
@@ -191,6 +202,20 @@ EMPLOYEE_POST_SCHEMA: dict[str, Any] = {
                 "specialized domain work directly in the current session; dispatching background "
                 "workers via `frago agent` is technically rejected). Legacy post files missing "
                 "this field MUST stay None (unset) without silently backfilling a default."
+            ),
+        },
+        {
+            "name": "reporting_profile",
+            "type": "object",
+            "default": None,
+            "nullable": True,
+            "rigidity": "~R",
+            "description": (
+                "Optional lightweight reporting-language override referencing one of the 10 "
+                "canonical ReportingArchetypePolicy archetypes in frago.json (archetype, optional "
+                "audience in {'owner','external_client'}, optional lead_with / evidence_standard / "
+                "custom_note<=160 chars / must_include<=6 / avoid<=6). Legacy post files missing "
+                "this field MUST stay None without silently backfilling a default."
             ),
         },
         {
@@ -367,6 +392,8 @@ class EmployeePostRecord:
     #: 岗位刚性职能类型（``management`` | ``execution`` | ``None``）。
     #: 缺字段的历史文件严格保持 ``None``，严禁静默赋默认值，供迁移 Hook 精准识别。
     role_type: str | None = None
+    #: 可选汇报语言档案（引用本体 10 簇之一，缺省严格保持 ``None``，绝不静默写回磁盘）。
+    reporting_profile: dict[str, Any] | None = None
     description: str = ""
     work_scope: str = ""
     cwd: str = ""
@@ -414,6 +441,7 @@ class EmployeePostRecord:
                 f"Invalid role_type '{self.role_type}' ({type(self.role_type).__name__}); "
                 f"must be one of {VALID_EMPLOYEE_ROLE_TYPES} or None."
             )
+        self.reporting_profile = normalize_reporting_profile(self.reporting_profile)
         raw_color = str(self.color or "").strip().lower()
         if not raw_color:
             self.color = default_employee_color(self.member_post_id)
@@ -442,6 +470,11 @@ class EmployeePostRecord:
             "agent_kernel": self.agent_kernel,
             "kernel_mode": self.kernel_mode,
             "role_type": self.role_type,
+            "reporting_profile": (
+                copy.deepcopy(self.reporting_profile)
+                if self.reporting_profile is not None
+                else None
+            ),
             "knowledge_domains": list(self.knowledge_domains),
             "recipes": list(self.recipes),
             "data_slots": list(self.data_slots),
@@ -468,6 +501,7 @@ class EmployeePostRecord:
             kernel_mode=str(raw.get("kernel_mode") or KERNEL_MODE_FOLLOW_MAIN),
             # 缺字段 = 未配置（None），严禁静默赋默认值。
             role_type=parsed_role_type,
+            reporting_profile=raw.get("reporting_profile"),
             description=str(raw.get("description", "")),
             work_scope=str(raw.get("work_scope", "")),
             cwd=str(raw.get("cwd", "")),
