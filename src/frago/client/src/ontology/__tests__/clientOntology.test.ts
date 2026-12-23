@@ -9,7 +9,18 @@ import runtimeSource from '../runtime.ts?raw';
 import readonlyProjectionSource from '../readonlyProjection.ts?raw';
 import {
   CLIENT_ONTOLOGY_SCHEMA,
+  ACTIVE_DISPATCH_RUN_STATES,
+  DISPATCH_EXECUTION_OUTCOMES,
+  DISPATCH_KINDS,
+  DISPATCH_MODES,
+  DISPATCH_MODEL_SOURCES,
+  DISPATCH_PROMPT_SOURCES,
+  DISPATCH_RUN_STATES,
   EMPLOYEE_ACTIVITY_STATES,
+  TERMINAL_DISPATCH_RUN_STATES,
+  normalizeSessionDispatchesProjection,
+  partitionActiveDispatches,
+  sanitizeDispatchRunProjection,
   EMPLOYEE_SOURCE_FILTER_MAP,
   EMPLOYEE_WORK_SOURCES,
   HARNESS_QUOTA_STATUSES,
@@ -132,11 +143,12 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.4.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/会话启动 17 字段/路由状态灯守卫通过自省', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.4.0');
+  it('v2.5.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/会话启动 17 字段/路由状态灯/派遣过程守卫通过自省', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.5.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE',
+      'PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1',
     );
+    expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
     const projIds = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.map((p) => p.projection_id);
     expect(projIds).toEqual([
@@ -145,6 +157,7 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'EmployeeWorkSummaryProjection',
       'SessionLaunchStageProjection',
       'ModelRoutingLampProjection',
+      'DispatchRunProjection',
     ]);
 
     const routingProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
@@ -1367,5 +1380,180 @@ describe('Rev.3 Gate 1 · 直发/拍板通道防误核销护栏（R3-C3）与六
       { nowMs: settledTs + 1_000 }
     );
     expect(revertedSummary).toBe(summary);
+  });
+});
+
+describe('v2.5.0 Gate 1 · DispatchRunProjection 只读投影、单调 dispatch_rev 水标与安全白名单', () => {
+  it('校验 DispatchRunProjection 声明枚举与硬性剔除 env_list 等非白名单字段', () => {
+    const dispProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'DispatchRunProjection',
+    ) as
+      | {
+          allowed_dispatch_states?: string[];
+          active_dispatch_states?: string[];
+          terminal_dispatch_states?: string[];
+          allowed_dispatch_kinds?: string[];
+          allowed_dispatch_modes?: string[];
+          allowed_model_sources?: string[];
+          allowed_prompt_sources?: string[];
+          allowed_execution_outcomes?: string[];
+        }
+      | undefined;
+
+    expect(dispProj?.allowed_dispatch_states).toEqual([...DISPATCH_RUN_STATES]);
+    expect(dispProj?.active_dispatch_states).toEqual([...ACTIVE_DISPATCH_RUN_STATES]);
+    expect(dispProj?.terminal_dispatch_states).toEqual([...TERMINAL_DISPATCH_RUN_STATES]);
+    expect(dispProj?.allowed_dispatch_kinds).toEqual([...DISPATCH_KINDS]);
+    expect(dispProj?.allowed_dispatch_modes).toEqual([...DISPATCH_MODES]);
+    expect(dispProj?.allowed_model_sources).toEqual([...DISPATCH_MODEL_SOURCES]);
+    expect(dispProj?.allowed_prompt_sources).toEqual([...DISPATCH_PROMPT_SOURCES]);
+    expect(dispProj?.allowed_execution_outcomes).toEqual([...DISPATCH_EXECUTION_OUTCOMES]);
+
+    const sanitized = sanitizeDispatchRunProjection({
+      job_id: 'disp-7a3e91c4',
+      caller_session_id: 'parent-1',
+      target_session_id: 'child-1',
+      session_jump_ready: true,
+      kind: 'employee',
+      mode: 'ask',
+      employee_id: 'frago-developer',
+      harness: 'agy',
+      model: 'gemini-4-hydrogen-xhigh',
+      model_source: 'role_default',
+      prompt_source: 'file',
+      prompt_file: '/Users/frago/.frago/data/task-01.md',
+      user_prompt: '只读审计后端派发账本',
+      task_summary: '审计后端派发账本',
+      expects_callback: true,
+      state: 'awaiting_child_decision',
+      awaiting_callback: true,
+      env_list: ['OPENAI_API_KEY=sk-secret-never-leak'],
+      raw_secret: 'SHOULD_NOT_EXIST',
+    });
+
+    expect(sanitized).not.toBeNull();
+    expect('env_list' in (sanitized as unknown as Record<string, unknown>)).toBe(false);
+    expect('raw_secret' in (sanitized as unknown as Record<string, unknown>)).toBe(false);
+    expect(sanitized?.state).toBe('awaiting_child_decision');
+    expect(sanitized?.awaiting_callback).toBe(true);
+    expect(sanitized?.session_jump_ready).toBe(true);
+  });
+
+  it('applyAuthoritativeDelta 强制单调 dispatch_rev 防倒退、boot_id 重置与跨会话隔离', () => {
+    const wm0 = { ...emptyWatermark(), serverBootId: 'boot-1', dispatchRev: 0 };
+
+    const afterRev5 = applyAuthoritativeDelta(wm0, [], {
+      targetSessionId: 'parent-1',
+      serverBootId: 'boot-1',
+      nowMs: 1000,
+      dispatches: {
+        dispatchRev: 5,
+        items: [
+          {
+            job_id: 'disp-1',
+            caller_session_id: 'parent-1',
+            target_session_id: 'child-1',
+            session_jump_ready: true,
+            kind: 'employee',
+            mode: 'ask',
+            harness: 'agy',
+            state: 'running',
+            awaiting_callback: true,
+          },
+          {
+            job_id: 'disp-foreign',
+            caller_session_id: 'parent-OTHER',
+            target_session_id: 'child-foreign',
+            session_jump_ready: true,
+            kind: 'worker',
+            mode: 'new',
+            harness: 'codex',
+            state: 'running',
+            awaiting_callback: true,
+          },
+        ],
+      },
+    });
+
+    expect(afterRev5.acceptedSlices).toContain('dispatches');
+    expect(afterRev5.watermark.dispatchRev).toBe(5);
+    expect(afterRev5.rejectedForeignDispatchCount).toBe(1);
+    expect(afterRev5.dispatches?.items.map((i) => i.job_id)).toEqual(['disp-1']);
+    expect(afterRev5.dispatches?.active_count).toBe(1);
+
+    // 迟到旧版本 rev=3 被拒绝
+    const staleRev3 = applyAuthoritativeDelta(afterRev5.watermark, [], {
+      targetSessionId: 'parent-1',
+      serverBootId: 'boot-1',
+      nowMs: 1200,
+      dispatches: {
+        dispatchRev: 3,
+        items: [],
+      },
+    });
+    expect(staleRev3.rejectedSlices).toContain('dispatches');
+    expect(staleRev3.dispatches).toBeUndefined();
+    expect(staleRev3.watermark.dispatchRev).toBe(5);
+
+    // server_boot_id 变更重置水标并接纳 rev=1
+    const afterBootReset = applyAuthoritativeDelta(afterRev5.watermark, [], {
+      targetSessionId: 'parent-1',
+      serverBootId: 'boot-2',
+      nowMs: 2000,
+      dispatches: {
+        dispatchRev: 1,
+        items: [],
+      },
+    });
+    expect(afterBootReset.bootReset).toBe(true);
+    expect(afterBootReset.acceptedSlices).toContain('dispatches');
+    expect(afterBootReset.watermark.dispatchRev).toBe(1);
+    expect(afterBootReset.dispatches?.active_count).toBe(0);
+  });
+
+  it('partitionActiveDispatches 严格按 等拍板 -> 卡滞 -> 运行中 -> 待并入 分组并排除终态', () => {
+    const norm = normalizeSessionDispatchesProjection(
+      {
+        dispatch_rev: 8,
+        items: [
+          { job_id: 'd-run', caller_session_id: 'p1', state: 'running', awaiting_callback: true },
+          { job_id: 'd-stall', caller_session_id: 'p1', state: 'stalled', awaiting_callback: true },
+          {
+            job_id: 'd-dec',
+            caller_session_id: 'p1',
+            state: 'awaiting_child_decision',
+            awaiting_callback: true,
+          },
+          {
+            job_id: 'd-rcpt',
+            caller_session_id: 'p1',
+            state: 'awaiting_callback_delivery',
+            awaiting_callback: true,
+          },
+          {
+            job_id: 'd-done',
+            caller_session_id: 'p1',
+            state: 'callback_delivered',
+            awaiting_callback: false,
+          },
+          {
+            job_id: 'd-cancel',
+            caller_session_id: 'p1',
+            state: 'cancelled',
+            awaiting_callback: false,
+          },
+        ],
+      },
+      'p1'
+    );
+    expect(norm.projection.active_count).toBe(4);
+    expect(norm.projection.awaiting_decision_count).toBe(1);
+    expect(norm.projection.stalled_count).toBe(1);
+    expect(norm.projection.awaiting_delivery_count).toBe(1);
+
+    const grouped = partitionActiveDispatches(norm.projection.items);
+    expect(grouped.attention.map((i) => i.job_id)).toEqual(['d-dec', 'd-stall']);
+    expect(grouped.running.map((i) => i.job_id)).toEqual(['d-run']);
+    expect(grouped.awaitingDelivery.map((i) => i.job_id)).toEqual(['d-rcpt']);
   });
 });

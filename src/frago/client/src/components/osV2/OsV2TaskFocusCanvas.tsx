@@ -17,6 +17,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   Crosshair,
   Eye,
@@ -31,6 +32,7 @@ import {
   isQueueCircuitBreakerBlockReason,
   projectSessionWithOptimistic,
   projectSessionsWithOptimistic,
+  type DispatchRunProjection,
 } from '@/ontology/runtime';
 import { useDisabledHarnesses } from '@/hooks/useAgentClients';
 import { useOptimisticSessionIntents } from '@/hooks/useOptimisticSessionProjection';
@@ -56,9 +58,13 @@ import {
 import { trailSettled, useWorkbenchRecords } from '@/hooks/useWorkbenchRecords';
 import type { SessionLaunch } from '@/hooks/useSessionLaunch';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
+import { useCallbackInbox } from '@/hooks/useCallbackInbox';
+import { useSessionDispatches } from '@/hooks/useSessionDispatches';
+import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import { useSessionObserver } from '@/hooks/useSessionObserver';
 import { useSessionFiles } from '@/hooks/useSessionFiles';
+import { formatHarnessDisplayName, formatModelDisplayName } from '@/utils/dispatchRecords';
 import { DecisionCardContext } from '@/components/sessionWorkbench/DecisionCard';
 import RecordStream from '@/components/sessionWorkbench/RecordStream';
 import Composer from '@/components/sessionWorkbench/Composer';
@@ -67,6 +73,13 @@ import FileViewer from '@/components/sessionWorkbench/FileViewer';
 import { sessionLifecycleOf, shortAge } from '@/components/sessionWorkbench/SessionItem';
 import { OsV2L3WarmingCard } from './OsV2LaunchUI';
 import { cleanV2SessionTitle, isV2SessionRunning } from './osV2Logic';
+
+export interface OsV2ReturnParentInfo {
+  parentSessionId: string;
+  parentTitle: string;
+  jobId?: string | null;
+  dispatch?: DispatchRunProjection | null;
+}
 
 export interface OsV2TaskFocusCanvasProps {
   sessionId: string;
@@ -78,6 +91,10 @@ export interface OsV2TaskFocusCanvasProps {
   onEditRetryLaunch?: () => void;
   onRecordsChange?: (sessionId: string | null, count: number) => void;
   onSelectSibling: (sessionId: string) => void;
+  onSelectChildSession?: (sessionId: string, dispatch?: DispatchRunProjection) => void;
+  returnToParent?: OsV2ReturnParentInfo | null;
+  onReturnToParent?: () => void;
+  initialScrollTop?: number | null;
   onSessionReplied?: (sessionId: string) => void;
 }
 
@@ -91,6 +108,10 @@ export default function OsV2TaskFocusCanvas({
   onEditRetryLaunch,
   onRecordsChange,
   onSelectSibling,
+  onSelectChildSession,
+  returnToParent = null,
+  onReturnToParent,
+  initialScrollTop = null,
   onSessionReplied,
 }: OsV2TaskFocusCanvasProps) {
   const { t } = useTranslation();
@@ -235,6 +256,22 @@ export default function OsV2TaskFocusCanvas({
       void reload();
     },
   });
+  const callbackInbox = useCallbackInbox(sessionId, projectedSession?.callback_inbox);
+  const sessionDispatches = useSessionDispatches(sessionId, projectedSession?.dispatch_rev);
+  const sessionChildren = useSessionChildren(sessionId, { live });
+  const [dispatchLocateTarget, setDispatchLocateTarget] = useState<{
+    jobId: string;
+    seq: number;
+  } | null>(null);
+  const handleLocateDispatch = useCallback((jobId: string) => {
+    setDispatchLocateTarget((prev) => ({ jobId, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+  const callbackHolding =
+    callbackInbox.inbox.blocked_reason === 'blocked_by_card' ||
+    sessionQueue.blockedByCard ||
+    Boolean(projectedSession && isSessionWaitingDecision(projectedSession));
+  const hasBottomCoaxialBar =
+    sessionDispatches.dispatches.active_count > 0 || callbackInbox.inbox.count > 0;
 
   const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
   const [abortLocateSeq, setAbortLocateSeq] = useState(0);
@@ -430,6 +467,52 @@ export default function OsV2TaskFocusCanvas({
       <div className="v2-l3-layout">
         {/* 左 ~70%：主对话与拍板流 + 暗红中断/失败告警横幅 + 底部安全留白 Composer */}
         <div className="v2-tile-dense v2-l3-main" data-testid="v2-l3-main">
+          {/* OS 2.0 跨岗/无岗位子会话顶栏「← 返回父会话」来源回程条 */}
+          {returnToParent && onReturnToParent ? (
+            <div className="os2-v2-return-parent" data-testid="os2-return-parent-bar">
+              <div className="os2-v2-return-left">
+                <button
+                  type="button"
+                  className="os2-v2-return-btn"
+                  data-testid="os2-return-parent-btn"
+                  onClick={onReturnToParent}
+                >
+                  <ArrowLeft size={13} strokeWidth={2} aria-hidden="true" />
+                  <span>{t('workbench.dispatch.returnToParent')}</span>
+                </button>
+                <span
+                  className="os2-v2-return-title"
+                  title={returnToParent.parentTitle}
+                >
+                  {t('workbench.dispatch.returnToParentFrom', {
+                    title: returnToParent.parentTitle,
+                  })}
+                </span>
+                {returnToParent.jobId ? (
+                  <span className="dp-kind font-mono">{returnToParent.jobId}</span>
+                ) : null}
+              </div>
+              {returnToParent.dispatch ? (
+                <span className="dp-model">
+                  <span>{formatHarnessDisplayName(returnToParent.dispatch.harness)}</span>
+                  <span className="dp-hm-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span>
+                    {formatModelDisplayName(
+                      returnToParent.dispatch.model,
+                      t('workbench.dispatch.defaultModel')
+                    )}
+                  </span>
+                </span>
+              ) : (
+                <span className="os2-v2-return-hint">
+                  {t('workbench.dispatch.returnToParentHint')}
+                </span>
+              )}
+            </div>
+          ) : null}
+
           <div className="v2-l3-stream-head">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
               {isWarming ? (
@@ -476,19 +559,36 @@ export default function OsV2TaskFocusCanvas({
                 {title}
               </span>
             </div>
-            {relTime ? (
-              <span
-                className={isWarming ? 'v2-l3-warm-clock' : undefined}
-                style={
-                  isWarming
-                    ? undefined
-                    : { fontSize: 12, color: 'var(--text-muted)', flexShrink: 0 }
-                }
-                data-testid="v2-l3-head-time"
-              >
-                {relTime}
-              </span>
-            ) : null}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+              {sessionDispatches.dispatches.active_count > 0 ? (
+                <span
+                  className={`v2-l3-progress-pill${
+                    sessionDispatches.dispatches.awaiting_decision_count > 0 ||
+                    sessionDispatches.dispatches.stalled_count > 0
+                      ? ' has-warn'
+                      : ''
+                  }`}
+                  data-testid="v2-l3-dispatch-progress-pill"
+                >
+                  {t('workbench.dispatch.progressBadgeRunning', {
+                    n: sessionDispatches.dispatches.active_count,
+                  })}
+                </span>
+              ) : null}
+              {relTime ? (
+                <span
+                  className={isWarming ? 'v2-l3-warm-clock' : undefined}
+                  style={
+                    isWarming
+                      ? undefined
+                      : { fontSize: 12, color: 'var(--text-muted)', flexShrink: 0 }
+                  }
+                  data-testid="v2-l3-head-time"
+                >
+                  {relTime}
+                </span>
+              ) : null}
+            </div>
           </div>
 
           {/* 1.0 同级整行暗红告警横幅：精确区隔「中断未完成」与「执行失败」 */}
@@ -557,8 +657,25 @@ export default function OsV2TaskFocusCanvas({
                   sessionRunning={sessionRunning}
                   trails={trails}
                   scrollTarget={scrollTarget}
+                  initialScrollTop={initialScrollTop}
                   abortedToolCallId={isToolAborted ? (abortedToolInfo?.id ?? null) : null}
                   abortLocateSeq={abortLocateSeq}
+                  sessionFiles={sessionFiles.files}
+                  onRevealFile={handleRevealFile}
+                  childrenData={sessionChildren.data}
+                  childrenLoading={sessionChildren.loading}
+                  dispatches={sessionDispatches.dispatches}
+                  locatedDispatchJobId={dispatchLocateTarget?.jobId ?? null}
+                  dispatchLocateSeq={dispatchLocateTarget?.seq ?? 0}
+                  hasBottomCoaxialBar={hasBottomCoaxialBar}
+                  onSelectSession={(sid) =>
+                    onSelectChildSession ? onSelectChildSession(sid) : onSelectSibling(sid)
+                  }
+                  onSelectDispatchSession={(sid, dispatch) =>
+                    onSelectChildSession
+                      ? onSelectChildSession(sid, dispatch)
+                      : onSelectSibling(sid)
+                  }
                 />
               )}
             </div>
@@ -590,7 +707,11 @@ export default function OsV2TaskFocusCanvas({
                     Boolean(pendingLaunch && pendingLaunch.phase !== 'failed')
                   }
                   onSendStart={cards.onSendStart}
-                  onSent={handleSent}
+                  onSent={() => {
+                    handleSent();
+                    void callbackInbox.reload();
+                    void sessionDispatches.reload();
+                  }}
                   onSendFailed={cards.onSendFailed}
                   deliveredAt={deliveredAt}
                   outbound={outbound}
@@ -602,6 +723,20 @@ export default function OsV2TaskFocusCanvas({
                   queueBlockedByCard={sessionQueue.blockedByCard}
                   queueSuspended={sessionQueue.queueSuspended}
                   queueBlockReason={sessionQueue.blockReason}
+                  callbackInbox={callbackInbox.inbox}
+                  callbackHolding={callbackHolding}
+                  dispatches={sessionDispatches.dispatches}
+                  onLocateDispatch={handleLocateDispatch}
+                  onJumpDispatch={(sid, dispatch) =>
+                    onSelectChildSession
+                      ? onSelectChildSession(sid, dispatch)
+                      : onSelectSibling(sid)
+                  }
+                  onStopDispatch={async (dispatch) => {
+                    if (!dispatch.target_session_id) return;
+                    await sessionDispatches.stopChildSession(dispatch.target_session_id);
+                    void sessionChildren.reload();
+                  }}
                   onEnqueue={sessionQueue.enqueue}
                   onRemoveQueueItem={sessionQueue.remove}
                   onMoveQueueItem={sessionQueue.move}
@@ -611,6 +746,8 @@ export default function OsV2TaskFocusCanvas({
                   }}
                   onStopped={() => {
                     void reload();
+                    void sessionChildren.reload();
+                    void sessionDispatches.reload();
                   }}
                 />
               </div>

@@ -1,8 +1,8 @@
 {
   "ontology_id": "frago-client-session-ledger",
-  "ontology_version": "2.4.0",
+  "ontology_version": "2.5.0",
   "release_ref": "PM-RELEASE-20261216-SESSION-LEDGER-3",
-  "projection_release_ref": "PM-RELEASE-20261221-MODEL-ROUTING-DECLAUDE",
+  "projection_release_ref": "PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1",
   "description": "Frago WebUI 前端会话账本与交互本体（轻声明、主从分域、严禁双真源）：只建模浏览器端投影一致性、慢后端分级在途意图、单一互斥提示仲裁与受控数据库生命周期，后端权威业务事实唯一真源仍归 src/frago/ontology/frago.json。",
   "isolation_boundary": {
     "forbidden_imports": [
@@ -27,7 +27,8 @@
       "abort_epoch",
       "record_max_seq",
       "queue_rev",
-      "inbox_rev"
+      "inbox_rev",
+      "dispatch_rev"
     ]
   },
   "domain_classes": {
@@ -109,8 +110,8 @@
       "action_id": "apply_authoritative_delta",
       "target_range": "SessionProjection",
       "preconditions": [
-        "Incoming authoritative slices MUST carry valid non-negative integer revisions when updating queue or inbox.",
-        "When target_session_id is specified, incoming records carrying a mismatched session_id MUST be rejected before merging."
+        "Incoming authoritative slices MUST carry valid non-negative integer revisions when updating queue, inbox, or dispatches.",
+        "When target_session_id is specified, incoming records or dispatches carrying a mismatched session_id MUST be rejected before merging."
       ],
       "postconditions": [
         "Under the same server_boot_id, incoming revisions older than current watermark are rejected without overwriting newer state.",
@@ -333,6 +334,81 @@
         "Clearing runtime quota signals MUST use server-confirmed mode via POST /api/settings/model-rankings/quota-signals/clear (never optimistic fake clear), advancing (server_boot_id, ranking_rev) watermark and silently refreshing recommendations.",
         "Cooldown summaries and fallback reason text MUST pass sanitizeDiagnosticText secondary redaction; state layer stores only controlled enums and error codes without localized UI strings.",
         "Legacy backends omitting routing_mode degrade silently to null without errors; disabled_harnesses is projected solely from backend authority without creating a duplicate frontend kill-switch."
+      ]
+    },
+    {
+      "projection_id": "DispatchRunProjection",
+      "authority_source": "src/frago/ontology/frago.json#DispatchRunProcess",
+      "projected_states": [
+        "src/frago/ontology/frago.json#DispatchRunState"
+      ],
+      "release_ref": "PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1",
+      "mode": "read_only_snapshot",
+      "watermark_fields": [
+        "server_boot_id",
+        "dispatch_rev"
+      ],
+      "allowed_dispatch_states": [
+        "running",
+        "awaiting_child_decision",
+        "awaiting_callback_delivery",
+        "stalled",
+        "callback_delivered",
+        "cancelled",
+        "superseded",
+        "failed_no_callback",
+        "sync_finished"
+      ],
+      "active_dispatch_states": [
+        "running",
+        "awaiting_child_decision",
+        "awaiting_callback_delivery",
+        "stalled"
+      ],
+      "terminal_dispatch_states": [
+        "callback_delivered",
+        "cancelled",
+        "superseded",
+        "failed_no_callback",
+        "sync_finished"
+      ],
+      "allowed_dispatch_kinds": [
+        "worker",
+        "employee",
+        "clone",
+        "drive_send"
+      ],
+      "allowed_dispatch_modes": [
+        "new",
+        "resume",
+        "invoke",
+        "ask",
+        "clone",
+        "clone_resume",
+        "send"
+      ],
+      "allowed_model_sources": [
+        "explicit",
+        "profile_default",
+        "role_default",
+        "harness_default",
+        "unknown"
+      ],
+      "allowed_prompt_sources": [
+        "inline",
+        "file"
+      ],
+      "allowed_execution_outcomes": [
+        "succeeded",
+        "failed",
+        "timeout",
+        "needs_input"
+      ],
+      "invariants": [
+        "Client MUST project awaiting_callback and DispatchRunState strictly from backend authoritative snapshots; client NEVER infers running sub-session lists by scanning paged chat records or matching free-form prose.",
+        "Client projection MUST apply a strict field whitelist and NEVER accept, retain, or render env_list or raw credentials.",
+        "Under the same server_boot_id, snapshots with dispatch_rev < current dispatchRev MUST be rejected; server_boot_id change resets cleanly.",
+        "Cross-session isolation: dispatches whose caller_session_id differs from target_session_id NEVER enter SessionProjection(session_id)."
       ]
     }
   ]

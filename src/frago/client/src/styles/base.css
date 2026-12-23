@@ -148,6 +148,13 @@
   --accent-info-bg: rgba(107, 163, 214, 0.14);
   --accent-info-border: rgba(107, 163, 214, 0.35);
   --accent-info-text: #6ba3d6;
+  /* 2026-12-23 五态语义色：翡翠保护色（已完结·待并入）与续接冷靛蓝 */
+  --accent-receipt: #2fb89a;
+  --accent-receipt-10: rgba(47, 184, 154, 0.12);
+  --accent-receipt-border: rgba(47, 184, 154, 0.34);
+  --accent-resume: #899ce8;
+  --accent-resume-10: rgba(137, 156, 232, 0.13);
+  --accent-resume-border: rgba(137, 156, 232, 0.36);
 
   /* Border colors — neutral hairlines, accent reserved for emphasis */
   --border-color: rgba(255, 255, 255, 0.09);
@@ -393,6 +400,12 @@
   --accent-info-bg: rgba(46, 109, 168, 0.1);
   --accent-info-border: rgba(46, 109, 168, 0.3);
   --accent-info-text: #2e6da8;
+  --accent-receipt: #117a65;
+  --accent-receipt-10: rgba(17, 122, 101, 0.085);
+  --accent-receipt-border: rgba(17, 122, 101, 0.3);
+  --accent-resume: #3d5199;
+  --accent-resume-10: rgba(61, 81, 153, 0.085);
+  --accent-resume-border: rgba(61, 81, 153, 0.3);
 
   --border-color: rgba(0, 0, 0, 0.09);
   --border-strong: rgba(0, 0, 0, 0.16);
