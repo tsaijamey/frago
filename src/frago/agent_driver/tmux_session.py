@@ -34,6 +34,7 @@ from frago.agent_driver.driver import (
     load_driver,
 )
 from frago.compat import strip_windows_drive_leading_slash
+from frago.env_registry import proxy_env_names
 
 if TYPE_CHECKING:
     from frago.session.models import SessionSource
@@ -52,17 +53,8 @@ _WINDOWS = platform.system() == "Windows"
 _PATH_LIKE_COMMAND = re.compile(r"[\\/]|^[A-Za-z]:")
 
 # 出网代理设置：起会话时按会话注入（见 open()），不依赖 tmux server 的继承环境。
-# 大小写两套都带：requests/httpx 认小写，Node 与多数 CLI 认大写，agent 那边两种都有。
-_PROXY_ENV_NAMES = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-)
+# 从 frago.env_registry 派生（单一权威真源），保留 _PROXY_ENV_NAMES 供 coreagent_pane_host 复用。
+_PROXY_ENV_NAMES = proxy_env_names()
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _KERNEL_ERROR_LINE_RE = re.compile(
