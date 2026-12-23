@@ -282,6 +282,10 @@ def try_deliver_callback_inbox(
             cancel_debounced_callback_drain(sid)
             async_dispatch.finalize_claimed_callbacks(sid, to_send, success=True)
             broadcast_callback_inbox_updated(sid, reason="callback_inbox_delivered")
+            broadcast_dispatch_updated(
+                sid,
+                job_id=to_send[-1].job_id if to_send else None,
+            )
             return {
                 "delivered": True,
                 "reason": "delivered",
@@ -378,6 +382,82 @@ def broadcast_callback_inbox_updated(
         asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
     except Exception:  # noqa: BLE001
         logger.debug("跨线程广播 CallbackInbox 变更失败（session=%s）", sid, exc_info=True)
+
+
+def _build_dispatch_ws_message(
+    caller_session_id: str,
+    *,
+    job_id: str | None = None,
+    dispatch_rev: int | None = None,
+) -> dict[str, Any]:
+    from frago.server.websocket import MessageType, create_message, get_server_boot_id
+
+    sid = (caller_session_id or "").strip()
+    resolved_rev = (
+        int(dispatch_rev)
+        if dispatch_rev is not None
+        else int(async_dispatch.get_caller_dispatch_rev(sid))
+    )
+    return create_message(
+        MessageType.SESSION_UPDATED,
+        {
+            "session_id": sid,
+            "reason": "dispatch_updated",
+            "job_id": (job_id or "").strip() or None,
+            "dispatch_rev": resolved_rev,
+            "server_boot_id": get_server_boot_id(),
+        },
+    )
+
+
+async def broadcast_dispatch_updated_async(
+    caller_session_id: str,
+    *,
+    job_id: str | None = None,
+    dispatch_rev: int | None = None,
+) -> None:
+    """在异步协程上下文中广播父会话派遣过程变更（``reason=dispatch_updated``）。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return
+    try:
+        from frago.server.websocket import manager
+
+        msg = _build_dispatch_ws_message(sid, job_id=job_id, dispatch_rev=dispatch_rev)
+        await manager.broadcast(msg)
+    except Exception:  # noqa: BLE001
+        logger.debug("广播派遣变更失败（session=%s）", sid, exc_info=True)
+
+
+def broadcast_dispatch_updated(
+    caller_session_id: str,
+    *,
+    job_id: str | None = None,
+    dispatch_rev: int | None = None,
+) -> None:
+    """跨线程安全广播父会话派遣过程变更（``reason=dispatch_updated``），无活跃事件循环时静默跳过。"""
+    sid = (caller_session_id or "").strip()
+    if not sid:
+        return
+    try:
+        import asyncio
+
+        from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
+        from frago.server.websocket import manager
+
+        bridge = WorkbenchStreamBridge.get_instance()
+        loop = bridge._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+        if loop.is_closed():
+            return
+        msg = _build_dispatch_ws_message(sid, job_id=job_id, dispatch_rev=dispatch_rev)
+        asyncio.run_coroutine_threadsafe(manager.broadcast(msg), loop)
+    except Exception:  # noqa: BLE001
+        logger.debug("跨线程广播派遣变更失败（session=%s）", sid, exc_info=True)
 
 
 def cancel_debounced_callback_drain(caller_session_id: str) -> None:

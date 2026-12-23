@@ -3338,6 +3338,7 @@ _WATERMARK_INT_FIELDS: tuple[str, ...] = (
     "record_max_seq",
     "queue_rev",
     "inbox_rev",
+    "dispatch_rev",
     "turn_seq",
     "abort_epoch",
 )
@@ -3392,6 +3393,15 @@ def _reconcile_result_isolated_and_complete(ctx: Mapping[str, Any]) -> bool:
                     txt = str(q_it.get("text") or "")
                     if "<frago-async-callback" in txt or "<frago-async-callbacks" in txt:
                         return False
+        d_slice = entry.get("dispatches")
+        if isinstance(d_slice, Mapping):
+            from frago.ontology.projectors import DISPATCH_PROJECTION_FORBIDDEN_FIELDS
+
+            for d_it in d_slice.get("items") or ():
+                if isinstance(d_it, Mapping) and (
+                    set(d_it.keys()) & DISPATCH_PROJECTION_FORBIDDEN_FIELDS
+                ):
+                    return False
     return True
 
 

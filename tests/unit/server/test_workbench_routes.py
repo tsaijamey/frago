@@ -191,10 +191,12 @@ class TestSessionList:
             # 跨岗调用（invoke / ask）时的调用方员工标识与名称（供筛选视图渲染「来自 <调用方>」）。
             "caller_employee_id",
             "caller_employee_title",
-            # 异步派发聚合态：是否有运行中子 Worker、无岗位子工数、跨岗协同子任务数、是否有回调及待拍板。
+            # 异步派发聚合态：是否有运行中子 Worker、无岗位子工数、跨岗协同子任务数、派遣水标/活跃数、是否有回调及待拍板。
             "has_running_worker",
             "running_worker_count",
             "running_collab_count",
+            "dispatch_rev",
+            "running_dispatch_count",
             "callback_queued",
             "callback_inbox",
             "need_decision",

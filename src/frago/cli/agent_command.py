@@ -907,12 +907,17 @@ def _run_worker_turn_sync(
             )
             registered = True
 
+        kernel_pid = (
+            None
+            if (profile_id or "").strip().lower() in ("", "official")
+            else profile_id
+        )
         try:
             turn = kernel_backend.run_turn(
                 prompt_text,
                 session_id=sid,
                 cwd=cwd,
-                profile_id=profile_id,
+                profile_id=kernel_pid,
                 model=model,
                 timeout_s=effective_timeout,
                 env=run_env,
@@ -1586,6 +1591,7 @@ def agent_run(
         dispatch_worker_turn_async,
         format_dispatched_receipt,
         resolve_caller_session_id,
+        resolve_dispatch_model_metadata,
         should_dispatch_worker_async,
     )
 
@@ -1614,6 +1620,29 @@ def agent_run(
                 or raw_sid
             )
 
+        effective_profile_obj = resolved_prof_obj or worker_connection
+        effective_profile_id: str | None = kernel_profile_id
+        if effective_profile_id is None:
+            if is_official_profile:
+                effective_profile_id = "official"
+            elif effective_profile_obj is not None:
+                effective_profile_id = getattr(effective_profile_obj, "id", None)
+            elif use_profile:
+                effective_profile_id = _resolve_profile_id(use_profile) or use_profile
+        dispatch_meta = resolve_dispatch_model_metadata(
+            agent_type,
+            role="worker",
+            explicit_model=model,
+            requested_profile_id=effective_profile_id,
+            profile_obj=effective_profile_obj,
+            resolved_model=launch_model,
+        )
+        raw_pf_name = getattr(prompt_file, "name", None) if prompt_file is not None else None
+        resolved_prompt_file: str | None = None
+        if isinstance(raw_pf_name, str) and raw_pf_name and raw_pf_name not in ("-", "<stdin>"):
+            with contextlib.suppress(OSError):
+                resolved_prompt_file = str(Path(raw_pf_name).expanduser().resolve())
+
         env_pairs = [f"{k}={v}" for k, v in tmux_env.items()]
         try:
             job = dispatch_worker_turn_async(
@@ -1626,8 +1655,14 @@ def agent_run(
                 prompt=prompt_text,
                 task_summary=prompt_text,
                 resume=dispatch_sid if (resume_session_id or existing_native) else None,
-                model=launch_model,
-                profile_id=kernel_profile_id,
+                model=dispatch_meta["model"],
+                profile_id=dispatch_meta["profile_id"],
+                profile_name=dispatch_meta["profile_name"],
+                model_source=dispatch_meta["model_source"] or "unknown",
+                prompt_source="file" if resolved_prompt_file else "inline",
+                prompt_file=resolved_prompt_file,
+                user_prompt=prompt_text,
+                expects_callback=True,
                 timeout=timeout if timeout > 0 else None,
                 env_list=env_pairs,
             )
