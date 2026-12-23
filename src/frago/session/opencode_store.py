@@ -1485,29 +1485,27 @@ def _bindings_locked() -> Iterator[bool]:
     :func:`claim_and_bind` 与 :func:`put_binding` 各自的处理。静默跳过互斥会让两场
     同时认领照旧撞号，那正是要修的东西。
 
-    锁文件在映射文件旁边（``opencode-sessions.json.lock``），测试把
-    ``BINDINGS_PATH`` 指到临时目录时它跟着一起进临时目录。
+    锁文件在映射文件旁边（走 ``file_guard.locked_file(timeout_s=10.0)`` 带超时互斥），
+    测试把 ``BINDINGS_PATH`` 或 ``_lock_path`` 指到临时/不可写路径时照常生效。
     """
+    from frago.file_guard import FileLockTimeoutError, locked_file
+
     with _BINDINGS_LOCK:
-        fd = -1
+        lock_hint = _lock_path()
+        lock_target = (
+            lock_hint.with_suffix("") if lock_hint.suffix == ".lock" else lock_hint
+        )
+        cm = locked_file(lock_target, timeout_s=10.0, exclusive=True)
         try:
-            BINDINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(_lock_path()), os.O_RDWR | os.O_CREAT, 0o600)
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError as exc:
+            cm.__enter__()
+        except (FileLockTimeoutError, OSError) as exc:
             logger.warning("opencode bindings lock unavailable: %s", exc)
-            if fd >= 0:
-                os.close(fd)
             yield False
             return
         try:
             yield True
         finally:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            cm.__exit__(None, None, None)
 
 
 def _lock_path() -> Path:

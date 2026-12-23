@@ -39,6 +39,7 @@ def wait_for_process_exit(pid: int, timeout: float = 10.0) -> bool:
                     ["tasklist", "/FI", f"PID eq {pid}"],
                     capture_output=True,
                     text=True,
+                    timeout=15,
                 )
                 if str(pid) not in result.stdout:
                     return True
@@ -54,19 +55,23 @@ def wait_for_process_exit(pid: int, timeout: float = 10.0) -> bool:
     return False
 
 
-def _wait_for_healthy(port: int = 8093, timeout: int = 30) -> tuple[bool, str]:
-    """Poll /api/status until server responds 200 or timeout."""
+def _wait_for_healthy(port: int | None = None, timeout: int = 30) -> tuple[bool, str]:
+    """Poll lightweight /api/info until server responds 200 or timeout."""
+    from frago.server.port import resolve_server_port
+
+    target_port = resolve_server_port() if port is None else port
     deadline = time.time() + timeout
     attempt = 0
     last_error = ""
     while time.time() < deadline:
         attempt += 1
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-            conn.request("GET", "/api/status")
+            conn = http.client.HTTPConnection("127.0.0.1", target_port, timeout=3)
+            conn.request("GET", "/api/info")
             resp = conn.getresponse()
             if resp.status == 200:
-                return True, f"port={port}, attempts={attempt}"
+                conn.close()
+                return True, f"port={target_port}, attempts={attempt}"
             last_error = f"HTTP {resp.status}"
             conn.close()
         except (ConnectionRefusedError, OSError, http.client.HTTPException) as e:
@@ -84,9 +89,10 @@ def _is_systemd_managed() -> bool:
             ["systemctl", "--user", "is-enabled", "frago-server.service"],
             capture_output=True,
             text=True,
+            timeout=15,
         )
         return result.returncode == 0
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
 
 
@@ -109,12 +115,13 @@ def start_new_server() -> bool:
             ["systemctl", "--user", "restart", "frago-server.service"],
             capture_output=True,
             text=True,
+            timeout=30,
         )
         if result.returncode != 0:
             print(f"[restarter] systemctl restart failed: {result.stderr}")
             return False
         print("[restarter] systemd accepted restart, waiting for server...")
-        ok, detail = _wait_for_healthy(port=8093, timeout=30)
+        ok, detail = _wait_for_healthy(port=None, timeout=30)
         if ok:
             print(f"[restarter] Server is healthy ({detail})")
             return True
@@ -197,8 +204,11 @@ def main():
         # Try to kill it
         try:
             if platform.system() == "Windows":
-                subprocess.run(["taskkill", "/F", "/PID", str(old_pid)],
-                             capture_output=True)
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", str(old_pid)],
+                    capture_output=True,
+                    timeout=15,
+                )
             else:
                 os.kill(old_pid, 9)  # SIGKILL
         except Exception:

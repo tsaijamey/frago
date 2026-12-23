@@ -184,11 +184,14 @@ def get_utf8_env() -> dict[str, str]:
     Returns:
         Copy of os.environ with PYTHONIOENCODING and PYTHONUTF8 set to utf-8/1.
     """
+    from frago.env_registry import nested_cli_marker_env
+
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
-    # Remove CLAUDECODE to prevent nested session detection when launching claude CLI
-    env.pop("CLAUDECODE", None)
+    # Strip nested-session CLI markers registered in env_registry
+    for key in nested_cli_marker_env():
+        env.pop(key, None)
     return env
 
 
@@ -226,18 +229,18 @@ def run_subprocess(
     if env is None:
         env = get_utf8_env()
 
+    effective_timeout = timeout if (timeout is not None and timeout > 0) else 30
     kwargs: dict[str, Any] = {
         "capture_output": capture_output,
         "text": True,
         "encoding": "utf-8",
         "env": env,
-        "timeout": timeout,
         "check": check,
         "cwd": cwd,
         **get_windows_subprocess_kwargs(),
     }
 
-    return subprocess.run(resolve_command_path(cmd), **kwargs)
+    return subprocess.run(resolve_command_path(cmd), timeout=effective_timeout, **kwargs)
 
 
 def run_subprocess_background(

@@ -114,11 +114,12 @@ include = [
     "src/frago/bin/**/*",
 ]
 
-# 排除前端源码（只保留构建产物 assets/）和扩展私钥
+# 排除前端源码（只保留构建产物 assets/）、扩展私钥与本地上传日志
 exclude = [
     "src/frago/gui_deprecated/frontend/**",
     "src/frago/client/**",
     "src/frago/_resources/extension_bundle/keys/private.pem",
+    "**/coscli_output/**",
 ]
 
 [tool.hatch.build.targets.sdist]
@@ -128,6 +129,7 @@ exclude = [
     "src-tauri/**",
     "src/frago/client/node_modules/**",
     "src/frago/_resources/extension_bundle/keys/private.pem",
+    "**/coscli_output/**",
 ]
 
 [tool.setuptools]

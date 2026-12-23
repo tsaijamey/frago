@@ -300,7 +300,7 @@ class GitHubService:
     def _auth_login_macos() -> dict[str, Any]:
         """Open gh auth login on macOS."""
         script = 'tell application "Terminal" to do script "gh auth login; exit"'
-        subprocess.run(["osascript", "-e", script], check=False)
+        subprocess.run(["osascript", "-e", script], check=False, timeout=15)
         return {
             "status": "ok",
             "message": "Terminal opened, please complete login in terminal",

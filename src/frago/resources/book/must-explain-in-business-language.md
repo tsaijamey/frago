@@ -37,7 +37,7 @@ NEVER 用「有人」「当事人」「相关方」「系统」把主体糊掉�
 
 | 时刻 | 谁 | 对什么 | 做了什么 |
 |---|---|---|---|
-| 22:59:01 | 那个 Claude Code 会话 | `tests/unit/server/test_agent_core_preference.py` | 第一次运行，`/Users/frago/.frago/config.json` 当场被覆盖 |
+| 22:59:01 | 那个 Claude Code 会话 | `tests/unit/server/test_agent_core_preference.py` | 第一次运行，`~/.frago/config.json` 当场被覆盖 |
 
 时刻精确到分或秒，NEVER 写「后来」「不久之后」「随后」。对象写真实文件名或绝对路径，第一次提到就给，不等用户问。
 

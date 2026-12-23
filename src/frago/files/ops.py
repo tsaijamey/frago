@@ -294,7 +294,7 @@ def remove(targets: list[Path], *, recursive: bool = False,
                     continue
                 raise Refused(f"{target} 不存在。", f"frago rm -f {target}   # 不存在就当没这回事")
             # 先过守卫，再问要不要 -r。反过来的话，`frago rm ~` 得到的是
-            # 「目录要加 -r」外加一句 `[Fix] frago rm -r /Users/frago` ——
+            # 「目录要加 -r」外加一句 `[Fix] frago rm -r /Users/alice` ——
             # 一条必然被拒的命令，而 [Fix] 那行的全部价值就是照着敲就能成。
             # 更糟的是它把「删掉整个家目录」写成了建议的样子。
             settled = check(target, verb="删除")

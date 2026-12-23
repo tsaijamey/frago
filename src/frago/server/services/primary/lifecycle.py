@@ -96,36 +96,40 @@ def record_warm_conv(
     # email:/slack:）。内部消息的裸 ULID thread_id（反思 tick 等）和无 channel 前缀的
     # 测试夹具值（thread-A）一律不记——否则 warm_convs 会被反思 ULID 持续刷满、把真实
     # 会话挤出去，预热还会白拉一堆空会话。
+    from frago.file_guard import FileLockTimeoutError, atomic_write_text, locked_file
     from frago.server.services.routing.conv_key import CONV_KEY_DERIVERS
 
     channel = conv_key.split(":", 1)[0] if ":" in conv_key else ""
     if channel not in CONV_KEY_DERIVERS:
         return
     try:
-        raw = (
-            json.loads(config_file.read_text(encoding="utf-8"))
-            if config_file.exists()
-            else {}
-        )
-    except (json.JSONDecodeError, OSError):
-        return
-    if not isinstance(raw, dict):
-        return
-    pa = raw.get("primary_agent")
-    if not isinstance(pa, dict):
-        pa = {}
-    old = [str(c) for c in (pa.get("warm_convs") or []) if c]
-    new = [conv_key] + [c for c in old if c != conv_key]
-    new = new[:max_convs]
-    if new == old:
-        return
-    pa["warm_convs"] = new
-    raw["primary_agent"] = pa
-    try:
-        config_file.write_text(
-            json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except OSError:
+        with locked_file(config_file, timeout_s=5.0, exclusive=True):
+            try:
+                raw = (
+                    json.loads(config_file.read_text(encoding="utf-8"))
+                    if config_file.exists()
+                    else {}
+                )
+            except (json.JSONDecodeError, OSError):
+                return
+            if not isinstance(raw, dict):
+                return
+            pa = raw.get("primary_agent")
+            if not isinstance(pa, dict):
+                pa = {}
+            old = [str(c) for c in (pa.get("warm_convs") or []) if c]
+            new = [conv_key] + [c for c in old if c != conv_key]
+            new = new[:max_convs]
+            if new == old:
+                return
+            pa["warm_convs"] = new
+            raw["primary_agent"] = pa
+            atomic_write_text(
+                config_file,
+                json.dumps(raw, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+    except (FileLockTimeoutError, OSError):
         logger.debug("warm_convs persist failed", exc_info=True)
 
 

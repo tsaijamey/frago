@@ -30,7 +30,7 @@ def file_uri_to_path(uri: str) -> str:
     """将 ``file://`` URI 无损转换为本机文件系统路径；非 ``file://`` 原样返回。
 
     兼容：
-    - POSIX 绝对路径：``file:///Users/frago/a%20b`` → ``/Users/frago/a b``
+    - POSIX 绝对路径：``file:///Users/alice/a%20b`` → ``/Users/alice/a b``
     - Windows 盘符（含百分号编码）：``file:///C:/Users/11744`` / ``file:///C%3A/Users/11744``
       / ``file://localhost/C:/Users/11744`` → ``C:/Users/11744``
     - 非标准双斜杠 Windows 盘符容错：``file://C:/Users/11744`` → ``C:/Users/11744``

@@ -1504,7 +1504,7 @@ def _parse_timestamp(raw: Any) -> datetime | None:
 
 
 def _workspace_of(raw: Any) -> str:
-    """``workspace_uris`` 是一段 JSON 数组，形如 ``["file:///Users/frago"]`` 或
+    """``workspace_uris`` 是一段 JSON 数组，形如 ``["file:///Users/alice"]`` 或
     Windows 下的 ``["file:///C:/Users/11744"]``。
 
     取第一个经统一跨平台 URI 解析转为本机路径（含 URL 解码与 Windows 盘符前导斜杠剥离）；

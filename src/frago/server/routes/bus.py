@@ -494,10 +494,12 @@ async def bus_frago(req: FragoRequest, request: Request):
         env["FRAGO_RECIPE_CALLER_NAME"] = caller
 
     def _run() -> subprocess.CompletedProcess:
+        effective_timeout = (
+            req.timeout if (req.timeout is not None and req.timeout > 0) else 60
+        )
         kwargs: dict[str, Any] = {
             "capture_output": True,
             "text": True,
-            "timeout": req.timeout,
             "env": env,
             "cwd": str(Path.home()),
         }
@@ -507,6 +509,7 @@ async def bus_frago(req: FragoRequest, request: Request):
             kwargs["stdin"] = subprocess.DEVNULL
         return subprocess.run(
             [sys.executable, "-m", "frago", *req.argv],
+            timeout=effective_timeout,
             **kwargs,
         )
 

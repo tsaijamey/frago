@@ -30,6 +30,8 @@ import socket
 import subprocess
 from pathlib import Path
 
+from frago.server.port import resolve_server_port
+
 FRAGO_HOME = Path.home() / ".frago"
 
 # profile 目录的根、它底下的品牌目录，以及 NEW_PROFILE_ROOT / <浏览器> / <端口> /
@@ -53,12 +55,17 @@ CDP_WHITELIST = (9222, 9223)
 CLIPS_MAX_BYTES = 500 * 1024 * 1024
 CLIPS_MAX_FILES = 200
 
-DESKTOP_BASE = "http://127.0.0.1:8093/app/agent_os"
+DESKTOP_BASE = f"http://127.0.0.1:{resolve_server_port()}/app/agent_os"
 
 # 默认实例的 content_id。算式在 registry.content_id_for，这里只固化结果，
 # 为的是自检不必依赖 registry 也能判断"这个 content_id 是不是默认实例"。
 # 两处若漂移，check_desktop_url 会立刻报出来——它比的就是这个算式。
 DEFAULT_CONTENT_ID = "bc98c2f8114b"
+
+
+def desktop_base() -> str:
+    """动态解析桌面页基址（遵循 FRAGO_SERVER_PORT / config.json 配置）。"""
+    return f"http://127.0.0.1:{resolve_server_port()}/app/agent_os"
 
 
 def expected_desktop_url(content_id: str) -> str:
@@ -75,9 +82,10 @@ def expected_desktop_url(content_id: str) -> str:
     这个地址被写死在每个实例的台账里、也被人浏览器里那个标签页记着，**一个字符
     都不能改**：身份层按设计永不重算，改了它等于让那个标签页永远连不回来。
     """
+    base = desktop_base()
     if content_id == DEFAULT_CONTENT_ID:
-        return DESKTOP_BASE
-    return f"{DESKTOP_BASE}?key={content_id}"
+        return base
+    return f"{base}?key={content_id}"
 
 
 def _ok(item: str, detail: str, **extra) -> dict:

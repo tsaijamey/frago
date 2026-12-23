@@ -84,8 +84,8 @@ def encode_project_path(project_path: str) -> str:
         normalized = normalized[0] + "-" + normalized[2:]
 
     # 3. Claude Code uses hyphens to encode paths
-    # /home/yammi/repos/Frago -> -home-yammi-repos-Frago
-    # C-/Users/yammi -> C--Users-yammi
+    # /home/user/repos/project -> -home-user-repos-project
+    # C-/Users/user -> C--Users-user
     return normalized.replace("/", "-")
 
 

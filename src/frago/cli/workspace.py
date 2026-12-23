@@ -272,7 +272,7 @@ def _encode_project_path(project_path: Path) -> str:
     """Encode project path to Claude Code's projects directory name.
 
     Path → encoded name is unambiguous (unlike the reverse direction).
-    /Users/frago/Repos/frago → -Users-frago-Repos-frago
+    /Users/alice/projects/demo → -Users-alice-projects-demo
     """
     return "-" + str(project_path).lstrip("/").replace("/", "-")
 
@@ -526,10 +526,10 @@ def _collect_unmapped_memories(
 def _encoded_to_readable_name(encoded_name: str) -> str:
     """Convert Claude Code's path-encoded directory name to a readable name.
 
-    -Users-frago → home (if it's the home directory)
-    -Users-frago-Repos → repos-root
+    -Users-alice → home (if it's the home directory)
+    -Users-alice-projects → repos-root
     """
-    # Decode: -Users-frago-Repos-frago → /Users/frago/Repos/frago
+    # Decode: -Users-alice-projects-demo → /Users/alice/projects/demo
     parts = encoded_name.lstrip("-").split("-")
     if not parts:
         return encoded_name

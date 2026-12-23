@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import Literal
 
@@ -266,7 +267,7 @@ _SPECS: tuple[EnvVarSpec, ...] = (
     _pol("FRAGO_KERNEL_ENDPOINT", "frago.agent_driver.kernel_backend", "CoreAgent 单轮端点覆盖", kernel="coreagent", strip_on_daemon=True, kernel_runtime=True, kernel_cred=True),
     _pol("FRAGO_KERNEL_API_KEY", "frago.agent_driver.kernel_backend", "CoreAgent 单轮 API 密钥覆盖", kernel="coreagent", strip_on_daemon=True, kernel_runtime=True, kernel_cred=True),
     _pol("FRAGO_KERNEL_WIRE", "frago.agent_driver.kernel_backend", "CoreAgent 单轮协议线路覆盖", kernel="coreagent", strip_on_daemon=True, kernel_runtime=True, kernel_cred=True),
-    _pol("FRAGO_KERNEL_PROTOCOL", "frago.agent_driver.kernel_backend", "CoreAgent 单轮协议覆盖", kernel="coreagent", strip_on_daemon=True, kernel_cred=True, external_contract=True),
+    _pol("FRAGO_KERNEL_PROTOCOL", "frago.agent_driver.kernel_backend", "CoreAgent 单轮协议覆盖", kernel="coreagent", strip_on_daemon=True, kernel_runtime=True, kernel_cred=True, external_contract=True),
     _pol("FRAGO_COREAGENT_CWD_FILE", "frago.def_.fast_response", "CoreAgent 工作目录同步文件", kernel="coreagent", strip_on_daemon=True, kernel_runtime=True),
     # 守护进程与安装引导令牌
     _pol("FRAGO_DAEMON_SPAWN_TOKEN", "frago.server.launch_guard", "守护进程合法启动哨兵令牌", strip_on_daemon=False, test_policy="scrub"),
@@ -411,6 +412,7 @@ if len(ENV_REGISTRY) != len(_SPECS):
     raise ValueError(f"Duplicate env var entries in ENV_REGISTRY: {_dups}")
 
 
+@functools.lru_cache(maxsize=1)
 def registered_names() -> tuple[str, ...]:
     """返回全部已登记环境变量名。"""
     return tuple(ENV_REGISTRY.keys())
@@ -421,31 +423,37 @@ def get_spec(name: str) -> EnvVarSpec | None:
     return ENV_REGISTRY.get(name)
 
 
+@functools.lru_cache(maxsize=1)
 def session_identity_env() -> tuple[str, ...]:
     """返回会话身份环境变量名（保持自报 ID 优先顺序）。"""
     return tuple(s.name for s in _SPECS if s.session_identity)
 
 
+@functools.lru_cache(maxsize=1)
 def daemon_strip_env() -> tuple[str, ...]:
     """返回常驻守护进程启动时必须剥离的环境变量名。"""
     return tuple(s.name for s in _SPECS if s.strip_on_daemon)
 
 
+@functools.lru_cache(maxsize=1)
 def child_agent_strip_env() -> tuple[str, ...]:
     """返回拉起子会话/派发子进程前必须先剥离的环境变量名。"""
     return tuple(s.name for s in _SPECS if s.strip_on_child_agent)
 
 
+@functools.lru_cache(maxsize=1)
 def kernel_runtime_env() -> tuple[str, ...]:
     """返回 CoreAgent 运行期注入的模型/端点/密钥与工作目录同步覆盖变量。"""
     return tuple(s.name for s in _SPECS if s.kernel_runtime)
 
 
+@functools.lru_cache(maxsize=1)
 def kernel_cred_env() -> tuple[str, ...]:
     """返回 CoreAgent 按 profile 启动时必须剥离的凭据/端点/模型覆盖变量。"""
     return tuple(s.name for s in _SPECS if s.kernel_cred)
 
 
+@functools.lru_cache(maxsize=1)
 def proxy_env_names() -> tuple[str, ...]:
     """返回出网代理环境变量名（大小写两套）。"""
     return tuple(
@@ -455,6 +463,7 @@ def proxy_env_names() -> tuple[str, ...]:
     )
 
 
+@functools.lru_cache(maxsize=1)
 def tmux_isolation_path_env() -> tuple[str, ...]:
     """返回 tmux 拉起窗格时必须透传的隔离路径环境变量名。"""
     return tuple(
@@ -464,16 +473,29 @@ def tmux_isolation_path_env() -> tuple[str, ...]:
     )
 
 
+@functools.lru_cache(maxsize=1)
 def tmux_forward_env() -> tuple[str, ...]:
     """返回 tmux 拉起窗格时需显式透传的全部环境变量名（隔离路径 + 代理）。"""
     return tuple(s.name for s in _SPECS if s.forward_to_tmux)
 
 
+@functools.lru_cache(maxsize=1)
 def test_scrub_env() -> tuple[str, ...]:
     """返回 pytest 默认白名单式净化夹具必须清空的环境变量名。"""
     return tuple(s.name for s in _SPECS if s.test_policy == "scrub")
 
 
+@functools.lru_cache(maxsize=1)
 def test_redirect_required_env() -> tuple[str, ...]:
     """返回测试态必须重定向至临时目录的环境变量名。"""
     return tuple(s.name for s in _SPECS if s.test_policy == "redirect_required")
+
+
+@functools.lru_cache(maxsize=1)
+def nested_cli_marker_env() -> tuple[str, ...]:
+    """返回会在子进程中触发第三方 CLI 嵌套检测的隐式标记变量（如 CLAUDECODE）。"""
+    return tuple(
+        s.name
+        for s in _SPECS
+        if s.session_identity and s.kernel_scope == "claude" and not s.name.endswith("_SESSION_ID")
+    )

@@ -202,13 +202,17 @@ def load_ledger(path: Path = _LEDGER_PATH) -> dict[str, dict]:
 
 def save_ledger(candidates: dict[str, dict], path: Path = _LEDGER_PATH) -> None:
     """Persist this scan's candidates so the next scan can confirm them."""
+    from frago.file_guard import FileLockTimeoutError, atomic_write_text, locked_file
+
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps({"candidates": candidates}, ensure_ascii=False, indent=1),
-            encoding="utf-8",
-        )
-    except OSError as e:
+        with locked_file(path, timeout_s=5.0, exclusive=True):
+            atomic_write_text(
+                path,
+                json.dumps({"candidates": candidates}, ensure_ascii=False, indent=1),
+                encoding="utf-8",
+            )
+    except (FileLockTimeoutError, OSError) as e:
         logger.warning("Orphan scan: failed to persist ledger: %s", e)
 
 

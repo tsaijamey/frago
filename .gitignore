@@ -99,3 +99,6 @@ pencil-files/
 # 根级忽略确保 hatchling sdist 打包与工具遍历直接跳过 3GB+ Rust 编译缓存
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+
+# COS CLI upload logs (must never ship inside repository or wheels)
+coscli_output/

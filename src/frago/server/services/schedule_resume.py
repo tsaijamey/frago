@@ -66,18 +66,22 @@ def load(schedule_id: str, *, now: float | None = None) -> str | None:
 
 
 def save(schedule_id: str, text: str, session_id: str | None = None) -> None:
+    from frago.file_guard import FileLockTimeoutError, atomic_write_text, locked_file
+
     path = path_for(schedule_id)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(
-                {"saved_at": time.time(), "session_id": session_id, "text": text},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-    except OSError:
+        with locked_file(path, timeout_s=5.0, exclusive=True):
+            atomic_write_text(
+                path,
+                json.dumps(
+                    {"saved_at": time.time(), "session_id": session_id, "text": text},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+    except (FileLockTimeoutError, OSError):
         # 存不下是可惜，不是这一趟的失败：任务该报的成败照报。
         logger.exception("[resume] %s 的续跑包没写下去", schedule_id)
 

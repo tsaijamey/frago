@@ -8,12 +8,13 @@ import time
 from pathlib import Path
 from typing import Literal, Optional
 
+from frago.server.port import resolve_server_port
 from frago.server.services.viewer_service import ViewerService
 
 
-# Server configuration
+# Server configuration (default resolved dynamically; show() re-resolves at runtime)
 SERVER_HOST = "127.0.0.1"
-SERVER_PORT = 8093
+SERVER_PORT = resolve_server_port()
 
 
 class BrowserViewer:
@@ -66,8 +67,9 @@ class BrowserViewer:
         # 2. Ensure frago server is running
         self._ensure_server_running()
 
-        # 3. Build URL
-        url = f"http://{SERVER_HOST}:{SERVER_PORT}/viewer/content/{content_id}/index.html"
+        # 3. Build URL (resolve port dynamically so custom ports work)
+        port = resolve_server_port()
+        url = f"http://{SERVER_HOST}:{port}/viewer/content/{content_id}/index.html"
         if self.anchor:
             url = f"{url}#{self.anchor}"
 

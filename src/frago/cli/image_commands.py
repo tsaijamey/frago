@@ -37,13 +37,13 @@ IMAGE_GRID_EXAMPLES: list[str] = [
     (
         "frago app image "
         "--title \"宣传海报定稿（2 张）\" "
-        "-i \"/Users/frago/.frago/data/promo/poster-1.png|图 1：主视觉海报\" "
+        "-i \"~/.frago/data/promo/poster-1.png|图 1：主视觉海报\" "
         "-i \"https://example.com/assets/poster-2.png|图 2：线上横幅参考\""
     ),
     (
         "frago app image "
-        "/Users/frago/.frago/data/promo/shot-1.png "
-        "/Users/frago/.frago/data/promo/shot-2.png "
+        "~/.frago/data/promo/shot-1.png "
+        "~/.frago/data/promo/shot-2.png "
         "https://example.com/demo.png"
     ),
 ]

@@ -33,6 +33,7 @@ from frago.def_.fast_query import (
     pack_knowledge_evidence_action,
     recall_multilayer,
 )
+from frago.env_registry import kernel_runtime_env
 from frago.ontology.contracts import ontological_action
 from frago.ontology.metamodel import OntologyEntity
 from frago.ontology.runtime import build_recall_multilayer_fast_query_contract
@@ -40,14 +41,8 @@ from frago.ontology.runtime import build_recall_multilayer_fast_query_contract
 # 单轮快答总预算默认 25 秒（严格守住 30 秒基线，保留编排与输出余量）
 DEFAULT_FAST_ASK_TIMEOUT_S: float = 25.0
 
-# 调 lightagent 时需剥离的父进程内核覆盖环境变量（与 session/ask.py 保持一致）
-_STRIPPED_KERNEL_ENV = (
-    "FRAGO_KERNEL_MODEL",
-    "FRAGO_KERNEL_ENDPOINT",
-    "FRAGO_KERNEL_API_KEY",
-    "FRAGO_KERNEL_WIRE",
-    "FRAGO_COREAGENT_CWD_FILE",
-)
+# 调 lightagent 时需剥离的父进程内核覆盖环境变量（统一从 frago.env_registry 派生）
+_STRIPPED_KERNEL_ENV = kernel_runtime_env()
 
 # ── 入口四形态与复合句正则规则（纯本地确定性，零 LLM；与 frago-core prompt_gate.rs 同源对齐） ──
 

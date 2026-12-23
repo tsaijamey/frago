@@ -315,15 +315,8 @@ def _build_self_agent(
 
 
 def _session_id_for_agent(agent_type: str, environ: dict[str, str] | os._Environ[str]) -> str | None:
-    """按已认出的 agent_type 从环境里捞出对应的会话 id（若有）。"""
-    env_by_agent: dict[str, tuple[str, ...]] = {
-        "claude": ("CLAUDE_CODE_SESSION_ID", "FRAGO_SESSION_ID"),
-        "agy": ("ANTIGRAVITY_CONVERSATION_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
-        "codex": ("CODEX_THREAD_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
-        "opencode": ("OPENCODE_SESSION_ID", "FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE"),
-        "coreagent": ("FRAGO_SESSION_ID",),
-    }
-    for key in env_by_agent.get(agent_type, ("FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE")):
+    """按已认出的 agent_type 从环境里捞出对应的会话 id（若有），统一复用 _KERNEL_ENV_KEYS。"""
+    for key in _KERNEL_ENV_KEYS.get(agent_type, ("FRAGO_SESSION_ID", "FRAGO_LAUNCH_HANDLE")):
         val = (environ.get(key) or "").strip()
         if not val:
             continue

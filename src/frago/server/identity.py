@@ -446,30 +446,20 @@ def _write_users(entries: dict[str, dict[str, Any]]) -> None:
 def _users_locked() -> Iterator[dict[str, dict[str, Any]]]:
     """Read-modify-write the table with nobody else in the middle.
 
-    Yields the current table; mutate it in place and it is written on exit. The
-    lock is a sidecar file rather than ``users.json`` itself: publishing a new
-    table with ``os.replace`` swaps the inode, so a waiter blocked on the old
-    inode's lock would wake up holding a lock on a file that is no longer the
-    table, read stale contents, and write them back over the winner's.
+    Uses ``file_guard.locked_file`` with a bounded timeout instead of an
+    unbounded blocking ``fcntl.flock`` so stalled holders cannot wedge auth.
     """
+    from frago.file_guard import locked_file
+
     with _WRITE_LOCK:
         path = users_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = path.with_name(path.name + ".lock")
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+        with locked_file(path, timeout_s=10.0, exclusive=True):
             entries = _read_users_file()
             before = json.dumps(entries, sort_keys=True)
             yield entries
             if json.dumps(entries, sort_keys=True) != before:
                 _write_users(entries)
-        finally:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
 
 
 def _now() -> datetime:

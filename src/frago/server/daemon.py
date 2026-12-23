@@ -39,9 +39,10 @@ def _is_systemd_managed() -> bool:
             ["systemctl", "--user", "is-enabled", _SYSTEMD_SERVICE_NAME],
             capture_output=True,
             text=True,
+            timeout=15,
         )
         return result.returncode == 0
-    except FileNotFoundError:
+    except (FileNotFoundError, subprocess.TimeoutExpired):
         return False
 
 

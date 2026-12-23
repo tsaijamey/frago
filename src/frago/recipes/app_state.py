@@ -418,12 +418,15 @@ def list_slots(recipe_name: str, *, identity: bool = False) -> list[str]:
     return [p.stem for p in files]
 
 
-def page_url(recipe_name: str, slot: str = DEFAULT_SLOT, port: int = 8093) -> str:
+def page_url(recipe_name: str, slot: str = DEFAULT_SLOT, port: int | None = None) -> str:
     """The address a person can read, type, and bookmark.
 
     The default slot needs no query string, so the common case is just
-    `http://localhost:8093/app/<recipe-name>`.
+    `http://localhost:<port>/app/<recipe-name>`.
     """
+    from frago.server.port import resolve_server_port
+
     _validate(recipe_name, slot)
-    base = f"http://localhost:{port}/app/{recipe_name}"
+    resolved_port = resolve_server_port() if port is None else port
+    base = f"http://localhost:{resolved_port}/app/{recipe_name}"
     return base if slot == DEFAULT_SLOT else f"{base}?key={slot}"

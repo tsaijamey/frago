@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from frago.env_registry import kernel_runtime_env
 from frago.session.search import (
     _CORE_DIRS,
     RAW_FILENAME,
@@ -45,14 +46,8 @@ logger = logging.getLogger(__name__)
 ASK_TIMEOUT_S = 60.0
 
 # 调用 lightagent 单轮提取时必须剥离的父进程内核覆盖与工作目录同步环境变量，
-# 防止在 CoreAgent 子会话中执行 frago session ask 时把父会话的模型覆盖传给 lightagent。
-_STRIPPED_KERNEL_ENV = (
-    "FRAGO_KERNEL_MODEL",
-    "FRAGO_KERNEL_ENDPOINT",
-    "FRAGO_KERNEL_API_KEY",
-    "FRAGO_KERNEL_WIRE",
-    "FRAGO_COREAGENT_CWD_FILE",
-)
+# 统一从 frago.env_registry 派生（单一权威真源）。
+_STRIPPED_KERNEL_ENV = kernel_runtime_env()
 
 # 喂给轻量模型的会话记录总字符预算（约 1.5~2 万 token，flash 模型数秒可读完）。
 MAX_CONTEXT_CHARS = 32_000

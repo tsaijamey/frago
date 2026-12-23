@@ -23,12 +23,24 @@ true for the old path — a browser started before this fix is still running,
 and its landing tab must not be mistaken for an orphan and closed.
 """
 
-# Matches the frago server default.
-LANDING_PAGE_SERVER_PORT = 8093
+from frago.server.port import resolve_server_port
+
 LANDING_PAGE_PATH = "/browser/dashboard"
-LANDING_PAGE_URL = (
-    f"http://127.0.0.1:{LANDING_PAGE_SERVER_PORT}{LANDING_PAGE_PATH}"
-)
+
+
+def landing_page_server_port() -> int:
+    """Resolve the active Frago server port dynamically."""
+    return resolve_server_port()
+
+
+def landing_page_url() -> str:
+    """Build the landing page URL against the active server port."""
+    return f"http://127.0.0.1:{landing_page_server_port()}{LANDING_PAGE_PATH}"
+
+
+# Module-level defaults (resolved at import time; prefer landing_page_url() at runtime).
+LANDING_PAGE_SERVER_PORT = landing_page_server_port()
+LANDING_PAGE_URL = landing_page_url()
 
 # Pre-rename address. Recognised, never opened.
 LEGACY_LANDING_PAGE_PATHS = ("/chrome/dashboard",)

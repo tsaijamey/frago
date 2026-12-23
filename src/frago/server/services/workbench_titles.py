@@ -31,6 +31,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from frago.env_registry import kernel_runtime_env
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TITLES_FILE = Path.home() / ".frago" / "workbench_titles.json"
@@ -69,14 +71,8 @@ PROMPT_REPLY_CLIP = 600
 ASK_TIMEOUT_S = 60
 PROCESS_TIMEOUT_S = ASK_TIMEOUT_S + 10
 
-#: 调用 LightAgent 生成标题时必须剥离的父进程内核覆盖与工作目录同步变量，防止残留环境劫持角色模型。
-_STRIPPED_KERNEL_ENV = (
-    "FRAGO_KERNEL_MODEL",
-    "FRAGO_KERNEL_ENDPOINT",
-    "FRAGO_KERNEL_API_KEY",
-    "FRAGO_KERNEL_WIRE",
-    "FRAGO_COREAGENT_CWD_FILE",
-)
+#: 调用 LightAgent 生成标题时必须剥离的父进程内核覆盖与工作目录同步变量，统一从 env_registry 派生。
+_STRIPPED_KERNEL_ENV = kernel_runtime_env()
 
 _NUMBERED = re.compile(r"^(?P<base>.*?)\s*#(?P<n>\d+)$")
 _SURROUNDING_QUOTES = re.compile(r'^[\s"“”\'‘’《》「」『』`]+|[\s"“”\'‘’《》「」『』`。！？.!?\n\r]+$')

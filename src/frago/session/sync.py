@@ -85,7 +85,7 @@ def encode_project_path(project_path: str) -> str:
 
     # 3. Claude Code uses hyphens to encode paths
     # Replace both / and . with -
-    # /home/yammi/.frago -> -home-yammi--frago
+    # /home/user/.frago -> -home-user--frago
     return normalized.replace("/", "-").replace(".", "-")
 
 

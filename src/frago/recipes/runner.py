@@ -490,25 +490,12 @@ def _bus_token() -> str:
 def _bus_url() -> str:
     """Where the hub is listening for this machine.
 
-    Read from the same config the server starts from rather than hardcoded, so
-    a machine that moved its port does not silently hand every recipe an
-    address nothing answers on.
+    Read from the unified port resolver (FRAGO_SERVER_PORT -> config.json -> 8093)
+    so a machine that moved its port never silently hands recipes a wrong address.
     """
-    port = os.environ.get("FRAGO_SERVER_PORT")
-    if not port:
-        # Read out of config.json directly. This used to import
-        # ``frago.config.get_config``, which does not exist — the name lives on
-        # ``ConfigService`` and answers about gui_config.json anyway — so every
-        # machine that had moved its port silently handed each recipe an address
-        # nothing was listening on, which is precisely what the docstring above
-        # promised would not happen.
-        try:
-            config = Path.home() / ".frago" / "config.json"
-            data = json.loads(config.read_text(encoding="utf-8"))
-            port = str((data.get("server") or {}).get("port") or 8093)
-        except (OSError, ValueError, AttributeError):
-            port = "8093"
-    return f"http://127.0.0.1:{port}"
+    from frago.server.port import resolve_server_port
+
+    return f"http://127.0.0.1:{resolve_server_port()}"
 
 
 #: The message kinds a recipe puts on stdout. A recipe built on the base class

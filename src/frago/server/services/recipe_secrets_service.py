@@ -6,8 +6,11 @@ merging recipe.md secrets schema with configured values.
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
+
+from frago.file_guard import FileLockTimeoutError, atomic_write_text, locked_file
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +30,14 @@ class RecipeSecretsService:
 
     @staticmethod
     def _save_secrets_file(data: dict[str, Any]) -> None:
-        """Write data to recipes.local.json."""
+        """Write data atomically to recipes.local.json under lock with 0o600 permissions."""
         path = RecipeSecretsService.SECRETS_PATH
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+        with locked_file(path, timeout_s=5.0, exclusive=True):
+            atomic_write_text(path, payload, encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(path, 0o600)
 
     @staticmethod
     def _get_recipe_metadata(recipe_name: str) -> Any | None:
@@ -122,35 +129,41 @@ class RecipeSecretsService:
         recipe_name: str, updates: dict[str, Any], profile: str | None = None
     ) -> dict[str, Any]:
         """Update secrets for a recipe (or a profiled slot) in recipes.local.json."""
+        path = RecipeSecretsService.SECRETS_PATH
         try:
-            all_config = RecipeSecretsService._load_secrets_file()
-        except (json.JSONDecodeError, OSError) as e:
-            logger.error("Failed to load recipes.local.json: %s", e)
-            return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
+            with locked_file(path, timeout_s=5.0, exclusive=True):
+                try:
+                    all_config = RecipeSecretsService._load_secrets_file()
+                except (json.JSONDecodeError, OSError) as e:
+                    logger.error("Failed to load recipes.local.json: %s", e)
+                    return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
 
-        # Resolve $ref — write to the target
-        write_key = RecipeSecretsService._storage_key(recipe_name, profile)
-        raw = all_config.get(write_key, {})
-        if "$ref" in raw:
-            write_key = raw["$ref"]
+                # Resolve $ref — write to the target
+                write_key = RecipeSecretsService._storage_key(recipe_name, profile)
+                raw = all_config.get(write_key, {})
+                if "$ref" in raw:
+                    write_key = raw["$ref"]
 
-        current = all_config.get(write_key, {})
-        # Don't overwrite $ref entries in the target
-        if "$ref" in current:
-            current = {}
+                current = all_config.get(write_key, {})
+                # Don't overwrite $ref entries in the target
+                if "$ref" in current:
+                    current = {}
 
-        for k, v in updates.items():
-            if v is None:
-                current.pop(k, None)
-            else:
-                current[k] = v
+                for k, v in updates.items():
+                    if v is None:
+                        current.pop(k, None)
+                    else:
+                        current[k] = v
 
-        all_config[write_key] = current
+                all_config[write_key] = current
 
-        try:
-            RecipeSecretsService._save_secrets_file(all_config)
-        except OSError as e:
-            logger.error("Failed to save recipes.local.json: %s", e)
+                try:
+                    RecipeSecretsService._save_secrets_file(all_config)
+                except OSError as e:
+                    logger.error("Failed to save recipes.local.json: %s", e)
+                    return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
+        except (FileLockTimeoutError, OSError) as e:
+            logger.error("Failed to lock recipes.local.json: %s", e)
             return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
 
         return {"status": "ok"}
@@ -161,20 +174,26 @@ class RecipeSecretsService:
         clean_profile = (profile or "").strip()
         if not clean_profile:
             return {"status": "error", "error": "profile is required for deleting secret slots"}
+        path = RecipeSecretsService.SECRETS_PATH
         try:
-            all_config = RecipeSecretsService._load_secrets_file()
-        except (json.JSONDecodeError, OSError) as e:
-            logger.error("Failed to load recipes.local.json: %s", e)
-            return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
+            with locked_file(path, timeout_s=5.0, exclusive=True):
+                try:
+                    all_config = RecipeSecretsService._load_secrets_file()
+                except (json.JSONDecodeError, OSError) as e:
+                    logger.error("Failed to load recipes.local.json: %s", e)
+                    return {"status": "error", "error": f"Failed to load recipes.local.json: {e}"}
 
-        target_key = RecipeSecretsService._storage_key(recipe_name, clean_profile)
-        removed = target_key in all_config
-        if removed:
-            all_config.pop(target_key, None)
-            try:
-                RecipeSecretsService._save_secrets_file(all_config)
-            except OSError as e:
-                logger.error("Failed to save recipes.local.json: %s", e)
-                return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
+                target_key = RecipeSecretsService._storage_key(recipe_name, clean_profile)
+                removed = target_key in all_config
+                if removed:
+                    all_config.pop(target_key, None)
+                    try:
+                        RecipeSecretsService._save_secrets_file(all_config)
+                    except OSError as e:
+                        logger.error("Failed to save recipes.local.json: %s", e)
+                        return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
+        except (FileLockTimeoutError, OSError) as e:
+            logger.error("Failed to lock recipes.local.json: %s", e)
+            return {"status": "error", "error": f"Failed to save recipes.local.json: {e}"}
 
         return {"status": "ok", "removed": removed}

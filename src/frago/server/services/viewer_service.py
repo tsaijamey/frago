@@ -159,10 +159,15 @@ class ViewerService:
         # 找不着的时候按这份记录去解，才指得到同一份文件（兜底在
         # `frago/server/routes/viewer.py`）。
         if file_path:
-            (content_dir / "meta.json").write_text(
-                json.dumps({"source_dir": str(file_path.parent)}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            from frago.file_guard import atomic_write_text, locked_file
+
+            meta_path = content_dir / "meta.json"
+            with locked_file(meta_path, timeout_s=5.0, exclusive=True):
+                atomic_write_text(
+                    meta_path,
+                    json.dumps({"source_dir": str(file_path.parent)}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
 
         # Handle media types
         if content_type in {"video", "image", "audio", "3d"}:

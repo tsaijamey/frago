@@ -29,9 +29,16 @@ from frago.browser.cdp.browser_detection import (
     find_browser,
     get_default_browser,
 )
-from frago.browser.cdp.landing import LANDING_PAGE_SERVER_PORT as _LANDING_PORT
-from frago.browser.cdp.landing import LANDING_PAGE_URL as _LANDING_URL
-from frago.browser.cdp.landing import is_landing_page
+from frago.browser.cdp.landing import (
+    LANDING_PAGE_SERVER_PORT as _LANDING_PORT,
+)
+from frago.browser.cdp.landing import (
+    LANDING_PAGE_URL as _LANDING_URL,
+)
+from frago.browser.cdp.landing import (
+    is_landing_page,
+    landing_page_url,
+)
 from frago.browser.cdp.process import kill_existing_chrome
 from frago.browser.cdp.targets import is_real_tab
 from frago.browser.cdp.transport import cdp_get, cdp_ws_connect
@@ -793,9 +800,10 @@ class ChromeLauncher:
             if not ws_url:
                 return kept_id
 
+            landing_url = landing_page_url()
             # Check if frago server is running before navigating to dashboard
             try:
-                cdp_get(self.LANDING_PAGE_URL, timeout=1)
+                cdp_get(landing_url, timeout=1)
             except Exception:
                 return kept_id  # Server not running, leave tab as-is
 
@@ -803,7 +811,7 @@ class ChromeLauncher:
             ws.send(_json.dumps({
                 "id": 1,
                 "method": "Page.navigate",
-                "params": {"url": self.LANDING_PAGE_URL},
+                "params": {"url": landing_url},
             }))
             ws.recv()
             ws.close()
@@ -881,9 +889,10 @@ class ChromeLauncher:
         try:
             import json as _json
 
+            landing_url = landing_page_url()
             # Check if frago server is running
             try:
-                cdp_get(self.LANDING_PAGE_URL, timeout=1)
+                cdp_get(landing_url, timeout=1)
             except Exception:
                 return False  # Server not running, skip landing page
 
@@ -920,7 +929,7 @@ class ChromeLauncher:
             ws.send(_json.dumps({
                 "id": 100,
                 "method": "Target.createTarget",
-                "params": {"url": self.LANDING_PAGE_URL},
+                "params": {"url": landing_url},
             }))
             result = _json.loads(ws.recv())
             target_id = result.get("result", {}).get("targetId")

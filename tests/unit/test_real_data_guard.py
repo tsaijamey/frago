@@ -44,7 +44,6 @@ class TestPathsRedirected:
             ("frago.init.configurator", "CLAUDE_JSON_PATH"),
             ("frago.cli.hook_rules_commands", "RULES_PATH"),
             ("frago.def_.registry", "BOOKS_DIR"),
-            ("frago.session.title_manager", "SESSIONS_JSON_PATH"),
             ("frago.recipes.usage_tracker", "USAGE_FILE"),
             # 会话存储的根：`storage.py` 里两个模块级常量都在 import 期算死，
             # 靠 `FRAGO_SESSION_DIR` 环境变量是罩不住的（那是给显式覆写用的）。

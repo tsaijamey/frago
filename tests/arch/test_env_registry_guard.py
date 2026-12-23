@@ -17,8 +17,11 @@ from frago.env_registry import (
     ENV_REGISTRY,
     child_agent_strip_env,
     daemon_strip_env,
+    kernel_runtime_env,
     registered_names,
     session_identity_env,
+)
+from frago.env_registry import (
     test_scrub_env as registry_test_scrub_env,
 )
 
@@ -166,13 +169,19 @@ def test_no_dead_keys_in_registry() -> None:
 def test_core_consumers_derive_from_registry() -> None:
     """核心消费方必须从 env_registry 派生，禁止私设并行黑名单。"""
     from frago.agent_driver import kernel_backend, tmux_session
+    from frago.def_ import fast_response
     from frago.server import launch_guard
-    from frago.session import self_id
+    from frago.server.services import workbench_titles
+    from frago.session import ask, self_id
 
-    assert self_id.SESSION_IDENTITY_ENV == session_identity_env()
+    assert session_identity_env() == self_id.SESSION_IDENTITY_ENV
     assert launch_guard.SESSION_IDENTITY_ENV is self_id.SESSION_IDENTITY_ENV
-    assert launch_guard.DAEMON_STRIP_ENV == daemon_strip_env()
+    assert daemon_strip_env() == launch_guard.DAEMON_STRIP_ENV
     assert set(launch_guard.KERNEL_RUNTIME_ENV).issubset(launch_guard.DAEMON_STRIP_ENV)
+    assert "FRAGO_KERNEL_PROTOCOL" in kernel_runtime_env()
+    assert kernel_runtime_env() == workbench_titles._STRIPPED_KERNEL_ENV
+    assert kernel_runtime_env() == ask._STRIPPED_KERNEL_ENV
+    assert kernel_runtime_env() == fast_response._STRIPPED_KERNEL_ENV
     assert "FRAGO_CLI_AGENT" in self_id.SESSION_IDENTITY_ENV
     assert "FRAGO_CLI_AGENT" in child_agent_strip_env()
     assert "FRAGO_CLI_AGENT" in registry_test_scrub_env()
@@ -187,33 +196,31 @@ def test_core_consumers_derive_from_registry() -> None:
 
 
 def test_no_manual_identity_blacklist_in_core_modules() -> None:
-    """禁止在核心剥离模块内重新手写身份变量集合/元组。"""
+    """全仓扫描 src/frago/：禁止任何模块手工拼写身份变量或内核运行期覆盖变量黑名单。"""
     id_names = set(session_identity_env())
-    checked_files = (
-        SRC_DIR / "session" / "self_id.py",
-        SRC_DIR / "server" / "launch_guard.py",
-        SRC_DIR / "session" / "async_dispatch.py",
-        SRC_DIR / "agent_driver" / "kernel_backend.py",
-        SRC_DIR / "agent_driver" / "tmux_session.py",
-    )
+    kernel_rt_names = set(kernel_runtime_env())
     offenders: list[str] = []
-    for path in checked_files:
+    for path in _iter_src_py_files():
         text = path.read_text(encoding="utf-8", errors="ignore")
         tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
-            # 允许 _KERNEL_ENV_KEYS / env_by_agent 之类的内核映射，但禁止出现 5+ 身份键的扁平元组/集合/列表直接用于剥离
             if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
                 vals = [
                     elt.value
                     for elt in node.elts
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                 ]
-                hits = [v for v in vals if v in id_names]
-                if len(hits) >= 5:
+                id_hits = [v for v in vals if v in id_names]
+                if len(id_hits) >= 5:
                     # 排除 self_id.ENV_KEYS（自身顺序声明）
                     if path.name == "self_id.py" and len(vals) == 6 and "CLAUDE_CODE_SESSION_ID" in vals:
                         continue
                     offenders.append(
-                        f"{path.relative_to(REPO_ROOT)}:{node.lineno} 手工列出 {len(hits)} 项身份变量：{hits}"
+                        f"{path.relative_to(REPO_ROOT)}:{node.lineno} 手工列出 {len(id_hits)} 项身份变量：{id_hits}"
                     )
-    assert not offenders, "检测到核心模块内新增手工身份黑名单：\n" + "\n".join(offenders)
+                kr_hits = [v for v in vals if v in kernel_rt_names]
+                if len(kr_hits) >= 3:
+                    offenders.append(
+                        f"{path.relative_to(REPO_ROOT)}:{node.lineno} 手工列出 {len(kr_hits)} 项内核运行期变量：{kr_hits}"
+                    )
+    assert not offenders, "检测到全仓内新增手工环境变量黑名单：\n" + "\n".join(offenders)
