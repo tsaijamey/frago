@@ -1974,8 +1974,9 @@ def resolve_employee_worker_sessions(
     origin_parents: dict[str, str] = {}
     with contextlib.suppress(Exception):
         from frago.session import session_origin
+        from frago.session.store import get_default_session_store
 
-        for raw in session_origin._ledger_entries():
+        for raw in get_default_session_store().list_relations():
             parsed = session_origin._parse_entry(raw)
             if parsed is not None:
                 launch_entries.append(parsed)
@@ -2309,7 +2310,16 @@ def _scan_sessions(
     with contextlib.suppress(Exception):
         onto_map = {rec.session_id: rec for rec in onto_svc.list_sessions() if rec.session_id}
 
-    live_tmux_ids = session_storage._live_tmux_session_ids()
+    _live_tmux_loaded = False
+    live_tmux_ids: set[str] | None = None
+
+    def _get_live_tmux_ids() -> set[str] | None:
+        nonlocal _live_tmux_loaded, live_tmux_ids
+        if not _live_tmux_loaded:
+            _live_tmux_loaded = True
+            live_tmux_ids = session_storage._live_tmux_session_ids()
+        return live_tmux_ids
+
     bloodline_ids = _collect_bloodline_session_ids(
         record,
         onto_map=onto_map,
@@ -2331,7 +2341,7 @@ def _scan_sessions(
             with contextlib.suppress(Exception):
                 from frago.session import record_reader
 
-                liveness_hint = dict.fromkeys(live_tmux_ids or (), True)
+                liveness_hint = dict.fromkeys(_get_live_tmux_ids() or (), True)
                 cards_by_sid = {
                     c.session_id: c for c in record_reader.list_sessions(liveness=liveness_hint)
                 }
@@ -2417,7 +2427,7 @@ def _scan_sessions(
             session_dir=scan_session_dir,
             onto_svc=onto_svc,
             onto_map=onto_map,
-            live_tmux_ids=live_tmux_ids,
+            live_tmux_ids=_get_live_tmux_ids(),
             cards_by_sid=cards_by_sid,
             member_post_id=record.member_post_id,
         )

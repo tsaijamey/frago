@@ -1,11 +1,20 @@
-"""frago session — unified ontology store for `AgentSessionProcess` (+R), `SessionLifecycleState` (~R), and `SessionOriginState` (~R).
+"""frago session — unified SQLite WAL ontology store for `AgentSessionProcess` (+R), `SessionLifecycleState` (~R), and first-class session relations.
 
-Manages session persistence, cross-process advisory file locking (cross-platform,
-Unix fcntl / Windows msvcrt), and bidirectional compatibility with legacy
-``agent-launches.json`` records.
+Physical storage cleanly separates OntoClean rigidity tiers inside a single
+SQLite WAL database (`~/.frago/workbench/session-ontology.db`):
+1. ``sessions`` (+R): slow-changing rigid session identity and core attributes.
+2. ``session_state`` (~R): high-frequency volatile lifecycle state, turn_seq, abort_epoch, queue suspension.
+3. ``session_relations``: first-class directed relations (`dispatch` | `branch` | `handoff` | `clone`).
+4. ``store_meta``: schema version and one-shot idempotent migration markers.
 
-Layer: domain storage — imports only Python standard library and `frago.ontology.*`.
-NEVER imports `frago.server` or `frago.cli`.
+On first open of an empty database, legacy ``session-ontology-store.json`` and
+``agent-launches.json`` (plus their ``.lkg`` fallbacks) are merged and imported
+in a single atomic transaction. After migration, legacy JSON files are NEVER
+written again (kept strictly read-only on disk).
+
+Layer: domain storage — imports only Python standard library, `frago.file_guard`
+error types, and `frago.ontology.*`.
+NEVER imports `frago.employee`, `frago.server`, or `frago.cli`.
 """
 
 from __future__ import annotations
@@ -14,22 +23,15 @@ import contextlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from frago.file_guard import (
-    FileGuardError,
-    ProtectedFileReadError,
-    atomic_write_text,
-    backup_corrupted_file,
-    has_nonempty_file,
-    lkg_path_for,
-    locked_file,
-)
+from frago.file_guard import FileGuardError, ProtectedFileReadError, lkg_path_for
 from frago.ontology.runtime import (
     normalize_session_lifecycle_state,
     normalize_session_origin,
@@ -38,16 +40,109 @@ from frago.ontology.runtime import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_WORKBENCH_DIR = Path.home() / ".frago" / "workbench"
-DEFAULT_SESSION_STORE_PATH = DEFAULT_WORKBENCH_DIR / "session-ontology-store.json"
+DEFAULT_SESSION_DB_PATH = DEFAULT_WORKBENCH_DIR / "session-ontology.db"
+# Captured once at import time as str (not Path) so pytest conftest path/HOME
+# redirections never confuse redirected tmp_path DBs with the real host DB.
+_REAL_HOST_DB_PATH_STR = str(DEFAULT_SESSION_DB_PATH.resolve())
+# Alias kept pointing to the SQLite single-database path so all existing
+# `store.store_path != DEFAULT_SESSION_STORE_PATH` isolation guards work seamlessly.
+DEFAULT_SESSION_STORE_PATH = DEFAULT_SESSION_DB_PATH
+DEFAULT_LEGACY_STORE_JSON_PATH = DEFAULT_WORKBENCH_DIR / "session-ontology-store.json"
 DEFAULT_LEGACY_LEDGER_PATH = DEFAULT_WORKBENCH_DIR / "agent-launches.json"
 
-# 与 `session_origin.LEDGER_LIMIT` 取同一个上限：回写老账本时按时间序保留最近这么多条。
-# 这里不导入 `session_origin`（会成环），所以数值就地写一份，改上限时两处一起改。
 LEDGER_LIMIT = 4000
-
-# 老账本只记「关系」。没有关系的普通会话（人自己开的那一场）不该出现在里面——
-# 一旦出现，出身判定就会把它当成派出去的活。
 LEGACY_RELATION_KINDS: frozenset[str] = frozenset({"dispatch", "branch", "handoff", "clone"})
+DISPATCH_PARENT_HISTORY_LIMIT = 20
+
+_SCHEMA_VERSION = "1"
+_MIGRATION_META_KEY = "migrated_from_json_v1"
+
+_SCHEMA_DDL = """
+CREATE TABLE IF NOT EXISTS store_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    agent_kernel_id TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'terminal',
+    is_worker INTEGER NOT NULL DEFAULT 0,
+    cwd TEXT NOT NULL DEFAULT '',
+    employee_id TEXT,
+    transcript_uri TEXT NOT NULL DEFAULT '',
+    prompt_head TEXT NOT NULL DEFAULT '',
+    clone_depth INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    extra_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS session_state (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    lifecycle_state TEXT NOT NULL DEFAULT 'running',
+    turn_seq INTEGER NOT NULL DEFAULT 0,
+    abort_epoch INTEGER NOT NULL DEFAULT 0,
+    step_count INTEGER NOT NULL DEFAULT 0,
+    queue_suspended INTEGER NOT NULL DEFAULT 0,
+    block_reason TEXT,
+    waiting_reason TEXT,
+    summary TEXT,
+    updated_at INTEGER NOT NULL,
+    state_extra_json TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS session_relations (
+    child_session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    parent_session_id TEXT,
+    relation_kind TEXT NOT NULL,
+    anchor_id TEXT,
+    note TEXT,
+    closed INTEGER NOT NULL DEFAULT 0,
+    closed_at INTEGER,
+    closed_by TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_origin_worker ON sessions(origin, is_worker);
+CREATE INDEX IF NOT EXISTS idx_sessions_employee ON sessions(employee_id);
+CREATE INDEX IF NOT EXISTS idx_state_lifecycle ON session_state(lifecycle_state);
+CREATE INDEX IF NOT EXISTS idx_state_updated ON session_state(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_rel_parent ON session_relations(parent_session_id);
+CREATE INDEX IF NOT EXISTS idx_rel_kind ON session_relations(relation_kind);
+"""
+
+_RELATION_EXTRA_KEYS: frozenset[str] = frozenset({"anchor", "note", "closed_at", "closed_by"})
+
+# Optional subscriber hooks invoked outside SQLite write transactions whenever
+# sessions enter a terminal lifecycle state (`completed`, `error`, `cancelled`).
+# Eliminates reverse storage -> employee.service imports.
+TerminalSessionHook = Callable[[list[tuple[str, str | None]]], None]
+_TERMINAL_HOOKS_LOCK = threading.Lock()
+_TERMINAL_SESSION_HOOKS: list[TerminalSessionHook] = []
+
+
+def register_terminal_session_hook(hook: TerminalSessionHook) -> None:
+    """Register an out-of-band callback fired when sessions enter terminal states."""
+    with _TERMINAL_HOOKS_LOCK:
+        if hook not in _TERMINAL_SESSION_HOOKS:
+            _TERMINAL_SESSION_HOOKS.append(hook)
+
+
+def unregister_terminal_session_hook(hook: TerminalSessionHook) -> None:
+    """Remove a previously registered terminal-session callback."""
+    with _TERMINAL_HOOKS_LOCK, contextlib.suppress(ValueError):
+        _TERMINAL_SESSION_HOOKS.remove(hook)
+
+
+def _notify_terminal_session_hooks(pairs: list[tuple[str, str | None]]) -> None:
+    if not pairs:
+        return
+    with _TERMINAL_HOOKS_LOCK:
+        hooks = list(_TERMINAL_SESSION_HOOKS)
+    for hook in hooks:
+        with contextlib.suppress(Exception):
+            hook(pairs)
 
 
 class StaleTurnSeqError(ValueError):
@@ -68,7 +163,7 @@ class SessionOntologyRecord:
     lifecycle_state: str = "running"
     is_worker: bool = False
     parent_session_id: str | None = None
-    relation_kind: str | None = None  # dispatch | branch | handoff | clone；普通会话为 None
+    relation_kind: str | None = None  # dispatch | branch | handoff | clone; None for plain sessions
     clone_depth: int = 0
     created_at: int = field(default_factory=lambda: int(time.time()))
     updated_at: int = field(default_factory=lambda: int(time.time()))
@@ -104,24 +199,16 @@ class SessionOntologyRecord:
             if self.clone_depth < 1:
                 self.clone_depth = 1
         elif self.is_worker or self.origin == "worker":
-            # 先认 worker 身份：worker 就是 worker，出身一律写 worker。
             self.is_worker = True
             self.origin = "worker"
         elif self.relation_kind == "dispatch":
-            # 没有 worker 身份却带着「派活」的关系，只可能是旧字段默认值漏进来的。
-            # 关系要由调用方明说，NEVER 由默认值替一场人类会话安上。
             self.relation_kind = None
 
     def has_legacy_relation(self) -> bool:
-        """这条记录是否该出现在老账本（`agent-launches.json`）里。
-
-        老账本记的是关系：谁派了谁、从哪场分出分支、把活交给谁。普通人类会话没有关系，
-        写进去只会让出身判定把它误当 worker，所以这里明确排除。
-        """
+        """Whether this record carries an explicit first-class session relation."""
         if self.relation_kind not in LEGACY_RELATION_KINDS:
             return False
         if self.relation_kind == "dispatch":
-            # 「派活」必然意味着有 worker，认不出父亲也仍然是 worker。
             return bool(self.is_worker)
         return True
 
@@ -129,7 +216,7 @@ class SessionOntologyRecord:
         return asdict(self)
 
     def to_legacy_entry(self) -> dict[str, Any]:
-        """Convert into the legacy dictionary format expected by `session_origin.py`."""
+        """Convert into the standardized relation dictionary expected by callers."""
         raw_parent_at = self.extra.get("parent_updated_at")
         parent_at = (
             int(raw_parent_at)
@@ -146,34 +233,39 @@ class SessionOntologyRecord:
             "at": int(self.created_at),
             "parent_updated_at": parent_at,
         }
+        if self.employee_id:
+            legacy["employee_id"] = self.employee_id
         if self.relation_kind == "dispatch":
-            # 出身判定看这一项：dispatch 一律 worker，哪怕没有父会话。
             legacy["origin"] = "worker"
-        if self.relation_kind == "clone":
+        elif self.relation_kind == "clone":
             legacy["origin"] = self.origin if self.origin != "worker" else "terminal"
             legacy["is_worker"] = False
             legacy["clone_depth"] = max(1, int(self.clone_depth or 1))
-            if self.employee_id:
-                legacy["employee_id"] = self.employee_id
             if self.extra.get("label"):
                 legacy["label"] = self.extra["label"]
-        if self.relation_kind == "branch":
-            legacy.update({
-                "anchor": self.extra.get("anchor"),
-                "note": self.extra.get("note", ""),
-                "closed_at": self.extra.get("closed_at"),
-                "closed_by": self.extra.get("closed_by"),
-            })
+        elif self.relation_kind == "branch":
+            legacy.update(
+                {
+                    "anchor": self.extra.get("anchor"),
+                    "note": self.extra.get("note", ""),
+                    "closed_at": self.extra.get("closed_at"),
+                    "closed_by": self.extra.get("closed_by"),
+                }
+            )
         return legacy
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SessionOntologyRecord:
         d = dict(data)
         sid = str(d.get("session_id") or d.get("child") or "").strip()
-        kernel = str(d.get("agent_kernel") or d.get("agent_type") or d.get("agent_family") or "claude").strip().lower()
+        kernel = str(
+            d.get("agent_kernel")
+            or d.get("agent_kernel_id")
+            or d.get("agent_type")
+            or d.get("agent_family")
+            or "claude"
+        ).strip().lower()
         origin = str(d.get("origin") or d.get("source") or "terminal")
-        # 关系字段两套键名都要认：本体存储用 `relation_kind`，老账本用 `kind`。
-        # 两边都没有就是没有关系，NEVER 替它补一个「派活」上去。
         raw_rel_kind = d.get("relation_kind") or d.get("kind") or None
         rel_kind = str(raw_rel_kind).strip() or None if raw_rel_kind is not None else None
         clone_depth = max(0, int(d.get("clone_depth") or 0))
@@ -184,8 +276,6 @@ class SessionOntologyRecord:
             if clone_depth < 1:
                 clone_depth = 1
         else:
-            # 「派活」本身就是 worker 的证据，认不出父亲也一样：命令行与定时任务派出去的活
-            # 常常没有上级会话，但它们绝不是人自己开的那一场。
             is_worker = bool(
                 d.get("is_worker")
                 or rel_kind == "dispatch"
@@ -198,11 +288,8 @@ class SessionOntologyRecord:
         updated_at = int(d.get("updated_at") or created_at)
         parent_id = d.get("parent_session_id") or d.get("parent") or None
 
-        # 分支那几项在老账本里是顶层键（`anchor` / `note` / `closed_at` / `closed_by`），
-        # 在本体存储里归 `extra`。读老账本时不并进来，收口信息在这一步就丢了，
-        # 后面无论怎么保护都无从判断「这条分支已经收过口」。
         extra = dict(d.get("extra") or {})
-        for key in ("anchor", "note", "closed_at", "closed_by", "label"):
+        for key in ("anchor", "note", "closed_at", "closed_by", "label", "parent_updated_at"):
             if key in d and key not in extra:
                 extra[key] = d[key]
 
@@ -235,18 +322,11 @@ class SessionOntologyRecord:
         )
 
 
-def _keep_closed_branch(legacy_rec: SessionOntologyRecord | None, store_rec: SessionOntologyRecord) -> None:
-    """老账本已经收口的分支，不许被本体存储里还没收口的那份冲回未收口。
-
-    收口是人在页面上点出来的动作。老账本记得那次点击，本体存储可能还停在点击之前
-    （收口只改了老账本、没同步过来）。两边一合，若拿没收口的那份当准，虚线的分支会
-    重新变实，看起来像收口根本没生效。
-
-    一并护住 ``anchor`` 与 ``note``：这两项与收口状态同源，都只由老账本那份带着
-    （分支的锚点与备注是老账本的原生字段，本体存储里归 ``extra``）。收口只补
-    ``closed_at`` / ``closed_by`` 的话，合并出来的那条分支会有收口时刻却没有锚点——
-    页面画这条分支时锚点为空，虚线画不出来，看起来像这条分支从来没存在过。
-    """
+def _keep_closed_branch(
+    legacy_rec: SessionOntologyRecord | None,
+    store_rec: SessionOntologyRecord,
+) -> None:
+    """Preserve closed branch metadata (`closed_at`, `closed_by`, `anchor`, `note`) during legacy migration."""
     if legacy_rec is None or store_rec is None:
         return
     if legacy_rec.relation_kind != "branch" or store_rec.relation_kind != "branch":
@@ -257,43 +337,16 @@ def _keep_closed_branch(legacy_rec: SessionOntologyRecord | None, store_rec: Ses
         return
     store_rec.extra["closed_at"] = legacy_rec.extra.get("closed_at")
     store_rec.extra["closed_by"] = legacy_rec.extra.get("closed_by")
-    # 锚点与备注：老账本那份有、本体存储这份空着才补，绝不覆盖已有的值。
     for key in ("anchor", "note"):
         if key not in store_rec.extra and key in legacy_rec.extra:
             store_rec.extra[key] = legacy_rec.extra[key]
-
-
-DISPATCH_PARENT_HISTORY_LIMIT = 20
-
-
-def _would_create_parent_cycle(
-    records: Mapping[str, SessionOntologyRecord],
-    child_id: str,
-    candidate_parent_id: str,
-) -> bool:
-    """检查将 ``child_id`` 挂到 ``candidate_parent_id`` 下是否会形成父子环。"""
-    if not child_id or not candidate_parent_id:
-        return False
-    if candidate_parent_id == child_id:
-        return True
-    cur: str | None = candidate_parent_id
-    visited: set[str] = {child_id}
-    for _ in range(64):
-        if not cur:
-            return False
-        if cur in visited:
-            return True
-        visited.add(cur)
-        parent_rec = records.get(cur)
-        cur = parent_rec.parent_session_id if parent_rec is not None else None
-    return False
 
 
 def _record_dispatch_parent_history(
     extra: dict[str, Any],
     previous_parent_id: str,
 ) -> None:
-    """在 ``extra`` 中保序留存历史派发调用方，保留完整续接谱系。"""
+    """Preserve ordered historical dispatch callers inside ``extra``."""
     clean_prev = str(previous_parent_id or "").strip()
     if not clean_prev:
         return
@@ -310,32 +363,329 @@ def _record_dispatch_parent_history(
     extra["dispatch_parent_history"] = history
 
 
-class SessionOntologyStore:
-    """Thread-safe and process-safe persistent store for session ontology records."""
+def _map_store_path_to_db(raw_path: Path) -> tuple[Path, Path]:
+    """Map a configured store path (`.db` or legacy `.json`) to `(db_path, legacy_json_path)`."""
+    if raw_path.suffix.lower() == ".json":
+        if raw_path.name == "session-ontology-store.json":
+            return raw_path.with_name("session-ontology.db"), raw_path
+        return raw_path.with_suffix(".db"), raw_path
+    return raw_path, raw_path.with_name("session-ontology-store.json")
 
-    _process_lock = threading.Lock()
+
+def resolve_session_db_paths(
+    store_path: Path | None = None,
+    *,
+    legacy_ledger_path: Path | None = None,
+    legacy_store_path: Path | None = None,
+) -> tuple[Path, Path, Path]:
+    """Resolve `(db_path, legacy_store_json_path, legacy_ledger_json_path)` respecting env vars & test isolation."""
+    explicit_custom = False
+    if store_path is not None:
+        db_path, inferred_legacy_store = _map_store_path_to_db(Path(store_path))
+        explicit_custom = True
+    else:
+        env_db = os.environ.get("FRAGO_SESSION_DB_PATH", "").strip()
+        env_store = os.environ.get("FRAGO_SESSION_STORE_PATH", "").strip()
+        if env_db:
+            db_path, inferred_legacy_store = _map_store_path_to_db(Path(env_db).expanduser())
+            explicit_custom = True
+        elif env_store:
+            db_path, inferred_legacy_store = _map_store_path_to_db(Path(env_store).expanduser())
+            explicit_custom = True
+        else:
+            if DEFAULT_SESSION_STORE_PATH != DEFAULT_SESSION_DB_PATH:
+                db_path, inferred_legacy_store = _map_store_path_to_db(
+                    Path(DEFAULT_SESSION_STORE_PATH)
+                )
+                explicit_custom = True
+            else:
+                db_path = Path(DEFAULT_SESSION_DB_PATH)
+                inferred_legacy_store = (
+                    Path(DEFAULT_LEGACY_STORE_JSON_PATH)
+                    if db_path.parent == Path(DEFAULT_LEGACY_STORE_JSON_PATH).parent
+                    else db_path.with_name("session-ontology-store.json")
+                )
+
+    resolved_legacy_store = (
+        Path(legacy_store_path) if legacy_store_path is not None else inferred_legacy_store
+    )
+
+    if legacy_ledger_path is not None:
+        resolved_legacy_ledger = Path(legacy_ledger_path)
+    else:
+        env_ledger = os.environ.get("FRAGO_LAUNCH_LEDGER_PATH", "").strip()
+        if env_ledger:
+            resolved_legacy_ledger = Path(env_ledger).expanduser()
+        elif explicit_custom:
+            resolved_legacy_ledger = db_path.with_name("agent-launches.json")
+        else:
+            resolved_legacy_ledger = (
+                Path(DEFAULT_LEGACY_LEDGER_PATH)
+                if db_path.parent == Path(DEFAULT_LEGACY_LEDGER_PATH).parent
+                else db_path.with_name("agent-launches.json")
+            )
+
+    return db_path, resolved_legacy_store, resolved_legacy_ledger
+
+
+def _serialize_anchor(anchor: Any) -> str | None:
+    if anchor is None:
+        return None
+    if isinstance(anchor, str):
+        return anchor
+    return json.dumps(anchor, ensure_ascii=False, separators=(",", ":"))
+
+
+def _deserialize_anchor(raw: str | None) -> Any:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text[0] in ("{", "[", '"'):
+        with contextlib.suppress(json.JSONDecodeError, ValueError):
+            return json.loads(text)
+    return raw
+
+
+def _read_legacy_json_readonly(path: Path, *, expected_type: type) -> Any:
+    """Strictly read-only loader for historical JSON migration sources (with `.lkg` fallback, zero writes)."""
+    for candidate in (path, lkg_path_for(path)):
+        if not candidate.is_file():
+            continue
+        try:
+            parsed = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(parsed, expected_type):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
+def _parse_legacy_ledger_item(item: Any) -> SessionOntologyRecord | None:
+    """Parse one historical `agent-launches.json` entry safely.
+
+    Pre-branch legacy ledger entries omitted ``kind`` and always represented
+    ``dispatch`` relations; corrupt entries (non-dict, non-string child/parent,
+    unknown kind) are skipped cleanly instead of breaking migration.
+    """
+    if not isinstance(item, dict):
+        return None
+    child = item.get("child")
+    if not isinstance(child, str) or not child.strip():
+        return None
+    raw_kind = item.get("kind", "dispatch")
+    if raw_kind is None:
+        raw_kind = "dispatch"
+    if not isinstance(raw_kind, str) or raw_kind not in LEGACY_RELATION_KINDS:
+        return None
+    parent = item.get("parent")
+    if parent is not None and not isinstance(parent, str):
+        return None
+    normalized = {
+        **item,
+        "child": child.strip(),
+        "parent": (parent or "").strip() or None,
+        "kind": raw_kind,
+    }
+    rec = SessionOntologyRecord.from_dict(normalized)
+    return rec if rec.session_id else None
+
+
+def _row_to_record(row: sqlite3.Row) -> SessionOntologyRecord:
+    raw_extra = row["extra_json"]
+    extra: dict[str, Any] = {}
+    if raw_extra:
+        with contextlib.suppress(json.JSONDecodeError, ValueError):
+            parsed = json.loads(raw_extra)
+            if isinstance(parsed, dict):
+                extra = parsed
+
+    rel_kind = row["relation_kind"]
+    parent_id = row["parent_session_id"]
+    if rel_kind == "branch":
+        anchor_val = _deserialize_anchor(row["anchor_id"])
+        if anchor_val is not None:
+            extra.setdefault("anchor", anchor_val)
+        elif "anchor" not in extra:
+            extra["anchor"] = None
+        if row["note"] is not None:
+            extra.setdefault("note", row["note"])
+        elif "note" not in extra:
+            extra["note"] = ""
+        if row["closed_at"] is not None:
+            extra["closed_at"] = int(row["closed_at"])
+        else:
+            extra.setdefault("closed_at", None)
+        if row["closed_by"] is not None:
+            extra["closed_by"] = str(row["closed_by"])
+        else:
+            extra.setdefault("closed_by", None)
+
+    return SessionOntologyRecord(
+        session_id=str(row["session_id"]),
+        agent_kernel=str(row["agent_kernel_id"]),
+        origin=str(row["origin"]),
+        lifecycle_state=str(row["lifecycle_state"]),
+        is_worker=bool(row["is_worker"]),
+        parent_session_id=str(parent_id) if parent_id else None,
+        relation_kind=str(rel_kind) if rel_kind else None,
+        clone_depth=int(row["clone_depth"] or 0),
+        created_at=int(row["created_at"]),
+        updated_at=int(row["updated_at"]),
+        cwd=str(row["cwd"] or ""),
+        transcript_uri=str(row["transcript_uri"] or ""),
+        step_count=int(row["step_count"] or 0),
+        turn_seq=int(row["turn_seq"] or 0),
+        abort_epoch=int(row["abort_epoch"] or 0),
+        queue_suspended=bool(row["queue_suspended"]),
+        block_reason=row["block_reason"],
+        employee_id=row["employee_id"],
+        prompt_head=str(row["prompt_head"] or ""),
+        summary=row["summary"],
+        waiting_reason=row["waiting_reason"],
+        extra=extra,
+    )
+
+
+def _relation_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    raw_extra = row["extra_json"]
+    extra: dict[str, Any] = {}
+    if raw_extra:
+        with contextlib.suppress(json.JSONDecodeError, ValueError):
+            parsed = json.loads(raw_extra)
+            if isinstance(parsed, dict):
+                extra = parsed
+
+    rel_kind = str(row["relation_kind"])
+    created_at = int(row["rel_created_at"] or row["created_at"])
+    raw_parent_at = extra.get("parent_updated_at")
+    parent_at = (
+        int(raw_parent_at)
+        if isinstance(raw_parent_at, int | float) and raw_parent_at > 0
+        else int(row["rel_updated_at"] or created_at)
+    )
+    entry: dict[str, Any] = {
+        "child": str(row["child_session_id"]),
+        "parent": str(row["parent_session_id"]) if row["parent_session_id"] else None,
+        "kind": rel_kind,
+        "agent_type": str(row["agent_kernel_id"]),
+        "cwd": str(row["cwd"] or ""),
+        "prompt_head": (str(row["prompt_head"] or "")).strip()[:120],
+        "at": created_at,
+        "parent_updated_at": parent_at,
+        "closed": bool(row["closed"]),
+    }
+    if row["employee_id"]:
+        entry["employee_id"] = str(row["employee_id"])
+    if rel_kind == "dispatch":
+        entry["origin"] = "worker"
+    elif rel_kind == "clone":
+        origin_val = str(row["origin"] or "terminal")
+        entry["origin"] = origin_val if origin_val != "worker" else "terminal"
+        entry["is_worker"] = False
+        entry["clone_depth"] = max(1, int(row["clone_depth"] or 1))
+        if extra.get("label"):
+            entry["label"] = extra["label"]
+    elif rel_kind == "branch":
+        entry["anchor"] = _deserialize_anchor(row["anchor_id"])
+        entry["note"] = str(row["note"] or "")
+        entry["closed_at"] = int(row["closed_at"]) if row["closed_at"] is not None else None
+        entry["closed_by"] = str(row["closed_by"]) if row["closed_by"] is not None else None
+    else:
+        entry["origin"] = str(row["origin"] or "terminal")
+        entry["closed_at"] = int(row["closed_at"]) if row["closed_at"] is not None else None
+        entry["closed_by"] = str(row["closed_by"]) if row["closed_by"] is not None else None
+    return entry
+
+
+_SELECT_FULL_RECORD_SQL = """
+SELECT
+    s.session_id,
+    s.agent_kernel_id,
+    s.origin,
+    s.is_worker,
+    s.cwd,
+    s.employee_id,
+    s.transcript_uri,
+    s.prompt_head,
+    s.clone_depth,
+    s.created_at,
+    s.extra_json,
+    st.lifecycle_state,
+    st.turn_seq,
+    st.abort_epoch,
+    st.step_count,
+    st.queue_suspended,
+    st.block_reason,
+    st.waiting_reason,
+    st.summary,
+    st.updated_at,
+    st.state_extra_json,
+    r.parent_session_id,
+    r.relation_kind,
+    r.anchor_id,
+    r.note,
+    r.closed,
+    r.closed_at,
+    r.closed_by
+FROM sessions s
+JOIN session_state st ON st.session_id = s.session_id
+LEFT JOIN session_relations r ON r.child_session_id = s.session_id
+"""
+
+_SELECT_RELATION_SQL = """
+SELECT
+    r.child_session_id,
+    r.parent_session_id,
+    r.relation_kind,
+    r.anchor_id,
+    r.note,
+    r.closed,
+    r.closed_at,
+    r.closed_by,
+    r.created_at AS rel_created_at,
+    r.updated_at AS rel_updated_at,
+    s.agent_kernel_id,
+    s.origin,
+    s.cwd,
+    s.employee_id,
+    s.prompt_head,
+    s.clone_depth,
+    s.created_at,
+    s.extra_json
+FROM session_relations r
+JOIN sessions s ON s.session_id = r.child_session_id
+"""
+
+
+class SessionOntologyStore:
+    """Thread-safe and multi-process-safe SQLite WAL single-database store for session ontology records."""
 
     def __init__(
         self,
         store_path: Path | None = None,
         *,
         legacy_ledger_path: Path | None = None,
+        legacy_store_path: Path | None = None,
     ) -> None:
-        self.store_path = (
-            Path(store_path)
-            if store_path is not None
-            else Path(os.environ.get("FRAGO_SESSION_STORE_PATH", str(DEFAULT_SESSION_STORE_PATH)))
+        db_path, resolved_legacy_store, resolved_legacy_ledger = resolve_session_db_paths(
+            store_path,
+            legacy_ledger_path=legacy_ledger_path,
+            legacy_store_path=legacy_store_path,
         )
-        self.legacy_ledger_path = (
-            Path(legacy_ledger_path)
-            if legacy_ledger_path is not None
-            else Path(os.environ.get("FRAGO_LAUNCH_LEDGER_PATH", str(DEFAULT_LEGACY_LEDGER_PATH)))
-        )
-        self._cache_lock = threading.Lock()
-        self._cache_sig: (
-            tuple[tuple[int, int, int] | None, tuple[int, int, int] | None] | None
-        ) = None
-        self._cache_records: dict[str, SessionOntologyRecord] | None = None
+        self.db_path = db_path
+        self.store_path = db_path
+        self.legacy_store_path = resolved_legacy_store
+        self.legacy_ledger_path = resolved_legacy_ledger
+
+        self._local = threading.local()
+        self._init_lock = threading.Lock()
+        self._initialized = False
+        self._write_gen_lock = threading.Lock()
+        self._local_write_gen = 0
+        self._all_conns_lock = threading.Lock()
+        self._all_conns: list[sqlite3.Connection] = []
 
     @staticmethod
     def _file_sig(path: Path) -> tuple[int, int, int] | None:
@@ -345,212 +695,613 @@ class SessionOntologyStore:
         except OSError:
             return None
 
-    def _stat_signature(
-        self,
-    ) -> tuple[tuple[int, int, int] | None, tuple[int, int, int] | None]:
-        return (self._file_sig(self.legacy_ledger_path), self._file_sig(self.store_path))
+    def _bump_write_gen(self) -> None:
+        with self._write_gen_lock:
+            self._local_write_gen += 1
 
-    @staticmethod
-    def _clone_record(rec: SessionOntologyRecord) -> SessionOntologyRecord:
-        return replace(rec, extra=dict(rec.extra))
+    def close(self) -> None:
+        """Close all thread-local SQLite connections opened by this store instance."""
+        with self._all_conns_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                conn.close()
+        self._local = threading.local()
 
-    def _read_cached(self) -> dict[str, SessionOntologyRecord]:
-        sig = self._stat_signature()
-        with self._cache_lock:
-            if self._cache_records is not None and self._cache_sig == sig:
-                return self._cache_records
-        with self._locked(exclusive=False):
-            sig = self._stat_signature()
-            with self._cache_lock:
-                if self._cache_records is not None and self._cache_sig == sig:
-                    return self._cache_records
-            records = self._read_disk_unlocked(raise_on_error=False)
-            sig_after = self._stat_signature()
-            with self._cache_lock:
-                self._cache_sig = sig_after
-                self._cache_records = records
-            return records
+    def _open_connection(self) -> sqlite3.Connection:
+        if (
+            os.environ.get("PYTEST_CURRENT_TEST")
+            and str(self.db_path.resolve()) == _REAL_HOST_DB_PATH_STR
+        ):
+            raise RuntimeError(
+                f"Refusing to open real host SQLite session store during pytest: {self.db_path}"
+            )
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        last_err: Exception | None = None
+        for attempt in range(25):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(
+                    str(self.db_path),
+                    timeout=10.0,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                # MUST set busy_timeout BEFORE journal_mode=WAL so concurrent cold opens wait cleanly.
+                conn.execute("PRAGMA busy_timeout=10000;")
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.execute("PRAGMA foreign_keys=ON;")
+                return conn
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 24:
+                    last_err = exc
+                    time.sleep(0.01 * min(attempt + 1, 10))
+                    continue
+                raise ProtectedFileReadError(
+                    f"Refusing destructive reset because SQLite session store {self.db_path} is unreadable/corrupt: {exc}"
+                ) from exc
+            except sqlite3.DatabaseError as exc:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                raise ProtectedFileReadError(
+                    f"Refusing destructive reset because SQLite session store {self.db_path} is unreadable/corrupt: {exc}"
+                ) from exc
+        raise FileGuardError(f"SQLite open busy timeout on {self.db_path}: {last_err}")
 
-    def _lock_path(self) -> Path:
-        from frago.file_guard import lock_path_for
-
-        return lock_path_for(self.store_path)
+    def _get_conn(self) -> sqlite3.Connection:
+        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
+        if conn is not None:
+            # Verify the underlying file wasn't unlinked/replaced under our feet
+            try:
+                cur_ino = self._file_sig(self.db_path)
+                cached_ino = getattr(self._local, "db_ino", None)
+                if cur_ino is not None and cached_ino is not None and cur_ino[2] != cached_ino:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+                    conn = None
+            except Exception:
+                conn = None
+        if conn is None:
+            conn = self._open_connection()
+            sig = self._file_sig(self.db_path)
+            self._local.conn = conn
+            self._local.db_ino = sig[2] if sig is not None else None
+            with self._all_conns_lock:
+                self._all_conns.append(conn)
+        if not self._initialized:
+            self._ensure_initialized(conn)
+        return conn
 
     @contextlib.contextmanager
-    def _locked(self, *, exclusive: bool = True) -> Iterator[None]:
-        """Cross-thread and cross-process safe file locking context via file_guard."""
-        with locked_file(self.store_path, exclusive=exclusive):
-            yield
-
-    def _load_json_with_lkg(
-        self,
-        path: Path,
-        *,
-        expected_type: type,
-        raise_on_error: bool,
-    ) -> Any:
-        if not path.exists():
-            return None
+    def _write_tx(self, conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+        """Execute an atomic ``BEGIN IMMEDIATE`` SQLite write transaction with transient busy retry."""
+        retries = 0
+        while True:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and retries < 25:
+                    retries += 1
+                    time.sleep(0.01 * min(retries, 10))
+                    continue
+                raise FileGuardError(f"SQLite write transaction failed on {self.db_path}: {exc}") from exc
         try:
-            parsed = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(parsed, expected_type):
-                return parsed
-            raise ValueError(f"Expected {expected_type.__name__}, got {type(parsed).__name__}")
-        except Exception as exc:
-            lkg = lkg_path_for(path)
-            if lkg.is_file():
-                try:
-                    lkg_parsed = json.loads(lkg.read_text(encoding="utf-8"))
-                    if isinstance(lkg_parsed, expected_type):
-                        backup_corrupted_file(path, reason="read_fallback_lkg")
-                        logger.warning(
-                            "Primary store %s unreadable (%s); recovered from LKG backup %s",
-                            path,
-                            exc,
-                            lkg,
-                        )
-                        return lkg_parsed
-                except Exception:
-                    pass
-            if raise_on_error and has_nonempty_file(path):
-                raise ProtectedFileReadError(
-                    f"Refusing destructive write because existing store {path} could not be read safely: {exc}"
-                ) from exc
-            logger.warning("Failed to read session store file %s: %s", path, exc)
-            return None
+            yield conn
+            conn.execute("COMMIT")
+            self._bump_write_gen()
+        except Exception:
+            with contextlib.suppress(Exception):
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+            raise
 
-    def _read_disk_unlocked(self, *, raise_on_error: bool = False) -> dict[str, SessionOntologyRecord]:
+    def _ensure_initialized(self, conn: sqlite3.Connection) -> None:
+        with self._init_lock:
+            if self._initialized:
+                return
+            ddl_statements = [s.strip() for s in _SCHEMA_DDL.split(";") if s.strip()]
+            try:
+                with self._write_tx(conn):
+                    for stmt in ddl_statements:
+                        conn.execute(stmt)
+            except sqlite3.DatabaseError as exc:
+                raise ProtectedFileReadError(
+                    f"Refusing destructive reset because SQLite session store {self.db_path} failed schema init: {exc}"
+                ) from exc
+            self._run_legacy_migration_if_needed(conn)
+            self._initialized = True
+
+    def _run_legacy_migration_if_needed(self, conn: sqlite3.Connection) -> None:
+        """One-shot idempotent import from historical JSON store + legacy ledger (strictly read-only on old files)."""
+        row = conn.execute(
+            "SELECT value FROM store_meta WHERE key = ?",
+            (_MIGRATION_META_KEY,),
+        ).fetchone()
+        if row is not None:
+            return
+
+        with self._write_tx(conn):
+            row_in_tx = conn.execute(
+                "SELECT value FROM store_meta WHERE key = ?",
+                (_MIGRATION_META_KEY,),
+            ).fetchone()
+            if row_in_tx is not None:
+                return
+
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
+                ("schema_version", _SCHEMA_VERSION),
+            )
+
+            merged = self._load_legacy_records_readonly(
+                legacy_store_path=self.legacy_store_path,
+                legacy_ledger_path=self.legacy_ledger_path,
+            )
+            if merged:
+                for rec in merged.values():
+                    self._upsert_full_record_unlocked(conn, rec, overwrite=False)
+
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
+                (_MIGRATION_META_KEY, str(int(time.time()))),
+            )
+
+    @staticmethod
+    def _load_legacy_records_readonly(
+        *,
+        legacy_store_path: Path | None,
+        legacy_ledger_path: Path | None,
+    ) -> dict[str, SessionOntologyRecord]:
         records: dict[str, SessionOntologyRecord] = {}
 
-        # 1. Read legacy ledger entries if exists
-        raw_legacy = self._load_json_with_lkg(
-            self.legacy_ledger_path,
-            expected_type=list,
-            raise_on_error=raise_on_error,
-        )
-        if isinstance(raw_legacy, list):
-            for item in raw_legacy:
-                if isinstance(item, dict):
-                    rec = SessionOntologyRecord.from_dict(item)
-                    if rec.session_id:
+        if legacy_ledger_path is not None:
+            raw_legacy = _read_legacy_json_readonly(legacy_ledger_path, expected_type=list)
+            if isinstance(raw_legacy, list):
+                for item in raw_legacy:
+                    rec = _parse_legacy_ledger_item(item)
+                    if rec is not None:
                         records[rec.session_id] = rec
 
-        # 2. Read ontology store (overrides/enriches legacy entries)
-        raw_store = self._load_json_with_lkg(
-            self.store_path,
-            expected_type=dict,
-            raise_on_error=raise_on_error,
-        )
-        if isinstance(raw_store, dict):
-            raw_items = raw_store.get("sessions", {})
-            if isinstance(raw_items, dict):
-                for sid, val in raw_items.items():
-                    if isinstance(val, dict):
-                        rec = SessionOntologyRecord.from_dict(val)
-                        _keep_closed_branch(records.get(sid), rec)
-                        records[sid] = rec
-            elif isinstance(raw_items, list):
-                for val in raw_items:
-                    if isinstance(val, dict):
-                        rec = SessionOntologyRecord.from_dict(val)
-                        if rec.session_id:
-                            _keep_closed_branch(records.get(rec.session_id), rec)
-                            records[rec.session_id] = rec
+        if legacy_store_path is not None:
+            raw_store = _read_legacy_json_readonly(legacy_store_path, expected_type=dict)
+            if isinstance(raw_store, dict):
+                raw_items = raw_store.get("sessions", {})
+                if isinstance(raw_items, dict):
+                    for sid, val in raw_items.items():
+                        if isinstance(val, dict):
+                            rec = SessionOntologyRecord.from_dict(val)
+                            if not rec.session_id and sid:
+                                rec.session_id = str(sid).strip()
+                            if rec.session_id:
+                                _keep_closed_branch(records.get(rec.session_id), rec)
+                                records[rec.session_id] = rec
+                elif isinstance(raw_items, list):
+                    for val in raw_items:
+                        if isinstance(val, dict):
+                            rec = SessionOntologyRecord.from_dict(val)
+                            if rec.session_id:
+                                _keep_closed_branch(records.get(rec.session_id), rec)
+                                records[rec.session_id] = rec
 
         return records
 
-    def _write_disk_unlocked(self, records: Mapping[str, SessionOntologyRecord]) -> bool:
-        try:
-            payload = {
-                "version": 1,
-                "updated_at": int(time.time()),
-                "sessions": {sid: rec.to_dict() for sid, rec in records.items()},
-            }
-            atomic_write_text(
-                self.store_path,
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                save_lkg=True,
+    def import_legacy_ledger_once(self, ledger_path: Path) -> int:
+        """Strictly read-only idempotent import of an external legacy JSON ledger (used for redirected test paths)."""
+        if not ledger_path.is_file():
+            return 0
+        sig = self._file_sig(ledger_path)
+        if sig is None:
+            return 0
+        meta_key = f"imported_legacy_ledger:{ledger_path}:{sig[0]}:{sig[1]}"
+        conn = self._get_conn()
+        if conn.execute("SELECT 1 FROM store_meta WHERE key = ?", (meta_key,)).fetchone():
+            return 0
+        raw_legacy = _read_legacy_json_readonly(ledger_path, expected_type=list)
+        if not isinstance(raw_legacy, list):
+            return 0
+        imported = 0
+        with self._write_tx(conn):
+            if conn.execute("SELECT 1 FROM store_meta WHERE key = ?", (meta_key,)).fetchone():
+                return 0
+            for item in raw_legacy:
+                rec = _parse_legacy_ledger_item(item)
+                if rec is None:
+                    continue
+                existing = self._get_unlocked(conn, rec.session_id)
+                if existing is None:
+                    self._upsert_full_record_unlocked(conn, rec, overwrite=True)
+                    imported += 1
+                else:
+                    # Merge missing branch close/anchor if legacy carries it
+                    _keep_closed_branch(rec, existing)
+                    self._upsert_full_record_unlocked(conn, existing, overwrite=True)
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
+                (meta_key, str(int(time.time()))),
+            )
+        return imported
+
+    def _upsert_full_record_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        rec: SessionOntologyRecord,
+        *,
+        overwrite: bool = True,
+    ) -> None:
+        """Write a `SessionOntologyRecord` across the three physical tables (+R, ~R, relations)."""
+        clean_extra = {k: v for k, v in rec.extra.items() if k not in _RELATION_EXTRA_KEYS}
+        extra_json = json.dumps(clean_extra, ensure_ascii=False, separators=(",", ":"))
+        now_ts = int(rec.updated_at or time.time())
+        created_ts = int(rec.created_at or now_ts)
+
+        if overwrite:
+            conn.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, agent_kernel_id, origin, is_worker, cwd,
+                    employee_id, transcript_uri, prompt_head, clone_depth,
+                    created_at, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    agent_kernel_id = excluded.agent_kernel_id,
+                    origin = excluded.origin,
+                    is_worker = excluded.is_worker,
+                    cwd = excluded.cwd,
+                    employee_id = excluded.employee_id,
+                    transcript_uri = excluded.transcript_uri,
+                    prompt_head = excluded.prompt_head,
+                    clone_depth = excluded.clone_depth,
+                    created_at = excluded.created_at,
+                    extra_json = excluded.extra_json
+                """,
+                (
+                    rec.session_id,
+                    rec.agent_kernel,
+                    rec.origin,
+                    1 if rec.is_worker else 0,
+                    rec.cwd,
+                    rec.employee_id,
+                    rec.transcript_uri,
+                    rec.prompt_head,
+                    rec.clone_depth,
+                    created_ts,
+                    extra_json,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO session_state(
+                    session_id, lifecycle_state, turn_seq, abort_epoch,
+                    step_count, queue_suspended, block_reason, waiting_reason,
+                    summary, updated_at, state_extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+                ON CONFLICT(session_id) DO UPDATE SET
+                    lifecycle_state = excluded.lifecycle_state,
+                    turn_seq = excluded.turn_seq,
+                    abort_epoch = excluded.abort_epoch,
+                    step_count = excluded.step_count,
+                    queue_suspended = excluded.queue_suspended,
+                    block_reason = excluded.block_reason,
+                    waiting_reason = excluded.waiting_reason,
+                    summary = excluded.summary,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rec.session_id,
+                    rec.lifecycle_state,
+                    rec.turn_seq,
+                    rec.abort_epoch,
+                    rec.step_count,
+                    1 if rec.queue_suspended else 0,
+                    rec.block_reason,
+                    rec.waiting_reason,
+                    rec.summary,
+                    now_ts,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sessions(
+                    session_id, agent_kernel_id, origin, is_worker, cwd,
+                    employee_id, transcript_uri, prompt_head, clone_depth,
+                    created_at, extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.session_id,
+                    rec.agent_kernel,
+                    rec.origin,
+                    1 if rec.is_worker else 0,
+                    rec.cwd,
+                    rec.employee_id,
+                    rec.transcript_uri,
+                    rec.prompt_head,
+                    rec.clone_depth,
+                    created_ts,
+                    extra_json,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO session_state(
+                    session_id, lifecycle_state, turn_seq, abort_epoch,
+                    step_count, queue_suspended, block_reason, waiting_reason,
+                    summary, updated_at, state_extra_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+                """,
+                (
+                    rec.session_id,
+                    rec.lifecycle_state,
+                    rec.turn_seq,
+                    rec.abort_epoch,
+                    rec.step_count,
+                    1 if rec.queue_suspended else 0,
+                    rec.block_reason,
+                    rec.waiting_reason,
+                    rec.summary,
+                    now_ts,
+                ),
             )
 
-            # 老账本只记关系，按时间序保留最近 LEDGER_LIMIT 条。
-            # 两条约束缺一不可：写进没有关系的会话会让出身判定把它误当 worker；
-            # 不截断则这份账会一直涨，越往后读越慢。
-            legacy_entries = [
-                rec.to_legacy_entry()
-                for rec in sorted(records.values(), key=lambda r: r.created_at)
-                if rec.has_legacy_relation()
-            ][-LEDGER_LIMIT:]
-            atomic_write_text(
-                self.legacy_ledger_path,
-                json.dumps(legacy_entries, ensure_ascii=False, indent=2),
-                save_lkg=True,
+        if rec.relation_kind in LEGACY_RELATION_KINDS:
+            anchor_str = _serialize_anchor(rec.extra.get("anchor"))
+            note_val = rec.extra.get("note")
+            closed_at_val = rec.extra.get("closed_at")
+            closed_by_val = rec.extra.get("closed_by")
+            is_closed = 1 if closed_at_val is not None else 0
+            rel_updated = (
+                int(rec.extra["parent_updated_at"])
+                if isinstance(rec.extra.get("parent_updated_at"), int | float)
+                and rec.extra["parent_updated_at"] > 0
+                else now_ts
             )
-            sig_after = self._stat_signature()
-            cached_copy = {sid: self._clone_record(rec) for sid, rec in records.items()}
-            with self._cache_lock:
-                self._cache_sig = sig_after
-                self._cache_records = cached_copy
-            return True
-        except Exception:
-            with self._cache_lock:
-                self._cache_sig = None
-                self._cache_records = None
-            logger.debug("Failed to write session ontology store", exc_info=True)
+            if overwrite:
+                conn.execute(
+                    """
+                    INSERT INTO session_relations(
+                        child_session_id, parent_session_id, relation_kind,
+                        anchor_id, note, closed, closed_at, closed_by,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(child_session_id) DO UPDATE SET
+                        parent_session_id = excluded.parent_session_id,
+                        relation_kind = excluded.relation_kind,
+                        anchor_id = excluded.anchor_id,
+                        note = excluded.note,
+                        closed = excluded.closed,
+                        closed_at = excluded.closed_at,
+                        closed_by = excluded.closed_by,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        rec.session_id,
+                        rec.parent_session_id,
+                        rec.relation_kind,
+                        anchor_str,
+                        str(note_val) if note_val is not None else None,
+                        is_closed,
+                        int(closed_at_val) if closed_at_val is not None else None,
+                        str(closed_by_val) if closed_by_val is not None else None,
+                        created_ts,
+                        rel_updated,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO session_relations(
+                        child_session_id, parent_session_id, relation_kind,
+                        anchor_id, note, closed, closed_at, closed_by,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec.session_id,
+                        rec.parent_session_id,
+                        rec.relation_kind,
+                        anchor_str,
+                        str(note_val) if note_val is not None else None,
+                        is_closed,
+                        int(closed_at_val) if closed_at_val is not None else None,
+                        str(closed_by_val) if closed_by_val is not None else None,
+                        created_ts,
+                        rel_updated,
+                    ),
+                )
+        elif overwrite:
+            conn.execute(
+                "DELETE FROM session_relations WHERE child_session_id = ?",
+                (rec.session_id,),
+            )
+
+    def _get_unlocked(self, conn: sqlite3.Connection, session_id: str) -> SessionOntologyRecord | None:
+        row = conn.execute(
+            _SELECT_FULL_RECORD_SQL + " WHERE s.session_id = ?",
+            (session_id,),
+        ).fetchone()
+        return _row_to_record(row) if row is not None else None
+
+    def _would_create_parent_cycle_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        child_id: str,
+        candidate_parent_id: str,
+    ) -> bool:
+        """Check whether attaching `child_id` under `candidate_parent_id` creates a cycle."""
+        if not child_id or not candidate_parent_id:
             return False
+        if candidate_parent_id == child_id:
+            return True
+        cur: str | None = candidate_parent_id
+        visited: set[str] = {child_id}
+        for _ in range(64):
+            if not cur:
+                return False
+            if cur in visited:
+                return True
+            visited.add(cur)
+            row = conn.execute(
+                "SELECT parent_session_id FROM session_relations WHERE child_session_id = ?",
+                (cur,),
+            ).fetchone()
+            cur = str(row[0]) if row is not None and row[0] else None
+        return False
+
+    # ── Read APIs (lock-free concurrent SQLite WAL reads) ───────────────────
+
+    def data_version(self) -> tuple[int | None, int, int]:
+        """Return `(db_ino, PRAGMA data_version, local_write_gen)` for cheap cache invalidation."""
+        conn = self._get_conn()
+        row = conn.execute("PRAGMA data_version").fetchone()
+        dv = int(row[0]) if row is not None else 0
+        sig = self._file_sig(self.db_path)
+        ino = sig[2] if sig is not None else None
+        with self._write_gen_lock:
+            gen = self._local_write_gen
+        return (ino, dv, gen)
 
     def get(self, session_id: str) -> SessionOntologyRecord | None:
         """Fetch a session record by session_id."""
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        rec = self._read_cached().get(clean_id)
-        return self._clone_record(rec) if rec is not None else None
+        conn = self._get_conn()
+        return self._get_unlocked(conn, clean_id)
+
+    def list_all(self) -> list[SessionOntologyRecord]:
+        """List all active session ontology records ordered by updated_at desc."""
+        conn = self._get_conn()
+        rows = conn.execute(
+            _SELECT_FULL_RECORD_SQL + " ORDER BY st.updated_at DESC"
+        ).fetchall()
+        return [_row_to_record(r) for r in rows]
+
+    def list_schedule_ids(self) -> frozenset[str]:
+        """Return all non-worker `origin='schedule'` session IDs via SQL index (zero `list_all()` copy)."""
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT session_id FROM sessions WHERE origin = 'schedule' AND is_worker = 0"
+        ).fetchall()
+        return frozenset(str(r[0]) for r in rows if r[0])
+
+    def get_relation(self, child_id: str) -> dict[str, Any] | None:
+        """Fetch the first-class relation entry for `child_id` in O(1) via primary key."""
+        clean_id = str(child_id or "").strip()
+        if not clean_id:
+            return None
+        conn = self._get_conn()
+        row = conn.execute(
+            _SELECT_RELATION_SQL + " WHERE r.child_session_id = ?",
+            (clean_id,),
+        ).fetchone()
+        return _relation_row_to_dict(row) if row is not None else None
+
+    def list_relations(
+        self,
+        *,
+        parent_id: str | None = None,
+        relation_kind: str | None = None,
+        include_closed: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Query first-class session relations via SQL indexes without scanning unrelated sessions."""
+        conn = self._get_conn()
+        clauses: list[str] = []
+        params: list[Any] = []
+        if parent_id is not None:
+            clauses.append("r.parent_session_id = ?")
+            params.append(str(parent_id).strip())
+        if relation_kind is not None:
+            clauses.append("r.relation_kind = ?")
+            params.append(str(relation_kind).strip())
+        if not include_closed:
+            clauses.append("r.closed = 0")
+        sql = _SELECT_RELATION_SQL
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY r.created_at ASC, r.rowid ASC"
+        rows = conn.execute(sql, params).fetchall()
+        return [_relation_row_to_dict(r) for r in rows]
+
+    def list_children(
+        self,
+        parent_id: str,
+        *,
+        relation_kind: str | None = None,
+        include_closed: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List direct child relations attached to `parent_id` via `idx_rel_parent`."""
+        return self.list_relations(
+            parent_id=parent_id,
+            relation_kind=relation_kind,
+            include_closed=include_closed,
+        )
+
+    def count_by_lifecycle_state(self) -> dict[str, int]:
+        """Return session counts grouped by `lifecycle_state` via SQL index aggregation."""
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT lifecycle_state, COUNT(*) FROM session_state GROUP BY lifecycle_state"
+        ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
+    # ── Write APIs (atomic BEGIN IMMEDIATE single-row / batch transactions) ─
 
     def save(self, record: SessionOntologyRecord) -> bool:
-        """Upsert a session record."""
+        """Upsert a session record atomically."""
         if not record.session_id:
             return False
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            existing = records.get(record.session_id)
-            if existing is not None and record.turn_seq < existing.turn_seq:
-                record.turn_seq = existing.turn_seq
-            if existing is not None and record.abort_epoch < existing.abort_epoch:
-                record.abort_epoch = existing.abort_epoch
-            if existing is not None and not record.employee_id and existing.employee_id:
-                record.employee_id = existing.employee_id
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            existing = self._get_unlocked(conn, record.session_id)
+            if existing is not None:
+                if record.turn_seq < existing.turn_seq:
+                    record.turn_seq = existing.turn_seq
+                if record.abort_epoch < existing.abort_epoch:
+                    record.abort_epoch = existing.abort_epoch
+                if not record.employee_id and existing.employee_id:
+                    record.employee_id = existing.employee_id
             record.updated_at = int(time.time())
-            records[record.session_id] = record
-            return self._write_disk_unlocked(records)
+            self._upsert_full_record_unlocked(conn, record, overwrite=True)
+        return True
 
     def upsert_relation(self, record: SessionOntologyRecord) -> bool:
         """Insert a relation record or incrementally merge lineage fields without clobbering lifecycle_state."""
         if not record.session_id:
             return False
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            existing = records.get(record.session_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            existing = self._get_unlocked(conn, record.session_id)
             if existing is None:
-                if (
-                    record.parent_session_id
-                    and (
-                        record.parent_session_id == record.session_id
-                        or _would_create_parent_cycle(
-                            records, record.session_id, record.parent_session_id
-                        )
+                if record.parent_session_id and (
+                    record.parent_session_id == record.session_id
+                    or self._would_create_parent_cycle_unlocked(
+                        conn, record.session_id, record.parent_session_id
                     )
                 ):
                     record.parent_session_id = None
                 record.updated_at = int(time.time())
-                records[record.session_id] = record
-                return self._write_disk_unlocked(records)
+                self._upsert_full_record_unlocked(conn, record, overwrite=True)
+                return True
 
             changed = False
             candidate_parent = str(record.parent_session_id or "").strip() or None
             if (
                 candidate_parent
                 and candidate_parent != existing.session_id
-                and not _would_create_parent_cycle(records, existing.session_id, candidate_parent)
+                and not self._would_create_parent_cycle_unlocked(
+                    conn, existing.session_id, candidate_parent
+                )
             ):
                 if not existing.parent_session_id:
                     existing.parent_session_id = candidate_parent
@@ -561,14 +1312,13 @@ class SessionOntologyStore:
                     and existing.relation_kind in (None, "dispatch")
                     and candidate_parent != existing.parent_session_id
                 ):
-                    # 派发归属是随每次续接（--resume）变化的 ~R 关系，而不是永久冻结的静态属性：
-                    # 更新当前有效调用方的同时，将历史调用方保序留存于 dispatch_parent_history。
                     now_ts = int(time.time())
                     _record_dispatch_parent_history(existing.extra, existing.parent_session_id)
                     existing.parent_session_id = candidate_parent
                     existing.extra["parent_updated_at"] = now_ts
                     existing.updated_at = now_ts
                     changed = True
+
             if record.relation_kind and not existing.relation_kind:
                 existing.relation_kind = record.relation_kind
                 changed = True
@@ -578,6 +1328,7 @@ class SessionOntologyStore:
             ):
                 existing.relation_kind = "dispatch"
                 changed = True
+
             if record.relation_kind == "clone":
                 target_depth = max(1, int(record.clone_depth or 1), int(existing.clone_depth or 0))
                 if existing.relation_kind != "clone":
@@ -602,6 +1353,7 @@ class SessionOntologyStore:
                 if existing.origin != "worker":
                     existing.origin = "worker"
                     changed = True
+
             if record.cwd and not existing.cwd:
                 existing.cwd = record.cwd
                 changed = True
@@ -619,43 +1371,16 @@ class SessionOntologyStore:
                     if (
                         key in record.extra
                         and record.extra[key] is not None
-                        and key not in existing.extra
+                        and (key not in existing.extra or existing.extra[key] is None)
                     ):
                         existing.extra[key] = record.extra[key]
                         changed = True
 
-            # NEVER overwrite lifecycle_state, turn_seq, summary, waiting_reason, step_count, created_at
-            raw_store = self._load_json_with_lkg(
-                self.store_path,
-                expected_type=dict,
-                raise_on_error=True,
-            )
-            store_sessions = (
-                raw_store.get("sessions") if isinstance(raw_store, dict) else None
-            )
-            in_primary_store = (
-                isinstance(store_sessions, dict) and record.session_id in store_sessions
-            ) or (
-                isinstance(store_sessions, list)
-                and any(
-                    isinstance(item, dict)
-                    and str(item.get("session_id") or "").strip() == record.session_id
-                    for item in store_sessions
-                )
-            )
-            if not changed and in_primary_store:
+            if not changed:
                 return True
-            if changed:
-                existing.updated_at = max(int(existing.updated_at or 0), int(time.time()))
-            return self._write_disk_unlocked(records)
-
-    def list_all(self) -> list[SessionOntologyRecord]:
-        """List all active session ontology records ordered by updated_at desc."""
-        records = self._read_cached()
-        return [
-            self._clone_record(r)
-            for r in sorted(records.values(), key=lambda r: r.updated_at, reverse=True)
-        ]
+            existing.updated_at = max(int(existing.updated_at or 0), int(time.time()))
+            self._upsert_full_record_unlocked(conn, existing, overwrite=True)
+            return True
 
     def start_turn(
         self,
@@ -667,9 +1392,9 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             rec.turn_seq = max(0, int(rec.turn_seq)) + 1
@@ -681,8 +1406,14 @@ class SessionOntologyStore:
                 rec.summary = str(summary)
             elif was_error:
                 rec.summary = ""
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(f"Failed to persist start_turn for session '{clean_id}'")
+            conn.execute(
+                """
+                UPDATE session_state
+                SET turn_seq = ?, lifecycle_state = ?, waiting_reason = ?, summary = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (rec.turn_seq, rec.lifecycle_state, rec.waiting_reason, rec.summary, rec.updated_at, clean_id),
+            )
             return rec
 
     def bump_abort_epoch(self, session_id: str) -> SessionOntologyRecord | None:
@@ -690,17 +1421,17 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             rec.abort_epoch = max(0, int(rec.abort_epoch)) + 1
             rec.updated_at = int(time.time())
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(
-                    f"Failed to persist bump_abort_epoch for session '{clean_id}'"
-                )
+            conn.execute(
+                "UPDATE session_state SET abort_epoch = ?, updated_at = ? WHERE session_id = ?",
+                (rec.abort_epoch, rec.updated_at, clean_id),
+            )
             return rec
 
     def set_queue_suspended(
@@ -714,18 +1445,22 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             rec.queue_suspended = bool(suspended)
             rec.block_reason = str(block_reason).strip() or None if block_reason else None
             rec.updated_at = int(time.time())
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(
-                    f"Failed to persist set_queue_suspended for session '{clean_id}'"
-                )
+            conn.execute(
+                """
+                UPDATE session_state
+                SET queue_suspended = ?, block_reason = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (1 if rec.queue_suspended else 0, rec.block_reason, rec.updated_at, clean_id),
+            )
             return rec
 
     def begin_interrupt_and_suspend(
@@ -739,9 +1474,9 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             if (
@@ -758,10 +1493,22 @@ class SessionOntologyStore:
             rec.waiting_reason = None
             rec.summary = str(reason or "interrupt_and_restart_send")
             rec.updated_at = int(time.time())
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(
-                    f"Failed to persist begin_interrupt_and_suspend for session '{clean_id}'"
-                )
+            conn.execute(
+                """
+                UPDATE session_state
+                SET abort_epoch = ?, lifecycle_state = ?, queue_suspended = 1,
+                    block_reason = ?, waiting_reason = NULL, summary = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    rec.abort_epoch,
+                    rec.lifecycle_state,
+                    rec.block_reason,
+                    rec.summary,
+                    rec.updated_at,
+                    clean_id,
+                ),
+            )
             return rec
 
     def commit_interrupt_resumed(
@@ -775,9 +1522,9 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             if (
@@ -792,15 +1539,17 @@ class SessionOntologyStore:
             rec.queue_suspended = False
             rec.block_reason = None
             rec.waiting_reason = None
-            if summary is not None:
-                rec.summary = str(summary)
-            else:
-                rec.summary = ""
+            rec.summary = str(summary) if summary is not None else ""
             rec.updated_at = int(time.time())
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(
-                    f"Failed to persist commit_interrupt_resumed for session '{clean_id}'"
-                )
+            conn.execute(
+                """
+                UPDATE session_state
+                SET turn_seq = ?, lifecycle_state = ?, queue_suspended = 0,
+                    block_reason = NULL, waiting_reason = NULL, summary = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (rec.turn_seq, rec.lifecycle_state, rec.summary, rec.updated_at, clean_id),
+            )
             return rec
 
     def rollback_interrupt_suspend(
@@ -816,9 +1565,9 @@ class SessionOntologyStore:
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             rec.queue_suspended = False
@@ -830,10 +1579,22 @@ class SessionOntologyStore:
             if summary is not None:
                 rec.summary = str(summary)
             rec.updated_at = int(time.time())
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(
-                    f"Failed to persist rollback_interrupt_suspend for session '{clean_id}'"
-                )
+            conn.execute(
+                """
+                UPDATE session_state
+                SET queue_suspended = 0, block_reason = ?, lifecycle_state = ?,
+                    waiting_reason = ?, summary = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    rec.block_reason,
+                    rec.lifecycle_state,
+                    rec.waiting_reason,
+                    rec.summary,
+                    rec.updated_at,
+                    clean_id,
+                ),
+            )
             return rec
 
     def update_lifecycle_state(
@@ -845,18 +1606,15 @@ class SessionOntologyStore:
         summary: str | None = None,
         expected_turn_seq: int | None = None,
     ) -> SessionOntologyRecord | None:
-        """Update the lifecycle state of an existing session record.
-
-        When ``expected_turn_seq`` is supplied and older than ``rec.turn_seq``,
-        raises :class:`StaleTurnSeqError` so late completion events cannot cancel
-        or overwrite a newer active turn.
-        """
+        """Update the lifecycle state of an existing session record."""
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        pruned_emp: str | None = None
+        should_prune = False
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
             if expected_turn_seq is not None and int(expected_turn_seq) < int(rec.turn_seq):
@@ -875,14 +1633,25 @@ class SessionOntologyStore:
                 rec.waiting_reason = None
             if summary is not None:
                 rec.summary = str(summary)
-            if not self._write_disk_unlocked(records):
-                raise FileGuardError(
-                    f"Failed to persist lifecycle state '{new_state}' for session '{clean_id}'"
-                )
+            conn.execute(
+                """
+                UPDATE session_state
+                SET abort_epoch = ?, lifecycle_state = ?, waiting_reason = ?, summary = ?, updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    rec.abort_epoch,
+                    rec.lifecycle_state,
+                    rec.waiting_reason,
+                    rec.summary,
+                    rec.updated_at,
+                    clean_id,
+                ),
+            )
             pruned_emp = rec.employee_id
             should_prune = normalized in {"completed", "error", "cancelled"}
         if should_prune:
-            _prune_employee_active_handles([(clean_id, pruned_emp)])
+            _notify_terminal_session_hooks([(clean_id, pruned_emp)])
         return rec
 
     def batch_reconcile_states(
@@ -893,10 +1662,10 @@ class SessionOntologyStore:
         if not updates:
             return 0
         terminal_to_prune: list[tuple[str, str | None]] = []
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
+        changed = 0
+        conn = self._get_conn()
+        with self._write_tx(conn):
             now_ts = int(time.time())
-            changed = 0
             for item in updates:
                 raw_sid = item[0]
                 raw_state = item[1]
@@ -905,12 +1674,10 @@ class SessionOntologyStore:
                 clean_id = str(raw_sid or "").strip()
                 if not clean_id:
                     continue
-                rec = records.get(clean_id)
+                rec = self._get_unlocked(conn, clean_id)
                 if rec is None:
                     continue
                 target = normalize_session_lifecycle_state(raw_state)
-                # 人工取消（cancelled）是受保护终态：读面与后台批量对账绝不将其覆写为其他状态
-                # （显式重开会话须走 start_turn / update_lifecycle_state 写面路径）。
                 if rec.lifecycle_state == "cancelled" and target != "cancelled":
                     continue
                 if (
@@ -933,32 +1700,38 @@ class SessionOntologyStore:
                     rec.waiting_reason = str(raw_waiting_reason)
                 elif target != "awaiting_input":
                     rec.waiting_reason = None
+                conn.execute(
+                    """
+                    UPDATE session_state
+                    SET lifecycle_state = ?, waiting_reason = ?, summary = ?, updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (rec.lifecycle_state, rec.waiting_reason, rec.summary, rec.updated_at, clean_id),
+                )
                 changed += 1
                 if target in {"completed", "error", "cancelled"}:
                     terminal_to_prune.append((clean_id, rec.employee_id))
-            if changed and not self._write_disk_unlocked(records):
-                raise FileGuardError("Failed to persist batch lifecycle state reconciliations")
         if terminal_to_prune:
-            _prune_employee_active_handles(terminal_to_prune)
+            _notify_terminal_session_hooks(terminal_to_prune)
         return changed
 
     def reconcile_dispatch_parents(
         self,
         parent_updates: Mapping[str, str],
     ) -> int:
-        """批量自愈派发型 worker 的最新调用方归属（保留历史谱系、禁止成环、绝不改写 branch/handoff）。"""
+        """Batch-reconcile latest caller attribution for dispatch workers (preserving history, cycle-safe)."""
         if not parent_updates:
             return 0
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
+        changed = 0
+        conn = self._get_conn()
+        with self._write_tx(conn):
             now_ts = int(time.time())
-            changed = 0
             for raw_child, raw_parent in parent_updates.items():
                 child_id = str(raw_child or "").strip()
                 new_parent = str(raw_parent or "").strip()
                 if not child_id or not new_parent or child_id == new_parent:
                     continue
-                rec = records.get(child_id)
+                rec = self._get_unlocked(conn, child_id)
                 if rec is None:
                     continue
                 if rec.relation_kind in ("branch", "handoff"):
@@ -967,7 +1740,7 @@ class SessionOntologyStore:
                     continue
                 if rec.parent_session_id == new_parent:
                     continue
-                if _would_create_parent_cycle(records, child_id, new_parent):
+                if self._would_create_parent_cycle_unlocked(conn, child_id, new_parent):
                     continue
                 if rec.parent_session_id:
                     _record_dispatch_parent_history(rec.extra, rec.parent_session_id)
@@ -976,25 +1749,29 @@ class SessionOntologyStore:
                 if not rec.relation_kind:
                     rec.relation_kind = "dispatch"
                 rec.updated_at = max(int(rec.updated_at or 0), now_ts)
+                self._upsert_full_record_unlocked(conn, rec, overwrite=True)
                 changed += 1
-            if changed and not self._write_disk_unlocked(records):
-                raise FileGuardError("Failed to persist dispatch parent reconciliations")
-            return changed
+        return changed
 
     def increment_step(self, session_id: str) -> int:
         """Atomically increment step_count for a session, returning new step_count."""
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return 0
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
-            if rec is None:
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            row = conn.execute(
+                "SELECT step_count FROM session_state WHERE session_id = ?",
+                (clean_id,),
+            ).fetchone()
+            if row is None:
                 return 0
-            rec.step_count += 1
-            rec.updated_at = int(time.time())
-            self._write_disk_unlocked(records)
-            return rec.step_count
+            new_count = int(row[0] or 0) + 1
+            conn.execute(
+                "UPDATE session_state SET step_count = ?, updated_at = ? WHERE session_id = ?",
+                (new_count, int(time.time()), clean_id),
+            )
+            return new_count
 
     def close_branch(
         self,
@@ -1002,55 +1779,82 @@ class SessionOntologyStore:
         *,
         closed_at: int,
         closed_by: str,
+        parent_session_id: str | None = None,
     ) -> SessionOntologyRecord | None:
-        """把一条分支记为已收口；本体里没有这条记录就返回 None。
-
-        收口原先只改老账本，本体存储停在收口之前，下一次任何会话落盘都会把老账本整份
-        覆写回去，已收口的分支重新变回未收口。这里让收口同时落到本体存储，两边一致。
-
-        已经收口过的不再改写时刻与来路：第一次收口才是事实，重复点击不该把它冲掉。
-        """
+        """Idempotently mark a branch session relation as closed inside SQLite single-database."""
         clean_id = str(session_id or "").strip()
         if not clean_id:
             return None
-        with self._locked():
-            records = self._read_disk_unlocked(raise_on_error=True)
-            rec = records.get(clean_id)
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
             if rec is None:
                 return None
-            if rec.extra.get("closed_at"):
+            if parent_session_id is not None and (
+                rec.relation_kind != "branch" or rec.parent_session_id != parent_session_id
+            ):
+                return None
+            if rec.extra.get("closed_at") is not None:
                 return rec
             rec.extra["closed_at"] = int(closed_at)
             rec.extra["closed_by"] = str(closed_by)
             rec.updated_at = int(time.time())
-            self._write_disk_unlocked(records)
+            conn.execute(
+                """
+                UPDATE session_relations
+                SET closed = 1, closed_at = ?, closed_by = ?, updated_at = ?
+                WHERE child_session_id = ?
+                """,
+                (int(closed_at), str(closed_by), rec.updated_at, clean_id),
+            )
+            conn.execute(
+                "UPDATE session_state SET updated_at = ? WHERE session_id = ?",
+                (rec.updated_at, clean_id),
+            )
             return rec
 
-
-def _prune_employee_active_handles(pairs: list[tuple[str, str | None]]) -> None:
-    """在本体会话进入终态后，同步摘除员工岗位 `active_session_ids` 中的滞留句柄（非阻塞兜底）。"""
-    if not pairs:
-        return
-    with contextlib.suppress(Exception):
-        from frago.employee.service import prune_terminal_sessions_from_posts
-
-        by_emp: dict[str | None, list[str]] = {}
-        for sid, emp_id in pairs:
-            clean_sid = str(sid or "").strip()
-            if not clean_sid:
-                continue
-            clean_emp = str(emp_id or "").strip() or None
-            by_emp.setdefault(clean_emp, []).append(clean_sid)
-        for emp_id, sids in by_emp.items():
-            prune_terminal_sessions_from_posts(
-                sids,
-                employee_id=emp_id,
-                preserve_ontology_attribution=emp_id is None,
-            )
+    @staticmethod
+    def _clone_record(rec: SessionOntologyRecord) -> SessionOntologyRecord:
+        return replace(rec, extra=dict(rec.extra))
 
 
-_DEFAULT_SESSION_STORE = SessionOntologyStore()
+_DEFAULT_SESSION_STORE: SessionOntologyStore | None = None
+_DEFAULT_STORES_LOCK = threading.Lock()
+_DEFAULT_STORES_CACHE: dict[tuple[str, str, str], SessionOntologyStore] = {}
 
 
 def get_default_session_store() -> SessionOntologyStore:
-    return _DEFAULT_SESSION_STORE
+    """Return the process-cached `SessionOntologyStore` for the active resolved DB path.
+
+    Dynamically keys by `(db_path, legacy_store_path, legacy_ledger_path)` so
+    environment overrides (`FRAGO_SESSION_DB_PATH`, `FRAGO_SESSION_STORE_PATH`)
+    and test fixture path redirections never leak writes to the real user home.
+    Also honors legacy test monkeypatching of `_DEFAULT_SESSION_STORE`.
+    """
+    if _DEFAULT_SESSION_STORE is not None:
+        return _DEFAULT_SESSION_STORE
+    db_path, legacy_store, legacy_ledger = resolve_session_db_paths()
+    key = (str(db_path), str(legacy_store), str(legacy_ledger))
+    with _DEFAULT_STORES_LOCK:
+        cached = _DEFAULT_STORES_CACHE.get(key)
+        if cached is not None:
+            return cached
+        store = SessionOntologyStore(
+            db_path,
+            legacy_store_path=legacy_store,
+            legacy_ledger_path=legacy_ledger,
+        )
+        _DEFAULT_STORES_CACHE[key] = store
+        return store
+
+
+def reset_default_session_store_cache() -> None:
+    """Close and clear cached default store instances (for tests)."""
+    global _DEFAULT_SESSION_STORE
+    _DEFAULT_SESSION_STORE = None
+    with _DEFAULT_STORES_LOCK:
+        stores = list(_DEFAULT_STORES_CACHE.values())
+        _DEFAULT_STORES_CACHE.clear()
+    for st in stores:
+        with contextlib.suppress(Exception):
+            st.close()

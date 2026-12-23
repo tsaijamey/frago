@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -45,7 +43,15 @@ BODY = {
 def isolated(tmp_path, monkeypatch):
     """关系账、会话目录、名字表都落在临时目录；落点换成替身。"""
     from frago.server.services import session_observer
+    from frago.session import store as store_mod
+    from frago.session.store import SessionOntologyStore
 
+    st = SessionOntologyStore(
+        tmp_path / "session-ontology.db",
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    monkeypatch.setattr(store_mod, "get_default_session_store", lambda: st)
+    monkeypatch.setattr(session_origin, "get_default_session_store", lambda: st)
     monkeypatch.setattr(session_origin, "LAUNCH_LEDGER", tmp_path / "agent-launches.json")
     monkeypatch.setattr(session_origin, "PARENT_SCAN_CACHE", tmp_path / "agent-parent-scan.json")
     monkeypatch.setattr(workbench_titles, "TITLES_FILE", tmp_path / "workbench_titles.json")
@@ -76,10 +82,11 @@ def isolated(tmp_path, monkeypatch):
     session_origin.clear_cache()
     yield tmp_path
     session_origin.clear_cache()
+    st.close()
 
 
 def _ledger():
-    return json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8"))
+    return session_origin.list_ledger_relations()
 
 
 def _branch_marks(sid=SID):
@@ -211,7 +218,7 @@ class TestRoute:
         res = client.post(f"/api/workbench/sessions/{SID}/branch", json={**BODY, "note": " "})
         assert res.status_code == 400
         assert started == []
-        assert not session_origin.LAUNCH_LEDGER.exists()
+        assert _ledger() == []
 
     def test_落点判不出回409(self, client, started, monkeypatch):
         def gone(sid, cwd_hint=None):
@@ -335,7 +342,7 @@ class TestClaim:
         launch.finished = True
         monkeypatch.setattr(workbench_new_session, "status", lambda handle: launch)
         workbench_branch._record_when_claimed(self._branch(), "webui-y")
-        assert not session_origin.LAUNCH_LEDGER.exists()
+        assert _ledger() == []
         assert _branch_marks() == []
 
     def test_起的时候编号没到_接口回null而不是编一个(self, client, monkeypatch):
@@ -351,7 +358,7 @@ class TestClaim:
         assert body["session_id"] is None
         assert body["recorded"] is None and body["mark_saved"] is None
         assert waited == ["webui-z"]
-        assert not session_origin.LAUNCH_LEDGER.exists()
+        assert _ledger() == []
 
 
 class TestClose:

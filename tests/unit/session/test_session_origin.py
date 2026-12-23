@@ -45,12 +45,13 @@ def ledger(tmp_path, monkeypatch):
     monkeypatch.setattr(session_origin, "_coreagent_scan_root", lambda: None)
     monkeypatch.setattr(session_origin, "_memo", None)
     store = SessionOntologyStore(
-        tmp_path / "session-ontology-store.json",
+        tmp_path / "session-ontology.db",
         legacy_ledger_path=tmp_path / "agent-launches.json",
     )
-    monkeypatch.setattr(store_module, "_DEFAULT_SESSION_STORE", store)
+    monkeypatch.setattr(store_module, "get_default_session_store", lambda: store)
     monkeypatch.setattr(session_origin, "get_default_session_store", lambda: store)
-    return tmp_path
+    yield tmp_path
+    store.close()
 
 
 @pytest.fixture
@@ -123,34 +124,7 @@ class TestLedger:
         )
         assert _index(empty_projects).parent_of("child-3") is None
 
-    def test_账本写坏了不影响判定(self, ledger, empty_projects):
-        session_origin.LAUNCH_LEDGER.write_text("{ 这不是 JSON", encoding="utf-8")
-        index = _index(empty_projects)
-        assert index.origin_of(HUMAN_SID) == "human"
-
-    def test_账本只留最近那些(self, ledger, empty_projects, monkeypatch):
-        # 两边上限一起改：记账那一步截断到 N 条，本体存储回写老账本时按它自己的上限再来一遍。
-        # 只改一边的话，本体的那份会把刚截掉的老记录又写回来，用例测的就不是截断了。
-        monkeypatch.setattr(session_origin, "LEDGER_LIMIT", 3)
-        monkeypatch.setattr(store_module, "LEDGER_LIMIT", 3)
-        # 时刻逐条递增：本体存储回写时按记录时刻排序取最近若干条，同一秒里的几条谁前谁后
-        # 没有定数，断言「留下的正是最近那三条」会变成撞运气。
-        ticks = iter(1_700_000_000 + i for i in range(100))
-        monkeypatch.setattr(session_origin, "_now", lambda: next(ticks))
-        for i in range(5):
-            session_origin.record_launch(
-                child_session_id=f"child-{i}",
-                parent_session_id=HUMAN_SID,
-                agent_type="claude",
-                cwd="/tmp",
-            )
-        entries = json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8"))
-        assert [e["child"] for e in entries] == ["child-2", "child-3", "child-4"]
-
-    def test_多进程同时派活不丢账(self, ledger, empty_projects):
-        # 主会话在一行命令里用 `&` 并行起多个 `frago agent` 时，多个子进程会在同一毫秒
-        # 各自跑「读账本 → 追加 → replace 写回」。只靠进程内 threading.Lock 会互相冲掉先写
-        # 的那条，导致其中一个 worker 在左栏掉出父会话、散成顶层独立会话。
+    def test_多进程同时派活SQLite单库不丢账且零老账写入(self, ledger, empty_projects):
         import multiprocessing
 
         ctx = multiprocessing.get_context("spawn")
@@ -165,8 +139,9 @@ class TestLedger:
         ) as pool:
             pool.map(_mp_record_one, [f"core_worker_{i}" for i in range(6)])
 
-        entries = json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8"))
+        entries = session_origin.list_ledger_relations()
         assert {e["child"] for e in entries} == {f"core_worker_{i}" for i in range(6)}
+        assert not session_origin.LAUNCH_LEDGER.exists()
         index = _index(empty_projects)
         for i in range(6):
             assert index.parent_of(f"core_worker_{i}") == HUMAN_SID
@@ -188,11 +163,9 @@ def _mp_init_worker(barrier, ledger_path: str, store_path: str) -> None:
 def _mp_record_one(child_id: str) -> None:
     from pathlib import Path
 
-    # 子进程是另起的一份解释器，用例里那些 monkeypatch 一个都没跟过来。**本体存储也要在这里
-    # 指到临时目录**：它默认落在 ~/.frago/workbench/，不指的话这几条记录会写进真人账本。
     session_origin.LAUNCH_LEDGER = Path(_MP_LEDGER_PATH)
     store = SessionOntologyStore(Path(_MP_STORE_PATH), legacy_ledger_path=Path(_MP_LEDGER_PATH))
-    store_module._DEFAULT_SESSION_STORE = store
+    store_module.get_default_session_store = lambda: store
     session_origin.get_default_session_store = lambda: store
     _MP_BARRIER.wait(timeout=10)
     session_origin.record_launch(
@@ -202,6 +175,7 @@ def _mp_record_one(child_id: str) -> None:
         cwd="/tmp",
         prompt_head=f"# Worker Task: {child_id}",
     )
+    store.close()
 
 
 class TestOriginFallback:
@@ -435,9 +409,10 @@ class TestRetroactiveScan:
 class TestRelationKinds:
     """会话关系账：带种类记账、读老格式、出身按种类判（spec 20260928-webui-session-branch）。"""
 
-    def test_老格式记录缺种类当派活(self, ledger, empty_projects):
-        # 升级之前写下的记录没有 kind。每台机器上都躺着这种账，不做迁移也要读对。
-        session_origin.LAUNCH_LEDGER.write_text(
+    def test_老格式记录缺种类当派活(self, tmp_path, empty_projects, monkeypatch):
+        # 升级之前写下的老 JSON 记录没有 kind：首次打开 SQLite 单库自动一次性迁移并判为 dispatch。
+        legacy_file = tmp_path / "agent-launches.json"
+        legacy_file.write_text(
             json.dumps(
                 [
                     {
@@ -452,10 +427,23 @@ class TestRelationKinds:
             ),
             encoding="utf-8",
         )
-        index = _index(empty_projects)
-        assert index.origin_of("old-child") == "worker"
-        assert index.parent_of("old-child") == HUMAN_SID
-        assert index.relation_of("old-child") == session_origin.SessionRelation("dispatch")
+        store = SessionOntologyStore(
+            tmp_path / "migrated-legacy-kind.db",
+            legacy_ledger_path=legacy_file,
+        )
+        monkeypatch.setattr(session_origin, "LAUNCH_LEDGER", legacy_file)
+        monkeypatch.setattr(session_origin, "PARENT_SCAN_CACHE", tmp_path / "scan.json")
+        monkeypatch.setattr(session_origin, "_coreagent_scan_root", lambda: None)
+        monkeypatch.setattr(session_origin, "_memo", None)
+        monkeypatch.setattr(store_module, "get_default_session_store", lambda: store)
+        monkeypatch.setattr(session_origin, "get_default_session_store", lambda: store)
+        try:
+            index = _index(empty_projects)
+            assert index.origin_of("old-child") == "worker"
+            assert index.parent_of("old-child") == HUMAN_SID
+            assert index.relation_of("old-child") == session_origin.SessionRelation("dispatch")
+        finally:
+            store.close()
 
     def test_派活显式写种类(self, ledger, empty_projects):
         session_origin.record_launch(
@@ -464,9 +452,10 @@ class TestRelationKinds:
             agent_type="claude",
             cwd="/tmp",
         )
-        entries = json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8"))
+        entries = session_origin.list_ledger_relations()
         assert entries[0]["kind"] == "dispatch"
         assert "anchor" not in entries[0]
+        assert not session_origin.LAUNCH_LEDGER.exists()
 
     def test_分支算人开的但折到原会话下(self, ledger, empty_projects):
         # 分支是人亲自在谈的一场：算 worker 的话它等你时就不挂 For you 了。
@@ -492,32 +481,49 @@ class TestRelationKinds:
     def test_交接算人开的且认得原会话父亲(self, ledger, empty_projects):
         # 交接是人换一场继续谈，算 human，同时记下原会话 parent_session_id 供左栏同组向上排列。
         child = str(uuid.uuid4())
-        session_origin.LAUNCH_LEDGER.write_text(
-            json.dumps([{"child": child, "parent": HUMAN_SID, "kind": "handoff"}]),
-            encoding="utf-8",
+        assert session_origin.record_relation(
+            kind="handoff",
+            child_session_id=child,
+            parent_session_id=HUMAN_SID,
+            agent_type="claude",
+            cwd="/tmp",
         )
         index = _index(empty_projects)
         assert index.relation_of(child) == session_origin.SessionRelation("handoff")
         assert index.parent_of(child) == HUMAN_SID
         assert index.origin_of(child) == "human"
 
-    def test_读不懂的单条跳过_其余照读(self, ledger, empty_projects):
-        session_origin.LAUNCH_LEDGER.write_text(
+    def test_读不懂的单条跳过_其余照读(self, tmp_path, empty_projects, monkeypatch):
+        legacy_file = tmp_path / "legacy-mixed.json"
+        legacy_file.write_text(
             json.dumps(
                 [
                     "不是对象",
                     {"child": 42, "parent": HUMAN_SID},
                     {"child": "weird", "parent": HUMAN_SID, "kind": "adopt"},
                     {"child": "bad-parent", "parent": ["x"]},
-                    {"child": "good", "parent": HUMAN_SID},
+                    {"child": "good", "parent": HUMAN_SID, "kind": "dispatch"},
                 ]
             ),
             encoding="utf-8",
         )
-        index = _index(empty_projects)
-        assert index.parents == {"good": HUMAN_SID}
-        assert index.workers == frozenset({"good"})
-        assert index.relation_of("weird") is None
+        store = SessionOntologyStore(
+            tmp_path / "migrated-mixed.db",
+            legacy_ledger_path=legacy_file,
+        )
+        monkeypatch.setattr(session_origin, "LAUNCH_LEDGER", legacy_file)
+        monkeypatch.setattr(session_origin, "PARENT_SCAN_CACHE", tmp_path / "scan.json")
+        monkeypatch.setattr(session_origin, "_coreagent_scan_root", lambda: None)
+        monkeypatch.setattr(session_origin, "_memo", None)
+        monkeypatch.setattr(store_module, "get_default_session_store", lambda: store)
+        monkeypatch.setattr(session_origin, "get_default_session_store", lambda: store)
+        try:
+            index = _index(empty_projects)
+            assert index.parents.get("good") == HUMAN_SID
+            assert "good" in index.workers
+            assert index.relation_of("weird") is None
+        finally:
+            store.close()
 
     def test_没有父亲的派活也有关系种类(self, ledger, empty_projects):
         session_origin.record_launch(
@@ -571,19 +577,29 @@ class TestScheduleOrigin:
         assert index.parent_of(child) == HUMAN_SID
         session_origin.clear_cache()
 
-    def test_别人改了账本_进程内那份当场作废(self, ledger, empty_projects):
-        """账本不只本模块在写，本体存储那边也会回写同一份文件。
-
-        缓存只按「离上次读够不够近」判新不新的话，别人刚写进去的关系要等满 30 秒才出现
-        在清单上。这条用例绕过 record_relation 直接改文件，模拟的就是那条路。
-        """
+    def test_外部连接写SQLite单库_进程内缓存通过data_version立即失效(self, ledger, empty_projects):
+        """另一连接（其他进程/线程）写入 SQLite 单库后，`PRAGMA data_version` 立即使本进程 `_memo` 失效。"""
         session_origin.load_origin_index(projects_root=empty_projects)
         assert session_origin.load_origin_index(projects_root=empty_projects).parents == {}
 
         child = str(uuid.uuid4())
-        entries = json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8")) if session_origin.LAUNCH_LEDGER.exists() else []
-        entries.append({"child": child, "parent": HUMAN_SID, "kind": "dispatch", "at": 1})
-        session_origin.LAUNCH_LEDGER.write_text(json.dumps(entries), encoding="utf-8")
+        external_store = SessionOntologyStore(
+            session_origin.get_default_session_store().db_path,
+            legacy_ledger_path=session_origin.LAUNCH_LEDGER,
+        )
+        try:
+            external_store.upsert_relation(
+                store_module.SessionOntologyRecord(
+                    session_id=child,
+                    agent_kernel="claude",
+                    origin="worker",
+                    is_worker=True,
+                    parent_session_id=HUMAN_SID,
+                    relation_kind="dispatch",
+                )
+            )
+        finally:
+            external_store.close()
 
         index = session_origin.load_origin_index(projects_root=empty_projects)
         assert index.parent_of(child) == HUMAN_SID
@@ -657,27 +673,6 @@ class TestStoreConvergence:
         assert _index(empty_projects).relation_of(child) == session_origin.SessionRelation(
             "branch", closed=True
         )
-
-    def test_收口时本体里没有这条分支也不报错(self, ledger):
-        """本体存储缺这条记录只是少同步一处，不该把收口这个动作判成失败。"""
-        child = str(uuid.uuid4())
-        session_origin.record_relation(
-            kind="branch",
-            child_session_id=child,
-            parent_session_id=HUMAN_SID,
-            agent_type="claude",
-            cwd="/tmp",
-        )
-        # 把本体存储里那条抹掉，模拟它先于老账本被清理过。
-        store = session_origin.get_default_session_store()
-        raw = json.loads(store.store_path.read_text(encoding="utf-8"))
-        raw["sessions"].pop(child, None)
-        store.store_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
-
-        closed = session_origin.close_relation(
-            child_session_id=child, parent_session_id=HUMAN_SID, closed_by="manual"
-        )
-        assert closed is not None and closed["closed_at"] is not None
 
 
 class TestAttributedDispatch:
@@ -823,29 +818,25 @@ class TestCloseRelation:
             note="旁支",
         )
 
-    def test_收口写入不丢别的记录(self, ledger, empty_projects):
-        # 收口只该动那一条分支：同一本账里别的会话的记录一条不少。
-        session_origin.LAUNCH_LEDGER.write_text(
-            json.dumps([{"child": "old", "parent": HUMAN_SID, "kind": "dispatch", "at": 1}]),
-            encoding="utf-8",
+    def test_收口单库更新不影响其他关系(self, ledger, empty_projects):
+        session_origin.record_launch(
+            child_session_id="old", parent_session_id=HUMAN_SID, agent_type="claude", cwd="/tmp"
         )
         self._branch("b1")
         session_origin.record_launch(
             child_session_id="w1", parent_session_id=HUMAN_SID, agent_type="claude", cwd="/tmp"
         )
-        before = json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8"))
+        before = session_origin.list_ledger_relations()
 
         closed = session_origin.close_relation(
             child_session_id="b1", parent_session_id=HUMAN_SID, closed_by="manual"
         )
         assert closed is not None and closed["closed_by"] == "manual"
 
-        after = json.loads(session_origin.LAUNCH_LEDGER.read_text(encoding="utf-8"))
+        after = session_origin.list_ledger_relations()
         assert len(after) == len(before) == 3
         by_child = {e["child"]: e for e in after}
         assert set(by_child) == {"old", "b1", "w1"}
-        # 那两条一个字没动：收口只碰它自己那一条。
-        assert by_child["old"]["at"] == 1
         assert by_child["old"]["kind"] == "dispatch"
         assert by_child["w1"]["kind"] == "dispatch"
         assert by_child["w1"].get("closed_at") is None
@@ -888,7 +879,12 @@ class TestCloseRelation:
 
     def test_写不进去要抛(self, ledger, monkeypatch):
         self._branch("b4")
-        monkeypatch.setattr(session_origin, "_write_json", lambda *a, **k: False)
+        store = session_origin.get_default_session_store()
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("disk full")
+
+        monkeypatch.setattr(store, "close_branch", _boom)
         with pytest.raises(OSError):
             session_origin.close_relation(
                 child_session_id="b4", parent_session_id=HUMAN_SID, closed_by="manual"

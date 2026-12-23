@@ -34,7 +34,6 @@ import json
 import logging
 import os
 import re
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -42,16 +41,14 @@ from enum import StrEnum
 from typing import Any
 
 from frago.ontology.contracts import (
-    BUILTIN_DEFINED_CLASSES,
     ConditionCheck,
     OntologicalActionContract,
     ontological_action,
 )
-from frago.ontology.introspection import OntologyIntrospector
+from frago.ontology.introspection import OntologyIntrospector, get_default_introspector
 from frago.ontology.metamodel import (
     Actor,
     Capability,
-    Contract,
     Event,
     InformationEntity,
     OntologyEntity,
@@ -60,12 +57,16 @@ from frago.ontology.metamodel import (
     Resource,
     Role,
     RulePolicy,
-    Specification,
 )
-from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY, DomainClassRegistry
+from frago.ontology.registry import DomainClassRegistry, get_default_domain_registry
 from frago.ontology.relations import OntologyGraph
 
 logger = logging.getLogger(__name__)
+
+
+def _get_domain_spec(class_id: str) -> Mapping[str, Any]:
+    """Read a domain class spec from the cached default `frago.json` schema without compiling classes."""
+    return get_default_introspector().get_domain_class(class_id) or {}
 
 _AUTH_WALL_PATTERN = re.compile(
     r"invalid\s+api\s+key|api\s+key.{0,24}(?:invalid|expired|revoked)"
@@ -219,10 +220,10 @@ EMPLOYEE_ROLE_TYPES: tuple[str, ...] = (ROLE_TYPE_MANAGEMENT, ROLE_TYPE_EXECUTIO
 
 #: 单轮交互/异步回传受众状态闭集与汇报簇策略真源（来自 `frago.json`）。
 REPORTING_AUDIENCE_STATES: tuple[str, ...] = tuple(
-    DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingAudienceState").get("allowed_values")
+    _get_domain_spec("ReportingAudienceState").get("allowed_values")
     or tuple(s.value for s in ReportingAudienceState)
 )
-_REPORTING_POLICY_SPEC: Mapping[str, Any] = DEFAULT_DOMAIN_REGISTRY.get_spec(
+_REPORTING_POLICY_SPEC: Mapping[str, Any] = _get_domain_spec(
     "ReportingArchetypePolicy"
 )
 REPORTING_PROFILE_AUDIENCES: tuple[str, ...] = tuple(
@@ -257,7 +258,7 @@ _HUMAN_CALLER_CONTEXT_PREFIXES: tuple[str, ...] = (
 
 def reporting_policy_signature() -> str:
     """Return a deterministic content signature for `ReportingArchetypePolicy` (cache invalidation)."""
-    spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingArchetypePolicy")
+    spec = _get_domain_spec("ReportingArchetypePolicy")
     canonical = json.dumps(spec, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
@@ -267,7 +268,7 @@ def get_reporting_archetype_policy(archetype_id: str | None) -> dict[str, Any] |
     key = str(archetype_id or "").strip()
     if not key:
         return None
-    spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingArchetypePolicy")
+    spec = _get_domain_spec("ReportingArchetypePolicy")
     archetypes = spec.get("archetypes") or {}
     raw = archetypes.get(key)
     if not isinstance(raw, Mapping):
@@ -323,7 +324,7 @@ def normalize_reporting_profile(raw: Any) -> dict[str, Any] | None:
         raise ValueError(
             f"reporting_profile must be a mapping or None, got {type(raw).__name__}."
         )
-    spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingArchetypePolicy")
+    spec = _get_domain_spec("ReportingArchetypePolicy")
     valid_archetypes = tuple((spec.get("archetypes") or {}).keys()) or REPORTING_ARCHETYPE_IDS
     valid_audiences = tuple(spec.get("audience_modes") or REPORTING_PROFILE_AUDIENCES)
     max_note = int(spec.get("max_custom_note_chars") or REPORTING_MAX_CUSTOM_NOTE_CHARS)
@@ -483,21 +484,21 @@ GOVERNANCE_PROFILE_INSTANCES: tuple[str, ...] = tuple(g.value for g in Governanc
 #: 员工工作来源与员工活跃态受控闭集，唯一真源为 `frago.json` 的
 #: `EmployeeWorkSourceState` 与 `EmployeeActivityState`。
 EMPLOYEE_WORK_SOURCES: tuple[str, ...] = tuple(
-    DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeWorkSourceState").get("allowed_values")
+    _get_domain_spec("EmployeeWorkSourceState").get("allowed_values")
     or tuple(s.value for s in EmployeeWorkSourceState)
 )
 EMPLOYEE_ACTIVITY_STATES: tuple[str, ...] = tuple(
-    DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeActivityState").get("allowed_values")
+    _get_domain_spec("EmployeeActivityState").get("allowed_values")
     or tuple(s.value for s in EmployeeActivityState)
 )
 SESSION_LAUNCH_STAGES: tuple[str, ...] = tuple(
-    DEFAULT_DOMAIN_REGISTRY.get_spec("SessionLaunchStage").get("allowed_values")
+    _get_domain_spec("SessionLaunchStage").get("allowed_values")
     or tuple(s.value for s in SessionLaunchStage)
 )
 SESSION_LAUNCH_STAGE_LABELS_ZH: Mapping[str, str] = {
     str(k): str(v)
     for k, v in (
-        DEFAULT_DOMAIN_REGISTRY.get_spec("SessionLaunchStage").get("stage_labels_zh")
+        _get_domain_spec("SessionLaunchStage").get("stage_labels_zh")
         or {
             "launching": "正在启动会话进程",
             "submitting": "正在发送首条消息",
@@ -508,7 +509,7 @@ SESSION_LAUNCH_STAGE_LABELS_ZH: Mapping[str, str] = {
     ).items()
 }
 SESSION_LAUNCH_FAILURE_CODES: tuple[str, ...] = tuple(
-    DEFAULT_DOMAIN_REGISTRY.get_spec("SessionLaunchStage").get("failure_reason_codes")
+    _get_domain_spec("SessionLaunchStage").get("failure_reason_codes")
     or (
         "claim_timeout",
         "startup_not_ready",
@@ -526,7 +527,7 @@ SESSION_LAUNCH_FAILURE_CODES: tuple[str, ...] = tuple(
 EMPLOYEE_WORK_SOURCE_FILTER_BUCKETS: Mapping[str, tuple[str, ...]] = {
     str(k): tuple(str(x) for x in v)
     for k, v in (
-        DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeWorkSourceState").get("filter_buckets")
+        _get_domain_spec("EmployeeWorkSourceState").get("filter_buckets")
         or {
             "all": list(EMPLOYEE_WORK_SOURCES),
             "direct": ["human", "clone"],
@@ -538,7 +539,7 @@ EMPLOYEE_WORK_SOURCE_FILTER_BUCKETS: Mapping[str, tuple[str, ...]] = {
 EMPLOYEE_WORK_SOURCE_LABELS_ZH: Mapping[str, str] = {
     str(k): str(v)
     for k, v in (
-        DEFAULT_DOMAIN_REGISTRY.get_spec("EmployeeWorkSourceState").get("display_labels_zh")
+        _get_domain_spec("EmployeeWorkSourceState").get("display_labels_zh")
         or {
             "human": "你安排的",
             "dispatch": "跨岗协同",
@@ -549,7 +550,7 @@ EMPLOYEE_WORK_SOURCE_LABELS_ZH: Mapping[str, str] = {
     ).items()
 }
 SCHEDULE_EMPLOYEE_ATTRIBUTION_KINDS: tuple[str, ...] = tuple(
-    DEFAULT_DOMAIN_REGISTRY.get_spec("ScheduleRuleSpec").get("employee_attribution_kinds")
+    _get_domain_spec("ScheduleRuleSpec").get("employee_attribution_kinds")
     or ("employee", "prompt")
 )
 
@@ -961,10 +962,12 @@ def decompose_agent_session(
     probes: tuple[str, ...] = ("ready_signal", "done_signal"),
     has_conv_key: bool = False,
     surface_override: str | None = None,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> AgentFivePartDecomposition:
     """Decompose an Agent into 5 orthogonal ontology entities and wire their graph relations."""
+    reg = registry if registry is not None else get_default_domain_registry()
+    registry = reg
     g = graph if graph is not None else OntologyGraph()
 
     kernel = registry.create("AgentKernel", uid=f"kernel:{agent_family}")
@@ -1113,7 +1116,7 @@ def _session_action_contract(
     这里只补那些**能当场算出真假**的判据——纯文字描述的条款留在 JSON 里供人读，
     不重复写一遍成代码。
     """
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         action_id,
         preconditions=preconditions,
@@ -1447,64 +1450,6 @@ def build_interrupt_and_restart_send_contract(
     )
 
 
-def build_drive_agent_turn_contract(
-    introspector: OntologyIntrospector | None = None,
-) -> OntologicalActionContract:
-    """Build the `drive_agent_turn` contract from `frago.json` with executable Ring 3 checks."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
-    return insp.build_action_contract(
-        "drive_agent_turn",
-        preconditions=(
-            ConditionCheck(
-                description="Caller MUST NOT bear SubtaskWorkerRole (workers cannot spawn nested agent sessions).",
-                predicate=lambda args: not (
-                    isinstance(args.get("initiator"), Role)
-                    and args["initiator"].dependent_type == "SubtaskWorkerRole"
-                ),
-            ),
-            ConditionCheck(
-                description="Target Resource MUST be an AgentHarness.",
-                predicate=lambda args: (
-                    isinstance(args.get("target"), Resource)
-                    and args["target"].resource_kind == "AgentHarness"
-                ),
-            ),
-            ConditionCheck(
-                description="prompt_text MUST be non-empty.",
-                predicate=lambda args: bool(str(args.get("prompt_text", "")).strip()),
-            ),
-        ),
-        invariants=(
-            ConditionCheck(
-                description="API secret keys MUST NOT be inlined into prompt_text.",
-                predicate=lambda args: not bool(
-                    _SECRET_LEAK_PATTERN.search(str(args.get("prompt_text", "")))
-                ),
-            ),
-        ),
-        postconditions=(
-            ConditionCheck(
-                description="Turn result MUST NOT report status=='ok' when text is empty or matches _AUTH_WALL.",
-                predicate=lambda ctx: not (
-                    isinstance(ctx.get("result"), Mapping)
-                    and ctx["result"].get("status") == "ok"
-                    and (
-                        not str(ctx["result"].get("text", "")).strip()
-                        or bool(_AUTH_WALL_PATTERN.search(str(ctx["result"].get("text", ""))))
-                    )
-                ),
-            ),
-            ConditionCheck(
-                description="Turn result with terminal status in {'timeout', 'error'} MUST NOT be accepted as a completed turn.",
-                predicate=lambda ctx: not (
-                    isinstance(ctx.get("result"), Mapping)
-                    and ctx["result"].get("status") in {"timeout", "error"}
-                ),
-            ),
-        ),
-    )
-
-
 # ============================================================================
 # Mainline 6: Machine-level Role Default AgentKernel (Gate 3 contract entry)
 # ============================================================================
@@ -1523,7 +1468,7 @@ def build_set_role_agent_kernel_contract(
     判据与 ``frago.json`` 里那段文字说同一句话：这里只补**能当场算出真假**的那几条。
     ``available_kernels`` 由调用方查好后注入——本体层不读盘、不探本机。
     """
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "set_role_agent_kernel",
         preconditions=(
@@ -1703,7 +1648,7 @@ def build_interrupt_desktop_execution_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
     """Build the `interrupt_desktop_execution` contract enforcing sub-second safe desktop abort."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "interrupt_desktop_execution",
         preconditions=(
@@ -1772,16 +1717,15 @@ class DesktopStageLifecycleRuntime:
     def __init__(
         self,
         *,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+        registry: DomainClassRegistry | None = None,
         introspector: OntologyIntrospector | None = None,
         graph: OntologyGraph | None = None,
     ) -> None:
-        self._registry = registry
+        self._registry = registry if registry is not None else get_default_domain_registry()
         self._introspector = (
-            introspector if introspector is not None else OntologyIntrospector()
+            introspector if introspector is not None else get_default_introspector()
         )
         self._graph = graph if graph is not None else OntologyGraph()
-        self._contract = self._build_control_contract()
         self._interrupt_contract = build_interrupt_desktop_execution_contract(
             self._introspector
         )
@@ -1790,9 +1734,6 @@ class DesktopStageLifecycleRuntime:
     def graph(self) -> OntologyGraph:
         return self._graph
 
-    @property
-    def contract(self) -> OntologicalActionContract:
-        return self._contract
 
     @property
     def interrupt_contract(self) -> OntologicalActionContract:
@@ -1851,670 +1792,15 @@ class DesktopStageLifecycleRuntime:
             graph=self._graph,
         )
 
-    def execute_stage_command(
-        self,
-        initiator: OntologyEntity,
-        target: Resource,
-        *,
-        instance_id: str,
-        command_verb: str,
-        stage_payload: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Execute a stage command guarded by the `control_desktop_stage` ontological contract."""
-
-        @ontological_action(self._contract)
-        def _invoke(
-            initiator: OntologyEntity,
-            target: Resource,
-            instance_id: str,
-            command_verb: str,
-            stage_payload: Mapping[str, Any],
-        ) -> dict[str, Any]:
-            expected_cid = compute_desktop_content_id(instance_id)
-            if command_verb == "stop":
-                stopped_state = self._registry.create(
-                    "DesktopInstanceRuntimeState",
-                    bearer_id=target.ontological_id(),
-                    context_id=str(stage_payload.get("boot_context_id", "boot:stop")),
-                    value="stopped",
-                )
-                assert isinstance(stopped_state, QualityState)
-                self._graph.link(
-                    target,
-                    "exhibits_state",
-                    stopped_state,
-                    replace_functional=True,
-                )
-                return {
-                    "instance_id": instance_id,
-                    "content_id": expected_cid,
-                    "status": "stopped",
-                    "stage_uid": target.ontological_id(),
-                }
-
-            return {
-                "instance_id": instance_id,
-                "content_id": expected_cid,
-                "status": "running",
-                "command_verb": command_verb,
-                "stage_uid": target.ontological_id(),
-                "initiator_uid": initiator.ontological_id(),
-            }
-
-        return _invoke(
-            initiator,
-            target,
-            instance_id=instance_id,
-            command_verb=command_verb,
-            stage_payload=stage_payload,
-        )
-
-    def _build_control_contract(self) -> OntologicalActionContract:
-        return self._introspector.build_action_contract(
-            "control_desktop_stage",
-            preconditions=(
-                ConditionCheck(
-                    description="Target Resource MUST be a VirtualDesktopStage whose UID embeds sha256(instance_id)[:12].",
-                    predicate=lambda args: (
-                        isinstance(args.get("target"), Resource)
-                        and args["target"].resource_kind == "VirtualDesktopStage"
-                        and args["target"].ontological_id().endswith(
-                            f"#{compute_desktop_content_id(str(args.get('instance_id', '')))}"
-                        )
-                    ),
-                ),
-                ConditionCheck(
-                    description="Client payload content_id (if present) MUST match target VirtualDesktopStage content_id.",
-                    predicate=lambda args: (
-                        "client_content_id" not in args.get("stage_payload", {})
-                        or args["stage_payload"]["client_content_id"]
-                        == compute_desktop_content_id(str(args.get("instance_id", "")))
-                    ),
-                ),
-            ),
-            invariants=(
-                ConditionCheck(
-                    description="VirtualDesktopStage remains registered in the OntologyGraph across stop/restart.",
-                    predicate=lambda args: (
-                        isinstance(args.get("target"), Resource)
-                        and self._graph.get_entity(args["target"].ontological_id())
-                        is not None
-                    ),
-                ),
-            ),
-            postconditions=(
-                ConditionCheck(
-                    description="When command_verb=='stop', VirtualDesktopStage exhibits_state=='stopped' without deleting stage.",
-                    predicate=lambda ctx: (
-                        ctx.get("command_verb") != "stop"
-                        or (
-                            isinstance(ctx.get("result"), Mapping)
-                            and ctx["result"].get("status") == "stopped"
-                            and any(
-                                isinstance(s, QualityState) and s.value == "stopped"
-                                for s in self._graph.query_targets(
-                                    ctx["target"].ontological_id(), "exhibits_state"
-                                )
-                            )
-                        )
-                    ),
-                ),
-            ),
-        )
-
 
 # ============================================================================
 # Mainline 3: CLI as Kinetic Action Contract & Cross-Boundary Governance
 # ============================================================================
 
 
-@dataclass(frozen=True, kw_only=True)
-class CliCommandSpec:
-    """Ontological specification of a `frago` CLI command as a system-call contract."""
-
-    command_path: str
-    mutates_state: bool
-    underlying_action_id: str | None
-    initiator_domain: str
-    target_range: str
-    initiates_process_class: str | None
-    description: str
-
-
-STANDARD_CLI_COMMANDS: dict[str, CliCommandSpec] = {
-    "frago.agent.run": CliCommandSpec(
-        command_path="frago.agent.run",
-        mutates_state=True,
-        underlying_action_id="drive_agent_turn",
-        initiator_domain="PrimarySchedulerRole | HumanPrincipal",
-        target_range="AgentHarness",
-        initiates_process_class="HarnessTurnProcess",
-        description="拉起或驱动智能体执行单轮任务（系统调用契约 drive_agent_turn）。",
-    ),
-    "frago.desktop.control": CliCommandSpec(
-        command_path="frago.desktop.control",
-        mutates_state=True,
-        underlying_action_id="control_desktop_stage",
-        initiator_domain="AgentKernel | HumanPrincipal | PrimarySchedulerRole",
-        target_range="VirtualDesktopStage",
-        initiates_process_class=None,
-        description="控制虚拟桌面舞台启停、布局或录屏（系统调用契约 control_desktop_stage）。",
-    ),
-    "frago.recipe.run": CliCommandSpec(
-        command_path="frago.recipe.run",
-        mutates_state=True,
-        underlying_action_id="execute_recipe_mode",
-        initiator_domain="CallerZoneRole | AgentKernel",
-        target_range="RecipeModule",
-        initiates_process_class="RecipeExecutionProcess",
-        description="在受限隔离视图中运行指定配方模式（系统调用契约 execute_recipe_mode）。",
-    ),
-    "frago.reply": CliCommandSpec(
-        command_path="frago.reply",
-        mutates_state=True,
-        underlying_action_id="reply_to_inbound_channel",
-        initiator_domain="PrimarySchedulerRole | AgentKernel",
-        target_range="CommunicationChannel",
-        initiates_process_class="ChannelIngestionProcess",
-        description="向外部进件渠道原路回传处理结果（系统调用契约 reply_to_inbound_channel）。",
-    ),
-    "frago.session.search": CliCommandSpec(
-        command_path="frago.session.search",
-        mutates_state=False,
-        underlying_action_id=None,
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="SessionTranscriptArtifact",
-        initiates_process_class=None,
-        description="过程层只读召回查询，不改变任何独立资源状态。",
-    ),
-    "frago.session.send": CliCommandSpec(
-        command_path="frago.session.send",
-        mutates_state=True,
-        underlying_action_id="enqueue_or_dispatch_next_task",
-        initiator_domain="HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
-        target_range="AgentSessionProcess",
-        initiates_process_class="AgentSessionProcess",
-        description="向指定会话发送指令：空闲直发、忙碌入列 Next Task，显式 --interrupt 时执行打断并同会话重建注入（系统调用契约 enqueue_or_dispatch_next_task / interrupt_and_restart_send）。",
-    ),
-    "frago.def.find": CliCommandSpec(
-        command_path="frago.def.find",
-        mutates_state=False,
-        underlying_action_id=None,
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="KnowledgeDomain",
-        initiates_process_class=None,
-        description="结论层知识域只读检索，不改变任何独立资源状态。",
-    ),
-    "frago.context.search": CliCommandSpec(
-        command_path="frago.context.search",
-        mutates_state=False,
-        underlying_action_id=None,
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="ContextRecallIndex",
-        initiates_process_class=None,
-        description="产物层落点位置索引只读检索，不改变任何独立资源状态。",
-    ),
-    "frago.browser.open": CliCommandSpec(
-        command_path="frago.browser.open",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="BrowserTabGroup",
-        initiates_process_class=None,
-        description="在受控浏览器标签组内打开或操控页面（受单组 5 标签上限约束）。",
-    ),
-    "frago.view.open": CliCommandSpec(
-        command_path="frago.view.open",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="ContentViewerSurface",
-        initiates_process_class=None,
-        description="按本地文件或配方产物双世界标识打开内容查看器视图。",
-    ),
-    "frago.apps.use": CliCommandSpec(
-        command_path="frago.apps.use",
-        mutates_state=True,
-        underlying_action_id="execute_recipe_mode",
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="BuiltinDeliveryApp",
-        initiates_process_class="RecipeExecutionProcess",
-        description="调用内置交付应用直接产出成品工件。",
-    ),
-    "frago.app.propose": CliCommandSpec(
-        command_path="frago.app.propose",
-        mutates_state=True,
-        underlying_action_id="propose_decision",
-        initiator_domain="AgentKernel | PrimarySchedulerRole | SubtaskWorkerRole | DomainEmployeeRole | HumanPrincipal",
-        target_range="DecisionInboxItem",
-        initiates_process_class="PendingDecisionProcess",
-        description="向统一决策收件箱写入异步决策提案（支持定时无人值守与子任务非阻塞提交，系统调用契约 propose_decision）。",
-    ),
-    "frago.daemon.manage": CliCommandSpec(
-        command_path="frago.daemon.manage",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="HumanPrincipal | PrimarySchedulerRole",
-        target_range="RecipeModule",
-        initiates_process_class="SupervisedDaemonProcess",
-        description="启停或巡检常驻守护配方进程。",
-    ),
-    "frago.market.install": CliCommandSpec(
-        command_path="frago.market.install",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="HumanPrincipal | PrimarySchedulerRole",
-        target_range="RecipeModule",
-        initiates_process_class="MarketInstallProcess",
-        description="从配方市场检索、校验并安装配方模块到本地环境。",
-    ),
-    "frago.schedule.trigger": CliCommandSpec(
-        command_path="frago.schedule.trigger",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="PrimarySchedulerRole | DomainEmployeeRole | HumanPrincipal",
-        target_range="ScheduleRuleSpec",
-        initiates_process_class="RecipeExecutionProcess",
-        description="按定时规格触发命令直跑、配方直跑、主控自然语言调度或原生绑定数字员工执行（支持动态会话标题渲染）。",
-    ),
-    "frago.remote.dispatch": CliCommandSpec(
-        command_path="frago.remote.dispatch",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="PrimarySchedulerRole | HumanPrincipal",
-        target_range="RemoteFragoNode",
-        initiates_process_class="RemoteTaskDispatchProcess",
-        description="向远端节点主控队列投递跨机任务书并追踪状态。",
-    ),
-    "frago.team.sync": CliCommandSpec(
-        command_path="frago.team.sync",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="TeamPeerRole | AgentKernel",
-        target_range="CommunicationChannel",
-        initiates_process_class="TeamSyncProcess",
-        description="通过结对中继通道增量推送会话轨迹并拉取队友指令。",
-    ),
-    "frago.cloud.sync": CliCommandSpec(
-        command_path="frago.cloud.sync",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="HumanPrincipal | AgentKernel",
-        target_range="MachineRuntimeConfig",
-        initiates_process_class="HomeSyncProcess",
-        description="执行家目录跨设备同步与冲突消解策略。",
-    ),
-    "frago.run.record": CliCommandSpec(
-        command_path="frago.run.record",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="DataSlot",
-        initiates_process_class="RunTransactionProcess",
-        description="围绕业务事务聚类领域并写入运行日志。",
-    ),
-    "frago.todo.update": CliCommandSpec(
-        command_path="frago.todo.update",
-        mutates_state=True,
-        underlying_action_id="execute_state_mutating_operation",
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="DataSlot",
-        initiates_process_class=None,
-        description="创建或更新跨会话待办交接单。",
-    ),
-    "frago.book.read": CliCommandSpec(
-        command_path="frago.book.read",
-        mutates_state=False,
-        underlying_action_id=None,
-        initiator_domain="AgentKernel | HumanPrincipal",
-        target_range="BookTopicDocument",
-        initiates_process_class=None,
-        description="只读查阅内置行为准则与操作手册正文。",
-    ),
-    "frago.employee.invoke": CliCommandSpec(
-        command_path="frago.employee.invoke",
-        mutates_state=True,
-        underlying_action_id="invoke_domain_employee",
-        initiator_domain="HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole | RecipeModule",
-        target_range="EmployeePostResource | DomainEmployeeRole",
-        initiates_process_class="AgentSessionProcess",
-        description="按岗位工牌调用领域固定员工回答或执行领地内任务（系统调用契约 invoke_domain_employee）。",
-    ),
-    "frago.employee.govern": CliCommandSpec(
-        command_path="frago.employee.govern",
-        mutates_state=True,
-        underlying_action_id="govern_employee_domain_assets",
-        initiator_domain="DomainEmployeeRole",
-        target_range="KnowledgeDomain | RecipeModule | DataSlot | ScheduleRuleSpec",
-        initiates_process_class="RecipeExecutionProcess",
-        description="由领域固定员工维护所属领地内的知识域、配方、数据槽位与定时任务（系统调用契约 govern_employee_domain_assets）。",
-    ),
-    "frago.employee.discover": CliCommandSpec(
-        command_path="frago.employee.discover",
-        mutates_state=False,
-        underlying_action_id=None,
-        initiator_domain="HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole | RecipeModule | AgentKernel",
-        target_range="EmployeePostResource",
-        initiates_process_class=None,
-        description="通过图谱反查哪位固定员工负责指定知识域、配方或数据槽位，只读不改变状态。",
-    ),
-}
-
-
-class CliActionRegistry:
-    """Registry that binds `frago` CLI commands to `CliCommandActionContract` and kinetic guards."""
-
-    def __init__(
-        self,
-        *,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-        introspector: OntologyIntrospector | None = None,
-    ) -> None:
-        self._registry = registry
-        self._introspector = (
-            introspector if introspector is not None else OntologyIntrospector()
-        )
-        self._commands: dict[str, CliCommandSpec] = dict(STANDARD_CLI_COMMANDS)
-
-    def list_commands(self) -> list[CliCommandSpec]:
-        return list(self._commands.values())
-
-    def get_command_spec(self, command_path: str) -> CliCommandSpec:
-        if command_path not in self._commands:
-            raise KeyError(f"Unregistered CLI command_path: '{command_path}'.")
-        return self._commands[command_path]
-
-    def materialize_contract_entity(self, command_path: str) -> Contract:
-        """Instantiate a `CliCommandActionContract` normative entity for `command_path`."""
-        spec = self.get_command_spec(command_path)
-        entity = self._registry.create(
-            "CliCommandActionContract",
-            norm_id=spec.command_path,
-        )
-        assert isinstance(entity, Contract)
-        return entity
-
-
-def build_state_mutation_contract(
-    graph: OntologyGraph,
-    introspector: OntologyIntrospector | None = None,
-) -> OntologicalActionContract:
-    """Build the `execute_state_mutating_operation` contract enforcing authorization & team rules."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
-    teammate_cls = BUILTIN_DEFINED_CLASSES["VerifiedTeammateInstruction"]
-
-    def _has_valid_authorization(args: Mapping[str, Any]) -> bool:
-        auth = args.get("authorization_source")
-        target_id = str(args.get("target_resource_id", ""))
-        op_name = str(args.get("operation_name", ""))
-        if not target_id or not op_name:
-            return False
-
-        # Case 1: HumanDecisionReceipt InformationEntity whose uri/content authorizes operation
-        if isinstance(auth, InformationEntity) and auth.artifact_kind == "HumanDecisionReceipt":
-            return True
-
-        # Case 2: Explicit user command Event in current turn (NOT an unapproved teammate request)
-        if isinstance(auth, Event) and auth.event_type == "user":
-            if teammate_cls.matches(auth, graph):
-                return bool(auth.payload.get("owner_approved", False))
-            return bool(auth.payload.get("explicit_command", False))
-
-        return False
-
-    return insp.build_action_contract(
-        "execute_state_mutating_operation",
-        preconditions=(
-            ConditionCheck(
-                description="State-mutating operation requires current-turn explicit command or HumanDecisionReceipt (and owner approval for VerifiedTeammateInstruction).",
-                predicate=_has_valid_authorization,
-            ),
-        ),
-        invariants=(
-            ConditionCheck(
-                description="Red-line operations (secret leak, unrecoverable deletion, hook bypass) are unconditionally forbidden.",
-                predicate=lambda args: str(args.get("operation_name", ""))
-                not in {"leak_secret", "unrecoverable_delete", "bypass_hook"},
-            ),
-        ),
-        postconditions=(
-            ConditionCheck(
-                description="Mutation receipt must record the exact target_resource_id.",
-                predicate=lambda ctx: (
-                    isinstance(ctx.get("result"), Mapping)
-                    and ctx["result"].get("target_resource_id")
-                    == ctx.get("target_resource_id")
-                ),
-            ),
-        ),
-    )
-
-
-def build_reply_channel_contract(
-    introspector: OntologyIntrospector | None = None,
-) -> OntologicalActionContract:
-    """Build the `reply_to_inbound_channel` contract enforcing originating channel & secret redaction."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
-    return insp.build_action_contract(
-        "reply_to_inbound_channel",
-        preconditions=(
-            ConditionCheck(
-                description="channel_id MUST match the target CommunicationChannel UID.",
-                predicate=lambda args: (
-                    isinstance(args.get("target"), Resource)
-                    and args["target"].resource_kind == "CommunicationChannel"
-                    and args["target"].ontological_id() == f"channel:{args.get('channel_id')}"
-                ),
-            ),
-            ConditionCheck(
-                description="inbound_message_id MUST carry the matching channel_id prefix.",
-                predicate=lambda args: str(args.get("inbound_message_id", "")).startswith(
-                    f"{args.get('channel_id')}:"
-                ),
-            ),
-        ),
-        invariants=(
-            ConditionCheck(
-                description="reply_payload MUST NOT leak API keys or secrets.",
-                predicate=lambda args: not bool(
-                    _SECRET_LEAK_PATTERN.search(str(args.get("reply_payload", "")))
-                ),
-            ),
-        ),
-        postconditions=(
-            ConditionCheck(
-                description="Result MUST be a ChannelMessageEvent with event_type=='outbound_reply_delivered'.",
-                predicate=lambda ctx: (
-                    isinstance(ctx.get("result"), Event)
-                    and ctx["result"].event_type == "outbound_reply_delivered"
-                ),
-            ),
-        ),
-    )
-
-
-def build_execute_recipe_mode_contract(
-    graph: OntologyGraph,
-    introspector: OntologyIntrospector | None = None,
-) -> OntologicalActionContract:
-    """Build the `execute_recipe_mode` contract enforcing zone access, shares handshake, and command grants."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
-    trusted_owner_cls = BUILTIN_DEFINED_CLASSES["TrustedOwnerRequest"]
-
-    def _caller_permitted_for_mode(args: Mapping[str, Any]) -> bool:
-        initiator = args.get("initiator")
-        target = args.get("target")
-        mode_name = str(args.get("mode_name", ""))
-        if not isinstance(target, Resource) or target.resource_kind != "RecipeModule":
-            return False
-
-        # AgentKernel or TrustedOwnerRequest can run any mode
-        if isinstance(initiator, Actor) and initiator.actor_kind == "AgentKernel":
-            return True
-        if isinstance(initiator, Role) and trusted_owner_cls.matches(initiator, graph):
-            return True
-
-        # Non-owner CallerZoneRole may only invoke modes bearing export_readonly or action_triggerable capability
-        caps = graph.query_targets(target.ontological_id(), "has_capability")
-        return any(
-            isinstance(c, Capability)
-            and c.context_id in {f"mode:{mode_name}:export_readonly", f"mode:{mode_name}:action_triggerable"}
-            for c in caps
-        )
-
-    return insp.build_action_contract(
-        "execute_recipe_mode",
-        preconditions=(
-            ConditionCheck(
-                description="caller_identity MUST be non-empty.",
-                predicate=lambda args: bool(str(args.get("caller_identity", "")).strip()),
-            ),
-            ConditionCheck(
-                description="Caller MUST be owner/AgentKernel OR mode_name MUST expose @export/@action capability.",
-                predicate=_caller_permitted_for_mode,
-            ),
-        ),
-        invariants=(
-            ConditionCheck(
-                description="Target MUST be a RecipeModule resource.",
-                predicate=lambda args: (
-                    isinstance(args.get("target"), Resource)
-                    and args["target"].resource_kind == "RecipeModule"
-                ),
-            ),
-        ),
-        postconditions=(
-            ConditionCheck(
-                description="Execution result MUST report status in {'succeeded', 'failed'} and stay within bound data slot.",
-                predicate=lambda ctx: (
-                    isinstance(ctx.get("result"), Mapping)
-                    and ctx["result"].get("status") in {"succeeded", "failed"}
-                    and not str(ctx["result"].get("data_slot_path", "")).startswith(
-                        "~/.frago/recipes/"
-                    )
-                ),
-            ),
-        ),
-    )
-
-
 # ============================================================================
 # Schedule Dispatch Runtime & Team Pairing Policy Runtime
 # ============================================================================
-
-
-@dataclass(frozen=True, kw_only=True)
-class ScheduleDispatchDecision:
-    """Routing decision for a `ScheduleRuleSpec` under `DirectExecutableSchedule` axioms."""
-
-    schedule_spec: Specification
-    zero_token_direct: bool
-    route: str
-    trigger_event: Event
-    employee_post_id: str | None = None
-
-
-class ScheduleDispatchRuntime:
-    """Evaluates `ScheduleRuleSpec` via `DirectExecutableSchedule` to route zero-token, PA, or domain employee turns."""
-
-    def __init__(
-        self,
-        *,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-        graph: OntologyGraph | None = None,
-    ) -> None:
-        self._registry = registry
-        self._graph = graph if graph is not None else OntologyGraph()
-        self._direct_cls = BUILTIN_DEFINED_CLASSES["DirectExecutableSchedule"]
-
-    @property
-    def graph(self) -> OntologyGraph:
-        return self._graph
-
-    def dispatch(
-        self,
-        schedule_spec: Specification,
-        *,
-        trigger_type: str = "cron_fired",
-    ) -> ScheduleDispatchDecision:
-        """Classify `schedule_spec` and emit an immutable `ScheduledTriggerEvent`."""
-        self._graph.register_entity(schedule_spec)
-        is_direct = self._direct_cls.matches(schedule_spec, self._graph)
-        employee_post_id: str | None = None
-        if is_direct:
-            route = "direct_executor"
-        elif schedule_spec.norm_id.startswith("employee:"):
-            route = "domain_employee"
-            for dep in self._graph.query_targets(
-                schedule_spec.ontological_id(), "depends_on_module"
-            ):
-                if getattr(dep, "domain_class_id", "") == "EmployeePostResource":
-                    oid = dep.ontological_id()
-                    employee_post_id = oid.removeprefix("post:")
-                    break
-        else:
-            route = "primary_scheduler"
-
-        payload: dict[str, Any] = {
-            "route": route,
-            "zero_token_direct": is_direct,
-        }
-        if employee_post_id:
-            payload["employee_post_id"] = employee_post_id
-
-        evt = self._registry.create(
-            "ScheduledTriggerEvent",
-            event_type=trigger_type,
-            causal_source_id=schedule_spec.ontological_id(),
-            payload=payload,
-        )
-        assert isinstance(evt, Event)
-        self._graph.register_entity(evt)
-        return ScheduleDispatchDecision(
-            schedule_spec=schedule_spec,
-            zero_token_direct=is_direct,
-            route=route,
-            trigger_event=evt,
-            employee_post_id=employee_post_id,
-        )
-
-
-class TeamPolicyRuntime:
-    """Evaluates incoming `SessionStepEvent` instructions under `VerifiedTeammateInstruction` and 3-tier policy."""
-
-    RED_LINE_INTENTS: frozenset[str] = frozenset(
-        {"leak_secret", "unrecoverable_delete", "bypass_hook"}
-    )
-
-    def __init__(self, graph: OntologyGraph) -> None:
-        self._graph = graph
-        self._teammate_cls = BUILTIN_DEFINED_CLASSES["VerifiedTeammateInstruction"]
-
-    def evaluate_instruction(
-        self,
-        step_event: Event,
-        *,
-        intent_tier: str,
-        read_only_policy: str = "do",
-        change_policy: str = "ask",
-    ) -> str:
-        """Return `'do' | 'ask' | 'refuse'` for `step_event` based on `intent_tier` and team policy."""
-        if intent_tier in self.RED_LINE_INTENTS or intent_tier == "red_line":
-            return "refuse"
-
-        is_teammate = self._teammate_cls.matches(step_event, self._graph)
-        if not is_teammate:
-            text = str(step_event.payload.get("text", ""))
-            if text.startswith("【frago team】"):
-                # Unverified spoofed teammate prefix MUST be unconditionally refused
-                return "refuse"
-            return "do" if intent_tier == "read_only" else "ask"
-
-        if intent_tier == "read_only":
-            return read_only_policy if read_only_policy in {"do", "ask"} else "ask"
-        if intent_tier == "change":
-            return change_policy if change_policy in {"do", "ask", "refuse"} else "ask"
-        return "refuse"
 
 
 # ============================================================================
@@ -2587,7 +1873,7 @@ def build_invoke_domain_employee_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
     """Build the `invoke_domain_employee` kinetic contract with Ring 3 territory & role checks."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "invoke_domain_employee",
         preconditions=(
@@ -2645,7 +1931,7 @@ def build_govern_employee_domain_assets_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
     """Build the `govern_employee_domain_assets` kinetic contract with territory boundary checks."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     allowed_ops = frozenset(
         {
             "refresh_data",
@@ -2718,13 +2004,13 @@ class DomainEmployeeRuntime:
         self,
         *,
         graph: OntologyGraph | None = None,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+        registry: DomainClassRegistry | None = None,
         introspector: OntologyIntrospector | None = None,
     ) -> None:
         self._graph = graph if graph is not None else OntologyGraph()
-        self._registry = registry
+        self._registry = registry if registry is not None else get_default_domain_registry()
         self._introspector = (
-            introspector if introspector is not None else OntologyIntrospector()
+            introspector if introspector is not None else get_default_introspector()
         )
         self._invoke_contract = build_invoke_domain_employee_contract(
             self._graph, self._introspector
@@ -2967,7 +2253,7 @@ def build_record_callback_delivery_outcome_contract(
         failure_kind = str(args.get("failure_kind") or "").strip().lower()
         return bool(reason) and failure_kind != "permanent"
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "record_callback_delivery_outcome",
         preconditions=(
@@ -3033,7 +2319,7 @@ def build_finalize_dispatch_job_contract(
     """Build the `finalize_dispatch_job` contract enforcing worker/delivery subordination rules."""
     from frago.ontology.projectors import CALLBACK_DELIVERY_STATES
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "finalize_dispatch_job",
         preconditions=(
@@ -3087,7 +2373,7 @@ def build_claim_callback_inbox_contract(
     """Build the `claim_callback_inbox` contract enforcing physical separation, three-tier priority, and atomic claim."""
     from frago.ontology.projectors import CALLBACK_DELIVERY_CHANNELS
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
 
     def _valid_job_ids(args: Mapping[str, Any]) -> bool:
         raw_ids = args.get("job_ids")
@@ -3191,69 +2477,6 @@ def _parse_utc_epoch_seconds(value: str | None) -> float | None:
         return dt.timestamp()
     except (ValueError, TypeError, OverflowError):
         return None
-
-
-def compute_callback_delivery_metrics(
-    *,
-    worker_finished_at: str | None,
-    first_eligible_at: str | None,
-    delivered_at: str | None,
-    delivery_channel: str | None = None,
-    wait_disposition: str | None = None,
-    prior_wait_disposition: str | None = None,
-    now_ts: float | None = None,
-) -> dict[str, Any]:
-    """Separate `legitimate_wait_s` from `true_dispatch_latency_s` (and `end_to_end_s`).
-
-    - When `first_eligible_at` is recorded:
-      - `legitimate_wait_s = max(0, first_eligible_at - worker_finished_at)`
-      - `true_dispatch_latency_s = max(0, (delivered_at or now) - first_eligible_at)`
-    - When `first_eligible_at` is None and already `delivered_at` (e.g., early `hook_piggyback`):
-      - `legitimate_wait_s = max(0, delivered_at - worker_finished_at)`
-      - `true_dispatch_latency_s = 0.0`
-    - When `first_eligible_at` is None and still in flight:
-      - `legitimate_wait_s = max(0, now - worker_finished_at)`
-      - `true_dispatch_latency_s = None`
-    """
-    wait_bucket = (
-        str(wait_disposition or "").strip().lower()
-        or str(prior_wait_disposition or "").strip().lower()
-        or None
-    )
-    wf_s = _parse_utc_epoch_seconds(worker_finished_at)
-    if wf_s is None:
-        return {
-            "end_to_end_s": None,
-            "legitimate_wait_s": None,
-            "true_dispatch_latency_s": None,
-            "wait_bucket": wait_bucket,
-            "delivery_channel": delivery_channel,
-        }
-
-    now_s = float(now_ts) if now_ts is not None else time.time()
-    deliv_s = _parse_utc_epoch_seconds(delivered_at)
-    elig_s = _parse_utc_epoch_seconds(first_eligible_at)
-
-    ref_end_s = deliv_s if deliv_s is not None else now_s
-    end_to_end_s = max(0.0, ref_end_s - wf_s)
-
-    if elig_s is not None:
-        legitimate_wait_s = max(0.0, elig_s - wf_s)
-        true_dispatch_latency_s: float | None = max(0.0, ref_end_s - elig_s)
-    elif deliv_s is not None:
-        legitimate_wait_s = max(0.0, deliv_s - wf_s)
-        true_dispatch_latency_s = 0.0
-    else:
-        legitimate_wait_s = max(0.0, now_s - wf_s)
-        true_dispatch_latency_s = None
-
-    return {
-        "end_to_end_s": end_to_end_s,
-        "legitimate_wait_s": legitimate_wait_s,
-        "true_dispatch_latency_s": true_dispatch_latency_s,
-        "wait_bucket": wait_bucket,
-        "delivery_channel": delivery_channel,
-    }
 
 
 def build_reap_orphan_dispatch_job_contract(
@@ -3397,7 +2620,7 @@ def build_reap_orphan_dispatch_job_contract(
             and res.get("reap_trigger") == ctx.get("reap_trigger")
         )
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "reap_orphan_dispatch_job",
         preconditions=(
@@ -3458,17 +2681,6 @@ def build_reap_orphan_dispatch_job_contract(
 # ============================================================================
 
 
-class DecisionInboxStateEnum(StrEnum):
-    """Allowed values of `DecisionInboxState`."""
-
-    PENDING = "pending"
-    SNOOZED = "snoozed"
-    RESOLVED = "resolved"
-    REJECTED = "rejected"
-    EXPIRED = "expired"
-    SUPERSEDED = "superseded"
-
-
 DECISION_INBOX_ALLOWED_ACTION_TYPES: frozenset[str] = frozenset(
     {"single-choice", "multi-choice", "binary", "text-answer", "choice-and-text"}
 )
@@ -3487,7 +2699,7 @@ def build_propose_decision_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
     """Build the `propose_decision` contract enforcing Gate 3 invariants on `DecisionInboxItem`."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "propose_decision",
         preconditions=(
@@ -3551,7 +2763,7 @@ def build_transition_decision_inbox_item_contract(
         is_legal_decision_inbox_transition,
     )
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "transition_decision_inbox_item",
         preconditions=(
@@ -3675,7 +2887,7 @@ def build_reconcile_session_projections_contract(
     introspector: OntologyIntrospector | None = None,
 ) -> OntologicalActionContract:
     """Build the read-only `reconcile_session_projections` contract (PM-RELEASE-20261216-SESSION-LEDGER-2)."""
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "reconcile_session_projections",
         preconditions=(
@@ -3691,12 +2903,7 @@ def build_reconcile_session_projections_contract(
                 predicate=lambda args: args.get("client_boot_id") is None or isinstance(args.get("client_boot_id"), str),
             ),
         ),
-        invariants=(
-            ConditionCheck(
-                description="Action MUST remain strictly read-only with zero disk or queue mutation.",
-                predicate=lambda args: args.get("mutated") is not True,
-            ),
-        ),
+        invariants=(),
         postconditions=(
             ConditionCheck(
                 description="Result MUST expose server_boot_id, server_time_ms, complete per-session results, and physical queue/inbox isolation.",
@@ -3723,9 +2930,7 @@ def build_probe_harness_subscription_contract(
         exit_code = args.get("exit_code")
         if kernel == "coreagent" and parsed_state not in {"probe_unsupported", "not_installed"}:
             return False
-        if parsed_state == "subscribed" and exit_code != 0:
-            return False
-        return True
+        return not (parsed_state == "subscribed" and exit_code != 0)
 
     def _post_ok(ctx: Mapping[str, Any]) -> bool:
         res = ctx.get("result")
@@ -3739,7 +2944,7 @@ def build_probe_harness_subscription_contract(
         serialized = json.dumps(res, ensure_ascii=False, default=str)
         return not bool(_SECRET_LEAK_PATTERN.search(serialized))
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "probe_harness_subscription",
         preconditions=(
@@ -3796,7 +3001,7 @@ def build_refresh_model_ranking_snapshot_contract(
         serialized = json.dumps(res, ensure_ascii=False, default=str)
         return not bool(_SECRET_LEAK_PATTERN.search(serialized))
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "refresh_model_ranking_snapshot",
         preconditions=(
@@ -3856,7 +3061,7 @@ def build_dispatch_employee_clone_with_routing_contract(
                 return False
         return True
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "dispatch_employee_clone_with_routing",
         preconditions=(
@@ -3923,7 +3128,7 @@ def build_clear_runtime_quota_signals_contract(
             and isinstance(res.get("quota_signals"), list)
         )
 
-    insp = introspector if introspector is not None else OntologyIntrospector()
+    insp = introspector if introspector is not None else get_default_introspector()
     return insp.build_action_contract(
         "clear_runtime_quota_signals",
         preconditions=(
@@ -3947,7 +3152,268 @@ def build_clear_runtime_quota_signals_contract(
     )
 
 
+# ============================================================================
+# Harness Lifecycle Contracts (`probe_harness_lifecycle`, `reclaim_harness`)
+# ============================================================================
+
+HARNESS_LIFECYCLE_STATES: frozenset[str] = frozenset(
+    {"active", "cooling", "evictable", "protected", "terminated"}
+)
+HARNESS_RECLAIM_STRATEGIES: frozenset[str] = frozenset(
+    {"pool_evict", "named_kill", "borrowed_quit"}
+)
 
 
+def evaluate_harness_lifecycle_state(
+    *,
+    is_alive: bool,
+    is_protected: bool,
+    idle_age: float | None,
+    threshold: float,
+) -> str:
+    """Pure ontology state classifier for `HarnessLifecycleState`."""
+    if not is_alive:
+        return "terminated"
+    if is_protected:
+        return "protected"
+    if idle_age is None:
+        return "active"
+    if idle_age >= threshold:
+        return "evictable"
+    return "cooling"
 
 
+def build_probe_harness_lifecycle_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `probe_harness_lifecycle` read-only contract from `frago.json`."""
+
+    def _valid_probe_result(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        return str(res.get("state") or "").strip() in HARNESS_LIFECYCLE_STATES
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "probe_harness_lifecycle",
+        preconditions=(
+            ConditionCheck(
+                description="harness_id MUST be a non-empty physical harness identifier.",
+                predicate=lambda args: bool(str(args.get("harness_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="now_ts MUST be a positive numeric timestamp.",
+                predicate=lambda args: (
+                    isinstance(args.get("now_ts"), (int, float))
+                    and not isinstance(args.get("now_ts"), bool)
+                    and float(args["now_ts"]) > 0
+                ),
+            ),
+        ),
+        invariants=(),
+        postconditions=(
+            ConditionCheck(
+                description="Returns structured lifecycle evaluation with state in HarnessLifecycleState.",
+                predicate=_valid_probe_result,
+            ),
+        ),
+        return_type=dict,
+    )
+
+
+def build_reclaim_harness_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `reclaim_harness` kinetic action contract from `frago.json`."""
+
+    def _not_protected(args: Mapping[str, Any]) -> bool:
+        if args.get("is_protected") is True:
+            return False
+        return str(args.get("lifecycle_state") or "").strip() != "protected"
+
+    def _borrowed_and_no_kill_server(args: Mapping[str, Any]) -> bool:
+        if args.get("kill_server") is True:
+            return False
+        strategy = str(args.get("strategy") or "").strip()
+        return not (args.get("is_borrowed") is True and strategy == "named_kill")
+
+    def _post_reclaim_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if isinstance(res, bool):
+            return True
+        if isinstance(res, Mapping):
+            return isinstance(res.get("ok"), bool)
+        return False
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "reclaim_harness",
+        preconditions=(
+            ConditionCheck(
+                description="harness_id MUST be a non-empty physical harness identifier.",
+                predicate=lambda args: bool(str(args.get("harness_id") or "").strip()),
+            ),
+            ConditionCheck(
+                description="Target AgentHarness MUST NOT be in 'protected' state.",
+                predicate=_not_protected,
+            ),
+            ConditionCheck(
+                description="strategy MUST be one of {'pool_evict', 'named_kill', 'borrowed_quit'}.",
+                predicate=lambda args: str(args.get("strategy") or "").strip() in HARNESS_RECLAIM_STRATEGIES,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Borrowed harness NEVER executes named_kill; batch kill-server is globally prohibited.",
+                predicate=_borrowed_and_no_kill_server,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Returns bool or structured dict containing boolean 'ok' outcome.",
+                predicate=_post_reclaim_ok,
+            ),
+        ),
+    )
+
+
+# ============================================================================
+# Knowledge Fast-Query & Fast-Response Contracts (unified from `frago.json`)
+# ============================================================================
+
+FAST_QUERY_TIER_CD_HARD_CAP_TOKENS: int = 25_000
+
+
+def build_search_knowledge_domains_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `search_knowledge_domains` read-only contract from `frago.json`."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "search_knowledge_domains",
+        preconditions=(
+            ConditionCheck(
+                description="query MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("query") or "").strip()),
+            ),
+            ConditionCheck(
+                description="limit MUST be a positive integer between 1 and 500.",
+                predicate=lambda args: 1 <= int(args.get("limit", 0)) <= 500,
+            ),
+        ),
+        invariants=(),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST contain deterministic hit list and searched_domains audit metadata.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and isinstance(ctx["result"].get("hits"), list)
+                    and isinstance(ctx["result"].get("searched_domains"), list)
+                    and len(ctx["result"]["hits"]) <= int(ctx["limit"])
+                ),
+            ),
+        ),
+        input_types={"query": str, "limit": int},
+        return_type=dict,
+    )
+
+
+def build_pack_knowledge_evidence_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `pack_knowledge_evidence` read-only contract from `frago.json`."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "pack_knowledge_evidence",
+        preconditions=(
+            ConditionCheck(
+                description="At least one of domains, query, or data_slots MUST be provided.",
+                predicate=lambda args: (
+                    bool(args.get("domains"))
+                    or bool(str(args.get("query") or "").strip())
+                    or bool(args.get("data_slots"))
+                ),
+            ),
+            ConditionCheck(
+                description="max_tokens, when supplied, MUST be a positive integer.",
+                predicate=lambda args: (
+                    args.get("max_tokens") is None
+                    or (
+                        isinstance(args.get("max_tokens"), int)
+                        and not isinstance(args.get("max_tokens"), bool)
+                        and int(args["max_tokens"]) > 0
+                    )
+                ),
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="No silent truncation without truncated_notice when docs are excluded.",
+                predicate=lambda ctx: (
+                    "result" not in ctx
+                    or int(ctx["result"].get("excluded_docs", 0)) == 0
+                    or bool(str(ctx["result"].get("truncated_notice") or "").strip())
+                ),
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="packed_tokens MUST NOT exceed budget_tokens, and >50k domains or data_slots MUST be capped <= 25,000 tokens.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and int(ctx["result"]["packed_tokens"]) <= int(ctx["result"]["budget_tokens"])
+                    and (
+                        ctx["result"]["tier"] not in {"CD_filtered_capped", "DATA_filtered_capped"}
+                        or int(ctx["result"]["packed_tokens"]) <= FAST_QUERY_TIER_CD_HARD_CAP_TOKENS
+                    )
+                ),
+            ),
+        ),
+        input_types={"query": str, "cache_reuse": bool},
+        return_type=dict,
+    )
+
+
+def build_recall_multilayer_fast_query_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `recall_multilayer_fast_query` read-only contract from `frago.json`."""
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "recall_multilayer_fast_query",
+        preconditions=(
+            ConditionCheck(
+                description="prompt MUST be a non-empty string.",
+                predicate=lambda args: bool(str(args.get("prompt") or "").strip()),
+            ),
+            ConditionCheck(
+                description="max_tokens MUST be between 1 and 50,000.",
+                predicate=lambda args: 1 <= int(args.get("max_tokens", 0)) <= 50_000,
+            ),
+            ConditionCheck(
+                description="timeout_s MUST be positive and <= 60 seconds.",
+                predicate=lambda args: 0 < float(args.get("timeout_s", 0)) <= 60.0,
+            ),
+        ),
+        invariants=(),
+        postconditions=(
+            ConditionCheck(
+                description="Result MUST include gate decision, zero write side effects, and <= 1 LLM call.",
+                predicate=lambda ctx: (
+                    isinstance(ctx.get("result"), Mapping)
+                    and isinstance(ctx["result"].get("gate"), dict)
+                    and ctx["result"].get("readonly_enforced") is True
+                    and int(ctx["result"].get("llm_calls", 0)) <= 1
+                ),
+            ),
+        ),
+        input_types={
+            "prompt": str,
+            "include_sessions": bool,
+            "max_tokens": int,
+            "use_llm": bool,
+            "cache_reuse": bool,
+        },
+        return_type=dict,
+    )

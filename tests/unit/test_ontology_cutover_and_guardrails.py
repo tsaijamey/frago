@@ -447,15 +447,20 @@ class TestFileGuardAntiReset:
             config_manager.update_config(lambda c: setattr(c, "selected_agent_core", "codex"))
         assert c_path.read_text(encoding="utf-8") == "{bad config"
 
-        # 3) SessionOntologyStore: corrupted store refuses save overwrite
-        s_path = tmp_path / "session-ontology-store.json"
-        s_store = SessionOntologyStore(store_path=s_path)
+        # 3) SessionOntologyStore (SQLite WAL): corrupted .db refuses destructive reset on save
+        s_db_path = tmp_path / "session-ontology.db"
+        s_store = SessionOntologyStore(store_path=s_db_path)
         s_store.save(SessionOntologyRecord(session_id="s1", agent_kernel="claude"))
-        lkg_path_for(s_path).unlink()
-        s_path.write_text("{corrupt store", encoding="utf-8")
+        s_store.close()
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{s_db_path}{suffix}")
+            if sidecar.exists():
+                sidecar.unlink()
+        s_db_path.write_text("{corrupt sqlite bytes", encoding="utf-8")
+        s_store_bad = SessionOntologyStore(store_path=s_db_path)
         with pytest.raises(ProtectedFileReadError):
-            s_store.save(SessionOntologyRecord(session_id="s2", agent_kernel="claude"))
-        assert s_path.read_text(encoding="utf-8") == "{corrupt store"
+            s_store_bad.save(SessionOntologyRecord(session_id="s2", agent_kernel="claude"))
+        assert s_db_path.read_text(encoding="utf-8") == "{corrupt sqlite bytes"
 
         # 4) Employee post & ledger: corrupted file blocks read/save overwrite without .lkg
         from frago.employee import get_post, sync_employee_ledger
@@ -1295,7 +1300,10 @@ class TestResumedErrorSessionTurnsRunning:
 
         def _count_reconcile_a(*args: object, **kwargs: object):
             nonlocal reconcile_calls_a
-            reconcile_calls_a += 1
+            # Only Turn 1's stale result (`turn1_err`) would violate the turn-2 guard;
+            # fake_stdout_a EOF triggering process-exit interrupt is separate from Turn 1 closeout.
+            if kwargs.get("observed_error") != "coreagent_process_exited":
+                reconcile_calls_a += 1
             return orig_reconcile_a(*args, **kwargs)
 
         monkeypatch.setattr(svc, "reconcile_session_lifecycle", _count_reconcile_a)
@@ -1307,6 +1315,7 @@ class TestResumedErrorSessionTurnsRunning:
                 with sess_a.lock:
                     sess_a.turn_seq = 2
                     sess_a.state = "busy"
+                    sess_a.closed = True
                 svc.start_turn(sid_a, agent_kernel_id="coreagent", origin="web")
             return svc
 

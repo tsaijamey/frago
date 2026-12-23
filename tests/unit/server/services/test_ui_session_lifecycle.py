@@ -599,7 +599,6 @@ def test_d2_reconcile_startup_orphans_spares_live_long_tool_session_beyond_90s_a
     monkeypatch, tmp_path
 ):
     """D2: 运行超过 90s（且超过 worker_idle_timeout_s=300s）的长耗时工具活会话不被误杀或误标 startup_orphan_error。"""
-    import json
     import os
 
     from frago.agent_driver import coreagent_pane_host as host
@@ -696,11 +695,18 @@ def test_d2_reconcile_startup_orphans_spares_live_long_tool_session_beyond_90s_a
     assert marker_web.exists()
     assert marker_worker.exists()
 
-    disk = json.loads(store_path.read_text(encoding="utf-8"))["sessions"]
-    assert disk[sid_web]["lifecycle_state"] == "running"
-    assert disk[sid_web].get("summary") != "startup_orphan_error"
-    assert disk[sid_worker]["lifecycle_state"] == "running"
-    assert disk[sid_worker].get("summary") != "startup_orphan_error"
+    reopened = SessionOntologyStore(
+        store_path,
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    rec_web = reopened.get(sid_web)
+    rec_worker = reopened.get(sid_worker)
+    assert rec_web is not None
+    assert rec_web.lifecycle_state == "running"
+    assert rec_web.summary != "startup_orphan_error"
+    assert rec_worker is not None
+    assert rec_worker.lifecycle_state == "running"
+    assert rec_worker.summary != "startup_orphan_error"
 
 
 def test_d2_reconcile_startup_orphans_marks_live_session_with_real_transcript_error(
@@ -782,7 +788,6 @@ def test_d2_reconcile_startup_orphans_reaps_truly_dead_and_zombie_mid_tool_orpha
     monkeypatch, tmp_path
 ):
     """D2: 真正死亡的孤儿（死 pane / 退回 shell / 零活进程陈旧记录）以及超过 6h 僵尸上限的会话仍会被准确回收。"""
-    import json
     import os
 
     from frago.agent_driver import coreagent_pane_host as host
@@ -839,10 +844,18 @@ def test_d2_reconcile_startup_orphans_reaps_truly_dead_and_zombie_mid_tool_orpha
     for sid in (sid_dead_pane, sid_shell_exit, sid_stale_no_pane, sid_zombie_tool):
         onto_svc.start_turn(sid, agent_kernel_id="coreagent", origin="web")
 
-    # 回拨 sid_stale_no_pane 的 updated_at 以满足步骤 3 的 >60s 条件
-    raw_store = json.loads(store_path.read_text(encoding="utf-8"))
-    raw_store["sessions"][sid_stale_no_pane]["updated_at"] = int(now_s - 200.0)
-    store_path.write_text(json.dumps(raw_store, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 回拨 sid_stale_no_pane 的 updated_at 以满足步骤 3 的 >60s 条件（SQLite 单库）
+    import sqlite3
+
+    conn = sqlite3.connect(str(store.db_path))
+    try:
+        conn.execute(
+            "UPDATE session_state SET updated_at = ? WHERE session_id = ?",
+            (int(now_s - 200.0), sid_stale_no_pane),
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
     monkeypatch.setattr(
@@ -905,7 +918,6 @@ def test_d2_reconcile_startup_orphans_reaps_truly_dead_and_zombie_mid_tool_orpha
 
 def test_d2_reconcile_startup_orphans_never_overwrites_cancelled_session(monkeypatch, tmp_path):
     """D1+D2 联动：人工 cancelled 终态经启动孤儿巡检后不被覆写为 error。"""
-    import json
 
     from frago.agent_driver import coreagent_pane_host as host
     from frago.server.services import coreagent_runner
@@ -977,8 +989,13 @@ def test_d2_reconcile_startup_orphans_never_overwrites_cancelled_session(monkeyp
     summary = svc.reconcile_startup_orphans(now_s=now_s)
 
     assert summary["onto_reconciled"] == 0
-    disk = json.loads(store_path.read_text(encoding="utf-8"))["sessions"][sid]
-    assert disk["lifecycle_state"] == "cancelled"
-    assert disk["summary"] == "user_cancelled"
+    reopened = SessionOntologyStore(
+        store_path,
+        legacy_ledger_path=tmp_path / "agent-launches.json",
+    )
+    disk_rec = reopened.get(sid)
+    assert disk_rec is not None
+    assert disk_rec.lifecycle_state == "cancelled"
+    assert disk_rec.summary == "user_cancelled"
 
 

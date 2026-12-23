@@ -11,13 +11,12 @@ Layer: pure ontology metamodel (no I/O, no imports from cli/ or server/).
 
 from __future__ import annotations
 
-import json
+import threading
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from pathlib import Path
 from typing import Any
 
 from frago.ontology.metamodel import (
@@ -111,13 +110,24 @@ def _resolve_type_expr(expr: str) -> tuple[type[OntologyEntity], ...]:
     return tuple(resolved)
 
 
+_STANDARD_RELATIONS_LOCK = threading.Lock()
+_STANDARD_RELATIONS_CACHE: tuple[int, dict[str, RelationSignature]] | None = None
+
+
+def _clear_standard_relations_cache() -> None:
+    global _STANDARD_RELATIONS_CACHE
+    with _STANDARD_RELATIONS_LOCK:
+        _STANDARD_RELATIONS_CACHE = None
+
+
 def build_relations_from_schema(
     schema: Mapping[str, Any] | None = None,
 ) -> dict[str, RelationSignature]:
     """Construct first-class `RelationSignature` objects directly from `frago.json`."""
     if schema is None:
-        schema_path = Path(__file__).parent / "frago.json"
-        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        from frago.ontology.introspection import load_ontology_schema
+
+        schema = load_ontology_schema(include_user_overlay=False)
     raw_sigs: Mapping[str, Any] = schema.get("relation_signatures", {})
     built: dict[str, RelationSignature] = {}
     for predicate, spec in raw_sigs.items():
@@ -135,24 +145,48 @@ def build_relations_from_schema(
     return built
 
 
-STANDARD_RELATIONS: dict[str, RelationSignature] = build_relations_from_schema()
+def get_standard_relations() -> dict[str, RelationSignature]:
+    """Lazily initialize and cache the standard relation signatures from `frago.json`."""
+    global _STANDARD_RELATIONS_CACHE
+    from frago.ontology.introspection import load_ontology_schema
+
+    schema = load_ontology_schema(include_user_overlay=False)
+    schema_id = id(schema)
+    with _STANDARD_RELATIONS_LOCK:
+        if (
+            _STANDARD_RELATIONS_CACHE is not None
+            and _STANDARD_RELATIONS_CACHE[0] == schema_id
+        ):
+            return _STANDARD_RELATIONS_CACHE[1]
+        built = build_relations_from_schema(schema)
+        _STANDARD_RELATIONS_CACHE = (schema_id, built)
+        return built
+
+
+def __getattr__(name: str) -> Any:
+    if name == "STANDARD_RELATIONS":
+        return get_standard_relations()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class OntologyGraph:
-    """In-memory operational ontology graph with domain/range and algebraic guards."""
+    """In-memory operational ontology graph with domain/range, algebraic guards, and O(1) adjacency indexes."""
 
     def __init__(
         self,
         relations: dict[str, RelationSignature] | None = None,
     ) -> None:
         self._signatures: dict[str, RelationSignature] = dict(
-            relations if relations is not None else STANDARD_RELATIONS
+            relations if relations is not None else get_standard_relations()
         )
         self._inverse_to_primary: dict[str, str] = {
             sig.inverse: sig.predicate for sig in self._signatures.values()
         }
         self._entities: dict[str, OntologyEntity] = {}
         self._facts: list[RelationFact] = []
+        self._out_adj: dict[tuple[str, str], list[str]] = {}
+        self._in_adj: dict[tuple[str, str], list[str]] = {}
+        self._fact_by_triple: dict[tuple[str, str, str], RelationFact] = {}
 
     @property
     def signatures(self) -> dict[str, RelationSignature]:
@@ -254,12 +288,7 @@ class OntologyGraph:
         if (
             AlgebraicProperty.TRANSITIVE in props
             and AlgebraicProperty.IRREFLEXIVE in props
-            and target_id in self._reachable_targets(target_id, predicate)
-            or (
-                AlgebraicProperty.TRANSITIVE in props
-                and AlgebraicProperty.IRREFLEXIVE in props
-                and source_id in self._reachable_targets(target_id, predicate)
-            )
+            and self._can_reach_any(target_id, predicate, {source_id, target_id})
         ):
             raise AlgebraicAxiomViolationError(
                 f"Relation '{predicate}' is transitive + irreflexive (strict DAG): "
@@ -268,17 +297,18 @@ class OntologyGraph:
 
         if AlgebraicProperty.FUNCTIONAL in props:
             target_dep_type = getattr(target, "dependent_type", None)
+            existing_targets = self._out_adj.get((source_id, predicate), [])
+            existing: list[RelationFact] = []
+            for tid in existing_targets:
+                if target_dep_type:
+                    existing_target = self._entities.get(tid)
+                    existing_dep_type = getattr(existing_target, "dependent_type", None)
+                    if existing_dep_type is not None and existing_dep_type != target_dep_type:
+                        continue
+                f_item = self._fact_by_triple.get((source_id, predicate, tid))
+                if f_item is not None:
+                    existing.append(f_item)
 
-            def _same_functional_slot(fact_item: RelationFact) -> bool:
-                if fact_item.source_id != source_id or fact_item.predicate != predicate:
-                    return False
-                if not target_dep_type:
-                    return True
-                existing_target = self._entities.get(fact_item.target_id)
-                existing_dep_type = getattr(existing_target, "dependent_type", None)
-                return existing_dep_type is None or existing_dep_type == target_dep_type
-
-            existing = [f for f in self._facts if _same_functional_slot(f)]
             if existing:
                 if existing[0].target_id == target_id:
                     return existing[0]
@@ -287,39 +317,64 @@ class OntologyGraph:
                         f"Relation '{predicate}' is functional: '{source_id}' already "
                         f"links to '{existing[0].target_id}' (cannot also link to '{target_id}')."
                     )
-                self._facts = [
-                    f for f in self._facts if not _same_functional_slot(f)
-                ]
+                for old_fact in existing:
+                    self._remove_fact_unlocked(old_fact)
 
-        for f in self._facts:
-            if (
-                f.source_id == source_id
-                and f.predicate == predicate
-                and f.target_id == target_id
-            ):
-                return f
+        triple = (source_id, predicate, target_id)
+        existing_exact = self._fact_by_triple.get(triple)
+        if existing_exact is not None:
+            return existing_exact
 
         fact = RelationFact(
             source_id=source_id,
             predicate=predicate,
             target_id=target_id,
         )
-        self._facts.append(fact)
+        self._add_fact_unlocked(fact)
         return fact
 
-    def unlink(self, source_id: str, predicate: str, target_id: str) -> bool:
-        """Remove a specific relation edge (e.g., when unmounting a context Role)."""
-        before = len(self._facts)
+    def _add_fact_unlocked(self, fact: RelationFact) -> None:
+        triple = (fact.source_id, fact.predicate, fact.target_id)
+        self._facts.append(fact)
+        self._fact_by_triple[triple] = fact
+        self._out_adj.setdefault((fact.source_id, fact.predicate), []).append(fact.target_id)
+        self._in_adj.setdefault((fact.target_id, fact.predicate), []).append(fact.source_id)
+
+    def _remove_fact_unlocked(self, fact: RelationFact) -> None:
+        triple = (fact.source_id, fact.predicate, fact.target_id)
+        self._fact_by_triple.pop(triple, None)
         self._facts = [
             f
             for f in self._facts
             if not (
-                f.source_id == source_id
-                and f.predicate == predicate
-                and f.target_id == target_id
+                f.source_id == fact.source_id
+                and f.predicate == fact.predicate
+                and f.target_id == fact.target_id
             )
         ]
-        return len(self._facts) < before
+        out_list = self._out_adj.get((fact.source_id, fact.predicate))
+        if out_list is not None:
+            new_out = [tid for tid in out_list if tid != fact.target_id]
+            if new_out:
+                self._out_adj[(fact.source_id, fact.predicate)] = new_out
+            else:
+                self._out_adj.pop((fact.source_id, fact.predicate), None)
+        in_list = self._in_adj.get((fact.target_id, fact.predicate))
+        if in_list is not None:
+            new_in = [sid for sid in in_list if sid != fact.source_id]
+            if new_in:
+                self._in_adj[(fact.target_id, fact.predicate)] = new_in
+            else:
+                self._in_adj.pop((fact.target_id, fact.predicate), None)
+
+    def unlink(self, source_id: str, predicate: str, target_id: str) -> bool:
+        """Remove a specific relation edge (e.g., when unmounting a context Role)."""
+        triple = (source_id, predicate, target_id)
+        fact = self._fact_by_triple.get(triple)
+        if fact is None:
+            return False
+        self._remove_fact_unlocked(fact)
+        return True
 
     def query_targets(
         self,
@@ -338,11 +393,7 @@ class OntologyGraph:
             if is_transitive:
                 target_ids = self._reachable_targets(source_id, predicate_or_inverse)
             else:
-                target_ids = [
-                    f.target_id
-                    for f in self._facts
-                    if f.source_id == source_id and f.predicate == predicate_or_inverse
-                ]
+                target_ids = list(self._out_adj.get((source_id, predicate_or_inverse), ()))
             return [self._entities[tid] for tid in target_ids if tid in self._entities]
 
         if predicate_or_inverse in self._inverse_to_primary:
@@ -355,11 +406,7 @@ class OntologyGraph:
             if is_transitive:
                 source_ids = self._reachable_sources(source_id, primary)
             else:
-                source_ids = [
-                    f.source_id
-                    for f in self._facts
-                    if f.target_id == source_id and f.predicate == primary
-                ]
+                source_ids = list(self._in_adj.get((source_id, primary), ()))
             return [self._entities[sid] for sid in source_ids if sid in self._entities]
 
         raise RelationError(
@@ -374,43 +421,55 @@ class OntologyGraph:
         """Query source entities that link to `target_id` via `predicate`."""
         if predicate not in self._signatures:
             raise RelationError(f"Unknown predicate: '{predicate}'.")
-        source_ids = [
-            f.source_id
-            for f in self._facts
-            if f.target_id == target_id and f.predicate == predicate
-        ]
+        source_ids = self._in_adj.get((target_id, predicate), ())
         return [self._entities[sid] for sid in source_ids if sid in self._entities]
 
     def _has_direct_edge(self, source_id: str, predicate: str, target_id: str) -> bool:
-        return any(
-            f.source_id == source_id
-            and f.predicate == predicate
-            and f.target_id == target_id
-            for f in self._facts
-        )
+        return (source_id, predicate, target_id) in self._fact_by_triple
+
+    def _can_reach_any(
+        self,
+        start_id: str,
+        predicate: str,
+        goals: set[str],
+    ) -> bool:
+        seen: set[str] = set()
+        queue: deque[str] = deque([start_id])
+        out_adj = self._out_adj
+        while queue:
+            curr = queue.popleft()
+            for nxt in out_adj.get((curr, predicate), ()):
+                if nxt in goals:
+                    return True
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        return False
 
     def _reachable_targets(self, start_id: str, predicate: str) -> list[str]:
         visited: list[str] = []
         seen: set[str] = set()
         queue: deque[str] = deque([start_id])
+        out_adj = self._out_adj
         while queue:
             curr = queue.popleft()
-            for f in self._facts:
-                if f.source_id == curr and f.predicate == predicate and f.target_id not in seen:
-                    seen.add(f.target_id)
-                    visited.append(f.target_id)
-                    queue.append(f.target_id)
+            for nxt in out_adj.get((curr, predicate), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    visited.append(nxt)
+                    queue.append(nxt)
         return visited
 
     def _reachable_sources(self, target_id: str, predicate: str) -> list[str]:
         visited: list[str] = []
         seen: set[str] = set()
         queue: deque[str] = deque([target_id])
+        in_adj = self._in_adj
         while queue:
             curr = queue.popleft()
-            for f in self._facts:
-                if f.target_id == curr and f.predicate == predicate and f.source_id not in seen:
-                    seen.add(f.source_id)
-                    visited.append(f.source_id)
-                    queue.append(f.source_id)
+            for prev in in_adj.get((curr, predicate), ()):
+                if prev not in seen:
+                    seen.add(prev)
+                    visited.append(prev)
+                    queue.append(prev)
         return visited

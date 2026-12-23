@@ -36,9 +36,7 @@ from frago.ontology import (
     AGENT_CAPABILITY_MATRIX,
     AGENT_ORTHOGONAL_FACETS,
     ActionContractError,
-    FivePillarShadowProjector,
     OntologyIntrospector,
-    ProjectionValidationError,
     build_dispatch_employee_clone_with_routing_contract,
     build_probe_harness_subscription_contract,
     build_refresh_model_ranking_snapshot_contract,
@@ -69,6 +67,8 @@ def _isolate_frago_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     monkeypatch.delenv("FRAGO_EMPLOYEE_ID", raising=False)
     monkeypatch.delenv("FRAGO_CLONE_DEPTH", raising=False)
     monkeypatch.setattr(pm, "PROFILES_PATH", tmp_path / "profiles.json")
+    monkeypatch.setattr("frago.server.services.tmux_sessions_service._tmux", lambda *_a, **_k: "")
+    monkeypatch.setattr("frago.session.storage._live_tmux_session_ids", lambda: set())
     reset_in_memory_revisions_for_test()
     return tmp_path
 
@@ -81,7 +81,7 @@ def _isolate_frago_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 class TestOntologyV130FourGates:
     def test_gate1_schema_version_and_integrity(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.3.1"
+        assert insp.schema["ontology_version"] == "1.4.0"
         assert insp.validate_schema_integrity() == []
         assert "subscription_probe" in AGENT_ORTHOGONAL_FACETS
         for kernel in ("claude", "agy", "codex", "opencode", "coreagent"):
@@ -98,52 +98,7 @@ class TestOntologyV130FourGates:
         ):
             assert insp.get_domain_class(cid) is not None
 
-    def test_gate2_zero_intrusion_shadow_projection_and_invariants(self) -> None:
-        proj = FivePillarShadowProjector()
-        sub_proj = proj.project_harness_subscription(
-            {
-                "agent_type": "claude",
-                "subscription_status": "subscribed",
-                "has_official_subscription": True,
-            }
-        )
-        assert sub_proj.state.value == "subscribed"
-
-        # coreagent cannot be subscribed
-        with pytest.raises(ProjectionValidationError):
-            proj.project_harness_subscription(
-                {
-                    "agent_type": "coreagent",
-                    "subscription_status": "subscribed",
-                    "has_official_subscription": True,
-                }
-            )
-
-        # Non-subscribed official model MUST NOT enter active items[]
-        with pytest.raises(ProjectionValidationError, match="Non-subscribed official harness"):
-            proj.project_model_ranking_snapshot(
-                {
-                    "snapshot_date": "2026-12-19",
-                    "status": "completed",
-                    "harness_subscriptions": [
-                        {
-                            "agent_type": "codex",
-                            "subscription_status": "api_key_only",
-                            "has_official_subscription": False,
-                        }
-                    ],
-                    "items": [
-                        {
-                            "source_kind": "official_subscription",
-                            "primary_harness": "codex",
-                            "model_id": "gpt-5-codex",
-                            "health_status": "verified",
-                        }
-                    ],
-                    "unavailable_items": [],
-                }
-            )
-
+    def test_gate2_binding_mode_decision_tree(self) -> None:
         # Orthogonal binding mode decision tree
         assert derive_harness_binding_mode("subscribed", "official") == "official_subscription"
         assert derive_harness_binding_mode("api_key_only", "official") == "official_unverified_or_missing"

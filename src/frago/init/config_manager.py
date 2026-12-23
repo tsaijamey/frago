@@ -30,6 +30,7 @@ from frago.init.models import (
 )
 
 logger = logging.getLogger(__name__)
+_SET_ROLE_KERNEL_CONTRACT: Any | None = None
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -241,12 +242,16 @@ def set_role_agent_kernel(
     返回归一化之后真正落盘的那个值。
     """
     from frago.ontology import (
-        DEFAULT_DOMAIN_REGISTRY,
         OntologyGraph,
         RoleKernelDefaultRuntime,
         build_set_role_agent_kernel_contract,
+        get_default_domain_registry,
     )
     from frago.ontology.metamodel import Actor
+
+    global _SET_ROLE_KERNEL_CONTRACT
+    if _SET_ROLE_KERNEL_CONTRACT is None:
+        _SET_ROLE_KERNEL_CONTRACT = build_set_role_agent_kernel_contract()
 
     if available is None:
         from frago.init.agent_core import kernel_availability_map
@@ -255,8 +260,8 @@ def set_role_agent_kernel(
 
     runtime = RoleKernelDefaultRuntime(
         graph=OntologyGraph(),
-        registry=DEFAULT_DOMAIN_REGISTRY,
-        contract=build_set_role_agent_kernel_contract(),
+        registry=get_default_domain_registry(),
+        contract=_SET_ROLE_KERNEL_CONTRACT,
     )
     initiator = Actor(uid="human:local", actor_kind="HumanPrincipal")
 

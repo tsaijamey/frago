@@ -47,9 +47,7 @@ from frago.ontology.metamodel import (
     Capability,
     Contract,
     Event,
-    IdentityCriterionError,
     InformationEntity,
-    MutabilityViolationError,
     OntologyError,
     Process,
     QualityState,
@@ -58,7 +56,7 @@ from frago.ontology.metamodel import (
     RulePolicy,
     Specification,
 )
-from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY, DomainClassRegistry
+from frago.ontology.registry import DomainClassRegistry, get_default_domain_registry
 from frago.ontology.relations import OntologyGraph
 from frago.ontology.runtime import (
     EMPLOYEE_KERNEL_MODES,
@@ -73,29 +71,11 @@ from frago.ontology.runtime import (
     ROLE_WORKER,
     SESSION_VALID_KERNELS,
     AgentFivePartDecomposition,
-    compute_desktop_content_id,
     decompose_agent_session,
     normalize_reporting_profile,
     normalize_session_lifecycle_state,
     normalize_session_origin,
 )
-
-BROWSER_MAX_TABS_PER_GROUP: int = 5
-DESKTOP_IDENTITY_FIELDS: tuple[str, ...] = (
-    "id",
-    "content_id",
-    "desktop_url",
-    "tmux_session",
-    "created_at",
-)
-DESKTOP_RUNTIME_FIELDS: tuple[str, ...] = (
-    "pid",
-    "port",
-    "status",
-    "started_at",
-    "heartbeat_at",
-)
-TODO_VALID_STATUSES: frozenset[str] = frozenset({"todo", "doing", "done", "dropped"})
 
 CAPABILITY_NATIVE: str = "native"
 CAPABILITY_ADAPTED: str = "adapted"
@@ -338,11 +318,10 @@ def project_effective_harness_model(
     norm_main = str(main_binding or "official").strip() or "official"
     norm_worker = str(worker_binding or "follow").strip() or "follow"
 
-    if normalized_role == ROLE_WORKER:
-        if norm_worker != "follow":
-            if norm_worker == "official":
-                return _clean_optional_model(worker_native_model) if native_supported else None
-            return _clean_optional_model(profile_model)
+    if normalized_role == ROLE_WORKER and norm_worker != "follow":
+        if norm_worker == "official":
+            return _clean_optional_model(worker_native_model) if native_supported else None
+        return _clean_optional_model(profile_model)
         # worker_binding == "follow" -> inherit main binding & main native model
 
     if norm_main == "official":
@@ -357,161 +336,6 @@ def get_agent_capability_level(agent_kernel: str, facet: str) -> str:
     if kernel_caps is None:
         return CAPABILITY_UNSUPPORTED
     return kernel_caps.get(facet, CAPABILITY_UNSUPPORTED)
-
-
-AGENT_SEND_ACTION_MATRIX: dict[str, dict[str, dict[str, Any]]] = {
-    "claude": {
-        "enqueue_or_dispatch_next_task": {
-            "level": CAPABILITY_NATIVE,
-            "idle_dispatch": "direct_send",
-            "busy_strategy": "enqueue_workbench_queue",
-            "requires_binding": False,
-        },
-        "interrupt_and_restart_send": {
-            "level": CAPABILITY_NATIVE,
-            "interrupt_strategy": "soft_escape_then_safe_close",
-            "resume_strategy": "claude_resume_uuid",
-            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
-            "requires_binding": False,
-        },
-    },
-    "codex": {
-        "enqueue_or_dispatch_next_task": {
-            "level": CAPABILITY_ADAPTED,
-            "idle_dispatch": "direct_send",
-            "busy_strategy": "enqueue_workbench_queue",
-            "requires_binding": False,
-        },
-        "interrupt_and_restart_send": {
-            "level": CAPABILITY_ADAPTED,
-            "interrupt_strategy": "soft_interrupt_wait_single_writer_lock_release",
-            "resume_strategy": "codex_resume_binding",
-            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
-            "requires_binding": True,
-            "no_binding_policy": "reject_no_binding_to_resume",
-        },
-    },
-    "opencode": {
-        "enqueue_or_dispatch_next_task": {
-            "level": CAPABILITY_ADAPTED,
-            "idle_dispatch": "direct_send",
-            "busy_strategy": "enqueue_workbench_queue",
-            "requires_binding": False,
-        },
-        "interrupt_and_restart_send": {
-            "level": CAPABILITY_ADAPTED,
-            "interrupt_strategy": "soft_escape_ctrl_c_then_safe_close",
-            "resume_strategy": "opencode_s_binding",
-            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
-            "requires_binding": True,
-            "no_binding_policy": "reject_no_binding_to_resume",
-        },
-    },
-    "agy": {
-        "enqueue_or_dispatch_next_task": {
-            "level": CAPABILITY_ADAPTED,
-            "idle_dispatch": "direct_send",
-            "busy_strategy": "enqueue_workbench_queue",
-            "requires_binding": False,
-        },
-        "interrupt_and_restart_send": {
-            "level": CAPABILITY_ADAPTED,
-            "interrupt_strategy": "soft_escape_ctrl_c_then_safe_close",
-            "resume_strategy": "agy_conversation_binding",
-            "borrowed_terminal_policy": "guard2_soft_interrupt_only_no_kill",
-            "requires_binding": True,
-            "no_binding_policy": "reject_no_binding_to_resume",
-        },
-    },
-    "coreagent": {
-        "enqueue_or_dispatch_next_task": {
-            "level": CAPABILITY_NATIVE,
-            "idle_dispatch": "direct_send",
-            "busy_strategy": "enqueue_workbench_queue",
-            "requires_binding": False,
-        },
-        "interrupt_and_restart_send": {
-            "level": CAPABILITY_NATIVE,
-            "interrupt_strategy": "cancel_active_turn_preserve_queue_suspend",
-            "resume_strategy": "coreagent_same_jsonl_restart",
-            "borrowed_terminal_policy": "in_process_kernel_stop_no_tmux_kill",
-            "requires_binding": False,
-        },
-    },
-}
-
-
-def get_agent_send_action_capability(agent_kernel: str, action: str) -> dict[str, Any]:
-    """Return the send/interrupt-send capability declaration for an agent kernel."""
-    normalized = agent_kernel.strip().lower()
-    if normalized == "claude-code":
-        normalized = "claude"
-    kernel_actions = AGENT_SEND_ACTION_MATRIX.get(normalized)
-    if kernel_actions is None:
-        return {"level": CAPABILITY_UNSUPPORTED, "requires_binding": False}
-    decl = kernel_actions.get(action)
-    if decl is None:
-        return {"level": CAPABILITY_UNSUPPORTED, "requires_binding": False}
-    return dict(decl)
-
-
-@dataclass(frozen=True, kw_only=True)
-class AgentKernelProjection:
-    """Projected ontological `AgentKernel` actor and its declared capability matrix."""
-
-    kernel: Actor
-    capabilities: Mapping[str, str]
-    graph: OntologyGraph
-
-
-def project_agent_kernel_dict(
-    raw_kernel: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> AgentKernelProjection:
-    """Project an AgentKernel dictionary into `AgentKernel` (Actor) and linked `Capability` entities."""
-    g = graph if graph is not None else OntologyGraph()
-    raw_name = str(
-        raw_kernel.get("name")
-        or raw_kernel.get("agent_kernel")
-        or raw_kernel.get("kernel")
-        or raw_kernel.get("family")
-        or ""
-    ).strip()
-    if not raw_name:
-        raise ProjectionValidationError("AgentKernel JSON requires a non-empty kernel name.")
-
-    kernel_name = raw_name.lower()
-    if kernel_name not in AGENT_CAPABILITY_MATRIX:
-        raise ProjectionValidationError(
-            f"Unknown agent kernel '{raw_name}'. Allowed kernels: {sorted(AGENT_CAPABILITY_MATRIX.keys())}."
-        )
-
-    kernel_uid = f"kernel:{kernel_name}"
-    existing_kernel = g.get_entity(kernel_uid)
-    if isinstance(existing_kernel, Actor):
-        kernel = existing_kernel
-    else:
-        created_kernel = registry.create("AgentKernel", uid=kernel_uid)
-        assert isinstance(created_kernel, Actor)
-        kernel = created_kernel
-        g.register_entity(kernel)
-
-    caps_map = AGENT_CAPABILITY_MATRIX[kernel_name]
-    for facet, level in caps_map.items():
-        cap = Capability(
-            bearer_id=kernel.ontological_id(),
-            context_id=f"facet:{facet}:{level}",
-            dependent_type=facet,
-        )
-        g.link(kernel, "has_capability", cap)
-
-    return AgentKernelProjection(
-        kernel=kernel,
-        capabilities=caps_map,
-        graph=g,
-    )
 
 
 class ProjectionValidationError(OntologyError):
@@ -795,241 +619,14 @@ def project_role_kernel_decision(
     )
 
 
-def project_machine_runtime_config_dict(
-    raw_config: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> MachineRuntimeConfigProjection:
-    """把 ``~/.frago/config.json`` 投影成 `MachineRuntimeConfig` (+R) 与其 `MachineKernelDefaultRole` (~R)。
-
-    刚性核心是「这是哪台机器」（``machine_fingerprint``）；默认内核是**内核在本机上扮演的角色**，
-    反刚性——换一家内核不动机器身份。两个子角色各自一个节点，靠 ``context_id`` 区分；
-    worker 槽位为 ``follow_main`` 时**不建 worker 节点**：它表达的就是「本机没有第二份偏好」，
-    凭空建一个等于把「跟随」写成一份会各自漂移的副本。
-    """
-    g = graph if graph is not None else OntologyGraph()
-    fingerprint = str(
-        raw_config.get("machine_fingerprint")
-        or raw_config.get("machine_id")
-        or raw_config.get("hostname")
-        or "local"
-    ).strip() or "local"
-    machine = registry.create("MachineRuntimeConfig", uid=f"machine:{fingerprint}")
-    assert isinstance(machine, Resource)
-    g.register_entity(machine)
-
-    main_kernel = str(raw_config.get("main_agent_kernel") or "").strip().lower()
-    if not main_kernel:
-        # 向后兼容：老 config.json 只有 agent_core，它就是当时的「默认主 Agent」。
-        main_kernel = str(raw_config.get("agent_core") or "").strip().lower()
-    if not main_kernel:
-        main_kernel = "coreagent"
-    if main_kernel not in AGENT_CAPABILITY_MATRIX:
-        raise ProjectionValidationError(
-            f"Unknown main_agent_kernel '{main_kernel}'. "
-            f"Allowed kernels: {sorted(AGENT_CAPABILITY_MATRIX.keys())}."
-        )
-
-    def _bind(role_id: str, kernel: str) -> Role:
-        kernel_uid = f"kernel:{kernel}"
-        existing_kernel = g.get_entity(kernel_uid)
-        if isinstance(existing_kernel, Actor):
-            kernel_actor = existing_kernel
-        else:
-            created = registry.create("AgentKernel", uid=kernel_uid)
-            assert isinstance(created, Actor)
-            kernel_actor = created
-            g.register_entity(kernel_actor)
-        role = registry.create(
-            "MachineKernelDefaultRole",
-            bearer_id=kernel_actor.ontological_id(),
-            context_id=f"{machine.ontological_id()}#role:{role_id}",
-        )
-        assert isinstance(role, Role)
-        g.link(kernel_actor, "plays_role", role)
-        return role
-
-    main_role = _bind(ROLE_MAIN, main_kernel)
-
-    worker_raw = normalize_worker_default(raw_config.get("worker_agent_kernel"))
-    worker_role: Role | None = None
-    if worker_raw is not None:
-        if worker_raw not in AGENT_CAPABILITY_MATRIX:
-            raise ProjectionValidationError(
-                f"Unknown worker_agent_kernel '{worker_raw}'. Allowed kernels: "
-                f"{sorted(AGENT_CAPABILITY_MATRIX.keys())}, or '{FOLLOW_MAIN_SENTINEL}'."
-            )
-        worker_role = _bind(ROLE_WORKER, worker_raw)
-
-    return MachineRuntimeConfigProjection(
-        machine=machine,
-        main_default=main_role,
-        worker_default=worker_role,
-        follows_main=worker_role is None,
-        graph=g,
-    )
-
-
-@dataclass(frozen=True, kw_only=True)
-class MachineRuntimeConfigProjection:
-    """Projected `MachineRuntimeConfig` (+R) with its anti-rigid `MachineKernelDefaultRole` (~R)."""
-
-    machine: Resource
-    #: main 子角色：本机默认主 Agent 由哪一家内核扮演。
-    main_default: Role
-    #: worker 槽位单设时为那个角色节点；跟随 main 时为 None（本机没有第二份偏好）。
-    worker_default: Role | None
-    follows_main: bool
-    graph: OntologyGraph
-
-
 # ============================================================================
 # Pillar 1: Session Companion (`builtin-rules.json` / `hook-rules.json`)
 # ============================================================================
 
 
-@dataclass(frozen=True, kw_only=True)
-class HookRulesProjection:
-    """Projected ontological entities from a hook rules JSON configuration."""
-
-    rules: tuple[RulePolicy, ...]
-    referenced_books: tuple[InformationEntity, ...]
-    graph: OntologyGraph
-
-
-def project_hook_rules_dict(
-    raw_hook_config: Mapping[str, Any],
-    *,
-    governed_session_ids: Sequence[str] = (),
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> HookRulesProjection:
-    """Project `builtin-rules.json` or `hook-rules.json` into `HookInjectionRule` and `BookTopicDocument`."""
-    g = graph if graph is not None else OntologyGraph()
-    raw_rules = raw_hook_config.get("rules")
-    if not isinstance(raw_rules, Sequence):
-        raise ProjectionValidationError("Hook config JSON must contain a 'rules' list.")
-
-    projected_rules: list[RulePolicy] = []
-    projected_books: list[InformationEntity] = []
-    version_str = f"{raw_hook_config.get('version', 1)}.0.0"
-
-    for item in raw_rules:
-        if not isinstance(item, Mapping) or not item.get("id"):
-            raise ProjectionValidationError("Each hook rule must be an object with a non-empty 'id'.")
-        rule_id = str(item["id"])
-        rule_entity = registry.create(
-            "HookInjectionRule",
-            norm_id=f"hook:{rule_id}",
-            semantic_version=version_str,
-        )
-        assert isinstance(rule_entity, RulePolicy)
-        g.register_entity(rule_entity)
-        projected_rules.append(rule_entity)
-
-        action = item.get("action", {})
-        if isinstance(action, Mapping):
-            cmd = action.get("command")
-            if isinstance(cmd, Sequence) and len(cmd) >= 2 and cmd[0] == "book":
-                book_slug = str(cmd[1]).lstrip("-")
-                book_doc = registry.create(
-                    "BookTopicDocument",
-                    artifact_uri=f"book://{book_slug}",
-                    content=f"{rule_id}:{book_slug}",
-                )
-                assert isinstance(book_doc, InformationEntity)
-                g.register_entity(book_doc)
-                projected_books.append(book_doc)
-
-        for sess_id in governed_session_ids:
-            proc_uid = sess_id if sess_id.startswith("session:") else f"session:{sess_id}"
-            sess_ent = g.get_entity(proc_uid)
-            if isinstance(sess_ent, Process):
-                g.link(sess_ent, "governed_by", rule_entity)
-
-    return HookRulesProjection(
-        rules=tuple(projected_rules),
-        referenced_books=tuple(projected_books),
-        graph=g,
-    )
-
-
 # ============================================================================
 # Pillar 2: Hand & Eye (`agent_os` Instance Registry JSON)
 # ============================================================================
-
-
-@dataclass(frozen=True, kw_only=True)
-class DesktopInstanceProjection:
-    """Projected `VirtualDesktopStage` identity and `DesktopInstanceRuntimeState` from registry JSON."""
-
-    instance_id: str
-    content_id: str
-    stage: Resource
-    runtime_state: QualityState
-    desired: str
-    graph: OntologyGraph
-
-
-def project_desktop_instance_dict(
-    raw_instance: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> DesktopInstanceProjection:
-    """Project an `agent_os` instance registry JSON dict into `VirtualDesktopStage` + `DesktopInstanceRuntimeState`."""
-    g = graph if graph is not None else OntologyGraph()
-
-    missing_id_fields = [f for f in DESKTOP_IDENTITY_FIELDS if f not in raw_instance]
-    if missing_id_fields:
-        raise ProjectionValidationError(
-            f"Desktop instance JSON missing identity fields: {missing_id_fields}."
-        )
-    missing_rt_fields = [f for f in DESKTOP_RUNTIME_FIELDS if f not in raw_instance]
-    if missing_rt_fields:
-        raise ProjectionValidationError(
-            f"Desktop instance JSON missing runtime fields: {missing_rt_fields}."
-        )
-
-    instance_id = str(raw_instance["id"])
-    actual_content_id = str(raw_instance["content_id"])
-    expected_content_id = compute_desktop_content_id(instance_id)
-    if actual_content_id != expected_content_id:
-        raise IdentityCriterionError(
-            f"Desktop instance '{instance_id}' content_id mismatch: expected "
-            f"sha256('{instance_id}')[:12]=='{expected_content_id}', got '{actual_content_id}'."
-        )
-
-    stage_uid = f"desktop:{instance_id}#{actual_content_id}"
-    existing = g.get_entity(stage_uid)
-    if isinstance(existing, Resource):
-        stage = existing
-    else:
-        created = registry.create("VirtualDesktopStage", uid=stage_uid)
-        assert isinstance(created, Resource)
-        stage = created
-
-    status_val = str(raw_instance["status"])
-    started_at_ctx = str(raw_instance.get("started_at") or "boot:0")
-    runtime_state = registry.create(
-        "DesktopInstanceRuntimeState",
-        bearer_id=stage.ontological_id(),
-        context_id=f"boot:{started_at_ctx}",
-        value=status_val,
-    )
-    assert isinstance(runtime_state, QualityState)
-    g.link(stage, "exhibits_state", runtime_state, replace_functional=True)
-
-    desired = str(raw_instance.get("desired", status_val))
-    return DesktopInstanceProjection(
-        instance_id=instance_id,
-        content_id=actual_content_id,
-        stage=stage,
-        runtime_state=runtime_state,
-        desired=desired,
-        graph=g,
-    )
 
 
 # ============================================================================
@@ -1091,10 +688,11 @@ def project_session_dict(
     raw_steps: Sequence[Mapping[str, Any]] = (),
     is_worker: bool = False,
     profile_id: str | None = None,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> SessionRecordProjection:
     """Project a `MonitoredSession` dict and optional `SessionStep` dicts into an `OntologyGraph`."""
+    registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
 
     session_id = str(raw_session.get("session_id", "")).strip()
@@ -1196,7 +794,7 @@ def project_session_process_dict(
     raw_steps: Sequence[Mapping[str, Any]] = (),
     is_worker: bool = False,
     profile_id: str | None = None,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> SessionRecordProjection:
     """Project a session dictionary into an ontological process graph (canonical entrypoint)."""
@@ -1269,227 +867,6 @@ The registry's generic state table is a full mesh, so the narrower contract is p
 def is_legal_callback_delivery_transition(from_state: str, to_state: str) -> bool:
     """Whether ``from_state → to_state`` is allowed for a `CallbackDeliveryProcess`."""
     return to_state in CALLBACK_DELIVERY_TRANSITIONS.get(from_state, frozenset())
-
-
-def infer_callback_delivery_state(raw_job: Mapping[str, Any]) -> str | None:
-    """Read the delivery state from a dispatch ledger dict.
-
-    New ledgers carry ``delivery_state``. Legacy ledgers (before delivery was modelled)
-    only have ``status``, whose ``completed`` historically meant "worker ok and callback
-    sent": map it to ``delivered``; ``failed`` to ``failed``; anything still in flight
-    (``pending`` / ``running`` / ``delivering``) to ``queued``. ``superseded`` jobs never
-    deliver and are not projected (returns None).
-    """
-    explicit = raw_job.get("delivery_state")
-    if explicit:
-        value = str(explicit).strip().lower()
-        if value not in CALLBACK_DELIVERY_STATES:
-            raise ProjectionValidationError(
-                f"Unknown callback delivery_state '{value}'. Allowed: {list(CALLBACK_DELIVERY_STATES)}."
-            )
-        return value
-    status = str(raw_job.get("status") or "").strip().lower()
-    if status == "completed":
-        return "delivered"
-    if status == "failed":
-        return "failed"
-    if status in {"pending", "running", "delivering"}:
-        return "queued"
-    return None
-
-
-@dataclass(frozen=True, kw_only=True)
-class CallbackDeliveryProjection:
-    """Projected `CallbackDeliveryProcess` (+R, keyed by job_id) and its `CallbackDeliveryState` (~R)."""
-
-    job_id: str
-    caller_session_id: str
-    worker_session_id: str | None
-    process: Process
-    state: QualityState
-    worker_succeeded: bool | None
-    graph: OntologyGraph
-    delivery_channel: str | None = None
-    delivery_failure_kind: str | None = None
-    next_retry_at: str | None = None
-    wait_disposition: str | None = None
-    wait_disposition_state: QualityState | None = None
-    first_eligible_at: str | None = None
-    failure_kind: str | None = None
-    reaped_at: str | None = None
-    reap_reason: str | None = None
-    reap_trigger: str | None = None
-    prior_wait_disposition: str | None = None
-
-
-def project_callback_delivery_dict(
-    raw_job: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> CallbackDeliveryProjection:
-    """Project an async dispatch ledger dict into `CallbackDeliveryProcess` + `CallbackDeliveryState`.
-
-    Worker outcome (``exit_code``) and delivery outcome are kept apart: ``worker_succeeded``
-    comes from ``exit_code`` only, the state node from ``delivery_state`` only. A ledger whose
-    ``status`` says ``completed`` while delivery is not ``delivered`` violates the
-    dispatch-status subordination rule and is rejected.
-    """
-    g = graph if graph is not None else OntologyGraph()
-
-    job_id = str(raw_job.get("job_id") or "").strip()
-    caller = str(raw_job.get("caller_session_id") or "").strip()
-    if not job_id or not caller:
-        raise ProjectionValidationError(
-            "Dispatch JSON must provide non-empty 'job_id' and 'caller_session_id'."
-        )
-    delivery_state = infer_callback_delivery_state(raw_job)
-    if delivery_state is None:
-        raise ProjectionValidationError(
-            f"Dispatch job '{job_id}' (status={raw_job.get('status')!r}) has no callback delivery to project."
-        )
-    if str(raw_job.get("status") or "") == "completed" and delivery_state != "delivered":
-        raise ProjectionValidationError(
-            f"Dispatch job '{job_id}' is 'completed' but callback delivery is '{delivery_state}'; "
-            "completed requires delivered."
-        )
-
-    process_uid = f"callback-delivery:{job_id}"
-    existing = g.get_entity(process_uid)
-    if isinstance(existing, Process):
-        process = existing
-    else:
-        created = registry.create(
-            "CallbackDeliveryProcess", process_uid=process_uid, state=delivery_state
-        )
-        assert isinstance(created, Process)
-        process = created
-
-    state = registry.create(
-        "CallbackDeliveryState",
-        bearer_id=process.ontological_id(),
-        context_id=f"caller:{caller}",
-        value=delivery_state,
-    )
-    assert isinstance(state, QualityState)
-    g.link(process, "exhibits_state", state, replace_functional=True)
-
-    caller_uid = f"session:{caller}"
-    caller_proc = g.get_entity(caller_uid)
-    if not isinstance(caller_proc, Process):
-        caller_proc = registry.create("AgentSessionProcess", process_uid=caller_uid)
-        assert isinstance(caller_proc, Process)
-    g.link(process, "delivers_to_session", caller_proc)
-
-    raw_exit = raw_job.get("exit_code")
-    worker_succeeded: bool | None
-    if raw_exit is None:
-        worker_succeeded = None
-    else:
-        try:
-            worker_succeeded = int(raw_exit) == 0
-        except (TypeError, ValueError):
-            worker_succeeded = False
-    worker_sid = str(raw_job.get("target_session_id") or "").strip() or None
-
-    if worker_sid:
-        worker_uid = f"session:{worker_sid}"
-        worker_proc = g.get_entity(worker_uid)
-        if not isinstance(worker_proc, Process):
-            worker_proc = registry.create("AgentSessionProcess", process_uid=worker_uid)
-            assert isinstance(worker_proc, Process)
-        g.link(process, "dispatched_from_worker", worker_proc)
-
-    raw_channel = raw_job.get("delivery_channel")
-    delivery_channel: str | None = None
-    if raw_channel is not None and str(raw_channel).strip():
-        ch = str(raw_channel).strip()
-        if ch not in CALLBACK_DELIVERY_CHANNELS:
-            raise ProjectionValidationError(
-                f"Unknown callback delivery_channel '{ch}'. Allowed: {list(CALLBACK_DELIVERY_CHANNELS)}."
-            )
-        delivery_channel = ch
-    raw_failure_kind = raw_job.get("delivery_failure_kind")
-    delivery_failure_kind = str(raw_failure_kind).strip().lower() if raw_failure_kind else None
-    raw_job_failure_kind = raw_job.get("failure_kind")
-    failure_kind = (
-        str(raw_job_failure_kind).strip().lower()
-        if raw_job_failure_kind is not None and str(raw_job_failure_kind).strip()
-        else delivery_failure_kind
-    )
-    if failure_kind and failure_kind not in CALLBACK_DELIVERY_FAILURE_KINDS:
-        raise ProjectionValidationError(
-            f"Unknown callback failure_kind '{failure_kind}'. Allowed: {sorted(CALLBACK_DELIVERY_FAILURE_KINDS)}."
-        )
-    raw_next_retry = raw_job.get("next_retry_at")
-    next_retry_at = str(raw_next_retry).strip() if raw_next_retry else None
-
-    raw_wait_disp = raw_job.get("wait_disposition")
-    wait_disposition: str | None = None
-    wait_disposition_state: QualityState | None = None
-    if raw_wait_disp is not None and str(raw_wait_disp).strip():
-        wd = str(raw_wait_disp).strip().lower()
-        if wd not in CALLBACK_WAIT_DISPOSITIONS:
-            raise ProjectionValidationError(
-                f"Unknown callback wait_disposition '{wd}'. Allowed: {list(CALLBACK_WAIT_DISPOSITIONS)}."
-            )
-        wait_disposition = wd
-        ws = registry.create(
-            "CallbackWaitDisposition",
-            bearer_id=process.ontological_id(),
-            context_id=f"caller:{caller}",
-            value=wd,
-        )
-        assert isinstance(ws, QualityState)
-        g.link(process, "exhibits_state", ws, replace_functional=True)
-        wait_disposition_state = ws
-
-    raw_prior_wd = raw_job.get("prior_wait_disposition")
-    prior_wait_disposition: str | None = None
-    if raw_prior_wd is not None and str(raw_prior_wd).strip():
-        pwd = str(raw_prior_wd).strip().lower()
-        if pwd not in CALLBACK_WAIT_DISPOSITIONS:
-            raise ProjectionValidationError(
-                f"Unknown callback prior_wait_disposition '{pwd}'. Allowed: {list(CALLBACK_WAIT_DISPOSITIONS)}."
-            )
-        prior_wait_disposition = pwd
-
-    raw_first_eligible = raw_job.get("first_eligible_at")
-    first_eligible_at = str(raw_first_eligible).strip() if raw_first_eligible else None
-    raw_reaped_at = raw_job.get("reaped_at")
-    reaped_at = str(raw_reaped_at).strip() if raw_reaped_at else None
-    raw_reap_reason = raw_job.get("reap_reason")
-    reap_reason: str | None = None
-    if raw_reap_reason is not None and str(raw_reap_reason).strip():
-        rr = str(raw_reap_reason).strip()
-        if rr not in CALLBACK_ORPHAN_REAP_REASONS:
-            raise ProjectionValidationError(
-                f"Unknown callback reap_reason '{rr}'. Allowed: {sorted(CALLBACK_ORPHAN_REAP_REASONS)}."
-            )
-        reap_reason = rr
-    raw_reap_trigger = raw_job.get("reap_trigger")
-    reap_trigger = str(raw_reap_trigger).strip() if raw_reap_trigger else None
-
-    return CallbackDeliveryProjection(
-        job_id=job_id,
-        caller_session_id=caller,
-        worker_session_id=worker_sid,
-        process=process,
-        state=state,
-        worker_succeeded=worker_succeeded,
-        graph=g,
-        delivery_channel=delivery_channel,
-        delivery_failure_kind=delivery_failure_kind,
-        next_retry_at=next_retry_at,
-        wait_disposition=wait_disposition,
-        wait_disposition_state=wait_disposition_state,
-        first_eligible_at=first_eligible_at,
-        failure_kind=failure_kind,
-        reaped_at=reaped_at,
-        reap_reason=reap_reason,
-        reap_trigger=reap_trigger,
-        prior_wait_disposition=prior_wait_disposition,
-    )
 
 
 # ============================================================================
@@ -1778,13 +1155,14 @@ def project_dispatch_run_dict(
     session_jump_ready: bool | None = None,
     is_stalled: bool = False,
     child_awaiting_decision: bool = False,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> DispatchRunProjection:
     """Project an `AsyncDispatchJob` ledger dict into `DispatchRunProcess` (+R) + `DispatchRunState` (~R).
 
     Hard security invariant: `env_list` and any credential/environment fields are NEVER read or emitted.
     """
+    registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
 
     job_id = str(raw_job.get("job_id") or "").strip()
@@ -1955,51 +1333,6 @@ def project_dispatch_run_dict(
     )
 
 
-def project_todo_dict(
-    raw_todo: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> InformationEntity:
-    """Project a `~/.frago/todo/<id>.json` dict into a `TodoHandoffArtifact` and link its sessions."""
-    g = graph if graph is not None else OntologyGraph()
-
-    todo_id = str(raw_todo.get("id", "")).strip()
-    title = str(raw_todo.get("title", "")).strip()
-    if not todo_id or not title:
-        raise ProjectionValidationError("Todo JSON requires non-empty 'id' and 'title'.")
-
-    status = str(raw_todo.get("status", "todo"))
-    if status not in TODO_VALID_STATUSES:
-        raise MutabilityViolationError(
-            f"Todo '{todo_id}' has invalid status '{status}' (expected one of {sorted(TODO_VALID_STATUSES)})."
-        )
-
-    drop_reason = raw_todo.get("drop_reason")
-    if status == "dropped" and (not drop_reason or not str(drop_reason).strip()):
-        raise MutabilityViolationError(
-            f"Todo '{todo_id}' has status=='dropped' but is missing a required 'drop_reason'."
-        )
-
-    artifact = registry.create(
-        "TodoHandoffArtifact",
-        artifact_uri=f"todo://{todo_id}",
-        content=f"{todo_id}:{title}:{status}:{raw_todo.get('updated', '')}",
-    )
-    assert isinstance(artifact, InformationEntity)
-    g.register_entity(artifact)
-
-    sessions = raw_todo.get("sessions", [])
-    if isinstance(sessions, Sequence):
-        for sid in sessions:
-            proc_uid = f"session:{sid}"
-            proc_ent = g.get_entity(proc_uid)
-            if isinstance(proc_ent, Process):
-                g.link(proc_ent, "produces", artifact)
-
-    return artifact
-
-
 # ============================================================================
 # Pillar 4: Recipes (`RecipeMetadata` Dict & Bidirectional `shares` Handshake)
 # ============================================================================
@@ -2021,10 +1354,11 @@ class RecipeProjection:
 def project_recipe_metadata_dict(
     raw_recipe: Mapping[str, Any],
     *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> RecipeProjection:
     """Project a `RecipeMetadata` dictionary into `RecipeModule`, `RecipeModuleContract`, and capabilities."""
+    registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
 
     name = str(raw_recipe.get("name", "")).strip()
@@ -2108,231 +1442,15 @@ def project_recipe_metadata_dict(
     )
 
 
-def verify_recipe_shares_handshake(
-    projections: Sequence[RecipeProjection],
-) -> list[str]:
-    """Verify that every target in `reads_common` declares a non-empty `shares` subpath."""
-    by_name: dict[str, RecipeProjection] = {
-        p.recipe.ontological_id().removeprefix("recipe:"): p for p in projections
-    }
-    violations: list[str] = []
-    for proj in projections:
-        consumer_name = proj.recipe.ontological_id().removeprefix("recipe:")
-        for target_name in proj.reads_common:
-            target_proj = by_name.get(target_name)
-            if target_proj is None:
-                violations.append(
-                    f"Recipe '{consumer_name}' declares reads_common '{target_name}', which is not registered."
-                )
-            elif not target_proj.shares:
-                violations.append(
-                    f"Recipe '{consumer_name}' reads_common '{target_name}', but '{target_name}' declares empty shares."
-                )
-    return violations
-
-
 # ============================================================================
 # Extended Subsystem Projectors (Browser, Viewer, Recall, Exposure, Schedule, Team)
 # ============================================================================
 
 
-def project_browser_tab_group_dict(
-    raw_group: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> Resource:
-    """Project a controlled browser tab-group JSON dict into `BrowserTabGroup`, enforcing the 5-tab limit."""
-    g = graph if graph is not None else OntologyGraph()
-    group_name = str(raw_group.get("group_name", "")).strip()
-    if not group_name:
-        raise ProjectionValidationError("BrowserTabGroup JSON requires non-empty 'group_name'.")
-
-    tabs = raw_group.get("tabs", [])
-    if not isinstance(tabs, Sequence):
-        raise ProjectionValidationError("BrowserTabGroup 'tabs' must be a sequence.")
-    if len(tabs) > BROWSER_MAX_TABS_PER_GROUP:
-        raise ProjectionValidationError(
-            f"BrowserTabGroup '{group_name}' has {len(tabs)} tabs, exceeding max limit {BROWSER_MAX_TABS_PER_GROUP}."
-        )
-
-    group_res = registry.create("BrowserTabGroup", uid=f"browser_group:{group_name}")
-    assert isinstance(group_res, Resource)
-    g.register_entity(group_res)
-    return group_res
-
-
-def project_viewer_surface_dict(
-    raw_view: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> Resource:
-    """Project a dual-world `frago view` surface (`file` vs `recipe`) into `ContentViewerSurface`."""
-    g = graph if graph is not None else OntologyGraph()
-    world = str(raw_view.get("world", "file")).strip()
-    content_id = str(raw_view.get("content_id", "")).strip()
-    if world not in {"file", "recipe"} or not content_id:
-        raise ProjectionValidationError(
-            "ContentViewerSurface requires 'world' in {'file', 'recipe'} and non-empty 'content_id'."
-        )
-    surface = registry.create(
-        "ContentViewerSurface",
-        uid=f"viewer:{world}:{content_id}",
-    )
-    assert isinstance(surface, Resource)
-    g.register_entity(surface)
-    return surface
-
-
-@dataclass(frozen=True, kw_only=True)
-class DefDomainProjection:
-    """Projected `KnowledgeDomain` resource and its `DefKnowledgeEntry` artifacts."""
-
-    domain: Resource
-    entries: tuple[InformationEntity, ...]
-    graph: OntologyGraph
-
-
-def project_def_knowledge_dict(
-    raw_domain: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> DefDomainProjection:
-    """Project a `frago def` domain and structured knowledge entries into `KnowledgeDomain` and `DefKnowledgeEntry`."""
-    g = graph if graph is not None else OntologyGraph()
-    domain_name = str(raw_domain.get("domain", "")).strip()
-    if not domain_name:
-        raise ProjectionValidationError("Def knowledge JSON requires a non-empty 'domain'.")
-
-    domain_res = registry.create("KnowledgeDomain", uid=f"domain:{domain_name}")
-    assert isinstance(domain_res, Resource)
-    g.register_entity(domain_res)
-
-    entries: list[InformationEntity] = []
-    raw_entries = raw_domain.get("entries", [])
-    if isinstance(raw_entries, Sequence):
-        for item in raw_entries:
-            if not isinstance(item, Mapping) or not item.get("doc_name"):
-                raise ProjectionValidationError("Each def entry requires a non-empty 'doc_name'.")
-            doc_name = str(item["doc_name"])
-            entry_ent = registry.create(
-                "DefKnowledgeEntry",
-                artifact_uri=f"def://{domain_name}/{doc_name}",
-                content=str(item.get("summary") or item.get("content") or doc_name),
-            )
-            assert isinstance(entry_ent, InformationEntity)
-            g.register_entity(entry_ent)
-            entries.append(entry_ent)
-
-    return DefDomainProjection(
-        domain=domain_res,
-        entries=tuple(entries),
-        graph=g,
-    )
-
-
-def project_data_slot_dict(
-    raw_slot: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> tuple[Resource, InformationEntity | None]:
-    """Project a `DataSlot` path and optional `ContextRecallIndex` into the ontology graph."""
-    g = graph if graph is not None else OntologyGraph()
-    slot_path = str(raw_slot.get("canonical_slot_path", "")).strip()
-    if not slot_path:
-        raise ProjectionValidationError("DataSlot JSON requires 'canonical_slot_path'.")
-
-    slot_res = registry.create("DataSlot", uid=f"slot:{slot_path}")
-    assert isinstance(slot_res, Resource)
-    g.register_entity(slot_res)
-
-    recall_index: InformationEntity | None = None
-    subject_slug = str(raw_slot.get("subject_slug", "")).strip()
-    if subject_slug:
-        idx = registry.create(
-            "ContextRecallIndex",
-            artifact_uri=f"context://{subject_slug}",
-            content=f"{subject_slug}->{slot_path}",
-        )
-        assert isinstance(idx, InformationEntity)
-        g.register_entity(idx)
-        recall_index = idx
-
-    return slot_res, recall_index
-
-
-def project_run_transaction_dict(
-    raw_run: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> Process:
-    """Project a `frago run` transaction into `RunTransactionProcess` governed by `RunDomainDictSpec`."""
-    g = graph if graph is not None else OntologyGraph()
-    run_id = str(raw_run.get("run_id", "")).strip()
-    canonical_domain = str(raw_run.get("canonical_domain", "")).strip()
-    if not run_id or not canonical_domain:
-        raise ProjectionValidationError(
-            "RunTransaction JSON requires non-empty 'run_id' and 'canonical_domain'."
-        )
-
-    proc = registry.create(
-        "RunTransactionProcess",
-        process_uid=f"run:{run_id}",
-        state=str(raw_run.get("state", "running")),
-    )
-    assert isinstance(proc, Process)
-    spec = registry.create(
-        "RunDomainDictSpec",
-        norm_id=f"run_dict:{canonical_domain}",
-    )
-    assert isinstance(spec, Specification)
-    g.link(proc, "governed_by", spec)
-
-    slot_path = str(raw_run.get("data_slot_path", "")).strip()
-    if slot_path:
-        slot_uid = f"slot:{slot_path}"
-        slot_ent = g.get_entity(slot_uid)
-        if not isinstance(slot_ent, Resource):
-            slot_ent = registry.create("DataSlot", uid=slot_uid)
-            assert isinstance(slot_ent, Resource)
-        g.link(proc, "mutates", slot_ent)
-
-    return proc
-
-
-def project_token_usage_dict(
-    raw_usage: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> InformationEntity:
-    """Project a token usage calendar entry into `TokenUsageLedger`."""
-    g = graph if graph is not None else OntologyGraph()
-    date_str = str(raw_usage.get("date", "")).strip()
-    agent_family = str(raw_usage.get("agent_family", "")).strip()
-    model_name = str(raw_usage.get("model", "")).strip()
-    if not date_str or not agent_family or not model_name:
-        raise ProjectionValidationError(
-            "TokenUsageLedger JSON requires 'date', 'agent_family', and 'model'."
-        )
-    ledger = registry.create(
-        "TokenUsageLedger",
-        artifact_uri=f"ledger://{date_str}/{agent_family}/{model_name}",
-        content=f"{date_str}:{agent_family}:{model_name}:{raw_usage.get('tokens', 0)}",
-    )
-    assert isinstance(ledger, InformationEntity)
-    g.register_entity(ledger)
-    return ledger
-
-
 def project_recipe_exposure_dict(
     raw_exposure: Mapping[str, Any],
     *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> RulePolicy:
     """Project a `RecipeExposurePolicy` and verify `PublicExposableRecipe` axioms when `access == 'public'`.
@@ -2363,6 +1481,7 @@ def project_recipe_exposure_dict(
     a capability to, and refusing here would turn "the caller did not project
     the recipe first" into a security verdict.
     """
+    registry = registry if registry is not None else get_default_domain_registry()
     from frago.ontology.contracts import (
         ACTION_TRIGGERABLE_CAPABILITY,
         PUBLIC_PAGE_CALLS_BACKEND_CAPABILITY,
@@ -2422,66 +1541,6 @@ def project_recipe_exposure_dict(
     return policy
 
 
-def project_schedule_rule_dict(
-    raw_schedule: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> Specification:
-    """Project a `frago schedule` entry into `ScheduleRuleSpec` with `target_kind` and optional `employee_id` binding."""
-    g = graph if graph is not None else OntologyGraph()
-    rule_id = str(raw_schedule.get("id", "")).strip()
-    target_kind = str(raw_schedule.get("target_kind", "")).strip()
-    allowed_kinds = {"command", "recipe", "agent_prompt", "employee"}
-    if not rule_id or target_kind not in allowed_kinds:
-        raise ProjectionValidationError(
-            "ScheduleRuleSpec requires non-empty 'id' and 'target_kind' in "
-            "{'command', 'recipe', 'agent_prompt', 'employee'}."
-        )
-
-    spec = registry.create(
-        "ScheduleRuleSpec",
-        norm_id=f"{target_kind}:{rule_id}",
-    )
-    assert isinstance(spec, Specification)
-    g.register_entity(spec)
-
-    if target_kind == "employee":
-        employee_id = str(raw_schedule.get("employee_id", "")).strip()
-        if not employee_id:
-            raise ProjectionValidationError(
-                "ScheduleRuleSpec with target_kind='employee' requires a non-empty 'employee_id'."
-            )
-        post_uid = employee_id if employee_id.startswith("post:") else f"post:{employee_id}"
-        existing_post = g.get_entity(post_uid)
-        if isinstance(existing_post, Resource):
-            post_res = existing_post
-        else:
-            created_post = registry.create("EmployeePostResource", uid=post_uid)
-            assert isinstance(created_post, Resource)
-            post_res = created_post
-        g.link(spec, "depends_on_module", post_res)
-        for ent in g.entities():
-            if (
-                isinstance(ent, Role)
-                and getattr(ent, "domain_class_id", "") == "DomainEmployeeRole"
-                and getattr(ent, "context_id", "") == post_uid
-            ):
-                g.link(ent, "governed_by", spec)
-
-    return spec
-
-
-@dataclass(frozen=True, kw_only=True)
-class TeamPairingProjection:
-    """Projected `HumanPrincipal`, `TeamPeerRole`, and `TeamPairingSecurityPolicy`."""
-
-    principal: Actor
-    peer_role: Role
-    policy: RulePolicy
-    graph: OntologyGraph
-
-
 @dataclass(frozen=True, kw_only=True)
 class EmployeePostProjection:
     """Projected `EmployeePostResource`, `DomainEmployeeRole`, `AgentKernel`, and governed domain/recipe/schedule assets."""
@@ -2506,7 +1565,7 @@ class EmployeePostProjection:
 def project_employee_post_dict(
     raw_post: Mapping[str, Any],
     *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> EmployeePostProjection:
     """Project a proactive fixed employee post dictionary into `EmployeePostResource`, `DomainEmployeeRole`, and its 5-branch edges.
@@ -2518,6 +1577,7 @@ def project_employee_post_dict(
     4. Invokable by contract (`governed_by` linking `DomainEmployeeRole` to `ScheduleRuleSpec` or normative specs).
     5. Bound to an interchangeable `AgentKernel` via `plays_role`.
     """
+    registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
     post_id = str(raw_post.get("member_post_id", "")).strip()
     agent_kernel_name = str(raw_post.get("agent_kernel", "")).strip()
@@ -2810,297 +1870,9 @@ def project_employee_post_dict(
     )
 
 
-def project_team_pairing_dict(
-    raw_team: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> TeamPairingProjection:
-    """Project a `frago team` pairing state dictionary into `HumanPrincipal`, `TeamPeerRole`, and `TeamPairingSecurityPolicy`."""
-    g = graph if graph is not None else OntologyGraph()
-    team_code = str(raw_team.get("team_code", "")).strip()
-    member_uuid = str(raw_team.get("member_uuid", "")).strip()
-    side = str(raw_team.get("side", "A")).strip()
-    if not team_code or not member_uuid or side not in {"A", "B"}:
-        raise ProjectionValidationError(
-            "Team pairing JSON requires 'team_code', 'member_uuid', and 'side' in {'A', 'B'}."
-        )
-
-    principal = registry.create("HumanPrincipal", uid=f"principal:{member_uuid}")
-    assert isinstance(principal, Actor)
-    peer_role = registry.create(
-        "TeamPeerRole",
-        bearer_id=principal.ontological_id(),
-        context_id=f"team:{team_code}:side_{side}",
-    )
-    assert isinstance(peer_role, Role)
-    policy = registry.create(
-        "TeamPairingSecurityPolicy",
-        norm_id=f"team_policy:{team_code}",
-    )
-    assert isinstance(policy, RulePolicy)
-
-    g.link(principal, "plays_role", peer_role)
-    g.link(peer_role, "governed_by", policy)
-    return TeamPairingProjection(
-        principal=principal,
-        peer_role=peer_role,
-        policy=policy,
-        graph=g,
-    )
-
-
 # ============================================================================
 # Pillar 5: Unified Five-Pillar Shadow Projector
 # ============================================================================
-
-
-class FivePillarShadowProjector:
-    """Zero-intrusion orchestrator that projects raw JSON dictionaries from all 5 pillars into one `OntologyGraph`."""
-
-    def __init__(
-        self,
-        *,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-        graph: OntologyGraph | None = None,
-    ) -> None:
-        self._registry = registry
-        self._graph = graph if graph is not None else OntologyGraph()
-        self._recipe_projections: list[RecipeProjection] = []
-
-    @property
-    def graph(self) -> OntologyGraph:
-        return self._graph
-
-    def project_session_process(
-        self,
-        raw_session: Mapping[str, Any],
-        *,
-        raw_steps: Sequence[Mapping[str, Any]] = (),
-        is_worker: bool = False,
-        profile_id: str | None = None,
-    ) -> SessionRecordProjection:
-        return project_session_process_dict(
-            raw_session,
-            raw_steps=raw_steps,
-            is_worker=is_worker,
-            profile_id=profile_id,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_callback_delivery(
-        self, raw_job: Mapping[str, Any]
-    ) -> CallbackDeliveryProjection:
-        return project_callback_delivery_dict(
-            raw_job, registry=self._registry, graph=self._graph
-        )
-
-    def project_session(
-        self,
-        raw_session: Mapping[str, Any],
-        *,
-        raw_steps: Sequence[Mapping[str, Any]] = (),
-        is_worker: bool = False,
-        profile_id: str | None = None,
-    ) -> SessionRecordProjection:
-        return self.project_session_process(
-            raw_session,
-            raw_steps=raw_steps,
-            is_worker=is_worker,
-            profile_id=profile_id,
-        )
-
-    def project_hook_rules(
-        self,
-        raw_hook_config: Mapping[str, Any],
-        *,
-        governed_session_ids: Sequence[str] = (),
-    ) -> HookRulesProjection:
-        return project_hook_rules_dict(
-            raw_hook_config,
-            governed_session_ids=governed_session_ids,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_desktop_instance(
-        self,
-        raw_instance: Mapping[str, Any],
-    ) -> DesktopInstanceProjection:
-        return project_desktop_instance_dict(
-            raw_instance,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_browser_tab_group(
-        self,
-        raw_group: Mapping[str, Any],
-    ) -> Resource:
-        return project_browser_tab_group_dict(
-            raw_group,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_viewer_surface(
-        self,
-        raw_view: Mapping[str, Any],
-    ) -> Resource:
-        return project_viewer_surface_dict(
-            raw_view,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_def_knowledge(
-        self,
-        raw_domain: Mapping[str, Any],
-    ) -> DefDomainProjection:
-        return project_def_knowledge_dict(
-            raw_domain,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_data_slot(
-        self,
-        raw_slot: Mapping[str, Any],
-    ) -> tuple[Resource, InformationEntity | None]:
-        return project_data_slot_dict(
-            raw_slot,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_run_transaction(
-        self,
-        raw_run: Mapping[str, Any],
-    ) -> Process:
-        return project_run_transaction_dict(
-            raw_run,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_token_usage(
-        self,
-        raw_usage: Mapping[str, Any],
-    ) -> InformationEntity:
-        return project_token_usage_dict(
-            raw_usage,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_todo(
-        self,
-        raw_todo: Mapping[str, Any],
-    ) -> InformationEntity:
-        return project_todo_dict(
-            raw_todo,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_recipe(
-        self,
-        raw_recipe: Mapping[str, Any],
-    ) -> RecipeProjection:
-        proj = project_recipe_metadata_dict(
-            raw_recipe,
-            registry=self._registry,
-            graph=self._graph,
-        )
-        self._recipe_projections.append(proj)
-        return proj
-
-    def project_recipe_exposure(
-        self,
-        raw_exposure: Mapping[str, Any],
-    ) -> RulePolicy:
-        return project_recipe_exposure_dict(
-            raw_exposure,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_schedule_rule(
-        self,
-        raw_schedule: Mapping[str, Any],
-    ) -> Specification:
-        return project_schedule_rule_dict(
-            raw_schedule,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_team_pairing(
-        self,
-        raw_team: Mapping[str, Any],
-    ) -> TeamPairingProjection:
-        return project_team_pairing_dict(
-            raw_team,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_employee_post(
-        self,
-        raw_post: Mapping[str, Any],
-    ) -> EmployeePostProjection:
-        return project_employee_post_dict(
-            raw_post,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_agent_kernel(
-        self,
-        raw_kernel: Mapping[str, Any],
-    ) -> AgentKernelProjection:
-        return project_agent_kernel_dict(
-            raw_kernel,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_decision_inbox_item(
-        self,
-        raw_item: Mapping[str, Any],
-    ) -> DecisionInboxProjection:
-        return project_decision_inbox_item_dict(
-            raw_item,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_harness_subscription(
-        self,
-        raw_sub: Mapping[str, Any],
-        *,
-        machine_fingerprint: str = "local",
-    ) -> HarnessSubscriptionProjection:
-        return project_harness_subscription_dict(
-            raw_sub,
-            machine_fingerprint=machine_fingerprint,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def project_model_ranking_snapshot(
-        self,
-        raw_snapshot: Mapping[str, Any],
-    ) -> ModelRankingSnapshotProjection:
-        return project_model_ranking_snapshot_dict(
-            raw_snapshot,
-            registry=self._registry,
-            graph=self._graph,
-        )
-
-    def validate_recipe_handshakes(self) -> list[str]:
-        return verify_recipe_shares_handshake(self._recipe_projections)
 
 
 # ============================================================================
@@ -3147,10 +1919,11 @@ class DecisionInboxProjection:
 def project_decision_inbox_item_dict(
     raw_item: Mapping[str, Any],
     *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    registry: DomainClassRegistry | None = None,
     graph: OntologyGraph | None = None,
 ) -> DecisionInboxProjection:
     """Project a decision inbox proposal dictionary into `DecisionInboxItem`, `PendingDecisionProcess`, and `DecisionInboxState`."""
+    registry = registry if registry is not None else get_default_domain_registry()
     g = graph if graph is not None else OntologyGraph()
     proposal_id = str(raw_item.get("proposal_id", "")).strip()
     dedup_key = str(raw_item.get("dedup_key", "")).strip()
@@ -3272,178 +2045,6 @@ def derive_harness_binding_mode(
     if norm_sub == "subscribed":
         return "official_subscription"
     return "official_unverified_or_missing"
-
-
-@dataclass(frozen=True, kw_only=True)
-class HarnessSubscriptionProjection:
-    """Projected ontological graph entities for one harness subscription probe."""
-
-    kernel: Actor
-    state: QualityState
-    graph: OntologyGraph
-
-
-def project_harness_subscription_dict(
-    raw_sub: Mapping[str, Any],
-    *,
-    machine_fingerprint: str = "local",
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> HarnessSubscriptionProjection:
-    """Project a harness subscription dict into `AgentKernel` (+R) and `HarnessSubscriptionState` (~R)."""
-    g = graph if graph is not None else OntologyGraph()
-    agent_type = str(raw_sub.get("agent_type", "")).strip().lower()
-    if agent_type not in SESSION_VALID_KERNELS:
-        raise ProjectionValidationError(
-            f"HarnessSubscriptionState requires agent_type in {sorted(SESSION_VALID_KERNELS)}, got '{agent_type}'."
-        )
-    status = str(raw_sub.get("subscription_status", "")).strip().lower()
-    if status not in HARNESS_SUBSCRIPTION_STATES:
-        raise ProjectionValidationError(
-            f"HarnessSubscriptionState '{status}' is invalid; expected one of {sorted(HARNESS_SUBSCRIPTION_STATES)}."
-        )
-    if agent_type == "coreagent" and status not in {"probe_unsupported", "not_installed"}:
-        raise ProjectionValidationError(
-            f"coreagent subscription_status MUST be 'probe_unsupported' or 'not_installed', got '{status}'."
-        )
-    has_sub = raw_sub.get("has_official_subscription")
-    if has_sub is not None and bool(has_sub) != (status == "subscribed"):
-        raise ProjectionValidationError(
-            f"has_official_subscription ({has_sub}) contradicts subscription_status ('{status}')."
-        )
-
-    kernel = registry.create("AgentKernel", uid=f"kernel:{agent_type}")
-    assert isinstance(kernel, Actor)
-    state_obj = registry.create(
-        "HarnessSubscriptionState",
-        bearer_id=kernel.ontological_id(),
-        context_id=f"machine:{machine_fingerprint}:subscription_state",
-        value=status,
-    )
-    assert isinstance(state_obj, QualityState)
-    g.link(kernel, "exhibits_state", state_obj)
-    return HarnessSubscriptionProjection(kernel=kernel, state=state_obj, graph=g)
-
-
-@dataclass(frozen=True, kw_only=True)
-class ModelRankingSnapshotProjection:
-    """Projected ontological graph entities for a daily `ModelRankingSnapshot`."""
-
-    process: Process
-    snapshot: InformationEntity
-    evaluations: tuple[QualityState, ...]
-    graph: OntologyGraph
-
-
-def project_model_ranking_snapshot_dict(
-    raw_snapshot: Mapping[str, Any],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> ModelRankingSnapshotProjection:
-    """Project a `latest.json` model ranking snapshot into `ModelRankingRefreshProcess`,
-    `ModelRankingSnapshot` (+R), and per-candidate `ModelCandidateEvaluation` (~R).
-    """
-    g = graph if graph is not None else OntologyGraph()
-    snapshot_date = str(raw_snapshot.get("snapshot_date", "")).strip()
-    if not snapshot_date:
-        raise ProjectionValidationError(
-            "ModelRankingSnapshot requires a non-empty 'snapshot_date'."
-        )
-    proc_status = str(raw_snapshot.get("status", "completed")).strip().lower() or "completed"
-    if proc_status not in MODEL_RANKING_PROCESS_STATES:
-        raise ProjectionValidationError(
-            f"ModelRankingRefreshProcess status '{proc_status}' invalid; expected one of {sorted(MODEL_RANKING_PROCESS_STATES)}."
-        )
-    run_id = str(raw_snapshot.get("run_id") or f"rank_{snapshot_date}").strip()
-
-    proc = registry.create(
-        "ModelRankingRefreshProcess",
-        process_uid=f"model_ranking_proc:{run_id}",
-        state=proc_status,
-    )
-    assert isinstance(proc, Process)
-
-    # Canonical content representation (must already be secret-free)
-    canonical_payload = json.dumps(
-        {
-            "snapshot_date": snapshot_date,
-            "generated_at": raw_snapshot.get("generated_at"),
-            "items_count": len(raw_snapshot.get("items") or []),
-            "unavailable_count": len(raw_snapshot.get("unavailable_items") or []),
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
-    snapshot = registry.create(
-        "ModelRankingSnapshot",
-        artifact_uri=f"model-ranking://{snapshot_date}/{run_id}",
-        content=canonical_payload,
-    )
-    assert isinstance(snapshot, InformationEntity)
-    g.link(proc, "produces", snapshot)
-
-    # Project harness subscriptions if embedded
-    sub_status_by_kernel: dict[str, str] = {}
-    raw_subs = raw_snapshot.get("harness_subscriptions")
-    if isinstance(raw_subs, Mapping):
-        for k, v in raw_subs.items():
-            if isinstance(v, Mapping):
-                sub_entry = dict(v)
-                sub_entry.setdefault("agent_type", k)
-                proj_sub = project_harness_subscription_dict(
-                    sub_entry, registry=registry, graph=g
-                )
-                sub_status_by_kernel[str(k).strip().lower()] = str(proj_sub.state.value)
-    elif isinstance(raw_subs, Sequence):
-        for v in raw_subs:
-            if isinstance(v, Mapping):
-                proj_sub = project_harness_subscription_dict(v, registry=registry, graph=g)
-                at = str(v.get("agent_type", "")).strip().lower()
-                sub_status_by_kernel[at] = str(proj_sub.state.value)
-
-    evaluations: list[QualityState] = []
-    for item in raw_snapshot.get("items") or ():
-        if not isinstance(item, Mapping):
-            continue
-        source_kind = str(item.get("source_kind", "")).strip()
-        model_id = str(item.get("model_id", "")).strip()
-        health = str(item.get("health_status", "verified")).strip().lower()
-        if health not in MODEL_CANDIDATE_HEALTH_STATES:
-            raise ProjectionValidationError(
-                f"ModelCandidateEvaluation health_status '{health}' invalid for '{model_id}'."
-            )
-        if source_kind == "official_subscription":
-            primary_harness = str(item.get("primary_harness", "")).strip().lower()
-            if (
-                sub_status_by_kernel
-                and primary_harness in sub_status_by_kernel
-                and sub_status_by_kernel[primary_harness] != "subscribed"
-            ):
-                raise ProjectionValidationError(
-                    f"Non-subscribed official harness '{primary_harness}' MUST NEVER appear in active items[]."
-                )
-            bearer = registry.create("AgentKernel", uid=f"kernel:{primary_harness or 'unknown'}")
-        else:
-            profile_id = str(item.get("profile_id") or "unknown").strip()
-            bearer = registry.create("ApiProfile", uid=f"profile:{profile_id}")
-
-        ev = registry.create(
-            "ModelCandidateEvaluation",
-            bearer_id=bearer.ontological_id(),
-            context_id=f"ranking:{snapshot_date}:{source_kind}:{model_id}",
-            value=health,
-        )
-        assert isinstance(ev, QualityState)
-        g.link(bearer, "exhibits_state", ev)
-        evaluations.append(ev)
-
-    return ModelRankingSnapshotProjection(
-        process=proc,
-        snapshot=snapshot,
-        evaluations=tuple(evaluations),
-        graph=g,
-    )
 
 
 # ============================================================================
@@ -3654,38 +2255,3 @@ def derive_model_routing_mode(
     )
 
 
-def project_quota_signals_dict(
-    raw_signals: Sequence[Mapping[str, Any]],
-    *,
-    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
-    graph: OntologyGraph | None = None,
-) -> tuple[tuple[QualityState, ...], OntologyGraph]:
-    """Project active runtime quota signal dicts into `RuntimeQuotaSignal` (~R) ontology states."""
-    g = graph if graph is not None else OntologyGraph()
-    states: list[QualityState] = []
-    for sig in raw_signals:
-        if not isinstance(sig, Mapping):
-            continue
-        harness = str(sig.get("harness") or "").strip().lower()
-        kind = str(sig.get("kind") or "").strip().lower()
-        model_group = str(sig.get("model_group") or "default").strip().lower() or "default"
-        if harness not in SESSION_VALID_KERNELS:
-            raise ProjectionValidationError(
-                f"RuntimeQuotaSignal invalid harness '{harness}'."
-            )
-        if kind not in RUNTIME_QUOTA_SIGNAL_KINDS:
-            raise ProjectionValidationError(
-                f"RuntimeQuotaSignal invalid kind '{kind}'; expected one of {RUNTIME_QUOTA_SIGNAL_KINDS}."
-            )
-        kernel = registry.create("AgentKernel", uid=f"kernel:{harness}")
-        assert isinstance(kernel, Actor)
-        st = registry.create(
-            "RuntimeQuotaSignal",
-            bearer_id=kernel.ontological_id(),
-            context_id=f"quota_signal:{harness}:{model_group}:{kind}",
-            value=kind,
-        )
-        assert isinstance(st, QualityState)
-        g.link(kernel, "exhibits_state", st)
-        states.append(st)
-    return tuple(states), g

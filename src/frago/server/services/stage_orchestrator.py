@@ -2730,14 +2730,20 @@ def interrupt_desktop_execution_now(
 
     from frago.ontology import (
         DesktopStageLifecycleRuntime,
-        DomainClassRegistry,
+        build_interrupt_desktop_execution_contract,
+        get_default_domain_registry,
         ontological_action,
     )
 
     t0 = time.monotonic()
-    rt = DesktopStageLifecycleRuntime()
+    reg = get_default_domain_registry()
+    interrupt_contract = getattr(interrupt_desktop_execution_now, "_cached_contract", None)
+    if interrupt_contract is None:
+        interrupt_contract = build_interrupt_desktop_execution_contract()
+        interrupt_desktop_execution_now._cached_contract = interrupt_contract  # type: ignore[attr-defined]
+    rt = DesktopStageLifecycleRuntime(registry=reg)
     snap = rt.register_stage(instance_id)
-    initiator = DomainClassRegistry().create("HumanPrincipal", uid="human:desktop-voice")
+    initiator = reg.create("HumanPrincipal", uid="human:desktop-voice")
 
     sid = str(session_id or "").strip()
     if not sid:
@@ -2748,7 +2754,7 @@ def interrupt_desktop_execution_now(
 
     follow_clean = clean_whisper_transcription(str(follow_up_text or "")) if follow_up_text else ""
 
-    @ontological_action(rt.interrupt_contract)
+    @ontological_action(interrupt_contract)
     def _execute(
         initiator: Any,  # noqa: ARG001
         target: Any,  # noqa: ARG001
@@ -2812,11 +2818,10 @@ def interrupt_desktop_execution_now(
                     from frago.server.services import ui_session_runner
 
                     runner = getattr(ui_session_runner, "_runner", None)
-                    if runner is not None and runner._pool.has(sid):
-                        if not is_borrowed_harness:
-                            runner.send_interrupt(sid)
-                            stopped = True
-                            mode = "cli_ctrl_c_sent"
+                    if runner is not None and runner._pool.has(sid) and not is_borrowed_harness:
+                        runner.send_interrupt(sid)
+                        stopped = True
+                        mode = "cli_ctrl_c_sent"
             return {"ok": True, "stopped": stopped, "mode": mode}
 
         with ThreadPoolExecutor(max_workers=2) as pool:

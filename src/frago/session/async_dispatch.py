@@ -38,6 +38,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
 from frago.employee.store import frago_home
+from frago.env_registry import child_agent_strip_env
 from frago.file_guard import atomic_write_text, locked_file
 from frago.ontology import (
     CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
@@ -54,7 +55,6 @@ from frago.ontology import (
     compute_callback_wait_disposition,
     ontological_action,
 )
-from frago.env_registry import child_agent_strip_env
 from frago.session.hot_cache import register_hot_cache
 from frago.session.report_offload import (
     current_next_seq,
@@ -62,7 +62,6 @@ from frago.session.report_offload import (
     extract_task_interval_report,
 )
 from frago.session.self_id import (
-    SESSION_IDENTITY_ENV,
     _resolve_bound_session_id,
     resolve_self,
 )
@@ -321,13 +320,51 @@ def _lightweight_queue_dir(session_id: str) -> Path:
         return root / "coreagent" / clean_sid
     if clean_sid.startswith("ses_"):
         return root / "opencode" / clean_sid
+    custom_db = os.environ.get("FRAGO_SESSION_DB_PATH", "").strip()
     custom_store = os.environ.get("FRAGO_SESSION_STORE_PATH", "").strip()
-    store_path = (
-        Path(custom_store).expanduser()
-        if custom_store
-        else frago_home() / "workbench" / "session-ontology-store.json"
-    )
-    if store_path.is_file():
+    db_candidates: list[Path] = []
+    json_candidates: list[Path] = []
+    if custom_db:
+        db_candidates.append(Path(custom_db).expanduser())
+    if custom_store:
+        sp = Path(custom_store).expanduser()
+        if sp.suffix.lower() == ".json":
+            json_candidates.append(sp)
+            db_candidates.append(
+                sp.with_name("session-ontology.db")
+                if sp.name == "session-ontology-store.json"
+                else sp.with_suffix(".db")
+            )
+        else:
+            db_candidates.append(sp)
+    if not db_candidates:
+        db_candidates.append(frago_home() / "workbench" / "session-ontology.db")
+    if not json_candidates:
+        json_candidates.append(frago_home() / "workbench" / "session-ontology-store.json")
+
+    for db_path in db_candidates:
+        if not db_path.is_file():
+            continue
+        with contextlib.suppress(Exception):
+            import sqlite3
+
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT agent_kernel_id FROM sessions WHERE session_id = ?",
+                    (clean_sid,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if row and row[0]:
+                kernel = str(row[0]).strip().lower()
+                mapped = _LIGHTWEIGHT_KERNEL_TO_DIR.get(kernel)
+                if mapped:
+                    return root / mapped / clean_sid
+
+    for store_path in json_candidates:
+        if not store_path.is_file():
+            continue
         with contextlib.suppress(Exception):
             raw = json.loads(store_path.read_text(encoding="utf-8"))
             sessions = raw.get("sessions") if isinstance(raw, dict) else None
@@ -700,14 +737,17 @@ def latest_dispatch_parents_by_target(
 
 
 def _can_write_relation_ledger() -> bool:
-    """避免 pytest 在未重定向默认账本路径时误写本机 ~/.frago/workbench/agent-launches.json。"""
+    """避免 pytest 在未隔离会话本体单库路径时误写宿主机真实 `~/.frago/workbench/session-ontology.db`。"""
     if not os.environ.get("PYTEST_CURRENT_TEST"):
         return True
     try:
         from frago.session import session_origin
+        from frago.session.store import get_default_session_store
 
-        default_ledger = Path.home() / ".frago" / "workbench" / "agent-launches.json"
-        return Path(session_origin.LAUNCH_LEDGER) != default_ledger
+        real_default_db = Path.home() / ".frago" / "workbench" / "session-ontology.db"
+        real_default_ledger = Path.home() / ".frago" / "workbench" / "agent-launches.json"
+        active_db = Path(get_default_session_store().db_path)
+        return active_db != real_default_db or Path(session_origin.LAUNCH_LEDGER) != real_default_ledger
     except Exception:
         return False
 

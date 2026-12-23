@@ -97,6 +97,8 @@ class TestW11FourLayerAlignment:
         emp_dir = tmp_path / "employees"
         monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(emp_dir))
         monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
+        monkeypatch.setattr("frago.server.services.tmux_sessions_service._tmux", lambda *_a, **_k: "")
+        monkeypatch.setattr("frago.session.storage._live_tmux_session_ids", lambda: set())
 
         svc = EmployeeOntologyService()
         svc.hire(

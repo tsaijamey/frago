@@ -25,6 +25,23 @@ from frago.ontology import (
 
 logger = logging.getLogger(__name__)
 
+_PROPOSE_DECISION_CONTRACT: Any | None = None
+_TRANSITION_DECISION_CONTRACT: Any | None = None
+
+
+def _get_propose_decision_contract() -> Any:
+    global _PROPOSE_DECISION_CONTRACT
+    if _PROPOSE_DECISION_CONTRACT is None:
+        _PROPOSE_DECISION_CONTRACT = build_propose_decision_contract()
+    return _PROPOSE_DECISION_CONTRACT
+
+
+def _get_transition_decision_contract() -> Any:
+    global _TRANSITION_DECISION_CONTRACT
+    if _TRANSITION_DECISION_CONTRACT is None:
+        _TRANSITION_DECISION_CONTRACT = build_transition_decision_inbox_item_contract()
+    return _TRANSITION_DECISION_CONTRACT
+
 DEFAULT_TTL_HOURS = 72.0
 
 ChannelDeliverer = Callable[[dict[str, Any]], dict[str, Any] | None]
@@ -192,8 +209,8 @@ class DecisionInboxService:
     ) -> None:
         self._store = store if store is not None else DecisionInboxStore()
         self._channel_deliverer = channel_deliverer
-        self._propose_contract = build_propose_decision_contract()
-        self._transition_contract = build_transition_decision_inbox_item_contract()
+        self._propose_contract = _get_propose_decision_contract()
+        self._transition_contract = _get_transition_decision_contract()
 
         @ontological_action(self._propose_contract)
         def _exec_propose(
@@ -579,7 +596,13 @@ class DecisionInboxService:
                     irreversible=bool(item.get("irreversible")),
                     prior_inbox_state=from_state,
                 )
-            except ActionContractError:
+            except ActionContractError as exc:
+                logger.warning(
+                    "Decision inbox sweep_expired skipped proposal %s (from=%s): %s",
+                    item.get("proposal_id"),
+                    from_state,
+                    exc,
+                )
                 continue
             rec = item.get("recommended")
             if (not item.get("irreversible")) and rec:
@@ -938,7 +961,7 @@ class DecisionInboxService:
                 candidates[item["proposal_id"]] = item
 
         superseded: list[dict[str, Any]] = []
-        for pid, item in candidates.items():
+        for pid in candidates:
             if exclude_proposal_id and pid == exclude_proposal_id:
                 continue
             try:

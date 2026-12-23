@@ -22,7 +22,11 @@ from frago.init.profile_manager import (
     load_profiles,
     profile_channel,
 )
-from frago.init.profile_targets import DISPLAY_NAMES, HARNESS_TARGETS, active_harness_targets, can_apply_to
+from frago.init.profile_targets import (
+    DISPLAY_NAMES,
+    active_harness_targets,
+    can_apply_to,
+)
 from frago.init.subscription_probe import (
     probe_all_harnesses,
     sanitize_diagnostic_note,
@@ -30,8 +34,6 @@ from frago.init.subscription_probe import (
 from frago.ontology.contracts import ontological_action
 from frago.ontology.projectors import (
     QUOTA_EXHAUSTED_THRESHOLD_PCT,
-    QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD_PCT,
-    QUOTA_WEEKLY_TIGHT_THRESHOLD_PCT,
     derive_harness_quota_status,
     derive_model_routing_mode,
 )
@@ -48,14 +50,12 @@ from frago.ranking.benchmarks import (
 from frago.ranking.store import (
     SCHEMA_VERSION,
     benchmarks_cache_path,
-    clear_quota_signals,
     is_snapshot_stale,
     load_latest_snapshot,
     load_quota_signals,
     load_refresh_status,
     mask_api_key,
     next_revisions,
-    record_quota_signal,
     save_refresh_status,
     save_snapshot,
     try_acquire_refresh_lock,
@@ -939,21 +939,51 @@ def _assemble_candidates(
     return items, unavailable_items
 
 
-_REFRESH_RANKING_CONTRACT = build_refresh_model_ranking_snapshot_contract()
+_REFRESH_RANKING_CONTRACT: Any | None = None
+_COMMIT_RANKING_ACTION: Any | None = None
 
 
-@ontological_action(_REFRESH_RANKING_CONTRACT)
+def _get_commit_ranking_action() -> Any:
+    global _REFRESH_RANKING_CONTRACT, _COMMIT_RANKING_ACTION
+    if _COMMIT_RANKING_ACTION is not None:
+        return _COMMIT_RANKING_ACTION
+    if _REFRESH_RANKING_CONTRACT is None:
+        _REFRESH_RANKING_CONTRACT = build_refresh_model_ranking_snapshot_contract()
+
+    @ontological_action(_REFRESH_RANKING_CONTRACT)
+    def _impl(
+        *,
+        run_id: str,  # noqa: ARG001 - validated by @ontological_action contract
+        trigger_source: str,  # noqa: ARG001 - validated by @ontological_action contract
+        include_endpoint_probe: bool,  # noqa: ARG001 - validated by @ontological_action contract
+        probe_budget_max_tokens: int,  # noqa: ARG001 - validated by @ontological_action contract
+        active_run_exists: bool,  # noqa: ARG001 - validated by @ontological_action contract
+        snapshot_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        return save_snapshot(snapshot_payload, write_history=True)
+
+    _COMMIT_RANKING_ACTION = _impl
+    return _COMMIT_RANKING_ACTION
+
+
 def _commit_ranking_snapshot(
     *,
-    run_id: str,  # noqa: ARG001 - validated by @ontological_action contract
-    trigger_source: str,  # noqa: ARG001 - validated by @ontological_action contract
-    include_endpoint_probe: bool,  # noqa: ARG001 - validated by @ontological_action contract
-    probe_budget_max_tokens: int,  # noqa: ARG001 - validated by @ontological_action contract
-    active_run_exists: bool,  # noqa: ARG001 - validated by @ontological_action contract
+    run_id: str,
+    trigger_source: str,
+    include_endpoint_probe: bool,
+    probe_budget_max_tokens: int,
+    active_run_exists: bool,
     snapshot_payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Persist a verified `ModelRankingSnapshot` under Gate 3 ontological contract."""
-    return save_snapshot(snapshot_payload, write_history=True)
+    return _get_commit_ranking_action()(
+        run_id=run_id,
+        trigger_source=trigger_source,
+        include_endpoint_probe=include_endpoint_probe,
+        probe_budget_max_tokens=probe_budget_max_tokens,
+        active_run_exists=active_run_exists,
+        snapshot_payload=snapshot_payload,
+    )
 
 
 def refresh_model_ranking(

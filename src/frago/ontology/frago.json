@@ -7,17 +7,27 @@
     "mereotemporality": {
       "axiom": "∀t(E(x,t) → WhollyPresent(x,t))",
       "question": "实体在任意时间切片上是否完整存在，还是必须在时间流中展开？",
-      "poles": ["Continuant", "Occurrent"]
+      "poles": [
+        "Continuant",
+        "Occurrent"
+      ]
     },
     "existential_dependence": {
       "axiom": "□(∀t(E(x,t) → ∃y(InheresIn(x,y,t))))",
       "question": "实体能否脱离宿主独立存在，还是必须依附于某个承载主体（Bearer）与作用域（Context）？",
-      "poles": ["IndependentContinuant", "DependentContinuant"]
+      "poles": [
+        "IndependentContinuant",
+        "DependentContinuant"
+      ]
     },
     "direction_of_fit": {
       "axiom": "Searle Intentionality Fit (Reality vs. World-to-Mind vs. Mind-to-World)",
       "question": "它是运行时的客观实在，还是要求实在服从它的规范契约，还是表征实在的符号制品？",
-      "poles": ["RealizableEntity", "NormativeEntity", "InformationEntity"]
+      "poles": [
+        "RealizableEntity",
+        "NormativeEntity",
+        "InformationEntity"
+      ]
     }
   },
   "upper_ontology": {
@@ -48,7 +58,10 @@
         "temporality": "snapshot",
         "mutability": "stateful_versioned",
         "storage_primitive": "StateStore (CRUD with optimistic lock / file lock)",
-        "subclasses": ["Actor", "Resource"]
+        "subclasses": [
+          "Actor",
+          "Resource"
+        ]
       },
       "DependentContinuant": {
         "parent": "Continuant",
@@ -59,7 +72,11 @@
         "mutability": "lifecycle_bound",
         "ontological_guardrail": "Anti-rigid (~R) classes MUST NEVER be superclasses of Rigid (+R) classes.",
         "storage_primitive": "ContextBindingStore (ephemeral or session/scope-bound slots)",
-        "subclasses": ["Role", "Capability", "QualityState"]
+        "subclasses": [
+          "Role",
+          "Capability",
+          "QualityState"
+        ]
       }
     },
     "Occurrent": {
@@ -68,7 +85,10 @@
         "mereotemporality": "unfolds_in_time_with_temporal_parts",
         "direction_of_fit": "reality"
       },
-      "subclasses": ["Process", "Event"],
+      "subclasses": [
+        "Process",
+        "Event"
+      ],
       "Process": {
         "parent": "Occurrent",
         "rigidity": "+R",
@@ -76,7 +96,10 @@
         "temporality": "interval(started_at, ended_at)",
         "mutability": "state_machine(pending -> running -> completed | error | cancelled)",
         "storage_primitive": "LifecycleEngine / ActiveProcessRegistry",
-        "required_relations": ["initiated_by", "governed_by"]
+        "required_relations": [
+          "initiated_by",
+          "governed_by"
+        ]
       },
       "Event": {
         "parent": "Occurrent",
@@ -97,7 +120,11 @@
       "temporality": "effective_window(valid_from, valid_until)",
       "mutability": "versioned_immutable",
       "storage_primitive": "PolicyAndContractRegistry (AST / Rule & Guard Evaluator)",
-      "subclasses": ["RulePolicy", "Contract", "Specification"]
+      "subclasses": [
+        "RulePolicy",
+        "Contract",
+        "Specification"
+      ]
     },
     "InformationEntity": {
       "parent": "Thing",
@@ -109,7 +136,11 @@
       "temporality": "versioned_snapshot",
       "mutability": "content_addressed_or_append_only",
       "storage_primitive": "CAS / MultiIndexRecallEngine (def / context / session search)",
-      "subclasses": ["KnowledgeArtifact", "TranscriptArtifact", "CoordinationArtifact"]
+      "subclasses": [
+        "KnowledgeArtifact",
+        "TranscriptArtifact",
+        "CoordinationArtifact"
+      ]
     }
   },
   "relation_signatures": {
@@ -117,84 +148,111 @@
       "domain": "IndependentContinuant",
       "range": "Role",
       "inverse": "borne_by",
-      "algebraic_properties": ["asymmetric", "irreflexive"],
+      "algebraic_properties": [
+        "asymmetric",
+        "irreflexive"
+      ],
       "description": "刚性主体或资源在特定会话、请求或结对作用域中动态挂载反刚性角色。"
     },
     "has_capability": {
       "domain": "IndependentContinuant",
       "range": "Capability",
       "inverse": "capability_of",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "主体或资源声明其可被外部或 Harness 调用的能力切面。"
     },
     "exhibits_state": {
       "domain": "Continuant | Occurrent",
       "range": "QualityState",
       "inverse": "state_of",
-      "algebraic_properties": ["functional"],
+      "algebraic_properties": [
+        "functional"
+      ],
       "description": "实体（延续体或发生体过程）在当前时间切片呈现的状态、来源或生命周期属性。"
     },
     "hosted_on_harness": {
       "domain": "Actor",
       "range": "Resource",
       "inverse": "hosts_actor",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "AI Agent 内核实例挂载于具体 Harness 载体（TmuxPane 或 SubprocessPipe）之上运行。"
     },
     "initiates": {
       "domain": "Actor | Role",
       "range": "Process",
       "inverse": "initiated_by",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "主体或角色拉起一个持续过程。"
     },
     "governed_by": {
       "domain": "Process | Role | NormativeEntity",
       "range": "NormativeEntity",
       "inverse": "governs",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "过程、角色或动作受规范体（Hook 规则、开放策略、结对安全规矩、定时规格、模块边界契约）约束。"
     },
     "mutates": {
       "domain": "Process | NormativeEntity",
       "range": "IndependentContinuant",
       "inverse": "mutated_by",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "过程或动作修改目标延续体的状态槽位。"
     },
     "emits": {
       "domain": "Process",
       "range": "Event",
       "inverse": "emitted_by",
-      "algebraic_properties": ["asymmetric", "irreflexive"],
+      "algebraic_properties": [
+        "asymmetric",
+        "irreflexive"
+      ],
       "description": "持续过程在时间点上发射不可变的瞬时事件。"
     },
     "produces": {
       "domain": "Process",
       "range": "InformationEntity",
       "inverse": "produced_by",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "过程产出信息制品（轨迹记录、知识条目、待办交接卡、市场包、人类授权回执）。"
     },
     "depends_on_module": {
       "domain": "Resource | NormativeEntity",
       "range": "Resource | NormativeEntity",
       "inverse": "depended_on_by",
-      "algebraic_properties": ["transitive", "irreflexive"],
+      "algebraic_properties": [
+        "transitive",
+        "irreflexive"
+      ],
       "description": "模块或配方间的有向依赖（含 recipe imports/reads_common 与 Python 包分层依赖），具有传递性且严禁成环。"
     },
     "delivers_to_session": {
       "domain": "Process",
       "range": "Process",
       "inverse": "receives_callback_from",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "异步回传送达过程将其回传报文投递给发起方会话过程。"
     },
     "dispatched_from_worker": {
       "domain": "Process",
       "range": "Process",
       "inverse": "dispatches_callback",
-      "algebraic_properties": ["asymmetric"],
+      "algebraic_properties": [
+        "asymmetric"
+      ],
       "description": "异步回传送达过程来自具体执行方工作者会话过程的执行完结。"
     }
   },
@@ -205,10 +263,28 @@
         "pillar": "底座与边界",
         "rigidity": "+R",
         "identity": "agent_family_and_binary_id (claude | codex | opencode | agy | coreagent)",
-        "allowed_values": ["claude", "codex", "opencode", "agy", "coreagent"],
-        "disabled_values": ["claude"],
-        "active_values": ["codex", "opencode", "agy", "coreagent"],
-        "capability_levels": ["native", "adapted", "fallback", "unsupported"],
+        "allowed_values": [
+          "claude",
+          "codex",
+          "opencode",
+          "agy",
+          "coreagent"
+        ],
+        "disabled_values": [
+          "claude"
+        ],
+        "active_values": [
+          "codex",
+          "opencode",
+          "agy",
+          "coreagent"
+        ],
+        "capability_levels": [
+          "native",
+          "adapted",
+          "fallback",
+          "unsupported"
+        ],
         "orthogonal_facets": [
           "identity_probe",
           "lifecycle_action",
@@ -343,7 +419,10 @@
         "pillar": "2. 手和眼",
         "rigidity": "+R",
         "identity": "viewer_content_id",
-        "optional_attributes": ["source_session_id", "resource_id"],
+        "optional_attributes": [
+          "source_session_id",
+          "resource_id"
+        ],
         "current_code_locations": [
           "src/frago/viewer/",
           "src/frago/cli/view_command.py",
@@ -356,7 +435,11 @@
         "pillar": "人面与跨层底座",
         "rigidity": "+R",
         "identity": "profile_id",
-        "voice_capability_tags": ["stt", "tts", "realtime_duplex"],
+        "voice_capability_tags": [
+          "stt",
+          "tts",
+          "realtime_duplex"
+        ],
         "current_code_locations": [
           "src/frago/init/profile_manager.py",
           "src/frago/cli/profile_commands.py"
@@ -536,7 +619,11 @@
         "rigidity": "~R",
         "bearer_type": "HumanPrincipal | AgentKernel",
         "context_type": "HttpRequestProcess",
-        "subroles": ["OwnerCallerRole", "SignedInVisitorRole", "AnonymousVisitorRole"],
+        "subroles": [
+          "OwnerCallerRole",
+          "SignedInVisitorRole",
+          "AnonymousVisitorRole"
+        ],
         "current_code_locations": [
           "src/frago/server/security.py",
           "src/frago/server/identity.py"
@@ -549,7 +636,10 @@
         "rigidity": "~R",
         "bearer_type": "HumanPrincipal | AgentKernel",
         "context_type": "TeamPairingScope",
-        "subroles": ["InitiatorSideARole", "JoinerSideBRole"],
+        "subroles": [
+          "InitiatorSideARole",
+          "JoinerSideBRole"
+        ],
         "current_code_locations": [
           "src/frago/team/state.py",
           "src/frago/team/live.py",
@@ -564,7 +654,11 @@
         "pillar": "4. 配方",
         "rigidity": "~R",
         "bearer_type": "RecipeModule",
-        "levels": ["export_readonly", "action_triggerable", "owner_internal"],
+        "levels": [
+          "export_readonly",
+          "action_triggerable",
+          "owner_internal"
+        ],
         "current_code_locations": [
           "src/frago/recipes/contract.py#Surface"
         ],
@@ -575,7 +669,12 @@
         "pillar": "5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentHarness",
-        "probes": ["ready_signal", "done_signal", "transcript_completion_probe", "exception_modal_handler"],
+        "probes": [
+          "ready_signal",
+          "done_signal",
+          "transcript_completion_probe",
+          "exception_modal_handler"
+        ],
         "current_code_locations": [
           "src/frago/agent_driver/driver.py#PaneMatcher",
           "src/frago/agent_driver/driver.py#CompletionVerdict",
@@ -644,7 +743,9 @@
               "file_attachment",
               "interactive_decision_card"
             ],
-            "optional_dynamic_formats": ["pinned_cloud_doc"],
+            "optional_dynamic_formats": [
+              "pinned_cloud_doc"
+            ],
             "supports_file_uri": false,
             "supports_gfm_footnotes": false,
             "supports_webui_app_cards": false,
@@ -676,7 +777,10 @@
             ]
           },
           "default": {
-            "supported_formats": ["plain_text", "file_attachment"],
+            "supported_formats": [
+              "plain_text",
+              "file_attachment"
+            ],
             "optional_dynamic_formats": [],
             "supports_file_uri": false,
             "supports_gfm_footnotes": false,
@@ -697,7 +801,9 @@
             "overflow_summary_max_chars": 600,
             "cloud_doc_capability": "none",
             "default_card_theme": "wathet",
-            "allowed_card_themes": ["wathet"]
+            "allowed_card_themes": [
+              "wathet"
+            ]
           },
           "webui": {
             "supported_formats": [
@@ -727,7 +833,9 @@
             "overflow_summary_max_chars": 0,
             "cloud_doc_capability": "none",
             "default_card_theme": "wathet",
-            "allowed_card_themes": ["wathet"]
+            "allowed_card_themes": [
+              "wathet"
+            ]
           }
         },
         "current_code_locations": [
@@ -743,7 +851,12 @@
         "class_id": "SecurityZoneState",
         "pillar": "跨层底座",
         "rigidity": "~R",
-        "allowed_values": ["local", "public", "identity", "token"],
+        "allowed_values": [
+          "local",
+          "public",
+          "identity",
+          "token"
+        ],
         "current_code_locations": [
           "src/frago/server/security.py#ZONES"
         ],
@@ -754,7 +867,14 @@
         "pillar": "3. 记忆与召回",
         "rigidity": "~R",
         "bearer_type": "AgentHarness | AgentSessionProcess",
-        "allowed_values": ["terminal", "web", "worker", "schedule", "channel", "unknown"],
+        "allowed_values": [
+          "terminal",
+          "web",
+          "worker",
+          "schedule",
+          "channel",
+          "unknown"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
@@ -768,8 +888,18 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentSessionProcess | AgentHarness",
-        "allowed_values": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
-        "queue_suspend_states": ["active", "suspended"],
+        "allowed_values": [
+          "queued",
+          "running",
+          "awaiting_input",
+          "completed",
+          "error",
+          "cancelled"
+        ],
+        "queue_suspend_states": [
+          "active",
+          "suspended"
+        ],
         "block_reason_codes": [
           "running",
           "pending_decision_card",
@@ -809,7 +939,11 @@
         "pillar": "2. 手和眼",
         "rigidity": "~R",
         "bearer_type": "VirtualDesktopStage",
-        "allowed_values": ["running", "stopped", "stale"],
+        "allowed_values": [
+          "running",
+          "stopped",
+          "stale"
+        ],
         "current_code_locations": [
           "src/frago/desktop/",
           "src/frago/cli/desktop_commands.py"
@@ -842,8 +976,16 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "CallbackDeliveryProcess",
-        "allowed_values": ["queued", "delivering", "delivered", "failed"],
-        "delivery_channels": ["idle_batch", "hook_piggyback"],
+        "allowed_values": [
+          "queued",
+          "delivering",
+          "delivered",
+          "failed"
+        ],
+        "delivery_channels": [
+          "idle_batch",
+          "hook_piggyback"
+        ],
         "current_code_locations": [
           "src/frago/session/async_dispatch.py#AsyncDispatchJob",
           "src/frago/cli/session_commands.py",
@@ -914,7 +1056,13 @@
         "pillar": "5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentHarness",
-        "allowed_values": ["active", "cooling", "evictable", "protected", "terminated"],
+        "allowed_values": [
+          "active",
+          "cooling",
+          "evictable",
+          "protected",
+          "terminated"
+        ],
         "current_code_locations": [
           "src/frago/session/adapters/kernel_adapters.py",
           "src/frago/agent_driver/tmux_session.py"
@@ -935,7 +1083,7 @@
         ],
         "current_code_locations": [
           "src/frago/ontology/runtime.py#DeliverySurfaceState",
-          "src/frago/ontology/projectors.py#derive_delivery_surface_state",
+          "src/frago/ontology/runtime.py#derive_delivery_surface_state",
           "src/frago/server/services/routing/channel_route_resolver.py"
         ],
         "description": "会话实例的交互载体面状态（webui_workbench 受管网页工作台、native_terminal 纯终端原生、headless_worker 后台子任务工作者、desktop_stage 虚拟桌面舞台、external_channel 外部消息渠道交互面），通过 exhibits_state 函数性边挂载，驱动治理轨道、Hook 规则载体隔离与渠道专属排版分流。"
@@ -964,10 +1112,17 @@
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "PendingDecisionProcess | DecisionInboxItem",
-        "allowed_values": ["pending", "snoozed", "resolved", "rejected", "expired", "superseded"],
+        "allowed_values": [
+          "pending",
+          "snoozed",
+          "resolved",
+          "rejected",
+          "expired",
+          "superseded"
+        ],
         "current_code_locations": [
           "src/frago/decision_inbox/service.py",
-          "src/frago/ontology/runtime.py#DecisionInboxStateEnum"
+          "src/frago/ontology/projectors.py#DECISION_INBOX_STATES"
         ],
         "description": "统一决策收件箱条目与待拍板过程的状态（pending 待决、snoozed 已搁置、resolved 已拍板通过、rejected 已驳回、expired 超期保守收口、superseded 被取代）。合法可逆撤销边仅限 pending ↔ snoozed；其余终态不可伪撤销。"
       },
@@ -998,7 +1153,12 @@
         "rigidity": "~R",
         "bearer_type": "AgentKernel",
         "identity": "composite(kernel_id, machine_fingerprint, 'quota_status')",
-        "allowed_values": ["abundant", "tight", "exhausted", "unsubscribed"],
+        "allowed_values": [
+          "abundant",
+          "tight",
+          "exhausted",
+          "unsubscribed"
+        ],
         "current_code_locations": [
           "src/frago/ontology/projectors.py#derive_harness_quota_status",
           "src/frago/ranking/engine.py#build_routing_overview"
@@ -1011,10 +1171,13 @@
         "rigidity": "~R",
         "bearer_type": "AgentKernel",
         "identity": "composite(harness, model_group, kind)",
-        "allowed_values": ["rate_limited", "quota_exhausted"],
+        "allowed_values": [
+          "rate_limited",
+          "quota_exhausted"
+        ],
         "current_code_locations": [
           "src/frago/ranking/store.py#load_quota_signals",
-          "src/frago/ontology/projectors.py#project_quota_signals_dict"
+          "src/frago/ontology/projectors.py#RUNTIME_QUOTA_SIGNAL_KINDS"
         ],
         "description": "运行期在各驱动隔离控制区窗口捕获的真实 429 速率限流或周期配额耗尽信号（rate_limited 软限流冷却 30 分钟、quota_exhausted 周期耗尽或连续限流冷却至 reset_at 或默认 2 小时），原子落盘于 ~/.frago/model-ranking/quota-signals.json，到期自动清理且严格脱敏。"
       },
@@ -1024,7 +1187,11 @@
         "rigidity": "~R",
         "bearer_type": "MachineRuntimeConfig",
         "identity": "composite(machine_fingerprint, 'model_routing_mode')",
-        "allowed_values": ["subscription_first", "hybrid_overflow", "api_fallback"],
+        "allowed_values": [
+          "subscription_first",
+          "hybrid_overflow",
+          "api_fallback"
+        ],
         "current_code_locations": [
           "src/frago/ontology/projectors.py#derive_model_routing_mode",
           "src/frago/ranking/engine.py#build_routing_overview"
@@ -1037,7 +1204,12 @@
         "rigidity": "~R",
         "bearer_type": "ApiProfile | AgentKernel",
         "identity": "composite(source_kind, source_id, model_id, snapshot_date)",
-        "allowed_values": ["verified", "degraded", "unreachable", "estimated"],
+        "allowed_values": [
+          "verified",
+          "degraded",
+          "unreachable",
+          "estimated"
+        ],
         "current_code_locations": [
           "src/frago/ranking/engine.py",
           "src/frago/ontology/projectors.py#MODEL_CANDIDATE_HEALTH_STATES"
@@ -1049,12 +1221,32 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentSessionProcess",
-        "allowed_values": ["human", "dispatch", "channel", "schedule", "clone"],
+        "allowed_values": [
+          "human",
+          "dispatch",
+          "channel",
+          "schedule",
+          "clone"
+        ],
         "filter_buckets": {
-          "all": ["human", "dispatch", "channel", "schedule", "clone"],
-          "direct": ["human", "clone"],
-          "dispatch": ["dispatch"],
-          "channel_or_schedule": ["channel", "schedule"]
+          "all": [
+            "human",
+            "dispatch",
+            "channel",
+            "schedule",
+            "clone"
+          ],
+          "direct": [
+            "human",
+            "clone"
+          ],
+          "dispatch": [
+            "dispatch"
+          ],
+          "channel_or_schedule": [
+            "channel",
+            "schedule"
+          ]
         },
         "display_labels_zh": {
           "human": "你安排的",
@@ -1076,7 +1268,12 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "EmployeePostResource",
-        "allowed_values": ["awaiting_decision", "running", "recent_active", "idle"],
+        "allowed_values": [
+          "awaiting_decision",
+          "running",
+          "recent_active",
+          "idle"
+        ],
         "current_code_locations": [
           "src/frago/ontology/runtime.py",
           "src/frago/server/services/employee_usage.py",
@@ -1089,7 +1286,13 @@
         "pillar": "1. 会话伴侣 / 3. 记忆与召回 / 5. 边界",
         "rigidity": "~R",
         "bearer_type": "AgentSessionProcess | AgentHarness",
-        "allowed_values": ["launching", "submitting", "claiming", "ready", "failed"],
+        "allowed_values": [
+          "launching",
+          "submitting",
+          "claiming",
+          "ready",
+          "failed"
+        ],
         "stage_labels_zh": {
           "launching": "正在启动会话进程",
           "submitting": "正在发送首条消息",
@@ -1148,7 +1351,12 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["queued", "delivering", "delivered", "failed"],
+        "states": [
+          "queued",
+          "delivering",
+          "delivered",
+          "failed"
+        ],
         "wait_dispositions": [
           "eligible",
           "blocked_by_card",
@@ -1157,7 +1365,10 @@
           "not_stopped",
           "caller_unreachable"
         ],
-        "orphan_reap_reasons": ["orphan_watcher_dead", "orphan_caller_unreachable"],
+        "orphan_reap_reasons": [
+          "orphan_watcher_dead",
+          "orphan_caller_unreachable"
+        ],
         "reap_audit_fields": [
           "reaped_at",
           "reap_reason",
@@ -1172,8 +1383,14 @@
         "optional_fields": [
           "caller_audience"
         ],
-        "delivery_channels": ["idle_batch", "hook_piggyback"],
-        "inbox_projection_states": ["queued", "delivering"],
+        "delivery_channels": [
+          "idle_batch",
+          "hook_piggyback"
+        ],
+        "inbox_projection_states": [
+          "queued",
+          "delivering"
+        ],
         "priority_tiers": [
           "human_input_or_next_task",
           "interactive_decision_card_lock",
@@ -1205,11 +1422,38 @@
           "failed_no_callback",
           "sync_finished"
         ],
-        "allowed_kinds": ["worker", "employee", "clone", "drive_send"],
-        "allowed_modes": ["new", "resume", "invoke", "ask", "clone", "clone_resume", "send"],
-        "allowed_model_sources": ["explicit", "profile_default", "role_default", "harness_default", "unknown"],
-        "allowed_prompt_sources": ["inline", "file"],
-        "allowed_execution_outcomes": ["succeeded", "failed", "timeout", "needs_input"],
+        "allowed_kinds": [
+          "worker",
+          "employee",
+          "clone",
+          "drive_send"
+        ],
+        "allowed_modes": [
+          "new",
+          "resume",
+          "invoke",
+          "ask",
+          "clone",
+          "clone_resume",
+          "send"
+        ],
+        "allowed_model_sources": [
+          "explicit",
+          "profile_default",
+          "role_default",
+          "harness_default",
+          "unknown"
+        ],
+        "allowed_prompt_sources": [
+          "inline",
+          "file"
+        ],
+        "allowed_execution_outcomes": [
+          "succeeded",
+          "failed",
+          "timeout",
+          "needs_input"
+        ],
         "projection_fields": [
           "job_id",
           "caller_session_id",
@@ -1248,8 +1492,14 @@
           "callback_delivered_at",
           "updated_at"
         ],
-        "forbidden_projection_fields": ["env_list", "api_key", "auth_token"],
-        "realtime_events": ["SESSION_UPDATED(reason=dispatch_updated)"],
+        "forbidden_projection_fields": [
+          "env_list",
+          "api_key",
+          "auth_token"
+        ],
+        "realtime_events": [
+          "SESSION_UPDATED(reason=dispatch_updated)"
+        ],
         "current_code_locations": [
           "src/frago/ontology/projectors.py#project_dispatch_run_dict",
           "src/frago/session/async_dispatch.py#AsyncDispatchJob",
@@ -1262,10 +1512,31 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
-        "allowed_relation_kinds": ["dispatch", "branch", "handoff", "clone"],
+        "states": [
+          "queued",
+          "running",
+          "awaiting_input",
+          "completed",
+          "error",
+          "cancelled"
+        ],
+        "allowed_relation_kinds": [
+          "dispatch",
+          "branch",
+          "handoff",
+          "clone"
+        ],
         "max_clone_depth": 1,
-        "audit_fields": ["turn_seq", "abort_epoch", "queue_rev", "inbox_rev", "dispatch_rev", "queue_suspended", "block_reason", "clone_depth"],
+        "audit_fields": [
+          "turn_seq",
+          "abort_epoch",
+          "queue_rev",
+          "inbox_rev",
+          "dispatch_rev",
+          "queue_suspended",
+          "block_reason",
+          "clone_depth"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
@@ -1282,7 +1553,15 @@
         "pillar": "5. 边界",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["submitting", "streaming", "verifying_completion", "ok", "needs_input", "timeout", "error"],
+        "states": [
+          "submitting",
+          "streaming",
+          "verifying_completion",
+          "ok",
+          "needs_input",
+          "timeout",
+          "error"
+        ],
         "current_code_locations": [
           "src/frago/agent_driver/tmux_session.py",
           "src/frago/agent_driver/kernel_backend.py#KernelTurn"
@@ -1294,7 +1573,13 @@
         "pillar": "4. 配方",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["queued", "isolating_view", "running", "succeeded", "failed"],
+        "states": [
+          "queued",
+          "isolating_view",
+          "running",
+          "succeeded",
+          "failed"
+        ],
         "current_code_locations": [
           "src/frago/recipes/runner.py",
           "src/frago/recipes/execution.py",
@@ -1307,7 +1592,13 @@
         "pillar": "4. 配方",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["starting", "running", "restarting", "stopped", "failed"],
+        "states": [
+          "starting",
+          "running",
+          "restarting",
+          "stopped",
+          "failed"
+        ],
         "current_code_locations": [
           "src/frago/recipes/background.py",
           "src/frago/cli/daemon_commands.py"
@@ -1393,7 +1684,14 @@
         "pillar": "1. 会话伴侣 / 5. 边界",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["pending", "snoozed", "resolved", "rejected", "expired", "superseded"],
+        "states": [
+          "pending",
+          "snoozed",
+          "resolved",
+          "rejected",
+          "expired",
+          "superseded"
+        ],
         "current_code_locations": [
           "src/frago/decision_inbox/service.py",
           "src/frago/server/routes/decisions.py",
@@ -1426,7 +1724,12 @@
         "pillar": "2. 手和眼",
         "rigidity": "+R",
         "temporality": "interval",
-        "states": ["running", "cancelling", "aborted", "completed"],
+        "states": [
+          "running",
+          "cancelling",
+          "aborted",
+          "completed"
+        ],
         "current_code_locations": [
           "src/frago/desktop/broker.py"
         ],
@@ -1460,9 +1763,14 @@
         "rigidity": "+R",
         "temporality": "instant",
         "mutability": "append_only_immutable",
-        "event_types": ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"],
+        "event_types": [
+          "SessionStart",
+          "UserPromptSubmit",
+          "PreToolUse",
+          "PostToolUse",
+          "Stop"
+        ],
         "current_code_locations": [
-          ".claude/docs/hook-system-frago-core.md",
           "src/frago/cli/agy_hook.py"
         ],
         "description": "Agent 生命周期中触发会话伴侣（frago-core）介入的瞬时事件。"
@@ -1473,7 +1781,13 @@
         "rigidity": "+R",
         "temporality": "instant",
         "mutability": "append_only_immutable",
-        "event_types": ["user", "assistant", "tool_call", "tool_result", "system"],
+        "event_types": [
+          "user",
+          "assistant",
+          "tool_call",
+          "tool_result",
+          "system"
+        ],
         "current_code_locations": [
           "src/frago/session/models.py#SessionStep",
           "src/frago/session/unified_record.py"
@@ -1497,7 +1811,11 @@
         "rigidity": "+R",
         "temporality": "instant",
         "mutability": "append_only_immutable",
-        "event_types": ["cron_fired", "overdue_alert", "change_notification"],
+        "event_types": [
+          "cron_fired",
+          "overdue_alert",
+          "change_notification"
+        ],
         "current_code_locations": [
           "src/frago/recipes/schedule.py",
           "src/frago/cli/schedule_commands.py"
@@ -1510,7 +1828,10 @@
         "rigidity": "+R",
         "temporality": "instant",
         "mutability": "append_only_immutable",
-        "event_types": ["inbound_task_received", "outbound_reply_delivered"],
+        "event_types": [
+          "inbound_task_received",
+          "outbound_reply_delivered"
+        ],
         "current_code_locations": [
           "src/frago/cli/channel_commands.py",
           "src/frago/cli/reply_command.py"
@@ -1534,7 +1855,9 @@
         "rigidity": "+R",
         "temporality": "instant",
         "mutability": "append_only_immutable",
-        "event_types": ["RECIPE_STATE_CHANGED"],
+        "event_types": [
+          "RECIPE_STATE_CHANGED"
+        ],
         "current_code_locations": [
           "src/frago/server/routes/bus.py#bus_recipe_changed",
           "src/frago/server/websocket.py#broadcast_recipe_state_changed",
@@ -1624,7 +1947,7 @@
         ],
         "current_code_locations": [
           "src/frago/ontology/runtime.py#GovernanceProfile",
-          "src/frago/ontology/projectors.py#derive_governance_profile_id"
+          "src/frago/ontology/runtime.py#derive_governance_profile_id"
         ],
         "description": "双轨治理等级规范：区分最小安全护栏轨（norm:governance:minimal_guardrail，适用于纯终端原生会话，免除网页专属卡片与失声兜底训诫）与工作台全能编排轨（norm:governance:workbench_orchestrated，适用于受管工作台与派发会话），通过 governed_by 边约束 AgentSessionProcess。"
       },
@@ -1637,7 +1960,12 @@
           "norm:channel_format:feishu",
           "norm:channel_format:external_default"
         ],
-        "render_mode_enum": ["auto", "card", "post", "text"],
+        "render_mode_enum": [
+          "auto",
+          "card",
+          "post",
+          "text"
+        ],
         "actual_render_format_enum": [
           "card_v2",
           "rich_post",
@@ -1646,11 +1974,18 @@
           "file",
           "image"
         ],
-        "fallback_chain": ["card_v2", "rich_post", "plain_text"],
+        "fallback_chain": [
+          "card_v2",
+          "rich_post",
+          "plain_text"
+        ],
         "local_path_policy": "strip_and_reference_attachment",
         "overflow_policy": {
           "primary": "pinned_cloud_doc",
-          "fallback_order": ["pdf_attachment", "markdown_attachment"]
+          "fallback_order": [
+            "pdf_attachment",
+            "markdown_attachment"
+          ]
         },
         "surface_rule_gating": {
           "external_channel_suppresses_surface": "webui_workbench",
@@ -1671,7 +2006,10 @@
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "+R",
         "mutability": "versioned_immutable",
-        "audience_modes": ["owner", "external_client"],
+        "audience_modes": [
+          "owner",
+          "external_client"
+        ],
         "max_custom_note_chars": 160,
         "max_list_items": 6,
         "max_rendered_chars": 300,
@@ -1682,8 +2020,16 @@
             "label": "统筹决策与主理人汇报",
             "default_audience": "owner",
             "lead_with": "业务目标进展、当前卡点与需拍板的选项",
-            "must_include": ["当前状态分档", "关键取舍/利弊", "下一步归属与节点"],
-            "avoid": ["堆砌底层实现与代码符号", "无结论流水账", "替人越权拍板"],
+            "must_include": [
+              "当前状态分档",
+              "关键取舍/利弊",
+              "下一步归属与节点"
+            ],
+            "avoid": [
+              "堆砌底层实现与代码符号",
+              "无结论流水账",
+              "替人越权拍板"
+            ],
             "evidence_standard": "汇总自对口执行岗的一手回执与账本游标（标清来源）",
             "benchmark_ref": "PM 简报、任务台账、大助理六列表、制片五门禁汇报、PI 四审门进度"
           },
@@ -1691,8 +2037,18 @@
             "label": "工程研发、交付与运维",
             "default_audience": "owner",
             "lead_with": "改前业务问题与改后行为（不拿代码符号开头）",
-            "must_include": ["真源与读取链路", "全量对照盘点（已改/保留/无问题）", "核心产物无损展示（适用时）", "真实环境实证数字", "作业边界与交付坐标"],
-            "avoid": ["函数名/变量名/行号开头当解释", "只报局部补丁漏交代未改项", "越界宣称已上线"],
+            "must_include": [
+              "真源与读取链路",
+              "全量对照盘点（已改/保留/无问题）",
+              "核心产物无损展示（适用时）",
+              "真实环境实证数字",
+              "作业边界与交付坐标"
+            ],
+            "avoid": [
+              "函数名/变量名/行号开头当解释",
+              "只报局部补丁漏交代未改项",
+              "越界宣称已上线"
+            ],
             "evidence_standard": "单测/构建/只读实库演练真实数字 + 独立 worktree 核验结果",
             "benchmark_ref": "step1-fix-report.md（6 要素标杆）、前端双语映射交付单、部署/运维核验报告"
           },
@@ -1700,8 +2056,17 @@
             "label": "独立质检、审计与风控闸门",
             "default_audience": "owner",
             "lead_with": "明确裁决结论（通过 / 打回 / 阻断级别）与致命缺陷",
-            "must_include": ["可复现证据链", "影响范围", "噪声/误报剥离", "精确按责打回项"],
-            "avoid": ["拿 Mock 冒充实网", "越权代改业务代码/稿件/数据", "泄露敏感凭据原文"],
+            "must_include": [
+              "可复现证据链",
+              "影响范围",
+              "噪声/误报剥离",
+              "精确按责打回项"
+            ],
+            "avoid": [
+              "拿 Mock 冒充实网",
+              "越权代改业务代码/稿件/数据",
+              "泄露敏感凭据原文"
+            ],
             "evidence_standard": "真实隔离容器/实网多角色复测结果、脱敏抓包与三次全过率基线",
             "benchmark_ref": "OrbStack 容器验收单、SIT/UAT 实网复测单、蓝队审计单、脱敏风险报告"
           },
@@ -1709,8 +2074,16 @@
             "label": "深度调研、投研、学术实证与知产",
             "default_audience": "owner",
             "lead_with": "核心发现/研究结论与其成立边界",
-            "must_include": ["一手信源与二手推演分栏", "冲突切面或失效边界", "可核查编号/引用/对照矩阵"],
-            "avoid": ["二手转引充一手", "野引用/编造政策数字", "隐瞒失败样本或过拟合风险"],
+            "must_include": [
+              "一手信源与二手推演分栏",
+              "冲突切面或失效边界",
+              "可核查编号/引用/对照矩阵"
+            ],
+            "avoid": [
+              "二手转引充一手",
+              "野引用/编造政策数字",
+              "隐瞒失败样本或过拟合风险"
+            ],
             "evidence_standard": "一手抓取原文/DOI/BibTeX/本地回测脚本输出/专利法条出处",
             "benchmark_ref": "一手事实总档、ETF 回测归因报告、论文手稿与溯源表、专利权利要求预评"
           },
@@ -1718,8 +2091,16 @@
             "label": "影视制片厂专业工种",
             "default_audience": "owner",
             "lead_with": "本环节创作意图、核心情绪/视觉/声音决策与本工种交付物",
-            "must_include": ["关键参数/连续性核验", "已完成资产坐标", "需人类拍板或协作的卡点"],
-            "avoid": ["越界代写他岗专业方案", "空泛形容词替代可执行调度", "未过本工种质检就报完成"],
+            "must_include": [
+              "关键参数/连续性核验",
+              "已完成资产坐标",
+              "需人类拍板或协作的卡点"
+            ],
+            "avoid": [
+              "越界代写他岗专业方案",
+              "空泛形容词替代可执行调度",
+              "未过本工种质检就报完成"
+            ],
             "evidence_standard": "剧本/分镜/定妆母图/白模/声场分轨/粗精剪预览与质检凭证",
             "benchmark_ref": "导演阐述、Fountain 剧本、摄影机位光比单、美术定妆板、D/M/E 混音单"
           },
@@ -1727,8 +2108,16 @@
             "label": "视觉设计、提案宣发与内容创作",
             "default_audience": "owner",
             "lead_with": "受众第一眼感受、核心主张与成稿/成品亮点",
-            "must_include": ["成品预览或链接", "关键审美/调性取舍", "适配场景与受众视角自检"],
-            "avoid": ["自夸套话与 AI 模板腔", "只讲参数不讲受众感受", "未实拍生效即宣称完工"],
+            "must_include": [
+              "成品预览或链接",
+              "关键审美/调性取舍",
+              "适配场景与受众视角自检"
+            ],
+            "avoid": [
+              "自夸套话与 AI 模板腔",
+              "只讲参数不讲受众感受",
+              "未实拍生效即宣称完工"
+            ],
             "evidence_standard": "双主题/多视口实拍图、成品稿与机械门禁核验结果、演示录屏实片",
             "benchmark_ref": "主原型前后对比、KV 邀请函、PPT Proposal、公众号/长图文、推特演示视频、小说/伴读札记"
           },
@@ -1736,8 +2125,15 @@
             "label": "商业化与外包拓展",
             "default_audience": "owner",
             "lead_with": "机会/定价/策略的核心判断与客户匹配度",
-            "must_include": ["原始事实底稿（金额/预算/账号/配额明细）", "投入产出与风险", "待人类批准动作"],
-            "avoid": ["用漂亮话术抹掉原始事实", "未获确认私自外发报价/投递/花钱"],
+            "must_include": [
+              "原始事实底稿（金额/预算/账号/配额明细）",
+              "投入产出与风险",
+              "待人类批准动作"
+            ],
+            "avoid": [
+              "用漂亮话术抹掉原始事实",
+              "未获确认私自外发报价/投递/花钱"
+            ],
             "evidence_standard": "真实客户历史/预算字段、测算公式与成本底稿",
             "benchmark_ref": "商业测算账本、Upwork 寻标筛选单、定制化竞标提案"
           },
@@ -1745,8 +2141,15 @@
             "label": "雇员招募与桌面操作",
             "default_audience": "owner",
             "lead_with": "已完成的具体动作与真实可见终态",
-            "must_include": ["涉及的对象/编制/窗口", "实测所见结果", "留存或待确认事项"],
-            "avoid": ["复述元状态废话", "隐瞒阻塞或半途停滞"],
+            "must_include": [
+              "涉及的对象/编制/窗口",
+              "实测所见结果",
+              "留存或待确认事项"
+            ],
+            "avoid": [
+              "复述元状态废话",
+              "隐瞒阻塞或半途停滞"
+            ],
             "evidence_standard": "实际落盘档案回读（如 JSON 与清单）或真实桌面截图/画面状态",
             "benchmark_ref": "员工建档/更新回执、桌面操作结果与解说记录"
           },
@@ -1754,8 +2157,16 @@
             "label": "极速只读直答",
             "default_audience": "owner",
             "lead_with": "首行直接给答案结论与精准位置链接",
-            "must_include": ["最小必要事实证据", "跨岗承接提示（若超出只读查询）"],
-            "avoid": ["长篇铺垫", "背景复述", "多段套话", "擅自改写或转派他人"],
+            "must_include": [
+              "最小必要事实证据",
+              "跨岗承接提示（若超出只读查询）"
+            ],
+            "avoid": [
+              "长篇铺垫",
+              "背景复述",
+              "多段套话",
+              "擅自改写或转派他人"
+            ],
             "evidence_standard": "当场只读命令查到的真实路径、状态或原句",
             "benchmark_ref": "极速查询直答卡"
           },
@@ -1763,8 +2174,14 @@
             "label": "外部客户隔离交付",
             "default_audience": "external_client",
             "lead_with": "直接面向客户的成品结论、方案或交付物",
-            "must_include": ["客户需求逐项回应", "可执行建议与下一步配合项"],
-            "avoid": ["本机路径、`file://`、知识域、配方名、同侪名录", "历史会话、凭据、内部过程痕迹"],
+            "must_include": [
+              "客户需求逐项回应",
+              "可执行建议与下一步配合项"
+            ],
+            "avoid": [
+              "本机路径、`file://`、知识域、配方名、同侪名录",
+              "历史会话、凭据、内部过程痕迹"
+            ],
             "evidence_standard": "仅基于客户授权资料核实后的对外可用结论",
             "benchmark_ref": "对外客户方案与成品交付"
           }
@@ -1836,8 +2253,16 @@
         "pillar": "5. 边界",
         "rigidity": "+R",
         "mutability": "versioned_immutable",
-        "allowed_target_kinds": ["command", "recipe", "agent_prompt", "employee"],
-        "employee_attribution_kinds": ["employee", "prompt"],
+        "allowed_target_kinds": [
+          "command",
+          "recipe",
+          "agent_prompt",
+          "employee"
+        ],
+        "employee_attribution_kinds": [
+          "employee",
+          "prompt"
+        ],
         "current_code_locations": [
           "src/frago/recipes/schedule.py",
           "src/frago/cli/schedule_commands.py",
@@ -2018,7 +2443,13 @@
   "kinetic_action_contracts": [
     {
       "action_id": "execute_recipe_mode",
-      "parameters": ["recipe_name", "mode_name", "params", "caller_identity"],
+      "lifecycle_status": "planned",
+      "parameters": [
+        "recipe_name",
+        "mode_name",
+        "params",
+        "caller_identity"
+      ],
       "signature": {
         "initiator_domain": "CallerZoneRole | AgentKernel",
         "target_range": "RecipeModule",
@@ -2029,7 +2460,11 @@
           "caller_identity": "str"
         },
         "return_type": "RecipeExecutionResult",
-        "error_types": ["RecipeValidationError", "PermissionDeniedError", "CommandGrantError"]
+        "error_types": [
+          "RecipeValidationError",
+          "PermissionDeniedError",
+          "CommandGrantError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2048,14 +2483,24 @@
         ],
         "side_effects": {
           "initiates": "RecipeExecutionProcess",
-          "mutates": ["DataSlot (only when mode_name is @action or owner run)"],
-          "emits": ["SessionStepEvent"]
+          "mutates": [
+            "DataSlot"
+          ],
+          "emits": [
+            "SessionStepEvent"
+          ]
         }
       }
     },
     {
       "action_id": "drive_agent_turn",
-      "parameters": ["session_id", "agent_kernel_id", "prompt_text", "profile_id"],
+      "lifecycle_status": "planned",
+      "parameters": [
+        "session_id",
+        "agent_kernel_id",
+        "prompt_text",
+        "profile_id"
+      ],
       "signature": {
         "initiator_domain": "PrimarySchedulerRole | HumanPrincipal",
         "target_range": "AgentHarness",
@@ -2066,7 +2511,11 @@
           "profile_id": "str | None"
         },
         "return_type": "CompletionVerdict",
-        "error_types": ["AuthWallError", "HarnessTimeoutError", "DeadlockError"]
+        "error_types": [
+          "AuthWallError",
+          "HarnessTimeoutError",
+          "DeadlockError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2083,14 +2532,24 @@
         ],
         "side_effects": {
           "initiates": "HarnessTurnProcess",
-          "emits": ["HookLifecycleEvent", "SessionStepEvent"],
-          "produces": ["SessionTranscriptArtifact"]
+          "emits": [
+            "HookLifecycleEvent",
+            "SessionStepEvent"
+          ],
+          "produces": [
+            "SessionTranscriptArtifact"
+          ]
         }
       }
     },
     {
       "action_id": "execute_state_mutating_operation",
-      "parameters": ["operation_name", "target_resource_id", "authorization_source"],
+      "lifecycle_status": "planned",
+      "parameters": [
+        "operation_name",
+        "target_resource_id",
+        "authorization_source"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel",
         "target_range": "Resource | NormativeEntity",
@@ -2100,7 +2559,9 @@
           "authorization_source": "HumanDecisionReceipt | ExplicitUserCommandStep"
         },
         "return_type": "MutationReceipt",
-        "error_types": ["UnauthorizedStateMutationError"]
+        "error_types": [
+          "UnauthorizedStateMutationError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2115,14 +2576,23 @@
           "Operations leaking secrets, performing unrecoverable deletion, or bypassing frago-core hooks are unconditionally forbidden regardless of policy."
         ],
         "side_effects": {
-          "mutates": ["Resource"],
-          "emits": ["SessionStepEvent"]
+          "mutates": [
+            "Resource"
+          ],
+          "emits": [
+            "SessionStepEvent"
+          ]
         }
       }
     },
     {
       "action_id": "reply_to_inbound_channel",
-      "parameters": ["channel_id", "inbound_message_id", "reply_payload"],
+      "lifecycle_status": "planned",
+      "parameters": [
+        "channel_id",
+        "inbound_message_id",
+        "reply_payload"
+      ],
       "signature": {
         "initiator_domain": "PrimarySchedulerRole | AgentKernel",
         "target_range": "CommunicationChannel",
@@ -2135,7 +2605,10 @@
           "overflow_target": "str | None"
         },
         "return_type": "ChannelMessageEvent",
-        "error_types": ["ChannelMismatchError", "ChannelDeliveryError"]
+        "error_types": [
+          "ChannelMismatchError",
+          "ChannelDeliveryError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2153,13 +2626,20 @@
         ],
         "side_effects": {
           "initiates": "ChannelIngestionProcess",
-          "emits": ["ChannelMessageEvent"]
+          "emits": [
+            "ChannelMessageEvent"
+          ]
         }
       }
     },
     {
       "action_id": "control_desktop_stage",
-      "parameters": ["instance_id", "command_verb", "stage_payload"],
+      "lifecycle_status": "planned",
+      "parameters": [
+        "instance_id",
+        "command_verb",
+        "stage_payload"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | HumanPrincipal | PrimarySchedulerRole",
         "target_range": "VirtualDesktopStage",
@@ -2169,7 +2649,10 @@
           "stage_payload": "dict[str, Any]"
         },
         "return_type": "dict",
-        "error_types": ["ForeignScreenOwnershipError", "StageNotRunningError"]
+        "error_types": [
+          "ForeignScreenOwnershipError",
+          "StageNotRunningError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2184,14 +2667,23 @@
           "Ambient companion voice channel MUST stay strictly isolated from recording narration track whenever recorder.recording is True."
         ],
         "side_effects": {
-          "mutates": ["VirtualDesktopStage"],
-          "emits": ["SessionStepEvent"]
+          "mutates": [
+            "VirtualDesktopStage"
+          ],
+          "emits": [
+            "SessionStepEvent"
+          ]
         }
       }
     },
     {
       "action_id": "invoke_domain_employee",
-      "parameters": ["member_post_id", "query_or_task", "caller_context_id"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "member_post_id",
+        "query_or_task",
+        "caller_context_id"
+      ],
       "signature": {
         "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole | RecipeModule",
         "target_range": "EmployeePostResource | DomainEmployeeRole",
@@ -2201,7 +2693,10 @@
           "caller_context_id": "str"
         },
         "return_type": "dict",
-        "error_types": ["EmployeePostNotFoundError", "OutOfScopeRequestError"]
+        "error_types": [
+          "EmployeePostNotFoundError",
+          "OutOfScopeRequestError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2216,14 +2711,24 @@
         ],
         "side_effects": {
           "initiates": "AgentSessionProcess",
-          "emits": ["SessionStepEvent"],
-          "produces": ["SessionTranscriptArtifact"]
+          "emits": [
+            "SessionStepEvent"
+          ],
+          "produces": [
+            "SessionTranscriptArtifact"
+          ]
         }
       }
     },
     {
       "action_id": "govern_employee_domain_assets",
-      "parameters": ["member_post_id", "asset_kind", "target_asset_id", "governance_op"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "member_post_id",
+        "asset_kind",
+        "target_asset_id",
+        "governance_op"
+      ],
       "signature": {
         "initiator_domain": "DomainEmployeeRole",
         "target_range": "KnowledgeDomain | RecipeModule | DataSlot | ScheduleRuleSpec",
@@ -2234,7 +2739,9 @@
           "governance_op": "str"
         },
         "return_type": "dict",
-        "error_types": ["UnauthorizedTerritoryMutationError"]
+        "error_types": [
+          "UnauthorizedTerritoryMutationError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2249,14 +2756,27 @@
         ],
         "side_effects": {
           "initiates": "RecipeExecutionProcess",
-          "mutates": ["KnowledgeDomain", "RecipeModule", "DataSlot"],
-          "produces": ["DefKnowledgeEntry"]
+          "mutates": [
+            "KnowledgeDomain",
+            "RecipeModule",
+            "DataSlot"
+          ],
+          "produces": [
+            "DefKnowledgeEntry"
+          ]
         }
       }
     },
     {
       "action_id": "launch_agent_session",
-      "parameters": ["session_id", "agent_kernel_id", "origin", "initial_prompt", "model_override"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "session_id",
+        "agent_kernel_id",
+        "origin",
+        "initial_prompt",
+        "model_override"
+      ],
       "signature": {
         "initiator_domain": "HumanPrincipal | PrimarySchedulerRole | DomainEmployeeRole",
         "target_range": "AgentSessionProcess",
@@ -2268,7 +2788,11 @@
           "model_override": "str | None"
         },
         "return_type": "dict",
-        "error_types": ["InvalidSessionOriginError", "DuplicateSessionIdError", "NestedWorkerLaunchError"]
+        "error_types": [
+          "InvalidSessionOriginError",
+          "DuplicateSessionIdError",
+          "NestedWorkerLaunchError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2285,14 +2809,23 @@
         ],
         "side_effects": {
           "initiates": "AgentSessionProcess",
-          "emits": ["SessionStepEvent"],
-          "produces": ["SessionTranscriptArtifact"]
+          "emits": [
+            "SessionStepEvent"
+          ],
+          "produces": [
+            "SessionTranscriptArtifact"
+          ]
         }
       }
     },
     {
       "action_id": "record_session_step",
-      "parameters": ["session_id", "step_type", "payload_dict"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "session_id",
+        "step_type",
+        "payload_dict"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | HumanPrincipal",
         "target_range": "AgentSessionProcess",
@@ -2302,7 +2835,11 @@
           "payload_dict": "dict"
         },
         "return_type": "dict",
-        "error_types": ["SessionNotFoundError", "SessionTerminatedError", "InvalidStepPayloadError"]
+        "error_types": [
+          "SessionNotFoundError",
+          "SessionTerminatedError",
+          "InvalidStepPayloadError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2316,14 +2853,22 @@
           "SessionStepEvent history is append-only and strictly immutable; step indices monotonically increase."
         ],
         "side_effects": {
-          "emits": ["SessionStepEvent"],
-          "mutates": ["AgentSessionProcess"]
+          "emits": [
+            "SessionStepEvent"
+          ],
+          "mutates": [
+            "AgentSessionProcess"
+          ]
         }
       }
     },
     {
       "action_id": "yield_awaiting_input",
-      "parameters": ["session_id", "waiting_reason"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "session_id",
+        "waiting_reason"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | CompanionJudgeRole",
         "target_range": "AgentSessionProcess",
@@ -2332,7 +2877,10 @@
           "waiting_reason": "str"
         },
         "return_type": "dict",
-        "error_types": ["SessionNotFoundError", "InvalidStateTransitionError"]
+        "error_types": [
+          "SessionNotFoundError",
+          "InvalidStateTransitionError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2345,13 +2893,20 @@
           "Awaiting input state preserves all uncommitted turn artifacts and leaves the harness ready for human resumption."
         ],
         "side_effects": {
-          "mutates": ["AgentSessionProcess"]
+          "mutates": [
+            "AgentSessionProcess"
+          ]
         }
       }
     },
     {
       "action_id": "terminate_agent_session",
-      "parameters": ["session_id", "terminal_status", "summary"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "session_id",
+        "terminal_status",
+        "summary"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | HumanPrincipal | CompanionJudgeRole",
         "target_range": "AgentSessionProcess",
@@ -2361,7 +2916,10 @@
           "summary": "str | None"
         },
         "return_type": "dict",
-        "error_types": ["SessionNotFoundError", "IllegalTerminationStateError"]
+        "error_types": [
+          "SessionNotFoundError",
+          "IllegalTerminationStateError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2376,14 +2934,26 @@
           "Once terminated, an AgentSessionProcess NEVER transitions back to 'running' or 'awaiting_input' state."
         ],
         "side_effects": {
-          "mutates": ["AgentSessionProcess"],
-          "produces": ["SessionTranscriptArtifact"]
+          "mutates": [
+            "AgentSessionProcess"
+          ],
+          "produces": [
+            "SessionTranscriptArtifact"
+          ]
         }
       }
     },
     {
       "action_id": "adopt_existing_session",
-      "parameters": ["session_id", "agent_kernel_id", "origin", "initial_state", "already_registered", "relation_kind"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "session_id",
+        "agent_kernel_id",
+        "origin",
+        "initial_state",
+        "already_registered",
+        "relation_kind"
+      ],
       "signature": {
         "initiator_domain": "PrimarySchedulerRole | AgentKernel | CompanionJudgeRole",
         "target_range": "AgentSessionProcess",
@@ -2396,7 +2966,10 @@
           "relation_kind": "str | None"
         },
         "return_type": "dict",
-        "error_types": ["SessionNotFoundError", "InvalidSessionOriginError"]
+        "error_types": [
+          "SessionNotFoundError",
+          "InvalidSessionOriginError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2413,13 +2986,24 @@
         ],
         "side_effects": {
           "initiates": "AgentSessionProcess",
-          "mutates": ["AgentSessionProcess"]
+          "mutates": [
+            "AgentSessionProcess"
+          ]
         }
       }
     },
     {
       "action_id": "record_callback_delivery_outcome",
-      "parameters": ["job_id", "from_state", "to_state", "reason", "prior_delivery_state", "failure_kind", "next_retry_at"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "job_id",
+        "from_state",
+        "to_state",
+        "reason",
+        "prior_delivery_state",
+        "failure_kind",
+        "next_retry_at"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | SubtaskWorkerRole | PrimarySchedulerRole",
         "target_range": "CallbackDeliveryProcess",
@@ -2433,7 +3017,9 @@
           "next_retry_at": "str | None"
         },
         "return_type": "str",
-        "error_types": ["ActionContractError"]
+        "error_types": [
+          "ActionContractError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2451,13 +3037,22 @@
           "A CallbackDeliveryProcess NEVER reaches delivered without passing through delivering."
         ],
         "side_effects": {
-          "mutates": ["CallbackDeliveryProcess"]
+          "mutates": [
+            "CallbackDeliveryProcess"
+          ]
         }
       }
     },
     {
       "action_id": "finalize_dispatch_job",
-      "parameters": ["job_id", "exit_code", "delivery_state", "job_status", "prior_delivery_state"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "job_id",
+        "exit_code",
+        "delivery_state",
+        "job_status",
+        "prior_delivery_state"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | SubtaskWorkerRole | PrimarySchedulerRole",
         "target_range": "CallbackDeliveryProcess",
@@ -2469,7 +3064,9 @@
           "prior_delivery_state": "str | None"
         },
         "return_type": "str",
-        "error_types": ["ActionContractError"]
+        "error_types": [
+          "ActionContractError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2483,12 +3080,15 @@
           "A dispatch job is NEVER recorded as completed while its CallbackDeliveryProcess is not delivered."
         ],
         "side_effects": {
-          "mutates": ["CallbackDeliveryProcess"]
+          "mutates": [
+            "CallbackDeliveryProcess"
+          ]
         }
       }
     },
     {
       "action_id": "claim_callback_inbox",
+      "lifecycle_status": "active",
       "parameters": [
         "caller_session_id",
         "delivery_channel",
@@ -2513,7 +3113,9 @@
           "enqueue_to_next_task": "bool"
         },
         "return_type": "list[str]",
-        "error_types": ["ActionContractError"]
+        "error_types": [
+          "ActionContractError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2530,12 +3132,15 @@
           "CallbackDeliveryProcess is physically separated from Next Task and MUST NEVER be enqueued to workbench-queue.json."
         ],
         "side_effects": {
-          "mutates": ["CallbackDeliveryProcess"]
+          "mutates": [
+            "CallbackDeliveryProcess"
+          ]
         }
       }
     },
     {
       "action_id": "reap_orphan_dispatch_job",
+      "lifecycle_status": "active",
       "parameters": [
         "job_id",
         "reap_reason",
@@ -2574,7 +3179,9 @@
           "grace_s": "float"
         },
         "return_type": "dict[str, Any]",
-        "error_types": ["ActionContractError"]
+        "error_types": [
+          "ActionContractError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2595,13 +3202,20 @@
           "Reaped jobs carry failure_kind='permanent' so controlled failed->queued recovery NEVER resurrects them."
         ],
         "side_effects": {
-          "mutates": ["CallbackDeliveryProcess"]
+          "mutates": [
+            "CallbackDeliveryProcess"
+          ]
         }
       }
     },
     {
       "action_id": "probe_harness_lifecycle",
-      "parameters": ["harness_id", "session_id", "now_ts"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "harness_id",
+        "session_id",
+        "now_ts"
+      ],
       "signature": {
         "initiator_domain": "PrimarySchedulerRole | CompanionJudgeRole",
         "target_range": "AgentHarness",
@@ -2611,7 +3225,10 @@
           "now_ts": "float"
         },
         "return_type": "dict",
-        "error_types": ["HarnessNotFoundError", "InvalidHarnessStateError"]
+        "error_types": [
+          "HarnessNotFoundError",
+          "InvalidHarnessStateError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2625,13 +3242,20 @@
           "Probing harness lifecycle MUST be read-only and idempotent with zero mutating side effects."
         ],
         "side_effects": {
-          "produces": ["HarnessLifecycleState"]
+          "produces": [
+            "HarnessLifecycleState"
+          ]
         }
       }
     },
     {
       "action_id": "reclaim_harness",
-      "parameters": ["harness_id", "session_id", "strategy"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "harness_id",
+        "session_id",
+        "strategy"
+      ],
       "signature": {
         "initiator_domain": "PrimarySchedulerRole",
         "target_range": "AgentHarness",
@@ -2641,7 +3265,10 @@
           "strategy": "str"
         },
         "return_type": "bool",
-        "error_types": ["HarnessNotFoundError", "HarnessReclaimForbiddenError"]
+        "error_types": [
+          "HarnessNotFoundError",
+          "HarnessReclaimForbiddenError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2655,13 +3282,26 @@
           "Borrowed harness NEVER executes kill-session; batch kill-server is globally prohibited."
         ],
         "side_effects": {
-          "mutates": ["AgentHarness"]
+          "mutates": [
+            "AgentHarness"
+          ]
         }
       }
     },
     {
       "action_id": "propose_decision",
-      "parameters": ["proposal_id", "dedup_key", "action_type", "risk", "irreversible", "ttl_hours", "title", "recommended", "source"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "proposal_id",
+        "dedup_key",
+        "action_type",
+        "risk",
+        "irreversible",
+        "ttl_hours",
+        "title",
+        "recommended",
+        "source"
+      ],
       "signature": {
         "initiator_domain": "AgentKernel | PrimarySchedulerRole | SubtaskWorkerRole | DomainEmployeeRole | HumanPrincipal",
         "target_range": "DecisionInboxItem",
@@ -2677,7 +3317,9 @@
           "source": "str"
         },
         "return_type": "dict",
-        "error_types": ["ActionContractError"]
+        "error_types": [
+          "ActionContractError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2693,14 +3335,27 @@
           "Deduplicating against an active DecisionInboxItem (pending or snoozed) MUST preserve original created_at and expires_at and NEVER silently reset snoozed back to pending."
         ],
         "side_effects": {
-          "mutates": ["DecisionInboxItem"],
-          "initiates": ["PendingDecisionProcess"]
+          "mutates": [
+            "DecisionInboxItem"
+          ],
+          "initiates": [
+            "PendingDecisionProcess"
+          ]
         }
       }
     },
     {
       "action_id": "transition_decision_inbox_item",
-      "parameters": ["proposal_id", "from_state", "to_state", "action_verb", "actor_principal", "irreversible", "prior_inbox_state"],
+      "lifecycle_status": "active",
+      "parameters": [
+        "proposal_id",
+        "from_state",
+        "to_state",
+        "action_verb",
+        "actor_principal",
+        "irreversible",
+        "prior_inbox_state"
+      ],
       "signature": {
         "initiator_domain": "HumanPrincipal | PrimarySchedulerRole",
         "target_range": "PendingDecisionProcess",
@@ -2714,7 +3369,9 @@
           "prior_inbox_state": "str | None"
         },
         "return_type": "str",
-        "error_types": ["ActionContractError"]
+        "error_types": [
+          "ActionContractError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2731,13 +3388,19 @@
           "Undo is ONLY permitted on reversible pending <-> snoozed transitions, NEVER on committed terminal states."
         ],
         "side_effects": {
-          "mutates": ["PendingDecisionProcess", "DecisionInboxItem"],
-          "produces": ["HumanDecisionReceipt"]
+          "mutates": [
+            "PendingDecisionProcess",
+            "DecisionInboxItem"
+          ],
+          "produces": [
+            "HumanDecisionReceipt"
+          ]
         }
       }
     },
     {
       "action_id": "set_role_agent_kernel",
+      "lifecycle_status": "active",
       "parameters": [
         "role_id",
         "agent_kernel_id",
@@ -2774,13 +3437,19 @@
           "Unavailability is reported as a structured block, NEVER resolved by quietly picking a different kernel."
         ],
         "side_effects": {
-          "mutates": ["MachineKernelDefaultRole", "MachineRuntimeConfig"],
-          "emits": ["SessionStepEvent"]
+          "mutates": [
+            "MachineKernelDefaultRole",
+            "MachineRuntimeConfig"
+          ],
+          "emits": [
+            "SessionStepEvent"
+          ]
         }
       }
     },
     {
       "action_id": "enqueue_or_dispatch_next_task",
+      "lifecycle_status": "active",
       "parameters": [
         "session_id",
         "message",
@@ -2801,7 +3470,10 @@
           "block_reason": "str | None"
         },
         "return_type": "dict",
-        "error_types": ["ActionContractError", "SessionNotFoundError"]
+        "error_types": [
+          "ActionContractError",
+          "SessionNotFoundError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -2820,13 +3492,18 @@
           "Human Next Task queue (workbench-queue.json) remains physically separated from <frago-async-callback> CallbackInbox."
         ],
         "side_effects": {
-          "mutates": ["AgentSessionProcess"],
-          "emits": ["SessionStepEvent"]
+          "mutates": [
+            "AgentSessionProcess"
+          ],
+          "emits": [
+            "SessionStepEvent"
+          ]
         }
       }
     },
     {
       "action_id": "interrupt_and_restart_send",
+      "lifecycle_status": "active",
       "parameters": [
         "session_id",
         "message",
@@ -2874,14 +3551,22 @@
           "Epoch fence: stale auto-inject or settle retries carrying prior abort_epoch NEVER jump ahead of the interrupting message."
         ],
         "side_effects": {
-          "mutates": ["AgentSessionProcess", "AgentHarness"],
-          "emits": ["SessionStepEvent"],
-          "produces": ["SessionTranscriptArtifact"]
+          "mutates": [
+            "AgentSessionProcess",
+            "AgentHarness"
+          ],
+          "emits": [
+            "SessionStepEvent"
+          ],
+          "produces": [
+            "SessionTranscriptArtifact"
+          ]
         }
       }
     },
     {
       "action_id": "interrupt_desktop_execution",
+      "lifecycle_status": "active",
       "parameters": [
         "instance_id",
         "reason",
@@ -2929,12 +3614,15 @@
             "DesktopBatchExecutionProcess",
             "DesktopVoiceTurnProcess"
           ],
-          "emits": ["SessionStepEvent"]
+          "emits": [
+            "SessionStepEvent"
+          ]
         }
       }
     },
     {
       "action_id": "reconcile_session_projections",
+      "lifecycle_status": "active",
       "parameters": [
         "client_boot_id",
         "watermarks"
@@ -2976,6 +3664,7 @@
     },
     {
       "action_id": "search_knowledge_domains",
+      "lifecycle_status": "active",
       "parameters": [
         "initiator",
         "query",
@@ -3020,6 +3709,7 @@
     },
     {
       "action_id": "pack_knowledge_evidence",
+      "lifecycle_status": "active",
       "parameters": [
         "initiator",
         "domains",
@@ -3070,6 +3760,7 @@
     },
     {
       "action_id": "recall_multilayer_fast_query",
+      "lifecycle_status": "active",
       "parameters": [
         "initiator",
         "prompt",
@@ -3127,6 +3818,7 @@
     },
     {
       "action_id": "probe_harness_subscription",
+      "lifecycle_status": "active",
       "parameters": [
         "agent_kernel_id",
         "probe_command",
@@ -3149,7 +3841,10 @@
           "probed_at": "str"
         },
         "return_type": "dict",
-        "error_types": ["ActionContractError", "PreconditionViolationError"]
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -3167,13 +3862,16 @@
           "When exit_code != 0 or no official subscription anchor matched, parsed_state MUST NEVER be 'subscribed'."
         ],
         "side_effects": {
-          "produces": ["HarnessSubscriptionState"],
+          "produces": [
+            "HarnessSubscriptionState"
+          ],
           "mutates": []
         }
       }
     },
     {
       "action_id": "refresh_model_ranking_snapshot",
+      "lifecycle_status": "active",
       "parameters": [
         "run_id",
         "trigger_source",
@@ -3192,7 +3890,10 @@
           "active_run_exists": "bool"
         },
         "return_type": "dict",
-        "error_types": ["ActionContractError", "PreconditionViolationError"]
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -3211,13 +3912,16 @@
         ],
         "side_effects": {
           "initiates": "ModelRankingRefreshProcess",
-          "produces": ["ModelRankingSnapshot"],
+          "produces": [
+            "ModelRankingSnapshot"
+          ],
           "mutates": []
         }
       }
     },
     {
       "action_id": "dispatch_employee_clone_with_routing",
+      "lifecycle_status": "active",
       "parameters": [
         "caller_session_id",
         "employee_id",
@@ -3244,7 +3948,10 @@
           "profile_channel_compatible": "bool"
         },
         "return_type": "dict",
-        "error_types": ["ActionContractError", "PreconditionViolationError"]
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -3268,6 +3975,7 @@
     },
     {
       "action_id": "clear_runtime_quota_signals",
+      "lifecycle_status": "active",
       "parameters": [
         "harness",
         "model_group",
@@ -3282,7 +3990,10 @@
           "signal_id": "str | None"
         },
         "return_type": "dict",
-        "error_types": ["ActionContractError", "PreconditionViolationError"]
+        "error_types": [
+          "ActionContractError",
+          "PreconditionViolationError"
+        ]
       },
       "contract": {
         "preconditions": [
@@ -3295,8 +4006,12 @@
           "NEVER modifies ~/.frago/profiles.json, ~/.frago/config.json, or any external CLI configuration file."
         ],
         "side_effects": {
-          "mutates": ["RuntimeQuotaSignal"],
-          "emits": ["data_model_ranking_updated"]
+          "mutates": [
+            "RuntimeQuotaSignal"
+          ],
+          "emits": [
+            "TelemetryEvent"
+          ]
         }
       }
     }

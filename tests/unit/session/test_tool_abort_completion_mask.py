@@ -52,6 +52,22 @@ def _make_onto_rec(
 
 
 def _backdate_store_record(store_path: Path, session_id: str, updated_at: int) -> None:
+    import sqlite3
+
+    from frago.session.store import resolve_session_db_paths
+
+    db_path, _, _ = resolve_session_db_paths(store_path)
+    if db_path.is_file():
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                "UPDATE session_state SET updated_at = ? WHERE session_id = ?",
+                (int(updated_at), session_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return
     data = json.loads(store_path.read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
         data["sessions"][session_id]["updated_at"] = updated_at
@@ -986,16 +1002,21 @@ class TestCancelledEndToEndReadPathProtection:
         changed = store.batch_reconcile_states([(sid, "error", "process_terminated_mid_turn")])
         assert changed == 0
 
-        # 6. 落盘回读持久化本体存储：cancelled 与原 summary 毫发无损
-        disk_data = json.loads(store_path.read_text(encoding="utf-8"))
-        disk_rec = disk_data["sessions"][sid]
-        assert disk_rec["lifecycle_state"] == "cancelled"
-        assert disk_rec["summary"] == "user_cancelled"
+        # 6. 落盘回读持久化本体存储（SQLite 单库重开校验）：cancelled 与原 summary 毫发无损
+        reopened = SessionOntologyStore(
+            store_path,
+            legacy_ledger_path=tmp_path / "agent-launches.json",
+        )
+        disk_rec = reopened.get(sid)
+        assert disk_rec is not None
+        assert disk_rec.lifecycle_state == "cancelled"
+        assert disk_rec.summary == "user_cancelled"
 
 
 def test_agy_moment_uses_latest_of_summary_transcript_and_last_reply(tmp_path, monkeypatch) -> None:
     """Antigravity 摘要库时间戳滞后时，最后活动时间必须取摘要库、实时日志 mtime 与最后回复三者最新值。"""
     import os
+
     from frago.session import agy_store, record_reader
 
     transcript = tmp_path / "transcript.jsonl"

@@ -24,17 +24,22 @@ import pytest
 from frago.ontology import (
     BUILTIN_DEFINED_CLASSES,
     Capability,
-    FivePillarShadowProjector,
+    OntologyGraph,
     ProjectionValidationError,
+    project_recipe_exposure_dict,
+    project_recipe_metadata_dict,
 )
 from frago.server import security
 
 
 def _recipe_graph(modes: dict[str, str]):
     """A projected recipe, as the ontology sees one."""
-    projector = FivePillarShadowProjector()
-    projector.project_recipe({"name": "candidate", "version": "1.0.0", "modes": modes})
-    return projector.graph
+    graph = OntologyGraph()
+    project_recipe_metadata_dict(
+        {"name": "candidate", "version": "1.0.0", "modes": modes},
+        graph=graph,
+    )
+    return graph
 
 
 class TestTheAxiomReadsReachabilityNotDeclaration:
@@ -73,35 +78,35 @@ class TestTheAxiomReadsReachabilityNotDeclaration:
 
 class TestTheProjectionAgreesWithTheAxiom:
     def test_an_export_only_recipe_projects(self):
-        projector = FivePillarShadowProjector()
-        projector.project_recipe({"name": "candidate", "modes": {"stats": "export_readonly"}})
-        policy = projector.project_recipe_exposure(
-            {"recipe_name": "candidate", "access": "public"}
+        graph = _recipe_graph({"stats": "export_readonly"})
+        policy = project_recipe_exposure_dict(
+            {"recipe_name": "candidate", "access": "public"},
+            graph=graph,
         )
         assert policy.ontological_id() == "exposure:candidate:public@1.0.0"
 
     def test_a_reachable_write_is_refused(self):
-        projector = FivePillarShadowProjector()
-        projector.project_recipe({"name": "candidate", "modes": {"stats": "export_readonly"}})
+        graph = _recipe_graph({"stats": "export_readonly"})
         with pytest.raises(ProjectionValidationError, match="PublicExposableRecipe"):
-            projector.project_recipe_exposure(
+            project_recipe_exposure_dict(
                 {
                     "recipe_name": "candidate",
                     "access": "public",
                     "unargued_anon_write": True,
-                }
+                },
+                graph=graph,
             )
 
     def test_a_page_that_calls_its_own_backend_is_refused(self):
-        projector = FivePillarShadowProjector()
-        projector.project_recipe({"name": "candidate", "modes": {"stats": "export_readonly"}})
+        graph = _recipe_graph({"stats": "export_readonly"})
         with pytest.raises(ProjectionValidationError, match="PublicExposableRecipe"):
-            projector.project_recipe_exposure(
+            project_recipe_exposure_dict(
                 {
                     "recipe_name": "candidate",
                     "access": "public",
                     "page_calls_api_from_public_page": True,
-                }
+                },
+                graph=graph,
             )
 
     def test_a_recipe_that_was_never_projected_is_not_judged(self):
@@ -110,9 +115,10 @@ class TestTheProjectionAgreesWithTheAxiom:
         Refusing here would turn "the caller did not project the recipe first"
         into a security finding, and the caller is often a CLI that has no graph.
         """
-        projector = FivePillarShadowProjector()
-        policy = projector.project_recipe_exposure(
-            {"recipe_name": "never_seen", "access": "public"}
+        graph = OntologyGraph()
+        policy = project_recipe_exposure_dict(
+            {"recipe_name": "never_seen", "access": "public"},
+            graph=graph,
         )
         assert policy.ontological_id() == "exposure:never_seen:public@1.0.0"
 

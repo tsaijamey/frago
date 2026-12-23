@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import logging
 import os
 from typing import Any, Literal
 
@@ -46,6 +47,7 @@ from frago.server.services.employee_usage import (
     get_employee_usage_and_work_summary,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -400,8 +402,14 @@ async def _upsert(member_post_id: str, request: EmployeeUpsertRequest) -> dict[s
             skills=request.skills,
             color=request.color,
         )
-    except (ValueError, ContractViolationError) as e:
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except ContractViolationError as e:
+        logger.warning("Employee upsert contract rejected for '%s': %s", member_post_id, e)
+        raise HTTPException(
+            status_code=400,
+            detail="员工编制配置不符合系统校验规则，请检查岗位名称、内核或领地参数后重试。",
+        ) from e
 
     if not os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("FRAGO_EMPLOYEE_AUTO_SCHEDULE") == "1":
         def _auto_schedule() -> EmployeePostRecord:
@@ -478,7 +486,15 @@ async def register_employee_data(
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except ContractViolationError as e:
-        raise HTTPException(status_code=403, detail=str(e)) from e
+        logger.warning(
+            "Employee data registration contract rejected for '%s': %s",
+            member_post_id,
+            e,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="当前操作超出该员工的授权领地范围，已被拒绝。",
+        ) from e
 
 
 @router.post("/employees/{member_post_id}/sync-ledger")
@@ -545,8 +561,14 @@ async def update_employee_avatar_micah(
         return _post_payload(record)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    except (ValueError, ProjectionValidationError) as e:
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except ProjectionValidationError as e:
+        logger.warning("Employee avatar update projection rejected for '%s': %s", member_post_id, e)
+        raise HTTPException(
+            status_code=400,
+            detail="头像配置校验未通过，请重新选择头像后重试。",
+        ) from e
 
 
 def _decode_avatar_json_upload(
@@ -630,8 +652,14 @@ async def upload_employee_avatar(
         return _post_payload(record)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    except (ValueError, ProjectionValidationError) as e:
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except ProjectionValidationError as e:
+        logger.warning("Employee avatar upload projection rejected for '%s': %s", member_post_id, e)
+        raise HTTPException(
+            status_code=400,
+            detail="上传的头像校验未通过，请确认图片格式与大小后重试。",
+        ) from e
 
 
 @router.delete("/employees/{member_post_id}/avatar")
@@ -643,8 +671,14 @@ async def reset_employee_avatar(member_post_id: str) -> dict[str, Any]:
         return _post_payload(record)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    except (ValueError, ProjectionValidationError) as e:
+    except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except ProjectionValidationError as e:
+        logger.warning("Employee avatar reset projection rejected for '%s': %s", member_post_id, e)
+        raise HTTPException(
+            status_code=400,
+            detail="重置头像失败，请稍后重试。",
+        ) from e
 
 
 @router.get("/employees/{member_post_id}/avatar/file")

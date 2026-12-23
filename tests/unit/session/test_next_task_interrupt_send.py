@@ -21,23 +21,25 @@ from frago.agent_driver.driver import load_driver
 from frago.ontology import ActionContractError, OntologyIntrospector
 from frago.ontology.projectors import (
     AGENT_CAPABILITY_MATRIX,
-    AGENT_SEND_ACTION_MATRIX,
     CAPABILITY_FALLBACK,
-    get_agent_send_action_capability,
 )
-from frago.ontology.runtime import SESSION_BLOCK_REASONS, STANDARD_CLI_COMMANDS
+from frago.ontology.runtime import SESSION_BLOCK_REASONS
 from frago.server.services import coreagent_runner, session_observer, session_send, workbench_queue
-from frago.session import agy_store, codex_store, opencode_store, record_reader
+from frago.session import record_reader
 from frago.session.adapters.kernel_adapters import OpencodeSessionAdapter
 from frago.session.service import SessionOntologyService
 from frago.session.store import SessionOntologyStore
-
 
 CC_SID = "00a02979-7eb4-5c70-94ae-867c8281e3f6"
 CODEX_SID = "01a01a98-82e9-7013-b24e-e5e91b03995a"
 OC_SID = "ses_058288655ffeYMxYC1AZKCcv56"
 AGY_SID = "f965e2f9-b392-45cd-af06-d2d389d79e82"
 CORE_SID = "core_0e85b8c598db4a7ebc35903990c61c35"
+
+
+@pytest.fixture(autouse=True)
+def _stub_tmux_for_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("frago.server.services.tmux_sessions_service._tmux", lambda *_a, **_k: "")
 
 
 @pytest.fixture
@@ -50,10 +52,9 @@ def onto_service(tmp_path: Path) -> SessionOntologyService:
 
 
 class TestGate1And2OntologyAndProbes:
-    def test_schema_integrity_and_standard_cli_registered(self):
+    def test_schema_integrity_and_session_block_reasons_registered(self):
         errs = OntologyIntrospector().validate_schema_integrity()
         assert errs == []
-        assert "frago.session.send" in STANDARD_CLI_COMMANDS
 
         schema_path = (
             Path(__file__).resolve().parents[3] / "src" / "frago" / "ontology" / "frago.json"
@@ -74,10 +75,8 @@ class TestGate1And2OntologyAndProbes:
     def test_capability_matrix_covers_five_kernels_and_upgrades_opencode_probe(self):
         assert AGENT_CAPABILITY_MATRIX["opencode"]["busy_probe"] != CAPABILITY_FALLBACK
         for kernel in ("claude", "codex", "opencode", "agy", "coreagent"):
-            assert kernel in AGENT_SEND_ACTION_MATRIX
-            for action_name in ("enqueue_or_dispatch_next_task", "interrupt_and_restart_send"):
-                decl = get_agent_send_action_capability(kernel, action_name)
-                assert decl["level"] in {"native", "adapted"}
+            assert kernel in AGENT_CAPABILITY_MATRIX
+            assert "lifecycle_action" in AGENT_CAPABILITY_MATRIX[kernel]
 
     def test_opencode_terminal_busy_and_adapter_probe_align_on_esc_interrupt(self, monkeypatch):
         driver = load_driver("opencode")
@@ -695,6 +694,7 @@ class TestQueueFenceGuard2AndRoutes:
     ):
         """[P1-1] 验证组合锁先 _lock_for 再 cross_process_inject_guard，且外部持 inject 锁时拒绝并发注入。"""
         import contextlib
+
         from frago.session.service import SessionOntologyService
         from frago.session.store import SessionOntologyStore
 
@@ -974,6 +974,7 @@ class TestQueueFenceGuard2AndRoutes:
     def test_borrowed_tmux_target_rejects_blank_string_and_mock_object(self, monkeypatch):
         """[P2-2] 空字符串或 MagicMock 的 tmux_target 不得误判为宿主机借住终端。"""
         from unittest.mock import MagicMock
+
         from frago.server.services import tmux_sessions_service, ui_session_runner
 
         assert session_send._has_borrowed_tmux_target(None) is False

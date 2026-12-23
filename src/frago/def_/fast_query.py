@@ -28,14 +28,12 @@ from typing import Any
 import yaml
 
 from frago.def_ import query_engine, registry
-from frago.ontology.contracts import (
-    ActionSignature,
-    ConditionCheck,
-    OntologicalActionContract,
-    SideEffectSpec,
-    ontological_action,
+from frago.ontology.contracts import ontological_action
+from frago.ontology.metamodel import Actor, OntologyEntity
+from frago.ontology.runtime import (
+    build_pack_knowledge_evidence_contract,
+    build_search_knowledge_domains_contract,
 )
-from frago.ontology.metamodel import Actor, OntologyEntity, Role
 
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
@@ -697,102 +695,10 @@ def _score_document(
     return round(score, 3), matched_fields, snippet
 
 
-# ── 本体闸 3：动作契约定义（与 src/frago/ontology/frago.json 严格一致） ───
+# ── 本体闸 3：动作契约定义（统一经 ontology/runtime.py 从 frago.json 唯一真源构建） ───
 
-SEARCH_KNOWLEDGE_DOMAINS_CONTRACT = OntologicalActionContract(
-    norm_id="search_knowledge_domains",
-    signature=ActionSignature(
-        parameters=("initiator", "query", "domains", "limit", "books_dir"),
-        initiator_types=(Actor, Role),
-        input_types={
-            "query": str,
-            "limit": int,
-        },
-        return_type=dict,
-    ),
-    preconditions=(
-        ConditionCheck(
-            description="query MUST be a non-empty string.",
-            predicate=lambda args: bool(str(args.get("query") or "").strip()),
-        ),
-        ConditionCheck(
-            description="limit MUST be a positive integer between 1 and 500.",
-            predicate=lambda args: 1 <= int(args.get("limit", 0)) <= 500,
-        ),
-    ),
-    postconditions=(
-        ConditionCheck(
-            description="Result MUST contain deterministic hit list and searched_domains audit metadata.",
-            predicate=lambda ctx: isinstance(ctx["result"].get("hits"), list)
-            and isinstance(ctx["result"].get("searched_domains"), list)
-            and len(ctx["result"]["hits"]) <= int(ctx["limit"]),
-        ),
-    ),
-    invariants=(
-        ConditionCheck(
-            description="Strictly read-only with zero filesystem mutations.",
-            predicate=lambda _ctx: True,
-        ),
-    ),
-    side_effects=SideEffectSpec(mutates_targets=(), emits_events=(), produces_artifacts=()),
-)
-
-PACK_KNOWLEDGE_EVIDENCE_CONTRACT = OntologicalActionContract(
-    norm_id="pack_knowledge_evidence",
-    signature=ActionSignature(
-        parameters=(
-            "initiator",
-            "domains",
-            "query",
-            "max_tokens",
-            "cache_reuse",
-            "data_slots",
-            "books_dir",
-        ),
-        initiator_types=(Actor, Role),
-        input_types={
-            "query": str,
-            "cache_reuse": bool,
-        },
-        return_type=dict,
-    ),
-    preconditions=(
-        ConditionCheck(
-            description="At least one of domains, query, or data_slots MUST be provided.",
-            predicate=lambda args: bool(args.get("domains"))
-            or bool(str(args.get("query") or "").strip())
-            or bool(args.get("data_slots")),
-        ),
-        ConditionCheck(
-            description="max_tokens, when supplied, MUST be a positive integer.",
-            predicate=lambda args: args.get("max_tokens") is None
-            or (isinstance(args.get("max_tokens"), int) and int(args["max_tokens"]) > 0),
-        ),
-    ),
-    postconditions=(
-        ConditionCheck(
-            description="packed_tokens MUST NOT exceed budget_tokens, and >50k domains or data_slots MUST be capped <= 25,000 tokens.",
-            predicate=lambda ctx: (
-                int(ctx["result"]["packed_tokens"]) <= int(ctx["result"]["budget_tokens"])
-                and (
-                    ctx["result"]["tier"] not in {"CD_filtered_capped", "DATA_filtered_capped"}
-                    or int(ctx["result"]["packed_tokens"]) <= TIER_CD_HARD_CAP_TOKENS
-                )
-            ),
-        ),
-    ),
-    invariants=(
-        ConditionCheck(
-            description="Strictly read-only; no silent truncation without truncated_notice when docs are excluded.",
-            predicate=lambda ctx: (
-                "result" not in ctx
-                or int(ctx["result"].get("excluded_docs", 0)) == 0
-                or bool(str(ctx["result"].get("truncated_notice") or "").strip())
-            ),
-        ),
-    ),
-    side_effects=SideEffectSpec(mutates_targets=(), emits_events=(), produces_artifacts=()),
-)
+SEARCH_KNOWLEDGE_DOMAINS_CONTRACT = build_search_knowledge_domains_contract()
+PACK_KNOWLEDGE_EVIDENCE_CONTRACT = build_pack_knowledge_evidence_contract()
 
 
 # ── 核心动作 1：跨多域全文与元数据检索 ────────────────────────────────────

@@ -56,7 +56,6 @@ from frago.employee.store import (
     validate_post_id,
 )
 from frago.ontology import (
-    DEFAULT_DOMAIN_REGISTRY,
     DomainClassRegistry,
     DomainEmployeeRuntime,
     EmployeePostProjection,
@@ -68,6 +67,8 @@ from frago.ontology import (
     Role,
     SparqlQuery,
     TriplePattern,
+    get_default_domain_registry,
+    get_default_introspector,
     project_employee_post_dict,
 )
 from frago.ontology.runtime import (
@@ -250,6 +251,34 @@ def _context_block_fingerprint(
     )
 
 
+_RUNTIME_GRAPH_CACHE_LOCK = threading.Lock()
+_RUNTIME_GRAPH_CACHE: dict[
+    tuple[str, int, int],
+    tuple[tuple[tuple[str, int, int, int], ...], DomainEmployeeRuntime, dict[str, EmployeePostProjection]],
+] = {}
+
+
+def _posts_dir_fingerprint(base_dir: Path | None) -> tuple[str, tuple[tuple[str, int, int, int], ...]]:
+    root = employees_dir(base_dir)
+    if not root.is_dir():
+        return str(root), ()
+    entries: list[tuple[str, int, int, int]] = []
+    try:
+        with os.scandir(root) as it:
+            for de in it:
+                if not de.name.endswith(".json") or de.name.startswith("."):
+                    continue
+                try:
+                    st = de.stat()
+                except OSError:
+                    continue
+                entries.append((de.name, st.st_mtime_ns, st.st_size, st.st_ino))
+    except OSError:
+        return str(root), ()
+    entries.sort()
+    return str(root), tuple(entries)
+
+
 class EmployeeOntologyService:
     """End-to-end ontology service for `EmployeePostResource` and `DomainEmployeeRole`."""
 
@@ -257,19 +286,26 @@ class EmployeeOntologyService:
         self,
         *,
         base_dir: Path | None = None,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+        registry: DomainClassRegistry | None = None,
         introspector: OntologyIntrospector | None = None,
     ) -> None:
         self._base_dir = base_dir
-        self._registry = registry
+        self._registry = registry if registry is not None else get_default_domain_registry()
         self._introspector = (
-            introspector if introspector is not None else OntologyIntrospector()
+            introspector if introspector is not None else get_default_introspector()
         )
 
     def build_runtime_graph(
         self,
     ) -> tuple[DomainEmployeeRuntime, dict[str, EmployeePostProjection]]:
-        """Load all persisted posts from disk and project them into a live `DomainEmployeeRuntime`."""
+        """Load all persisted posts from disk and project them into a live `DomainEmployeeRuntime` (mtime-cached)."""
+        dir_key, fp = _posts_dir_fingerprint(self._base_dir)
+        cache_key = (dir_key, id(self._registry), id(self._introspector))
+        with _RUNTIME_GRAPH_CACHE_LOCK:
+            cached = _RUNTIME_GRAPH_CACHE.get(cache_key)
+            if cached is not None and cached[0] == fp:
+                return cached[1], dict(cached[2])
+
         graph = OntologyGraph()
         projections: dict[str, EmployeePostProjection] = {}
         for record in list_posts(base_dir=self._base_dir):
@@ -284,7 +320,11 @@ class EmployeeOntologyService:
             registry=self._registry,
             introspector=self._introspector,
         )
-        return runtime, projections
+        with _RUNTIME_GRAPH_CACHE_LOCK:
+            if len(_RUNTIME_GRAPH_CACHE) >= 32:
+                _RUNTIME_GRAPH_CACHE.clear()
+            _RUNTIME_GRAPH_CACHE[cache_key] = (fp, runtime, projections)
+        return runtime, dict(projections)
 
     def hire(
         self,
@@ -1323,8 +1363,8 @@ class EmployeeOntologyService:
                     else "派发涉及服务重启的任务书时，MUST 指示 Worker 阅读 `frago book must-system-frago` 与 `frago book better-server-restart`。"
                 )
                 lines.append(
-                    "【frago 本机服务重启与代码生效铁律】改完 `frago` 源码后要在本机 `8093` 端口生效，"
-                    "唯一标准动作是在 `/Users/frago/Repos/frago` 仓库目录执行 `uv run frago server restart`"
+                    "【frago 本机服务重启与代码生效铁律】改完 `frago` 源码后要在本机服务生效，"
+                    "唯一标准动作是在 `frago` 源码仓库根目录执行 `uv run frago server restart`"
                     "（若改了前端 `src/frago/client` 则先 `npm run build`）；"
                     "该命令内部已自动完成本地版本打包与切换，"
                     "**严禁**在任务书、方案文档或 `frago app ask` 决策卡片中手写或推荐 `uv tool install` / `uv tool install --reinstall`！"
@@ -1535,8 +1575,8 @@ class EmployeeOntologyService:
                 )
             if is_frago_dev_post:
                 lines.append(
-                    "【frago 本机服务重启与代码生效铁律】改完 `frago` 源码后要在本机 `8093` 端口生效，"
-                    "唯一标准动作是在 `/Users/frago/Repos/frago` 仓库目录执行 `uv run frago server restart`"
+                    "【frago 本机服务重启与代码生效铁律】改完 `frago` 源码后要在本机服务生效，"
+                    "唯一标准动作是在 `frago` 源码仓库根目录执行 `uv run frago server restart`"
                     "（若改了前端 `src/frago/client` 则先 `npm run build`），严禁手写或推荐 `uv tool install`。"
                 )
 
@@ -2838,15 +2878,15 @@ def _validate_clone_routing_via_contract(
     @ontological_action(_get_dispatch_clone_routing_contract())
     def _exec(
         *,
-        caller_session_id: str,
-        employee_id: str,
-        caller_role_type: str,
-        caller_clone_depth: int,
+        caller_session_id: str,  # noqa: ARG001
+        employee_id: str,  # noqa: ARG001
+        caller_role_type: str,  # noqa: ARG001
+        caller_clone_depth: int,  # noqa: ARG001
         target_harness: str,
         target_profile_id: str | None,
         target_model: str | None,
-        harness_subscription_state: str | None,
-        profile_channel_compatible: bool,
+        harness_subscription_state: str | None,  # noqa: ARG001
+        profile_channel_compatible: bool,  # noqa: ARG001
     ) -> dict[str, Any]:
         return {
             "routing_validated": True,
@@ -3149,5 +3189,31 @@ def prune_terminal_sessions_from_posts(
             save_post(post, base_dir=base_dir)
 
     return pruned_total
+
+
+def _on_terminal_sessions_prune_posts(pairs: list[tuple[str, str | None]]) -> None:
+    """Subscriber registered on `SessionOntologyStore` to prune terminal handles without reverse imports."""
+    if not pairs:
+        return
+    by_emp: dict[str | None, list[str]] = {}
+    for sid, emp_id in pairs:
+        clean_sid = str(sid or "").strip()
+        if not clean_sid:
+            continue
+        clean_emp = str(emp_id or "").strip() or None
+        by_emp.setdefault(clean_emp, []).append(clean_sid)
+    for emp_id, sids in by_emp.items():
+        with contextlib.suppress(Exception):
+            prune_terminal_sessions_from_posts(
+                sids,
+                employee_id=emp_id,
+                preserve_ontology_attribution=emp_id is None,
+            )
+
+
+with contextlib.suppress(Exception):
+    from frago.session.store import register_terminal_session_hook
+
+    register_terminal_session_hook(_on_terminal_sessions_prune_posts)
 
 

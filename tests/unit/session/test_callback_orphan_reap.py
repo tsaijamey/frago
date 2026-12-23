@@ -22,7 +22,6 @@ from frago.ontology import (
     CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
     CALLBACK_ORPHAN_RUNNING_GRACE_S,
     ActionContractError,
-    compute_callback_delivery_metrics,
 )
 from frago.server.routes import workbench as wb_route
 from frago.server.services import (
@@ -248,16 +247,6 @@ class TestCallbackWaitDispositionAndOrphanReap:
         assert delivered_job.prior_wait_disposition == "session_busy"
         assert delivered_job.first_eligible_at == _iso(t_eligible)
 
-        metrics = compute_callback_delivery_metrics(
-            worker_finished_at=_iso(t0),
-            first_eligible_at=_iso(t_eligible),
-            delivered_at=_iso(t_eligible + 15),
-            delivery_channel="idle_batch",
-        )
-        assert metrics["legitimate_wait_s"] == 3000.0
-        assert metrics["true_dispatch_latency_s"] == 15.0
-        assert metrics["end_to_end_s"] == 3015.0
-
         # 6) hook_piggyback 提前消费且从未进入 eligible -> first_eligible_at 保持 None
         piggy = async_dispatch.AsyncDispatchJob(
             job_id="disp-ut01-piggy",
@@ -293,17 +282,6 @@ class TestCallbackWaitDispositionAndOrphanReap:
         assert piggy_done.first_eligible_at is None
         assert piggy_done.wait_disposition is None
         assert piggy_done.prior_wait_disposition == "blocked_by_card"
-
-        piggy_metrics = compute_callback_delivery_metrics(
-            worker_finished_at=piggy_done.worker_finished_at,
-            first_eligible_at=piggy_done.first_eligible_at,
-            delivered_at=piggy_done.delivered_at,
-            delivery_channel=piggy_done.delivery_channel,
-            wait_disposition=piggy_done.wait_disposition,
-            prior_wait_disposition=piggy_done.prior_wait_disposition,
-        )
-        assert piggy_metrics["true_dispatch_latency_s"] == 0.0
-        assert piggy_metrics["delivery_channel"] == "hook_piggyback"
 
     def test_ut02_concurrent_delivery_wins_under_flock_reread(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

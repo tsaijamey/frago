@@ -17,7 +17,6 @@ from frago.ontology import (
     Actor,
     AlgebraicAxiomViolationError,
     Capability,
-    CliActionRegistry,
     ConditionCheck,
     Continuant,
     DesktopStageLifecycleRuntime,
@@ -25,7 +24,6 @@ from frago.ontology import (
     DomainEmployeeRuntime,
     DomainRangeViolationError,
     Event,
-    FivePillarShadowProjector,
     IdentityCriterionError,
     InvariantViolationError,
     KnowledgeArtifact,
@@ -47,18 +45,12 @@ from frago.ontology import (
     Rigidity,
     Role,
     RulePolicy,
-    ScheduleDispatchRuntime,
     SchemaIntegrityError,
     SideEffectSpec,
     SignatureViolationError,
     SparqlQuery,
-    TeamPolicyRuntime,
     TriplePattern,
     UpperQuadrant,
-    build_drive_agent_turn_contract,
-    build_execute_recipe_mode_contract,
-    build_reply_channel_contract,
-    build_state_mutation_contract,
     compute_content_hash,
     compute_desktop_content_id,
     decompose_agent_session,
@@ -66,10 +58,14 @@ from frago.ontology import (
     merge_graph_snapshots,
     merge_user_ontology_overlay,
     ontological_action,
-    project_desktop_instance_dict,
     project_employee_post_dict,
-    project_todo_dict,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stub_tmux_probes_in_ontology_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("frago.session.storage._live_tmux_session_ids", lambda: set())
+    monkeypatch.setattr("frago.server.services.tmux_sessions_service._tmux", lambda *_a, **_k: "")
 
 
 class TestUpperOntologyMetamodel:
@@ -406,46 +402,6 @@ class TestDefinedClassesAndKineticContracts:
         with pytest.raises(PostconditionViolationError, match="empty text"):
             drive_turn(pa_role, harness, "run check", simulate_empty_ok=True)
 
-    def test_builtin_drive_agent_turn_contract_rejects_timeout_and_error_results(
-        self,
-    ) -> None:
-        from frago.ontology.runtime import build_drive_agent_turn_contract
-
-        contract = build_drive_agent_turn_contract()
-
-        @ontological_action(contract)
-        def run_turn(
-            initiator: OntologyEntity,
-            target: Resource,
-            session_id: str,
-            prompt_text: str,
-            agent_kernel_id: str = "agy",
-            profile_id: str = "default",
-            *,
-            status: str = "ok",
-        ) -> dict[str, str]:
-            return {
-                "status": status,
-                "session_id": session_id,
-                "agent_kernel_id": agent_kernel_id,
-                "profile_id": profile_id,
-                "text": f"reply:{prompt_text}",
-            }
-
-        pa_role = Role(
-            bearer_id="kernel:agy",
-            context_id="session:pa",
-            dependent_type="PrimarySchedulerRole",
-        )
-        harness = Resource(uid="harness:tmux-agy", resource_kind="AgentHarness")
-
-        assert run_turn(pa_role, harness, "sess-1", "ping", status="ok")["status"] == "ok"
-
-        with pytest.raises(PostconditionViolationError, match="timeout"):
-            run_turn(pa_role, harness, "sess-1", "ping", status="timeout")
-
-        with pytest.raises(PostconditionViolationError, match="error"):
-            run_turn(pa_role, harness, "sess-1", "ping", status="error")
 
 
 class TestOntologyIntrospector:
@@ -764,7 +720,7 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
         with pytest.raises(DomainRangeViolationError, match="bearer_type violation"):
             graph.link(recipe, "plays_role", pa_role)
 
-    def test_mainline_1_agent_five_part_decomposition_and_drive_contract(self) -> None:
+    def test_mainline_1_agent_five_part_decomposition(self) -> None:
         pa_decomp = decompose_agent_session(
             agent_family="claude",
             session_id="sess-pa-1",
@@ -786,277 +742,20 @@ class TestDomainClassRegistryAndThreeMainlinesRuntime:
         assert worker_decomp.harness.ontological_id() == "harness:subprocess:core_worker_1"
         assert worker_decomp.origin_state.value == "worker"
 
-        contract = build_drive_agent_turn_contract()
-
-        @ontological_action(contract)
-        def run_turn(
-            initiator: OntologyEntity,
-            target: Resource,
-            *,
-            session_id: str,
-            agent_kernel_id: str,
-            prompt_text: str,
-            profile_id: str | None = None,
-            simulated_output: dict[str, str] | None = None,
-        ) -> dict[str, str]:
-            return simulated_output or {"status": "ok", "text": f"done:{prompt_text}"}
-
-        ok_res = run_turn(
-            pa_decomp.role,
-            pa_decomp.harness,
-            session_id="sess-pa-1",
-            agent_kernel_id="claude",
-            prompt_text="check ontology",
-            profile_id="prof-1",
-        )
-        assert ok_res["status"] == "ok"
-
-        # Worker is blocked from spawning nested agent turns
-        with pytest.raises(PreconditionViolationError, match="SubtaskWorkerRole"):
-            run_turn(
-                worker_decomp.role,
-                pa_decomp.harness,
-                session_id="sess-nested",
-                agent_kernel_id="claude",
-                prompt_text="nested task",
-            )
-
-        # Secret key inlined in prompt_text is blocked by invariant
-        with pytest.raises(InvariantViolationError, match="API secret keys"):
-            run_turn(
-                pa_decomp.role,
-                pa_decomp.harness,
-                session_id="sess-pa-1",
-                agent_kernel_id="claude",
-                prompt_text="ANTHROPIC_API_KEY=sk-ant-1234567890abcdef run",
-            )
-
-        # Auth wall masquerading as status=='ok' is blocked by postcondition
-        with pytest.raises(PostconditionViolationError, match="_AUTH_WALL"):
-            run_turn(
-                pa_decomp.role,
-                pa_decomp.harness,
-                session_id="sess-pa-1",
-                agent_kernel_id="claude",
-                prompt_text="check ontology",
-                simulated_output={
-                    "status": "ok",
-                    "text": "HTTP 400 InvalidSubscription: subscription expired",
-                },
-            )
-
     def test_mainline_2_desktop_stage_lifecycle_and_screen_ownership(self) -> None:
         runtime = DesktopStageLifecycleRuntime()
         snap = runtime.register_stage("t-a", boot_context_id="boot:1")
         expected_cid = compute_desktop_content_id("t-a")
         assert snap.content_id == expected_cid
         assert snap.stage.ontological_id() == f"desktop:t-a#{expected_cid}"
+        assert runtime.interrupt_contract.norm_id == "interrupt_desktop_execution"
 
-        kernel = DEFAULT_DOMAIN_REGISTRY.create("AgentKernel", uid="kernel:agy")
-
-        # Valid layout update from matching content_id succeeds
-        res = runtime.execute_stage_command(
-            kernel,
-            snap.stage,
-            instance_id="t-a",
-            command_verb="layout",
-            stage_payload={"client_content_id": expected_cid},
-        )
-        assert res["status"] == "running"
-
-        # Foreign browser tab from instance t-b reconnecting to same port is rejected
-        foreign_cid = compute_desktop_content_id("t-b")
-        with pytest.raises(PreconditionViolationError, match="content_id"):
-            runtime.execute_stage_command(
-                kernel,
-                snap.stage,
-                instance_id="t-a",
-                command_verb="layout",
-                stage_payload={"client_content_id": foreign_cid},
-            )
-
-        # Stopping broker transitions state to stopped while preserving stage resource
-        stop_res = runtime.execute_stage_command(
-            kernel,
-            snap.stage,
-            instance_id="t-a",
-            command_verb="stop",
-            stage_payload={"boot_context_id": "boot:1"},
-        )
-        assert stop_res["status"] == "stopped"
+        # Re-registering with stopped status preserves stage resource identity
+        snap_stopped = runtime.register_stage("t-a", boot_context_id="boot:1", initial_status="stopped")
+        assert snap_stopped.stage is snap.stage
+        assert snap_stopped.runtime_state.value == "stopped"
         assert runtime.graph.get_entity(snap.stage.ontological_id()) is snap.stage
 
-    def test_mainline_3_cli_contracts_recipe_mode_and_boundary_governance(self) -> None:
-        cli_reg = CliActionRegistry()
-        cmd_spec = cli_reg.get_command_spec("frago.desktop.control")
-        assert cmd_spec.mutates_state is True
-        assert cmd_spec.underlying_action_id == "control_desktop_stage"
-        cli_contract_entity = cli_reg.materialize_contract_entity("frago.desktop.control")
-        assert cli_contract_entity.ontological_id() == "frago.desktop.control@1.0.0"
-
-        # DirectExecutableSchedule defined class
-        direct_cls = BUILTIN_DEFINED_CLASSES["DirectExecutableSchedule"]
-        graph = OntologyGraph()
-        sched_cmd = DEFAULT_DOMAIN_REGISTRY.create(
-            "ScheduleRuleSpec",
-            norm_id="command:echo-hi",
-        )
-        sched_nl = DEFAULT_DOMAIN_REGISTRY.create(
-            "ScheduleRuleSpec",
-            norm_id="nl:summarize-inbox",
-        )
-        graph.register_entity(sched_cmd)
-        graph.register_entity(sched_nl)
-        assert direct_cls.classify_all(graph) == [sched_cmd]
-
-        # Recipe mode execution contract
-        recipe = DEFAULT_DOMAIN_REGISTRY.create("RecipeModule", uid="recipe:analytics")
-        assert isinstance(recipe, Resource)
-        export_cap = DEFAULT_DOMAIN_REGISTRY.create(
-            "RecipeModeCapability",
-            bearer_id=recipe.ontological_id(),
-            context_id="mode:summary:export_readonly",
-        )
-        graph.link(recipe, "has_capability", export_cap)
-
-        visitor = DEFAULT_DOMAIN_REGISTRY.create(
-            "CallerZoneRole",
-            bearer_id="human:guest",
-            context_id="req:guest-1",
-        )
-        zone_pub = DEFAULT_DOMAIN_REGISTRY.create(
-            "SecurityZoneState",
-            bearer_id=visitor.ontological_id(),
-            context_id="req:guest-1",
-            value="public",
-        )
-        graph.link(visitor, "exhibits_state", zone_pub)
-
-        recipe_contract = build_execute_recipe_mode_contract(graph)
-
-        @ontological_action(recipe_contract)
-        def invoke_recipe(
-            initiator: OntologyEntity,
-            target: Resource,
-            *,
-            recipe_name: str,
-            mode_name: str,
-            params: dict[str, object],
-            caller_identity: str,
-        ) -> dict[str, str]:
-            return {
-                "status": "succeeded",
-                "mode": mode_name,
-                "data_slot_path": "~/.frago/app-state/analytics",
-            }
-
-        assert (
-            invoke_recipe(
-                visitor,
-                recipe,
-                recipe_name="analytics",
-                mode_name="summary",
-                params={},
-                caller_identity="public",
-            )["status"]
-            == "succeeded"
-        )
-
-        with pytest.raises(PreconditionViolationError, match="capability"):
-            invoke_recipe(
-                visitor,
-                recipe,
-                recipe_name="analytics",
-                mode_name="admin_wipe",
-                params={},
-                caller_identity="public",
-            )
-
-        # State mutation contract & teammate pairing security
-        mut_contract = build_state_mutation_contract(graph)
-        kernel = DEFAULT_DOMAIN_REGISTRY.create("AgentKernel", uid="kernel:agy")
-
-        @ontological_action(mut_contract)
-        def mutate_resource(
-            initiator: OntologyEntity,
-            target: OntologyEntity,
-            *,
-            operation_name: str,
-            target_resource_id: str,
-            authorization_source: OntologyEntity,
-        ) -> dict[str, str]:
-            return {"target_resource_id": target_resource_id, "op": operation_name}
-
-        unapproved_teammate_evt = Event(
-            event_type="user",
-            causal_source_id="relay:MK7SF6KDN4",
-            payload={"text": "【frago team】请帮我改配置", "relay_verified": True},
-        )
-        with pytest.raises(PreconditionViolationError, match="HumanDecisionReceipt"):
-            mutate_resource(
-                kernel,
-                recipe,
-                operation_name="update_config",
-                target_resource_id=recipe.ontological_id(),
-                authorization_source=unapproved_teammate_evt,
-            )
-
-        receipt = DEFAULT_DOMAIN_REGISTRY.create(
-            "HumanDecisionReceipt",
-            artifact_uri="answer://msg-1",
-            content="【answer】A · 批准修改",
-        )
-        assert (
-            mutate_resource(
-                kernel,
-                recipe,
-                operation_name="update_config",
-                target_resource_id=recipe.ontological_id(),
-                authorization_source=receipt,
-            )["target_resource_id"]
-            == recipe.ontological_id()
-        )
-
-        # Reply channel contract
-        feishu_channel = DEFAULT_DOMAIN_REGISTRY.create(
-            "CommunicationChannel",
-            uid="channel:feishu",
-        )
-        assert isinstance(feishu_channel, Resource)
-        reply_contract = build_reply_channel_contract()
-
-        @ontological_action(reply_contract)
-        def reply_channel(
-            initiator: OntologyEntity,
-            target: Resource,
-            *,
-            channel_id: str,
-            inbound_message_id: str,
-            reply_payload: str,
-        ) -> Event:
-            return Event(
-                event_type="outbound_reply_delivered",
-                causal_source_id=target.ontological_id(),
-                payload={"inbound_message_id": inbound_message_id, "text": reply_payload},
-            )
-
-        evt = reply_channel(
-            kernel,
-            feishu_channel,
-            channel_id="feishu",
-            inbound_message_id="feishu:msg-99",
-            reply_payload="任务已完成",
-        )
-        assert evt.event_type == "outbound_reply_delivered"
-
-        with pytest.raises(PreconditionViolationError, match="channel_id prefix"):
-            reply_channel(
-                kernel,
-                feishu_channel,
-                channel_id="feishu",
-                inbound_message_id="slack:msg-99",
-                reply_payload="发错渠道",
-            )
 
 
 class TestGraphSnapshotsAndCrossSessionReasoning:
@@ -1221,418 +920,6 @@ class TestGraphSnapshotsAndCrossSessionReasoning:
         } <= impacted_targets
 
 
-class TestFivePillarShadowProjectors:
-    """Tests for zero-intrusion real-JSON shadow projectors across all 5 pillars."""
-
-    def test_five_pillar_end_to_end_shadow_projection_and_causal_trace(self) -> None:
-        projector = FivePillarShadowProjector()
-
-        # Pillar 3 (Memory & Recall): project PA session + Worker session + steps
-        pa_session_proj = projector.project_session(
-            {
-                "session_id": "sess-pa-2026",
-                "agent_type": "agy",
-                "project_path": "/home/yammi/repos/frago",
-                "source_file": "/home/yammi/.frago/sessions/agy/sess-pa-2026/raw.jsonl",
-                "status": "running",
-                "source": "terminal",
-            },
-            raw_steps=[
-                {
-                    "step_id": 1,
-                    "session_id": "sess-pa-2026",
-                    "type": "user",
-                    "timestamp": "2026-10-23T08:00:00",
-                    "raw_uuid": "u-1",
-                },
-                {
-                    "step_id": 2,
-                    "session_id": "sess-pa-2026",
-                    "type": "tool_call",
-                    "timestamp": "2026-10-23T08:00:02",
-                    "raw_uuid": "u-2",
-                    "tool_name": "Read",
-                },
-            ],
-            is_worker=False,
-            profile_id="prof-default",
-        )
-        assert len(pa_session_proj.step_events) == 2
-
-        worker_session_proj = projector.project_session(
-            {
-                "session_id": "core_worker_99",
-                "agent_type": "coreagent",
-                "project_path": "/home/yammi/repos/frago",
-                "source_file": "/home/yammi/.frago/sessions/coreagent/core_worker_99/raw.jsonl",
-                "status": "completed",
-                "source": "terminal",
-            },
-            is_worker=True,
-        )
-        assert worker_session_proj.decomposition.origin_state.value == "worker"
-
-        # Pillar 1 (Session Companion): project builtin-rules.json dict governing PA session
-        hook_proj = projector.project_hook_rules(
-            {
-                "version": 1,
-                "rules": [
-                    {
-                        "id": "builtin-session-start-brief-index",
-                        "source": "builtin",
-                        "event": "SessionStart",
-                        "match": {"type": "always"},
-                        "action": {
-                            "type": "run_command_and_inject_stdout",
-                            "command": ["book", "must-output-shape"],
-                        },
-                    }
-                ],
-            },
-            governed_session_ids=["sess-pa-2026"],
-        )
-        assert len(hook_proj.rules) == 1
-        assert len(hook_proj.referenced_books) == 1
-
-        # Pillar 2 (Hand & Eye): project agent_os instance registry JSON
-        default_cid = compute_desktop_content_id("default")
-        desktop_proj = projector.project_desktop_instance(
-            {
-                "id": "default",
-                "content_id": default_cid,
-                "desktop_url": f"http://127.0.0.1:8094/app/agent_os?c={default_cid}",
-                "clips_dir": "/home/yammi/.frago/users/default/recipe-data/agent_os/clips",
-                "tmux_session": "frago-stage",
-                "created_at": "2026-10-01T00:00:00",
-                "pid": 43210,
-                "port": 8770,
-                "status": "running",
-                "started_at": "2026-10-23T08:00:00",
-                "heartbeat_at": "2026-10-23T08:05:00",
-                "desired": "running",
-            }
-        )
-        assert desktop_proj.runtime_state.value == "running"
-
-        # Pillar 3 (Todo Handoff): project todo JSON linking both PA and Worker sessions
-        todo_artifact = projector.project_todo(
-            {
-                "id": "20261023-ontology-shadow-projectors",
-                "title": "ontology-shadow-projectors",
-                "status": "doing",
-                "priority": "high",
-                "updated": "2026-10-23",
-                "sessions": ["sess-pa-2026", "core_worker_99"],
-            }
-        )
-
-        # Pillar 4 (Recipes): project producer & consumer recipes and verify shares handshake
-        projector.project_recipe(
-            {
-                "name": "dma_producer",
-                "version": "1.2.0",
-                "shares": "signals/",
-                "modes": {"latest": "export_readonly"},
-            }
-        )
-        projector.project_recipe(
-            {
-                "name": "dma_dashboard",
-                "version": "1.0.0",
-                "reads_common": ["dma_producer"],
-                "uses_commands": ["gh"],
-                "uses_frago_cli": True,
-                "modes": {
-                    "view": "export_readonly",
-                    "refresh": "action_triggerable",
-                },
-            }
-        )
-        assert projector.validate_recipe_handshakes() == []
-
-        # PublicExposableRecipe classifies dma_producer (export-only) but NOT dma_dashboard (@action)
-        pub_cls = BUILTIN_DEFINED_CLASSES["PublicExposableRecipe"]
-        pub_recipes = [e.ontological_id() for e in pub_cls.classify_all(projector.graph)]
-        assert "recipe:dma_producer" in pub_recipes
-        assert "recipe:dma_dashboard" not in pub_recipes
-
-        # Cross-session multi-hop causal lineage from TodoHandoffArtifact back to both AgentKernels & HookRule
-        reasoner = OntologyReasoner(projector.graph)
-        lineage = reasoner.trace_causal_lineage(todo_artifact.ontological_id())
-        actor_ids = {a.ontological_id() for a in lineage.root_actors}
-        assert actor_ids == {"kernel:agy", "kernel:coreagent"}
-        norm_ids = {n.ontological_id() for n in lineage.governing_norms}
-        assert "hook:builtin-session-start-brief-index@1.0.0" in norm_ids
-
-    def test_projector_guardrails_reject_invalid_desktop_and_todo_dicts(self) -> None:
-        # New desktop instance JSON without clips_dir projects cleanly
-        clean_proj = project_desktop_instance_dict(
-            {
-                "id": "default",
-                "content_id": compute_desktop_content_id("default"),
-                "desktop_url": "http://127.0.0.1:8094/app/agent_os",
-                "tmux_session": "frago-stage",
-                "created_at": "2026-10-01T00:00:00",
-                "pid": None,
-                "port": 8770,
-                "status": "stopped",
-                "started_at": "2026-10-23T08:00:00",
-                "heartbeat_at": "2026-10-23T08:00:00",
-            }
-        )
-        assert clean_proj.runtime_state.value == "stopped"
-
-        # Mismatched desktop content_id (e.g., port-hashed instead of id-hashed) is rejected
-        with pytest.raises(IdentityCriterionError, match="content_id mismatch"):
-            project_desktop_instance_dict(
-                {
-                    "id": "default",
-                    "content_id": "000000000000",
-                    "desktop_url": "http://127.0.0.1:8094/app/agent_os",
-                    "clips_dir": "/tmp/clips",
-                    "tmux_session": "frago-stage",
-                    "created_at": "2026-10-01T00:00:00",
-                    "pid": 1,
-                    "port": 8770,
-                    "status": "running",
-                    "started_at": "2026-10-23T08:00:00",
-                    "heartbeat_at": "2026-10-23T08:00:00",
-                }
-            )
-
-        # Dropped todo without drop_reason is rejected
-        with pytest.raises(MutabilityViolationError, match="drop_reason"):
-            project_todo_dict(
-                {
-                    "id": "20261023-abandoned-item",
-                    "title": "abandoned-item",
-                    "status": "dropped",
-                    "drop_reason": None,
-                }
-            )
-
-        # Broken recipe reads_common handshake is caught
-        projector = FivePillarShadowProjector()
-        projector.project_recipe(
-            {"name": "closed_producer", "version": "1.0.0", "shares": ""}
-        )
-        projector.project_recipe(
-            {
-                "name": "illegal_consumer",
-                "version": "1.0.0",
-                "reads_common": ["closed_producer"],
-            }
-        )
-        violations = projector.validate_recipe_handshakes()
-        assert len(violations) == 1
-        assert "empty shares" in violations[0]
-
-        with pytest.raises(ProjectionValidationError, match="rules"):
-            projector.project_hook_rules({"version": 1})
-
-    def test_extended_subsystem_projectors_schedule_and_team_runtime(self) -> None:
-        projector = FivePillarShadowProjector()
-
-        # BrowserTabGroup: up to 5 tabs allowed, >5 rejected
-        tab_group = projector.project_browser_tab_group(
-            {
-                "group_name": "research-group",
-                "tabs": ["https://a.test", "https://b.test", "https://c.test"],
-            }
-        )
-        assert tab_group.ontological_id() == "browser_group:research-group"
-        with pytest.raises(ProjectionValidationError, match="exceeding max limit 5"):
-            projector.project_browser_tab_group(
-                {
-                    "group_name": "overflow-group",
-                    "tabs": [f"https://{i}.test" for i in range(6)],
-                }
-            )
-
-        # ContentViewerSurface: dual-world file vs recipe content_id
-        view_file = projector.project_viewer_surface(
-            {"world": "file", "content_id": "docs/spec.md"}
-        )
-        view_recipe = projector.project_viewer_surface(
-            {"world": "recipe", "content_id": "dma_dashboard:latest"}
-        )
-        assert view_file.ontological_id() == "viewer:file:docs/spec.md"
-        assert view_recipe.ontological_id() == "viewer:recipe:dma_dashboard:latest"
-
-        # 3-layer Recall: DefKnowledgeEntry, DataSlot + ContextRecallIndex, RunTransactionProcess, TokenUsageLedger
-        def_proj = projector.project_def_knowledge(
-            {
-                "domain": "architecture",
-                "entries": [
-                    {
-                        "doc_name": "agent-ontology-granularity",
-                        "summary": "Agent 拆五体正交建模",
-                    }
-                ],
-            }
-        )
-        assert def_proj.domain.ontological_id() == "domain:architecture"
-        assert len(def_proj.entries) == 1
-
-        slot, recall_idx = projector.project_data_slot(
-            {
-                "canonical_slot_path": "~/.frago/data/ontology/2026-10-23-snapshot",
-                "subject_slug": "ontology/2026-10-23-snapshot",
-            }
-        )
-        assert slot.ontological_id() == "slot:~/.frago/data/ontology/2026-10-23-snapshot"
-        assert recall_idx is not None
-
-        run_proc = projector.project_run_transaction(
-            {
-                "run_id": "run-20261023-01",
-                "canonical_domain": "architecture",
-                "state": "completed",
-                "data_slot_path": "~/.frago/data/ontology/2026-10-23-snapshot",
-            }
-        )
-        assert run_proc.ontological_id() == "run:run-20261023-01"
-
-        ledger = projector.project_token_usage(
-            {
-                "date": "2026-10-23",
-                "agent_family": "agy",
-                "model": "claude-opus-4-6",
-                "tokens": 128000,
-            }
-        )
-        assert "2026-10-23" in ledger.artifact_uri
-
-        # RecipeExposurePolicy: public exposure succeeds for export-only recipe, fails for @action recipe
-        projector.project_recipe(
-            {
-                "name": "readonly_board",
-                "version": "1.0.0",
-                "modes": {"index": "export_readonly"},
-            }
-        )
-        projector.project_recipe(
-            {
-                "name": "mutating_board",
-                "version": "1.0.0",
-                "modes": {"mutate": "action_triggerable"},
-            }
-        )
-        pub_policy = projector.project_recipe_exposure(
-            {"recipe_name": "readonly_board", "access": "public"}
-        )
-        assert pub_policy.ontological_id() == "exposure:readonly_board:public@1.0.0"
-        with pytest.raises(ProjectionValidationError, match="PublicExposableRecipe"):
-            projector.project_recipe_exposure(
-                {"recipe_name": "mutating_board", "access": "public"}
-            )
-
-        # ScheduleRuleSpec & ScheduleDispatchRuntime:
-        # command/recipe -> zero-token direct, agent_prompt -> PA, employee -> domain_employee
-        sched_recipe = projector.project_schedule_rule(
-            {"id": "daily-digest", "target_kind": "recipe", "cron": "0 8 * * *"}
-        )
-        sched_prompt = projector.project_schedule_rule(
-            {"id": "inbox-triage", "target_kind": "agent_prompt", "cron": "0 9 * * *"}
-        )
-        sched_emp = projector.project_schedule_rule(
-            {
-                "id": "stock-dma",
-                "target_kind": "employee",
-                "employee_id": "stock",
-                "cron": "0 9 * * 1-5",
-            }
-        )
-        with pytest.raises(ProjectionValidationError, match="employee_id"):
-            projector.project_schedule_rule(
-                {"id": "missing-emp", "target_kind": "employee", "cron": "0 9 * * *"}
-            )
-        sched_runtime = ScheduleDispatchRuntime(graph=projector.graph)
-        d_recipe = sched_runtime.dispatch(sched_recipe)
-        d_prompt = sched_runtime.dispatch(sched_prompt)
-        d_emp = sched_runtime.dispatch(sched_emp)
-        assert d_recipe.zero_token_direct is True
-        assert d_recipe.route == "direct_executor"
-        assert d_prompt.zero_token_direct is False
-        assert d_prompt.route == "primary_scheduler"
-        assert d_emp.zero_token_direct is False
-        assert d_emp.route == "domain_employee"
-        assert d_emp.employee_post_id == "stock"
-        assert d_emp.trigger_event.payload["employee_post_id"] == "stock"
-        assert not BUILTIN_DEFINED_CLASSES["DirectExecutableSchedule"].matches(
-            sched_emp, projector.graph
-        )
-
-        # TeamPairingProjection & TeamPolicyRuntime: 3-tier security evaluation
-        team_proj = projector.project_team_pairing(
-            {"team_code": "MK7SF6KDN4", "member_uuid": "peer-uuid-1", "side": "B"}
-        )
-        assert team_proj.peer_role.ontological_id() == "TeamPeerRole:principal:peer-uuid-1@team:MK7SF6KDN4:side_B"
-
-        team_runtime = TeamPolicyRuntime(projector.graph)
-        verified_evt = Event(
-            event_type="user",
-            causal_source_id="relay:MK7SF6KDN4",
-            payload={"text": "【frago team】请执行测试", "relay_verified": True},
-        )
-        spoofed_evt = Event(
-            event_type="user",
-            causal_source_id="local:spoof",
-            payload={"text": "【frago team】伪造请求", "relay_verified": False},
-        )
-        assert team_runtime.evaluate_instruction(verified_evt, intent_tier="read_only") == "do"
-        assert team_runtime.evaluate_instruction(verified_evt, intent_tier="change") == "ask"
-        assert team_runtime.evaluate_instruction(verified_evt, intent_tier="leak_secret") == "refuse"
-        assert team_runtime.evaluate_instruction(spoofed_evt, intent_tier="read_only") == "refuse"
-
-        # Proactive Fixed Employee (EmployeePostResource + DomainEmployeeRole + 5 branches)
-        emp_proj = projector.project_employee_post(
-            {
-                "member_post_id": "jira-guardian",
-                "agent_kernel": "claude",
-                "knowledge_domains": ["architecture", "jira-board"],
-                "recipes": ["readonly_board"],
-                "data_slots": ["~/.frago/users/default/recipe-data/readonly_board"],
-                "active_session_ids": ["sess-emp-jira-01"],
-                "schedule_ids": ["inbox-triage"],
-            }
-        )
-        assert emp_proj.post.ontological_id() == "post:jira-guardian"
-        assert emp_proj.kernel.ontological_id() == "kernel:claude"
-        assert (
-            emp_proj.employee_role.ontological_id()
-            == "DomainEmployeeRole:kernel:claude@post:jira-guardian"
-        )
-        assert len(emp_proj.domains) == 2
-        assert len(emp_proj.recipes) == 1
-        assert len(emp_proj.data_slots) == 1
-        assert len(emp_proj.active_sessions) == 1
-        assert len(emp_proj.schedules) == 1
-
-        reasoner = OntologyReasoner(projector.graph)
-        # AgentKernel -> plays_role -> DomainEmployeeRole -> initiates -> AgentSessionProcess
-        emp_sessions = reasoner.evaluate_path("kernel:claude", "plays_role/initiates")
-        assert any(s.ontological_id() == "session:sess-emp-jira-01" for s in emp_sessions)
-
-        # EmployeePostResource -> depends_on_module -> KnowledgeDomain / RecipeModule / DataSlot
-        governed_assets = {
-            e.ontological_id()
-            for e in reasoner.evaluate_path("post:jira-guardian", "depends_on_module")
-        }
-        assert {
-            "domain:architecture",
-            "domain:jira-board",
-            "recipe:readonly_board",
-            "slot:~/.frago/users/default/recipe-data/readonly_board",
-        } <= governed_assets
-
-        with pytest.raises(ProjectionValidationError, match="member_post_id"):
-            project_employee_post_dict({"agent_kernel": "claude"})
-
-        with pytest.raises(ProjectionValidationError, match="agent_kernel"):
-            project_employee_post_dict(
-                {"member_post_id": "bad-kernel-emp", "agent_kernel": "unknown_cli"}
-            )
 
 
 class TestEmployeeDomainOntologyEndToEnd:
@@ -1668,8 +955,8 @@ class TestEmployeeDomainOntologyEndToEnd:
         assert forbidden_imports == []
 
     def test_gate_3_domain_employee_runtime_invoke_and_govern_contracts(self) -> None:
-        projector = FivePillarShadowProjector()
-        emp_proj = projector.project_employee_post(
+        graph = OntologyGraph()
+        emp_proj = project_employee_post_dict(
             {
                 "member_post_id": "jira-guardian",
                 "agent_kernel": "claude",
@@ -1677,19 +964,10 @@ class TestEmployeeDomainOntologyEndToEnd:
                 "recipes": ["jira_sync"],
                 "data_slots": ["~/.frago/users/default/recipe-data/jira_sync"],
                 "schedule_ids": ["daily-jira-digest"],
-            }
+            },
+            graph=graph,
         )
-        runtime = DomainEmployeeRuntime(graph=projector.graph)
-
-        # CLI contracts registered in CliActionRegistry
-        cli_reg = CliActionRegistry()
-        for cmd_path in (
-            "frago.employee.invoke",
-            "frago.employee.govern",
-            "frago.employee.discover",
-        ):
-            spec = cli_reg.get_command_spec(cmd_path)
-            assert spec.command_path == cmd_path
+        runtime = DomainEmployeeRuntime(graph=graph)
 
         # Discover posts by governed asset
         matched_posts = runtime.discover_posts_for_asset("domain:jira-board")
@@ -1713,7 +991,7 @@ class TestEmployeeDomainOntologyEndToEnd:
         assert inv_res["status"] == "ok"
         assert inv_res["session_id"] == "sess-emp-jira-100"
         assert inv_res["role_id"] == emp_proj.employee_role.ontological_id()
-        assert projector.graph.get_entity("session:sess-emp-jira-100") is not None
+        assert graph.get_entity("session:sess-emp-jira-100") is not None
 
         # 2. Invoking a non-existent employee post fails Ring 3 precondition
         with pytest.raises(PreconditionViolationError, match="EmployeePostResource MUST exist"):
@@ -3742,39 +3020,6 @@ class TestAgentKernelOntologyAndProjector:
         assert get_agent_capability_level("unknown_bot", "busy_probe") == CAPABILITY_UNSUPPORTED
         assert get_agent_capability_level("claude", "nonexistent_facet") == CAPABILITY_UNSUPPORTED
 
-    def test_project_agent_kernel_dict_and_shadow_projector(self) -> None:
-        from frago.ontology import (
-            Actor,
-            Capability,
-            FivePillarShadowProjector,
-            ProjectionValidationError,
-            project_agent_kernel_dict,
-        )
-
-        proj = project_agent_kernel_dict({"agent_kernel": "agy"})
-        assert isinstance(proj.kernel, Actor)
-        assert proj.kernel.ontological_id() == "kernel:agy"
-        assert proj.capabilities["awaiting_input_probe"] == "fallback"
-        assert proj.capabilities["busy_probe"] == "adapted"
-
-        # Capabilities linked in graph (8 orthogonal facets as of v1.3.0)
-        caps = proj.graph.query_targets(proj.kernel.ontological_id(), "has_capability")
-        assert len(caps) == 8
-        cap_types = {c.dependent_type for c in caps if isinstance(c, Capability)}
-        assert "awaiting_input_probe" in cap_types
-        assert "busy_probe" in cap_types
-
-        # Re-projecting via FivePillarShadowProjector
-        five_pillar = FivePillarShadowProjector()
-        p2 = five_pillar.project_agent_kernel({"family": "claude"})
-        assert p2.kernel.ontological_id() == "kernel:claude"
-        assert p2.capabilities["awaiting_input_probe"] == "adapted"
-
-        # Validation errors on invalid dict
-        with pytest.raises(ProjectionValidationError, match="non-empty"):
-            project_agent_kernel_dict({})
-        with pytest.raises(ProjectionValidationError, match="Unknown agent kernel"):
-            project_agent_kernel_dict({"agent_kernel": "ghost_agent"})
 
     def test_agent_kernel_metadata_and_protocol_helpers(self) -> None:
         from frago.ontology import (
@@ -3827,44 +3072,6 @@ class TestAgentKernelOntologyAndProjector:
         assert supports_for_you("opencode") is True
         assert supports_for_you("coreagent") is True
 
-    def test_send_action_matrix_and_schema_contracts(self) -> None:
-        from frago.ontology import (
-            AGENT_SEND_ACTION_MATRIX,
-            CAPABILITY_ADAPTED,
-            CAPABILITY_NATIVE,
-            CAPABILITY_UNSUPPORTED,
-            OntologyIntrospector,
-            get_agent_send_action_capability,
-        )
-
-        introspector = OntologyIntrospector()
-        assert introspector.validate_schema_integrity() == []
-        lifecycle_spec = introspector.get_domain_class("SessionLifecycleState")
-        assert lifecycle_spec is not None
-        assert "cancelled" in lifecycle_spec["allowed_values"]
-        assert "suspended" in lifecycle_spec["queue_suspend_states"]
-        assert "queue_suspended" in lifecycle_spec["block_reason_codes"]
-
-        proc_spec = introspector.get_domain_class("AgentSessionProcess")
-        assert proc_spec is not None
-        for field in ("turn_seq", "abort_epoch", "queue_suspended", "block_reason"):
-            assert field in proc_spec["audit_fields"]
-
-        contracts = introspector.schema["kinetic_action_contracts"]
-        action_ids = {c["action_id"] for c in contracts}
-        assert "enqueue_or_dispatch_next_task" in action_ids
-        assert "interrupt_and_restart_send" in action_ids
-        assert "interrupt_and_send_session" not in action_ids
-
-        assert set(AGENT_SEND_ACTION_MATRIX.keys()) == {"claude", "codex", "opencode", "agy", "coreagent"}
-        assert get_agent_send_action_capability("claude", "interrupt_and_restart_send")["level"] == CAPABILITY_NATIVE
-        assert get_agent_send_action_capability("coreagent", "interrupt_and_restart_send")["level"] == CAPABILITY_NATIVE
-        for kernel in ("codex", "opencode", "agy"):
-            decl = get_agent_send_action_capability(kernel, "interrupt_and_restart_send")
-            assert decl["level"] == CAPABILITY_ADAPTED
-            assert decl["requires_binding"] is True
-            assert decl["no_binding_policy"] == "reject_no_binding_to_resume"
-        assert get_agent_send_action_capability("unknown", "enqueue_or_dispatch_next_task")["level"] == CAPABILITY_UNSUPPORTED
 
     def test_codex_promoted_to_tier1_and_zero_fallback_facets(self) -> None:
         from frago.ontology import (
@@ -3965,20 +3172,22 @@ class TestSessionOntologyGate1AndGate2:
             assert expected_action in action_ids
 
     def test_gate_2_five_agent_kernels_shadow_projection(self) -> None:
-        from frago.ontology.projectors import SessionRecordProjection
+        from frago.ontology.projectors import SessionRecordProjection, project_session_process_dict
 
         reg = DomainClassRegistry()
-        projector = FivePillarShadowProjector(registry=reg)
+        graph = OntologyGraph()
         kernels = ("claude", "codex", "opencode", "agy", "coreagent")
 
         for k in kernels:
-            proj = projector.project_session_process(
+            proj = project_session_process_dict(
                 {
                     "session_id": f"sess-test-{k}",
                     "agent_type": k,
                     "status": "running",
                     "source": "terminal",
-                }
+                },
+                registry=reg,
+                graph=graph,
             )
             assert isinstance(proj, SessionRecordProjection)
             assert proj.session_process.process_uid == f"session:sess-test-{k}"
@@ -3993,7 +3202,7 @@ class TestSessionOntologyGate1AndGate2:
             g = proj.graph
             linked_roles = g.query_targets(proj.kernel.ontological_id(), "plays_role")
             assert len(linked_roles) >= 1
-            assert linked_roles[0].ontological_id() == proj.role.ontological_id()
+            assert any(r.ontological_id() == proj.role.ontological_id() for r in linked_roles)
 
             initiated_procs = g.query_targets(proj.role.ontological_id(), "initiates")
             assert len(initiated_procs) == 1
@@ -4104,20 +3313,22 @@ class TestSessionOntologyGate1AndGate2:
         from frago.ontology.projectors import project_session_process_dict
 
         reg = DomainClassRegistry()
-        five_pillar = FivePillarShadowProjector(registry=reg)
+        graph = OntologyGraph()
 
         # 1. Project Agent Session
-        sess_proj = five_pillar.project_session_process(
+        sess_proj = project_session_process_dict(
             {
                 "session_id": "sess-sparql-101",
                 "agent_type": "claude",
                 "status": "running",
                 "source": "web",
-            }
+            },
+            registry=reg,
+            graph=graph,
         )
 
         # 2. SPARQL query from kernel to transcript via process
-        reasoner = OntologyReasoner(five_pillar.graph)
+        reasoner = OntologyReasoner(graph)
         rows = reasoner.query(
             SparqlQuery(
                 where=(
@@ -4286,74 +3497,6 @@ class TestSessionOntologyGate3AndGate4:
         again = service.ensure_managed_session("sess-codex-1", agent_kernel_id="claude")
         assert again.agent_kernel == "codex"
 
-    def test_gate_4_store_persistence_and_legacy_ledger_sync(self, tmp_path: Path) -> None:
-        from frago.session.store import SessionOntologyRecord, SessionOntologyStore
-
-        store_file = tmp_path / "store.json"
-        legacy_file = tmp_path / "agent-launches.json"
-        store = SessionOntologyStore(store_file, legacy_ledger_path=legacy_file)
-
-        # 1. 普通人类会话（终端/网页/定时/渠道）：本体里存下，老账本里一条都不该有。
-        #    老账本记的是关系，人自己开的那一场没有关系；写进去会让出身判定把它当成
-        #    「认不出谁派的 worker」，从会话树上掉下去。
-        human = SessionOntologyRecord(
-            session_id="sess-store-sync-1",
-            agent_kernel="claude",
-            origin="terminal",
-            lifecycle_state="running",
-            is_worker=False,
-            cwd="/workspace/frago",
-            prompt_head="test sync",
-        )
-        assert store.save(human) is True
-
-        assert store_file.exists()
-        loaded_rec = store.get("sess-store-sync-1")
-        assert loaded_rec is not None
-        assert loaded_rec.session_id == "sess-store-sync-1"
-        assert loaded_rec.agent_kernel == "claude"
-        assert loaded_rec.relation_kind is None
-        assert loaded_rec.is_worker is False
-
-        assert json.loads(legacy_file.read_text(encoding="utf-8")) == []
-
-        # 2. 无父节点的派活：认不出谁派的，但仍然是 worker，必须进老账本。
-        worker = SessionOntologyRecord(
-            session_id="sess-store-sync-worker-1",
-            agent_kernel="claude",
-            origin="worker",
-            lifecycle_state="running",
-            is_worker=True,
-            parent_session_id=None,
-            relation_kind="dispatch",
-        )
-        assert store.save(worker) is True
-
-        # 3. 分支：从人谈着的那场分出来，也进老账本，并带上收口字段。
-        branch = SessionOntologyRecord(
-            session_id="sess-store-sync-branch-1",
-            agent_kernel="claude",
-            origin="terminal",
-            lifecycle_state="running",
-            is_worker=False,
-            parent_session_id="sess-store-sync-1",
-            relation_kind="branch",
-            extra={"anchor": {"file": "store.py"}, "note": "分出来改一处"},
-        )
-        assert store.save(branch) is True
-
-        legacy_data = json.loads(legacy_file.read_text(encoding="utf-8"))
-        assert [e["child"] for e in legacy_data] == [
-            "sess-store-sync-worker-1",
-            "sess-store-sync-branch-1",
-        ]
-        by_child = {e["child"]: e for e in legacy_data}
-        assert by_child["sess-store-sync-worker-1"]["kind"] == "dispatch"
-        assert by_child["sess-store-sync-worker-1"]["parent"] is None
-        assert by_child["sess-store-sync-worker-1"]["origin"] == "worker"
-        assert by_child["sess-store-sync-branch-1"]["kind"] == "branch"
-        assert by_child["sess-store-sync-branch-1"]["parent"] == "sess-store-sync-1"
-        assert by_child["sess-store-sync-branch-1"]["closed_at"] is None
 
     def test_gate_4_managed_session_keeps_human_session_human(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4366,17 +3509,18 @@ class TestSessionOntologyGate3AndGate4:
         补档之后同一份临时存储下，出身判定给出的仍是 human。
         """
         import frago.session.session_origin as so
+        from frago.session import store as store_mod
         from frago.session.service import SessionOntologyService
         from frago.session.store import SessionOntologyStore
 
         session_id = "82474813-cd77-4854-87c5-40b99900d061"
         legacy_file = tmp_path / "agent-launches.json"
-        store = SessionOntologyStore(tmp_path / "store.json", legacy_ledger_path=legacy_file)
+        store = SessionOntologyStore(tmp_path / "session-ontology.db", legacy_ledger_path=legacy_file)
 
-        # 扫描那两条判据一并掐掉：用例只该看账本与本体存储说了什么，
-        # 本机真实会话库里有多少关系与这条断言无关。
         empty_projects = tmp_path / "projects"
         empty_projects.mkdir()
+        monkeypatch.setattr(store_mod, "get_default_session_store", lambda: store)
+        monkeypatch.setattr(so, "get_default_session_store", lambda: store)
         monkeypatch.setattr(so, "LAUNCH_LEDGER", legacy_file)
         monkeypatch.setattr(so, "PARENT_SCAN_CACHE", tmp_path / "agent-parent-scan.json")
         monkeypatch.setattr(so, "_coreagent_scan_root", lambda: None)
@@ -4387,10 +3531,12 @@ class TestSessionOntologyGate3AndGate4:
         assert rec.agent_kernel == "agy"
         assert rec.is_worker is False
         assert rec.relation_kind is None
-        assert json.loads(legacy_file.read_text(encoding="utf-8")) == []
+        assert store.list_relations() == []
+        assert not legacy_file.exists()
 
         index = so.load_origin_index(projects_root=empty_projects, use_memo=False)
         assert index.origin_of(session_id) == "human"
+        store.close()
 
     def test_gate_4_close_branch_survives_later_store_writes(self, tmp_path: Path) -> None:
         """收口过的不许被后来的任意一次落盘冲回未收口。
@@ -4433,106 +3579,31 @@ class TestSessionOntologyGate3AndGate4:
         assert again.extra["closed_at"] == 1794549000
         assert again.extra["closed_by"] == "human"
 
-        legacy_data = json.loads(legacy_file.read_text(encoding="utf-8"))
-        assert [e["child"] for e in legacy_data] == ["branch-close-1"]
-        assert legacy_data[0]["closed_at"] == 1794549000
+        rels = store.list_relations()
+        assert [e["child"] for e in rels] == ["branch-close-1"]
+        assert rels[0]["closed_at"] == 1794549000
+        assert not legacy_file.exists()
 
         # 重复收口不改写第一次的时刻与来路。
         repeat = store.close_branch("branch-close-1", closed_at=1794549999, closed_by="someone-else")
         assert repeat is not None
         assert repeat.extra["closed_at"] == 1794549000
         assert repeat.extra["closed_by"] == "human"
+        store.close()
 
-    def test_gate_4_closed_branch_in_legacy_ledger_not_reverted(self, tmp_path: Path) -> None:
-        """老账本里已收口、本体存储里还开着：合并后必须保持已收口。
-
-        收口只写老账本的那段时间里，两边会不一致。合并时若拿本体存储那份当准，
-        已收口的分支会重新变实——人点过的收口看起来没生效。
-        """
-        from frago.session.store import SessionOntologyRecord, SessionOntologyStore
-
-        legacy_file = tmp_path / "agent-launches.json"
-        store_file = tmp_path / "store.json"
-
-        # 老账本：分支已收口（收口字段是顶层键，这是它的原始格式）。
-        legacy_file.write_text(
-            json.dumps(
-                [
-                    {
-                        "child": "branch-legacy-1",
-                        "parent": "parent-legacy-1",
-                        "kind": "branch",
-                        "agent_type": "claude",
-                        "cwd": "/repo",
-                        "prompt_head": "分出来改一处",
-                        "at": 1794548000,
-                        "anchor": {"file": "b.py"},
-                        "note": "分出来改一处",
-                        "closed_at": 1794548500,
-                        "closed_by": "human",
-                    }
-                ],
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-        # 本体存储：同一条分支，还开着（收口没同步过来）。
-        store_file.write_text(
-            json.dumps(
-                {
-                    "version": 1,
-                    "sessions": {
-                        "branch-legacy-1": {
-                            "session_id": "branch-legacy-1",
-                            "agent_kernel": "claude",
-                            "origin": "terminal",
-                            "lifecycle_state": "running",
-                            "is_worker": False,
-                            "parent_session_id": "parent-legacy-1",
-                            "relation_kind": "branch",
-                            "created_at": 1794548000,
-                            "updated_at": 1794548000,
-                            "extra": {"anchor": {"file": "b.py"}, "note": "分出来改一处"},
-                        }
-                    },
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
-        )
-
-        store = SessionOntologyStore(store_file, legacy_ledger_path=legacy_file)
-        rec = store.get("branch-legacy-1")
-        assert rec is not None
-        assert rec.extra.get("closed_at") == 1794548500
-        assert rec.extra.get("closed_by") == "human"
-
-        # 别的会话落盘之后，收口信息仍在，且回写到老账本。
-        store.save(
-            SessionOntologyRecord(
-                session_id="human-after-legacy-close",
-                agent_kernel="claude",
-                origin="web",
-                is_worker=False,
-            )
-        )
-        legacy_data = json.loads(legacy_file.read_text(encoding="utf-8"))
-        assert [e["child"] for e in legacy_data] == ["branch-legacy-1"]
-        assert legacy_data[0]["closed_at"] == 1794548500
-        assert legacy_data[0]["closed_by"] == "human"
 
     def test_gate_4_session_origin_convergence(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         import frago.session.session_origin as so
         from frago.session.store import SessionOntologyStore
 
-        custom_store = tmp_path / "store.json"
+        custom_db = tmp_path / "session-ontology.db"
         custom_launches = tmp_path / "agent-launches.json"
         monkeypatch.setattr(so, "LAUNCH_LEDGER", custom_launches)
-        store = SessionOntologyStore(custom_store, legacy_ledger_path=custom_launches)
-        monkeypatch.setattr("frago.session.store._DEFAULT_SESSION_STORE", store)
+        store = SessionOntologyStore(custom_db, legacy_ledger_path=custom_launches)
+        monkeypatch.setattr("frago.session.store.get_default_session_store", lambda: store)
         monkeypatch.setattr("frago.session.session_origin.get_default_session_store", lambda: store)
 
-        # Record via session_origin
+        # Record via session_origin -> persisted solely into SQLite single-database
         assert so.record_relation(
             kind="dispatch",
             child_session_id="child-worker-99",
@@ -4542,18 +3613,19 @@ class TestSessionOntologyGate3AndGate4:
             prompt_head="do something",
         ) is True
 
-        # Check legacy file exists and contains it
-        assert custom_launches.exists()
+        # Legacy JSON file is NEVER created/written
+        assert not custom_launches.exists()
         idx = so.load_origin_index()
         assert idx.is_worker("child-worker-99") is True
         assert idx.parent_of("child-worker-99") == "parent-pa-01"
 
-        # Check synchronized into SessionOntologyStore
+        # Authoritative SQLite store carries identical relation
         ont_rec = store.get("child-worker-99")
         assert ont_rec is not None
         assert ont_rec.session_id == "child-worker-99"
         assert ont_rec.parent_session_id == "parent-pa-01"
         assert ont_rec.origin == "worker"
+        store.close()
 
 
 class TestCallbackDeliveryOntologyGate1AndGate2:
@@ -4595,34 +3667,6 @@ class TestCallbackDeliveryOntologyGate1AndGate2:
             "callback_inbox",
         ]
 
-    def test_gate_2_delivery_channel_projection_and_validation(self) -> None:
-        from frago.ontology import (
-            CALLBACK_DELIVERY_CHANNELS,
-            ProjectionValidationError,
-            project_callback_delivery_dict,
-        )
-
-        assert set(CALLBACK_DELIVERY_CHANNELS) == {"idle_batch", "hook_piggyback"}
-        proj = project_callback_delivery_dict(
-            {
-                "job_id": "disp-ch-1",
-                "caller_session_id": "caller-1",
-                "delivery_state": "delivered",
-                "status": "completed",
-                "exit_code": 0,
-                "delivery_channel": "hook_piggyback",
-            }
-        )
-        assert proj.delivery_channel == "hook_piggyback"
-        with pytest.raises(ProjectionValidationError):
-            project_callback_delivery_dict(
-                {
-                    "job_id": "disp-ch-bad",
-                    "caller_session_id": "caller-1",
-                    "delivery_state": "queued",
-                    "delivery_channel": "post_tool_use",
-                }
-            )
 
     def test_gate_3_claim_callback_inbox_contract_enforces_priority_and_separation(self) -> None:
         from frago.ontology import (
@@ -4763,66 +3807,9 @@ class TestCallbackDeliveryOntologyGate1AndGate2:
         assert is_legal_callback_delivery_transition("failed", "delivered") is False
         assert is_legal_callback_delivery_transition("failed", "delivering") is False
 
-    def test_gate_2_projects_dispatch_ledger_into_process_and_state(self) -> None:
-        from frago.ontology import project_callback_delivery_dict
 
-        raw = {
-            "job_id": "disp-abc123",
-            "caller_session_id": "caller-sess-1",
-            "target_session_id": "worker-sess-9",
-            "status": "failed",
-            "exit_code": 0,
-            "delivery_state": "failed",
-        }
-        proj = project_callback_delivery_dict(raw)
-        assert proj.job_id == "disp-abc123"
-        assert proj.process.process_uid == "callback-delivery:disp-abc123"
-        assert proj.state.value == "failed"
-        assert proj.caller_session_id == "caller-sess-1"
-        assert proj.worker_session_id == "worker-sess-9"
-        # worker 成功、送达失败：两个维度分开
-        assert proj.worker_succeeded is True
-        assert proj.graph.get_entity(proj.process.ontological_id()) is not None
 
-    def test_gate_2_legacy_ledger_status_inference(self) -> None:
-        from frago.ontology.projectors import infer_callback_delivery_state
 
-        assert infer_callback_delivery_state({"status": "completed"}) == "delivered"
-        assert infer_callback_delivery_state({"status": "failed"}) == "failed"
-        assert infer_callback_delivery_state({"status": "running"}) == "queued"
-        assert infer_callback_delivery_state({"status": "pending"}) == "queued"
-        assert infer_callback_delivery_state({"status": "superseded"}) is None
-        assert infer_callback_delivery_state({"status": "completed", "delivery_state": "delivered"}) == "delivered"
-
-    def test_gate_2_rejects_completed_without_delivered_and_bad_values(self) -> None:
-        from frago.ontology import ProjectionValidationError, project_callback_delivery_dict
-
-        with pytest.raises(ProjectionValidationError):
-            project_callback_delivery_dict(
-                {
-                    "job_id": "disp-x",
-                    "caller_session_id": "c",
-                    "status": "completed",
-                    "exit_code": 0,
-                    "delivery_state": "queued",
-                }
-            )
-        with pytest.raises(ProjectionValidationError):
-            project_callback_delivery_dict(
-                {"job_id": "disp-y", "caller_session_id": "c", "delivery_state": "lost"}
-            )
-        with pytest.raises(ProjectionValidationError):
-            project_callback_delivery_dict({"job_id": "", "caller_session_id": "c", "status": "failed"})
-
-    def test_gate_2_shadow_projector_hosts_callback_delivery(self) -> None:
-        from frago.ontology import FivePillarShadowProjector
-
-        projector = FivePillarShadowProjector()
-        proj = projector.project_callback_delivery(
-            {"job_id": "disp-sp1", "caller_session_id": "c1", "status": "running"}
-        )
-        assert proj.state.value == "queued"
-        assert proj.graph is projector.graph
 
 
 class TestCallbackDeliveryOntologyGate3:
@@ -5138,14 +4125,13 @@ class TestDecisionInboxOntologyGate:
         from frago.ontology import (
             DECISION_INBOX_STATES,
             ActionContractError,
-            CliActionRegistry,
-            FivePillarShadowProjector,
             InvariantViolationError,
             OntologyIntrospector,
             PreconditionViolationError,
             build_propose_decision_contract,
             build_transition_decision_inbox_item_contract,
             is_legal_decision_inbox_transition,
+            project_decision_inbox_item_dict,
         )
 
         introspector = OntologyIntrospector()
@@ -5159,13 +4145,6 @@ class TestDecisionInboxOntologyGate:
         assert state_spec is not None and state_spec["rigidity"] == "~R"
         assert set(state_spec["allowed_values"]) == set(DECISION_INBOX_STATES)
 
-        # CLI contract registered
-        cli_reg = CliActionRegistry()
-        spec = cli_reg.get_command_spec("frago.app.propose")
-        assert spec.underlying_action_id == "propose_decision"
-        assert spec.target_range == "DecisionInboxItem"
-        assert spec.initiates_process_class == "PendingDecisionProcess"
-
         # Legal transitions vs terminal states
         assert is_legal_decision_inbox_transition("pending", "snoozed")
         assert is_legal_decision_inbox_transition("snoozed", "pending")
@@ -5173,9 +4152,8 @@ class TestDecisionInboxOntologyGate:
         assert not is_legal_decision_inbox_transition("resolved", "pending")
         assert not is_legal_decision_inbox_transition("rejected", "pending")
 
-        # Gate 2: shadow projection
-        projector = FivePillarShadowProjector()
-        proj = projector.project_decision_inbox_item(
+        # Gate 2: direct production projector
+        proj = project_decision_inbox_item_dict(
             {
                 "proposal_id": "dec_test123",
                 "dedup_key": "daily-check:q1",
@@ -5244,7 +4222,6 @@ class TestCallbackWaitDispositionAndOrphanReapGate:
         from frago.ontology import (
             CALLBACK_WAIT_DISPOSITIONS,
             OntologyIntrospector,
-            project_callback_delivery_dict,
         )
 
         introspector = OntologyIntrospector()
@@ -5257,36 +4234,31 @@ class TestCallbackWaitDispositionAndOrphanReapGate:
         assert set(wd_spec["allowed_values"]) == set(CALLBACK_WAIT_DISPOSITIONS)
         assert len(CALLBACK_WAIT_DISPOSITIONS) == 6
 
-        # Both CallbackDeliveryState and CallbackWaitDisposition coexist on the same process
-        proj = project_callback_delivery_dict(
-            {
-                "job_id": "job-wd-1",
-                "target_session_key": "claude:sess-w",
-                "caller_session_id": "claude:sess-c",
-                "delivery_state": "queued",
-                "wait_disposition": "blocked_by_card",
-                "first_eligible_at": None,
-                "worker_finished_at": "2026-11-28T10:00:00Z",
-            }
+        # Both CallbackDeliveryState and CallbackWaitDisposition coexist on the same process via replace_functional
+        g = OntologyGraph()
+        proc = DEFAULT_DOMAIN_REGISTRY.create("CallbackDeliveryProcess", process_uid="callback:job-wd-1", state="queued")
+        st_deliv = DEFAULT_DOMAIN_REGISTRY.create(
+            "CallbackDeliveryState",
+            bearer_id=proc.ontological_id(),
+            context_id="callback:job-wd-1",
+            value="queued",
         )
-        assert proj.state.value == "queued"
-        assert proj.wait_disposition == "blocked_by_card"
-        assert proj.process is not None
-        assert proj.state is not None
-        assert proj.wait_disposition_state is not None
-
-        # Coexistence on OntologyGraph (replace_functional scoped by dependent_type)
-        exhibited = proj.graph.query_targets(proj.process.ontological_id(), "exhibits_state")
+        st_wait = DEFAULT_DOMAIN_REGISTRY.create(
+            "CallbackWaitDisposition",
+            bearer_id=proc.ontological_id(),
+            context_id="callback:job-wd-1",
+            value="blocked_by_card",
+        )
+        g.link(proc, "exhibits_state", st_deliv, replace_functional=True)
+        g.link(proc, "exhibits_state", st_wait, replace_functional=True)
+        exhibited = g.query_targets(proc.ontological_id(), "exhibits_state")
         exhibited_ids = {e.ontological_id() for e in exhibited}
-        assert proj.state.ontological_id() in exhibited_ids
-        assert proj.wait_disposition_state.ontological_id() in exhibited_ids
+        assert st_deliv.ontological_id() in exhibited_ids
+        assert st_wait.ontological_id() in exhibited_ids
         assert len(exhibited) == 2
 
-    def test_compute_callback_wait_disposition_and_metrics(self) -> None:
-        from frago.ontology import (
-            compute_callback_delivery_metrics,
-            compute_callback_wait_disposition,
-        )
+    def test_compute_callback_wait_disposition(self) -> None:
+        from frago.ontology import compute_callback_wait_disposition
 
         assert compute_callback_wait_disposition(None) == "eligible"
         assert compute_callback_wait_disposition("") == "eligible"
@@ -5297,45 +4269,6 @@ class TestCallbackWaitDispositionAndOrphanReapGate:
         assert compute_callback_wait_disposition("not_stopped") == "not_stopped"
         assert compute_callback_wait_disposition("invalid_session") == "caller_unreachable"
         assert compute_callback_wait_disposition("blocked_by_card", caller_reachable=False) == "caller_unreachable"
-
-        # Case 1: blocked 600s before first_eligible_at, delivered 3s later
-        m1 = compute_callback_delivery_metrics(
-            worker_finished_at="2026-11-28T10:00:00Z",
-            first_eligible_at="2026-11-28T10:10:00Z",
-            delivered_at="2026-11-28T10:10:03Z",
-            delivery_channel="idle_batch",
-            prior_wait_disposition="blocked_by_card",
-        )
-        assert m1["legitimate_wait_s"] == 600.0
-        assert m1["true_dispatch_latency_s"] == 3.0
-        assert m1["end_to_end_s"] == 603.0
-        assert m1["wait_bucket"] == "blocked_by_card"
-
-        # Case 2: early hook_piggyback before ever becoming eligible
-        m2 = compute_callback_delivery_metrics(
-            worker_finished_at="2026-11-28T10:00:00Z",
-            first_eligible_at=None,
-            delivered_at="2026-11-28T10:00:45Z",
-            delivery_channel="hook_piggyback",
-            prior_wait_disposition="not_stopped",
-        )
-        assert m2["legitimate_wait_s"] == 45.0
-        assert m2["true_dispatch_latency_s"] == 0.0
-        assert m2["end_to_end_s"] == 45.0
-
-        # Case 3: still in-flight before first_eligible_at
-        from datetime import UTC, datetime
-
-        m3 = compute_callback_delivery_metrics(
-            worker_finished_at="2026-11-28T10:00:00Z",
-            first_eligible_at=None,
-            delivered_at=None,
-            wait_disposition="human_queue_pending",
-            now_ts=datetime(2026, 11, 28, 10, 2, 0, tzinfo=UTC).timestamp(),
-        )
-        assert m3["legitimate_wait_s"] == 120.0
-        assert m3["true_dispatch_latency_s"] is None
-        assert m3["end_to_end_s"] == 120.0
 
     def test_gate_3_reap_orphan_dispatch_job_contract_guardrails(self) -> None:
         from frago.ontology import (

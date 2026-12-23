@@ -252,6 +252,18 @@ def cmd_status(as_json: bool) -> None:
     click.echo(f"判定说明: {overview['routing_reason']}")
 
 
+_CLEAR_QUOTA_CONTRACT = None
+
+
+def _get_clear_quota_contract():
+    global _CLEAR_QUOTA_CONTRACT
+    if _CLEAR_QUOTA_CONTRACT is None:
+        from frago.ontology.runtime import build_clear_runtime_quota_signals_contract
+
+        _CLEAR_QUOTA_CONTRACT = build_clear_runtime_quota_signals_contract()
+    return _CLEAR_QUOTA_CONTRACT
+
+
 @model_ranking_group.command(name="clear-cooldown", cls=AgentFriendlyCommand)
 @click.option("--harness", default=None, help="仅清除指定活跃底座的冷却信号（agy | codex | opencode | coreagent）")
 @click.option("--group", "model_group", default=None, help="配合 --harness 仅清除指定模型组冷却")
@@ -265,9 +277,8 @@ def cmd_clear_cooldown(
 ) -> None:
     """一键清除运行期 429/配额耗尽冷却信号（与 WebUI 同源 Gate 3 契约）。"""
     from frago.ontology.contracts import ActionContractError, ontological_action
-    from frago.ontology.runtime import build_clear_runtime_quota_signals_contract
 
-    contract = build_clear_runtime_quota_signals_contract()
+    contract = _get_clear_quota_contract()
 
     @ontological_action(contract)
     def _exec(*, harness: str | None, model_group: str | None, signal_id: str | None) -> dict:

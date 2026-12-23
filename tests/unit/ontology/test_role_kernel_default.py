@@ -26,7 +26,6 @@ from frago.ontology.projectors import (
     normalize_kernel_mode,
     normalize_role_id,
     normalize_worker_default,
-    project_machine_runtime_config_dict,
     project_role_kernel_decision,
 )
 from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY
@@ -239,51 +238,6 @@ class TestUnavailableDefault:
         assert d.resolved_kernel == "agy"
         assert d.blocked is True
         assert d.resolution_source == RESOLUTION_EMPLOYEE_PINNED
-
-
-# ============================================================
-# 5. 机器运行配置投影器（+R 机器身份 / ~R 角色绑定）
-# ============================================================
-
-
-class TestMachineRuntimeConfigProjection:
-    def test_legacy_agent_core_is_read_as_the_main_default(self) -> None:
-        p = project_machine_runtime_config_dict({"agent_core": "codex"})
-        assert p.main_default.dependent_type == "MachineKernelDefaultRole"
-        assert p.main_default.bearer_id == "kernel:codex"
-        assert p.follows_main is True
-
-    def test_worker_slot_unset_creates_no_second_role_node(self) -> None:
-        # 「跟随」不是一个会各自漂移的副本，所以不建节点。
-        p = project_machine_runtime_config_dict(
-            {"main_agent_kernel": "agy", "worker_agent_kernel": FOLLOW_MAIN_SENTINEL}
-        )
-        assert p.worker_default is None
-        assert p.follows_main is True
-
-    def test_worker_slot_set_creates_its_own_role_node(self) -> None:
-        p = project_machine_runtime_config_dict(
-            {"main_agent_kernel": "agy", "worker_agent_kernel": "claude"}
-        )
-        assert p.worker_default is not None
-        assert p.worker_default.bearer_id == "kernel:claude"
-        assert p.follows_main is False
-
-    def test_main_agent_kernel_wins_over_the_legacy_alias(self) -> None:
-        p = project_machine_runtime_config_dict(
-            {"main_agent_kernel": "opencode", "agent_core": "claude"}
-        )
-        assert p.main_default.bearer_id == "kernel:opencode"
-
-    def test_unknown_kernel_is_refused_at_projection_time(self) -> None:
-        from frago.ontology.projectors import ProjectionValidationError
-
-        with pytest.raises(ProjectionValidationError):
-            project_machine_runtime_config_dict({"main_agent_kernel": "not-a-kernel"})
-        with pytest.raises(ProjectionValidationError):
-            project_machine_runtime_config_dict(
-                {"main_agent_kernel": "claude", "worker_agent_kernel": "not-a-kernel"}
-            )
 
 
 # ============================================================

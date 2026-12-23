@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from typing import Any
 
-from frago.init.profile_targets import DISPLAY_NAMES, HARNESS_TARGETS
+from frago.init.profile_targets import DISPLAY_NAMES
 from frago.ontology.contracts import ontological_action
 from frago.ontology.projectors import (
     AGENT_CAPABILITY_MATRIX,
@@ -497,10 +497,42 @@ def _get_codex_official_models() -> list[dict[str, str]]:
         return []
 
 
-_PROBE_SUBSCRIPTION_CONTRACT = build_probe_harness_subscription_contract()
+_PROBE_SUBSCRIPTION_CONTRACT: Any | None = None
+_COMMIT_PROBE_ACTION: Any | None = None
 
 
-@ontological_action(_PROBE_SUBSCRIPTION_CONTRACT)
+def _get_commit_probe_action() -> Any:
+    global _PROBE_SUBSCRIPTION_CONTRACT, _COMMIT_PROBE_ACTION
+    if _COMMIT_PROBE_ACTION is not None:
+        return _COMMIT_PROBE_ACTION
+    if _PROBE_SUBSCRIPTION_CONTRACT is None:
+        _PROBE_SUBSCRIPTION_CONTRACT = build_probe_harness_subscription_contract()
+
+    @ontological_action(_PROBE_SUBSCRIPTION_CONTRACT)
+    def _impl(
+        *,
+        agent_kernel_id: str,
+        probe_command: str,
+        clean_env_verified: bool,  # noqa: ARG001 - validated by @ontological_action contract
+        timeout_ms: int,  # noqa: ARG001 - validated by @ontological_action contract
+        exit_code: int | None,
+        parsed_state: str,
+        probed_at: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        result = dict(payload)
+        result["agent_type"] = agent_kernel_id
+        result["probe_command"] = probe_command
+        result["probe_exit_code"] = exit_code
+        result["subscription_status"] = parsed_state
+        result["has_official_subscription"] = parsed_state == "subscribed"
+        result["probed_at"] = probed_at
+        return result
+
+    _COMMIT_PROBE_ACTION = _impl
+    return _COMMIT_PROBE_ACTION
+
+
 def _commit_probe_result(
     *,
     agent_kernel_id: str,
@@ -513,14 +545,16 @@ def _commit_probe_result(
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     """Commit one harness subscription probe record under Gate 3 ontological contract."""
-    result = dict(payload)
-    result["agent_type"] = agent_kernel_id
-    result["probe_command"] = probe_command
-    result["probe_exit_code"] = exit_code
-    result["subscription_status"] = parsed_state
-    result["has_official_subscription"] = parsed_state == "subscribed"
-    result["probed_at"] = probed_at
-    return result
+    return _get_commit_probe_action()(
+        agent_kernel_id=agent_kernel_id,
+        probe_command=probe_command,
+        clean_env_verified=clean_env_verified,
+        timeout_ms=timeout_ms,
+        exit_code=exit_code,
+        parsed_state=parsed_state,
+        probed_at=probed_at,
+        payload=payload,
+    )
 
 
 def _binding_context_for_harness(

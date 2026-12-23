@@ -1,6 +1,6 @@
 # `frago` Agent OS 操作型本体架构与设计手册
 
-本目录（`src/frago/ontology/`）承载 `frago` Agent OS 的**操作型本体内核**。它以形式本体论的三轴正交公理、OntoClean 刚性约束、一等公民关系代数与契约式设计为理论地基，将 `frago` 五根业务支柱与全部 26 个子系统的概念收敛进单一原始数据模型 [`frago.json`](file:///home/yammi/repos/frago/src/frago/ontology/frago.json)，并在完全不侵入存量业务模块的前提下，提供动态类编译、三主线动能层运行时、跨会话 SPARQL 路径推理、多跳因果溯源与真实磁盘数据影子投影能力。
+本目录（`src/frago/ontology/`）承载 `frago` Agent OS 的**操作型本体内核**。它以形式本体论的三轴正交公理、OntoClean 刚性约束、一等公民关系代数与契约式设计为理论地基，将 `frago` 五根业务支柱与全部 26 个子系统的概念收敛进单一原始数据模型 [`frago.json`](./frago.json)，并在完全不侵入存量业务模块的前提下，提供动态类编译、三主线动能层运行时、跨会话 SPARQL 路径推理、多跳因果溯源与真实磁盘数据影子投影能力。
 
 ---
 
@@ -24,39 +24,39 @@ $$\text{Complexity}_{\text{orthogonal}} = O(N + M + K + P)$$
 
 ### 1.2 三条正交坐标轴与四大互斥顶层象限
 
-`frago` 本体元模型在根节点 [`OntologyEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L96-L154)（对应 `Thing`）之下，通过三条形式化正交公理切分出四个严格互斥的顶层象限：
+`frago` 本体元模型在根节点 [`OntologyEntity`](./metamodel.py)（对应 `Thing`）之下，通过三条形式化正交公理切分出四个严格互斥的顶层象限：
 
 | 正交坐标轴 | 形式化判别公理 | 核心追问 | 切分出的极值象限 |
 |---|---|---|---|
-| **1. 时间延展方式**（[`Mereotemporality`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L43-L48)） | $\forall t(E(x,t) \to \text{WhollyPresent}(x,t))$ | 实体在任意时间切片 $t$ 上是否完整存在，还是必须在时间区间中按阶段展开？ | **延续体**（[`Continuant`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L157-L162)，只有空间部分、无时间部分）$\perp$ **发生体**（[`Occurrent`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L261-L266)，在时间流中展开、有时间阶段） |
-| **2. 存在依赖性**（[`ExistentialDependence`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L51-L56)） | $\Box(\forall t(E(x,t) \to \exists y(\text{InheresIn}(x,y,t))))$ | 实体能否脱离宿主独立存在，还是必须依附于某个承载主体与作用域？ | **独立延续体**（[`IndependentContinuant`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L165-L185)：主体 [`Actor`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L188-L193)、资源 [`Resource`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L196-L201)）$\perp$ **依附延续体**（[`DependentContinuant`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L204-L227)：角色 [`Role`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L230-L235)、能力 [`Capability`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L238-L243)、状态属性 [`QualityState`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L246-L258)） |
-| **3. 世界匹配方向**（[`DirectionOfFit`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L59-L65)，Searle 意向性） | 客观实在 vs. 世界向规范看齐 vs. 符号向世界看齐 | 它是运行时的客观实在，还是要求实在服从它的规范契约，还是表征实在的符号制品？ | **实在体**（`Continuant` / `Occurrent`）$\perp$ **规范体**（[`NormativeEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L343-L370)：规则 [`RulePolicy`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L373-L378)、契约 [`Contract`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L381-L386)、规格 [`Specification`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L389-L394)）$\perp$ **信息制品**（[`InformationEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L397-L421)） |
+| **1. 时间延展方式**（[`Mereotemporality`](./metamodel.py)） | $\forall t(E(x,t) \to \text{WhollyPresent}(x,t))$ | 实体在任意时间切片 $t$ 上是否完整存在，还是必须在时间区间中按阶段展开？ | **延续体**（[`Continuant`](./metamodel.py)，只有空间部分、无时间部分）$\perp$ **发生体**（[`Occurrent`](./metamodel.py)，在时间流中展开、有时间阶段） |
+| **2. 存在依赖性**（[`ExistentialDependence`](./metamodel.py)） | $\Box(\forall t(E(x,t) \to \exists y(\text{InheresIn}(x,y,t))))$ | 实体能否脱离宿主独立存在，还是必须依附于某个承载主体与作用域？ | **独立延续体**（[`IndependentContinuant`](./metamodel.py)：主体 [`Actor`](./metamodel.py)、资源 [`Resource`](./metamodel.py)）$\perp$ **依附延续体**（[`DependentContinuant`](./metamodel.py)：角色 [`Role`](./metamodel.py)、能力 [`Capability`](./metamodel.py)、状态属性 [`QualityState`](./metamodel.py)） |
+| **3. 世界匹配方向**（[`DirectionOfFit`](./metamodel.py)，Searle 意向性） | 客观实在 vs. 世界向规范看齐 vs. 符号向世界看齐 | 它是运行时的客观实在，还是要求实在服从它的规范契约，还是表征实在的符号制品？ | **实在体**（`Continuant` / `Occurrent`）$\perp$ **规范体**（[`NormativeEntity`](./metamodel.py)：规则 [`RulePolicy`](./metamodel.py)、契约 [`Contract`](./metamodel.py)、规格 [`Specification`](./metamodel.py)）$\perp$ **信息制品**（[`InformationEntity`](./metamodel.py)） |
 
 ---
 
 ### 1.3 超类必须挂载的四条元公理（Meta-Axioms）
 
-如果顶层超类只是一组空类名，本体就会退化为普通字典。`frago` 在 [`metamodel.py`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py) 中通过 Python 元类钩子与构造校验器，将四条形式元公理焊死在四大超类上：
+如果顶层超类只是一组空类名，本体就会退化为普通字典。`frago` 在 [`metamodel.py`](./metamodel.py) 中通过 Python 元类钩子与构造校验器，将四条形式元公理焊死在四大超类上：
 
-1. **同一性判据（`+I` Identity Criterion）**：决定两个实例何时代表同一个事物（[`canonical_id`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L149-L153)）：
-   - [`IndependentContinuant`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L165-L185)（`Actor` / `Resource`）：由全局唯一 `uid` 标识，属性或端口改变不改变其身份。
-   - [`DependentContinuant`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L204-L227)（`Role` / `Capability` / `QualityState`）：由复合键 `dependent:{dependent_type}@bearer={bearer_id}#context={context_id}` 标识，绝不允许脱离宿主与上下文独立实例化（违反时抛出 [`IdentityCriterionError`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L26-L27)）。
-   - [`Event`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L313-L340)：由发生时间戳 `occurred_at`、因果源标识 `causal_source_id` 与载荷哈希 `payload_hash` 的 SHA-256 因果指纹标识。
-   - [`NormativeEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L343-L370)：由 `norm:{norm_id}@{semantic_version}` 标识。
-   - [`InformationEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L397-L421)：由内容寻址哈希 `content_hash` 或 `artifact_uri` 标识。
+1. **同一性判据（`+I` Identity Criterion）**：决定两个实例何时代表同一个事物（[`canonical_id`](./metamodel.py)）：
+   - [`IndependentContinuant`](./metamodel.py)（`Actor` / `Resource`）：由全局唯一 `uid` 标识，属性或端口改变不改变其身份。
+   - [`DependentContinuant`](./metamodel.py)（`Role` / `Capability` / `QualityState`）：由复合键 `dependent:{dependent_type}@bearer={bearer_id}#context={context_id}` 标识，绝不允许脱离宿主与上下文独立实例化（违反时抛出 [`IdentityCriterionError`](./metamodel.py)）。
+   - [`Event`](./metamodel.py)：由发生时间戳 `occurred_at`、因果源标识 `causal_source_id` 与载荷哈希 `payload_hash` 的 SHA-256 因果指纹标识。
+   - [`NormativeEntity`](./metamodel.py)：由 `norm:{norm_id}@{semantic_version}` 标识。
+   - [`InformationEntity`](./metamodel.py)：由内容寻址哈希 `content_hash` 或 `artifact_uri` 标识。
 2. **OntoClean 刚性约束（`+R` vs. `~R`）与「抽离上下文测试」**：
    - **刚性类（`+R` Rigid）**：实例在全生命周期内必然属于该类（如 `AgentKernel`、`VirtualDesktopStage`）。
    - **反刚性类（`~R` Anti-Rigid）**：实例仅在特定上下文或时间段内偶然扮演该类（如 `PrimarySchedulerRole`、`SubtaskWorkerRole`、`CallerZoneRole`）。
-   - **铁律**：**反刚性类（`~R`）严禁作为刚性类（`+R`）的父类**。[`OntologyEntity.__init_subclass__`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L112-L147) 在类定义期自动拦截任何把 `Actor` 继承自 `Role` 或跨象限混血的非法继承，当场抛出 [`OntoCleanViolationError`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L32-L33)。
+   - **铁律**：**反刚性类（`~R`）严禁作为刚性类（`+R`）的父类**。[`OntologyEntity.__init_subclass__`](./metamodel.py) 在类定义期自动拦截任何把 `Actor` 继承自 `Role` 或跨象限混血的非法继承，当场抛出 [`OntoCleanViolationError`](./metamodel.py)。
 3. **可变性与底层异构存储原语对齐（Mutability & Storage Alignment）**：
    - `IndependentContinuant` → **状态存储（State Store）**：原地更新，版本号递增（`bump_version()`）。
    - `DependentContinuant` → **上下文槽位存储（Context Binding Store）**：随会话、请求或结对作用域生命周期挂载与卸载。
    - `Occurrent.Process` → **生命周期状态机引擎（Lifecycle Engine）**：受控状态跃迁（`transition_to()`），严禁逆向非法跳转。
-   - `Occurrent.Event` → **追加日志（Append-Only Log）**：严格不可变，任何属性篡改尝试均抛出 [`MutabilityViolationError`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L38-L39)。
+   - `Occurrent.Event` → **追加日志（Append-Only Log）**：严格不可变，任何属性篡改尝试均抛出 [`MutabilityViolationError`](./metamodel.py)。
    - `NormativeEntity` → **策略与契约注册表（Policy & Contract Registry）**：版本化不可变，带生效时间窗口 `valid_from` / `valid_until`。
    - `InformationEntity` → **内容寻址与多维召回引擎（CAS / Multi-Index Recall Engine）**：基于 `content_hash` 去重与跨层检索。
 4. **关系定义域与值域护栏（Domain & Range Guardrails）**：
-   - 跨象限连接边在 [`relations.py`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py) 中强制校验源节点与目标节点的超类归属，从根源阻断「规则发起过程」或「事件扮演角色」等语义错乱。
+   - 跨象限连接边在 [`relations.py`](./relations.py) 中强制校验源节点与目标节点的超类归属，从根源阻断「规则发起过程」或「事件扮演角色」等语义错乱。
 
 ---
 
@@ -75,11 +75,11 @@ $$\text{Complexity}_{\text{orthogonal}} = O(N + M + K + P)$$
 
 $$\text{入参 (Parameters)} \subset \text{签名 (Signature)} \subset \text{契约 (Contract)}$$
 
-| 维度 | 第 1 层：入参（Parameters） | 第 2 层：签名（[`ActionSignature`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L87-L133)） | 第 3 层：契约（[`OntologicalActionContract`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L152-L263)） |
+| 维度 | 第 1 层：入参（Parameters） | 第 2 层：签名（[`ActionSignature`](./contracts.py)） | 第 3 层：契约（[`OntologicalActionContract`](./contracts.py)） |
 |---|---|---|---|
 | **包含范围** | 仅函数的输入槽位名列表 | 发起方定义域 `initiator_domain` + 目标值域 `target_range` + 入参类型映射 + 返回值类型 + 异常声明 | 完整签名 + 前置条件 `preconditions` + 后置条件 `postconditions` + 系统不变量 `invariants` + 副作用图谱声明 `side_effects` |
 | **回答的问题** | 调用时需要传哪几个参数名？ | 接口长什么样？谁能对谁发起调用？类型如何对齐？ | 满足什么业务状态与权限前提才允许调？调完承诺产生什么状态变更与事件？ |
-| **拦截的典型错误** | 漏传必填槽位或槽位名拼写错误 | 传入错误数据类型，或让 `Event` 发起动作（抛出 [`SignatureViolationError`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L25-L26)） | 签名 100% 合法，但子任务 Worker 试图套娃拉起新 Agent、或未获本轮人类授权回执就执行写操作（抛出 [`PreconditionViolationError`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L31-L32) / [`PostconditionViolationError`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L37-L38) / [`InvariantViolationError`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L43-L44)） |
+| **拦截的典型错误** | 漏传必填槽位或槽位名拼写错误 | 传入错误数据类型，或让 `Event` 发起动作（抛出 [`SignatureViolationError`](./contracts.py)） | 签名 100% 合法，但子任务 Worker 试图套娃拉起新 Agent、或未获本轮人类授权回执就执行写操作（抛出 [`PreconditionViolationError`](./contracts.py) / [`PostconditionViolationError`](./contracts.py) / [`InvariantViolationError`](./contracts.py)） |
 
 ---
 
@@ -89,22 +89,22 @@ $$\text{入参 (Parameters)} \subset \text{签名 (Signature)} \subset \text{契
 
 | 检验维度 | 传统数据库 ER Schema | 面向对象领域模型（OOP / DDD） | `frago` 操作型本体（Operational Ontology） |
 |---|---|---|---|
-| **1. 关系的地位** | 二等公民（外键或中间表，无代数公理） | 二等公民（对象内部单向引用字段） | **一等公民**（[`RelationSignature`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L51-L82) 与 [`OntologyGraph`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L100-L246)）：具备传递性、非对称性、反自反性、函数性校验及逆关系自动派生 |
-| **2. 分类如何决定** | 静态落表（插进哪张表就是什么类型） | 显式构造（代码里硬编码 `new SubClass()`） | **公理驱动分类**（[`DefinedClass`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L50-L68)）：定义充要条件谓词，运行期由 [`OntologyGraph.classify()`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L238-L246) 自动归类 |
-| **3. 动作与规则的位置** | 散落在外部业务代码中，Schema 对行为无感知 | 方法死绑在单个类上，跨实体协同易变过程式泥球 | **动静正交（Kinetic Layer）**：[`OntologicalActionContract`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L152-L263) 作为独立规范体，通过三层同心圆防线与副作用声明挂载到实体图谱 |
-| **4. 系统自省能力** | 仅能查表名与列类型 | 仅能反射函数签名，拿不到业务前置条件 | **全图谱自解释**（[`OntologyIntrospector`](file:///home/yammi/repos/frago/src/frago/ontology/introspection.py#L44-L216) 与 [`OntologyReasoner`](file:///home/yammi/repos/frago/src/frago/ontology/reasoning.py#L261-L476)）：支持 SPARQL 风格路径查询与跨会话多跳因果溯源 |
+| **1. 关系的地位** | 二等公民（外键或中间表，无代数公理） | 二等公民（对象内部单向引用字段） | **一等公民**（[`RelationSignature`](./relations.py) 与 [`OntologyGraph`](./relations.py)）：具备传递性、非对称性、反自反性、函数性校验及逆关系自动派生 |
+| **2. 分类如何决定** | 静态落表（插进哪张表就是什么类型） | 显式构造（代码里硬编码 `new SubClass()`） | **公理驱动分类**（[`DefinedClass`](./contracts.py)）：定义充要条件谓词，运行期由 [`OntologyGraph.classify()`](./relations.py) 自动归类 |
+| **3. 动作与规则的位置** | 散落在外部业务代码中，Schema 对行为无感知 | 方法死绑在单个类上，跨实体协同易变过程式泥球 | **动静正交（Kinetic Layer）**：[`OntologicalActionContract`](./contracts.py) 作为独立规范体，通过三层同心圆防线与副作用声明挂载到实体图谱 |
+| **4. 系统自省能力** | 仅能查表名与列类型 | 仅能反射函数签名，拿不到业务前置条件 | **全图谱自解释**（[`OntologyIntrospector`](./introspection.py) 与 [`OntologyReasoner`](./reasoning.py)）：支持 SPARQL 风格路径查询与跨会话多跳因果溯源 |
 
 ---
 
 ## 第二部分：`frago` Agent OS 操作型本体架构设计
 
-### 2.1 [`frago.json`](file:///home/yammi/repos/frago/src/frago/ontology/frago.json) 的核心定位：驱动 Python 运行时的原始数据模型
+### 2.1 [`frago.json`](./frago.json) 的核心定位：驱动 Python 运行时的原始数据模型
 
-[`src/frago/ontology/frago.json`](file:///home/yammi/repos/frago/src/frago/ontology/frago.json) 不是静态说明文档，而是驱动 `frago` 本体包构建 Python 类、关系签名与动作契约的**唯一原始数据源**：
-- [`DomainClassRegistry`](file:///home/yammi/repos/frago/src/frago/ontology/registry.py#L71-L269) 在启动时直接读取 `frago.json`，将其中声明的全部 **69 个领域类（11 个分组）**动态编译为强类型的 [`OntologyEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L96-L154) 子类，自动注入 `OntoClean` 刚性标记、状态机合法状态集、`QualityState` 允许取值集合以及 `Role`/`Capability` 宿主约束。
-- [`build_relations_from_schema()`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L294-L343) 直接从 `frago.json` 的 `relation_signatures` 构建全部 **12 条一等公民关系签名**及其逆关系。
+[`src/frago/ontology/frago.json`](./frago.json) 不是静态说明文档，而是驱动 `frago` 本体包构建 Python 类、关系签名与动作契约的**唯一原始数据源**：
+- [`DomainClassRegistry`](./registry.py) 在启动时直接读取 `frago.json`，将其中声明的全部 **97 个领域类（11 个分组）**动态编译为强类型的 [`OntologyEntity`](./metamodel.py) 子类，自动注入 `OntoClean` 刚性标记、状态机合法状态集、`QualityState` 允许取值集合以及 `Role`/`Capability` 宿主约束。
+- [`build_relations_from_schema()`](./relations.py) 直接从 `frago.json` 的 `relation_signatures` 构建全部 **12 条一等公民关系签名**及其逆关系。
 
-> **本节所有规模数字均为实测值，随时可复算**（2026-11-13 工作区，`ontology_version` = `1.2.0`）：
+> **本节所有规模数字均为实测值，随时可复算**（2026-12-23 工作区，`ontology_version` = `1.4.0`）：
 > ```bash
 > uv run python -c "
 > from frago.ontology.introspection import OntologyIntrospector
@@ -115,8 +115,8 @@ $$\text{入参 (Parameters)} \subset \text{签名 (Signature)} \subset \text{契
 > print('kinetic_action_contracts:', len(s['kinetic_action_contracts']))
 > print('defined_classes:', len(s['defined_classes']))
 > "
-> # integrity: []  domain_classes: 69 / groups: 11  relation_signatures: 12
-> # kinetic_action_contracts: 16  defined_classes: 4
+> # integrity: []  domain_classes: 97 / groups: 11  relation_signatures: 12
+> # kinetic_action_contracts: 32 (27 active + 5 planned)  defined_classes: 4
 > ```
 
 ---
@@ -161,10 +161,10 @@ flowchart TD
 
 ### 2.3 三条核心建模主线
 
-本会话确立并落地了 `frago` 本体架构的三条核心建模主线（实现在 [`runtime.py`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py)）：
+本会话确立并落地了 `frago` 本体架构的三条核心建模主线（实现在 [`runtime.py`](./runtime.py)）：
 
 #### 主线一：智能体拆五体（遵循 `agent-ontology-granularity` 约束）
-大 `Agent` 类的属性与方法属于程序实现层，绝不能在业务本体层把「内核、终端底座、职责角色、会话过程、连接配置」塞进同一个类。[`decompose_agent_session()`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L96-L202) 将智能体拆解为五个生命周期彼此独立的正交实体，并通过图谱边连接：
+大 `Agent` 类的属性与方法属于程序实现层，绝不能在业务本体层把「内核、终端底座、职责角色、会话过程、连接配置」塞进同一个类。[`decompose_agent_session()`](./runtime.py) 将智能体拆解为五个生命周期彼此独立的正交实体，并通过图谱边连接：
 
 | 拆解维度 | 本体类名 | 所属超类与刚性 | 唯一身份判据 | 关联关系边 |
 |---|---|---|---|---|
@@ -172,24 +172,24 @@ flowchart TD
 | **2. 我挂在哪个载体上** | `AgentHarness` | `Resource`（`+R`） | `tmux_pane_target` 或 `kernel_subprocess_slot` | 通过 `has_capability` 挂载 `HarnessProbeCapability` |
 | **3. 我在本场担什么职责** | `PrimarySchedulerRole` / `SubtaskWorkerRole` / `CompanionJudgeRole` | `Role`（`~R`） | `bearer_id + session_id + role_type` | 由 `AgentKernel` 通过 `plays_role` 动态扮演，随会话结束即卸载 |
 | **4. 我在跑哪场对话/哪一轮** | `AgentSessionProcess` / `HarnessTurnProcess` | `Process`（`+R`） | `session_id` / `turn_run_uid` | 由角色通过 `initiates` 拉起，通过 `produces` 产出 `SessionTranscriptArtifact` |
-| **5. 我用哪套供应商凭据** | `ApiProfile` | `Resource`（`+R`） | `profile_id` | 在 [`drive_agent_turn`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L223-L353) 中仅允许通过环境变量或 `profile_id` 注入，严禁明文出现在命令行 |
+| **5. 我用哪套供应商凭据** | `ApiProfile` | `Resource`（`+R`） | `profile_id` | 在 [`drive_agent_turn`](./runtime.py) 中仅允许通过环境变量或 `profile_id` 注入，严禁明文出现在命令行 |
 
 #### 主线二：长生命周期资源与运行态分离（遵循 `agent-os-instance-registry` 与 `agent-os-screen-ownership` 约束）
-虚拟桌面（`agent_os` / `frago desktop`）在 [`DesktopStageLifecycleRuntime`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L384-L539) 中被严格拆分为持久资源身份与易失运行态：
-- **持久身份层**：`VirtualDesktopStage`（`Resource`，`+R`），其 `content_id` 仅由 `instance_id` 计算 SHA-256 前 12 位（[`compute_desktop_content_id()`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L361-L364)），与动态分配的 broker 端口彻底解耦。
+虚拟桌面（`agent_os` / `frago desktop`）在 [`DesktopStageLifecycleRuntime`](./runtime.py) 中被严格拆分为持久资源身份与易失运行态：
+- **持久身份层**：`VirtualDesktopStage`（`Resource`，`+R`），其 `content_id` 仅由 `instance_id` 计算 SHA-256 前 12 位（[`compute_desktop_content_id()`](./runtime.py)），与动态分配的 broker 端口彻底解耦。
 - **易失运行态层**：`DesktopInstanceRuntimeState`（`QualityState`，`~R`），取值为 `running | stopped | stale`，通过函数性关系 `exhibits_state` 挂载在舞台资源上。
-- **核心不变量**：停止虚拟桌面只将 `DesktopInstanceRuntimeState` 切换为 `stopped`，**绝不删除或篡改 `VirtualDesktopStage` 的身份字段**（「没在跑」与「不存在」是两种截然不同的本体状态）；当桌面页上报的 `content_id` 与舞台身份不符时，[`control_desktop_stage`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L469-L539) 立即将其作为 `foreign_clients` 拦截并拒绝覆盖舞台视口布局。
+- **核心不变量**：停止虚拟桌面只将 `DesktopInstanceRuntimeState` 切换为 `stopped`，**绝不删除或篡改 `VirtualDesktopStage` 的身份字段**（「没在跑」与「不存在」是两种截然不同的本体状态）；当桌面页上报的 `content_id` 与舞台身份不符时，[`control_desktop_stage`](./runtime.py) 立即将其作为 `foreign_clients` 拦截并拒绝覆盖舞台视口布局。
 
 #### 主线三：CLI 命令作为动能层动作契约（系统调用）
-每一条 `frago` CLI 子命令在 [`CliActionRegistry`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L562-L674) 中具有双重本体投影：
-- **静态视角**：它是规范体中的 [`CliCommandActionContract`](file:///home/yammi/repos/frago/src/frago/ontology/frago.json#L801-L810)（`NormativeEntity.Contract`，`+R`），声明了谁能调用（`initiator_domain`）、作用于哪类资源（`target_range`）以及三层同心圆防线。
+每一条 `frago` CLI 子命令在 [`CliActionRegistry`](./runtime.py) 中具有双重本体投影：
+- **静态视角**：它是规范体中的 [`CliCommandActionContract`](./frago.json)（`NormativeEntity.Contract`，`+R`），声明了谁能调用（`initiator_domain`）、作用于哪类资源（`target_range`）以及三层同心圆防线。
 - **动态视角**：当命令被敲下执行时，它拉起一个发生体 `Process`（如 `RecipeExecutionProcess`、`HarnessTurnProcess`、`ChannelIngestionProcess`），发出不可变 `Event`，并按契约修改目标 `Resource` 或产出 `InformationEntity`。
 
 ---
 
-### 2.4 五根支柱、26 个子系统与 69 个领域类全景映射表
+### 2.4 五根支柱与领域类全景映射表（v1.4.0，共 97 类）
 
-[`frago.json`](file:///home/yammi/repos/frago/src/frago/ontology/frago.json) 将 `src/frago/` 下全部 26 个子系统目录映射到 11 个超类路径分组下的 **69 个领域类**（含 `CallerZoneRole` 的 3 个子角色与 `TeamPeerRole` 的 2 个子角色）：
+[`frago.json`](./frago.json) 将 `src/frago/` 下全部 26 个子系统目录映射到 11 个超类路径分组下的 **97 个领域类**（核心代表类见下表，完整定义以 `./frago.json` 为准）（含 `CallerZoneRole` 的 3 个子角色与 `TeamPeerRole` 的 2 个子角色）：
 
 | 分组 | 超类路径 | 类数 | 刚性 |
 |---|---|---|---|
@@ -315,7 +315,7 @@ flowchart TD
 
 ---
 
-### 2.5 十二条一等公民关系签名表（[`relations.py`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py)）
+### 2.5 十二条一等公民关系签名表（[`relations.py`](./relations.py)）
 
 | 正向谓词 `name` | 定义域 `domain` | 值域 `range` | 逆谓词 `inverse` | 代数公理 `algebraic_properties` | 业务语义 |
 |---|---|---|---|---|---|
@@ -334,20 +334,20 @@ flowchart TD
 
 ---
 
-### 2.6 四个公理驱动动态分类（[`BUILTIN_DEFINED_CLASSES`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L345-L370)）
+### 2.6 四个公理驱动动态分类（[`BUILTIN_DEFINED_CLASSES`](./contracts.py)）
 
-无需硬编码子类，[`OntologyGraph.classify()`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L238-L246) 根据实体在图谱中的属性与关系边动态判定是否属于以下定义类：
+无需硬编码子类，[`OntologyGraph.classify()`](./relations.py) 根据实体在图谱中的属性与关系边动态判定是否属于以下定义类：
 
-1. **`TrustedOwnerRequest`**（[`is_trusted_owner_request`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L271-L285)）：凡是扮演 `CallerZoneRole` 且通过 `exhibits_state` 关联 `SecurityZoneState in {'local', 'token'}` 的调用方，自动归类为具有主人权限的请求。
-2. **`PublicExposableRecipe`**（[`is_public_exposable_recipe`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L288-L306)）：凡是属于 `RecipeModule` 且未挂载 `action_triggerable` 写能力切面的配方，才允许挂载 `--public` 匿名访问策略。
-3. **`VerifiedTeammateInstruction`**（[`is_verified_teammate_instruction`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L309-L326)）：凡是带 `【frago team】` 前缀且通过中继消息核实的 `SessionStepEvent`，自动归类为受 `TeamPairingSecurityPolicy` 三档约束的结对队友请求，严禁当成本机主人指令。
-4. **`DirectExecutableSchedule`**（[`is_direct_executable_schedule`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L329-L342)）：凡是目标形态为 `command:` 或 `recipe:` 的 `ScheduleRuleSpec`，自动归类为由调度器零 Token 直接执行的定时任务，不经过主控 PA。
+1. **`TrustedOwnerRequest`**（[`is_trusted_owner_request`](./contracts.py)）：凡是扮演 `CallerZoneRole` 且通过 `exhibits_state` 关联 `SecurityZoneState in {'local', 'token'}` 的调用方，自动归类为具有主人权限的请求。
+2. **`PublicExposableRecipe`**（[`is_public_exposable_recipe`](./contracts.py)）：凡是属于 `RecipeModule` 且未挂载 `action_triggerable` 写能力切面的配方，才允许挂载 `--public` 匿名访问策略。
+3. **`VerifiedTeammateInstruction`**（[`is_verified_teammate_instruction`](./contracts.py)）：凡是带 `【frago team】` 前缀且通过中继消息核实的 `SessionStepEvent`，自动归类为受 `TeamPairingSecurityPolicy` 三档约束的结对队友请求，严禁当成本机主人指令。
+4. **`DirectExecutableSchedule`**（[`is_direct_executable_schedule`](./contracts.py)）：凡是目标形态为 `command:` 或 `recipe:` 的 `ScheduleRuleSpec`，自动归类为由调度器零 Token 直接执行的定时任务，不经过主控 PA。
 
 ---
 
-### 2.7 十六条核心动能层动作契约（[`runtime.py`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py)）
+### 2.7 三十二条动能层动作契约（27 条 `active` + 5 条 `planned`）（[`runtime.py`](./runtime.py)）
 
-`frago.json` 的 `kinetic_action_contracts` 共登记 **16 条**动作契约，按业务域分四组：
+`frago.json`（v1.4.0）的 `kinetic_action_contracts` 共登记 **32 条**动作契约，全部显式标注 `lifecycle_status`（**27 条 `active`** 生产挂载或就绪 + **5 条 `planned`** 远期保留蓝图；详见 `./frago.json`），核心代表分组如下：
 
 #### （a）底座与桌面（3 条，2026-10-27 框架地基）
 
@@ -410,7 +410,7 @@ flowchart TD
 
 **五个动作契约**：`launch_agent_session`、`adopt_existing_session`、`record_session_step`、`yield_awaiting_input`、`terminate_agent_session`。五个动作在 `session/service.py` 全部挂 `@ontological_action`，契约在 import 期由 `OntologyIntrospector()` 从 `frago.json` 建好；不再用手写 `if` 校验。
 
-**存储职责边界**：`session/store.py` 负责持久化（`SessionOntologyRecord` 与双账本读写），`session/service.py` 负责动作与契约护栏。**双账本（`session-ontology-store.json` 本体存储 + `agent-launches.json` 老账本）的长期合并方案尚未落地**——本次只做了「锁外写」的短期收口，两把锁仍未合并。
+**存储职责边界**：`session/store.py` 负责持久化（`SessionOntologyRecord` 与双账本读写），`session/service.py` 负责动作与契约护栏。**单库 SQLite WAL 收口（Gate 4 终态）**：`session/store.py` 已演进为单库 SQLite WAL（`~/.frago/workbench/session-ontology.db`，物理拆分 `+R` `sessions`、`~R` `session_state` 与一等 `session_relations` 表），首次打开自动一次性幂等迁移存量双 JSON 并永久停写 `agent-launches.json`。
 
 **切流现状（必须记住）**：`SessionOntologyService` 的消费方目前只有 `session/stream.py`；`employee/ledger.py` 与前端（`SessionRail.tsx`、`server/routes/workbench.py`）**尚未切流**，仍在判二元 `origin === 'worker'`。
 
@@ -480,7 +480,7 @@ flowchart TD
 
 ### 2.11 七大切面与三级降级链（`AgentKernel.orthogonal_facets`）
 
-`AgentKernel` 是刚性主体（`+R`），但它**不内嵌任何会话状态或终端句柄**；异构内核的差异一律收敛为**七条彼此正交的能力切面**，声明在 `frago.json` 的 `AgentKernel.orthogonal_facets`，与 [`projectors.py`](file:///home/yammi/repos/frago/src/frago/ontology/projectors.py#L93-L101) 的 `AGENT_ORTHOGONAL_FACETS` 逐字一致：
+`AgentKernel` 是刚性主体（`+R`），但它**不内嵌任何会话状态或终端句柄**；异构内核的差异一律收敛为**七条彼此正交的能力切面**，声明在 `frago.json` 的 `AgentKernel.orthogonal_facets`，与 [`projectors.py`](./projectors.py) 的 `AGENT_ORTHOGONAL_FACETS` 逐字一致：
 
 | # | 切面 `facet` | 追问什么 | 备注 |
 |---|---|---|---|
@@ -518,15 +518,15 @@ flowchart LR
 
 | 文件路径 | 核心类与函数 | 模块职责说明 |
 |---|---|---|
-| [`frago.json`](file:///home/yammi/repos/frago/src/frago/ontology/frago.json) | 3 条正交轴、4 大超类、12 条关系、69 个领域类（11 分组）、4 个定义类、16 个动作契约 | `frago` Agent OS 操作型本体的唯一原始数据模型（v1.2.0） |
-| [`metamodel.py`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py) | [`OntologyEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L96-L154)、[`Continuant`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L157-L162)、[`Occurrent`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L261-L266)、[`NormativeEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L343-L370)、[`InformationEntity`](file:///home/yammi/repos/frago/src/frago/ontology/metamodel.py#L397-L421) | 四大超类、OntoClean 刚性继承校验器、同一性判据、状态机跃迁与不可变护栏 |
-| [`relations.py`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py) | [`RelationSignature`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L51-L82)、[`OntologyGraph`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L100-L246)、[`build_relations_from_schema()`](file:///home/yammi/repos/frago/src/frago/ontology/relations.py#L294-L343) | 一等公民关系签名、定义域/值域检查、逆关系自动派生、函数性/非对称性/反自反性/传递闭包图谱引擎 |
-| [`contracts.py`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py) | [`DefinedClass`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L50-L68)、[`ActionSignature`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L87-L133)、[`OntologicalActionContract`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L152-L263)、[`@ontological_action`](file:///home/yammi/repos/frago/src/frago/ontology/contracts.py#L238-L263) | 公理驱动分类器与「入参 ⊂ 签名 ⊂ 契约」三层同心圆防线执行器 |
-| [`introspection.py`](file:///home/yammi/repos/frago/src/frago/ontology/introspection.py) | [`OntologyIntrospector`](file:///home/yammi/repos/frago/src/frago/ontology/introspection.py#L44-L216)、[`load_ontology_schema()`](file:///home/yammi/repos/frago/src/frago/ontology/introspection.py#L30-L41) | 全图谱自省器：完整性校验、按支柱/超类/代码路径反查本体类、查询主体可执行动作契约 |
-| [`registry.py`](file:///home/yammi/repos/frago/src/frago/ontology/registry.py) | [`DomainClassRegistry`](file:///home/yammi/repos/frago/src/frago/ontology/registry.py#L71-L269)、[`DEFAULT_DOMAIN_REGISTRY`](file:///home/yammi/repos/frago/src/frago/ontology/registry.py#L272) | 动态领域类编译器：将 `frago.json` 中的 69 个领域类编译为受 OntoClean 约束的 Python 子类 |
-| [`runtime.py`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py) | [`AgentTurnRuntime`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L223-L353)、[`DesktopStageLifecycleRuntime`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L384-L539)、[`CliActionRegistry`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L562-L674)、[`RecipeAndBoundaryRuntime`](file:///home/yammi/repos/frago/src/frago/ontology/runtime.py#L682-L923) | 三条核心建模主线与 16 条动作契约的零侵入运行时沙盒（**纯函数，无任何 I/O**：持久态一律由调用方注入） |
-| [`reasoning.py`](file:///home/yammi/repos/frago/src/frago/ontology/reasoning.py) | [`OntologyReasoner`](file:///home/yammi/repos/frago/src/frago/ontology/reasoning.py#L261-L476)、[`SparqlQuery`](file:///home/yammi/repos/frago/src/frago/ontology/reasoning.py#L229-L258)、[`serialize_graph_jsonl()`](file:///home/yammi/repos/frago/src/frago/ontology/reasoning.py#L194-L206)、[`merge_graph_snapshots()`](file:///home/yammi/repos/frago/src/frago/ontology/reasoning.py#L220-L226) | 跨会话 JSONL 图谱快照序列化、SPARQL 风格属性路径查询与多跳因果溯源引擎 |
-| [`projectors.py`](file:///home/yammi/repos/frago/src/frago/ontology/projectors.py) | [`FivePillarShadowProjector`](file:///home/yammi/repos/frago/src/frago/ontology/projectors.py#L844-L978) 及 18 个子系统投影函数（含 `project_session_process_dict` / `project_callback_delivery_dict`） | 真实磁盘 JSON 字典（会话、虚拟桌面、配方、钩子、待办、知识域、结对、安全区等）到本体图谱的零侵入影子投影器；`AGENT_ORTHOGONAL_FACETS` 声明**七大切面** |
+| [`frago.json`](./frago.json) | 3 条正交轴、4 大超类、12 条关系、97 个领域类（11 分组）、4 个定义类、32 个动作契约（27 active + 5 planned） | `frago` Agent OS 操作型本体的唯一原始数据模型（v1.4.0） |
+| [`metamodel.py`](./metamodel.py) | [`OntologyEntity`](./metamodel.py)、[`Continuant`](./metamodel.py)、[`Occurrent`](./metamodel.py)、[`NormativeEntity`](./metamodel.py)、[`InformationEntity`](./metamodel.py) | 四大超类、OntoClean 刚性继承校验器、同一性判据、状态机跃迁与不可变护栏 |
+| [`relations.py`](./relations.py) | [`RelationSignature`](./relations.py)、[`OntologyGraph`](./relations.py)、[`build_relations_from_schema()`](./relations.py) | 一等公民关系签名、定义域/值域检查、逆关系自动派生、函数性/非对称性/反自反性/传递闭包图谱引擎 |
+| [`contracts.py`](./contracts.py) | [`DefinedClass`](./contracts.py)、[`ActionSignature`](./contracts.py)、[`OntologicalActionContract`](./contracts.py)、[`@ontological_action`](./contracts.py) | 公理驱动分类器与「入参 ⊂ 签名 ⊂ 契约」三层同心圆防线执行器 |
+| [`introspection.py`](./introspection.py) | [`OntologyIntrospector`](./introspection.py)、[`load_ontology_schema()`](./introspection.py) | 全图谱自省器：完整性校验、按支柱/超类/代码路径反查本体类、查询主体可执行动作契约 |
+| [`registry.py`](./registry.py) | [`DomainClassRegistry`](./registry.py)、[`DEFAULT_DOMAIN_REGISTRY`](./registry.py) | 动态领域类编译器：按需懒加载编译 `frago.json` 中的全部 97 个领域类为受 OntoClean 约束的 Python 子类 |
+| [`runtime.py`](./runtime.py) | [`AgentTurnRuntime`](./runtime.py)、[`DesktopStageLifecycleRuntime`](./runtime.py)、[`CliActionRegistry`](./runtime.py)、[`RecipeAndBoundaryRuntime`](./runtime.py) | 核心建模主线与全部活跃动作契约构建器（纯函数，零 I/O）（**纯函数，无任何 I/O**：持久态一律由调用方注入） |
+| [`reasoning.py`](./reasoning.py) | [`OntologyReasoner`](./reasoning.py)、[`SparqlQuery`](./reasoning.py)、[`serialize_graph_jsonl()`](./reasoning.py)、[`merge_graph_snapshots()`](./reasoning.py) | 跨会话 JSONL 图谱快照序列化、SPARQL 风格属性路径查询与多跳因果溯源引擎 |
+| [`projectors.py`](./projectors.py) | [`FivePillarShadowProjector`](./projectors.py) 及 18 个子系统投影函数（含 `project_session_process_dict` / `project_callback_delivery_dict`） | 真实磁盘 JSON 字典（会话、虚拟桌面、配方、钩子、待办、知识域、结对、安全区等）到本体图谱的零侵入影子投影器；`AGENT_ORTHOGONAL_FACETS` 声明**八大切面**（含 `subscription_probe`） |
 
 ---
 

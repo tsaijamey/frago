@@ -18,13 +18,14 @@ Layer: pure ontology metamodel (reads only `frago.json`; zero imports from busin
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from frago.ontology.introspection import SchemaIntegrityError, load_ontology_schema
 from frago.ontology.metamodel import (
-     DEFAULT_PROCESS_TRANSITIONS,
+    DEFAULT_PROCESS_TRANSITIONS,
     Actor,
     Capability,
     Contract,
@@ -282,4 +283,33 @@ class DomainClassRegistry:
         return compiled
 
 
-DEFAULT_DOMAIN_REGISTRY = DomainClassRegistry()
+_DEFAULT_REGISTRY_LOCK = threading.Lock()
+_DEFAULT_REGISTRY_CACHE: tuple[int, DomainClassRegistry] | None = None
+
+
+def _clear_default_domain_registry_cache() -> None:
+    global _DEFAULT_REGISTRY_CACHE
+    with _DEFAULT_REGISTRY_LOCK:
+        _DEFAULT_REGISTRY_CACHE = None
+
+
+def get_default_domain_registry() -> DomainClassRegistry:
+    """Lazily compile and cache the default `DomainClassRegistry` backed by cached `frago.json`."""
+    global _DEFAULT_REGISTRY_CACHE
+    schema = load_ontology_schema()
+    schema_id = id(schema)
+    with _DEFAULT_REGISTRY_LOCK:
+        if (
+            _DEFAULT_REGISTRY_CACHE is not None
+            and _DEFAULT_REGISTRY_CACHE[0] == schema_id
+        ):
+            return _DEFAULT_REGISTRY_CACHE[1]
+        reg = DomainClassRegistry(schema)
+        _DEFAULT_REGISTRY_CACHE = (schema_id, reg)
+        return reg
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DEFAULT_DOMAIN_REGISTRY":
+        return get_default_domain_registry()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

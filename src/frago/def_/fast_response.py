@@ -33,14 +33,9 @@ from frago.def_.fast_query import (
     pack_knowledge_evidence_action,
     recall_multilayer,
 )
-from frago.ontology.contracts import (
-    ActionSignature,
-    ConditionCheck,
-    OntologicalActionContract,
-    SideEffectSpec,
-    ontological_action,
-)
-from frago.ontology.metamodel import Actor, OntologyEntity, Role
+from frago.ontology.contracts import ontological_action
+from frago.ontology.metamodel import OntologyEntity
+from frago.ontology.runtime import build_recall_multilayer_fast_query_contract
 
 # 单轮快答总预算默认 25 秒（严格守住 30 秒基线，保留编排与输出余量）
 DEFAULT_FAST_ASK_TIMEOUT_S: float = 25.0
@@ -506,69 +501,9 @@ def build_orchestrator_ack(
     )
 
 
-# ── 本体闸 3：三层合一快查与单轮快答动作契约 ───────────────────────────────
+# ── 本体闸 3：三层合一快查与单轮快答动作契约（统一由 ontology/runtime.py 从 frago.json 构建） ───
 
-RECALL_MULTILAYER_FAST_QUERY_CONTRACT = OntologicalActionContract(
-    norm_id="recall_multilayer_fast_query",
-    signature=ActionSignature(
-        parameters=(
-            "initiator",
-            "prompt",
-            "domains",
-            "include_sessions",
-            "max_tokens",
-            "timeout_s",
-            "use_llm",
-            "cache_reuse",
-            "data_slots",
-            "books_dir",
-            "data_root",
-            "book_dir",
-            "on_ack",
-            "llm_caller",
-        ),
-        initiator_types=(Actor, Role),
-        input_types={
-            "prompt": str,
-            "include_sessions": bool,
-            "max_tokens": int,
-            "use_llm": bool,
-            "cache_reuse": bool,
-        },
-        return_type=dict,
-    ),
-    preconditions=(
-        ConditionCheck(
-            description="prompt MUST be a non-empty string.",
-            predicate=lambda args: bool(str(args.get("prompt") or "").strip()),
-        ),
-        ConditionCheck(
-            description="max_tokens MUST be between 1 and 50,000.",
-            predicate=lambda args: 1 <= int(args.get("max_tokens", 0)) <= 50_000,
-        ),
-        ConditionCheck(
-            description="timeout_s MUST be positive and <= 60 seconds.",
-            predicate=lambda args: 0 < float(args.get("timeout_s", 0)) <= 60.0,
-        ),
-    ),
-    postconditions=(
-        ConditionCheck(
-            description="Result MUST include gate decision, zero write side effects, and <= 1 LLM call.",
-            predicate=lambda ctx: (
-                isinstance(ctx["result"].get("gate"), dict)
-                and ctx["result"].get("readonly_enforced") is True
-                and int(ctx["result"].get("llm_calls", 0)) <= 1
-            ),
-        ),
-    ),
-    invariants=(
-        ConditionCheck(
-            description="Fast response channel is physically read-only and NEVER mutates files, ledgers, or configs.",
-            predicate=lambda _ctx: True,
-        ),
-    ),
-    side_effects=SideEffectSpec(mutates_targets=(), emits_events=(), produces_artifacts=()),
-)
+RECALL_MULTILAYER_FAST_QUERY_CONTRACT = build_recall_multilayer_fast_query_contract()
 
 
 def _default_lightagent_call(prompt: str, timeout_s: float) -> tuple[str, str]:

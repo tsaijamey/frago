@@ -37,15 +37,15 @@ from pathlib import Path
 from typing import Any
 
 from frago.ontology import (
-    DEFAULT_DOMAIN_REGISTRY,
     AgentSessionProcess,
     DomainClassRegistry,
     OntologyGraph,
     SessionProcessProjection,
+    get_default_domain_registry,
     project_session_process_dict,
 )
 from frago.ontology.contracts import ActionContractError, ontological_action
-from frago.ontology.introspection import OntologyIntrospector
+from frago.ontology.introspection import get_default_introspector
 from frago.ontology.runtime import (
     SESSION_VALID_KERNELS,
     SESSION_VALID_ORIGINS,
@@ -90,8 +90,8 @@ _ALLOWED_STEP_TYPES: frozenset[str] = frozenset(
     {"user", "assistant", "tool_call", "tool_result", "system"}
 )
 
-#: 动作的同心圆契约在 import 期一次建好（契约内容来自 frago.json 这个唯一真源）。
-_SESSION_ACTION_CONTRACTS = OntologyIntrospector()
+#: 动作的同心圆契约使用共享只读 schema 缓存按需构建（契约内容来自 frago.json 这个唯一真源）。
+_SESSION_ACTION_CONTRACTS = get_default_introspector()
 _LAUNCH_AGENT_SESSION_CONTRACT = build_launch_agent_session_contract(_SESSION_ACTION_CONTRACTS)
 _RECORD_SESSION_STEP_CONTRACT = build_record_session_step_contract(_SESSION_ACTION_CONTRACTS)
 _YIELD_AWAITING_INPUT_CONTRACT = build_yield_awaiting_input_contract(_SESSION_ACTION_CONTRACTS)
@@ -112,12 +112,32 @@ class SessionOntologyService:
         self,
         store: SessionOntologyStore | None = None,
         *,
-        registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+        registry: DomainClassRegistry | None = None,
         runtime_ops: Mapping[str, Any] | None = None,
     ) -> None:
-        self._store = store if store is not None else get_default_session_store()
-        self._registry = registry
+        self._explicit_store: SessionOntologyStore | None = store
+        self._explicit_registry: DomainClassRegistry | None = registry
         self._runtime_ops: dict[str, Any] = dict(runtime_ops) if runtime_ops else {}
+
+    @property
+    def _store(self) -> SessionOntologyStore:
+        if self._explicit_store is not None:
+            return self._explicit_store
+        return get_default_session_store()
+
+    @_store.setter
+    def _store(self, value: SessionOntologyStore | None) -> None:
+        self._explicit_store = value
+
+    @property
+    def _registry(self) -> DomainClassRegistry:
+        if self._explicit_registry is not None:
+            return self._explicit_registry
+        return get_default_domain_registry()
+
+    @_registry.setter
+    def _registry(self, value: DomainClassRegistry | None) -> None:
+        self._explicit_registry = value
 
     @property
     def store(self) -> SessionOntologyStore:
@@ -142,7 +162,7 @@ class SessionOntologyService:
         agent_kernel: str | None = None,
         origin: str = "terminal",
         initial_prompt: str = "",
-        model_override: str | None = None,
+        model_override: str | None = None,  # noqa: ARG002
         is_worker: bool = False,
         parent_session_id: str | None = None,
         caller_role: str | None = None,
@@ -430,7 +450,7 @@ class SessionOntologyService:
         message: str = "",
         source: str = "web",
         is_session_busy: bool = False,
-        lifecycle_state: str = "running",
+        lifecycle_state: str = "running",  # noqa: ARG002
         block_reason: str | None = None,
         attachments: Sequence[Mapping[str, Any]] | None = None,
         skills: Sequence[str] | None = None,
