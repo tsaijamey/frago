@@ -461,6 +461,110 @@ def test_boundary_3_manual_stop_cancels_unfinished_preserves_completed_and_broad
     assert async_dispatch._is_disk_job_superseded(cancelled_disk) is True
 
 
+def test_boundary_3b_manual_stop_without_live_tmux_cancels_unfinished_and_broadcasts_ws(
+    isolated_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """边界 3b（DEF-01 回归）：不 mock find_for_session（实测 link is None）时，
+    POST /stop 仍须立即关单未完结派遣、保留已完结待并入派遣、推进 dispatch_rev 与 abort_epoch 并广播 WS。
+    """
+    client, _records, _tmp, _home = isolated_env
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    stale_child_sid = "core_e2e_no_tmux_child_stp_0001"
+    # 实测确认底层确实无存活 tmux 会话（严禁 mock find_for_session）
+    assert tmux_sessions_service.find_for_session(stale_child_sid) is None
+
+    # 建一条隔离的子会话本体记录，验证无存活进程时关单同样会递增 abort_epoch（不碰宿主目录）
+    svc = SessionOntologyService(
+        store=SessionOntologyStore(
+            store_path=_home / "sessions" / "ontology_store.json",
+            legacy_ledger_path=_home / "sessions" / "legacy_ledger.json",
+        )
+    )
+    monkeypatch.setattr("frago.session.service.get_default_session_service", lambda: svc)
+    svc.ensure_managed_session(
+        stale_child_sid,
+        agent_kernel_id="coreagent",
+        origin="worker",
+        initial_state="running",
+    )
+    epoch_before = int(svc.get_session(stale_child_sid).abort_epoch)
+
+    j_running = _make_job(
+        "disp-stopntmx001",
+        target_sid=stale_child_sid,
+        agent="coreagent",
+        status="running",
+        execution_completed_at=None,
+    )
+    j_delivering = _make_job(
+        "disp-stopntmx002",
+        target_sid=stale_child_sid,
+        agent="coreagent",
+        status="delivering",
+        delivery_state="queued",
+        execution_completed_at="2026-12-23T02:39:00Z",
+    )
+    async_dispatch.save_dispatch_job(j_running)
+    async_dispatch.save_dispatch_job(j_delivering)
+    async_dispatch.list_active_dispatch_job_ids_by_caller(readonly=False)
+    rev_before = async_dispatch.get_caller_dispatch_rev(PARENT_SID)
+
+    ws_events: list[dict[str, Any]] = []
+    monkeypatch.setattr(workbench_queue, "is_server_process", lambda: True)
+    monkeypatch.setattr(
+        callback_inbox_dispatcher,
+        "broadcast_dispatch_updated",
+        lambda sid, *, job_id=None, dispatch_rev=None: ws_events.append(
+            {"session_id": sid, "job_id": job_id, "dispatch_rev": dispatch_rev}
+        ),
+    )
+
+    stop_resp = client.post(
+        f"/api/workbench/sessions/{stale_child_sid}/stop",
+        json={"force": True},
+    )
+    assert stop_resp.status_code == 200
+    stop_body = stop_resp.json()
+    assert stop_body["alive"] is False
+    assert stop_body["stopped"] is False
+    assert stop_body["via"] is None
+    assert stop_body["cancelled_dispatches"] == 1
+
+    body = client.get(f"/api/workbench/sessions/{PARENT_SID}/dispatches").json()
+    assert body["dispatch_rev"] > rev_before
+    by_id = {it["job_id"]: it for it in body["items"]}
+    assert by_id["disp-stopntmx001"]["state"] == "cancelled"
+    assert by_id["disp-stopntmx001"]["awaiting_callback"] is False
+    assert by_id["disp-stopntmx002"]["state"] == "awaiting_callback_delivery"
+    assert by_id["disp-stopntmx002"]["awaiting_callback"] is True
+    assert body["active_count"] == 1
+    assert body["awaiting_delivery_count"] == 1
+
+    # 轻量活跃索引同步移除已取消单
+    active_ids = async_dispatch.list_active_dispatch_job_ids_by_caller(readonly=True).get(PARENT_SID, [])
+    assert active_ids == ["disp-stopntmx002"]
+
+    # abort_epoch 随关单递增
+    assert int(svc.get_session(stale_child_sid).abort_epoch) == epoch_before + 1
+
+    # WS 推送已发给父会话
+    assert any(
+        ev["session_id"] == PARENT_SID and ev["job_id"] == "disp-stopntmx001"
+        for ev in ws_events
+    )
+
+    # 再次点击停机应幂等：无未完结单 -> cancelled_dispatches == 0，不重复递增 abort_epoch
+    second_resp = client.post(
+        f"/api/workbench/sessions/{stale_child_sid}/stop",
+        json={"force": True},
+    )
+    assert second_resp.status_code == 200
+    assert second_resp.json()["cancelled_dispatches"] == 0
+    assert int(svc.get_session(stale_child_sid).abort_epoch) == epoch_before + 1
+
+
 def test_boundary_4_reconcile_boot_restart_and_incremental_dispatch_rev(isolated_env) -> None:
     """边界 4：服务重启（boot_id 变更）与 dispatch_rev 增量对账严格只读且精准返回 dispatches 切片。"""
     client, _records, _tmp, _home = isolated_env
