@@ -20,6 +20,7 @@ import contextlib
 import inspect
 import logging
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -101,6 +102,16 @@ _OBSERVER_DECISION_CACHE: OrderedDict[str, tuple[tuple[int, int], tuple[bool, bo
 _TRAILING_CARD_CACHE: OrderedDict[str, tuple[int, bool]] = OrderedDict()
 # sid -> ((abs_path, mtime_ns, size), record_max_seq)
 _RECONCILE_SEQ_CACHE: OrderedDict[str, tuple[tuple[str, int, int], int]] = OrderedDict()
+# sid -> (server_boot_id, session_stopped, blocked_by_card, running, need_decision, has_running_worker)
+_RECONCILE_RUNTIME_FP_CACHE: OrderedDict[str, tuple[str, bool, bool, bool, bool, bool]] = (
+    OrderedDict()
+)
+_RECONCILE_CONTRACT_LOCK = threading.RLock()
+_RECONCILE_CONTRACT_SINGLETON: Any = None
+_RECONCILE_ACTION_SINGLETON: Any = None
+_RAW_PATH_RE = re.compile(r"(?:/Users/|/home/|/private/var/|/tmp/|C:\\\\)[^\s'\",;:）)\]]+")
+_RAW_PY_EXC_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):\s*")
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ENSURE_WATCHING_INFLIGHT: set[str] = set()
 _ENSURE_WATCHING_TASKS: set[asyncio.Task[None]] = set()
 _SESSION_ROWS_INFLIGHT: dict[
@@ -156,14 +167,13 @@ def _resolve_session_employee_id_for_cache(sid: str) -> str | None:
     with contextlib.suppress(Exception):
         employee_id = resolve_session_employee_id(clean_sid)
     if not employee_id:
-        with contextlib.suppress(Exception):
-            with workbench_new_session._lock:
-                for launch in workbench_new_session._launches.values():
-                    if launch.employee_id and (
-                        launch.session_id == clean_sid or launch.handle == clean_sid
-                    ):
-                        employee_id = launch.employee_id
-                        break
+        with contextlib.suppress(Exception), workbench_new_session._lock:
+            for launch in workbench_new_session._launches.values():
+                if launch.employee_id and (
+                    launch.session_id == clean_sid or launch.handle == clean_sid
+                ):
+                    employee_id = launch.employee_id
+                    break
     return employee_id.strip() if isinstance(employee_id, str) and employee_id.strip() else None
 
 
@@ -352,6 +362,51 @@ def _iso_to_epoch_ms(raw: str | None) -> int | None:
 logger = logging.getLogger(__name__)
 
 
+def _safe_error_detail(
+    exc: BaseException,
+    *,
+    fallback: str,
+    prefix: str = "",
+    log_context: str = "",
+    log_exc: bool = False,
+) -> str:
+    """将后端异常统一收口为经 ``sanitize_user_facing_error`` 净化的大白话提示，杜绝裸出堆栈与本机路径。"""
+    raw = str(exc or "").strip()
+    if log_context:
+        if log_exc:
+            logger.exception("workbench %s failed: %s", log_context, raw)
+        else:
+            logger.warning("workbench %s error: %s", log_context, raw)
+    if not raw or "Traceback (most recent call last)" in raw or '\n  File "' in raw:
+        return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
+    sanitized = session_send.sanitize_user_facing_error(raw)
+    if not sanitized:
+        return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
+    has_raw_leak = bool(_RAW_PATH_RE.search(sanitized) or _RAW_PY_EXC_RE.search(sanitized))
+    if has_raw_leak:
+        if not _HAS_CJK_RE.search(sanitized):
+            return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
+        sanitized = _RAW_PATH_RE.sub("<路径>", sanitized)
+        sanitized = _RAW_PY_EXC_RE.sub("", sanitized).strip(" ：:")
+        if not sanitized:
+            return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
+    if prefix and not sanitized.startswith(prefix):
+        return f"{prefix}{sanitized}"
+    return sanitized
+
+
+def _get_reconcile_contract() -> Any:
+    """模块级懒单例：缓存 ``reconcile_session_projections`` 契约，避免每次对账重读 ``frago.json``。"""
+    global _RECONCILE_CONTRACT_SINGLETON
+    if _RECONCILE_CONTRACT_SINGLETON is None:
+        with _RECONCILE_CONTRACT_LOCK:
+            if _RECONCILE_CONTRACT_SINGLETON is None:
+                from frago.ontology import build_reconcile_session_projections_contract
+
+                _RECONCILE_CONTRACT_SINGLETON = build_reconcile_session_projections_contract()
+    return _RECONCILE_CONTRACT_SINGLETON
+
+
 def _callback_inbox_summaries_by_caller(
     *,
     jobs: Sequence[Any] | None = None,
@@ -509,7 +564,8 @@ def _dispatch_states_by_caller(
 
             callback_callers.add(cid)
         return running_callers, callback_callers
-    except Exception:  # noqa: BLE001 — 读取派发账本异常不阻断工作台清单
+    except Exception as exc:  # noqa: BLE001 — 读取派发账本异常不阻断工作台清单
+        logger.warning("读取派发账本计算工作台在跑/待回传集合失败：%s", exc)
         return set(), set()
 
 
@@ -531,7 +587,8 @@ def _scan_existing_observer_dirs() -> dict[str, set[str]]:
             except OSError:
                 pass
             existing[family] = names
-    except Exception:  # noqa: BLE001 — 扫描异常时返回空表触发保守全量回退
+    except Exception as exc:  # noqa: BLE001 — 扫描异常时返回空表触发保守全量回退
+        logger.warning("扫描观察者会话目录失败，回退逐场探测：%s", exc)
         return {}
     return existing
 
@@ -601,7 +658,8 @@ def _observer_slots_state(session_id: str, family: str) -> tuple[bool, bool]:
         result = (need_dec, all_done)
         _lru_cache_set(_OBSERVER_DECISION_CACHE, cache_key, (key, result))
         return result
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取观察者槽位状态失败（session=%s）：%s", session_id, exc)
         return False, False
 
 
@@ -619,7 +677,8 @@ def _has_trailing_unanswered_card(session_id: str, last_active_at: int) -> bool:
 
         recs = record_reader.read_records(session_id, limit=50, tail=True)
         verdict = session_observer.records_have_trailing_unanswered_card(recs)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("探测会话末轮未答交互卡失败（session=%s）：%s", session_id, exc)
         verdict = False
     _lru_cache_set(_TRAILING_CARD_CACHE, session_id, (last_active_at, verdict))
     return verdict
@@ -639,14 +698,14 @@ def _session_needs_decision(
 ) -> bool:
     """判定会话此刻是否真正存在等待人类拍板的未决事项。
 
-    真源唯一收敛：仅以主会话末尾真实未作答交互卡为准；
-    ``slots_need_decision`` 参数保留用于函数签名兼容，严禁再越权覆写 ``need_decision``。
+    真源唯一收敛：仅以主会话末尾真实未作答交互卡为准，且 Tier 2（待拍板）严格高于
+    Tier 3（异步回调排队），``callback_queued=True`` 不得压制真实未答决策卡；
+    ``slots_need_decision`` 与 ``callback_queued`` 参数保留用于函数签名兼容。
     """
-    _ = slots_need_decision
+    _ = (slots_need_decision, callback_queued)
     resolved_origin = origin if origin is not None else getattr(card, "origin", "human")
     if (
         has_running_worker
-        or callback_queued
         or resolved_origin in {"worker", "schedule"}
         or is_local_ops
         or status == "error"
@@ -1003,7 +1062,8 @@ async def _finalize_workbench_rows(
             resolved_dispatch_jobs = await asyncio.to_thread(
                 list_dispatch_jobs, active_only=False
             )
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("加载异步派发单列表失败，按空列表继续构建工作台清单：%s", exc)
             resolved_dispatch_jobs = ()
 
     emp_job_by_target: dict[str, Any] = {}
@@ -1272,12 +1332,20 @@ async def _finalize_workbench_rows(
         early_keep_sids,
     ) = await asyncio.to_thread(_evaluate_cards)
     if pending_onto_heals and can_write_ontology_store(onto_svc):
-        with contextlib.suppress(Exception):
+        try:
             await asyncio.to_thread(onto_svc.store.batch_reconcile_states, pending_onto_heals)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("批量收敛会话本体状态失败（count=%d）：%s", len(pending_onto_heals), exc)
     if pending_dispatch_parent_heals and can_write_ontology_store(onto_svc):
-        with contextlib.suppress(Exception):
+        try:
             await asyncio.to_thread(
                 onto_svc.store.reconcile_dispatch_parents, pending_dispatch_parent_heals
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "批量回写派发父子关系失败（count=%d）：%s",
+                len(pending_dispatch_parent_heals),
+                exc,
             )
 
     def _resolve_host_session_id(card: Any) -> str | None:
@@ -1538,13 +1606,20 @@ async def _finalize_workbench_rows(
             )
             if is_clone and effective_origin == "worker":
                 effective_origin = "human"
-            if onto_rec is not None and getattr(onto_rec, "origin", None) == "channel":
+            onto_origin = (
+                str(getattr(onto_rec, "origin", "") or "").strip().lower()
+                if onto_rec is not None
+                else ""
+            )
+            if onto_origin == "channel":
                 effective_origin = "channel"
             elif effective_origin != "worker" and (
-                (onto_rec is not None and getattr(onto_rec, "origin", None) == "schedule")
-                or (is_local_ops and effective_origin == "human")
+                onto_origin == "schedule"
+                or (is_local_ops and effective_origin in {"human", "terminal", "web"})
             ):
                 effective_origin = "schedule"
+            elif effective_origin == "human" and onto_origin in {"web", "terminal"}:
+                effective_origin = onto_origin
 
             # 无损活跃集剪枝：仅当 all_tasks_done 或 slots_need_decision 可能影响结果时才读盘校验；
             # 任何存在未决决策或活跃回调可能性的会话（含已停主进程）均完整保留读盘判定。
@@ -1553,7 +1628,7 @@ async def _finalize_workbench_rows(
                 effective_origin not in {"worker", "schedule"}
                 and not is_local_ops
                 and status != "error"
-                and (not (has_running_worker or callback_queued) or needs_all_done_check)
+                and (not has_running_worker or needs_all_done_check)
             )
             missing_observer_dir = (
                 bool(existing_observer_dirs)
@@ -2120,10 +2195,19 @@ def _with_employee_context(prompt: str, employee_id: str) -> str:
         block = EmployeeOntologyService().build_business_context_block(cleaned)
     except KeyError as e:
         raise HTTPException(
-            status_code=400, detail=f"员工编号 '{cleaned}' 不存在：{e}"
+            status_code=400,
+            detail=_safe_error_detail(
+                e,
+                fallback=f"员工编号 '{cleaned}' 不存在。",
+                prefix=f"员工编号 '{cleaned}' 不存在：",
+                log_context=f"employee_context missing id={cleaned}",
+            ),
         ) from e
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="员工编号格式不正确。"),
+        ) from e
     return f"{block}\n\n{prompt}"
 
 
@@ -2140,7 +2224,10 @@ def _with_skills(prompt: str, skills: list[str], user_text: str) -> str:
     try:
         loaded = load_skills(skills)
     except UnknownSkill as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="所选技能不存在，请刷新技能列表后重试。"),
+        ) from e
     return embed_skills(prompt, loaded, user_text=user_text)
 
 
@@ -2185,7 +2272,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         try:
             employee_record = await asyncio.to_thread(get_post, request.employee.strip())
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(e, fallback="员工编号格式不正确。"),
+            ) from e
         if employee_record is None:
             raise HTTPException(
                 status_code=400, detail=f"员工编号 '{request.employee.strip()}' 不存在"
@@ -2230,7 +2320,11 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
         if not cwd_path.is_dir():
             raise HTTPException(status_code=400, detail=f"起始目录不是文件夹：{session_cwd}")
 
-    from frago.init.agent_core import AgentKernelUnavailable, enforce_role_kernel, role_kernel_decision
+    from frago.init.agent_core import (
+        AgentKernelUnavailable,
+        enforce_role_kernel,
+        role_kernel_decision,
+    )
     from frago.ontology.runtime import ROLE_MAIN
     from frago.server.services.profile_launch import (
         ProfileLaunchError,
@@ -2249,7 +2343,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
             )
             effective_agent = enforce_role_kernel(decision)
         except AgentKernelUnavailable as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(e, fallback="当前选择的 Agent 内核暂不可用，请检查配置。"),
+            ) from e
 
     if request.profile.strip():
         try:
@@ -2258,7 +2355,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
                 resolve_kernel_profile_launch, effective_agent, request.profile
             )
         except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(e, fallback="所选模型配置或 Agent 内核暂不可用。"),
+            ) from e
 
     # 附件要落盘，落盘要有个目录名，而目录名该是这场会话自己的编号——事后回头看
     # ``~/.frago/webui_uploads/`` 时，一眼就知道这几张图是哪一场的。编号在这里先 mint
@@ -2278,7 +2378,12 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
             image_paths = save_uploaded_images(request.images, launch_id)
             doc_paths = save_uploaded_documents(doc_payloads, launch_id)
         except ImageUploadError as e:
-            raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(
+                    e, fallback="请检查附件格式与大小后重试。", prefix="附件没收下："
+                ),
+            ) from e
         return _with_skills(
             _with_employee_context(
                 build_prompt_with_attachments(request.text.strip(), image_paths, doc_paths),
@@ -2306,7 +2411,10 @@ async def create_workbench_session(request: CreateSessionRequest) -> dict[str, A
             **start_kwargs,
         )
     except (workbench_agents.AgentUnavailable, ProfileLaunchError) as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="启动新会话失败，所选 Agent 或配置暂不可用。"),
+        ) from e
 
     if employee_record is not None:
         await asyncio.to_thread(
@@ -2366,19 +2474,28 @@ async def handoff_workbench_session(sid: str) -> dict[str, Any]:
     try:
         workbench_handoff.acquire_handoff(sid)
     except workbench_handoff.HandoffInProgress as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        raise HTTPException(
+            status_code=409,
+            detail=_safe_error_detail(e, fallback="该会话正在交接中，请稍候再试。"),
+        ) from e
 
     try:
         try:
             handoff = await asyncio.to_thread(workbench_handoff.compose, sid)
         except UnknownSessionFamily as e:
-            raise HTTPException(status_code=404, detail=str(e)) from e
+            raise HTTPException(
+                status_code=404,
+                detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+            ) from e
         except (
             session_send.SessionGone,
             session_send.SessionNotResumable,
             workbench_handoff.HandoffUnavailable,
         ) as e:
-            raise HTTPException(status_code=409, detail=str(e)) from e
+            raise HTTPException(
+                status_code=409,
+                detail=_safe_error_detail(e, fallback="当前会话暂时无法交接，请稍后再试。"),
+            ) from e
 
         employee_record = await asyncio.to_thread(_resolve_parent_employee_record, sid)
         if employee_record is not None:
@@ -2404,7 +2521,10 @@ async def handoff_workbench_session(sid: str) -> dict[str, Any]:
                 session_id=str(uuid.uuid4()),
             )
         except workbench_agents.AgentUnavailable as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(e, fallback="交接目标 Agent 内核当前不可用。"),
+            ) from e
 
         if employee_record is not None:
             await asyncio.to_thread(
@@ -2453,13 +2573,19 @@ async def update_workbench_session_title(sid: str, request: UpdateTitleRequest) 
     try:
         family = await asyncio.to_thread(record_reader.detect_family, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     try:
         saved = await asyncio.to_thread(
             workbench_titles.set_title, sid, request.title, family=family
         )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="标题内容无效，请重新输入。"),
+        ) from e
     _patch_session_title_in_cache(sid, saved)
     return {"session_id": sid, "title": saved}
 
@@ -2473,11 +2599,24 @@ async def generate_workbench_session_title(sid: str) -> dict[str, Any]:
     try:
         saved = await asyncio.to_thread(workbench_titles.generate_title, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     except workbench_titles.TitleGenerationUnavailable as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        raise HTTPException(
+            status_code=409,
+            detail=_safe_error_detail(e, fallback="当前会话暂时无法自动生成标题。"),
+        ) from e
     except workbench_titles.TitleGenerationFailed as e:
-        raise HTTPException(status_code=503, detail=str(e)) from e
+        raise HTTPException(
+            status_code=503,
+            detail=_safe_error_detail(
+                e,
+                fallback="标题生成服务暂不可用，请稍后重试。",
+                log_context=f"title/generate sid={sid}",
+            ),
+        ) from e
     _patch_session_title_in_cache(sid, saved)
     return {"session_id": sid, "title": saved}
 
@@ -2525,25 +2664,39 @@ async def branch_workbench_session(sid: str, request: BranchRequest) -> dict[str
             has_attachments=bool(request.images or request.documents),
         )
     except workbench_branch.BranchRequestInvalid as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="分支请求参数不完整，请检查后重试。"),
+        ) from e
 
     try:
         branch = await asyncio.to_thread(workbench_branch.compose, sid, anchor, note)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     except (
         session_send.SessionGone,
         session_send.SessionNotResumable,
         workbench_branch.BranchUnavailable,
     ) as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        raise HTTPException(
+            status_code=409,
+            detail=_safe_error_detail(e, fallback="当前会话暂时无法创建分支，请稍后重试。"),
+        ) from e
 
     launch_id = str(uuid.uuid4())
     try:
         image_paths = save_uploaded_images(request.images, launch_id)
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], launch_id)
     except ImageUploadError as e:
-        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(
+                e, fallback="请检查附件格式与大小后重试。", prefix="附件没收下："
+            ),
+        ) from e
 
     base_note = request.note.strip() or note
     prompt_note = build_prompt_with_attachments(base_note, image_paths, doc_paths)
@@ -2554,7 +2707,10 @@ async def branch_workbench_session(sid: str, request: BranchRequest) -> dict[str
         try:
             employee_record = await asyncio.to_thread(get_post, explicit_employee)
         except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+            raise HTTPException(
+                status_code=400,
+                detail=_safe_error_detail(e, fallback="员工编号格式不正确。"),
+            ) from e
         if employee_record is None:
             raise HTTPException(
                 status_code=400, detail=f"员工编号 '{explicit_employee}' 不存在"
@@ -2601,7 +2757,10 @@ async def branch_workbench_session(sid: str, request: BranchRequest) -> dict[str
             session_id=launch_id,
         )
     except workbench_agents.AgentUnavailable as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="分支目标 Agent 内核当前不可用。"),
+        ) from e
 
     if employee_record is not None:
         await asyncio.to_thread(
@@ -2654,11 +2813,26 @@ async def close_workbench_branch(sid: str, child: str, request: CloseBranchReque
     try:
         return await asyncio.to_thread(workbench_branch.close, sid, child, request.by)
     except workbench_branch.BranchRequestInvalid as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="分支收口方式不受支持。"),
+        ) from e
     except workbench_branch.BranchNotFound as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到该分支记录。"),
+        ) from e
     except OSError as e:
-        raise HTTPException(status_code=500, detail=f"没记上收口：{e}") from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(
+                e,
+                fallback="请稍后重试。",
+                prefix="没记上收口：",
+                log_context=f"close_branch sid={sid} child={child}",
+                log_exc=True,
+            ),
+        ) from e
 
 
 @router.get("/workbench/sessions/pending/{handle}")
@@ -2711,7 +2885,10 @@ async def read_workbench_records(
     try:
         records = await asyncio.to_thread(record_reader.read_records, sid, after, limit, tail)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
 
     # 开在 tmux 里的才登记监听，此后文件一动就经 WebSocket 推增量；不开在 tmux 里的只有
     # 这一次取回的内容，不盯它的文件（主人 09-30 定）。后台异步调度以免探活拖慢接口响应。
@@ -2733,7 +2910,10 @@ async def read_workbench_session_children(sid: str) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(session_children.probe_session_children, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
 
 
 class RevealPathRequest(BaseModel):
@@ -2820,7 +3000,10 @@ async def _touched(sid: str) -> list[session_files.SessionFile]:
     try:
         return await asyncio.to_thread(session_files.session_files, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
 
 
 @router.get("/workbench/sessions/{sid}/path")
@@ -2970,20 +3153,24 @@ def _descendant_session_ids(sid: str, *, max_depth: int = 8) -> list[str]:
         origin_idx = session_origin.load_origin_index()
         for child_id, parent_id in origin_idx.parents.items():
             _add_edge(parent_id, child_id)
-        for raw_item in session_origin._ledger_entries():
-            parsed = session_origin._parse_entry(raw_item)
-            if parsed is not None:
-                _add_edge(parsed.get("parent"), parsed.get("child"))
-    except Exception:  # noqa: BLE001
-        pass
+        list_relations = getattr(session_origin, "list_ledger_relations", None)
+        if callable(list_relations):
+            for rel_item in list_relations():
+                if isinstance(rel_item, Mapping):
+                    _add_edge(
+                        rel_item.get("parent") or rel_item.get("parent_session_id"),
+                        rel_item.get("child") or rel_item.get("child_session_id"),
+                    )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取会话关系索引解析派生子会话失败（session=%s）：%s", clean_sid, exc)
 
     try:
         from frago.session.async_dispatch import list_dispatch_jobs
 
-        for job in list_dispatch_jobs(active_only=False):
+        for job in list_dispatch_jobs(active_only=False, _reconcile=False):
             _add_edge(getattr(job, "caller_session_id", None), getattr(job, "target_session_id", None))
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取派发单解析派生子会话失败（session=%s）：%s", clean_sid, exc)
 
     descendants: list[str] = []
     seen: set[str] = {clean_sid}
@@ -3180,7 +3367,7 @@ async def read_session_file(
     effective_scope = scope if isinstance(scope, str) else "touched"
     if effective_scope == "cited":
         target = await _cited_target(sid, path)
-        body = _read_body(target, path)
+        body = await asyncio.to_thread(_read_body, target, path)
     else:
         body = await _read_text(sid, path)
     body["writable"] = body.get("text") is not None and await _is_path_writable(sid, path)
@@ -3351,9 +3538,16 @@ async def reveal_session_path(sid: str, request: RevealPathRequest) -> dict[str,
         else:
             await asyncio.to_thread(SystemService.reveal_or_open, target, True)
     except UnsupportedPlatformError as e:
-        raise HTTPException(status_code=501, detail=str(e)) from e
+        raise HTTPException(
+            status_code=501,
+            detail=_safe_error_detail(e, fallback="当前操作系统暂不支持直接打开文件管理器。"),
+        ) from e
     except (subprocess.CalledProcessError, OSError) as e:
-        raise HTTPException(status_code=500, detail=f"Failed to open {target}: {e}") from e
+        logger.warning("workbench reveal failed (sid=%s, target=%s): %s", sid, target, e, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="无法在文件管理器中打开该路径，请确认目录权限后重试。",
+        ) from e
 
     return {"status": "ok", "opened": target}
 
@@ -3406,11 +3600,17 @@ async def pin_workbench_session(sid: str) -> dict[str, list[str]]:
     try:
         record_reader.detect_family(sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     try:
         pinned = await asyncio.to_thread(workbench_pins.pin, sid)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="置顶参数无效。"),
+        ) from e
     _invalidate_session_rows_cache()
     return {"pinned": pinned}
 
@@ -3457,7 +3657,10 @@ async def put_workbench_file_pin(body: FilePinBody) -> dict[str, list[dict[str, 
     try:
         pins = await asyncio.to_thread(workbench_pins.pin_file, body.path, body.is_dir)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="固定文件路径参数无效。"),
+        ) from e
     return {"pins": pins}
 
 
@@ -3487,7 +3690,10 @@ async def put_workbench_recipe_app_pin(body: RecipeAppPinBody) -> dict[str, Any]
     try:
         kept, pins = await asyncio.to_thread(workbench_pins.pin_recipe_app, body.id)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="配方应用编号无效。"),
+        ) from e
     return {"kept": kept, "pins": pins}
 
 
@@ -3524,11 +3730,17 @@ async def mark_workbench_viewed(sid: str) -> dict[str, Any]:
     try:
         record_reader.detect_family(sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     try:
         return await asyncio.to_thread(workbench_views.mark_viewed, sid)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="记录查看状态失败，参数无效。"),
+        ) from e
 
 
 @router.get("/workbench/today")
@@ -3556,11 +3768,17 @@ async def pick_workbench_today(sid: str) -> dict[str, object]:
     try:
         record_reader.detect_family(sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     try:
         await asyncio.to_thread(workbench_today.pick, sid)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="会话编号无效，无法加入今日列表。"),
+        ) from e
     _invalidate_session_rows_cache()
     return await asyncio.to_thread(workbench_today.snapshot)
 
@@ -3602,9 +3820,15 @@ async def create_workbench_tag(request: CreateTagRequest) -> dict[str, Any]:
     try:
         state = await asyncio.to_thread(workbench_groups.create_tag, request.name)
     except FileExistsError as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
+        raise HTTPException(
+            status_code=409,
+            detail=_safe_error_detail(e, fallback="同名分组标签已存在。"),
+        ) from e
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="分组标签名称无效。"),
+        ) from e
     return _groups_payload(state)
 
 
@@ -3630,13 +3854,19 @@ async def assign_workbench_session(sid: str, request: AssignRequest) -> dict[str
     try:
         record_reader.detect_family(sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     try:
         state = await asyncio.to_thread(workbench_groups.assign, sid, request.tag_id)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=f"没有这个标签：{request.tag_id}") from e
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="分组归属参数无效。"),
+        ) from e
     return _groups_payload(state)
 
 
@@ -3766,7 +3996,10 @@ def _apply_employees_and_skills(
             try:
                 rec = get_post(cid)
             except ValueError as e:
-                raise HTTPException(status_code=400, detail=str(e)) from e
+                raise HTTPException(
+                    status_code=400,
+                    detail=_safe_error_detail(e, fallback="员工编号格式不正确。"),
+                ) from e
             if rec is None:
                 raise HTTPException(status_code=400, detail=f"员工编号 '{cid}' 不存在")
             for sk in rec.skills:
@@ -3847,7 +4080,12 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(
+                e, fallback="请检查附件格式与大小后重试。", prefix="附件没收下："
+            ),
+        ) from e
     try:
         prompt, effective_skills = _apply_employees_and_skills(
             build_prompt_with_attachments(request.text, image_paths, doc_paths),
@@ -3911,7 +4149,10 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         )
     except UnknownSessionFamily as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     except (
         session_send.SessionGone,
         # 这一家的会话接不上话。照实说，NEVER 让它落进下面那个 500——那在页面上只剩
@@ -3925,13 +4166,24 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
         decision_send_guard.release_claim(decision_claim)
         raise HTTPException(
             status_code=409,
-            detail=session_send.sanitize_user_facing_error(str(e)),
+            detail=_safe_error_detail(
+                e,
+                fallback="当前会话暂时无法接收新消息，请稍后重试。",
+                log_context=f"send conflict sid={sid}",
+            ),
         ) from e
     except coreagent_runner.CoreAgentUnavailable as e:
         # 内核不在、或者 CoreAgent 还没配连接：这一轮在会话记录里一行都没留下，
         # 页面上除了这句话没有别的线索，所以理由必须原样带出去。
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=503, detail=str(e)) from e
+        raise HTTPException(
+            status_code=503,
+            detail=_safe_error_detail(
+                e,
+                fallback="CoreAgent 当前不可用，请检查连接配置后重试。",
+                log_context=f"send unavailable sid={sid}",
+            ),
+        ) from e
     except TmuxSendError as e:
         # 驱动层确认忙态、视图偏离或投喂未落地：按 PM-RELEASE-20261219-SEND-ERROR-CONTRACT-1
         # 以受控异常返回语义准确的 409 + 顶层结构化字段（保留异常冒泡以保护 decisions.py 直调）。
@@ -3940,7 +4192,10 @@ async def send_to_session(sid: str, request: SendRequest) -> dict:
     except Exception as e:  # noqa: BLE001 — 驱动失败照实交代，NEVER 吞成"发出去了"
         decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench send failed (sid=%s): %s", sid, e, exc_info=True)
-        raise HTTPException(status_code=500, detail=f"没发出去：{e}") from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(e, fallback="请稍后重试。", prefix="没发出去："),
+        ) from e
 
     resolved_sid = res.get("session_id", sid)
     await _invalidate_caches_after_send((sid, resolved_sid))
@@ -4010,7 +4265,12 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(
+                e, fallback="请检查附件格式与大小后重试。", prefix="附件没收下："
+            ),
+        ) from e
 
     try:
         prompt, effective_skills = _apply_employees_and_skills(
@@ -4049,10 +4309,15 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
             employees=request.employees,
             runtime_ops=hooks,
         )
-        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
+        q_snap = await asyncio.to_thread(
+            workbench_queue.get_queue_atomic_snapshot, sid, evaluate_state=False
+        )
     except UnknownSessionFamily as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话，请刷新后重试。"),
+        ) from e
     except (
         session_send.SessionGone,
         session_send.SessionNotResumable,
@@ -4064,19 +4329,32 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         decision_send_guard.release_claim(decision_claim)
         raise HTTPException(
             status_code=409,
-            detail=session_send.sanitize_user_facing_error(str(e)),
+            detail=_safe_error_detail(
+                e,
+                fallback="当前会话暂时无法打断续发，请稍后重试。",
+                log_context=f"interrupt-send conflict sid={sid}",
+            ),
         ) from e
     except coreagent_runner.CoreAgentUnavailable as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=503, detail=str(e)) from e
+        raise HTTPException(
+            status_code=503,
+            detail=_safe_error_detail(
+                e,
+                fallback="CoreAgent 当前不可用，请检查连接配置后重试。",
+                log_context=f"interrupt-send unavailable sid={sid}",
+            ),
+        ) from e
     except TmuxSendError as e:
         decision_send_guard.release_claim(decision_claim)
         _raise_tmux_send_http_error(e, sid=sid, route_label="interrupt-send")
     except Exception as e:  # noqa: BLE001
         decision_send_guard.release_claim(decision_claim)
         logger.warning("workbench interrupt-send failed (sid=%s): %s", sid, e, exc_info=True)
-        friendly = session_send.sanitize_user_facing_error(str(e))
-        raise HTTPException(status_code=500, detail=f"没发出去：{friendly}") from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(e, fallback="请稍后重试。", prefix="没发出去："),
+        ) from e
 
     await _invalidate_caches_after_send((sid, res.get("session_id", sid)))
     return {
@@ -4084,11 +4362,14 @@ async def interrupt_and_send_to_session(sid: str, request: SendRequest) -> dict[
         "status": "ok",
         "mode": res.get("mode", "interrupted_and_dispatched"),
         "interrupted": bool(res.get("interrupted", False)),
-        "abort_epoch": int(res.get("abort_epoch", 0) or 0),
+        "abort_epoch": int(res.get("abort_epoch", 0) or q_snap.get("abort_epoch") or 0),
         "preserved_queue_count": int(res.get("preserved_queue_count", 0) or 0),
-        "queue_suspended": bool(res.get("queue_suspended", False)),
-        "block_reason": res.get("block_reason"),
-        "items": items,
+        "queue_suspended": bool(res.get("queue_suspended", q_snap.get("queue_suspended", False))),
+        "block_reason": (
+            res.get("block_reason") if "block_reason" in res else q_snap.get("block_reason")
+        ),
+        "queue_rev": int(q_snap.get("queue_rev") or 0),
+        "items": q_snap["items"],
     }
 
 
@@ -4100,16 +4381,18 @@ class QueueReorderRequest(BaseModel):
 
 @router.get("/workbench/sessions/{sid}/queue")
 async def get_workbench_session_queue(sid: str) -> dict[str, Any]:
-    """读取会话自有的消息队列与当前自动注入门控状态。"""
+    """读取会话自有的消息队列与当前自动注入门控状态（单次锁内原子快照）。"""
     try:
-        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
-        state = await asyncio.to_thread(workbench_queue.evaluate_queue_state, sid)
+        snap = await asyncio.to_thread(workbench_queue.get_queue_atomic_snapshot, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
+    snap.pop("busy", None)
     return {
         "sid": sid,
-        "items": items,
-        **state,
+        **snap,
     }
 
 
@@ -4133,7 +4416,10 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
     try:
         await asyncio.to_thread(record_reader.detect_family, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
 
     from frago.server.services import decision_send_guard
 
@@ -4164,7 +4450,10 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         doc_paths = save_uploaded_documents([d.model_dump() for d in request.documents], sid)
     except ImageUploadError as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=400, detail=f"附件没收下：{e}") from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="请检查附件格式与大小后重试。", prefix="附件没收下："),
+        ) from e
 
     try:
         prompt, effective_skills = _apply_employees_and_skills(
@@ -4178,8 +4467,8 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         raise
 
     try:
-        item = await asyncio.to_thread(
-            workbench_queue.enqueue,
+        item, items, ctrl = await asyncio.to_thread(
+            workbench_queue.enqueue_atomic,
             sid,
             text=request.text,
             prompt=prompt,
@@ -4188,11 +4477,12 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
             doc_paths=doc_paths,
             cwd=request.cwd,
         )
-        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
-        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
     except workbench_queue.QueueError as e:
         decision_send_guard.release_claim(decision_claim)
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="入队失败，请检查队列内容后重试。"),
+        ) from e
 
     return {
         "sid": sid,
@@ -4200,19 +4490,24 @@ async def enqueue_workbench_session_message(sid: str, request: SendRequest) -> d
         "items": items,
         "queue_rev": int(ctrl.get("queue_rev") or 0),
         "abort_epoch": int(ctrl.get("abort_epoch") or 0),
-        "queue_suspended": ctrl["queue_suspended"],
-        "block_reason": ctrl["block_reason"],
+        "queue_suspended": bool(ctrl.get("queue_suspended", False)),
+        "block_reason": ctrl.get("block_reason"),
+        "effective_blocked_by_card": bool(ctrl.get("effective_blocked_by_card", False)),
+        "head_is_card_answer": bool(ctrl.get("head_is_card_answer", False)),
+        "stop_turn_id": ctrl.get("stop_turn_id"),
     }
 
 
 @router.delete("/workbench/sessions/{sid}/queue/{item_id}")
 async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[str, Any]:
-    """从会话自有消息队列中删除指定的一条消息；若清除了故障熔断队首则自动解挂。"""
+    """从会话自有消息队列中删除指定的一条消息；若清除了故障熔断队首则自动解挂（单次锁内原子快照）。"""
     try:
-        items = await asyncio.to_thread(workbench_queue.remove_item, sid, item_id)
-        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
+        items, ctrl = await asyncio.to_thread(workbench_queue.remove_item_atomic, sid, item_id)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     return {
         "sid": sid,
         "items": items,
@@ -4220,6 +4515,9 @@ async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[st
         "abort_epoch": int(ctrl.get("abort_epoch") or 0),
         "queue_suspended": bool(ctrl.get("queue_suspended", False)),
         "block_reason": ctrl.get("block_reason"),
+        "effective_blocked_by_card": bool(ctrl.get("effective_blocked_by_card", False)),
+        "head_is_card_answer": bool(ctrl.get("head_is_card_answer", False)),
+        "stop_turn_id": ctrl.get("stop_turn_id"),
     }
 
 
@@ -4227,12 +4525,16 @@ async def delete_workbench_session_queue_item(sid: str, item_id: str) -> dict[st
 async def reorder_workbench_session_queue(
     sid: str, request: QueueReorderRequest
 ) -> dict[str, Any]:
-    """重排或批量更新会话自有消息队列中的条目顺序；若故障队首被调离首位则自动解挂。"""
+    """重排或批量更新会话自有消息队列中的条目顺序；若故障队首被调离首位则自动解挂（单次锁内原子快照）。"""
     try:
-        items = await asyncio.to_thread(workbench_queue.reorder_queue, sid, request.item_ids)
-        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
+        items, ctrl = await asyncio.to_thread(
+            workbench_queue.reorder_queue_atomic, sid, request.item_ids
+        )
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     return {
         "sid": sid,
         "items": items,
@@ -4240,21 +4542,24 @@ async def reorder_workbench_session_queue(
         "abort_epoch": int(ctrl.get("abort_epoch") or 0),
         "queue_suspended": bool(ctrl.get("queue_suspended", False)),
         "block_reason": ctrl.get("block_reason"),
+        "effective_blocked_by_card": bool(ctrl.get("effective_blocked_by_card", False)),
+        "head_is_card_answer": bool(ctrl.get("head_is_card_answer", False)),
+        "stop_turn_id": ctrl.get("stop_turn_id"),
     }
 
 
 @router.post("/workbench/sessions/{sid}/queue/resume")
 async def resume_workbench_session_queue(sid: str) -> dict[str, Any]:
-    """显式解除会话队列的挂起/故障熔断态，清零队首故障计数并恢复下一拍自动投递。"""
+    """显式解除会话队列的挂起/故障熔断态，清零队首故障计数并恢复下一拍自动投递（单次锁内原子快照）。"""
     try:
-        ctrl = await asyncio.to_thread(workbench_queue.resume_queue, sid)
-        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
-        if items:
-            await asyncio.to_thread(
-                workbench_queue.schedule_auto_inject_after_settle, sid, delay_s=0.3
-            )
+        items, ctrl = await asyncio.to_thread(
+            workbench_queue.resume_queue_atomic, sid, schedule_if_nonempty=True
+        )
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     return {
         "sid": sid,
         "items": items,
@@ -4262,18 +4567,22 @@ async def resume_workbench_session_queue(sid: str) -> dict[str, Any]:
         "abort_epoch": int(ctrl.get("abort_epoch") or 0),
         "queue_suspended": bool(ctrl.get("queue_suspended", False)),
         "block_reason": ctrl.get("block_reason"),
+        "effective_blocked_by_card": bool(ctrl.get("effective_blocked_by_card", False)),
+        "head_is_card_answer": bool(ctrl.get("head_is_card_answer", False)),
+        "stop_turn_id": ctrl.get("stop_turn_id"),
     }
 
 
 @router.post("/workbench/sessions/{sid}/queue/drain")
 async def drain_workbench_session_queue(sid: str) -> dict[str, Any]:
-    """检查会话是否满足「已 stop 且 [end, end-5] 轮无交互卡」，满足则自动弹出最早一条并注入。"""
+    """检查会话是否满足「已 stop 且 [end, end-5] 轮无交互卡」，满足则自动弹出最早一条并注入（单次原子快照）。"""
     try:
-        outcome = await asyncio.to_thread(workbench_queue.try_auto_inject, sid, sync=True)
-        items = await asyncio.to_thread(workbench_queue.list_queue, sid)
-        ctrl = await asyncio.to_thread(workbench_queue.get_queue_control_state, sid)
+        outcome, items, ctrl = await asyncio.to_thread(workbench_queue.drain_queue_atomic, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     return {
         "sid": sid,
         "items": items,
@@ -4291,7 +4600,10 @@ async def get_workbench_session_callback_inbox(sid: str) -> dict[str, Any]:
     try:
         await asyncio.to_thread(record_reader.detect_family, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     summary = await asyncio.to_thread(
         lambda: _callback_inbox_summaries_by_caller(force_refresh=False, readonly=True).get(sid)
     )
@@ -4322,7 +4634,10 @@ async def drain_workbench_session_callback_inbox(
             debounce_ms=effective_debounce_ms,
         )
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     if not immediate and outcome.get("reason") == "debouncing":
         remaining = int(outcome.get("remaining_debounce_ms") or effective_debounce_ms)
         scheduled_ms = callback_inbox_dispatcher.schedule_debounced_callback_drain(
@@ -4458,7 +4773,10 @@ async def get_workbench_session_dispatches(sid: str) -> dict[str, Any]:
     try:
         await asyncio.to_thread(record_reader.detect_family, sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     return await asyncio.to_thread(_build_session_dispatches_payload, sid, readonly=True)
 
 
@@ -4499,6 +4817,9 @@ class SessionWatermarkItem(BaseModel):
     dispatch_rev: int | None = None
     turn_seq: int = 0
     abort_epoch: int = 0
+    session_stopped: bool | None = None
+    blocked_by_card: bool | None = None
+    running: bool | None = None
 
 
 class SessionReconcileRequest(BaseModel):
@@ -4508,234 +4829,349 @@ class SessionReconcileRequest(BaseModel):
     sessions: list[SessionWatermarkItem] = []
 
 
+def _reconcile_sessions_core(
+    *,
+    client_boot_id: str | None,
+    watermarks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    from frago.agent_driver.tmux_session import tmux_name_for
+    from frago.server.services import session_observer
+    from frago.server.services import tmux_sessions_service as tsvc
+    from frago.server.websocket import get_server_boot_id
+    from frago.session import async_dispatch
+
+    boot_id = get_server_boot_id()
+    same_boot = bool(client_boot_id and client_boot_id == boot_id)
+    now_ms = int(time.time() * 1000)
+
+    active_dispatch_jobs = _list_dispatch_jobs_cached(
+        force_refresh=False,
+        reconcile_superseded=False,
+        active_only=True,
+    )
+    inbox_map = _callback_inbox_summaries_by_caller(
+        jobs=active_dispatch_jobs,
+        force_refresh=False,
+        readonly=True,
+    )
+
+    open_tmux_names: set[str] | None = None
+    if watermarks:
+        with contextlib.suppress(Exception):
+            open_tmux_names = tsvc.open_session_names()
+
+    core_live: dict[str, bool] = {}
+    with contextlib.suppress(Exception):
+        core_live = dict(coreagent_runner.live_states() or {})
+
+    active_target_ids: set[str] = set()
+    if open_tmux_names:
+        for name in open_tmux_names:
+            if name.startswith("frago-agent-"):
+                tid = name[len("frago-agent-") :].strip()
+                if tid:
+                    active_target_ids.add(tid)
+    for csid, busy_flag in core_live.items():
+        if busy_flag:
+            active_target_ids.add(csid)
+
+    running_worker_callers, _cb_callers = _dispatch_states_by_caller(
+        active_target_ids=active_target_ids,
+        caller_last_reply_ms={},
+        now_ms=now_ms,
+        jobs=active_dispatch_jobs,
+    )
+
+    local_ops_ids: set[str] = set()
+    with contextlib.suppress(Exception):
+        local_ops_ids = workbench_groups.local_ops_session_ids()
+
+    onto_svc = None
+    with contextlib.suppress(Exception):
+        from frago.session.service import get_default_session_service
+
+        onto_svc = get_default_session_service()
+
+    use_seq_cache = (
+        record_reader.read_records is _DEFAULT_RECORD_READER_READ_RECORDS
+        and not os.environ.get("PYTEST_CURRENT_TEST")
+    )
+    results: dict[str, dict[str, Any]] = {}
+
+    for wm in watermarks:
+        sid = str(wm["session_id"]).strip()
+        try:
+            record_reader.detect_family(sid)
+        except UnknownSessionFamily:
+            results[sid] = {"missing": True}
+            continue
+
+        session_file = record_reader.locate_session_file(sid)
+        has_session_file = session_file is not None
+        q_head = workbench_queue.get_queue_atomic_snapshot(
+            sid, readonly=True, evaluate_state=False
+        )
+        inbox_rev = async_dispatch.get_caller_inbox_rev(sid)
+        dispatch_rev = async_dispatch.get_caller_dispatch_rev(sid)
+        cur_queue_rev_probe = int(q_head.get("queue_rev") or 0)
+        inbox_raw = inbox_map.get(sid)
+        inbox_payload = (
+            {
+                "count": int(inbox_raw.get("count", 0)),
+                "blocked_reason": inbox_raw.get("blocked_reason"),
+                "items": list(inbox_raw.get("items") or []),
+                "inbox_rev": inbox_rev,
+            }
+            if inbox_raw is not None
+            else {
+                "count": 0,
+                "blocked_reason": None,
+                "items": [],
+                "inbox_rev": inbox_rev,
+            }
+        )
+
+        # 先行判定不存在会话，严格零写盘直接返回 missing
+        if (
+            not has_session_file
+            and not q_head["items"]
+            and inbox_payload["count"] == 0
+            and cur_queue_rev_probe == 0
+            and inbox_rev == 0
+            and dispatch_rev == 0
+        ):
+            results[sid] = {"missing": True}
+            continue
+
+        req_record_max_seq = int(wm.get("record_max_seq") or 0)
+        req_queue_rev = int(wm.get("queue_rev") or 0)
+        req_inbox_rev = int(wm.get("inbox_rev") or 0)
+        raw_req_dispatch_rev = wm.get("dispatch_rev")
+        req_dispatch_rev = int(raw_req_dispatch_rev) if raw_req_dispatch_rev is not None else None
+        dispatch_lags = (not same_boot) or (
+            req_dispatch_rev is not None and dispatch_rev != req_dispatch_rev
+        )
+        req_turn_seq = int(wm.get("turn_seq") or 0)
+        req_abort_epoch = int(wm.get("abort_epoch") or 0)
+        req_session_stopped = wm.get("session_stopped")
+        req_blocked_by_card = wm.get("blocked_by_card")
+        req_running = wm.get("running")
+        has_client_runtime_hints = (
+            req_session_stopped is not None
+            or req_blocked_by_card is not None
+            or req_running is not None
+        )
+
+        file_sig: tuple[str, int, int] | None = None
+        if use_seq_cache and session_file is not None:
+            with contextlib.suppress(OSError):
+                st = session_file.stat()
+                file_sig = (os.path.abspath(session_file), st.st_mtime_ns, st.st_size)
+
+        cur_has_running_worker = sid in running_worker_callers
+        prev_fp = _lru_cache_get(_RECONCILE_RUNTIME_FP_CACHE, sid)
+
+        # 极速不变路径：同次启动 + 文件签名与最大序号未变 + 队列/收件箱/派遣/轮次/中断纪元未变
+        # + 当前不在活 tmux/coreagent 内 + 无在跑 worker 变更 + 客户端未传不同运行态提示。
+        if (
+            same_boot
+            and not has_client_runtime_hints
+            and file_sig is not None
+            and req_record_max_seq > 0
+            and inbox_rev == req_inbox_rev
+            and not dispatch_lags
+            and cur_queue_rev_probe == req_queue_rev
+            and open_tmux_names is not None
+            and tmux_name_for(sid) not in open_tmux_names
+            and not coreagent_runner.busy(sid)
+            and not cur_has_running_worker
+            and (prev_fp is None or (prev_fp[0] == boot_id and not prev_fp[3] and not prev_fp[5]))
+        ):
+            cached_seq = _lru_cache_get(_RECONCILE_SEQ_CACHE, sid)
+            if cached_seq is not None and cached_seq[0] == file_sig and cached_seq[1] == req_record_max_seq:
+                cur_turn_seq_fast = workbench_queue.current_turn_seq(sid)
+                cur_abort_epoch_fast = int(q_head.get("abort_epoch") or 0)
+                if cur_turn_seq_fast == req_turn_seq and cur_abort_epoch_fast == req_abort_epoch:
+                    results[sid] = {"unchanged": True}
+                    continue
+
+        try:
+            records = record_reader.read_records(sid, tail=True, limit=200)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("对账读取会话记录失败（session=%s）：%s", sid, exc)
+            records = []
+
+        if (
+            not has_session_file
+            and not records
+            and not q_head["items"]
+            and inbox_payload["count"] == 0
+            and cur_queue_rev_probe == 0
+            and dispatch_rev == 0
+        ):
+            results[sid] = {"missing": True}
+            continue
+
+        # 单次锁内原子快照：同一把锁下产出 items + queue_rev + 门控状态，彻底消灭两段读盘 TOCTOU
+        q_snap = workbench_queue.get_queue_atomic_snapshot(
+            sid,
+            records=records,
+            readonly=True,
+            open_tmux_names=open_tmux_names,
+            evaluate_state=True,
+        )
+        q_items = q_snap["items"]
+
+        cur_record_max_seq = max((int(r.seq) for r in records), default=0)
+        if file_sig is not None and cur_record_max_seq > 0:
+            _lru_cache_set(_RECONCILE_SEQ_CACHE, sid, (file_sig, cur_record_max_seq))
+        cur_tail_id = records[-1].id if records else None
+        cur_queue_rev = int(q_snap.get("queue_rev") or 0)
+        cur_abort_epoch = int(q_snap.get("abort_epoch") or 0)
+        cur_turn_seq = workbench_queue.current_turn_seq(sid)
+
+        onto_rec = None
+        if onto_svc is not None:
+            with contextlib.suppress(Exception):
+                onto_rec = onto_svc.get_session(sid)
+        onto_lc = str(getattr(onto_rec, "lifecycle_state", "") or "").strip().lower()
+        onto_origin = str(getattr(onto_rec, "origin", "") or "").strip().lower()
+        is_local_ops = sid in local_ops_ids
+
+        cur_session_stopped = bool(q_snap.get("session_stopped"))
+        cur_blocked_by_card = bool(q_snap.get("blocked_by_card"))
+        cur_running = bool(
+            q_snap.get("busy")
+            or q_snap.get("injecting")
+            or cur_has_running_worker
+            or (onto_lc in ("running", "queued") and not cur_session_stopped and onto_lc != "error")
+        )
+        cur_need_decision = bool(
+            (not cur_running)
+            and (not cur_has_running_worker)
+            and onto_origin not in {"worker", "schedule"}
+            and not is_local_ops
+            and onto_lc != "error"
+            and (
+                cur_blocked_by_card
+                or (bool(records) and session_observer.records_have_trailing_unanswered_card(records))
+            )
+        )
+
+        cur_fp = (
+            boot_id,
+            cur_session_stopped,
+            cur_blocked_by_card,
+            cur_running,
+            cur_need_decision,
+            cur_has_running_worker,
+        )
+        runtime_changed = (
+            (req_session_stopped is not None and bool(req_session_stopped) != cur_session_stopped)
+            or (req_blocked_by_card is not None and bool(req_blocked_by_card) != cur_blocked_by_card)
+            or (req_running is not None and bool(req_running) != cur_running)
+            or (prev_fp is not None and prev_fp[0] == boot_id and prev_fp != cur_fp)
+        )
+        _lru_cache_set(_RECONCILE_RUNTIME_FP_CACHE, sid, cur_fp)
+
+        if (
+            same_boot
+            and not runtime_changed
+            and cur_record_max_seq == req_record_max_seq
+            and cur_queue_rev == req_queue_rev
+            and inbox_rev == req_inbox_rev
+            and not dispatch_lags
+            and cur_turn_seq == req_turn_seq
+            and cur_abort_epoch == req_abort_epoch
+        ):
+            results[sid] = {"unchanged": True}
+            continue
+
+        entry: dict[str, Any] = {
+            "watermark": {
+                "server_boot_id": boot_id,
+                "turn_seq": cur_turn_seq,
+                "abort_epoch": cur_abort_epoch,
+                "record_max_seq": cur_record_max_seq,
+                "record_tail_id": cur_tail_id,
+                "queue_rev": cur_queue_rev,
+                "inbox_rev": inbox_rev,
+                "dispatch_rev": dispatch_rev,
+            },
+            "runtime": {
+                "session_id": sid,
+                "running": cur_running,
+                "need_decision": cur_need_decision,
+                "has_running_worker": cur_has_running_worker,
+                "session_stopped": cur_session_stopped,
+                "stop_turn_id": q_snap.get("stop_turn_id"),
+                "blocked_by_card": cur_blocked_by_card,
+                "effective_blocked_by_card": bool(q_snap.get("effective_blocked_by_card")),
+                "queue_suspended": bool(q_snap.get("queue_suspended")),
+                "block_reason": q_snap.get("block_reason"),
+                "turn_seq": cur_turn_seq,
+                "abort_epoch": cur_abort_epoch,
+            },
+        }
+
+        if (
+            (not same_boot)
+            or runtime_changed
+            or (cur_queue_rev != req_queue_rev)
+            or (cur_abort_epoch != req_abort_epoch)
+        ):
+            entry["queue"] = {
+                "items": q_items,
+                "queue_rev": cur_queue_rev,
+                "abort_epoch": cur_abort_epoch,
+                "queue_suspended": bool(q_snap.get("queue_suspended")),
+                "block_reason": q_snap.get("block_reason"),
+                "blocked_by_card": cur_blocked_by_card,
+                "effective_blocked_by_card": bool(q_snap.get("effective_blocked_by_card")),
+                "head_is_card_answer": bool(q_snap.get("head_is_card_answer")),
+                "can_inject": bool(q_snap.get("can_inject")),
+                "session_stopped": cur_session_stopped,
+                "stop_turn_id": q_snap.get("stop_turn_id"),
+            }
+
+        if (not same_boot) or (inbox_rev != req_inbox_rev):
+            entry["inbox"] = inbox_payload
+
+        if dispatch_lags:
+            entry["dispatches"] = _build_session_dispatches_payload(sid, readonly=True)
+
+        if (not same_boot) or (cur_record_max_seq != req_record_max_seq):
+            if req_record_max_seq > cur_record_max_seq or (not same_boot and req_record_max_seq == 0):
+                entry["records_reset"] = True
+                entry["records_delta"] = [asdict(r) for r in records]
+            else:
+                entry["records_delta"] = [asdict(r) for r in records if int(r.seq) > req_record_max_seq]
+
+        results[sid] = entry
+
+    return {
+        "server_boot_id": boot_id,
+        "server_time_ms": now_ms,
+        "results": results,
+    }
+
+
 def _reconcile_sessions_sync(
     *,
     client_boot_id: str | None,
     watermarks: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """严格只读的批量增量对账实现，经本体契约 ``reconcile_session_projections`` 护栏调用。"""
-    from frago.ontology import (
-        build_reconcile_session_projections_contract,
-        ontological_action,
-    )
-    from frago.server.websocket import get_server_boot_id
-    from frago.session import async_dispatch
+    """严格只读的批量增量对账实现，经模块级懒单例本体契约 ``reconcile_session_projections`` 护栏调用。"""
+    global _RECONCILE_ACTION_SINGLETON
+    if _RECONCILE_ACTION_SINGLETON is None:
+        with _RECONCILE_CONTRACT_LOCK:
+            if _RECONCILE_ACTION_SINGLETON is None:
+                from frago.ontology import ontological_action
 
-    contract = build_reconcile_session_projections_contract()
-
-    @ontological_action(contract)
-    def _exec(
-        *,
-        client_boot_id: str | None,
-        watermarks: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        from frago.agent_driver.tmux_session import tmux_name_for
-        from frago.server.services import tmux_sessions_service as tsvc
-        from frago.server.services.ui_session_runner import _accepts_kw
-
-        boot_id = get_server_boot_id()
-        same_boot = bool(client_boot_id and client_boot_id == boot_id)
-        now_ms = int(time.time() * 1000)
-        inbox_map = _callback_inbox_summaries_by_caller(force_refresh=False, readonly=True)
-        open_tmux_names: set[str] | None = None
-        if watermarks:
-            with contextlib.suppress(Exception):
-                open_tmux_names = tsvc.open_session_names()
-        use_seq_cache = (
-            record_reader.read_records is _DEFAULT_RECORD_READER_READ_RECORDS
-            and not os.environ.get("PYTEST_CURRENT_TEST")
-        )
-        eval_accepts_open_tmux = _accepts_kw(
-            workbench_queue.evaluate_queue_state, "open_tmux_names"
-        )
-        results: dict[str, dict[str, Any]] = {}
-
-        for wm in watermarks:
-            sid = str(wm["session_id"]).strip()
-            try:
-                record_reader.detect_family(sid)
-            except UnknownSessionFamily:
-                results[sid] = {"missing": True}
-                continue
-
-            session_file = record_reader.locate_session_file(sid)
-            has_session_file = session_file is not None
-            q_items = workbench_queue.list_queue_readonly(sid)
-            inbox_rev = async_dispatch.get_caller_inbox_rev(sid)
-            dispatch_rev = async_dispatch.get_caller_dispatch_rev(sid)
-            cur_queue_rev_probe = workbench_queue.current_queue_rev(sid)
-            inbox_raw = inbox_map.get(sid)
-            inbox_payload = (
-                {
-                    "count": int(inbox_raw.get("count", 0)),
-                    "blocked_reason": inbox_raw.get("blocked_reason"),
-                    "items": list(inbox_raw.get("items") or []),
-                    "inbox_rev": inbox_rev,
-                }
-                if inbox_raw is not None
-                else {
-                    "count": 0,
-                    "blocked_reason": None,
-                    "items": [],
-                    "inbox_rev": inbox_rev,
-                }
-            )
-
-            # 先行判定不存在会话，严格零写盘直接返回 missing
-            if (
-                not has_session_file
-                and not q_items
-                and inbox_payload["count"] == 0
-                and cur_queue_rev_probe == 0
-                and inbox_rev == 0
-                and dispatch_rev == 0
-            ):
-                results[sid] = {"missing": True}
-                continue
-
-            req_record_max_seq = int(wm.get("record_max_seq") or 0)
-            req_queue_rev = int(wm.get("queue_rev") or 0)
-            req_inbox_rev = int(wm.get("inbox_rev") or 0)
-            raw_req_dispatch_rev = wm.get("dispatch_rev")
-            req_dispatch_rev = int(raw_req_dispatch_rev) if raw_req_dispatch_rev is not None else None
-            dispatch_lags = (not same_boot) or (
-                req_dispatch_rev is not None and dispatch_rev != req_dispatch_rev
-            )
-            req_turn_seq = int(wm.get("turn_seq") or 0)
-            req_abort_epoch = int(wm.get("abort_epoch") or 0)
-
-            file_sig: tuple[str, int, int] | None = None
-            if use_seq_cache and session_file is not None:
-                with contextlib.suppress(OSError):
-                    st = session_file.stat()
-                    file_sig = (os.path.abspath(session_file), st.st_mtime_ns, st.st_size)
-
-            # 极速不变路径：同次启动 + 文件签名与最大序号未变 + 队列/收件箱/派遣/轮次/中断纪元未变
-            # 且当前不在活 tmux 内（排除了活跃窗格可能改变运行态的情况），跳过重解析 200 条记录与卡片扫描。
-            if (
-                same_boot
-                and file_sig is not None
-                and req_record_max_seq > 0
-                and inbox_rev == req_inbox_rev
-                and not dispatch_lags
-                and cur_queue_rev_probe == req_queue_rev
-                and open_tmux_names is not None
-                and tmux_name_for(sid) not in open_tmux_names
-                and not coreagent_runner.busy(sid)
-            ):
-                cached_seq = _lru_cache_get(_RECONCILE_SEQ_CACHE, sid)
-                if cached_seq is not None and cached_seq[0] == file_sig and cached_seq[1] == req_record_max_seq:
-                    cur_turn_seq_fast = workbench_queue.current_turn_seq(sid)
-                    cur_abort_epoch_fast = workbench_queue.current_abort_epoch(sid)
-                    if cur_turn_seq_fast == req_turn_seq and cur_abort_epoch_fast == req_abort_epoch:
-                        results[sid] = {"unchanged": True}
-                        continue
-
-            try:
-                records = record_reader.read_records(sid, tail=True, limit=200)
-            except Exception:  # noqa: BLE001
-                records = []
-
-            if (
-                not has_session_file
-                and not records
-                and not q_items
-                and inbox_payload["count"] == 0
-                and cur_queue_rev_probe == 0
-                and dispatch_rev == 0
-            ):
-                results[sid] = {"missing": True}
-                continue
-
-            q_state = (
-                workbench_queue.evaluate_queue_state(
-                    sid, records=records, readonly=True, open_tmux_names=open_tmux_names
+                _RECONCILE_ACTION_SINGLETON = ontological_action(_get_reconcile_contract())(
+                    _reconcile_sessions_core
                 )
-                if eval_accepts_open_tmux
-                else workbench_queue.evaluate_queue_state(sid, records=records, readonly=True)
-            )
-
-            cur_record_max_seq = max((int(r.seq) for r in records), default=0)
-            if file_sig is not None and cur_record_max_seq > 0:
-                _lru_cache_set(_RECONCILE_SEQ_CACHE, sid, (file_sig, cur_record_max_seq))
-            cur_tail_id = records[-1].id if records else None
-            cur_queue_rev = int(q_state.get("queue_rev") or 0)
-            cur_abort_epoch = int(q_state.get("abort_epoch") or 0)
-            cur_turn_seq = workbench_queue.current_turn_seq(sid)
-
-            if (
-                same_boot
-                and cur_record_max_seq == req_record_max_seq
-                and cur_queue_rev == req_queue_rev
-                and inbox_rev == req_inbox_rev
-                and not dispatch_lags
-                and cur_turn_seq == req_turn_seq
-                and cur_abort_epoch == req_abort_epoch
-            ):
-                results[sid] = {"unchanged": True}
-                continue
-
-            entry: dict[str, Any] = {
-                "watermark": {
-                    "server_boot_id": boot_id,
-                    "turn_seq": cur_turn_seq,
-                    "abort_epoch": cur_abort_epoch,
-                    "record_max_seq": cur_record_max_seq,
-                    "record_tail_id": cur_tail_id,
-                    "queue_rev": cur_queue_rev,
-                    "inbox_rev": inbox_rev,
-                    "dispatch_rev": dispatch_rev,
-                },
-                "runtime": {
-                    "session_id": sid,
-                    "session_stopped": bool(q_state.get("session_stopped")),
-                    "stop_turn_id": q_state.get("stop_turn_id"),
-                    "blocked_by_card": bool(q_state.get("blocked_by_card")),
-                    "effective_blocked_by_card": bool(q_state.get("effective_blocked_by_card")),
-                    "queue_suspended": bool(q_state.get("queue_suspended")),
-                    "block_reason": q_state.get("block_reason"),
-                    "turn_seq": cur_turn_seq,
-                    "abort_epoch": cur_abort_epoch,
-                },
-            }
-
-            if (not same_boot) or (cur_queue_rev != req_queue_rev) or (cur_abort_epoch != req_abort_epoch):
-                entry["queue"] = {
-                    "items": q_items,
-                    "queue_rev": cur_queue_rev,
-                    "abort_epoch": cur_abort_epoch,
-                    "queue_suspended": bool(q_state.get("queue_suspended")),
-                    "block_reason": q_state.get("block_reason"),
-                    "blocked_by_card": bool(q_state.get("blocked_by_card")),
-                    "effective_blocked_by_card": bool(q_state.get("effective_blocked_by_card")),
-                    "head_is_card_answer": bool(q_state.get("head_is_card_answer")),
-                    "can_inject": bool(q_state.get("can_inject")),
-                    "session_stopped": bool(q_state.get("session_stopped")),
-                    "stop_turn_id": q_state.get("stop_turn_id"),
-                }
-
-            if (not same_boot) or (inbox_rev != req_inbox_rev):
-                entry["inbox"] = inbox_payload
-
-            if dispatch_lags:
-                entry["dispatches"] = _build_session_dispatches_payload(sid, readonly=True)
-
-            if (not same_boot) or (cur_record_max_seq != req_record_max_seq):
-                if req_record_max_seq > cur_record_max_seq or (not same_boot and req_record_max_seq == 0):
-                    entry["records_reset"] = True
-                    entry["records_delta"] = [asdict(r) for r in records]
-                else:
-                    entry["records_delta"] = [asdict(r) for r in records if int(r.seq) > req_record_max_seq]
-
-            results[sid] = entry
-
-        return {
-            "server_boot_id": boot_id,
-            "server_time_ms": now_ms,
-            "results": results,
-        }
-
-    return _exec(client_boot_id=client_boot_id, watermarks=watermarks)
+    return _RECONCILE_ACTION_SINGLETON(client_boot_id=client_boot_id, watermarks=watermarks)
 
 
 @router.post("/workbench/sessions/reconcile")
@@ -4751,11 +5187,18 @@ async def reconcile_workbench_sessions(request: SessionReconcileRequest) -> dict
             watermarks=watermarks,
         )
     except ActionContractError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(
+                e,
+                fallback="对账请求参数不符合协议约束，请刷新后重试。",
+                log_context="reconcile contract rejected",
+            ),
+        ) from e
 
 
 @router.get("/workbench/uploads/{folder}/{name}")
-async def read_uploaded_image(folder: str, name: str) -> FileResponse:
+def read_uploaded_image(folder: str, name: str) -> FileResponse:
     """取回人随某句话发过的一张图，会话页据此把「附带图片」那几行路径摆成缩略图。
 
     只认 ``~/.frago/webui_uploads/`` 里的图片；文档、目录外的路径、形状不对的名字一律 404，
@@ -4984,7 +5427,10 @@ async def delete_workbench_session(sid: str) -> dict[str, Any]:
     try:
         record_reader.detect_family(sid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
 
     from frago.server.services import coreagent_runner
     from frago.server.services import tmux_sessions_service as tsvc
@@ -5005,23 +5451,59 @@ async def delete_workbench_session(sid: str) -> dict[str, Any]:
     try:
         removed = await asyncio.to_thread(record_reader.delete_session, sid)
     except record_reader.SessionDeleteUnsupported as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="当前会话类型暂不支持删除。"),
+        ) from e
     except record_reader.SessionFilesMissing as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="该会话记录文件已不存在。"),
+        ) from e
     except (EngineCliMissing, EngineCliFailed) as e:
-        raise HTTPException(status_code=500, detail=str(e)) from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(
+                e,
+                fallback="调用底层命令行删除会话失败，请稍后重试。",
+                log_context=f"delete_session cli failed sid={sid}",
+            ),
+        ) from e
     except OSError as e:
-        raise HTTPException(status_code=500, detail=f"没删掉：{e}") from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(
+                e,
+                fallback="请稍后重试。",
+                prefix="没删掉：",
+                log_context=f"delete_session os error sid={sid}",
+                log_exc=True,
+            ),
+        ) from e
 
     warnings = list(removed.problems)
     try:
         await asyncio.to_thread(workbench_groups.remove_session, sid)
     except Exception as e:  # noqa: BLE001 — 收尾没做干净要说出来，NEVER 吞掉
-        warnings.append(f"分组里那个编号没摘掉：{e}")
+        warnings.append(
+            _safe_error_detail(
+                e,
+                fallback="请稍后手动清理。",
+                prefix="分组里那个编号没摘掉：",
+                log_context=f"delete_session remove_group sid={sid}",
+            )
+        )
     try:
         await asyncio.to_thread(workbench_pins.unpin, sid)
     except Exception as e:  # noqa: BLE001
-        warnings.append(f"置顶名单里那个编号没摘掉：{e}")
+        warnings.append(
+            _safe_error_detail(
+                e,
+                fallback="请稍后手动清理。",
+                prefix="置顶名单里那个编号没摘掉：",
+                log_context=f"delete_session unpin sid={sid}",
+            )
+        )
 
     return {
         "sid": removed.session_id,
@@ -5047,7 +5529,10 @@ async def read_workbench_record_raw(
     try:
         raw = await asyncio.to_thread(record_reader.read_raw, session_id, rid)
     except UnknownSessionFamily as e:
-        raise HTTPException(status_code=404, detail=str(e)) from e
+        raise HTTPException(
+            status_code=404,
+            detail=_safe_error_detail(e, fallback="未找到对应会话。"),
+        ) from e
     if raw is None:
         raise HTTPException(status_code=403, detail=f"记录 {rid} 的原文不予提供")
     return raw
@@ -5286,7 +5771,8 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
     try:
         audio_bytes = base64.b64decode(raw_b64)
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"音频 base64 解码失败：{e}") from e
+        logger.warning("desktop-voice audio base64 decode failed: %s", e)
+        raise HTTPException(status_code=400, detail="音频数据格式无效，请重新录音后再试。") from e
 
     if len(audio_bytes) < 64:
         return {
@@ -5305,9 +5791,20 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
             language=request.language,
         )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="语音音频参数不合法，请重新录音后再试。"),
+        ) from e
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e)) from e
+        raise HTTPException(
+            status_code=502,
+            detail=_safe_error_detail(
+                e,
+                fallback="语音转写服务暂不可用，请稍后重试。",
+                log_context="desktop-voice transcribe",
+                log_exc=True,
+            ),
+        ) from e
 
     if asr_res.get("fallback_to_browser_stt"):
         return {
@@ -5355,9 +5852,21 @@ async def transcribe_desktop_voice(request: DesktopVoiceTranscribeRequest) -> di
             **dispatch_kwargs,
         )
     except workbench_agents.AgentUnavailable as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="桌面操作员所用的 Agent 内核当前不可用。"),
+        ) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"投喂给 desktop-operator 失败：{e}") from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(
+                e,
+                fallback="语音指令未能送达桌面操作员，请稍后重试。",
+                prefix="投喂桌面操作员失败：",
+                log_context="desktop-voice transcribe dispatch",
+                log_exc=True,
+            ),
+        ) from e
 
     if dispatch_res.get("status") == "echo_filtered":
         return {
@@ -5429,9 +5938,21 @@ async def dispatch_desktop_voice_text(request: DesktopVoiceDispatchRequest) -> d
             **dispatch_kwargs,
         )
     except workbench_agents.AgentUnavailable as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_safe_error_detail(e, fallback="桌面操作员所用的 Agent 内核当前不可用。"),
+        ) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"投喂给 desktop-operator 失败：{e}") from e
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail(
+                e,
+                fallback="文本指令未能送达桌面操作员，请稍后重试。",
+                prefix="投喂桌面操作员失败：",
+                log_context="desktop-voice text dispatch",
+                log_exc=True,
+            ),
+        ) from e
 
     if res.get("session_id"):
         _ensure_watching(res["session_id"])
@@ -5476,7 +5997,7 @@ async def summarize_desktop_operator_speech(request: DesktopVoiceSummarizeReques
     "/workbench/desktop-voice/narration-mode",
     response_model=DesktopNarrationModeResponse,
 )
-async def get_desktop_voice_narration_mode() -> DesktopNarrationModeResponse:
+def get_desktop_voice_narration_mode() -> DesktopNarrationModeResponse:
     """读取服务端单一事实源中的虚拟桌面旁路播报模式。"""
     from frago.init.config_manager import get_desktop_narration_mode
 
@@ -5497,7 +6018,10 @@ async def update_desktop_voice_narration_mode(
     try:
         updated = set_desktop_narration_mode(request.narration_mode)
     except ValueError as e:
-        raise HTTPException(status_code=422, detail=str(e)) from e
+        raise HTTPException(
+            status_code=422,
+            detail=_safe_error_detail(e, fallback="播报模式参数无效，请重新选择。"),
+        ) from e
 
     with contextlib.suppress(Exception):
         await StateManager.get_instance().refresh_config(broadcast=True)

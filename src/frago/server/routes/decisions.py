@@ -65,20 +65,31 @@ class TransitionDecisionBody(BaseModel):
 
 
 def _is_session_waiting(row: dict[str, Any]) -> bool:
-    """与前端 ``sessionLifecycleOf`` 保持 1:1 等价的在线等待判定。"""
+    """与前端 ``sessionLifecycleOf`` 保持 1:1 等价的在线等待判定。
+
+    严格遵守优先级层级：
+    ``Tier 1（运行中 / 子任务在跑）> 异常中断与错误（tool_aborted / error）> Tier 2（待拍板 need_decision）> Tier 3（异步回调排队 callback_queued）``。
+    """
     if bool(row.get("local_ops")) or str(row.get("origin") or "") in {"worker", "schedule"}:
         return False
     status = str(row.get("status") or "")
     onto_state = str(row.get("lifecycle_state") or "").lower()
+    tool_aborted = bool(row.get("tool_aborted"))
     if (
         status == "running"
         or bool(row.get("has_running_worker"))
-        or (onto_state in {"running", "queued"} and status not in {"done", "idle", "error"})
+        or int(row.get("running_worker_count") or 0) > 0
+        or int(row.get("running_collab_count") or 0) > 0
+        or (
+            onto_state in {"running", "queued"}
+            and status not in {"done", "idle", "error"}
+            and not tool_aborted
+        )
     ):
         return False
-    if status == "error" or (onto_state == "error" and status not in {"done", "idle"}):
+    if tool_aborted:
         return False
-    if bool(row.get("callback_queued")):
+    if status == "error" or (onto_state == "error" and status not in {"done", "idle"}):
         return False
     return bool(row.get("need_decision"))
 
@@ -152,18 +163,28 @@ def _expand_picked_group_ids(rows: list[dict[str, Any]]) -> set[str]:
     return out
 
 
-def _in_today_window(
+def _is_flat_worker_row(row: dict[str, Any] | None) -> bool:
+    """判断行是否属于平铺 worker（与前端 ``withinToday.isFlatWorker`` 1:1 等价）。"""
+    if not isinstance(row, dict):
+        return False
+    if str(row.get("origin") or "") != "worker":
+        return False
+    rel = row.get("relation")
+    rel_kind = rel.get("kind") if isinstance(rel, dict) else None
+    if rel_kind in {"branch", "handoff", "clone"}:
+        return False
+    clone_depth = row.get("clone_depth")
+    return not (isinstance(clone_depth, int) and clone_depth >= 1)
+
+
+def _in_today_base(
     row: dict[str, Any],
     *,
     floor_ms: int,
     scheduled_ids: set[str],
     picked_group_ids: set[str],
 ) -> bool:
-    """与前端 ``useWorkbenchSessions.withinToday`` 及 ``SessionRail`` ``decision`` 口径严格对齐：
-    1. 严格排除定时任务 / 本机管理会话（含其子会话），避免混入 ``source='session'``；
-    2. 无条件保留今日捡回家族整组（``picked_group_ids``）；
-    3. 滚动 24 小时窗口（``startOfToday(now) = now - 24h``）判定 ``last_reply_at`` / ``created_at``。
-    """
+    """前端 ``withinToday`` 基础保留集合：今日捡回、24h 内回复、24h 内新建、或 24h 内运行中（不盲回退 ``last_active_at``）。"""
     if _is_scheduled_row(row):
         return False
     parent_id = row.get("parent_session_id")
@@ -174,12 +195,98 @@ def _in_today_window(
         return True
     last_reply = row.get("last_reply_at")
     created_at = row.get("created_at")
-    if last_reply is not None:
-        return int(last_reply) >= floor_ms
-    if created_at is not None:
-        return int(created_at) >= floor_ms
     last_active = row.get("last_active_at")
-    return int(last_active) >= floor_ms if last_active is not None else False
+    replied_today = last_reply is not None and int(last_reply) >= floor_ms
+    born_today = last_reply is None and created_at is not None and int(created_at) >= floor_ms
+    running_today = (
+        str(row.get("status") or "") == "running"
+        and last_active is not None
+        and int(last_active) >= floor_ms
+    )
+    return replied_today or born_today or running_today
+
+
+def _compute_today_host_anchor_ids(
+    rows: list[dict[str, Any]],
+    *,
+    floor_ms: int,
+    scheduled_ids: set[str],
+    picked_group_ids: set[str],
+) -> set[str]:
+    """与前端 ``withinToday`` ``hostAnchorIds`` 对齐：为 24h 内活跃的平铺 worker 保留最小非平铺宿主锚点。"""
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        sid = str(row.get("session_id") or "")
+        if sid:
+            by_id[sid] = row
+    base_keep_ids = {
+        sid
+        for sid, row in by_id.items()
+        if _in_today_base(
+            row,
+            floor_ms=floor_ms,
+            scheduled_ids=scheduled_ids,
+            picked_group_ids=picked_group_ids,
+        )
+    }
+    host_anchor_ids: set[str] = set()
+    for sid in base_keep_ids:
+        row = by_id.get(sid)
+        if not _is_flat_worker_row(row):
+            continue
+        cur = row.get("parent_session_id") if row else None
+        seen: set[str] = {sid}
+        anchor_id: str | None = None
+        while cur and str(cur) not in seen:
+            cur_s = str(cur)
+            seen.add(cur_s)
+            node = by_id.get(cur_s)
+            if node is None:
+                break
+            if not _is_flat_worker_row(node):
+                anchor_id = cur_s
+                break
+            cur = node.get("parent_session_id")
+        if not anchor_id and row:
+            host_sid = str(row.get("host_session_id") or "").strip()
+            if host_sid and host_sid != sid:
+                host_node = by_id.get(host_sid)
+                if host_node is not None and not _is_flat_worker_row(host_node):
+                    anchor_id = host_sid
+        if anchor_id and anchor_id not in base_keep_ids:
+            anchor = by_id.get(anchor_id)
+            if anchor is not None and not _is_scheduled_row(anchor):
+                host_anchor_ids.add(anchor_id)
+    return host_anchor_ids
+
+
+def _in_today_window(
+    row: dict[str, Any],
+    *,
+    floor_ms: int,
+    scheduled_ids: set[str],
+    picked_group_ids: set[str],
+    host_anchor_ids: set[str] | None = None,
+) -> bool:
+    """与前端 ``useWorkbenchSessions.withinToday`` 及 ``SessionRail`` ``decision`` 口径严格对齐：
+    1. 严格排除定时任务 / 本机管理会话（含其子会话），避免混入 ``source='session'``；
+    2. 无条件保留今日捡回家族整组（``picked_group_ids``）与活跃平铺 worker 的最小非平铺宿主锚点（``host_anchor_ids``）；
+    3. 滚动 24 小时窗口判定 ``repliedToday`` / ``bornToday`` / ``runningToday``，空回复时绝不盲回退 ``last_active_at``。
+    """
+    if _is_scheduled_row(row):
+        return False
+    parent_id = row.get("parent_session_id")
+    if parent_id and str(parent_id) in scheduled_ids:
+        return False
+    sid = str(row.get("session_id") or "")
+    if host_anchor_ids and sid in host_anchor_ids:
+        return True
+    return _in_today_base(
+        row,
+        floor_ms=floor_ms,
+        scheduled_ids=scheduled_ids,
+        picked_group_ids=picked_group_ids,
+    )
 
 
 def _extract_session_card_sync(session_id: str) -> dict[str, Any] | None:
@@ -329,6 +436,12 @@ async def _collect_all_items() -> list[dict[str, Any]]:
     picked_group_ids = _expand_picked_group_ids(rows)
     scheduled_ids = {str(r["session_id"]) for r in rows if _is_scheduled_row(r)}
     floor_ms = int((now_sec * 1000) - _TODAY_WINDOW_MS)
+    host_anchor_ids = _compute_today_host_anchor_ids(
+        rows,
+        floor_ms=floor_ms,
+        scheduled_ids=scheduled_ids,
+        picked_group_ids=picked_group_ids,
+    )
     waiting_rows = [
         r
         for r in rows
@@ -337,6 +450,7 @@ async def _collect_all_items() -> list[dict[str, Any]]:
             floor_ms=floor_ms,
             scheduled_ids=scheduled_ids,
             picked_group_ids=picked_group_ids,
+            host_anchor_ids=host_anchor_ids,
         )
         and _is_session_waiting(r)
     ]

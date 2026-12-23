@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import re
 import threading
@@ -58,7 +57,8 @@ def _is_callback_already_in_history(
     if records is None:
         try:
             records = record_reader.read_records(session_id, limit=500)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("查重读取发起方会话历史失败（session=%s, job=%s）：%s", session_id, jid, exc)
             return False
 
     single_pat = re.compile(rf'<frago-async-callback\b[^>]*\bjob_id="{re.escape(jid)}"')
@@ -98,7 +98,8 @@ def callback_inbox_blocked_reason(
     if records is None:
         try:
             records = record_reader.read_records(sid, tail=True, limit=200)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("评估 CallbackInbox 阻塞门控读取会话记录失败（session=%s）：%s", sid, exc)
             records = []
 
     if workbench_queue.has_interactive_card_in_tail_turns(
@@ -155,7 +156,8 @@ def try_deliver_callback_inbox(
         if records is None:
             try:
                 records = record_reader.read_records(sid, tail=True, limit=500)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("尝试投递 CallbackInbox 读取会话记录失败（session=%s）：%s", sid, exc)
                 records = []
 
         reason = callback_inbox_blocked_reason(
@@ -166,20 +168,29 @@ def try_deliver_callback_inbox(
         if reason is not None:
             mapped_disp = "session_busy" if reason == "injecting" else reason
             if mapped_disp in async_dispatch.CALLBACK_WAIT_DISPOSITIONS:
-                with contextlib.suppress(Exception):
+                try:
                     async_dispatch.refresh_caller_jobs_wait_disposition(
                         sid,
                         disposition=mapped_disp,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "刷新 CallbackInbox 等待态失败（session=%s, disposition=%s）：%s",
+                        sid,
+                        mapped_disp,
+                        exc,
                     )
             return {"delivered": False, "reason": reason, "delivered_job_ids": [], "count": 0}
 
         # 先尝试自愈超时卡在 delivering 的遗留项，并打上首次 eligible 观察时间戳
         async_dispatch.recover_stale_delivering_callbacks(sid)
-        with contextlib.suppress(Exception):
+        try:
             async_dispatch.refresh_caller_jobs_wait_disposition(
                 sid,
                 disposition="eligible",
             )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("刷新 CallbackInbox eligible 等待态失败（session=%s）：%s", sid, exc)
         claimed = async_dispatch.claim_ready_callbacks_for_session(
             sid,
             delivery_channel="idle_batch",
@@ -247,10 +258,16 @@ def try_deliver_callback_inbox(
             async_dispatch.finalize_claimed_callbacks(
                 sid, to_send, success=False, reason="Deferred: human Next Task arrived before send"
             )
-            with contextlib.suppress(Exception):
+            try:
                 async_dispatch.refresh_caller_jobs_wait_disposition(
                     sid,
                     disposition="human_queue_pending",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "刷新 CallbackInbox human_queue_pending 等待态失败（session=%s）：%s",
+                    sid,
+                    exc,
                 )
             return {
                 "delivered": False,
@@ -515,6 +532,14 @@ def patrol_callback_inboxes(
     debounce_ms: int = async_dispatch.CALLBACK_INBOX_DEBOUNCE_MS,
 ) -> list[str]:
     """巡检所有存在待投递回执的发起方会话，安全空闲时合并投递。"""
+    try:
+        async_dispatch.ensure_active_dispatch_index_initialized()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("后台巡检冷建活跃派发索引失败：%s", exc)
+    try:
+        async_dispatch._maybe_cleanup_stale_callback_claim_locks()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("后台巡检清理陈旧回调认领锁失败：%s", exc)
     delivered_sids: list[str] = []
     callers = sorted(async_dispatch.list_active_callback_callers())
     for sid in callers:

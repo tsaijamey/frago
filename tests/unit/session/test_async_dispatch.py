@@ -115,6 +115,7 @@ def test_employee_invoke_and_ask_default_nonblocking_with_session_stream_callbac
     """支柱 2：`frago employee invoke` 与 `frago employee ask` 在会话中默认非阻塞返回 `[dispatched]`，
     后台完成后通过 `workbench_queue` + `session_send` 将 `<frago-async-callback>` 自动注入调用方员工会话流。
     """
+    onto_svc = _setup_isolated_ontology(isolated_frago_env, monkeypatch)
     svc = EmployeeOntologyService()
     risk_rec, _ = svc.hire(
         "risk-observer",
@@ -204,10 +205,20 @@ def test_employee_invoke_and_ask_default_nonblocking_with_session_stream_callbac
     assert "frago-developer" in cb_text
     assert "已完成派发链路非阻塞改造，168 项单测全部通过。" in cb_text
 
-    # 目标员工的 active_session_ids 与父子派发账本均已落盘
+    # 终态自动摘除活跃句柄（PM-RELEASE-20261220-OS2-EMP-CARDS-A1 消除假绿点），
+    # 同时本体真源与父子派发账本完整保留历史归属
     dev_after = get_post("frago-developer")
     assert dev_after is not None
-    assert completed_job.target_session_id in dev_after.active_session_ids
+    assert completed_job.target_session_id not in dev_after.active_session_ids
+    onto_rec = onto_svc.get_session(completed_job.target_session_id)
+    assert onto_rec is not None
+    assert onto_rec.employee_id == "frago-developer"
+    assert onto_rec.lifecycle_state == "completed"
+    session_origin.clear_cache()
+    assert (
+        session_origin.load_origin_index().parents.get(completed_job.target_session_id)
+        == caller_sid
+    )
 
     # 3. 同样验证 frago employee ask 默认非阻塞 + 回投
     ask_res = runner.invoke(
@@ -984,13 +995,16 @@ def test_coreagent_async_dispatch_and_resume_preserve_non_default_profile_id(
     saved_job = async_dispatch.load_dispatch_job(spawned_jobs[0])
     assert saved_job is not None
     assert saved_job.profile_id == "a2ef38c1"
-    assert saved_job.model is None
+    assert saved_job.profile_name == "WorkBuddy Hy4 Pro"
+    assert saved_job.model == "hy4std"
+    assert saved_job.model_source == "profile_default"
 
     finished_new = async_dispatch.execute_dispatch_job(spawned_jobs[0])
     assert finished_new is not None
     assert finished_new.status == "completed"
     assert len(run_calls) == 1
     assert run_calls[0]["profile_id"] == "a2ef38c1"
+    assert run_calls[0]["model"] == "hy4std"
     assert "FRAGO_KERNEL_MODEL" not in (run_calls[0].get("env") or {})
 
     # 场景 B：worker 槽位绑定为 a2ef38c1（不传 --use-profile），AsyncDispatchJob 必须同时保留 profile_id=a2ef38c1 与 model=hy4std
@@ -2008,8 +2022,13 @@ def test_ut01_agy_normal_dispatch_claims_native_id_without_tmux_shell(
 
     post = get_post("frago-developer")
     assert post is not None
-    assert native_cid in post.active_session_ids
     assert pre_handle not in post.active_session_ids
+    # 终态 completed 自动从 active_session_ids 摘除（消除假绿点），历史归属完整保留于本体真源
+    assert native_cid not in post.active_session_ids
+    onto_native = svc.get_session(native_cid)
+    assert onto_native is not None
+    assert onto_native.employee_id == "frago-developer"
+    assert onto_native.lifecycle_state == "completed"
     assert len(callbacks) == 1 and 'status="completed"' in callbacks[0][1]
 
 

@@ -20,7 +20,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,8 +30,16 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None  # type: ignore[assignment]
 
 from frago.decision_inbox.card_parser import _extract_ui_component_dict, card_in
+from frago.file_guard import locked_file
 from frago.ontology.runtime import CIRCUIT_BREAKER_BLOCK_REASONS, QUEUE_RETRY_LEDGER_FIELDS
 from frago.session.unified_record import UnifiedRecord
+
+msvcrt: Any = None
+if os.name == "nt":  # pragma: no cover - Windows fallback
+    with contextlib.suppress(ImportError):
+        import msvcrt as _msvcrt
+
+        msvcrt = _msvcrt
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +61,9 @@ QUEUE_VERSION = 1
 
 #: 跨进程注入状态锁的最大保活毫秒数（防止极端情况下进程被 SIGKILL 后残留死锁）。
 CROSS_PROCESS_INJECT_STALE_MS = 60_000
+#: 单会话队列锁与全局活跃队列索引锁的等待超时秒数（复用 file_guard.locked_file 退避，杜绝永久阻塞）。
+_QUEUE_LOCK_TIMEOUT_S = 10.0
+_ACTIVE_QUEUES_LOCK_TIMEOUT_S = 10.0
 
 MAX_QUEUE_ITEMS = 100
 MAX_TEXT = 100_000
@@ -109,9 +120,13 @@ _BOOKKEEPING_KINDS = frozenset(
 _locks_guard = threading.Lock()
 _session_locks: dict[str, threading.RLock] = {}
 _file_lock_state: dict[str, list[Any]] = {}
+#: 仅当平台同时无 fcntl/msvcrt 时，记录以 O_CREAT|O_EXCL 持有的注入锁文件路径以便精准解锁。
+_excl_inject_lock_paths: dict[int, Path] = {}
+#: 跨线程交接（如 sync=False 后台线程）注入护栏的递增唯一令牌序号（负整数，避免与线程 ident 撞号）。
+_inject_guard_token_seq: int = 0
 #: 当前正由本进程线程通过 ``session_inject_lock`` 持有双锁的会话：``session_id -> (thread_ident, depth)``。
 _composite_inject_threads: dict[str, tuple[int, int]] = {}
-#: 当前正由本进程线程通过 ``cross_process_inject_guard`` 持有注入锁的会话：``session_id -> thread_ident``。
+#: 当前正由本进程线程通过 ``cross_process_inject_guard`` 或 ``try_auto_inject`` 持有注入锁的会话：``session_id -> owner_token``。
 _active_inject_guard_threads: dict[str, int] = {}
 
 #: 正在执行自动注入的会话集合（防止同一时刻并发触发两次 pop）。
@@ -205,77 +220,166 @@ def _thread_lock_for(session_id: str) -> threading.RLock:
 
 
 @contextlib.contextmanager
-def _lock_for(session_id: str) -> Iterator[None]:
-    """同时获取进程内可重入线程锁与基于会话目录 ``workbench-queue.lock`` 的跨进程文件排他锁。"""
+def _lock_for(session_id: str, *, timeout_s: float = _QUEUE_LOCK_TIMEOUT_S) -> Iterator[None]:
+    """同时获取进程内可重入线程锁与基于会话队列文件的带超时跨进程排他锁（复用 ``file_guard.locked_file``）。"""
     tlock = _thread_lock_for(session_id)
     with tlock:
-        entry = _file_lock_state.get(session_id)
-        if entry is None:
-            fd: int | None = None
-            if fcntl is not None:
-                from frago.session.record_reader import UnknownSessionFamily
+        from frago.session.record_reader import UnknownSessionFamily
 
-                with contextlib.suppress(OSError, UnknownSessionFamily):
-                    d = queue_dir(session_id)
-                    d.mkdir(parents=True, exist_ok=True)
-                    lock_path = d / QUEUE_LOCK_FILENAME
-                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-            entry = [fd, 1]
-            _file_lock_state[session_id] = entry
-        else:
-            entry[1] += 1
+        target_path: Path | None = None
         try:
+            d = queue_dir(session_id)
+            d.mkdir(parents=True, exist_ok=True)
+            target_path = d / QUEUE_FILENAME
+        except (OSError, UnknownSessionFamily) as exc:
+            logger.debug("队列跨进程锁定位失败，回退进程内线程锁（session=%s）：%s", session_id, exc)
+        if target_path is not None:
+            with locked_file(target_path, timeout_s=timeout_s, exclusive=True):
+                yield
+        else:
             yield
-        finally:
-            entry[1] -= 1
-            if entry[1] <= 0:
-                _file_lock_state.pop(session_id, None)
-                held_fd = entry[0]
-                if held_fd is not None:
-                    if fcntl is not None:
-                        with contextlib.suppress(OSError):
-                            fcntl.flock(held_fd, fcntl.LOCK_UN)
-                    with contextlib.suppress(OSError):
-                        os.close(held_fd)
+
+
+def _is_excl_lock_file_stale(lock_path: Path) -> bool:
+    """检查 O_CREAT|O_EXCL 注入锁文件是否属于已退出的僵尸进程或已超时。"""
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+        parts = raw.split(":", 1)
+        pid = int(parts[0]) if parts and parts[0].strip().isdigit() else 0
+        ts_ms = int(parts[1]) if len(parts) > 1 and parts[1].strip().isdigit() else 0
+        if pid > 0 and not _pid_is_alive(pid):
+            return True
+        if ts_ms > 0 and (int(time.time() * 1000) - ts_ms) >= CROSS_PROCESS_INJECT_STALE_MS:
+            return True
+        st = lock_path.stat()
+        return (time.time() - st.st_mtime) * 1000.0 >= CROSS_PROCESS_INJECT_STALE_MS
+    except OSError:
+        return False
 
 
 def _try_acquire_inject_lock(session_id: str) -> int | None:
     """尝试以非阻塞方式获取跨进程注入排他锁（``workbench-inject.lock``）。
 
     若当前已有其他进程正在向该会话执行终端投喂，立即返回 ``None``；
-    在无 ``fcntl`` 的平台或尚未归属家族的全新会话上返回 ``-1`` 作为占位符。
+    POSIX 优先使用 ``fcntl.flock``，Windows 使用 ``msvcrt.locking``，若两者均不可用则降级为
+    原子 ``O_CREAT | O_EXCL`` 锁文件实现真实跨进程互斥；仅对尚未归属家族的全新会话返回 ``-1``。
     """
-    if fcntl is None:
-        return -1
     from frago.session.record_reader import UnknownSessionFamily
 
-    fd: int | None = None
     try:
         d = queue_dir(session_id)
         d.mkdir(parents=True, exist_ok=True)
-        lock_path = d / INJECT_LOCK_FILENAME
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return fd
     except UnknownSessionFamily:
         return -1
-    except OSError:
-        if fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+    except OSError as exc:
+        logger.warning("创建队列注入锁目录失败（session=%s）：%s", session_id, exc)
         return None
+
+    lock_path = d / INJECT_LOCK_FILENAME
+    fd: int | None = None
+    if fcntl is not None:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+
+    if msvcrt is not None:  # pragma: no cover - Windows fallback
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return fd
+        except OSError:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+
+    # 无 fcntl 且无 msvcrt：使用原子 O_CREAT | O_EXCL 锁文件提供真实跨进程互斥
+    excl_flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+    for attempt in range(2):
+        try:
+            fd = os.open(str(lock_path), excl_flags, 0o600)
+            os.write(fd, f"{os.getpid()}:{int(time.time() * 1000)}\n".encode("ascii"))
+            with _locks_guard:
+                _excl_inject_lock_paths[fd] = lock_path
+            return fd
+        except FileExistsError:
+            if attempt == 0 and _is_excl_lock_file_stale(lock_path):
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
+                continue
+            return None
+        except OSError:
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            return None
+    return None
 
 
 def _release_inject_lock(fd: int | None) -> None:
     """释放 ``_try_acquire_inject_lock`` 获取的跨进程注入排他锁。"""
     if fd is None or fd < 0:
         return
+    with _locks_guard:
+        excl_path = _excl_inject_lock_paths.pop(fd, None)
+    if excl_path is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            excl_path.unlink()
+        return
     if fcntl is not None:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
+    elif msvcrt is not None:  # pragma: no cover - Windows fallback
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     with contextlib.suppress(OSError):
         os.close(fd)
+
+
+def _acquire_inject_guard_token(
+    session_id: str,
+    *,
+    cross_thread: bool = False,
+) -> tuple[int, int] | None:
+    """原子登记 ``_active_inject_guard_threads`` 并获取跨进程注入锁，返回 ``(fd, owner_token)``。"""
+    global _inject_guard_token_seq
+    with _locks_guard:
+        if session_id in _active_inject_guard_threads:
+            return None
+        if cross_thread:
+            _inject_guard_token_seq += 1
+            token = -_inject_guard_token_seq
+        else:
+            token = threading.get_ident()
+        _active_inject_guard_threads[session_id] = token
+
+    fd = _try_acquire_inject_lock(session_id)
+    if fd is None:
+        with _locks_guard:
+            if _active_inject_guard_threads.get(session_id) == token:
+                _active_inject_guard_threads.pop(session_id, None)
+        return None
+    return fd, token
+
+
+def _release_inject_guard_token(session_id: str, fd: int | None, token: int | None) -> None:
+    """释放由 ``_acquire_inject_guard_token`` 持有的跨进程锁与线程登记。"""
+    try:
+        _release_inject_lock(fd)
+    finally:
+        with _locks_guard:
+            if token is not None and _active_inject_guard_threads.get(session_id) == token:
+                _active_inject_guard_threads.pop(session_id, None)
 
 
 @contextlib.contextmanager
@@ -284,32 +388,15 @@ def cross_process_inject_guard(session_id: str) -> Iterator[bool]:
 
     同时提供进程内线程互斥（覆盖无 ``fcntl`` 平台与尚未建档的新会话）与跨进程文件排他锁。
     """
-    ident = threading.get_ident()
-    with _locks_guard:
-        if session_id in _active_inject_guard_threads:
-            already_held = True
-        else:
-            _active_inject_guard_threads[session_id] = ident
-            already_held = False
-    if already_held:
+    acquired = _acquire_inject_guard_token(session_id, cross_thread=False)
+    if acquired is None:
         yield False
         return
-    fd = _try_acquire_inject_lock(session_id)
-    if fd is None:
-        with _locks_guard:
-            if _active_inject_guard_threads.get(session_id) == ident:
-                _active_inject_guard_threads.pop(session_id, None)
-        yield False
-        return
+    fd, token = acquired
     try:
         yield True
     finally:
-        try:
-            _release_inject_lock(fd)
-        finally:
-            with _locks_guard:
-                if _active_inject_guard_threads.get(session_id) == ident:
-                    _active_inject_guard_threads.pop(session_id, None)
+        _release_inject_guard_token(session_id, fd, token)
 
 
 @contextlib.contextmanager
@@ -356,23 +443,22 @@ def session_inject_lock(
     deadline = clock_fn() + max(wait_timeout_s, 0.0)
     while True:
         acquired_both = False
-        with _lock_for(session_id):
-            with cross_process_inject_guard(session_id) as inject_acquired:
-                if inject_acquired:
-                    acquired_both = True
+        with _lock_for(session_id), cross_process_inject_guard(session_id) as inject_acquired:
+            if inject_acquired:
+                acquired_both = True
+                with _locks_guard:
+                    _composite_inject_threads[session_id] = (ident, 1)
+                try:
+                    yield
+                finally:
                     with _locks_guard:
-                        _composite_inject_threads[session_id] = (ident, 1)
-                    try:
-                        yield
-                    finally:
-                        with _locks_guard:
-                            cur = _composite_inject_threads.get(session_id)
-                            if cur is not None and cur[0] == ident:
-                                if cur[1] <= 1:
-                                    _composite_inject_threads.pop(session_id, None)
-                                else:
-                                    _composite_inject_threads[session_id] = (ident, cur[1] - 1)
-                    return
+                        cur = _composite_inject_threads.get(session_id)
+                        if cur is not None and cur[0] == ident:
+                            if cur[1] <= 1:
+                                _composite_inject_threads.pop(session_id, None)
+                            else:
+                                _composite_inject_threads[session_id] = (ident, cur[1] - 1)
+                return
         if not acquired_both:
             remaining = deadline - clock_fn()
             if remaining <= 0:
@@ -439,23 +525,11 @@ def _sessions_root() -> Path:
 
 
 @contextlib.contextmanager
-def _active_queues_file_lock() -> Iterator[None]:
+def _active_queues_file_lock(*, timeout_s: float = _ACTIVE_QUEUES_LOCK_TIMEOUT_S) -> Iterator[None]:
     root = _sessions_root()
     root.mkdir(parents=True, exist_ok=True)
-    lock_path = root / ACTIVE_QUEUES_LOCK_FILENAME
-    fd = None
-    try:
-        if fcntl is not None:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+    with locked_file(root / ACTIVE_QUEUES_FILENAME, timeout_s=timeout_s, exclusive=True):
         yield
-    finally:
-        if fd is not None:
-            if fcntl is not None:
-                with contextlib.suppress(OSError):
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
 
 
 def _read_active_queues_index_with_meta() -> tuple[set[str], bool]:
@@ -469,7 +543,8 @@ def _read_active_queues_index_with_meta() -> tuple[set[str], bool]:
             return set(data.get("session_ids") or []), bool(data.get("seeded", False))
         if isinstance(data, list):
             return set(data), False
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取活跃队列索引失败，按未播种空集合处理：%s（%s）", path, exc)
         return set(), False
     return set(), False
 
@@ -527,15 +602,34 @@ def unregister_active_queue_session(session_id: str) -> None:
 
 def _probe_inject_lock_readonly(session_id: str) -> bool:
     """纯只读探测跨进程注入排他锁是否正被其他进程持有（绝不创建目录或 ``.lock`` 文件）。"""
-    if fcntl is None:
-        return False
     from frago.session.record_reader import UnknownSessionFamily
+
+    try:
+        lock_path = queue_dir(session_id) / INJECT_LOCK_FILENAME
+    except UnknownSessionFamily:
+        return False
+    if not lock_path.is_file():
+        return False
+
+    if fcntl is None:
+        if msvcrt is not None:  # pragma: no cover - Windows fallback
+            fd_win: int | None = None
+            try:
+                fd_win = os.open(str(lock_path), os.O_RDWR)
+                os.lseek(fd_win, 0, os.SEEK_SET)
+                msvcrt.locking(fd_win, msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(fd_win, msvcrt.LK_UNLCK, 1)
+                return False
+            except OSError:
+                return True
+            finally:
+                if fd_win is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(fd_win)
+        return not _is_excl_lock_file_stale(lock_path)
 
     fd: int | None = None
     try:
-        lock_path = queue_dir(session_id) / INJECT_LOCK_FILENAME
-        if not lock_path.is_file():
-            return False
         fd = os.open(str(lock_path), os.O_RDONLY)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -544,14 +638,12 @@ def _probe_inject_lock_readonly(session_id: str) -> bool:
         except OSError as exc:
             import errno
 
-            if exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
-                return True
-            return False
+            return exc.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK)
         else:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             return False
-    except (OSError, UnknownSessionFamily):
+    except OSError:
         return False
     finally:
         if fd is not None:
@@ -569,9 +661,10 @@ def _is_cross_process_injecting(session_id: str, state_data: dict[str, Any] | No
         guard_holder = _active_inject_guard_threads.get(session_id)
     if guard_holder is not None and guard_holder != cur_ident:
         return True
-    if composite_holder is None or composite_holder[0] != cur_ident:
-        if _probe_inject_lock_readonly(session_id):
-            return True
+    if (
+        composite_holder is None or composite_holder[0] != cur_ident
+    ) and _probe_inject_lock_readonly(session_id):
+        return True
     if state_data is None:
         from frago.session.record_reader import UnknownSessionFamily
 
@@ -597,12 +690,14 @@ def _cancel_settle_timer(session_id: str) -> None:
 
 def reset_runtime_state() -> None:
     """清理内存态锁与注入游标（供单元测试隔离使用）。"""
-    global _seeded_from_disk
+    global _seeded_from_disk, _inject_guard_token_seq
     with _locks_guard:
         timers = list(_settle_timers.values())
         _settle_timers.clear()
         _session_locks.clear()
         _file_lock_state.clear()
+        _excl_inject_lock_paths.clear()
+        _inject_guard_token_seq = 0
         _composite_inject_threads.clear()
         _active_inject_guard_threads.clear()
         _injecting_sessions.clear()
@@ -796,12 +891,12 @@ def current_queue_rev(session_id: str) -> int:
         return 0
 
 
-def get_queue_control_state(session_id: str) -> dict[str, Any]:
-    """读取会话队列的挂起状态、阻断原因、``abort_epoch`` 与单调 ``queue_rev``。"""
+def _ctrl_from_persisted_locked(
+    session_id: str,
+    persisted: Mapping[str, Any],
+) -> dict[str, Any]:
+    """在已持锁临界区内，直接从同一份 ``persisted`` 字典构造控制态（零二次读盘）。"""
     clean_sid = str(session_id or "").strip()
-    if not clean_sid:
-        return {"queue_suspended": False, "abort_epoch": 0, "queue_rev": 0, "block_reason": None}
-    persisted = _read_queue_state(queue_dir(clean_sid))
     try:
         disk_epoch = int(persisted.get("abort_epoch") or 0)
     except (TypeError, ValueError):
@@ -813,7 +908,7 @@ def get_queue_control_state(session_id: str) -> dict[str, Any]:
     with _locks_guard:
         mem_epoch = _active_abort_epoch.get(clean_sid, 0)
         epoch = max(mem_epoch, disk_epoch)
-        if epoch > mem_epoch:
+        if clean_sid and epoch > mem_epoch:
             _active_abort_epoch[clean_sid] = epoch
     queue_suspended = bool(persisted.get("queue_suspended"))
     block_reason = persisted.get("block_reason")
@@ -827,13 +922,82 @@ def get_queue_control_state(session_id: str) -> dict[str, Any]:
     }
 
 
-def suspend_queue(
+def _card_and_stop_fields_for_items(
+    session_id: str,
+    raw_items: Sequence[Mapping[str, Any]],
+    *,
+    records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """基于同一锁内队列快照与末轮记录计算卡片阻塞双字段与 ``stop_turn_id``。"""
+    recs = records
+    if recs is None:
+        from frago.session import record_reader
+        from frago.session.record_reader import UnknownSessionFamily
+
+        try:
+            recs = record_reader.read_records(session_id, tail=True, limit=200)
+        except UnknownSessionFamily:
+            recs = []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "读取会话末轮记录计算队列门控快照失败（session=%s）：%s",
+                session_id,
+                exc,
+            )
+            recs = []
+
+    stop_turn_id = detect_stop_turn_id(recs) if recs else None
+    blocked_by_card = (
+        has_interactive_card_in_tail_turns(recs, window=TAIL_TURN_WINDOW) if recs else False
+    )
+    head_is_card_answer = False
+    if blocked_by_card and raw_items:
+        head_text = str(raw_items[0].get("text") or "")
+        head_is_card_answer = head_text.lstrip().startswith("【answer】")
+    effective_blocked_by_card = bool(blocked_by_card and not head_is_card_answer)
+    return {
+        "stop_turn_id": stop_turn_id,
+        "blocked_by_card": blocked_by_card,
+        "head_is_card_answer": head_is_card_answer,
+        "effective_blocked_by_card": effective_blocked_by_card,
+        "_records": recs,
+    }
+
+
+def _build_ctrl_snapshot_locked(
+    session_id: str,
+    persisted: Mapping[str, Any],
+    raw_items: Sequence[Mapping[str, Any]],
+    *,
+    records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """在 ``_lock_for(session_id)`` 释放前一次性组装原子控制态快照（含水标与卡片门控双字段）。"""
+    ctrl = _ctrl_from_persisted_locked(session_id, persisted)
+    card_fields = _card_and_stop_fields_for_items(session_id, raw_items, records=records)
+    return {
+        **ctrl,
+        "stop_turn_id": card_fields["stop_turn_id"],
+        "blocked_by_card": card_fields["blocked_by_card"],
+        "effective_blocked_by_card": card_fields["effective_blocked_by_card"],
+        "head_is_card_answer": card_fields["head_is_card_answer"],
+    }
+
+
+def get_queue_control_state(session_id: str) -> dict[str, Any]:
+    """读取会话队列的挂起状态、阻断原因、``abort_epoch`` 与单调 ``queue_rev``。"""
+    clean_sid = str(session_id or "").strip()
+    if not clean_sid:
+        return {"queue_suspended": False, "abort_epoch": 0, "queue_rev": 0, "block_reason": None}
+    persisted = _read_queue_state(queue_dir(clean_sid))
+    return _ctrl_from_persisted_locked(clean_sid, persisted)
+
+
+def _suspend_queue_impl(
     session_id: str,
     *,
     abort_epoch: int | None = None,
     block_reason: str = "queue_suspended",
-) -> dict[str, Any]:
-    """挂起该会话的自动出队注入（只留队、不抢注），并原子推进 ``abort_epoch``。"""
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     clean_sid = str(session_id or "").strip()
     with _lock_for(clean_sid):
         directory = queue_dir(clean_sid)
@@ -845,7 +1009,11 @@ def suspend_queue(
         with _locks_guard:
             cur_mem = _active_abort_epoch.get(clean_sid, 0)
             base_epoch = max(cur_disk, cur_mem)
-            next_epoch = int(abort_epoch) if abort_epoch is not None and int(abort_epoch) > base_epoch else base_epoch + 1
+            next_epoch = (
+                int(abort_epoch)
+                if abort_epoch is not None and int(abort_epoch) > base_epoch
+                else base_epoch + 1
+            )
             _active_abort_epoch[clean_sid] = next_epoch
             _busy_retry_state.pop(clean_sid, None)
             timer = _settle_timers.pop(clean_sid, None)
@@ -855,24 +1023,49 @@ def suspend_queue(
         st["abort_epoch"] = next_epoch
         st["block_reason"] = block_reason or "queue_suspended"
         st["suspended_at_ms"] = int(time.time() * 1000)
-        queue_rev = _bump_queue_rev_locked(directory, st)
+        _bump_queue_rev_locked(directory, st)
         items = list(read_queue(directory)["items"])
-    _broadcast_queue_update(clean_sid, items)
+        ctrl_snapshot = _build_ctrl_snapshot_locked(clean_sid, st, items)
+        public_items = [_public_item(it) for it in items]
+    _broadcast_queue_update(clean_sid, items, ctrl=ctrl_snapshot)
+    return public_items, ctrl_snapshot
+
+
+def suspend_queue_atomic(
+    session_id: str,
+    *,
+    abort_epoch: int | None = None,
+    block_reason: str = "queue_suspended",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """挂起自动出队注入并原子返回临界区内一致的 ``(public_items, ctrl_snapshot)``。"""
+    return _suspend_queue_impl(session_id, abort_epoch=abort_epoch, block_reason=block_reason)
+
+
+def suspend_queue(
+    session_id: str,
+    *,
+    abort_epoch: int | None = None,
+    block_reason: str = "queue_suspended",
+) -> dict[str, Any]:
+    """挂起该会话的自动出队注入（只留队、不抢注），并原子推进 ``abort_epoch``。"""
+    _public_items, ctrl_snapshot = _suspend_queue_impl(
+        session_id, abort_epoch=abort_epoch, block_reason=block_reason
+    )
     return {
         "queue_suspended": True,
-        "abort_epoch": next_epoch,
-        "queue_rev": queue_rev,
-        "block_reason": st["block_reason"],
+        "abort_epoch": int(ctrl_snapshot["abort_epoch"]),
+        "queue_rev": int(ctrl_snapshot["queue_rev"]),
+        "block_reason": ctrl_snapshot["block_reason"],
     }
 
 
-def resume_queue(
+def _resume_queue_impl(
     session_id: str,
     *,
     abort_epoch: int | None = None,
     block_reason: str | None = None,
-) -> dict[str, Any]:
-    """解除队列挂起态，恢复在当前 ``abort_epoch`` 下的后续自动续发能力。"""
+    schedule_if_nonempty: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     clean_sid = str(session_id or "").strip()
     with _lock_for(clean_sid):
         directory = queue_dir(clean_sid)
@@ -895,19 +1088,60 @@ def resume_queue(
             st["block_reason"] = block_reason
         else:
             st.pop("block_reason", None)
-        queue_rev = _bump_queue_rev_locked(directory, st)
+        _bump_queue_rev_locked(directory, st)
         items = list(read_queue(directory)["items"])
-    _broadcast_queue_update(clean_sid, items)
+        ctrl_snapshot = _build_ctrl_snapshot_locked(clean_sid, st, items)
+        public_items = [_public_item(it) for it in items]
+    _broadcast_queue_update(clean_sid, items, ctrl=ctrl_snapshot)
+    if schedule_if_nonempty and items:
+        schedule_auto_inject_after_settle(clean_sid, delay_s=0.3)
+    return public_items, ctrl_snapshot
+
+
+def resume_queue_atomic(
+    session_id: str,
+    *,
+    abort_epoch: int | None = None,
+    block_reason: str | None = None,
+    schedule_if_nonempty: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """解除队列挂起态并原子返回临界区内一致的 ``(public_items, ctrl_snapshot)``。"""
+    return _resume_queue_impl(
+        session_id,
+        abort_epoch=abort_epoch,
+        block_reason=block_reason,
+        schedule_if_nonempty=schedule_if_nonempty,
+    )
+
+
+def resume_queue(
+    session_id: str,
+    *,
+    abort_epoch: int | None = None,
+    block_reason: str | None = None,
+) -> dict[str, Any]:
+    """解除队列挂起态，恢复在当前 ``abort_epoch`` 下的后续自动续发能力。"""
+    _public_items, ctrl_snapshot = _resume_queue_impl(
+        session_id, abort_epoch=abort_epoch, block_reason=block_reason
+    )
     return {
         "queue_suspended": False,
-        "abort_epoch": epoch,
-        "queue_rev": queue_rev,
-        "block_reason": block_reason,
+        "abort_epoch": int(ctrl_snapshot["abort_epoch"]),
+        "queue_rev": int(ctrl_snapshot["queue_rev"]),
+        "block_reason": ctrl_snapshot["block_reason"],
     }
 
 
-def _broadcast_queue_update(session_id: str, items: list[dict[str, Any]]) -> None:
-    """通过 WebSocket 广播队列变更，让会话工作台实时刷新队列条。"""
+def _broadcast_queue_update(
+    session_id: str,
+    items: list[dict[str, Any]],
+    *,
+    ctrl: Mapping[str, Any] | None = None,
+) -> None:
+    """通过 WebSocket 广播队列变更，让会话工作台实时刷新队列条。
+
+    必须优先接收写操作临界区内产出的原子 ``ctrl`` 快照，严禁解锁后再二次读盘导致旧列表错贴新版本号。
+    """
     try:
         from frago.server.services.workbench_stream_bridge import WorkbenchStreamBridge
         from frago.server.websocket import create_message, get_server_boot_id, manager
@@ -919,7 +1153,11 @@ def _broadcast_queue_update(session_id: str, items: list[dict[str, Any]]) -> Non
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return
-        ctrl = get_queue_control_state(session_id)
+        if ctrl is None:
+            with _lock_for(session_id):
+                directory = queue_dir(session_id)
+                st = _read_queue_state(directory)
+                ctrl = _build_ctrl_snapshot_locked(session_id, st, items)
         msg = create_message(
             WS_SESSION_QUEUE_UPDATE,
             {
@@ -927,8 +1165,12 @@ def _broadcast_queue_update(session_id: str, items: list[dict[str, Any]]) -> Non
                 "items": [_public_item(it) for it in items],
                 "queue_rev": int(ctrl.get("queue_rev") or 0),
                 "abort_epoch": int(ctrl.get("abort_epoch") or 0),
-                "queue_suspended": ctrl["queue_suspended"],
-                "block_reason": ctrl["block_reason"],
+                "queue_suspended": bool(ctrl.get("queue_suspended", False)),
+                "block_reason": ctrl.get("block_reason"),
+                "blocked_by_card": bool(ctrl.get("blocked_by_card", False)),
+                "effective_blocked_by_card": bool(ctrl.get("effective_blocked_by_card", False)),
+                "head_is_card_answer": bool(ctrl.get("head_is_card_answer", False)),
+                "stop_turn_id": ctrl.get("stop_turn_id"),
                 "server_boot_id": get_server_boot_id(),
             },
         )
@@ -971,7 +1213,7 @@ def list_raw_queue(session_id: str) -> list[dict[str, Any]]:
         return list(data["items"])
 
 
-def enqueue(
+def _enqueue_impl(
     session_id: str,
     *,
     text: str,
@@ -983,14 +1225,7 @@ def enqueue(
     job_id: str | None = None,
     auto_schedule: bool = True,
     prepend: bool = False,
-) -> dict[str, Any]:
-    """把一条消息追加到会话自有队列末尾（FIFO）。
-
-    ``job_id`` 是**结构化身份**，要幂等去重就由入队方传进来；这里不再从 ``prompt`` 文本
-    里反解（那条路只在 ``read_queue`` 读旧文件时作为一次性迁移保留）。传不传都能入队，
-    区别只在于：带了 ``job_id`` 的条目在投喂前能判「这场会话历史里是否已经收到过同一份
-    回传」，不带就没有这道保护。
-    """
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     if not prompt.strip():
         raise QueueError("要入队的消息内容不能为空")
     if (
@@ -1027,23 +1262,90 @@ def enqueue(
         else:
             data["items"].append(item)
         write_queue(directory, data)
-        _bump_queue_rev_locked(directory)
+        st = _read_queue_state(directory)
+        _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
-        ctrl = get_queue_control_state(session_id)
+        ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items)
+        public_items = [_public_item(it) for it in items]
     register_active_queue_session(session_id)
-    _broadcast_queue_update(session_id, items)
-    if auto_schedule and _sender_override is None and not ctrl["queue_suspended"]:
+    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+    if auto_schedule and _sender_override is None and not ctrl_snapshot["queue_suspended"]:
         is_card_answer = prepend and text.lstrip().startswith("【answer】")
         schedule_auto_inject_after_settle(
             session_id,
             delay_s=0.05 if is_card_answer else 0.3,
         )
-    return _public_item(item)
+    return _public_item(item), public_items, ctrl_snapshot
 
 
-def remove_item(session_id: str, item_id: str) -> list[dict[str, Any]]:
-    """从队列中删除指定 ``item_id`` 的消息，返回删除后的公开列表。"""
+def enqueue_atomic(
+    session_id: str,
+    *,
+    text: str,
+    prompt: str,
+    skills: list[str] | None = None,
+    image_paths: list[str] | None = None,
+    doc_paths: list[str] | None = None,
+    cwd: str | None = None,
+    job_id: str | None = None,
+    auto_schedule: bool = True,
+    prepend: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """入队并原子返回临界区内产出的 ``(public_item, public_items, ctrl_snapshot)``。"""
+    return _enqueue_impl(
+        session_id,
+        text=text,
+        prompt=prompt,
+        skills=skills,
+        image_paths=image_paths,
+        doc_paths=doc_paths,
+        cwd=cwd,
+        job_id=job_id,
+        auto_schedule=auto_schedule,
+        prepend=prepend,
+    )
+
+
+def enqueue(
+    session_id: str,
+    *,
+    text: str,
+    prompt: str,
+    skills: list[str] | None = None,
+    image_paths: list[str] | None = None,
+    doc_paths: list[str] | None = None,
+    cwd: str | None = None,
+    job_id: str | None = None,
+    auto_schedule: bool = True,
+    prepend: bool = False,
+) -> dict[str, Any]:
+    """把一条消息追加到会话自有队列末尾（FIFO）。
+
+    ``job_id`` 是**结构化身份**，要幂等去重就由入队方传进来；这里不再从 ``prompt`` 文本
+    里反解（那条路只在 ``read_queue`` 读旧文件时作为一次性迁移保留）。传不传都能入队，
+    区别只在于：带了 ``job_id`` 的条目在投喂前能判「这场会话历史里是否已经收到过同一份
+    回传」，不带就没有这道保护。
+    """
+    public_item, _public_items, _ctrl = _enqueue_impl(
+        session_id,
+        text=text,
+        prompt=prompt,
+        skills=skills,
+        image_paths=image_paths,
+        doc_paths=doc_paths,
+        cwd=cwd,
+        job_id=job_id,
+        auto_schedule=auto_schedule,
+        prepend=prepend,
+    )
+    return public_item
+
+
+def _remove_item_impl(
+    session_id: str, item_id: str
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     resumed_from_circuit = False
+    should_unregister = False
     with _lock_for(session_id):
         directory = queue_dir(session_id)
         data = read_queue(directory)
@@ -1051,9 +1353,9 @@ def remove_item(session_id: str, item_id: str) -> list[dict[str, Any]]:
         old_head_id = data["items"][0]["id"] if data["items"] else None
         removed_ids = [it["id"] for it in data["items"] if it["id"] == item_id]
         data["items"] = [it for it in data["items"] if it["id"] != item_id]
+        st = _read_queue_state(directory)
         if len(data["items"]) != before:
             write_queue(directory, data)
-            st = _read_queue_state(directory)
             rem_list = list(st.get("removed_item_ids") or [])
             rem_list.extend(removed_ids)
             st["removed_item_ids"] = rem_list[-50:]
@@ -1078,22 +1380,36 @@ def remove_item(session_id: str, item_id: str) -> list[dict[str, Any]]:
                     resumed_from_circuit = True
             _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
+        should_unregister = (not items) and (not st.get("inflight_item_id"))
+        ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items)
+        public_items = [_public_item(it) for it in items]
     _clear_busy_retry_state(session_id)
     if not items:
-        directory = queue_dir(session_id)
-        st = _read_queue_state(directory)
-        if not st.get("inflight_item_id"):
+        if should_unregister:
             unregister_active_queue_session(session_id)
         _cancel_settle_timer(session_id)
-    _broadcast_queue_update(session_id, items)
+    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
     if resumed_from_circuit and items:
         schedule_auto_inject_after_settle(session_id, delay_s=0.3)
-    return [_public_item(it) for it in items]
+    return public_items, ctrl_snapshot
 
 
-def reorder_queue(session_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
-    """按给定的 ``item_ids`` 顺序重排或裁剪队列，返回更新后的公开列表。"""
+def remove_item_atomic(session_id: str, item_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """删除指定队列项并原子返回临界区内一致的 ``(public_items, ctrl_snapshot)``。"""
+    return _remove_item_impl(session_id, item_id)
+
+
+def remove_item(session_id: str, item_id: str) -> list[dict[str, Any]]:
+    """从队列中删除指定 ``item_id`` 的消息，返回删除后的公开列表。"""
+    public_items, _ctrl = _remove_item_impl(session_id, item_id)
+    return public_items
+
+
+def _reorder_queue_impl(
+    session_id: str, item_ids: list[str]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     resumed_from_circuit = False
+    should_unregister = False
     with _lock_for(session_id):
         directory = queue_dir(session_id)
         data = read_queue(directory)
@@ -1135,40 +1451,65 @@ def reorder_queue(session_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
                 resumed_from_circuit = True
         _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
+        should_unregister = (not items) and (not st.get("inflight_item_id"))
+        ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items)
+        public_items = [_public_item(it) for it in items]
     _clear_busy_retry_state(session_id)
     if not items:
-        directory = queue_dir(session_id)
-        st = _read_queue_state(directory)
-        if not st.get("inflight_item_id"):
+        if should_unregister:
             unregister_active_queue_session(session_id)
         _cancel_settle_timer(session_id)
-    _broadcast_queue_update(session_id, items)
+    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
     if resumed_from_circuit and items:
         schedule_auto_inject_after_settle(session_id, delay_s=0.3)
-    return [_public_item(it) for it in items]
+    return public_items, ctrl_snapshot
+
+
+def reorder_queue_atomic(
+    session_id: str, item_ids: list[str]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """重排队列并原子返回临界区内一致的 ``(public_items, ctrl_snapshot)``。"""
+    return _reorder_queue_impl(session_id, item_ids)
+
+
+def reorder_queue(session_id: str, item_ids: list[str]) -> list[dict[str, Any]]:
+    """按给定的 ``item_ids`` 顺序重排或裁剪队列，返回更新后的公开列表。"""
+    public_items, _ctrl = _reorder_queue_impl(session_id, item_ids)
+    return public_items
+
+
+def _pop_earliest_impl(
+    session_id: str,
+    *,
+    records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any]]:
+    should_unregister = False
+    with _lock_for(session_id):
+        directory = queue_dir(session_id)
+        data = read_queue(directory)
+        st = _read_queue_state(directory)
+        if not data["items"]:
+            should_unregister = not st.get("inflight_item_id")
+            ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, [], records=records)
+            earliest = None
+            items: list[dict[str, Any]] = []
+        else:
+            earliest = data["items"].pop(0)
+            write_queue(directory, data)
+            _bump_queue_rev_locked(directory, st)
+            items = list(data["items"])
+            should_unregister = (not items) and (not st.get("inflight_item_id"))
+            ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items, records=records)
+    if should_unregister:
+        unregister_active_queue_session(session_id)
+    if earliest is not None:
+        _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+    return earliest, [_public_item(it) for it in items], ctrl_snapshot
 
 
 def pop_earliest(session_id: str) -> dict[str, Any] | None:
     """弹出队列里最早的那一条消息（队首），并从持久化队列里删除。"""
-    with _lock_for(session_id):
-        directory = queue_dir(session_id)
-        data = read_queue(directory)
-        if not data["items"]:
-            directory = queue_dir(session_id)
-            st = _read_queue_state(directory)
-            if not st.get("inflight_item_id"):
-                unregister_active_queue_session(session_id)
-            return None
-        earliest = data["items"].pop(0)
-        write_queue(directory, data)
-        _bump_queue_rev_locked(directory)
-        items = list(data["items"])
-    if not items:
-        directory = queue_dir(session_id)
-        st = _read_queue_state(directory)
-        if not st.get("inflight_item_id"):
-            unregister_active_queue_session(session_id)
-    _broadcast_queue_update(session_id, items)
+    earliest, _items, _ctrl = _pop_earliest_impl(session_id)
     return earliest
 
 
@@ -1177,13 +1518,15 @@ def prepend_item(session_id: str, item: dict[str, Any]) -> None:
     with _lock_for(session_id):
         directory = queue_dir(session_id)
         data = read_queue(directory)
+        st = _read_queue_state(directory)
         if not any(it["id"] == item["id"] for it in data["items"]):
             data["items"].insert(0, _normalize_item(item))
             write_queue(directory, data)
-            _bump_queue_rev_locked(directory)
+            _bump_queue_rev_locked(directory, st)
         items = list(data["items"])
+        ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items)
     register_active_queue_session(session_id)
-    _broadcast_queue_update(session_id, items)
+    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
 
 
 # ── 轮次切分与最后一轮交互卡检测 ────────────────────────────────────
@@ -1879,7 +2222,8 @@ def _get_ontology_error_settled_ts(
         from frago.session.service import get_default_session_service
 
         rec = get_default_session_service().get_session(sid)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取会话本体 error 收口态失败（session=%s）：%s", sid, exc)
         return None
     if rec is None or str(getattr(rec, "lifecycle_state", "") or "").lower() != "error":
         return None
@@ -1890,7 +2234,8 @@ def _get_ontology_error_settled_ts(
             from frago.session import record_reader
 
             records = record_reader.read_records(sid, tail=True, limit=20)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取会话末轮记录核对 error 收口态失败（session=%s）：%s", sid, exc)
             records = []
 
     for r in reversed(records):
@@ -1931,7 +2276,7 @@ def is_interrupt_in_progress(session_id: str) -> bool:
 
 
 def _sync_ontology_interrupt_resumed(session_id: str, epoch: int) -> None:
-    with contextlib.suppress(Exception):
+    try:
         from frago.session.service import get_default_session_service
 
         onto_svc = get_default_session_service()
@@ -1941,6 +2286,8 @@ def _sync_ontology_interrupt_resumed(session_id: str, epoch: int) -> None:
                 session_id,
                 expected_abort_epoch=max(int(rec.abort_epoch or 0), int(epoch or 0)),
             )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("同步本体中断解挂态失败（session=%s, epoch=%s）：%s", session_id, epoch, exc)
 
 
 def heal_stale_queue_suspension(session_id: str, *, grace_s: float = _STALE_SUSPEND_HEAL_GRACE_S) -> bool:
@@ -1991,6 +2338,7 @@ def clear_wedged_inject_state(
     was_suspended = False
     epoch = 0
     items: list[dict[str, Any]] = []
+    ctrl_snapshot: dict[str, Any] | None = None
     with _lock_for(sid):
         _injecting_sessions.discard(sid)
         _last_injected_turn.pop(sid, None)
@@ -2018,14 +2366,19 @@ def clear_wedged_inject_state(
         except (TypeError, ValueError):
             epoch = 0
         if changed:
-            _write_queue_state(directory, st)
+            if was_suspended:
+                _bump_queue_rev_locked(directory, st)
+            else:
+                _write_queue_state(directory, st)
         data = read_queue(directory)
         items = list(data["items"])
+        if was_suspended:
+            ctrl_snapshot = _build_ctrl_snapshot_locked(sid, st, items)
         if not items:
             unregister_active_queue_session(sid)
     if was_suspended:
         _sync_ontology_interrupt_resumed(sid, epoch)
-        _broadcast_queue_update(sid, items)
+        _broadcast_queue_update(sid, items, ctrl=ctrl_snapshot)
 
 
 def _has_live_cli_process(session_id: str) -> bool | None:
@@ -2068,7 +2421,8 @@ def _has_live_cli_process(session_id: str) -> bool | None:
                 continue
             return True
         return False
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("探测本机活跃 CLI 进程失败（session=%s）：%s", sid, exc)
         return None
 
 
@@ -2085,8 +2439,8 @@ def _is_session_physically_dead(session_id: str) -> bool:
         rec = get_default_session_service().get_session(session_id)
         if rec is not None and str(getattr(rec, "origin", "") or "").strip().lower() == "web":
             return True
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取会话本体 origin 核验物理存活失败（session=%s）：%s", session_id, exc)
     live = _has_live_cli_process(session_id)
     return live is False
 
@@ -2101,7 +2455,8 @@ def _dead_session_stop_anchor(
 
         if tsvc.find_for_session(session_id) is not None:
             return None
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("探测托管 tmux 会话确认停止锚点失败（session=%s）：%s", session_id, exc)
         return None
     if not _is_session_physically_dead(session_id):
         return None
@@ -2135,7 +2490,6 @@ def is_session_busy(
     from frago.agent_driver.tmux_session import tmux_name_for
     from frago.server.services import coreagent_runner
     from frago.session import (
-        agy_store,
         codex_store,
         coreagent_store,
         opencode_store,
@@ -2174,9 +2528,12 @@ def is_session_busy(
 
         runner = get_runner()
         pooled = runner._pool.peek(session_id)
-        if pooled is not None and getattr(pooled, "status", None) in ("busy", "timed_out"):
-            if not reconcile_pooled_session_idle(pooled):
-                return True
+        if (
+            pooled is not None
+            and getattr(pooled, "status", None) in ("busy", "timed_out")
+            and not reconcile_pooled_session_idle(pooled)
+        ):
+            return True
     except Exception:  # noqa: BLE001
         pass
 
@@ -2246,6 +2603,127 @@ def is_session_busy(
     return False
 
 
+def get_queue_atomic_snapshot(
+    session_id: str,
+    *,
+    records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
+    readonly: bool = False,
+    open_tmux_names: set[str] | None = None,
+    evaluate_state: bool = True,
+) -> dict[str, Any]:
+    """在同一锁临界区内一次性原子读取队列条目、单调 ``queue_rev`` 与门控状态（零 TOCTOU）。
+
+    - ``readonly=True``：仅持进程内线程锁且绝不创建目录或 ``.lock`` 文件（供 ``POST /reconcile`` 使用）；
+    - ``readonly=False``：持 ``_lock_for(session_id)`` 跨进程排他锁（供 HTTP 路由使用）。
+    """
+    from frago.server.services.ui_session_runner import _accepts_kw
+    from frago.session import record_reader
+
+    lock_cm = _thread_lock_for(session_id) if readonly else _lock_for(session_id)
+    with lock_cm:
+        directory = queue_dir(session_id)
+        if readonly and not (directory / QUEUE_FILENAME).is_file():
+            raw_items: list[dict[str, Any]] = []
+        else:
+            raw_items = list(read_queue(directory)["items"])
+        persisted_state = _read_queue_state(directory)
+        ctrl = _ctrl_from_persisted_locked(session_id, persisted_state)
+        public_items = [_public_item(it) for it in raw_items]
+
+        if not evaluate_state:
+            return {
+                "items": public_items,
+                "queue_suspended": bool(ctrl["queue_suspended"]),
+                "abort_epoch": int(ctrl["abort_epoch"]),
+                "queue_rev": int(ctrl["queue_rev"]),
+                "block_reason": ctrl["block_reason"],
+            }
+
+        busy = (
+            is_session_busy(session_id, open_tmux_names=open_tmux_names)
+            if open_tmux_names is not None and _accepts_kw(is_session_busy, "open_tmux_names")
+            else is_session_busy(session_id)
+        )
+        recs = records
+        if recs is None:
+            try:
+                recs = record_reader.read_records(session_id, tail=True, limit=200)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("评估队列状态读取会话记录失败（session=%s）：%s", session_id, exc)
+                recs = []
+
+        stop_turn_id = detect_stop_turn_id(recs)
+        if stop_turn_id is None and not busy:
+            error_ts = _get_ontology_error_settled_ts(session_id, records=recs)
+            if error_ts is not None:
+                stop_turn_id = f"error-settled:{int(error_ts * 1000)}"
+            elif recs:
+                dead_anchor = _dead_session_stop_anchor(session_id, recs)
+                if dead_anchor is not None:
+                    stop_turn_id = dead_anchor
+
+        persisted_turn = persisted_state.get("last_injected_turn")
+        cross_injecting = _is_cross_process_injecting(session_id, persisted_state)
+        queue_suspended = bool(ctrl["queue_suspended"])
+        abort_epoch = int(ctrl["abort_epoch"])
+        session_stopped = (not busy) and (stop_turn_id is not None) and (not cross_injecting)
+        blocked_by_card = has_interactive_card_in_tail_turns(recs, window=TAIL_TURN_WINDOW)
+        head_is_card_answer = False
+        if blocked_by_card and raw_items:
+            try:
+                head_text = str(raw_items[0].get("text") or "")
+                head_is_card_answer = head_text.lstrip().startswith("【answer】")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("检测队首卡片回复前缀失败（session=%s）：%s", session_id, exc)
+                head_is_card_answer = False
+        effective_blocked_by_card = blocked_by_card and not head_is_card_answer
+        already_injected_this_turn = stop_turn_id is not None and (
+            _last_injected_turn.get(session_id) == stop_turn_id
+            or persisted_turn == stop_turn_id
+        )
+        if queue_suspended:
+            block_reason: str | None = ctrl["block_reason"] or "queue_suspended"
+        elif effective_blocked_by_card:
+            block_reason = "pending_decision_card"
+        elif cross_injecting:
+            block_reason = "inject_locked"
+        elif busy or (bool(recs) and not session_stopped):
+            block_reason = "running"
+        else:
+            block_reason = None
+
+        can_inject = (
+            session_stopped
+            and not queue_suspended
+            and not effective_blocked_by_card
+            and not already_injected_this_turn
+            and not cross_injecting
+        )
+        return {
+            "items": public_items,
+            "busy": bool(busy),
+            "session_stopped": session_stopped,
+            "stop_turn_id": stop_turn_id,
+            "blocked_by_card": blocked_by_card,
+            "effective_blocked_by_card": effective_blocked_by_card,
+            "head_is_card_answer": head_is_card_answer,
+            "can_inject": can_inject,
+            "has_records": bool(recs),
+            "injecting": cross_injecting,
+            "queue_suspended": queue_suspended,
+            "abort_epoch": abort_epoch,
+            "queue_rev": int(ctrl.get("queue_rev") or 0),
+            "block_reason": block_reason,
+        }
+
+
+def drain_queue_atomic(session_id: str) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
+    """在单次后台线程调用内执行同步出队尝试并获取原子队列快照，消除路由层二次读盘 TOCTOU。"""
+    outcome = try_auto_inject(session_id, sync=True)
+    snap = get_queue_atomic_snapshot(session_id, evaluate_state=False)
+    return outcome, snap["items"], snap
+
+
 def evaluate_queue_state(
     session_id: str,
     records: Sequence[UnifiedRecord | dict[str, Any]] | None = None,
@@ -2261,86 +2739,16 @@ def evaluate_queue_state(
     - ``blocked_by_card``: ``[end, end-5]`` 轮内是否存在交互卡
     - ``can_inject``: 当且仅当 ``session_stopped and not blocked_by_card`` 且未在同一轮重复注入时为真
     """
-    from frago.server.services.ui_session_runner import _accepts_kw
-    from frago.session import record_reader
-
-    busy = (
-        is_session_busy(session_id, open_tmux_names=open_tmux_names)
-        if open_tmux_names is not None and _accepts_kw(is_session_busy, "open_tmux_names")
-        else is_session_busy(session_id)
+    snap = get_queue_atomic_snapshot(
+        session_id,
+        records=records,
+        readonly=readonly,
+        open_tmux_names=open_tmux_names,
+        evaluate_state=True,
     )
-    if records is None:
-        try:
-            records = record_reader.read_records(session_id, tail=True, limit=200)
-        except Exception:  # noqa: BLE001
-            records = []
-
-    stop_turn_id = detect_stop_turn_id(records)
-    if stop_turn_id is None and not busy:
-        error_ts = _get_ontology_error_settled_ts(session_id, records=records)
-        if error_ts is not None:
-            stop_turn_id = f"error-settled:{int(error_ts * 1000)}"
-        elif records:
-            dead_anchor = _dead_session_stop_anchor(session_id, records)
-            if dead_anchor is not None:
-                stop_turn_id = dead_anchor
-    directory = queue_dir(session_id)
-    persisted_state = _read_queue_state(directory)
-    persisted_turn = persisted_state.get("last_injected_turn")
-    cross_injecting = _is_cross_process_injecting(session_id, persisted_state)
-    ctrl = get_queue_control_state(session_id)
-    queue_suspended = bool(ctrl["queue_suspended"])
-    abort_epoch = int(ctrl["abort_epoch"])
-    session_stopped = (not busy) and (stop_turn_id is not None) and (not cross_injecting)
-    blocked_by_card = has_interactive_card_in_tail_turns(records, window=TAIL_TURN_WINDOW)
-    head_is_card_answer = False
-    if blocked_by_card:
-        try:
-            raw_items = (
-                list_raw_queue_readonly(session_id) if readonly else list_raw_queue(session_id)
-            )
-            if raw_items:
-                head_text = str(raw_items[0].get("text") or "")
-                head_is_card_answer = head_text.lstrip().startswith("【answer】")
-        except Exception:  # noqa: BLE001
-            head_is_card_answer = False
-    effective_blocked_by_card = blocked_by_card and not head_is_card_answer
-    already_injected_this_turn = stop_turn_id is not None and (
-        _last_injected_turn.get(session_id) == stop_turn_id
-        or persisted_turn == stop_turn_id
-    )
-    if queue_suspended:
-        block_reason: str | None = ctrl["block_reason"] or "queue_suspended"
-    elif effective_blocked_by_card:
-        block_reason = "pending_decision_card"
-    elif cross_injecting:
-        block_reason = "inject_locked"
-    elif busy or (bool(records) and not session_stopped):
-        block_reason = "running"
-    else:
-        block_reason = None
-
-    can_inject = (
-        session_stopped
-        and not queue_suspended
-        and not effective_blocked_by_card
-        and not already_injected_this_turn
-        and not cross_injecting
-    )
-    return {
-        "session_stopped": session_stopped,
-        "stop_turn_id": stop_turn_id,
-        "blocked_by_card": blocked_by_card,
-        "effective_blocked_by_card": effective_blocked_by_card,
-        "head_is_card_answer": head_is_card_answer,
-        "can_inject": can_inject,
-        "has_records": bool(records),
-        "injecting": cross_injecting,
-        "queue_suspended": queue_suspended,
-        "abort_epoch": abort_epoch,
-        "queue_rev": int(ctrl.get("queue_rev") or 0),
-        "block_reason": block_reason,
-    }
+    snap.pop("items", None)
+    snap.pop("busy", None)
+    return snap
 
 
 def _sync_dispatch_job_delivering(job_id: str) -> None:
@@ -2557,6 +2965,7 @@ def try_auto_inject(
             "abort_epoch": cur_epoch_fast,
         }
     inject_fd: int | None = None
+    guard_token: int | None = None
     with _lock_for(session_id):
         raw_items = list_raw_queue(session_id)
         if any(
@@ -2586,9 +2995,8 @@ def try_auto_inject(
             }
 
         state = evaluate_queue_state(session_id, records=records)
-        if state.get("queue_suspended"):
-            if heal_stale_queue_suspension(session_id):
-                state = evaluate_queue_state(session_id, records=records)
+        if state.get("queue_suspended") and heal_stale_queue_suspension(session_id):
+            state = evaluate_queue_state(session_id, records=records)
         if state.get("queue_suspended"):
             return {
                 "injected": False,
@@ -2652,8 +3060,8 @@ def try_auto_inject(
                     **state,
                 }
 
-        inject_fd = _try_acquire_inject_lock(session_id)
-        if inject_fd is None:
+        acquired_guard = _acquire_inject_guard_token(session_id, cross_thread=not sync)
+        if acquired_guard is None:
             return {
                 "injected": False,
                 "reason": "not_stopped",
@@ -2663,10 +3071,11 @@ def try_auto_inject(
                 "can_inject": False,
                 "injecting": True,
             }
+        inject_fd, guard_token = acquired_guard
 
-        earliest = pop_earliest(session_id)
+        earliest, _rem_items, _pop_ctrl = _pop_earliest_impl(session_id, records=records)
         if earliest is None:
-            _release_inject_lock(inject_fd)
+            _release_inject_guard_token(session_id, inject_fd, guard_token)
             return {"injected": False, "reason": "empty", "item": None}
 
         # job_id 只认结构化字段：条目从盘上读回来时那条一次性迁移已经补过了，投喂这一端
@@ -2711,7 +3120,7 @@ def try_auto_inject(
             persisted.pop("inflight_item_id", None)
             persisted.pop("inflight_job_id", None)
             _write_queue_state(directory, persisted)
-            _release_inject_lock(inject_fd)
+            _release_inject_guard_token(session_id, inject_fd, guard_token)
             if job_id:
                 _sync_dispatch_job_delivered_and_finalize(job_id)
             return {
@@ -2799,6 +3208,13 @@ def try_auto_inject(
                                 hard_error_kind = "view_drifted"
                                 trip_block_reason = "submit_view_drifted"
                         except Exception as retry_exc:  # noqa: BLE001
+                            logger.warning(
+                                "切偏承载重建后重发抛出异常（session=%s, item=%s）：%s",
+                                session_id,
+                                item_id,
+                                retry_exc,
+                                exc_info=True,
+                            )
                             send_ok = False
                             send_error = retry_exc
                             hard_error_kind = "view_drifted"
@@ -2822,6 +3238,13 @@ def try_auto_inject(
                         err_kind if err_kind in ("submit_unconfirmed", "other") else "submit_unconfirmed"
                     )
             except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "自动注入队列消息时 _send_prompt 抛出未预期异常（session=%s, item=%s）：%s",
+                    session_id,
+                    item_id,
+                    exc,
+                    exc_info=True,
+                )
                 send_ok = False
                 send_error = exc
                 hard_error_kind = "submit_unconfirmed"
@@ -2920,7 +3343,7 @@ def try_auto_inject(
                         st.pop("inflight_job_id", None)
                         _write_queue_state(directory, st)
             finally:
-                _release_inject_lock(inject_fd)
+                _release_inject_guard_token(session_id, inject_fd, guard_token)
             if not sync and send_ok and not get_queue_control_state(session_id).get("queue_suspended"):
                 schedule_auto_inject_after_settle(session_id, delay_s=0.8)
 
@@ -2945,11 +3368,51 @@ def try_auto_inject(
             **state,
         }
 
-    threading.Thread(
-        target=_run_injection,
-        name=f"queue-inject-{session_id[:16]}",
-        daemon=True,
-    ).start()
+    try:
+        worker = threading.Thread(
+            target=_run_injection,
+            name=f"queue-inject-{session_id[:16]}",
+            daemon=True,
+        )
+        worker.start()
+    except Exception as start_exc:  # noqa: BLE001
+        logger.warning(
+            "启动队列自动注入后台线程失败，立即归还队首并释放注入锁（session=%s, item=%s）：%s",
+            session_id,
+            earliest.get("id"),
+            start_exc,
+            exc_info=True,
+        )
+        try:
+            with _lock_for(session_id):
+                _injecting_sessions.discard(session_id)
+                if stop_turn_id and _last_injected_turn.get(session_id) == stop_turn_id:
+                    _last_injected_turn.pop(session_id, None)
+                directory = queue_dir(session_id)
+                st = _read_queue_state(directory)
+                if stop_turn_id and st.get("last_injected_turn") == stop_turn_id:
+                    st.pop("last_injected_turn", None)
+                if st.get("injecting_pid") == os.getpid():
+                    st.pop("injecting_pid", None)
+                    st.pop("injecting_started_at_ms", None)
+                st.pop("inflight_item_id", None)
+                st.pop("inflight_job_id", None)
+                _write_queue_state(directory, st)
+                prepend_item(session_id, earliest)
+        finally:
+            _release_inject_guard_token(session_id, inject_fd, guard_token)
+        if job_id:
+            _sync_dispatch_job_queued_on_failure(job_id, f"thread_start_failed: {start_exc}")
+        return {
+            "injected": False,
+            "accepted": False,
+            "delivering": False,
+            "status": "failed",
+            "reason": "thread_start_failed",
+            "error": str(start_exc),
+            "item": None,
+            **state,
+        }
 
     return {
         "injected": False,
@@ -2995,7 +3458,8 @@ def schedule_auto_inject_after_settle(
     captured_epoch = int(expected_abort_epoch) if expected_abort_epoch is not None else cur_epoch
     try:
         raw_items = list_raw_queue(session_id)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("静置自动注入调度读取队列失败（session=%s）：%s", session_id, exc)
         return
     if not raw_items:
         with _locks_guard:

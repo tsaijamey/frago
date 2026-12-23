@@ -596,7 +596,10 @@ class TestSendRoute:
         monkeypatch.setattr(runner, "send", boom)
         response = self._send(client, OC_SID)
         assert response.status_code == 500
-        assert "tmux 没起来" in response.json()["detail"]
+        detail = response.json()["detail"]
+        assert detail.startswith("没发出去：")
+        assert "终端窗口" in detail
+        assert "tmux" not in detail.lower()
 
     def test_codex_unlanded_tmux_send_error_surfaces_to_page(
         self, client, runner, three_families, monkeypatch

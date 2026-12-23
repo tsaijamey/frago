@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 
 from frago.employee.store import frago_home
 from frago.env_registry import child_agent_strip_env
-from frago.file_guard import atomic_write_text, locked_file
+from frago.file_guard import FileLockTimeoutError, atomic_write_text, locked_file
 from frago.ontology import (
     CALLBACK_LEGITIMATE_WAIT_DISPOSITIONS,
     CALLBACK_ORPHAN_DELIVERING_UNREACHABLE_GRACE_S,
@@ -399,7 +399,7 @@ def _lightweight_register_active_queue(session_id: str) -> None:
     root = _lightweight_sessions_root()
     root.mkdir(parents=True, exist_ok=True)
     index_path = root / "active-workbench-queues.json"
-    with _lightweight_flock(root / "active-workbench-queues.lock"):
+    with locked_file(index_path, timeout_s=10.0, exclusive=True):
         sids: set[str] = set()
         seeded = False
         if index_path.is_file():
@@ -462,7 +462,7 @@ def _lightweight_enqueue_callback_with_status(
         return None, False, False
     directory = _lightweight_queue_dir(clean_sid)
     directory.mkdir(parents=True, exist_ok=True)
-    with _lightweight_flock(directory / "workbench-queue.lock"):
+    with locked_file(directory / "workbench-queue.json", timeout_s=10.0, exclusive=True):
         state_path = directory / "workbench-queue-state.json"
         if job_id and state_path.is_file():
             with contextlib.suppress(Exception):
@@ -709,7 +709,8 @@ def latest_dispatch_parents_by_target(
     for path in target_dir.glob("*.json"):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("读取派发单反查父会话归属失败：%s（%s）", path, exc)
             continue
         if not isinstance(raw, dict):
             continue
@@ -874,7 +875,8 @@ def _read_dispatch_job_file(path: Path) -> AsyncDispatchJob | None:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             return AsyncDispatchJob.from_dict(data)
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取异步派发单文件失败：%s（%s）", path, exc)
         return None
     return None
 
@@ -1089,7 +1091,10 @@ def get_caller_inbox_rev(caller_session_id: str) -> int:
     try:
         raw = path.read_text(encoding="utf-8").strip()
         return max(0, int(raw))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        logger.warning("读取发起方 inbox_rev 失败（caller=%s, path=%s）：%s", clean_cid, path, exc)
         return 0
 
 
@@ -1127,7 +1132,10 @@ def get_caller_dispatch_rev(caller_session_id: str) -> int:
     try:
         raw = path.read_text(encoding="utf-8").strip()
         return max(0, int(raw))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError) as exc:
+        logger.warning("读取发起方 dispatch_rev 失败（caller=%s, path=%s）：%s", clean_cid, path, exc)
         return 0
 
 
@@ -1155,10 +1163,24 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
         save_lkg=False,
     )
     if (job.caller_session_id or "").strip():
-        with contextlib.suppress(Exception):
+        try:
             bump_caller_inbox_rev(job.caller_session_id)
-        with contextlib.suppress(Exception):
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "递增发起方 inbox_rev 失败（caller=%s, job=%s）：%s",
+                job.caller_session_id,
+                job.job_id,
+                exc,
+            )
+        try:
             bump_caller_dispatch_rev(job.caller_session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "递增发起方 dispatch_rev 失败（caller=%s, job=%s）：%s",
+                job.caller_session_id,
+                job.job_id,
+                exc,
+            )
     try:
         st = os.stat(path)
     except OSError:
@@ -1180,8 +1202,15 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
                 ),
             )
             _DISPATCH_CACHE_STATS["write_throughs"] += 1
-    with contextlib.suppress(Exception):
+    try:
         _sync_active_dispatch_index_for_job(job)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "增量同步活跃派发索引失败（caller=%s, job=%s）：%s",
+            job.caller_session_id,
+            job.job_id,
+            exc,
+        )
     return path
 
 
@@ -1264,6 +1293,11 @@ _CALLBACK_CLAIM_THREAD_LOCKS: dict[str, threading.Lock] = {}
 CALLBACK_INBOX_DEBOUNCE_MS = 400
 CALLBACK_DELIVERING_STALE_S = 60.0
 CALLBACK_HOOK_MAX_CHARS = 5500
+_FLOCK_TIMEOUT_S = 10.0
+CALLBACK_CLAIM_LOCK_TTL_S = 24 * 3600.0
+_CLAIM_LOCK_CLEANUP_INTERVAL_S = 3600.0
+_CLAIM_LOCK_CLEANUP_GUARD = threading.Lock()
+_LAST_CLAIM_LOCK_CLEANUP_MONO: float = 0.0
 
 
 def _iso_to_epoch_ms(raw: str | None) -> int | None:
@@ -1285,25 +1319,49 @@ def _safe_lock_token(session_id: str) -> str:
 
 
 @contextlib.contextmanager
-def _flock_path(lock_path: Path) -> Iterator[None]:
-    """跨平台进程级排他文件锁（Unix 用 ``fcntl.flock``，Windows 用 ``msvcrt.locking``）。"""
+def _flock_path(lock_path: Path, *, timeout_s: float = _FLOCK_TIMEOUT_S) -> Iterator[None]:
+    """跨平台带超时退避的进程级排他文件锁（Unix 用 ``fcntl.flock``，Windows 用 ``msvcrt.locking``）。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     locked_unix = False
     locked_win_msvcrt: Any = None
     try:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        delay = 0.01
         if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked_unix = True
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked_unix = True
+                    break
+                except (BlockingIOError, OSError):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise FileLockTimeoutError(
+                            f"Timed out waiting for exclusive lock on {lock_path}"
+                        ) from None
+                    time.sleep(min(delay, remaining))
+                    delay = min(delay * 1.5, 0.1)
         else:
             try:
                 import msvcrt as _msvcrt
             except ImportError:
                 _msvcrt = None
             if _msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
-                locked_win_msvcrt = _msvcrt
+                while True:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        locked_win_msvcrt = _msvcrt
+                        break
+                    except OSError:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise FileLockTimeoutError(
+                                f"Timed out waiting for exclusive lock on {lock_path}"
+                            ) from None
+                        time.sleep(min(delay, remaining))
+                        delay = min(delay * 1.5, 0.1)
         yield
     finally:
         if locked_unix and fcntl is not None:
@@ -1315,6 +1373,102 @@ def _flock_path(lock_path: Path) -> Iterator[None]:
                 locked_win_msvcrt.locking(fd, locked_win_msvcrt.LK_UNLCK, 1)
         with contextlib.suppress(OSError):
             os.close(fd)
+
+
+def cleanup_stale_callback_claim_locks(
+    *,
+    max_age_s: float = CALLBACK_CLAIM_LOCK_TTL_S,
+    root: Path | None = None,
+) -> int:
+    """安全清理超过 TTL 且无活跃锁持有者的历史陈旧 ``.callback-claim-*.lock`` 孤儿锁文件。"""
+    target_dir = root if root is not None else dispatch_store_dir_readonly()
+    if not target_dir.is_dir():
+        return 0
+    now_s = time.time()
+    ttl_s = max(0.0, float(max_age_s))
+    removed = 0
+    try:
+        entries = list(os.scandir(target_dir))
+    except OSError as exc:
+        logger.warning("扫描陈旧回调认领锁目录失败：%s（%s）", target_dir, exc)
+        return 0
+
+    for entry in entries:
+        name = entry.name
+        if not (name.startswith(".callback-claim-") and name.endswith(".lock")):
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if (now_s - st.st_mtime) < ttl_s:
+            continue
+
+        lock_file = Path(entry.path)
+        fd: int | None = None
+        locked_unix = False
+        locked_win: Any = None
+        try:
+            fd = os.open(str(lock_file), os.O_RDWR)
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked_unix = True
+                except (BlockingIOError, OSError):
+                    continue
+            else:
+                try:
+                    import msvcrt as _msvcrt
+                except ImportError:
+                    _msvcrt = None
+                if _msvcrt is not None:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        locked_win = _msvcrt
+                    except OSError:
+                        continue
+            # 持排他锁后二次核验同 inode 与超时条件，确认无活跃持有者后再删除
+            f_st = os.fstat(fd)
+            try:
+                p_st = os.stat(lock_file)
+            except OSError:
+                continue
+            if f_st.st_ino != p_st.st_ino or (time.time() - f_st.st_mtime) < ttl_s:
+                continue
+            lock_file.unlink()
+            removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            logger.warning("清理陈旧回调认领锁失败：%s（%s）", lock_file, exc)
+        finally:
+            if locked_unix and fcntl is not None and fd is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            elif locked_win is not None and fd is not None:
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    locked_win.locking(fd, locked_win.LK_UNLCK, 1)
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+    if removed > 0:
+        logger.info("已安全清理 %d 个超过 %.0fs 且无持有者的陈旧回调认领锁文件", removed, ttl_s)
+    return removed
+
+
+def _maybe_cleanup_stale_callback_claim_locks() -> int:
+    """按小时节流触发陈旧 ``.callback-claim-*.lock`` 清理（绝不在 readonly 路径调用）。"""
+    global _LAST_CLAIM_LOCK_CLEANUP_MONO
+    now_mono = time.monotonic()
+    with _CLAIM_LOCK_CLEANUP_GUARD:
+        if (now_mono - _LAST_CLAIM_LOCK_CLEANUP_MONO) < _CLAIM_LOCK_CLEANUP_INTERVAL_S:
+            return 0
+        _LAST_CLAIM_LOCK_CLEANUP_MONO = now_mono
+    return cleanup_stale_callback_claim_locks()
 
 
 @contextlib.contextmanager
@@ -1342,7 +1496,8 @@ def _read_active_callback_callers_raw() -> tuple[set[str], bool]:
         raw_callers = data.get("callers") or []
         callers = {str(c).strip() for c in raw_callers if isinstance(c, str) and c.strip()}
         return callers, bool(data.get("seeded"))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取活跃回调发起方索引失败：%s（%s）", index_path, exc)
         return set(), False
 
 
@@ -1461,7 +1616,8 @@ def _read_active_dispatches_index_raw() -> tuple[dict[str, list[str]], bool]:
             if vals:
                 cleaned[cid.strip()] = sorted(set(vals))
         return cleaned, bool(data.get("seeded"))
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("读取活跃派发索引失败：%s（%s）", index_path, exc)
         return {}, False
 
 
@@ -1503,38 +1659,67 @@ def _rebuild_active_dispatches_index() -> dict[str, list[str]]:
 
 
 def _sync_active_dispatch_index_for_job(job: AsyncDispatchJob) -> None:
-    """随 save_dispatch_job O(1) 增量维护按父会话分组的轻量活跃索引（零扫盘、零 sidecar 污染）。"""
+    """随 ``save_dispatch_job`` 维护按父会话分组的轻量活跃索引：
+    索引不存在或未播种时自动冷建落盘（根治死卵未初始化），已播种时 O(1) 增量维护并保活 mtime。
+    """
     cid = (job.caller_session_id or "").strip()
     jid = (job.job_id or "").strip()
-    if not cid or not jid:
-        return
     should_be_active = _is_job_awaiting_callback(job)
     idx_dir = dispatch_active_index_dir_readonly()
+    idx_dir.mkdir(parents=True, exist_ok=True)
     idx_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_FILENAME
-    if not idx_path.is_file():
-        return
     lock_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_LOCK_FILENAME
     with _ACTIVE_DISPATCH_INDEX_THREAD_LOCK, _flock_path(lock_path):
         mapping, seeded = _read_active_dispatches_index_raw()
         if not seeded:
-            return
-        cur_list = list(mapping.get(cid, []))
-        changed = False
-        if should_be_active:
-            if jid not in cur_list:
-                cur_list.append(jid)
-                mapping[cid] = sorted(set(cur_list))
-                changed = True
-        else:
-            if jid in cur_list:
-                cur_list = [x for x in cur_list if x != jid]
-                if cur_list:
-                    mapping[cid] = cur_list
+            mapping = _rebuild_active_dispatches_index()
+            if cid and jid:
+                cur_list = list(mapping.get(cid, []))
+                if should_be_active:
+                    if jid not in cur_list:
+                        cur_list.append(jid)
+                        mapping[cid] = sorted(set(cur_list))
                 else:
-                    mapping.pop(cid, None)
-                changed = True
+                    if jid in cur_list:
+                        cur_list = [x for x in cur_list if x != jid]
+                        if cur_list:
+                            mapping[cid] = cur_list
+                        else:
+                            mapping.pop(cid, None)
+            _write_active_dispatches_index_raw(mapping, seeded=True)
+            return
+
+        changed = False
+        if cid and jid:
+            cur_list = list(mapping.get(cid, []))
+            if should_be_active:
+                if jid not in cur_list:
+                    cur_list.append(jid)
+                    mapping[cid] = sorted(set(cur_list))
+                    changed = True
+            else:
+                if jid in cur_list:
+                    cur_list = [x for x in cur_list if x != jid]
+                    if cur_list:
+                        mapping[cid] = cur_list
+                    else:
+                        mapping.pop(cid, None)
+                    changed = True
         if changed:
             _write_active_dispatches_index_raw(mapping, seeded=True)
+        elif idx_path.is_file():
+            # 无集合变化（如活跃任务更新字段或终态单重写）时同步刷新索引 mtime，
+            # 防止 async_dispatches 目录 mtime 领先于索引文件导致后续只读查询被迫全量回退重建。
+            with contextlib.suppress(OSError):
+                os.utime(idx_path, None)
+
+
+def ensure_active_dispatch_index_initialized() -> dict[str, list[str]]:
+    """供服务端启动预热或后台巡检显式触发活跃派发索引冷建（非只读路径）。"""
+    root = dispatch_store_dir_readonly()
+    if not root.is_dir():
+        return {}
+    return list_active_dispatch_job_ids_by_caller(readonly=False)
 
 
 def list_active_dispatch_job_ids_by_caller(*, readonly: bool = True) -> dict[str, list[str]]:
@@ -1552,15 +1737,17 @@ def list_active_dispatch_job_ids_by_caller(*, readonly: bool = True) -> dict[str
                 mapping, seeded = _read_active_dispatches_index_raw()
                 if seeded:
                     return mapping
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning("探测活跃派发索引文件状态失败：%s（%s）", idx_path, exc)
     rebuilt = _rebuild_active_dispatches_index()
     if not readonly:
-        with contextlib.suppress(Exception):
+        try:
             idx_dir.mkdir(parents=True, exist_ok=True)
             lock_path = idx_dir / _ACTIVE_DISPATCHES_INDEX_LOCK_FILENAME
             with _ACTIVE_DISPATCH_INDEX_THREAD_LOCK, _flock_path(lock_path):
                 _write_active_dispatches_index_raw(rebuilt, seeded=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("冷建落盘活跃派发索引失败：%s（%s）", idx_path, exc)
     return rebuilt
 
 
@@ -5686,7 +5873,7 @@ def strip_callback_inbox_owned_queue_items(
         q_path = directory / "workbench-queue.json"
         if not q_path.is_file():
             return []
-        with _lightweight_flock(directory / "workbench-queue.lock"):
+        with locked_file(q_path, timeout_s=10.0, exclusive=True):
             raw = json.loads(q_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or not isinstance(raw.get("items"), list):
                 return []

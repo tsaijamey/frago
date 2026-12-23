@@ -20,8 +20,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ from frago.server.services import (
     workbench_groups,
     workbench_titles,
 )
+from frago.server.services.ui_session_runner import _accepts_kw
 from frago.session import record_reader, session_origin
 from frago.session.session_index import IN_PROGRESS_KINDS
 
@@ -41,6 +44,7 @@ logger = logging.getLogger(__name__)
 _DISPATCH_STARTUP_GRACE_MS = 60_000
 _DISPATCH_REPLY_OVERTAKEN_GRACE_MS = 5_000
 _MAX_DESCENDANT_DEPTH = 8
+_PROBE_ENV_TTL_S = 4.0
 
 _AGENT_COMM_HINTS = ("claude", "codex", "opencode", "agy", "frago-core")
 _WRAPPER_COMMS = {"python", "python3", "python3.11", "python3.12", "python3.13", "python3.14", "uv"}
@@ -48,9 +52,18 @@ _PROBE_COMMS = {"ps", "tmux"}
 _LINKED_SID_RE = re.compile(
     r"(?:--session-id|--resume|--conversation)(?:=|\s+)([A-Za-z0-9_-]{8,128})"
 )
+_CLI_SID_EXTRACT_RE = re.compile(
+    r"(?:--resume|--session-id|--conversation)(?:=|\s+)([^\s]+)"
+    r"|(?:^|\s)(?:claude|codex|opencode|agy)\b[^\n]*?\s-r\s+([^\s]+)",
+    re.IGNORECASE,
+)
 _CLI_SID_PATTERN_TMPL = (
     r"(?:--resume|--session-id|--conversation)(?:=|\s+){sid}(?:\s|$)"
     r"|(?:^|\s)(?:claude|codex|opencode|agy)\b[^\n]*\s-r\s+{sid}(?:\s|$)"
+)
+_DEFAULT_FIND_FOR_SESSION = tmux_sessions_service.find_for_session
+_CANONICAL_TMUX_SID_RE = re.compile(
+    r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|core_[0-9a-fA-F]+|ses_[A-Za-z0-9_-]+)$"
 )
 
 
@@ -252,6 +265,262 @@ def _relation_label(
     return f"{prefix}派发"
 
 
+@dataclass
+class _ProbeEnvSnapshot:
+    """短 TTL 单飞共享的全局探测快照：合并并发/高频 ``/children`` 轮询的 ``ps`` / ``tmux`` / 卡片 / 派发扫描。"""
+
+    captured_mono: float
+    cache_key: tuple[Any, ...]
+    cards: list[Any]
+    cards_by_sid: dict[str, Any]
+    titles: dict[str, str]
+    open_names: set[str]
+    core_alive: dict[str, bool]
+    core_snaps: dict[str, coreagent_runner.LiveSessionSnapshot]
+    local_ops_ids: set[str]
+    origin_idx: Any
+    relation_entries_by_child: dict[str, dict[str, Any]]
+    procs: dict[int, _ProcInfo]
+    children_by_pid: dict[int, list[int]]
+    cli_pids_by_sid: dict[str, list[int]]
+    panes_by_name: dict[str, list[_PaneInfo]]
+    tmux_by_pid: dict[int, str]
+    dispatch_jobs_by_caller: dict[str, list[Any]]
+    dispatch_jobs_by_target: dict[str, list[Any]]
+    resolved_tmux_cache: dict[str, str | None] = field(default_factory=dict)
+    resolved_tmux_lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+_PROBE_ENV_CACHE_LOCK = threading.Lock()
+_PROBE_ENV_REFRESH_LOCK = threading.Lock()
+_PROBE_ENV_CACHE: _ProbeEnvSnapshot | None = None
+
+
+def clear_probe_cache() -> None:
+    """清空 ``probe_session_children`` 共享短 TTL 快照缓存（供单测隔离与按需强制刷新使用）。"""
+    global _PROBE_ENV_CACHE
+    with _PROBE_ENV_CACHE_LOCK:
+        _PROBE_ENV_CACHE = None
+
+
+def _index_cli_pids_by_sid(procs: dict[int, _ProcInfo]) -> dict[str, list[int]]:
+    """一次线性扫描预索引全机进程命令行中的会话编号，将逐子会话 O(children * procs) 压至 O(1)。"""
+    by_sid: dict[str, list[int]] = {}
+    for pid, proc in procs.items():
+        if _is_zombie(proc.state) or not proc.args:
+            continue
+        seen_for_pid: set[str] = set()
+        for m in _CLI_SID_EXTRACT_RE.finditer(proc.args):
+            cand = (m.group(1) or m.group(2) or "").strip()
+            if not cand or cand in seen_for_pid:
+                continue
+            seen_for_pid.add(cand)
+            by_sid.setdefault(cand, []).append(pid)
+    return by_sid
+
+
+def _index_tmux_by_pid(
+    panes_by_name: dict[str, list[_PaneInfo]],
+    children_by_pid: dict[int, list[int]],
+) -> dict[int, str]:
+    """将全部 tmux 窗格根进程及其子树 PID 反向映射到所属 tmux 会话名，支持 O(1) 反查。"""
+    tmux_by_pid: dict[int, str] = {}
+    for tname, panes in panes_by_name.items():
+        for pane in panes:
+            stack = [pane.pane_pid]
+            while stack:
+                cur = stack.pop()
+                if cur in tmux_by_pid:
+                    continue
+                tmux_by_pid[cur] = tname
+                stack.extend(children_by_pid.get(cur, ()))
+    return tmux_by_pid
+
+
+def _load_public_relation_entries() -> dict[str, dict[str, Any]]:
+    """通过公开关系查询接口读取关系条目（预留 WP-1 SQLite ``list_ledger_relations`` 无缝合流，不碰私有 ``_ledger_entries``）。"""
+    out: dict[str, dict[str, Any]] = {}
+    list_relations = getattr(session_origin, "list_ledger_relations", None)
+    if callable(list_relations):
+        try:
+            for item in list_relations():
+                if not isinstance(item, Mapping):
+                    continue
+                child = str(item.get("child") or item.get("child_session_id") or "").strip()
+                if not child:
+                    continue
+                normalized = dict(item)
+                normalized.setdefault("child", child)
+                if "parent" not in normalized and item.get("parent_session_id"):
+                    normalized["parent"] = str(item["parent_session_id"]).strip()
+                out[child] = normalized
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("调用 session_origin.list_ledger_relations 失败：%s", exc)
+    return out
+
+
+def _probe_env_cache_key() -> tuple[Any, ...]:
+    from frago.session import async_dispatch
+
+    return (
+        os.environ.get("PYTEST_CURRENT_TEST"),
+        id(record_reader.list_sessions),
+        id(workbench_titles.load),
+        id(tmux_sessions_service.open_session_names),
+        id(tmux_sessions_service.find_for_session),
+        id(coreagent_runner.live_states),
+        id(coreagent_runner.live_snapshot),
+        id(workbench_groups.local_ops_session_ids),
+        id(session_origin.load_origin_index),
+        id(getattr(session_origin, "list_ledger_relations", None)),
+        id(_snapshot_processes),
+        id(_tmux_panes),
+        id(async_dispatch.list_dispatch_jobs),
+    )
+
+
+def _get_or_refresh_probe_env(*, ttl_s: float = _PROBE_ENV_TTL_S) -> _ProbeEnvSnapshot:
+    """短 TTL 单飞共享环境快照：同一窗口内并发或高频轮询共享 1 次 ``ps`` / ``tmux`` / 卡片 / 派发采集。"""
+    global _PROBE_ENV_CACHE
+    cache_key = _probe_env_cache_key()
+    now_mono = time.monotonic()
+    with _PROBE_ENV_CACHE_LOCK:
+        cached = _PROBE_ENV_CACHE
+        if (
+            cached is not None
+            and cached.cache_key == cache_key
+            and (now_mono - cached.captured_mono) < max(0.0, float(ttl_s))
+        ):
+            return cached
+
+    with _PROBE_ENV_REFRESH_LOCK:
+        now_mono = time.monotonic()
+        with _PROBE_ENV_CACHE_LOCK:
+            cached = _PROBE_ENV_CACHE
+            if (
+                cached is not None
+                and cached.cache_key == cache_key
+                and (now_mono - cached.captured_mono) < max(0.0, float(ttl_s))
+            ):
+                return cached
+
+        cards = list(record_reader.list_sessions())
+        cards_by_sid = {c.session_id: c for c in cards}
+        titles = dict(workbench_titles.load() or {})
+        open_names = set(tmux_sessions_service.open_session_names() or ())
+        core_alive = dict(coreagent_runner.live_states() or {})
+        core_snaps = {s.session_id: s for s in (coreagent_runner.live_snapshot() or ())}
+        local_ops_ids = set(workbench_groups.local_ops_session_ids() or ())
+        origin_idx = session_origin.load_origin_index()
+        relation_entries_by_child = _load_public_relation_entries()
+        procs, children_by_pid = _snapshot_processes()
+        cli_pids_by_sid = _index_cli_pids_by_sid(procs)
+        panes_by_name = _tmux_panes()
+        tmux_by_pid = _index_tmux_by_pid(panes_by_name, children_by_pid)
+
+        dispatch_jobs: list[Any] = []
+        try:
+            from frago.session import async_dispatch
+
+            list_fn = async_dispatch.list_dispatch_jobs
+            if _accepts_kw(list_fn, "_reconcile"):
+                dispatch_jobs = list(list_fn(active_only=False, _reconcile=False))
+            else:
+                dispatch_jobs = list(list_fn(active_only=False))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("探测子会话读取派发单失败，按空表继续：%s", exc)
+            dispatch_jobs = []
+
+        dispatch_jobs_by_caller: dict[str, list[Any]] = {}
+        dispatch_jobs_by_target: dict[str, list[Any]] = {}
+        for job in dispatch_jobs:
+            cid = (getattr(job, "caller_session_id", None) or "").strip()
+            tid = (getattr(job, "target_session_id", None) or "").strip()
+            if cid:
+                dispatch_jobs_by_caller.setdefault(cid, []).append(job)
+            if tid:
+                dispatch_jobs_by_target.setdefault(tid, []).append(job)
+
+        snap = _ProbeEnvSnapshot(
+            captured_mono=time.monotonic(),
+            cache_key=cache_key,
+            cards=cards,
+            cards_by_sid=cards_by_sid,
+            titles=titles,
+            open_names=open_names,
+            core_alive=core_alive,
+            core_snaps=core_snaps,
+            local_ops_ids=local_ops_ids,
+            origin_idx=origin_idx,
+            relation_entries_by_child=relation_entries_by_child,
+            procs=procs,
+            children_by_pid=children_by_pid,
+            cli_pids_by_sid=cli_pids_by_sid,
+            panes_by_name=panes_by_name,
+            tmux_by_pid=tmux_by_pid,
+            dispatch_jobs_by_caller=dispatch_jobs_by_caller,
+            dispatch_jobs_by_target=dispatch_jobs_by_target,
+        )
+        with _PROBE_ENV_CACHE_LOCK:
+            _PROBE_ENV_CACHE = snap
+        return snap
+
+
+def _resolve_tmux_name_fast(clean_sid: str, env: _ProbeEnvSnapshot) -> str | None:
+    """零子进程优先解析 ``clean_sid`` 对应的非标准 tmux 名称，按需缓存回退结果，避免逐个 ``capture-pane`` 拖慢接口。"""
+    expected = tmux_name_for(clean_sid)
+    if expected in env.panes_by_name or not env.panes_by_name:
+        return None
+    with env.resolved_tmux_lock:
+        if clean_sid in env.resolved_tmux_cache:
+            return env.resolved_tmux_cache[clean_sid]
+
+    resolved: str | None = None
+    # 1. O(1) 从预索引命令行进程树反查所属 tmux 会话
+    for pid in env.cli_pids_by_sid.get(clean_sid, ()):
+        tname = env.tmux_by_pid.get(pid)
+        if tname and tname in env.panes_by_name:
+            resolved = tname
+            break
+
+    # 2. 检查三家认领型内核的启动把手绑定表（纯内存/文件查表，不 fork tmux）
+    if resolved is None:
+        frago_panes = [name for name in env.panes_by_name if name.startswith("frago-agent-")]
+        if frago_panes:
+            with contextlib.suppress(Exception):
+                from frago.session import agy_store, codex_store, opencode_store
+
+                for pname in frago_panes:
+                    handle = pname[len("frago-agent-") :]
+                    if not handle:
+                        continue
+                    if (
+                        codex_store.get_binding(handle) == clean_sid
+                        or opencode_store.get_binding(handle) == clean_sid
+                        or agy_store.get_binding(handle) == clean_sid
+                    ):
+                        resolved = pname
+                        break
+
+    # 3. 仅当存在非规范业务把手名（或单测显式打桩 find_for_session）时才回退 tmux_sessions_service.find_for_session
+    if resolved is None:
+        find_fn = tmux_sessions_service.find_for_session
+        has_custom_handle = any(
+            name.startswith("frago-agent-")
+            and not _CANONICAL_TMUX_SID_RE.match(name[len("frago-agent-") :])
+            for name in env.panes_by_name
+        )
+        if find_fn is not _DEFAULT_FIND_FOR_SESSION or has_custom_handle:
+            with contextlib.suppress(Exception):
+                link = find_fn(clean_sid)
+                if link is not None:
+                    resolved = link.name
+
+    with env.resolved_tmux_lock:
+        env.resolved_tmux_cache[clean_sid] = resolved
+    return resolved
+
+
 def _collect_session_processes(
     target_sid: str,
     *,
@@ -262,6 +531,7 @@ def _collect_session_processes(
     panes_by_name: dict[str, list[_PaneInfo]],
     core_snaps: dict[str, coreagent_runner.LiveSessionSnapshot],
     resolved_tmux_name: str | None = None,
+    cli_pids_by_sid: dict[str, list[int]] | None = None,
 ) -> tuple[bool, str, bool, list[dict[str, Any]], set[str]]:
     """探测某场会话此刻活着的宿主进程及其全部派生子进程。
 
@@ -368,12 +638,19 @@ def _collect_session_processes(
             agent_root_pids.append(snap.pid)
 
     # 3. 命令行直连（脱离平台托管的外部终端直连，如 `claude --resume <sid>` / `agy --conversation <sid>`）
-    cli_matched_pids: list[int] = []
-    for pid, proc in procs.items():
-        if _is_zombie(proc.state):
-            continue
-        if _matches_session_cli(proc.args, target_sid):
-            cli_matched_pids.append(pid)
+    if cli_pids_by_sid is not None:
+        cli_matched_pids = [
+            pid
+            for pid in cli_pids_by_sid.get(target_sid, ())
+            if pid in procs and not _is_zombie(procs[pid].state)
+        ]
+    else:
+        cli_matched_pids = []
+        for pid, proc in procs.items():
+            if _is_zombie(proc.state):
+                continue
+            if _matches_session_cli(proc.args, target_sid):
+                cli_matched_pids.append(pid)
     cli_matched_set = set(cli_matched_pids)
     for pid in cli_matched_pids:
         if pid in seen_roots or pid in managed_host_pids:
@@ -529,24 +806,22 @@ def probe_session_children(sid: str) -> dict[str, Any]:
     clean_sid = (sid or "").strip()
     record_reader.detect_family(clean_sid)
 
-    cards = record_reader.list_sessions()
-    titles = workbench_titles.load()
-    open_names = tmux_sessions_service.open_session_names()
-    core_alive = coreagent_runner.live_states()
-    core_snaps = {s.session_id: s for s in coreagent_runner.live_snapshot()}
-    local_ops_ids = workbench_groups.local_ops_session_ids()
-    origin_idx = session_origin.load_origin_index()
-    procs, children_by_pid = _snapshot_processes()
-    panes_by_name = _tmux_panes()
-
-    try:
-        from frago.session.async_dispatch import list_dispatch_jobs
-
-        dispatch_jobs = list_dispatch_jobs(active_only=False)
-    except Exception:  # noqa: BLE001
-        dispatch_jobs = []
-
-    cards_by_sid = {c.session_id: c for c in cards}
+    env = _get_or_refresh_probe_env()
+    cards = env.cards
+    cards_by_sid = env.cards_by_sid
+    titles = env.titles
+    open_names = env.open_names
+    core_alive = env.core_alive
+    core_snaps = env.core_snaps
+    local_ops_ids = env.local_ops_ids
+    origin_idx = env.origin_idx
+    procs = env.procs
+    children_by_pid = env.children_by_pid
+    cli_pids_by_sid = env.cli_pids_by_sid
+    panes_by_name = env.panes_by_name
+    relation_entries_by_child = env.relation_entries_by_child
+    dispatch_jobs_by_caller = env.dispatch_jobs_by_caller
+    dispatch_jobs_by_target = env.dispatch_jobs_by_target
 
     def _title_of(target: str) -> str:
         if target in titles:
@@ -556,13 +831,7 @@ def probe_session_children(sid: str) -> dict[str, Any]:
             return card.title
         return target
 
-    # 1. 从关系账 + SessionCard 归并全部父子边（包含尚未落盘进 SessionCard 的新记账条目）
-    ledger_entries_by_child: dict[str, dict[str, Any]] = {}
-    for raw_item in session_origin._ledger_entries():
-        parsed = session_origin._parse_entry(raw_item)
-        if parsed is not None:
-            ledger_entries_by_child[parsed["child"]] = parsed
-
+    # 1. 从公开关系索引 + SessionCard 归并全部父子边（严禁直读 session_origin._ledger_entries）
     children_by_parent: dict[str, list[str]] = {}
     parent_of: dict[str, str] = {}
     relation_of: dict[str, str] = {}
@@ -589,7 +858,7 @@ def probe_session_children(sid: str) -> dict[str, Any]:
         rel = origin_idx.relation_of(child_id)
         _register_edge(p_id, child_id, rel.kind if rel is not None else "dispatch")
 
-    for child_id, entry in ledger_entries_by_child.items():
+    for child_id, entry in relation_entries_by_child.items():
         _register_edge(entry.get("parent"), child_id, entry.get("kind"))
 
     # 2. 解析当前会话自身的「由谁启动」(launched_by)
@@ -603,10 +872,8 @@ def probe_session_children(sid: str) -> dict[str, Any]:
         if clean_sid in local_ops_ids
         else (own_card.origin if own_card else origin_idx.origin_of(clean_sid))
     )
-    inbound_job = next(
-        (j for j in reversed(dispatch_jobs) if (j.target_session_id or "").strip() == clean_sid),
-        None,
-    )
+    inbound_jobs = dispatch_jobs_by_target.get(clean_sid) or ()
+    inbound_job = inbound_jobs[-1] if inbound_jobs else None
     launched_by: dict[str, Any] | None = None
     if own_parent:
         parent_title = _title_of(own_parent)
@@ -691,38 +958,28 @@ def probe_session_children(sid: str) -> dict[str, Any]:
             descendant_edges.append((cur_sid, kid_sid))
             queue.append((kid_sid, depth + 1))
 
-    # 同时纳入以 clean_sid 或其后代为 caller 的 async_dispatch 任务（覆盖 send/resume 到已有员工会话）
+    # 同时纳入以 clean_sid 或其后代为 caller 的 async_dispatch 任务（O(descendants) 查预索引表）
     now_ms = int(time.time() * 1000)
-    added_via_dispatch = True
-    while added_via_dispatch:
-        added_via_dispatch = False
-        for job in dispatch_jobs:
-            cid = (job.caller_session_id or "").strip()
-            tid = (job.target_session_id or "").strip()
-            if not cid or not tid or cid not in seen_descendants or tid == clean_sid:
+    jobs_by_target: dict[str, list[Any]] = {}
+    bfs_callers = list(seen_descendants)
+    bfs_idx = 0
+    while bfs_idx < len(bfs_callers):
+        cid = bfs_callers[bfs_idx]
+        bfs_idx += 1
+        caller_depth = depth_by_sid.get(cid, 0)
+        for job in dispatch_jobs_by_caller.get(cid, ()):
+            tid = (getattr(job, "target_session_id", None) or "").strip()
+            if not tid or tid == clean_sid:
                 continue
-            caller_depth = depth_by_sid.get(cid, 0)
+            jobs_by_target.setdefault(tid, []).append(job)
             if tid not in seen_descendants and caller_depth < _MAX_DESCENDANT_DEPTH:
                 seen_descendants.add(tid)
                 depth_by_sid[tid] = caller_depth + 1
                 descendant_edges.append((cid, tid))
-                added_via_dispatch = True
-
-    jobs_by_target: dict[str, list[Any]] = {}
-    for job in dispatch_jobs:
-        cid = (job.caller_session_id or "").strip()
-        tid = (job.target_session_id or "").strip()
-        if not cid or not tid or cid not in seen_descendants or tid == clean_sid:
-            continue
-        jobs_by_target.setdefault(tid, []).append(job)
+                bfs_callers.append(tid)
 
     # 4. 探测主会话自身的宿主与子进程树
-    resolved_own_tmux: str | None = None
-    if tmux_name_for(clean_sid) not in panes_by_name and panes_by_name:
-        with contextlib.suppress(Exception):
-            link = tmux_sessions_service.find_for_session(clean_sid)
-            if link is not None:
-                resolved_own_tmux = link.name
+    resolved_own_tmux = _resolve_tmux_name_fast(clean_sid, env)
 
     host_alive, host_mode, external_host_alive, main_procs, _ = _collect_session_processes(
         clean_sid,
@@ -733,6 +990,7 @@ def probe_session_children(sid: str) -> dict[str, Any]:
         panes_by_name=panes_by_name,
         core_snaps=core_snaps,
         resolved_tmux_name=resolved_own_tmux,
+        cli_pids_by_sid=cli_pids_by_sid,
     )
     # 常驻 CoreAgent 进程答完一轮后会进入 20 分钟 idle 等待（core_alive[sid] is False），
     # 若此时无任何活跃子进程且无外部终端接入，不应把常驻缓存误报为宿主存活。
@@ -759,7 +1017,7 @@ def probe_session_children(sid: str) -> dict[str, Any]:
 
     for parent_sid, child_sid in descendant_edges:
         card = cards_by_sid.get(child_sid)
-        ledger = ledger_entries_by_child.get(child_sid)
+        ledger = relation_entries_by_child.get(child_sid)
         rel_jobs = jobs_by_target.get(child_sid, [])
         latest_job = max(rel_jobs, key=_job_rank) if rel_jobs else None
 
@@ -775,6 +1033,7 @@ def probe_session_children(sid: str) -> dict[str, Any]:
             children_by_pid=children_by_pid,
             panes_by_name=panes_by_name,
             core_snaps=core_snaps,
+            cli_pids_by_sid=cli_pids_by_sid,
         )
         for cp in child_procs:
             if cp["pid"] not in seen_proc_pids:
@@ -993,4 +1252,4 @@ def probe_session_children(sid: str) -> dict[str, Any]:
     }
 
 
-__all__ = ["probe_session_children"]
+__all__ = ["clear_probe_cache", "probe_session_children"]
