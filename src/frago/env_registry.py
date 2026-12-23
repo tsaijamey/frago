@@ -231,6 +231,8 @@ _SPECS: tuple[EnvVarSpec, ...] = (
     _iso("FRAGO_EMPLOYEES_DIR", "frago.employee.service", "数字员工定义与账本根目录覆盖", forward_to_tmux=True),
     _iso("FRAGO_COREAGENT_PANES_DIR", "frago.agent_driver.coreagent_pane_host", "CoreAgent 终端留底目录覆盖", kernel="coreagent", forward_to_tmux=True),
     _iso("FRAGO_LAUNCH_LEDGER_PATH", "frago.session.store", "启动账本路径覆盖", forward_to_tmux=True),
+    _iso("TMUX_TMPDIR", "frago.agent_driver.tmux_session", "tmux socket 独立临时目录隔离", forward_to_tmux=True),
+    _iso("FRAGO_TMUX_SOCKET", "frago.agent_driver.tmux_session", "tmux -L <name> 独立 socket 名称隔离"),
     _iso("FRAGO_CLAUDE_DIR", "frago.session.monitor", "Claude 记录根目录覆盖", kernel="claude"),
     _iso("FRAGO_PROJECTS_DIR", "frago.session.storage", "Claude projects 目录覆盖", kernel="claude"),
     _iso("FRAGO_TODO_DIR", "frago.todo.store", "待办数据目录覆盖"),

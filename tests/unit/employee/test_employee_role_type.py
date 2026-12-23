@@ -23,26 +23,12 @@ from click.testing import CliRunner
 @pytest.fixture(autouse=True)
 def _clean_host_session_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """剥离宿主运行环境的会话/角色变量，避免外层 Worker/AGY 环境污染隔离单测。"""
-    for env_key in (
-        "FRAGO_AGENT_ROLE",
-        "FRAGO_EMPLOYEE_ID",
-        "FRAGO_EMPLOYEE_ROLE_TYPE",
-        "FRAGO_SESSION_ORIGIN",
-        "FRAGO_UNATTENDED",
-        "FRAGO_ALLOW_INTERACTIVE_ASK",
-        "FRAGO_ASYNC_DISPATCH_CHILD",
-        "FRAGO_CALLBACK_SESSION_ID",
-        "FRAGO_HOOK_PROMPT",
-        "FRAGO_TEST_ALLOW_ROLE_TYPE_HOOK",
-        "FRAGO_TEST_ALLOW_ROLE_TYPE_GUARD",
-        "CLAUDE_CODE_SESSION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "CODEX_THREAD_ID",
-        "OPENCODE_SESSION_ID",
-        "FRAGO_SESSION_ID",
-        "FRAGO_LAUNCH_HANDLE",
-    ):
-        monkeypatch.delenv(env_key, raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
+    from frago.session import storage as session_storage
+
+    monkeypatch.setattr(session_storage, "_live_tmux_session_ids", lambda: set())
 
 
 class TestRoleTypeOntologyAndStore:
@@ -491,6 +477,7 @@ class TestContextBlockAndNudgeIsolation:
         assert "严禁充当具体执行者" not in unset_block
         assert "【职能定位：管理职能】" not in unset_block
 
+    @pytest.mark.real_agent
     def test_nudge_rule_env_isolation_via_frago_core(self, tmp_path: Path) -> None:
         """用临时 hook-rules.json 通过真实 frago-core 验证 FRAGO_EMPLOYEE_ROLE_TYPE=execution 不命中催派规则。"""
         from frago.init.hook_binary import get_bundled_binary_path
@@ -541,14 +528,10 @@ class TestContextBlockAndNudgeIsolation:
             env = os.environ.copy()
             env["HOME"] = str(home_dir)
             env["TMPDIR"] = str(tmp_path)
-            for k in (
-                "FRAGO_AGENT_ROLE",
-                "FRAGO_EMPLOYEE_ID",
-                "FRAGO_EMPLOYEE_ROLE_TYPE",
-                "FRAGO_PA",
-                "FRAGO_CONV_KEY",
-            ):
-                env.pop(k, None)
+            from tests.conftest import clean_frago_env_dict
+
+            clean_frago_env_dict(env)
+            env.pop("FRAGO_PA", None)
             env.update(extra_env)
             payload = json.dumps(
                 {
@@ -798,14 +781,9 @@ class TestMissingRoleTypeMigrationAndAskGuard:
         from frago.cli.agent_friendly import BusinessError
         from frago.cli.ask_commands import _check_unattended_ask_guard, ask_group
 
-        for key in (
-            "FRAGO_ALLOW_INTERACTIVE_ASK",
-            "FRAGO_SESSION_ORIGIN",
-            "FRAGO_UNATTENDED",
-            "FRAGO_AGENT_ROLE",
-            "FRAGO_ASYNC_DISPATCH_CHILD",
-        ):
-            monkeypatch.delenv(key, raising=False)
+        from tests.conftest import clean_frago_env
+
+        clean_frago_env(monkeypatch)
 
         # 未设拦截变量时放行
         _check_unattended_ask_guard()

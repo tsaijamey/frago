@@ -23,27 +23,12 @@ from click.testing import CliRunner
 @pytest.fixture(autouse=True)
 def _isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """完全隔离宿主环境变量、员工目录、双账本与派发存储，避免污染本机状态。"""
-    for env_key in (
-        "FRAGO_AGENT_ROLE",
-        "FRAGO_EMPLOYEE_ID",
-        "FRAGO_EMPLOYEE_ROLE_TYPE",
-        "FRAGO_CLONE_DEPTH",
-        "FRAGO_SESSION_ORIGIN",
-        "FRAGO_UNATTENDED",
-        "FRAGO_ALLOW_INTERACTIVE_ASK",
-        "FRAGO_ASYNC_DISPATCH_CHILD",
-        "FRAGO_CALLBACK_SESSION_ID",
-        "FRAGO_HOOK_PROMPT",
-        "FRAGO_TEST_ALLOW_ROLE_TYPE_HOOK",
-        "FRAGO_TEST_ALLOW_ROLE_TYPE_GUARD",
-        "CLAUDE_CODE_SESSION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "CODEX_THREAD_ID",
-        "OPENCODE_SESSION_ID",
-        "FRAGO_SESSION_ID",
-        "FRAGO_LAUNCH_HANDLE",
-    ):
-        monkeypatch.delenv(env_key, raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
+    from frago.session import storage as session_storage
+
+    monkeypatch.setattr(session_storage, "_live_tmux_session_ids", lambda: set())
 
     monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
     monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(tmp_path / "employees"))

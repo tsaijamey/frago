@@ -115,6 +115,13 @@ def clean_frago_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
 
+def clean_frago_env_dict(env: dict[str, str]) -> dict[str, str]:
+    """原地清空字典中全部 test_policy='scrub' 的环境变量，并返回该字典。"""
+    for key in test_scrub_env():
+        env.pop(key, None)
+    return env
+
+
 # 禁止在未授权单测中真实拉起的外部 CLI Agent 与 tmux 二进制名（小写 basename）。
 _BLOCKED_SPAWN_BINARIES = frozenset(
     {

@@ -16,19 +16,11 @@ from frago.decision_inbox import get_decision_inbox_service
 
 @pytest.fixture(autouse=True)
 def _isolated_inbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
     inbox_dir = tmp_path / "decision-inbox"
     monkeypatch.setenv("FRAGO_DECISION_INBOX_DIR", str(inbox_dir))
-    for key in (
-        "FRAGO_SESSION_ORIGIN",
-        "FRAGO_UNATTENDED",
-        "FRAGO_AGENT_ROLE",
-        "FRAGO_ALLOW_INTERACTIVE_ASK",
-        "FRAGO_SESSION_ID",
-        "FRAGO_SCHEDULE_ID",
-        "FRAGO_SCHEDULE_NAME",
-        "FRAGO_EMPLOYEE_ID",
-    ):
-        monkeypatch.delenv(key, raising=False)
     return inbox_dir
 
 
