@@ -291,7 +291,7 @@ def _validate_write_request(req: ScheduleWriteRequest) -> dict[str, Any]:
 
 
 @router.get("/schedules", response_model=ScheduleListResponse)
-async def api_list_schedules() -> ScheduleListResponse:
+def api_list_schedules() -> ScheduleListResponse:
     """全部定时任务，顺序与 `frago schedule list` 一致（按创建先后）。"""
     service = SchedulerService.get_instance()
     return ScheduleListResponse(
@@ -301,7 +301,7 @@ async def api_list_schedules() -> ScheduleListResponse:
 
 
 @router.post("/schedules/preview", response_model=SchedulePreviewResponse)
-async def api_preview_schedule_runs(request: SchedulePreviewRequest) -> SchedulePreviewResponse:
+def api_preview_schedule_runs(request: SchedulePreviewRequest) -> SchedulePreviewResponse:
     """实时预览动态会话标题模板在未来 N 次触发时的渲染结果。"""
     service = SchedulerService.get_instance()
     emp_id = (request.employee_id or "").strip().lstrip("@") or None
@@ -333,7 +333,7 @@ async def api_preview_schedule_runs(request: SchedulePreviewRequest) -> Schedule
 
 
 @router.post("/schedules/create", response_model=ScheduleItem)
-async def api_create_schedule_structured(request: ScheduleWriteRequest) -> ScheduleItem:
+def api_create_schedule_structured(request: ScheduleWriteRequest) -> ScheduleItem:
     """结构化创建一条定时任务（支持原生绑定数字员工与动态会话标题模板）。"""
     clean = _validate_write_request(request)
     service = SchedulerService.get_instance()
@@ -365,14 +365,14 @@ async def api_create_schedule_structured(request: ScheduleWriteRequest) -> Sched
 
 
 @router.get("/schedules/{schedule_id}", response_model=ScheduleItem)
-async def api_get_schedule(schedule_id: str) -> ScheduleItem:
+def api_get_schedule(schedule_id: str) -> ScheduleItem:
     """获取单条定时任务详情。"""
     service = SchedulerService.get_instance()
     return _to_item(service, _find(service, schedule_id))
 
 
 @router.put("/schedules/{schedule_id}", response_model=ScheduleItem)
-async def api_update_schedule(schedule_id: str, request: ScheduleWriteRequest) -> ScheduleItem:
+def api_update_schedule(schedule_id: str, request: ScheduleWriteRequest) -> ScheduleItem:
     """结构化编辑一条定时任务（含执行形态切换、员工重绑、标题模板调整）。"""
     service = SchedulerService.get_instance()
     _find(service, schedule_id)
@@ -384,7 +384,7 @@ async def api_update_schedule(schedule_id: str, request: ScheduleWriteRequest) -
 
 
 @router.patch("/schedules/{schedule_id}/employee", response_model=ScheduleItem)
-async def api_bind_schedule_employee(
+def api_bind_schedule_employee(
     schedule_id: str,
     request: ScheduleEmployeeBindRequest,
 ) -> ScheduleItem:
@@ -401,7 +401,7 @@ async def api_bind_schedule_employee(
 
 
 @router.post("/schedules/{schedule_id}/toggle", response_model=ScheduleItem)
-async def api_toggle_schedule(schedule_id: str) -> ScheduleItem:
+def api_toggle_schedule(schedule_id: str) -> ScheduleItem:
     """启用 ↔ 停用，返回改完之后的样子。"""
     service = SchedulerService.get_instance()
     if service.toggle_schedule(schedule_id) is None:
@@ -410,7 +410,7 @@ async def api_toggle_schedule(schedule_id: str) -> ScheduleItem:
 
 
 @router.delete("/schedules/{schedule_id}")
-async def api_remove_schedule(schedule_id: str) -> dict[str, str]:
+def api_remove_schedule(schedule_id: str) -> dict[str, str]:
     service = SchedulerService.get_instance()
     if not service.remove_schedule(schedule_id):
         raise HTTPException(status_code=404, detail=f"schedule {schedule_id} not found")

@@ -33,7 +33,7 @@ router = APIRouter(prefix="/init", tags=["init"])
 
 
 @router.get("/status", response_model=InitStatusResponse)
-async def get_init_status():
+def get_init_status():
     """Get comprehensive initialization status.
 
     Returns status of:
@@ -64,7 +64,7 @@ async def get_init_status():
 
 
 @router.post("/check-deps", response_model=DependencyCheckResponse)
-async def check_dependencies():
+def check_dependencies():
     """Trigger fresh dependency check.
 
     Checks required built-in frago-core plus optional external tools
@@ -108,7 +108,7 @@ async def get_init_diagnostics() -> dict[str, Any]:
 
 
 @router.post("/install-dep/{name}", response_model=DependencyInstallResponse)
-async def install_dependency(name: Literal["node", "claude-code"]):
+def install_dependency(name: Literal["node", "claude-code"]):
     """Install a specific dependency.
 
     Args:
@@ -142,7 +142,7 @@ async def install_dependency(name: Literal["node", "claude-code"]):
 
 
 @router.post("/install-resources", response_model=ResourceInstallResponse)
-async def install_resources(request: ResourceInstallRequest = None):
+def install_resources(request: ResourceInstallRequest = None):
     """Install or update resources (commands, skills, recipes).
 
     Args:
@@ -174,7 +174,7 @@ async def install_resources(request: ResourceInstallRequest = None):
 
 
 @router.post("/complete", response_model=InitCompleteResponse)
-async def mark_init_complete():
+def mark_init_complete():
     """Mark initialization as complete.
 
     Call this after all init steps are done.
@@ -194,7 +194,7 @@ async def mark_init_complete():
 
 
 @router.post("/reset", response_model=InitCompleteResponse)
-async def reset_init_status():
+def reset_init_status():
     """Reset initialization status.
 
     Use this to re-run the init wizard.

@@ -413,24 +413,72 @@ def evaluate_records(
     )
 
 
+_TAIL_READ_THRESHOLD_BYTES = 2 * 1024 * 1024
+_TAIL_INITIAL_CHUNK_BYTES = 512 * 1024
+
+
+def _parse_json_lines(lines: list[str]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            records.append(json.loads(line))
+        except (json.JSONDecodeError, ValueError):
+            continue
+    return records
+
+
+def _tail_covers_latest_turn(records: list[dict[str, Any]]) -> bool:
+    """Return True when the tail slice definitively captures the whole latest turn."""
+    last_assistant_idx = -1
+    for idx in range(len(records) - 1, -1, -1):
+        rec = records[idx]
+        if rec.get("type") == "assistant" and not rec.get("isSidechain", False):
+            last_assistant_idx = idx
+            break
+    if last_assistant_idx < 0:
+        return False
+    # If a new pending turn started after the last assistant record, we already
+    # have both the terminal assistant UUID and the trailing new-turn signal.
+    if any(_is_trailing_new_turn_signal(r) for r in records[last_assistant_idx + 1 :]):
+        return True
+    # Otherwise, finding a substantive user prompt before last_assistant_idx
+    # proves the slice contains all requestId blocks and tool_result cards of
+    # the latest turn.
+    for idx in range(last_assistant_idx - 1, -1, -1):
+        rec = records[idx]
+        if rec.get("type") == "user" and _is_trailing_new_turn_signal(rec):
+            return True
+    return False
+
+
 def _read_records(path: Path) -> list[dict[str, Any]]:
     """Read a JSONL transcript into records, tolerating bad lines.
 
-    Mirrors ``claude_sessions`` IO discipline: utf-8 with ``errors='replace'``
-    and a per-line ``json.loads`` guard so a single corrupt line never aborts
-    the read. Full content is preserved — never truncated.
+    For large transcripts (>2 MB), reads backwards from EOF in growing chunks
+    so evaluating the latest turn avoids scanning hundreds of megabytes of
+    historical records.
     """
-    records: list[dict[str, Any]] = []
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except (json.JSONDecodeError, ValueError):
-                continue
-    return records
+    file_size = path.stat().st_size
+    if file_size <= _TAIL_READ_THRESHOLD_BYTES:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return _parse_json_lines(fh.readlines())
+
+    chunk_size = _TAIL_INITIAL_CHUNK_BYTES
+    while True:
+        offset = max(0, file_size - chunk_size)
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            raw = fh.read(file_size - offset)
+        if offset > 0:
+            nl = raw.find(b"\n")
+            raw = raw[nl + 1 :] if nl != -1 else b""
+        records = _parse_json_lines(raw.decode("utf-8", errors="replace").splitlines())
+        if offset == 0 or _tail_covers_latest_turn(records):
+            return records
+        chunk_size *= 4
 
 
 def evaluate_file(path: str | Path) -> TurnCompletion:

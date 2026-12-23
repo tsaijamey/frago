@@ -10,7 +10,7 @@ router = APIRouter()
 
 
 @router.get("/workbench/sessions/{sid}/observer")
-async def get_session_observer(sid: str) -> dict:
+def get_session_observer(sid: str) -> dict:
     """这场会话右栏此刻的五格，外加旁路 AI 绑没绑、上一次问得怎么样。"""
     from frago.server.services.session_observer import load_public_state
     from frago.session.record_reader import UnknownSessionFamily

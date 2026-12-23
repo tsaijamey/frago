@@ -5,6 +5,7 @@ Supports both detached (fire-and-forget) and attached (streaming) modes.
 """
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -18,6 +19,7 @@ from frago.server.models import (
 )
 from frago.server.services.agent_service import AgentService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -31,8 +33,8 @@ async def _delayed_refresh() -> None:
         from frago.server.services.sync_service import SyncService
 
         await asyncio.to_thread(SyncService.get_instance().sync_incremental)
-    except Exception:
-        pass  # Best effort, don't fail the request
+    except Exception as exc:
+        logger.warning("Delayed incremental sync refresh failed: %s", exc)
 
 
 @router.post("/agent", response_model=TaskItemResponse)
@@ -58,7 +60,8 @@ async def start_agent(request: AgentStartRequest) -> TaskItemResponse:
             detail=f"{request.agent_type} 当前已临时禁用，请改用其他活跃底座。",
         )
 
-    result = AgentService.start_task(
+    result = await asyncio.to_thread(
+        AgentService.start_task,
         prompt=request.prompt,
         project_path=request.project_path,
         agent_type=request.agent_type,
@@ -78,7 +81,9 @@ async def start_agent(request: AgentStartRequest) -> TaskItemResponse:
     # Schedule delayed refresh to update task list
     asyncio.create_task(_delayed_refresh())
 
-    resolved_agent = result.get("agent_type") or role_kernel_decision(ROLE_MAIN).resolved_kernel
+    resolved_agent = result.get("agent_type") or (
+        await asyncio.to_thread(role_kernel_decision, ROLE_MAIN)
+    ).resolved_kernel
     return TaskItemResponse(
         id=result.get("id", ""),
         title=result.get("title", request.prompt),
@@ -187,7 +192,7 @@ async def stop_agent_attached(internal_id: str) -> dict[str, Any]:
 
 
 @router.get("/agent/attached/{internal_id}/info")
-async def get_attached_info(internal_id: str) -> dict[str, Any]:
+def get_attached_info(internal_id: str) -> dict[str, Any]:
     """Get info about an attached session.
 
     Args:

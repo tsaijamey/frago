@@ -35,7 +35,7 @@ class WriteFileRequest(BaseModel):
 
 
 @router.get("/file")
-async def get_file(
+def get_file(
     path: str = Query(..., description="Absolute path to file"),
     disposition: str | None = Query(
         None,
@@ -93,7 +93,7 @@ async def get_file(
 
 
 @router.post("/file")
-async def write_file(
+def write_file(
     request: WriteFileRequest,
     path: str = Query(..., description="Absolute path to file"),
 ):
@@ -133,7 +133,7 @@ async def write_file(
 
 
 @router.get("/files")
-async def list_files(
+def list_files(
     path: str | None = Query(
         None,
         description="Absolute path to directory; omitted means the home directory",

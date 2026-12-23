@@ -74,13 +74,13 @@ poll();
 
 
 @router.get("/dashboard", response_class=HTMLResponse)
-async def browser_dashboard():
+def browser_dashboard():
     """Serve the Browser tab group dashboard page."""
     return DASHBOARD_HTML
 
 
 @router.get("/dashboard/state")
-async def browser_dashboard_state():
+def browser_dashboard_state():
     """Return current tab group state as JSON."""
     if not STATE_FILE.exists():
         return JSONResponse({"groups": {}})

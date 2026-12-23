@@ -13,7 +13,7 @@ router = APIRouter()
 
 
 @router.get("/guide/meta")
-async def get_guide_meta(lang: str = Query("en", description="Language code")) -> Dict[str, Any]:
+def get_guide_meta(lang: str = Query("en", description="Language code")) -> Dict[str, Any]:
     """Get guide metadata.
 
     Returns guide structure, categories, and available chapters.
@@ -43,7 +43,7 @@ async def get_guide_meta(lang: str = Query("en", description="Language code")) -
 
 
 @router.get("/guide/content")
-async def get_guide_content(
+def get_guide_content(
     lang: str = Query(..., description="Language code (e.g., 'en', 'zh-CN')"),
     chapter: str = Query(..., description="Chapter ID"),
 ) -> Dict[str, Any]:
@@ -88,7 +88,7 @@ async def get_guide_content(
 
 
 @router.get("/guide/search")
-async def search_guide(
+def search_guide(
     q: str = Query(..., description="Search query", min_length=1),
     lang: str = Query("en", description="Language code"),
 ) -> Dict[str, Any]:

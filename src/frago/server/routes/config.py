@@ -28,7 +28,7 @@ def _webui_sessions_response() -> WebuiSessionsResponse:
 
 
 @router.get("/config", response_model=UserConfigResponse)
-async def get_config() -> UserConfigResponse:
+def get_config() -> UserConfigResponse:
     """Get user configuration.
 
     Returns current user preferences including theme, font size, etc.

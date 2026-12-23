@@ -53,7 +53,7 @@ async def get_status() -> SystemStatusResponse:
 
 
 @router.get("/info", response_model=ServerInfoResponse)
-async def get_info() -> ServerInfoResponse:
+def get_info() -> ServerInfoResponse:
     """Get server information.
 
     Returns server version, host, port, and start time.
@@ -77,7 +77,7 @@ async def get_info() -> ServerInfoResponse:
 
 
 @router.get("/system/directories", response_model=SystemDirectoriesResponse)
-async def get_directories() -> SystemDirectoriesResponse:
+def get_directories() -> SystemDirectoriesResponse:
     """Get system default directories.
 
     Returns user home directory and current working directory.
@@ -257,7 +257,7 @@ async def start_environment_upgrade(
 
 
 @router.get("/system/environment/upgrade", response_model=EnvironmentUpgradeResponse)
-async def get_environment_upgrade_status() -> EnvironmentUpgradeResponse:
+def get_environment_upgrade_status() -> EnvironmentUpgradeResponse:
     """这一批升级到哪一步了。界面开着的时候每两秒问一次。"""
     from frago.server.services.environment_upgrade_service import (
         EnvironmentUpgradeService,

@@ -258,7 +258,7 @@ async def check_gh_cli(force: bool = False) -> GhCliStatusResponse:
 
 
 @router.post("/settings/gh-cli/login", response_model=ApiResponse)
-async def gh_auth_login() -> ApiResponse:
+def gh_auth_login() -> ApiResponse:
     """Initiate GitHub CLI authentication."""
     result = GitHubService.auth_login()
 
@@ -282,7 +282,7 @@ async def gh_install_plan() -> GhInstallPlanResponse:
 
 
 @router.post("/settings/gh-cli/install", response_model=GhInstallStartResponse)
-async def gh_install_start() -> GhInstallStartResponse:
+def gh_install_start() -> GhInstallStartResponse:
     """Start installing gh in the background.
 
     Installs run for minutes; holding the request open that long would time
@@ -297,7 +297,7 @@ async def gh_install_start() -> GhInstallStartResponse:
 
 
 @router.get("/settings/gh-cli/install/status", response_model=GhInstallStatusResponse)
-async def gh_install_status() -> GhInstallStatusResponse:
+def gh_install_status() -> GhInstallStatusResponse:
     """How the running (or last) gh install is going."""
     return GhInstallStatusResponse(**GhInstallService.get_status())
 
@@ -328,7 +328,7 @@ async def gh_auth_login_web() -> GhDeviceLoginResponse:
 
 
 @router.get("/settings/gh-cli/login/web/status", response_model=GhDeviceLoginStatusResponse)
-async def gh_auth_login_web_status() -> GhDeviceLoginStatusResponse:
+def gh_auth_login_web_status() -> GhDeviceLoginStatusResponse:
     """Has the user finished the device login yet?"""
     result = GitHubService.check_auth_login_complete()
     return GhDeviceLoginStatusResponse(
@@ -341,7 +341,7 @@ async def gh_auth_login_web_status() -> GhDeviceLoginStatusResponse:
 
 
 @router.post("/settings/gh-cli/login/web/cancel", response_model=ApiResponse)
-async def gh_auth_login_web_cancel() -> ApiResponse:
+def gh_auth_login_web_cancel() -> ApiResponse:
     """Abandon a device login the user walked away from.
 
     Left alone, `gh auth login --web` polls GitHub until the code expires and
@@ -357,7 +357,7 @@ async def gh_auth_login_web_cancel() -> ApiResponse:
 
 
 @router.get("/settings/main-config", response_model=MainConfigResponse)
-async def get_main_config() -> MainConfigResponse:
+def get_main_config() -> MainConfigResponse:
     """Get main configuration.
 
     Other config is read from ~/.frago/config.json via cache.
@@ -497,7 +497,7 @@ async def update_auth(request: AuthUpdateRequest) -> ApiResponse:
 
 
 @router.get("/settings/recipe-secrets/{recipe_name}", response_model=RecipeSecretsResponse)
-async def get_recipe_secrets(recipe_name: str, profile: str | None = None) -> RecipeSecretsResponse:
+def get_recipe_secrets(recipe_name: str, profile: str | None = None) -> RecipeSecretsResponse:
     """Get secrets schema and configured status for a recipe (or a multi-bot profile slot).
 
     Merges recipe.md secrets schema with recipes.local.json values.
@@ -547,7 +547,7 @@ async def update_recipe_secrets(
 
 
 @router.delete("/settings/recipe-secrets/{recipe_name}", response_model=ApiResponse)
-async def delete_recipe_secrets(recipe_name: str, profile: str) -> ApiResponse:
+def delete_recipe_secrets(recipe_name: str, profile: str) -> ApiResponse:
     """Delete a profiled secret slot (e.g. when removing an extra Feishu bot)."""
     result = RecipeSecretsService.delete_recipe_secrets(recipe_name, profile=profile)
     if result.get("status") == "error":
@@ -567,7 +567,7 @@ class OpenPathRequest(BaseModel):
 
 
 @router.post("/settings/open-path", response_model=ApiResponse)
-async def open_path(request: OpenPathRequest) -> ApiResponse:
+def open_path(request: OpenPathRequest) -> ApiResponse:
     """Open a file or directory in system file manager.
 
     If reveal=True, opens the parent directory and selects the file.
@@ -593,7 +593,7 @@ async def open_path(request: OpenPathRequest) -> ApiResponse:
 
 
 @router.get("/settings/vscode-status", response_model=VSCodeStatusResponse)
-async def check_vscode() -> VSCodeStatusResponse:
+def check_vscode() -> VSCodeStatusResponse:
     """Check if VSCode is installed and inspect each active harness CLI's config file."""
     from frago.init.profile_targets import HARNESS_CONFIG_PATHS
     from frago.ontology.runtime import is_kernel_disabled
@@ -618,7 +618,7 @@ async def check_vscode() -> VSCodeStatusResponse:
 
 
 @router.post("/settings/open-in-vscode", response_model=ApiResponse)
-async def open_in_vscode(
+def open_in_vscode(
     request: OpenInVSCodeRequest | None = Body(default=None),
 ) -> ApiResponse:
     """Open an active harness CLI's native configuration file in VSCode."""
@@ -687,7 +687,7 @@ class OfficialSyncEnableRequest(BaseModel):
 
 
 @router.get("/settings/official-resource-sync/status", response_model=OfficialSyncStatusResponse)
-async def get_official_sync_status() -> OfficialSyncStatusResponse:
+def get_official_sync_status() -> OfficialSyncStatusResponse:
     """Get official resource sync configuration and status."""
     from frago.server.services.official_resource_sync_service import OfficialResourceSyncService
 
@@ -703,7 +703,7 @@ async def get_official_sync_status() -> OfficialSyncStatusResponse:
 
 
 @router.post("/settings/official-resource-sync/run", response_model=OfficialSyncResultResponse)
-async def run_official_sync() -> OfficialSyncResultResponse:
+def run_official_sync() -> OfficialSyncResultResponse:
     """Start official resource sync from GitHub.
 
     Initiates sync in background and returns immediately.
@@ -747,7 +747,7 @@ async def get_official_sync_result() -> OfficialSyncResultResponse:
 
 
 @router.put("/settings/official-resource-sync/enable", response_model=ApiResponse)
-async def set_official_sync_enabled(request: OfficialSyncEnableRequest) -> ApiResponse:
+def set_official_sync_enabled(request: OfficialSyncEnableRequest) -> ApiResponse:
     """Enable or disable auto-sync on startup."""
     from frago.server.services.official_resource_sync_service import OfficialResourceSyncService
 
@@ -802,7 +802,7 @@ class HookReviewEnableRequest(BaseModel):
 
 
 @router.get("/settings/hook-review", response_model=HookReviewStatusResponse)
-async def get_hook_review_status() -> HookReviewStatusResponse:
+def get_hook_review_status() -> HookReviewStatusResponse:
     """Status of frago's two prompting layers.
 
     Read-only. The switch itself lives in ~/.frago/config.json -> hook_review.
@@ -866,7 +866,7 @@ class DecisionModelUpdateRequest(BaseModel):
 
 
 @router.get("/settings/decision-model", response_model=DecisionModelSettingsResponse)
-async def get_decision_model_settings() -> DecisionModelSettingsResponse:
+def get_decision_model_settings() -> DecisionModelSettingsResponse:
     """Get decision model settings and quick presets."""
     from frago.server.services.decision_model_service import DecisionModelService
 
@@ -966,7 +966,7 @@ async def start_self_update() -> UpdateStatusResponse:
 
 
 @router.get("/settings/self-update/status", response_model=UpdateStatusResponse)
-async def get_update_status() -> UpdateStatusResponse:
+def get_update_status() -> UpdateStatusResponse:
     """Get current self-update status.
 
     Returns the current status of any ongoing or completed update operation.
@@ -1000,7 +1000,7 @@ class EndpointPresetListResponse(BaseModel):
 
 
 @router.get("/settings/endpoint-presets", response_model=EndpointPresetListResponse)
-async def get_endpoint_presets() -> EndpointPresetListResponse:
+def get_endpoint_presets() -> EndpointPresetListResponse:
     """The built-in endpoint table that profile forms are built from.
 
     Read-only, and the reason the UI no longer carries its own copy.
@@ -1232,7 +1232,7 @@ def _profile_to_response(
 
 
 @router.get("/settings/profiles", response_model=ProfileListResponse)
-async def get_profiles() -> ProfileListResponse:
+def get_profiles() -> ProfileListResponse:
     """Get all saved API profiles with masked API keys."""
     from frago.init.profile_manager import load_profiles
 
@@ -1270,7 +1270,7 @@ async def test_profile_endpoint(request: TestProfileRequest) -> TestProfileRespo
 
 
 @router.post("/settings/profiles", response_model=ApiResponse)
-async def create_profile(request: CreateProfileRequest) -> ApiResponse:
+def create_profile(request: CreateProfileRequest) -> ApiResponse:
     """Create a new API profile."""
     from frago.init.profile_manager import APIProfile, add_profile
 
@@ -1297,7 +1297,7 @@ async def create_profile(request: CreateProfileRequest) -> ApiResponse:
 
 
 @router.put("/settings/profiles/{profile_id}", response_model=ApiResponse)
-async def update_profile_endpoint(profile_id: str, request: UpdateProfileRequest) -> ApiResponse:
+def update_profile_endpoint(profile_id: str, request: UpdateProfileRequest) -> ApiResponse:
     """Update an existing API profile.
 
     Only the fields the caller actually sent are touched, and an empty string
@@ -1338,7 +1338,7 @@ async def update_profile_endpoint(profile_id: str, request: UpdateProfileRequest
 
 
 @router.delete("/settings/profiles/{profile_id}", response_model=ApiResponse)
-async def delete_profile_endpoint(profile_id: str) -> ApiResponse:
+def delete_profile_endpoint(profile_id: str) -> ApiResponse:
     """Delete an API profile. If active, configuration is preserved."""
     from frago.init.profile_manager import delete_profile
 
@@ -1357,7 +1357,7 @@ async def delete_profile_endpoint(profile_id: str) -> ApiResponse:
 @router.get(
     "/settings/profiles/targets", response_model=ActivationTargetListResponse
 )
-async def get_activation_targets() -> ActivationTargetListResponse:
+def get_activation_targets() -> ActivationTargetListResponse:
     """The agent CLIs a profile can be activated on, and why the others can't."""
     from frago.init.profile_targets import DEFAULT_TARGETS, list_targets
 
@@ -1551,7 +1551,7 @@ def _vendor_cores() -> list[VendorCoreResponse]:
 
 
 @router.get("/settings/connections", response_model=ConnectionsResponse)
-async def get_connections() -> ConnectionsResponse:
+def get_connections() -> ConnectionsResponse:
     """Every connection a role can be bound to, plus what each role is on now.
 
     The subscription leads the list and is not a saved row — see
@@ -1774,7 +1774,7 @@ async def bind_role_endpoint(role: str, request: BindRoleRequest) -> ApiResponse
 
 @router.post("/settings/profiles/from-current", response_model=ApiResponse)
 @router.post("/settings/profiles/import-current", response_model=ApiResponse)
-async def save_current_as_profile(request: SaveCurrentAsProfileRequest) -> ApiResponse:
+def save_current_as_profile(request: SaveCurrentAsProfileRequest) -> ApiResponse:
     """Save current ~/.claude/settings.json configuration as a new profile."""
     from frago.ontology.runtime import is_kernel_disabled
 
@@ -1842,7 +1842,7 @@ class TaskIngestionPutResponse(BaseModel):
     "/settings/task-ingestion",
     response_model=TaskIngestionGetResponse,
 )
-async def get_task_ingestion() -> TaskIngestionGetResponse:
+def get_task_ingestion() -> TaskIngestionGetResponse:
     """Return current task ingestion configuration plus supporting data for the UI.
 
     `available_recipes` powers the poll/notify dropdowns so the client doesn't
@@ -2028,8 +2028,40 @@ def _agent_core_availability() -> dict[str, bool]:
     return {core: _is_core_installed(core) for core in sorted(known_agent_cores())}
 
 
+_CLEAR_QUOTA_CONTRACT: Any | None = None
+
+
+def _get_clear_quota_contract() -> Any:
+    """Lazily build and cache the clear_runtime_quota_signals Gate 3 contract."""
+    global _CLEAR_QUOTA_CONTRACT
+    if _CLEAR_QUOTA_CONTRACT is None:
+        from frago.ontology.runtime import build_clear_runtime_quota_signals_contract
+
+        _CLEAR_QUOTA_CONTRACT = build_clear_runtime_quota_signals_contract()
+    return _CLEAR_QUOTA_CONTRACT
+
+
+def _sanitize_contract_error(exc: Exception, *, fallback: str) -> str:
+    """Log raw ActionContractError internals and return a plain Chinese message."""
+    logger.warning("Settings ontology contract rejected request: %s", exc)
+    raw = str(exc or "").strip()
+    if raw and not any(
+        token in raw
+        for token in (
+            "ActionContract",
+            "precondition",
+            "postcondition",
+            "invariant",
+            "Traceback",
+            "AssertionError",
+        )
+    ):
+        return raw
+    return fallback
+
+
 @router.get("/settings/agent-core", response_model=AgentCoreResponse)
-async def get_agent_core_setting() -> AgentCoreResponse:
+def get_agent_core_setting() -> AgentCoreResponse:
     """Read the global cli-agent core preference."""
     from frago.init.config_manager import get_agent_core
 
@@ -2040,7 +2072,7 @@ async def get_agent_core_setting() -> AgentCoreResponse:
 
 
 @router.put("/settings/agent-core", response_model=AgentCoreResponse)
-async def put_agent_core_setting(payload: AgentCoreUpdateRequest) -> AgentCoreResponse:
+def put_agent_core_setting(payload: AgentCoreUpdateRequest) -> AgentCoreResponse:
     """Persist the global cli-agent core preference.
 
     Rejects unknown values, and rejects picking a core that is not installed
@@ -2079,7 +2111,12 @@ async def put_agent_core_setting(payload: AgentCoreUpdateRequest) -> AgentCoreRe
     try:
         set_role_agent_kernel("main", payload.agent_core)
     except ActionContractError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_sanitize_contract_error(
+                e, fallback="无法保存默认核心设置，请确认目标核心已安装且可用。"
+            ),
+        ) from e
 
     return AgentCoreResponse(agent_core=get_main_agent_kernel(), available=available)
 
@@ -2149,7 +2186,7 @@ def _role_kernel_view(role: str) -> RoleKernelDefaultView:
 
 
 @router.get("/settings/agent-defaults", response_model=AgentDefaultsResponse)
-async def get_agent_defaults() -> AgentDefaultsResponse:
+def get_agent_defaults() -> AgentDefaultsResponse:
     """读两个默认槽位：主 Agent 与后台 Worker 各自默认启动哪一家。
 
     界面据此渲染下拉的选中项，以及「本机装了哪几家」（用不了的置灰不可选）。
@@ -2166,7 +2203,7 @@ async def get_agent_defaults() -> AgentDefaultsResponse:
 
 
 @router.put("/settings/agent-defaults", response_model=AgentDefaultsResponse)
-async def put_agent_defaults(
+def put_agent_defaults(
     payload: AgentDefaultsUpdateRequest,
 ) -> AgentDefaultsResponse:
     """改一个默认槽位，经本体受控契约写入。
@@ -2187,7 +2224,12 @@ async def put_agent_defaults(
             payload.role, payload.agent_kernel, available=avail
         )
     except ActionContractError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(
+            status_code=400,
+            detail=_sanitize_contract_error(
+                e, fallback="无法保存默认核心配置，请确认角色与目标核心有效且已就绪。"
+            ),
+        ) from e
 
     invalidate_agents_cache()
     return AgentDefaultsResponse(
@@ -2365,7 +2407,7 @@ class DesktopSettingsUpdateRequest(BaseModel):
 
 
 @router.get("/settings/desktop", response_model=DesktopSettingsResponse)
-async def get_desktop_settings_route() -> DesktopSettingsResponse:
+def get_desktop_settings_route() -> DesktopSettingsResponse:
     """Read persisted virtual desktop preferences (sound mode, listening, display, operator)."""
     from frago.init.config_manager import get_desktop_settings
 
@@ -2421,7 +2463,7 @@ class RestartImpactResponse(BaseModel):
 
 
 @router.get("/server/restart-impact", response_model=RestartImpactResponse)
-async def get_server_restart_impact() -> RestartImpactResponse:
+def get_server_restart_impact() -> RestartImpactResponse:
     """Probe active server-hosted workloads to display before user-confirmed restart."""
     from frago.server.daemon import get_restart_impact
 
@@ -2775,7 +2817,7 @@ async def _run_background_ranking_refresh(
 
 
 @router.get("/settings/harnesses/subscriptions")
-async def get_harness_subscriptions_endpoint() -> dict[str, Any]:
+def get_harness_subscriptions_endpoint() -> dict[str, Any]:
     """Read-only snapshot of active harnesses' official subscription probe & quota states."""
     return _build_subscriptions_response_payload()
 
@@ -2812,11 +2854,11 @@ async def refresh_harness_subscriptions_endpoint(
         await broadcast_model_ranking_updated(
             snapshot, event_reason="subscription_refresh"
         )
-        return _build_subscriptions_response_payload()
+        return await asyncio.to_thread(_build_subscriptions_response_payload)
 
     response.status_code = 202
     if _is_ranking_bg_running():
-        cur = _build_subscriptions_response_payload()
+        cur = await asyncio.to_thread(_build_subscriptions_response_payload)
         return {
             "status": "running",
             "already_running": True,
@@ -2837,7 +2879,7 @@ async def refresh_harness_subscriptions_endpoint(
             harnesses=target_harnesses,
         )
     )
-    cur = _build_subscriptions_response_payload()
+    cur = await asyncio.to_thread(_build_subscriptions_response_payload)
     return {
         "status": "running",
         "already_running": False,
@@ -2851,7 +2893,7 @@ async def refresh_harness_subscriptions_endpoint(
 
 
 @router.get("/settings/model-rankings")
-async def get_model_rankings_endpoint(
+def get_model_rankings_endpoint(
     scene: str = "efficiency",
     source: str = "all",
     harness: str | None = None,
@@ -2917,7 +2959,6 @@ async def clear_model_ranking_quota_signals_endpoint(
 ) -> dict[str, Any]:
     """Clear active runtime 429/quota cooldown signals under Gate 3 contract (idempotent)."""
     from frago.ontology.contracts import ActionContractError, ontological_action
-    from frago.ontology.runtime import build_clear_runtime_quota_signals_contract
     from frago.ranking import (
         build_routing_overview,
         clear_quota_signals,
@@ -2927,7 +2968,7 @@ async def clear_model_ranking_quota_signals_endpoint(
     from frago.server.websocket import broadcast_model_ranking_updated, get_server_boot_id
 
     body = request or ClearQuotaSignalsRequest()
-    contract = build_clear_runtime_quota_signals_contract()
+    contract = _get_clear_quota_contract()
 
     @ontological_action(contract)
     def _exec(
@@ -2968,7 +3009,12 @@ async def clear_model_ranking_quota_signals_endpoint(
             signal_id=body.signal_id,
         )
     except ActionContractError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=400,
+            detail=_sanitize_contract_error(
+                exc, fallback="无法清除限流冷却状态，请检查所选核心参数是否有效。"
+            ),
+        ) from exc
 
     snap = result.pop("_snap", None) or {}
     overview = result.pop("_overview", None)
@@ -2984,7 +3030,7 @@ async def clear_model_ranking_quota_signals_endpoint(
 
 
 @router.get("/settings/model-rankings/status")
-async def get_model_rankings_status_endpoint() -> dict[str, Any]:
+def get_model_rankings_status_endpoint() -> dict[str, Any]:
     """Read-only refresh progress status and snapshot metadata."""
     from frago.ranking import build_routing_overview, get_snapshot_status_summary
     from frago.server.websocket import get_server_boot_id

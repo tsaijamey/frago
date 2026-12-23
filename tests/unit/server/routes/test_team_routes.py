@@ -119,7 +119,7 @@ class TestRequestRules:
         return tmp_path / "state.json"
 
     def test_读本机状态时带着这份设置(self, state_file):
-        got = asyncio.run(team_routes.read_team_state())
+        got = team_routes.read_team_state()
 
         assert got["request_rules"] == {"read": "do", "change": "do"}
 
@@ -127,7 +127,7 @@ class TestRequestRules:
         from frago.team.state import load_state
 
         body = team_routes.RequestRulesBody(read="ask", change="refuse")
-        got = asyncio.run(team_routes.save_request_rules(body))
+        got = team_routes.save_request_rules(body)
 
         assert got["request_rules"] == {"read": "ask", "change": "refuse"}
         rules = load_state().request_rules
@@ -138,7 +138,7 @@ class TestRequestRules:
         from frago.team.state import load_state
 
         body = team_routes.RequestRulesBody(read="do", change="do")
-        got = asyncio.run(team_routes.save_request_rules(body))
+        got = team_routes.save_request_rules(body)
 
         assert got["request_rules"] == {"read": "do", "change": "do"}
         rules = load_state().request_rules
@@ -153,7 +153,7 @@ class TestRequestRules:
 
         body = team_routes.RequestRulesBody(read=read, change=change)
         with pytest.raises(HTTPException) as caught:
-            asyncio.run(team_routes.save_request_rules(body))
+            team_routes.save_request_rules(body)
         assert caught.value.status_code == 400
         assert not state_file.exists()
 
@@ -221,8 +221,8 @@ def test_核实接口只查本机投递账(monkeypatch):
     )
     monkeypatch.setattr("frago.team.state.load_state", lambda: state)
 
-    ok = asyncio.run(team_routes.verify_message("ABC234", "m" * 32))
-    no = asyncio.run(team_routes.verify_message("ABC234", "x" * 32))
+    ok = team_routes.verify_message("ABC234", "m" * 32)
+    no = team_routes.verify_message("ABC234", "x" * 32)
 
     assert ok["genuine"] is True
     assert no["genuine"] is False

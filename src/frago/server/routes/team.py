@@ -112,7 +112,7 @@ def _refuse(err: Exception) -> HTTPException:
 
 @router.get("/pair")
 @router.get("/team")
-async def read_pair_state() -> dict[str, Any]:
+def read_pair_state() -> dict[str, Any]:
     """本机参加了哪些 pair / team、中继配好了没有。不联网。
 
     界面第一屏就要它，所以它不能去敲中继——中继连不上时这一屏还得画得出来，
@@ -154,7 +154,7 @@ async def read_pair_state() -> dict[str, Any]:
 
 @router.put("/pair/request-rules")
 @router.put("/team/request-rules")
-async def save_request_rules(body: RequestRulesBody) -> dict[str, Any]:
+def save_request_rules(body: RequestRulesBody) -> dict[str, Any]:
     """改本机「队友的请求怎么处理」。不联网，下一轮同步随 push 带给中继。
 
     只读档两种取值、改动档三种；取值不在清单上回 400，NEVER 悄悄换成缺省——人以为自己
@@ -304,7 +304,7 @@ async def send_to_peer(code: str, request: SendRequest) -> dict[str, Any]:
 
 @router.get("/pair/{code}/verify")
 @router.get("/team/{code}/verify")
-async def verify_message(code: str, message: str) -> dict[str, Any]:
+def verify_message(code: str, message: str) -> dict[str, Any]:
     """核实本机会话里一条自称来自队友的发言。**不联网**，查的是本机自己的投递账。
 
     与 ``frago team verify`` 同一个判据：界面凭它在队友请求块上写「verified」。它只证明

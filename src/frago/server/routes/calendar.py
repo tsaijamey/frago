@@ -20,7 +20,7 @@ _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 @router.get("/calendar/affairs")
-async def list_calendar_affairs(
+def list_calendar_affairs(
     month: str | None = Query(None, description="Target month (YYYY-MM)"),
     date: str | None = Query(None, description="Target date (YYYY-MM-DD)"),
     employee: str | None = Query(None, description="Filter by employee post ID"),
@@ -102,7 +102,7 @@ async def update_affair_endpoint(item_id: str, request: Request) -> dict[str, An
 
 
 @router.delete("/calendar/affairs/{item_id}")
-async def delete_affair_endpoint(
+def delete_affair_endpoint(
     item_id: str,
     date: str | None = Query(None, description="Date hint YYYY-MM-DD"),
 ) -> dict[str, Any]:

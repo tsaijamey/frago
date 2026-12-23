@@ -377,7 +377,7 @@ class UpdateService:
             await self._handle_failure(str(e), auto=auto)
         finally:
             if tmp_dir is not None and tmp_dir.exists():
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
 
     async def _handle_failure(self, error_msg: str, *, auto: bool) -> None:
         """Record failure and schedule exponential backoff silent retry when auto."""

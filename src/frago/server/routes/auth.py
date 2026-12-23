@@ -30,6 +30,7 @@ written after.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 
@@ -156,6 +157,36 @@ def _identity_payload(user_id: str) -> dict:
     }
 
 
+def _authenticate_and_issue_session_sync(
+    address: str, email: str, password: str, gate: str | None
+) -> tuple[dict, str]:
+    with ident.acting_for(address):
+        user, outcome = ident.authenticate(email, password, gate=gate)
+    token = ident.create_session(user.id)
+    payload = _identity_payload(user.id)
+    payload["created"] = outcome == "created"
+    return payload, token
+
+
+def _change_password_sync(
+    who: str, current: str, new_password: str
+) -> tuple[Response | None, dict | None, str | None]:
+    if not ident.verify_user_password(who, current):
+        return _fail(401, "bad_credentials", "your current password is wrong"), None, None
+    if current == new_password:
+        return (
+            _fail(400, "same_password", "the new password must differ from the current one"),
+            None,
+            None,
+        )
+    try:
+        ident.set_password(who, new_password, temporary=False)
+        token = ident.create_session(who)
+    except ident.IdentityError as error:
+        return _fail(_STATUS_FOR.get(error.reason, 400), error.reason, error.detail), None, None
+    return None, _identity_payload(who), token
+
+
 @router.post("/auth/login")
 async def login(request: Request) -> Response:
     """Sign in, creating the account if this address has never been seen.
@@ -173,7 +204,7 @@ async def login(request: Request) -> Response:
         return _fail(403, "cross_origin", "cross-origin logins are refused")
 
     address = ident.client_ip(request.scope)
-    if not ident.allow_login(address):
+    if not await asyncio.to_thread(ident.allow_login, address):
         return _fail(429, "rate_limited", "too many login attempts; wait a while")
 
     if ident.public_https() and (request.url.scheme or "").lower() not in ("https", "wss"):
@@ -191,16 +222,16 @@ async def login(request: Request) -> Response:
     gate = body.get("gate")
 
     try:
-        with ident.acting_for(address):
-            user, outcome = ident.authenticate(
-                email, password, gate=str(gate) if gate is not None else None
-            )
-        token = ident.create_session(user.id)
+        payload, token = await asyncio.to_thread(
+            _authenticate_and_issue_session_sync,
+            address,
+            email,
+            password,
+            str(gate) if gate is not None else None,
+        )
     except ident.IdentityError as error:
         return _fail(_STATUS_FOR.get(error.reason, 400), error.reason, error.detail)
 
-    payload = _identity_payload(user.id)
-    payload["created"] = outcome == "created"
     response = _ok(payload)
     _issue_cookie(response, request, token)
     return response
@@ -220,7 +251,7 @@ async def logout(request: Request) -> Response:
 
     token = request.cookies.get(ident.COOKIE_NAME)
     if token:
-        ident.revoke_session(token)
+        await asyncio.to_thread(ident.revoke_session, token)
     response = _ok({"ok": True})
     response.delete_cookie(ident.COOKIE_NAME, path="/")
     return response
@@ -248,32 +279,20 @@ async def change_password(request: Request) -> Response:
     current = str(body.get("current_password") or "")
     new_password = str(body.get("new_password") or "")
 
-    if not ident.verify_user_password(who, current):
-        return _fail(401, "bad_credentials", "your current password is wrong")
+    err_response, payload, token = await asyncio.to_thread(
+        _change_password_sync, who, current, new_password
+    )
+    if err_response is not None:
+        return err_response
 
-    if current == new_password:
-        # Only reachable in earnest by someone working off a stand-in the owner
-        # issued, which is why it is refused rather than accepted as a no-op:
-        # "change it" would otherwise be satisfiable by retyping the password the
-        # owner has already handed to someone else.
-        return _fail(400, "same_password", "the new password must differ from the current one")
-
-    try:
-        # Whatever this account was holding, it is holding a password of its own
-        # choosing now — so the reset lock is spent, and this is the only place
-        # that says so.
-        ident.set_password(who, new_password, temporary=False)
-        token = ident.create_session(who)
-    except ident.IdentityError as error:
-        return _fail(_STATUS_FOR.get(error.reason, 400), error.reason, error.detail)
-
-    response = _ok(_identity_payload(who))
+    assert payload is not None and token is not None
+    response = _ok(payload)
     _issue_cookie(response, request, token)
     return response
 
 
 @router.get("/auth/me")
-async def whoami(request: Request) -> Response:
+def whoami(request: Request) -> Response:
     """Who the gate says is asking. Reads the decision, never the cookie."""
     who = identity_of(request)
     if who is None:
@@ -282,7 +301,7 @@ async def whoami(request: Request) -> Response:
 
 
 @router.get("/auth/pages")
-async def reachable_pages(request: Request) -> Response:
+def reachable_pages(request: Request) -> Response:
     """The pages this particular signed-in person can open.
 
     A door page listing what is on offer used to be a snapshot taken when it was

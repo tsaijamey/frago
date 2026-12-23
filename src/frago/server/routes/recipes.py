@@ -120,13 +120,13 @@ def _folder_guard(fn, *args, **kwargs):
 
 
 @router.get("/recipes/folders", response_model=RecipeFoldersResponse)
-async def list_recipe_folders() -> RecipeFoldersResponse:
+def list_recipe_folders() -> RecipeFoldersResponse:
     """The folders on this machine, in grid order. Empty until the owner makes one."""
     return _folders_response()
 
 
 @router.post("/recipes/folders", response_model=RecipeFoldersResponse)
-async def create_recipe_folder(request: RecipeFolderCreateRequest) -> RecipeFoldersResponse:
+def create_recipe_folder(request: RecipeFolderCreateRequest) -> RecipeFoldersResponse:
     """Create a folder, optionally putting recipes into it in the same move."""
     if request.recipes:
         _folder_guard(
@@ -142,7 +142,7 @@ async def create_recipe_folder(request: RecipeFolderCreateRequest) -> RecipeFold
 
 
 @router.patch("/recipes/folders/{folder_id}", response_model=RecipeFoldersResponse)
-async def update_recipe_folder(
+def update_recipe_folder(
     folder_id: str, request: RecipeFolderUpdateRequest
 ) -> RecipeFoldersResponse:
     """Rename a folder, change its icon, or move it along the grid."""
@@ -156,14 +156,14 @@ async def update_recipe_folder(
 
 
 @router.delete("/recipes/folders/{folder_id}", response_model=RecipeFoldersResponse)
-async def delete_recipe_folder(folder_id: str) -> RecipeFoldersResponse:
+def delete_recipe_folder(folder_id: str) -> RecipeFoldersResponse:
     """Remove a folder. The recipes inside go back to unfiled; none are deleted."""
     _folder_guard(folders.remove_folder, folder_id)
     return _folders_response()
 
 
 @router.post("/recipes/folders/assign", response_model=RecipeFoldersResponse)
-async def assign_recipe_folder(request: RecipeFolderAssignRequest) -> RecipeFoldersResponse:
+def assign_recipe_folder(request: RecipeFolderAssignRequest) -> RecipeFoldersResponse:
     """Move recipes into a folder, or out of whichever one they are in."""
     target = request.folder
     if target is None or target == folders.UNFILED:
@@ -174,7 +174,7 @@ async def assign_recipe_folder(request: RecipeFolderAssignRequest) -> RecipeFold
 
 
 @router.get("/recipes/{name}", response_model=RecipeDetailResponse)
-async def get_recipe(name: str) -> RecipeDetailResponse:
+def get_recipe(name: str) -> RecipeDetailResponse:
     """Get recipe details by name.
 
     Args:
@@ -306,7 +306,7 @@ async def run_recipe(name: str, request: RecipeRunRequest = None):
 
 
 @router.post("/recipes/{name}/run-async")
-async def run_recipe_async(name: str, request: RecipeRunRequest = None):
+def run_recipe_async(name: str, request: RecipeRunRequest = None):
     """Execute a recipe asynchronously, return execution_id immediately.
 
     Client polls GET /api/executions/{id} for status updates.
@@ -487,7 +487,7 @@ async def show_recipe_app(name: str, request: RecipeAppShowRequest | None = None
 
 
 @router.post("/recipe-apps/ack/{request_id}")
-async def ack_recipe_app_show(request_id: str) -> dict:
+def ack_recipe_app_show(request_id: str) -> dict:
     """界面说：那个页面我已经打开了。"""
     event = _pending_shows.get(request_id)
     if event is not None:
@@ -501,7 +501,7 @@ async def ack_recipe_app_show(request_id: str) -> dict:
 
 
 @router.get("/executions")
-async def list_executions(
+def list_executions(
     recipe_name: str = None,
     limit: int = 20,
     status: str = None,
@@ -529,7 +529,7 @@ async def list_executions(
 
 
 @router.post("/executions/{execution_id}/cancel")
-async def cancel_execution(execution_id: str):
+def cancel_execution(execution_id: str):
     """Cancel a running execution.
 
     Args:
@@ -545,7 +545,7 @@ async def cancel_execution(execution_id: str):
 
 
 @router.get("/executions/{execution_id}")
-async def get_execution(execution_id: str):
+def get_execution(execution_id: str):
     """Get a single execution by ID.
 
     Args:

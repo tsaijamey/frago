@@ -107,7 +107,7 @@ def _validate(value: str | None, allowed: tuple[str, ...], field: str) -> str | 
 
 
 @router.get("/todos", response_model=TodoListResponse)
-async def api_list_todos(
+def api_list_todos(
     status: str | None = Query(None, description="只看某一档状态"),
     priority: str | None = Query(None, description="只看某一档优先级"),
     tag: str | None = Query(None, description="只看带某个标签的"),
@@ -232,7 +232,7 @@ class TodoCategoriesResponse(BaseModel):
 
 
 @router.put("/todos/categories", response_model=TodoCategoriesResponse)
-async def api_update_todo_categories(request: TodoCategoriesUpdate) -> TodoCategoriesResponse:
+def api_update_todo_categories(request: TodoCategoriesUpdate) -> TodoCategoriesResponse:
     """整张替换分类清单。被删掉的分类，事务里的字段不动，按未分类排。"""
     try:
         todo_categories.save_categories(
@@ -245,7 +245,7 @@ async def api_update_todo_categories(request: TodoCategoriesUpdate) -> TodoCateg
 
 
 @router.get("/todos/{todo_id}", response_model=TodoItem)
-async def api_get_todo(todo_id: str) -> TodoItem:
+def api_get_todo(todo_id: str) -> TodoItem:
     """单件事务。深链直接刷新时走这条，不必先把整份清单拉回来。"""
     try:
         return TodoItem(**asdict(get_todo(todo_id)))

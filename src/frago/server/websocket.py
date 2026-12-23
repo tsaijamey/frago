@@ -51,27 +51,39 @@ class ConnectionManager:
             self.active_connections.discard(websocket)
 
     async def broadcast(self, message: dict[str, Any]) -> None:
-        """Send a message to all connected clients.
+        """Send a message to all connected clients concurrently without holding the lock.
 
         Args:
             message: Message dict to broadcast
         """
-        if not self.active_connections:
-            return
+        async with self._lock:
+            if not self.active_connections:
+                return
+            snapshot = tuple(self.active_connections)
 
         message_json = json.dumps(message, default=str)
-        dead_connections: list[WebSocket] = []
 
-        async with self._lock:
-            for connection in self.active_connections:
-                try:
-                    await connection.send_text(message_json)
-                except Exception:
-                    dead_connections.append(connection)
+        async def _send_one(connection: WebSocket) -> WebSocket | None:
+            try:
+                await asyncio.wait_for(connection.send_text(message_json), timeout=2.0)
+                return None
+            except Exception:
+                return connection
 
-        # Clean up dead connections
-        for conn in dead_connections:
-            await self.disconnect(conn)
+        results = await asyncio.gather(
+            *(_send_one(conn) for conn in snapshot),
+            return_exceptions=True,
+        )
+        dead_connections = [
+            conn
+            for conn, outcome in zip(snapshot, results, strict=False)
+            if outcome is not None
+        ]
+
+        if dead_connections:
+            async with self._lock:
+                for conn in dead_connections:
+                    self.active_connections.discard(conn)
 
     async def send_personal(
         self, websocket: WebSocket, message: dict[str, Any]
@@ -113,7 +125,6 @@ class MessageType:
     TASK_ERROR = "task_error"
 
     # Session events
-    SESSION_SYNC = "session_sync"
     SESSION_CREATED = "session_created"
     SESSION_UPDATED = "session_updated"
 
@@ -157,8 +168,6 @@ class MessageType:
 
     # Data push events (for cache updates)
     DATA_INITIAL = "data_initial"       # Full data on connect
-    DATA_TASKS = "data_tasks"           # Tasks list updated
-    DATA_DASHBOARD = "data_dashboard"   # Dashboard updated
     DATA_RECIPES = "data_recipes"       # Recipes updated
     DATA_SKILLS = "data_skills"         # Skills updated
     DATA_COMMUNITY_RECIPES = "data_community_recipes"  # Community recipes updated
@@ -227,16 +236,6 @@ async def broadcast_task_update(
 
     message = create_message(msg_type, data, task_id)
     message["status"] = status
-    await manager.broadcast(message)
-
-
-async def broadcast_session_sync(sessions: list[dict[str, Any]]) -> None:
-    """Broadcast session sync update.
-
-    Args:
-        sessions: List of session data
-    """
-    message = create_message(MessageType.SESSION_SYNC, {"sessions": sessions})
     await manager.broadcast(message)
 
 

@@ -19,7 +19,7 @@ router = APIRouter()
 
 
 @router.get("/skills", response_model=list[SkillItemResponse])
-async def list_skills() -> list[SkillItemResponse]:
+def list_skills() -> list[SkillItemResponse]:
     """Get list of skills in frago's managed store."""
     state_manager = StateManager.get_instance()
 
@@ -39,7 +39,7 @@ async def list_skills() -> list[SkillItemResponse]:
 
 
 @router.get("/skills/input-methods")
-async def list_skill_input_methods() -> list[dict[str, Any]]:
+def list_skill_input_methods() -> list[dict[str, Any]]:
     """四家 agent 的 skill 原生输入方式与默认安装路径（不存在的路径也列出，带 ``exists``）。"""
     rows = []
     for agent in agent_skill_inputs():

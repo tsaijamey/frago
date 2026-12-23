@@ -36,7 +36,7 @@ class StarResponse(BaseModel):
 
 
 @router.get("/github/starred", response_model=StarredStatusResponse)
-async def check_github_starred() -> StarredStatusResponse:
+def check_github_starred() -> StarredStatusResponse:
     """Check if user has starred the frago repository."""
     result = GitHubService.check_starred()
 
@@ -49,7 +49,7 @@ async def check_github_starred() -> StarredStatusResponse:
 
 
 @router.post("/github/star", response_model=StarResponse)
-async def toggle_github_star(request: StarRequest) -> StarResponse:
+def toggle_github_star(request: StarRequest) -> StarResponse:
     """Star or unstar the frago repository."""
     result = GitHubService.toggle_star(request.star)
 

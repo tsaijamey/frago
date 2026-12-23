@@ -17,13 +17,20 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import re
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from frago.file_guard import atomic_write_text, locked_file
+
+logger = logging.getLogger(__name__)
+
 DEFAULT_DAYS = 7
+_TAIL_READ_THRESHOLD_BYTES = 2 * 1024 * 1024
+_TAIL_INITIAL_CHUNK_BYTES = 1 * 1024 * 1024
 
 CLAUDE_PROJECTS_DIR = Path.home() / ".claude" / "projects"
 
@@ -146,22 +153,25 @@ def register_webui_session(sid: str) -> None:
     """Record that ``sid`` was started by a person from the web UI."""
     try:
         WEBUI_SESSIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        known: list[str] = []
-        if WEBUI_SESSIONS_FILE.exists():
-            with contextlib.suppress(json.JSONDecodeError, ValueError, OSError):
-                loaded = json.loads(WEBUI_SESSIONS_FILE.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    known = [str(x) for x in loaded]
-        if sid in known:
-            return
-        known.append(sid)
-        # Keep the file bounded; oldest entries age out of the sessions list anyway.
-        WEBUI_SESSIONS_FILE.write_text(
-            json.dumps(known[-2000:], ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError:
+        with locked_file(WEBUI_SESSIONS_FILE, timeout_s=5.0, exclusive=True):
+            known: list[str] = []
+            if WEBUI_SESSIONS_FILE.exists():
+                with contextlib.suppress(json.JSONDecodeError, ValueError, OSError):
+                    loaded = json.loads(WEBUI_SESSIONS_FILE.read_text(encoding="utf-8"))
+                    if isinstance(loaded, list):
+                        known = [str(x) for x in loaded]
+            if sid in known:
+                return
+            known.append(sid)
+            # Keep the file bounded; oldest entries age out of the sessions list anyway.
+            atomic_write_text(
+                WEBUI_SESSIONS_FILE,
+                json.dumps(known[-2000:], ensure_ascii=False),
+                encoding="utf-8",
+            )
+    except OSError as exc:
         # Registration is best-effort: failing it only costs the "human" label.
-        pass
+        logger.debug("register_webui_session failed for %s: %s", sid, exc)
 
 
 def _webui_created_sids() -> set[str]:
@@ -436,6 +446,65 @@ def _find_session_file(sid: str, projects_root: Path | None = None) -> Path | No
     return None
 
 
+def _parse_message_lines(lines: list[str]) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        rtype = record.get("type")
+        if rtype not in ("user", "assistant"):
+            continue
+        if record.get("isMeta"):
+            continue
+        msg = record.get("message") or {}
+        content = msg.get("content", "")
+        blocks = _extract_blocks(content)
+        if not blocks:
+            continue
+        text = _extract_text(content).strip()
+        messages.append(
+            {
+                "role": rtype,
+                "text": text,
+                "blocks": blocks,
+                "timestamp": record.get("timestamp"),
+            }
+        )
+    return messages
+
+
+def _read_tail_messages(path: Path, *, limit: int) -> tuple[list[dict[str, Any]], bool]:
+    """Read messages backwards from EOF in growing chunks for large JSONL transcripts.
+
+    Returns ``(messages, reached_start)``. When ``reached_start`` is False, the
+    caller knows the file holds more earlier messages (i.e. ``truncated=True``)
+    without scanning gigabytes of old history.
+    """
+    file_size = path.stat().st_size
+    if file_size <= _TAIL_READ_THRESHOLD_BYTES:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return _parse_message_lines(fh.readlines()), True
+
+    chunk_size = _TAIL_INITIAL_CHUNK_BYTES
+    while True:
+        offset = max(0, file_size - chunk_size)
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            raw = fh.read(file_size - offset)
+        if offset > 0:
+            nl = raw.find(b"\n")
+            raw = raw[nl + 1 :] if nl != -1 else b""
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        messages = _parse_message_lines(lines)
+        if offset == 0 or len(messages) > limit:
+            return messages, offset == 0
+        chunk_size *= 4
+
+
 def read_session_messages(
     sid: str,
     limit: int = 200,
@@ -450,39 +519,14 @@ def read_session_messages(
     if path is None:
         return None
 
-    messages: list[dict[str, Any]] = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                try:
-                    record = json.loads(line)
-                except (json.JSONDecodeError, ValueError):
-                    continue
-                rtype = record.get("type")
-                if rtype not in ("user", "assistant"):
-                    continue
-                if record.get("isMeta"):
-                    continue
-                msg = record.get("message") or {}
-                content = msg.get("content", "")
-                blocks = _extract_blocks(content)
-                if not blocks:
-                    continue
-                text = _extract_text(content).strip()
-                messages.append(
-                    {
-                        "role": rtype,
-                        "text": text,
-                        "blocks": blocks,
-                        "timestamp": record.get("timestamp"),
-                    }
-                )
+        messages, reached_start = _read_tail_messages(path, limit=limit)
     except OSError:
         return None
 
     total = len(messages)
-    truncated = total > limit
-    if truncated:
+    truncated = (not reached_start) or (total > limit)
+    if total > limit:
         # Keep the most recent ``limit`` messages — the tail is what a resume
         # decision hinges on.
         messages = messages[-limit:]

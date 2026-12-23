@@ -5,6 +5,7 @@ claude-sessions page's "PA" tab (spec: jump straight into whichever conversation
 PA is already holding open, instead of re-deriving it from Feishu).
 """
 
+import asyncio
 import logging
 import re
 from uuid import uuid4
@@ -94,7 +95,7 @@ class PaSendRequest(BaseModel):
 
 
 @router.get("/pa/sessions")
-async def list_pa_sessions() -> dict:
+def list_pa_sessions() -> dict:
     """List PA's resident conversations (``primary_agent.warm_convs``, most recent first)."""
     from frago.server.services.primary.lifecycle import load_warm_convs
     from frago.server.services.primary_agent_service import CONFIG_FILE, PrimaryAgentService
@@ -166,33 +167,36 @@ async def send_pa_session_message(request: PaSendRequest) -> dict:
     if pa._queue_consumer_task is None or pa._queue_consumer_task.done():
         raise HTTPException(503, "PA is not running")
 
-    runner = pa._get_pa_tmux_runner()
-    meta = pa._conv_session_meta.get(request.conv_key)
-    if meta is None and hasattr(runner, "session_meta"):
-        meta = runner.session_meta(request.conv_key)
-    if meta and meta.get("agent_kernel"):
-        agent_kernel = str(meta["agent_kernel"])
-    else:
-        channel_prefix = (
-            request.conv_key.split(":", 1)[0] if ":" in request.conv_key else ""
-        )
-        reply_ctx = pa._reply_context_cache.get(f"conv:{request.conv_key}") or {}
-        agent_kernel = (
-            get_channel_route_resolver()
-            .resolve(channel_prefix, request.conv_key, reply_ctx)
-            .agent_kernel
-        )
+    def _prepare_pa_send() -> tuple[str, str, str, bool]:
+        runner = pa._get_pa_tmux_runner()
+        meta = pa._conv_session_meta.get(request.conv_key)
+        if meta is None and hasattr(runner, "session_meta"):
+            meta = runner.session_meta(request.conv_key)
+        if meta and meta.get("agent_kernel"):
+            resolved_kernel = str(meta["agent_kernel"])
+        else:
+            channel_prefix = (
+                request.conv_key.split(":", 1)[0] if ":" in request.conv_key else ""
+            )
+            reply_ctx = pa._reply_context_cache.get(f"conv:{request.conv_key}") or {}
+            resolved_kernel = (
+                get_channel_route_resolver()
+                .resolve(channel_prefix, request.conv_key, reply_ctx)
+                .agent_kernel
+            )
 
-    sid = session_id_for_conv_kernel(request.conv_key, agent_kernel)
+        resolved_sid = session_id_for_conv_kernel(request.conv_key, resolved_kernel)
+        image_paths = save_uploaded_images(request.images, resolved_sid)
+        built_prompt = build_prompt_with_images(request.text, image_paths)
+        warm = runner.session(request.conv_key) is not None or (
+            resolved_kernel == "coreagent" and coreagent_runner.running(resolved_sid)
+        )
+        return resolved_sid, resolved_kernel, built_prompt, warm
+
     try:
-        image_paths = save_uploaded_images(request.images, sid)
+        sid, agent_kernel, prompt, was_warm = await asyncio.to_thread(_prepare_pa_send)
     except ImageUploadError as e:
         raise HTTPException(400, f"image upload failed: {e}") from e
-    prompt = build_prompt_with_images(request.text, image_paths)
-
-    was_warm = runner.session(request.conv_key) is not None or (
-        agent_kernel == "coreagent" and coreagent_runner.running(sid)
-    )
 
     msg_id = f"webui_{uuid4().hex[:8]}"
     msg = {

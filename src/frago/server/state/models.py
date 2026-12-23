@@ -47,43 +47,6 @@ class TaskSummary:
     most_used_tools: List[ToolUsageStat] = field(default_factory=list)
 
 
-@dataclass
-class TaskItem:
-    """Task list item (lightweight)."""
-
-    id: str
-    title: str
-    status: str  # running, completed, error, cancelled
-    project_path: Optional[str] = None
-    agent_type: str = "claude"
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    duration_ms: Optional[int] = None
-    step_count: int = 0
-    tool_call_count: int = 0
-    source: str = "unknown"  # terminal, web, unknown
-
-
-@dataclass
-class TaskDetail:
-    """Full task details including steps."""
-
-    id: str
-    title: str
-    status: str
-    project_path: Optional[str] = None
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    duration_ms: Optional[int] = None
-    step_count: int = 0
-    tool_call_count: int = 0
-    steps: List[TaskStep] = field(default_factory=list)
-    steps_total: int = 0
-    steps_offset: int = 0
-    has_more_steps: bool = False
-    summary: Optional[TaskSummary] = None
-
-
 # ============================================================
 # Recipe Models
 # ============================================================
@@ -151,41 +114,6 @@ class Project:
     path: str
     name: str
     last_accessed: Optional[datetime] = None
-
-
-# ============================================================
-# Dashboard Models
-# ============================================================
-
-
-@dataclass
-class ResourceCounts:
-    """Resource counts for dashboard."""
-
-    tasks: int = 0
-    recipes: int = 0
-    skills: int = 0
-
-
-@dataclass
-class DashboardStatus:
-    """System status for dashboard footer."""
-
-    browser_connected: bool = False
-    tab_count: int = 0
-    error_count: int = 0
-    last_synced_at: Optional[str] = None
-
-
-@dataclass
-class DashboardData:
-    """Dashboard overview data (workbench model)."""
-
-    running_tasks: List[Dict[str, Any]] = field(default_factory=list)
-    recent_tasks: List[Dict[str, Any]] = field(default_factory=list)
-    quick_recipes: List[Dict[str, Any]] = field(default_factory=list)
-    resource_counts: ResourceCounts = field(default_factory=ResourceCounts)
-    system_status: DashboardStatus = field(default_factory=DashboardStatus)
 
 
 # ============================================================

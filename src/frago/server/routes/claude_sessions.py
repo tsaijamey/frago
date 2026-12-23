@@ -25,7 +25,7 @@ router = APIRouter()
 
 
 @router.get("/claude-sessions")
-async def list_claude_sessions(
+def list_claude_sessions(
     days: int | None = Query(None, description="Look-back window in days (default 7)"),
     since: str | None = Query(None, description="ISO date/datetime lower bound (overrides days)"),
     until: str | None = Query(None, description="ISO date/datetime upper bound (default now)"),
@@ -79,7 +79,7 @@ async def get_token_calendar(
 
 
 @router.get("/claude-sessions/{sid}")
-async def get_claude_session(
+def get_claude_session(
     sid: str,
     limit: int = Query(200, ge=1, le=2000, description="Max messages to return (tail kept)"),
 ) -> dict:
@@ -93,7 +93,7 @@ async def get_claude_session(
     if result is None:
         raise HTTPException(status_code=404, detail=f"Session not found: {sid}")
 
-    path = tc.locate_transcript(sid)
+    path = result.get("path") or tc.locate_transcript(sid)
     verdict = tc.evaluate_file(path) if path is not None else None
     result["done"] = bool(verdict.done) if verdict is not None else False
     result["stop_reason"] = verdict.stop_reason if verdict is not None else None

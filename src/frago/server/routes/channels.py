@@ -119,7 +119,7 @@ async def channel_card_action(
 
 
 @router.get("/{channel_name}/bindings")
-async def get_channel_bindings(
+def get_channel_bindings(
     channel_name: str,
     request: Request,
 ) -> JSONResponse:
@@ -134,7 +134,7 @@ async def get_channel_bindings(
 
 
 @router.put("/{channel_name}/bindings")
-async def put_channel_bindings(
+def put_channel_bindings(
     channel_name: str,
     body: ChannelBindingsUpdatePayload,
     request: Request,

@@ -227,7 +227,7 @@ def _slot_state(name: str, request: Request) -> tuple[str, dict]:
 
 
 @router.get("/{name}")
-async def serve_app_root(name: str, request: Request):
+def serve_app_root(name: str, request: Request):
     """Redirect to the trailing-slash form so relative paths resolve correctly.
 
     Without the slash the browser treats the recipe name as a file and resolves
@@ -240,7 +240,7 @@ async def serve_app_root(name: str, request: Request):
 
 
 @router.get("/{name}/config.json")
-async def serve_app_config(name: str, request: Request):
+def serve_app_config(name: str, request: Request):
     """Synthesize the page's configuration for the requested slot.
 
     `apiBase` is relative on purpose: a hard-coded 127.0.0.1 breaks the page for
@@ -564,7 +564,7 @@ def _landing_spot(name: str, request: Request) -> Path:
 
 
 @router.get("/{name}/data/{file_path:path}")
-async def serve_app_data(name: str, file_path: str, request: Request):
+def serve_app_data(name: str, file_path: str, request: Request):
     """Serve a file out of this recipe's landing spot, without copying it.
 
     `file_path` is the page naming a file in the recipe's own terms — for a
@@ -597,7 +597,7 @@ async def serve_app_data(name: str, file_path: str, request: Request):
 
 @router.get("/{name}/")
 @router.get("/{name}/{file_path:path}")
-async def serve_app_asset(name: str, file_path: str = ""):
+def serve_app_asset(name: str, file_path: str = ""):
     """Serve the recipe's own front-end files straight from its assets/ directory."""
     assets = _assets_dir(name)
     full_path = _resolve_within(assets, file_path or "index.html")

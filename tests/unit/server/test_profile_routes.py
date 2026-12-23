@@ -48,14 +48,12 @@ class TestEndpointPresets:
     """The UI used to carry its own copy of this table and it drifted —
     the Tencent endpoints were unreachable and the model names were stale."""
 
-    @pytest.mark.asyncio
-    async def test_every_backend_preset_is_offered(self):
-        response = await get_endpoint_presets()
+    def test_every_backend_preset_is_offered(self):
+        response = get_endpoint_presets()
         assert {p.id for p in response.presets} == set(PRESET_ENDPOINTS)
 
-    @pytest.mark.asyncio
-    async def test_each_preset_carries_the_models_it_will_actually_use(self):
-        response = await get_endpoint_presets()
+    def test_each_preset_carries_the_models_it_will_actually_use(self):
+        response = get_endpoint_presets()
         by_id = {p.id: p for p in response.presets}
         for key, preset in PRESET_ENDPOINTS.items():
             assert by_id[key].default_model == preset["ANTHROPIC_MODEL"]
@@ -63,9 +61,8 @@ class TestEndpointPresets:
 
 
 class TestUpdatingAProfile:
-    @pytest.mark.asyncio
-    async def test_an_untouched_field_keeps_its_value(self, saved_profile):
-        result = await update_profile_endpoint(
+    def test_an_untouched_field_keeps_its_value(self, saved_profile):
+        result = update_profile_endpoint(
             saved_profile, UpdateProfileRequest(name="Renamed")
         )
         assert result.status == "ok"
@@ -73,73 +70,65 @@ class TestUpdatingAProfile:
         assert profile.name == "Renamed"
         assert profile.default_model == "deepseek-v4-flash"
 
-    @pytest.mark.asyncio
-    async def test_an_emptied_field_is_actually_cleared(self, saved_profile):
+    def test_an_emptied_field_is_actually_cleared(self, saved_profile):
         """The form used to drop blanks on the way out, so a deleted override
         was saved as "unchanged" and reappeared on the next open."""
-        result = await update_profile_endpoint(
+        result = update_profile_endpoint(
             saved_profile, UpdateProfileRequest(default_model="")
         )
         assert result.status == "ok"
         assert load_profiles().profiles[0].default_model is None
 
-    @pytest.mark.asyncio
-    async def test_an_empty_api_key_still_means_keep_the_old_one(self, saved_profile):
+    def test_an_empty_api_key_still_means_keep_the_old_one(self, saved_profile):
         """The key field is never prefilled, so blank has to mean unchanged."""
-        await update_profile_endpoint(saved_profile, UpdateProfileRequest(api_key=""))
+        update_profile_endpoint(saved_profile, UpdateProfileRequest(api_key=""))
         assert load_profiles().profiles[0].api_key == "sk-original-key"
 
-    @pytest.mark.asyncio
-    async def test_context_window_round_trips_through_the_endpoints(self, saved_profile):
+    def test_context_window_round_trips_through_the_endpoints(self, saved_profile):
         """写进来的窗口要能从列表端点读回去，WebUI 打开时才有值可载入。"""
-        result = await update_profile_endpoint(
+        result = update_profile_endpoint(
             saved_profile, UpdateProfileRequest(context_window=1_000_000)
         )
         assert result.status == "ok"
         assert load_profiles().profiles[0].context_window == 1_000_000
 
-        response = await get_profiles()
+        response = get_profiles()
         assert response.profiles[0].context_window == 1_000_000
 
-    @pytest.mark.asyncio
-    async def test_an_explicit_null_clears_the_context_window(self, saved_profile):
-        await update_profile_endpoint(
+    def test_an_explicit_null_clears_the_context_window(self, saved_profile):
+        update_profile_endpoint(
             saved_profile, UpdateProfileRequest(context_window=1_000_000)
         )
-        result = await update_profile_endpoint(
+        result = update_profile_endpoint(
             saved_profile, UpdateProfileRequest(context_window=None)
         )
         assert result.status == "ok"
         assert load_profiles().profiles[0].context_window is None
 
-    @pytest.mark.asyncio
-    async def test_an_out_of_range_window_is_rejected_not_saved(self, saved_profile):
-        result = await update_profile_endpoint(
+    def test_an_out_of_range_window_is_rejected_not_saved(self, saved_profile):
+        result = update_profile_endpoint(
             saved_profile, UpdateProfileRequest(context_window=999_999_999)
         )
         assert result.status == "error"
         assert "Context window" in (result.error or "")
         assert load_profiles().profiles[0].context_window is None
 
-    @pytest.mark.asyncio
-    async def test_an_unusable_edit_is_reported_not_saved(self, saved_profile):
-        result = await update_profile_endpoint(
+    def test_an_unusable_edit_is_reported_not_saved(self, saved_profile):
+        result = update_profile_endpoint(
             saved_profile, UpdateProfileRequest(endpoint_type="custom", url="")
         )
         assert result.status == "error"
         assert "URL" in (result.error or "")
         assert load_profiles().profiles[0].endpoint_type == "deepseek"
 
-    @pytest.mark.asyncio
-    async def test_a_missing_profile_is_a_404(self, tmp_profiles_path):
+    def test_a_missing_profile_is_a_404(self, tmp_profiles_path):
         from fastapi import HTTPException
 
         with pytest.raises(HTTPException) as excinfo:
-            await update_profile_endpoint("nope", UpdateProfileRequest(name="X"))
+            update_profile_endpoint("nope", UpdateProfileRequest(name="X"))
         assert excinfo.value.status_code == 404
 
-    @pytest.mark.asyncio
-    async def test_editing_the_active_profile_reaches_claude_settings(
+    def test_editing_the_active_profile_reaches_claude_settings(
         self, saved_profile
     ):
         store = load_profiles()
@@ -157,7 +146,7 @@ class TestUpdatingAProfile:
             patch("frago.init.config_manager.load_config", return_value=MagicMock()),
             patch("frago.init.config_manager.save_config"),
         ):
-            result = await update_profile_endpoint(
+            result = update_profile_endpoint(
                 saved_profile,
                 UpdateProfileRequest(default_model="deepseek-v4-flash-vision-exp"),
             )
@@ -171,9 +160,8 @@ class TestUpdatingAProfile:
 class TestActivationTargets:
     """激活时选目标这件事，WebUI 是唯一的入口，所以这几个端点就是全部的可达面。"""
 
-    @pytest.mark.asyncio
-    async def test_targets_endpoint_lists_every_agent_with_its_standing(self):
-        response = await get_activation_targets()
+    def test_targets_endpoint_lists_every_agent_with_its_standing(self):
+        response = get_activation_targets()
 
         by_type = {t.agent_type: t for t in response.targets}
         assert set(by_type) == {"opencode", "codex", "agy", "coreagent"}
@@ -265,7 +253,7 @@ class TestActivationTargets:
 
         save_profiles(store)
 
-        response = await get_profiles()
+        response = get_profiles()
         assert response.active_targets == ["claude", "opencode"]
 
 
@@ -281,26 +269,24 @@ def _async_noop():
 class TestConnectionsAndBindings:
     """The two role pickers read one endpoint and write one endpoint."""
 
-    @pytest.mark.asyncio
-    async def test_subscription_leads_the_connection_list(self, saved_profile):
+    def test_subscription_leads_the_connection_list(self, saved_profile):
         """It is the state everything starts in; a list without it makes
         "just use my own login" look like something frago cannot do."""
         from frago.server.routes.settings import get_connections
 
-        response = await get_connections()
+        response = get_connections()
 
         assert response.connections[0].id == "official"
         assert response.connections[0].kind == "official"
         assert [c.id for c in response.connections[1:]] == [saved_profile]
 
-    @pytest.mark.asyncio
-    async def test_unbound_roles_report_what_each_falls_back_to(self, tmp_profiles_path):
+    def test_unbound_roles_report_what_each_falls_back_to(self, tmp_profiles_path):
         """The agent-CLI roles fall back to the subscription. The two frago-core
         roles have none: with nothing saved, the light agent has nothing to try
         and the observer does not run."""
         from frago.server.routes.settings import get_connections
 
-        response = await get_connections()
+        response = get_connections()
         by_role = {b.role: b for b in response.bindings}
 
         assert list(by_role) == ["main", "worker", "lightagent", "observer", "coreagent", "asr"]
@@ -312,14 +298,13 @@ class TestConnectionsAndBindings:
         assert by_role["coreagent"].connection is None
         assert by_role["asr"].connection is None
 
-    @pytest.mark.asyncio
-    async def test_vendor_cores_come_from_the_driver_registry(self, tmp_profiles_path):
+    def test_vendor_cores_come_from_the_driver_registry(self, tmp_profiles_path):
         """A core that takes no frago profile is exactly a core running on its
         own account — that fact lives in the driver, not in a list here."""
         from frago.agent_driver.driver import registered_drivers
         from frago.server.routes.settings import get_connections
 
-        response = await get_connections()
+        response = get_connections()
         own_account = {
             agent_type
             for agent_type, driver in registered_drivers().items()
@@ -387,7 +372,7 @@ class TestConnectionsAndBindings:
             )
         )
         result = await bind_role_endpoint("worker", BindRoleRequest(profile_id="vend0001"))
-        response = await get_connections()
+        response = get_connections()
         worker = next(b for b in response.bindings if b.role == "worker")
 
         assert result.status == "ok"
@@ -404,8 +389,7 @@ class TestConnectionsAndBindings:
         assert result.status == "ok"
         assert load_profiles().worker_profile_id is None
 
-    @pytest.mark.asyncio
-    async def test_create_and_update_profile_preserve_agy_context_window(
+    def test_create_and_update_profile_preserve_agy_context_window(
         self, tmp_profiles_path, tmp_path
     ):
         from frago.server.routes.settings import (
@@ -418,7 +402,7 @@ class TestConnectionsAndBindings:
 
         agy_settings = tmp_path / "settings.json"
         with patch("frago.agent_driver.drivers.agy._settings_path", return_value=agy_settings):
-            created = await create_profile(
+            created = create_profile(
                 CreateProfileRequest(
                     name="Antigravity Gemini 4 Argon",
                     endpoint_type="custom",
@@ -430,17 +414,17 @@ class TestConnectionsAndBindings:
                 )
             )
             assert created.status == "ok"
-            listed = await get_profiles()
+            listed = get_profiles()
             profile_id = listed.profiles[0].id
             assert listed.profiles[0].agy_context_window == "512K"
 
-            updated = await update_profile_endpoint(
+            updated = update_profile_endpoint(
                 profile_id,
                 UpdateProfileRequest(agy_context_window="900K"),
             )
             assert updated.status == "ok"
 
-            listed = await get_profiles()
+            listed = get_profiles()
             assert listed.profiles[0].agy_context_window == "900K"
 
     @pytest.mark.asyncio
@@ -553,7 +537,7 @@ class TestConnectionsAndBindings:
             assert "Responses" in (res_err.error or "")
             assert res_vendor_err.status == "error"
 
-            conns = await get_connections()
+            conns = get_connections()
             by_h = {h.agent_type: h for h in conns.harnesses}
             assert set(by_h) == {"coreagent", "codex", "opencode", "agy"}
             assert by_h["coreagent"].main_profile_id == "p_ds"
@@ -583,12 +567,12 @@ class TestConnectionsAndBindings:
                 },
             ),
         ):
-            status = await check_vscode()
+            status = check_vscode()
             assert status.vscode_installed is True
             assert status.configs["codex"]["exists"] is True
             assert "claude" not in status.configs
 
-            opened = await open_in_vscode(OpenInVSCodeRequest(agent_type="codex"))
+            opened = open_in_vscode(OpenInVSCodeRequest(agent_type="codex"))
             assert opened.status == "ok"
             mock_open.assert_called_once_with("/usr/bin/code", str(cfg_file))
 

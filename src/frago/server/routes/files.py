@@ -58,7 +58,7 @@ class ViewResponse(BaseModel):
 
 
 @router.get("/projects", response_model=List[ProjectInfoResponse])
-async def list_projects():
+def list_projects():
     """List all run instances.
 
     Returns a list of all projects sorted by last accessed time (newest first).
@@ -73,7 +73,7 @@ async def list_projects():
 
 
 @router.post("/projects/refresh", response_model=List[ProjectInfoResponse])
-async def refresh_projects():
+def refresh_projects():
     """Refresh the projects cache and return updated list.
 
     Forces a reload of project data from disk.
@@ -87,7 +87,7 @@ async def refresh_projects():
 
 
 @router.get("/projects/{run_id}", response_model=ProjectDetailResponse)
-async def get_project(run_id: str):
+def get_project(run_id: str):
     """Get detailed project information.
 
     Args:
@@ -103,7 +103,7 @@ async def get_project(run_id: str):
 
 
 @router.get("/projects/{run_id}/files", response_model=List[FileInfoResponse])
-async def list_files(
+def list_files(
     run_id: str,
     path: str = Query("", description="Relative path within project"),
 ):
@@ -126,7 +126,7 @@ async def list_files(
 
 
 @router.get("/projects/{run_id}/files/{file_path:path}")
-async def get_file(run_id: str, file_path: str):
+def get_file(run_id: str, file_path: str):
     """Get or download a file.
 
     Args:
@@ -147,7 +147,7 @@ async def get_file(run_id: str, file_path: str):
 
 
 @router.post("/projects/{run_id}/open", response_model=OpenResponse)
-async def open_in_file_manager(
+def open_in_file_manager(
     run_id: str,
     path: str = Query("", description="Relative path within project"),
 ):
@@ -174,7 +174,7 @@ async def open_in_file_manager(
 
 
 @router.post("/projects/{run_id}/view", response_model=ViewResponse)
-async def view_file(
+def view_file(
     run_id: str,
     path: str = Query(..., description="Relative path to file"),
 ):
@@ -195,11 +195,14 @@ async def view_file(
 
     try:
         # Prepare content and get viewer URL
+        from frago.server.port import resolve_server_port
+
         content_id = ViewerService.prepare_content(
             content=absolute_path,
             title=absolute_path.name,
         )
-        url = f"http://127.0.0.1:8093/viewer/content/{content_id}/index.html"
+        port = resolve_server_port()
+        url = f"http://127.0.0.1:{port}/viewer/content/{content_id}/index.html"
 
         return ViewResponse(
             success=True,

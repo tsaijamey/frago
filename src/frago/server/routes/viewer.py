@@ -54,7 +54,7 @@ def _file_at_source(content_id: str, file_path: str) -> Path | None:
 
 
 @router.get("/content/{content_id}/{file_path:path}")
-async def serve_viewer_content(content_id: str, file_path: str):
+def serve_viewer_content(content_id: str, file_path: str):
     """Serve content files for a specific view session.
 
     Args:
@@ -93,7 +93,7 @@ async def serve_viewer_content(content_id: str, file_path: str):
 
 
 @router.get("/resources/{file_path:path}")
-async def serve_viewer_resources(file_path: str):
+def serve_viewer_resources(file_path: str):
     """Serve shared viewer resources (JS/CSS libraries).
 
     Args:

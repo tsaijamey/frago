@@ -168,13 +168,13 @@ async def data_repo_status(
 
 
 @router.get("/data-repo/policy", response_model=DataRepoPolicyResponse)
-async def data_repo_policy() -> DataRepoPolicyResponse:
+def data_repo_policy() -> DataRepoPolicyResponse:
     """What is backed up and what is deliberately left behind."""
     return DataRepoPolicyResponse(**get_policy())
 
 
 @router.get("/data-repo/sync/prompt", response_model=SyncPromptResponse)
-async def data_repo_sync_prompt(
+def data_repo_sync_prompt(
     mode: str = Query("all", pattern="^(all|selective)$"),
     instruction: Optional[str] = Query(None, max_length=4000),
 ) -> SyncPromptResponse:
@@ -204,7 +204,7 @@ async def data_repo_sync_start(request: SyncStartRequest) -> SyncStartResponse:
 
 
 @router.get("/data-repo/sync/status", response_model=SyncStatusResponse)
-async def data_repo_sync_status() -> SyncStatusResponse:
+def data_repo_sync_status() -> SyncStatusResponse:
     """Is a sync still running, and which one."""
     state = DataRepoSync.get()
     task = state.get("task")
@@ -215,7 +215,7 @@ async def data_repo_sync_status() -> SyncStatusResponse:
 
 
 @router.get("/data-repo/auto-init", response_model=AutoInitStatusResponse)
-async def data_repo_auto_init_status() -> AutoInitStatusResponse:
+def data_repo_auto_init_status() -> AutoInitStatusResponse:
     """Return current auto-initialization state for ~/.frago."""
     return AutoInitStatusResponse(**DataRepoInitService.get_status())
 

@@ -95,6 +95,8 @@ class SchedulerService:
         self._stop_event = asyncio.Event()
         self._schedules: list[dict[str, Any]] = []
         self._schedules_path = Path.home() / ".frago" / "schedules.json"
+        self._loaded_stat: tuple[int, int, int] | None = None
+        self._loaded_path: Path | None = None
         # PA enqueue function — set by app.py during startup
         self._pa_enqueue: Callable[[dict[str, Any]], Coroutine] | None = None
         # Track schedules with active (unresolved) tasks for overlap control
@@ -163,14 +165,27 @@ class SchedulerService:
         except OSError as exc:
             logger.warning("[scheduler] Failed to append audit log: %s", exc)
 
-    def _load(self, *, strict: bool = False) -> None:
+    def _load(self, *, strict: bool = False, force: bool = False) -> None:
         if not self._schedules_path.exists():
             self._schedules = []
+            self._loaded_stat = None
+            self._loaded_path = self._schedules_path
             return
         try:
+            st = self._schedules_path.stat()
+            stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
+            if (
+                not force
+                and not strict
+                and self._loaded_path == self._schedules_path
+                and self._loaded_stat == stat_key
+            ):
+                return
             raw_text = self._schedules_path.read_text(encoding="utf-8")
             if not raw_text.strip():
                 self._schedules = []
+                self._loaded_stat = stat_key
+                self._loaded_path = self._schedules_path
                 return
             data = json.loads(raw_text)
             if not isinstance(data, dict) or not isinstance(data.get("schedules", []), list):
@@ -178,8 +193,11 @@ class SchedulerService:
             self._schedules = [
                 self._migrate_schedule(s) for s in data.get("schedules", [])
             ]
+            self._loaded_stat = stat_key
+            self._loaded_path = self._schedules_path
         except (json.JSONDecodeError, KeyError, TypeError, OSError) as e:
             logger.warning(f"Failed to load schedules: {e}")
+            self._loaded_stat = None
             if strict and has_nonempty_file(self._schedules_path):
                 backup_corrupted_file(self._schedules_path, reason="corrupt")
                 raise ProtectedFileReadError(
@@ -190,6 +208,12 @@ class SchedulerService:
     def _save(self) -> str:
         payload = json.dumps({"schedules": self._schedules}, ensure_ascii=False, indent=2)
         atomic_write_text(self._schedules_path, payload, encoding="utf-8", save_lkg=True)
+        try:
+            st = self._schedules_path.stat()
+            self._loaded_stat = (st.st_ino, st.st_mtime_ns, st.st_size)
+            self._loaded_path = self._schedules_path
+        except OSError:
+            self._loaded_stat = None
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
     # --- PA integration ---
@@ -625,7 +649,7 @@ class SchedulerService:
     # --- Service lifecycle ---
 
     async def start(self) -> None:
-        self._load()
+        await asyncio.to_thread(self._load)
         if self._task is not None and not self._task.done():
             logger.warning("Recipe scheduler already running")
             return
@@ -729,6 +753,133 @@ class SchedulerService:
         except (ValueError, KeyError):
             return None
 
+    def _mark_staleness_notified_sync(self, schedule_id: str, now_iso: str) -> None:
+        try:
+            with locked_file(
+                self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True
+            ):
+                self._load(strict=True)
+                for s in self._schedules:
+                    if s["id"] == schedule_id:
+                        s["staleness_notified_at"] = now_iso
+                        self._save()
+                        break
+        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+            logger.warning("[scheduler] staleness writeback skipped (%s): %s", schedule_id, exc)
+
+    def _disable_expired_schedule_sync(self, schedule_id: str) -> None:
+        try:
+            with locked_file(
+                self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True
+            ):
+                self._load(strict=True)
+                for s in self._schedules:
+                    if s["id"] == schedule_id:
+                        s["enabled"] = False
+                        self._save()
+                        break
+            logger.info("[scheduler] Schedule %s expired (end_at reached), disabled", schedule_id)
+        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+            logger.warning("[scheduler] expire writeback skipped (%s): %s", schedule_id, exc)
+
+    def _record_run_start_sync(
+        self, schedule_id: str, now_iso: str, fallback: dict[str, Any]
+    ) -> dict[str, Any]:
+        try:
+            with locked_file(
+                self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True
+            ):
+                self._load(strict=True)
+                for s in self._schedules:
+                    if s["id"] == schedule_id:
+                        s["last_run_at"] = now_iso
+                        s["run_count"] = s.get("run_count", 0) + 1
+                        self._save()
+                        return s
+        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+            logger.warning("[scheduler] last_run_at writeback skipped (%s): %s", schedule_id, exc)
+            fallback["last_run_at"] = now_iso
+            fallback["run_count"] = fallback.get("run_count", 0) + 1
+        return fallback
+
+    def _write_native_result_sync(
+        self,
+        schedule_id: str,
+        schedule: dict[str, Any],
+        outcome: Any,
+        decision: Any,
+        notify_result: dict[str, Any],
+        triggered_at: str | None,
+    ) -> None:
+        try:
+            with locked_file(
+                self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True
+            ):
+                self._load(strict=True)
+                for s in self._schedules:
+                    if s["id"] != schedule_id:
+                        continue
+                    if triggered_at is None and schedule.get("last_run_at"):
+                        s["last_run_at"] = schedule["last_run_at"]
+                        s["run_count"] = max(
+                            int(s.get("run_count", 0)), int(schedule.get("run_count", 0))
+                        )
+                    s["last_status"] = "success" if outcome.ok else "failed"
+                    s["last_session_id"] = outcome.session_id or None
+                    if outcome.session_title:
+                        s["last_session_title"] = outcome.session_title
+                    if outcome.ok:
+                        s["last_success_at"] = _now_utc().isoformat()
+                        s["last_digest"] = outcome.digest
+                        s["consecutive_failures"] = 0
+                        s["staleness_notified_at"] = None
+                    else:
+                        s["consecutive_failures"] = int(s.get("consecutive_failures", 0)) + 1
+                    notify_status = notify_result.get("status")
+                    notify_error_text = (
+                        str(notify_result.get("error") or notify_result.get("reason") or "")[:300]
+                        if notify_status == "error"
+                        else None
+                    )
+                    if notify_status == "error":
+                        s["consecutive_notify_failures"] = (
+                            int(s.get("consecutive_notify_failures") or 0) + 1
+                        )
+                        s["last_notify_error"] = notify_error_text
+                        s["last_notify_error_at"] = _now_utc().isoformat()
+                    elif notify_status == "ok":
+                        s["consecutive_notify_failures"] = 0
+                        s["last_notify_error"] = None
+                    run_item = {
+                        "triggered_at": triggered_at or s.get("last_run_at", _now_utc().isoformat()),
+                        "manual": triggered_at is not None,
+                        "status": s["last_status"],
+                        "kind": s.get("kind"),
+                        "exit_code": outcome.exit_code,
+                        "duration_ms": outcome.duration_ms,
+                        "error": outcome.error[:300] if outcome.error else "",
+                        "notified": decision.should,
+                        "notify_status": notify_status,
+                        "notify_reason": decision.reason,
+                        "notify_error": notify_error_text,
+                        "task_id": None,
+                        # 自然语言任务这一趟 CoreAgent 开的那场会话，以及命令/员工调用可能关联的会话编号。
+                        "session_id": outcome.session_id or None,
+                        "session_title": outcome.session_title or None,
+                        "answer": outcome.stdout[:_ANSWER_LIMIT]
+                        if outcome.kind in ("prompt", "employee")
+                        else None,
+                    }
+                    s["last_run"] = run_item
+                    history = s.setdefault("history", [])
+                    history.append(run_item)
+                    if len(history) > 50:
+                        s["history"] = history[-50:]
+                    self._save()
+                    break
+        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
+            logger.warning("[scheduler] native result writeback skipped (%s): %s", schedule_id, exc)
+
     async def _check_staleness(self) -> None:
         """该跑而没跑，本身就是要通报的事。
 
@@ -740,7 +891,7 @@ class SchedulerService:
         from frago.server.services import schedule_executor as ex
 
         now = _now_utc()
-        for schedule in self._schedules:
+        for schedule in list(self._schedules):
             if not schedule.get("enabled", True):
                 continue
             if (schedule.get("notify") or {}).get("on") in (None, "never"):
@@ -751,19 +902,12 @@ class SchedulerService:
             if overdue is None:
                 continue
             text = ex.staleness_text(schedule, overdue, now=now)
-            result = ex.deliver(schedule, text, self._pa_enqueue)
+            result = await asyncio.to_thread(ex.deliver, schedule, text, self._pa_enqueue)
             if result.get("status") == "queued":
                 result = await self._enqueue_notice(schedule, text)
-            try:
-                with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
-                    self._load(strict=True)
-                    for s in self._schedules:
-                        if s["id"] == schedule["id"]:
-                            s["staleness_notified_at"] = now.isoformat()
-                            self._save()
-                            break
-            except (FileLockTimeoutError, ProtectedFileReadError) as exc:
-                logger.warning("[scheduler] staleness writeback skipped (%s): %s", schedule["id"], exc)
+            await asyncio.to_thread(
+                self._mark_staleness_notified_sync, schedule["id"], now.isoformat()
+            )
             logger.warning(
                 "[scheduler] %s 已逾期 %s 未成功运行，已通知（%s）",
                 schedule["id"], overdue, result.get("status"),
@@ -774,26 +918,30 @@ class SchedulerService:
         last_staleness_check: float | None = None
         last_watchdog_check: float | None = None
         while not self._stop_event.is_set():
-            # Reload schedules each tick (CLI may have added new ones)
-            self._load()
+            # Reload schedules each tick (stat-cached; skips parse when unchanged)
+            await asyncio.to_thread(self._load)
             now = _now_utc()
 
             # 逾期巡检半小时一次就够——它盯的是「几个周期都没跑」这种慢故障
             mono = time.monotonic()
             if last_staleness_check is None or mono - last_staleness_check > 1800:
                 last_staleness_check = mono
-                with contextlib.suppress(Exception):
+                try:
                     await self._check_staleness()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[scheduler] staleness check failed: %s", exc, exc_info=True)
 
             # 长跑会话的看护：没人看页面时也按节拍投一次旁路观察，静默太久推一条通知。
             # 判据那条路要读会话文件、问 tmux，丢进工作线程，别把调度循环卡住。
             mono = time.monotonic()
             if last_watchdog_check is None or mono - last_watchdog_check > WATCHDOG_EVERY_S:
                 last_watchdog_check = mono
-                with contextlib.suppress(Exception):
+                try:
                     from frago.server.services.session_watchdog import get_watchdog
 
                     await asyncio.to_thread(get_watchdog().sweep)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("[scheduler] session watchdog sweep failed: %s", exc, exc_info=True)
             for schedule_id in [s["id"] for s in self._schedules]:
                 schedule = next(
                     (s for s in self._schedules if s["id"] == schedule_id), None
@@ -806,17 +954,7 @@ class SchedulerService:
                     continue
                 if end and now > end:
                     # Auto-disable expired schedules
-                    try:
-                        with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
-                            self._load(strict=True)
-                            for s in self._schedules:
-                                if s["id"] == schedule["id"]:
-                                    s["enabled"] = False
-                                    self._save()
-                                    break
-                        logger.info("[scheduler] Schedule %s expired (end_at reached), disabled", schedule["id"])
-                    except (FileLockTimeoutError, ProtectedFileReadError) as exc:
-                        logger.warning("[scheduler] expire writeback skipped (%s): %s", schedule["id"], exc)
+                    await asyncio.to_thread(self._disable_expired_schedule_sync, schedule["id"])
                     continue
                 if self._is_due(schedule, now):
                     # 避免同一轮重复派发已在运行中的 overlap=skip 任务
@@ -859,20 +997,9 @@ class SchedulerService:
 
                 # Immediately update last_run_at to prevent re-triggering on next tick
                 now_iso = _now_utc().isoformat()
-                try:
-                    with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
-                        self._load(strict=True)
-                        for s in self._schedules:
-                            if s["id"] == schedule_id:
-                                s["last_run_at"] = now_iso
-                                s["run_count"] = s.get("run_count", 0) + 1
-                                schedule = s
-                                self._save()
-                                break
-                except (FileLockTimeoutError, ProtectedFileReadError) as exc:
-                    logger.warning("[scheduler] last_run_at writeback skipped (%s): %s", schedule_id, exc)
-                    schedule["last_run_at"] = now_iso
-                    schedule["run_count"] = schedule.get("run_count", 0) + 1
+                schedule = await asyncio.to_thread(
+                    self._record_run_start_sync, schedule_id, now_iso, schedule
+                )
 
                 await self._execute_native(schedule)
         finally:
@@ -922,7 +1049,9 @@ class SchedulerService:
         decision = ex.decide_notification(schedule, outcome, prev)
         notify_result: dict[str, Any] = {"status": "skipped", "reason": decision.reason}
         if decision.should:
-            notify_result = ex.deliver(schedule, decision.text, self._pa_enqueue)
+            notify_result = await asyncio.to_thread(
+                ex.deliver, schedule, decision.text, self._pa_enqueue
+            )
             if notify_result.get("status") == "queued":
                 notify_result = await self._enqueue_notice(schedule, decision.text)
             if notify_result.get("status") == "error":
@@ -946,7 +1075,7 @@ class SchedulerService:
                     and prior_nf in ex.FAILURE_ESCALATION_POINTS
                     and self._pa_enqueue
                 ):
-                    with contextlib.suppress(Exception):
+                    try:
                         esc = await self._enqueue_notice(
                             schedule,
                             f"⚠️ 定时任务「{schedule.get('name') or schedule_id}」通知推送失败"
@@ -958,71 +1087,24 @@ class SchedulerService:
                                 schedule_id,
                                 esc.get("error") or "unknown",
                             )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "[scheduler] failed to escalate notify failure schedule_id=%s: %s",
+                            schedule_id,
+                            exc,
+                        )
 
         # 状态写回：成功清零失败计数并推进指纹，失败只累加计数、指纹不动
         # （指纹代表「上一次成功的样子」，失败没有样子可言）。
-        try:
-            with locked_file(self._schedules_path, timeout_s=self._RUNTIME_LOCK_TIMEOUT_S, exclusive=True):
-                self._load(strict=True)
-                for s in self._schedules:
-                    if s["id"] != schedule_id:
-                        continue
-                    if triggered_at is None and schedule.get("last_run_at"):
-                        s["last_run_at"] = schedule["last_run_at"]
-                        s["run_count"] = max(
-                            int(s.get("run_count", 0)), int(schedule.get("run_count", 0))
-                        )
-                    s["last_status"] = "success" if outcome.ok else "failed"
-                    s["last_session_id"] = outcome.session_id or None
-                    if outcome.session_title:
-                        s["last_session_title"] = outcome.session_title
-                    if outcome.ok:
-                        s["last_success_at"] = _now_utc().isoformat()
-                        s["last_digest"] = outcome.digest
-                        s["consecutive_failures"] = 0
-                        s["staleness_notified_at"] = None
-                    else:
-                        s["consecutive_failures"] = int(s.get("consecutive_failures", 0)) + 1
-                    notify_status = notify_result.get("status")
-                    notify_error_text = (
-                        str(notify_result.get("error") or notify_result.get("reason") or "")[:300]
-                        if notify_status == "error"
-                        else None
-                    )
-                    if notify_status == "error":
-                        s["consecutive_notify_failures"] = int(s.get("consecutive_notify_failures") or 0) + 1
-                        s["last_notify_error"] = notify_error_text
-                        s["last_notify_error_at"] = _now_utc().isoformat()
-                    elif notify_status == "ok":
-                        s["consecutive_notify_failures"] = 0
-                        s["last_notify_error"] = None
-                    run_item = {
-                        "triggered_at": triggered_at or s.get("last_run_at", _now_utc().isoformat()),
-                        "manual": triggered_at is not None,
-                        "status": s["last_status"],
-                        "kind": s.get("kind"),
-                        "exit_code": outcome.exit_code,
-                        "duration_ms": outcome.duration_ms,
-                        "error": outcome.error[:300] if outcome.error else "",
-                        "notified": decision.should,
-                        "notify_status": notify_status,
-                        "notify_reason": decision.reason,
-                        "notify_error": notify_error_text,
-                        "task_id": None,
-                        # 自然语言任务这一趟 CoreAgent 开的那场会话，以及命令/员工调用可能关联的会话编号。
-                        "session_id": outcome.session_id or None,
-                        "session_title": outcome.session_title or None,
-                        "answer": outcome.stdout[:_ANSWER_LIMIT] if outcome.kind in ("prompt", "employee") else None,
-                    }
-                    s["last_run"] = run_item
-                    history = s.setdefault("history", [])
-                    history.append(run_item)
-                    if len(history) > 50:
-                        s["history"] = history[-50:]
-                    self._save()
-                    break
-        except (FileLockTimeoutError, ProtectedFileReadError) as exc:
-            logger.warning("[scheduler] native result writeback skipped (%s): %s", schedule_id, exc)
+        await asyncio.to_thread(
+            self._write_native_result_sync,
+            schedule_id,
+            schedule,
+            outcome,
+            decision,
+            notify_result,
+            triggered_at,
+        )
 
         logger.info(
             "[scheduler] %s (%s) → %s in %dms; notify=%s (%s)",

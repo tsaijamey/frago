@@ -9,24 +9,18 @@ Provides unified state management for all server data with:
 
 from frago.server.state.manager import StateManager
 from frago.server.state.models import (
-    ServerState,
-    TaskItem,
-    TaskDetail,
-    TaskStep,
-    Recipe,
-    Skill,
     Project,
-    DashboardData,
+    Recipe,
+    ServerState,
+    Skill,
+    TaskStep,
 )
 
 __all__ = [
     "StateManager",
     "ServerState",
-    "TaskItem",
-    "TaskDetail",
     "TaskStep",
     "Recipe",
     "Skill",
     "Project",
-    "DashboardData",
 ]
