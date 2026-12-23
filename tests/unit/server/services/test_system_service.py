@@ -14,14 +14,21 @@ class TestSystemServiceGetStatus:
     """Test SystemService.get_status() method."""
 
     def test_returns_status_dict(self):
-        """Should return status dictionary with expected keys."""
+        """Should return status dictionary with expected keys without calling storage.list_sessions."""
         mock_memory = MagicMock()
         mock_memory.percent = 50.0
+        mock_svc = MagicMock()
+        mock_svc.list_sessions.return_value = []
 
         with (
             patch("psutil.cpu_percent", return_value=25.0),
             patch("psutil.virtual_memory", return_value=mock_memory),
-            patch("frago.session.storage.list_sessions", return_value=[]),
+            patch("frago.session.service.get_default_session_service", return_value=mock_svc),
+            patch("frago.server.services.coreagent_runner.live_states", return_value={}),
+            patch(
+                "frago.session.storage.list_sessions",
+                side_effect=AssertionError("get_status must not call storage.list_sessions"),
+            ),
         ):
             result = SystemService.get_status()
 
@@ -35,11 +42,14 @@ class TestSystemServiceGetStatus:
         """Should return CPU and memory percentages."""
         mock_memory = MagicMock()
         mock_memory.percent = 65.5
+        mock_svc = MagicMock()
+        mock_svc.list_sessions.return_value = []
 
         with (
             patch("psutil.cpu_percent", return_value=30.0),
             patch("psutil.virtual_memory", return_value=mock_memory),
-            patch("frago.session.storage.list_sessions", return_value=[]),
+            patch("frago.session.service.get_default_session_service", return_value=mock_svc),
+            patch("frago.server.services.coreagent_runner.live_states", return_value={}),
         ):
             result = SystemService.get_status()
 
@@ -47,16 +57,24 @@ class TestSystemServiceGetStatus:
         assert result["memory_percent"] == 65.5
 
     def test_counts_running_tasks(self):
-        """Should count running sessions as tasks."""
+        """Should count running sessions from SessionOntologyService + live CoreAgent state."""
         mock_memory = MagicMock()
         mock_memory.percent = 50.0
 
-        mock_sessions = [MagicMock(), MagicMock(), MagicMock()]
+        rec1 = MagicMock(session_id="s1", lifecycle_state="running")
+        rec2 = MagicMock(session_id="s2", lifecycle_state="running")
+        rec3 = MagicMock(session_id="s3", lifecycle_state="completed")
+        mock_svc = MagicMock()
+        mock_svc.list_sessions.return_value = [rec1, rec2, rec3]
 
         with (
             patch("psutil.cpu_percent", return_value=0),
             patch("psutil.virtual_memory", return_value=mock_memory),
-            patch("frago.session.storage.list_sessions", return_value=mock_sessions),
+            patch("frago.session.service.get_default_session_service", return_value=mock_svc),
+            patch(
+                "frago.server.services.coreagent_runner.live_states",
+                return_value={"s2": True, "s4": True, "s5": False},
+            ),
         ):
             result = SystemService.get_status()
 
@@ -172,8 +190,12 @@ class TestSystemServiceIntegration:
         mock_memory = MagicMock()
         mock_memory.percent = 50.0
 
+        mock_svc = MagicMock()
+        mock_svc.list_sessions.return_value = []
+
         with (
-            patch("frago.session.storage.list_sessions", return_value=[]),
+            patch("frago.session.service.get_default_session_service", return_value=mock_svc),
+            patch("frago.server.services.coreagent_runner.live_states", return_value={}),
             patch("psutil.virtual_memory", return_value=mock_memory),
         ):
             result = SystemService.get_status()

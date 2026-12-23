@@ -9,6 +9,8 @@ import os
 import platform
 import shutil
 import subprocess
+import threading
+import time
 from datetime import datetime
 from typing import Any
 
@@ -17,6 +19,80 @@ import psutil
 from frago.compat import get_windows_subprocess_kwargs
 
 logger = logging.getLogger(__name__)
+
+_BROWSER_STATUS_TTL_S = 5.0
+_BROWSER_STATUS_LOCK = threading.Lock()
+_BROWSER_STATUS_CACHE: tuple[float, bool, bool] | None = None
+_OS_CMD_TIMEOUT_S = 10
+
+
+def _reset_browser_status_cache() -> None:
+    """Clear the cached browser availability/connection probe (for tests)."""
+    global _BROWSER_STATUS_CACHE
+    with _BROWSER_STATUS_LOCK:
+        _BROWSER_STATUS_CACHE = None
+
+
+def _get_browser_status_cached() -> tuple[bool, bool]:
+    """Return ``(browser_available, browser_connected)`` with a 5s TTL cache.
+
+    Never launches Chrome; only checks binary presence and performs a read-only
+    CDP status probe at most once per ``_BROWSER_STATUS_TTL_S``.
+    """
+    global _BROWSER_STATUS_CACHE
+    now = time.monotonic()
+    with _BROWSER_STATUS_LOCK:
+        if (
+            _BROWSER_STATUS_CACHE is not None
+            and (now - _BROWSER_STATUS_CACHE[0]) < _BROWSER_STATUS_TTL_S
+        ):
+            return _BROWSER_STATUS_CACHE[1], _BROWSER_STATUS_CACHE[2]
+
+    browser_available = False
+    browser_connected = False
+    try:
+        from frago.browser.cdp.launcher import ChromeLauncher
+
+        launcher = ChromeLauncher()
+        browser_available = launcher.chrome_path is not None
+        status = launcher.get_status()
+        browser_connected = bool(status.get("running", False))
+    except Exception:
+        pass
+
+    with _BROWSER_STATUS_LOCK:
+        _BROWSER_STATUS_CACHE = (time.monotonic(), browser_available, browser_connected)
+    return browser_available, browser_connected
+
+
+def _count_running_tasks() -> int:
+    """Count running sessions purely from SessionOntologyService + in-memory CoreAgent state.
+
+    Zero directory scan, zero disk writes, zero tmux subprocesses.
+    """
+    running_ids: set[str] = set()
+    try:
+        from frago.session.service import get_default_session_service
+
+        svc = get_default_session_service()
+        for rec in svc.list_sessions():
+            if getattr(rec, "lifecycle_state", None) == "running":
+                sid = getattr(rec, "session_id", None)
+                if sid:
+                    running_ids.add(str(sid))
+    except Exception as exc:
+        logger.debug("Ontology running task count skipped: %s", exc)
+
+    try:
+        from frago.server.services import coreagent_runner
+
+        for sid, busy in (coreagent_runner.live_states() or {}).items():
+            if busy:
+                running_ids.add(str(sid))
+    except Exception:
+        pass
+
+    return len(running_ids)
 
 
 class UnsupportedPlatformError(RuntimeError):
@@ -38,28 +114,12 @@ class SystemService:
             - tasks_running: Number of running tasks
         """
         try:
-            from frago.session.models import AgentType, SessionStatus
-            from frago.session.storage import list_sessions
+            # Count running tasks via lightweight ontology store + live in-memory runner state
+            # (zero ~/.frago/sessions scan, zero tmux subprocess, zero disk writes).
+            tasks_running = _count_running_tasks()
 
-            # Count running tasks
-            running_sessions = list_sessions(
-                agent_type=AgentType.CLAUDE,
-                status=SessionStatus.RUNNING,
-                limit=100,
-            )
-            tasks_running = len(running_sessions)
-
-            # Check browser status via CDP
-            browser_available = False
-            browser_connected = False
-            try:
-                from frago.browser.cdp.launcher import ChromeLauncher
-                launcher = ChromeLauncher()
-                browser_available = launcher.chrome_path is not None
-                status = launcher.get_status()
-                browser_connected = status.get("running", False)
-            except Exception:
-                pass
+            # Check browser status via CDP with a short TTL cache (never launches browser)
+            browser_available, browser_connected = _get_browser_status_cached()
 
             # Get CPU and memory usage
             cpu_percent = psutil.cpu_percent(interval=None)
@@ -198,23 +258,24 @@ class SystemService:
 
         if reveal:
             if system == "Darwin":
-                subprocess.run(["open", "-R", path], check=True)
+                subprocess.run(["open", "-R", path], check=True, timeout=_OS_CMD_TIMEOUT_S)
             elif system == "Linux":
                 parent = os.path.dirname(path)
-                subprocess.run(["xdg-open", parent], check=True)
+                subprocess.run(["xdg-open", parent], check=True, timeout=_OS_CMD_TIMEOUT_S)
             elif system == "Windows":
                 subprocess.run(
                     ["explorer", "/select,", path],
                     check=True,
+                    timeout=_OS_CMD_TIMEOUT_S,
                     **get_windows_subprocess_kwargs(),
                 )
             else:
                 raise UnsupportedPlatformError(f"Unsupported platform: {system}")
         else:
             if system == "Darwin":
-                subprocess.run(["open", path], check=True)
+                subprocess.run(["open", path], check=True, timeout=_OS_CMD_TIMEOUT_S)
             elif system == "Linux":
-                subprocess.run(["xdg-open", path], check=True)
+                subprocess.run(["xdg-open", path], check=True, timeout=_OS_CMD_TIMEOUT_S)
             elif system == "Windows":
                 os.startfile(path)  # type: ignore
             else:
@@ -229,9 +290,9 @@ class SystemService:
         """
         system = platform.system()
         if system == "Darwin":
-            subprocess.run(["open", directory], check=True)
+            subprocess.run(["open", directory], check=True, timeout=_OS_CMD_TIMEOUT_S)
         elif system == "Linux":
-            subprocess.run(["xdg-open", directory], check=True)
+            subprocess.run(["xdg-open", directory], check=True, timeout=_OS_CMD_TIMEOUT_S)
         elif system == "Windows":
             os.startfile(directory)  # type: ignore
         else:

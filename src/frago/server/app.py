@@ -37,7 +37,6 @@ from frago.server.routes import (
 )
 from frago.server.services.community_recipe_service import CommunityRecipeService
 from frago.server.services.scheduler_service import SchedulerService
-from frago.server.services.sync_service import SyncService
 from frago.server.services.version_service import VersionCheckService
 from frago.server.state import StateManager
 from frago.server.websocket import MessageType, create_message, manager
@@ -132,6 +131,7 @@ def _wire_timeline_broadcast(register_hook) -> None:
         msg = {
             "type": MessageType.TIMELINE_EVENT,
             "timestamp": frontend_event["timestamp"],
+            "data": frontend_event,
             "event": frontend_event,
         }
         coro = manager.broadcast(msg)
@@ -206,9 +206,9 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     except Exception as e:
         logger.warning("Failed to auto-sync official resources: %s", e)
 
-    # Start sync service (syncs Claude Code sessions to frago storage)
-    sync_service = SyncService.get_instance()
-    await sync_service.start()
+    # SyncService 120s 全盘 5 内核镜像轮询已停用：coreagent/agy 原生目录直搜去重，
+    # 历史 ~/.frago/sessions/ 冷档案仅作兼容只读源；需同步时由 `frago session sync`
+    # 或单场终态增量归档显式调用 SyncService.sync_now / sync_incremental。
 
     # Start community recipe service (60s refresh interval). Nothing here waits
     # on GitHub: startup used to fetch the community list before serving its
@@ -517,7 +517,6 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     await scheduler.stop()
     await version_service.stop()
     await community_service.stop()
-    await sync_service.stop()
 
     await team_sync.stop()
     await queue_patrol.stop()

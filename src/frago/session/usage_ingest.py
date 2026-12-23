@@ -206,54 +206,58 @@ def _resolve_roots(roots: dict[str, Path | None] | None = None) -> dict[str, Pat
     }
 
 
-def _agy_backup_root() -> Path | None:
-    """agy 备份副本的根（``~/.frago/sessions/agy``），不存在返回 ``None``。"""
+def _backup_root_for(source: str) -> Path | None:
+    """指定内核的历史冷归档目录（``~/.frago/sessions/<source>``），不存在返回 ``None``。"""
     try:
-        from frago.session.models import AgentType
         from frago.session.storage import get_session_base_dir
     except Exception:  # pragma: no cover - 备份不可用时只少一层兜底，账照记
         return None
-    root = get_session_base_dir() / AgentType.AGY.value
+    root = get_session_base_dir() / source
     return root if root.is_dir() else None
+
+
+def _agy_backup_root() -> Path | None:
+    """agy 备份副本的根（``~/.frago/sessions/agy``），不存在返回 ``None``。"""
+    return _backup_root_for("agy")
 
 
 def _iter_source_files(
     source: str, root: Path | None, backup_root: Path | None = None
 ) -> Iterator[tuple[Path, str]]:
-    """产出 ``(文件, 归属会话编号)``。agy 的会话编号是目录名，另两家是文件名。
+    """产出 ``(文件, 归属会话编号)``。原生目录优先，冷归档仅作历史兜底。
 
-    agy 原生转录优先；原生目录已经不在的会话，从备份副本
-    ``~/.frago/sessions/agy/<id>/raw.jsonl`` 兜底（方案 §3 允许的那条退路）。备份会被整份
-    重写，所以只在原生缺失时读它，不做对照、不去覆盖已入账的行。
+    原生转录优先读取；仅当会话在原生目录已不存在时，才回退读取冷归档
+    ``~/.frago/sessions/<source>/<id>/raw.jsonl``（不覆盖原生，不重复入账）。
     """
-    if root is None or not root.is_dir():
-        return
-    if source == "agy":
-        native_ids: set[str] = set()
-        for conv_dir in sorted(root.iterdir()):
-            if not conv_dir.is_dir():
-                continue
-            logs_dir = conv_dir / ".system_generated" / "logs"
-            transcript = logs_dir / "transcript.jsonl"
-            if not transcript.is_file():
-                transcript = logs_dir / "transcript_full.jsonl"
-            if transcript.is_file():
-                native_ids.add(conv_dir.name)
-                yield transcript, conv_dir.name
-        if backup_root is not None and backup_root.is_dir():
-            for backup_dir in sorted(backup_root.iterdir()):
-                if not backup_dir.is_dir() or backup_dir.name in native_ids:
+    native_ids: set[str] = set()
+    if root is not None and root.is_dir():
+        if source == "agy":
+            for conv_dir in sorted(root.iterdir()):
+                if not conv_dir.is_dir():
                     continue
-                raw = backup_dir / "raw.jsonl"
-                if raw.is_file():
-                    yield raw, backup_dir.name
-        return
-    for proj_dir in sorted(root.iterdir()):
-        if not proj_dir.is_dir():
-            continue
-        for path in sorted(proj_dir.glob("*.jsonl")):
-            if path.is_file():
-                yield path, path.stem
+                logs_dir = conv_dir / ".system_generated" / "logs"
+                transcript = logs_dir / "transcript.jsonl"
+                if not transcript.is_file():
+                    transcript = logs_dir / "transcript_full.jsonl"
+                if transcript.is_file():
+                    native_ids.add(conv_dir.name)
+                    yield transcript, conv_dir.name
+        else:
+            for proj_dir in sorted(root.iterdir()):
+                if not proj_dir.is_dir():
+                    continue
+                for path in sorted(proj_dir.glob("*.jsonl")):
+                    if path.is_file():
+                        native_ids.add(path.stem)
+                        yield path, path.stem
+
+    if backup_root is not None and backup_root.is_dir():
+        for backup_dir in sorted(backup_root.iterdir()):
+            if not backup_dir.is_dir() or backup_dir.name in native_ids:
+                continue
+            raw = backup_dir / "raw.jsonl"
+            if raw.is_file():
+                yield raw, backup_dir.name
 
 
 def _iter_records(path: Path, offset: int) -> Iterator[tuple[dict[str, Any] | None, int]]:
@@ -527,10 +531,15 @@ def run(
     state = _load_state(state_file)
     files_state: dict[str, Any] = state["files"]
     resolved = _resolve_roots(roots)
-    # 兜底只在真机上开：测试显式注入了根，就不许再去摸真实备份目录。
-    agy_backup = (
-        _agy_backup_root() if roots is None and AGY_BRAIN_DIR is None else None
-    )
+    # 冷归档兜底只在未显式注入测试根时开启（避免单测触及真实家目录）。
+    backup_roots: dict[str, Path | None] = {}
+    if roots is None:
+        if AGY_BRAIN_DIR is None:
+            backup_roots["agy"] = _agy_backup_root()
+        if COREAGENT_SESSIONS_DIR is None:
+            backup_roots["coreagent"] = _backup_root_for("coreagent")
+        if CLAUDE_PROJECTS_DIR == _DEFAULT_CLAUDE_PROJECTS_DIR:
+            backup_roots["claude"] = _backup_root_for("claude")
 
     batch: list[dict[str, Any]] = []
     pending_state: dict[str, Any] = {}
@@ -538,7 +547,7 @@ def run(
     for source in SOURCES:
         per = {"files": 0, "rows_read": 0, "rows_appended": 0, "rows_skipped": 0}
         for path, session_id in _iter_source_files(
-            source, resolved.get(source), agy_backup
+            source, resolved.get(source), backup_roots.get(source)
         ):
             sig = _stat(path)
             if sig is None:
@@ -649,7 +658,14 @@ def sources(
     target = ledger_path or INGEST_LEDGER_PATH
     state_file = state_path or DEFAULT_STATE_PATH
     resolved = _resolve_roots(roots)
-    agy_backup = _agy_backup_root() if roots is None and AGY_BRAIN_DIR is None else None
+    backup_roots: dict[str, Path | None] = {}
+    if roots is None:
+        if AGY_BRAIN_DIR is None:
+            backup_roots["agy"] = _agy_backup_root()
+        if COREAGENT_SESSIONS_DIR is None:
+            backup_roots["coreagent"] = _backup_root_for("coreagent")
+        if CLAUDE_PROJECTS_DIR == _DEFAULT_CLAUDE_PROJECTS_DIR:
+            backup_roots["claude"] = _backup_root_for("claude")
     state = _load_state(state_file)
     files_state = state.get("files", {})
 
@@ -657,7 +673,7 @@ def sources(
 
     report: list[dict[str, Any]] = []
     for source in SOURCES:
-        files = list(_iter_source_files(source, resolved.get(source), agy_backup))
+        files = list(_iter_source_files(source, resolved.get(source), backup_roots.get(source)))
         bucket = per_kernel.get(source, {})
         entry: dict[str, Any] = {
             "source": source,

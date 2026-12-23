@@ -19,19 +19,19 @@ class TestRevealOrOpen:
         with patch("frago.server.services.system_service.platform.system", return_value="Darwin"), \
              patch("frago.server.services.system_service.subprocess.run") as run:
             SystemService.reveal_or_open("/x/y", reveal=True)
-            run.assert_called_once_with(["open", "-R", "/x/y"], check=True)
+            run.assert_called_once_with(["open", "-R", "/x/y"], check=True, timeout=10)
 
     def test_darwin_open_uses_open(self):
         with patch("frago.server.services.system_service.platform.system", return_value="Darwin"), \
              patch("frago.server.services.system_service.subprocess.run") as run:
             SystemService.reveal_or_open("/x/y", reveal=False)
-            run.assert_called_once_with(["open", "/x/y"], check=True)
+            run.assert_called_once_with(["open", "/x/y"], check=True, timeout=10)
 
     def test_linux_reveal_opens_parent_dir(self):
         with patch("frago.server.services.system_service.platform.system", return_value="Linux"), \
              patch("frago.server.services.system_service.subprocess.run") as run:
             SystemService.reveal_or_open("/a/b/c.txt", reveal=True)
-            run.assert_called_once_with(["xdg-open", "/a/b"], check=True)
+            run.assert_called_once_with(["xdg-open", "/a/b"], check=True, timeout=10)
 
     def test_unsupported_platform_raises(self):
         with patch("frago.server.services.system_service.platform.system", return_value="Plan9"), \
@@ -46,7 +46,7 @@ class TestOpenDirectory:
         with patch("frago.server.services.system_service.platform.system", return_value="Linux"), \
              patch("frago.server.services.system_service.subprocess.run") as run:
             SystemService.open_directory("/home/u/.frago")
-            run.assert_called_once_with(["xdg-open", "/home/u/.frago"], check=True)
+            run.assert_called_once_with(["xdg-open", "/home/u/.frago"], check=True, timeout=10)
 
     def test_unsupported_raises(self):
         with patch("frago.server.services.system_service.platform.system", return_value="Haiku"), \

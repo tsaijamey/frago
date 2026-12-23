@@ -97,6 +97,8 @@ MIN_TERM_LEN_CJK = 2
 # 备份里的两代文件名。两个都搜。
 RAW_FILENAME = "raw.jsonl"
 STEPS_FILENAME = "steps.jsonl"
+AGY_TRANSCRIPT_FILENAMES = ("transcript.jsonl", "transcript_full.jsonl")
+RG_TIMEOUT_S = 30
 
 # 备份根下的一级目录 → 会话所属的核。``claude-misc`` 是早期归档出来的一批
 # claude 会话，同源同格式，归到 claude 下。
@@ -591,7 +593,13 @@ def _collect_snippets(path: Path, term_lines: dict[str, set[int]]) -> list[Snipp
 
 
 # ── ripgrep ─────────────────────────────────────────────────────────
-def _rg_command(terms: list[str], root: Path) -> list[str]:
+def _rg_command(
+    terms: list[str],
+    root: Path,
+    *,
+    globs: tuple[str, ...] = (RAW_FILENAME, STEPS_FILENAME),
+    include_hidden: bool = False,
+) -> list[str]:
     cmd = [
         "rg",
         "--null",            # 文件名后跟 NUL，路径里有冒号也不会切错
@@ -606,19 +614,26 @@ def _rg_command(terms: list[str], root: Path) -> list[str]:
         "--no-ignore",
         "--max-count",
         str(RG_MAX_LINES_PER_FILE),
-        "--glob",
-        RAW_FILENAME,
-        "--glob",
-        STEPS_FILENAME,
     ]
+    if include_hidden:
+        cmd.append("--hidden")
+    for pattern in globs:
+        cmd += ["--glob", pattern]
     for term in terms:
         cmd += ["-e", term]
     cmd.append(str(root))
     return cmd
 
 
-def _run_rg(terms: list[str], root: Path) -> tuple[dict[str, dict[str, set[int]]], bool]:
-    """一趟扫完整棵备份树，返回 ``{文件: {关键词: 命中行号集合}}`` 与"是否跑成了"。
+def _run_rg(
+    terms: list[str],
+    root: Path,
+    *,
+    globs: tuple[str, ...] = (RAW_FILENAME, STEPS_FILENAME),
+    include_hidden: bool = False,
+    timeout_s: float = RG_TIMEOUT_S,
+) -> tuple[dict[str, dict[str, set[int]]], bool]:
+    """一趟扫完整棵语料树，返回 ``{文件: {关键词: 命中行号集合}}`` 与"是否跑成了"。
 
     整棵树 4.5 GB 量级，ripgrep 跑一遍两三秒——不必再像从前那样把路径列表分批
     喂进去，让它自己走目录更快也更短。
@@ -627,11 +642,12 @@ def _run_rg(terms: list[str], root: Path) -> tuple[dict[str, dict[str, set[int]]
     lookup = {t.lower(): t for t in terms}
     try:
         proc = subprocess.run(  # noqa: S603 - 参数全部由本模块构造
-            _rg_command(terms, root),
+            _rg_command(terms, root, globs=globs, include_hidden=include_hidden),
             capture_output=True,
             text=True,
             errors="replace",
             check=False,
+            timeout=timeout_s,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         logger.debug("ripgrep invocation failed: %s", exc)
@@ -657,8 +673,22 @@ def _run_rg(terms: list[str], root: Path) -> tuple[dict[str, dict[str, set[int]]
 
 # ── 语料 ────────────────────────────────────────────────────────────
 def backup_root() -> Path:
-    """检索语料的根：frago 的会话备份目录。"""
+    """检索语料的冷归档根：历史 ~/.frago/sessions/ 目录。"""
     return get_session_base_dir()
+
+
+def native_coreagent_root() -> Path:
+    """CoreAgent 原生只读会话目录（~/.frago/coreagent/sessions）。"""
+    from frago.session import coreagent_store
+
+    return coreagent_store.sessions_root()
+
+
+def native_agy_root() -> Path:
+    """agy 原生只读会话目录（~/.gemini/antigravity-cli/brain）。"""
+    from frago.session import agy_store
+
+    return agy_store.brain_root()
 
 
 def _split_location(root: Path, path: Path) -> tuple[str, str] | None:
@@ -675,19 +705,82 @@ def _split_location(root: Path, path: Path) -> tuple[str, str] | None:
     return core, rel.parts[1]
 
 
-def count_sessions(root: Path) -> int:
-    """语料里有多少场会话——报给用户看"这一趟翻了多大的堆"。"""
-    total = 0
-    for core_dir in _CORE_DIRS:
-        path = root / core_dir
-        if not path.is_dir():
-            continue
+def _split_native_coreagent(root: Path, path: Path) -> tuple[str, str] | None:
+    """把 CoreAgent 原生路径 ``<root>/<cwd_encoded>/<sid>.jsonl`` 拆成 ``("coreagent", sid)``。"""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return None
+    if len(rel.parts) != 2 or path.suffix != ".jsonl":
+        return None
+    return "coreagent", path.stem
+
+
+def _split_native_agy(root: Path, path: Path) -> tuple[str, str] | None:
+    """把 agy 原生路径 ``<root>/<conv_id>/.system_generated/logs/transcript*.jsonl`` 拆成 ``("agy", conv_id)``。"""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return None
+    if (
+        len(rel.parts) == 4
+        and rel.parts[1] == ".system_generated"
+        and rel.parts[2] == "logs"
+        and rel.parts[3] in AGY_TRANSCRIPT_FILENAMES
+    ):
+        return "agy", rel.parts[0]
+    return None
+
+
+def _is_native_file(path: Path) -> bool:
+    return path.name not in (RAW_FILENAME, STEPS_FILENAME)
+
+
+def count_sessions(
+    root: Path,
+    *,
+    coreagent_root: Path | None = None,
+    agy_root: Path | None = None,
+) -> int:
+    """语料里有多少场去重后的会话——报给用户看"这一趟翻了多大的堆"。"""
+    seen: set[tuple[str, str]] = set()
+    if root.is_dir():
+        for core_dir, core_name in _CORE_DIRS.items():
+            path = root / core_dir
+            if not path.is_dir():
+                continue
+            try:
+                with os.scandir(path) as entries:
+                    for entry in entries:
+                        if entry.is_dir():
+                            seen.add((core_name, entry.name))
+            except OSError as exc:
+                logger.debug("session count failed for %s: %s", path, exc)
+
+    if coreagent_root is not None and coreagent_root.is_dir():
         try:
-            with os.scandir(path) as entries:
-                total += sum(1 for e in entries if e.is_dir())
+            for proj_dir in coreagent_root.iterdir():
+                if not proj_dir.is_dir():
+                    continue
+                for jsonl in proj_dir.glob("*.jsonl"):
+                    if jsonl.is_file():
+                        seen.add(("coreagent", jsonl.stem))
         except OSError as exc:
-            logger.debug("session count failed for %s: %s", path, exc)
-    return total
+            logger.debug("native coreagent session count failed for %s: %s", coreagent_root, exc)
+
+    if agy_root is not None and agy_root.is_dir():
+        try:
+            with os.scandir(agy_root) as entries:
+                for entry in entries:
+                    if not entry.is_dir():
+                        continue
+                    logs_dir = Path(entry.path) / ".system_generated" / "logs"
+                    if any((logs_dir / fn).is_file() for fn in AGY_TRANSCRIPT_FILENAMES):
+                        seen.add(("agy", entry.name))
+        except OSError as exc:
+            logger.debug("native agy session count failed for %s: %s", agy_root, exc)
+
+    return len(seen)
 
 
 # ── 命中会话的元数据 ────────────────────────────────────────────────
@@ -856,7 +949,20 @@ class _Candidate:
 
     @property
     def hit_lines(self) -> int:
-        return sum(len({ln for lines in tl.values() for ln in lines}) for tl in self.files.values())
+        # 同一会话若同时存在于原生目录和冷归档 raw.jsonl，不因双份副本翻倍计分；
+        # 仅保留原生优先的去重集合，steps.jsonl 作为互补世代照常累加。
+        native_max = 0
+        raw_max = 0
+        steps_total = 0
+        for path, tl in self.files.items():
+            line_count = len({ln for lines in tl.values() for ln in lines})
+            if path.name == STEPS_FILENAME:
+                steps_total += line_count
+            elif path.name == RAW_FILENAME:
+                raw_max = max(raw_max, line_count)
+            else:
+                native_max = max(native_max, line_count)
+        return (native_max or raw_max) + steps_total
 
     @property
     def capped(self) -> bool:
@@ -867,7 +973,14 @@ class _Candidate:
 
     @property
     def primary(self) -> Path:
-        """代表这场会话的文件：有原文副本就用原文，没有才退到加工副本。"""
+        """代表这场会话的文件：原生转录优先，其次冷归档原文，最后加工副本。"""
+        # agy 原生目录里优先 transcript.jsonl（其次 transcript_full.jsonl）
+        for path in self.files:
+            if path.name == "transcript.jsonl":
+                return path
+        for path in self.files:
+            if _is_native_file(path):
+                return path
         for path in self.files:
             if path.name == RAW_FILENAME:
                 return path
@@ -880,45 +993,98 @@ def search_backup(
     since_ts: float | None = None,
     top: int = 10,
     root: Path | None = None,
+    coreagent_root: Path | None = None,
+    agy_root: Path | None = None,
+    include_native: bool | None = None,
 ) -> tuple[list[SessionHit], int, list[str]]:
-    """在会话备份里搜这批关键词。返回 ``(命中, 语料里的会话数, 告警)``。
+    """在会话冷归档与原生只读目录里搜这批关键词（按 session_id 去重）。
 
-    顺序是**先扫后筛**：ripgrep 一趟扫完整棵树，再只对命中的那几个文件去取时间、
-    标题、上下文。反过来（先按时间筛出文件再扫）要把上万个文件挨个打开读时间，
-    为了一个可能根本没人给的 ``--days`` 付全量代价。
+    顺序是**先扫后筛**：ripgrep 扫过活跃搜索根，再只对命中的那几个文件去取时间、
+    标题、上下文。当 ``root`` 未显式指定时，自动把 CoreAgent 与 agy 的原生只读目录
+    纳入搜索根，同时保留历史 ``~/.frago/sessions/`` 冷归档作为兼容只读源。
     """
     warnings: list[str] = []
     corpus = root or backup_root()
-    if not corpus.is_dir():
+    if include_native is None:
+        include_native = root is None or coreagent_root is not None or agy_root is not None
+
+    resolved_coreagent: Path | None = None
+    resolved_agy: Path | None = None
+    if include_native:
+        resolved_coreagent = (
+            coreagent_root if coreagent_root is not None else native_coreagent_root()
+        )
+        resolved_agy = agy_root if agy_root is not None else native_agy_root()
+
+    active_roots = [
+        p
+        for p in (corpus, resolved_coreagent, resolved_agy)
+        if p is not None and p.is_dir()
+    ]
+    if not active_roots:
         return [], 0, [f"会话备份目录不在：{corpus}"]
 
     # 语料规模不靠 ripgrep 数，先数出来——缺 ripgrep 时照样报真数，NEVER 报成 0 场。
-    scanned = count_sessions(corpus)
+    scanned = count_sessions(
+        corpus,
+        coreagent_root=resolved_coreagent,
+        agy_root=resolved_agy,
+    )
     if shutil.which("rg") is None:
         return [], scanned, [
             "ripgrep (rg) 不在 PATH 上，检索没跑。shell 里 which rg 有输出不等于真装了 "
             "ripgrep——那可能是 shell 函数或别名，frago 起的子进程看不到"
         ]
 
-    per_file, ok = _run_rg(terms, corpus)
-    if not ok:
+    # 同一场会话跨原生目录与历史冷归档按 session_id 去重合并（原生文件优先）。
+    candidates_by_sid: dict[str, _Candidate] = {}
+    any_rg_ok = False
+
+    def _merge_matches(
+        per_file: dict[str, dict[str, set[int]]],
+        splitter: Any,
+        base: Path,
+    ) -> None:
+        for path_text, term_lines in per_file.items():
+            path = Path(path_text)
+            split = splitter(base, path)
+            if split is None:
+                continue
+            core, session_id = split
+            candidate = candidates_by_sid.get(session_id)
+            if candidate is None:
+                candidate = _Candidate(core=core, session_id=session_id)
+                candidates_by_sid[session_id] = candidate
+            candidate.files[path] = term_lines
+
+    if resolved_coreagent is not None and resolved_coreagent.is_dir():
+        per_file, ok = _run_rg(terms, resolved_coreagent, globs=("*.jsonl",))
+        if ok:
+            any_rg_ok = True
+            _merge_matches(per_file, _split_native_coreagent, resolved_coreagent)
+
+    if resolved_agy is not None and resolved_agy.is_dir():
+        per_file, ok = _run_rg(
+            terms,
+            resolved_agy,
+            globs=AGY_TRANSCRIPT_FILENAMES,
+            include_hidden=True,
+        )
+        if ok:
+            any_rg_ok = True
+            _merge_matches(per_file, _split_native_agy, resolved_agy)
+
+    if corpus.is_dir():
+        per_file, ok = _run_rg(terms, corpus)
+        if ok:
+            any_rg_ok = True
+            _merge_matches(per_file, _split_location, corpus)
+
+    if not any_rg_ok:
         return [], scanned, ["ripgrep 跑失败了，这一趟没有结果"]
 
-    # 同一场会话的两代文件合并成一个候选。
-    candidates: dict[tuple[str, str], _Candidate] = {}
-    for path_text, term_lines in per_file.items():
-        path = Path(path_text)
-        split = _split_location(corpus, path)
-        if split is None:
-            continue
-        core, session_id = split
-        candidate = candidates.setdefault(
-            (core, session_id), _Candidate(core=core, session_id=session_id)
-        )
-        candidate.files[path] = term_lines
-
     ranked = sorted(
-        candidates.values(),
+        candidates_by_sid.values(),
         key=lambda c: (len(c.matched_terms), c.hit_lines),
         reverse=True,
     )
@@ -954,7 +1120,7 @@ def search_backup(
     degraded_count = 0
     for candidate, moment in chosen:
         primary = candidate.primary
-        degraded = primary.name != RAW_FILENAME
+        degraded = primary.name == STEPS_FILENAME
         if degraded:
             degraded_count += 1
 
@@ -1012,8 +1178,11 @@ def search_sessions(
     model: str | None = None,
     expand_timeout_s: float = EXPAND_TIMEOUT_S,
     root: Path | None = None,
+    coreagent_root: Path | None = None,
+    agy_root: Path | None = None,
+    include_native: bool | None = None,
 ) -> SearchResult:
-    """一句话 → 关键词 → 扫遍会话备份 → 排序。
+    """一句话 → 关键词 → 扫遍会话语料（原生只读 + 历史冷归档去重）→ 排序。
 
     ``terms`` 显式给出时跳过模型扩展；``expand=False`` 则直接用原句切词。
     """
@@ -1041,7 +1210,15 @@ def search_sessions(
         )
 
     since_ts = time.time() - days * 86400 if days else None
-    hits, scanned, warnings = search_backup(plan.terms, since_ts=since_ts, top=top, root=corpus)
+    hits, scanned, warnings = search_backup(
+        plan.terms,
+        since_ts=since_ts,
+        top=top,
+        root=root,
+        coreagent_root=coreagent_root,
+        agy_root=agy_root,
+        include_native=include_native,
+    )
 
     return SearchResult(
         query=query,

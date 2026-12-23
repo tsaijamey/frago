@@ -122,14 +122,18 @@ class SyncService:
                 # Timeout means continue to next sync
                 continue
 
-    def sync_incremental(self) -> dict[str, Any]:
-        """Run one thread-safe incremental sync cycle using this singleton's mtime caches."""
-        return self._do_sync()
+    def sync_incremental(self, *, include_native_retained: bool = False) -> dict[str, Any]:
+        """Run one thread-safe incremental sync cycle using this singleton's mtime caches.
 
-    def _do_sync(self) -> dict[str, Any]:
+        By default skips duplicating self-retained native kernels (``coreagent`` / ``agy``),
+        which are searched and ingested directly from their native directories.
+        """
+        return self._do_sync(include_native_retained=include_native_retained)
+
+    def _do_sync(self, *, include_native_retained: bool = False) -> dict[str, Any]:
         """Perform synchronization (runs in thread pool, serialized by ``_sync_lock``).
 
-        Covers every core; one failing NEVER stops the others.
+        Covers every active rolling-retention core; one failing NEVER stops the others.
 
         Returns:
             Sync result dictionary
@@ -143,9 +147,14 @@ class SyncService:
             sync_jobs = [
                 ("opencode", self._sync_opencode),
                 ("codex", self._sync_codex),
-                ("coreagent", self._sync_coreagent),
-                ("agy", self._sync_agy),
             ]
+            if include_native_retained:
+                sync_jobs.extend(
+                    [
+                        ("coreagent", self._sync_coreagent),
+                        ("agy", self._sync_agy),
+                    ]
+                )
             if not is_kernel_disabled("claude"):
                 sync_jobs.insert(
                     0,
