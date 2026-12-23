@@ -3576,7 +3576,10 @@
       "waitTimeout": "等太久了，还是没等到会话编号",
       "launchFailed": "这一场没起来",
       "imageUnreadable": "图片读不出来",
-      "sendFailed": "发送没成功，已保留内容可重试"
+      "sendFailed": "发送没成功，已保留内容可重试",
+      "observerFetchFailed": "暂时无法获取旁路观察进展，请稍后重试",
+      "forYouFetchFailed": "暂时无法刷新待你处理列表，点击重试",
+      "stopChildFailed": "暂时未能停止该子任务，请稍后重试"
     },
     "notice": {
       "offlineReconciling": "实时连接已断开，正在恢复并同步最新进展…",
@@ -3600,6 +3603,7 @@
         "reconcile_unconfirmed": "已核对，刚才的内容尚未送达，已保留内容可重试",
         "queue_add_failed": "刚才的排队消息未能加入，已保留内容可重试",
         "queue_delete_failed": "未能取消该排队消息，请稍后重试",
+        "queue_reorder_failed": "未能调整排队顺序，已恢复原顺序，请稍后重试",
         "queue_resume_failed": "未能恢复队列投递，请稍后重试",
         "decision_submit_failed": "刚才的选择未能送达，请重新确认",
         "unknown_error": "刚才的操作未能送达，已保留内容可重试"
@@ -3666,11 +3670,15 @@
     },
     "origin": {
       "human": "直连",
+      "terminal": "终端",
+      "web": "网页",
+      "channel": "渠道",
       "employee": "数字员工",
       "worker": "子任务",
       "schedule": "定时",
       "pair": "结对",
-      "hook": "钩子"
+      "hook": "钩子",
+      "unknown": "其他"
     }
   },
   "tmuxSessions": {

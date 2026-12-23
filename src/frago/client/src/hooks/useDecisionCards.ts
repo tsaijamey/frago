@@ -12,30 +12,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { submitDecisionCard } from '@/commands/sessionCommands';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { DecisionAnswer, DecisionCardHost } from '@/components/sessionWorkbench/DecisionCard';
-import { getIntentLifecycleState, isIntentActive } from '@/ontology/runtime';
+import {
+  extractHumanReplyText,
+  getIntentLifecycleState,
+  isIntentActive,
+} from '@/ontology/runtime';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
-import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 import { isCardAnswer } from '@/utils/decisionBlock';
 
-const RELAY_PREFIX = '【frago team】';
-
-export function humanReplyText(r: WorkbenchRecord): string | null {
-  if (r.agent_path.length) return null;
-  const p = r.payload;
-  let text: unknown = null;
-  if (r.kind === 'user.say') {
-    if (typeof p.command === 'string' && p.command) return null;
-    text = p.text;
-  } else if (r.kind === 'context.inject' && p.channel === 'queued_command') {
-    text = p.body;
-  }
-  if (typeof text !== 'string' || !text.trim()) return null;
-  const { text: withoutBlocks, callbacks } = splitAllLeadingBlocks(text);
-  if (callbacks.length > 0 && !withoutBlocks.trim()) return null;
-  const effective = withoutBlocks.trim() ? withoutBlocks : text;
-  if (effective.startsWith(RELAY_PREFIX)) return null;
-  return effective;
-}
+/** 全站唯一人类回复正文提取函数（直接复用前端本体 runtime.extractHumanReplyText）。 */
+export const humanReplyText = extractHumanReplyText;
 
 function canHostDecisionCard(r: WorkbenchRecord): boolean {
   if (r.agent_path.length) return false;

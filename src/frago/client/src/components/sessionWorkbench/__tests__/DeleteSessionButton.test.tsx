@@ -83,7 +83,7 @@ describe('Delete session（菜单项）', () => {
     const fetchMock = mockDelete({ ok: true, body: DELETED });
     openDelete();
 
-    expect(screen.getByText('删除这场会话？')).toBeTruthy();
+    expect(screen.getByText('删除这项任务？')).toBeTruthy();
     expect(screen.getByText('它的记录和标注都会删掉，不能撤回。')).toBeTruthy();
     expect(fetchMock).not.toHaveBeenCalled();
   });

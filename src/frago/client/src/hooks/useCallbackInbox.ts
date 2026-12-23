@@ -215,7 +215,13 @@ export function useCallbackInbox(
   }, []);
 
   const inbox = useMemo<CallbackInboxSummary>(() => {
-    if (sessionId && entry?.inbox.loaded && (syncedSid === sessionId || !initialSummary)) {
+    if (
+      sessionId &&
+      entry?.inbox.loaded &&
+      (syncedSid === sessionId ||
+        !initialSummary ||
+        entry.inbox.inboxRev > (initialSummary.inbox_rev ?? 0))
+    ) {
       return {
         count: entry.inbox.count,
         blocked_reason: entry.inbox.blocked_reason,

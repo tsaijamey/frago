@@ -51,6 +51,19 @@ export const MessageType = {
   // 同源配方页面轻量自动化动作桥（cursor / click / scroll / type / overlay / abort）
   RECIPE_UI_ACTION: 'recipe_ui_action',
 
+  // Agent session events (unified streaming)
+  AGENT_TEXT_DELTA: 'agent_text_delta',
+  AGENT_TOOL_EXECUTING: 'agent_tool_executing',
+  AGENT_TOOL_RESULT: 'agent_tool_result',
+  AGENT_SESSION_STATUS: 'agent_session_status',
+  AGENT_SESSION_RESOLVED: 'agent_session_resolved',
+  AGENT_USER_MESSAGE: 'agent_user_message',
+
+  // Init events
+  INIT_PROGRESS: 'init_progress',
+  INIT_STEP_COMPLETE: 'init_step_complete',
+  INIT_ERROR: 'init_error',
+
   // PA events (Primary Agent lifecycle)
   PA_INGESTION: 'pa_ingestion',
   PA_DECISION: 'pa_decision',
@@ -63,13 +76,13 @@ export const MessageType = {
 
   // Data push events (for cache updates)
   DATA_INITIAL: 'data_initial',
+  DATA_TASKS: 'data_tasks',
+  DATA_DASHBOARD: 'data_dashboard',
   DATA_RECIPES: 'data_recipes',
   DATA_SKILLS: 'data_skills',
   DATA_COMMUNITY_RECIPES: 'data_community_recipes',
   DATA_VERSION: 'data_version',
   DATA_UPDATE_STATUS: 'data_update_status',
-  // 本机 Claude Code 订阅额度，服务端每十分钟探一次，只在数变了时推。
-  DATA_CLAUDE_USAGE: 'data_claude_usage',
   // 每日模型能力排名与本机 Harness 官方订阅实探更新广播
   DATA_MODEL_RANKING_UPDATED: 'data_model_ranking_updated',
   DATA_HARNESS_SUBSCRIPTIONS_UPDATED: 'data_harness_subscriptions_updated',
@@ -83,6 +96,8 @@ export interface WebSocketMessage {
   task_id?: string;
   status?: string;
   data?: Record<string, unknown>;
+  /** 对齐后端 TIMELINE_EVENT 顶层 event 载荷字段。 */
+  event?: Record<string, unknown>;
 }
 
 type MessageHandler = (message: WebSocketMessage) => void;

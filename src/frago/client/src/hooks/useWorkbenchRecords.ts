@@ -424,6 +424,7 @@ export function useWorkbenchRecords(
         useSessionLedgerStore.getState().applyRecordsSnapshot(sid, firstBatch, {
           reset: true,
           hasOlder: nextHasOlder,
+          windowKind: 'full_tail',
         });
         if (!firstBatch.length) {
           hotUntil.current = Math.max(hotUntil.current, Date.now() + EMPTY_WAIT_MS);
@@ -463,6 +464,7 @@ export function useWorkbenchRecords(
       useSessionLedgerStore.getState().applyRecordsSnapshot(sid, batch, {
         reset: true,
         hasOlder: nextHasOlder,
+        windowKind: 'full_tail',
       });
       hotUntil.current = Date.now() + HOT_WINDOW_MS;
       return batch.length;
@@ -541,6 +543,7 @@ export function useWorkbenchRecords(
     useSessionLedgerStore.getState().setActiveSession(sessionId);
     const existing = useSessionLedgerStore.getState().sessionsById[sessionId];
     const hasWarm = Boolean(existing?.records.loaded);
+    const isFullTail = existing?.records.windowKind === 'full_tail';
 
     if (hasWarm) {
       setLoading(false);
@@ -548,10 +551,11 @@ export function useWorkbenchRecords(
       const hasTruncatedPreview = existing.records.items.some((r) =>
         Boolean(r.payload?._cache_truncated)
       );
-      if (existing.records.items.length > 0 && !hasTruncatedPreview) {
+      if (isFullTail && existing.records.items.length > 0 && !hasTruncatedPreview) {
         void appendNewer(sessionId);
       } else {
-        // P1-3：冷启动缓存含 32KB 工具输出裁剪预览时，后台静默补拉完整尾页（零 loading 闪烁）
+        // partial_probe（浮窗 40 条）/ hydrated_tail（L2 120 条）/ 含 32KB 裁剪预览：
+        // 秒显已有预览，但仍后台静默拉取完整 200 条尾页并按需 backfillOlderPages，升级为 full_tail。
         void loadTail(sessionId, { silent: true, signal: controller?.signal });
       }
     } else {

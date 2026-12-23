@@ -606,13 +606,34 @@ function renderHeader() {
     }
 }
 
+const KNOWN_SESSION_ORIGINS = new Set([
+    "human",
+    "terminal",
+    "web",
+    "worker",
+    "schedule",
+    "channel",
+    "unknown",
+]);
+
+function normalizeSessionOrigin(origin) {
+    const clean = typeof origin === "string" ? origin.trim().toLowerCase() : "";
+    if (KNOWN_SESSION_ORIGINS.has(clean)) return clean;
+    if (clean === "subagent") return "worker";
+    return "human";
+}
+
+function isBackgroundWorkerOrigin(session) {
+    return normalizeSessionOrigin(session?.origin) === "worker";
+}
+
 function filteredSessions() {
     const q = state.sessionSearch.trim().toLowerCase();
     return state.sessions.filter((s) => {
-        if (!state.showWorkers && (s.origin === "worker" || s.origin === "subagent")) {
+        if (!state.showWorkers && isBackgroundWorkerOrigin(s)) {
             return false;
         }
-        if (state.sessionFilter === "running" && s.status !== "running") {
+        if (state.sessionFilter === "running" && s.running !== true && s.status !== "running") {
             return false;
         }
         if (state.sessionFilter === "recent") {
@@ -1572,7 +1593,7 @@ function renderChatStream({ force = false } = {}) {
             const quick = document.createElement("div");
             quick.className = "empty-quick-list";
             const recent = state.sessions
-                .filter((s) => s.origin !== "worker" && s.origin !== "subagent")
+                .filter((s) => !isBackgroundWorkerOrigin(s))
                 .slice(0, 4);
             for (const s of recent) {
                 const btn = document.createElement("button");

@@ -3,7 +3,9 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-li
 import DecisionInboxView from '../DecisionInboxView';
 import { TestRail, fakeForYou } from './railTestKit';
 import { useDecisionInbox } from '@/hooks/useDecisionInbox';
+import { getSessionSyncEngine, resetSessionSyncEngine } from '@/services/sessionSyncEngine';
 import { usePageStore } from '@/stores/pageStore';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type {
   DecisionInboxCounts,
   DecisionInboxItem,
@@ -181,6 +183,8 @@ beforeAll(async () => {
 beforeEach(() => {
   wsHandlers.clear();
   vi.clearAllMocks();
+  resetSessionSyncEngine();
+  useSessionLedgerStore.getState().reset();
   usePageStore.setState({
     currentPage: 'session_workbench',
     workbenchSessionId: null,
@@ -189,6 +193,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  resetSessionSyncEngine();
   vi.restoreAllMocks();
 });
 
@@ -557,12 +562,16 @@ describe('DecisionInboxView 全流程交互、不可逆确认与仅可逆撤回'
     expect(screen.getByTestId('inbox-queue-empty')).toBeTruthy();
     expect(screen.getByTestId('inbox-ctx-empty')).toBeTruthy();
 
-    // 5) WS DECISION_INBOX_UPDATE 实时刷新
+    // 5) WS DECISION_INBOX_UPDATE 经 L2 SessionSyncEngine 驱动实时刷新
+    getSessionSyncEngine().start();
     const initialCalls = apiMocks.getDecisionInbox.mock.calls.length;
     await act(async () => {
       wsHandlers.get('decision_inbox_update')?.forEach((fn) => fn({ type: 'decision_inbox_update' }));
     });
-    await waitFor(() => expect(apiMocks.getDecisionInbox.mock.calls.length).toBeGreaterThan(initialCalls));
+    await waitFor(
+      () => expect(apiMocks.getDecisionInbox.mock.calls.length).toBeGreaterThan(initialCalls),
+      { timeout: 2000 }
+    );
   });
 });
 

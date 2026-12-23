@@ -209,9 +209,9 @@ export interface ComposerProps {
     employees?: string[]
   ) => Promise<unknown>;
   /** 从会话自有消息队列中删除指定消息。 */
-  onRemoveQueueItem?: (itemId: string) => void | Promise<void>;
+  onRemoveQueueItem?: (itemId: string) => void | Promise<unknown>;
   /** 调整会话自有消息队列中的顺序。 */
-  onMoveQueueItem?: (itemId: string, direction: 'up' | 'down') => void | Promise<void>;
+  onMoveQueueItem?: (itemId: string, direction: 'up' | 'down') => void | Promise<unknown>;
   /** 输入区上方的异步回执只读收件箱摘要（与 Next Task 人类队列物理分轨）。 */
   callbackInbox?: CallbackInboxSummary | null;
   /** 当存在待拍板决策卡时置为 true，收件箱与运行中子会话清单收拢为卡外低扰动单行提示。 */

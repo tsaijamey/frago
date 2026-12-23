@@ -12,11 +12,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { fetchSessionDispatches } from '@/api/client';
 import { stopSessionRun, type StopRunResult } from '@/hooks/useStopSessionRun';
+import i18n from '@/i18n';
 import {
   emptySessionDispatchesProjection,
   type DispatchRunProjection,
 } from '@/ontology/runtime';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
+import { useUIStore } from '@/stores/uiStore';
 import type { SessionDispatchesSummary } from '@/types/api';
 
 const EMPTY_DISPATCHES: SessionDispatchesSummary = emptySessionDispatchesProjection();
@@ -201,8 +203,16 @@ export function useSessionDispatches(
         if (parentSid) {
           void executeReload(parentSid, false);
         }
+        if (!res.stopped) {
+          useUIStore
+            .getState()
+            .showToast(i18n.t('workbench.errors.stopChildFailed'), 'error');
+        }
         return res;
       } catch {
+        useUIStore
+          .getState()
+          .showToast(i18n.t('workbench.errors.stopChildFailed'), 'error');
         return null;
       }
     },

@@ -263,23 +263,23 @@ describe('EmployeesPage (PM-RELEASE-20261202-EMPLOYEE-GRID-MODAL-1)', () => {
     fireEvent.click(screen.getByTestId('emp-focus-new-session-btn'));
 
     await waitFor(() => {
-      expect(screen.getByTestId('launch-employee-dialog')).toBeInTheDocument();
+      expect(screen.getByTestId('new-session-inline')).toBeInTheDocument();
     });
 
-    // 验证极简收敛：不再出现 Auto-injected Business Context 与 5 按钮平铺，底部只有紧凑参数条
+    // 验证极简收敛：统一内联起始页不展示 Auto-injected Business Context 折叠块，底部只有紧凑参数条
     expect(screen.queryByTestId('employee-context-toggle')).not.toBeInTheDocument();
-    expect(screen.getByTestId('launch-slim-params')).toBeInTheDocument();
-    expect(screen.getByTestId('launch-kernel-trigger')).toBeInTheDocument();
+    expect(screen.getByTestId('ns-unified-params')).toBeInTheDocument();
+    expect(screen.getByTestId('ns-kernel-trigger')).toBeInTheDocument();
 
     // 按需展开内核下拉与工作目录抽屉
-    fireEvent.click(screen.getByTestId('launch-kernel-trigger'));
-    expect(screen.getByTestId('launch-kernel-menu')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('ns-kernel-trigger'));
+    expect(screen.getByTestId('ns-kernel-menu')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('employee-toggle-browse-dirs'));
-    expect(screen.getByTestId('launch-cwd-drawer')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('ns-cwd-toggle'));
+    expect(screen.getByTestId('ns-cwd-drawer')).toBeInTheDocument();
 
     // 点击顶栏「详情设置」直达两栏员工详情设置宽浮窗
-    fireEvent.click(screen.getByTestId('launch-detail-settings-btn'));
+    fireEvent.click(screen.getByTestId('emp-focus-new-detail-btn'));
     await waitFor(() => {
       expect(screen.getByTestId('employee-detail-dialog')).toBeInTheDocument();
     });

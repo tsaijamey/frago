@@ -53,6 +53,7 @@ export function classifyHttpErrorCode(
   if (status >= 500) return 'server_unavailable';
   if (kind === 'queue_add') return 'queue_add_failed';
   if (kind === 'queue_delete') return 'queue_delete_failed';
+  if (kind === 'queue_reorder') return 'queue_reorder_failed';
   if (kind === 'queue_resume') return 'queue_resume_failed';
   if (kind === 'decision_answer') return 'decision_submit_failed';
   return 'send_rejected';
@@ -236,6 +237,8 @@ export async function sendSessionMessage(params: SendCommandParams): Promise<Sen
       item_id?: string;
       items?: LedgerQueuedItem[];
       queue_rev?: number;
+      effective_blocked_by_card?: boolean;
+      head_is_card_answer?: boolean;
       server_boot_id?: string;
     };
 
@@ -247,6 +250,8 @@ export async function sendSessionMessage(params: SendCommandParams): Promise<Sen
         abortEpoch: typeof body.abort_epoch === 'number' ? body.abort_epoch : undefined,
         queueSuspended: body.queue_suspended,
         blockReason: body.block_reason,
+        effectiveBlockedByCard: body.effective_blocked_by_card,
+        headIsCardAnswer: body.head_is_card_answer,
         serverBootId: body.server_boot_id ?? null,
         allowUnversioned: typeof body.queue_rev !== 'number',
       });
@@ -495,11 +500,30 @@ export async function interruptSendSessionMessage(params: {
     }
     const body = (await res.json()) as {
       abort_epoch?: number;
+      queue_rev?: number;
+      items?: LedgerQueuedItem[];
       queue_suspended?: boolean;
       block_reason?: string | null;
+      effective_blocked_by_card?: boolean;
+      head_is_card_answer?: boolean;
+      server_boot_id?: string;
     };
     const latest = useSessionLedgerStore.getState();
     latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled');
+    if (Array.isArray(body.items) || typeof body.queue_rev === 'number') {
+      const currentQueueItems = latest.sessionsById[sessionId]?.queue.items ?? [];
+      latest.applyQueueSnapshot(sessionId, {
+        items: Array.isArray(body.items) ? body.items : currentQueueItems,
+        queueRev: typeof body.queue_rev === 'number' ? body.queue_rev : undefined,
+        abortEpoch: typeof body.abort_epoch === 'number' ? body.abort_epoch : undefined,
+        queueSuspended: body.queue_suspended,
+        blockReason: body.block_reason ?? null,
+        effectiveBlockedByCard: body.effective_blocked_by_card,
+        headIsCardAnswer: body.head_is_card_answer,
+        serverBootId: body.server_boot_id ?? null,
+        allowUnversioned: typeof body.queue_rev !== 'number',
+      });
+    }
     latest.applyRuntimeSnapshot(
       sessionId,
       {
@@ -507,7 +531,7 @@ export async function interruptSendSessionMessage(params: {
         queueSuspended: body.queue_suspended,
         blockReason: body.block_reason ?? null,
       },
-      { abortEpoch: body.abort_epoch }
+      { abortEpoch: body.abort_epoch, serverBootId: body.server_boot_id ?? null }
     );
     const engine = getSessionSyncEngine();
     if (engine.isStarted()) {
@@ -622,6 +646,8 @@ export async function enqueueSessionMessageCommand(params: {
       abort_epoch?: number;
       queue_suspended?: boolean;
       block_reason?: string | null;
+      effective_blocked_by_card?: boolean;
+      head_is_card_answer?: boolean;
       server_boot_id?: string;
     };
     const latest = useSessionLedgerStore.getState();
@@ -634,6 +660,8 @@ export async function enqueueSessionMessageCommand(params: {
       abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
       queueSuspended: data.queue_suspended,
       blockReason: data.block_reason,
+      effectiveBlockedByCard: data.effective_blocked_by_card,
+      headIsCardAnswer: data.head_is_card_answer,
       serverBootId: data.server_boot_id ?? null,
       allowUnversioned: typeof data.queue_rev !== 'number',
     });
@@ -702,6 +730,8 @@ export async function removeSessionQueueItemCommand(
       abort_epoch?: number;
       queue_suspended?: boolean;
       block_reason?: string | null;
+      effective_blocked_by_card?: boolean;
+      head_is_card_answer?: boolean;
       server_boot_id?: string;
     };
     const latest = useSessionLedgerStore.getState();
@@ -712,6 +742,8 @@ export async function removeSessionQueueItemCommand(
       abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
       queueSuspended: data.queue_suspended,
       blockReason: data.block_reason,
+      effectiveBlockedByCard: data.effective_blocked_by_card,
+      headIsCardAnswer: data.head_is_card_answer,
       serverBootId: data.server_boot_id ?? null,
       allowUnversioned: typeof data.queue_rev !== 'number',
     });
@@ -734,41 +766,82 @@ export async function reorderSessionQueueCommand(
   orderedItems: LedgerQueuedItem[]
 ): Promise<boolean> {
   if (!sessionId) return false;
-  useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
-    items: orderedItems,
-    allowUnversioned: true,
+  const now = Date.now();
+  const clientIntentId = nextClientIntentId('optimistic-reorder');
+  const store = useSessionLedgerStore.getState();
+
+  // Gate 3 合规：通过 OptimisticIntent 投影重排预览，严禁 allowUnversioned: true 直写权威 queue 切片
+  store.addOptimisticIntent({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_reorder',
+    text: '',
+    lifecycleState: 'queued_local',
+    reorderedItemIds: orderedItems.map((it) => it.id),
+    source: 'composer',
+    createdAt: now,
+    updatedAt: now,
   });
+  const lock = inFlightRegistry.register({
+    clientIntentId,
+    sessionId,
+    kind: 'queue_reorder',
+    startedAt: now,
+  });
+  store.transitionOptimisticIntent(sessionId, clientIntentId, 'in_flight', { nowMs: now });
+
   try {
     const res = await fetch(
       `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/queue`,
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
+        signal: lock.controller.signal,
         body: JSON.stringify({ item_ids: orderedItems.map((it) => it.id) }),
       }
     );
-    if (!res.ok) return false;
+    if (!res.ok) {
+      useSessionLedgerStore
+        .getState()
+        .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+          errorCode: 'queue_reorder_failed',
+        });
+      return false;
+    }
     const data = (await res.json()) as {
       items?: LedgerQueuedItem[];
       queue_rev?: number;
       abort_epoch?: number;
       queue_suspended?: boolean;
       block_reason?: string | null;
+      effective_blocked_by_card?: boolean;
+      head_is_card_answer?: boolean;
       server_boot_id?: string;
     };
-    useSessionLedgerStore.getState().applyQueueSnapshot(sessionId, {
+    const latest = useSessionLedgerStore.getState();
+    latest.transitionOptimisticIntent(sessionId, clientIntentId, 'settled');
+    latest.applyQueueSnapshot(sessionId, {
       items: data.items ?? [],
       queueRev: typeof data.queue_rev === 'number' ? data.queue_rev : undefined,
       abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
       queueSuspended: data.queue_suspended,
       blockReason: data.block_reason,
+      effectiveBlockedByCard: data.effective_blocked_by_card,
+      headIsCardAnswer: data.head_is_card_answer,
       serverBootId: data.server_boot_id ?? null,
       allowUnversioned: typeof data.queue_rev !== 'number',
     });
     getSessionSyncEngine().broadcastEvent({ type: 'queue_updated', sessionId });
     return true;
   } catch {
+    useSessionLedgerStore
+      .getState()
+      .transitionOptimisticIntent(sessionId, clientIntentId, 'failed', {
+        errorCode: 'queue_reorder_failed',
+      });
     return false;
+  } finally {
+    inFlightRegistry.release(clientIntentId);
   }
 }
 
@@ -828,6 +901,8 @@ export async function resumeSessionQueueCommand(sessionId: string): Promise<bool
       abort_epoch?: number;
       queue_suspended?: boolean;
       block_reason?: string | null;
+      effective_blocked_by_card?: boolean;
+      head_is_card_answer?: boolean;
       server_boot_id?: string;
     };
     const latest = useSessionLedgerStore.getState();
@@ -838,6 +913,8 @@ export async function resumeSessionQueueCommand(sessionId: string): Promise<bool
       abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
       queueSuspended: data.queue_suspended ?? false,
       blockReason: data.block_reason ?? null,
+      effectiveBlockedByCard: data.effective_blocked_by_card,
+      headIsCardAnswer: data.head_is_card_answer,
       serverBootId: data.server_boot_id ?? null,
       allowUnversioned: typeof data.queue_rev !== 'number',
     });

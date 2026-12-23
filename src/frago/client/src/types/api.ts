@@ -13,12 +13,10 @@ import type {
 import type { EmployeeWorkSummaryProjection } from '@/ontology/runtime';
 
 export interface ServerInfo {
-  name: string;
   version: string;
-  status: string;
-  uptime_seconds: number;
-  api_version: string;
-  features: string[];
+  host: string;
+  port: number;
+  started_at: string;
 }
 
 export interface ServerStatus {
@@ -28,6 +26,7 @@ export interface ServerStatus {
   browser_connected: boolean;
   projects_count: number;
   tasks_running: number;
+  tab_count: number;
 }
 
 export interface RecipeItem {

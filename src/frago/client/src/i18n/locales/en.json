@@ -3576,7 +3576,10 @@
       "waitTimeout": "Waited too long and still no session id",
       "launchFailed": "This one didn't start",
       "imageUnreadable": "Couldn't read the image",
-      "sendFailed": "That message didn't go through — your text is kept so you can retry"
+      "sendFailed": "That message didn't go through — your text is kept so you can retry",
+      "observerFetchFailed": "Couldn't load sidecar progress right now — please try again later",
+      "forYouFetchFailed": "Couldn't refresh the waiting list — tap to retry",
+      "stopChildFailed": "Couldn't stop that subtask right now — please try again"
     },
     "notice": {
       "offlineReconciling": "Live connection dropped — reconnecting and syncing latest progress…",
@@ -3600,6 +3603,7 @@
         "reconcile_unconfirmed": "Checked — that message hasn't arrived yet. Your text is kept to retry",
         "queue_add_failed": "Couldn't add that queued message — your text is kept so you can retry",
         "queue_delete_failed": "Couldn't remove that queued message — please try again",
+        "queue_reorder_failed": "Couldn't reorder the queue — restored previous order, please try again",
         "queue_resume_failed": "Couldn't resume the queue — please try again",
         "decision_submit_failed": "Your choice didn't go through — please confirm again",
         "unknown_error": "That action didn't go through — your text is kept so you can retry"
@@ -3666,11 +3670,15 @@
     },
     "origin": {
       "human": "Direct",
+      "terminal": "Terminal",
+      "web": "Web",
+      "channel": "Channel",
       "employee": "Employee",
       "worker": "Worker",
       "schedule": "Cron",
       "pair": "Pair",
-      "hook": "Hook"
+      "hook": "Hook",
+      "unknown": "Other"
     }
   },
   "tmuxSessions": {

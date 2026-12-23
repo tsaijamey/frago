@@ -8,7 +8,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import Composer, { slashQuery } from '../Composer';
-import { filterSkills, SKILL_MENU_DESC_CHARS } from '../SkillMenu';
+import { filterSkills, SKILL_MENU_DESC_CHARS } from '../DirectiveMenu';
 import { useDataStore } from '@/stores/dataStore';
 import type { SkillItem } from '@/types/api';
 import i18n from '@/i18n';

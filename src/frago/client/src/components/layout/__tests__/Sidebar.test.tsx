@@ -69,7 +69,7 @@ describe('Sidebar 十入口基线', () => {
     render(<Sidebar />);
     const nav = screen.getByRole('navigation', { name: 'Primary' });
     for (const expectedLabel of [
-      'Sessions',
+      'Tasks',
       'Desktop',
       'Pairs',
       'Employees',

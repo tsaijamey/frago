@@ -9,7 +9,6 @@ import {
 } from '@/utils/textQuoteBlocks';
 import { cleanGoalText, extractGoalSummary } from '@/utils/goalAnchor';
 import RecordCard from '../RecordCard';
-import SessionLaunchPanel from '../SessionLaunchPanel';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 
 beforeAll(async () => {
@@ -207,28 +206,6 @@ describe('会话消息与首屏过渡面板中的 Quote 卡片渲染', () => {
     expect(screen.getByText('请按现有相似样式渲染')).toBeTruthy();
     expect(document.body.textContent).not.toContain('"""');
     expect(document.body.textContent).not.toContain('>>>');
-  });
-
-  it('SessionLaunchPanel 首屏过渡气泡同样将 Quote 渲染为结构化引用卡片', () => {
-    render(
-      <SessionLaunchPanel
-        launch={{
-          handle: 'h-1',
-          sessionId: null,
-          agentName: 'Claude Code',
-          cwd: '/Users/frago/Repos/frago',
-          text: '"""\n首屏引用的段落\n"""\n>>> 开启新会话分析这段话',
-          phase: 'claiming',
-          at: Date.now(),
-          error: null,
-        }}
-        onDismiss={() => {}}
-      />
-    );
-
-    expect(screen.getByTestId('session-quote-card').className).toContain('wb-ctx-focus-card');
-    expect(screen.getByTestId('session-quote-body').textContent).toBe('首屏引用的段落');
-    expect(screen.getByText('开启新会话分析这段话')).toBeTruthy();
   });
 
   it('RecordCard UserSay 将成对交错消息渲染为一体化双层成对卡与底部总控指令分区', () => {

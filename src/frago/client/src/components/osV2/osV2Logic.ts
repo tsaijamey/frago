@@ -109,8 +109,8 @@ export function cleanV2SessionTitle(s: WorkbenchSession): string {
 function inferFallbackWorkSource(s: WorkbenchSession): EmployeeWorkSource {
   if (isEmployeeWorkSource(s.work_source)) return s.work_source;
   if (s.relation?.kind === 'clone' || (s.clone_depth ?? 0) >= 1) return 'clone';
-  if (s.schedule_id || s.schedule_name) return 'schedule';
-  if (s.channel_label) return 'channel';
+  if (s.origin === 'schedule' || s.schedule_id || s.schedule_name) return 'schedule';
+  if (s.origin === 'channel' || s.channel_label) return 'channel';
   if (s.caller_employee_id || s.caller_employee_title || s.relation?.kind === 'dispatch') {
     return 'dispatch';
   }

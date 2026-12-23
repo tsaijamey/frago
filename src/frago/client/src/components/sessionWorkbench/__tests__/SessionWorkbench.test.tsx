@@ -254,12 +254,12 @@ describe('RecordStream 中栏', () => {
 
   it('一条会话都没选时给引导，不报错', () => {
     render(<RecordStream {...streamProps({ sessionId: null, records: [] })} />);
-    expect(screen.getByText(/从左边挑一场会话/)).toBeTruthy();
+    expect(screen.getByText(/从左边挑一项任务/)).toBeTruthy();
   });
 
   it('没挑会话时仅渲染简洁空态提示，不渲染最近会话快捷按钮列表', () => {
     render(<RecordStream {...streamProps({ sessionId: null, records: [] })} />);
-    expect(screen.getByText(/从左边挑一场会话/)).toBeTruthy();
+    expect(screen.getByText(/从左边挑一项任务/)).toBeTruthy();
     expect(screen.queryByTestId('stream-empty-recent')).toBeNull();
     expect(screen.queryByTestId('stream-empty-recent-item')).toBeNull();
   });
@@ -2136,7 +2136,7 @@ describe('SessionRail 左栏', () => {
         onSelect={NOOP}
       />
     );
-    expect(screen.getByText('没有匹配的会话')).toBeTruthy();
+    expect(screen.getByText('没有匹配的任务')).toBeTruthy();
   });
 
   it('顶部筛选条切换为 All / Waiting decision / For you 三态互斥 tablist（#9）', () => {
@@ -2371,9 +2371,13 @@ describe('SessionRail 左栏', () => {
     expect(quietItem.querySelector('[data-testid=session-lifecycle]')).toBeNull();
     expect(oneItem.textContent).not.toContain('verdict.jsonl');
 
+    // 严格采信服务端结构化 origin，绝不凭标题关键词猜测 schedule / hook
     expect(
-      sessionOriginOf(session({ session_id: 'hook-1', origin: 'hook' as WorkbenchSession['origin'], title: 'pre-commit hook' }))
-    ).toBe('hook');
+      sessionOriginOf(session({ session_id: 'sched-structured', origin: 'schedule', title: '普通例行任务' }))
+    ).toBe('schedule');
+    expect(
+      sessionOriginOf(session({ session_id: 'human-titled', origin: 'human', title: 'Schedule daily sync / pre-commit hook' }))
+    ).toBe('human');
     expect(sessionLifecycleOf(session({ session_id: 'cb-1' }), { callbackQueued: true })).toEqual({
       key: 'callback',
       label: 'Callback queued',
@@ -2488,7 +2492,7 @@ describe('SessionRail 左栏', () => {
       />
     );
     const entry = screen.getByTestId('new-session');
-    expect(entry.getAttribute('aria-label')).toBe('新建会话');
+    expect(entry.getAttribute('aria-label')).toBe('新建任务');
     expect(entry.className).not.toContain('accent-primary');
     fireEvent.click(entry);
     expect(onToggleNew).toHaveBeenCalledTimes(1);
@@ -2500,10 +2504,17 @@ describe('SessionRail 左栏', () => {
       fireEvent.click(screen.getByTestId('new-session'));
     });
     expect(screen.getByTestId('new-session-inline')).toBeTruthy();
-    // 三块的标题是三句并列的问话——人读一遍就知道自己在做哪三个决定。
-    expect(screen.getByText('这场会话交给哪个 agent 跑？')).toBeTruthy();
-    expect(screen.getByText('让它在哪个项目里干活？')).toBeTruthy();
+    // 紧凑内联表单直接呈现首句输入框与全站同构参数条（内核下拉 + 工作目录抽屉）。
     expect(screen.getByText('你想让它做什么？')).toBeTruthy();
+    expect(screen.getByTestId('ns-unified-params')).toBeTruthy();
+    expect(screen.getByTestId('ns-kernel-trigger')).toBeTruthy();
+    const cwdToggle = screen.getByTestId('ns-cwd-toggle');
+    expect(cwdToggle).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(cwdToggle);
+    });
+    expect(screen.getByTestId('ns-cwd-drawer')).toBeTruthy();
+    expect(screen.getByText('让它在哪个项目里干活？')).toBeTruthy();
   });
 
   it('活跃底座卡可复制恢复命令，历史 claude-code 隐藏续接命令', async () => {

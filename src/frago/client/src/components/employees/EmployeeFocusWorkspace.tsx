@@ -17,6 +17,7 @@ import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionComma
 import {
   isHarnessDisabled,
   isQueueCircuitBreakerBlockReason,
+  isSessionRunningProjection,
   projectSessionWithOptimistic,
 } from '@/ontology/runtime';
 import { useDisabledHarnesses } from '@/hooks/useAgentClients';
@@ -54,23 +55,7 @@ import EmployeeAvatar from './EmployeeAvatar';
 type SessionTimeWindow = '24h' | 'all';
 
 function isSessionRunning(s: WorkbenchSession): boolean {
-  const hasActiveSub =
-    Boolean(s.has_running_worker) ||
-    (s.running_worker_count ?? 0) > 0 ||
-    (s.running_collab_count ?? 0) > 0;
-  if (
-    s.lifecycle_state === 'completed' ||
-    s.lifecycle_state === 'error' ||
-    s.lifecycle_state === 'cancelled'
-  ) {
-    return hasActiveSub;
-  }
-  return (
-    s.status === 'running' ||
-    s.lifecycle_state === 'running' ||
-    s.lifecycle_state === 'queued' ||
-    hasActiveSub
-  );
+  return isSessionRunningProjection(s);
 }
 
 function isSessionError(s: WorkbenchSession): boolean {

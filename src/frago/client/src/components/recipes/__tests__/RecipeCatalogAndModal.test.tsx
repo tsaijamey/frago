@@ -1,9 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import i18n from '@/i18n';
 import { useRecipeAppPins } from '@/stores/recipeAppPins';
 import RecipeList from '../RecipeList';
-import RecipeRunModal from '../RecipeRunModal';
 
 const loadRecipes = vi.fn();
 const loadCommunityRecipes = vi.fn();
@@ -106,77 +105,5 @@ describe('P2-2 Recipes Catalog vs Pinned Apps & Schema Form Modal', () => {
     fireEvent.click(screen.getByTestId('recipes-view-pinned'));
     expect(screen.getByTestId('recipes-pinned-view')).toBeTruthy();
     expect(screen.getByTestId('pinned-app-daily_brief')).toBeTruthy();
-  });
-
-  it('RecipeRunModal 使用 .rcp-run-modal 与 .rcp-form-row 渲染多类型表单并提交结构化参数', async () => {
-    getRecipeDetail.mockResolvedValue({
-      name: 'demo_recipe',
-      description: 'Test schema form',
-      category: 'atomic',
-      runtime: 'python',
-      tags: [],
-      inputs: {
-        mode: {
-          type: 'enum',
-          required: true,
-          description: 'Run mode',
-          options: ['fast', 'deep'],
-        },
-        retries: {
-          type: 'integer',
-          required: false,
-          default: 2,
-          description: 'Retry count',
-        },
-        dry_run: {
-          type: 'boolean',
-          required: false,
-          default: false,
-        },
-        api_token: {
-          type: 'secret',
-          required: true,
-          description: 'Secret token',
-        },
-        targets: {
-          type: 'array',
-          required: false,
-          default: ['alpha'],
-        },
-        headers: {
-          type: 'object',
-          required: false,
-          default: { env: 'prod' },
-        },
-      },
-    });
-    runRecipe.mockResolvedValue({ status: 'ok' });
-
-    const onClose = vi.fn();
-    const { container } = render(<RecipeRunModal recipeName="demo_recipe" onClose={onClose} />);
-
-    await screen.findByText('Test schema form');
-    expect(container.querySelector('.rcp-run-modal')).toBeTruthy();
-    expect(container.querySelectorAll('.rcp-form-row').length).toBe(6);
-    expect(container.querySelectorAll('.rcp-form-row .tp').length).toBeGreaterThanOrEqual(6);
-    expect(container.querySelectorAll('.rcp-form-row .req').length).toBe(2);
-
-    fireEvent.click(screen.getByRole('radio', { name: 'deep' }));
-    fireEvent.change(screen.getByLabelText(/api_token/i), { target: { value: 'tok-123' } });
-    fireEvent.click(screen.getByRole('switch'));
-
-    fireEvent.click(screen.getByRole('button', { name: /run/i }));
-
-    await waitFor(() =>
-      expect(runRecipe).toHaveBeenCalledWith('demo_recipe', {
-        mode: 'deep',
-        retries: 2,
-        dry_run: true,
-        api_token: 'tok-123',
-        targets: ['alpha'],
-        headers: { env: 'prod' },
-      }),
-    );
-    expect(onClose).toHaveBeenCalled();
   });
 });

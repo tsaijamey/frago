@@ -98,6 +98,24 @@ export interface OsV2TaskFocusCanvasProps {
   onSessionReplied?: (sessionId: string) => void;
 }
 
+/**
+ * 独立预热计时叶子组件：将 1s setInterval 隔离在最小文本节点内，彻底消除 OsV2TaskFocusCanvas 顶层整树每秒重渲染。
+ */
+function WarmingClockBadge({ pendingLaunch }: { pendingLaunch: SessionLaunch }) {
+  const [warmNow, setWarmNow] = useState(() => Date.now());
+  useEffect(() => {
+    setWarmNow(Date.now());
+    const id = setInterval(() => setWarmNow(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [pendingLaunch.handle]);
+
+  return (
+    <span className="v2-l3-warm-clock" data-testid="v2-l3-head-time">
+      {formatLaunchClock(computeLaunchElapsedMs(pendingLaunch, warmNow))}
+    </span>
+  );
+}
+
 export default function OsV2TaskFocusCanvas({
   sessionId,
   session,
@@ -170,14 +188,6 @@ export default function OsV2TaskFocusCanvas({
   const isWarming = Boolean(
     pendingLaunch && pendingLaunch.phase !== 'failed' && !projectedSession
   );
-
-  const [warmNow, setWarmNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!isWarming) return;
-    setWarmNow(Date.now());
-    const id = setInterval(() => setWarmNow(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [isWarming]);
 
   // P1-2: 参照 SessionWorkbenchPage 计算 latestTrail / inFlight，令 sessionRunning 纳入 awaitingAgent、在途态与预热态
   const latestTrail = useMemo(() => {
@@ -430,11 +440,9 @@ export default function OsV2TaskFocusCanvas({
     ? cleanV2SessionTitle(projectedSession)
     : warmingFallbackTitle || t('osV2.launch.warmingDefaultTitle');
 
-  const relTime = isWarming && pendingLaunch
-    ? formatLaunchClock(computeLaunchElapsedMs(pendingLaunch, warmNow))
-    : projectedSession
-      ? shortAge(activityTs(projectedSession))
-      : '';
+  const relTime = !isWarming && projectedSession
+    ? shortAge(activityTs(projectedSession))
+    : '';
   const obsState = observer.state;
   const recentHappened = obsState?.happened?.slice(0, 4) ?? [];
   const visibleSiblings = projectedSiblings.slice(0, 8);
@@ -575,14 +583,11 @@ export default function OsV2TaskFocusCanvas({
                   })}
                 </span>
               ) : null}
-              {relTime ? (
+              {isWarming && pendingLaunch ? (
+                <WarmingClockBadge pendingLaunch={pendingLaunch} />
+              ) : relTime ? (
                 <span
-                  className={isWarming ? 'v2-l3-warm-clock' : undefined}
-                  style={
-                    isWarming
-                      ? undefined
-                      : { fontSize: 12, color: 'var(--text-muted)', flexShrink: 0 }
-                  }
+                  style={{ fontSize: 12, color: 'var(--text-muted)', flexShrink: 0 }}
                   data-testid="v2-l3-head-time"
                 >
                   {relTime}

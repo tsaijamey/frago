@@ -171,12 +171,17 @@ function App() {
 
   useEffect(() => {
     if (getApiMode() !== 'http') return;
-    const syncAll = () => {
-      void useFilePins.getState().load();
-      void useRecipeAppPins.getState().load();
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleSyncAll = () => {
+      if (syncTimer !== null) clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        void useFilePins.getState().load();
+        void useRecipeAppPins.getState().load();
+      }, 250);
     };
     const onVisibility = () => {
-      if (!document.hidden) syncAll();
+      if (!document.hidden) scheduleSyncAll();
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === FILE_PINS_SYNC_TICK_KEY) {
@@ -185,15 +190,16 @@ function App() {
         void useRecipeAppPins.getState().load();
       }
     };
-    window.addEventListener('focus', syncAll);
+    window.addEventListener('focus', scheduleSyncAll);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('storage', onStorage);
-    window.addEventListener(RECONNECTED_EVENT, syncAll);
+    window.addEventListener(RECONNECTED_EVENT, scheduleSyncAll);
     return () => {
-      window.removeEventListener('focus', syncAll);
+      if (syncTimer !== null) clearTimeout(syncTimer);
+      window.removeEventListener('focus', scheduleSyncAll);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('storage', onStorage);
-      window.removeEventListener(RECONNECTED_EVENT, syncAll);
+      window.removeEventListener(RECONNECTED_EVENT, scheduleSyncAll);
     };
   }, []);
 

@@ -457,7 +457,9 @@ export function useEmployeeModalQueue({
         try {
           const records = await fetchTailRecords(session.session_id, controller.signal);
           if (cancelled || controller.signal.aborted) return;
-          useSessionLedgerStore.getState().applyRecordsSnapshot(session.session_id, records);
+          useSessionLedgerStore.getState().applyRecordsSnapshot(session.session_id, records, {
+            windowKind: 'partial_probe',
+          });
           checkedSignatureRef.current.set(session.session_id, sig);
 
           const trigger = extractModalTriggerFromRecords({

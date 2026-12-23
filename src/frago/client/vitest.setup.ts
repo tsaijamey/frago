@@ -1,7 +1,11 @@
 import '@testing-library/jest-dom/vitest'
+import * as jestDomMatchers from '@testing-library/jest-dom/matchers'
 import { JSDOM } from 'jsdom'
-import { beforeEach } from 'vitest'
+import { beforeEach, expect } from 'vitest'
 import { resetPageCaches } from './src/hooks/pageCache'
+
+// 在 worktree 软链 node_modules 环境下显式绑定到当前 vitest expect 实例，防止双份 vitest 模块实例导致 matcher 缺失
+expect.extend(jestDomMatchers)
 
 // 左栏几份数据记在网页级别（见 pageCache）。每个用例都该从「网页刚打开」开始。
 beforeEach(() => resetPageCaches())

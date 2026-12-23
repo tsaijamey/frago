@@ -28,6 +28,7 @@ import { useOptimisticSessionIntents } from '@/hooks/useOptimisticSessionProject
 import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
 import {
   hasOptimisticRunningProjection,
+  normalizeSessionOrigin,
   projectEmployeeWorkSummaryWithOptimistic,
   projectSessionsWithOptimistic,
 } from '@/ontology/runtime';
@@ -705,7 +706,7 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
                 : 'running',
             digest_done: null,
             digest_stuck: null,
-            origin: task.origin === 'worker' ? 'worker' : 'human',
+            origin: normalizeSessionOrigin(task.origin, 'human'),
             parent_session_id: null,
             employee_id: employeeId,
             employee_title: emp?.title ?? employeeId,

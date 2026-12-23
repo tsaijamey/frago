@@ -23,7 +23,7 @@ import {
 import { isHarnessDisabled } from '@/ontology/readonlyProjection';
 import type { ClaudeUsage } from '@/types/api';
 
-const USAGE_TYPES = [MessageType.DATA_CLAUDE_USAGE];
+const USAGE_TYPES = [MessageType.DATA_HARNESS_SUBSCRIPTIONS_UPDATED];
 
 export interface UseClaudeUsageOptions {
   /** 显式禁用标记（例如后端 `disabled_harnesses` 包含 `claude` 时传 true）。 */
@@ -78,19 +78,20 @@ export function useClaudeUsage(options?: UseClaudeUsageOptions): ClaudeUsage | n
     };
   }, [canLoad, isDisabled]);
 
-  const onMessage = useCallback(
-    (message: { data?: Record<string, unknown> }) => {
-      if (!canLoad) return;
-      const data = message.data?.data as ClaudeUsage | undefined;
-      if (!data) return;
-      if (data.disabled || !data.available) {
-        setUsage(null);
-      } else {
-        setUsage(data);
-      }
-    },
-    [canLoad],
-  );
+  const onMessage = useCallback(() => {
+    if (!canLoad) return;
+    getClaudeUsage()
+      .then((data) => {
+        if (!data || data.disabled || !data.available) {
+          setUsage(null);
+        } else {
+          setUsage(data);
+        }
+      })
+      .catch(() => {
+        // 静默保留上次状态
+      });
+  }, [canLoad]);
 
   useWebSocket({ messageTypes: USAGE_TYPES, onMessage, enabled: canLoad });
 

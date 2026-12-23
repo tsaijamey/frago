@@ -37,13 +37,18 @@
         "class_id": "SessionProjection",
         "rigidity": "+R",
         "identity": "session_id",
+        "record_window_kinds": [
+          "partial_probe",
+          "hydrated_tail",
+          "full_tail"
+        ],
         "description": "锚定后端 AgentSessionProcess(session_id) 的浏览器端只读本地投影镜像，按水标与后端对齐，绝不反向篡改后端真源。"
       },
       {
         "class_id": "OptimisticIntent",
         "rigidity": "+R",
         "identity": "client_intent_id",
-        "description": "用户在浏览器发起但尚未被后端权威水标或记录流确认的在途操作意图（发送气泡、入队占位、撤销墓碑、卡片/浮窗作答），仅存结构化状态枚举与错误码，严禁存放 UI 提示文案字符串。"
+        "description": "用户在浏览器发起但尚未被后端权威水标或记录流确认的在途操作意图（发送气泡、入队占位、撤销墓碑、重排意图、卡片/浮窗作答），仅存结构化状态枚举与错误码，严禁存放 UI 提示文案字符串。"
       },
       {
         "class_id": "BrowserLedgerStore",
@@ -120,7 +125,8 @@
       "invariants": [
         "Authoritative slices NEVER regress under the same server_boot_id.",
         "Human queue items NEVER contain <frago-async-callback> payloads.",
-        "Cross-session record identity isolation: records whose session_id differs from target_session_id NEVER enter SessionProjection(session_id)."
+        "Cross-session record identity isolation: records whose session_id differs from target_session_id NEVER enter SessionProjection(session_id).",
+        "Record window kind downgrades (partial_probe overwriting full_tail) are forbidden; only full_tail skips full tail load and backfill."
       ]
     },
     {

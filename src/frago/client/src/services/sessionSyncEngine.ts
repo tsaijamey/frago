@@ -38,6 +38,7 @@ const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 const VISIBILITY_COOLDOWN_MS = 2_000;
 const ACTIVE_POLL_INTERVAL_MS = 5_000;
 const QUEUE_RECONCILE_COALESCE_MS = 250;
+const CONNECT_RECONCILE_FALLBACK_MS = 300;
 const MULTITAB_CHANNEL_NAME = 'frago_session_ledger_sync_v1';
 
 export type MultiTabLedgerEvent =
@@ -68,6 +69,9 @@ export interface ReconcileSessionDelta {
   };
   runtime?: {
     session_id: string;
+    running?: boolean;
+    need_decision?: boolean;
+    has_running_worker?: boolean;
     session_stopped?: boolean;
     stop_turn_id?: string | null;
     blocked_by_card?: boolean;
@@ -159,6 +163,11 @@ export class SessionSyncEngine {
     sessionIds: Set<string>;
     promise: Promise<{ status: 'ok' | 'offline'; coveredIds: Set<string> }>;
   } | null = null;
+  private followupPendingIds = new Set<string>();
+  private pendingFollowupPromise: Promise<{ status: 'ok' | 'offline'; coveredIds: Set<string> }> | null =
+    null;
+  private connectReconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingConnectReconcile = false;
   private reconcileChain: Promise<void> = Promise.resolve();
   private queueReconcileTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private broadcastChannel: BroadcastChannel | null = null;
@@ -203,12 +212,16 @@ export class SessionSyncEngine {
       ws.on(MessageType.CONNECTED, (msg: WebSocketMessage) => {
         const store = useSessionLedgerStore.getState();
         store.setTransportConnectivity({ wsConnected: true, reconcileOffline: false });
+        if (this.connectReconcileTimer !== null) {
+          clearTimeout(this.connectReconcileTimer);
+          this.connectReconcileTimer = null;
+        }
+        const hadPendingConnect = this.pendingConnectReconcile;
+        this.pendingConnectReconcile = false;
         const bootId = typeof msg.data?.server_boot_id === 'string' ? msg.data.server_boot_id : '';
-        if (bootId) {
-          const changed = store.setServerBootId(bootId);
-          if (changed) {
-            void this.reconcileHotSessions();
-          }
+        const changed = bootId ? store.setServerBootId(bootId) : false;
+        if (changed || hadPendingConnect) {
+          void this.reconcileHotSessions();
         }
       })
     );
@@ -242,6 +255,8 @@ export class SessionSyncEngine {
               abort_epoch?: number;
               queue_suspended?: boolean;
               block_reason?: string | null;
+              effective_blocked_by_card?: boolean;
+              head_is_card_answer?: boolean;
               server_boot_id?: string;
             }
           | undefined;
@@ -252,6 +267,8 @@ export class SessionSyncEngine {
           abortEpoch: typeof data.abort_epoch === 'number' ? data.abort_epoch : undefined,
           queueSuspended: data.queue_suspended,
           blockReason: data.block_reason,
+          effectiveBlockedByCard: data.effective_blocked_by_card,
+          headIsCardAnswer: data.head_is_card_answer,
           serverBootId: data.server_boot_id ?? null,
           allowUnversioned: typeof data.queue_rev !== 'number',
         });
@@ -266,12 +283,14 @@ export class SessionSyncEngine {
         const sid = typeof data?.session_id === 'string' ? data.session_id.trim() : '';
         if (!sid) return;
         const isTracked = sid === store.activeSessionId || Boolean(store.sessionsById[sid]);
-        if (isTracked) {
-          store.bumpSessionCallbackSignal(sid);
-          store.bumpSessionDispatchSignal(sid);
+        if (!isTracked) return;
+        if (data?.done) {
+          // POST /reconcile 已一次性携带 inbox 与 dispatches 切片，严禁同帧再重复触发单查风暴
+          void this.reconcileSessionIds([sid]);
+          return;
         }
-        if (!data?.done || !isTracked) return;
-        void this.reconcileSessionIds([sid]);
+        store.bumpSessionCallbackSignal(sid);
+        store.bumpSessionDispatchSignal(sid);
       })
     );
 
@@ -484,6 +503,8 @@ export class SessionSyncEngine {
     );
 
     // T2: WebSocket 断线与重连通知
+    // 延迟对账至 CONNECTED 帧落地 server_boot_id 后一次性触发，避免冷重连连续双发；
+    // 若旧版后端未发 CONNECTED 帧，300ms 兜底定时器自动接管执行一次对账。
     if (typeof ws.onConnect === 'function') {
       this.unsubscribers.push(
         ws.onConnect(() => {
@@ -491,7 +512,16 @@ export class SessionSyncEngine {
             wsConnected: true,
             reconcileOffline: false,
           });
-          void this.reconcileHotSessions();
+          this.pendingConnectReconcile = true;
+          if (this.connectReconcileTimer !== null) {
+            clearTimeout(this.connectReconcileTimer);
+          }
+          this.connectReconcileTimer = setTimeout(() => {
+            this.connectReconcileTimer = null;
+            if (!this.started || !this.pendingConnectReconcile) return;
+            this.pendingConnectReconcile = false;
+            void this.reconcileHotSessions();
+          }, CONNECT_RECONCILE_FALLBACK_MS);
         })
       );
     }
@@ -586,7 +616,14 @@ export class SessionSyncEngine {
       clearTimeout(timer);
     }
     this.queueReconcileTimers.clear();
+    if (this.connectReconcileTimer !== null) {
+      clearTimeout(this.connectReconcileTimer);
+      this.connectReconcileTimer = null;
+    }
+    this.pendingConnectReconcile = false;
     this.activeReconcile = null;
+    this.followupPendingIds.clear();
+    this.pendingFollowupPromise = null;
     this.reconcileChain = Promise.resolve();
     this.recipeRevWatermarks.clear();
   }
@@ -766,18 +803,57 @@ export class SessionSyncEngine {
   }
 
   /**
-   * P0-1 修复：废除丢弃式布尔锁，改为请求合并 + 串行排队：
-   * - 若当前在飞对账已覆盖全部目标 sessionIds，直接复用同一在飞 Promise 并核验覆盖率；
-   * - 若未覆盖，串行排队并在上一批结束后真正发起一次 /reconcile，严禁未查服务端就短路返回 'ok'！
+   * 串行排队 + 在飞期尾部补跑（followupPendingIds）：
+   * - 当目标 sessionId 已在当前飞行中的对账批次里再次收到新触发（如 SESSION_TURN_DONE）时，
+   *   严禁直接复用可能持有旧快照的在飞请求并吞掉新事件！改为登记进 followupPendingIds，
+   *   当前批次结束后自动合并补跑一轮增量对账；
+   * - 在飞期间同一批新触发全部合并到同一个 followupPendingIds，既零漏单又防雪崩。
    */
   private async reconcileBatch(sessionIds: string[]): Promise<'ok' | 'offline'> {
     if (sessionIds.length === 0) return 'ok';
 
     const active = this.activeReconcile;
-    if (active && sessionIds.every((id) => active.sessionIds.has(id))) {
-      const shared = await active.promise;
-      if (shared.status !== 'ok') return 'offline';
-      return sessionIds.every((id) => shared.coveredIds.has(id)) ? 'ok' : 'offline';
+    if (active && sessionIds.some((id) => active.sessionIds.has(id))) {
+      for (const id of sessionIds) {
+        this.followupPendingIds.add(id);
+      }
+      if (!this.pendingFollowupPromise) {
+        const followupRun = this.reconcileChain.then(async () => {
+          this.pendingFollowupPromise = null;
+          const pending = [...this.followupPendingIds];
+          this.followupPendingIds.clear();
+          if (pending.length === 0) {
+            return { status: 'ok' as const, coveredIds: new Set<string>() };
+          }
+          const combinedCovered = new Set<string>();
+          let overallStatus: 'ok' | 'offline' = 'ok';
+          for (let i = 0; i < pending.length; i += RECONCILE_MAX_BATCH_SESSIONS) {
+            const chunk = pending.slice(i, i + RECONCILE_MAX_BATCH_SESSIONS);
+            const batchSet = new Set(chunk);
+            const execPromise = this.executeReconcileRequest(chunk);
+            this.activeReconcile = { sessionIds: batchSet, promise: execPromise };
+            try {
+              const outcome = await execPromise;
+              if (outcome.status !== 'ok') overallStatus = 'offline';
+              for (const cid of outcome.coveredIds) combinedCovered.add(cid);
+            } finally {
+              if (this.activeReconcile?.promise === execPromise) {
+                this.activeReconcile = null;
+              }
+            }
+          }
+          return { status: overallStatus, coveredIds: combinedCovered };
+        });
+        this.pendingFollowupPromise = followupRun;
+        this.reconcileChain = followupRun.then(
+          () => undefined,
+          () => undefined
+        );
+      }
+      const outcome = await this.pendingFollowupPromise;
+      return outcome.status === 'ok' && sessionIds.every((id) => outcome.coveredIds.has(id))
+        ? 'ok'
+        : 'offline';
     }
 
     let result: 'ok' | 'offline' = 'offline';
@@ -857,6 +933,15 @@ export class SessionSyncEngine {
           latestStore.applyRuntimeSnapshot(
             sid,
             {
+              ...(typeof delta.runtime.running === 'boolean'
+                ? { running: delta.runtime.running }
+                : {}),
+              ...(typeof delta.runtime.need_decision === 'boolean'
+                ? { needDecision: delta.runtime.need_decision }
+                : {}),
+              ...(typeof delta.runtime.has_running_worker === 'boolean'
+                ? { hasRunningWorker: delta.runtime.has_running_worker }
+                : {}),
               sessionStopped: delta.runtime.session_stopped,
               stopTurnId: delta.runtime.stop_turn_id,
               blockedByCard: delta.runtime.blocked_by_card,

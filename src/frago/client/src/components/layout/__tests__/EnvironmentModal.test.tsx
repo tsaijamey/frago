@@ -3,6 +3,10 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import type { EnvironmentState, EnvironmentUpgradeState } from '@/hooks/useEnvironment';
 
 vi.mock('react-i18next', () => ({
+  initReactI18next: {
+    type: '3rdParty',
+    init: () => {},
+  },
   useTranslation: () => ({
     t: (key: string, vars?: Record<string, unknown>) =>
       vars ? `${key}(${Object.values(vars).join(',')})` : key,

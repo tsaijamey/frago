@@ -16,10 +16,16 @@ const CODE = '7R7PEMN4PT';
 const verify = (mid: string) =>
   `（核实来源：frago team verify --team-code ${CODE} --message ${mid}）`;
 
-function rec(id: string, kind: WorkbenchRecord['kind'], text: string, ts: number): WorkbenchRecord {
+function rec(
+  id: string,
+  kind: WorkbenchRecord['kind'],
+  text: string,
+  ts: number,
+  sessionId = 'sess-1'
+): WorkbenchRecord {
   return {
     id,
-    session_id: 's',
+    session_id: sessionId,
     group_id: null,
     seq: ts,
     ts,

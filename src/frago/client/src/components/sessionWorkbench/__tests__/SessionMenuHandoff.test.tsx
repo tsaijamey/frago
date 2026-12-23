@@ -57,7 +57,7 @@ describe('SessionMenu 交接到新会话（二级菜单降级入口）', () => {
     fireEvent.click(screen.getByTestId('session-menu-button'));
     const item = screen.getByTestId('session-menu-handoff') as HTMLButtonElement;
     expect(item.disabled).toBe(false);
-    expect(item.textContent).toContain('交接到新会话');
+    expect(item.textContent).toContain('交接到新任务');
 
     fireEvent.click(item);
     expect(onHandoff).toHaveBeenCalledTimes(1);
@@ -129,7 +129,7 @@ describe('SessionMenu 交接到新会话（二级菜单降级入口）', () => {
     try {
       fireEvent.click(screen.getByTestId('session-menu-button'));
       const item = screen.getByTestId('session-menu-handoff');
-      expect(item.textContent).toContain('Hand to new session');
+      expect(item.textContent).toContain('Hand to new task');
       expect(item.getAttribute('title')).toContain('same agent, same folder');
     } finally {
       view.unmount();

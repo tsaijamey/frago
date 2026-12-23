@@ -49,6 +49,7 @@ import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import { resolveEmployeeColor } from '@/components/employees/employeeMeta';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import {
   activityTs,
   expandSessionGroupIds,
@@ -59,7 +60,7 @@ import {
 } from '@/hooks/useWorkbenchSessions';
 
 function isScheduledSession(session: WorkbenchSession): boolean {
-  return Boolean(session.local_ops) || (session.origin as string) === 'schedule';
+  return Boolean(session.local_ops) || session.origin === 'schedule';
 }
 
 function isCloneSession(session: WorkbenchSession): boolean {
@@ -235,7 +236,7 @@ export default function SessionRail({
   const runningWorkerParentIds = useMemo(() => {
     const ids = new Set<string>();
     for (const s of sessions) {
-      if (s.origin === 'worker' && s.status === 'running' && s.parent_session_id) {
+      if (s.origin === 'worker' && isSessionRunningProjection(s) && s.parent_session_id) {
         ids.add(s.parent_session_id);
       }
     }
@@ -245,7 +246,7 @@ export default function SessionRail({
   const runningCloneCountByParent = useMemo(() => {
     const counts = new Map<string, number>();
     for (const s of sessions) {
-      if (isCloneSession(s) && s.status === 'running' && s.parent_session_id) {
+      if (isCloneSession(s) && isSessionRunningProjection(s) && s.parent_session_id) {
         counts.set(s.parent_session_id, (counts.get(s.parent_session_id) ?? 0) + 1);
       }
     }
@@ -1149,9 +1150,19 @@ export default function SessionRail({
                 : railFilter === 'decision'
                   ? t('workbench.rail.emptyDecision')
                   : railFilter === 'foryou'
-                    ? t('workbench.rail.emptyForYou')
+                    ? forYou.error || t('workbench.rail.emptyForYou')
                     : t('workbench.rail.empty')}
             </p>
+            {railFilter === 'foryou' && forYou.error ? (
+              <button
+                type="button"
+                className="emp-filter-empty-clear"
+                data-testid="foryou-retry-btn"
+                onClick={() => forYou.refresh()}
+              >
+                {t('workbench.notice.retryAction')}
+              </button>
+            ) : null}
             {empFilter ? (
               <button
                 type="button"

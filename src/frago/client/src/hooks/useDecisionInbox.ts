@@ -54,6 +54,8 @@ function mergeMutatedItem(
   return [nextItem, ...prev];
 }
 
+const DECISION_INBOX_SIGNAL_DEBOUNCE_MS = 300;
+
 export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
   const { t } = useTranslation();
   const [items, setItems] = useState<DecisionInboxItem[]>([]);
@@ -95,16 +97,31 @@ export function useDecisionInbox(options: UseDecisionInboxOptions = {}) {
 
   const decisionInboxVersion = useSessionLedgerStore((state) => state.decisionInboxVersion);
   const lastInboxVersionRef = useRef(decisionInboxVersion);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     void refresh();
+    return () => {
+      if (refreshTimerRef.current !== null) {
+        clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+    };
   }, [refresh]);
 
-  // 全局 WS（DECISION_INBOX_UPDATE / SESSION_TURN_DONE）已收口至 L2 SessionSyncEngine，此处仅响应账本版本信号
+  // 全局 WS（DECISION_INBOX_UPDATE / SESSION_TURN_DONE）已收口至 L2 SessionSyncEngine，
+  // 此处对高频版本信号做 300ms 防抖合并，避免多场会话并发结束时触发重拉风暴。
   useEffect(() => {
     if (decisionInboxVersion === lastInboxVersionRef.current) return;
     lastInboxVersionRef.current = decisionInboxVersion;
-    void refresh();
+    if (refreshTimerRef.current !== null) {
+      clearTimeout(refreshTimerRef.current);
+    }
+    refreshTimerRef.current = setTimeout(() => {
+      refreshTimerRef.current = null;
+      if (!mountedRef.current) return;
+      void refresh();
+    }, DECISION_INBOX_SIGNAL_DEBOUNCE_MS);
   }, [decisionInboxVersion, refresh]);
 
   const applyMutation = useCallback(

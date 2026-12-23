@@ -28,6 +28,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getTmuxWaiting } from '@/api';
+import i18n from '@/i18n';
+import { isHumanFacingSessionOrigin, isSessionRunningProjection } from '@/ontology/runtime';
 import type { TmuxWaitingItem } from '@/types/api';
 import { useAutoRefresh } from './useAutoRefresh';
 import { SESSION_REFRESH_MS, activityTs, type WorkbenchSession } from './useWorkbenchSessions';
@@ -76,7 +78,7 @@ export function forYouOf(
   viewedAt: number | undefined,
   card: string | null = null
 ): ForYouInfo | null {
-  if (session.origin !== 'human' && (session.origin as string) !== 'channel') return null;
+  if (!isHumanFacingSessionOrigin(session.origin)) return null;
   if (session.callback_queued === true || session.has_running_worker === true) return null;
   if (!row) return null;
   if (row.client_alive !== true) return null;
@@ -106,8 +108,10 @@ export interface ForYouState {
   count: number;
   /** 客户端已退出、可以关掉的那几个终端。 */
   closable: TmuxWaitingItem[];
-  /** tmux 清单这一刻认得出的那几行。取不到时为空（当作零场，不弹错）。 */
+  /** tmux 清单这一刻认得出的那几行。接口失败时保留上次成功快照，绝不清空伪装成零待处理。 */
   rows: TmuxWaitingItem[];
+  /** 最近一次拉取失败时的大白话可重试错误提示；拉取成功或尚未失败为 null。 */
+  error?: string | null;
   /**
    * 本地先撤掉这一场的 For you：人刚发出一句话（或点了卡片），agent 接手期间什么都不挂。
    * 直到 tmux 清单报出比这一刻更晚的一次停下，才重新挂上。
@@ -122,6 +126,7 @@ export function useForYou(
   decisionCardOf?: (sessionId: string) => string | null
 ): ForYouState {
   const [rows, setRows] = useState<TmuxWaitingItem[]>([]);
+  const [error, setError] = useState<string | null>(null);
   const [suppressed, setSuppressed] = useState<Record<string, number>>({});
   const alive = useRef(true);
   useEffect(() => {
@@ -135,10 +140,15 @@ export function useForYou(
     async () => {
       try {
         const res = await getTmuxWaiting();
-        if (alive.current) setRows(res.sessions ?? []);
+        if (alive.current) {
+          setRows(res.sessions ?? []);
+          setError(null);
+        }
       } catch {
-        // 没起 tmux、接口报错：当作零场。清单照常，只是没有 For you 那一组。
-        if (alive.current) setRows([]);
+        // 严格区分「加载失败可重试态」与「确实 0 待处理空态」：保留上次有效 rows，同时置入可重试错误提示
+        if (alive.current) {
+          setError(i18n.t('workbench.errors.forYouFetchFailed'));
+        }
       }
     },
     { intervalMs: SESSION_REFRESH_MS }
@@ -153,7 +163,7 @@ export function useForYou(
   const runningWorkerParentIds = useMemo(() => {
     const ids = new Set<string>();
     for (const s of sessions) {
-      if (s.origin === 'worker' && s.status === 'running' && s.parent_session_id) {
+      if (s.origin === 'worker' && isSessionRunningProjection(s) && s.parent_session_id) {
         ids.add(s.parent_session_id);
       }
     }
@@ -189,9 +199,10 @@ export function useForYou(
       count: infos.size,
       closable: closableTerminals(rows),
       rows,
+      error,
       suppress,
       refresh,
     }),
-    [infoOf, infos.size, rows, suppress, refresh]
+    [infoOf, infos.size, rows, error, suppress, refresh]
   );
 }

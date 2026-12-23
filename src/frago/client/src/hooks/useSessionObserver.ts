@@ -21,6 +21,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import i18n from '@/i18n';
 import { getWebSocketClient, MessageType, type WebSocketMessage } from '../api/websocket';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
@@ -105,7 +106,9 @@ export async function fetchObserverState(sessionId: string): Promise<ObserverSta
   const res = await fetch(
     `${API_BASE_URL}/api/workbench/sessions/${encodeURIComponent(sessionId)}/observer`
   );
-  if (!res.ok) throw new Error(String(res.status));
+  if (!res.ok) {
+    throw new Error(i18n.t('workbench.errors.observerFetchFailed'));
+  }
   return (await res.json()) as ObserverState;
 }
 
@@ -155,7 +158,14 @@ export function useSessionObserver(sessionId: string | null): SessionObserverVie
       setStateSessionId(sid);
       setError(null);
     } catch (e: unknown) {
-      if (current.current === sid) setError(e instanceof Error ? e.message : String(e));
+      if (current.current === sid) {
+        const msg = e instanceof Error ? e.message.trim() : '';
+        const friendly =
+          msg && !/^\d{3}$/.test(msg) && !/\bHTTP\s*\d{3}\b/i.test(msg)
+            ? msg
+            : i18n.t('workbench.errors.observerFetchFailed');
+        setError(friendly);
+      }
     } finally {
       if (current.current === sid) setSettledFor(sid);
     }

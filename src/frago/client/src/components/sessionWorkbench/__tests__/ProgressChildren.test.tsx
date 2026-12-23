@@ -9,7 +9,6 @@ import {
 } from '@/hooks/useSessionChildren';
 import * as useAutoRefreshMod from '@/hooks/useAutoRefresh';
 import RecordStream from '../RecordStream';
-import SessionLaunchPanel from '../SessionLaunchPanel';
 import type { SessionChildrenResponse } from '@/types/api';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 
@@ -705,25 +704,6 @@ describe('Progress 面板内的派生来历与执行实况（修订版方案 A�
     expect(screen.queryByTestId('lens-watcher-badge')).toBeNull();
     expect(screen.queryByText('会话A的专属子任务')).toBeNull();
     expect(screen.queryByText('从「会话A上游」分出分支')).toBeNull();
-
-    // AC-18: SessionLaunchPanel 过渡态 lens-watcher 无静态 0/1 计数
-    cleanup();
-    render(
-      <SessionLaunchPanel
-        launch={{
-          handle: 'h1',
-          agentName: 'claude',
-          cwd: '/tmp',
-          text: '开始写代码',
-          sessionId: null,
-          phase: 'claiming',
-          error: null,
-          at: Date.now(),
-        }}
-        onDismiss={() => {}}
-      />
-    );
-    expect(screen.getByTestId('lens-watcher').textContent).toBe('进展');
   });
 
   it('单条前端测试命令派生多工作进程与 esbuild 时，进展角标与后台命令列表仅显示 1 项并可展开子进程明细', () => {

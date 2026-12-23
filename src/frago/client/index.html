@@ -161,28 +161,42 @@
         var errorEl = document.getElementById('loading-error');
         var retryCount = 0;
         var maxRetries = 30; // 30 seconds max
+        var probeInFlight = false;
+        var probeDone = false;
 
         function checkServerReady() {
-          fetch('/api/status')
+          if (probeDone || probeInFlight) {
+            return;
+          }
+          if (loadingEl && (loadingEl.classList.contains('fade-out') || loadingEl.style.display === 'none')) {
+            probeDone = true;
+            return;
+          }
+          probeInFlight = true;
+          fetch('/api/info')
             .then(function(res) {
               if (res.ok) {
                 // Server is ready, loading will be hidden by React mount
+                probeDone = true;
                 return;
               }
               throw new Error('Server not ready');
             })
-            .catch(function(err) {
+            .catch(function() {
               retryCount++;
-              if (retryCount < maxRetries) {
+              if (retryCount < maxRetries && !probeDone) {
                 setTimeout(checkServerReady, 1000);
-              } else {
+              } else if (!probeDone && errorEl) {
                 errorEl.textContent = '服务器启动超时，请检查日志或重新启动';
                 errorEl.style.display = 'block';
               }
+            })
+            .finally(function() {
+              probeInFlight = false;
             });
         }
 
-        // Start checking server status
+        // Start checking server status with lightweight /api/info probe
         checkServerReady();
       });
 

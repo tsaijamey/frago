@@ -162,22 +162,3 @@ export function useTaskUpdates(
     onMessage: handleMessage,
   });
 }
-
-/**
- * Hook for session sync updates
- */
-export function useSessionSync(onSync?: (sessions: unknown[]) => void) {
-  const handleMessage = useCallback(
-    (message: WebSocketMessage) => {
-      if (message.type === MessageType.SESSION_SYNC && message.data?.sessions) {
-        onSync?.(message.data.sessions as unknown[]);
-      }
-    },
-    [onSync]
-  );
-
-  return useWebSocket({
-    messageTypes: [MessageType.SESSION_SYNC],
-    onMessage: handleMessage,
-  });
-}

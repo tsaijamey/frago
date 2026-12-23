@@ -206,6 +206,15 @@ describe('Rev.3 · SessionSyncEngine 全局唯一 WS 与存活锁感知对账引
 
     for (const cb of connectHandlers) cb();
     expect(useSessionLedgerStore.getState().wsConnected).toBe(true);
+    // 延迟对账至 CONNECTED 帧落地 server_boot_id，冷重连只触发 1 轮（30 + 5 = 2 批），不双发
+    expect(requestedBatches).toHaveLength(0);
+    for (const fn of wsHandlers.get(MessageType.CONNECTED) ?? []) {
+      fn({
+        type: MessageType.CONNECTED,
+        timestamp: new Date().toISOString(),
+        data: { server_boot_id: 'boot-1' },
+      });
+    }
     await vi.waitFor(() => expect(requestedBatches).toHaveLength(2));
 
     expect(requestedBatches[0]).toHaveLength(30);

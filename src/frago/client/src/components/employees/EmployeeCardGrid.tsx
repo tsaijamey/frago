@@ -14,6 +14,7 @@ import { Pencil, Search, SlidersHorizontal, X } from 'lucide-react';
 import type { EmployeePost } from '@/hooks/useEmployees';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { activityTs } from '@/hooks/useWorkbenchSessions';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import type { EmployeeModalQueueItem } from '@/utils/employeeModalQueue';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
@@ -22,12 +23,7 @@ import EmployeeAvatar from './EmployeeAvatar';
 export type EmployeeGridStatusFilter = 'all' | 'active' | 'pending';
 
 function isSessionActive(s: WorkbenchSession): boolean {
-  return (
-    s.status === 'running' ||
-    s.lifecycle_state === 'running' ||
-    s.lifecycle_state === 'queued' ||
-    Boolean(s.has_running_worker)
-  );
+  return isSessionRunningProjection(s);
 }
 
 function cleanSessionTitle(s: WorkbenchSession): string {

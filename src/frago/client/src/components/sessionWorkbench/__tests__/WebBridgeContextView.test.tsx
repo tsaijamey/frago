@@ -2,7 +2,6 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import RecordCard from '../RecordCard';
 import RecordStream from '../RecordStream';
-import SessionLaunchPanel from '../SessionLaunchPanel';
 import { previewOf } from '../SessionItem';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
@@ -105,44 +104,6 @@ describe('RecordCard Web Bridge Context', () => {
 
     const preview = previewOf(session, null);
     expect(preview).toBe('请帮我核对这条工单的处理结论。');
-  });
-
-  it('SessionLaunchPanel 对无 Focus 的纯整页上下文（core_05cc 场景）默认折叠渲染', () => {
-    const pageOnlyMessage = [
-      '解读这个ticket里connie后来的comment内容。',
-      '',
-      '---',
-      '### 📄 网页完整可见上下文（共 1 页，按页去重并已原地锚定 Focus）',
-      '',
-      '#### [页面 1] [APEXP-4652] PIN | Who are the most recently added contacts? - XPaaS JIRA（约 15116 字）',
-      '- URL：https://jira.xpaas.lenovo.com/browse/APEXP-4652',
-      '',
-      'Linked Applications',
-    ].join('\n');
-
-    render(
-      <SessionLaunchPanel
-        launch={{
-          handle: 'h1',
-          sessionId: 'core_05cc72126ea84c939e9722d63387f1db',
-          agentName: 'CoreAgent',
-          cwd: '/Users/frago/Repos',
-          phase: 'claiming',
-          at: Date.now(),
-          text: pageOnlyMessage,
-          error: null,
-        }}
-        onDismiss={vi.fn()}
-      />
-    );
-
-    expect(screen.getByTestId('launch-first-message').textContent).toBe(
-      '解读这个ticket里connie后来的comment内容。'
-    );
-    const toggle = screen.getByTestId('web-bridge-page-toggle');
-    expect(toggle.getAttribute('aria-expanded')).toBe('false');
-    expect(toggle.textContent).toContain('15,116');
-    expect(screen.queryByTestId('web-bridge-page-body')).toBeNull();
   });
 
   it('Progress 视图 Goal Anchor 不受服务端污染的 anchor_summary 影响，仅展示干净提问', () => {

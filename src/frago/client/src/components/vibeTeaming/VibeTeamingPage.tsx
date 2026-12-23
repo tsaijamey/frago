@@ -1081,7 +1081,10 @@ function PeerSide({
   const rules = peerRules ?? FRAGO_DEFAULT_RULES;
   const source: RulesSource = peerRules ? 'teammate' : 'frago';
 
-  const records = useMemo(() => maskCodes(peer.records, codes), [peer.records, codes]);
+  const records = useMemo(
+    () => maskCodes(peer.records, codes).map((r) => ({ ...r, session_id: binding.code })),
+    [peer.records, codes, binding.code]
+  );
 
   // 每条本页发出的请求此刻走到哪；已经在对方记录里找到的，按那条记录的编号挂上去。
   const progress = useMemo(() => {

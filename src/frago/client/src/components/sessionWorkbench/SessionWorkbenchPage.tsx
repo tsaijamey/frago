@@ -83,7 +83,11 @@ import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionDispatches } from '@/hooks/useSessionDispatches';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
-import { isHarnessDisabled, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
+import {
+  isHarnessDisabled,
+  isQueueCircuitBreakerBlockReason,
+  isSessionRunningProjection,
+} from '@/ontology/runtime';
 import { createStableWorkbenchNoticeSelector, selectLatestFailedIntent } from '@/selectors/sessionWorkbenchSelectors';
 import { usePageStore } from '@/stores/pageStore';
 import { useAppStore } from '@/stores/appStore';
@@ -112,6 +116,61 @@ export interface DetailTrackLayout {
   tier: 'wide' | 'medium-wide' | 'narrow';
   gutterL: number;
   gutterR: number;
+}
+
+type HeadStatusDescriptor =
+  | { kind: 'sending' }
+  | { kind: 'agentOnIt'; since: number }
+  | { kind: 'answered'; forYou: boolean; answeredAt: number }
+  | { kind: 'waiting'; waitingSince: number };
+
+/**
+ * 独立顶栏计时叶子组件：将 1s setInterval 彻底隔离在最小文本节点内，
+ * 避免 2,700+ 行的 SessionWorkbenchPage 根组件在消息在途期间每秒整树重渲染。
+ */
+function WorkbenchHeadStatusBadge({ status }: { status: HeadStatusDescriptor }) {
+  const { t } = useTranslation();
+  const [tick, setTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (status.kind !== 'agentOnIt') return;
+    setTick(Date.now());
+    const id = setInterval(() => setTick(Date.now()), 1_000);
+    return () => clearInterval(id);
+  }, [status.kind, status.kind === 'agentOnIt' ? status.since : 0]);
+
+  const live = status.kind === 'agentOnIt';
+  const showForYou =
+    status.kind === 'waiting' || (status.kind === 'answered' && status.forYou);
+  const text =
+    status.kind === 'sending'
+      ? t('workbench.page.sending')
+      : status.kind === 'agentOnIt'
+        ? t('workbench.page.agentOnIt', {
+            duration: formatDuration(Math.max(0, tick - status.since)),
+          })
+        : status.kind === 'answered'
+          ? status.forYou
+            ? t('workbench.page.answeredAt', { time: formatClock(status.answeredAt) })
+            : t('workbench.page.answeredAtStart', { time: formatClock(status.answeredAt) })
+          : t('workbench.page.waiting', { age: shortAge(status.waitingSince, tick) });
+
+  return (
+    <span
+      data-testid="head-status"
+      title={text}
+      className={`flex min-w-0 items-center gap-1 ${
+        live ? 'text-accent-primary' : 'text-text-secondary'
+      } ${live ? 'shrink-0' : ''}`}
+    >
+      {live ? (
+        <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary" />
+      ) : null}
+      {showForYou ? <ForYouChip testid="head-for-you-chip" /> : null}
+      <span className="min-w-0 truncate">{text}</span>
+      <span aria-hidden className="wb-meta-sep">·</span>
+    </span>
+  );
 }
 
 export type HeadLifecyclePill = 'running' | 'wait' | 'done' | null;
@@ -542,7 +601,11 @@ export default function SessionWorkbenchPage() {
     return null;
   }, [trails]);
   const inFlight = latestTrail !== null && !trailSettled(latestTrail);
-  const sessionRunning = Boolean(selected?.status === 'running' || awaitingAgent || inFlight);
+  const sessionRunning = isSessionRunningProjection({
+    ...(selected ?? {}),
+    awaitingAgent,
+    inFlight,
+  });
   const sessionQueue = useSessionQueue(selectedId, {
     records,
     recordsSessionId,
@@ -572,13 +635,6 @@ export default function SessionWorkbenchPage() {
   const sendingId =
     selectedId && outbound.some((m) => m.state === 'sent') ? selectedId : null;
   const busyId = selectedId && inFlight ? selectedId : null;
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!inFlight) return;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [inFlight]);
   const selectedForYou = selectedId ? forYou.infoOf(selectedId) : null;
   const abortedToolInfo = useMemo<{ id: string; name: string } | null>(() => {
     if (!selectedId || recordsSessionId !== selectedId || records.length === 0) return null;
@@ -632,40 +688,35 @@ export default function SessionWorkbenchPage() {
     [selected, sessionRunning, isToolAborted, selectedForYou, sendingId, busyId, cardQuestion]
   );
 
-  const headStatus = useMemo(() => {
+  const headStatus = useMemo<HeadStatusDescriptor | null>(() => {
     // 原型里这一串是「For you 标签 + 正文」：标签单独一枚（见下面渲染），正文只说 waiting / answered，
-    // 不再把「For you ·」写进文字里。
-    const forYou = Boolean(selectedForYou);
+    // 不再把「For you ·」写进文字里。计时器已下沉至 WorkbenchHeadStatusBadge 叶子组件，避免顶层整树重渲染。
+    const hasForYou = Boolean(selectedForYou);
     if (latestTrail && inFlight) {
       const landed =
         latestTrail.steps.in_the_session !== undefined || latestTrail.steps.queued !== undefined;
-      if (!landed) return { live: false, forYou: false, text: t('workbench.page.sending') };
-      const since = latestTrail.steps.on_its_way ?? now;
+      if (!landed) return { kind: 'sending' };
       return {
-        live: true,
-        forYou: false,
-        text: t('workbench.page.agentOnIt', { duration: formatDuration(Math.max(0, now - since)) }),
+        kind: 'agentOnIt',
+        since: latestTrail.steps.on_its_way ?? Date.now(),
       };
     }
     const answered = latestTrail?.steps.answered;
     if (answered !== undefined && !(selectedForYou && selectedForYou.waitingSince > answered + 5_000)) {
       return {
-        live: false,
-        forYou,
-        text: forYou
-          ? t('workbench.page.answeredAt', { time: formatClock(answered) })
-          : t('workbench.page.answeredAtStart', { time: formatClock(answered) }),
+        kind: 'answered',
+        forYou: hasForYou,
+        answeredAt: answered,
       };
     }
     if (selectedForYou) {
       return {
-        live: false,
-        forYou: true,
-        text: t('workbench.page.waiting', { age: shortAge(selectedForYou.waitingSince, now) }),
+        kind: 'waiting',
+        waitingSince: selectedForYou.waitingSince,
       };
     }
     return null;
-  }, [latestTrail, inFlight, now, selectedForYou, t]);
+  }, [latestTrail, inFlight, selectedForYou]);
 
   /**
    * 这场会话的标注：引用过、暂存过的那些文字。存在服务端的会话备份目录里，记录流按它
@@ -2178,25 +2229,7 @@ export default function SessionWorkbenchPage() {
                   </span>
                 </span>
                 <span aria-hidden className="wb-meta-sep">·</span>
-                {headStatus ? (
-                  // 状态字放得下就全写，放不下自己截断——它原先是不收缩的，长了就把右边
-                  // 目录整段挤没；目录截断还看得出是哪一层，状态截断靠 title 补全。
-                  <span
-                    data-testid="head-status"
-                    title={headStatus.text}
-                    className={`flex min-w-0 items-center gap-1 ${
-                      headStatus.live ? 'text-accent-primary' : 'text-text-secondary'
-                    } ${headStatus.live ? 'shrink-0' : ''}`}
-                  >
-                    {headStatus.live ? (
-                      <span aria-hidden className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent-primary" />
-                    ) : null}
-                    {/* 原型的 For you 是一枚标签，不是文字。 */}
-                    {headStatus.forYou ? <ForYouChip testid="head-for-you-chip" /> : null}
-                    <span className="min-w-0 truncate">{headStatus.text}</span>
-                    <span aria-hidden className="wb-meta-sep">·</span>
-                  </span>
-                ) : null}
+                {headStatus ? <WorkbenchHeadStatusBadge status={headStatus} /> : null}
                 {/* 哪家 CLI 在跑：这一场的固定属性，跟目录同属一段，跟在会变的状态之后。
                     名字不缩、目录让位——名字只有「Claude Code」几个字，缩了就认不出是哪一家；
                     目录本来就长，压到 56px 仍看得见开头是哪一层（原型 20260924-page-polish 五改）。 */}

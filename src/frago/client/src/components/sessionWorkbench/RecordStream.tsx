@@ -50,6 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import { DecisionCard, DecisionCardContext } from './DecisionCard';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import { jumpToPendingCard } from './ReportPanel';
 import RecordCard, {
   KIND_GROUP,
@@ -4296,7 +4297,7 @@ export default function RecordStream({
                 return actor;
               }
               const dotCls =
-                matched.status === 'running'
+                isSessionRunningProjection(matched)
                   ? 'd-run'
                   : matched.status === 'delivering' || matched.status === 'awaiting_input'
                     ? 'd-warn'
@@ -4968,15 +4969,28 @@ export default function RecordStream({
             groups.map((group, index) => {
               /* **归组只剩间距，头上不再有字。**
                  同一次回复里的几条收在 4px 里，两次回复之间隔 16px——人不读一个字也看得出
-                 哪几条是一伙的。从前这里还有一行「同一次回复 · 模型名 · 本组 N 条」：它要
-                 说的只是下面几条同属一轮，而这件事间距已经说完了；模型名每一轮都要重写一遍，
-                 一场会话几百轮就是几百遍同一个牌子。模型名现在常驻在输入框右下那边，一次
-                 性说清"现在是谁在答"。 */
-              if (group.segments.length === 1) return renderSegment(group.segments[0]);
+                 哪几条是一伙的。对早于最后 12 组的历史消息组施加轻量 content-visibility: auto，
+                 既大幅降低长会话排版开销，又保持尾部实时流与滚动锚点零抖动。 */
+              const isOlderGroup = index < groups.length - 12;
+              const olderStyle = isOlderGroup
+                ? ({ contentVisibility: 'auto', containIntrinsicSize: 'auto 180px' } as const)
+                : undefined;
+              if (group.segments.length === 1) {
+                if (!isOlderGroup) return renderSegment(group.segments[0]);
+                return (
+                  <div
+                    key={`${sessionId ?? ''}:${group.groupId ?? 'single'}-${index}`}
+                    style={olderStyle}
+                  >
+                    {renderSegment(group.segments[0])}
+                  </div>
+                );
+              }
               return (
                 <section
                   key={`${sessionId ?? ''}:${group.groupId ?? 'loose'}-${index}`}
                   data-testid="record-group"
+                  style={olderStyle}
                   className="flex min-w-0 flex-col gap-1"
                 >
                   {group.segments.map((seg) => renderSegment(seg))}

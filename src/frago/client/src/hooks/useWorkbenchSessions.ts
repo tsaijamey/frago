@@ -17,7 +17,8 @@ import { useTranslation } from 'react-i18next';
 import i18n from '@/i18n';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import type { CallbackInboxSummary } from '@/types/api';
-import type { EmployeeWorkSource } from '@/ontology/runtime';
+import type { EmployeeWorkSource, SessionOrigin } from '@/ontology/runtime';
+export { SESSION_ORIGINS, type SessionOrigin } from '@/ontology/runtime';
 import type { EmployeeAvatarResolved } from '@/utils/employeeAvatar';
 import { pageCache } from './pageCache';
 import { useAutoRefresh } from './useAutoRefresh';
@@ -45,13 +46,11 @@ export type SessionFamily = 'claude-code' | 'opencode' | 'codex' | 'coreagent' |
 export type SessionStatus = 'running' | 'error' | 'done' | 'idle';
 
 /**
- * 这场会话是谁开的：人自己开的，还是 frago 派出去干活的 worker。
- *
- * 判定全在服务端做完（见 `frago.session.session_origin`），界面一个字都不重判。
- * 判不出来的一律是 `human`——把一场人自己谈了半天的会话折进 worker 堆里，比多显示
- * 几场 worker 糟得多。
+ * 这场会话的来源通道（六值 + unknown 兜底，与后端 `frago.session.session_origin` 严格对齐）：
+ * `human` / `terminal` / `web` / `worker` / `schedule` / `channel` / `unknown`。
+ * 判定全在服务端完成，前端绝不通过标题正则反推来源。
  */
-export type SessionOrigin = 'human' | 'worker';
+// SessionOrigin 已从 @/ontology/runtime 统一导出
 
 /**
  * 这场会话作为子会话的那层关系：派活（worker）、分支（人从原会话圈一段原文分出来的，
@@ -85,6 +84,8 @@ export interface WorkbenchSession {
   last_reply_at: number | null;
   agent_paths: string[];
   status: SessionStatus;
+  /** 后端权威直接下发的运行态布尔（向后兼容旧回包缺省）。 */
+  running?: boolean;
   /** 最近一件确定做完的事。取不到就是 null，界面不补占位话术。 */
   digest_done: string | null;
   /** 当前阻塞点。只有状态为报错时才有值。 */

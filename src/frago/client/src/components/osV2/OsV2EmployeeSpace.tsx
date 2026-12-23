@@ -29,6 +29,7 @@ import {
   type EmployeeWorkSource,
 } from '@/hooks/useEmployees';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import { useUIStore } from '@/stores/uiStore';
 import EmployeeAvatar from '@/components/employees/EmployeeAvatar';
 import { shortAge } from '@/components/sessionWorkbench/SessionItem';
@@ -545,13 +546,7 @@ export default function OsV2EmployeeSpace({
               const glyph = sourceTagGlyph(task.work_source);
               const tagMod = sourceTagModifier(task.work_source);
 
-              const taskRunning =
-                task.status === 'running' ||
-                task.lifecycle_state === 'running' ||
-                task.lifecycle_state === 'queued' ||
-                Boolean(task.has_running_worker) ||
-                task.running_worker_count > 0 ||
-                task.running_collab_count > 0;
+              const taskRunning = isSessionRunningProjection(task);
               const taskWaitingDecision = !taskRunning && task.need_decision === true;
 
               return (

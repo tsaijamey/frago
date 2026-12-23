@@ -1590,3 +1590,121 @@ export function partitionActiveDispatches(
     awaitingDelivery,
   };
 }
+
+/* ============================================================================
+ * 统一会话运行态与六值来源只读投影 (PM-RELEASE-20261223-ARCH-PERF-OVERHAUL-1)
+ *
+ * 收口全站 7 套分裂的 running 判定与六值 SessionOrigin，严格纯 TypeScript 零外部依赖：
+ * - 优先采信前端即时在途信号与活跃子任务/派遣计数，随后优先采信后端权威 running 字段；
+ * - 无显式 running 字段时统一执行 tool_aborted / done / idle / error / cancelled 终态冲突保护；
+ * - 升级六值 SessionOrigin (+ unknown 兜底)，严禁再以标题正则猜测 Cron/Pair/Hook。
+ * ============================================================================ */
+
+export const SESSION_ORIGINS = [
+  'human',
+  'terminal',
+  'web',
+  'worker',
+  'schedule',
+  'channel',
+  'unknown',
+] as const;
+export type SessionOrigin = (typeof SESSION_ORIGINS)[number];
+
+const SESSION_ORIGIN_SET: ReadonlySet<string> = new Set(SESSION_ORIGINS);
+
+export function isSessionOrigin(value: unknown): value is SessionOrigin {
+  return typeof value === 'string' && SESSION_ORIGIN_SET.has(value);
+}
+
+export function normalizeSessionOrigin(
+  value: unknown,
+  fallback: SessionOrigin = 'human'
+): SessionOrigin {
+  if (typeof value !== 'string') return fallback;
+  const clean = value.trim().toLowerCase();
+  if (SESSION_ORIGIN_SET.has(clean)) {
+    return clean as SessionOrigin;
+  }
+  return fallback;
+}
+
+/** 面向人类等待交互的来源集合（直连/终端/网页/外部消息渠道；不含后台 worker 与定时排程）。 */
+export function isHumanFacingSessionOrigin(origin: unknown): boolean {
+  const norm = normalizeSessionOrigin(origin, 'unknown');
+  return norm === 'human' || norm === 'terminal' || norm === 'web' || norm === 'channel';
+}
+
+export interface SessionRunningProjectionInput {
+  /** 后端权威直接下发的 running 布尔（优先采信，向后兼容旧回包缺省）。 */
+  running?: boolean | null;
+  status?: string | null;
+  lifecycle_state?: string | null;
+  tool_aborted?: boolean | null;
+  has_running_worker?: boolean | null;
+  running_worker_count?: number | null;
+  running_collab_count?: number | null;
+  running_dispatch_count?: number | null;
+  /** 前端展示侧即时覆盖态（本轮刚发起在途发信 / 预热空窗）。 */
+  sending?: boolean;
+  agentOnIt?: boolean;
+  awaitingAgent?: boolean;
+  inFlight?: boolean;
+  isWarming?: boolean;
+  hasRunningWorkerOverride?: boolean;
+}
+
+/**
+ * 全站唯一 `running` 只读投影纯函数：
+ * 1. 前端本地即时在途态（sending / agentOnIt / awaitingAgent / inFlight / isWarming）直接为 true；
+ * 2. 活跃后台子任务 / 跨岗协同 / 尚未回传派遣（has_running_worker / running_worker_count / running_collab_count / running_dispatch_count）为 true；
+ * 3. 若后端显式下发权威布尔 `running`，直接采信；
+ * 4. 否则基于 `status`、`lifecycle_state` 与 `tool_aborted` / `done` / `idle` / `error` / `cancelled` 冲突保护得出唯一结果。
+ */
+export function isSessionRunningProjection(
+  input: SessionRunningProjectionInput | null | undefined
+): boolean {
+  if (!input) return false;
+  if (
+    input.sending ||
+    input.agentOnIt ||
+    input.awaitingAgent ||
+    input.inFlight ||
+    input.isWarming
+  ) {
+    return true;
+  }
+
+  const hasActiveSub =
+    Boolean(input.hasRunningWorkerOverride) ||
+    Boolean(input.has_running_worker) ||
+    (typeof input.running_worker_count === 'number' && input.running_worker_count > 0) ||
+    (typeof input.running_collab_count === 'number' && input.running_collab_count > 0) ||
+    (typeof input.running_dispatch_count === 'number' && input.running_dispatch_count > 0);
+  if (hasActiveSub) {
+    return true;
+  }
+
+  if (typeof input.running === 'boolean') {
+    return input.running;
+  }
+
+  if (input.status === 'running') {
+    return true;
+  }
+  if (input.tool_aborted === true) {
+    return false;
+  }
+  // 仅当 status 明确为 done / error 终态时压过陈旧 lifecycle_state；
+  // status === 'idle'（默认空态）时应采信显式的 lifecycle_state === 'running' | 'queued'。
+  if (input.status === 'done' || input.status === 'error') {
+    return false;
+  }
+
+  const ontoState =
+    typeof input.lifecycle_state === 'string' ? input.lifecycle_state.trim().toLowerCase() : '';
+  if (ontoState === 'completed' || ontoState === 'error' || ontoState === 'cancelled') {
+    return false;
+  }
+  return ontoState === 'running' || ontoState === 'queued';
+}

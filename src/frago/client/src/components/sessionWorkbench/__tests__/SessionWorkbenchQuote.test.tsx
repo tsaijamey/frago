@@ -19,6 +19,8 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import type { SendTrail, WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { WorkbenchMark } from '@/hooks/useSessionMarks';
+import { resetInFlightRegistry } from '@/commands/inFlightRegistry';
+import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import i18n from '@/i18n';
 
 beforeAll(async () => {
@@ -144,8 +146,17 @@ function session(id: string, over: Partial<WorkbenchSession> = {}): WorkbenchSes
   };
 }
 
+/** 从 L3 账本读取最近一笔 outbound 在途意图的真实 clientIntentId，供推进「进了会话」匹配。 */
+function latestOutboundId(sid = MAIN): string {
+  const intents = useSessionLedgerStore.getState().sessionsById[sid]?.optimistic ?? [];
+  for (let i = intents.length - 1; i >= 0; i -= 1) {
+    if (intents[i].kind === 'outbound') return intents[i].clientIntentId;
+  }
+  return 'out-1';
+}
+
 /** 「这一单进了会话」：进度里记上那一步。 */
-function landed(id = 'out-1'): SendTrail {
+function landed(id = latestOutboundId(MAIN)): SendTrail {
   return {
     id,
     text: '',
@@ -167,6 +178,8 @@ function quoteMarksPut(): WorkbenchMark[] {
 const fetchMock = vi.fn();
 
 beforeEach(() => {
+  resetInFlightRegistry();
+  useSessionLedgerStore.getState().reset();
   api.getSessionMarks.mockReset();
   api.putSessionMarks.mockReset();
   api.closeBranch.mockReset();
@@ -176,8 +189,12 @@ beforeEach(() => {
   api.putSessionMarks.mockImplementation(async (_sid: string, body: unknown) => body);
   fetchMock.mockReset();
   fetchMock.mockImplementation(async (url: string) => {
+    const u = String(url);
     // 发送接口一直不回：这一轮还没说完。
-    if (String(url).endsWith('/send')) return new Promise(() => {});
+    if (u.endsWith('/send')) return new Promise(() => {});
+    if (u.includes('/api/workbench/agents')) {
+      return { ok: true, json: async () => ({ agents: [], disabled_harnesses: [] }) };
+    }
     return { ok: true, json: async () => ({ viewed: {} }) };
   });
   vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
@@ -186,6 +203,8 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  resetInFlightRegistry();
+  useSessionLedgerStore.getState().reset();
   vi.unstubAllGlobals();
   const { usePageStore } = await import('@/stores/pageStore');
   usePageStore.getState().setWorkbenchSessionId(null);

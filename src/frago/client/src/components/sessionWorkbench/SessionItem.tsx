@@ -16,6 +16,7 @@ import EmployeeAvatar, { type AvatarStatusBadge } from '@/components/employees/E
 import { formatClock } from './RecordCard';
 import { activityTs, type SessionFamily, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { keepTail, type ForYouInfo } from '@/hooks/useForYou';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 import { LiveBorder } from '@/components/ui/LiveEdge';
@@ -209,19 +210,25 @@ type SessionMetaExtra = WorkbenchSession & {
 };
 
 export function sessionOriginOf(session: WorkbenchSession): SessionOriginKey {
-  const origin = session.origin as string | undefined;
-  const title = session.title || '';
-  if (origin === 'schedule' || /schedule|定时任务/i.test(title)) return 'schedule';
-  if (origin === 'pair' || /paired session/i.test(title)) return 'pair';
-  if (origin === 'hook' || (/hook/i.test(title) && origin !== 'human')) return 'hook';
-  if (session.relation?.kind === 'clone' || (session.clone_depth ?? 0) >= 1) return 'clone';
+  const origin = session.origin;
+  // 严格采信服务端结构化真源，彻底废除靠标题正则（/schedule|定时任务/i 等）猜测 Cron/Pair/Hook 来源
+  if (origin === 'schedule' || Boolean(session.schedule_id) || Boolean(session.local_ops)) {
+    return 'schedule';
+  }
+  if (session.relation?.kind === 'clone' || (session.clone_depth ?? 0) >= 1) {
+    return 'clone';
+  }
   if (
     origin === 'worker' ||
-    Boolean(session.parent_session_id && session.relation?.kind !== 'branch' && session.relation?.kind !== 'handoff')
+    Boolean(
+      session.parent_session_id &&
+        session.relation?.kind !== 'branch' &&
+        session.relation?.kind !== 'handoff'
+    )
   ) {
     return 'worker';
   }
-  if (session.employee_id || origin === 'employee') return 'employee';
+  if (session.employee_id) return 'employee';
   return 'human';
 }
 
@@ -239,21 +246,14 @@ export function sessionLifecycleOf(
   const meta = session as SessionMetaExtra;
   const ontoState =
     typeof meta.lifecycle_state === 'string' ? meta.lifecycle_state.toLowerCase() : '';
-  // 1. 当前轮次正在发送/接手/运行中（含子任务或跨岗协同在跑）：优先判定为 Running，
-  //    避免上一轮遗留的 status === 'error' 在新一轮启动后仍残留红色 Error 标签。
+  // 1. 当前轮次正在发送/接手/运行中（含子任务、跨岗协同或活跃派遣在跑）：全站收口至唯一 isSessionRunningProjection
   if (
-    opts.sending ||
-    opts.agentOnIt ||
-    session.status === 'running' ||
-    opts.hasRunningWorker ||
-    meta.has_running_worker ||
-    (meta.running_worker_count ?? 0) > 0 ||
-    (meta.running_collab_count ?? 0) > 0 ||
-    ((ontoState === 'running' || ontoState === 'queued') &&
-      session.status !== 'done' &&
-      session.status !== 'idle' &&
-      meta.status !== 'error' &&
-      meta.tool_aborted !== true)
+    isSessionRunningProjection({
+      ...session,
+      sending: opts.sending,
+      agentOnIt: opts.agentOnIt,
+      hasRunningWorkerOverride: opts.hasRunningWorker,
+    })
   ) {
     return { key: 'running', label: 'Running' };
   }
@@ -423,7 +423,7 @@ export default function SessionItem({
   const { t } = useTranslation();
   const isCloneSession =
     session.relation?.kind === 'clone' || (session.clone_depth ?? 0) >= 1;
-  const isScheduled = Boolean(session.local_ops) || (session.origin as string) === 'schedule';
+  const isScheduled = Boolean(session.local_ops) || session.origin === 'schedule';
   const isCrossEmployee =
     !isCloneSession && !isScheduled && session.origin === 'worker' && Boolean(session.employee_id);
   const branchRow = !isCloneSession && !employeeFilterActive && (isBranch || branchCard || nested);

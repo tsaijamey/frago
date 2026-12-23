@@ -36,6 +36,25 @@ const STORE_META = 'meta';
 const STORE_SESSIONS = 'sessions';
 const STORE_RECORD_TAILS = 'record_tails';
 const FLUSH_DEBOUNCE_MS = 500;
+const FULL_GC_INTERVAL_MS = 60_000;
+const DIRTY_GC_THRESHOLD = 32;
+
+async function withCrossTabLedgerLock<T>(scopeKey: string, fn: () => Promise<T>): Promise<T> {
+  const locks =
+    typeof navigator !== 'undefined'
+      ? (navigator as Navigator & {
+          locks?: { request?: <R>(name: string, cb: () => Promise<R>) => Promise<R> };
+        }).locks
+      : undefined;
+  if (locks && typeof locks.request === 'function') {
+    try {
+      return await locks.request(`frago_ledger_db:${scopeKey}`, fn);
+    } catch {
+      // 某些受限上下文下 navigator.locks 可能抛 SecurityError，静默降级直执行
+    }
+  }
+  return fn();
+}
 
 export interface PersistedMetaRow {
   scope_key: string;
@@ -105,10 +124,17 @@ export function buildControlledPersistenceSnapshot(
     todayKey?: string;
     quotaPressureHigh?: boolean;
     nowMs?: number;
-    /** DB 中既有存量尾部字节表（覆盖被内存 20 窗口淘汰但仍留在 IndexedDB 的会话，确保 40 尾部/30MB 硬闸生效，P1-4）。 */
+    /** DB 中既有存量尾部字节表（覆盖被内存 20 窗口淘汰但仍留在 IndexedDB 的会话，确保 40 尾部/30MB 硬闸生效）。 */
     existingPersistedTailBytesBySession?: ReadonlyMap<string, number>;
-    /** DB 中既有会话头键集合：内存中已删除（markSessionMissing）的会话将一并物理清除（P1-4）。 */
-    existingPersistedSessionIds?: ReadonlySet<string>;
+    /**
+     * 仅本页签显式 markSessionMissing 产生的删除墓碑集合。
+     * 严禁再把「DB 中存在但不在当前页签内存」的他页签会话全部删除（防止多页签互删共享 DB）。
+     */
+    tombstonedSessionIds?: ReadonlySet<string>;
+    /** 可选：DB 中既有的持久化会话头（用于跨日 GC 清理其他已过期的旧会话，同时严格保活他页签今日会话）。 */
+    existingPersistedHeads?: readonly PersistedSessionHeadRow[];
+    /** 可选：仅序列化指定脏会话集合，避免每次刷盘全量重刷未变更会话。 */
+    dirtySessionIds?: ReadonlySet<string>;
   }
 ): {
   heads: PersistedSessionHeadRow[];
@@ -119,6 +145,7 @@ export function buildControlledPersistenceSnapshot(
   const todayKey = options.todayKey ?? localDayKey(options.nowMs ?? Date.now());
   const nowMs = options.nowMs ?? Date.now();
   const existingTailBytes = options.existingPersistedTailBytesBySession;
+  const dirtyFilter = options.dirtySessionIds;
   const sanitizedTailMap = new Map<
     string,
     { items: WorkbenchRecord[]; hasOlder: boolean; tailBytes: number }
@@ -129,24 +156,33 @@ export function buildControlledPersistenceSnapshot(
   for (const entry of entries) {
     if (!entry.sessionId) continue;
     liveSessionIdSet.add(entry.sessionId);
-    const scopedRecords = filterRecordsForSession(entry.records.items, entry.sessionId);
-    const tailSlice =
-      scopedRecords.length > LEDGER_MAX_TAIL_RECORDS
-        ? scopedRecords.slice(-LEDGER_MAX_TAIL_RECORDS)
-        : scopedRecords;
-    const sanitizedItems = tailSlice.map((r) => sanitizeRecordForCache(r));
-    const memTailBytes = sanitizedItems.length > 0 ? estimateUtf8Bytes(sanitizedItems) : 0;
+    const isDirty = !dirtyFilter || dirtyFilter.has(entry.sessionId);
     const persistedBytes = existingTailBytes?.get(entry.sessionId) ?? 0;
-    const effectiveTailBytes = sanitizedItems.length > 0 ? memTailBytes : persistedBytes;
-    const hasRecordTail = sanitizedItems.length > 0 || persistedBytes > 0;
 
-    if (sanitizedItems.length > 0) {
-      sanitizedTailMap.set(entry.sessionId, {
-        items: sanitizedItems,
-        hasOlder: entry.records.hasOlder || scopedRecords.length > tailSlice.length,
-        tailBytes: memTailBytes,
-      });
+    let effectiveTailBytes = persistedBytes;
+    let hasRecordTail = persistedBytes > 0;
+    if (isDirty) {
+      const scopedRecords = filterRecordsForSession(entry.records.items, entry.sessionId);
+      const tailSlice =
+        scopedRecords.length > LEDGER_MAX_TAIL_RECORDS
+          ? scopedRecords.slice(-LEDGER_MAX_TAIL_RECORDS)
+          : scopedRecords;
+      const sanitizedItems = tailSlice.map((r) => sanitizeRecordForCache(r));
+      const memTailBytes = sanitizedItems.length > 0 ? estimateUtf8Bytes(sanitizedItems) : 0;
+      effectiveTailBytes = sanitizedItems.length > 0 ? memTailBytes : persistedBytes;
+      hasRecordTail = sanitizedItems.length > 0 || persistedBytes > 0;
+
+      if (sanitizedItems.length > 0) {
+        sanitizedTailMap.set(entry.sessionId, {
+          items: sanitizedItems,
+          hasOlder: entry.records.hasOlder || scopedRecords.length > tailSlice.length,
+          tailBytes: memTailBytes,
+        });
+      }
+    } else if (entry.records.items.length > 0) {
+      hasRecordTail = true;
     }
+
     candidates.push({
       sessionId: entry.sessionId,
       dayKey: entry.dayKey,
@@ -164,6 +200,44 @@ export function buildControlledPersistenceSnapshot(
     });
   }
 
+  // 将 DB 中存在但不在当前页签内存的会话头纳入统一 GC 评估：
+  // 他页签刚刚打开的今日会话（dayKey >= todayKey 或 viewedDayKey >= todayKey）或活跃态受 GC 保活保护，绝不误删；
+  // 只有真正跨日过期（evictable）或超配额的非保活会话才会被清理。
+  if (options.existingPersistedHeads) {
+    for (const head of options.existingPersistedHeads) {
+      if (!head.session_id || liveSessionIdSet.has(head.session_id)) continue;
+      if (options.tombstonedSessionIds?.has(head.session_id)) continue;
+      const persistedBytes = existingTailBytes?.get(head.session_id) ?? 0;
+      const queueCount = head.queue?.loaded
+        ? head.queue.items.length
+        : Math.max(head.queue?.items?.length ?? 0, head.runtime?.queueCountHint ?? 0);
+      candidates.push({
+        sessionId: head.session_id,
+        dayKey: head.dayKey,
+        viewedDayKey: head.viewedDayKey,
+        lastViewedAt: head.lastViewedAt,
+        running: Boolean(head.runtime?.running),
+        hasRunningWorker: Boolean(
+          head.runtime?.hasRunningWorker || (head.dispatches?.active_count ?? 0) > 0
+        ),
+        needDecision: Boolean(head.runtime?.needDecision),
+        queueCount,
+        inboxCount:
+          (head.inbox?.count ?? 0) > 0
+            ? head.inbox.count
+            : head.runtime?.callbackQueued
+              ? 1
+              : 0,
+        hasDraftOrOptimistic: Boolean(
+          head.hasDraft || (Array.isArray(head.optimistic) && head.optimistic.some(isIntentActive))
+        ),
+        isActiveSession: false,
+        hasRecordTail: persistedBytes > 0,
+        tailBytes: persistedBytes,
+      });
+    }
+  }
+
   const gcPlan = evictLedgerGc(candidates, {
     todayKey,
     maxSessions: LEDGER_MAX_SESSIONS,
@@ -173,10 +247,10 @@ export function buildControlledPersistenceSnapshot(
   });
 
   const deleteSet = new Set(gcPlan.deleteSessionIds);
-  if (options.existingPersistedSessionIds) {
-    for (const persistedSid of options.existingPersistedSessionIds) {
-      if (!liveSessionIdSet.has(persistedSid)) {
-        deleteSet.add(persistedSid);
+  if (options.tombstonedSessionIds) {
+    for (const tombSid of options.tombstonedSessionIds) {
+      if (tombSid && !liveSessionIdSet.has(tombSid)) {
+        deleteSet.add(tombSid);
       }
     }
   }
@@ -186,6 +260,7 @@ export function buildControlledPersistenceSnapshot(
 
   for (const entry of entries) {
     if (!entry.sessionId || deleteSet.has(entry.sessionId)) continue;
+    if (dirtyFilter && !dirtyFilter.has(entry.sessionId)) continue;
     const sk = scopedKey(options.scopeKey, entry.sessionId);
     heads.push({
       scoped_key: sk,
@@ -273,6 +348,15 @@ export class SessionLedgerPersistence {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private started = false;
+  private flushing = false;
+  private pendingFlush = false;
+  private dirtySessionIds = new Set<string>();
+  private dirtyTombstones = new Set<string>();
+  private metaDirty = false;
+  private knownTailBytesBySession = new Map<string, number>();
+  private lastGcAt = 0;
+  private lastGcDayKey: string | null = null;
+  private dirtySinceLastGc = 0;
   private readonly scopeKey: string;
   private readonly idbFactory: IDBFactory | undefined;
 
@@ -335,16 +419,20 @@ export class SessionLedgerPersistence {
       await idbTxComplete(tx);
 
       const tailBySid = new Map<string, PersistedRecordTailRow>();
+      this.knownTailBytesBySession.clear();
       for (const tail of tails) {
         if (tail.scope_key === this.scopeKey && tail.session_id) {
           tailBySid.set(tail.session_id, tail);
+          this.knownTailBytesBySession.set(tail.session_id, Math.max(0, tail.tailBytes ?? 0));
         }
       }
+      this.lastGcDayKey = meta?.last_gc_day_key ?? null;
 
       const entries: SessionLedgerEntry[] = [];
       for (const head of heads) {
         if (head.scope_key !== this.scopeKey || !head.session_id) continue;
         const tail = tailBySid.get(head.session_id);
+        const scopedItems = tail ? filterRecordsForSession(tail.items, head.session_id) : [];
         entries.push({
           sessionId: head.session_id,
           dayKey: head.dayKey,
@@ -357,9 +445,10 @@ export class SessionLedgerPersistence {
           },
           runtime: head.runtime,
           records: {
-            items: tail ? filterRecordsForSession(tail.items, head.session_id) : [],
+            items: scopedItems,
             hasOlder: Boolean(tail?.hasOlder),
-            loaded: Boolean(tail && tail.items.length > 0),
+            loaded: scopedItems.length > 0,
+            windowKind: scopedItems.length > 0 ? 'hydrated_tail' : null,
           },
           queue: head.queue,
           inbox: head.inbox,
@@ -396,14 +485,66 @@ export class SessionLedgerPersistence {
     }
   }
 
-  async flushNow(): Promise<boolean> {
+  async flushNow(options: { forceFullGc?: boolean } = {}): Promise<boolean> {
+    if (this.flushing) {
+      this.pendingFlush = true;
+      return true;
+    }
     const db = await this.ensureDb();
     if (!db) return false;
 
+    this.flushing = true;
+    try {
+      return await withCrossTabLedgerLock(this.scopeKey, () =>
+        this.executeFlushLocked(db, options)
+      );
+    } finally {
+      this.flushing = false;
+      if (this.pendingFlush && !this.degraded && this.started) {
+        this.pendingFlush = false;
+        this.scheduleFlush();
+      } else {
+        this.pendingFlush = false;
+      }
+    }
+  }
+
+  private async executeFlushLocked(
+    db: IDBDatabase,
+    options: { forceFullGc?: boolean }
+  ): Promise<boolean> {
     const state = useSessionLedgerStore.getState();
     const entries = Object.values(state.sessionsById);
     const now = Date.now();
     const todayKey = localDayKey(now);
+
+    const hasExplicitDirty =
+      this.dirtySessionIds.size > 0 || this.dirtyTombstones.size > 0 || this.metaDirty;
+    // 未启动增量订阅时显式调用 flushNow()，按全量内存条目刷盘；启动后仅刷本批次脏集合
+    const batchDirtyIds = hasExplicitDirty
+      ? new Set(this.dirtySessionIds)
+      : !this.started
+        ? new Set(entries.map((e) => e.sessionId))
+        : new Set<string>();
+    const batchTombstones = new Set<string>(this.dirtyTombstones);
+    for (const sid of Object.keys(state.tombstonedSessionIds)) {
+      batchTombstones.add(sid);
+    }
+    const batchMetaDirty = this.metaDirty || !this.started || this.lastGcDayKey !== todayKey;
+
+    if (
+      batchDirtyIds.size === 0 &&
+      batchTombstones.size === 0 &&
+      !batchMetaDirty &&
+      !options.forceFullGc
+    ) {
+      return true;
+    }
+
+    this.dirtySessionIds.clear();
+    this.dirtyTombstones.clear();
+    this.metaDirty = false;
+    this.dirtySinceLastGc += batchDirtyIds.size;
 
     let quotaPressureHigh = false;
     try {
@@ -417,39 +558,43 @@ export class SessionLedgerPersistence {
       /* ignore storage estimate errors */
     }
 
-    // P1-4 修复：先读取本 scope_key 下既有 DB 会话头与尾部字节，确保 40 尾部/30MB 硬闸与已删会话清理全库生效
-    const existingTailBytesBySession = new Map<string, number>();
-    const existingPersistedSessionIds = new Set<string>();
-    try {
-      const readTx = db.transaction([STORE_SESSIONS, STORE_RECORD_TAILS], 'readonly');
-      const [dbHeads, dbTails] = await Promise.all([
-        idbReq(
+    const totalKnownTailBytes = [...this.knownTailBytesBySession.values()].reduce(
+      (acc, n) => acc + n,
+      0
+    );
+    const needsFullGc = Boolean(
+      options.forceFullGc ||
+        quotaPressureHigh ||
+        this.lastGcDayKey !== todayKey ||
+        this.lastGcAt === 0 ||
+        now - this.lastGcAt >= FULL_GC_INTERVAL_MS ||
+        this.dirtySinceLastGc >= DIRTY_GC_THRESHOLD ||
+        this.knownTailBytesBySession.size > LEDGER_MAX_RECORD_TAILS ||
+        totalKnownTailBytes > LEDGER_MAX_BYTES
+    );
+
+    let existingPersistedHeads: PersistedSessionHeadRow[] | undefined;
+    if (needsFullGc) {
+      // 仅在必要 GC 周期读取一次 heads 索引（严禁每次 500ms 刷盘全表 getAll 30MB record_tails！）
+      try {
+        const readTx = db.transaction([STORE_SESSIONS], 'readonly');
+        const dbHeads = await idbReq(
           readTx
             .objectStore(STORE_SESSIONS)
             .index('by_scope')
             .getAll(this.scopeKey) as IDBRequest<PersistedSessionHeadRow[]>
-        ),
-        idbReq(
-          readTx
-            .objectStore(STORE_RECORD_TAILS)
-            .index('by_scope')
-            .getAll(this.scopeKey) as IDBRequest<PersistedRecordTailRow[]>
-        ),
-      ]);
-      await idbTxComplete(readTx);
-      for (const h of dbHeads) {
-        if (h.scope_key === this.scopeKey && h.session_id) {
-          existingPersistedSessionIds.add(h.session_id);
-        }
+        );
+        await idbTxComplete(readTx);
+        existingPersistedHeads = dbHeads.filter(
+          (h) => h.scope_key === this.scopeKey && Boolean(h.session_id)
+        );
+        this.lastGcAt = now;
+        this.lastGcDayKey = todayKey;
+        this.dirtySinceLastGc = 0;
+      } catch {
+        this.degradeSilently();
+        return false;
       }
-      for (const t of dbTails) {
-        if (t.scope_key === this.scopeKey && t.session_id) {
-          existingTailBytesBySession.set(t.session_id, Math.max(0, t.tailBytes ?? 0));
-        }
-      }
-    } catch {
-      this.degradeSilently();
-      return false;
     }
 
     const snapshot = buildControlledPersistenceSnapshot(entries, {
@@ -458,8 +603,10 @@ export class SessionLedgerPersistence {
       todayKey,
       quotaPressureHigh,
       nowMs: now,
-      existingPersistedTailBytesBySession: existingTailBytesBySession,
-      existingPersistedSessionIds,
+      existingPersistedTailBytesBySession: this.knownTailBytesBySession,
+      tombstonedSessionIds: batchTombstones,
+      existingPersistedHeads,
+      dirtySessionIds: batchDirtyIds,
     });
 
     try {
@@ -468,29 +615,37 @@ export class SessionLedgerPersistence {
       const headStore = tx.objectStore(STORE_SESSIONS);
       const tailStore = tx.objectStore(STORE_RECORD_TAILS);
 
-      metaStore.put({
-        scope_key: this.scopeKey,
-        server_boot_id: state.serverBootId,
-        last_gc_day_key: todayKey,
-        updated_at: now,
-      } satisfies PersistedMetaRow);
+      if (batchMetaDirty || needsFullGc) {
+        metaStore.put({
+          scope_key: this.scopeKey,
+          server_boot_id: state.serverBootId,
+          last_gc_day_key: todayKey,
+          updated_at: now,
+        } satisfies PersistedMetaRow);
+      }
 
       for (const sid of snapshot.deleteSessionIds) {
         const sk = scopedKey(this.scopeKey, sid);
         headStore.delete(sk);
         tailStore.delete(sk);
+        this.knownTailBytesBySession.delete(sid);
       }
       for (const sid of snapshot.evictTailSessionIds) {
         tailStore.delete(scopedKey(this.scopeKey, sid));
+        this.knownTailBytesBySession.delete(sid);
       }
       for (const head of snapshot.heads) {
         headStore.put(head);
       }
       for (const tail of snapshot.tails) {
         tailStore.put(tail);
+        this.knownTailBytesBySession.set(tail.session_id, tail.tailBytes);
       }
 
       await idbTxComplete(tx);
+      if (batchTombstones.size > 0) {
+        useSessionLedgerStore.getState().ackSessionTombstones([...batchTombstones]);
+      }
       return true;
     } catch {
       this.degradeSilently();
@@ -498,22 +653,74 @@ export class SessionLedgerPersistence {
     }
   }
 
+  private scheduleFlush(): void {
+    if (this.degraded || !this.started) return;
+    if (this.flushTimer !== null) clearTimeout(this.flushTimer);
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      void this.flushNow();
+    }, FLUSH_DEBOUNCE_MS);
+  }
+
   start(): void {
     if (this.started) return;
     this.started = true;
-    this.unsubscribeStore = useSessionLedgerStore.subscribe(() => {
+    this.unsubscribeStore = useSessionLedgerStore.subscribe((state, prevState) => {
       if (this.degraded) return;
-      if (this.flushTimer !== null) clearTimeout(this.flushTimer);
-      this.flushTimer = setTimeout(() => {
-        this.flushTimer = null;
-        void this.flushNow();
-      }, FLUSH_DEBOUNCE_MS);
+      let hasChange = false;
+
+      if (state.serverBootId !== prevState.serverBootId) {
+        this.metaDirty = true;
+        hasChange = true;
+      }
+
+      if (state.activeSessionId !== prevState.activeSessionId) {
+        if (prevState.activeSessionId && state.sessionsById[prevState.activeSessionId]) {
+          this.dirtySessionIds.add(prevState.activeSessionId);
+          hasChange = true;
+        }
+        if (state.activeSessionId && state.sessionsById[state.activeSessionId]) {
+          this.dirtySessionIds.add(state.activeSessionId);
+          hasChange = true;
+        }
+      }
+
+      if (state.sessionsById !== prevState.sessionsById) {
+        for (const [sid, entry] of Object.entries(state.sessionsById)) {
+          if (entry !== prevState.sessionsById[sid]) {
+            this.dirtySessionIds.add(sid);
+            hasChange = true;
+          }
+        }
+      }
+
+      if (state.tombstonedSessionIds !== prevState.tombstonedSessionIds) {
+        for (const sid of Object.keys(state.tombstonedSessionIds)) {
+          if (!(sid in prevState.tombstonedSessionIds)) {
+            this.dirtyTombstones.add(sid);
+            this.dirtySessionIds.delete(sid);
+            hasChange = true;
+          }
+        }
+      }
+
+      if (!hasChange) return;
+      if (this.flushing) {
+        this.pendingFlush = true;
+        return;
+      }
+      this.scheduleFlush();
     });
   }
 
   stop(): void {
     if (!this.started) return;
     this.started = false;
+    this.flushing = false;
+    this.pendingFlush = false;
+    this.dirtySessionIds.clear();
+    this.dirtyTombstones.clear();
+    this.metaDirty = false;
     if (this.unsubscribeStore) {
       this.unsubscribeStore();
       this.unsubscribeStore = null;

@@ -15,6 +15,7 @@
 import { repliesAfter } from '@/hooks/useDecisionCards';
 import { isLifecycleStopRecord, type WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import { isSessionRunningProjection } from '@/ontology/runtime';
 import {
   parseDecisionBlock,
   parseUiComponentOutput,
@@ -259,14 +260,7 @@ export function removeModalItemsBySession(
  *    `lifecycle_state === 'awaiting_input'`（如 `waiting_reason === 'end_turn'`）误判为待拍板。
  */
 export function isSessionWaitingDecision(session: WorkbenchSession): boolean {
-  if (
-    session.status === 'running' ||
-    session.lifecycle_state === 'running' ||
-    session.lifecycle_state === 'queued' ||
-    Boolean(session.has_running_worker) ||
-    (session.running_worker_count ?? 0) > 0 ||
-    (session.running_collab_count ?? 0) > 0
-  ) {
+  if (isSessionRunningProjection(session)) {
     return false;
   }
   return session.need_decision === true;

@@ -124,7 +124,7 @@ describe('Rev.3 Gate 4C · 受控浏览器持久化账本（frago_session_ledger
     expect(useSessionLedgerStore.getState().persistenceMode).toBe('degraded_memory_only');
   });
 
-  it('P1-4 回归：结合 IndexedDB 存量 tails 强制执行 40 尾部硬闸，并清理内存中已删会话（markSessionMissing）', () => {
+  it('多页签防互删与显式 tombstone 回归：仅删除显式 markSessionMissing 墓碑，绝不误删他页签今日会话，且强制执行 40 尾部硬闸', () => {
     const today = '2026-12-17';
     // 构造 45 个会话：前 25 个在内存中已被 trimMemoryRecordWindows 清空 records.items，但 DB 中仍留有存量 tails
     const entries = Array.from({ length: 45 }, (_, i) => ({
@@ -133,22 +133,46 @@ describe('Rev.3 Gate 4C · 受控浏览器持久化账本（frago_session_ledger
       lastViewedAt: 1000 + i * 100,
     }));
     const existingTailBytes = new Map<string, number>();
-    const existingSessionIds = new Set<string>(['s-deleted-on-server']);
     for (let i = 0; i < 45; i += 1) {
       existingTailBytes.set(`s-${i}`, 2048);
-      existingSessionIds.add(`s-${i}`);
     }
+    const otherTabTodayHead = {
+      scoped_key: 'origin:http://127.0.0.1:8093::s-other-tab-today',
+      scope_key: 'origin:http://127.0.0.1:8093',
+      session_id: 's-other-tab-today',
+      dayKey: today,
+      viewedDayKey: today,
+      lastViewedAt: 999_999,
+      watermark: createEmptyLedgerEntry('s-other-tab-today', 'boot-1', 999_999).watermark,
+      runtime: { sessionId: 's-other-tab-today' },
+      queue: createEmptyLedgerEntry('s-other-tab-today', 'boot-1', 999_999).queue,
+      inbox: createEmptyLedgerEntry('s-other-tab-today', 'boot-1', 999_999).inbox,
+      optimistic: [],
+      lastObservedUserSeq: 0,
+      hasDraft: false,
+    };
+    const otherTabOldHead = {
+      ...otherTabTodayHead,
+      scoped_key: 'origin:http://127.0.0.1:8093::s-other-tab-expired',
+      session_id: 's-other-tab-expired',
+      dayKey: '2026-12-15',
+      viewedDayKey: null,
+      lastViewedAt: 100,
+    };
 
     const snap = buildControlledPersistenceSnapshot(entries, {
       scopeKey: 'origin:http://127.0.0.1:8093',
       activeSessionId: 's-44',
       todayKey: today,
       existingPersistedTailBytesBySession: existingTailBytes,
-      existingPersistedSessionIds: existingSessionIds,
+      tombstonedSessionIds: new Set(['s-deleted-on-server']),
+      existingPersistedHeads: [otherTabTodayHead, otherTabOldHead],
     });
 
-    // 已从内存移除的 s-deleted-on-server 必须进入物理删除清单
+    // 显式 tombstone 与跨日过期旧会话进入删除清单，但另一页签今天打开的会话绝不被误删！
     expect(snap.deleteSessionIds).toContain('s-deleted-on-server');
+    expect(snap.deleteSessionIds).toContain('s-other-tab-expired');
+    expect(snap.deleteSessionIds).not.toContain('s-other-tab-today');
     // 超过 40 个存量尾部时，最早查看的 5 个（s-0..s-4）必须被逐出尾部
     expect(snap.evictTailSessionIds).toEqual(['s-0', 's-1', 's-2', 's-3', 's-4']);
   });

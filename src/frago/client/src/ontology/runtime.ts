@@ -10,12 +10,61 @@
 
 import clientOntologySchema from './client-ontology.json';
 import {
+  isSessionRunningProjection,
   normalizeSessionDispatchesProjection,
   type DispatchRunProjection,
   type SessionDispatchesProjection,
 } from './readonlyProjection';
 
 export const CLIENT_ONTOLOGY_SCHEMA = clientOntologySchema;
+
+export const RECORD_WINDOW_KINDS = [
+  'partial_probe',
+  'hydrated_tail',
+  'full_tail',
+] as const;
+export type RecordWindowKind = (typeof RECORD_WINDOW_KINDS)[number];
+
+const RECORD_WINDOW_RANK: Record<RecordWindowKind, number> = {
+  partial_probe: 1,
+  hydrated_tail: 2,
+  full_tail: 3,
+};
+
+/**
+ * 裁决记录窗口分级迁移纯函数：
+ * - `reset: true` 时按 incoming 设定（缺省 `full_tail`）；
+ * - 非 reset 合并时严格单调不降级（绝不允许 40 条 `partial_probe` 或 120 条 `hydrated_tail` 把已加载的 `full_tail` 降级）；
+ * - 未指定 incoming 时：若当前已有明确分级则沿用，否则默认 `full_tail`（兼容直接入账完整快照的既有调用方）。
+ */
+export function resolveNextRecordWindowKind(
+  current: RecordWindowKind | undefined,
+  incoming: RecordWindowKind | undefined,
+  options?: { reset?: boolean; currentLoaded?: boolean }
+): RecordWindowKind {
+  if (options?.reset) {
+    return incoming ?? 'full_tail';
+  }
+  if (!incoming) {
+    return options?.currentLoaded && current ? current : 'full_tail';
+  }
+  if (!options?.currentLoaded || !current) {
+    return incoming;
+  }
+  return RECORD_WINDOW_RANK[incoming] >= RECORD_WINDOW_RANK[current] ? incoming : current;
+}
+
+/**
+ * 保护既有完整尾页（full_tail）不被浮窗 40 条 partial_probe 覆写或混杂。
+ */
+export function shouldSkipPartialRecordOverwrite(
+  currentKind: RecordWindowKind | undefined,
+  currentLoaded: boolean,
+  incomingKind: RecordWindowKind | undefined,
+  reset: boolean
+): boolean {
+  return !reset && currentLoaded && currentKind === 'full_tail' && incomingKind === 'partial_probe';
+}
 
 export const PROJECTION_SYNC_STATES = [
   'hydrated',
@@ -91,6 +140,7 @@ export type IntentErrorCode =
   | 'reconcile_unconfirmed'
   | 'queue_add_failed'
   | 'queue_delete_failed'
+  | 'queue_reorder_failed'
   | 'queue_resume_failed'
   | 'decision_submit_failed'
   | 'unknown_error';
@@ -479,6 +529,7 @@ export type OptimisticIntentKind =
   | 'outbound'
   | 'queue_add'
   | 'queue_delete'
+  | 'queue_reorder'
   | 'queue_resume'
   | 'decision_answer';
 
@@ -494,6 +545,7 @@ export interface OptimisticIntent {
   acceptedQueueItemId?: string;
   errorCode?: IntentErrorCode | null;
   targetItemId?: string;
+  reorderedItemIds?: string[];
   recordId?: string;
   source?: 'card' | 'modal' | 'composer' | 'recipe_overlay';
   skills?: string[];
@@ -850,7 +902,161 @@ export function applyReadOnlyReconcileCheckOutcome(
   };
 }
 
-function extractHumanReplyText(record: MinimalRecordLike): string | null {
+const LEADING_EMPLOYEE_BLOCK_RE =
+  /^[ \t\r\n]*<frago-employee\s+[^>]*>[\s\S]*?<\/frago-employee>[ \t\r\n]*/;
+const LEADING_SKILL_BLOCK_RE =
+  /^[ \t\r\n]*<must-use-skill\s+[^>]*>[\s\S]*?<\/must-use-skill>[ \t\r\n]*/;
+const LEADING_CALLBACK_BATCH_OPEN_RE = /^<frago-async-callbacks(?:\s+[^>]*)?>/i;
+const LEADING_CALLBACK_SINGLE_OPEN_RE = /^<frago-async-callback(?:\s+[^>]*)?>/i;
+const LEADING_STRAY_CALLBACK_CLOSE_RE =
+  /^[ \t\r\n]*(?:<\/frago-async-callbacks?>[ \t\r\n]*)+/i;
+const CALLBACK_FENCE_LINE_RE = /^[ \t]*(`{3,}|~{3,})/;
+
+function skipInlineBackticks(line: string, start: number): number {
+  let runEnd = start;
+  while (runEnd < line.length && line[runEnd] === '`') runEnd += 1;
+  const runLen = runEnd - start;
+  let idx = runEnd;
+  while (idx < line.length) {
+    if (line[idx] === '`') {
+      let closeEnd = idx;
+      while (closeEnd < line.length && line[closeEnd] === '`') closeEnd += 1;
+      if (closeEnd - idx === runLen) return closeEnd;
+      idx = closeEnd;
+    } else {
+      idx += 1;
+    }
+  }
+  return -1;
+}
+
+function findLeadingCallbackClosingTag(
+  text: string,
+  contentStart: number,
+  tagName: 'frago-async-callbacks' | 'frago-async-callback'
+): { closeStart: number; closeEnd: number } | null {
+  const openPrefix = `<${tagName}`;
+  const closeTag = `</${tagName}>`;
+  let pos = contentStart;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let depth = 1;
+
+  while (pos < text.length) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? text.length : nl;
+    const rawLine = text.slice(pos, lineEnd);
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    const fm = CALLBACK_FENCE_LINE_RE.exec(line);
+    if (fm) {
+      const marker = fm[1];
+      if (!fenceChar) {
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      pos = nl === -1 ? text.length : nl + 1;
+      continue;
+    }
+
+    if (!fenceChar) {
+      const lower = line.toLowerCase();
+      let col = 0;
+      while (col < line.length) {
+        if (line[col] === '`') {
+          const nextCol = skipInlineBackticks(line, col);
+          if (nextCol !== -1) {
+            col = nextCol;
+            continue;
+          }
+        }
+        if (lower.startsWith(openPrefix, col)) {
+          const after = line[col + openPrefix.length];
+          if (after === '>' || after === ' ' || after === '\t' || after === '\r' || after === undefined) {
+            const gt = line.indexOf('>', col + openPrefix.length);
+            if (gt !== -1) {
+              depth += 1;
+              col = gt + 1;
+              continue;
+            }
+          }
+        }
+        if (lower.startsWith(closeTag, col)) {
+          depth -= 1;
+          if (depth === 0) {
+            return {
+              closeStart: pos + col,
+              closeEnd: pos + col + closeTag.length,
+            };
+          }
+          col += closeTag.length;
+          continue;
+        }
+        col += 1;
+      }
+    }
+    pos = nl === -1 ? text.length : nl + 1;
+  }
+
+  return null;
+}
+
+function stripLeadingAsyncCallbackBlocks(rawText: string): {
+  text: string;
+  strippedCount: number;
+} {
+  let cursor = 0;
+  let strippedCount = 0;
+  const len = rawText.length;
+
+  while (cursor < len) {
+    let ws = cursor;
+    while (ws < len && /\s/.test(rawText[ws])) ws += 1;
+    const slice = rawText.slice(ws);
+
+    const batchOpen = LEADING_CALLBACK_BATCH_OPEN_RE.exec(slice);
+    if (batchOpen) {
+      const contentStart = ws + batchOpen[0].length;
+      const close = findLeadingCallbackClosingTag(rawText, contentStart, 'frago-async-callbacks');
+      strippedCount += 1;
+      cursor = close ? close.closeEnd : len;
+      const stray = LEADING_STRAY_CALLBACK_CLOSE_RE.exec(rawText.slice(cursor));
+      if (stray) cursor += stray[0].length;
+      continue;
+    }
+
+    const singleOpen = LEADING_CALLBACK_SINGLE_OPEN_RE.exec(slice);
+    if (singleOpen) {
+      const contentStart = ws + singleOpen[0].length;
+      const close = findLeadingCallbackClosingTag(rawText, contentStart, 'frago-async-callback');
+      strippedCount += 1;
+      cursor = close ? close.closeEnd : len;
+      const stray = LEADING_STRAY_CALLBACK_CLOSE_RE.exec(rawText.slice(cursor));
+      if (stray) cursor += stray[0].length;
+      continue;
+    }
+
+    break;
+  }
+
+  if (strippedCount === 0) {
+    return { text: rawText, strippedCount: 0 };
+  }
+  const remaining = rawText.slice(cursor).replace(/^(?:[ \t]*\r?\n)+|^[ \t]+/, '');
+  return { text: remaining, strippedCount };
+}
+
+/**
+ * 全站唯一人类回复正文提取纯函数（收口 useDecisionCards.humanReplyText 与 ontology/runtime.extractHumanReplyText）：
+ * 1. 循环剥离全部前导 `<frago-employee>`、`<must-use-skill>`、`<frago-async-callback(s)>` 块；
+ * 2. 若仅包含异步回调块而无剩余正文，返回 null；
+ * 3. 对剥离后的有效正文检测 `【frago team】` 中继前缀，命中则返回 null；
+ * 4. 返回剥离后的纯人话正文。
+ */
+export function extractHumanReplyText(record: MinimalRecordLike): string | null {
   if (record.agent_path.length > 0) return null;
   const p = record.payload;
   let text: unknown = null;
@@ -861,15 +1067,34 @@ function extractHumanReplyText(record: MinimalRecordLike): string | null {
     text = p.body;
   }
   if (typeof text !== 'string' || !text.trim()) return null;
-  const trimmed = text.trimStart();
-  if (trimmed.startsWith(RELAY_PREFIX)) return null;
-  if (
-    trimmed.startsWith(ASYNC_CALLBACK_MARKER) &&
-    !trimmed.replace(/<frago-async-callbacks?[\s\S]*?<\/frago-async-callbacks?>/g, '').trim()
-  ) {
-    return null;
+
+  let current = text;
+  let totalCallbacks = 0;
+  for (let pass = 0; pass < 6; pass += 1) {
+    let progressed = false;
+    const empMatch = LEADING_EMPLOYEE_BLOCK_RE.exec(current);
+    if (empMatch) {
+      current = current.slice(empMatch[0].length);
+      progressed = true;
+    }
+    const skillMatch = LEADING_SKILL_BLOCK_RE.exec(current);
+    if (skillMatch) {
+      current = current.slice(skillMatch[0].length);
+      progressed = true;
+    }
+    const cbRes = stripLeadingAsyncCallbackBlocks(current);
+    if (cbRes.strippedCount > 0) {
+      totalCallbacks += cbRes.strippedCount;
+      current = cbRes.text;
+      progressed = true;
+    }
+    if (!progressed) break;
   }
-  return text;
+
+  if (totalCallbacks > 0 && !current.trim()) return null;
+  const effective = current.trim() ? current : text;
+  if (effective.trimStart().startsWith(RELAY_PREFIX)) return null;
+  return effective;
 }
 
 function extractSlashCommandText(record: MinimalRecordLike): string | null {
@@ -1081,7 +1306,7 @@ export function reconcileCausalInvariant(input: CausalReconcileInput): CausalRec
       continue;
     }
 
-    if (intent.kind === 'queue_resume') {
+    if (intent.kind === 'queue_resume' || intent.kind === 'queue_reorder') {
       continue;
     }
 
@@ -1525,9 +1750,12 @@ export interface SessionListSnapshotLike {
 }
 
 export interface ExtraEmployeeSessionProjectionLike extends SessionListSnapshotLike {
+  running?: boolean | null;
+  tool_aborted?: boolean | null;
   has_running_worker?: boolean;
   running_worker_count?: number;
   running_collab_count?: number;
+  running_dispatch_count?: number;
 }
 
 function normalizeSnapshotTsMs(ts: number | null | undefined): number {
@@ -1549,30 +1777,17 @@ function isListProjectionIntent(intent: OptimisticIntent): boolean {
 function isSnapshotRunningOrSubActive(
   session: Pick<
     ExtraEmployeeSessionProjectionLike,
+    | 'running'
     | 'status'
     | 'lifecycle_state'
+    | 'tool_aborted'
     | 'has_running_worker'
     | 'running_worker_count'
     | 'running_collab_count'
+    | 'running_dispatch_count'
   >
 ): boolean {
-  const hasActiveSub =
-    Boolean(session.has_running_worker) ||
-    (session.running_worker_count ?? 0) > 0 ||
-    (session.running_collab_count ?? 0) > 0;
-  if (
-    session.lifecycle_state === 'completed' ||
-    session.lifecycle_state === 'error' ||
-    session.lifecycle_state === 'cancelled'
-  ) {
-    return hasActiveSub;
-  }
-  return (
-    session.status === 'running' ||
-    session.lifecycle_state === 'running' ||
-    session.lifecycle_state === 'queued' ||
-    hasActiveSub
-  );
+  return isSessionRunningProjection(session);
 }
 
 /**
