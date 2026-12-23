@@ -50,7 +50,7 @@ import {
   X,
 } from 'lucide-react';
 import { DecisionCard, DecisionCardContext } from './DecisionCard';
-import { isSessionRunningProjection } from '@/ontology/runtime';
+import { countInFlightDispatches, isSessionRunningProjection } from '@/ontology/runtime';
 import { jumpToPendingCard } from './ReportPanel';
 import RecordCard, {
   KIND_GROUP,
@@ -2544,17 +2544,31 @@ export default function RecordStream({
   const progressBadge = useMemo(() => {
     const base = computeProgressBadge(scopedChildrenData);
     const activeDispatchCount = dispatches?.active_count ?? 0;
+    const inFlightDispatchCount = countInFlightDispatches(dispatches);
     const totalActive = Math.max(base.activeCount, activeDispatchCount);
     const hasWarn =
       (dispatches?.awaiting_decision_count ?? 0) > 0 || (dispatches?.stalled_count ?? 0) > 0;
+    const deliveryOnly =
+      activeDispatchCount > 0 && inFlightDispatchCount === 0 && base.runningCount === 0;
     if (totalActive <= base.activeCount && !hasWarn) return base;
     return {
       ...base,
       activeCount: totalActive,
       badgeText: totalActive > 0 ? (totalActive > 9 ? '9+' : String(totalActive)) : base.badgeText,
-      tone: hasWarn ? ('delivering' as const) : totalActive > 0 ? ('running' as const) : base.tone,
+      tone:
+        hasWarn || deliveryOnly
+          ? ('delivering' as const)
+          : totalActive > 0
+            ? ('running' as const)
+            : base.tone,
     };
-  }, [scopedChildrenData, dispatches?.active_count, dispatches?.awaiting_decision_count, dispatches?.stalled_count]);
+  }, [
+    scopedChildrenData,
+    dispatches?.active_count,
+    dispatches?.awaiting_delivery_count,
+    dispatches?.awaiting_decision_count,
+    dispatches?.stalled_count,
+  ]);
 
   const hasAnyChildrenContext = Boolean(
     scopedChildrenData &&

@@ -19,6 +19,7 @@ import {
   STALLED_SOFT_THRESHOLD_MS,
   buildReconcileBatches,
   classifyRetentionState,
+  countInFlightDispatches,
   isIntentActive,
   type ReconcileBatchCandidate,
 } from '@/ontology/runtime';
@@ -723,11 +724,15 @@ export class SessionSyncEngine {
       const isActiveSession = e.sessionId === store.activeSessionId;
       const running = Boolean(e.runtime.running);
       const hasRunningWorker = Boolean(
-        e.runtime.hasRunningWorker || (e.dispatches?.active_count ?? 0) > 0
+        e.runtime.hasRunningWorker || countInFlightDispatches(e.dispatches) > 0
       );
       const needDecision = Boolean(e.runtime.needDecision);
       const queueCount = getEffectiveLedgerQueueCount(e);
-      const inboxCount = e.inbox.count > 0 ? e.inbox.count : e.runtime.callbackQueued ? 1 : 0;
+      const inboxCount = Math.max(
+        e.inbox.count,
+        e.dispatches?.awaiting_delivery_count ?? 0,
+        e.runtime.callbackQueued ? 1 : 0
+      );
       const hasOptimistic = e.optimistic.some(isIntentActive);
       const retention = classifyRetentionState(
         {

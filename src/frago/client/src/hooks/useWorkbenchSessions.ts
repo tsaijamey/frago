@@ -212,7 +212,7 @@ export interface WorkbenchSession {
   running_collab_count?: number;
   /** 该会话的派遣账本单调修订水标（PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1）。 */
   dispatch_rev?: number;
-  /** 该会话当前尚未回传（awaiting_callback === true）的活跃派遣总数。 */
+  /** 该会话当前真正在执行中的活跃派遣数（仅 pending / running，不含已完工待回传回执 delivering）。 */
   running_dispatch_count?: number;
 }
 

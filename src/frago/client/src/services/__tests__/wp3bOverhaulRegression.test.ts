@@ -25,6 +25,7 @@ import { useWorkbenchRecords, type WorkbenchRecord } from '@/hooks/useWorkbenchR
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import {
   SESSION_ORIGINS,
+  countInFlightDispatches,
   extractHumanReplyText,
   isSessionRunningProjection,
   normalizeSessionOrigin,
@@ -32,11 +33,14 @@ import {
 import { SessionLedgerPersistence } from '@/services/sessionLedgerDb';
 import { SessionSyncEngine } from '@/services/sessionSyncEngine';
 import {
+  classifyLedgerEntryRetention,
   createEmptyLedgerEntry,
   localDayKey,
   useSessionLedgerStore,
 } from '@/stores/sessionLedgerStore';
-import { sessionOriginOf } from '@/components/sessionWorkbench/SessionItem';
+import { sessionLifecycleOf, sessionOriginOf } from '@/components/sessionWorkbench/SessionItem';
+import { resolveHeadLifecyclePill } from '@/components/sessionWorkbench/SessionWorkbenchPage';
+import { isSessionWaitingDecision } from '@/utils/employeeModalQueue';
 import * as apiModule from '@/api';
 
 function makeRec(
@@ -622,5 +626,181 @@ describe('WP-3B 回归 5 · 静态架构与契约守卫（index.html / ontology 
 
   it('localDayKey 工具输出有效 YYYY-MM-DD', () => {
     expect(localDayKey(Date.now())).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
+});
+
+describe('WP-3B 回归 6 · P0 #2 跨端对齐：delivering / awaiting_delivery_count 不污染 running 且不压制 Tier 2 / Tier 3', () => {
+  beforeEach(() => {
+    useSessionLedgerStore.getState().reset();
+  });
+
+  it('场景 1：done + need_decision + callback_queued/callback_inbox + running_dispatch_count=0 时归 Tier 2 等待拍板，绝不判 Running/Busy', () => {
+    const waitingWithDelivering = makeSession({
+      session_id: 'core_qa_dec_tier2',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      has_running_worker: false,
+      running_worker_count: 0,
+      running_collab_count: 0,
+      running_dispatch_count: 0,
+      callback_queued: true,
+      callback_inbox: {
+        count: 1,
+        blocked_reason: 'blocked_by_card',
+        inbox_rev: 2,
+        items: [
+          {
+            job_id: 'disp-delivering-1',
+            kind: 'employee',
+            mode: 'ask',
+            target_session_id: 'core_qa_worker_done',
+            target_name: 'core_qa_worker_done',
+            employee_id: 'frago-developer',
+            task_summary: '已完工待回传',
+            exit_code: 0,
+            delivery_state: 'queued',
+            worker_finished_at: '2026-12-24T01:30:00Z',
+            updated_at: '2026-12-24T01:30:00Z',
+          },
+        ],
+      },
+    });
+
+    expect(isSessionRunningProjection(waitingWithDelivering)).toBe(false);
+    expect(sessionLifecycleOf(waitingWithDelivering)).toEqual({
+      key: 'waiting',
+      label: 'Waiting decision',
+    });
+    expect(isSessionWaitingDecision(waitingWithDelivering)).toBe(true);
+    expect(
+      resolveHeadLifecyclePill({
+        selected: waitingWithDelivering,
+        sessionRunning: false,
+        isToolAborted: false,
+        hasForYou: false,
+        hasDecisionCard: true,
+      })
+    ).not.toBe('running');
+
+    // 同步进 L3 账本后，runtime.running 与 runtime.hasRunningWorker 均保持 false
+    useSessionLedgerStore.getState().applySessionListSummaries([waitingWithDelivering]);
+    const entry = useSessionLedgerStore.getState().sessionsById['core_qa_dec_tier2'];
+    expect(entry).toBeDefined();
+    expect(entry.runtime.running).toBe(false);
+    expect(entry.runtime.hasRunningWorker).toBe(false);
+    expect(entry.runtime.needDecision).toBe(true);
+    expect(entry.runtime.callbackQueued).toBe(true);
+    expect(entry.inbox.count).toBe(1);
+
+    // 对照：确有执行中派发（running_dispatch_count=1）时仍准确投影为 Running
+    expect(
+      isSessionRunningProjection({
+        ...waitingWithDelivering,
+        running_dispatch_count: 1,
+      })
+    ).toBe(true);
+  });
+
+  it('场景 2：done + need_decision=false + callback_queued=true + running_dispatch_count=0 时归 Tier 3 Callback queued，不被 Running 遮蔽', () => {
+    const callbackOnly = makeSession({
+      session_id: 'core_qa_cb_tier3',
+      status: 'done',
+      lifecycle_state: 'completed',
+      need_decision: false,
+      has_running_worker: false,
+      running_worker_count: 0,
+      running_collab_count: 0,
+      running_dispatch_count: 0,
+      callback_queued: true,
+      callback_inbox: {
+        count: 1,
+        blocked_reason: null,
+        inbox_rev: 1,
+        items: [],
+      },
+    });
+
+    expect(isSessionRunningProjection(callbackOnly)).toBe(false);
+    expect(sessionLifecycleOf(callbackOnly)).toEqual({
+      key: 'callback',
+      label: 'Callback queued',
+    });
+    expect(isSessionWaitingDecision(callbackOnly)).toBe(false);
+  });
+
+  it('场景 3：applyDispatchesSnapshot 收到 active_count=0/awaiting_delivery_count=1 或仅 awaiting_callback_delivery 时绝不污染 running 与 hasRunningWorker', () => {
+    const sid = 'core_qa_disp_delivery_only';
+    const store = useSessionLedgerStore.getState();
+
+    // 预置已停稳待拍板会话
+    store.applyRuntimeSnapshot(sid, {
+      running: false,
+      hasRunningWorker: false,
+      needDecision: true,
+      callbackQueued: true,
+    });
+
+    // 3a) 显式传入 active_count=0, awaiting_delivery_count=1
+    const res1 = store.applyDispatchesSnapshot(sid, {
+      dispatch_rev: 2,
+      serverBootId: 'boot-p0-2',
+      active_count: 0,
+      awaiting_delivery_count: 1,
+      items: [],
+    });
+    expect(res1.accepted).toBe(true);
+
+    const entry1 = useSessionLedgerStore.getState().sessionsById[sid];
+    expect(entry1.runtime.running).toBe(false);
+    expect(entry1.runtime.hasRunningWorker).toBe(false);
+    expect(entry1.dispatches.active_count).toBe(0);
+    expect(entry1.dispatches.awaiting_delivery_count).toBe(1);
+    expect(countInFlightDispatches(entry1.dispatches)).toBe(0);
+
+    // 3b) 收到真实后端 /dispatches 返回的仅 awaiting_callback_delivery 切片（active_count=1, awaiting_delivery_count=1）
+    const res2 = store.applyDispatchesSnapshot(sid, {
+      dispatch_rev: 3,
+      serverBootId: 'boot-p0-2',
+      active_count: 1,
+      awaiting_delivery_count: 1,
+      items: [
+        {
+          job_id: 'disp-deliv-only',
+          caller_session_id: sid,
+          target_session_id: 'child-done',
+          session_jump_ready: true,
+          kind: 'employee',
+          mode: 'ask',
+          harness: 'coreagent',
+          state: 'awaiting_callback_delivery',
+          awaiting_callback: true,
+          delivery_state: 'queued',
+        },
+      ],
+    });
+    expect(res2.accepted).toBe(true);
+
+    const entry2 = useSessionLedgerStore.getState().sessionsById[sid];
+    expect(entry2.runtime.running).toBe(false);
+    expect(entry2.runtime.hasRunningWorker).toBe(false);
+    expect(entry2.dispatches.active_count).toBe(1);
+    expect(entry2.dispatches.awaiting_delivery_count).toBe(1);
+    expect(countInFlightDispatches(entry2.dispatches)).toBe(0);
+
+    // 即使跨日且无 runtime.running/needDecision/callbackQueued，仅 awaiting_delivery_count=1 仍经 inboxCount 获 pinned_active 保活
+    const oldEntry = createEmptyLedgerEntry('core_qa_old_delivery', 'boot-p0-2', 1_700_000_000_000);
+    oldEntry.dayKey = '2026-12-01';
+    oldEntry.runtime = { sessionId: 'core_qa_old_delivery', running: false, hasRunningWorker: false };
+    oldEntry.dispatches = {
+      ...oldEntry.dispatches,
+      active_count: 0,
+      awaiting_delivery_count: 1,
+      loaded: true,
+    };
+    expect(classifyLedgerEntryRetention(oldEntry, null, '2026-12-24')).toBe('pinned_active');
+
+    // 对照：混有 1 条真实运行中 + 1 条待回传时，countInFlightDispatches 精确返回 1
+    expect(countInFlightDispatches({ active_count: 2, awaiting_delivery_count: 1 })).toBe(1);
   });
 });

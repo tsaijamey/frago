@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
 import {
+  countInFlightDispatches,
   isHarnessDisabled,
   isQueueCircuitBreakerBlockReason,
   projectSessionWithOptimistic,
@@ -568,21 +569,25 @@ export default function OsV2TaskFocusCanvas({
               </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
-              {sessionDispatches.dispatches.active_count > 0 ? (
-                <span
-                  className={`v2-l3-progress-pill${
-                    sessionDispatches.dispatches.awaiting_decision_count > 0 ||
-                    sessionDispatches.dispatches.stalled_count > 0
-                      ? ' has-warn'
-                      : ''
-                  }`}
-                  data-testid="v2-l3-dispatch-progress-pill"
-                >
-                  {t('workbench.dispatch.progressBadgeRunning', {
-                    n: sessionDispatches.dispatches.active_count,
-                  })}
-                </span>
-              ) : null}
+              {(() => {
+                const inFlightCount = countInFlightDispatches(sessionDispatches.dispatches);
+                if (inFlightCount <= 0) return null;
+                return (
+                  <span
+                    className={`v2-l3-progress-pill${
+                      sessionDispatches.dispatches.awaiting_decision_count > 0 ||
+                      sessionDispatches.dispatches.stalled_count > 0
+                        ? ' has-warn'
+                        : ''
+                    }`}
+                    data-testid="v2-l3-dispatch-progress-pill"
+                  >
+                    {t('workbench.dispatch.progressBadgeRunning', {
+                      n: inFlightCount,
+                    })}
+                  </span>
+                );
+              })()}
               {isWarming && pendingLaunch ? (
                 <WarmingClockBadge pendingLaunch={pendingLaunch} />
               ) : relTime ? (

@@ -18,6 +18,7 @@ import {
   applyAuthoritativeDelta,
   applyReadOnlyReconcileCheckOutcome,
   classifyRetentionState,
+  countInFlightDispatches,
   emptySessionDispatchesProjection,
   emptyWatermark,
   filterRecordsForSession,
@@ -139,10 +140,16 @@ export function classifyLedgerEntryRetention(
       viewedDayKey: entry.viewedDayKey,
       lastViewedAt: entry.lastViewedAt,
       running: Boolean(entry.runtime.running),
-      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker || entry.dispatches.active_count > 0),
+      hasRunningWorker: Boolean(
+        entry.runtime.hasRunningWorker || countInFlightDispatches(entry.dispatches) > 0
+      ),
       needDecision: Boolean(entry.runtime.needDecision),
       queueCount: getEffectiveLedgerQueueCount(entry),
-      inboxCount: entry.inbox.count > 0 ? entry.inbox.count : entry.runtime.callbackQueued ? 1 : 0,
+      inboxCount: Math.max(
+        entry.inbox.count,
+        entry.dispatches.awaiting_delivery_count ?? 0,
+        entry.runtime.callbackQueued ? 1 : 0
+      ),
       hasDraftOrOptimistic: Boolean(entry.hasDraft || entry.optimistic.some(isIntentActive)),
       isActiveSession: entry.sessionId === activeSessionId,
       hasRecordTail: entry.records.items.length > 0,
@@ -1732,6 +1739,7 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         const existing = nextMap[sid];
         const running = isSessionRunningProjection(s);
         const needDecision = Boolean(s.need_decision);
+        // 严格对齐后端四信号（running_dispatch_count 仅含执行中 pending/running，不含已完工待回传 delivering）
         const hasRunningWorker = Boolean(
           s.has_running_worker ||
             (typeof s.running_worker_count === 'number' && s.running_worker_count > 0) ||

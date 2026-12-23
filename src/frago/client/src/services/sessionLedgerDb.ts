@@ -16,6 +16,7 @@ import {
   LEDGER_MAX_RECORD_TAILS,
   LEDGER_MAX_SESSIONS,
   LEDGER_MAX_TAIL_RECORDS,
+  countInFlightDispatches,
   emptySessionDispatchesProjection,
   evictLedgerGc,
   filterRecordsForSession,
@@ -189,10 +190,16 @@ export function buildControlledPersistenceSnapshot(
       viewedDayKey: entry.viewedDayKey,
       lastViewedAt: entry.lastViewedAt,
       running: Boolean(entry.runtime.running),
-      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker || entry.dispatches.active_count > 0),
+      hasRunningWorker: Boolean(
+        entry.runtime.hasRunningWorker || countInFlightDispatches(entry.dispatches) > 0
+      ),
       needDecision: Boolean(entry.runtime.needDecision),
       queueCount: getEffectiveLedgerQueueCount(entry),
-      inboxCount: entry.inbox.count > 0 ? entry.inbox.count : entry.runtime.callbackQueued ? 1 : 0,
+      inboxCount: Math.max(
+        entry.inbox.count,
+        entry.dispatches.awaiting_delivery_count ?? 0,
+        entry.runtime.callbackQueued ? 1 : 0
+      ),
       hasDraftOrOptimistic: Boolean(entry.hasDraft || entry.optimistic.some(isIntentActive)),
       isActiveSession: entry.sessionId === options.activeSessionId,
       hasRecordTail,
@@ -218,16 +225,15 @@ export function buildControlledPersistenceSnapshot(
         lastViewedAt: head.lastViewedAt,
         running: Boolean(head.runtime?.running),
         hasRunningWorker: Boolean(
-          head.runtime?.hasRunningWorker || (head.dispatches?.active_count ?? 0) > 0
+          head.runtime?.hasRunningWorker || countInFlightDispatches(head.dispatches) > 0
         ),
         needDecision: Boolean(head.runtime?.needDecision),
         queueCount,
-        inboxCount:
-          (head.inbox?.count ?? 0) > 0
-            ? head.inbox.count
-            : head.runtime?.callbackQueued
-              ? 1
-              : 0,
+        inboxCount: Math.max(
+          head.inbox?.count ?? 0,
+          head.dispatches?.awaiting_delivery_count ?? 0,
+          head.runtime?.callbackQueued ? 1 : 0
+        ),
         hasDraftOrOptimistic: Boolean(
           head.hasDraft || (Array.isArray(head.optimistic) && head.optimistic.some(isIntentActive))
         ),

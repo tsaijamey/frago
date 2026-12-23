@@ -2308,6 +2308,100 @@ describe('SessionRail 左栏', () => {
     expect(plainItem.querySelector('[data-testid="session-lifecycle"]')).toBeNull();
   });
 
+  it('P0 #2 回归：done + need_decision + delivering 待回传回执时，左栏 Decision 计数与 Decision Inbox 100% 一致且不误显 Running，Tier 3 亦不被遮蔽', () => {
+    const tier2DecisionWithDelivering = session({
+      session_id: 'core_qa_dec_tier2',
+      title: '待拍板且有待回传回执',
+      status: 'done',
+      lifecycle_state: 'awaiting_input',
+      need_decision: true,
+      has_running_worker: false,
+      running_worker_count: 0,
+      running_collab_count: 0,
+      running_dispatch_count: 0,
+      callback_queued: true,
+      callback_inbox: {
+        count: 1,
+        blocked_reason: 'blocked_by_card',
+        inbox_rev: 2,
+        items: [],
+      },
+    });
+    const tier3CallbackOnly = session({
+      session_id: 'core_qa_cb_tier3',
+      title: '仅待回传排队会话',
+      status: 'done',
+      lifecycle_state: 'completed',
+      need_decision: false,
+      has_running_worker: false,
+      running_worker_count: 0,
+      running_collab_count: 0,
+      running_dispatch_count: 0,
+      callback_queued: true,
+      callback_inbox: {
+        count: 1,
+        blocked_reason: null,
+        inbox_rev: 1,
+        items: [],
+      },
+    });
+    const inboxStub: DecisionInboxHookState = {
+      items: [],
+      counts: { pending: 1, schedule: 0, session: 1, snoozed: 0 },
+      loading: false,
+      mutatingId: null,
+      error: null,
+      activeTab: 'pending',
+      setActiveTab: NOOP,
+      selectedProposalId: null,
+      setSelectedProposalId: NOOP,
+      railExpanded: false,
+      setRailExpanded: NOOP,
+      toggleRailExpanded: NOOP,
+      feedback: null,
+      clearFeedback: NOOP,
+      refresh: async () => {},
+      resolve: async () => ({} as never),
+      reject: async () => ({} as never),
+      snooze: async () => ({} as never),
+      unsnooze: async () => ({} as never),
+      undoLast: async () => ({} as never),
+    };
+    const rows = [tier2DecisionWithDelivering, tier3CallbackOnly];
+
+    render(
+      <TestRail
+        state={railState({ sessions: rows, visible: rows, todaySessions: rows })}
+        selectedId={null}
+        onSelect={NOOP}
+        inbox={inboxStub}
+      />
+    );
+
+    // Decision Inbox (1 live) 与左栏 Decision 筛选计数严格同为 1
+    expect(screen.getByTestId('rail-inbox-cnt').textContent).toBe('1');
+    expect(screen.getByTestId('rail-filter-decision').textContent).toContain('1');
+
+    const items = screen.getAllByTestId('session-item');
+    const decItem = items.find((el) => el.textContent?.includes('待拍板且有待回传回执'))!;
+    const decLife = decItem.querySelector('[data-testid="session-lifecycle"]');
+    expect(decLife?.getAttribute('data-lifecycle')).toBe('waiting');
+    expect(decLife?.textContent).not.toContain('在跑');
+    const decCbBadge = decItem.querySelector('[data-testid="session-callback-badge"]');
+    expect(decCbBadge?.getAttribute('data-callback-count')).toBe('1');
+
+    // Tier 3 回调排队不被 Running 遮蔽
+    const cbItem = items.find((el) => el.textContent?.includes('仅待回传排队会话'))!;
+    const cbLife = cbItem.querySelector('[data-testid="session-lifecycle"]');
+    expect(cbLife?.getAttribute('data-lifecycle')).toBe('callback');
+
+    // 切到 Decision 筛选后精确只出现待拍板会话
+    fireEvent.click(screen.getByTestId('rail-filter-decision'));
+    expect(screen.getAllByTestId('session-title').map((el) => el.textContent)).toEqual([
+      '待拍板且有待回传回执',
+    ]);
+  });
+
   it('极简卡片撤除 .si-badges 与定时任务分组标题：非出错定时任务默认隐藏，选中后可见；仅保留单一状态与时间 (#2)', () => {
     const one = session({
       session_id: SID,

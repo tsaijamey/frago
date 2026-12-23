@@ -1551,6 +1551,29 @@ export function normalizeSessionDispatchesProjection(
   };
 }
 
+/**
+ * 统计仍在执行/等待子决策/卡滞的在途派遣数，严格排除已完工仅待回传（awaiting_callback_delivery）的回执，
+ * 避免待回传回执通过 `active_count` 污染运行态或 `hasRunningWorker` 判定。
+ */
+export function countInFlightDispatches(
+  dispatches:
+    | Pick<SessionDispatchesProjection, 'active_count' | 'awaiting_delivery_count'>
+    | null
+    | undefined
+): number {
+  if (!dispatches) return 0;
+  const active =
+    typeof dispatches.active_count === 'number' && Number.isFinite(dispatches.active_count)
+      ? Math.max(0, dispatches.active_count)
+      : 0;
+  const awaitingDelivery =
+    typeof dispatches.awaiting_delivery_count === 'number' &&
+    Number.isFinite(dispatches.awaiting_delivery_count)
+      ? Math.max(0, dispatches.awaiting_delivery_count)
+      : 0;
+  return Math.max(0, active - awaitingDelivery);
+}
+
 export interface ActiveDispatchPriorityGroups {
   attention: DispatchRunProjection[];
   running: DispatchRunProjection[];
@@ -1644,6 +1667,7 @@ export interface SessionRunningProjectionInput {
   has_running_worker?: boolean | null;
   running_worker_count?: number | null;
   running_collab_count?: number | null;
+  /** 仅指仍在执行中的活跃派遣数（pending / running），不含已完工待回传回执（delivering）。 */
   running_dispatch_count?: number | null;
   /** 前端展示侧即时覆盖态（本轮刚发起在途发信 / 预热空窗）。 */
   sending?: boolean;
@@ -1657,7 +1681,7 @@ export interface SessionRunningProjectionInput {
 /**
  * 全站唯一 `running` 只读投影纯函数：
  * 1. 前端本地即时在途态（sending / agentOnIt / awaitingAgent / inFlight / isWarming）直接为 true；
- * 2. 活跃后台子任务 / 跨岗协同 / 尚未回传派遣（has_running_worker / running_worker_count / running_collab_count / running_dispatch_count）为 true；
+ * 2. 活跃后台子任务 / 跨岗协同 / 执行中派遣（has_running_worker / running_worker_count / running_collab_count / running_dispatch_count，仅指执行中 pending/running、不含已完工待回传回执 delivering）为 true；
  * 3. 若后端显式下发权威布尔 `running`，直接采信；
  * 4. 否则基于 `status`、`lifecycle_state` 与 `tool_aborted` / `done` / `idle` / `error` / `cancelled` 冲突保护得出唯一结果。
  */
