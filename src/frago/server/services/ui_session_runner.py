@@ -525,6 +525,9 @@ def _turn_finished(
             except OSError:
                 return False
 
+        if not callable(capture) and completion.done:
+            return True
+
         idle_verdict = adapter.probe_harness_idle(sid, pane)
         return bool(
             not getattr(idle_verdict, "is_busy", False)

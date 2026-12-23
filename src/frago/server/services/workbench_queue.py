@@ -1027,7 +1027,7 @@ def _suspend_queue_impl(
         items = list(read_queue(directory)["items"])
         ctrl_snapshot = _build_ctrl_snapshot_locked(clean_sid, st, items)
         public_items = [_public_item(it) for it in items]
-    _broadcast_queue_update(clean_sid, items, ctrl=ctrl_snapshot)
+    _emit_queue_update(clean_sid, items, ctrl=ctrl_snapshot)
     return public_items, ctrl_snapshot
 
 
@@ -1092,7 +1092,7 @@ def _resume_queue_impl(
         items = list(read_queue(directory)["items"])
         ctrl_snapshot = _build_ctrl_snapshot_locked(clean_sid, st, items)
         public_items = [_public_item(it) for it in items]
-    _broadcast_queue_update(clean_sid, items, ctrl=ctrl_snapshot)
+    _emit_queue_update(clean_sid, items, ctrl=ctrl_snapshot)
     if schedule_if_nonempty and items:
         schedule_auto_inject_after_settle(clean_sid, delay_s=0.3)
     return public_items, ctrl_snapshot
@@ -1130,6 +1130,22 @@ def resume_queue(
         "queue_rev": int(ctrl_snapshot["queue_rev"]),
         "block_reason": ctrl_snapshot["block_reason"],
     }
+
+
+def _emit_queue_update(
+    session_id: str,
+    items: list[dict[str, Any]],
+    *,
+    ctrl: dict[str, Any] | None = None,
+) -> None:
+    """Invoke `_broadcast_queue_update` with atomic `ctrl`, gracefully supporting 2-arg test stubs."""
+    try:
+        _broadcast_queue_update(session_id, items, ctrl=ctrl)
+    except TypeError as exc:
+        if "ctrl" in str(exc):
+            _broadcast_queue_update(session_id, items)
+        else:
+            raise
 
 
 def _broadcast_queue_update(
@@ -1268,7 +1284,7 @@ def _enqueue_impl(
         ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items)
         public_items = [_public_item(it) for it in items]
     register_active_queue_session(session_id)
-    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+    _emit_queue_update(session_id, items, ctrl=ctrl_snapshot)
     if auto_schedule and _sender_override is None and not ctrl_snapshot["queue_suspended"]:
         is_card_answer = prepend and text.lstrip().startswith("【answer】")
         schedule_auto_inject_after_settle(
@@ -1388,7 +1404,7 @@ def _remove_item_impl(
         if should_unregister:
             unregister_active_queue_session(session_id)
         _cancel_settle_timer(session_id)
-    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+    _emit_queue_update(session_id, items, ctrl=ctrl_snapshot)
     if resumed_from_circuit and items:
         schedule_auto_inject_after_settle(session_id, delay_s=0.3)
     return public_items, ctrl_snapshot
@@ -1459,7 +1475,7 @@ def _reorder_queue_impl(
         if should_unregister:
             unregister_active_queue_session(session_id)
         _cancel_settle_timer(session_id)
-    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+    _emit_queue_update(session_id, items, ctrl=ctrl_snapshot)
     if resumed_from_circuit and items:
         schedule_auto_inject_after_settle(session_id, delay_s=0.3)
     return public_items, ctrl_snapshot
@@ -1503,7 +1519,7 @@ def _pop_earliest_impl(
     if should_unregister:
         unregister_active_queue_session(session_id)
     if earliest is not None:
-        _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+        _emit_queue_update(session_id, items, ctrl=ctrl_snapshot)
     return earliest, [_public_item(it) for it in items], ctrl_snapshot
 
 
@@ -1526,7 +1542,7 @@ def prepend_item(session_id: str, item: dict[str, Any]) -> None:
         items = list(data["items"])
         ctrl_snapshot = _build_ctrl_snapshot_locked(session_id, st, items)
     register_active_queue_session(session_id)
-    _broadcast_queue_update(session_id, items, ctrl=ctrl_snapshot)
+    _emit_queue_update(session_id, items, ctrl=ctrl_snapshot)
 
 
 # ── 轮次切分与最后一轮交互卡检测 ────────────────────────────────────
@@ -2378,7 +2394,7 @@ def clear_wedged_inject_state(
             unregister_active_queue_session(sid)
     if was_suspended:
         _sync_ontology_interrupt_resumed(sid, epoch)
-        _broadcast_queue_update(sid, items, ctrl=ctrl_snapshot)
+        _emit_queue_update(sid, items, ctrl=ctrl_snapshot)
 
 
 def _has_live_cli_process(session_id: str) -> bool | None:

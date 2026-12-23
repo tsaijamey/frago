@@ -1158,10 +1158,28 @@ class SessionOntologyStore:
             cur = str(row[0]) if row is not None and row[0] else None
         return False
 
-    # ── Read APIs (lock-free concurrent SQLite WAL reads) ───────────────────
+    def _has_any_backing_file(self) -> bool:
+        """Return True iff the SQLite db or any historical JSON migration source exists on disk."""
+        if self.db_path.is_file():
+            return True
+        for candidate in (
+            self.legacy_store_path,
+            lkg_path_for(self.legacy_store_path) if self.legacy_store_path else None,
+            self.legacy_ledger_path,
+            lkg_path_for(self.legacy_ledger_path) if self.legacy_ledger_path else None,
+        ):
+            if candidate is not None and candidate.is_file():
+                return True
+        return False
+
+    # ── Read APIs (lock-free concurrent SQLite WAL reads; zero disk writes on empty dir) ─
 
     def data_version(self) -> tuple[int | None, int, int]:
         """Return `(db_ino, PRAGMA data_version, local_write_gen)` for cheap cache invalidation."""
+        if not self._has_any_backing_file():
+            with self._write_gen_lock:
+                gen = self._local_write_gen
+            return (None, 0, gen)
         conn = self._get_conn()
         row = conn.execute("PRAGMA data_version").fetchone()
         dv = int(row[0]) if row is not None else 0
@@ -1174,13 +1192,15 @@ class SessionOntologyStore:
     def get(self, session_id: str) -> SessionOntologyRecord | None:
         """Fetch a session record by session_id."""
         clean_id = str(session_id or "").strip()
-        if not clean_id:
+        if not clean_id or not self._has_any_backing_file():
             return None
         conn = self._get_conn()
         return self._get_unlocked(conn, clean_id)
 
     def list_all(self) -> list[SessionOntologyRecord]:
         """List all active session ontology records ordered by updated_at desc."""
+        if not self._has_any_backing_file():
+            return []
         conn = self._get_conn()
         rows = conn.execute(
             _SELECT_FULL_RECORD_SQL + " ORDER BY st.updated_at DESC"
@@ -1189,6 +1209,8 @@ class SessionOntologyStore:
 
     def list_schedule_ids(self) -> frozenset[str]:
         """Return all non-worker `origin='schedule'` session IDs via SQL index (zero `list_all()` copy)."""
+        if not self._has_any_backing_file():
+            return frozenset()
         conn = self._get_conn()
         rows = conn.execute(
             "SELECT session_id FROM sessions WHERE origin = 'schedule' AND is_worker = 0"
@@ -1198,7 +1220,7 @@ class SessionOntologyStore:
     def get_relation(self, child_id: str) -> dict[str, Any] | None:
         """Fetch the first-class relation entry for `child_id` in O(1) via primary key."""
         clean_id = str(child_id or "").strip()
-        if not clean_id:
+        if not clean_id or not self._has_any_backing_file():
             return None
         conn = self._get_conn()
         row = conn.execute(
@@ -1215,6 +1237,8 @@ class SessionOntologyStore:
         include_closed: bool = True,
     ) -> list[dict[str, Any]]:
         """Query first-class session relations via SQL indexes without scanning unrelated sessions."""
+        if not self._has_any_backing_file():
+            return []
         conn = self._get_conn()
         clauses: list[str] = []
         params: list[Any] = []
@@ -1249,6 +1273,8 @@ class SessionOntologyStore:
 
     def count_by_lifecycle_state(self) -> dict[str, int]:
         """Return session counts grouped by `lifecycle_state` via SQL index aggregation."""
+        if not self._has_any_backing_file():
+            return {}
         conn = self._get_conn()
         rows = conn.execute(
             "SELECT lifecycle_state, COUNT(*) FROM session_state GROUP BY lifecycle_state"

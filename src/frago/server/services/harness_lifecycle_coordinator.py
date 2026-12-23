@@ -33,16 +33,51 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
 from typing import Any
 
 from frago.agent_driver.tmux_cmd import build_tmux_argv
 from frago.init.config_manager import load_config
+from frago.ontology.contracts import ontological_action
+from frago.ontology.registry import DEFAULT_DOMAIN_REGISTRY
+from frago.ontology.runtime import (
+    build_probe_harness_lifecycle_contract,
+    build_reclaim_harness_contract,
+)
 from frago.session.adapters.kernel_adapters import (
     HarnessIdleVerdict,
     get_kernel_session_adapter,
 )
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _get_probe_harness_lifecycle_contract() -> Any:
+    return build_probe_harness_lifecycle_contract()
+
+
+@lru_cache(maxsize=1)
+def _get_reclaim_harness_contract() -> Any:
+    return build_reclaim_harness_contract()
+
+
+@lru_cache(maxsize=1)
+def _coordinator_initiator() -> Any:
+    return DEFAULT_DOMAIN_REGISTRY.create(
+        "PrimarySchedulerRole",
+        bearer_id="system:harness-lifecycle-coordinator",
+        context_id="global:harness-lifecycle",
+        role_kind="primary_scheduler",
+    )
+
+
+def _harness_target(harness: TmuxHarnessMeta) -> Any:
+    return DEFAULT_DOMAIN_REGISTRY.create(
+        "AgentHarness",
+        uid=f"harness:{harness.name}",
+        resource_kind="agent_harness",
+    )
 
 _PREFIX = "frago-agent-"
 _SCAN_INTERVAL_S = 60.0
@@ -391,9 +426,21 @@ class AgentHarnessLifecycleCoordinator:
                         results.append(wedged_res)
                         continue
 
-                # 1. 执行六大刚性安全守卫过滤
-                guard = self.evaluate_guards(harness)
-                if guard.is_protected:
+                # 1–3. 经 `probe_harness_lifecycle` 本体契约护栏执行六大守卫与空闲时长裁决
+                threshold = self._resolve_timeout_threshold(
+                    harness.session_id,
+                    default_timeout=idle_timeout_secs,
+                    worker_timeout=worker_timeout_secs,
+                    harness=harness,
+                )
+                probe_res = self.probe_harness_lifecycle(
+                    harness,
+                    now_ts=now,
+                    grace_secs=grace_secs,
+                    threshold=threshold,
+                )
+                if probe_res["state"] == "protected":
+                    guard = probe_res["guard"]
                     logger.debug(
                         "Harness %s (sid=%s) protected by %s: %s",
                         harness.name,
@@ -402,36 +449,29 @@ class AgentHarnessLifecycleCoordinator:
                         guard.reason,
                     )
                     continue
-
-                # 2. 多维时间锚点与空闲时长裁决
-                idle_age = self.compute_harness_idle_age(harness, now=now, grace_secs=grace_secs)
-                if idle_age is None:
+                if probe_res["state"] != "evictable":
                     continue
+                idle_age = float(probe_res["idle_age"])
 
-                # 3. 分级阈值判定（一次性后台 Worker vs. 普通工作台/员工会话）
-                threshold = self._resolve_timeout_threshold(
-                    harness.session_id,
-                    default_timeout=idle_timeout_secs,
-                    worker_timeout=worker_timeout_secs,
-                    harness=harness,
+                reclaimed = self.reclaim_harness(
+                    harness,
+                    is_protected=False,
+                    lifecycle_state="evictable",
                 )
-
-                if idle_age >= threshold:
-                    reclaimed = self.reclaim_harness(harness)
-                    results.append(reclaimed)
-                    if reclaimed.get("ok"):
-                        self._observed_tracker.pop(harness.name, None)
-                        self._pane_hash_tracker.pop(harness.name, None)
-                        self._wedged_reconciled.discard(harness.name)
-                        self._wedged_alerted_at.pop(harness.session_id, None)
-                        logger.info(
-                            "Reclaimed idle harness %s (sid=%s, idle=%.1fs >= %.1fs, via=%s)",
-                            harness.name,
-                            harness.session_id,
-                            idle_age,
-                            threshold,
-                            reclaimed.get("via"),
-                        )
+                results.append(reclaimed)
+                if reclaimed.get("ok"):
+                    self._observed_tracker.pop(harness.name, None)
+                    self._pane_hash_tracker.pop(harness.name, None)
+                    self._wedged_reconciled.discard(harness.name)
+                    self._wedged_alerted_at.pop(harness.session_id, None)
+                    logger.info(
+                        "Reclaimed idle harness %s (sid=%s, idle=%.1fs >= %.1fs, via=%s)",
+                        harness.name,
+                        harness.session_id,
+                        idle_age,
+                        threshold,
+                        reclaimed.get("via"),
+                    )
         finally:
             self._round_process_table = None
 
@@ -716,60 +756,161 @@ class AgentHarnessLifecycleCoordinator:
 
         return max(0.0, now - last_active_ts)
 
-    def reclaim_harness(self, harness: TmuxHarnessMeta) -> dict[str, Any]:
-        """Guard 6 逐条点名安全关闭铁律：池内走 pool.evict，池外逐条点名。"""
+    def probe_harness_lifecycle(
+        self,
+        harness: TmuxHarnessMeta,
+        *,
+        now_ts: float,
+        grace_secs: float = 120.0,
+        threshold: float = 1800.0,
+    ) -> dict[str, Any]:
+        """受 `probe_harness_lifecycle` 本体契约护栏约束的只读生命周期评估入口。"""
+        contract = _get_probe_harness_lifecycle_contract()
+
+        @ontological_action(contract)
+        def _exec(
+            *,
+            initiator: Any,
+            target: Any,
+            harness_id: str,
+            session_id: str,
+            now_ts: float,
+        ) -> dict[str, Any]:
+            _ = (initiator, target, harness_id, session_id)
+            guard = self.evaluate_guards(harness)
+            if guard.is_protected:
+                return {
+                    "state": "protected",
+                    "guard": guard,
+                    "idle_age": 0.0,
+                }
+            idle_age = self.compute_harness_idle_age(
+                harness, now=float(now_ts), grace_secs=grace_secs
+            )
+            if idle_age is None:
+                return {
+                    "state": "cooling",
+                    "guard": guard,
+                    "idle_age": None,
+                }
+            state = "evictable" if idle_age >= threshold else "cooling"
+            return {
+                "state": state,
+                "guard": guard,
+                "idle_age": idle_age,
+            }
+
+        return _exec(
+            initiator=_coordinator_initiator(),
+            target=_harness_target(harness),
+            harness_id=harness.name,
+            session_id=harness.session_id,
+            now_ts=float(now_ts),
+        )
+
+    def reclaim_harness(
+        self,
+        harness: TmuxHarnessMeta,
+        *,
+        is_protected: bool = False,
+        lifecycle_state: str = "evictable",
+    ) -> dict[str, Any]:
+        """Guard 6 逐条点名安全关闭铁律（受 `reclaim_harness` 本体契约护栏保护）。"""
         from frago.server.services.ui_session_runner import get_runner
 
         runner = get_runner()
         session_id = harness.session_id
-
-        # 若在热池内，委派热池安全驱逐（同步清理内部内存状态）
         pool = getattr(runner, "_pool", None)
-        if pool is not None and hasattr(pool, "has") and pool.has(session_id):
-            evicted = runner.evict(session_id)
+        in_pool = pool is not None and hasattr(pool, "has") and pool.has(session_id)
+        if in_pool:
+            strategy = "pool_evict"
+        elif harness.is_borrowed:
+            strategy = "borrowed_quit"
+        else:
+            strategy = "named_kill"
+
+        contract = _get_reclaim_harness_contract()
+
+        @ontological_action(contract)
+        def _exec_reclaim(
+            *,
+            initiator: Any,
+            target: Any,
+            harness_id: str,
+            session_id: str,
+            strategy: str,
+            is_protected: bool,
+            lifecycle_state: str,
+            is_borrowed: bool,
+            kill_server: bool,
+        ) -> dict[str, Any]:
+            _ = (
+                initiator,
+                target,
+                harness_id,
+                is_protected,
+                lifecycle_state,
+                is_borrowed,
+                kill_server,
+            )
+            # 若在热池内，委派热池安全驱逐（同步清理内部内存状态）
+            if strategy == "pool_evict":
+                evicted = runner.evict(session_id)
+                return {
+                    "harness": harness.name,
+                    "session_id": session_id,
+                    "ok": bool(evicted),
+                    "via": "warm_pool",
+                }
+
+            # 若在 coreagent_runner 中有句柄，先停止
+            if session_id.startswith("core_"):
+                try:
+                    from frago.server.services import coreagent_runner
+
+                    stopped = coreagent_runner.stop(session_id, by="全域生命周期协调器")
+                    if stopped.get("stopped"):
+                        return {
+                            "harness": harness.name,
+                            "session_id": session_id,
+                            "ok": True,
+                            "via": "coreagent_runner",
+                        }
+                except Exception as e:
+                    logger.debug("coreagent_runner.stop failed for %s: %s", session_id, e)
+
+            # 借住模式宿主窗口：只发送退出键序列，严禁 kill-session
+            if strategy == "borrowed_quit":
+                self._quit_borrowed_harness(harness)
+                return {
+                    "harness": harness.name,
+                    "session_id": session_id,
+                    "ok": True,
+                    "via": "borrowed_quit",
+                }
+
+            # 池外实例：逐条点名关闭
+            out = _run_tmux("kill-session", "-t", harness.name)
+            ok = not _run_tmux("has-session", "-t", harness.name)
             return {
                 "harness": harness.name,
                 "session_id": session_id,
-                "ok": evicted,
-                "via": "warm_pool",
+                "ok": ok,
+                "via": "tmux_named_kill",
+                "output": out,
             }
 
-        # 若在 coreagent_runner 中有句柄，先停止
-        if harness.session_id.startswith("core_"):
-            try:
-                from frago.server.services import coreagent_runner
-
-                stopped = coreagent_runner.stop(harness.session_id, by="全域生命周期协调器")
-                if stopped.get("stopped"):
-                    return {
-                        "harness": harness.name,
-                        "session_id": session_id,
-                        "ok": True,
-                        "via": "coreagent_runner",
-                    }
-            except Exception as e:
-                logger.debug("coreagent_runner.stop failed for %s: %s", session_id, e)
-
-        # 借住模式宿主窗口：只发送退出键序列，严禁 kill-session
-        if harness.is_borrowed:
-            self._quit_borrowed_harness(harness)
-            return {
-                "harness": harness.name,
-                "session_id": session_id,
-                "ok": True,
-                "via": "borrowed_quit",
-            }
-
-        # 池外实例：逐条点名关闭
-        out = _run_tmux("kill-session", "-t", harness.name)
-        ok = not _run_tmux("has-session", "-t", harness.name)
-        return {
-            "harness": harness.name,
-            "session_id": session_id,
-            "ok": ok,
-            "via": "tmux_named_kill",
-            "output": out,
-        }
+        return _exec_reclaim(
+            initiator=_coordinator_initiator(),
+            target=_harness_target(harness),
+            harness_id=harness.name,
+            session_id=session_id,
+            strategy=strategy,
+            is_protected=is_protected,
+            lifecycle_state=lifecycle_state,
+            is_borrowed=harness.is_borrowed,
+            kill_server=False,
+        )
 
     # ── 内部辅助判据方法 ──────────────────────────────────────────────
 

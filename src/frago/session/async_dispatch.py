@@ -1348,10 +1348,11 @@ def _flock_path(lock_path: Path, *, timeout_s: float = _FLOCK_TIMEOUT_S) -> Iter
             except ImportError:
                 _msvcrt = None
             if _msvcrt is not None:
+                lock_mode = getattr(_msvcrt, "LK_NBLCK", getattr(_msvcrt, "LK_LOCK", 1))
                 while True:
                     try:
                         os.lseek(fd, 0, os.SEEK_SET)
-                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        _msvcrt.locking(fd, lock_mode, 1)
                         locked_win_msvcrt = _msvcrt
                         break
                     except OSError:
