@@ -198,12 +198,12 @@ def _detect_blocked_spawn(args, *, allowed_temp_root: Path | None = None) -> str
     if _is_in_allowed_temp_root(raw_exe, allowed_temp_root):
         return None
     if exe == "frago-core":
-        # 放行纯离线无副作用的规则引擎验证与元数据子命令（不启会话、不碰 tmux、不写宿主机库）
+        # 放行纯离线无副作用的规则引擎验证子命令（不启会话、不碰 tmux、不写宿主机库），
+        # 保持对裸 ``frago-core --version`` / ``frago-core --resume`` 等未 mock 调用的拦截。
         rest = parts[idx + 1 :]
         if rest and (
-            rest[0] in ("hooks", "hook", "--engine", "--match-only", "--help", "-h", "--version", "-V", "version")
-            or any(flag in rest for flag in ("--match-only", "--engine"))
-            or (rest[0] == "ask" and any(flag in rest[1:] for flag in ("--help", "-h")))
+            rest[0] in ("hooks", "hook", "--engine", "--match-only", "--list-events", "--validate")
+            or any(flag in rest for flag in ("--match-only", "--engine", "--list-events"))
         ):
             return None
     if exe in _BLOCKED_SPAWN_BINARIES:
