@@ -853,12 +853,13 @@ def test_format_callback_prompt_truncates_long_body_and_keeps_parse_contract() -
 
     prompt = async_dispatch.format_callback_prompt(job)
 
-    # 属性行与小节标题不变（前端解析器依赖）
+    # 属性行前缀与小节标题不变（前端 `asyncCallbackBlocks.ts` 按正则解析属性对，不依赖末尾属性顺序）
     assert (
         '<frago-async-callback kind="worker" mode="new" '
-        'job_id="disp-summary-001" worker_session_id="worker-sid-900" status="completed">'
+        'job_id="disp-summary-001" worker_session_id="worker-sid-900" status="completed" '
         in prompt
     )
+    assert 'caller_audience="human_direct">' in prompt
     assert "### Worker 交付结果" in prompt
     assert "\n---\n" in prompt
     assert prompt.rstrip().endswith("</frago-async-callback>")
