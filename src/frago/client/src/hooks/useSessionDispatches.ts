@@ -192,7 +192,7 @@ export function useSessionDispatches(
       const childSid = targetSessionId.trim();
       if (!childSid) return null;
       try {
-        // 先温和停，若服务端回报 busy 再确认强停（交互确认已由底栏确认条完成）
+        // 底栏二次确认条已完成用户确认，此处直接发起强停（force=true）；若回报 busy 且未停住，再补发一次强停
         let res = await stopSessionRun(childSid, true);
         if (!res.stopped && res.busy) {
           res = await stopSessionRun(childSid, true);
