@@ -1311,6 +1311,10 @@ class SessionOntologyService:
     def list_sessions(self) -> list[SessionOntologyRecord]:
         return self._store.list_all()
 
+    def list_running_session_ids(self) -> frozenset[str]:
+        """Return running session IDs via indexed SQL lookup without deserializing full store."""
+        return self._store.list_running_session_ids()
+
     def project_session(
         self,
         session_id: str,

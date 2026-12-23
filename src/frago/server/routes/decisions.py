@@ -80,6 +80,7 @@ def _is_session_waiting(row: dict[str, Any]) -> bool:
         or bool(row.get("has_running_worker"))
         or int(row.get("running_worker_count") or 0) > 0
         or int(row.get("running_collab_count") or 0) > 0
+        or int(row.get("running_dispatch_count") or 0) > 0
         or (
             onto_state in {"running", "queued"}
             and status not in {"done", "idle", "error"}

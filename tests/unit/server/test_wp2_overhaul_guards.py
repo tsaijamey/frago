@@ -595,3 +595,69 @@ def test_settings_contract_error_sanitization_and_lazy_cache() -> None:
     c1 = settings_routes._get_clear_quota_contract()
     c2 = settings_routes._get_clear_quota_contract()
     assert c1 is c2
+
+
+def test_api_status_uses_indexed_running_query_under_50ms_at_8550_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #1 回归守卫：8,550+ 条存量会话下 SystemService.get_status() 必须走 idx_state_lifecycle 索引且 P50 < 50 ms。"""
+    import statistics
+
+    from frago.server.services import coreagent_runner, system_service
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    db_path = tmp_path / "session-ontology.db"
+    store = SessionOntologyStore(db_path)
+    conn = store._get_conn()
+    now = int(time.time())
+    sessions_rows = []
+    state_rows = []
+    for i in range(8550):
+        sid = f"ses-scale-{i:05d}"
+        lc = "running" if i < 3 else "completed"
+        sessions_rows.append(
+            (sid, "coreagent", "human", 0, "/tmp", None, "", "", 0, now - 100, "{}")
+        )
+        state_rows.append(
+            (sid, lc, 1, 0, 1, 0, None, None, "", now - 10, "{}")
+        )
+    with conn:
+        conn.executemany(
+            "INSERT INTO sessions(session_id, agent_kernel_id, origin, is_worker, "
+            "cwd, employee_id, transcript_uri, prompt_head, clone_depth, created_at, extra_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            sessions_rows,
+        )
+        conn.executemany(
+            "INSERT INTO session_state(session_id, lifecycle_state, turn_seq, abort_epoch, "
+            "step_count, queue_suspended, block_reason, waiting_reason, summary, updated_at, state_extra_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            state_rows,
+        )
+
+    assert store.list_running_session_ids() == frozenset(
+        {"ses-scale-00000", "ses-scale-00001", "ses-scale-00002"}
+    )
+
+    svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(
+        svc,
+        "list_sessions",
+        lambda: (_ for _ in ()).throw(AssertionError("get_status() 不得退回全表 list_sessions()")),
+    )
+    monkeypatch.setattr("frago.session.service.get_default_session_service", lambda: svc)
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+    monkeypatch.setattr(system_service, "_get_browser_status_cached", lambda: (False, False))
+    monkeypatch.setattr(system_service, "_BROWSER_STATUS_CACHE", None)
+
+    timings_ms: list[float] = []
+    last_status: dict[str, object] = {}
+    for _ in range(10):
+        t0 = time.perf_counter()
+        last_status = system_service.SystemService.get_status()
+        timings_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    assert last_status["tasks_running"] == 3
+    p50 = statistics.median(timings_ms)
+    assert p50 < 50.0, f"8,550 行规模 get_status() P50={p50:.2f}ms 超过 50ms 硬门禁: {timings_ms}"

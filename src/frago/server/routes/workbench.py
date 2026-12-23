@@ -111,6 +111,10 @@ _RECONCILE_CONTRACT_SINGLETON: Any = None
 _RECONCILE_ACTION_SINGLETON: Any = None
 _RAW_PATH_RE = re.compile(r"(?:/Users/|/home/|/private/var/|/tmp/|C:\\\\)[^\s'\",;:）)\]]+")
 _RAW_PY_EXC_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):\s*")
+_RAW_OS_ERR_RE = re.compile(
+    r"(?:\(os error \d+\)|No such file or directory|Permission denied|Errno \d+|Connection refused|Broken pipe)",
+    re.IGNORECASE,
+)
 _HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _ENSURE_WATCHING_INFLIGHT: set[str] = set()
 _ENSURE_WATCHING_TASKS: set[asyncio.Task[None]] = set()
@@ -382,12 +386,17 @@ def _safe_error_detail(
     sanitized = session_send.sanitize_user_facing_error(raw)
     if not sanitized:
         return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
-    has_raw_leak = bool(_RAW_PATH_RE.search(sanitized) or _RAW_PY_EXC_RE.search(sanitized))
+    has_raw_leak = bool(
+        _RAW_PATH_RE.search(sanitized)
+        or _RAW_PY_EXC_RE.search(sanitized)
+        or _RAW_OS_ERR_RE.search(sanitized)
+    )
     if has_raw_leak:
         if not _HAS_CJK_RE.search(sanitized):
             return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
         sanitized = _RAW_PATH_RE.sub("<路径>", sanitized)
-        sanitized = _RAW_PY_EXC_RE.sub("", sanitized).strip(" ：:")
+        sanitized = _RAW_PY_EXC_RE.sub("", sanitized)
+        sanitized = _RAW_OS_ERR_RE.sub("", sanitized).strip(" ：:")
         if not sanitized:
             return f"{prefix}{fallback}" if (prefix and not fallback.startswith(prefix)) else fallback
     if prefix and not sanitized.startswith(prefix):
@@ -484,6 +493,26 @@ def _callback_inbox_summaries_by_caller(
         return {}
 
 
+def _is_dispatch_job_live_running(
+    job: Any,
+    *,
+    live_targets: set[str],
+    cur_ms: int,
+) -> bool:
+    """判断单条 pending/running 派发单是否仍在物理执行或处于启动宽限期内。"""
+    tid = (getattr(job, "target_session_id", None) or "").strip()
+    if tid and tid in live_targets:
+        return True
+    wpid = getattr(job, "watcher_pid", None)
+    if isinstance(wpid, int) and wpid > 0:
+        from frago.session.service import _pid_is_alive
+
+        if _pid_is_alive(wpid):
+            return True
+    created_ms = _iso_to_epoch_ms(getattr(job, "created_at", None))
+    return created_ms is not None and (cur_ms - created_ms) <= _DISPATCH_STARTUP_GRACE_MS
+
+
 def _dispatch_states_by_caller(
     active_target_ids: set[str] | None = None,
     caller_last_reply_ms: dict[str, int] | None = None,
@@ -502,25 +531,14 @@ def _dispatch_states_by_caller(
         reply_map = caller_last_reply_ms or {}
         cur_ms = now_ms if now_ms is not None else int(time.time() * 1000)
 
-        def _is_live_running(job: Any) -> bool:
-            tid = (job.target_session_id or "").strip()
-            if tid and tid in live_targets:
-                return True
-            wpid = getattr(job, "watcher_pid", None)
-            if isinstance(wpid, int) and wpid > 0:
-                from frago.session.service import _pid_is_alive
-
-                if _pid_is_alive(wpid):
-                    return True
-            created_ms = _iso_to_epoch_ms(getattr(job, "created_at", None))
-            return created_ms is not None and (cur_ms - created_ms) <= _DISPATCH_STARTUP_GRACE_MS
-
         # 1. 识别真正活跃的 pending/running 任务，并沿两级嵌套派发链向上传递活性
         running_callers: set[str] = set()
         for job in jobs:
             st = (job.status or "").strip().lower()
             cid = (job.caller_session_id or "").strip()
-            if cid and st in ("pending", "running") and _is_live_running(job):
+            if cid and st in ("pending", "running") and _is_dispatch_job_live_running(
+                job, live_targets=live_targets, cur_ms=cur_ms
+            ):
                 running_callers.add(cid)
 
         changed = True
@@ -1437,7 +1455,21 @@ async def _finalize_workbench_rows(
         callback_inbox_map = _callback_inbox_summaries_by_caller(jobs=shared_jobs)
         from frago.session import async_dispatch as _ad_rows
 
-        active_dispatches_by_caller = _ad_rows.list_active_dispatch_job_ids_by_caller(readonly=True)
+        # running_dispatch_count 严格只统计仍在执行的活跃派发（pending / running 且经活性校验），
+        # 严禁将已完工等待回调投递的 delivering / completed 单据计入，避免压制 Tier 2 待拍板与 Tier 3 回调排队。
+        running_dispatches_by_caller: dict[str, int] = {}
+        for j in shared_jobs or ():
+            st = (getattr(j, "status", None) or "").strip().lower()
+            if st not in ("pending", "running"):
+                continue
+            cid = (getattr(j, "caller_session_id", None) or "").strip()
+            if not cid or cid not in running_callers:
+                continue
+            tid = (getattr(j, "target_session_id", None) or "").strip()
+            if _is_dispatch_job_live_running(
+                j, live_targets=active_target_ids, cur_ms=now_ms
+            ) or (tid and tid in running_callers):
+                running_dispatches_by_caller[cid] = running_dispatches_by_caller.get(cid, 0) + 1
         clone_job_by_target: dict[str, Any] = {}
         for j in shared_jobs or ():
             if getattr(j, "kind", None) == "clone":
@@ -1823,7 +1855,11 @@ async def _finalize_workbench_rows(
                 "running_worker_count": len(plain_workers),
                 "running_collab_count": len(collab_workers),
                 "dispatch_rev": _ad_rows.get_caller_dispatch_rev(card.session_id),
-                "running_dispatch_count": len(active_dispatches_by_caller.get(card.session_id, ())),
+                "running_dispatch_count": (
+                    0
+                    if (all_tasks_done and status != "running")
+                    else running_dispatches_by_caller.get(card.session_id, 0)
+                ),
                 "callback_queued": callback_queued,
                 "callback_inbox": callback_inbox_map.get(card.session_id)
                 or {"count": 0, "blocked_reason": None, "items": []},

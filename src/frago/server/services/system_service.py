@@ -66,20 +66,30 @@ def _get_browser_status_cached() -> tuple[bool, bool]:
 
 
 def _count_running_tasks() -> int:
-    """Count running sessions purely from SessionOntologyService + in-memory CoreAgent state.
+    """Count running sessions purely from SessionOntologyService (indexed) + in-memory CoreAgent state.
 
-    Zero directory scan, zero disk writes, zero tmux subprocesses.
+    Zero directory scan, zero disk writes, zero tmux subprocesses, zero full-table deserialization.
     """
     running_ids: set[str] = set()
     try:
         from frago.session.service import get_default_session_service
 
         svc = get_default_session_service()
-        for rec in svc.list_sessions():
-            if getattr(rec, "lifecycle_state", None) == "running":
-                sid = getattr(rec, "session_id", None)
-                if sid:
-                    running_ids.add(str(sid))
+        list_running_fn = getattr(svc, "list_running_session_ids", None)
+        used_indexed = False
+        if callable(list_running_fn):
+            indexed_ids = list_running_fn()
+            if isinstance(indexed_ids, (set, frozenset, list, tuple)):
+                used_indexed = True
+                for sid in indexed_ids:
+                    if sid:
+                        running_ids.add(str(sid))
+        if not used_indexed:
+            for rec in svc.list_sessions():
+                if getattr(rec, "lifecycle_state", None) == "running":
+                    sid = getattr(rec, "session_id", None)
+                    if sid:
+                        running_ids.add(str(sid))
     except Exception as exc:
         logger.debug("Ontology running task count skipped: %s", exc)
 

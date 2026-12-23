@@ -1217,6 +1217,16 @@ class SessionOntologyStore:
         ).fetchall()
         return frozenset(str(r[0]) for r in rows if r[0])
 
+    def list_running_session_ids(self) -> frozenset[str]:
+        """Return all session IDs currently in `lifecycle_state='running'` via `idx_state_lifecycle` index."""
+        if not self._has_any_backing_file():
+            return frozenset()
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT session_id FROM session_state WHERE lifecycle_state = 'running'"
+        ).fetchall()
+        return frozenset(str(r[0]) for r in rows if r[0])
+
     def get_relation(self, child_id: str) -> dict[str, Any] | None:
         """Fetch the first-class relation entry for `child_id` in O(1) via primary key."""
         clean_id = str(child_id or "").strip()

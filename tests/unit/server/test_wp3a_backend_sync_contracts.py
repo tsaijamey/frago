@@ -1082,3 +1082,150 @@ def test_decisions_endpoint_surfaces_need_decision_even_when_callback_queued(
     assert "session:ses-tool-aborted" not in ids
     assert body["counts"]["session"] == 1
 
+
+def test_workbench_running_dispatch_count_excludes_delivering_and_aligns_with_decisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 #2 回归守卫：delivering 待投递回调绝不计入 running_dispatch_count，与 Decision Inbox 100% 一致。"""
+    import os
+    from datetime import UTC, datetime
+
+    from frago.server.app import create_app
+    from frago.session import service as session_service_mod
+    from frago.session import store as session_store_mod
+    from frago.session.async_dispatch import AsyncDispatchJob
+    from frago.session.service import SessionOntologyService
+    from frago.session.store import SessionOntologyStore
+
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path / ".frago"))
+    monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(tmp_path / "employees"))
+    monkeypatch.setenv("FRAGO_DECISION_INBOX_DIR", str(tmp_path / "decision-inbox"))
+    (tmp_path / "employees").mkdir(parents=True, exist_ok=True)
+    store = SessionOntologyStore(tmp_path / "ontology.db")
+    onto_svc = SessionOntologyService(store=store)
+    monkeypatch.setattr(session_store_mod, "_DEFAULT_SESSION_STORE", store)
+    monkeypatch.setattr(session_service_mod, "_DEFAULT_SESSION_SERVICE", onto_svc)
+    monkeypatch.setattr(session_service_mod, "get_default_session_service", lambda: onto_svc)
+    monkeypatch.setattr(tmux_sessions_service, "open_session_names", lambda: set())
+    monkeypatch.setattr(coreagent_runner, "live_states", lambda: {})
+    monkeypatch.setattr(workbench_titles, "load", lambda: {})
+    monkeypatch.setattr(workbench_groups, "local_ops_session_ids", lambda: set())
+    monkeypatch.setattr(wb_routes, "_observer_slots_state", lambda _sid, _fam: (True, False))
+    monkeypatch.setattr(wb_routes, "_has_trailing_unanswered_card", lambda sid, _ts: sid == "core_qa_dec_delivering")
+    monkeypatch.setattr(wb_routes, "_keep_watching_only", lambda _alive: None)
+
+    now_ms = int(time.time() * 1000)
+    now_iso = datetime.now(UTC).isoformat()
+    sid_delivering = "core_qa_dec_delivering"
+    sid_running = "core_qa_live_running"
+
+    job_delivering = AsyncDispatchJob(
+        job_id="disp-delivering-01",
+        kind="employee",
+        mode="new",
+        caller_session_id=sid_delivering,
+        caller_employee_id=None,
+        caller_cwd=str(tmp_path),
+        target_session_id="core_qa_worker_done",
+        target_name="core_qa_worker_done",
+        employee_id=None,
+        agent="coreagent",
+        cwd=str(tmp_path),
+        prompt="worker done awaiting delivery",
+        task_summary="worker done awaiting delivery",
+        status="delivering",
+        delivery_state="queued",
+        created_at=now_iso,
+        updated_at=now_iso,
+        completed_at=now_iso,
+    )
+    job_running = AsyncDispatchJob(
+        job_id="disp-running-02",
+        kind="employee",
+        mode="new",
+        caller_session_id=sid_running,
+        caller_employee_id=None,
+        caller_cwd=str(tmp_path),
+        target_session_id="core_qa_worker_live",
+        target_name="core_qa_worker_live",
+        employee_id=None,
+        agent="coreagent",
+        cwd=str(tmp_path),
+        prompt="worker actively running",
+        task_summary="worker actively running",
+        status="running",
+        delivery_state="pending",
+        watcher_pid=os.getpid(),
+        created_at=now_iso,
+        updated_at=now_iso,
+    )
+    async_dispatch.save_dispatch_job(job_delivering)
+    async_dispatch.save_dispatch_job(job_running)
+    # 即使活跃派发索引同时收录 delivering 与 running，行序列化必须严格排除 delivering
+    idx_map = async_dispatch.list_active_dispatch_job_ids_by_caller(readonly=False)
+    assert sid_delivering in idx_map
+    assert sid_running in idx_map
+
+    cards = [
+        SessionCard(
+            session_id=sid_delivering,
+            family="coreagent",
+            title="待拍板同时有待回传回执",
+            directory=str(tmp_path),
+            created_at=now_ms - 5000,
+            last_active_at=now_ms - 1000,
+            last_reply_at=now_ms - 1000,
+            status="done",
+            origin="human",
+        ),
+        SessionCard(
+            session_id=sid_running,
+            family="coreagent",
+            title="确有在跑子任务",
+            directory=str(tmp_path),
+            created_at=now_ms - 5000,
+            last_active_at=now_ms - 1000,
+            last_reply_at=now_ms - 1000,
+            status="done",
+            origin="human",
+        ),
+    ]
+    monkeypatch.setattr(record_reader, "list_sessions", lambda: cards)
+    monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: [])
+
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8093", client=("127.0.0.1", 50000))
+    resp = client.get("/api/workbench/sessions")
+    assert resp.status_code == 200
+    by_sid = {r["session_id"]: r for r in resp.json()}
+
+    row_deliv = by_sid[sid_delivering]
+    assert row_deliv["running_dispatch_count"] == 0
+    assert row_deliv["has_running_worker"] is False
+    assert row_deliv["callback_queued"] is True
+    assert row_deliv["need_decision"] is True
+    assert decisions_route._is_session_waiting(row_deliv) is True
+
+    row_run = by_sid[sid_running]
+    assert row_run["running_dispatch_count"] == 1
+    assert row_run["has_running_worker"] is True
+    assert decisions_route._is_session_waiting(row_run) is False
+
+
+def test_safe_error_detail_sanitizes_raw_english_os_and_profiles_errors() -> None:
+    """P2 回归守卫：零先验 profiles.json 缺失与纯英文 Rust/POSIX os error 必须脱敏为大白话中文。"""
+    msg_profiles = wb_routes._safe_error_detail(
+        RuntimeError("profiles.json unreadable: No such file or directory (os error 2)"),
+        fallback="发送失败，请稍后重试。",
+        log_context="test profiles missing",
+    )
+    assert "os error" not in msg_profiles.lower()
+    assert "No such file" not in msg_profiles
+    assert "模型连接" in msg_profiles
+
+    msg_os = wb_routes._safe_error_detail(
+        RuntimeError("socket bind failed: Permission denied (os error 13)"),
+        fallback="当前操作暂时不可用，请稍后重试。",
+        log_context="test raw os error",
+    )
+    assert msg_os == "当前操作暂时不可用，请稍后重试。"
+

@@ -527,6 +527,13 @@ _USER_ERROR_CANONICAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"\bCallbackDeliveryProcess\b|\bCallbackInbox\b", re.IGNORECASE),
         "后台异步回执不能混入人工下一任务队列。",
     ),
+    (
+        re.compile(
+            r"profiles\.json\s+unreadable|No such file or directory.*profiles\.json",
+            re.IGNORECASE,
+        ),
+        "尚未配置可用模型连接，请先在设置页添加模型配置后再重试。",
+    ),
 )
 
 _USER_ERROR_WORD_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
