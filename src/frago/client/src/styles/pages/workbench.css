@@ -9032,6 +9032,11 @@ button.dp-stage.st-delivered:hover {
   margin-bottom: 7px;
 }
 
+/* 同轴底栏（含运行态清单与挂决策卡降噪态）紧邻带 LineWalker 的输入外框时，留足垂直净空（walk 帧 24px / rest 帧 ~19px），确保 1.0 与 OS 2.0 双主题零叠压、不挡徽标 */
+.rs-slot:has(+ .wb-composer-shell [data-testid='composer-walker']) {
+  margin-bottom: 20px;
+}
+
 .rs-slot.is-empty {
   display: none !important;
   height: 0 !important;
