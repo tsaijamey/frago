@@ -3,8 +3,12 @@
 Frago CLI - agent OS command-line interface
 
 Provides backward-compatible CLI interface supporting all original shell script features.
+All top-level subcommands are registered lazily via ``AgentFriendlyGroupedGroup`` so
+importing ``frago.cli.main`` and running high-frequency commands avoids eager-loading
+heavy optional subsystems (FastAPI, agent_driver, CDP, etc.).
 """
 
+import importlib
 import sys
 from collections import OrderedDict
 
@@ -12,57 +16,7 @@ import click
 
 from frago import __version__
 
-from .agent_command import agent, agent_status
 from .agent_friendly import AgentFriendlyGroup, validate_cdp_port
-from .agy_hook import agy_hook
-from .apps_commands import apps_group
-from .autostart_command import autostart_group
-from .book_commands import book_command
-from .browser_commands import browser_group
-from .calendar_commands import calendar_group
-from .channel_commands import channel_group
-from .cloud_commands import (
-    config_group,
-    install_group,
-    login_cmd,
-    logout_cmd,
-    market_group,
-    whoami_cmd,
-)
-from .commands import (
-    init as init_dirs,  # Legacy directory init command, kept as init-dirs
-)
-from .commands import (
-    status,
-)
-from .context_commands import context_command
-from .daemon_commands import daemon_group
-from .def_commands import def_group
-from .desktop_commands import desktop_group
-from .doctor_command import doctor
-from .employee_commands import employee_group
-from .extension_commands import extension_group
-from .file_commands import cp_command, mv_command, rm_command
-from .hook_rules_commands import hook_rules_group
-from .init_command import init  # New environment init command
-from .model_ranking_commands import model_ranking_group
-from .profile_commands import profile_group
-from .recipe_commands import recipe_group
-from .remote_commands import remote_group
-from .reply_command import reply_cmd
-from .schedule_commands import schedule_group
-from .serve_command import serve
-from .server_command import server_group
-from .session_commands import session_group
-from .skill_commands import skill_group
-from .start_command import start
-from .team_commands import team_group
-from .todo_commands import todo_group
-from .update_command import update
-from .usage_commands import usage_group
-from .user_commands import user_group
-from .view_command import view
-from .workspace_commands import workspace_group
 
 # Command group definitions (by user role)
 COMMAND_GROUPS = OrderedDict([
@@ -74,7 +28,7 @@ COMMAND_GROUPS = OrderedDict([
     ("Developer", ["dev", "init-dirs"]),
 ])
 
-# Command groups to expand subcommands
+# Command groups to expand subcommands when already loaded
 EXPAND_SUBCOMMANDS = ["browser", "calendar", "recipe", "dev", "session", "app", "usage"]
 
 # Silent aliases: accepted on the command line, absent from --help. The session
@@ -95,19 +49,122 @@ BROWSER_SUBGROUPS = OrderedDict([
     ("Visual Effects", ["screenshot", "highlight", "pointer", "spotlight", "annotate", "underline", "clear-effects"]),
 ])
 
+# Lazy top-level subcommand specs: (cmd_name, module_path, attr_name, short_help)
+# Kept as a sequence so duplicate names are caught at import time rather than
+# silently shadowed by a dict literal or repeated add_command().
+_LAZY_COMMAND_SPECS: tuple[tuple[str, str, str, str], ...] = (
+    ("start", "frago.cli.start_command", "start", "Start frago and open the Web UI in your browser."),
+    ("init", "frago.cli.init_command", "init", "Initialize Frago environment"),
+    ("init-dirs", "frago.cli.commands", "init", "Initialize Frago user-level directory structure"),
+    ("status", "frago.cli.commands", "status", "Check CDP connection status"),
+    ("update", "frago.cli.update_command", "update", "Update frago to the latest version"),
+    ("cp", "frago.cli.file_commands", "cp_command", "Copy files and directories."),
+    ("mv", "frago.cli.file_commands", "mv_command", "Move or rename files and directories."),
+    ("rm", "frago.cli.file_commands", "rm_command", "Delete into the system trash instead of destroying the file."),
+    ("browser", "frago.cli.browser_commands", "browser_group", "Browser automation"),
+    ("desktop", "frago.cli.desktop_commands", "desktop_group", "Drive the virtual desktop stage (recording / demo)."),
+    ("extension", "frago.cli.extension_commands", "extension_group", "Browser extension bridge management."),
+    ("recipe", "frago.cli.recipe_commands", "recipe_group", "Recipe management command group"),
+    ("skill", "frago.cli.skill_commands", "skill_group", "Skill management command group"),
+    ("app", "frago.cli.apps_commands", "apps_group", "Built-in session UI components and delivery capabilities (ask, image, ...)"),
+    ("agent", "frago.cli.agent_command", "agent", "Intelligent Agent: Execute tasks via a cli-agent session."),
+    ("agent-status", "frago.cli.agent_command", "agent_status", "Check Claude CLI authentication status"),
+    ("session", "frago.cli.session_commands", "session_group", "Session Management Command Group"),
+    ("usage", "frago.cli.usage_commands", "usage_group", "Token 用量账本：日报、覆盖情况、回填。"),
+    ("agy-hook", "frago.cli.agy_hook", "agy_hook", "agy 生命周期 hook 的垫片——由 agy 的 hooks.json 调用，不由人直接敲。"),
+    ("context", "frago.cli.context_commands", "context_command", "Find where a keyword lives: ``frago context data:<keyword>``."),
+    ("view", "frago.cli.view_command", "view", "Content viewer: Markdown / PDF / Code highlighting"),
+    ("serve", "frago.cli.serve_command", "serve", "Start the Frago web service GUI."),
+    ("server", "frago.cli.server_command", "server_group", "Manage the Frago web service."),
+    ("autostart", "frago.cli.autostart_command", "autostart_group", "Manage frago server autostart on system boot."),
+    ("workspace", "frago.cli.workspace_commands", "workspace_group", "Manage workspace resources"),
+    ("reply", "frago.cli.reply_command", "reply_cmd", "Send a reply through an ingestion channel's notify recipe."),
+    ("channel", "frago.cli.channel_commands", "channel_group", "Manage task ingestion channels (external task sources)."),
+    ("remote", "frago.cli.remote_commands", "remote_group", "Drive another frago — usually one deployed on a server."),
+    ("team", "frago.cli.team_commands", "team_group", "vibe teaming：跟另一个 frago 用户的会话结成一个 team。"),
+    ("daemon", "frago.cli.daemon_commands", "daemon_group", "Manage supervised recipe daemons (long-lived background recipes)."),
+    ("user", "frago.cli.user_commands", "user_group", "People who signed in to this server's published pages."),
+    ("book", "frago.cli.book_commands", "book_command", "frago built-in knowledge book."),
+    ("def", "frago.cli.def_commands", "def_group", "Manage structured knowledge domains."),
+    ("calendar", "frago.cli.calendar_commands", "calendar_group", "Manage completed daily affairs in the calendar."),
+    ("todo", "frago.cli.todo_commands", "todo_group", "Manage local todos (~/.frago/todo/, one JSON per todo)."),
+    ("employee", "frago.cli.employee_commands", "employee_group", "Manage domain employee posts (+R) and role bindings (~R)."),
+    ("hook-rules", "frago.cli.hook_rules_commands", "hook_rules_group", "Manage data-driven routing rules for the frago-core engine."),
+    ("schedule", "frago.cli.schedule_commands", "schedule_group", "Manage scheduled tasks."),
+    ("doctor", "frago.cli.doctor_command", "doctor", "Run read-only bare-machine environment diagnostics."),
+    ("login", "frago.cli.cloud_commands", "login_cmd", "登录到 frago Cloud"),
+    ("logout", "frago.cli.cloud_commands", "logout_cmd", "退出登录"),
+    ("whoami", "frago.cli.cloud_commands", "whoami_cmd", "显示当前登录用户信息"),
+    ("profile", "frago.cli.profile_commands", "profile_group", "连接查看与角色绑定。增删改走 WebUI 设置。"),
+    ("model-ranking", "frago.cli.model_ranking_commands", "model_ranking_group", "查看本机 Harness 官方订阅实况、每日模型能力效能比排名与分身推荐。"),
+    ("config", "frago.cli.cloud_commands", "config_group", "配置管理"),
+    ("market", "frago.cli.cloud_commands", "market_group", "Recipe 市场"),
+    ("install", "frago.cli.cloud_commands", "install_group", "安装工具"),
+)
+
+
+def _build_lazy_tables() -> tuple[dict[str, tuple[str, str]], dict[str, str]]:
+    lazy: dict[str, tuple[str, str]] = {}
+    helps: dict[str, str] = {}
+    for cmd_name, mod_path, attr_name, short_help in _LAZY_COMMAND_SPECS:
+        if cmd_name in lazy:
+            raise ValueError(f"Duplicate lazy CLI command registration: {cmd_name!r}")
+        lazy[cmd_name] = (mod_path, attr_name)
+        helps[cmd_name] = short_help
+    return lazy, helps
+
+
+LAZY_SUBCOMMANDS, LAZY_SHORT_HELP = _build_lazy_tables()
+
 
 class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
-    """Agent-friendly grouped command group
+    """Agent-friendly lazy grouped command group.
 
     Combines:
+    - LazyGroup: Imports heavy top-level subcommands on demand
     - AgentFriendlyGroup: Enhanced error messages
-    - Grouped display: Organize commands by category
-    - Subcommand expansion: Show subcommands of command groups in help
+    - Grouped display: Organize commands by category without triggering full imports
     - Dynamic domain commands: registered def domains become top-level commands
     """
 
+    def __init__(
+        self,
+        *args,
+        lazy_subcommands: dict[str, tuple[str, str]] | None = None,
+        lazy_short_help: dict[str, str] | None = None,
+        **kwargs,
+    ):
+        super().__init__(*args, **kwargs)
+        self.lazy_subcommands: dict[str, tuple[str, str]] = dict(lazy_subcommands or {})
+        self.lazy_short_help: dict[str, str] = dict(lazy_short_help or {})
+
+    def _builtin_command_names(self) -> list[str]:
+        names = list(self.commands.keys())
+        seen = set(names)
+        for name in self.lazy_subcommands:
+            if name not in seen:
+                names.append(name)
+                seen.add(name)
+        return sorted(names)
+
+    def _load_lazy_command(self, cmd_name: str) -> click.Command | None:
+        spec = self.lazy_subcommands.get(cmd_name)
+        if spec is None:
+            return None
+        mod_path, attr_name = spec
+        module = importlib.import_module(mod_path)
+        cmd = getattr(module, attr_name)
+        if not isinstance(cmd, click.Command):
+            raise TypeError(
+                f"Lazy CLI target {mod_path}.{attr_name} is not a click.Command"
+            )
+        # Cache under the registered name so repeated lookups and introspection
+        # against ``self.commands`` observe the resolved command.
+        self.commands[cmd_name] = cmd
+        return cmd
+
     def list_commands(self, ctx: click.Context) -> list[str]:
-        builtin = super().list_commands(ctx)
+        builtin = self._builtin_command_names()
         try:
             from frago.def_.registry import load_registry
             registered = sorted(load_registry().keys())
@@ -119,17 +176,23 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
             return builtin
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
+        # 1. Built-in commands (already loaded or lazy)
         cmd = super().get_command(ctx, cmd_name)
         if cmd is not None:
             return cmd
-        # Resolve aliases silently. They deliberately stay out of list_commands:
-        # an alias that shows up in --help reads as a second, different command.
+        if cmd_name in self.lazy_subcommands:
+            return self._load_lazy_command(cmd_name)
+
+        # 2. Silent aliases (out of list_commands / --help)
         alias = COMMAND_ALIASES.get(cmd_name)
         if alias:
             aliased = super().get_command(ctx, alias)
             if aliased is not None:
                 return aliased
-        # Check if it's a registered domain
+            if alias in self.lazy_subcommands:
+                return self._load_lazy_command(alias)
+
+        # 3. Dynamic registered knowledge domains
         try:
             from frago.def_.registry import load_registry
             registry = load_registry()
@@ -141,32 +204,43 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
         return None
 
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter):
-        """Format command list by groups, expanding subcommand groups"""
-        commands: list[tuple[str, click.Command]] = []
+        """Format command list by groups without eagerly importing all lazy subcommands."""
+        # Collect (name, short_help, loaded_cmd_or_none) without triggering imports
+        # for unloaded lazy commands so `frago --help` stays fast (<150ms).
+        entries: list[tuple[str, str, click.Command | None]] = []
         for subcommand in self.list_commands(ctx):
-            cmd = self.get_command(ctx, subcommand)
-            if cmd is None or cmd.hidden:
-                continue
-            commands.append((subcommand, cmd))
+            loaded = self.commands.get(subcommand)
+            if loaded is not None:
+                if loaded.hidden:
+                    continue
+                entries.append(
+                    (subcommand, loaded.get_short_help_str(limit=formatter.width), loaded)
+                )
+            elif subcommand in self.lazy_subcommands:
+                help_str = self.lazy_short_help.get(subcommand, "")
+                if len(help_str) > formatter.width:
+                    help_str = help_str[: max(0, formatter.width - 3)] + "..."
+                entries.append((subcommand, help_str, None))
+            else:
+                # Dynamic def domain: render lightweight help without importing heavy modules
+                entries.append((subcommand, f"Knowledge domain '{subcommand}'", None))
 
-        if not commands:
+        if not entries:
             return
 
         # Organize commands by groups
-        grouped = OrderedDict()
-        ungrouped = []
+        grouped: OrderedDict[str, list[tuple[str, str, click.Command | None]]] = OrderedDict()
+        ungrouped: list[tuple[str, str, click.Command | None]] = []
 
-        for name, cmd in commands:
+        for name, help_str, cmd in entries:
             found = False
             for group_name, group_cmds in COMMAND_GROUPS.items():
                 if name in group_cmds:
-                    if group_name not in grouped:
-                        grouped[group_name] = []
-                    grouped[group_name].append((name, cmd))
+                    grouped.setdefault(group_name, []).append((name, help_str, cmd))
                     found = True
                     break
             if not found:
-                ungrouped.append((name, cmd))
+                ungrouped.append((name, help_str, cmd))
 
         # Output grouped commands in COMMAND_GROUPS order
         for group_name in COMMAND_GROUPS:
@@ -175,28 +249,21 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
             group_cmds = grouped[group_name]
             with formatter.section(group_name):
                 rows = []
-                for name, cmd in sorted(
+                for name, help_str, cmd in sorted(
                     group_cmds,
-                    key=lambda x: COMMAND_GROUPS[group_name].index(x[0])
+                    key=lambda x: COMMAND_GROUPS[group_name].index(x[0]),
                 ):
-                    # Check if subcommands need to be expanded
                     if name in EXPAND_SUBCOMMANDS and isinstance(cmd, click.Group):
-                        # Add group itself first
-                        rows.append((name, cmd.get_short_help_str(limit=formatter.width)))
-                        # Expand subcommands
-                        subcommand_rows = self._get_subcommand_rows(ctx, name, cmd)
-                        rows.extend(subcommand_rows)
+                        rows.append((name, help_str))
+                        rows.extend(self._get_subcommand_rows(ctx, name, cmd))
                     else:
-                        rows.append((name, cmd.get_short_help_str(limit=formatter.width)))
+                        rows.append((name, help_str))
                 formatter.write_dl(rows)
 
         # Output ungrouped commands
         if ungrouped:
             with formatter.section("Other"):
-                formatter.write_dl([
-                    (name, cmd.get_short_help_str(limit=formatter.width))
-                    for name, cmd in ungrouped
-                ])
+                formatter.write_dl([(name, help_str) for name, help_str, _ in ungrouped])
 
     def _get_subcommand_rows(
         self,
@@ -240,7 +307,12 @@ class AgentFriendlyGroupedGroup(AgentFriendlyGroup):
         return rows
 
 
-@click.group(cls=AgentFriendlyGroupedGroup, invoke_without_command=True)
+@click.group(
+    cls=AgentFriendlyGroupedGroup,
+    lazy_subcommands=LAZY_SUBCOMMANDS,
+    lazy_short_help=LAZY_SHORT_HELP,
+    invoke_without_command=True,
+)
 @click.version_option(version=__version__, prog_name="frago")
 @click.option(
     '--gui',
@@ -354,6 +426,9 @@ def cli(ctx, gui: bool, gui_background: bool, debug: bool, timeout: int, host: s
 
     # Handle --gui option (deprecated, show migration notice)
     if gui:
+        from frago.server.port import resolve_server_port
+
+        server_port = resolve_server_port()
         click.echo("⚠️  The --gui option is deprecated.")
         click.echo("")
         click.echo("Please use the web-based interface instead:")
@@ -361,7 +436,7 @@ def cli(ctx, gui: bool, gui_background: bool, debug: bool, timeout: int, host: s
         click.echo("  frago server stop       # Stop the web server")
         click.echo("  frago server status     # Check server status")
         click.echo("")
-        click.echo("Then open http://127.0.0.1:8093 in your browser.")
+        click.echo(f"Then open http://127.0.0.1:{server_port} in your browser.")
         return
 
     # Handle --gui-background option (deprecated)
@@ -382,128 +457,6 @@ def cli(ctx, gui: bool, gui_background: bool, debug: bool, timeout: int, host: s
             click.echo("Proxy disabled (--no-proxy)")
         elif proxy_host and proxy_port:
             click.echo(f"Proxy config: {proxy_host}:{proxy_port}")
-
-
-# Register top-level commands
-cli.add_command(start)  # User-friendly entry point: starts server + opens browser
-cli.add_command(init)  # New environment init command
-cli.add_command(init_dirs, name="init-dirs")  # Legacy directory init command
-cli.add_command(status)  # CDP connection status (kept at top level for quick checks)
-cli.add_command(update)  # Self-update command
-
-# Files - cp / mv / rm, unix's names for unix's meanings.
-#
-# Top level rather than under a `file` group, and the reason is who calls them.
-# A recipe reaches these through the bus by writing the words it would type
-# (`self.ask_frago(["rm", path])`), and every extra word in that list is a word
-# whose only job is to be remembered correctly. `rm` is also the name the deny
-# rule on this machine already tells agents to stop typing, so the replacement
-# being spelled the same is the whole point.
-cli.add_command(cp_command, name="cp")
-cli.add_command(mv_command, name="mv")
-cli.add_command(rm_command, name="rm")
-
-# Command groups
-cli.add_command(browser_group)  # browser automation command group
-cli.add_command(desktop_group)  # virtual desktop stage (forwards into frago.desktop)
-cli.add_command(extension_group, name="extension")  # Browser extension bridge (P1 MVP)
-
-# Recipe management command group
-cli.add_command(recipe_group)
-
-# Skill management command group
-cli.add_command(skill_group)
-
-# App command group - built-in session UI components and delivery capabilities
-cli.add_command(apps_group, name="app")
-
-# Agent commands
-cli.add_command(agent)
-cli.add_command(agent_status)
-
-# Session management command group
-cli.add_command(session_group)
-
-# Usage ledger command group - token 用量账本的日报/覆盖/回填。
-# 账本是 `~/.frago/usage/` 下两个只追加的 jsonl；没有命令行入口的统计等于不存在。
-cli.add_command(usage_group)
-
-# agy lifecycle hook shim — invoked by agy's hooks.json, not by hand
-cli.add_command(agy_hook)
-
-# Context command - resolve a keyword into a stored context (data:<keyword>)
-cli.add_command(context_command)
-
-# View command - universal content viewer
-cli.add_command(view)
-
-# Serve command - web service GUI (deprecated, use 'server' instead)
-cli.add_command(serve)
-
-# Server command group - background web service management
-cli.add_command(server_group)
-
-# Autostart command group - manage server autostart on boot
-cli.add_command(autostart_group)
-
-# Workspace command group - agent resource management
-cli.add_command(workspace_group)
-
-# Reply command - send replies through ingestion channels
-cli.add_command(reply_cmd, name="reply")
-
-# Channel command group - manage task ingestion channels
-cli.add_command(channel_group, name="channel")
-
-# Drive another frago (server deployment) through its PA intake
-cli.add_command(remote_group, name="remote")
-
-# vibe teaming - pair this machine's session with another frago user's
-cli.add_command(team_group, name="team")
-
-# Daemon command group - supervise long-lived recipe daemons
-cli.add_command(daemon_group, name="daemon")
-
-# User command group - accounts that sign in to this server's published pages.
-# Their login sessions live under `frago user session`, NEVER under the top-level
-# `frago session`: that group is the agent transcript store, and click replaces a
-# same-named command without warning, so adding one there deletes an existing one.
-cli.add_command(user_group, name="user")
-
-# Book command - built-in knowledge query
-cli.add_command(book_command)
-
-# Def command group - structured knowledge domain management
-cli.add_command(def_group)
-
-# Calendar command group - manage daily completed affairs
-cli.add_command(calendar_group, name="calendar")
-
-# Todo command group - standardized CRUD over ~/.frago/todo/ (one JSON per todo)
-cli.add_command(todo_group, name="todo")
-
-# Employee ontology command group - manage EmployeePostResource (+R) & DomainEmployeeRole (~R)
-cli.add_command(employee_group, name="employee")
-
-# Hook-rules command group - manage frago-core's data-driven routing rules
-cli.add_command(hook_rules_group)
-
-# Schedule command group - manage scheduled tasks
-cli.add_command(schedule_group, name="schedule")
-
-# Environment diagnostics command - unified read-only health snapshot
-cli.add_command(doctor, name="doctor")
-
-# Cloud commands - frago Cloud authentication, config, and market
-cli.add_command(login_cmd, name="login")
-cli.add_command(logout_cmd, name="logout")
-cli.add_command(whoami_cmd, name="whoami")
-cli.add_command(profile_group, name="profile")
-cli.add_command(model_ranking_group, name="model-ranking")
-cli.add_command(config_group, name="config")
-cli.add_command(market_group, name="market")
-cli.add_command(install_group, name="install")
-
 
 
 # 若回退路径使用 TextIOWrapper 重新包装了外部非 UTF-8 流，保留旧流对象引用，

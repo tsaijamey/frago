@@ -48,3 +48,13 @@ class ProxyConnectionError(ConnectionError):
 class ProxyConfigError(CDPError):
     """Proxy configuration error exception"""
     pass
+
+
+class ChromeCommandError(Exception):
+    """Structured error for chrome command failures."""
+
+    def __init__(self, code: str, message: str, context: dict | None = None):
+        self.code = code
+        self.message = message
+        self.context = context or {}
+        super().__init__(f"{code}: {message}")

@@ -27,7 +27,18 @@ def _walk(group: click.Group, path: str = "frago"):
 
 
 def test_no_two_commands_share_a_name():
-    """`list_commands` 已经去重，所以直接查注册表本身。"""
+    """`list_commands` 已经去重，所以直接查注册表本身（含 LazyGroup 的延迟注册表）。"""
+    from frago.cli.main import _LAZY_COMMAND_SPECS
+
+    lazy_seen: dict[str, int] = {}
+    for cmd_name, *_rest in _LAZY_COMMAND_SPECS:
+        lazy_seen[cmd_name] = lazy_seen.get(cmd_name, 0) + 1
+    lazy_dups = [name for name, count in lazy_seen.items() if count > 1]
+    assert not lazy_dups, f"lazy_subcommands 存在重名：{lazy_dups}"
+
+    lazy_map = getattr(cli, "lazy_subcommands", {})
+    assert set(lazy_map) == set(lazy_seen)
+
     offenders = []
     for path, group in _walk(cli):
         registered = getattr(group, "commands", {})

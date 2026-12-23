@@ -20,22 +20,13 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .targets import is_real_tab
+from .exceptions import ChromeCommandError
 from .landing import LANDING_PAGE_URL as _LANDING_URL
-from .landing import is_landing_page
+from .landing import is_landing_page, landing_page_url
 from .logger import get_logger
 from .tab_manager import TabManager
+from .targets import is_real_tab
 from .transport import cdp_get, cdp_ws_connect
-
-
-class ChromeCommandError(Exception):
-    """Structured error for chrome command failures."""
-
-    def __init__(self, code: str, message: str, context: dict | None = None):
-        self.code = code
-        self.message = message
-        self.context = context or {}
-        super().__init__(f"{code}: {message}")
 
 
 # Error code definitions
@@ -663,9 +654,10 @@ class TabGroupManager:
     def ensure_landing_page(self) -> bool:
         """Check if landing page exists; recreate if missing. Best-effort."""
         try:
+            landing_url = landing_page_url()
             # Check if server is running
             try:
-                cdp_get(self.LANDING_PAGE_URL, timeout=1)
+                cdp_get(landing_url, timeout=1)
             except Exception:
                 return False
 
@@ -701,7 +693,7 @@ class TabGroupManager:
             ws.send(json.dumps({
                 "id": 100,
                 "method": "Target.createTarget",
-                "params": {"url": self.LANDING_PAGE_URL},
+                "params": {"url": landing_url},
             }))
             ws.recv()
             ws.close()

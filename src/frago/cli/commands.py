@@ -12,21 +12,41 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import click
 
-from ..browser.cdp.exceptions import CDPError
-from ..browser.cdp.landing import is_landing_page
-from ..browser.cdp.logger import get_logger
-from ..browser.cdp.session import CDPSession
-from ..browser.cdp.tab_group_manager import (
-    ChromeCommandError,
-    create_session,
-    route_tab_for_navigate,
-)
-from ..run import perception, run_log_adapter
+from ..browser.cdp.exceptions import CDPError, ChromeCommandError
 from .agent_friendly import AgentFriendlyCommand, validate_cdp_port
+
+if TYPE_CHECKING:
+    from ..browser.cdp.session import CDPSession
+
+
+def get_logger():
+    from ..browser.cdp.logger import get_logger as _get_logger
+
+    return _get_logger()
+
+
+def is_landing_page(url: str, title: str = "") -> bool:
+    from ..browser.cdp.landing import is_landing_page as _is_landing_page
+
+    return _is_landing_page(url, title)
+
+
+def create_session(*args, **kwargs):
+    from ..browser.cdp.tab_group_manager import create_session as _create_session
+
+    return _create_session(*args, **kwargs)
+
+
+def route_tab_for_navigate(*args, **kwargs):
+    from ..browser.cdp.tab_group_manager import (
+        route_tab_for_navigate as _route_tab_for_navigate,
+    )
+
+    return _route_tab_for_navigate(*args, **kwargs)
 
 # =============================================================================
 # Command usage examples (Agent-friendly output)
@@ -952,6 +972,8 @@ def _print_msg(
     click.echo(f"{_format_ts()}, {status}, {message}")
 
     # Auto write to run log
+    from ..run import run_log_adapter
+
     run_log_adapter.write_run_log(_get_run_dir(), message, status, action_type, log_data)
 
 
@@ -994,7 +1016,10 @@ def _print_dom_features(features: dict) -> None:
 
 # Post-action perception lives in run/perception.py; the CLI only injects
 # its output renderer.  Call sites keep using _do_perception(session, desc).
-_do_perception = functools.partial(perception.do_perception, printer=_print_dom_features)
+def _do_perception(*args, **kwargs):
+    from ..run import perception
+
+    return perception.do_perception(*args, printer=_print_dom_features, **kwargs)
 
 
 def _get_run_screenshots_dir() -> Path:
@@ -1009,7 +1034,7 @@ def _get_run_screenshots_dir() -> Path:
 # Tab management helpers
 # =============================================================================
 
-def _get_current_target_id(session: CDPSession) -> str | None:
+def _get_current_target_id(session: "CDPSession") -> str | None:
     """Extract target ID from the current WebSocket connection URL."""
     ws_url = getattr(session, '_ws_url', None)
     if ws_url:
@@ -1055,7 +1080,7 @@ def _handle_chrome_command_error(e: ChromeCommandError) -> None:
     sys.exit(1)
 
 
-def _check_landing_page_protection(session: CDPSession, ctx=None) -> None:
+def _check_landing_page_protection(session: "CDPSession", ctx=None) -> None:
     """Block operations on the landing page tab.
 
     Compares the session's current target_id against the landing page.
@@ -2946,3 +2971,23 @@ def close_tab(ctx, tab_id: str, group: str | None = None):
     except Exception as e:
         click.echo(f"Failed to close tab: {e}", err=True)
         sys.exit(1)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy attribute fallback for tests/callers accessing sunk heavy imports."""
+    if name == "run_log_adapter":
+        from ..run import run_log_adapter as _run_log_adapter
+
+        globals()[name] = _run_log_adapter
+        return _run_log_adapter
+    if name == "perception":
+        from ..run import perception as _perception
+
+        globals()[name] = _perception
+        return _perception
+    if name == "CDPSession":
+        from ..browser.cdp.session import CDPSession as _cdp_session
+
+        globals()[name] = _cdp_session
+        return _cdp_session
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

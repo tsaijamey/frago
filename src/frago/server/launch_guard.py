@@ -39,8 +39,7 @@ import os
 import sys
 from pathlib import Path
 
-from frago.env_registry import daemon_strip_env, kernel_runtime_env
-from frago.session.self_id import SESSION_IDENTITY_ENV
+from frago.env_registry import daemon_strip_env, kernel_runtime_env, session_identity_env
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +51,7 @@ SPAWN_TOKEN_VALUE = "frago-sanctioned-daemon-spawn-v1"
 
 # 会话身份与内核运行期变量全部从 frago.env_registry 派生（单一权威真源），
 # 保留 SESSION_IDENTITY_ENV 与 KERNEL_RUNTIME_ENV 导出以兼容既有引用与断言。
+SESSION_IDENTITY_ENV = session_identity_env()
 KERNEL_RUNTIME_ENV = kernel_runtime_env()
 DAEMON_STRIP_ENV = daemon_strip_env()
 

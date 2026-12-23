@@ -5,10 +5,18 @@ import json
 import click
 
 from frago.cli.agent_friendly import AgentFriendlyCommand, AgentFriendlyGroup
-from frago.server.services.scheduler_service import (
-    SchedulerService,
-    _parse_interval,
-)
+
+
+def _get_scheduler_service():
+    from frago.server.services.scheduler_service import SchedulerService
+
+    return SchedulerService.get_instance()
+
+
+def _parse_interval(spec: str) -> int:
+    from frago.server.services.scheduler_service import _parse_interval as _svc_parse_interval
+
+    return _svc_parse_interval(spec)
 
 
 @click.group(name="schedule", cls=AgentFriendlyGroup)
@@ -270,7 +278,7 @@ def schedule_add(
             click.echo(f"Recipe not found: {recipe_name}")
             raise SystemExit(1) from e
 
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     schedule = service.add_schedule(
         recipe_name=recipe_name,
         interval_seconds=interval,
@@ -344,7 +352,7 @@ def schedule_add(
 @schedule_group.command(name="list", cls=AgentFriendlyCommand)
 def schedule_list():
     """List all scheduled tasks."""
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     schedules = service.list_schedules()
 
     if not schedules:
@@ -407,7 +415,7 @@ def schedule_list():
 @click.argument("schedule_id")
 def schedule_remove(schedule_id: str):
     """Remove a schedule by ID."""
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     if service.remove_schedule(schedule_id):
         click.echo(f"Schedule {schedule_id} removed.")
     else:
@@ -434,7 +442,7 @@ def schedule_bind(schedule_id: str, employee: str | None, unbind: bool):
         click.echo("Error: 请指定 --employee <员工ID> 或 --unbind（二选一）。")
         raise SystemExit(1)
 
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     target_emp = None if unbind else employee
     try:
         updated = service.bind_schedule_employee(schedule_id, target_emp)
@@ -461,7 +469,7 @@ def schedule_bind(schedule_id: str, employee: str | None, unbind: bool):
 @click.argument("schedule_id")
 def schedule_toggle(schedule_id: str):
     """Enable or disable a schedule."""
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     result = service.toggle_schedule(schedule_id)
     if result is None:
         click.echo(f"Schedule {schedule_id} not found.")
@@ -474,7 +482,7 @@ def schedule_toggle(schedule_id: str):
 @click.argument("schedule_id")
 def schedule_history(schedule_id: str):
     """Show execution history for a schedule."""
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     schedules = service.list_schedules()
 
     target = None
@@ -516,7 +524,7 @@ def schedule_run(schedule_id: str):
     """Manually trigger a schedule once (does not affect regular schedule cycle)."""
     import asyncio
 
-    service = SchedulerService.get_instance()
+    service = _get_scheduler_service()
     schedules = service.list_schedules()
 
     target = None

@@ -25,16 +25,19 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
-from frago.agent_driver import WarmSessionPool, load_driver
-from frago.agent_driver.driver import AgentDriver
-from frago.agent_driver.tmux_session import (
-    TmuxAgentSession,
-    TmuxRunner,
-    _default_runner,
-)
+if TYPE_CHECKING:
+    from frago.agent_driver.driver import AgentDriver
+    from frago.agent_driver.tmux_session import TmuxAgentSession, TmuxRunner
+
+
+def _default_tmux_runner() -> TmuxRunner:
+    from frago.agent_driver.tmux_session import _default_runner
+
+    return _default_runner
 
 #: 收内核 worker 时，SIGTERM 之后等它自己收场的时间（见 :func:`_stop_kernel_worker`）。
 _STOP_TERM_GRACE_S = 5.0
@@ -233,7 +236,7 @@ def _is_alive(entry: DriveEntry, runner: TmuxRunner | None) -> bool:
     判据必须分两种形状：内核 worker 没有 tmux 会话名可问（``tmux has-session -t None``
     会当成一个叫 "None" 的会话，答"不在"，于是一场正在跑的内核 worker 被报成 dead）。
     """
-    run = runner or _default_runner
+    run = runner or _default_tmux_runner()
     if entry.tmux_name is None:
         return _pid_alive(entry.pid)
     try:
@@ -260,6 +263,8 @@ def _bind_session(
     重推会绑到一个不存在的窗口上——第 2 轮起每一轮都崩在 ``capture-pane``（2026-10-14
     实机撞到）。
     """
+    from frago.agent_driver.tmux_session import TmuxAgentSession
+
     return TmuxAgentSession(
         session_id=entry.name,
         driver=driver,
@@ -430,6 +435,8 @@ def drive_start(
         agent_type = explicit_kernel
 
     # agent_type 无 driver → 列出已注册 agent_type（负反馈）。
+    from frago.agent_driver import WarmSessionPool, load_driver
+
     try:
         driver = load_driver(agent_type)
     except KeyError:
@@ -689,6 +696,8 @@ def drive_send(
         click.echo(format_dispatched_receipt(job, output_format="text"))
         return
 
+    from frago.agent_driver import load_driver
+
     driver = load_driver(entry.agent_type)
     session = _bind_session(entry, driver, runner)
 
@@ -814,9 +823,11 @@ def drive_peek(name: str) -> None:
         _refuse_no_tmux("peek", entry)
     runner = make_runner()
     if entry.agent_type == "coreagent":
-        run = runner or _default_runner
+        run = runner or _default_tmux_runner()
         click.echo(run(["tmux", "capture-pane", "-p", "-t", entry.tmux_name]))
         return
+    from frago.agent_driver import load_driver
+
     driver = load_driver(entry.agent_type)
     session = _bind_session(entry, driver, runner)
     click.echo(session.capture_pane())
@@ -845,12 +856,14 @@ def drive_stop(name: str) -> None:
         # 内核 worker：先按进程号送 SIGTERM 让它收掉子进程组，再清理它的 tmux 会话。
         _stop_kernel_worker(entry)
         if entry.tmux_name is not None:
-            run = make_runner() or _default_runner
+            run = make_runner() or _default_tmux_runner()
             with contextlib.suppress(Exception):
                 run(["tmux", "kill-session", "-t", entry.tmux_name])
         _sidecar_path(name).unlink(missing_ok=True)
         click.echo(f"Stopped {name!r}.")
         return
+    from frago.agent_driver import load_driver
+
     runner = make_runner()
     driver = load_driver(entry.agent_type)
     session = _bind_session(entry, driver, runner)
