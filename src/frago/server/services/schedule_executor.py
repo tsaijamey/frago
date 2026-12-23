@@ -139,18 +139,30 @@ def execute_recipe(
 
     duration = int((time.monotonic() - started) * 1000)
     payload = _coerce_payload(result)
-    stdout = json.dumps(payload, ensure_ascii=False, sort_keys=True) if payload else str(result)
+    if isinstance(payload, dict):
+        stdout = json.dumps(payload, ensure_ascii=False, sort_keys=True) if payload else ""
+    elif payload is not None:
+        stdout = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    else:
+        stdout = ""
 
-    # 配方失败有两种表达：抛异常（上面接住了）和返回 success=false。
+    # 配方失败有两种表达：抛异常（上面接住了）和返回 success=false（外层信封或内层 data 都认）。
     ok = True
     error = ""
-    if isinstance(payload, dict) and payload.get("success") is False:
+    if isinstance(result, dict) and result.get("success") is False:
+        ok = False
+        outer_err = result.get("error")
+        inner_err = payload.get("error") if isinstance(payload, dict) else None
+        error = str(outer_err or inner_err or "配方返回 success=false")
+    elif isinstance(payload, dict) and payload.get("success") is False:
         ok = False
         error = str(payload.get("error") or "配方返回 success=false")
 
     recipe_session_id = ""
     if isinstance(payload, dict):
         recipe_session_id = str(payload.get("session_id") or "").strip()
+    if not recipe_session_id and isinstance(result, dict):
+        recipe_session_id = str(result.get("session_id") or "").strip()
 
     return RunOutcome(
         ok=ok,
@@ -750,18 +762,33 @@ def _last_final_line(stdout: str) -> dict[str, Any] | None:
     return final_from(stdout)
 
 
+def _unwrap_inner_payload(inner: Any) -> Any:
+    """解包配方数据体：dict / list 直接返回，JSON 字符串尝试反序列化，纯文本包进 raw。"""
+    if isinstance(inner, (dict, list)):
+        return inner
+    if isinstance(inner, str):
+        try:
+            return json.loads(inner)
+        except json.JSONDecodeError:
+            return {"raw": inner}
+    return {"raw": inner}
+
+
 def _coerce_payload(result: Any) -> Any:
-    """RecipeRunner 的返回可能是 dict，也可能是带 JSON 的字符串。"""
+    """解包 RecipeRunner.run 的返回信封。
+
+    ``RecipeRunner.run`` 的契约形状为 ``{"success": True, "data": <配方 JSON>, ...}``，
+    历史上曾误读 ``output`` 键；这里严格优先 ``data``，同时保留对历史 ``output`` 键的兼容。
+    若信封显式带 ``data: None`` 且无非空 ``output``，返回空字典以免 ``execution_id`` /
+    ``execution_time`` 等运行元信息混入配方载荷与变更指纹。
+    """
     if isinstance(result, dict):
-        # runner 常见形状：{"success":..., "output": <配方自己的 JSON>}
-        inner = result.get("output")
-        if isinstance(inner, dict):
-            return inner
-        if isinstance(inner, str):
-            try:
-                return json.loads(inner)
-            except json.JSONDecodeError:
-                return result
+        if "data" in result and result["data"] is not None:
+            return _unwrap_inner_payload(result["data"])
+        if "output" in result and result["output"] is not None:
+            return _unwrap_inner_payload(result["output"])
+        if "data" in result and result["data"] is None:
+            return {}
         return result
     if isinstance(result, str):
         try:

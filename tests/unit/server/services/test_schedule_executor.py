@@ -391,6 +391,135 @@ class TestPayloadParsing:
     def test_不是字典就没有通知文本(self):
         assert ex._extract_notify_field("一串文本") is None
 
+    def test_解包_RecipeRunner_契约的_data_字段(self):
+        envelope = {
+            "success": True,
+            "data": {"notify": "新增 2 条", "count": 2},
+            "stderr": "",
+            "error": None,
+            "execution_time": 0.42,
+            "execution_id": "exec_abc123",
+            "recipe_name": "demo_recipe",
+            "runtime": "python",
+        }
+        assert ex._coerce_payload(envelope) == {"notify": "新增 2 条", "count": 2}
+
+    def test_data_为_JSON_字符串时反序列化解包(self):
+        envelope = {
+            "success": True,
+            "data": '{"notify": "字符串通知", "ok": true}',
+            "execution_id": "exec_str",
+        }
+        assert ex._coerce_payload(envelope) == {"notify": "字符串通知", "ok": True}
+
+    def test_data_优先于历史_output_字段(self):
+        envelope = {
+            "success": True,
+            "data": {"notify": "来自 data"},
+            "output": {"notify": "来自 output"},
+        }
+        assert ex._coerce_payload(envelope) == {"notify": "来自 data"}
+
+    def test_兼容历史_output_字段(self):
+        envelope = {"success": True, "output": {"notify": "历史字段通知"}}
+        assert ex._coerce_payload(envelope) == {"notify": "历史字段通知"}
+
+    def test_data_为_None_时不回退信封元信息(self):
+        envelope = {
+            "success": True,
+            "data": None,
+            "execution_id": "exec_1",
+            "execution_time": 1.23,
+            "runtime": "python",
+        }
+        assert ex._coerce_payload(envelope) == {}
+
+    def test_data_为纯文本时包入_raw_不混入信封(self):
+        envelope = {
+            "success": True,
+            "data": "plain output",
+            "execution_id": "exec_plain",
+        }
+        assert ex._coerce_payload(envelope) == {"raw": "plain output"}
+
+    def test_execute_recipe_reads_data_notify_and_triggers_change_decision(self, monkeypatch):
+        from frago.recipes import runner as r_mod
+
+        class DummyRunner:
+            def run(self, *args, **kwargs):
+                return {
+                    "success": True,
+                    "data": {"notify": "发现 1 个异常", "count": 1},
+                    "stderr": "",
+                    "error": None,
+                    "execution_time": 0.35,
+                    "execution_id": "exec_live_1",
+                    "recipe_name": "demo_guard",
+                    "runtime": "python",
+                }
+
+        monkeypatch.setattr(r_mod, "RecipeRunner", DummyRunner)
+        out = ex.execute_recipe("demo_guard", {}, 30)
+        assert out.ok is True
+        assert out.notify_text == "发现 1 个异常"
+        assert out.payload == {"notify": "发现 1 个异常", "count": 1}
+
+        decision = ex.decide_notification(sched(name="资源守护"), out, {})
+        assert decision.should is True
+        assert decision.reason == "recipe 报了 notify"
+        assert "发现 1 个异常" in decision.text
+
+    def test_execute_recipe_data_none_digest_ignores_envelope_metadata(self, monkeypatch):
+        from frago.recipes import runner as r_mod
+
+        seq = iter([
+            {"success": True, "data": None, "execution_id": "exec_1", "execution_time": 0.1},
+            {"success": True, "data": None, "execution_id": "exec_2", "execution_time": 9.9},
+        ])
+
+        class DummyRunner:
+            def run(self, *args, **kwargs):
+                return next(seq)
+
+        monkeypatch.setattr(r_mod, "RecipeRunner", DummyRunner)
+        out1 = ex.execute_recipe("demo_empty", {}, 30)
+        out2 = ex.execute_recipe("demo_empty", {}, 30)
+        assert out1.ok is True and out1.payload == {} and out1.stdout == ""
+        assert out1.digest == out2.digest
+        assert out1.notify_text is None
+
+    def test_execute_recipe_outer_and_inner_failure_and_session_id(self, monkeypatch):
+        from frago.recipes import runner as r_mod
+
+        responses = iter([
+            {"success": False, "data": {"status": "partial"}, "error": "外层失败"},
+            {"success": True, "data": {"success": False, "error": "内层失败"}},
+            {"success": True, "session_id": "ses_outer_1", "data": {"notify": "有变化"}},
+            {"success": True, "session_id": "ses_outer_2", "data": {"session_id": "ses_inner_2"}},
+        ])
+
+        class DummyRunner:
+            def run(self, *args, **kwargs):
+                return next(responses)
+
+        monkeypatch.setattr(r_mod, "RecipeRunner", DummyRunner)
+        out_outer_fail = ex.execute_recipe("r1", {}, 30)
+        assert out_outer_fail.ok is False
+        assert out_outer_fail.error == "外层失败"
+
+        out_inner_fail = ex.execute_recipe("r2", {}, 30)
+        assert out_inner_fail.ok is False
+        assert out_inner_fail.error == "内层失败"
+
+        out_outer_sid = ex.execute_recipe("r3", {}, 30)
+        assert out_outer_sid.ok is True
+        assert out_outer_sid.session_id == "ses_outer_1"
+        assert out_outer_sid.notify_text == "有变化"
+
+        out_inner_sid = ex.execute_recipe("r4", {}, 30)
+        assert out_inner_sid.ok is True
+        assert out_inner_sid.session_id == "ses_inner_2"
+
 
 # --- 自然语言任务交给 CoreAgent ----------------------------------------------
 
