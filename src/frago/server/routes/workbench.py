@@ -4797,7 +4797,10 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
 
     三种结局，页面各说各的话：
 
-    - ``alive`` 为假——这一场此刻没有在跑的会话，什么都没动；
+    - ``alive`` 为假——这一场此刻没有在跑的进程/tmux 会话；若其下仍存在未完结的
+      异步派发单，仍会原子关单为 ``cancelled``、递增 ``dispatch_rev`` 与
+      ``abort_epoch`` 并广播 ``dispatch_updated``，通过 ``cancelled_dispatches``
+      如实回报清理条数（已产出结果待并入的回执严格保留）；
     - ``alive`` 为真而 ``stopped`` 为假且 ``busy`` 为真——屏上还在干活，没动它，
       等人带 ``force`` 再按一次；
     - ``stopped`` 为真——关掉了，``via`` 说明走的是池的驱逐还是 tmux。
@@ -4805,18 +4808,26 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
     from frago.server.services import stage_orchestrator
     from frago.server.services import tmux_sessions_service as svc
 
-    def _bump_abort_epoch_safe(target_sid: str) -> None:
+    def _bump_abort_epoch_only_safe(target_sid: str) -> None:
         with contextlib.suppress(Exception):
             from frago.session.service import get_default_session_service
 
             get_default_session_service().bump_abort_epoch(target_sid)
+
+    def _cancel_active_dispatches_safe(target_sid: str) -> int:
         with contextlib.suppress(Exception):
             from frago.session import async_dispatch
 
-            async_dispatch.cancel_active_dispatches_for_target(
+            cancelled = async_dispatch.cancel_active_dispatches_for_target(
                 target_sid,
                 reason="Stopped by user",
             )
+            return len(cancelled)
+        return 0
+
+    def _bump_abort_epoch_safe(target_sid: str) -> int:
+        _bump_abort_epoch_only_safe(target_sid)
+        return _cancel_active_dispatches_safe(target_sid)
 
     def _stop() -> dict[str, Any]:
         if request.stage_reset or sid == "__stage_reset__":
@@ -4825,14 +4836,16 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
             stopped_any = bool(
                 stage_info["stopped_presenters"] or stage_info["stopped_sessions"]
             )
+            cancelled_dispatches = 0
             if stopped_any and target_sid:
-                _bump_abort_epoch_safe(target_sid)
+                cancelled_dispatches = _bump_abort_epoch_safe(target_sid)
             return {
                 "sid": sid,
                 "alive": stopped_any,
                 "busy": False,
                 "stopped": stopped_any,
                 "dropped": 0,
+                "cancelled_dispatches": cancelled_dispatches,
                 "name": None,
                 "via": "stage_reset" if stopped_any else None,
                 "stage_reset": stage_info,
@@ -4857,8 +4870,9 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
             outcome = coreagent_runner.stop(sid, by="页面上的人")
             core_dropped = int(outcome.get("dropped", 0))
             if outcome.get("running"):
+                cancelled_dispatches = 0
                 if outcome.get("stopped"):
-                    _bump_abort_epoch_safe(sid)
+                    cancelled_dispatches = _bump_abort_epoch_safe(sid)
                 return {
                     "sid": sid,
                     # `alive` 与另外几家同义：**按下去之前**有没有活着的运行，不是「现在还在不在」。
@@ -4869,6 +4883,7 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
                     # 排队里还没轮到、被这一按连带作废的条数。人刚发出去的话不见了，得有个数：
                     # 从前它悄没声地丢了，返回值里一个字都没有（这一场的记录里补了那一行）。
                     "dropped": core_dropped,
+                    "cancelled_dispatches": cancelled_dispatches,
                     "name": None,
                     "via": "coreagent" if outcome["stopped"] else None,
                     "error": None,
@@ -4876,12 +4891,18 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
 
         link = svc.find_for_session(sid)
         if link is None:
+            # 底层已无存活 tmux 或进程内运行实例时，仍须收口目标子会话名下未完结的
+            # 异步派发单（保留已产出结果待并入的回执），并按需递增 abort_epoch。
+            cancelled_dispatches = _cancel_active_dispatches_safe(sid)
+            if cancelled_dispatches > 0:
+                _bump_abort_epoch_only_safe(sid)
             return {
                 "sid": sid,
                 "alive": False,
                 "busy": False,
                 "stopped": False,
                 "dropped": core_dropped,
+                "cancelled_dispatches": cancelled_dispatches,
                 "name": None,
                 "via": None,
                 "error": None,
@@ -4893,13 +4914,15 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
                 "busy": True,
                 "stopped": False,
                 "dropped": core_dropped,
+                "cancelled_dispatches": 0,
                 "name": link.name,
                 "via": None,
                 "error": None,
             }
         result = svc.close_sessions([link.name])[0]
+        cancelled_dispatches = 0
         if result["ok"]:
-            _bump_abort_epoch_safe(sid)
+            cancelled_dispatches = _bump_abort_epoch_safe(sid)
         ctrl = workbench_queue.get_queue_control_state(sid)
         return {
             "sid": sid,
@@ -4907,6 +4930,7 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
             "busy": link.busy,
             "stopped": bool(result["ok"]),
             "dropped": core_dropped,
+            "cancelled_dispatches": cancelled_dispatches,
             "name": link.name,
             "via": result["via"],
             "error": result["error"],
