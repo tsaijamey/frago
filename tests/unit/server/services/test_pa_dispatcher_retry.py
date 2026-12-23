@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -204,3 +204,207 @@ class TestDispatchGroupTmuxBoundedRetry:
             assert preexisting.exists()
             assert other_session.exists()
             assert svc._message_queue.empty()
+
+
+class TestDispatchGroupBusy:
+    class _WarmPool:
+        """Keep the real runner's on_ready and reuse semantics in the test."""
+
+        def __init__(self, tid: str, outcomes):
+            self.tid = tid
+            self.live = SimpleNamespace(session_id=tid, is_alive=lambda: True, has_live_agent=lambda: True)
+            self.outcomes = list(outcomes)
+            self.prompts = []
+            self.evicted = []
+
+        def has(self, key):
+            return key == self.tid and self.live is not None
+
+        def peek(self, key):
+            return self.live if self.has(key) else None
+
+        def run(self, prompt, **_kwargs):
+            self.prompts.append(prompt)
+            outcome = self.outcomes.pop(0)
+            if callable(outcome):
+                outcome = outcome()
+            if isinstance(outcome, BaseException):
+                raise outcome
+            if self.live is None:
+                self.live = SimpleNamespace(session_id=self.tid, is_alive=lambda: True, has_live_agent=lambda: True)
+            return outcome
+
+        def evict(self, key):
+            self.evicted.append(key)
+            return True
+
+    @staticmethod
+    def _busy(tid):
+        return TmuxSendError(tid, "pane is generating", error_kind="busy")
+
+    def _prepare(self, monkeypatch, outcomes):
+        from frago.server.services.pa_tmux_runner import PaTmuxRunner
+
+        svc = _fresh_pa()
+        tid = "channel-a:busy-room"
+        svc._last_delivered_marker[tid] = "delivered-before-callback"
+        svc._watch_mtime[tid] = 123.0
+        pool = self._WarmPool(tid, outcomes(tid))
+        runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="agy")
+        monkeypatch.setattr(runner, "_register_channel_session", lambda *a, **kw: None)
+        svc._pa_tmux_runner = runner
+        monkeypatch.setattr(svc, "_seed_marker",
+                            lambda key: svc._last_delivered_marker.__setitem__(key, "unforwarded-callback"))
+        monkeypatch.setattr(svc, "_is_truly_idle", lambda key: True)
+        monkeypatch.setattr(pa_dispatcher.asyncio, "sleep", AsyncMock())
+        resolver = SimpleNamespace(resolve=lambda *a, **kw: _fake_resolved("agy"))
+        monkeypatch.setattr(
+            "frago.server.services.routing.channel_route_resolver.get_channel_route_resolver",
+            lambda: resolver,
+        )
+        group = [{"type": "user_message", "msg_id": "busy-msg", "channel": "feishu", "prompt": "new message"}]
+        return svc, tid, group, pool
+
+    @pytest.mark.asyncio
+    async def test_busy_waits_in_order_beyond_hard_retry_limit_without_eviction(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda key: [self._busy(key) for _ in range(4)] + [
+                TurnResult(text="ok", raw_delta="", status="ok", duration_ms=10)
+            ],
+        )
+        pa_dispatcher._consecutive_failures_map(svc)[tid] = 1
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 5
+        assert len(set(pool.prompts)) == 1
+        assert pool.evicted == []
+        assert svc._message_queue.empty()
+        assert "_dispatch_retry_count" not in group[0]
+        assert tid not in pa_dispatcher._consecutive_failures_map(svc)
+        assert svc._last_delivered_marker[tid] == "delivered-before-callback"
+        assert svc._watch_mtime[tid] == 123.0
+        assert tid not in svc._bootstrapping_convs
+
+    @pytest.mark.asyncio
+    async def test_busy_timeout_does_not_evict_or_count_as_hard_failure(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(monkeypatch, lambda key: [self._busy(key)])
+        svc._watch_config = {**svc._watch_config, "feeding_gate_max_seconds": 0.0}
+        pa_dispatcher._consecutive_failures_map(svc)[tid] = 1
+        writeback = Mock()
+        monkeypatch.setattr(pa_dispatcher, "_writeback_schedules_for", writeback)
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert pool.evicted == []
+        assert len(pool.prompts) == 1
+        assert svc._message_queue.empty()
+        assert pa_dispatcher._consecutive_failures_map(svc)[tid] == 1
+        assert svc._last_delivered_marker[tid] == "delivered-before-callback"
+        assert svc._watch_mtime[tid] == 123.0
+        writeback.assert_called_once_with(svc, group, status="failed")
+        assert tid not in svc._bootstrapping_convs
+
+    @pytest.mark.asyncio
+    async def test_hard_failure_after_busy_counts_only_as_first_hard_retry(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda key: [self._busy(key), TmuxSendError(key, "submit unconfirmed")],
+        )
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 2
+        assert pool.evicted == []
+        assert pa_dispatcher._consecutive_failures_map(svc)[tid] == 1
+        assert svc._message_queue.qsize() == 1
+        assert group[0]["_dispatch_retry_count"] == 1
+
+
+    @pytest.mark.asyncio
+    async def test_wait_preserves_watcher_progress_and_only_retries_once_idle(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda key: [self._busy(key),
+                TurnResult(text="ok", raw_delta="", status="ok", duration_ms=10)],
+        )
+        idle_checks = iter([False, False, True])
+        monkeypatch.setattr(svc, "_is_truly_idle", lambda _key: next(idle_checks))
+
+        async def during_wait(_delay):
+            assert len(pool.prompts) == 1
+            assert tid not in svc._bootstrapping_convs
+            # The independent watcher delivers the callback before our retry.
+            svc._last_delivered_marker[tid] = "callback-delivered"
+            svc._watch_mtime[tid] = 124.0
+
+        monkeypatch.setattr(pa_dispatcher.asyncio, "sleep", AsyncMock(side_effect=during_wait))
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 2
+        assert pool.evicted == []
+        assert svc._last_delivered_marker[tid] == "callback-delivered"
+        assert svc._watch_mtime[tid] == 124.0
+
+    @pytest.mark.asyncio
+    async def test_cold_bootstrap_still_seeds_new_session(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda _key: [
+                TurnResult(text="bootstrap", raw_delta="", status="ok", duration_ms=10),
+                TurnResult(text="ok", raw_delta="", status="ok", duration_ms=10),
+            ],
+        )
+        pool.live = None
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 2
+        assert pool.evicted == []
+        assert svc._last_delivered_marker[tid] == "unforwarded-callback"
+        assert tid not in svc._bootstrapping_convs
+
+
+    @pytest.mark.asyncio
+    async def test_callback_spool_created_while_busy_is_not_cleaned_after_hard_failure(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("FRAGO_AGY_PROMPT_SPOOL_DIR", str(tmp_path))
+        tid = "channel-a:busy-room"
+        safe_sid = pa_dispatcher._safe_agy_sid(tid)
+        callback_spool = tmp_path / f"prompt-{safe_sid}-1000-1.md"
+        failed_spool = tmp_path / f"prompt-{safe_sid}-2000-2.md"
+
+        def hard_failure():
+            failed_spool.write_text("failed retry", encoding="utf-8")
+            return TmuxSendError(tid, "submit unconfirmed")
+
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda key: [self._busy(key), hard_failure],
+        )
+
+        async def during_wait(_delay):
+            if len(pool.prompts) == 1:
+                callback_spool.write_text("callback prompt", encoding="utf-8")
+
+        monkeypatch.setattr(pa_dispatcher.asyncio, "sleep", AsyncMock(side_effect=during_wait))
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 2
+        assert callback_spool.read_text(encoding="utf-8") == "callback prompt"
+        assert not failed_spool.exists()
+        assert svc._message_queue.qsize() == 1
+
+    @pytest.mark.asyncio
+    async def test_busy_probe_error_does_not_trigger_hard_failure(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda key: [self._busy(key),
+                TurnResult(text="ok", raw_delta="", status="ok", duration_ms=10)],
+        )
+        probe = Mock(side_effect=[OSError("temporary probe failure"), True])
+        monkeypatch.setattr(svc, "_is_truly_idle", probe)
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 2
+        assert pool.evicted == []
+        assert svc._message_queue.empty()
+        assert probe.call_count == 2
+
+
+    @pytest.mark.asyncio
+    async def test_cached_session_without_live_agent_still_seeds_baseline(self, monkeypatch):
+        svc, tid, group, pool = self._prepare(
+            monkeypatch, lambda _key: [
+                TurnResult(text="ok", raw_delta="", status="ok", duration_ms=10),
+            ],
+        )
+        pool.live.has_live_agent = lambda: False
+        await pa_dispatcher.dispatch_group_tmux(svc, tid, group, "__fallback__", "SYS")
+        assert len(pool.prompts) == 1
+        assert svc._last_delivered_marker[tid] == "unforwarded-callback"

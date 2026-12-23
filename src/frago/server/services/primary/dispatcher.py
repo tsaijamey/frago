@@ -385,16 +385,25 @@ async def dispatch_group_tmux(
         len(group), tid, resolved.agent_kernel, resolved.employee_id or "-", len(merged),
     )
 
-    from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
+    from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError, TurnResult
 
     # on_ready：bootstrap 注入后、真实 prompt 提交前锚定转发器 baseline。期间把
     # conv 标记 bootstrapping，转发器跳过该 conv，规避「bootstrap 回复被当新终答
     # 抢先投出」的竞态；seed 完成即清标记，转发器恢复盯本轮终答。
-    if tid:
-        svc._bootstrapping_convs.add(tid)
-
     def _on_ready(_key: str) -> None:
-        svc._seed_marker(tid)
+        nonlocal live_session
+        current = runner.session(session_key) if hasattr(runner, "session") else None
+        # Only a new/resumed session needs a baseline. Re-anchoring an
+        # already watched live session can hide a callback's pending reply.
+        if not (
+            tid in svc._last_delivered_marker
+            and current is not None
+            and current is live_session
+            and current.is_alive()
+            and current.has_live_agent() is not False
+        ):
+            svc._seed_marker(tid)
+        live_session = current
         if tid:
             svc._bootstrapping_convs.discard(tid)
 
@@ -425,10 +434,55 @@ async def dispatch_group_tmux(
     )
     failures_map = _consecutive_failures_map(svc)
 
+    async def _run_pending_group() -> TurnResult:
+        nonlocal spool_before
+        # A busy rejection happens before submission. Keep this group in
+        # its conv worker so later messages cannot overtake it, and use the
+        # feeding-gate budget rather than the hard-failure retry budget.
+        loop = asyncio.get_running_loop()
+        busy_deadline: float | None = None
+        while True:
+            if tid:
+                svc._bootstrapping_convs.add(tid)
+            try:
+                return await asyncio.to_thread(runner.run, session_key, merged, **run_kwargs)
+            except TmuxSendError as exc:
+                if exc.error_kind != "busy":
+                    raise
+                if tid:
+                    svc._bootstrapping_convs.discard(tid)
+                if busy_deadline is None:
+                    busy_deadline = loop.time() + float(svc._watch_config["feeding_gate_max_seconds"])
+                    logger.info("PA pane busy; waiting to feed pending group (thread=%s)", tid)
+                poll = float(svc._watch_config["idle_poll_seconds"])
+                while True:
+                    remaining = busy_deadline - loop.time()
+                    if remaining <= 0:
+                        raise
+                    await asyncio.sleep(min(poll, remaining))
+                    if loop.time() >= busy_deadline:
+                        raise
+                    try:
+                        idle = await asyncio.to_thread(svc._is_truly_idle, session_key)
+                    except Exception:
+                        logger.debug("PA busy idle probe unavailable (thread=%s)", tid, exc_info=True)
+                        continue
+                    if loop.time() >= busy_deadline:
+                        raise
+                    if idle:
+                        # Callback work may have created spool files while we
+                        # waited; only a subsequent attempt's new files belong
+                        # to that attempt's failure cleanup.
+                        if resolved.agent_kernel == "agy":
+                            session = runner.session(session_key) if hasattr(runner, "session") else None
+                            sid = getattr(session, "session_id", None)
+                            if isinstance(sid, str) and sid:
+                                spool_sids.add(sid)
+                            spool_before = _spool_candidates_for_session(spool_sids)
+                        break
+
     try:
-        result = await asyncio.to_thread(
-            runner.run, session_key, merged, **run_kwargs,
-        )
+        result = await _run_pending_group()
     except TmuxStartupError:
         logger.exception(
             "PA tmux session failed to start (thread=%s); dropping this round "
@@ -444,6 +498,10 @@ async def dispatch_group_tmux(
     except Exception as exc:
         if tid:
             svc._bootstrapping_convs.discard(tid)
+        if isinstance(exc, TmuxSendError) and exc.error_kind == "busy":
+            logger.warning("PA pane still busy after feeding-gate timeout (thread=%s); group not submitted", tid)
+            _writeback_schedules_for(svc, group, status="failed")
+            return
         if resolved.agent_kernel == "agy":
             post_session = runner.session(session_key) if hasattr(runner, "session") else None
             post_sid = getattr(post_session, "session_id", None) if post_session is not None else None
