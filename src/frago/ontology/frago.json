@@ -871,6 +871,42 @@
         "description": "异步回传等待处置切面（~R，通过 exhibits_state 挂载于 CallbackDeliveryProcess）：eligible 就绪待投、blocked_by_card 等待人类决策卡（严禁回收）、human_queue_pending 让路人类任务、session_busy 发起方忙碌（含 injecting 归并）、not_stopped 回合未收口、caller_unreachable 发起方物理不可达（普通关闭页面或离线休眠严禁判为此态）。进入 delivered 终态时清空为 null；进入 failed / 孤儿回收终态时保留末态至 prior_wait_disposition 留痕。同步维护单调首次就绪时刻 first_eligible_at（只写一次，不被二次阻塞擦除）以严格切分合法等待时间与真实调度延迟。"
       },
       {
+        "class_id": "DispatchRunState",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "~R",
+        "bearer_type": "DispatchRunProcess",
+        "allowed_values": [
+          "running",
+          "awaiting_child_decision",
+          "awaiting_callback_delivery",
+          "stalled",
+          "callback_delivered",
+          "cancelled",
+          "superseded",
+          "failed_no_callback",
+          "sync_finished"
+        ],
+        "active_awaiting_callback_states": [
+          "running",
+          "awaiting_child_decision",
+          "awaiting_callback_delivery",
+          "stalled"
+        ],
+        "terminal_states": [
+          "callback_delivered",
+          "cancelled",
+          "superseded",
+          "failed_no_callback",
+          "sync_finished"
+        ],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#DISPATCH_RUN_STATES",
+          "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/server/routes/workbench.py"
+        ],
+        "description": "单次派遣执行过程（DispatchRunProcess）的权威实时运行态质量属性（~R，通过 exhibits_state 挂载于 DispatchRunProcess）：非终态四态（running 正在启动认领或执行 / awaiting_child_decision 子会话挂起交互决策卡待人类拍板 / awaiting_callback_delivery 子会话已跑完待并入父会话 / stalled 看护异常或疑似卡滞待排查）在 expects_callback == true 时计入「运行中 = 尚未回传」（awaiting_callback == true）；终态五态（callback_delivered 回执已可靠送达 / cancelled 人类手动停止即时关单 / superseded 被同子会话新续派顶替 / failed_no_callback 孤儿回收或永久熔断确认不会再回传 / sync_finished 同步调用完结）严格不可逆且立即移出运行中清单。"
+      },
+      {
         "class_id": "HarnessLifecycleState",
         "pillar": "5. 边界",
         "rigidity": "~R",
@@ -1129,6 +1165,74 @@
         "description": "一次异步派发结束后，把回传报文送回发起方会话的过程。以派发单号 job_id 为全局稳定身份，引用发起方会话（caller_session_id）与执行方会话（worker_session_id）。CallbackInbox 是本过程处于 queued/delivering 状态的投影视图与独立信道，物理上彻底脱离人类 Next Task（workbench-queue.json），并严格服从「人类主动输入 / Next Task > 未决交互决策卡锁 > CallbackInbox」三层优先级契约。仅可通过空闲批量合并（idle_batch）或 TurnSubmit Hook 搭便车（hook_piggyback）两条等价通道按 job_id 原子认领消费；worker 执行结果（exit_code）与本过程送达状态正交，派发单记为 completed 的前提是本过程处于 delivered。支持六态等待处置切面 CallbackWaitDisposition、单调首次就绪时刻 first_eligible_at 与受控孤儿回收动作 reap_orphan_dispatch_job。"
       },
       {
+        "class_id": "DispatchRunProcess",
+        "pillar": "3. 记忆与召回 / 5. 边界",
+        "rigidity": "+R",
+        "temporality": "interval",
+        "states": [
+          "running",
+          "awaiting_child_decision",
+          "awaiting_callback_delivery",
+          "stalled",
+          "callback_delivered",
+          "cancelled",
+          "superseded",
+          "failed_no_callback",
+          "sync_finished"
+        ],
+        "allowed_kinds": ["worker", "employee", "clone", "drive_send"],
+        "allowed_modes": ["new", "resume", "invoke", "ask", "clone", "clone_resume", "send"],
+        "allowed_model_sources": ["explicit", "profile_default", "role_default", "harness_default", "unknown"],
+        "allowed_prompt_sources": ["inline", "file"],
+        "allowed_execution_outcomes": ["succeeded", "failed", "timeout", "needs_input"],
+        "projection_fields": [
+          "job_id",
+          "caller_session_id",
+          "target_session_id",
+          "launch_handle",
+          "session_jump_ready",
+          "kind",
+          "mode",
+          "employee_id",
+          "employee_title",
+          "clone_label",
+          "clone_depth",
+          "target_turn_seq",
+          "harness",
+          "profile_id",
+          "profile_name",
+          "model",
+          "model_source",
+          "prompt_source",
+          "prompt_file",
+          "user_prompt",
+          "task_summary",
+          "expects_callback",
+          "state",
+          "awaiting_callback",
+          "execution_outcome",
+          "wait_disposition",
+          "delivery_state",
+          "blocked_reason",
+          "report_file",
+          "cwd",
+          "caller_tool_call_id",
+          "created_at",
+          "claimed_at",
+          "execution_completed_at",
+          "callback_delivered_at",
+          "updated_at"
+        ],
+        "forbidden_projection_fields": ["env_list", "api_key", "auth_token"],
+        "realtime_events": ["SESSION_UPDATED(reason=dispatch_updated)"],
+        "current_code_locations": [
+          "src/frago/ontology/projectors.py#project_dispatch_run_dict",
+          "src/frago/session/async_dispatch.py#AsyncDispatchJob",
+          "src/frago/server/routes/workbench.py"
+        ],
+        "description": "一次会话内派遣动作（同岗分身 clone / 跨岗员工 employee / 后台执行器 worker / 常驻发送 drive_send）从发起落盘、认领真实目标会话编号、执行与阻塞演化到回传送达或终态收口的完整过程（+R），以派发单号 job_id 为全局稳定唯一身份，与 CallbackDeliveryProcess 共享物理账本（~/.frago/sessions/async_dispatches/<job_id>.json，零影子文件）。通过 exhibits_state 挂载 DispatchRunState 驱动会话过程流派遣卡片与「运行中 = 尚未回传」子会话清单；向外部投影严格遵循白名单并硬性禁止透传 env_list 等敏感凭据字段。"
+      },
+      {
         "class_id": "AgentSessionProcess",
         "pillar": "3. 记忆与召回 / 5. 边界",
         "rigidity": "+R",
@@ -1136,7 +1240,7 @@
         "states": ["queued", "running", "awaiting_input", "completed", "error", "cancelled"],
         "allowed_relation_kinds": ["dispatch", "branch", "handoff", "clone"],
         "max_clone_depth": 1,
-        "audit_fields": ["turn_seq", "abort_epoch", "queue_rev", "inbox_rev", "queue_suspended", "block_reason", "clone_depth"],
+        "audit_fields": ["turn_seq", "abort_epoch", "queue_rev", "inbox_rev", "dispatch_rev", "queue_suspended", "block_reason", "clone_depth"],
         "current_code_locations": [
           "src/frago/session/store.py",
           "src/frago/session/service.py",
@@ -2713,17 +2817,18 @@
       "contract": {
         "preconditions": [
           "watermarks MUST be a non-empty list with at most 30 unique session entries.",
-          "Every entry in watermarks MUST carry a non-empty unique session_id and non-negative integer watermarks (record_max_seq, queue_rev, inbox_rev, turn_seq, abort_epoch).",
+          "Every entry in watermarks MUST carry a non-empty unique session_id and non-negative integer watermarks (record_max_seq, queue_rev, inbox_rev, dispatch_rev, turn_seq, abort_epoch).",
           "Action MUST execute strictly read-only without mutating disk state, queue contents, or triggering auto-injection."
         ],
         "postconditions": [
           "Result MUST return current server_boot_id, server_time_ms, and per-session results mapping covering every requested session_id.",
           "When client_boot_id matches server_boot_id and all watermarks match current authoritative state, entry returns unchanged=True.",
-          "When any slice lags behind authoritative state (or boot_id changed), only lagging slices and updated authoritative watermark are returned; absent sessions return missing=True."
+          "When any slice lags behind authoritative state (or boot_id changed), only lagging slices (including dispatches when dispatch_rev lags) and updated authoritative watermark are returned; absent sessions return missing=True."
         ],
         "invariants": [
-          "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, turn_seq, abort_epoch) NEVER regress.",
+          "Under the same server_boot_id, authoritative watermarks (queue_rev, inbox_rev, dispatch_rev, turn_seq, abort_epoch) NEVER regress.",
           "Returned queue slice NEVER contains <frago-async-callback payloads and returned inbox slice NEVER mixes human Next Task entries.",
+          "Returned dispatches slice strictly enforces the DispatchRunProjection whitelist and NEVER exposes env_list or credential fields.",
           "Action is strictly read-only with zero side effects."
         ],
         "side_effects": {

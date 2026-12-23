@@ -1367,6 +1367,9 @@ async def _finalize_workbench_rows(
             jobs=shared_jobs,
         )
         callback_inbox_map = _callback_inbox_summaries_by_caller(jobs=shared_jobs)
+        from frago.session import async_dispatch as _ad_rows
+
+        active_dispatches_by_caller = _ad_rows.list_active_dispatch_job_ids_by_caller(readonly=True)
         clone_job_by_target: dict[str, Any] = {}
         for j in shared_jobs or ():
             if getattr(j, "kind", None) == "clone":
@@ -1744,6 +1747,8 @@ async def _finalize_workbench_rows(
                 "has_running_worker": has_running_worker,
                 "running_worker_count": len(plain_workers),
                 "running_collab_count": len(collab_workers),
+                "dispatch_rev": _ad_rows.get_caller_dispatch_rev(card.session_id),
+                "running_dispatch_count": len(active_dispatches_by_caller.get(card.session_id, ())),
                 "callback_queued": callback_queued,
                 "callback_inbox": callback_inbox_map.get(card.session_id)
                 or {"count": 0, "blocked_reason": None, "items": []},
@@ -3048,14 +3053,42 @@ async def _cited_target(sid: str, path: str) -> Path:
         in_frago_home = False
 
     if not (in_touched or in_session_root or in_frago_home):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                f"Refused: {path} resolves outside the session sandbox "
-                "(not touched, outside session cwd and FRAGO_HOME)"
-            ),
+        in_dispatch_prompt_file = await asyncio.to_thread(
+            _is_dispatch_prompt_file_allowed, sid, resolved
         )
+        if not (in_dispatch_prompt_file and target.is_file()):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Refused: {path} resolves outside the session sandbox "
+                    "(not touched, outside session cwd and FRAGO_HOME)"
+                ),
+            )
     return target
+
+
+def _is_dispatch_prompt_file_allowed(sid: str, resolved_path: str) -> bool:
+    """受控白名单：精确命中当前父会话任意关联派遣单的规范化 ``prompt_file`` 路径时放行只读预览。"""
+    from frago.session import async_dispatch
+
+    clean_sid = (sid or "").strip()
+    if not clean_sid or not resolved_path:
+        return False
+    for job in async_dispatch.list_dispatch_jobs(
+        caller_session_id=clean_sid,
+        active_only=False,
+        _reconcile=False,
+    ):
+        pf = getattr(job, "prompt_file", None)
+        if not isinstance(pf, str) or not pf.strip():
+            continue
+        try:
+            norm_pf = str(Path(os.path.expanduser(pf.strip())).resolve())
+        except OSError:
+            continue
+        if norm_pf == resolved_path:
+            return True
+    return False
 
 
 async def _writable_target(sid: str, path: str) -> Path:
@@ -4316,6 +4349,146 @@ async def drain_workbench_session_callback_inbox(
     }
 
 
+def _build_session_dispatches_payload(
+    sid: str,
+    *,
+    readonly: bool = True,
+) -> dict[str, Any]:
+    """只读投影指定父会话的全部派遣过程（``DispatchRunProjection``）与活跃统计。"""
+    from frago.ontology import project_dispatch_run_dict
+    from frago.server.websocket import get_server_boot_id
+    from frago.session import async_dispatch
+
+    clean_sid = (sid or "").strip()
+    boot_id = get_server_boot_id()
+    dispatch_rev = async_dispatch.get_caller_dispatch_rev(clean_sid)
+    jobs = async_dispatch.list_dispatch_jobs(
+        caller_session_id=clean_sid,
+        active_only=False,
+        _reconcile=not readonly,
+    )
+    jobs.sort(key=lambda j: (j.created_at or "", j.job_id))
+
+    emp_titles: dict[str, str] = {}
+    if any(getattr(j, "employee_id", None) for j in jobs):
+        with contextlib.suppress(Exception):
+            from frago.employee import list_posts
+
+            for post in list_posts():
+                emp_titles[post.member_post_id] = post.title
+
+    onto_by_sid: dict[str, Any] = {}
+    active_targets = {
+        (j.target_session_id or "").strip()
+        for j in jobs
+        if (j.status or "").strip().lower() in ("pending", "running")
+        and (j.target_session_id or "").strip()
+    }
+    if active_targets:
+        with contextlib.suppress(Exception):
+            from frago.session.service import get_default_session_service
+
+            onto_svc = get_default_session_service()
+            for tid in active_targets:
+                rec = onto_svc.get_session(tid)
+                if rec is not None:
+                    onto_by_sid[tid] = rec
+
+    now_s = time.time()
+    items: list[dict[str, Any]] = []
+    active_count = 0
+    awaiting_decision_count = 0
+    stalled_count = 0
+    awaiting_delivery_count = 0
+
+    for job in jobs:
+        tid = (job.target_session_id or "").strip()
+        onto_rec = onto_by_sid.get(tid)
+        child_awaiting_decision = bool(
+            onto_rec is not None
+            and getattr(onto_rec, "lifecycle_state", None) == "awaiting_input"
+            and getattr(onto_rec, "waiting_reason", None) == "pending_decision_card"
+        )
+        is_stalled = False
+        st_lower = (job.status or "").strip().lower()
+        if st_lower in ("pending", "running") and not getattr(job, "execution_completed_at", None):
+            wpid = getattr(job, "watcher_pid", None)
+            if isinstance(wpid, int) and wpid > 0 and not async_dispatch._is_pid_alive(wpid):
+                updated_ts = async_dispatch._parse_dispatch_ts(
+                    getattr(job, "updated_at", None) or getattr(job, "created_at", None)
+                )
+                if updated_ts > 0 and (now_s - updated_ts) >= 30.0:
+                    is_stalled = True
+        elif st_lower == "delivering" and getattr(job, "wait_disposition", None) == "caller_unreachable":
+            is_stalled = True
+
+        emp_id = getattr(job, "employee_id", None)
+        proj = project_dispatch_run_dict(
+            job.to_dict(),
+            employee_title=emp_titles.get(emp_id) if emp_id else None,
+            is_stalled=is_stalled,
+            child_awaiting_decision=child_awaiting_decision,
+        )
+        pub = proj.to_public_dict()
+        items.append(pub)
+        if pub["awaiting_callback"]:
+            active_count += 1
+            if pub["state"] == "awaiting_child_decision":
+                awaiting_decision_count += 1
+            elif pub["state"] == "stalled":
+                stalled_count += 1
+            elif pub["state"] == "awaiting_callback_delivery":
+                awaiting_delivery_count += 1
+
+    return {
+        "session_id": clean_sid,
+        "server_boot_id": boot_id,
+        "dispatch_rev": dispatch_rev,
+        "active_count": active_count,
+        "awaiting_decision_count": awaiting_decision_count,
+        "stalled_count": stalled_count,
+        "awaiting_delivery_count": awaiting_delivery_count,
+        "items": items,
+    }
+
+
+@router.get("/workbench/sessions/{sid}/dispatches")
+async def get_workbench_session_dispatches(sid: str) -> dict[str, Any]:
+    """只读返回父会话的全部派遣过程投影与运行中（尚未回传）统计。"""
+    try:
+        await asyncio.to_thread(record_reader.detect_family, sid)
+    except UnknownSessionFamily as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    return await asyncio.to_thread(_build_session_dispatches_payload, sid, readonly=True)
+
+
+class DispatchNotifyRequest(BaseModel):
+    job_id: str | None = None
+    dispatch_rev: int | None = None
+
+
+@router.post("/workbench/sessions/{sid}/dispatches/notify")
+async def notify_workbench_session_dispatches(
+    sid: str,
+    body: DispatchNotifyRequest | None = None,
+) -> dict[str, Any]:
+    """供 CLI / 后台 watcher 在派遣关键状态节点轻量唤醒服务端广播 WS ``dispatch_updated``。"""
+    from frago.session import async_dispatch
+
+    rev = (
+        body.dispatch_rev
+        if (body is not None and body.dispatch_rev is not None)
+        else await asyncio.to_thread(async_dispatch.get_caller_dispatch_rev, sid)
+    )
+    job_id = body.job_id if body is not None else None
+    await callback_inbox_dispatcher.broadcast_dispatch_updated_async(
+        sid,
+        job_id=job_id,
+        dispatch_rev=rev,
+    )
+    return {"ok": True, "session_id": sid, "job_id": job_id, "dispatch_rev": rev}
+
+
 class SessionWatermarkItem(BaseModel):
     """前端单场会话同步水标（用于 ``POST /workbench/sessions/reconcile`` 只读对账）。"""
 
@@ -4323,6 +4496,7 @@ class SessionWatermarkItem(BaseModel):
     record_max_seq: int = 0
     queue_rev: int = 0
     inbox_rev: int = 0
+    dispatch_rev: int | None = None
     turn_seq: int = 0
     abort_epoch: int = 0
 
@@ -4388,6 +4562,7 @@ def _reconcile_sessions_sync(
             has_session_file = session_file is not None
             q_items = workbench_queue.list_queue_readonly(sid)
             inbox_rev = async_dispatch.get_caller_inbox_rev(sid)
+            dispatch_rev = async_dispatch.get_caller_dispatch_rev(sid)
             cur_queue_rev_probe = workbench_queue.current_queue_rev(sid)
             inbox_raw = inbox_map.get(sid)
             inbox_payload = (
@@ -4413,6 +4588,7 @@ def _reconcile_sessions_sync(
                 and inbox_payload["count"] == 0
                 and cur_queue_rev_probe == 0
                 and inbox_rev == 0
+                and dispatch_rev == 0
             ):
                 results[sid] = {"missing": True}
                 continue
@@ -4420,6 +4596,11 @@ def _reconcile_sessions_sync(
             req_record_max_seq = int(wm.get("record_max_seq") or 0)
             req_queue_rev = int(wm.get("queue_rev") or 0)
             req_inbox_rev = int(wm.get("inbox_rev") or 0)
+            raw_req_dispatch_rev = wm.get("dispatch_rev")
+            req_dispatch_rev = int(raw_req_dispatch_rev) if raw_req_dispatch_rev is not None else None
+            dispatch_lags = (not same_boot) or (
+                req_dispatch_rev is not None and dispatch_rev != req_dispatch_rev
+            )
             req_turn_seq = int(wm.get("turn_seq") or 0)
             req_abort_epoch = int(wm.get("abort_epoch") or 0)
 
@@ -4429,13 +4610,14 @@ def _reconcile_sessions_sync(
                     st = session_file.stat()
                     file_sig = (os.path.abspath(session_file), st.st_mtime_ns, st.st_size)
 
-            # 极速不变路径：同次启动 + 文件签名与最大序号未变 + 队列/收件箱/轮次/中断纪元未变
+            # 极速不变路径：同次启动 + 文件签名与最大序号未变 + 队列/收件箱/派遣/轮次/中断纪元未变
             # 且当前不在活 tmux 内（排除了活跃窗格可能改变运行态的情况），跳过重解析 200 条记录与卡片扫描。
             if (
                 same_boot
                 and file_sig is not None
                 and req_record_max_seq > 0
                 and inbox_rev == req_inbox_rev
+                and not dispatch_lags
                 and cur_queue_rev_probe == req_queue_rev
                 and open_tmux_names is not None
                 and tmux_name_for(sid) not in open_tmux_names
@@ -4460,6 +4642,7 @@ def _reconcile_sessions_sync(
                 and not q_items
                 and inbox_payload["count"] == 0
                 and cur_queue_rev_probe == 0
+                and dispatch_rev == 0
             ):
                 results[sid] = {"missing": True}
                 continue
@@ -4485,6 +4668,7 @@ def _reconcile_sessions_sync(
                 and cur_record_max_seq == req_record_max_seq
                 and cur_queue_rev == req_queue_rev
                 and inbox_rev == req_inbox_rev
+                and not dispatch_lags
                 and cur_turn_seq == req_turn_seq
                 and cur_abort_epoch == req_abort_epoch
             ):
@@ -4500,6 +4684,7 @@ def _reconcile_sessions_sync(
                     "record_tail_id": cur_tail_id,
                     "queue_rev": cur_queue_rev,
                     "inbox_rev": inbox_rev,
+                    "dispatch_rev": dispatch_rev,
                 },
                 "runtime": {
                     "session_id": sid,
@@ -4531,6 +4716,9 @@ def _reconcile_sessions_sync(
 
             if (not same_boot) or (inbox_rev != req_inbox_rev):
                 entry["inbox"] = inbox_payload
+
+            if dispatch_lags:
+                entry["dispatches"] = _build_session_dispatches_payload(sid, readonly=True)
 
             if (not same_boot) or (cur_record_max_seq != req_record_max_seq):
                 if req_record_max_seq > cur_record_max_seq or (not same_boot and req_record_max_seq == 0):
@@ -4622,6 +4810,13 @@ async def stop_session_run(sid: str, request: StopRunRequest) -> dict[str, Any]:
             from frago.session.service import get_default_session_service
 
             get_default_session_service().bump_abort_epoch(target_sid)
+        with contextlib.suppress(Exception):
+            from frago.session import async_dispatch
+
+            async_dispatch.cancel_active_dispatches_for_target(
+                target_sid,
+                reason="Stopped by user",
+            )
 
     def _stop() -> dict[str, Any]:
         if request.stage_reset or sid == "__stage_reset__":

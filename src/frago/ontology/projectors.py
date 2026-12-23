@@ -35,6 +35,7 @@ Layer: pure ontology shadow projector (imports only `frago.ontology.*` and Pytho
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -1487,6 +1488,469 @@ def project_callback_delivery_dict(
         reap_reason=reap_reason,
         reap_trigger=reap_trigger,
         prior_wait_disposition=prior_wait_disposition,
+    )
+
+
+# ============================================================================
+# DispatchRunProcess (+R) & DispatchRunState (~R) — PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1
+# ============================================================================
+
+DISPATCH_RUN_STATES: tuple[str, ...] = (
+    "running",
+    "awaiting_child_decision",
+    "awaiting_callback_delivery",
+    "stalled",
+    "callback_delivered",
+    "cancelled",
+    "superseded",
+    "failed_no_callback",
+    "sync_finished",
+)
+DISPATCH_RUN_ACTIVE_STATES: frozenset[str] = frozenset(
+    {
+        "running",
+        "awaiting_child_decision",
+        "awaiting_callback_delivery",
+        "stalled",
+    }
+)
+DISPATCH_RUN_TERMINAL_STATES: frozenset[str] = frozenset(
+    {
+        "callback_delivered",
+        "cancelled",
+        "superseded",
+        "failed_no_callback",
+        "sync_finished",
+    }
+)
+DISPATCH_RUN_KINDS: frozenset[str] = frozenset({"worker", "employee", "clone", "drive_send"})
+DISPATCH_RUN_MODES: frozenset[str] = frozenset(
+    {"new", "resume", "invoke", "ask", "clone", "clone_resume", "send"}
+)
+DISPATCH_MODEL_SOURCES: frozenset[str] = frozenset(
+    {"explicit", "profile_default", "role_default", "harness_default", "unknown"}
+)
+DISPATCH_PROMPT_SOURCES: frozenset[str] = frozenset({"inline", "file"})
+DISPATCH_EXECUTION_OUTCOMES: frozenset[str] = frozenset(
+    {"succeeded", "failed", "timeout", "needs_input"}
+)
+DISPATCH_PROJECTION_FORBIDDEN_FIELDS: frozenset[str] = frozenset(
+    {"env_list", "api_key", "auth_token", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"}
+)
+DISPATCH_RUN_PROJECTION_FIELDS: tuple[str, ...] = (
+    "job_id",
+    "caller_session_id",
+    "target_session_id",
+    "launch_handle",
+    "session_jump_ready",
+    "kind",
+    "mode",
+    "employee_id",
+    "employee_title",
+    "clone_label",
+    "clone_depth",
+    "target_turn_seq",
+    "harness",
+    "profile_id",
+    "profile_name",
+    "model",
+    "model_source",
+    "prompt_source",
+    "prompt_file",
+    "user_prompt",
+    "task_summary",
+    "expects_callback",
+    "state",
+    "awaiting_callback",
+    "execution_outcome",
+    "wait_disposition",
+    "delivery_state",
+    "blocked_reason",
+    "report_file",
+    "cwd",
+    "caller_tool_call_id",
+    "created_at",
+    "claimed_at",
+    "execution_completed_at",
+    "callback_delivered_at",
+    "updated_at",
+)
+
+_FRAGO_WRAPPER_TAG_RE = re.compile(
+    r"<frago-(?:employee|employee-clone|prompt-file)\b[^>]*>.*?</frago-(?:employee|employee-clone|prompt-file)>",
+    re.DOTALL,
+)
+_PEER_HEADER_RE = re.compile(r"^【跨域同侪协查请求（[^】]*）】\s*\n?")
+_TIMEOUT_ERROR_RE = re.compile(r"(?:timed?\s*out|timeout|超时)", re.IGNORECASE)
+
+
+def strip_system_prompt_wrapper(raw_prompt: str | None, *, fallback_summary: str = "") -> str:
+    """Strip injected `<frago-employee*>` / `<frago-prompt-file>` system wrappers from legacy prompts."""
+    text = str(raw_prompt or "")
+    if not text.strip():
+        return str(fallback_summary or "").strip()
+    cleaned = _FRAGO_WRAPPER_TAG_RE.sub("", text).strip()
+    cleaned = _PEER_HEADER_RE.sub("", cleaned).strip()
+    if cleaned:
+        return cleaned
+    return str(fallback_summary or "").strip()
+
+
+def derive_dispatch_execution_outcome(raw_job: Mapping[str, Any]) -> str | None:
+    """Derive orthogonal child execution outcome (`succeeded|failed|timeout|needs_input|None`)."""
+    status = str(raw_job.get("status") or "").strip().lower()
+    exec_done = str(raw_job.get("execution_completed_at") or "").strip()
+    worker_done = str(raw_job.get("worker_finished_at") or "").strip()
+    completed_at = str(raw_job.get("completed_at") or "").strip()
+    delivery_state = str(raw_job.get("delivery_state") or "").strip().lower()
+    blocked_reason = str(raw_job.get("blocked_reason") or "").strip().lower()
+
+    finished_execution = bool(
+        exec_done
+        or worker_done
+        or completed_at
+        or delivery_state == "delivered"
+        or status in ("delivering", "completed", "failed", "sync_finished")
+    )
+    if not finished_execution:
+        return None
+    if blocked_reason == "decision_card":
+        return "needs_input"
+
+    raw_exit = raw_job.get("exit_code")
+    err_text = str(raw_job.get("error") or "")
+    if _TIMEOUT_ERROR_RE.search(err_text):
+        return "timeout"
+    if raw_exit is not None:
+        try:
+            if int(raw_exit) == 0 and status != "failed":
+                return "succeeded"
+            return "failed"
+        except (TypeError, ValueError):
+            return "failed"
+    return "failed" if status == "failed" else "succeeded"
+
+
+def derive_dispatch_run_state(
+    raw_job: Mapping[str, Any],
+    *,
+    is_stalled: bool = False,
+    child_awaiting_decision: bool = False,
+) -> str:
+    """Authoritative mapping from raw dispatch ledger dict to 9-state `DispatchRunState`."""
+    raw_expects = raw_job.get("expects_callback")
+    expects_callback = True if raw_expects is None else bool(raw_expects)
+    status = str(raw_job.get("status") or "pending").strip().lower()
+    delivery_state = str(raw_job.get("delivery_state") or "").strip().lower()
+    superseded_by = str(raw_job.get("superseded_by") or "").strip()
+    blocked_reason = str(raw_job.get("blocked_reason") or "").strip().lower()
+    reaped_at = str(raw_job.get("reaped_at") or "").strip()
+    exec_done = str(raw_job.get("execution_completed_at") or "").strip()
+
+    if not expects_callback:
+        if status in ("completed", "failed", "cancelled", "superseded", "sync_finished") or exec_done:
+            return "sync_finished"
+        return "stalled" if is_stalled else "running"
+
+    if status == "cancelled":
+        return "cancelled"
+    if status == "superseded" or superseded_by:
+        return "superseded"
+    if delivery_state == "delivered" or (status == "completed" and delivery_state != "failed"):
+        return "callback_delivered"
+    if status == "failed" or delivery_state == "failed" or reaped_at:
+        return "failed_no_callback"
+
+    if status == "delivering" or (exec_done and delivery_state in ("queued", "delivering")):
+        if is_stalled:
+            return "stalled"
+        return "awaiting_callback_delivery"
+
+    if blocked_reason == "decision_card" or child_awaiting_decision:
+        return "awaiting_child_decision"
+    if is_stalled:
+        return "stalled"
+    return "running"
+
+
+@dataclass(frozen=True, kw_only=True)
+class DispatchRunProjection:
+    """Whitelisted public projection of `DispatchRunProcess` (+R) + `DispatchRunState` (~R).
+
+    Strictly excludes `env_list` and any credential/environment fields.
+    """
+
+    job_id: str
+    caller_session_id: str
+    target_session_id: str
+    launch_handle: str | None
+    session_jump_ready: bool
+    kind: str
+    mode: str
+    employee_id: str | None
+    employee_title: str | None
+    clone_label: str | None
+    clone_depth: int | None
+    target_turn_seq: int
+    harness: str
+    profile_id: str | None
+    profile_name: str | None
+    model: str | None
+    model_source: str
+    prompt_source: str
+    prompt_file: str | None
+    user_prompt: str
+    task_summary: str
+    expects_callback: bool
+    state: str
+    awaiting_callback: bool
+    execution_outcome: str | None
+    wait_disposition: str | None
+    delivery_state: str | None
+    blocked_reason: str | None
+    report_file: str | None
+    cwd: str | None
+    caller_tool_call_id: str | None
+    created_at: str | None
+    claimed_at: str | None
+    execution_completed_at: str | None
+    callback_delivered_at: str | None
+    updated_at: str | None
+    process: Process
+    state_node: QualityState
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize strictly through the 36-field contract whitelist (zero credential leakage)."""
+        payload: dict[str, Any] = {
+            "job_id": self.job_id,
+            "caller_session_id": self.caller_session_id,
+            "target_session_id": self.target_session_id,
+            "launch_handle": self.launch_handle,
+            "session_jump_ready": self.session_jump_ready,
+            "kind": self.kind,
+            "mode": self.mode,
+            "employee_id": self.employee_id,
+            "employee_title": self.employee_title,
+            "clone_label": self.clone_label,
+            "clone_depth": self.clone_depth,
+            "target_turn_seq": self.target_turn_seq,
+            "harness": self.harness,
+            "profile_id": self.profile_id,
+            "profile_name": self.profile_name,
+            "model": self.model,
+            "model_source": self.model_source,
+            "prompt_source": self.prompt_source,
+            "prompt_file": self.prompt_file,
+            "user_prompt": self.user_prompt,
+            "task_summary": self.task_summary,
+            "expects_callback": self.expects_callback,
+            "state": self.state,
+            "awaiting_callback": self.awaiting_callback,
+            "execution_outcome": self.execution_outcome,
+            "wait_disposition": self.wait_disposition,
+            "delivery_state": self.delivery_state,
+            "blocked_reason": self.blocked_reason,
+            "report_file": self.report_file,
+            "cwd": self.cwd,
+            "caller_tool_call_id": self.caller_tool_call_id,
+            "created_at": self.created_at,
+            "claimed_at": self.claimed_at,
+            "execution_completed_at": self.execution_completed_at,
+            "callback_delivered_at": self.callback_delivered_at,
+            "updated_at": self.updated_at,
+        }
+        return payload
+
+
+def _opt_clean_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s or None
+
+
+def project_dispatch_run_dict(
+    raw_job: Mapping[str, Any],
+    *,
+    employee_title: str | None = None,
+    session_jump_ready: bool | None = None,
+    is_stalled: bool = False,
+    child_awaiting_decision: bool = False,
+    registry: DomainClassRegistry = DEFAULT_DOMAIN_REGISTRY,
+    graph: OntologyGraph | None = None,
+) -> DispatchRunProjection:
+    """Project an `AsyncDispatchJob` ledger dict into `DispatchRunProcess` (+R) + `DispatchRunState` (~R).
+
+    Hard security invariant: `env_list` and any credential/environment fields are NEVER read or emitted.
+    """
+    g = graph if graph is not None else OntologyGraph()
+
+    job_id = str(raw_job.get("job_id") or "").strip()
+    caller = str(raw_job.get("caller_session_id") or "").strip()
+    target_sid = str(raw_job.get("target_session_id") or "").strip()
+    if not job_id or not caller:
+        raise ProjectionValidationError(
+            "DispatchRunProjection requires non-empty 'job_id' and 'caller_session_id'."
+        )
+
+    raw_kind = str(raw_job.get("kind") or "worker").strip().lower()
+    kind = raw_kind if raw_kind in DISPATCH_RUN_KINDS else "worker"
+    raw_mode = str(raw_job.get("mode") or "new").strip().lower()
+    mode = raw_mode if raw_mode in DISPATCH_RUN_MODES else "new"
+
+    raw_expects = raw_job.get("expects_callback")
+    expects_callback = True if raw_expects is None else bool(raw_expects)
+
+    state = derive_dispatch_run_state(
+        raw_job,
+        is_stalled=is_stalled,
+        child_awaiting_decision=child_awaiting_decision,
+    )
+    if state not in DISPATCH_RUN_STATES:
+        raise ProjectionValidationError(f"Invalid DispatchRunState '{state}'.")
+
+    awaiting_callback = bool(expects_callback) and (state in DISPATCH_RUN_ACTIVE_STATES)
+    execution_outcome = derive_dispatch_execution_outcome(raw_job)
+
+    launch_handle = _opt_clean_str(raw_job.get("launch_handle")) or (target_sid or None)
+    claimed_at = _opt_clean_str(raw_job.get("claimed_at"))
+    harness = str(raw_job.get("agent") or raw_job.get("harness") or "").strip().lower() or "claude"
+
+    if session_jump_ready is not None:
+        jump_ready = bool(session_jump_ready)
+    elif raw_job.get("session_jump_ready") is not None:
+        jump_ready = bool(raw_job.get("session_jump_ready"))
+    else:
+        jump_ready = bool(target_sid)
+
+    raw_model_source = str(raw_job.get("model_source") or "").strip().lower()
+    model = _opt_clean_str(raw_job.get("model"))
+    if raw_model_source in DISPATCH_MODEL_SOURCES:
+        model_source = raw_model_source
+    elif model:
+        model_source = "unknown"
+    else:
+        model_source = "unknown"
+
+    prompt_file = _opt_clean_str(raw_job.get("prompt_file"))
+    raw_prompt_source = str(raw_job.get("prompt_source") or "").strip().lower()
+    if raw_prompt_source in DISPATCH_PROMPT_SOURCES:
+        prompt_source = raw_prompt_source
+    else:
+        prompt_source = "file" if prompt_file else "inline"
+
+    task_summary = str(raw_job.get("task_summary") or "").strip()
+    raw_user_prompt = _opt_clean_str(raw_job.get("user_prompt"))
+    if raw_user_prompt is not None:
+        user_prompt = raw_user_prompt
+    else:
+        user_prompt = strip_system_prompt_wrapper(
+            raw_job.get("prompt"),
+            fallback_summary=task_summary,
+        )
+    if not task_summary and user_prompt:
+        task_summary = user_prompt[:240]
+
+    raw_clone_depth = raw_job.get("clone_depth")
+    if kind == "clone":
+        try:
+            clone_depth: int | None = max(1, int(raw_clone_depth or 1))
+        except (TypeError, ValueError):
+            clone_depth = 1
+    else:
+        try:
+            parsed_cd = int(raw_clone_depth) if raw_clone_depth is not None else 0
+            clone_depth = parsed_cd if parsed_cd > 0 else None
+        except (TypeError, ValueError):
+            clone_depth = None
+
+    try:
+        target_turn_seq = max(0, int(raw_job.get("turn_seq") or 0))
+    except (TypeError, ValueError):
+        target_turn_seq = 0
+
+    raw_delivery_state = _opt_clean_str(raw_job.get("delivery_state"))
+    # While still running (before execution completes), expose delivery_state only once relevant or present
+    status_lower = str(raw_job.get("status") or "").strip().lower()
+    if status_lower in ("pending", "running") and not _opt_clean_str(raw_job.get("execution_completed_at")):
+        delivery_state_out: str | None = None
+    else:
+        delivery_state_out = raw_delivery_state.lower() if raw_delivery_state else None
+
+    process_uid = f"dispatch-run:{job_id}"
+    existing_proc = g.get_entity(process_uid)
+    if isinstance(existing_proc, Process):
+        process = existing_proc
+    else:
+        created_proc = registry.create("DispatchRunProcess", process_uid=process_uid, state=state)
+        assert isinstance(created_proc, Process)
+        process = created_proc
+
+    state_node = registry.create(
+        "DispatchRunState",
+        bearer_id=process.ontological_id(),
+        context_id=f"caller:{caller}",
+        value=state,
+    )
+    assert isinstance(state_node, QualityState)
+    g.link(process, "exhibits_state", state_node, replace_functional=True)
+
+    caller_uid = f"session:{caller}"
+    caller_proc = g.get_entity(caller_uid)
+    if not isinstance(caller_proc, Process):
+        caller_proc = registry.create("AgentSessionProcess", process_uid=caller_uid)
+        assert isinstance(caller_proc, Process)
+    g.link(process, "delivers_to_session", caller_proc)
+
+    if target_sid:
+        target_uid = f"session:{target_sid}"
+        target_proc = g.get_entity(target_uid)
+        if not isinstance(target_proc, Process):
+            target_proc = registry.create("AgentSessionProcess", process_uid=target_uid)
+            assert isinstance(target_proc, Process)
+        g.link(process, "dispatched_from_worker", target_proc)
+
+    return DispatchRunProjection(
+        job_id=job_id,
+        caller_session_id=caller,
+        target_session_id=target_sid,
+        launch_handle=launch_handle,
+        session_jump_ready=jump_ready,
+        kind=kind,
+        mode=mode,
+        employee_id=_opt_clean_str(raw_job.get("employee_id")),
+        employee_title=_opt_clean_str(employee_title) or _opt_clean_str(raw_job.get("employee_title")),
+        clone_label=_opt_clean_str(raw_job.get("clone_label")),
+        clone_depth=clone_depth,
+        target_turn_seq=target_turn_seq,
+        harness=harness,
+        profile_id=_opt_clean_str(raw_job.get("profile_id")),
+        profile_name=_opt_clean_str(raw_job.get("profile_name")),
+        model=model,
+        model_source=model_source,
+        prompt_source=prompt_source,
+        prompt_file=prompt_file,
+        user_prompt=user_prompt,
+        task_summary=task_summary,
+        expects_callback=expects_callback,
+        state=state,
+        awaiting_callback=awaiting_callback,
+        execution_outcome=execution_outcome,
+        wait_disposition=_opt_clean_str(raw_job.get("wait_disposition")),
+        delivery_state=delivery_state_out,
+        blocked_reason=_opt_clean_str(raw_job.get("blocked_reason")),
+        report_file=_opt_clean_str(raw_job.get("report_file")),
+        cwd=_opt_clean_str(raw_job.get("cwd")),
+        caller_tool_call_id=_opt_clean_str(raw_job.get("caller_tool_call_id")),
+        created_at=_opt_clean_str(raw_job.get("created_at")),
+        claimed_at=claimed_at,
+        execution_completed_at=_opt_clean_str(raw_job.get("execution_completed_at")),
+        callback_delivered_at=_opt_clean_str(raw_job.get("delivered_at")),
+        updated_at=_opt_clean_str(raw_job.get("updated_at")),
+        process=process,
+        state_node=state_node,
+        graph=g,
     )
 
 
