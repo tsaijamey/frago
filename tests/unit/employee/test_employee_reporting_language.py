@@ -45,15 +45,15 @@ from frago.session.async_dispatch import AsyncDispatchJob, format_callback_promp
 
 @pytest.fixture(autouse=True)
 def _clean_reporting_env(monkeypatch: pytest.MonkeyPatch):
+    from frago.session import storage as session_storage
+    from tests.conftest import clean_frago_env
+
     clear_business_context_cache()
+    clean_frago_env(monkeypatch)
+    monkeypatch.setattr(session_storage, "_live_tmux_session_ids", lambda: set())
     for key in (
-        "FRAGO_AGENT_ROLE",
-        "FRAGO_CLONE_DEPTH",
-        "FRAGO_ASYNC_DISPATCH_CHILD",
-        "FRAGO_SESSION_ORIGIN",
         "FRAGO_CHANNEL",
         "FRAGO_SURFACE",
-        "FRAGO_EMPLOYEE_ID",
         "FRAGO_UNATTENDED",
     ):
         monkeypatch.delenv(key, raising=False)
