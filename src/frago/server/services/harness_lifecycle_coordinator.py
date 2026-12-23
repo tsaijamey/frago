@@ -30,10 +30,12 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from frago.agent_driver.tmux_cmd import build_tmux_argv
 from frago.init.config_manager import load_config
 from frago.session.adapters.kernel_adapters import (
     HarnessIdleVerdict,
@@ -44,7 +46,24 @@ logger = logging.getLogger(__name__)
 
 _PREFIX = "frago-agent-"
 _SCAN_INTERVAL_S = 60.0
-_SHELL_NAMES = frozenset({"zsh", "bash", "sh", "fish", "dash"})
+_SHELL_NAMES = frozenset(
+    {
+        "zsh",
+        "bash",
+        "sh",
+        "fish",
+        "dash",
+        "ksh",
+        "tcsh",
+        "csh",
+        "login",
+        "-zsh",
+        "-bash",
+        "nu",
+        "xonsh",
+        "pwsh",
+    }
+)
 _AGENT_PROCESS_NAMES = frozenset({"claude", "codex", "opencode", "agy", "frago-core", "node"})
 
 
@@ -97,9 +116,15 @@ def _collect_process_table() -> dict[int, tuple[int, str, bool]]:
     return table
 
 
-def _detect_active_child_pids(root_pid: int, *, pane_command: str = "") -> list[int]:
+def _detect_active_child_pids(
+    root_pid: int,
+    *,
+    pane_command: str = "",
+    process_table: dict[int, tuple[int, str, bool]] | None = None,
+) -> list[int]:
     """探测给定 ``root_pid`` 下活跃的非僵尸后代进程 PID 列表。
 
+    支持传入单轮预采集的 ``process_table`` 快照（避免每轮 2N~3N 次全机进程表扫描）。
     tmux 创建会话时通常先起 login shell（zsh/bash），再在 shell 内拉起 CLI 智能体。
     若 ``root_pid`` 本身是 shell 且仅有一个匹配智能体的直接子进程，则先下钻一层到该
     智能体根进程，再枚举其后代子进程；这样既能防止卡死的智能体本身被误判为「shell 的
@@ -108,7 +133,7 @@ def _detect_active_child_pids(root_pid: int, *, pane_command: str = "") -> list[
     """
     if root_pid <= 0:
         return []
-    table = _collect_process_table()
+    table = process_table if process_table is not None else _collect_process_table()
     if root_pid not in table:
         return []
 
@@ -153,12 +178,12 @@ _tmux_executor_override: Callable[..., str] | None = None
 
 
 def _run_tmux(*args: str) -> str:
-    """底层调用 tmux 命令，测试时可被 _tmux_executor_override 拦截隔离。"""
+    """底层调用 tmux 命令，统一走 ``build_tmux_argv``（100% 尊重 ``FRAGO_TMUX_SOCKET``）。"""
     if _tmux_executor_override is not None:
         return _tmux_executor_override(*args)
     try:
         proc = subprocess.run(
-            ["tmux", *args],
+            build_tmux_argv(*args),
             capture_output=True,
             text=True,
             timeout=5,
@@ -180,7 +205,7 @@ def _run_tmux_checked(*args: str) -> tuple[bool, str]:
             return False, ""
     try:
         proc = subprocess.run(
-            ["tmux", *args],
+            build_tmux_argv(*args),
             capture_output=True,
             text=True,
             timeout=5,
@@ -232,6 +257,8 @@ class AgentHarnessLifecycleCoordinator:
         self._wedged_alerted_at: dict[str, float] = {}
         # 已按选项 A 完成死锁收口的承载集合（避免每分钟重复刷写本体/重复入队）
         self._wedged_reconciled: set[str] = set()
+        # 单轮扫描顶部预采集的进程表快照（供整轮全部会话复用，2N~3N -> 1 次全机扫描）
+        self._round_process_table: dict[int, tuple[int, str, bool]] | None = None
 
     @classmethod
     def get_instance(cls) -> AgentHarnessLifecycleCoordinator:
@@ -317,108 +344,124 @@ class AgentHarnessLifecycleCoordinator:
         for sid in [s for s in self._wedged_alerted_at if s not in active_sids]:
             self._wedged_alerted_at.pop(sid, None)
 
-        for harness in discovered:
-            _, unchanged_scans, first_hash_ts = self._update_pane_hash_tracker(harness, now)
+        # 单轮顶部仅采集 1 次全机进程表快照，供整轮所有会话的僵尸/死锁/守卫检查复用（2N~3N -> 1）
+        has_any_pid = any(h.pane_pid is not None and h.pane_pid > 0 for h in discovered)
+        self._round_process_table = _collect_process_table() if has_any_pid else None
+        try:
+            for harness in discovered:
+                _, unchanged_scans, first_hash_ts = self._update_pane_hash_tracker(harness, now)
 
-            completion_done = False
-            idle_verdict: HarnessIdleVerdict | None = None
-            if harness.attached_clients == 0 and harness.name.startswith(_PREFIX):
-                try:
-                    adapter = get_kernel_session_adapter(harness.kernel)
-                    completion_done = bool(adapter.probe_turn_completion(harness.session_id).done)
-                except Exception:  # noqa: BLE001
-                    completion_done = False
-                with contextlib.suppress(Exception):
-                    adapter = get_kernel_session_adapter(harness.kernel)
-                    idle_verdict = adapter.probe_harness_idle(harness.session_id, harness.pane_text)
+                completion_done = False
+                idle_verdict: HarnessIdleVerdict | None = None
+                if harness.attached_clients == 0 and harness.name.startswith(_PREFIX):
+                    try:
+                        adapter = get_kernel_session_adapter(harness.kernel)
+                        completion_done = bool(
+                            adapter.probe_turn_completion(harness.session_id).done
+                        )
+                    except Exception:  # noqa: BLE001
+                        completion_done = False
+                    with contextlib.suppress(Exception):
+                        adapter = get_kernel_session_adapter(harness.kernel)
+                        idle_verdict = adapter.probe_harness_idle(
+                            harness.session_id, harness.pane_text
+                        )
 
-                # 类型 1：已交付僵尸 running 自动收敛为 completed（优先于空闲回收）
-                if completion_done:
-                    zombie_res = self._try_settle_completed_zombie(
+                    # 类型 1：已交付僵尸 running 自动收敛为 completed（优先于空闲回收）
+                    if completion_done:
+                        zombie_res = self._try_settle_completed_zombie(
+                            harness,
+                            now=now,
+                            idle_verdict=idle_verdict,
+                        )
+                        if zombie_res is not None:
+                            results.append(zombie_res)
+
+                    # 类型 3（选项 A）：四重守卫成立的真死锁保守告警保全现场 + 解锁后续队列
+                    wedged_res = self._evaluate_and_handle_wedged_backstop(
                         harness,
                         now=now,
+                        cfg=cfg,
+                        completion_done=completion_done,
                         idle_verdict=idle_verdict,
+                        unchanged_scans=unchanged_scans,
+                        first_hash_ts=first_hash_ts,
                     )
-                    if zombie_res is not None:
-                        results.append(zombie_res)
+                    if wedged_res is not None:
+                        results.append(wedged_res)
+                        continue
 
-                # 类型 3（选项 A）：四重守卫成立的真死锁保守告警保全现场 + 解锁后续队列
-                wedged_res = self._evaluate_and_handle_wedged_backstop(
-                    harness,
-                    now=now,
-                    cfg=cfg,
-                    completion_done=completion_done,
-                    idle_verdict=idle_verdict,
-                    unchanged_scans=unchanged_scans,
-                    first_hash_ts=first_hash_ts,
-                )
-                if wedged_res is not None:
-                    results.append(wedged_res)
-                    continue
-
-            # 1. 执行六大刚性安全守卫过滤
-            guard = self.evaluate_guards(harness)
-            if guard.is_protected:
-                logger.debug(
-                    "Harness %s (sid=%s) protected by %s: %s",
-                    harness.name,
-                    harness.session_id,
-                    guard.guard_name,
-                    guard.reason,
-                )
-                continue
-
-            # 2. 多维时间锚点与空闲时长裁决
-            idle_age = self.compute_harness_idle_age(harness, now=now, grace_secs=grace_secs)
-            if idle_age is None:
-                continue
-
-            # 3. 分级阈值判定（一次性后台 Worker vs. 普通工作台/员工会话）
-            threshold = self._resolve_timeout_threshold(
-                harness.session_id,
-                default_timeout=idle_timeout_secs,
-                worker_timeout=worker_timeout_secs,
-                harness=harness,
-            )
-
-            if idle_age >= threshold:
-                reclaimed = self.reclaim_harness(harness)
-                results.append(reclaimed)
-                if reclaimed.get("ok"):
-                    self._observed_tracker.pop(harness.name, None)
-                    self._pane_hash_tracker.pop(harness.name, None)
-                    self._wedged_reconciled.discard(harness.name)
-                    self._wedged_alerted_at.pop(harness.session_id, None)
-                    logger.info(
-                        "Reclaimed idle harness %s (sid=%s, idle=%.1fs >= %.1fs, via=%s)",
+                # 1. 执行六大刚性安全守卫过滤
+                guard = self.evaluate_guards(harness)
+                if guard.is_protected:
+                    logger.debug(
+                        "Harness %s (sid=%s) protected by %s: %s",
                         harness.name,
                         harness.session_id,
-                        idle_age,
-                        threshold,
-                        reclaimed.get("via"),
+                        guard.guard_name,
+                        guard.reason,
                     )
+                    continue
+
+                # 2. 多维时间锚点与空闲时长裁决
+                idle_age = self.compute_harness_idle_age(harness, now=now, grace_secs=grace_secs)
+                if idle_age is None:
+                    continue
+
+                # 3. 分级阈值判定（一次性后台 Worker vs. 普通工作台/员工会话）
+                threshold = self._resolve_timeout_threshold(
+                    harness.session_id,
+                    default_timeout=idle_timeout_secs,
+                    worker_timeout=worker_timeout_secs,
+                    harness=harness,
+                )
+
+                if idle_age >= threshold:
+                    reclaimed = self.reclaim_harness(harness)
+                    results.append(reclaimed)
+                    if reclaimed.get("ok"):
+                        self._observed_tracker.pop(harness.name, None)
+                        self._pane_hash_tracker.pop(harness.name, None)
+                        self._wedged_reconciled.discard(harness.name)
+                        self._wedged_alerted_at.pop(harness.session_id, None)
+                        logger.info(
+                            "Reclaimed idle harness %s (sid=%s, idle=%.1fs >= %.1fs, via=%s)",
+                            harness.name,
+                            harness.session_id,
+                            idle_age,
+                            threshold,
+                            reclaimed.get("via"),
+                        )
+        finally:
+            self._round_process_table = None
 
         return results
 
     def discover_harnesses(self) -> list[TmuxHarnessMeta]:
-        """全域发现本机存活的 frago-agent-* 承载实例与 CoreAgent 容器实例。"""
+        """全域发现本机存活的 frago-agent-* 承载实例与 CoreAgent 容器实例。
+
+        使用单条 ``list-sessions`` + 单条 ``list-panes -a`` + 并发抓屏线程池，
+        将 2N+1 串行子进程开销压至 2 + 并发抓屏。
+        """
         from frago.server.services import tmux_sessions_service as tss
 
         lines = _run_tmux(
             "list-sessions",
             "-F",
-            "#{session_name} #{session_created} #{session_attached}",
+            "#{session_name}\t#{session_created}\t#{session_attached}\t#{@frago_sid}",
         ).splitlines()
 
-        harnesses: list[TmuxHarnessMeta] = []
+        candidates: list[tuple[str, float, int, str]] = []
         for line in lines:
-            parts = line.strip().split()
+            raw = line.strip()
+            if not raw:
+                continue
+            parts = raw.split("\t") if "\t" in raw else raw.split()
             if len(parts) < 3:
                 continue
-            name, created_str, attached_str = parts[0], parts[1], parts[2]
+            name, created_str, attached_str = parts[0].strip(), parts[1].strip(), parts[2].strip()
             if not name.startswith(_PREFIX):
                 continue
-
             try:
                 created_epoch = float(created_str)
             except ValueError:
@@ -427,27 +470,62 @@ class AgentHarnessLifecycleCoordinator:
                 attached_count = int(attached_str)
             except ValueError:
                 attached_count = 0
+            sid_tag = parts[3].strip() if len(parts) >= 4 else ""
+            candidates.append((name, created_epoch, attached_count, sid_tag))
 
-            pane_ansi = _run_tmux("capture-pane", "-p", "-e", "-t", name)
+        if not candidates:
+            return []
+
+        # 单条 list-panes -a 一次性拉齐全部承载窗格的前台命令与 PID（替代 N 次串行 list-panes）
+        pane_meta_by_name: dict[str, tuple[str, int | None]] = {}
+        pane_lines = _run_tmux(
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{pane_current_command}\t#{pane_pid}",
+        ).splitlines()
+        for pline in pane_lines:
+            raw_p = pline.strip()
+            if not raw_p:
+                continue
+            p_parts = raw_p.split("\t") if "\t" in raw_p else raw_p.split()
+            if len(p_parts) < 2:
+                continue
+            pname = p_parts[0].strip()
+            if not pname or pname in pane_meta_by_name:
+                continue
+            pcmd = p_parts[1].strip()
+            ppid: int | None = None
+            if len(p_parts) >= 3:
+                with contextlib.suppress(ValueError):
+                    ppid = int(p_parts[2].strip())
+            pane_meta_by_name[pname] = (pcmd, ppid)
+
+        # 并发抓屏线程池（单会话直接抓屏，多会话并发上限 8）
+        cand_names = [c[0] for c in candidates]
+        pane_ansi_by_name: dict[str, str] = {}
+        if len(cand_names) == 1:
+            n = cand_names[0]
+            pane_ansi_by_name[n] = _run_tmux("capture-pane", "-p", "-e", "-t", n)
+        else:
+            with ThreadPoolExecutor(max_workers=min(8, len(cand_names))) as pool:
+                captured = list(
+                    pool.map(
+                        lambda n: _run_tmux("capture-pane", "-p", "-e", "-t", n),
+                        cand_names,
+                    )
+                )
+            pane_ansi_by_name = dict(zip(cand_names, captured, strict=False))
+
+        harnesses: list[TmuxHarnessMeta] = []
+        for name, created_epoch, attached_count, sid_tag in candidates:
+            pane_ansi = pane_ansi_by_name.get(name, "")
             pane_text = tss._plain(pane_ansi) if hasattr(tss, "_plain") else pane_ansi
             label = name[len(_PREFIX) :]
 
-            session_id = tss._resolve_session_id(label, pane_text) or label
+            session_id = sid_tag or tss._resolve_session_id(label, pane_text) or label
             kernel = tss._detect_session_kernel(session_id)
-
-            # 获取前台命令与 pid
-            pane_info = _run_tmux(
-                "list-panes", "-t", name, "-F", "#{pane_current_command} #{pane_pid}"
-            )
-            pane_cmd = ""
-            pane_pid: int | None = None
-            if pane_info:
-                p_parts = pane_info.strip().split()
-                if len(p_parts) >= 1:
-                    pane_cmd = p_parts[0]
-                if len(p_parts) >= 2:
-                    with contextlib.suppress(ValueError):
-                        pane_pid = int(p_parts[1])
+            pane_cmd, pane_pid = pane_meta_by_name.get(name, ("", None))
 
             # 检查是否为借住模式宿主
             is_borrowed = False
@@ -570,13 +648,7 @@ class AgentHarnessLifecycleCoordinator:
         session_id = harness.session_id
 
         # 坏壳特殊收口分支：窗格已完全退回登录 shell，且无未决派发
-        is_dead_shell = harness.pane_command.lower() in (
-            "zsh",
-            "bash",
-            "sh",
-            "fish",
-            "dash",
-        )
+        is_dead_shell = harness.pane_command.lower() in _SHELL_NAMES
 
         # 检查业务轮次是否已终结
         try:
@@ -701,11 +773,23 @@ class AgentHarnessLifecycleCoordinator:
 
     # ── 内部辅助判据方法 ──────────────────────────────────────────────
 
-    def _has_active_child_processes(self, harness: TmuxHarnessMeta) -> bool:
-        """基于真实 OS 进程树判断承载窗格下是否存在活跃的非僵尸子进程。"""
+    def _has_active_child_processes(
+        self,
+        harness: TmuxHarnessMeta,
+        *,
+        process_table: dict[int, tuple[int, str, bool]] | None = None,
+    ) -> bool:
+        """基于真实 OS 进程树判断承载窗格下是否存在活跃的非僵尸子进程（单轮复用进程表快照）。"""
         if harness.pane_pid is None or harness.pane_pid <= 0:
             return False
-        return bool(_detect_active_child_pids(harness.pane_pid, pane_command=harness.pane_command))
+        table = process_table if process_table is not None else self._round_process_table
+        return bool(
+            _detect_active_child_pids(
+                harness.pane_pid,
+                pane_command=harness.pane_command,
+                process_table=table,
+            )
+        )
 
     def _update_pane_hash_tracker(
         self, harness: TmuxHarnessMeta, now: float

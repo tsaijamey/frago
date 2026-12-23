@@ -434,14 +434,17 @@ class PaTmuxRunner:
 
     def compact(self, session_key: str | None) -> bool:
         """向该 key 的常驻会话就地发 ``/compact`` slash 命令并提交（仅 tmux 会话适用）。"""
+        from frago.agent_driver.pane_lock import pane_write_lock
+
         key = self._key(session_key)
         if key in self._coreagent_keys:
             return False
         session = self._pool.peek(key)
         if session is None:
             return False
-        session.send_text("/compact")
-        session.send_keys("Enter")
+        with pane_write_lock(tmux_name=getattr(session, "tmux_name", None), session_id=key):
+            session.send_text("/compact")
+            session.send_keys("Enter")
         return True
 
     def evict(self, session_key: str | None) -> bool:

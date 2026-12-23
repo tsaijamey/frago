@@ -25,7 +25,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -73,6 +73,10 @@ class WarmSessionPool:
         )
         self._protect_grace_s = max(0.0, float(protect_grace_s))
         self._lock = threading.RLock()
+        # per-key 单飞初始化锁：同一规范 session_id 并发冷启动/接管严格串行，
+        # 不同会话键各自持有独立锁，冷启动完全并行互不阻塞。
+        self._inflight_locks: dict[str, threading.RLock] = {}
+        self._inflight_waiters: dict[str, int] = {}
         # OrderedDict 充当 LRU：末尾为最近使用。
         self._sessions: OrderedDict[str, TmuxAgentSession] = OrderedDict()
         # 别名 → 池里的真实键。见 ``alias``。
@@ -151,6 +155,29 @@ class WarmSessionPool:
         """等待在途后台异步驱逐收尾（供测试或有序关闭使用）。"""
         return self._evict_idle_event.wait(timeout=timeout_s)
 
+    @contextlib.contextmanager
+    def _single_flight(self, key: str) -> Iterator[None]:
+        """按规范键获取单飞锁，确保同一会话冷启动/接管不并发撞名，不同会话互不阻塞。"""
+        with self._lock:
+            slot_lock = self._inflight_locks.get(key)
+            if slot_lock is None:
+                slot_lock = threading.RLock()
+                self._inflight_locks[key] = slot_lock
+            self._inflight_waiters[key] = self._inflight_waiters.get(key, 0) + 1
+        slot_lock.acquire()
+        try:
+            yield
+        finally:
+            slot_lock.release()
+            with self._lock:
+                rem = self._inflight_waiters.get(key, 1) - 1
+                if rem <= 0:
+                    self._inflight_waiters.pop(key, None)
+                    if self._inflight_locks.get(key) is slot_lock:
+                        self._inflight_locks.pop(key, None)
+                else:
+                    self._inflight_waiters[key] = rem
+
     # ── 核心：取一个活会话（复用 / 重建 / 新建） ──────────────────────
     def acquire(
         self,
@@ -167,90 +194,128 @@ class WarmSessionPool:
     ) -> TmuxAgentSession:
         # 别名先翻成真实键：认领来的原生编号与新建时那个把手指的是同一个 TUI，
         # 不翻的话这里会为同一场会话再起一个 tmux（见 ``alias``）。
-        with self._lock:
-            session_id = self._aliases.get(session_id, session_id)
-            existing = self._sessions.get(session_id)
-        if existing is not None:
-            # 两问都要问：tmux 窗口在不在，以及里面那个 agent 还活着没有。只问前一个
-            # 会把"agent 退了、只剩 shell 壳"当成活会话复用——话打进去落在 shell 提示符
-            # 上，探针等不到任何东西，这一轮永久静默。
-            #
-            # 判据取 ``is not False``：只有**明确看见前台是 shell** 才丢弃。问不出来
-            # （tmux 这一拍不答）当成还活着——这是一场本进程自己起、一直在驱动的会话，
-            # 为一次瞬时查询失败把它杀了重建，正是要消灭的那种浪费。
-            if existing.is_alive() and existing.has_live_agent() is not False:
-                if origin is not None and existing.origin is None:
-                    existing.origin = origin
-                with self._lock:
-                    if self._sessions.get(session_id) is existing:
-                        self._sessions.move_to_end(session_id)  # 标记最近使用
-                        if self._protect_grace_s > 0:
-                            self._protected_until[session_id] = self._clock() + self._protect_grace_s
-                return existing
-            # 探测到崩溃 → 丢弃，走重建（可 resume 恢复）。
+        flight_key = self._key(session_id)
+        with self._single_flight(flight_key):
+            # 单飞锁内二次解析与 double-check：防止并发冷启动撞名或后写覆盖先写。
             with self._lock:
-                if self._sessions.get(session_id) is existing:
-                    del self._sessions[session_id]
-                    self._protected_until.pop(session_id, None)
+                canonical_key = self._aliases.get(session_id, session_id)
+                existing = self._sessions.get(canonical_key)
+            if existing is not None:
+                # 两问都要问：tmux 窗口在不在，以及里面那个 agent 还活着没有。只问前一个
+                # 会把"agent 退了、只剩 shell 壳"当成活会话复用——话打进去落在 shell 提示符
+                # 上，探针等不到任何东西，这一轮永久静默。
+                #
+                # 判据取 ``is not False``：只有**明确看见前台是 shell** 才丢弃。问不出来
+                # （tmux 这一拍不答）当成还活着——这是一场本进程自己起、一直在驱动的会话，
+                # 为一次瞬时查询失败把它杀了重建，正是要消灭的那种浪费。
+                if existing.is_alive() and existing.has_live_agent() is not False:
+                    if origin is not None and existing.origin is None:
+                        existing.origin = origin
+                    with self._lock:
+                        if self._sessions.get(canonical_key) is existing:
+                            self._sessions.move_to_end(canonical_key)  # 标记最近使用
+                            if self._protect_grace_s > 0:
+                                self._protected_until[canonical_key] = (
+                                    self._clock() + self._protect_grace_s
+                                )
+                    return existing
+                # 探测到崩溃 → 丢弃，走重建（可 resume 恢复）。
+                with self._lock:
+                    if self._sessions.get(canonical_key) is existing:
+                        del self._sessions[canonical_key]
+                        self._protected_until.pop(canonical_key, None)
 
-        driver = load_driver(agent_type)
-        merged_env = dict(self._default_env)
-        if env:
-            merged_env.update(env)
-        session = TmuxAgentSession(
-            session_id=session_id,
-            driver=driver,
-            cwd=cwd,
-            native_session_id=native_session_id,
-            conv_key=conv_key,
-            runner=self._runner,
-            env=merged_env or None,
-            model=model,
-            origin=origin,
-        )
-        # 内存池不认识这场会话，但同名 tmux 会话可能还在——服务重启就是这个状态：
-        # 池随进程没了，而 tmux 是独立守护进程，一场都不会跟着死。
-        #
-        # 这时**先问它里面那个 agent 还活着没有**，再决定接管还是重建：
-        #
-        # - 还活着 → **接管**。它就是这场会话本人（会话名由同一个编号派生），上下文
-        #   原样在那个 TUI 里。杀掉再 ``--resume`` 得到的是同一段上下文，代价却是十几
-        #   秒冷启动，而且它要是正干着活，那一轮的工具调用与后台 worker 一起丢——
-        #   人只会看到"它怎么从头开始了"。健康的会话 NEVER 杀了重来。
-        # - 只剩一个 shell 壳（agent 早退了）→ 清掉重建。直接 new-session 会撞名 exit 1，
-        #   而那个壳里的上下文也确实不存在了。
-        if session.is_alive():
-            # 这里判据取 ``is True``：只有**明确看见 agent 还在跑**才接管。这一场不是
-            # 本进程起的，问不出来就等于不知道那个窗口里现在是什么——宁可多花十几秒
-            # 重建，也不能把用户的话打进一个没人接的窗口然后静默到超时。
-            if session.has_live_agent() is True:
-                self._adopt(session)
-                self._insert_and_trigger_evict(session, session_id)
-                return session
-            self._safe_close(session)
-        session.open()
-        if resume_hook is not None:
-            resume_hook(session)
-        self._insert_and_trigger_evict(session, session_id)
-        return session
+            driver = load_driver(agent_type)
+            merged_env = dict(self._default_env)
+            if env:
+                merged_env.update(env)
+            session = TmuxAgentSession(
+                session_id=canonical_key,
+                driver=driver,
+                cwd=cwd,
+                native_session_id=native_session_id,
+                conv_key=conv_key,
+                runner=self._runner,
+                env=merged_env or None,
+                model=model,
+                origin=origin,
+            )
+            # 若该会话已绑定原生编号且对应别名已在池中存活，直接复用既有句柄。
+            bound_id = session.bound_native_session_id()
+            if bound_id and bound_id != canonical_key:
+                with self._lock:
+                    bound_key = self._aliases.get(bound_id, bound_id)
+                    bound_existing = self._sessions.get(bound_key)
+                if (
+                    bound_existing is not None
+                    and bound_existing.is_alive()
+                    and bound_existing.has_live_agent() is not False
+                ):
+                    with self._lock:
+                        if self._sessions.get(bound_key) is bound_existing:
+                            self._aliases[canonical_key] = bound_key
+                            self._sessions.move_to_end(bound_key)
+                            if self._protect_grace_s > 0:
+                                self._protected_until[bound_key] = (
+                                    self._clock() + self._protect_grace_s
+                                )
+                    return bound_existing
 
-    def _insert_and_trigger_evict(self, session: TmuxAgentSession, session_id: str) -> None:
+            # 内存池不认识这场会话，但同名 tmux 会话可能还在——服务重启就是这个状态：
+            # 池随进程没了，而 tmux 是独立守护进程，一场都不会跟着死。
+            #
+            # 这时**先问它里面那个 agent 还活着没有**，再决定接管还是重建：
+            #
+            # - 还活着 → **接管**。它就是这场会话本人（会话名由同一个编号派生），上下文
+            #   原样在那个 TUI 里。杀掉再 ``--resume`` 得到的是同一段上下文，代价却是十几
+            #   秒冷启动，而且它要是正干着活，那一轮的工具调用与后台 worker 一起丢——
+            #   人只会看到"它怎么从头开始了"。健康的会话 NEVER 杀了重来。
+            # - 只剩一个 shell 壳（agent 早退了）→ 清掉重建。直接 new-session 会撞名 exit 1，
+            #   而那个壳里的上下文也确实不存在了。
+            if session.is_alive():
+                # 这里判据取 ``is True``：只有**明确看见 agent 还在跑**才接管。这一场不是
+                # 本进程起的，问不出来就等于不知道那个窗口里现在是什么——宁可多花十几秒
+                # 重建，也不能把用户的话打进一个没人接的窗口然后静默到超时。
+                if session.has_live_agent() is True:
+                    self._adopt(session)
+                    return self._insert_and_trigger_evict(session, canonical_key)
+                self._safe_close(session)
+            session.open()
+            if resume_hook is not None:
+                resume_hook(session)
+            return self._insert_and_trigger_evict(session, canonical_key)
+
+    def _insert_and_trigger_evict(
+        self, session: TmuxAgentSession, session_id: str
+    ) -> TmuxAgentSession:
         """将刚就绪/接管的会话登记进池并触发超容驱逐（异步模式下绝不阻塞 open->submit 关键路径）。"""
         bound_id = session.bound_native_session_id()
+        duplicate_to_close: TmuxAgentSession | None = None
+        winner = session
         with self._lock:
-            self._sessions[session_id] = session
-            if bound_id and bound_id != session_id:
-                self._aliases[bound_id] = session_id
-            self._sessions.move_to_end(session_id)
-            if self._protect_grace_s > 0:
-                self._protected_until[session_id] = self._clock() + self._protect_grace_s
+            existing = self._sessions.get(session_id)
+            if existing is not None and existing is not session:
+                # 极端并发别名竞态下不覆写先入槽的活句柄，保留先入槽者并关闭多余副本
+                winner = existing
+                duplicate_to_close = session
+            else:
+                self._sessions[session_id] = session
+                if bound_id and bound_id != session_id:
+                    self._aliases[bound_id] = session_id
+                self._sessions.move_to_end(session_id)
+                if self._protect_grace_s > 0:
+                    self._protected_until[session_id] = self._clock() + self._protect_grace_s
             over_capacity = len(self._sessions) > self._max_size
+        if duplicate_to_close is not None:
+            self._safe_close(duplicate_to_close)
+            return winner
         if not over_capacity:
-            return
+            return winner
         if self._async_evict:
             self._schedule_async_evict()
         else:
             self._evict_if_needed(protect=session_id)
+        return winner
 
     def _register_bound_alias(self, session: TmuxAgentSession, session_id: str) -> None:
         """若会话已绑定真实原生编号，补齐热池别名映射，使按真编号与业务键均可命中同一句柄。"""

@@ -13,6 +13,7 @@ from frago.agent_driver.tmux_session import (
     TmuxSendError,
     TmuxStartupError,
     TmuxTextEncodingError,
+    TmuxUnavailableError,
     TurnResult,
 )
 from frago.agent_driver.transcript import persist_turn_result, write_turn
@@ -24,6 +25,7 @@ __all__ = [
     "TmuxSendError",
     "TmuxStartupError",
     "TmuxTextEncodingError",
+    "TmuxUnavailableError",
     "TurnResult",
     "WarmSessionPool",
     "has_native_transcript",

@@ -193,14 +193,14 @@ def test_submit_sends_exactly_one_enter() -> None:
     assert sum(1 for k in fake.sent_keys() if k[-1] == "Enter") == 1
 
 
-def test_submit_resends_text_when_not_rendered_in_box() -> None:
-    """渲染时序：重抓 pane 没看到文本就补发一次，Enter 仍只发一次。"""
+def test_submit_never_double_sends_when_text_not_visible_in_pane() -> None:
+    """严禁读屏未见原文整段补打翻倍：多行/折行/滚出可见区时正文只发一次，Enter 也只发一次。"""
     driver = load_driver("opencode")
     fake = FakeTmux(["empty box"])
     sess = _session(fake)
-    driver.submit(sess, "hello there")
-    literal = [k for k in fake.sent_keys() if "-l" in k and k[-1] == "hello there"]
-    assert len(literal) == 2
+    driver.submit(sess, "hello there\nsecond line wrapped")
+    literal = [k for k in fake.sent_keys() if "-l" in k and k[-1] == "hello there\nsecond line wrapped"]
+    assert len(literal) == 1
     assert sum(1 for k in fake.sent_keys() if k[-1] == "Enter") == 1
 
 

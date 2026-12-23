@@ -39,6 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from frago.agent_driver.tmux_cmd import build_tmux_argv
 from frago.ontology.projectors import (
     CAPABILITY_ADAPTED,
     CAPABILITY_FALLBACK,
@@ -112,6 +113,7 @@ class TmuxWaitingInfo:
     """「For you」要的那几项，给会话页每 15 秒问一次。
 
     与 ``TmuxSessionInfo`` 同源同判据，少了内存和截取——那两样只有人点开浮窗才要。
+    显式携带 ``capability_level`` 与 ``unsupported_reason`` 闭环三级降级链 Level 3。
     """
 
     name: str
@@ -121,6 +123,8 @@ class TmuxWaitingInfo:
     stop_reason: str | None
     last_stop_at: str | None
     closing_text: str
+    capability_level: str = CAPABILITY_UNSUPPORTED
+    unsupported_reason: str | None = None
 
 
 # 收尾原话留多长。前端还要从里面挑出问句那一句，给短了就挑不着。
@@ -131,7 +135,7 @@ def _tmux(*args: str) -> str:
     """跑一条 tmux 命令拿标准输出；失败返回空串（tmux 没起来也算「零个会话」）。"""
     try:
         proc = subprocess.run(
-            ["tmux", *args], capture_output=True, text=True, timeout=10
+            build_tmux_argv(*args), capture_output=True, text=True, timeout=10
         )
     except (OSError, subprocess.SubprocessError) as e:
         logger.debug("tmux %s failed: %s", args[:1], e)
@@ -139,8 +143,32 @@ def _tmux(*args: str) -> str:
     return proc.stdout
 
 
+def _session_sid_map() -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """单条 ``list-sessions`` 同时拿全会话名列表、``@frago_sid -> session_name`` 与
+    ``session_name -> @frago_sid`` 映射，支撑 O(1) 反查。"""
+    names: list[str] = []
+    sid_to_name: dict[str, str] = {}
+    name_to_sid: dict[str, str] = {}
+    for line in _tmux("list-sessions", "-F", "#{session_name}\t#{@frago_sid}").splitlines():
+        if not line:
+            continue
+        name, sep, sid_tag = line.partition("\t")
+        name = name.strip()
+        if not name:
+            continue
+        names.append(name)
+        tag = sid_tag.strip() if sep else ""
+        if tag:
+            name_to_sid[name] = tag
+            sid_to_name.setdefault(tag, name)
+    return names, sid_to_name, name_to_sid
+
+
 def _session_names() -> list[str]:
     return [n for n in _tmux("list-sessions", "-F", "#{session_name}").splitlines() if n]
+
+
+_DEFAULT_SESSION_NAMES_FN = _session_names
 
 
 def _resolve_session_id(label: str, pane: str) -> str | None:
@@ -255,16 +283,42 @@ def _closing_text(text: str, limit: int = CLOSING_CHARS) -> str:
     return "…" + body[-limit:].lstrip()
 
 
+def _pane_snapshot() -> tuple[dict[str, str], dict[str, list[int]], dict[str, bool]]:
+    """单条 ``list-panes -a`` 合并采集每场会话的前台命令、PID 列表与窗格死亡态。"""
+    commands: dict[str, str] = {}
+    pids: dict[str, list[int]] = {}
+    dead_flags: dict[str, list[bool]] = {}
+    for line in _tmux(
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{pane_current_command}\t#{pane_pid}\t#{pane_dead}",
+    ).splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        name = parts[0].strip()
+        if not name:
+            continue
+        cmd = parts[1].strip()
+        if name not in commands:
+            commands[name] = cmd
+        if len(parts) >= 3 and parts[2].strip():
+            with contextlib.suppress(ValueError):
+                pids.setdefault(name, []).append(int(parts[2].strip()))
+        is_dead = len(parts) >= 4 and parts[3].strip() == "1"
+        dead_flags.setdefault(name, []).append(is_dead)
+    all_dead = {name: (bool(flags) and all(flags)) for name, flags in dead_flags.items()}
+    return commands, pids, all_dead
+
+
 def _pane_commands() -> dict[str, str]:
     """每场 tmux 会话窗格前台在跑什么，一条 ``list-panes`` 拿全。"""
-    out: dict[str, str] = {}
-    for line in _tmux(
-        "list-panes", "-a", "-F", "#{session_name}\t#{pane_current_command}"
-    ).splitlines():
-        name, _, command = line.partition("\t")
-        if name and name not in out:
-            out[name] = command.strip()
-    return out
+    commands, _, _ = _pane_snapshot()
+    return commands
+
+
+_DEFAULT_PANE_COMMANDS_FN = _pane_commands
 
 
 def _client_alive(command: str | None) -> bool | None:
@@ -755,11 +809,15 @@ def _pending_caller_session_ids(open_names: list[str] | set[str] | None = None) 
 def list_waiting() -> list[TmuxWaitingInfo]:
     """「For you」待输入判定清单，接入 Agent Ontology 三级降级回退链：
 
-    1. native/adapted（Claude）：100% 保持原有专用探针与转录判定逻辑不变；
-    2. fallback（agy / codex / opencode）：通用启发式兜底探针（3 秒静默 + 末条回复完工 + O(1) 缓存）；
-    3. unsupported / 未知：返回 None，不挂标签。
+    1. native/adapted（Claude / Codex / CoreAgent）：100% 保持原有专用探针与转录判定逻辑不变；
+    2. fallback（agy / opencode 等）：通用启发式兜底探针（3 秒静默 + 末条回复完工 + O(1) 缓存）；
+    3. unsupported / 未知：返回 None 并显式携带 ``capability_level`` 与 ``unsupported_reason``。
     """
-    names = _session_names()
+    if _session_names is _DEFAULT_SESSION_NAMES_FN:
+        names, _, name_to_sid = _session_sid_map()
+    else:
+        names = _session_names()
+        name_to_sid = {}
     commands = _pane_commands()
     pending_callers = _pending_caller_session_ids(open_names=names)
     frago_names = [n for n in names if n.startswith(_PREFIX)]
@@ -781,14 +839,40 @@ def list_waiting() -> list[TmuxWaitingInfo]:
     for name in names:
         if not name.startswith(_PREFIX):
             alive = _client_alive(commands.get(name))
-            rows.append(TmuxWaitingInfo(name, None, alive, None, None, None, ""))
+            rows.append(
+                TmuxWaitingInfo(
+                    name,
+                    None,
+                    alive,
+                    None,
+                    None,
+                    None,
+                    "",
+                    capability_level=CAPABILITY_UNSUPPORTED,
+                    unsupported_reason="non_frago_session",
+                )
+            )
             continue
         pane_ansi = pane_by_name.get(name, "")
-        session_id = _resolve_session_id(name[len(_PREFIX) :], _plain(pane_ansi))
+        session_id = name_to_sid.get(name) or _resolve_session_id(
+            name[len(_PREFIX) :], _plain(pane_ansi)
+        )
         alive = _client_alive(commands.get(name))
 
         if not session_id:
-            rows.append(TmuxWaitingInfo(name, None, alive, None, None, None, ""))
+            rows.append(
+                TmuxWaitingInfo(
+                    name,
+                    None,
+                    alive,
+                    None,
+                    None,
+                    None,
+                    "",
+                    capability_level=CAPABILITY_UNSUPPORTED,
+                    unsupported_reason="unresolved_session_id",
+                )
+            )
             continue
 
         kernel = _detect_session_kernel(session_id)
@@ -798,7 +882,19 @@ def list_waiting() -> list[TmuxWaitingInfo]:
             if kernel == "codex":
                 verdict_tuple = _codex_adapted_verdict(session_id, pane_ansi, alive)
                 if verdict_tuple is None:
-                    rows.append(TmuxWaitingInfo(name, session_id, alive, None, None, None, ""))
+                    rows.append(
+                        TmuxWaitingInfo(
+                            name,
+                            session_id,
+                            alive,
+                            None,
+                            None,
+                            None,
+                            "",
+                            capability_level=cap_level,
+                            unsupported_reason="transcript_not_found",
+                        )
+                    )
                     continue
                 raw_awaiting, stop_reason, last_stop_at, text = verdict_tuple
                 awaiting = False if session_id in pending_callers else raw_awaiting
@@ -811,6 +907,8 @@ def list_waiting() -> list[TmuxWaitingInfo]:
                         stop_reason=stop_reason,
                         last_stop_at=last_stop_at,
                         closing_text=_closing_text(text),
+                        capability_level=cap_level,
+                        unsupported_reason=None,
                     )
                 )
                 continue
@@ -818,7 +916,19 @@ def list_waiting() -> list[TmuxWaitingInfo]:
             # 第一级：Claude / CoreAgent 专属探针（100% 保持存量行为）
             path = _transcript_path(session_id)
             if path is None:
-                rows.append(TmuxWaitingInfo(name, session_id, alive, None, None, None, ""))
+                rows.append(
+                    TmuxWaitingInfo(
+                        name,
+                        session_id,
+                        alive,
+                        None,
+                        None,
+                        None,
+                        "",
+                        capability_level=cap_level,
+                        unsupported_reason="transcript_not_found",
+                    )
+                )
                 continue
             stop_reason, last_stop_at, text = _transcript_tail(path)
             awaiting = (
@@ -835,6 +945,8 @@ def list_waiting() -> list[TmuxWaitingInfo]:
                     stop_reason=stop_reason,
                     last_stop_at=last_stop_at,
                     closing_text=_closing_text(text),
+                    capability_level=cap_level,
+                    unsupported_reason=None,
                 )
             )
         elif cap_level == CAPABILITY_FALLBACK:
@@ -859,11 +971,12 @@ def list_waiting() -> list[TmuxWaitingInfo]:
                     stop_reason=stop_reason,
                     last_stop_at=last_stop_at,
                     closing_text=closing,
+                    capability_level=CAPABILITY_FALLBACK,
+                    unsupported_reason=None,
                 )
             )
         else:
             # 第三级：CAPABILITY_UNSUPPORTED 或未知内核
-            _ = CAPABILITY_UNSUPPORTED
             rows.append(
                 TmuxWaitingInfo(
                     name=name,
@@ -873,6 +986,8 @@ def list_waiting() -> list[TmuxWaitingInfo]:
                     stop_reason=None,
                     last_stop_at=None,
                     closing_text="",
+                    capability_level=CAPABILITY_UNSUPPORTED,
+                    unsupported_reason=f"awaiting_input_probe_unsupported:{kernel}",
                 )
             )
     return rows
@@ -1004,16 +1119,11 @@ def memory_by_pid() -> dict[int, int]:
 
 
 def _pane_pids() -> dict[str, list[int]]:
-    out: dict[str, list[int]] = {}
-    for line in _tmux("list-panes", "-a", "-F", "#{session_name} #{pane_pid}").splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        try:
-            out.setdefault(parts[0], []).append(int(parts[1]))
-        except ValueError:
-            continue
-    return out
+    _, pids, _ = _pane_snapshot()
+    return pids
+
+
+_DEFAULT_PANE_PIDS_FN = _pane_pids
 
 
 _GENERIC_FALLBACK_BUSY = re.compile(
@@ -1025,48 +1135,84 @@ _GENERIC_FALLBACK_BUSY = re.compile(
 )
 
 
-def _is_busy(pane: str, kernel: str = "unknown", session_id: str = "") -> bool:
-    """按五内核统一适配器生命周期能力切面派发终端忙碌探测，单一事实源收口。
+@dataclass(frozen=True)
+class BusyProbeResult:
+    """忙碌探针的结构化结果，显式闭环三级降级链 Level 3 的 capability_level 与 unsupported_reason。"""
 
-    优先委托 KernelSessionAdapter.probe_harness_idle（传入真实 session_id 时结合落盘
-    转录闭合态判忙，未提供时回退虚拟 ID ``"__check_busy__"`` 仅做窗格级探测）；
-    若未注册或异常，回退至无副作用通用转轮与中断提示探针。
-    """
+    is_busy: bool
+    capability_level: str = CAPABILITY_UNSUPPORTED
+    unsupported_reason: str | None = None
+
+
+def probe_session_terminal_busy(
+    pane: str, kernel: str = "unknown", session_id: str = ""
+) -> BusyProbeResult:
+    """按五内核统一适配器能力切面探测终端忙碌态，显式返回能力等级与 Level 3 不支持原因。"""
+    normalized = (kernel or "unknown").strip().lower()
+    cap_key = "claude" if normalized == "claude-code" else normalized
+    cap_level = get_agent_capability_level(cap_key, "busy_probe")
+    unsupported_reason = (
+        f"busy_probe_unsupported:{normalized}" if cap_level == CAPABILITY_UNSUPPORTED else None
+    )
+
     sid_clean = (session_id or "").strip()
     if not pane and not sid_clean:
-        return False
+        return BusyProbeResult(
+            is_busy=False,
+            capability_level=cap_level,
+            unsupported_reason=unsupported_reason,
+        )
     try:
         from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-        normalized = (kernel or "unknown").strip().lower()
-        if normalized in ("claude", "claude-code"):
-            normalized = "claude-code"
-
-        adapter = get_kernel_session_adapter(normalized)
+        adapter_key = "claude-code" if normalized in ("claude", "claude-code") else normalized
+        adapter = get_kernel_session_adapter(adapter_key)
         verdict = adapter.probe_harness_idle(
             sid_clean or "__check_busy__", pane_text=pane
         )
-        return bool(verdict.is_busy or verdict.has_running_subshells)
+        return BusyProbeResult(
+            is_busy=bool(verdict.is_busy or verdict.has_running_subshells),
+            capability_level=cap_level,
+            unsupported_reason=unsupported_reason,
+        )
     except Exception:
         pass
 
     if not pane:
-        return False
+        return BusyProbeResult(
+            is_busy=False,
+            capability_level=cap_level,
+            unsupported_reason=unsupported_reason,
+        )
 
     try:
-        normalized = (kernel or "unknown").strip().lower()
-        cap_level = get_agent_capability_level(normalized, "busy_probe")
-
         if cap_level in (CAPABILITY_NATIVE, CAPABILITY_ADAPTED):
             from frago.agent_driver.driver import registered_drivers
 
-            driver = registered_drivers().get(normalized)
+            driver = registered_drivers().get(cap_key)
             if driver is not None and driver.facets.busy_probe.is_busy is not None:
-                return bool(driver.facets.busy_probe.is_busy(pane))
+                return BusyProbeResult(
+                    is_busy=bool(driver.facets.busy_probe.is_busy(pane)),
+                    capability_level=cap_level,
+                    unsupported_reason=None,
+                )
 
-        return _GENERIC_FALLBACK_BUSY.search(pane) is not None
+        return BusyProbeResult(
+            is_busy=_GENERIC_FALLBACK_BUSY.search(pane) is not None,
+            capability_level=cap_level,
+            unsupported_reason=unsupported_reason,
+        )
     except Exception:  # noqa: BLE001 — 判不出忙就当忙，宁可少关一个也不误杀
-        return True
+        return BusyProbeResult(
+            is_busy=True,
+            capability_level=cap_level,
+            unsupported_reason=unsupported_reason,
+        )
+
+
+def _is_busy(pane: str, kernel: str = "unknown", session_id: str = "") -> bool:
+    """按五内核统一适配器生命周期能力切面派发终端忙碌探测，单一事实源收口。"""
+    return probe_session_terminal_busy(pane, kernel=kernel, session_id=session_id).is_busy
 
 
 check_session_terminal_busy = _is_busy
@@ -1089,13 +1235,37 @@ def list_sessions(*, excerpt_chars: int = DEFAULT_EXCERPT_CHARS) -> list[TmuxSes
     """
     from frago.session import transcript_completion as tc
 
-    names = _session_names()
-    pids = _pane_pids()
+    if _session_names is _DEFAULT_SESSION_NAMES_FN:
+        names, _, name_to_sid = _session_sid_map()
+    else:
+        names = _session_names()
+        name_to_sid = {}
+
+    if _pane_pids is _DEFAULT_PANE_PIDS_FN and _pane_commands is _DEFAULT_PANE_COMMANDS_FN:
+        commands, pids, _ = _pane_snapshot()
+    else:
+        pids = _pane_pids()
+        commands = _pane_commands()
+
     mem = _memory_mb()
     managed = _managed_ids()
-    commands = _pane_commands()
     pending_callers = _pending_caller_session_ids(open_names=names)
     now = time.time()
+
+    # 并发抓屏线程池（避免 N 会话全串行 capture-pane）
+    pane_by_name: dict[str, str] = {}
+    if len(names) == 1:
+        n = names[0]
+        pane_by_name[n] = _tmux("capture-pane", "-p", "-e", "-t", n)
+    elif len(names) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
+            captured = list(
+                pool.map(
+                    lambda n: _tmux("capture-pane", "-p", "-e", "-t", n),
+                    names,
+                )
+            )
+        pane_by_name = dict(zip(names, captured, strict=False))
 
     rows: list[TmuxSessionInfo] = []
     for name in names:
@@ -1104,9 +1274,13 @@ def list_sessions(*, excerpt_chars: int = DEFAULT_EXCERPT_CHARS) -> list[TmuxSes
         label = name[len(_PREFIX) :] if name.startswith(_PREFIX) else name
 
         # 带颜色读一次：纯文字给认编号、判忙用，颜色留给「停在待输入态」那一问
-        pane_ansi = _tmux("capture-pane", "-p", "-e", "-t", name)
+        pane_ansi = pane_by_name.get(name, "")
         pane = _plain(pane_ansi)
-        session_id = _resolve_session_id(label, pane) if name.startswith(_PREFIX) else None
+        session_id = (
+            (name_to_sid.get(name) or _resolve_session_id(label, pane))
+            if name.startswith(_PREFIX)
+            else None
+        )
         alive = _client_alive(commands.get(name))
 
         stop_reason: str | None = None
@@ -1135,11 +1309,13 @@ def list_sessions(*, excerpt_chars: int = DEFAULT_EXCERPT_CHARS) -> list[TmuxSes
                 else:
                     path = _transcript_path(session_id)
                     if path is not None:
-                        # 认得出记录才是 Claude Code 会话，才套它的就绪判据
+                        # 透传完整 kernel 与 session_id，避免 coreagent 会话错误落入 claude 探针
                         awaiting = (
                             False
                             if session_id in pending_callers
-                            else _awaiting_input(pane_ansi, alive)
+                            else _awaiting_input(
+                                pane_ansi, alive, kernel=kernel, session_id=session_id
+                            )
                         )
                         try:
                             verdict = tc.evaluate_file(path)
@@ -1255,7 +1431,7 @@ def close_sessions(names: list[str]) -> list[dict]:
                 else:
                     # 兜底确保同名 tmux 窗口（或 CLI 单轮 worker 的窗口）也被清掉
                     proc = subprocess.run(
-                        ["tmux", "kill-session", "-t", name],
+                        build_tmux_argv("kill-session", "-t", name),
                         capture_output=True,
                         text=True,
                         timeout=10,
@@ -1292,7 +1468,7 @@ def close_sessions(names: list[str]) -> list[dict]:
                     error = "当前终端为宿主机共享终端，未能退回宿主命令行"
             else:
                 proc = subprocess.run(
-                    ["tmux", "kill-session", "-t", name],
+                    build_tmux_argv("kill-session", "-t", name),
                     capture_output=True,
                     text=True,
                     timeout=10,
@@ -1338,7 +1514,11 @@ def find_for_session(session_id: str) -> TmuxSessionLink | None:
     if not sid:
         return None
 
-    names = _session_names()
+    if _session_names is _DEFAULT_SESSION_NAMES_FN:
+        names, sid_to_name, _ = _session_sid_map()
+    else:
+        names = _session_names()
+        sid_to_name = {}
     if not names:
         return None
 
@@ -1351,6 +1531,10 @@ def find_for_session(session_id: str) -> TmuxSessionLink | None:
     if expected in names:
         hit = expected
         pane = _tmux("capture-pane", "-p", "-t", expected)
+    elif sid in sid_to_name:
+        # O(1) 经 tmux 会话用户选项 @frago_sid 精确反查（消除全量串行扫屏退化）
+        hit = sid_to_name[sid]
+        pane = _tmux("capture-pane", "-p", "-t", hit)
     else:
         for name in names:
             if not name.startswith(_PREFIX):
@@ -1373,6 +1557,9 @@ def find_for_session(session_id: str) -> TmuxSessionLink | None:
         managed=sid in _managed_ids(),
         memory_mb=sum(mem.get(p, 0) for p in pids),
     )
+
+
+_DEFAULT_FIND_FOR_SESSION_FN = find_for_session
 
 
 def open_session_names() -> set[str]:
@@ -1439,32 +1626,107 @@ def capture_session_terminal(session_id: str, *, lines: int = 500) -> dict:
             "unmount_reason": "not_mounted",
         }
 
-    link = find_for_session(sid)
-    if link is not None:
-        raw = _tmux("capture-pane", "-p", "-e", "-S", f"-{clamped_lines}", "-t", link.name)
-        pane_cmd = _pane_commands().get(link.name) or ""
-        client_alive = _client_alive(pane_cmd)
-        busy = link.busy
-        if sid.startswith("core_"):
-            with contextlib.suppress(Exception):
-                from frago.server.services import coreagent_runner
+    if find_for_session is _DEFAULT_FIND_FOR_SESSION_FN and _session_names is _DEFAULT_SESSION_NAMES_FN:
+        # 高频终端轮询快速路径（每 2s 轮询）：单条 list-panes -a + 单条 capture-pane = 2 次 spawn，
+        # 跳过无关的全机 ps 内存扫描与重复抓屏（原 6 次/2s → 2 次/2s）。
+        from frago.agent_driver.tmux_session import tmux_name_for
 
-                busy = busy or coreagent_runner.busy(sid)
-        content = "\n".join((raw or "").splitlines()).rstrip()
-        return {
-            "session_id": sid,
-            "alive": True,
-            "tmux_name": link.name,
-            "pane_command": pane_cmd,
-            "client_alive": client_alive,
-            "busy": busy,
-            "memory_mb": link.memory_mb,
-            "source": "tmux",
-            "content": content,
-            "hosting_mode": "tmux",
-            "resumable": True,
-            "unmount_reason": None,
-        }
+        expected = tmux_name_for(sid)
+        pane_rows: dict[str, tuple[str, bool]] = {}
+        sid_to_name: dict[str, str] = {}
+        for line in _tmux(
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{@frago_sid}\t#{pane_current_command}\t#{pane_dead}",
+        ).splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            sname = parts[0].strip()
+            if not sname:
+                continue
+            tag = parts[1].strip()
+            cmd = parts[2].strip()
+            dead = len(parts) >= 4 and parts[3].strip() == "1"
+            if sname not in pane_rows:
+                pane_rows[sname] = (cmd, dead)
+            if tag:
+                sid_to_name.setdefault(tag, sname)
+
+        hit_name: str | None = None
+        raw = ""
+        if expected in pane_rows and not pane_rows[expected][1]:
+            hit_name = expected
+            raw = _tmux("capture-pane", "-p", "-e", "-S", f"-{clamped_lines}", "-t", hit_name)
+        elif sid in sid_to_name and not pane_rows.get(sid_to_name[sid], ("", True))[1]:
+            hit_name = sid_to_name[sid]
+            raw = _tmux("capture-pane", "-p", "-e", "-S", f"-{clamped_lines}", "-t", hit_name)
+        else:
+            # 历史未挂 @frago_sid 会话兜底
+            for sname, (_, dead) in pane_rows.items():
+                if dead or not sname.startswith(_PREFIX):
+                    continue
+                cand_raw = _tmux(
+                    "capture-pane", "-p", "-e", "-S", f"-{clamped_lines}", "-t", sname
+                )
+                if _resolve_session_id(sname[len(_PREFIX) :], _plain(cand_raw)) == sid:
+                    hit_name = sname
+                    raw = cand_raw
+                    break
+
+        if hit_name is not None:
+            pane_cmd = pane_rows.get(hit_name, ("", False))[0]
+            client_alive = _client_alive(pane_cmd)
+            kernel = _detect_session_kernel(sid)
+            busy = _is_busy(_plain(raw), kernel=kernel, session_id=sid)
+            if sid.startswith("core_"):
+                with contextlib.suppress(Exception):
+                    from frago.server.services import coreagent_runner
+
+                    busy = busy or coreagent_runner.busy(sid)
+            content = "\n".join((raw or "").splitlines()).rstrip()
+            return {
+                "session_id": sid,
+                "alive": True,
+                "tmux_name": hit_name,
+                "pane_command": pane_cmd,
+                "client_alive": client_alive,
+                "busy": busy,
+                "memory_mb": 0,
+                "source": "tmux",
+                "content": content,
+                "hosting_mode": "tmux",
+                "resumable": True,
+                "unmount_reason": None,
+            }
+    else:
+        link = find_for_session(sid)
+        if link is not None:
+            raw = _tmux("capture-pane", "-p", "-e", "-S", f"-{clamped_lines}", "-t", link.name)
+            pane_cmd = _pane_commands().get(link.name) or ""
+            client_alive = _client_alive(pane_cmd)
+            busy = link.busy
+            if sid.startswith("core_"):
+                with contextlib.suppress(Exception):
+                    from frago.server.services import coreagent_runner
+
+                    busy = busy or coreagent_runner.busy(sid)
+            content = "\n".join((raw or "").splitlines()).rstrip()
+            return {
+                "session_id": sid,
+                "alive": True,
+                "tmux_name": link.name,
+                "pane_command": pane_cmd,
+                "client_alive": client_alive,
+                "busy": busy,
+                "memory_mb": link.memory_mb,
+                "source": "tmux",
+                "content": content,
+                "hosting_mode": "tmux",
+                "resumable": True,
+                "unmount_reason": None,
+            }
 
     if sid.startswith("core_"):
         from frago.agent_driver.coreagent_pane_host import read_saved_pane_log
@@ -1511,6 +1773,7 @@ def as_dicts(rows: list[TmuxSessionInfo] | list[TmuxWaitingInfo]) -> list[dict]:
 __all__ = [
     "CLOSING_CHARS",
     "DEFAULT_EXCERPT_CHARS",
+    "BusyProbeResult",
     "TmuxSessionInfo",
     "TmuxSessionLink",
     "TmuxWaitingInfo",
@@ -1521,4 +1784,5 @@ __all__ = [
     "list_sessions",
     "list_waiting",
     "open_session_names",
+    "probe_session_terminal_busy",
 ]

@@ -51,6 +51,13 @@ class TranscriptSource(Protocol):
         """
         ...
 
+    def progress_token(self) -> tuple[object, ...] | None:
+        """可选公共进度指纹接口：返回 O(1) 可比较令牌供轮询防抖判定转录是否仍在推进。
+
+        未知或尚未就绪时返回 None，NEVER 抛异常。
+        """
+        ...
+
 
 class JsonlTranscriptSource:
     """JSONL 文件版记录来源（claude）。
@@ -80,6 +87,29 @@ class JsonlTranscriptSource:
     def native_session_id(self) -> str | None:
         """文件名去掉扩展名**就是** agent 的原生会话 id（driver 启动时用的那个）。"""
         return self._path.stem if self._path is not None else None
+
+    def progress_token(self) -> tuple[object, ...] | None:
+        """返回当前转录文件的 O(1) stat 进度指纹（路径、字节数、修改纳秒），避免外部反射私有方法。
+
+        文件已锁定时直接 stat，不再重复触发 ``path_provider`` 的目录扫描/认领开销。
+        """
+        path = self._path
+        if path is None:
+            path = self._resolve_path()
+        if path is None:
+            return None
+        try:
+            st = path.stat()
+        except OSError:
+            # 路径可能已轮转或临时不可达，回退重新解析一次
+            path = self._resolve_path()
+            if path is None:
+                return None
+            try:
+                st = path.stat()
+            except OSError:
+                return None
+        return ("file", str(path), int(st.st_size), int(st.st_mtime_ns))
 
     def _resolve_path(self) -> Path | None:
         """问 driver 要路径；换了文件就把偏移归零（新文件从头读）。"""

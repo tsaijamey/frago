@@ -64,6 +64,7 @@ def test_agent_driver_facets_structure() -> None:
         "busy_probe",
         "context_watermark",
         "hook_injection",
+        "subscription_probe",
     }
 
 

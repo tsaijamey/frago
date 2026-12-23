@@ -260,7 +260,16 @@ def _launch(ctx: LaunchCtx) -> str:
 
 
 def _dismiss_update_modal(session: TmuxAgentSession) -> None:
+    from frago.agent_driver.tmux_cmd import soft_interrupt_escape_delay_s
+
+    esc_runner = None
+    if not getattr(session, "_native_client", True):
+        run_fn = getattr(session, "_run", None)
+        if callable(run_fn):
+            esc_runner = run_fn
+    delay_s = soft_interrupt_escape_delay_s(runner=esc_runner)
     session.send_keys("Escape")
+    session._sleep(delay_s)
 
 
 def _poll_until(session: TmuxAgentSession, probe: Callable[[], bool], window_s: float) -> bool:
@@ -278,14 +287,26 @@ def _poll_until(session: TmuxAgentSession, probe: Callable[[], bool], window_s: 
         session._sleep(session._poll_interval_s)
 
 
+_CLAIM_TICK_MISS: MutableMapping[TmuxAgentSession, int] = WeakKeyDictionary()
+
+
 def _remember_claim_anchor(session: TmuxAgentSession, since_ms: int, prompt_tail: str) -> None:
-    """记下认领的依据：起算点（首次提交前一刻）与那次提交的提示词尾段。已记过就不动。
+    """记下认领的依据：起算点（首次提交前一刻，并与 tmux 创建时刻取较早者）与提示词尾段。
 
     只保留最早那个：会话行是**首轮**提交那一刻建的，锚点与尾段往后挪就再也罩不住它
     （尾段换成第二轮的，那条首轮用户消息里根本没有这几个字）。首轮认领失败时，第二轮
-    沿用同一份依据仍认得到——这正是"认领贯穿整轮乃至后续各轮"要的效果。
+    沿用同一份依据仍认得到——同时将尾段写入会话级 ``@frago_claim_tail`` 支撑跨进程认领回退。
     """
-    _CLAIM_ANCHORS.setdefault(session, _ClaimAnchor(since_ms, prompt_tail))
+    if session in _CLAIM_ANCHORS:
+        return
+    effective_since = since_ms
+    created = session.created_at()
+    if created is not None:
+        effective_since = min(effective_since, int(created * 1000))
+    _CLAIM_ANCHORS[session] = _ClaimAnchor(effective_since, prompt_tail)
+    if prompt_tail and getattr(session, "_native_client", False):
+        with contextlib.suppress(Exception):
+            session._tmux("set-option", "-t", session.tmux_name, "@frago_claim_tail", prompt_tail)
 
 
 def _claim_once(session: TmuxAgentSession) -> str | None:
@@ -302,6 +323,16 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
     挑号与落盘 MUST 走 ``opencode_store.claim_and_bind`` 这一个动作（它自己带互斥）。
     分成"挑一次、再写一次"两次调用就是两场同时认领写成同一个编号的那条老路。
     """
+    poll_seq = 0
+    seq_fn = getattr(session, "current_poll_seq", None)
+    if callable(seq_fn):
+        with contextlib.suppress(Exception):
+            poll_seq = int(seq_fn() or 0)
+    if poll_seq > 0:
+        with contextlib.suppress(TypeError):
+            if _CLAIM_TICK_MISS.get(session) == poll_seq:
+                return None
+
     try:
         if session.native_session_id:
             return None
@@ -309,13 +340,36 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
             return None
         anchor = _CLAIM_ANCHORS.get(session)
         if anchor is None:
-            # 还没提交过：会话行尚不存在，此刻去认只会认到别人的会话。
-            return None
+            # 跨进程认领回退（如 frago agent start 与 frago agent send 分属不同进程）：
+            # 回退读取 tmux #{session_created} 作为时间锚点 + @frago_claim_tail 尾段。
+            created = session.created_at()
+            if created is None:
+                if poll_seq > 0:
+                    with contextlib.suppress(TypeError):
+                        _CLAIM_TICK_MISS[session] = poll_seq
+                return None
+            saved_tail = ""
+            with contextlib.suppress(Exception):
+                saved_tail = session._tmux(
+                    "show-option", "-t", session.tmux_name, "-v", "@frago_claim_tail"
+                ).strip()
+            if not saved_tail:
+                if poll_seq > 0:
+                    with contextlib.suppress(TypeError):
+                        _CLAIM_TICK_MISS[session] = poll_seq
+                return None
+            anchor = _ClaimAnchor(int(created * 1000), saved_tail)
+            _CLAIM_ANCHORS[session] = anchor
         claimed = opencode_store.claim_and_bind(
             session.session_id, session.cwd, anchor.since_ms, anchor.prompt_tail
         )
         if not claimed:
+            if poll_seq > 0:
+                with contextlib.suppress(TypeError):
+                    _CLAIM_TICK_MISS[session] = poll_seq
             return None
+        with contextlib.suppress(TypeError):
+            _CLAIM_TICK_MISS.pop(session, None)
     except Exception:
         logger.debug("opencode claim attempt raised", exc_info=True)
         return None
@@ -458,9 +512,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
     # _CLAIM_ANCHORS 供本轮后续各处（完成探针）复用，认领因此不必在这里等。
     _remember_claim_anchor(session, int(time.time() * 1000), _tail_marker(prompt))
     session.send_text(prompt)
-    # 重抓确认文本进框（渲染时序），未进框再补发一次文本。
-    if prompt.strip() and prompt.strip() not in session.capture_pane():
-        session.send_text(prompt)
+    # 严禁读屏未见原文整段补打（多行或超框宽折行/滚出可见区必然触发双发；同 codex 已清除的反模式）。
     # 单次 Enter 即提交；多敲一次会落进下一轮输入框，所以只在**确认文本还卡在输入框
     # 里**时才重发。判据只有这一个，与认领彻底解耦：认领等的是会话库，那边的延迟随
     # 提示词长度浮动到几十秒，掺进来就会把"库还没写完"误判成"回车没落地"，补发的空
@@ -545,6 +597,22 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
     if sid is None:
         return None
     turn = opencode_store.latest_turn(sid)
+    record_tok = getattr(session, "record_tick_transcript_token", None)
+    if callable(record_tok):
+        if turn is None:
+            record_tok(("opencode", sid, None))
+        else:
+            record_tok(
+                (
+                    "opencode",
+                    sid,
+                    turn.parent_id,
+                    turn.final_message_id,
+                    bool(turn.done),
+                    len(turn.text or ""),
+                    turn.error,
+                )
+            )
     if turn is None:
         return None
     if turn.error:
@@ -622,6 +690,19 @@ class OpencodeTranscriptSource:
     @property
     def native_session_id(self) -> str | None:
         return _bound_session_id(self._session)
+
+    def progress_token(self) -> tuple[object, ...] | None:
+        """公共进度指纹接口：优先复用同拍 completion_probe 缓存，消除每拍重复 SQLite 查询。"""
+        get_tok = getattr(self._session, "get_tick_transcript_token", None)
+        if callable(get_tok):
+            hit, token = get_tok()
+            if hit:
+                return token
+        sid = self.native_session_id
+        if sid is None:
+            return None
+        cursor = opencode_store.latest_cursor(sid)
+        return ("opencode-cursor", sid, cursor) if cursor is not None else None
 
     def _get_adapter(self) -> Any | None:
         """解析交给 ``session.monitor`` 的 opencode adapter，本类只做形状归一化。"""
@@ -975,9 +1056,15 @@ def _read_config() -> dict[str, Any]:
 
 
 def _write_config(config: dict[str, Any]) -> None:
+    from frago.file_guard import atomic_write_text
+
     path = _config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_text(
+        path,
+        json.dumps(config, indent=2, ensure_ascii=False) + "\n",
+        save_lkg=False,
+    )
 
 
 def _user_owned(value: Any) -> Any:

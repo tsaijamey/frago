@@ -488,6 +488,10 @@ class TestQueueFenceGuard2AndRoutes:
         )
         monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: True)
         monkeypatch.setattr(
+            "frago.server.services.tmux_sessions_service.find_for_session",
+            lambda _sid: None,
+        )
+        monkeypatch.setattr(
             session_send,
             "resolve_target",
             lambda sid, cwd_hint=None: session_send.SendTarget(
@@ -773,6 +777,10 @@ class TestQueueFenceGuard2AndRoutes:
 
         order_log.clear()
         monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: True)
+        monkeypatch.setattr(
+            "frago.server.services.tmux_sessions_service.find_for_session",
+            lambda _sid: None,
+        )
         hooks["interrupt_and_reinject"] = lambda **_kw: {"landed": True}
         svc.interrupt_and_restart_send(
             session_id=CC_SID,

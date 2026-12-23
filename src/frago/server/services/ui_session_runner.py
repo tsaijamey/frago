@@ -35,6 +35,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from frago.agent_driver.pane_lock import pane_write_lock
 from frago.agent_driver.pool import WarmSessionPool
 from frago.agent_driver.tmux_session import TmuxSendError
 from frago.session import agy_store  # noqa: F401 - 外部单测打桩兼容
@@ -241,10 +242,11 @@ class UiSessionRunner:
             cwd or self._cwd,
             **acquire_kwargs,
         )
-        # 四重防竞态闸门（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）：
-        # 将最终空闲复核、一次性冷启动首拍豁免消费与 submit() 纳入同一 _submit_lock 临界区，
-        # 杜绝并行直接发送刚落键尚未切忙的竞态，并防止冷启动新承载被已死旧进程的遗留后台任务死锁。
-        with session._submit_lock:
+        # 四重防竞态闸门（PM-RELEASE-20261217-AGY-QUEUE-STUCK-1）+ 跨池/跨进程物理窗格写锁：
+        # 将最终空闲复核、一次性冷启动首拍豁免消费与 submit() 纳入同一物理窗格写锁 + _submit_lock 临界区，
+        # 杜绝 PA/WebUI 双池实例及外部 CLI 并发交错打字，并防止冷启动新承载被已死旧进程的遗留后台任务死锁。
+        pane_tmux = getattr(session, "tmux_name", None)
+        with pane_write_lock(tmux_name=pane_tmux, session_id=session_id), session._submit_lock:
             if not reconcile_pooled_session_idle(
                 session, allow_cold_start_exemption=True
             ):
@@ -282,7 +284,11 @@ class UiSessionRunner:
 
         clear = session.driver.clear_input
         if clear is not None:
-            with session._submit_lock, contextlib.suppress(Exception):
+            with (
+                pane_write_lock(tmux_name=pane_tmux, session_id=session_id),
+                session._submit_lock,
+                contextlib.suppress(Exception),
+            ):
                 clear(session)
         return "not_now"
 

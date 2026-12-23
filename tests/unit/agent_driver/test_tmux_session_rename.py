@@ -49,12 +49,20 @@ def test_rename_tmux_takes_the_name_of_the_claimed_session():
     assert session.rename_tmux(_CLAIMED) is True
 
     assert session.tmux_name == f"frago-agent-{_CLAIMED}"
-    assert runner.calls[-1] == [
+    assert [
         "tmux",
         "rename-session",
         "-t",
         f"frago-agent-{_HANDLE}",
         f"frago-agent-{_CLAIMED}",
+    ] in runner.calls
+    assert runner.calls[-1] == [
+        "tmux",
+        "set-option",
+        "-t",
+        f"frago-agent-{_CLAIMED}",
+        "@frago_sid",
+        _CLAIMED,
     ]
     # 会话对象自己的编号一个字不改：认领映射（binding）拿它当键，改了等于让 driver 重认。
     assert session.session_id == _HANDLE

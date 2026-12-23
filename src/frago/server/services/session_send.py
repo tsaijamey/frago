@@ -355,13 +355,15 @@ def send_queued(session_id: str, prompt: str, *, cwd_hint: str | None = None) ->
         )
 
     if target.family == "coreagent":
+        from frago.agent_driver.pane_lock import pane_write_lock
         from frago.server.services import coreagent_runner
         from frago.server.services.ui_session_runner import _accepts_kw
 
         core_kwargs: dict[str, object] = {"cwd": target.cwd or str(Path.home())}
         if _accepts_kw(coreagent_runner.send_queued, "surface"):
             core_kwargs["surface"] = "webui"
-        return coreagent_runner.send_queued(session_id, prompt, **core_kwargs)
+        with pane_write_lock(session_id=session_id):
+            return coreagent_runner.send_queued(session_id, prompt, **core_kwargs)
     _mark_ontology_turn_started(session_id, target.family)
 
     def _feed() -> None:
@@ -408,69 +410,77 @@ def send_when_idle(
       真正落进会话记录里。等到了才返回 ``landed``；超时或进程未落盘即退出则返回 ``not_now``，
       绝不放行未落盘的假回执。
     """
+    from frago.agent_driver.pane_lock import PaneLockTimeoutError, pane_write_lock
     from frago.server.services.ui_session_runner import get_runner
 
     target = resolve_target(session_id)
-    if target.family == "coreagent":
-        from frago.server.services import coreagent_runner, workbench_queue
-
-        if coreagent_runner.busy(session_id):
-            return "not_now"
-        if not workbench_queue.is_server_process() and coreagent_runner.has_external_live_session(
-            session_id
-        ):
-            return "not_now"
-        try:
-            from frago.server.services.ui_session_runner import _accepts_kw
-
-            core_kwargs: dict[str, object] = {"cwd": target.cwd or str(Path.home())}
-            if _accepts_kw(coreagent_runner.send_queued, "surface"):
-                core_kwargs["surface"] = "webui"
-            coreagent_runner.send_queued(session_id, prompt, **core_kwargs)
-        except (coreagent_runner.CoreAgentBusy, coreagent_runner.CoreAgentUnavailable):
-            return "not_now"
-
-        start = clock()
-        deadline = start + max(confirm_s, 0.5)
-        while True:
-            if landed():
-                return "landed"
-            if (
-                clock() - start >= 1.0
-                and not coreagent_runner.running(session_id)
-                and coreagent_runner.queued_count(session_id) == 0
-            ):
-                return "landed" if landed() else "not_now"
-            if clock() >= deadline:
-                return "not_now"
-            sleep(poll_s)
+    lock_timeout = max(1.0, min(float(confirm_s), 15.0))
     try:
-        from frago.server.services.ui_session_runner import _accepts_kw
+        with pane_write_lock(session_id=session_id, timeout_s=lock_timeout):
+            if target.family == "coreagent":
+                from frago.server.services import coreagent_runner, workbench_queue
 
-        runner = get_runner()
-        submit_kwargs: dict[str, Any] = {
-            "landed": landed,
-            "agent_type": target.agent_type,
-            "cwd": target.cwd,
-        }
-        if _accepts_kw(runner.submit_when_idle, "confirm_s"):
-            submit_kwargs["confirm_s"] = confirm_s
-        outcome = runner.submit_when_idle(
-            session_id,
-            prompt,
-            **submit_kwargs,
-        )
-    except TmuxSendError as exc:
-        err_kind = getattr(exc, "error_kind", "other")
-        logger.warning(
-            "send_when_idle 遭遇驱动拒绝或忙态（session=%s, agent=%s, kind=%s）：%s",
-            session_id,
-            target.agent_type,
-            err_kind,
-            exc,
-        )
-        if propagate_hard_error and err_kind in ("view_drifted", "submit_unconfirmed"):
-            raise
+                if coreagent_runner.busy(session_id):
+                    return "not_now"
+                if (
+                    not workbench_queue.is_server_process()
+                    and coreagent_runner.has_external_live_session(session_id)
+                ):
+                    return "not_now"
+                try:
+                    from frago.server.services.ui_session_runner import _accepts_kw
+
+                    core_kwargs: dict[str, object] = {"cwd": target.cwd or str(Path.home())}
+                    if _accepts_kw(coreagent_runner.send_queued, "surface"):
+                        core_kwargs["surface"] = "webui"
+                    coreagent_runner.send_queued(session_id, prompt, **core_kwargs)
+                except (coreagent_runner.CoreAgentBusy, coreagent_runner.CoreAgentUnavailable):
+                    return "not_now"
+
+                start = clock()
+                deadline = start + max(confirm_s, 0.5)
+                while True:
+                    if landed():
+                        return "landed"
+                    if (
+                        clock() - start >= 1.0
+                        and not coreagent_runner.running(session_id)
+                        and coreagent_runner.queued_count(session_id) == 0
+                    ):
+                        return "landed" if landed() else "not_now"
+                    if clock() >= deadline:
+                        return "not_now"
+                    sleep(poll_s)
+            try:
+                from frago.server.services.ui_session_runner import _accepts_kw
+
+                runner = get_runner()
+                submit_kwargs: dict[str, Any] = {
+                    "landed": landed,
+                    "agent_type": target.agent_type,
+                    "cwd": target.cwd,
+                }
+                if _accepts_kw(runner.submit_when_idle, "confirm_s"):
+                    submit_kwargs["confirm_s"] = confirm_s
+                outcome = runner.submit_when_idle(
+                    session_id,
+                    prompt,
+                    **submit_kwargs,
+                )
+            except TmuxSendError as exc:
+                err_kind = getattr(exc, "error_kind", "other")
+                logger.warning(
+                    "send_when_idle 遭遇驱动拒绝或忙态（session=%s, agent=%s, kind=%s）：%s",
+                    session_id,
+                    target.agent_type,
+                    err_kind,
+                    exc,
+                )
+                if propagate_hard_error and err_kind in ("view_drifted", "submit_unconfirmed"):
+                    raise
+                return "not_now"
+    except PaneLockTimeoutError:
+        logger.debug("send_when_idle 物理窗格写锁被占（session=%s），延后重试", session_id)
         return "not_now"
     if outcome == "landed":
         _mark_ontology_turn_started(session_id, target.family)
@@ -724,32 +734,47 @@ def _send_soft_interrupt_keys(
     *,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Tier 1 软中断：优先通过池对象或 tmux send-keys 发送 Escape / 单次 C-c。"""
-    if pooled is not None and callable(getattr(pooled, "send_keys", None)):
-        with contextlib.suppress(Exception):
-            pooled.send_keys("Escape")
-        sleep_fn(0.25)
-        with contextlib.suppress(Exception):
-            pooled.send_keys("C-c")
-        return
+    """Tier 1 软中断：优先通过池对象或统一 tmux_cmd 发送 Escape / 单次 C-c。
 
-    with contextlib.suppress(Exception):
-        subprocess.run(
-            ["tmux", "send-keys", "-t", tmux_target, "Escape"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    sleep_fn(0.25)
-    with contextlib.suppress(Exception):
-        subprocess.run(
-            ["tmux", "send-keys", "-t", tmux_target, "C-c"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+    等待时长按当前 tmux server 的 ``escape-time`` 动态计算（``max(0.25, ms/1000 + 0.1)``，
+    读不到默认 ``0.6s``），绝不修改用户全局 tmux 配置且根治 ``Escape`` + ``C-c`` 合并成 ``M-C-c``。
+    """
+    from frago.agent_driver.pane_lock import pane_write_lock
+    from frago.agent_driver.tmux_cmd import build_tmux_argv, soft_interrupt_escape_delay_s
+
+    esc_runner = None
+    if pooled is not None and not getattr(pooled, "_native_client", True):
+        run_fn = getattr(pooled, "_run", None)
+        if callable(run_fn):
+            esc_runner = run_fn
+    delay_s = soft_interrupt_escape_delay_s(runner=esc_runner)
+
+    with pane_write_lock(tmux_name=tmux_target):
+        if pooled is not None and callable(getattr(pooled, "send_keys", None)):
+            with contextlib.suppress(Exception):
+                pooled.send_keys("Escape")
+            sleep_fn(delay_s)
+            with contextlib.suppress(Exception):
+                pooled.send_keys("C-c")
+            return
+
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                build_tmux_argv("send-keys", "-t", tmux_target, "Escape"),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        sleep_fn(delay_s)
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                build_tmux_argv("send-keys", "-t", tmux_target, "C-c"),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
 
 
 def _interrupt_and_reinject_impl(

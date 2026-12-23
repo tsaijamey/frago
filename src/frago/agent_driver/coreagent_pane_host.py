@@ -33,6 +33,12 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
+from frago.agent_driver.tmux_cmd import (
+    assert_tmux_allowed,
+    build_tmux_argv,
+    detect_tmux_version,
+    supports_new_session_env,
+)
 from frago.agent_driver.tmux_session import (
     _PROXY_ENV_NAMES,
     _WINDOWS,
@@ -41,6 +47,50 @@ from frago.agent_driver.tmux_session import (
     _windows_posix_shell,
     tmux_name_for,
 )
+
+
+def _write_secret_json_atomic(path: Path, data: Mapping[str, Any]) -> None:
+    """原子写入含敏感环境变量的 JSON 文件并强制收紧权限至 ``0o600``。"""
+    payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+        raise
+
+
+def _erase_secret_file(path: Path) -> None:
+    """读入后立即覆零并擦除敏感文件，避免明文凭据长期滞留临时目录。"""
+    if not path.is_file():
+        return
+    with contextlib.suppress(OSError):
+        size = path.stat().st_size
+        if size > 0:
+            with path.open("r+b") as fh:
+                fh.seek(0)
+                fh.write(b"\x00" * size)
+                fh.flush()
+                os.fsync(fh.fileno())
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
 
 
 def tmux_available() -> bool:
@@ -118,13 +168,33 @@ def has_live_tmux_session(session_id: str) -> bool:
 
     if tmux_available():
         with contextlib.suppress(Exception):
+            assert_tmux_allowed(("has-session", "-t", tmux_name_for(session_id)))
             res = subprocess.run(
-                ["tmux", "has-session", "-t", tmux_name_for(session_id)],
+                build_tmux_argv("has-session", "-t", tmux_name_for(session_id)),
                 capture_output=True,
+                text=True,
                 timeout=2,
             )
             if res.returncode == 0:
-                return True
+                dead_res = subprocess.run(
+                    build_tmux_argv(
+                        "list-panes",
+                        "-t",
+                        tmux_name_for(session_id),
+                        "-F",
+                        "#{pane_dead}",
+                    ),
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                flags = [
+                    ln.strip()
+                    for ln in (dead_res.stdout or "").splitlines()
+                    if ln.strip()
+                ]
+                if not (flags and all(f == "1" for f in flags)):
+                    return True
 
     return False
 
@@ -462,6 +532,8 @@ class TmuxCoreProcess:
         self.run_dir = Path(
             tempfile.mkdtemp(prefix=f"frago-core-tmux-{session_id[:20]}-")
         )
+        with contextlib.suppress(OSError):
+            os.chmod(self.run_dir, 0o700)
         self._stdout_file = self.run_dir / "stdout.jsonl"
         self._stderr_file = self.run_dir / "stderr.log"
         self._pid_file = self.run_dir / "core.pid"
@@ -470,6 +542,8 @@ class TmuxCoreProcess:
         self._stdout_file.write_text("", encoding="utf-8")
         self._stderr_file.write_text("", encoding="utf-8")
         (self.run_dir / "stdin.jsonl").write_text("", encoding="utf-8")
+        # 非敏感元数据单独落盘，供启动孤儿巡检读取 session_id（launch.json 在宿主读完后会被擦除）
+        (self.run_dir / "session.id").write_text(f"{session_id}\n", encoding="utf-8")
 
         if prompt_text is not None:
             (self.run_dir / "prompt.txt").write_text(prompt_text, encoding="utf-8")
@@ -492,9 +566,7 @@ class TmuxCoreProcess:
             "unset_env": list(unset_env),
             "pane_log": str(saved_pane_log_path(session_id)),
         }
-        (self.run_dir / "launch.json").write_text(
-            json.dumps(launch_spec, ensure_ascii=False), encoding="utf-8"
-        )
+        _write_secret_json_atomic(self.run_dir / "launch.json", launch_spec)
 
         self._start_tmux_session(full_env, width=width, height=height)
         self.stdin = _TmuxStdin(self.run_dir, self.is_alive)
@@ -519,31 +591,18 @@ class TmuxCoreProcess:
             marker.write_text(f"{self.run_dir}\n", encoding="utf-8")
 
         # 若同名旧壳残留，先清掉以免 new-session 撞名退非零
+        assert_tmux_allowed(("new-session", "-d", "-s", self.tmux_name))
         with contextlib.suppress(Exception):
             subprocess.run(
-                ["tmux", "kill-session", "-t", self.tmux_name],
+                build_tmux_argv("kill-session", "-t", self.tmux_name),
                 capture_output=True,
                 timeout=5,
             )
 
-        if _WINDOWS:
-            bash = _windows_posix_shell()
-            if bash:
-                with contextlib.suppress(Exception):
-                    subprocess.run(
-                        ["tmux", "set-option", "-g", "default-shell", bash],
-                        capture_output=True,
-                        timeout=5,
-                    )
-                with contextlib.suppress(Exception):
-                    subprocess.run(
-                        ["tmux", "set-environment", "-g", "SHELL", bash],
-                        capture_output=True,
-                        timeout=5,
-                    )
-
-        argv = [
-            "tmux",
+        # 绝不修改全局 tmux server 配置（禁止 set-option -g / set-environment -g）：
+        # CoreAgent 直接在窗格内执行 Python 宿主进程，环境变量由 launch.json 与会话级 -e 传递。
+        use_dash_e = supports_new_session_env(detect_tmux_version())
+        new_args = [
             "new-session",
             "-d",
             "-s",
@@ -554,14 +613,15 @@ class TmuxCoreProcess:
             str(height),
         ]
         if not _WINDOWS and os.path.isdir(self.cwd):
-            argv += ["-c", self.cwd]
+            new_args += ["-c", self.cwd]
 
-        # 注入关键环境变量到 tmux 会话层，满足外部诊断与子进程继承
-        for k, v in full_env.items():
-            if "\n" not in v and "\x00" not in v and len(v) < 1024:
-                argv += ["-e", f"{k}={v}"]
+        # tmux >= 3.0 时注入关键非长环境变量到 tmux 会话层；<3.0 自动跳过 -e（完整环境由 launch.json 注入）
+        if use_dash_e:
+            for k, v in full_env.items():
+                if "\n" not in v and "\x00" not in v and len(v) < 1024:
+                    new_args += ["-e", f"{k}={v}"]
 
-        argv += [
+        new_args += [
             sys.executable,
             "-u",
             "-m",
@@ -569,7 +629,7 @@ class TmuxCoreProcess:
             str(self.run_dir),
         ]
         subprocess.run(
-            argv,
+            build_tmux_argv(*new_args),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -577,6 +637,19 @@ class TmuxCoreProcess:
             check=True,
             timeout=15,
         )
+        # 仅设置会话级 remain-on-exit off 与 @frago_sid，绝不污染用户全局配置
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                build_tmux_argv("set-option", "-t", self.tmux_name, "remain-on-exit", "off"),
+                capture_output=True,
+                timeout=3,
+            )
+        with contextlib.suppress(Exception):
+            subprocess.run(
+                build_tmux_argv("set-option", "-t", self.tmux_name, "@frago_sid", self.session_id),
+                capture_output=True,
+                timeout=3,
+            )
 
     def _wait_for_pid(self, timeout_s: float = 3.0) -> int | None:
         deadline = time.monotonic() + timeout_s
@@ -590,7 +663,7 @@ class TmuxCoreProcess:
         # 兜底取 tmux pane 的前台 pid
         try:
             proc = subprocess.run(
-                ["tmux", "list-panes", "-t", self.tmux_name, "-F", "#{pane_pid}"],
+                build_tmux_argv("list-panes", "-t", self.tmux_name, "-F", "#{pane_pid}"),
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -619,11 +692,20 @@ class TmuxCoreProcess:
             return False
         try:
             res = subprocess.run(
-                ["tmux", "has-session", "-t", self.tmux_name],
+                build_tmux_argv("has-session", "-t", self.tmux_name),
                 capture_output=True,
                 timeout=5,
             )
-            return res.returncode == 0
+            if res.returncode != 0:
+                return False
+            dead_res = subprocess.run(
+                build_tmux_argv("list-panes", "-t", self.tmux_name, "-F", "#{pane_dead}"),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            flags = [ln.strip() for ln in (dead_res.stdout or "").splitlines() if ln.strip()]
+            return not (flags and all(f == "1" for f in flags))
         except Exception:
             return False
 
@@ -694,7 +776,7 @@ class TmuxCoreProcess:
     def _kill_tmux_quietly(self) -> None:
         with contextlib.suppress(Exception):
             subprocess.run(
-                ["tmux", "kill-session", "-t", self.tmux_name],
+                build_tmux_argv("kill-session", "-t", self.tmux_name),
                 capture_output=True,
                 timeout=5,
             )
@@ -784,14 +866,20 @@ def _terminate_process_tree(
 def _run_pane_host(run_dir: Path) -> int:
     launch_path = run_dir / "launch.json"
     spec = json.loads(launch_path.read_text(encoding="utf-8"))
+    # 读入启动规格后立即覆零并删除 launch.json，防止明文 API Key / Token 滞留磁盘。
+    _erase_secret_file(launch_path)
     session_id: str = spec["session_id"]
     mode: str = spec["mode"]
     cmd: list[str] = spec["cmd"]
     cwd: str = spec["cwd"]
     unset_keys = {str(k) for k in (spec.get("unset_env") or []) if k}
     base_env = {k: v for k, v in os.environ.items() if k not in unset_keys} if unset_keys else dict(os.environ)
-    env: dict[str, str] = {**base_env, **(spec.get("env") or {})}
+    launch_env = spec.pop("env", None) or {}
+    env: dict[str, str] = {**base_env, **launch_env}
+    launch_env.clear()
     pane_log_path = Path(spec["pane_log"]) if spec.get("pane_log") else None
+    with contextlib.suppress(OSError):
+        (run_dir / "session.id").write_text(f"{session_id}\n", encoding="utf-8")
 
     stdin_file = run_dir / "stdin.jsonl"
     eof_file = run_dir / "stdin.eof"

@@ -281,44 +281,123 @@ _NEEDS_INPUT_STRUCTURED_LINE = re.compile(
 )
 
 
-def _filter_dialog_tail_lines(text: str, *, tail_lines: int = _NEEDS_INPUT_TAIL_LINES) -> list[str]:
-    """整屏块感知过滤后再取底部窗口：跳过多行折行思考块、助手正文块与工具输出块（#150）。
+_FENCE_LINE_RE = re.compile(r"^\s*(?:```|~~~)")
+_CJK_PROSE_RE = re.compile(r"[\u4e00-\u9fff]")
 
-    先在完整屏面上追踪块起止状态，避免底部切片裁掉 ``○ Thought`` / ``●`` / ``⎿`` 块头导致
-    无符号续行逃逸；同时仅从原屏最后 ``tail_lines`` 个非空行中提取候选，防止滚屏顶部的
-    历史报错被拉回底部控制区。
+
+def _is_cli_system_error_line(raw_line: str) -> bool:
+    """判断单行是否为列 0（无缩进）的纯 CLI 系统/认证错误横幅行（不含中文散文解释）。"""
+    if not raw_line or raw_line[0].isspace():
+        return False
+    if _CJK_PROSE_RE.search(raw_line):
+        return False
+    return bool(
+        _NEEDS_INPUT_STRUCTURED_LINE.match(raw_line)
+        and _NEEDS_INPUT_PATTERN.search(raw_line)
+    )
+
+
+def _filter_dialog_tail_lines(text: str, *, tail_lines: int = _NEEDS_INPUT_TAIL_LINES) -> list[str]:
+    """整屏块感知过滤后再取底部窗口：跳过多行折行思考块、多段助手正文块与工具输出块（#150）。
+
+    先在完整屏面上追踪块起止状态，避免底部切片裁掉 ``○ Thought`` / ``●`` / ``⏺`` / ``⎿``
+    块头导致无符号续行逃逸；普通段落空行不再盲目重置 ``in_non_dialog_block``，防止多段助手
+    回复从第 2 段起逃逸；同时保留对块外真实系统报错（如分隔线后的报错或回复结束后末尾独立
+    无缩进 CLI 错误横幅）的准确识别。
     """
     if not text:
         return []
+
+    raw_lines = text.splitlines()
     annotated_non_empty: list[tuple[str, bool]] = []
     in_non_dialog_block = False
-    for raw_line in text.splitlines():
+    in_fence = False
+    n = len(raw_lines)
+    idx = 0
+
+    def _is_control_or_border(ln: str) -> bool:
+        return bool(
+            _INPUT_BOX.match(ln)
+            or _FOOTER_READY.matches(ln)
+            or _ESC_CANCEL.search(ln)
+            or _NEEDS_INPUT_BORDER_RESET_LINE.match(ln)
+        )
+
+    def _next_paragraph_breaks_out(start_idx: int) -> bool:
+        """检查空行后的下一段落是否为末尾独立的纯 CLI 系统报错块。
+
+        仅当同时满足以下条件时才允许从 ``in_non_dialog_block`` 跳出：
+        1. 该段落所有行均为无缩进的纯 CLI 系统/认证错误横幅行；
+        2. 该段落之后直至下一个控制/边框行或屏尾，不再出现普通散文段落。
+        """
+        j = start_idx
+        while j < n and not raw_lines[j].strip():
+            j += 1
+        if j >= n:
+            return False
+        if _is_control_or_border(raw_lines[j]) or _FENCE_LINE_RE.match(raw_lines[j]):
+            return False
+        if _NEEDS_INPUT_BLOCK_START_LINE.match(raw_lines[j]):
+            return False
+        para_lines: list[str] = []
+        while j < n and raw_lines[j].strip():
+            cur = raw_lines[j]
+            if _is_control_or_border(cur) or _FENCE_LINE_RE.match(cur):
+                break
+            para_lines.append(cur)
+            j += 1
+        if not para_lines or not all(_is_cli_system_error_line(ln) for ln in para_lines):
+            return False
+        k = j
+        while k < n:
+            cur = raw_lines[k]
+            if not cur.strip():
+                k += 1
+                continue
+            if _is_control_or_border(cur):
+                break
+            if not _is_cli_system_error_line(cur):
+                return False
+            k += 1
+        return True
+
+    while idx < n:
+        raw_line = raw_lines[idx]
         if not raw_line.strip():
-            in_non_dialog_block = False
+            if in_non_dialog_block and not in_fence and _next_paragraph_breaks_out(idx + 1):
+                in_non_dialog_block = False
+            idx += 1
             continue
-        if (
-            _INPUT_BOX.match(raw_line)
-            or _FOOTER_READY.matches(raw_line)
-            or _ESC_CANCEL.search(raw_line)
-        ):
+        if _is_control_or_border(raw_line):
             in_non_dialog_block = False
+            in_fence = False
             annotated_non_empty.append((raw_line, False))
+            idx += 1
             continue
-        if _NEEDS_INPUT_BORDER_RESET_LINE.match(raw_line):
-            in_non_dialog_block = False
+        if _FENCE_LINE_RE.match(raw_line):
+            in_fence = not in_fence
             annotated_non_empty.append((raw_line, False))
+            idx += 1
+            continue
+        if in_fence:
+            annotated_non_empty.append((raw_line, False))
+            idx += 1
             continue
         if _NEEDS_INPUT_BLOCK_START_LINE.match(raw_line):
             in_non_dialog_block = True
             annotated_non_empty.append((raw_line, False))
+            idx += 1
             continue
         if _NEEDS_INPUT_NON_DIALOG_LINE.match(raw_line):
             annotated_non_empty.append((raw_line, False))
+            idx += 1
             continue
         if in_non_dialog_block:
             annotated_non_empty.append((raw_line, False))
+            idx += 1
             continue
         annotated_non_empty.append((raw_line, True))
+        idx += 1
 
     if not annotated_non_empty:
         return []
@@ -539,6 +618,10 @@ def _claim_anchor(session: TmuxAgentSession) -> int | None:
     return anchor
 
 
+# 每拍最多尝试一次 _claim_once（避免同拍 _ok 与 transcript_path_for 重复扫盘/查库）
+_CLAIM_TICK_MISS: MutableMapping[TmuxAgentSession, int] = WeakKeyDictionary()
+
+
 def _claim_once(session: TmuxAgentSession) -> str | None:
     """认领动作：一次廉价尝试（单次读盘/读库，不轮询、不阻塞）。
 
@@ -546,6 +629,16 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
     有没有落地毫不相干。已有身份时直接返回 None，映射一旦建立就不再重认，重认会让
     两场会话的记录互串。全程吞异常：库被占、映射文件不可写都只是"这次没认到"。
     """
+    poll_seq = 0
+    seq_fn = getattr(session, "current_poll_seq", None)
+    if callable(seq_fn):
+        with contextlib.suppress(Exception):
+            poll_seq = int(seq_fn() or 0)
+    if poll_seq > 0:
+        with contextlib.suppress(TypeError):
+            if _CLAIM_TICK_MISS.get(session) == poll_seq:
+                return None
+
     claimed: str | None = None
     try:
         if session.native_session_id:
@@ -597,6 +690,9 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
         else:
             since_ms = _claim_anchor(session)
             if since_ms is None:
+                if poll_seq > 0:
+                    with contextlib.suppress(TypeError):
+                        _CLAIM_TICK_MISS[session] = poll_seq
                 return None
             claimed = agy_store.claim_and_bind(
                 session.session_id,
@@ -606,7 +702,12 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
                 exclude_ids=exclude_ids or None,
             )
             if not claimed:
+                if poll_seq > 0:
+                    with contextlib.suppress(TypeError):
+                        _CLAIM_TICK_MISS[session] = poll_seq
                 return None
+        with contextlib.suppress(TypeError):
+            _CLAIM_TICK_MISS.pop(session, None)
         _FINALIZED_CLAIMS[session] = claimed
         # 认到真编号，顺手把「这场是 frago 派出去的」记进会话关系账——父会话编号从起会话
         # 那一刻的环境里认。记账 MUST 在这里做：绑定表在会话收场时就清了，跑完之后再想拿
@@ -882,6 +983,52 @@ def _pane_looks_busy(pane: str) -> bool:
     return is_terminal_busy(pane)
 
 
+# 文本进框到按第一次 Enter 之间的短静置窗口，降低粘贴突发期间 Enter 被吞的概率。
+_PASTE_SETTLE_S = 0.25
+# 清残留探针：C-u 清缓冲区后敲入探针字符强制重绘，确认输入框仅剩 ``> x`` 后退格删除。
+_CLEAR_PROBE_CHAR = "x"
+_CLEAR_PROBE_ONLY = re.compile(rf"(?m)^\s*>\s+{_CLEAR_PROBE_CHAR}\s*$")
+_CLEAR_RETRIES = 3
+_CLEAR_PROBE_POLLS = 6
+
+
+def _clear_input(session: TmuxAgentSession) -> bool:
+    """清空 agy 输入框残留并经探针字符重绘确认缓冲区已空。"""
+    for _ in range(_CLEAR_RETRIES):
+        pane_before = _capture_pane_safe(session)
+        if pane_before and _AUTOCOMPLETE_POPUP_RE.search(_control_tail(pane_before, lines=10)):
+            with contextlib.suppress(Exception):
+                session.send_keys("Escape")
+            session._sleep(_POPUP_DISMISS_SETTLE_DELAY_S)
+        session.send_keys("C-u")
+        session.send_text(_CLEAR_PROBE_CHAR)
+        for _ in range(_CLEAR_PROBE_POLLS):
+            pane_now = _capture_pane_safe(session)
+            if pane_now and _CLEAR_PROBE_ONLY.search(_control_tail(pane_now, lines=8)):
+                session.send_keys("BSpace")
+                return True
+            session._sleep(session._poll_interval_s)
+        session.send_keys("BSpace")
+        pane_after = _capture_pane_safe(session)
+        tail_after = _control_tail(pane_after, lines=6)
+        if tail_after and (
+            _INPUT_BOX.search(tail_after) or _AUTO_MODE_INPUT_BOX.search(tail_after)
+        ):
+            return True
+    return False
+
+
+def _clear_input_best_effort(session: TmuxAgentSession) -> None:
+    """投喂失败后的尽力清框：优先走带重绘确认的 ``_clear_input``，失败时退回 ``C-u``。"""
+    try:
+        if _clear_input(session):
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    with contextlib.suppress(Exception):
+        session.send_keys("C-u")
+
+
 def _submit(session: TmuxAgentSession, prompt: str) -> None:
     """投喂一轮：文本进框 → Enter → 确认落地（确认不了才补发）。
 
@@ -1026,6 +1173,8 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
         with contextlib.suppress(TypeError):
             _CLAIM_PROMPT_TAILS[session] = squeezed_tail
     session.send_text(prepared)
+    if prepared:
+        session._sleep(_PASTE_SETTLE_S)
 
     landed = False
     observed_busy = False
@@ -1118,8 +1267,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 error_kind="other",
             )
         if had_baseline:
-            with contextlib.suppress(Exception):
-                session.send_keys("C-u")
+            _clear_input_best_effort(session)
             logger.warning(
                 "agy submit unconfirmed after %d enters with baseline=%s (session=%s)",
                 attempts,
@@ -1143,8 +1291,7 @@ def _submit(session: TmuxAgentSession, prompt: str) -> None:
                 sid,
             )
             return
-        with contextlib.suppress(Exception):
-            session.send_keys("C-u")
+        _clear_input_best_effort(session)
         logger.warning(
             "agy cold-start submit unconfirmed after %d enters with zero transcript progress (session=%s)",
             attempts,
@@ -1284,9 +1431,19 @@ def _extract_fatal_pane_banner(pane: str) -> str | None:
     return None
 _IDLE_UNFINISHED_POLL_THRESHOLD = 3
 _IDLE_UNFINISHED_POLLS: MutableMapping[TmuxAgentSession, tuple[str | None, int]] = WeakKeyDictionary()
+# 轮询拍内 has_live_agent() 降频步长：当窗格仍显示活跃 agy TUI 时每 N 拍查一次，
+# 将每 0.3s 拍的 tmux 子进程数从 3 次压缩至 1 次（仅 _wait_for_any 的单次 capture-pane）。
+_LIVE_AGENT_POLL_STRIDE = 8
+_LIVE_AGENT_POLL_CACHE: MutableMapping[TmuxAgentSession, tuple[int, bool | None]] = WeakKeyDictionary()
 
 
-def _capture_pane_safe(session: Any) -> str:
+def _capture_pane_safe(session: Any, *, prefer_poll_cache: bool = False) -> str:
+    if prefer_poll_cache:
+        poll_pane_fn = getattr(session, "current_poll_pane", None)
+        if callable(poll_pane_fn):
+            cached = poll_pane_fn()
+            if cached is not None:
+                return str(cached)
     capture = getattr(session, "capture_pane", None)
     if not callable(capture):
         return ""
@@ -1307,6 +1464,47 @@ def _has_live_agent_safe(session: Any) -> bool | None:
         return None
 
 
+def _pane_looks_like_agy_ui(pane: str) -> bool:
+    """判断当前窗格是否呈现正常 agy TUI 界面（忙碌态或底部 ? for shortcuts 就绪栏）。"""
+    if not pane:
+        return False
+    if is_terminal_busy(pane):
+        return True
+    tail = _control_tail(pane)
+    return bool(tail and _FOOTER_READY.matches(tail))
+
+
+def _has_live_agent_throttled(session: Any, pane_now: str) -> bool | None:
+    """在 ``_wait_for_any`` 轮询拍内对 ``has_live_agent()`` 降频；非轮询态或异常/空屏立即探测。"""
+    seq_fn = getattr(session, "current_poll_seq", None)
+    poll_seq = 0
+    if callable(seq_fn):
+        with contextlib.suppress(Exception):
+            poll_seq = int(seq_fn() or 0)
+    if poll_seq <= 0 or not _pane_looks_like_agy_ui(pane_now):
+        res = _has_live_agent_safe(session)
+        if poll_seq > 0:
+            with contextlib.suppress(TypeError):
+                _LIVE_AGENT_POLL_CACHE[session] = (poll_seq, res)
+        return res
+
+    try:
+        last_entry = _LIVE_AGENT_POLL_CACHE.get(session)
+    except TypeError:
+        last_entry = None
+    if last_entry is None:
+        with contextlib.suppress(TypeError):
+            _LIVE_AGENT_POLL_CACHE[session] = (poll_seq, True)
+        return True
+    last_seq, last_val = last_entry
+    if (poll_seq - last_seq) < _LIVE_AGENT_POLL_STRIDE:
+        return last_val
+    res = _has_live_agent_safe(session)
+    with contextlib.suppress(TypeError):
+        _LIVE_AGENT_POLL_CACHE[session] = (poll_seq, res)
+    return res
+
+
 def _reset_idle_streak(session: Any) -> None:
     with contextlib.suppress(TypeError):
         _IDLE_UNFINISHED_POLLS.pop(session, None)
@@ -1325,14 +1523,14 @@ def _bump_idle_streak(session: Any, marker: str | None) -> int:
 def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
     """权威完成探针：读 transcript 判本轮是否答完 + 取终答；顺手认领。
 
-    尚无绑定时先做一次廉价认领再判。探针在整轮里被反复调用，认领因此获得"整轮"
-    这么长的机会窗口，不必赌任何固定时长。若进程已退回裸 shell 或连续空等在
+    复用 ``_wait_for_any`` 当拍已抓的窗格并对 ``has_live_agent()`` 降频，将单拍 tmux spawn
+    从 3 次压至 1 次。尚无绑定时先做一次廉价认领再判。若进程已退回裸 shell 或连续空等在
     就绪态无回复且无挂起后台任务，及时收口为 ``error``/``needs_input``，避免空转超时。
     """
+    pane_now = _capture_pane_safe(session, prefer_poll_cache=True)
     sid = _claim_once(session) or _bound_session_id(session)
     if sid is None:
-        if _has_live_agent_safe(session) is False:
-            pane_now = _capture_pane_safe(session)
+        if _has_live_agent_throttled(session, pane_now) is False:
             if pane_now and _NEEDS_INPUT.matches(pane_now):
                 return CompletionVerdict(
                     done=True,
@@ -1350,7 +1548,6 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
                 marker="shell-exited-unclaimed",
                 status="error",
             )
-        pane_now = _capture_pane_safe(session)
         fatal_banner = _extract_fatal_pane_banner(pane_now)
         if fatal_banner:
             _reset_idle_streak(session)
@@ -1368,12 +1565,11 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
         return None
     from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-    pane_now = _capture_pane_safe(session)
     turn = get_kernel_session_adapter("agy").probe_turn_completion(
         sid, pane_text=pane_now or None
     )
     if turn is None or turn.unknown:
-        if _has_live_agent_safe(session) is False:
+        if _has_live_agent_throttled(session, pane_now) is False:
             if pane_now and _NEEDS_INPUT.matches(pane_now):
                 return CompletionVerdict(
                     done=True,
@@ -1407,7 +1603,7 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             )
         return None
     if not turn.done:
-        if _has_live_agent_safe(session) is False:
+        if _has_live_agent_throttled(session, pane_now) is False:
             _reset_idle_streak(session)
             if pane_now and _NEEDS_INPUT.matches(pane_now):
                 return CompletionVerdict(
@@ -1923,6 +2119,7 @@ register_driver(
         submit=_submit,
         done_signal=_DONE,  # type: ignore[arg-type]
         extract=_extract,
+        clear_input=_clear_input,
         needs_input_signal=_NEEDS_INPUT,  # type: ignore[arg-type]
         completion_probe=_completion_probe,
         work_before_done=True,

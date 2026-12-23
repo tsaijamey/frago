@@ -209,12 +209,17 @@ class ClaudeCodeSessionAdapter:
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""  # noqa: ARG002
     ) -> HarnessIdleVerdict:
         target_text = pane_text or pane_ansi
-        if not target_text:
+        plain_text = _ANSI_ESCAPE_RE.sub("", target_text) if target_text else ""
+        if not plain_text.strip():
+            # 空屏保守判非空闲（遵守「判不出忙宁可当忙」，严禁空屏假空闲）
             return HarnessIdleVerdict(
-                is_busy=False, is_terminal_idle=True, awaiting_input=True
+                is_busy=False,
+                is_terminal_idle=False,
+                awaiting_input=False,
+                detail="Claude pane empty (conservative non-idle)",
             )
 
-        control_tail = _claude_control_tail(target_text)
+        control_tail = _claude_control_tail(plain_text)
 
         # 1. 严格检查底部控制区是否有后台子外壳仍在运行（shells still running）
         if "shells still running" in control_tail or "shell still running" in control_tail:
@@ -259,7 +264,9 @@ class ClaudeCodeSessionAdapter:
         return None
 
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Za-z0-9]"
+)
 _CORE_TURN_ACTIVE_RE = re.compile(r"^(?:❯\s+\S|\[init\]\s+session=|⚙\s+\S|⏺\s+\S)")
 _CORE_TURN_DONE_RE = re.compile(
     r"^(?:✓ Turn complete \(|✗ Turn failed \(|✓ Final \(|✗ Error \(|Failed to spawn frago-core:)"
@@ -423,26 +430,17 @@ class AgySessionAdapter:
 
     @staticmethod
     def _is_pane_idle_ready(pane_text: str) -> bool:
-        """校验实时 agy TUI 窗格是否已回到空闲就绪提示符且无活跃忙碌信号。"""
-        if not pane_text or not pane_text.strip():
+        """校验实时 agy TUI 窗格是否已回到空闲就绪提示符且无活跃忙碌信号（单一事实源委托 agy 驱动）。"""
+        if not pane_text:
             return False
-        lines = [ln for ln in pane_text.splitlines() if ln.strip()]
-        tail = "\n".join(lines[-6:]) if lines else ""
-        if re.search(r"(?i:\besc\s+to\s+cancel\b)", tail) or re.search(
-            r"(?m:^(?!\s*○\s+Thought\b|\s*\|)[^\n]*\bGenerating(?:\.\.\.|…|\s+response\b))",
-            tail,
-        ):
+        plain = _ANSI_ESCAPE_RE.sub("", pane_text)
+        if not plain.strip():
             return False
-        try:
-            from frago.agent_driver.drivers import agy as agy_driver
+        from frago.agent_driver.drivers import agy as agy_driver
 
-            if not agy_driver._READY.matches(pane_text):
-                return False
-            if agy_driver.is_terminal_busy(pane_text):
-                return False
-        except Exception:  # noqa: BLE001
-            pass
-        return True
+        return bool(
+            agy_driver._READY.matches(plain) and not agy_driver.is_terminal_busy(plain)
+        )
 
     def probe_turn_completion(
         self,
@@ -567,24 +565,24 @@ class AgySessionAdapter:
     def probe_harness_idle(
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""
     ) -> HarnessIdleVerdict:
+        from frago.agent_driver.drivers import agy as agy_driver
+
         target_text = pane_text or pane_ansi
-        if not target_text:
+        plain_text = _ANSI_ESCAPE_RE.sub("", target_text) if target_text else ""
+        if not plain_text.strip():
+            # 空屏保守判非空闲，杜绝空屏假空闲误回收或误注入
             return HarnessIdleVerdict(
-                is_busy=False, is_terminal_idle=True, awaiting_input=True
+                is_busy=False,
+                is_terminal_idle=False,
+                awaiting_input=False,
+                detail="Agy pane empty (conservative non-idle)",
             )
 
-        lines = [ln for ln in target_text.splitlines() if ln.strip()]
-        tail = "\n".join(lines[-6:]) if lines else ""
-        has_busy_signal = bool(
-            re.search(r"(?i:\besc\s+to\s+cancel\b)", tail)
-            or re.search(
-                r"(?m:^(?!\s*○\s+Thought\b|\s*\|)[^\n]*\bGenerating(?:\.\.\.|…|\s+response\b))",
-                tail,
-            )
-        )
+        # 单一事实源：直接委托 agy 驱动的权威忙态探针（涵盖空框 > / Auto 模式 / 补全浮层豁免与 1.6.x 盲文转轮）
+        has_busy_signal = bool(agy_driver.is_terminal_busy(plain_text))
 
         # 核心防坑：当业务轮次已完成（含双静默收敛），即使停留在评分卡或待输入态，也裁决为空闲
-        completion = self.probe_turn_completion(session_id, pane_text=target_text)
+        completion = self.probe_turn_completion(session_id, pane_text=plain_text)
         if completion.done:
             return HarnessIdleVerdict(
                 is_busy=False,
@@ -598,14 +596,15 @@ class AgySessionAdapter:
                 is_busy=True,
                 is_terminal_idle=False,
                 awaiting_input=False,
-                detail="Agy is generating response",
+                detail="Agy is busy generating or running tool",
             )
 
+        ready_idle = bool(agy_driver._READY.matches(plain_text))
         return HarnessIdleVerdict(
             is_busy=False,
             is_terminal_idle=True,
             awaiting_input=True,
-            detail="Agy control tail is idle",
+            detail="Agy ready idle" if ready_idle else "Agy control tail is idle",
         )
 
     def safe_terminate_command(

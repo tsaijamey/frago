@@ -25,13 +25,21 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 from frago.agent_driver.driver import (
     AgentDriver,
     CompletionVerdict,
     LaunchCtx,
     load_driver,
+)
+from frago.agent_driver.pane_lock import pane_write_lock
+from frago.agent_driver.tmux_cmd import (
+    assert_tmux_allowed,
+    build_tmux_argv,
+    detect_tmux_version,
+    supports_new_session_env,
+    tmux_command_timeout_s,
 )
 from frago.compat import strip_windows_drive_leading_slash
 from frago.env_registry import proxy_env_names, tmux_isolation_path_env
@@ -168,6 +176,15 @@ class TmuxStartupError(RuntimeError):
         super().__init__(
             f"tmux session {tmux_name!r} never reached ready signal; pane tail:\n{tail}"
         )
+
+
+class TmuxUnavailableError(TmuxStartupError):
+    """本机未安装或找不到 tmux 可执行文件（清晰中文安装引导，禁抛裸 FileNotFoundError）。"""
+
+    def __init__(self, message: str, *, tmux_name: str = "") -> None:
+        self.tmux_name = tmux_name
+        self.tail = message
+        RuntimeError.__init__(self, message)
 
 
 class TmuxTextEncodingError(RuntimeError):
@@ -328,7 +345,7 @@ def _windows_git_companion_dirs(bash_path: str | None) -> list[str]:
 
 
 def _default_runner(argv: list[str]) -> str:
-    """跑一条 tmux 命令，返回 stdout。
+    """跑一条 tmux 命令，返回 stdout（强制默认硬超时，防止挂死持锁线程）。
 
     显式按 UTF-8 解码：tmux 输出的 pane 文本就是 UTF-8（agent TUI 的框线符/中文），
     ``text=True`` 不给 encoding 时按系统 locale 解码，Windows 上默认 GBK——一旦 pane
@@ -343,8 +360,76 @@ def _default_runner(argv: list[str]) -> str:
         encoding="utf-8",
         errors="replace",
         check=True,
+        timeout=tmux_command_timeout_s(),
     )
     return proc.stdout
+
+
+def _ensure_tmux_binary(*, tmux_name: str = "") -> str:
+    """前置探测本机是否存在 tmux 二进制；缺失时抛出清晰中文引导诊断异常（禁抛裸 FileNotFoundError）。"""
+    exe = shutil.which("tmux")
+    if not exe:
+        raise TmuxUnavailableError(
+            "未检测到 tmux 命令，无法启动会话终端。"
+            "请先安装 tmux（macOS: brew install tmux；Ubuntu/Debian: sudo apt-get install -y tmux；"
+            "Windows: winget install arndawg.tmux-windows）后再重试。",
+            tmux_name=tmux_name,
+        )
+    return exe
+
+
+def _probe_tmux_version(session: TmuxAgentSession) -> tuple[int, int] | None:
+    """探测本次会话对应的 tmux 主次版本；测试 fake runner 除非显式覆盖否则返回 None。"""
+    override = getattr(session, "_tmux_version_override", None)
+    if override is not None:
+        return override
+    if not session._native_client:
+        return None
+    return detect_tmux_version()
+
+
+def _wrap_exec_if_simple(cmd: str) -> str:
+    """对单条启动命令前加 ``exec`` 替换 ``/bin/sh`` 外壳，保证 ``#{pane_current_command}``
+    准确反映真实 agent 进程名且退出后不残留裸 shell 壳。含复合控制符时原样保留。"""
+    stripped = cmd.strip()
+    if not stripped or any(op in stripped for op in ("&&", "||", ";", "|", "\n")):
+        return stripped
+    if stripped.startswith("exec "):
+        return stripped
+    return f"exec {stripped}"
+
+
+_SAFE_SHELL_TOKEN_RE = re.compile(r"^[A-Za-z0-9_@%+=:,./-]+$")
+
+
+def _quote_for_inner_posix(val: str) -> str:
+    """在会被外层单引号包裹的 POSIX 命令片段中安全引用值。
+
+    无单引号时优先使用双引号（转义 ``\\`` / ``\"`` / ``$`` / `` ` ``），避免在外层
+    ``/bin/sh -c '...'`` 中出现 ``'\\''``，确保在 ``fish`` / ``nu`` / ``xonsh`` / ``pwsh``
+    等非 POSIX 宿主 shell 下均零语法冲突。
+    """
+    if not val:
+        return '""'
+    if _SAFE_SHELL_TOKEN_RE.match(val):
+        return val
+    if "'" not in val:
+        escaped = (
+            val.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+        )
+        return f'"{escaped}"'
+    return shlex.quote(val)
+
+
+def _format_sh_c_invocation(shell_bin: str, inner: str) -> str:
+    """构造跨 POSIX 与非 POSIX 宿主 shell（fish / nu / xonsh / pwsh）通用的 ``/bin/sh -c`` 调用。"""
+    shell_tok = _quote_for_inner_posix(shell_bin)
+    if "'" not in inner:
+        return f"{shell_tok} -c '{inner}'"
+    return f"{shell_tok} -c {shlex.quote(inner)}"
 
 
 # pane 里跑着这些名字，说明**没有** agent 在跑：agent 早退了，只剩一个 shell 壳。
@@ -352,7 +437,22 @@ def _default_runner(argv: list[str]) -> str:
 # 自己的版本号（实测 pane_current_command 报 ``2.1.250``），codex / opencode 各叫各的，
 # 按名字白名单认 agent 等于每接一家改一次表，还会在版本一变时集体失灵。
 _SHELL_COMMANDS = frozenset(
-    {"zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "login", "-zsh", "-bash"}
+    {
+        "zsh",
+        "bash",
+        "sh",
+        "fish",
+        "dash",
+        "ksh",
+        "tcsh",
+        "csh",
+        "login",
+        "-zsh",
+        "-bash",
+        "nu",
+        "xonsh",
+        "pwsh",
+    }
 )
 
 
@@ -524,9 +624,42 @@ class TmuxAgentSession:
         # 结束时刷新。空闲回收据此算 idle 时长——NEVER 用 transcript 时间戳：--resume 一个
         # 旧 transcript 时它的最后记录可能是几小时前，会让刚预热的会话被秒判「闲了几小时」回收。
         self.last_active_at: datetime | None = None
-        # Windows 冷态钉 default-shell 时撑住 server 用的一次性引导会话名；
-        # None = 没建过（server 本来就在 / 已拆 / 非 Windows）。open() 建起真会话后拆。
-        self._boot_session: str | None = None
+        # 供单测覆盖 tmux 版本探测（正常路径为 None，走 detect_tmux_version）。
+        self._tmux_version_override: tuple[int, int] | None = None
+        # 轮询单拍状态缓存：_wait_for_any 当拍抓屏后挂载，供 completion_probe 与防抖复用，
+        # 消除同拍重复 capture-pane / 重复 _claim_once / 重复 SQLite 查询。
+        self._tick_pane: str | None = None
+        self._tick_seq: int = 0
+        self._tick_transcript_token: tuple[int, tuple[object, ...] | None] | None = None
+
+    def current_poll_pane(self) -> str | None:
+        """若当前处于 ``_wait_for_any`` 轮询拍内，返回本拍已抓的窗格文本；否则返回 None。"""
+        return self._tick_pane
+
+    def current_poll_seq(self) -> int:
+        """当前轮询拍序号（非轮询期间保持上次值，仅 >0 且 _tick_pane 非 None 时处于活跃拍内）。"""
+        return self._tick_seq if self._tick_pane is not None else 0
+
+    def record_tick_transcript_token(self, token: tuple[object, ...] | None) -> None:
+        """由完成探针在同拍记录轻量转录进度指纹，供 ``TranscriptSource.progress_token`` 零开销复用。"""
+        if self._tick_pane is not None:
+            self._tick_transcript_token = (self._tick_seq, token)
+
+    def get_tick_transcript_token(self) -> tuple[bool, tuple[object, ...] | None]:
+        """读取同拍已记录的转录进度指纹，返回 ``(是否命中本拍缓存, token)``。"""
+        if (
+            self._tick_pane is not None
+            and self._tick_transcript_token is not None
+            and self._tick_transcript_token[0] == self._tick_seq
+        ):
+            return True, self._tick_transcript_token[1]
+        return False, None
+
+    @contextlib.contextmanager
+    def submit_guard(self, *, timeout_s: float = 30.0):
+        """统一物理窗格跨进程 + 进程内重入写锁，覆盖 PA/WebUI 双池及外部 CLI 并发投喂。"""
+        with pane_write_lock(tmux_name=self.tmux_name, timeout_s=timeout_s), self._submit_lock:
+            yield
 
     # ── 身份归位辅助 ─────────────────────────────────────────────────
     def bound_native_session_id(self) -> str | None:
@@ -550,41 +683,11 @@ class TmuxAgentSession:
 
     # ── tmux 三件套 ────────────────────────────────────────────────
     def _tmux(self, *args: str) -> str:
-        if (
-            self._native_client
-            and self._run is _default_runner
-            and os.environ.get("PYTEST_CURRENT_TEST")
-            and os.environ.get("FRAGO_TEST_REAL_STAGE") != "1"
-        ):
-            raise RuntimeError(
-                "TmuxAgentSession 在 PYTEST_CURRENT_TEST 下拒绝连接真实 tmux 客户端 "
-                f"(args={args!r})。请传入 fake runner，或对容器隔离集成测试显式设置 "
-                "FRAGO_TEST_REAL_STAGE=1（推荐同时指定 FRAGO_TMUX_SOCKET 或 TMUX_TMPDIR）。"
-            )
-        sock = os.environ.get("FRAGO_TMUX_SOCKET", "").strip()
-        if sock and self._native_client:
-            return self._run(["tmux", "-L", sock, *args])
-        return self._run(["tmux", *args])
-
-    def _pin_windows_default_shell(self, bash: str) -> None:
-        """把 tmux server 的 default-shell 钉到 Git Bash（缘由见 _windows_posix_shell）。
-
-        移植版冷态下（server 还没起）``set-option`` 不像官方 tmux 那样自动拉
-        server，而是直接 "no server running" 退非零（2026-09-24 实测；``start-server``
-        也救不了——无会话时 server 立即退出）。故失败时先用一次性引导会话把
-        server 撑住再设；引导会话由 open() 在真会话建起后拆掉。
-        """
-        try:
-            self._tmux("set-option", "-g", "default-shell", bash)
-            return
-        except Exception:
-            pass
-        # 名字带 pid 与本会话名：同进程多会话并发冷启动互不抢，跨进程也不会撞。
-        boot = f"__frago_boot_{os.getpid()}_{self.tmux_name}"
-        with contextlib.suppress(Exception):
-            self._tmux("new-session", "-d", "-s", boot)
-        self._boot_session = boot
-        self._tmux("set-option", "-g", "default-shell", bash)
+        assert_tmux_allowed(
+            args,
+            native_client=self._native_client and self._run is _default_runner,
+        )
+        return self._run(build_tmux_argv(*args))
 
     def capture_pane(self, *, full: bool = False, colors: bool = False) -> str:
         """读屏。full=True 抓全 scrollback（-S -）；colors=True 带转义抓（-e）。"""
@@ -774,6 +877,8 @@ class TmuxAgentSession:
         shell，再把启动命令打进去。环境变量走命令行前缀（``env K=V …``），因为借住的
         会话早就起好了，``new-session -e`` 那条路不存在。
         """
+        if self._native_client:
+            _ensure_tmux_binary(tmux_name=self.tmux_name)
         ctx = LaunchCtx(
             cwd=self.cwd,
             session_id=self.session_id,
@@ -899,6 +1004,31 @@ class TmuxAgentSession:
         if self.tmux_target:
             self._enter_target(ctx, merged_env)
         else:
+            # 真实客户端下，由于 new-session 显式经 POSIX /bin/sh -c 启动（不走用户交互式登录 shell），
+            # 确保当前进程的 PATH 与 driver.locate() 所在目录随会话透传，避免最小化 PATH 下找不到 CLI。
+            if self._native_client and "PATH" not in merged_env:
+                cur_path = os.environ.get("PATH", "")
+                extra_dirs: list[str] = []
+                if callable(self.driver.locate):
+                    with contextlib.suppress(Exception):
+                        located = self.driver.locate()
+                        if located:
+                            loc_dir = os.path.dirname(located)
+                            if loc_dir:
+                                extra_dirs.append(loc_dir)
+                if extra_dirs:
+                    sep = os.pathsep
+                    parts = [p for p in cur_path.split(sep) if p]
+                    for d in reversed(extra_dirs):
+                        if d not in parts:
+                            parts.insert(0, d)
+                    merged_env["PATH"] = sep.join(parts)
+                elif cur_path:
+                    merged_env["PATH"] = cur_path
+
+            tmux_ver = _probe_tmux_version(self)
+            use_dash_e = supports_new_session_env(tmux_ver)
+
             argv = [
                 "new-session",
                 "-d",
@@ -915,41 +1045,45 @@ class TmuxAgentSession:
             # ``cd`` 再启动，与借住模式（_enter_target）同一套做法。
             if not _WINDOWS:
                 argv += ["-c", self.cwd]
-            # 把干净 conv_key 注入会话环境（tmux 3.0+ 支持 ``-e``）：会话内任何子命令
-            # （尤其 ``frago agent attach``）据 FRAGO_CONV_KEY 自解析自己归属哪个 conv，
-            # 把产出文件登记进该 conv 的 outbox。conv_key 缺省（WebUI 等非 PA 路径）时不注入。
-            # profile/自定义端点等注入的环境变量，同样经 new-session -e 落进会话环境
-            # （移植版对 -e 实测可用）。
-            for _k, _v in merged_env.items():
-                argv += ["-e", f"{_k}={_v}"]
-            if _WINDOWS:
-                # 面板必须跑 POSIX shell（启动命令是 bash 语法）。tmux server 若从
-                # 非 bash 环境拉起，新面板默认 cmd.exe，这里把 default-shell 钉到
-                # Git Bash——set-option 影响该 server 之后建的一切面板，先于
-                # new-session 执行。找不到 Git Bash 时不多打这条命令，行为与从前一致。
-                bash = _windows_posix_shell()
-                if bash:
-                    self._pin_windows_default_shell(bash)
-            try:
-                self._tmux(*argv)
-            finally:
-                # 引导会话（见 _pin_windows_default_shell）只为撑住 server 而生，
-                # 真会话建起（或明确失败）后即拆，绝不留孤儿 cmd 面板。
-                if self._boot_session is not None:
-                    with contextlib.suppress(Exception):
-                        self._tmux("kill-session", "-t", self._boot_session)
-                    self._boot_session = None
+            # tmux >= 3.0 走 ``new-session -e K=V`` 注入会话环境；tmux < 3.0 自动降级为
+            # 命令行 ``env K=V`` 前缀，兼容老版本 tmux 零报错。
+            if use_dash_e:
+                for _k, _v in merged_env.items():
+                    argv += ["-e", f"{_k}={_v}"]
+
             launch = self.driver.launch_command(ctx)
+            if not use_dash_e and merged_env:
+                env_prefix = " ".join(
+                    f"{k}={shlex.quote(v)}" for k, v in merged_env.items()
+                )
+                launch_body = _wrap_exec_if_simple(f"env {env_prefix} {launch}")
+            else:
+                launch_body = _wrap_exec_if_simple(launch)
             if self.driver.agent_type in _KERNEL_ENV_KEYS:
                 from frago.session.self_id import inherited_session_identity_unset_keys
 
                 unset_keys = inherited_session_identity_unset_keys(keep=merged_env.keys())
                 if unset_keys:
-                    launch = f"unset {' '.join(unset_keys)} && {launch}"
+                    launch_body = f"unset {' '.join(unset_keys)} && {launch_body}"
             if _WINDOWS:
-                launch = f"cd {shlex.quote(self.cwd)} && {launch}"
-            self.send_text(launch)
-            self.send_keys("Enter")
+                launch_body = f"cd {shlex.quote(self.cwd)} && {launch_body}"
+
+            # 非 POSIX Shell 免疫 & 绝不修改全局配置：
+            # 直接经 POSIX /bin/sh -c（Windows 下经 Git Bash -c）启动目标命令，
+            # 彻底绕开用户默认 shell（fish / nu / xonsh / pwsh / cmd.exe），无需 set-option -g。
+            posix_shell = (_windows_posix_shell() or "/bin/sh") if _WINDOWS else "/bin/sh"
+            argv += [posix_shell, "-c", launch_body]
+            self._tmux(*argv)
+
+            # 仅设置会话级选项，绝不触碰用户全局 tmux server 配置（禁止 set-option -g）：
+            # 1) remain-on-exit off：防止用户 ~/.tmux.conf 开了 remain-on-exit on 导致死壳常驻；
+            # 2) @frago_sid：持久化真实/句柄会话编号，支撑 find_for_session O(1) 反查。
+            with contextlib.suppress(Exception):
+                self._tmux("set-option", "-t", self.tmux_name, "remain-on-exit", "off")
+            sid_tag = self.bound_native_session_id() or self._own_listed_id() or self.session_id
+            if sid_tag:
+                with contextlib.suppress(Exception):
+                    self._tmux("set-option", "-t", self.tmux_name, "@frago_sid", sid_tag)
         try:
             reached = self._wait_for(
                 self.driver.ready_signal.matches,
@@ -1036,13 +1170,15 @@ class TmuxAgentSession:
                 f"tmux 会话 {self.tmux_name!r} 的前台正跑着 {self.pane_command()!r}，"
                 "不是空闲的 shell，不能往里再起一个 agent",
             )
-        parts = [f"cd {shlex.quote(self.cwd)}", "clear"]
+        parts = [f"cd {_quote_for_inner_posix(self.cwd)}", "clear"]
         if env:
-            prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env.items())
+            prefix = " ".join(f"{k}={_quote_for_inner_posix(v)}" for k, v in env.items())
             parts.append(f"env {prefix} {self.driver.launch_command(ctx)}")
         else:
             parts.append(self.driver.launch_command(ctx))
-        self.send_text(" && ".join(parts))
+        inner = " && ".join(parts)
+        shell_bin = (_windows_posix_shell() or "/bin/sh") if _WINDOWS else "/bin/sh"
+        self.send_text(_format_sh_c_invocation(shell_bin, inner))
         self.send_keys("Enter")
 
     def _fail_startup(self, tail: str) -> NoReturn:
@@ -1098,6 +1234,8 @@ class TmuxAgentSession:
         except Exception:  # noqa: BLE001 — 改不动只是名字留在原处，NEVER 因此中断这一轮
             return False
         self.tmux_name = target
+        with contextlib.suppress(Exception):
+            self._tmux("set-option", "-t", self.tmux_name, "@frago_sid", session_id)
         return True
 
     def _quit_agent_in_target(self) -> None:
@@ -1128,9 +1266,19 @@ class TmuxAgentSession:
     def is_alive(self) -> bool:
         try:
             self._tmux("has-session", "-t", self.tmux_name)
-            return True
         except subprocess.CalledProcessError:
             return False
+        try:
+            raw = self._tmux(
+                "list-panes", "-t", self.tmux_name, "-F", "#{pane_dead}"
+            ).strip()
+            if raw:
+                flags = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+                if flags and all(f == "1" for f in flags):
+                    return False
+        except Exception:
+            pass
+        return True
 
     def pane_command(self) -> str:
         """pane 里此刻跑在前台的是什么。问不出来返回空串，NEVER 抛。"""
@@ -1273,7 +1421,7 @@ class TmuxAgentSession:
                 baseline_marker = pre.marker if pre else None
 
         try:
-            with self._submit_lock:
+            with self.submit_guard():
                 try:
                     self.driver.submit(self, prompt)
                 finally:
@@ -1308,6 +1456,8 @@ class TmuxAgentSession:
         needs_input_streak = 0
         confirm_polls = _needs_input_confirm_polls()
         transcript_quiet_s = _needs_input_transcript_quiet_s()
+        # 同拍共享状态：避免 _ok() 与 _needs_input_debounced() 在同一拍重复判忙或重复查库
+        tick_state: dict[str, Any] = {"seq": -1, "busy": False, "progressed": False}
 
         def _check_transcript_progress() -> bool:
             nonlocal last_ts_token, last_transcript_progress_at, needs_input_streak
@@ -1321,11 +1471,17 @@ class TmuxAgentSession:
 
         def _ok(pane: str) -> bool:
             nonlocal saw_work, last_probe_marker, last_transcript_progress_at, needs_input_streak
+            cur_seq = self._tick_seq
+            busy_now = False
             if self.driver.is_busy is not None:
                 with contextlib.suppress(Exception):
-                    if self.driver.is_busy(pane):
-                        saw_work = True
-                        needs_input_streak = 0
+                    busy_now = bool(self.driver.is_busy(pane))
+            tick_state["seq"] = cur_seq
+            tick_state["busy"] = busy_now
+            tick_state["progressed"] = False
+            if busy_now:
+                saw_work = True
+                needs_input_streak = 0
             if probe is None:
                 return self.driver.done_signal.matches(pane)
             try:
@@ -1348,6 +1504,7 @@ class TmuxAgentSession:
                 last_probe_marker = verdict.marker
                 last_transcript_progress_at = self._clock()
                 needs_input_streak = 0
+                tick_state["progressed"] = True
             if verdict.done and verdict.marker != baseline_marker:
                 probe_box["verdict"] = verdict
                 return True
@@ -1356,13 +1513,18 @@ class TmuxAgentSession:
         def _needs_input_debounced(pane: str) -> bool:
             nonlocal needs_input_streak
             assert needs_input is not None
-            if self.driver.is_busy is not None:
+            if tick_state["seq"] == self._tick_seq:
+                busy_now = bool(tick_state["busy"])
+            else:
                 busy_now = False
-                with contextlib.suppress(Exception):
-                    busy_now = bool(self.driver.is_busy(pane))
-                if busy_now:
-                    needs_input_streak = 0
-                    return False
+                if self.driver.is_busy is not None:
+                    with contextlib.suppress(Exception):
+                        busy_now = bool(self.driver.is_busy(pane))
+            if busy_now:
+                needs_input_streak = 0
+                return False
+            if tick_state["seq"] == self._tick_seq and tick_state["progressed"]:
+                return False
             if _check_transcript_progress():
                 return False
             if (
@@ -1463,8 +1625,8 @@ class TmuxAgentSession:
     def _build_transcript_progress_probe(self) -> Callable[[], tuple[object, ...] | None]:
         """构建跨驱动通用的 transcript 活跃进度探针（零 agent 分支，#150 / #174）。
 
-        优先通过 ``transcript_source`` 暴露的文件路径做 O(1) ``stat``（``st_size`` + ``st_mtime_ns``）；
-        对无单一路径的非文件来源（如 SQLite 来源）回退到轻量 ``poll_once()`` 增量计数。
+        优先调用 ``TranscriptSource.progress_token()`` 公共进度接口（不再反射私有 ``_resolve_path``）；
+        对仅实现旧协议的自定义/替身来源回退至只读 ``path`` stat 或轻量 ``poll_once()``。
         """
         source_factory = getattr(self.driver, "transcript_source", None)
         if not callable(source_factory):
@@ -1476,15 +1638,21 @@ class TmuxAgentSession:
         if source is None:
             return lambda: None
 
-        resolve_fn = getattr(source, "_resolve_path", None)
-        has_path_attr = callable(resolve_fn) or hasattr(source, "path")
-        if has_path_attr:
+        progress_fn = getattr(source, "progress_token", None)
+        if callable(progress_fn):
 
-            def _file_token() -> tuple[object, ...] | None:
+            def _public_progress_token() -> tuple[object, ...] | None:
                 try:
-                    p = resolve_fn() if callable(resolve_fn) else getattr(source, "path", None)
+                    return progress_fn()
                 except Exception:  # noqa: BLE001
                     return None
+
+            return _public_progress_token
+
+        if hasattr(source, "path"):
+
+            def _path_attr_token() -> tuple[object, ...] | None:
+                p = getattr(source, "path", None)
                 if not isinstance(p, Path):
                     return None
                 try:
@@ -1493,7 +1661,7 @@ class TmuxAgentSession:
                     return None
                 return ("file", str(p), int(st.st_size), int(st.st_mtime_ns))
 
-            return _file_token
+            return _path_attr_token
 
         poll_once = getattr(source, "poll_once", None)
         if callable(poll_once):
@@ -1543,21 +1711,34 @@ class TmuxAgentSession:
         （``ready_signal_ansi``），其余轮询（完成 / needs_input）照旧不带。
         """
         deadline = None if timeout_s is None or timeout_s <= 0 else self._clock() + timeout_s
-        while True:
-            pane = self._capture_resilient(colors=colors)
-            for key, predicate in predicates.items():
-                if predicate(pane):
-                    return key
-            if deadline is not None and self._clock() >= deadline:
-                return None
-            self._sleep(self._poll_interval_s)
+        try:
+            while True:
+                pane = self._capture_resilient(colors=colors)
+                self._tick_seq += 1
+                self._tick_pane = pane
+                self._tick_transcript_token = None
+                for key, predicate in predicates.items():
+                    if predicate(pane):
+                        return key
+                if deadline is not None and self._clock() >= deadline:
+                    return None
+                self._sleep(self._poll_interval_s)
+        finally:
+            self._tick_pane = None
+            self._tick_transcript_token = None
 
 
 class SessionLauncher:
     """调用方入口：按 agent_type 加载 driver、开会话、跑一轮。"""
 
-    def __init__(self, *, runner: TmuxRunner | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        runner: TmuxRunner | None = None,
+        sleep: Callable[[float], None] | None = None,
+    ) -> None:
         self._runner = runner
+        self._sleep = sleep
 
     def open_session(
         self,
@@ -1572,6 +1753,9 @@ class SessionLauncher:
         tmux_target: str | None = None,
     ) -> TmuxAgentSession:
         driver = load_driver(agent_type)
+        extra_kwargs: dict[str, Any] = {}
+        if self._sleep is not None:
+            extra_kwargs["sleep"] = self._sleep
         session = TmuxAgentSession(
             session_id=session_id,
             driver=driver,
@@ -1582,6 +1766,7 @@ class SessionLauncher:
             model=model,
             runner=self._runner,
             tmux_target=tmux_target,
+            **extra_kwargs,
         )
         session.open()
         return session

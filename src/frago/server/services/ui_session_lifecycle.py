@@ -24,18 +24,42 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from frago.agent_driver.tmux_cmd import build_tmux_argv
+
 logger = logging.getLogger(__name__)
 
 # 巡检间隔：远小于默认 30min 阈值，保证回收及时又不空转。
 _SCAN_INTERVAL_S = 60.0
-_SHELL_NAMES = frozenset({"zsh", "bash", "sh", "fish", "dash", "tcsh", "ksh"})
+_SHELL_NAMES = frozenset(
+    {
+        "zsh",
+        "bash",
+        "sh",
+        "fish",
+        "dash",
+        "tcsh",
+        "ksh",
+        "csh",
+        "login",
+        "-zsh",
+        "-bash",
+        "nu",
+        "xonsh",
+        "pwsh",
+    }
+)
+_CORE_RUN_DIR_PREFIX = "frago-core-tmux-"
+_DEFAULT_ORPHAN_RUN_DIR_MAX_AGE_S = 3600.0
+_EXITED_ORPHAN_RUN_DIR_GRACE_S = 60.0
 
 
 @dataclass(frozen=True)
@@ -54,12 +78,11 @@ def _list_coreagent_tmux_panes() -> list[_OrphanTmuxPane]:
         return []
     try:
         sess_res = subprocess.run(
-            [
-                "tmux",
+            build_tmux_argv(
                 "list-sessions",
                 "-F",
                 "#{session_name}\t#{session_attached}\t#{session_activity}",
-            ],
+            ),
             capture_output=True,
             text=True,
             timeout=3,
@@ -73,13 +96,12 @@ def _list_coreagent_tmux_panes() -> list[_OrphanTmuxPane]:
     pane_info: dict[str, tuple[str, bool]] = {}
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         pane_res = subprocess.run(
-            [
-                "tmux",
+            build_tmux_argv(
                 "list-panes",
                 "-a",
                 "-F",
                 "#{session_name}\t#{pane_current_command}\t#{pane_dead}",
-            ],
+            ),
             capture_output=True,
             text=True,
             timeout=3,
@@ -130,13 +152,25 @@ def _kill_tmux_session(tmux_name: str) -> bool:
         return False
     try:
         res = subprocess.run(
-            ["tmux", "kill-session", "-t", tmux_name],
+            build_tmux_argv("kill-session", "-t", tmux_name),
             capture_output=True,
             timeout=5,
             check=False,
         )
         return res.returncode == 0
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _is_safe_core_run_dir(candidate: Path) -> bool:
+    """确认路径为非符号链接的 ``frago-core-tmux-*`` 运行目录，杜绝误删任意路径。"""
+    try:
+        return (
+            candidate.name.startswith(_CORE_RUN_DIR_PREFIX)
+            and not candidate.is_symlink()
+            and candidate.is_dir()
+        )
+    except OSError:
         return False
 
 
@@ -174,8 +208,10 @@ class UiSessionLifecycleService:
         now_s: float | None = None,
         resident_idle_timeout_s: float = 1800.0,
         worker_idle_timeout_s: float = 300.0,
+        orphan_run_dir_max_age_s: float = _DEFAULT_ORPHAN_RUN_DIR_MAX_AGE_S,
+        temp_root: Path | None = None,
     ) -> dict[str, int]:
-        """Take over and clean up orphaned ``frago-agent-core_*`` tmux panes, markers, and stale states on startup."""
+        """Take over and clean up orphaned ``frago-agent-core_*`` tmux panes, markers, stale run_dirs, and stale states on startup."""
         from frago.agent_driver.coreagent_pane_host import (
             _pid_is_alive,
             active_run_marker_path,
@@ -207,21 +243,25 @@ class UiSessionLifecycleService:
         can_write_onto = can_write_ontology_store(onto_svc)
 
         markers_cleaned = 0
+        run_dirs_cleaned = 0
         tmux_killed = 0
         onto_reconciled = 0
 
-        # 1. Clean dead .active_run markers
+        # 1. Clean dead .active_run markers and synchronously remove their stale run_dir
         live_marker_sids: set[str] = set()
+        live_run_dirs: set[Path] = set()
         with contextlib.suppress(Exception):
             pdir = panes_dir()
             if pdir.is_dir():
                 for marker in pdir.glob("*.active_run"):
                     keep = False
                     run_sid = marker.stem
+                    stale_run_dir: Path | None = None
                     with contextlib.suppress(OSError):
                         run_str = marker.read_text(encoding="utf-8", errors="replace").strip()
                         if run_str:
                             run_dir = Path(run_str)
+                            stale_run_dir = run_dir
                             pid_file = run_dir / "core.pid"
                             if (
                                 run_dir.is_dir()
@@ -232,22 +272,71 @@ class UiSessionLifecycleService:
                                 pid = int(pid_file.read_text(encoding="utf-8").strip())
                                 if _pid_is_alive(pid):
                                     keep = True
-                                    launch_file = run_dir / "launch.json"
-                                    if launch_file.is_file():
-                                        with contextlib.suppress(Exception):
-                                            ldata = json.loads(
-                                                launch_file.read_text(encoding="utf-8")
-                                            )
-                                            if isinstance(ldata, dict) and ldata.get("session_id"):
-                                                run_sid = str(ldata["session_id"]).strip()
+                                    with contextlib.suppress(OSError):
+                                        live_run_dirs.add(run_dir.resolve())
+                                    sid_file = run_dir / "session.id"
+                                    if sid_file.is_file():
+                                        with contextlib.suppress(OSError):
+                                            sid_txt = sid_file.read_text(encoding="utf-8").strip()
+                                            if sid_txt:
+                                                run_sid = sid_txt
+                                    else:
+                                        launch_file = run_dir / "launch.json"
+                                        if launch_file.is_file():
+                                            with contextlib.suppress(Exception):
+                                                ldata = json.loads(
+                                                    launch_file.read_text(encoding="utf-8")
+                                                )
+                                                if isinstance(ldata, dict) and ldata.get("session_id"):
+                                                    run_sid = str(ldata["session_id"]).strip()
                     if keep:
                         live_marker_sids.add(marker.stem)
                         if run_sid:
                             live_marker_sids.add(run_sid)
                     else:
+                        if stale_run_dir is not None and _is_safe_core_run_dir(stale_run_dir):
+                            with contextlib.suppress(OSError):
+                                shutil.rmtree(stale_run_dir, ignore_errors=True)
+                                if not stale_run_dir.exists():
+                                    run_dirs_cleaned += 1
                         with contextlib.suppress(OSError):
                             marker.unlink(missing_ok=True)
                             markers_cleaned += 1
+
+        # 1b. Sweep aged orphan /tmp/frago-core-tmux-* directories without live markers/pids
+        sweep_root = temp_root if temp_root is not None else Path(tempfile.gettempdir())
+        with contextlib.suppress(OSError):
+            if sweep_root.is_dir():
+                for cand in sweep_root.glob(f"{_CORE_RUN_DIR_PREFIX}*"):
+                    if not _is_safe_core_run_dir(cand):
+                        continue
+                    with contextlib.suppress(OSError):
+                        if cand.resolve() in live_run_dirs:
+                            continue
+                    pid_file = cand / "core.pid"
+                    has_live_pid = False
+                    if pid_file.is_file():
+                        with contextlib.suppress(ValueError, OSError):
+                            pid = int(pid_file.read_text(encoding="utf-8").strip())
+                            if _pid_is_alive(pid):
+                                has_live_pid = True
+                    if has_live_pid:
+                        continue
+                    try:
+                        age_s = cur_now - cand.stat().st_mtime
+                    except OSError:
+                        continue
+                    is_finished = (cand / "exit.code").is_file() or (cand / "superseded").is_file()
+                    threshold_s = (
+                        min(orphan_run_dir_max_age_s, _EXITED_ORPHAN_RUN_DIR_GRACE_S)
+                        if is_finished
+                        else orphan_run_dir_max_age_s
+                    )
+                    if age_s >= threshold_s:
+                        with contextlib.suppress(OSError):
+                            shutil.rmtree(cand, ignore_errors=True)
+                            if not cand.exists():
+                                run_dirs_cleaned += 1
 
         # 2. Reconcile orphaned frago-agent-core_* tmux panes
         onto_updates: list[tuple[Any, ...]] = []
@@ -403,6 +492,7 @@ class UiSessionLifecycleService:
 
         return {
             "markers_cleaned": markers_cleaned,
+            "run_dirs_cleaned": run_dirs_cleaned,
             "tmux_killed": tmux_killed,
             "onto_reconciled": onto_reconciled,
         }

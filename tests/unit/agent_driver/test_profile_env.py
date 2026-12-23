@@ -108,6 +108,8 @@ def test_auth_style_presets_unchanged_even_with_inference_inputs() -> None:
         "tencent_maas": AUTH_STYLE_AUTH_TOKEN,
         "tencent_tokenplan": AUTH_STYLE_AUTH_TOKEN,
         "volcengine_plan": AUTH_STYLE_AUTH_TOKEN,
+        "zhipu": AUTH_STYLE_API_KEY,
+        "openrouter": AUTH_STYLE_AUTH_TOKEN,
     }
     assert set(expected) == set(PRESET_ENDPOINTS), "预设端点集合变了，断言表需同步"
     for endpoint_type, style in expected.items():

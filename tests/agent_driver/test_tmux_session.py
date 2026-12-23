@@ -425,7 +425,8 @@ def test_open_does_not_declare_an_id_we_do_not_know_yet() -> None:
         sess = TmuxAgentSession(handle, driver, cwd="/tmp", runner=fake, sleep=_no_sleep)
         sess.open(ready_timeout_s=5)
         new_sess = [c for c in fake.commands if c[1:2] == ["new-session"]][0]
-        assert not any("FRAGO_SESSION_ID" in tok for tok in new_sess), agent_type
+        env_pairs = [new_sess[i + 1] for i, tok in enumerate(new_sess) if tok == "-e"]
+        assert not any(p.startswith("FRAGO_SESSION_ID=") for p in env_pairs), agent_type
 
 
 def test_claude_declares_the_id_it_is_listed_under() -> None:
@@ -564,10 +565,9 @@ def test_attach_mode_enters_existing_session_without_new_session(monkeypatch) ->
     assert sess.tmux_name == "frago-stage"
     assert "new-session" not in host.verbs()
     line = "".join(c[-1] for c in host.commands if c[1:2] == ["send-keys"] and "-l" in c)
-    # 先进工作目录，再把环境变量以前缀方式带上启动命令——借住的会话早起好了，
-    # new-session -e 那条路不存在。Phase 2 起隔离路径变量一并显式透传。
-    assert line.startswith("cd /home/me && clear && env FRAGO_AGENT_ROLE=worker ")
-    assert line.endswith(" echo-agent")
+    # 借住模式显式经 /bin/sh -c 执行，彻底免疫 fish / nu / xonsh / pwsh 等非 POSIX 宿主 shell。
+    assert line.startswith("/bin/sh -c 'cd /home/me && clear && env FRAGO_AGENT_ROLE=worker ")
+    assert line.endswith(" echo-agent'")
     assert "HOME=" in line
     assert all(c[3] == "frago-stage" for c in host.commands if c[1] == "send-keys")
 
@@ -846,33 +846,31 @@ def test_an_unanswerable_query_reports_none_not_false() -> None:
 
 # ── 原生 Windows 兼容（win32 tmux 移植版，2026-09-24 实测 3.6a-win32）────────
 def test_open_on_windows_omits_dash_c_and_cds_in_shell(monkeypatch) -> None:
-    """Windows 上 new-session 不带 ``-c``（移植版带 -c 一律 spawn failed）。
-
-    工作目录改经 shell 落地：投喂的启动命令前缀 ``cd '<cwd>' &&``，与借住模式
-    同一套做法。
-    """
+    """Windows 上 new-session 不带 ``-c``，并经 Git Bash -c 执行 cd + exec，绝不修改全局 -g 配置。"""
     from frago.agent_driver import tmux_session
 
     monkeypatch.setattr(tmux_session, "_WINDOWS", True)
+    monkeypatch.setattr(
+        tmux_session, "_windows_posix_shell", lambda: r"C:\Program Files\Git\bin\bash.exe"
+    )
     fake = FakeTmux(["READY"])
     sess = TmuxAgentSession(
         "w1", _echo_driver(), cwd=r"E:\Lenovo", runner=fake, sleep=_no_sleep
     )
     sess.open(ready_timeout_s=5)
     new_sess = [c for c in fake.commands if c[1:2] == ["new-session"]][0]
-    assert "-c" not in new_sess
-    # 启动文本是第一条 -l 字面投喂，形如 cd 'E:\Lenovo' && echo-agent。
-    literal = [c for c in fake.sent_keys() if "-l" in c]
-    assert literal and literal[0][-1] == r"cd 'E:\Lenovo' && echo-agent"
+    assert "-c" in new_sess  # bash.exe -c <launch_body>
+    # 绝不带 new-session -c <cwd>（-c 仅跟在 shell 可执行文件后面）
+    shell_idx = new_sess.index(r"C:\Program Files\Git\bin\bash.exe")
+    assert new_sess[shell_idx + 1] == "-c"
+    assert new_sess[shell_idx + 2] == r"cd 'E:\Lenovo' && exec echo-agent"
+    # 绝不发全局 set-option -g
+    global_opts = [c for c in fake.commands if c[1:2] == ["set-option"] and "-g" in c]
+    assert global_opts == []
 
 
-def test_open_on_windows_pins_default_shell_before_new_session(monkeypatch) -> None:
-    """Windows 冷启动前把 tmux default-shell 钉到 Git Bash，且先于 new-session。
-
-    tmux server 从非 bash 环境拉起时新面板默认 cmd.exe，bash 语法的启动命令在
-    cmd 里直接语法错误（2026-09-24 实测）。set-option 对已运行的 server 也生效，
-    使面板 shell 不再依赖 server 的启动环境。
-    """
+def test_open_on_windows_never_mutates_global_tmux_options(monkeypatch) -> None:
+    """Windows 冷启动绝不执行 set-option -g / set-environment -g，仅设会话级 remain-on-exit off。"""
     from frago.agent_driver import tmux_session
 
     monkeypatch.setattr(tmux_session, "_WINDOWS", True)
@@ -884,15 +882,15 @@ def test_open_on_windows_pins_default_shell_before_new_session(monkeypatch) -> N
         "w3", _echo_driver(), cwd=r"E:\Lenovo", runner=fake, sleep=_no_sleep
     )
     sess.open(ready_timeout_s=5)
-    opts = [c for c in fake.commands if c[1:2] == ["set-option"]]
-    assert opts, "Windows 冷启动必须先 set-option default-shell"
-    assert opts[0][opts[0].index("default-shell") + 1] == r"C:\Program Files\Git\bin\bash.exe"
-    new_at = [i for i, c in enumerate(fake.commands) if c[1:2] == ["new-session"]][0]
-    assert fake.commands.index(opts[0]) < new_at
+    assert not [c for c in fake.commands if c[1:2] == ["set-option"] and "-g" in c]
+    assert not [c for c in fake.commands if c[1:2] == ["set-environment"] and "-g" in c]
+    session_opts = [c for c in fake.commands if c[1:2] == ["set-option"] and "-t" in c]
+    assert any(c[-2:] == ["remain-on-exit", "off"] for c in session_opts)
+    assert any(c[-2:] == ["@frago_sid", "w3"] for c in session_opts)
 
 
-def test_open_on_windows_without_bash_skips_set_option(monkeypatch) -> None:
-    """机器上找不到 Git Bash 时不打 set-option（与修复前行为一致，不添乱）。"""
+def test_open_on_windows_without_bash_falls_back_to_bin_sh(monkeypatch) -> None:
+    """Windows 找不到 Git Bash 时退回 /bin/sh -c，仍不打全局 set-option -g。"""
     from frago.agent_driver import tmux_session
 
     monkeypatch.setattr(tmux_session, "_WINDOWS", True)
@@ -902,11 +900,13 @@ def test_open_on_windows_without_bash_skips_set_option(monkeypatch) -> None:
         "w4", _echo_driver(), cwd=r"E:\Lenovo", runner=fake, sleep=_no_sleep
     )
     sess.open(ready_timeout_s=5)
-    assert not [c for c in fake.commands if c[1:2] == ["set-option"]]
+    new_sess = [c for c in fake.commands if c[1:2] == ["new-session"]][0]
+    assert new_sess[-3:] == ["/bin/sh", "-c", r"cd 'E:\Lenovo' && exec echo-agent"]
+    assert not [c for c in fake.commands if c[1:2] == ["set-option"] and "-g" in c]
 
 
-def test_open_off_windows_never_sets_default_shell(monkeypatch) -> None:
-    """Linux/macOS 主路径不受影响：不多打 set-option。"""
+def test_open_off_windows_never_sets_global_options(monkeypatch) -> None:
+    """Linux/macOS 主路径绝不修改全局配置，仅设会话级 remain-on-exit off 与 @frago_sid。"""
     from frago.agent_driver import tmux_session
 
     monkeypatch.setattr(tmux_session, "_WINDOWS", False)
@@ -915,7 +915,11 @@ def test_open_off_windows_never_sets_default_shell(monkeypatch) -> None:
         "w5", _echo_driver(), cwd="/tmp", runner=fake, sleep=_no_sleep
     )
     sess.open(ready_timeout_s=5)
-    assert not [c for c in fake.commands if c[1:2] == ["set-option"]]
+    assert not [c for c in fake.commands if c[1:2] == ["set-option"] and "-g" in c]
+    assert any(
+        c[1:2] == ["set-option"] and "-t" in c and c[-2:] == ["remain-on-exit", "off"]
+        for c in fake.commands
+    )
 
 
 def test_windows_posix_shell_skips_wsl_bash_and_uses_git_sibling(monkeypatch) -> None:
@@ -998,55 +1002,8 @@ def test_merged_coreagent_env_injects_windows_shell_and_git_companion_path(monke
     assert r"D:\Program Files\Git\cmd" in path_parts
 
 
-class ColdServerTmux(FakeTmux):
-    """模拟移植版冷态：server 未起时 set-option 直接退非零。
-
-    第一个 new-session 出现之前的 set-option 一律失败，之后的照常成功——
-    open() 须先用引导会话把 server 撑住再重试 set-option。
-    """
-
-    def __call__(self, argv: list[str]) -> str:
-        if argv[1:2] == ["set-option"] and not any(
-            c[1:2] == ["new-session"] for c in self.commands
-        ):
-            raise subprocess.CalledProcessError(1, argv)
-        return super().__call__(argv)
-
-
-def test_open_on_windows_cold_server_bootstraps_then_pins_shell(monkeypatch) -> None:
-    """冷态（tmux server 不存在）也要钉住 default-shell。
-
-    移植版 set-option 冷态退非零；须先建引导会话撑住 server → 重试 set-option →
-    建真会话 → 拆引导会话。真会话面板因此是 Git Bash 而非 cmd.exe。
-    """
-    from frago.agent_driver import tmux_session
-
-    monkeypatch.setattr(tmux_session, "_WINDOWS", True)
-    monkeypatch.setattr(
-        tmux_session, "_windows_posix_shell", lambda: r"C:\Program Files\Git\bin\bash.exe"
-    )
-    fake = ColdServerTmux(["READY"])
-    sess = TmuxAgentSession(
-        "w6", _echo_driver(), cwd=r"E:\Lenovo", runner=fake, sleep=_no_sleep
-    )
-    sess.open(ready_timeout_s=5)
-    # 引导会话建起 → set-option 成功 → 真会话 → 引导会话被拆。
-    boot = [c for c in fake.commands if c[1:2] == ["new-session"] and "__frago_boot_" in c[4]]
-    assert boot, "冷态必须先建 __frago_boot_ 引导会话撑住 server"
-    pins = [c for c in fake.commands if c[1:2] == ["set-option"]]
-    assert pins, "引导会话建起后必须重试 set-option"
-    real_new = [
-        i for i, c in enumerate(fake.commands)
-        if c[1:2] == ["new-session"] and "__frago_boot_" not in c[4]
-    ][0]
-    assert fake.commands.index(pins[-1]) < real_new, "重试的 set-option 必须先于真会话"
-    killed = [c for c in fake.commands if c[1:2] == ["kill-session"] and c[3] == boot[0][4]]
-    assert killed, "真会话建起后必须拆掉引导会话"
-    assert sess._boot_session is None
-
-
 def test_open_off_windows_keeps_dash_c(monkeypatch) -> None:
-    """Linux/macOS 主路径不变：-c 原样带，启动命令不加 cd 前缀。"""
+    """Linux/macOS 主路径：-c 原样带，且经 /bin/sh -c 'exec echo-agent' 直接启动（不加 cd 前缀）。"""
     from frago.agent_driver import tmux_session
 
     monkeypatch.setattr(tmux_session, "_WINDOWS", False)
@@ -1057,8 +1014,7 @@ def test_open_off_windows_keeps_dash_c(monkeypatch) -> None:
     sess.open(ready_timeout_s=5)
     new_sess = [c for c in fake.commands if c[1:2] == ["new-session"]][0]
     assert new_sess[new_sess.index("-c") + 1] == "/tmp"
-    literal = [c for c in fake.sent_keys() if "-l" in c]
-    assert literal and literal[0][-1] == "echo-agent"
+    assert new_sess[-3:] == ["/bin/sh", "-c", "exec echo-agent"]
 
 
 def test_a_truncated_windows_path_reports_none_not_true() -> None:

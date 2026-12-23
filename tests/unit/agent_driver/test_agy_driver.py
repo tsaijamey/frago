@@ -1398,7 +1398,7 @@ def test_agy_submit_with_baseline_retries_with_backoff_clears_and_raises(app_dir
     assert keys_sent.count("Enter") == 1 + agy_driver._ENTER_RETRIES == 3
     assert "C-u" in keys_sent
     assert exc_info.value.attempts == 3
-    assert [s for s in sleeps if s > 0] == [0.5, 1.0]
+    assert [s for s in sleeps if s > 0] == [agy_driver._PASTE_SETTLE_S, 0.5, 1.0]
 
 
 def test_pending_bg_tasks_does_not_mask_terminal_system_error_and_probe_finalizes_error(

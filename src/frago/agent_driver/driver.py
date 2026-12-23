@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -143,6 +144,7 @@ class AwaitingInputProbeFacet:
     awaiting_input: Callable[[str], bool | None] | None = None
     needs_input_signal: PaneMatcher | None = None
     capability_level: str = "fallback"
+    unsupported_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,7 @@ class BusyProbeFacet:
 
     is_busy: Callable[[str], bool] | None = None
     capability_level: str = "fallback"
+    unsupported_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -179,8 +182,16 @@ class HookInjectionFacet:
 
 
 @dataclass(frozen=True)
+class SubscriptionProbeFacet:
+    """切面 8：订阅/登录态与原生配额探测契约。"""
+
+    capability_level: str = "unsupported"
+    unsupported_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class AgentDriverFacets:
-    """结构化汇聚七大正交切面的聚合视图。"""
+    """结构化汇聚八大正交切面的聚合视图。"""
 
     identity_probe: IdentityProbeFacet
     lifecycle_action: LifecycleActionFacet
@@ -189,6 +200,7 @@ class AgentDriverFacets:
     context_watermark: ContextWatermarkFacet
     hook_injection: HookInjectionFacet
     busy_probe: BusyProbeFacet = field(default_factory=BusyProbeFacet)
+    subscription_probe: SubscriptionProbeFacet = field(default_factory=SubscriptionProbeFacet)
 
     def get_facet(self, name: str) -> Any:
         try:
@@ -205,6 +217,7 @@ class AgentDriverFacets:
             "busy_probe": self.busy_probe,
             "context_watermark": self.context_watermark,
             "hook_injection": self.hook_injection,
+            "subscription_probe": self.subscription_probe,
         }
 
 
@@ -370,9 +383,9 @@ class AgentDriver:
 
         return get_agent_capability_level(self.agent_type, facet)
 
-    @property
+    @cached_property
     def facets(self) -> AgentDriverFacets:
-        """返回本驱动结构化的七大正交能力切面视图。"""
+        """返回本驱动结构化的八大正交能力切面视图（按实例缓存，避免热路径重复构造与查表）。"""
         if self.facets_override is not None:
             return self.facets_override
 
@@ -384,6 +397,10 @@ class AgentDriver:
                 resolved_profile_mode = "session_env"
             else:
                 resolved_profile_mode = "unsupported"
+
+        awaiting_level = self.get_capability_level("awaiting_input_probe")
+        busy_level = self.get_capability_level("busy_probe")
+        sub_level = self.get_capability_level("subscription_probe")
 
         return AgentDriverFacets(
             identity_probe=IdentityProbeFacet(
@@ -413,11 +430,21 @@ class AgentDriver:
             awaiting_input_probe=AwaitingInputProbeFacet(
                 awaiting_input=self.awaiting_input,
                 needs_input_signal=self.needs_input_signal,
-                capability_level=self.get_capability_level("awaiting_input_probe"),
+                capability_level=awaiting_level,
+                unsupported_reason=(
+                    f"awaiting_input_probe_unsupported:{self.agent_type}"
+                    if awaiting_level == "unsupported"
+                    else None
+                ),
             ),
             busy_probe=BusyProbeFacet(
                 is_busy=self.is_busy,
-                capability_level=self.get_capability_level("busy_probe"),
+                capability_level=busy_level,
+                unsupported_reason=(
+                    f"busy_probe_unsupported:{self.agent_type}"
+                    if busy_level == "unsupported"
+                    else None
+                ),
             ),
             context_watermark=ContextWatermarkFacet(
                 known_models=self.known_models,
@@ -435,6 +462,14 @@ class AgentDriver:
                 merges_tool_context_into_result=self.merges_tool_context_into_result,
                 patch_tool_names=self.patch_tool_names,
                 capability_level=self.get_capability_level("hook_injection"),
+            ),
+            subscription_probe=SubscriptionProbeFacet(
+                capability_level=sub_level,
+                unsupported_reason=(
+                    f"subscription_probe_unsupported:{self.agent_type}"
+                    if sub_level == "unsupported"
+                    else None
+                ),
             ),
         )
 

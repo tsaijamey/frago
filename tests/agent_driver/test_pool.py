@@ -281,6 +281,7 @@ def test_adoption_clears_leftover_text_in_the_input_box() -> None:
 
     cleared: list[str] = []
     driver = load_driver("opencode")
+    orig_clear = driver.clear_input
     object.__setattr__(
         driver, "clear_input", lambda s: (cleared.append(s.tmux_name), True)[1]
     )
@@ -288,7 +289,7 @@ def test_adoption_clears_leftover_text_in_the_input_box() -> None:
         pool.acquire("opencode", "sid", "/tmp")
         assert cleared == ["frago-agent-sid"]
     finally:
-        object.__setattr__(driver, "clear_input", None)
+        object.__setattr__(driver, "clear_input", orig_clear)
 
 
 def test_adoption_does_not_pay_for_clearing_when_the_box_is_already_empty() -> None:
@@ -306,6 +307,7 @@ def test_adoption_does_not_pay_for_clearing_when_the_box_is_already_empty() -> N
 
     cleared: list[str] = []
     driver = load_driver("opencode")
+    orig_clear = driver.clear_input
     object.__setattr__(
         driver, "clear_input", lambda s: (cleared.append(s.tmux_name), True)[1]
     )
@@ -314,7 +316,7 @@ def test_adoption_does_not_pay_for_clearing_when_the_box_is_already_empty() -> N
         assert cleared == [], "框是空的就不该白清一遍"
         assert session.adopted is True
     finally:
-        object.__setattr__(driver, "clear_input", None)
+        object.__setattr__(driver, "clear_input", orig_clear)
 
 
 def test_adoption_survives_a_driver_that_cannot_clear() -> None:
@@ -327,13 +329,14 @@ def test_adoption_survives_a_driver_that_cannot_clear() -> None:
 
     runner.fake.pane_text = "▣ Build · m · 1.0s\n> 残留的半句话"
     driver = load_driver("opencode")
+    orig_clear = driver.clear_input
     object.__setattr__(driver, "clear_input", lambda s: False)
     try:
         session = pool.acquire("opencode", "sid", "/tmp")
         assert session.adopted is True
         assert runner.fake.killed == []
     finally:
-        object.__setattr__(driver, "clear_input", None)
+        object.__setattr__(driver, "clear_input", orig_clear)
 
 
 def test_lru_never_kills_a_session_that_is_working() -> None:

@@ -219,6 +219,13 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
     if os.environ.get("FRAGO_TEST_REAL_STAGE") == "1":
         return
 
+    # 阻断未授权单测经 session.storage._live_tmux_session_ids() 静默探测宿主机真实 tmux，
+    # 同时保留单测自行 monkeypatch._live_tmux_session_ids 的覆盖能力。
+    with contextlib.suppress(Exception):
+        import frago.session.storage as _session_storage
+
+        monkeypatch.setattr(_session_storage, "_live_tmux_session_ids", lambda: set())
+
     def _reject(target_name: str, cmd_args) -> None:
         raise RuntimeError(
             f"测试 {request.node.nodeid} 试图未经授权真实启动外部进程 [{target_name}]：{cmd_args!r}\n"

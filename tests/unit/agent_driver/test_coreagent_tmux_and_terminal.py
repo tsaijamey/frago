@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import time
-from pathlib import Path
-from unittest.mock import patch
+import uuid
 
 import pytest
 from fastapi.testclient import TestClient
@@ -69,7 +69,7 @@ class TestNoTmuxFallback:
         self, monkeypatch, tmp_path
     ):
         monkeypatch.setenv("FRAGO_COREAGENT_NO_TMUX", "1")
-        fake_bin = tmp_path / "frago-core"
+        fake_bin = tmp_path / "fake-core-stub"
         fake_bin.write_text(
             "#!/bin/sh\n"
             "cat >/dev/null\n"
@@ -93,9 +93,25 @@ class TestNoTmuxFallback:
         assert spawned[0][1] is None
 
 
+@pytest.mark.real_agent
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="需要本机安装 tmux")
 class TestRealTmuxCoreAgentExecution:
-    """在真实 tmux 会话里跑单轮与常驻 CoreAgent 替身，验证读屏、环境变量与结果回传。"""
+    """在独立隔离 FRAGO_TMUX_SOCKET 的真实 tmux 会话里跑单轮与常驻 CoreAgent 替身。"""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_tmux_server(self, monkeypatch):
+        sock = f"frago-test-core-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        monkeypatch.setenv("FRAGO_TEST_REAL_STAGE", "1")
+        monkeypatch.setenv("FRAGO_TMUX_SOCKET", sock)
+        try:
+            yield sock
+        finally:
+            subprocess.run(
+                ["tmux", "-L", sock, "kill-server"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
 
     def test_kernel_run_turn_runs_in_tmux_and_returns_exact_result(
         self, monkeypatch, tmp_path
@@ -103,7 +119,7 @@ class TestRealTmuxCoreAgentExecution:
         monkeypatch.delenv("FRAGO_COREAGENT_NO_TMUX", raising=False)
         monkeypatch.setenv("FRAGO_COREAGENT_PANES_DIR", str(tmp_path / "panes"))
 
-        fake_bin = tmp_path / "frago-core"
+        fake_bin = tmp_path / "fake-core-stub"
         fake_bin.write_text(
             "#!/bin/sh\n"
             "Prompt=$(cat)\n"
@@ -143,7 +159,7 @@ class TestRealTmuxCoreAgentExecution:
         monkeypatch.delenv("FRAGO_COREAGENT_NO_TMUX", raising=False)
         monkeypatch.setenv("FRAGO_COREAGENT_PANES_DIR", str(tmp_path / "panes"))
 
-        fake_bin = tmp_path / "frago-core"
+        fake_bin = tmp_path / "fake-core-stub"
         fake_bin.write_text(
             "#!/usr/bin/env python3\n"
             "import os, sys, json\n"
@@ -175,7 +191,10 @@ class TestRealTmuxCoreAgentExecution:
                     break
             assert any("RESIDENT_OK" in ln for ln in lines)
 
-            # 此时常驻进程仍活在 tmux 里，capture_session_terminal 能直接抓到实时屏幕
+            # launch.json 在宿主读入后必须已被擦除
+            assert not (proc.run_dir / "launch.json").exists()
+
+            # 此时常驻进程仍活在独立隔离 tmux 里，capture_session_terminal 能直接抓到实时屏幕
             snap = tsvc.capture_session_terminal(sid)
             assert snap["alive"] is True
             assert snap["source"] == "tmux"

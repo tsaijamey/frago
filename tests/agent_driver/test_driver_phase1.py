@@ -30,9 +30,7 @@ def test_driver_run_codex_returns_needs_input_when_not_logged_in() -> None:
         "401 Unauthorized\nplease login",  # send: full scrollback
     ]
     fake = FakeTmux(panes)
-    launcher = SessionLauncher(runner=fake)
-    # launcher 内部 TmuxAgentSession 用默认 time.sleep；用极短超时避免真睡。
-    # 但 needs_input 会在第一轮轮询即命中，不会进入 sleep 分支。
+    launcher = SessionLauncher(runner=fake, sleep=_no_sleep)
     result = launcher.run(
         "hello",
         agent_type="codex",
@@ -51,7 +49,7 @@ def test_driver_run_keep_alive_does_not_close() -> None:
         "▣ Build · m · 1.0s\nhello there",  # scrollback
     ]
     fake = FakeTmux(panes)
-    launcher = SessionLauncher(runner=fake)
+    launcher = SessionLauncher(runner=fake, sleep=_no_sleep)
     result = launcher.run(
         "hi",
         agent_type="opencode",
@@ -73,7 +71,7 @@ def test_driver_run_closes_by_default() -> None:
         "▣ Build · m · 1.0s\nbye",
     ]
     fake = FakeTmux(panes)
-    launcher = SessionLauncher(runner=fake)
+    launcher = SessionLauncher(runner=fake, sleep=_no_sleep)
     launcher.run("hi", agent_type="opencode", session_id="oc2", cwd="/tmp", timeout_s=5)
     assert any(c[1:2] == ["kill-session"] for c in fake.commands)
 

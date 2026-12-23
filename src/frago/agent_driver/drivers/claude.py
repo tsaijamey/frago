@@ -645,10 +645,16 @@ def _session_settings_args(ctx: LaunchCtx) -> str:
         return ""
     path = _session_settings_path(ctx.session_id)
     try:
+        from frago.file_guard import atomic_write_text
+
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"env": env}, fh, ensure_ascii=False)
+        atomic_write_text(
+            path,
+            json.dumps({"env": env}, ensure_ascii=False),
+            save_lkg=False,
+        )
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
     except OSError:
         logger.warning("会话级 claude 设置写不进去，这一场退回用户全局那条连接", exc_info=True)
         return ""

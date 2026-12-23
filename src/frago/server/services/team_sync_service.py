@@ -287,8 +287,13 @@ def deliver_to(session_id: str):
     """
 
     def deliver(prompt: str, landed) -> str:
+        from frago.agent_driver.pane_lock import PaneLockTimeoutError, pane_write_lock
         from frago.server.services import session_send
 
-        return session_send.send_when_idle(session_id, prompt, landed=landed)
+        try:
+            with pane_write_lock(session_id=session_id, timeout_s=15.0):
+                return session_send.send_when_idle(session_id, prompt, landed=landed)
+        except PaneLockTimeoutError:
+            return "not_now"
 
     return deliver

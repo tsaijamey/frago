@@ -220,8 +220,10 @@ def _live_tmux_session_ids() -> set[str] | None:
     (possibly empty when tmux server is not running).
     """
     try:
+        from frago.agent_driver.tmux_cmd import build_tmux_argv
+
         proc = subprocess.run(
-            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            build_tmux_argv("list-sessions", "-F", "#{session_name}"),
             capture_output=True,
             text=True,
             timeout=1.5,
@@ -643,10 +645,15 @@ def write_metadata(session: MonitoredSession) -> Path:
     )
     metadata_path = session_dir / "metadata.json"
 
+    from frago.file_guard import atomic_write_text
+
     data = session.model_dump(mode="json")
 
-    with open(metadata_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    atomic_write_text(
+        metadata_path,
+        json.dumps(data, ensure_ascii=False, indent=2),
+        save_lkg=False,
+    )
 
     logger.debug(f"Wrote metadata: {metadata_path}")
     return metadata_path
@@ -934,10 +941,15 @@ def write_summary(
     session_dir.mkdir(parents=True, exist_ok=True)
     summary_path = session_dir / "summary.json"
 
+    from frago.file_guard import atomic_write_text
+
     data = summary.model_dump(mode="json")
 
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    atomic_write_text(
+        summary_path,
+        json.dumps(data, ensure_ascii=False, indent=2),
+        save_lkg=False,
+    )
 
     logger.debug(f"Wrote summary: {summary_path}")
 

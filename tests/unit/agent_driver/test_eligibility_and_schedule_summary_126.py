@@ -71,13 +71,10 @@ def test_agy_eligibility_banner_fast_fails_before_claim_without_180s_wait(
         now[0] += 0.2
         return now[0]
 
+    import dataclasses
+
     drv = load_driver("agy")
-    no_submit_drv = drv.__class__(
-        **{
-            **drv.__dict__,
-            "submit": lambda _s, _p: None,
-        }
-    )
+    no_submit_drv = dataclasses.replace(drv, submit=lambda _s, _p: None)
     panes = [
         READY_PANE,              # pre_snapshot (clean ready)
         READY_PANE,              # pre-submit baseline completion_probe (clean ready)

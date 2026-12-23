@@ -3030,9 +3030,12 @@ def dispatch_desktop_voice_command(
                 }
             # 若四守卫校验会话并未忙碌或无法中断，已刹停舞台批次与语音后安全退回常规派发
 
+        from frago.agent_driver.pane_lock import pane_write_lock
+
         daemon = ensure_speech_summarizer(sid, cwd=effective_cwd)
         daemon.notify_human_asr(cleaned_text)
-        session_send.send_queued(sid, full_prompt, cwd_hint=effective_cwd)
+        with pane_write_lock(session_id=sid):
+            session_send.send_queued(sid, full_prompt, cwd_hint=effective_cwd)
         return {
             "session_id": sid,
             "employee": DESKTOP_OPERATOR_POST_ID,
@@ -3063,9 +3066,12 @@ def dispatch_desktop_voice_command(
         _reset_excluded_sids.discard(new_sid)
         with contextlib.suppress(Exception):
             emp_service.register_session(DESKTOP_OPERATOR_POST_ID, new_sid)
+        from frago.agent_driver.pane_lock import pane_write_lock
+
         daemon = ensure_speech_summarizer(new_sid, cwd=effective_cwd)
         daemon.notify_human_asr(cleaned_text)
-        session_send.send_queued(new_sid, full_prompt, cwd_hint=effective_cwd)
+        with pane_write_lock(session_id=new_sid):
+            session_send.send_queued(new_sid, full_prompt, cwd_hint=effective_cwd)
         return {
             "session_id": new_sid,
             "employee": DESKTOP_OPERATOR_POST_ID,

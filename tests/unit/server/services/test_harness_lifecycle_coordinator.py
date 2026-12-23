@@ -23,7 +23,10 @@ from frago.session.adapters.kernel_adapters import TurnCompletionVerdict
 
 
 @pytest.fixture
-def coordinator() -> AgentHarnessLifecycleCoordinator:
+def coordinator(monkeypatch: pytest.MonkeyPatch) -> AgentHarnessLifecycleCoordinator:
+    from frago.server.services import harness_lifecycle_coordinator as coord_mod
+
+    monkeypatch.setattr(coord_mod, "_tmux_executor_override", lambda *_args: "")
     return AgentHarnessLifecycleCoordinator(scan_interval_s=60.0)
 
 
@@ -866,6 +869,7 @@ def test_type3_wedged_backstop_option_a_preserves_tmux_alerts_deduped_and_unlock
     workbench_queue.reset_runtime_state()
 
 
+@pytest.mark.real_agent
 def test_wedged_backstop_option_a_e2e_preserves_tmux_and_delivers_queue_and_callback_via_resume(
     coordinator: AgentHarnessLifecycleCoordinator,
     tmp_path,
@@ -893,6 +897,8 @@ def test_wedged_backstop_option_a_e2e_preserves_tmux_and_delivers_queue_and_call
 
     if shutil.which("tmux") is None:
         pytest.skip("tmux not installed")
+
+    monkeypatch.setenv("FRAGO_TEST_REAL_STAGE", "1")
 
     # 本 E2E 测试通过假 claude 可执行脚本验证 wedged tmux 恢复链，临时解除禁用总闸并注册 CLAUDE_DRIVER
     import frago.ontology.runtime as ont_runtime

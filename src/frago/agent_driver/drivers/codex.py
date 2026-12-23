@@ -656,6 +656,9 @@ def _profile_revert() -> None:
     _write_config(lines)
 
 
+_CLAIM_TICK_MISS: MutableMapping[TmuxAgentSession, int] = WeakKeyDictionary()
+
+
 # ── 认领 ────────────────────────────────────────────────────────────
 def _claim_once(session: TmuxAgentSession) -> str | None:
     """认领动作：一次廉价尝试（单次目录扫描，不轮询、不阻塞）。
@@ -665,6 +668,16 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
     不再重认，重认会让两个会话的记录互串。全程吞异常：目录不可读、映射文件不可写
     都只是"这次没认到"，NEVER 逸出去影响本轮。
     """
+    poll_seq = 0
+    seq_fn = getattr(session, "current_poll_seq", None)
+    if callable(seq_fn):
+        with contextlib.suppress(Exception):
+            poll_seq = int(seq_fn() or 0)
+    if poll_seq > 0:
+        with contextlib.suppress(TypeError):
+            if _CLAIM_TICK_MISS.get(session) == poll_seq:
+                return None
+
     try:
         if session.native_session_id:
             return None
@@ -674,11 +687,24 @@ def _claim_once(session: TmuxAgentSession) -> str | None:
         if since_ms is None:
             since_ms = _LAUNCH_ANCHORS.get(session.session_id)
             if since_ms is None:
-                return None
+                # 跨进程认领回退（如 frago agent start + frago agent send 分属不同进程）：
+                # 回退读取 tmux #{session_created} 作为时间锚点。
+                created = session.created_at()
+                if created is None:
+                    if poll_seq > 0:
+                        with contextlib.suppress(TypeError):
+                            _CLAIM_TICK_MISS[session] = poll_seq
+                    return None
+                since_ms = int(created * 1000)
             _CLAIM_ANCHORS[session] = since_ms
         claimed = codex_store.claim_session(session.cwd, since_ms)
         if not claimed:
+            if poll_seq > 0:
+                with contextlib.suppress(TypeError):
+                    _CLAIM_TICK_MISS[session] = poll_seq
             return None
+        with contextlib.suppress(TypeError):
+            _CLAIM_TICK_MISS.pop(session, None)
         codex_store.put_binding(session.session_id, claimed, session.cwd)
         # 认到真编号，顺手把「这场是 frago 派出去的」记进会话关系账——父会话编号从起会话
         # 那一刻的环境里认。记账 MUST 在这里做：绑定表在会话收场时就清了，跑完之后再想拿

@@ -984,8 +984,10 @@ def _is_pid_alive(pid: int | None) -> bool:
 def _count_active_tmux_sessions() -> int:
     """Count live independent tmux sessions (unaffected by server restart)."""
     try:
+        from frago.agent_driver.tmux_cmd import build_tmux_argv
+
         result = subprocess.run(
-            ["tmux", "list-sessions", "-F", "#{session_name}"],
+            build_tmux_argv("list-sessions", "-F", "#{session_name}"),
             capture_output=True,
             text=True,
             timeout=2,
