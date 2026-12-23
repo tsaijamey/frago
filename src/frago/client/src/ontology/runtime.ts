@@ -9,6 +9,11 @@
  */
 
 import clientOntologySchema from './client-ontology.json';
+import {
+  normalizeSessionDispatchesProjection,
+  type DispatchRunProjection,
+  type SessionDispatchesProjection,
+} from './readonlyProjection';
 
 export const CLIENT_ONTOLOGY_SCHEMA = clientOntologySchema;
 
@@ -171,6 +176,7 @@ export interface SessionWatermark {
   recordTailId: string | null;
   queueRev: number;
   inboxRev: number;
+  dispatchRev: number;
   lastSyncedAt: number;
 }
 
@@ -198,6 +204,15 @@ export interface MinimalInboxLike {
   inbox_rev?: number;
 }
 
+export interface MinimalDispatchesLike {
+  dispatch_rev?: number;
+  active_count?: number;
+  awaiting_decision_count?: number;
+  stalled_count?: number;
+  awaiting_delivery_count?: number;
+  items: ReadonlyArray<Record<string, unknown> | DispatchRunProjection>;
+}
+
 export interface AuthoritativeDeltaInput<
   TRecord extends MinimalRecordLike = MinimalRecordLike,
   TQueueItem extends MinimalQueueItemLike = MinimalQueueItemLike,
@@ -220,6 +235,7 @@ export interface AuthoritativeDeltaInput<
     headIsCardAnswer?: boolean;
   };
   inbox?: TInbox & { inboxRev: number };
+  dispatches?: MinimalDispatchesLike & { dispatchRev: number };
   records?: {
     items: TRecord[];
     reset?: boolean;
@@ -235,10 +251,11 @@ export interface ApplyDeltaOutcome<
 > {
   watermark: SessionWatermark;
   bootReset: boolean;
-  acceptedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'>;
-  rejectedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'>;
+  acceptedSlices: Array<'queue' | 'inbox' | 'dispatches' | 'records' | 'runtime'>;
+  rejectedSlices: Array<'queue' | 'inbox' | 'dispatches' | 'records' | 'runtime'>;
   rejectedForeignRecordCount: number;
   rejectedForeignRecordIds: string[];
+  rejectedForeignDispatchCount: number;
   queue?: {
     items: TQueueItem[];
     queueSuspended?: boolean;
@@ -247,6 +264,7 @@ export interface ApplyDeltaOutcome<
     headIsCardAnswer?: boolean;
   };
   inbox?: TInbox;
+  dispatches?: SessionDispatchesProjection;
   records?: TRecord[];
   runtime?: TRuntime;
 }
@@ -260,6 +278,7 @@ export function emptyWatermark(): SessionWatermark {
     recordTailId: null,
     queueRev: 0,
     inboxRev: 0,
+    dispatchRev: 0,
     lastSyncedAt: 0,
   };
 }
@@ -324,8 +343,8 @@ export function applyAuthoritativeDelta<
         lastSyncedAt: incoming.nowMs ?? currentWatermark.lastSyncedAt,
       };
 
-  const acceptedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'> = [];
-  const rejectedSlices: Array<'queue' | 'inbox' | 'records' | 'runtime'> = [];
+  const acceptedSlices: Array<'queue' | 'inbox' | 'dispatches' | 'records' | 'runtime'> = [];
+  const rejectedSlices: Array<'queue' | 'inbox' | 'dispatches' | 'records' | 'runtime'> = [];
   const rejectedForeignRecordIds: string[] = [];
 
   const out: ApplyDeltaOutcome<TRecord, TQueueItem, TInbox, TRuntime> = {
@@ -335,6 +354,7 @@ export function applyAuthoritativeDelta<
     rejectedSlices,
     rejectedForeignRecordCount: 0,
     rejectedForeignRecordIds,
+    rejectedForeignDispatchCount: 0,
   };
 
   if (incoming.queue) {
@@ -368,6 +388,32 @@ export function applyAuthoritativeDelta<
       nextWm.inboxRev = iRev;
       out.inbox = incoming.inbox;
       acceptedSlices.push('inbox');
+    }
+  }
+
+  if (incoming.dispatches) {
+    const dRev = incoming.dispatches.dispatchRev;
+    const prevDispatchRev = isNonNegInt(nextWm.dispatchRev) ? nextWm.dispatchRev : 0;
+    if (!isNonNegInt(dRev) || (!bootReset && dRev < prevDispatchRev)) {
+      rejectedSlices.push('dispatches');
+    } else {
+      const normalized = normalizeSessionDispatchesProjection(
+        {
+          ...incoming.dispatches,
+          dispatch_rev: dRev,
+        },
+        targetSid
+      );
+      out.rejectedForeignDispatchCount = normalized.rejectedForeignCount;
+      const allForeign =
+        incoming.dispatches.items.length > 0 && normalized.projection.items.length === 0 && normalized.rejectedForeignCount > 0;
+      if (allForeign && !bootReset) {
+        rejectedSlices.push('dispatches');
+      } else {
+        nextWm.dispatchRev = dRev;
+        out.dispatches = normalized.projection;
+        acceptedSlices.push('dispatches');
+      }
     }
   }
 

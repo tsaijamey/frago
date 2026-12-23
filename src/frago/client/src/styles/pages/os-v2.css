@@ -174,6 +174,20 @@ html[data-ui-version='v2'][data-theme='dark'],
   --v2-danger: #f45d6a;
   --v2-danger-soft: rgba(244, 93, 106, 0.15);
   --v2-danger-border: rgba(244, 93, 106, 0.36);
+  --v2-receipt: #2fb89a;
+  --v2-receipt-soft: rgba(47, 184, 154, 0.14);
+  --v2-receipt-border: rgba(47, 184, 154, 0.36);
+  --v2-stalled: #f0b03b;
+  --v2-stalled-soft: rgba(240, 176, 59, 0.15);
+  --v2-stalled-border: rgba(240, 176, 59, 0.38);
+  --v2-info: #6ba3d6;
+  --v2-info-soft: rgba(107, 163, 214, 0.14);
+  --v2-info-border: rgba(107, 163, 214, 0.36);
+  --v2-pop-bg: #111827;
+  --v2-pop-chrome: #161f30;
+  --v2-pop-border: rgba(255, 255, 255, 0.15);
+  --v2-pop-shadow: 0 -10px 28px rgba(0, 0, 0, 0.56);
+  --v2-on-green: #04130a;
 
   --v2-blur: 20px;
 
@@ -246,6 +260,20 @@ html[data-ui-version='v2'][data-theme='light'],
   --v2-danger: #cf2f40;
   --v2-danger-soft: rgba(207, 47, 64, 0.10);
   --v2-danger-border: rgba(207, 47, 64, 0.28);
+  --v2-receipt: #117a65;
+  --v2-receipt-soft: rgba(17, 122, 101, 0.10);
+  --v2-receipt-border: rgba(17, 122, 101, 0.32);
+  --v2-stalled: #b46d05;
+  --v2-stalled-soft: rgba(196, 128, 14, 0.13);
+  --v2-stalled-border: rgba(196, 128, 14, 0.34);
+  --v2-info: #2e6da8;
+  --v2-info-soft: rgba(46, 109, 168, 0.10);
+  --v2-info-border: rgba(46, 109, 168, 0.30);
+  --v2-pop-bg: #ffffff;
+  --v2-pop-chrome: #f6f8fb;
+  --v2-pop-border: rgba(15, 23, 42, 0.14);
+  --v2-pop-shadow: 0 -10px 26px rgba(15, 23, 42, 0.12);
+  --v2-on-green: #ffffff;
 
   --v2-blur: 20px;
 
@@ -3382,4 +3410,153 @@ html[data-ui-version='v2'][data-theme='light'][data-v2-bg='minimal'],
   .v2-dock-item span.v2-dock-label {
     display: none;
   }
+}
+
+/* ==========================================================================
+ * 2026-12-23 方案 A · OS 2.0 L3 派遣卡、100% 实底同轴清单抽屉与「← 返回父会话」回程条
+ * ========================================================================== */
+
+.osv2-shell .dp-card {
+  border-color: var(--v2-tile-border);
+  border-radius: 12px;
+  background: var(--v2-tile-bg);
+}
+
+.osv2-shell .dp-card:hover {
+  border-color: var(--v2-tile-border-hover);
+}
+
+.osv2-shell .dp-card.is-located {
+  border-color: var(--v2-brand-green-border);
+  box-shadow: 0 0 0 2px var(--v2-brand-green-soft);
+}
+
+.osv2-shell .dp-hd,
+.osv2-shell .dp-foot {
+  background: var(--v2-slot-bg);
+  border-color: var(--v2-slot-divider);
+}
+
+.osv2-shell .dp-stage.st-receipt {
+  background: var(--v2-receipt-soft);
+  color: var(--v2-receipt);
+  border-color: var(--v2-receipt-border);
+}
+
+.osv2-shell .dp-stage.st-receipt .sdot {
+  background: var(--v2-receipt);
+}
+
+/* OS 2.0 底栏抽屉 100% 实底，严防穿透后方对话流 */
+.osv2-shell .rs-drawer {
+  border-radius: 12px;
+  border-color: var(--v2-pop-border);
+  background: var(--v2-pop-bg);
+  box-shadow: var(--v2-pop-shadow);
+}
+
+.osv2-shell .rs-drawer-hd,
+.osv2-shell .rs-group-lbl {
+  background: var(--v2-pop-chrome);
+  border-bottom-color: var(--v2-slot-divider);
+}
+
+.osv2-shell .rs-bar {
+  border-radius: 10px;
+  border-color: var(--v2-tile-border);
+  background: var(--v2-pop-chrome);
+}
+
+.osv2-shell .rs-bar:hover {
+  border-color: var(--v2-tile-border-hover);
+  background: var(--v2-pop-bg);
+}
+
+.osv2-shell .rs-bar.is-holding {
+  background: transparent;
+  border-color: var(--v2-slot-border);
+}
+
+.osv2-shell .rs-drawer-list {
+  max-height: 236px;
+}
+
+.os2-v2-return-parent {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--v2-slot-divider);
+  background: var(--v2-slot-bg);
+  font-size: 12px;
+  color: var(--v2-text-secondary);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.os2-v2-return-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.os2-v2-return-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--v2-brand-green-border);
+  background: var(--v2-brand-green-soft);
+  color: var(--v2-brand-green);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.os2-v2-return-btn:hover {
+  background: var(--v2-brand-green);
+  color: var(--v2-on-green);
+}
+
+.os2-v2-return-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.os2-v2-return-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.v2-l3-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--v2-brand-green-border);
+  background: var(--v2-brand-green-soft);
+  color: var(--v2-brand-green);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.v2-l3-progress-pill.has-warn {
+  border-color: var(--v2-amber-border);
+  background: var(--v2-amber-soft);
+  color: var(--v2-amber);
 }

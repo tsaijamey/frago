@@ -77,7 +77,8 @@ import PromptComposerBox, {
 } from './PromptComposerBox';
 import { useWorkbenchLabels, type SessionFamily } from '@/hooks/useWorkbenchSessions';
 import type { OutboundMessage, SendTrail } from '@/hooks/useWorkbenchRecords';
-import type { CallbackInboxSummary, RecipeItem } from '@/types/api';
+import type { CallbackInboxSummary, RecipeItem, SessionDispatchesSummary } from '@/types/api';
+import type { DispatchRunProjection } from '@/ontology/runtime';
 import { splitAllLeadingBlocks } from '@/utils/asyncCallbackBlocks';
 import { useSessionLedgerStore } from '@/stores/sessionLedgerStore';
 import {
@@ -87,7 +88,7 @@ import {
   stripTextQuoteBlocks,
   type ComposerQuoteItem,
 } from '@/utils/textQuoteBlocks';
-import CallbackInboxSlot from './CallbackInboxSlot';
+import CoaxialDispatchSlot from './CoaxialDispatchSlot';
 import SendProgress, { resolveStepLabel } from './SendProgress';
 import { TextQuoteBlocksView } from './TextQuote';
 
@@ -213,8 +214,16 @@ export interface ComposerProps {
   onMoveQueueItem?: (itemId: string, direction: 'up' | 'down') => void | Promise<void>;
   /** 输入区上方的异步回执只读收件箱摘要（与 Next Task 人类队列物理分轨）。 */
   callbackInbox?: CallbackInboxSummary | null;
-  /** 当存在待拍板决策卡时置为 true，收件箱收拢为卡外低扰动单行提示。 */
+  /** 当存在待拍板决策卡时置为 true，收件箱与运行中子会话清单收拢为卡外低扰动单行提示。 */
   callbackHolding?: boolean;
+  /** 输入区上方同轴「运行中子会话清单」权威投影（与 CallbackInboxSlot 同轴单栏合并）。 */
+  dispatches?: SessionDispatchesSummary | null;
+  /** 在底栏抽屉点击「定位 ↑」时滚回流内对应派遣过程卡片。 */
+  onLocateDispatch?: (jobId: string) => void;
+  /** 在底栏抽屉点击「跳入 → / 去拍板 →」时打开子会话。 */
+  onJumpDispatch?: (sessionId: string, dispatch: DispatchRunProjection) => void;
+  /** 在底栏抽屉二次确认停止子会话时调用。 */
+  onStopDispatch?: (dispatch: DispatchRunProjection) => Promise<unknown> | void;
   /**
    * 布局模式：
    * - 'floating'（默认）：用于会话详情页底部，移除实体分割线并带顶部 Scrim 渐变遮罩
@@ -391,6 +400,10 @@ export default function Composer({
   onMoveQueueItem,
   callbackInbox = null,
   callbackHolding = false,
+  dispatches = null,
+  onLocateDispatch,
+  onJumpDispatch,
+  onStopDispatch,
   layout = 'floating',
   launchPending = false,
   readOnly = false,
@@ -1241,9 +1254,13 @@ export default function Composer({
           </p>
         ) : null}
 
-        <CallbackInboxSlot
-          inbox={callbackInbox}
+        <CoaxialDispatchSlot
+          dispatches={dispatches}
+          callbackInbox={callbackInbox}
           holdingByCard={Boolean(callbackHolding || queueBlockedByCard)}
+          onLocateDispatch={onLocateDispatch}
+          onJumpDispatch={onJumpDispatch}
+          onStopDispatch={onStopDispatch}
         />
 
         {interruptConfirmOpen && composerBusy && !blocked ? (

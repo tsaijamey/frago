@@ -1230,3 +1230,363 @@ export function projectLaunchStepStates(
     activeStepIndex: 3,
   };
 }
+
+/* ============================================================================
+ * DispatchRunProjection (v2.5.0 · PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1)
+ *
+ * 只读投影后端权威本体 `DispatchRunProcess` 与 `DispatchRunState`：
+ * - 严格字段白名单投影（硬性剥离 env_list 等任何敏感或未声明字段）；
+ * - 严禁在前端靠扫描分页对话文本反推「尚未回传」运行中清单；
+ * - 严禁硬编码面向用户的中文/英文 UI 文案，仅输出受控枚举、结构化计数与优先分组；
+ * - 跨会话隔离：严格过滤 caller_session_id 与目标会话不匹配的条目。
+ * ============================================================================ */
+
+export const DISPATCH_RUN_STATES = [
+  'running',
+  'awaiting_child_decision',
+  'awaiting_callback_delivery',
+  'stalled',
+  'callback_delivered',
+  'cancelled',
+  'superseded',
+  'failed_no_callback',
+  'sync_finished',
+] as const;
+export type DispatchRunState = (typeof DISPATCH_RUN_STATES)[number];
+
+export const ACTIVE_DISPATCH_RUN_STATES = [
+  'running',
+  'awaiting_child_decision',
+  'awaiting_callback_delivery',
+  'stalled',
+] as const;
+export type ActiveDispatchRunState = (typeof ACTIVE_DISPATCH_RUN_STATES)[number];
+
+export const TERMINAL_DISPATCH_RUN_STATES = [
+  'callback_delivered',
+  'cancelled',
+  'superseded',
+  'failed_no_callback',
+  'sync_finished',
+] as const;
+export type TerminalDispatchRunState = (typeof TERMINAL_DISPATCH_RUN_STATES)[number];
+
+export const DISPATCH_KINDS = ['worker', 'employee', 'clone', 'drive_send'] as const;
+export type DispatchKind = (typeof DISPATCH_KINDS)[number];
+
+export const DISPATCH_MODES = [
+  'new',
+  'resume',
+  'invoke',
+  'ask',
+  'clone',
+  'clone_resume',
+  'send',
+] as const;
+export type DispatchMode = (typeof DISPATCH_MODES)[number];
+
+export const DISPATCH_MODEL_SOURCES = [
+  'explicit',
+  'profile_default',
+  'role_default',
+  'harness_default',
+  'unknown',
+] as const;
+export type DispatchModelSource = (typeof DISPATCH_MODEL_SOURCES)[number];
+
+export const DISPATCH_PROMPT_SOURCES = ['inline', 'file'] as const;
+export type DispatchPromptSource = (typeof DISPATCH_PROMPT_SOURCES)[number];
+
+export const DISPATCH_EXECUTION_OUTCOMES = [
+  'succeeded',
+  'failed',
+  'timeout',
+  'needs_input',
+] as const;
+export type DispatchExecutionOutcome = (typeof DISPATCH_EXECUTION_OUTCOMES)[number];
+
+const DISPATCH_RUN_STATE_SET: ReadonlySet<string> = new Set(DISPATCH_RUN_STATES);
+const ACTIVE_DISPATCH_RUN_STATE_SET: ReadonlySet<string> = new Set(ACTIVE_DISPATCH_RUN_STATES);
+const TERMINAL_DISPATCH_RUN_STATE_SET: ReadonlySet<string> = new Set(TERMINAL_DISPATCH_RUN_STATES);
+const DISPATCH_KIND_SET: ReadonlySet<string> = new Set(DISPATCH_KINDS);
+const DISPATCH_MODE_SET: ReadonlySet<string> = new Set(DISPATCH_MODES);
+const DISPATCH_MODEL_SOURCE_SET: ReadonlySet<string> = new Set(DISPATCH_MODEL_SOURCES);
+const DISPATCH_PROMPT_SOURCE_SET: ReadonlySet<string> = new Set(DISPATCH_PROMPT_SOURCES);
+const DISPATCH_EXECUTION_OUTCOME_SET: ReadonlySet<string> = new Set(DISPATCH_EXECUTION_OUTCOMES);
+
+export function isDispatchRunState(value: unknown): value is DispatchRunState {
+  return typeof value === 'string' && DISPATCH_RUN_STATE_SET.has(value);
+}
+
+export function isActiveDispatchRunState(value: unknown): value is ActiveDispatchRunState {
+  return typeof value === 'string' && ACTIVE_DISPATCH_RUN_STATE_SET.has(value);
+}
+
+export function isTerminalDispatchRunState(value: unknown): value is TerminalDispatchRunState {
+  return typeof value === 'string' && TERMINAL_DISPATCH_RUN_STATE_SET.has(value);
+}
+
+export interface DispatchRunProjection {
+  job_id: string;
+  caller_session_id: string;
+  target_session_id: string | null;
+  launch_handle: string | null;
+  session_jump_ready: boolean;
+  kind: DispatchKind;
+  mode: DispatchMode;
+  employee_id: string | null;
+  employee_title: string | null;
+  clone_label: string | null;
+  clone_depth: number | null;
+  target_turn_seq: number | null;
+  harness: string;
+  profile_id: string | null;
+  profile_name: string | null;
+  model: string | null;
+  model_source: DispatchModelSource;
+  prompt_source: DispatchPromptSource;
+  prompt_file: string | null;
+  user_prompt: string;
+  task_summary: string;
+  expects_callback: boolean;
+  state: DispatchRunState;
+  awaiting_callback: boolean;
+  execution_outcome: DispatchExecutionOutcome | null;
+  wait_disposition: string | null;
+  delivery_state: string | null;
+  blocked_reason: string | null;
+  report_file: string | null;
+  cwd: string | null;
+  caller_tool_call_id: string | null;
+  created_at: string;
+  claimed_at: string | null;
+  execution_completed_at: string | null;
+  callback_delivered_at: string | null;
+  updated_at: string;
+}
+
+export interface SessionDispatchesProjection {
+  dispatch_rev: number;
+  active_count: number;
+  awaiting_decision_count: number;
+  stalled_count: number;
+  awaiting_delivery_count: number;
+  items: DispatchRunProjection[];
+}
+
+export function emptySessionDispatchesProjection(): SessionDispatchesProjection {
+  return {
+    dispatch_rev: 0,
+    active_count: 0,
+    awaiting_decision_count: 0,
+    stalled_count: 0,
+    awaiting_delivery_count: 0,
+    items: [],
+  };
+}
+
+function asNullableInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) ? value : null;
+}
+
+/**
+ * 严格白名单安全投影：仅提取契约 §3.2 授权字段，硬性剔除 env_list 或任何未声明敏感字段。
+ */
+export function sanitizeDispatchRunProjection(
+  raw: Record<string, unknown> | DispatchRunProjection | null | undefined
+): DispatchRunProjection | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const jobId = asTrimmedStringOrNull(r.job_id);
+  if (!jobId) return null;
+
+  const state: DispatchRunState = isDispatchRunState(r.state) ? r.state : 'running';
+  const expectsCallback = typeof r.expects_callback === 'boolean' ? r.expects_callback : true;
+  const awaitingCallback =
+    typeof r.awaiting_callback === 'boolean'
+      ? r.awaiting_callback
+      : expectsCallback && isActiveDispatchRunState(state);
+
+  const targetSessionId = asTrimmedStringOrNull(r.target_session_id);
+  const sessionJumpReady =
+    typeof r.session_jump_ready === 'boolean'
+      ? r.session_jump_ready && Boolean(targetSessionId)
+      : Boolean(targetSessionId);
+
+  const kind: DispatchKind =
+    typeof r.kind === 'string' && DISPATCH_KIND_SET.has(r.kind) ? (r.kind as DispatchKind) : 'worker';
+  const mode: DispatchMode =
+    typeof r.mode === 'string' && DISPATCH_MODE_SET.has(r.mode) ? (r.mode as DispatchMode) : 'new';
+  const modelSource: DispatchModelSource =
+    typeof r.model_source === 'string' && DISPATCH_MODEL_SOURCE_SET.has(r.model_source)
+      ? (r.model_source as DispatchModelSource)
+      : 'unknown';
+  const promptFile = asTrimmedStringOrNull(r.prompt_file);
+  const promptSource: DispatchPromptSource =
+    typeof r.prompt_source === 'string' && DISPATCH_PROMPT_SOURCE_SET.has(r.prompt_source)
+      ? (r.prompt_source as DispatchPromptSource)
+      : promptFile
+        ? 'file'
+        : 'inline';
+  const executionOutcome: DispatchExecutionOutcome | null =
+    typeof r.execution_outcome === 'string' && DISPATCH_EXECUTION_OUTCOME_SET.has(r.execution_outcome)
+      ? (r.execution_outcome as DispatchExecutionOutcome)
+      : null;
+
+  return {
+    job_id: jobId,
+    caller_session_id: asTrimmedStringOrNull(r.caller_session_id) ?? '',
+    target_session_id: targetSessionId,
+    launch_handle: asTrimmedStringOrNull(r.launch_handle),
+    session_jump_ready: sessionJumpReady,
+    kind,
+    mode,
+    employee_id: asTrimmedStringOrNull(r.employee_id),
+    employee_title: asTrimmedStringOrNull(r.employee_title),
+    clone_label: asTrimmedStringOrNull(r.clone_label),
+    clone_depth: asNullableInt(r.clone_depth),
+    target_turn_seq: asNullableInt(r.target_turn_seq),
+    harness: asTrimmedStringOrNull(r.harness) ?? '',
+    profile_id: asTrimmedStringOrNull(r.profile_id),
+    profile_name: asTrimmedStringOrNull(r.profile_name),
+    model: asTrimmedStringOrNull(r.model),
+    model_source: modelSource,
+    prompt_source: promptSource,
+    prompt_file: promptFile,
+    user_prompt: typeof r.user_prompt === 'string' ? r.user_prompt : '',
+    task_summary: typeof r.task_summary === 'string' ? r.task_summary : '',
+    expects_callback: expectsCallback,
+    state,
+    awaiting_callback: awaitingCallback,
+    execution_outcome: executionOutcome,
+    wait_disposition: asTrimmedStringOrNull(r.wait_disposition),
+    delivery_state: asTrimmedStringOrNull(r.delivery_state),
+    blocked_reason: asTrimmedStringOrNull(r.blocked_reason),
+    report_file: asTrimmedStringOrNull(r.report_file),
+    cwd: asTrimmedStringOrNull(r.cwd),
+    caller_tool_call_id: asTrimmedStringOrNull(r.caller_tool_call_id),
+    created_at: typeof r.created_at === 'string' ? r.created_at : '',
+    claimed_at: asTrimmedStringOrNull(r.claimed_at),
+    execution_completed_at: asTrimmedStringOrNull(r.execution_completed_at),
+    callback_delivered_at: asTrimmedStringOrNull(r.callback_delivered_at),
+    updated_at: typeof r.updated_at === 'string' ? r.updated_at : '',
+  };
+}
+
+/**
+ * 规范化整场会话的派遣投影切片并执行跨会话 caller_session_id 隔离。
+ */
+export function normalizeSessionDispatchesProjection(
+  raw: {
+    dispatch_rev?: unknown;
+    active_count?: unknown;
+    awaiting_decision_count?: unknown;
+    stalled_count?: unknown;
+    awaiting_delivery_count?: unknown;
+    items?: ReadonlyArray<Record<string, unknown> | DispatchRunProjection> | null;
+  } | null | undefined,
+  targetSessionId?: string | null
+): {
+  projection: SessionDispatchesProjection;
+  rejectedForeignCount: number;
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { projection: emptySessionDispatchesProjection(), rejectedForeignCount: 0 };
+  }
+  const sid = typeof targetSessionId === 'string' ? targetSessionId.trim() : '';
+  const items: DispatchRunProjection[] = [];
+  let rejectedForeignCount = 0;
+
+  if (Array.isArray(raw.items)) {
+    const seen = new Set<string>();
+    for (const item of raw.items) {
+      const sanitized = sanitizeDispatchRunProjection(item);
+      if (!sanitized) continue;
+      if (sid && sanitized.caller_session_id && sanitized.caller_session_id !== sid) {
+        rejectedForeignCount += 1;
+        continue;
+      }
+      if (seen.has(sanitized.job_id)) continue;
+      seen.add(sanitized.job_id);
+      items.push(sanitized);
+    }
+  }
+
+  let activeCount = 0;
+  let awaitingDecisionCount = 0;
+  let stalledCount = 0;
+  let awaitingDeliveryCount = 0;
+  for (const it of items) {
+    if (it.awaiting_callback) {
+      activeCount += 1;
+      if (it.state === 'awaiting_child_decision') awaitingDecisionCount += 1;
+      else if (it.state === 'stalled') stalledCount += 1;
+      else if (it.state === 'awaiting_callback_delivery') awaitingDeliveryCount += 1;
+    }
+  }
+
+  const dispatchRev = isNonNegativeInteger(raw.dispatch_rev) ? raw.dispatch_rev : 0;
+  // 若 items 非空或无异会话过滤，优先与 sanitized items 保持一致，避免跨会话过滤后计数虚高
+  const useBackendCounts = rejectedForeignCount === 0 && items.length === 0;
+  return {
+    projection: {
+      dispatch_rev: dispatchRev,
+      active_count:
+        useBackendCounts && isNonNegativeInteger(raw.active_count) ? raw.active_count : activeCount,
+      awaiting_decision_count:
+        useBackendCounts && isNonNegativeInteger(raw.awaiting_decision_count)
+          ? raw.awaiting_decision_count
+          : awaitingDecisionCount,
+      stalled_count:
+        useBackendCounts && isNonNegativeInteger(raw.stalled_count)
+          ? raw.stalled_count
+          : stalledCount,
+      awaiting_delivery_count:
+        useBackendCounts && isNonNegativeInteger(raw.awaiting_delivery_count)
+          ? raw.awaiting_delivery_count
+          : awaitingDeliveryCount,
+      items,
+    },
+    rejectedForeignCount,
+  };
+}
+
+export interface ActiveDispatchPriorityGroups {
+  attention: DispatchRunProjection[];
+  running: DispatchRunProjection[];
+  awaitingDelivery: DispatchRunProjection[];
+}
+
+/**
+ * 底栏展开抽屉的纯优先分组：
+ * ① 优先介入：awaiting_child_decision 置顶，其次 stalled；
+ * ② 正在执行：running；
+ * ③ 已完结待并入：awaiting_callback_delivery。
+ */
+export function partitionActiveDispatches(
+  items: readonly DispatchRunProjection[]
+): ActiveDispatchPriorityGroups {
+  const decisionItems: DispatchRunProjection[] = [];
+  const stalledItems: DispatchRunProjection[] = [];
+  const running: DispatchRunProjection[] = [];
+  const awaitingDelivery: DispatchRunProjection[] = [];
+
+  for (const it of items) {
+    if (!it.awaiting_callback) continue;
+    if (it.state === 'awaiting_child_decision') {
+      decisionItems.push(it);
+    } else if (it.state === 'stalled') {
+      stalledItems.push(it);
+    } else if (it.state === 'awaiting_callback_delivery') {
+      awaitingDelivery.push(it);
+    } else if (it.state === 'running') {
+      running.push(it);
+    }
+  }
+
+  return {
+    attention: [...decisionItems, ...stalledItems],
+    running,
+    awaitingDelivery,
+  };
+}

@@ -32,7 +32,7 @@ import {
   type LedgerQueuedItem,
   type SessionLedgerEntry,
 } from '@/stores/sessionLedgerStore';
-import type { CallbackInboxSummary } from '@/types/api';
+import type { CallbackInboxSummary, SessionDispatchesSummary } from '@/types/api';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 const VISIBILITY_COOLDOWN_MS = 2_000;
@@ -64,6 +64,7 @@ export interface ReconcileSessionDelta {
     record_tail_id: string | null;
     queue_rev: number;
     inbox_rev: number;
+    dispatch_rev?: number;
   };
   runtime?: {
     session_id: string;
@@ -86,6 +87,10 @@ export interface ReconcileSessionDelta {
     head_is_card_answer?: boolean;
   };
   inbox?: CallbackInboxSummary & { inbox_rev: number };
+  dispatches?: SessionDispatchesSummary & {
+    session_id?: string;
+    server_boot_id?: string | null;
+  };
   records_delta?: WorkbenchRecord[];
   records_reset?: boolean;
 }
@@ -263,6 +268,7 @@ export class SessionSyncEngine {
         const isTracked = sid === store.activeSessionId || Boolean(store.sessionsById[sid]);
         if (isTracked) {
           store.bumpSessionCallbackSignal(sid);
+          store.bumpSessionDispatchSignal(sid);
         }
         if (!data?.done || !isTracked) return;
         void this.reconcileSessionIds([sid]);
@@ -276,7 +282,9 @@ export class SessionSyncEngine {
               session_id?: string;
               sid?: string;
               reason?: string;
+              job_id?: string;
               inbox_rev?: number;
+              dispatch_rev?: number;
               server_boot_id?: string;
             }
           | undefined;
@@ -289,7 +297,19 @@ export class SessionSyncEngine {
         const sid = rawSid.trim();
         if (!sid) return;
         const store = useSessionLedgerStore.getState();
-        if (sid === store.activeSessionId || Boolean(store.sessionsById[sid])) {
+        if (typeof data?.server_boot_id === 'string' && data.server_boot_id.trim()) {
+          store.setServerBootId(data.server_boot_id);
+        }
+        const isTracked = sid === store.activeSessionId || Boolean(store.sessionsById[sid]);
+        if (!isTracked) return;
+        if (
+          data?.reason === 'dispatch_updated' ||
+          data?.reason === 'callback_inbox_delivered' ||
+          typeof data?.dispatch_rev === 'number'
+        ) {
+          store.bumpSessionDispatchSignal(sid);
+        }
+        if (data?.reason !== 'dispatch_updated') {
           store.bumpSessionCallbackSignal(sid);
         }
       })
@@ -665,7 +685,9 @@ export class SessionSyncEngine {
     for (const e of entries) {
       const isActiveSession = e.sessionId === store.activeSessionId;
       const running = Boolean(e.runtime.running);
-      const hasRunningWorker = Boolean(e.runtime.hasRunningWorker);
+      const hasRunningWorker = Boolean(
+        e.runtime.hasRunningWorker || (e.dispatches?.active_count ?? 0) > 0
+      );
       const needDecision = Boolean(e.runtime.needDecision);
       const queueCount = getEffectiveLedgerQueueCount(e);
       const inboxCount = e.inbox.count > 0 ? e.inbox.count : e.runtime.callbackQueued ? 1 : 0;
@@ -793,6 +815,7 @@ export class SessionSyncEngine {
         record_max_seq: wm?.recordMaxSeq ?? 0,
         queue_rev: wm?.queueRev ?? 0,
         inbox_rev: wm?.inboxRev ?? 0,
+        dispatch_rev: wm?.dispatchRev ?? 0,
         turn_seq: wm?.turnSeq ?? 0,
         abort_epoch: wm?.abortEpoch ?? 0,
       };
@@ -868,6 +891,17 @@ export class SessionSyncEngine {
             blocked_reason: delta.inbox.blocked_reason,
             items: delta.inbox.items,
             inboxRev: delta.inbox.inbox_rev,
+            serverBootId: body.server_boot_id,
+          });
+        }
+        if (delta.dispatches) {
+          latestStore.applyDispatchesSnapshot(sid, {
+            dispatch_rev: delta.dispatches.dispatch_rev,
+            active_count: delta.dispatches.active_count,
+            awaiting_decision_count: delta.dispatches.awaiting_decision_count,
+            stalled_count: delta.dispatches.stalled_count,
+            awaiting_delivery_count: delta.dispatches.awaiting_delivery_count,
+            items: delta.dispatches.items,
             serverBootId: body.server_boot_id,
           });
         }

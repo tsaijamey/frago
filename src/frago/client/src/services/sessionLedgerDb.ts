@@ -16,6 +16,7 @@ import {
   LEDGER_MAX_RECORD_TAILS,
   LEDGER_MAX_SESSIONS,
   LEDGER_MAX_TAIL_RECORDS,
+  emptySessionDispatchesProjection,
   evictLedgerGc,
   filterRecordsForSession,
   isIntentActive,
@@ -54,6 +55,7 @@ export interface PersistedSessionHeadRow {
   runtime: SessionLedgerEntry['runtime'];
   queue: SessionLedgerEntry['queue'];
   inbox: SessionLedgerEntry['inbox'];
+  dispatches?: SessionLedgerEntry['dispatches'];
   optimistic: SessionLedgerEntry['optimistic'];
   lastObservedUserSeq: number;
   hasDraft: boolean;
@@ -151,7 +153,7 @@ export function buildControlledPersistenceSnapshot(
       viewedDayKey: entry.viewedDayKey,
       lastViewedAt: entry.lastViewedAt,
       running: Boolean(entry.runtime.running),
-      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker),
+      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker || entry.dispatches.active_count > 0),
       needDecision: Boolean(entry.runtime.needDecision),
       queueCount: getEffectiveLedgerQueueCount(entry),
       inboxCount: entry.inbox.count > 0 ? entry.inbox.count : entry.runtime.callbackQueued ? 1 : 0,
@@ -196,6 +198,7 @@ export function buildControlledPersistenceSnapshot(
       runtime: entry.runtime,
       queue: entry.queue,
       inbox: entry.inbox,
+      dispatches: entry.dispatches,
       optimistic: entry.optimistic.filter((it) => isIntentActive(it)),
       lastObservedUserSeq: entry.lastObservedUserSeq,
       hasDraft: entry.hasDraft,
@@ -348,7 +351,10 @@ export class SessionLedgerPersistence {
           viewedDayKey: head.viewedDayKey,
           lastViewedAt: head.lastViewedAt,
           syncState: 'hydrated',
-          watermark: head.watermark,
+          watermark: {
+            ...head.watermark,
+            dispatchRev: typeof head.watermark?.dispatchRev === 'number' ? head.watermark.dispatchRev : 0,
+          },
           runtime: head.runtime,
           records: {
             items: tail ? filterRecordsForSession(tail.items, head.session_id) : [],
@@ -357,6 +363,19 @@ export class SessionLedgerPersistence {
           },
           queue: head.queue,
           inbox: head.inbox,
+          dispatches: head.dispatches
+            ? {
+                ...head.dispatches,
+                dispatchRev:
+                  typeof head.dispatches.dispatchRev === 'number'
+                    ? head.dispatches.dispatchRev
+                    : head.dispatches.dispatch_rev ?? 0,
+              }
+            : {
+                ...emptySessionDispatchesProjection(),
+                dispatchRev: 0,
+                loaded: false,
+              },
           optimistic: Array.isArray(head.optimistic) ? head.optimistic : [],
           lastObservedUserSeq: head.lastObservedUserSeq ?? 0,
           checkingStalled: false,

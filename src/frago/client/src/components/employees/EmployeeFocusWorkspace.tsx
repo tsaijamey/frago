@@ -36,6 +36,12 @@ import { useWorkbenchRecords } from '@/hooks/useWorkbenchRecords';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
 import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
+import { useCallbackInbox } from '@/hooks/useCallbackInbox';
+import { useSessionDispatches } from '@/hooks/useSessionDispatches';
+import { useSessionChildren } from '@/hooks/useSessionChildren';
+import { useSessionFiles } from '@/hooks/useSessionFiles';
+import { revealSessionPath } from '@/api';
+import { useUIStore } from '@/stores/uiStore';
 import { DecisionCardContext } from '@/components/sessionWorkbench/DecisionCard';
 import NewSessionModal, { type NewSessionDraft } from '@/components/sessionWorkbench/NewSessionModal';
 import RecordStream from '@/components/sessionWorkbench/RecordStream';
@@ -89,6 +95,7 @@ interface InlineSessionPaneProps {
   onEditRetryLaunch?: () => void;
   onRecordsReady?: (sessionId: string | null, count: number) => void;
   onSessionReplied?: (sessionId: string) => void;
+  onSelectSession?: (sessionId: string) => void;
 }
 
 /**
@@ -101,6 +108,7 @@ function InlineSessionPane({
   onEditRetryLaunch,
   onRecordsReady,
   onSessionReplied,
+  onSelectSession,
 }: InlineSessionPaneProps) {
   const { intentsBySession, nowMs: optimisticNowMs } = useOptimisticSessionIntents();
   const projectedSession = useMemo(
@@ -122,6 +130,7 @@ function InlineSessionPane({
   const live = projectedSession ? isSessionAlive(projectedSession) || running : launchingActive;
 
   const { t } = useTranslation();
+  const showToast = useUIStore((s) => s.showToast);
   const disabledHarnesses = useDisabledHarnesses();
   const {
     records,
@@ -154,6 +163,40 @@ function InlineSessionPane({
       void reload();
     },
   });
+  const callbackInbox = useCallbackInbox(activeSessionId, projectedSession?.callback_inbox);
+  const sessionDispatches = useSessionDispatches(activeSessionId, projectedSession?.dispatch_rev);
+  const sessionChildren = useSessionChildren(activeSessionId, { live });
+  const sessionFiles = useSessionFiles(activeSessionId);
+  const { ensure: ensureSessionFiles } = sessionFiles;
+  useEffect(() => {
+    if (activeSessionId) ensureSessionFiles();
+  }, [activeSessionId, ensureSessionFiles]);
+
+  const handleRevealFile = useCallback(
+    async (filePath: string) => {
+      if (!activeSessionId) return;
+      try {
+        await revealSessionPath(activeSessionId, filePath);
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : String(e), 'error');
+      }
+    },
+    [activeSessionId, showToast]
+  );
+
+  const [dispatchLocateTarget, setDispatchLocateTarget] = useState<{
+    jobId: string;
+    seq: number;
+  } | null>(null);
+  const handleLocateDispatch = useCallback((jobId: string) => {
+    setDispatchLocateTarget((prev) => ({ jobId, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+  const callbackHolding =
+    callbackInbox.inbox.blocked_reason === 'blocked_by_card' ||
+    sessionQueue.blockedByCard ||
+    Boolean(projectedSession?.need_decision);
+  const hasBottomCoaxialBar =
+    sessionDispatches.dispatches.active_count > 0 || callbackInbox.inbox.count > 0;
   const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
   const ledgerEntry = useSessionLedgerStore((state) =>
     activeSessionId ? state.sessionsById[activeSessionId] : undefined
@@ -320,6 +363,16 @@ function InlineSessionPane({
             sessionRunning={running}
             trails={trails}
             scrollTarget={scrollTarget}
+            sessionFiles={sessionFiles.files}
+            onRevealFile={handleRevealFile}
+            childrenData={sessionChildren.data}
+            childrenLoading={sessionChildren.loading}
+            dispatches={sessionDispatches.dispatches}
+            locatedDispatchJobId={dispatchLocateTarget?.jobId ?? null}
+            dispatchLocateSeq={dispatchLocateTarget?.seq ?? 0}
+            hasBottomCoaxialBar={hasBottomCoaxialBar}
+            onSelectSession={onSelectSession}
+            onSelectDispatchSession={(sid) => onSelectSession?.(sid)}
           />
         </div>
 
@@ -336,7 +389,11 @@ function InlineSessionPane({
               launchPending={Boolean(pendingLaunch && !activeSessionId && !launchFailed)}
               running={running}
               onSendStart={cards.onSendStart}
-              onSent={handleSent}
+              onSent={() => {
+                handleSent();
+                void callbackInbox.reload();
+                void sessionDispatches.reload();
+              }}
               onSendFailed={cards.onSendFailed}
               deliveredAt={deliveredAt}
               outbound={outbound}
@@ -348,6 +405,16 @@ function InlineSessionPane({
               queueBlockedByCard={sessionQueue.blockedByCard}
               queueSuspended={sessionQueue.queueSuspended}
               queueBlockReason={sessionQueue.blockReason}
+              callbackInbox={callbackInbox.inbox}
+              callbackHolding={callbackHolding}
+              dispatches={sessionDispatches.dispatches}
+              onLocateDispatch={handleLocateDispatch}
+              onJumpDispatch={(sid) => onSelectSession?.(sid)}
+              onStopDispatch={async (dispatch) => {
+                if (!dispatch.target_session_id) return;
+                await sessionDispatches.stopChildSession(dispatch.target_session_id);
+                void sessionChildren.reload();
+              }}
               onEnqueue={sessionQueue.enqueue}
               onRemoveQueueItem={sessionQueue.remove}
               onMoveQueueItem={sessionQueue.move}
@@ -357,6 +424,8 @@ function InlineSessionPane({
               }}
               onStopped={() => {
                 void reload();
+                void sessionChildren.reload();
+                void sessionDispatches.reload();
               }}
             />
           </div>
@@ -382,6 +451,8 @@ export interface EmployeeFocusWorkspaceProps {
   onSessionCreated?: () => void;
   /** 用户在聚焦页内嵌会话发送回复/答复决策卡后，通知外层即时回收待拍板队列并刷新列表。 */
   onSessionReplied?: (sessionId: string) => void;
+  /** 从派遣过程卡/底栏抽屉/回传卡跳转至跨岗员工或后台 Worker 子会话时的外层路由回调。 */
+  onSelectExternalSession?: (sessionId: string) => void;
 }
 
 export default function EmployeeFocusWorkspace({
@@ -395,6 +466,7 @@ export default function EmployeeFocusWorkspace({
   onOpenPendingModal,
   onSessionCreated,
   onSessionReplied,
+  onSelectExternalSession,
 }: EmployeeFocusWorkspaceProps) {
   const empSessionsState = useEmployeeSessions(employee.member_post_id, 'all');
   const [timeWindow, setTimeWindow] = useState<SessionTimeWindow>('24h');
@@ -808,6 +880,14 @@ export default function EmployeeFocusWorkspace({
             }}
             onRecordsReady={handleRecordsReady}
             onSessionReplied={onSessionReplied}
+            onSelectSession={(sid) => {
+              if (allSessions.some((s) => s.session_id === sid)) {
+                setCreatingNew(false);
+                setSelectedSessionId(sid);
+              } else {
+                onSelectExternalSession?.(sid);
+              }
+            }}
           />
         ) : activeSession ? (
           /* key={activeSession.session_id} 保证切换会话彻底隔离请求、定时器与草稿，杜绝跨会话串流 */
@@ -815,6 +895,14 @@ export default function EmployeeFocusWorkspace({
             key={activeSession.session_id}
             session={activeSession}
             onSessionReplied={onSessionReplied}
+            onSelectSession={(sid) => {
+              if (allSessions.some((s) => s.session_id === sid)) {
+                setCreatingNew(false);
+                setSelectedSessionId(sid);
+              } else {
+                onSelectExternalSession?.(sid);
+              }
+            }}
           />
         ) : (
           <div className="empf-main">
