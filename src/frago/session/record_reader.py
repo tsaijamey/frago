@@ -1000,6 +1000,83 @@ def list_sessions_for_ids(
     )
 
 
+_DISPATCH_TEXT_RECEIPT_RE = re.compile(
+    r"\[dispatched\][^\n]*\bjob_id=(disp-[A-Za-z0-9_-]{4,64})\b"
+)
+_DISPATCH_JSON_STATUS_RE = re.compile(r'"status"\s*:\s*"dispatched"')
+_DISPATCH_JSON_JOB_ID_RE = re.compile(r'"job_id"\s*:\s*"(disp-[A-Za-z0-9_-]{4,64})"')
+
+
+def _extract_deterministic_dispatch_job_id(body: Any) -> str | None:
+    """仅从确定性工具回执格式提取 ``job_id``，严禁对自然语言正文做模糊匹配。"""
+    if not isinstance(body, str) or "disp-" not in body:
+        return None
+    m = _DISPATCH_TEXT_RECEIPT_RE.search(body)
+    if m:
+        return m.group(1)
+    if _DISPATCH_JSON_STATUS_RE.search(body):
+        jm = _DISPATCH_JSON_JOB_ID_RE.search(body)
+        if jm:
+            return jm.group(1)
+    return None
+
+
+def _annotate_dispatch_job_ids(
+    session_id: str,
+    records: list[UnifiedRecord],
+) -> list[UnifiedRecord]:
+    """为统一记录流中的派遣类 ``tool.call`` / ``tool.result`` 附带确定性 ``dispatch_job_id``。"""
+    if not records:
+        return records
+
+    call_id_to_job_id: dict[str, str] = {}
+    has_tool_records = False
+
+    # 1. 从 tool.result 的确定性 [dispatched] / JSON 回执中提取 job_id
+    for rec in records:
+        if rec.kind == "tool.call":
+            has_tool_records = True
+        elif rec.kind == "tool.result":
+            has_tool_records = True
+            jid = _extract_deterministic_dispatch_job_id(rec.payload.get("body"))
+            if jid:
+                rec.payload["dispatch_job_id"] = jid
+                cid = rec.payload.get("call_id")
+                if isinstance(cid, str) and cid.strip():
+                    call_id_to_job_id[cid.strip()] = jid
+
+    if not has_tool_records:
+        return records
+
+    # 2. 补充账本中持久化绑定的 caller_tool_call_id -> job_id（纯只读内存桶）
+    with contextlib.suppress(Exception):
+        from frago.session import async_dispatch
+
+        for job in async_dispatch.list_dispatch_jobs(
+            caller_session_id=session_id,
+            active_only=False,
+            _reconcile=False,
+        ):
+            ctid = getattr(job, "caller_tool_call_id", None)
+            if isinstance(ctid, str) and ctid.strip() and job.job_id:
+                call_id_to_job_id.setdefault(ctid.strip(), job.job_id)
+
+    if not call_id_to_job_id:
+        return records
+
+    # 3. 反向锚定配对的 tool.call / tool.result
+    for rec in records:
+        if rec.kind not in ("tool.call", "tool.result"):
+            continue
+        if rec.payload.get("dispatch_job_id"):
+            continue
+        cid = rec.payload.get("call_id")
+        if isinstance(cid, str) and cid.strip() in call_id_to_job_id:
+            rec.payload["dispatch_job_id"] = call_id_to_job_id[cid.strip()]
+
+    return records
+
+
 def read_records(
     session_id: str,
     after: int = 0,
@@ -1024,9 +1101,11 @@ def read_records(
     adapter = adapters.get_adapter(family)
     count = min(max(limit, 1), MAX_LIMIT)
     if tail:
-        return adapter.to_unified(session_id, 0, count, tail=True)
-    start = max(after, 0)
-    return adapter.to_unified(session_id, start, count)
+        records = adapter.to_unified(session_id, 0, count, tail=True)
+    else:
+        start = max(after, 0)
+        records = adapter.to_unified(session_id, start, count)
+    return _annotate_dispatch_job_ids(session_id, records)
 
 
 def read_raw(session_id: str, record_id: str) -> dict[str, Any] | None:

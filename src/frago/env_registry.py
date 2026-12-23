@@ -178,6 +178,7 @@ _SPECS: tuple[EnvVarSpec, ...] = (
     _id("FRAGO_SESSION_ID", "frago.session.self_id", "Frago 声明当前进程所属会话编号"),
     _id("FRAGO_LAUNCH_HANDLE", "frago.session.self_id", "认领型内核启动把手（webui-*）"),
     _id("FRAGO_CALLBACK_SESSION_ID", "frago.session.async_dispatch", "异步派发显式回调目标会话编号"),
+    _id("FRAGO_CALLER_TOOL_CALL_ID", "frago.session.async_dispatch", "调用方触发异步派发的工具调用 ID（子会话剥离防串用）"),
     _id("FRAGO_EMPLOYEE_ID", "frago.employee.service", "当前会话绑定的数字员工 ID"),
     _id("FRAGO_EMPLOYEE_ROLE_TYPE", "frago.employee.service", "当前员工角色类型（execution/management）"),
     _id("FRAGO_ASYNC_DISPATCH_CHILD", "frago.session.async_dispatch", "异步派发子进程标识"),

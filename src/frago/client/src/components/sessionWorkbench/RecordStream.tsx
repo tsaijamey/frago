@@ -81,7 +81,14 @@ import FileViewer, {
   type PackedAnnotationsPayload,
 } from './FileViewer';
 import { revealPath } from '@/api';
-import type { SessionChildrenResponse, SessionFileRow } from '@/types/api';
+import type { SessionChildrenResponse, SessionDispatchesSummary, SessionFileRow } from '@/types/api';
+import type { DispatchRunProjection } from '@/ontology/runtime';
+import { DispatchProcessGroup } from './DispatchProcessCard';
+import {
+  findCallbackRecordIdForJob,
+  resolveDispatchJobId,
+  resolveDispatchProjectionForRecord,
+} from '@/utils/dispatchRecords';
 import { FileLinkContext, type FileLinkTarget } from '@/components/ui/MarkdownContent';
 import {
   CitationInteractionContext,
@@ -193,8 +200,23 @@ export function lensOf(record: WorkbenchRecord): Exclude<StreamLens, 'all'> {
  * `{num}次工具调用 · {num}次thinking` 聚合行，不作为独立气泡渲染；而当轮尚无 `agent.say`
  * 接管时，未移交的 UI 交互卡 / 图片网格 `tool.result` 会在 Talk 里兜底画成气泡。
  */
-export function isTalkBubbleRecord(record: WorkbenchRecord): boolean {
+export interface DispatchLookupMaps {
+  byJobId: ReadonlyMap<string, DispatchRunProjection>;
+  byCallId: ReadonlyMap<string, DispatchRunProjection>;
+}
+
+export function isTalkBubbleRecord(
+  record: WorkbenchRecord,
+  dispatchLookup?: DispatchLookupMaps
+): boolean {
   if (record.kind === 'agent.think') return false;
+  if (
+    (record.kind === 'tool.result' || record.kind === 'tool.call') &&
+    !record.agent_path.length &&
+    resolveDispatchProjectionForRecord(record, dispatchLookup?.byJobId, dispatchLookup?.byCallId)
+  ) {
+    return true;
+  }
   if (
     record.kind === 'tool.result' &&
     !record.agent_path.length &&
@@ -952,6 +974,13 @@ export function groupRecords(records: WorkbenchRecord[]): RecordGroup[] {
 export type StreamSegment =
   | { kind: 'record'; record: WorkbenchRecord }
   | {
+      kind: 'dispatch-group';
+      key: string;
+      dispatches: DispatchRunProjection[];
+      records: WorkbenchRecord[];
+      groupId: string | null;
+    }
+  | {
       kind: 'talk-agg';
       key: string;
       toolCalls: number;
@@ -966,16 +995,37 @@ export type StreamSegment =
  * 将「All 里显示但 Talk 里原本不显示」的响应前动作（工具调用与思考步骤）
  * 在每一条 `agent.say` 回复出现前自动叠加为单行 `{num}次工具调用 · {num}次thinking`，
  * 数字原位自增，不出现刷新式多行递增。
+ * 同时显式放行确定性派遣动作记录为原生「派遣过程卡片」（连续多路合并成紧凑并发组）。
  */
 export function buildTalkSegments(
   records: WorkbenchRecord[],
-  options?: TurnDecisionCardOptions
+  options?: TurnDecisionCardOptions,
+  dispatchLookup?: DispatchLookupMaps
 ): StreamSegment[] {
   const normalized = withTurnDecisionCards(records, options);
   const out: StreamSegment[] = [];
   let pendingTools = 0;
   let pendingThinking = 0;
   let pendingRecords: WorkbenchRecord[] = [];
+
+  // 预扫描：记录所有关联到确定性派遣动作的 call_id 与首选锚定记录（优先 tool.result，缺省退回 tool.call）
+  const dispatchCallIds = new Set<string>();
+  const dispatchAnchorByJobId = new Map<string, { recordId: string; proj: DispatchRunProjection }>();
+  for (const rec of normalized) {
+    const proj = resolveDispatchProjectionForRecord(
+      rec,
+      dispatchLookup?.byJobId,
+      dispatchLookup?.byCallId
+    );
+    if (!proj) continue;
+    const cid = typeof rec.payload.call_id === 'string' ? rec.payload.call_id.trim() : '';
+    if (cid) dispatchCallIds.add(cid);
+    const existing = dispatchAnchorByJobId.get(proj.job_id);
+    if (!existing || rec.kind === 'tool.result') {
+      dispatchAnchorByJobId.set(proj.job_id, { recordId: rec.id, proj });
+    }
+  }
+  const emittedDispatchJobIds = new Set<string>();
 
   const flushPreResponse = (followingGroupId: string | null = null) => {
     if (pendingTools === 0 && pendingThinking === 0) return;
@@ -1008,7 +1058,36 @@ export function buildTalkSegments(
     if (record.kind === 'usage.tick') {
       continue;
     }
+
+    // 确定性派遣过程卡片放行（不吞入 talk-agg，同轮连续多路自动紧凑成组）
+    const dispatchJobId = resolveDispatchJobId(record, dispatchLookup?.byCallId);
+    if (dispatchJobId) {
+      const anchor = dispatchAnchorByJobId.get(dispatchJobId);
+      if (anchor && anchor.recordId === record.id && !emittedDispatchJobIds.has(dispatchJobId)) {
+        emittedDispatchJobIds.add(dispatchJobId);
+        flushPreResponse(record.group_id);
+        const prev = out[out.length - 1];
+        if (prev && prev.kind === 'dispatch-group') {
+          prev.dispatches.push(anchor.proj);
+          prev.records.push(record);
+        } else {
+          out.push({
+            kind: 'dispatch-group',
+            key: `dispatch:${anchor.proj.job_id}`,
+            dispatches: [anchor.proj],
+            records: [record],
+            groupId: record.group_id,
+          });
+        }
+      }
+      continue;
+    }
+
     if (record.kind === 'tool.call') {
+      const cid = typeof record.payload.call_id === 'string' ? record.payload.call_id.trim() : '';
+      if (cid && dispatchCallIds.has(cid)) {
+        continue;
+      }
       pendingTools += 1;
       pendingRecords.push(record);
       continue;
@@ -1197,7 +1276,7 @@ function segmentRecords(seg: StreamSegment): WorkbenchRecord[] {
 
 /** 一段属于哪一次回复：组内记录同属一次回复才算，跨了回复的并段不归组。 */
 function segmentGroupId(seg: StreamSegment): string | null {
-  if (seg.kind === 'talk-agg') return seg.groupId;
+  if (seg.kind === 'talk-agg' || seg.kind === 'dispatch-group') return seg.groupId;
   const recs = segmentRecords(seg).filter((r) => r.group_id);
   if (!recs.length) return null;
   const id = recs[0].group_id;
@@ -1568,6 +1647,18 @@ export interface RecordStreamProps {
   minimap?: boolean;
   /** 点击异步回传卡「打开来源会话」时触发。 */
   onSelectSession?: (sessionId: string) => void;
+  /** 点击派遣过程卡片跳转子会话时触发（可携带完整 DispatchRunProjection 供 OS 2.0 构造回程条与无岗位兜底）。 */
+  onSelectDispatchSession?: (sessionId: string, dispatch: DispatchRunProjection) => void;
+  /** 当前会话的派遣运行投影（用于默认 Talk 视角放行原生派遣过程卡片、实时五态同步与进展角标同源计数）。 */
+  dispatches?: SessionDispatchesSummary | null;
+  /** 从底栏同轴抽屉触发「定位 ↑」的目标 job_id。 */
+  locatedDispatchJobId?: string | null;
+  /** 「定位 ↑」递增序号，保证重复点击同一 job_id 也能重新滚动高亮。 */
+  dispatchLocateSeq?: number;
+  /** 底栏是否存在同轴运行中/回执状态胶囊（用于上移 Jump to latest 留足净空，不与末张派遣卡按钮贴近）。 */
+  hasBottomCoaxialBar?: boolean;
+  /** 从子会话切回父会话时恢复原滚动位置（OS 2.0 「← 返回父会话」回程保护）。 */
+  initialScrollTop?: number | null;
   /** 点击交付三要素文件 Diff 胶囊时触发（默认打开 FileViewer 预览）。 */
   onOpenFileDiff?: (filePath: string) => void;
   /**
@@ -1933,6 +2024,12 @@ export default function RecordStream({
   onLocateMark,
   minimap = false,
   onSelectSession,
+  onSelectDispatchSession,
+  dispatches = null,
+  locatedDispatchJobId = null,
+  dispatchLocateSeq = 0,
+  hasBottomCoaxialBar = false,
+  initialScrollTop = null,
   onOpenFileDiff,
   filesView,
   filesOpen = false,
@@ -1983,6 +2080,7 @@ export default function RecordStream({
   const [watcherOpen, setWatcherOpen] = useState(initialLensState.progressOpen);
   const [inspectOpen, setInspectOpen] = useState(false);
   const [highlightedAbortId, setHighlightedAbortId] = useState<string | null>(null);
+  const [highlightedDispatchJobId, setHighlightedDispatchJobId] = useState<string | null>(null);
   const [expandedWatcherIds, setExpandedWatcherIds] = useState<Record<string, boolean>>({});
   const [anchorExpanded, setAnchorExpanded] = useState(false);
   const [stateExpanded, setStateExpanded] = useState(false);
@@ -2362,6 +2460,18 @@ export default function RecordStream({
   /** 基于未聚合的原始记录判定最终回复 ID，供缩略滚动条过滤过程旁白。 */
   const finalAgentSayIds = useMemo(() => computeFinalAgentSayIds(resolved), [resolved]);
 
+  const dispatchLookup = useMemo<DispatchLookupMaps>(() => {
+    const byJobId = new Map<string, DispatchRunProjection>();
+    const byCallId = new Map<string, DispatchRunProjection>();
+    for (const item of dispatches?.items ?? []) {
+      byJobId.set(item.job_id, item);
+      if (item.caller_tool_call_id) {
+        byCallId.set(item.caller_tool_call_id, item);
+      }
+    }
+    return { byJobId, byCallId };
+  }, [dispatches?.items]);
+
   const counts = useMemo(() => {
     const tally: Record<StreamLens, number> = {
       all: resolved.length,
@@ -2370,17 +2480,26 @@ export default function RecordStream({
       tool: 0,
       system: 0,
     };
+    const countedDispatchJobs = new Set<string>();
     for (const record of resolved) {
       const bucket = lensOf(record);
       if (bucket !== 'talk') {
         tally[bucket] += 1;
       }
-      if (isTalkBubbleRecord(record)) {
+      const dJobId = resolveDispatchJobId(record, dispatchLookup.byCallId);
+      if (dJobId) {
+        if (!countedDispatchJobs.has(dJobId)) {
+          countedDispatchJobs.add(dJobId);
+          tally.talk += 1;
+        }
+        continue;
+      }
+      if (isTalkBubbleRecord(record, dispatchLookup)) {
         tally.talk += 1;
       }
     }
     return tally;
-  }, [resolved]);
+  }, [resolved, dispatchLookup]);
 
   const visible = useMemo(
     () =>
@@ -2392,13 +2511,23 @@ export default function RecordStream({
     [resolved, lens, turnCardOptions]
   );
 
-  // 连续同类合并：「对话」档把响应前的工具调用与思考压成单行计数自增，其余对话原样摆；「系统」档不压系统记录。
+  const callbackRecordIdByJobId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of dispatches?.items ?? []) {
+      if (item.state !== 'callback_delivered') continue;
+      const rid = findCallbackRecordIdForJob(item.job_id, resolved);
+      if (rid) map.set(item.job_id, rid);
+    }
+    return map;
+  }, [dispatches?.items, resolved]);
+
+  // 连续同类合并：「对话」档把响应前的工具调用与思考压成单行计数自增，其余对话与确定性派遣卡原样摆；「系统」档不压系统记录。
   const segments = useMemo(
     () =>
       lens === 'talk'
-        ? buildTalkSegments(resolved, turnCardOptions)
+        ? buildTalkSegments(resolved, turnCardOptions, dispatchLookup)
         : collapseRuns(visible, { tools: lens === 'all' || lens === 'tool', system: lens === 'all' }),
-    [resolved, visible, lens, turnCardOptions]
+    [resolved, visible, lens, turnCardOptions, dispatchLookup]
   );
   const groups = useMemo(() => groupSegments(segments), [segments]);
   const lastSegment = segments[segments.length - 1];
@@ -2411,10 +2540,20 @@ export default function RecordStream({
     [childrenData, sessionId]
   );
 
-  const progressBadge = useMemo(
-    () => computeProgressBadge(scopedChildrenData),
-    [scopedChildrenData]
-  );
+  const progressBadge = useMemo(() => {
+    const base = computeProgressBadge(scopedChildrenData);
+    const activeDispatchCount = dispatches?.active_count ?? 0;
+    const totalActive = Math.max(base.activeCount, activeDispatchCount);
+    const hasWarn =
+      (dispatches?.awaiting_decision_count ?? 0) > 0 || (dispatches?.stalled_count ?? 0) > 0;
+    if (totalActive <= base.activeCount && !hasWarn) return base;
+    return {
+      ...base,
+      activeCount: totalActive,
+      badgeText: totalActive > 0 ? (totalActive > 9 ? '9+' : String(totalActive)) : base.badgeText,
+      tone: hasWarn ? ('delivering' as const) : totalActive > 0 ? ('running' as const) : base.tone,
+    };
+  }, [scopedChildrenData, dispatches?.active_count, dispatches?.awaiting_decision_count, dispatches?.stalled_count]);
 
   const hasAnyChildrenContext = Boolean(
     scopedChildrenData &&
@@ -2783,8 +2922,85 @@ export default function RecordStream({
     );
   };
 
+  // OS 2.0 「← 返回父会话」：切回父会话且首屏记录到达后，优先恢复离开前的滚动位置
+  const appliedInitialScrollRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!sessionId || initialScrollTop === null || initialScrollTop === undefined || initialScrollTop < 0) {
+      return;
+    }
+    const key = `${sessionId}:${initialScrollTop}`;
+    if (appliedInitialScrollRef.current === key || records.length === 0) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    appliedInitialScrollRef.current = key;
+    followArmed.current = false;
+    requestAnimationFrame(() => {
+      el.scrollTop = initialScrollTop;
+    });
+  }, [sessionId, initialScrollTop, records.length]);
+
+  const handleLocateCallbackRecord = useCallback((recordId: string) => {
+    if (!recordId) return;
+    setWatcherOpen(false);
+    onFilesOpenChange?.(false);
+    onTerminalOpenChange?.(false);
+    const container = scrollRef.current;
+    if (!container) return;
+    const node = container.querySelector<HTMLElement>(`[data-record-id="${CSS.escape(recordId)}"]`);
+    if (!node) return;
+    node.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
+  }, [onFilesOpenChange, onTerminalOpenChange]);
+
+  // 底栏同轴抽屉「定位 ↑」：切回 Talk 视角并平滑滚回流内对应派遣过程卡片 + 2.4s 聚焦环高亮
+  useEffect(() => {
+    if (!locatedDispatchJobId || !dispatchLocateSeq) return;
+    setWatcherOpen(false);
+    onFilesOpenChange?.(false);
+    onTerminalOpenChange?.(false);
+    setLens('talk');
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const raf = requestAnimationFrame(() => {
+      const container = scrollRef.current;
+      const card = container?.querySelector<HTMLElement>(
+        `[data-dispatch-job="${CSS.escape(locatedDispatchJobId)}"]`
+      );
+      if (card) {
+        card.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
+      }
+      setHighlightedDispatchJobId(locatedDispatchJobId);
+      timer = setTimeout(() => {
+        setHighlightedDispatchJobId((cur) => (cur === locatedDispatchJobId ? null : cur));
+      }, 2400);
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (timer) clearTimeout(timer);
+    };
+  }, [locatedDispatchJobId, dispatchLocateSeq, onFilesOpenChange, onTerminalOpenChange]);
+
   const renderSegment = (seg: StreamSegment) => {
     if (seg.kind === 'record') return renderRecord(seg.record);
+    if (seg.kind === 'dispatch-group') {
+      return (
+        <DispatchProcessGroup
+          key={`${sessionId ?? ''}:${seg.key}`}
+          dispatches={seg.dispatches}
+          locatedJobId={highlightedDispatchJobId}
+          callbackRecordIdByJobId={callbackRecordIdByJobId}
+          onPreviewFile={(filePath) => {
+            setPeek({ path: filePath, size: null, scope: 'cited' });
+          }}
+          onSelectSession={(sid, dispatch) => {
+            if (onSelectDispatchSession) {
+              onSelectDispatchSession(sid, dispatch);
+            } else {
+              onSelectSession?.(sid);
+            }
+          }}
+          onLocateCallback={handleLocateCallbackRecord}
+        />
+      );
+    }
     if (seg.kind === 'talk-agg') {
       const parts: ReactNode[] = [];
       if (seg.toolCalls > 0) {
@@ -4251,7 +4467,7 @@ export default function RecordStream({
                 {/* L3. 最新发出 / 尚未纳入下批里程碑汇总的实时对话区：置顶在锚点卡下方，保证与「最新在上」读序一致 */}
                 {hasObserverOrRecords ? (() => {
                   const tailSegments = unsummarizedTailRecords.length
-                    ? buildTalkSegments(unsummarizedTailRecords)
+                    ? buildTalkSegments(unsummarizedTailRecords, undefined, dispatchLookup)
                     : [];
                   const tailGroups = tailSegments.length ? groupSegments(tailSegments) : [];
                   const showTailAgentOnIt = Boolean(
@@ -4525,7 +4741,7 @@ export default function RecordStream({
                             .reverse()
                             .map(({ slice, origNum }) => {
                             const isExpanded = Boolean(expandedWatcherIds[slice.id]);
-                            const rawTalkSegments = buildTalkSegments(slice.records);
+                            const rawTalkSegments = buildTalkSegments(slice.records, undefined, dispatchLookup);
                             const sliceSegments =
                               rawTalkSegments.length > 0
                                 ? rawTalkSegments
@@ -4823,6 +5039,8 @@ export default function RecordStream({
           title={t('workbench.stream.jumpToLatest')}
           aria-label={t('workbench.stream.jumpToLatest')}
           className={`stream-jump absolute bottom-12 z-10 flex h-8 w-8 items-center justify-center rounded-full border border-border-color bg-bg-elevated text-text-secondary shadow-md backdrop-blur-sm transition-colors hover:text-text-primary ${
+            hasBottomCoaxialBar || (dispatches?.active_count ?? 0) > 0 ? 'has-coaxial-slot' : ''
+          } ${
             hasStackGutter ? 'has-stack-gutter' : showMinimap ? 'has-minimap right-10' : 'right-4'
           }`}
         >

@@ -2358,6 +2358,8 @@ import type {
   DrainCallbackInboxResponse,
   RejectDecisionRequest,
   ResolveDecisionRequest,
+  SessionDispatchesResponse,
+  SessionDispatchesSummary,
 } from '@/types/api';
 
 export type {
@@ -2366,6 +2368,8 @@ export type {
   CallbackInboxResponse,
   CallbackInboxSummary,
   DrainCallbackInboxResponse,
+  SessionDispatchesResponse,
+  SessionDispatchesSummary,
 };
 
 /** 拉取统一待拍板收件箱列表与同源聚合计数。 */
@@ -2447,6 +2451,26 @@ export async function drainSessionCallbackInbox(
     `/workbench/sessions/${encodeURIComponent(sessionId)}/callback-inbox/drain?immediate=${immediate ? 'true' : 'false'}`,
     { method: 'POST', body: JSON.stringify({ immediate }) }
   );
+}
+
+/** 读取指定会话的派遣运行投影与活跃运行中子会话清单（只读，按 created_at 升序）。 */
+export async function fetchSessionDispatches(
+  sessionId: string
+): Promise<SessionDispatchesResponse> {
+  return fetchApi<SessionDispatchesResponse>(
+    `/workbench/sessions/${encodeURIComponent(sessionId)}/dispatches`
+  );
+}
+
+/** 单条会话元数据兜底补拉（用于 OS 2.0 跳入无岗位后台 Worker 子会话时避免顶栏空白）。 */
+export async function fetchWorkbenchSessionMeta<T = Record<string, unknown>>(
+  sessionId: string
+): Promise<T | null> {
+  try {
+    return await fetchApi<T>(`/workbench/sessions/${encodeURIComponent(sessionId)}`);
+  } catch {
+    return null;
+  }
 }
 
 export type DesktopResolution = '1920×1080' | '1440×900' | '1280×720';

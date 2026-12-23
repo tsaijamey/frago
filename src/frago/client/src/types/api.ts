@@ -2133,6 +2133,33 @@ export interface DrainCallbackInboxResponse extends CallbackInboxResponse {
   delivered_job_ids?: string[];
 }
 
+export type {
+  ActiveDispatchRunState,
+  DispatchExecutionOutcome,
+  DispatchKind,
+  DispatchMode,
+  DispatchModelSource,
+  DispatchPromptSource,
+  DispatchRunProjection,
+  DispatchRunState,
+  SessionDispatchesProjection,
+  TerminalDispatchRunState,
+} from '@/ontology/runtime';
+
+export interface SessionDispatchesSummary {
+  dispatch_rev: number;
+  active_count: number;
+  awaiting_decision_count: number;
+  stalled_count: number;
+  awaiting_delivery_count: number;
+  items: import('@/ontology/runtime').DispatchRunProjection[];
+}
+
+export interface SessionDispatchesResponse extends SessionDispatchesSummary {
+  session_id: string;
+  server_boot_id?: string | null;
+}
+
 export type DesktopNarrationMode = 'broadcast' | 'mute_audio' | 'silent';
 
 export interface DesktopNarrationModeResponse {

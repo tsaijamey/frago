@@ -642,6 +642,7 @@ def drive_send(
         dispatch_drive_send_async,
         format_dispatched_receipt,
         resolve_caller_session_id,
+        resolve_dispatch_model_metadata,
         should_dispatch_worker_async,
     )
 
@@ -656,6 +657,17 @@ def drive_send(
         target_session_id=target_sid,
     ):
         assert caller_sid is not None
+        drive_meta = resolve_dispatch_model_metadata(
+            entry.agent_type,
+            role="main",
+            requested_profile_id=getattr(entry, "profile_id", None),
+            resolved_model=getattr(entry, "model", None),
+        )
+        raw_pf_name = getattr(prompt_file, "name", None) if prompt_file is not None else None
+        resolved_prompt_file: str | None = None
+        if isinstance(raw_pf_name, str) and raw_pf_name and raw_pf_name not in ("-", "<stdin>"):
+            with contextlib.suppress(OSError):
+                resolved_prompt_file = str(Path(raw_pf_name).expanduser().resolve())
         job = dispatch_drive_send_async(
             caller_session_id=caller_sid,
             caller_cwd=os.getcwd(),
@@ -664,6 +676,14 @@ def drive_send(
             agent=entry.agent_type,
             cwd=entry.cwd,
             prompt=prompt_text,
+            model=drive_meta["model"],
+            profile_id=drive_meta["profile_id"],
+            profile_name=drive_meta["profile_name"],
+            model_source=drive_meta["model_source"] or "unknown",
+            prompt_source="file" if resolved_prompt_file else "inline",
+            prompt_file=resolved_prompt_file,
+            user_prompt=prompt_text,
+            expects_callback=True,
             timeout=timeout if timeout > 0 else 600.0,
         )
         click.echo(format_dispatched_receipt(job, output_format="text"))

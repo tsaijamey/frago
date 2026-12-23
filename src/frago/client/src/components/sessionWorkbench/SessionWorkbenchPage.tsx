@@ -80,6 +80,7 @@ import { useSessionMarks, type WorkbenchMark } from '@/hooks/useSessionMarks';
 import { useSessionObserver } from '@/hooks/useSessionObserver';
 import { useSessionChildren } from '@/hooks/useSessionChildren';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
+import { useSessionDispatches } from '@/hooks/useSessionDispatches';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { checkStalledIntents, submitDecisionCard } from '@/commands/sessionCommands';
 import { isHarnessDisabled, isQueueCircuitBreakerBlockReason } from '@/ontology/runtime';
@@ -552,6 +553,18 @@ export default function SessionWorkbenchPage() {
     },
   });
   const callbackInbox = useCallbackInbox(selectedId, selected?.callback_inbox);
+  const sessionDispatches = useSessionDispatches(selectedId, selected?.dispatch_rev);
+  const [dispatchLocateTarget, setDispatchLocateTarget] = useState<{
+    jobId: string;
+    seq: number;
+  } | null>(null);
+  const handleLocateDispatch = useCallback((jobId: string) => {
+    setFilesOpen(false);
+    setTerminalOpen(false);
+    setDispatchLocateTarget((prev) => ({ jobId, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+  const hasBottomCoaxialBar =
+    sessionDispatches.dispatches.active_count > 0 || callbackInbox.inbox.count > 0;
   const callbackHolding =
     callbackInbox.inbox.blocked_reason === 'blocked_by_card' ||
     sessionQueue.blockedByCard ||
@@ -2393,6 +2406,11 @@ export default function SessionWorkbenchPage() {
               onStreamViewChange={handleStreamViewChange}
               onStreamScrollbarWidthChange={setStreamSbw}
               onSelectSession={openSession}
+              onSelectDispatchSession={(sid) => openSession(sid)}
+              dispatches={sessionDispatches.dispatches}
+              locatedDispatchJobId={dispatchLocateTarget?.jobId ?? null}
+              dispatchLocateSeq={dispatchLocateTarget?.seq ?? 0}
+              hasBottomCoaxialBar={hasBottomCoaxialBar}
               locateTarget={locateTarget}
               onLocateResult={onLocateResult}
               onLocateMark={(mark) => {
@@ -2517,17 +2535,28 @@ export default function SessionWorkbenchPage() {
             void reload();
             void sessions.reload();
             void sessionChildren.reload();
+            void sessionDispatches.reload();
           }}
           onEnqueue={sessionQueue.enqueue}
           onRemoveQueueItem={sessionQueue.remove}
           onMoveQueueItem={sessionQueue.move}
           callbackInbox={callbackInbox.inbox}
           callbackHolding={callbackHolding}
+          dispatches={sessionDispatches.dispatches}
+          onLocateDispatch={handleLocateDispatch}
+          onJumpDispatch={(sid) => openSession(sid)}
+          onStopDispatch={async (dispatch) => {
+            if (!dispatch.target_session_id) return;
+            await sessionDispatches.stopChildSession(dispatch.target_session_id);
+            void sessions.reload();
+            void sessionChildren.reload();
+          }}
           onOpenRecipeOverlay={selectedId ? handleComposerOpenRecipeOverlay : undefined}
           onSent={(outboundId) => {
             void reload();
             void sessions.reload();
             void callbackInbox.reload();
+            void sessionDispatches.reload();
             if (outboundId) landOutbound(outboundId);
           }}
         />

@@ -173,6 +173,10 @@ export default function EmployeesPage() {
             workbenchState.reload();
             reloadEmployees();
           }}
+          onSelectExternalSession={(sid) => {
+            promoteSessionToToday(sid);
+            switchPage('session_workbench', sid);
+          }}
         />
       ) : (
         <>

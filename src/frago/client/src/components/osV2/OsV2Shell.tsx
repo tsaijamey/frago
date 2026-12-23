@@ -63,7 +63,9 @@ import OsV2MoreToolsPopover from './OsV2MoreToolsPopover';
 import OsV2Dock from './OsV2Dock';
 import OsV2EmployeeSpace from './OsV2EmployeeSpace';
 import OsV2EmployeeMultiTaskCanvas from './OsV2EmployeeMultiTaskCanvas';
-import OsV2TaskFocusCanvas from './OsV2TaskFocusCanvas';
+import { fetchWorkbenchSessionMeta } from '@/api/client';
+import type { DispatchRunProjection } from '@/ontology/runtime';
+import OsV2TaskFocusCanvas, { type OsV2ReturnParentInfo } from './OsV2TaskFocusCanvas';
 import { OsV2CrossLaunchBanner } from './OsV2LaunchUI';
 import OsV2RecipesSpace from './OsV2RecipesSpace';
 import OsV2FilesDataSpace from './OsV2FilesDataSpace';
@@ -352,8 +354,25 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     return map;
   }, [projectedWorkbenchSessions]);
 
+  const [l3ReturnStack, setL3ReturnStack] = useState<
+    Array<
+      OsV2ReturnParentInfo & {
+        parentEmployeeId: string | null;
+        scrollTop: number;
+      }
+    >
+  >([]);
+  const [l3RestoreScroll, setL3RestoreScroll] = useState<{
+    sessionId: string;
+    scrollTop: number;
+  } | null>(null);
+  const [fetchedSessionMetaById, setFetchedSessionMetaById] = useState<
+    Record<string, WorkbenchSession>
+  >({});
+
   const activeSession = nav.sessionId
     ? sessionById.get(nav.sessionId) ??
+      fetchedSessionMetaById[nav.sessionId] ??
       (cachedSelectedSession?.session_id === nav.sessionId ? cachedSelectedSession : null)
     : null;
 
@@ -514,8 +533,13 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     (
       sessionId: string,
       employeeIdOverride?: string | null,
-      sessionSnapshot?: WorkbenchSession | null
+      sessionSnapshot?: WorkbenchSession | null,
+      options?: { preserveReturnStack?: boolean }
     ) => {
+      if (!options?.preserveReturnStack) {
+        setL3ReturnStack([]);
+        setL3RestoreScroll(null);
+      }
       if (sessionSnapshot) {
         setCachedSelectedSession(sessionSnapshot);
       }
@@ -531,6 +555,128 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
     },
     [promoteSessionToToday, syncV1PageSilently]
   );
+
+  // OS 2.0 跨岗员工/无岗位后台执行器子会话直达：记录父会话回程上下文 + 滚动位置，并在缺失列表元数据时即时构造兜底快照 + 单条补拉
+  const handleJumpToChildSessionFromL3 = useCallback(
+    (targetSessionId: string, dispatch?: DispatchRunProjection) => {
+      const targetSid = targetSessionId.trim();
+      if (!targetSid) return;
+      const currentSid = navRef.current.sessionId;
+      if (currentSid && currentSid !== targetSid) {
+        const scrollEl = document.getElementById('record-stream-scroll');
+        const scrollTop = scrollEl ? scrollEl.scrollTop : 0;
+        const parentSnap =
+          sessionById.get(currentSid) ??
+          fetchedSessionMetaById[currentSid] ??
+          (cachedSelectedSession?.session_id === currentSid ? cachedSelectedSession : null);
+        const parentTitle = parentSnap
+          ? cleanV2SessionTitle(parentSnap)
+          : currentSid;
+        setL3ReturnStack((prev) => [
+          ...prev,
+          {
+            parentSessionId: currentSid,
+            parentEmployeeId: resolvedL3OwnerEmpId ?? navRef.current.employeeId ?? null,
+            parentTitle,
+            jobId: dispatch?.job_id ?? null,
+            dispatch: dispatch ?? null,
+            scrollTop,
+          },
+        ]);
+        setL3RestoreScroll(null);
+      }
+
+      const existing = sessionById.get(targetSid) ?? fetchedSessionMetaById[targetSid] ?? null;
+      const targetEmpId =
+        existing?.employee_id ?? dispatch?.employee_id ?? null;
+
+      let fallbackSnapshot: WorkbenchSession | null = existing;
+      if (!fallbackSnapshot && dispatch) {
+        const familyNorm =
+          dispatch.harness === 'claude' || dispatch.harness === 'claude-code'
+            ? 'claude-code'
+            : dispatch.harness === 'codex'
+              ? 'codex'
+              : dispatch.harness === 'opencode'
+                ? 'opencode'
+                : dispatch.harness === 'coreagent'
+                  ? 'coreagent'
+                  : 'agy';
+        const nowTs = Date.now();
+        fallbackSnapshot = {
+          session_id: targetSid,
+          family: familyNorm,
+          title:
+            dispatch.task_summary ||
+            dispatch.clone_label ||
+            dispatch.employee_title ||
+            (dispatch.employee_id ? `@${dispatch.employee_id}` : `Worker · ${dispatch.job_id}`),
+          directory: dispatch.cwd || '',
+          created_at: Date.parse(dispatch.created_at) || nowTs,
+          last_active_at: Date.parse(dispatch.updated_at) || nowTs,
+          last_reply_at: null,
+          agent_paths: [],
+          status:
+            dispatch.state === 'failed_no_callback'
+              ? 'error'
+              : dispatch.awaiting_callback
+                ? 'running'
+                : 'done',
+          digest_done: null,
+          digest_stuck: null,
+          origin: dispatch.kind === 'worker' || dispatch.kind === 'drive_send' ? 'worker' : 'human',
+          parent_session_id: dispatch.caller_session_id || currentSid || null,
+          employee_id: dispatch.employee_id ?? null,
+          employee_title: dispatch.employee_title ?? null,
+          clone_label: dispatch.clone_label ?? null,
+          need_decision: dispatch.state === 'awaiting_child_decision',
+          lifecycle_state:
+            dispatch.state === 'awaiting_child_decision'
+              ? 'awaiting_input'
+              : dispatch.awaiting_callback
+                ? 'running'
+                : 'completed',
+        };
+      }
+
+      handleOpenSessionL3(
+        targetSid,
+        targetEmpId && employeeById.has(targetEmpId) ? targetEmpId : null,
+        fallbackSnapshot,
+        { preserveReturnStack: true }
+      );
+
+      if (!existing) {
+        void fetchWorkbenchSessionMeta<WorkbenchSession>(targetSid).then((meta) => {
+          if (meta && meta.session_id) {
+            setFetchedSessionMetaById((prev) => ({ ...prev, [meta.session_id]: meta }));
+          }
+        });
+        workbenchState.reload();
+      }
+    },
+    [
+      sessionById,
+      fetchedSessionMetaById,
+      cachedSelectedSession,
+      resolvedL3OwnerEmpId,
+      employeeById,
+      handleOpenSessionL3,
+      workbenchState,
+    ]
+  );
+
+  const handleReturnToParentFromL3 = useCallback(() => {
+    if (l3ReturnStack.length === 0) return;
+    const top = l3ReturnStack[l3ReturnStack.length - 1];
+    setL3ReturnStack((prev) => prev.slice(0, -1));
+    setL3RestoreScroll({ sessionId: top.parentSessionId, scrollTop: top.scrollTop });
+    const parentSnap =
+      sessionById.get(top.parentSessionId) ?? fetchedSessionMetaById[top.parentSessionId] ?? null;
+    handleOpenSessionL3(top.parentSessionId, top.parentEmployeeId, parentSnap, {
+      preserveReturnStack: true,
+    });
+  }, [l3ReturnStack, sessionById, fetchedSessionMetaById, handleOpenSessionL3]);
 
   const handleOpenActiveTaskFromL1 = useCallback(
     (sessionId: string, employeeId: string, task?: EmployeeActiveTask) => {
@@ -1059,6 +1205,14 @@ export default function OsV2Shell({ onOpenInitWizard }: OsV2ShellProps) {
                 activeEmployee?.member_post_id ?? null,
                 l3SiblingSessions.find((s) => s.session_id === sid) ?? null
               )
+            }
+            onSelectChildSession={handleJumpToChildSessionFromL3}
+            returnToParent={l3ReturnStack.length > 0 ? l3ReturnStack[l3ReturnStack.length - 1] : null}
+            onReturnToParent={l3ReturnStack.length > 0 ? handleReturnToParentFromL3 : undefined}
+            initialScrollTop={
+              l3RestoreScroll && l3RestoreScroll.sessionId === nav.sessionId
+                ? l3RestoreScroll.scrollTop
+                : null
             }
             onSessionReplied={(sid) => {
               modalQueue.clearBySessionId(sid);

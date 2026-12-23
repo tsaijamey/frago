@@ -10,7 +10,7 @@
 
 import { create } from 'zustand';
 import type { WorkbenchRecord } from '@/hooks/useWorkbenchRecords';
-import type { CallbackInboxSummary } from '@/types/api';
+import type { CallbackInboxSummary, SessionDispatchesSummary } from '@/types/api';
 import {
   LEDGER_MAX_SESSIONS,
   MAX_LIVE_MEMORY_RECORDS,
@@ -18,6 +18,7 @@ import {
   applyAuthoritativeDelta,
   applyReadOnlyReconcileCheckOutcome,
   classifyRetentionState,
+  emptySessionDispatchesProjection,
   emptyWatermark,
   filterRecordsForSession,
   getIntentLifecycleState,
@@ -26,6 +27,7 @@ import {
   submitOptimisticIntent,
   type CausalReconcileResult,
   type CacheRetentionState,
+  type DispatchRunProjection,
   type IntentErrorCode,
   type IntentLifecycleState,
   type OptimisticIntent,
@@ -86,6 +88,10 @@ export interface SessionLedgerEntry {
     inboxRev: number;
     loaded: boolean;
   };
+  dispatches: SessionDispatchesSummary & {
+    dispatchRev: number;
+    loaded: boolean;
+  };
   optimistic: OptimisticIntent[];
   lastObservedUserSeq: number;
   checkingStalled: boolean;
@@ -127,7 +133,7 @@ export function classifyLedgerEntryRetention(
       viewedDayKey: entry.viewedDayKey,
       lastViewedAt: entry.lastViewedAt,
       running: Boolean(entry.runtime.running),
-      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker),
+      hasRunningWorker: Boolean(entry.runtime.hasRunningWorker || entry.dispatches.active_count > 0),
       needDecision: Boolean(entry.runtime.needDecision),
       queueCount: getEffectiveLedgerQueueCount(entry),
       inboxCount: entry.inbox.count > 0 ? entry.inbox.count : entry.runtime.callbackQueued ? 1 : 0,
@@ -196,6 +202,11 @@ export function createEmptyLedgerEntry(
       inboxRev: 0,
       loaded: false,
     },
+    dispatches: {
+      ...emptySessionDispatchesProjection(),
+      dispatchRev: 0,
+      loaded: false,
+    },
     optimistic: [],
     lastObservedUserSeq: 0,
     checkingStalled: false,
@@ -253,6 +264,8 @@ export interface SessionLedgerState {
   decisionInboxVersion: number;
   callbackInboxVersion: number;
   callbackSignalBySession: Record<string, number>;
+  dispatchVersion: number;
+  dispatchSignalBySession: Record<string, number>;
 
   setActiveSession: (sessionId: string | null) => void;
   setServerBootId: (bootId: string) => boolean;
@@ -264,6 +277,7 @@ export interface SessionLedgerState {
   setPersistenceMode: (mode: PersistenceMode) => void;
   bumpDecisionInboxVersion: () => void;
   bumpSessionCallbackSignal: (sessionId: string) => void;
+  bumpSessionDispatchSignal: (sessionId: string) => void;
   markSessionSyncState: (sessionId: string, syncState: ProjectionSyncState) => void;
   markSessionMissing: (sessionId: string) => void;
 
@@ -286,6 +300,21 @@ export interface SessionLedgerState {
     sessionId: string,
     payload: CallbackInboxSummary & {
       inboxRev?: number;
+      serverBootId?: string | null;
+      allowUnversioned?: boolean;
+    }
+  ) => { accepted: boolean; bootReset: boolean };
+
+  applyDispatchesSnapshot: (
+    sessionId: string,
+    payload: {
+      dispatch_rev?: number;
+      dispatchRev?: number;
+      active_count?: number;
+      awaiting_decision_count?: number;
+      stalled_count?: number;
+      awaiting_delivery_count?: number;
+      items: ReadonlyArray<Record<string, unknown> | DispatchRunProjection>;
       serverBootId?: string | null;
       allowUnversioned?: boolean;
     }
@@ -369,6 +398,8 @@ export interface SessionLedgerState {
       alive?: boolean;
       need_decision?: boolean;
       has_running_worker?: boolean;
+      running_dispatch_count?: number;
+      dispatch_rev?: number;
       queue_count?: number;
       callback_queued?: boolean;
       callback_inbox?: CallbackInboxSummary | null;
@@ -422,6 +453,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
   decisionInboxVersion: 0,
   callbackInboxVersion: 0,
   callbackSignalBySession: {},
+  dispatchVersion: 0,
+  dispatchSignalBySession: {},
 
   setActiveSession: (sessionId) => {
     const now = Date.now();
@@ -433,9 +466,20 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
           state.sessionsById,
           null
         );
-        return nextSignals === state.callbackSignalBySession
-          ? { activeSessionId: null }
-          : { activeSessionId: null, callbackSignalBySession: nextSignals };
+        const nextDispatchSignals = pruneCallbackSignals(
+          state.dispatchSignalBySession,
+          state.sessionsById,
+          null
+        );
+        return {
+          activeSessionId: null,
+          ...(nextSignals !== state.callbackSignalBySession
+            ? { callbackSignalBySession: nextSignals }
+            : {}),
+          ...(nextDispatchSignals !== state.dispatchSignalBySession
+            ? { dispatchSignalBySession: nextDispatchSignals }
+            : {}),
+        };
       }
       const existing =
         state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
@@ -449,16 +493,21 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         sessionId
       );
       const nextSignals = pruneCallbackSignals(state.callbackSignalBySession, nextMap, sessionId);
-      return nextSignals === state.callbackSignalBySession
-        ? {
-            activeSessionId: sessionId,
-            sessionsById: nextMap,
-          }
-        : {
-            activeSessionId: sessionId,
-            sessionsById: nextMap,
-            callbackSignalBySession: nextSignals,
-          };
+      const nextDispatchSignals = pruneCallbackSignals(
+        state.dispatchSignalBySession,
+        nextMap,
+        sessionId
+      );
+      return {
+        activeSessionId: sessionId,
+        sessionsById: nextMap,
+        ...(nextSignals !== state.callbackSignalBySession
+          ? { callbackSignalBySession: nextSignals }
+          : {}),
+        ...(nextDispatchSignals !== state.dispatchSignalBySession
+          ? { dispatchSignalBySession: nextDispatchSignals }
+          : {}),
+      };
     });
   },
 
@@ -488,10 +537,16 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         nextMap,
         state.activeSessionId
       );
+      const nextDispatchSignals = pruneCallbackSignals(
+        state.dispatchSignalBySession,
+        nextMap,
+        state.activeSessionId
+      );
       return {
         serverBootId: clean,
         sessionsById: nextMap,
         callbackSignalBySession: nextSignals,
+        dispatchSignalBySession: nextDispatchSignals,
       };
     });
     return changed;
@@ -548,6 +603,29 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     });
   },
 
+  bumpSessionDispatchSignal: (sessionId) => {
+    const sid = sessionId.trim();
+    if (!sid) return;
+    set((state) => {
+      const pruned = pruneCallbackSignals(
+        state.dispatchSignalBySession,
+        state.sessionsById,
+        state.activeSessionId
+      );
+      if (state.activeSessionId !== sid && !state.sessionsById[sid]) {
+        return pruned === state.dispatchSignalBySession
+          ? state
+          : { dispatchSignalBySession: pruned };
+      }
+      return {
+        dispatchSignalBySession: {
+          ...pruned,
+          [sid]: (pruned[sid] ?? 0) + 1,
+        },
+      };
+    });
+  },
+
   markSessionSyncState: (sessionId, syncState) => {
     if (!sessionId) return;
     set((state) => {
@@ -567,14 +645,23 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
     set((state) => {
       const hasSession = Boolean(state.sessionsById[sessionId]);
       const hasSignal = sessionId in state.callbackSignalBySession;
-      if (!hasSession && !hasSignal) return state;
+      const hasDispatchSignal = sessionId in state.dispatchSignalBySession;
+      if (!hasSession && !hasSignal && !hasDispatchSignal) return state;
       const next = hasSession ? { ...state.sessionsById } : state.sessionsById;
       if (hasSession) delete next[sessionId];
       const nextSignals = hasSignal
         ? { ...state.callbackSignalBySession }
         : state.callbackSignalBySession;
       if (hasSignal) delete nextSignals[sessionId];
-      return { sessionsById: next, callbackSignalBySession: nextSignals };
+      const nextDispatchSignals = hasDispatchSignal
+        ? { ...state.dispatchSignalBySession }
+        : state.dispatchSignalBySession;
+      if (hasDispatchSignal) delete nextDispatchSignals[sessionId];
+      return {
+        sessionsById: next,
+        callbackSignalBySession: nextSignals,
+        dispatchSignalBySession: nextDispatchSignals,
+      };
     });
   },
 
@@ -740,6 +827,75 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
               blocked_reason: outcome.inbox.blocked_reason,
               items: outcome.inbox.items,
               inboxRev: outcome.watermark.inboxRev,
+              loaded: true,
+            },
+          },
+        },
+      };
+    });
+
+    return { accepted, bootReset };
+  },
+
+  applyDispatchesSnapshot: (sessionId, payload) => {
+    if (!sessionId) return { accepted: false, bootReset: false };
+    const now = Date.now();
+    let accepted = false;
+    let bootReset = false;
+
+    set((state) => {
+      const entry =
+        state.sessionsById[sessionId] ?? createEmptyLedgerEntry(sessionId, state.serverBootId, now);
+      const rawRev =
+        typeof payload.dispatchRev === 'number'
+          ? payload.dispatchRev
+          : typeof payload.dispatch_rev === 'number'
+            ? payload.dispatch_rev
+            : undefined;
+      const incomingRev =
+        typeof rawRev === 'number'
+          ? rawRev
+          : payload.allowUnversioned
+            ? entry.watermark.dispatchRev
+            : -1;
+
+      const outcome = applyAuthoritativeDelta(
+        entry.watermark,
+        entry.records.items,
+        {
+          targetSessionId: sessionId,
+          serverBootId: payload.serverBootId ?? state.serverBootId,
+          nowMs: now,
+          dispatches: {
+            dispatchRev: incomingRev,
+            active_count: payload.active_count,
+            awaiting_decision_count: payload.awaiting_decision_count,
+            stalled_count: payload.stalled_count,
+            awaiting_delivery_count: payload.awaiting_delivery_count,
+            items: Array.isArray(payload.items) ? payload.items : [],
+          },
+        },
+        MAX_LIVE_MEMORY_RECORDS
+      );
+
+      bootReset = outcome.bootReset;
+      if (!outcome.dispatches) {
+        accepted = false;
+        return state;
+      }
+      accepted = true;
+
+      return {
+        serverBootId: outcome.watermark.serverBootId ?? state.serverBootId,
+        dispatchVersion: state.dispatchVersion + 1,
+        sessionsById: {
+          ...state.sessionsById,
+          [sessionId]: {
+            ...entry,
+            watermark: outcome.watermark,
+            dispatches: {
+              ...outcome.dispatches,
+              dispatchRev: outcome.watermark.dispatchRev,
               loaded: true,
             },
           },
@@ -1407,7 +1563,9 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         const existing = nextMap[sid];
         const running = s.status === 'running' || s.lifecycle_state === 'running';
         const needDecision = Boolean(s.need_decision);
-        const hasRunningWorker = Boolean(s.has_running_worker);
+        const hasRunningWorker = Boolean(
+          s.has_running_worker || (typeof s.running_dispatch_count === 'number' && s.running_dispatch_count > 0)
+        );
         const queueCount =
           typeof s.queue_count === 'number' && Number.isFinite(s.queue_count) ? s.queue_count : 0;
         const callbackQueued = Boolean(s.callback_queued);
@@ -1589,13 +1747,25 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
         nextMap,
         state.activeSessionId
       );
-      if (!changed && nextSignals === state.callbackSignalBySession) {
+      const nextDispatchSignals = pruneCallbackSignals(
+        state.dispatchSignalBySession,
+        nextMap,
+        state.activeSessionId
+      );
+      if (
+        !changed &&
+        nextSignals === state.callbackSignalBySession &&
+        nextDispatchSignals === state.dispatchSignalBySession
+      ) {
         return state;
       }
       return {
         ...(changed ? { sessionsById: nextMap } : {}),
         ...(nextSignals !== state.callbackSignalBySession
           ? { callbackSignalBySession: nextSignals }
+          : {}),
+        ...(nextDispatchSignals !== state.dispatchSignalBySession
+          ? { dispatchSignalBySession: nextDispatchSignals }
           : {}),
       };
     });
@@ -1613,6 +1783,8 @@ export const useSessionLedgerStore = create<SessionLedgerState>((set, get) => ({
       decisionInboxVersion: 0,
       callbackInboxVersion: 0,
       callbackSignalBySession: {},
+      dispatchVersion: 0,
+      dispatchSignalBySession: {},
     }),
 }));
 

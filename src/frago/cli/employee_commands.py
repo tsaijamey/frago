@@ -960,6 +960,7 @@ def _dispatch_employee_async_turn(
     from frago.session.async_dispatch import (
         dispatch_employee_turn_async,
         format_dispatched_receipt,
+        resolve_dispatch_model_metadata,
     )
     from frago.session.session_origin import record_relation
 
@@ -993,17 +994,28 @@ def _dispatch_employee_async_turn(
 
     clean_pid = (profile_id or "").strip() or None
     clean_model = (model or "").strip() or None
+    prof_obj = None
     if clean_model is not None:
         resolved_model = clean_model
+        if clean_pid and clean_pid != OFFICIAL_ID:
+            prof_obj = get_profile(clean_pid)
     elif clean_pid and clean_pid != OFFICIAL_ID:
         # 显式指定了外部 API Profile 但未传 --model：优先保留目标 Profile 的 default_model，
         # 绝不用 MAIN_ROLE 模型覆盖目标 Profile。
-        prof = get_profile(clean_pid)
-        resolved_model = (prof.default_model or "").strip() or None if prof is not None else None
+        prof_obj = get_profile(clean_pid)
+        resolved_model = (prof_obj.default_model or "").strip() or None if prof_obj is not None else None
     else:
         resolved_model = resolve_harness_effective_model(
             record.agent_kernel, role=MAIN_ROLE
         )
+    dispatch_meta = resolve_dispatch_model_metadata(
+        record.agent_kernel,
+        role=MAIN_ROLE,
+        explicit_model=clean_model,
+        requested_profile_id=clean_pid,
+        profile_obj=prof_obj,
+        resolved_model=resolved_model,
+    )
     job = dispatch_employee_turn_async(
         mode=mode,
         caller_session_id=caller_session_id,
@@ -1015,8 +1027,14 @@ def _dispatch_employee_async_turn(
         prompt=prompt,
         task_summary=query_or_task,
         resume=None,
-        model=resolved_model,
-        profile_id=clean_pid,
+        model=dispatch_meta["model"],
+        profile_id=dispatch_meta["profile_id"],
+        profile_name=dispatch_meta["profile_name"],
+        model_source=dispatch_meta["model_source"] or "unknown",
+        prompt_source="inline",
+        prompt_file=None,
+        user_prompt=query_or_task,
+        expects_callback=True,
     )
     receipt_text = format_dispatched_receipt(job, output_format="text")
     return {
@@ -1936,8 +1954,22 @@ def employee_clone(
                 or raw_sid
             )
         mode = "clone_resume" if clean_resume else "clone"
-        from frago.session.async_dispatch import TargetSessionBusyError
+        from frago.session.async_dispatch import (
+            TargetSessionBusyError,
+            resolve_dispatch_model_metadata,
+        )
 
+        clone_meta = resolve_dispatch_model_metadata(
+            resolved_record.agent_kernel,
+            role="worker",
+            explicit_model=model_opt,
+            requested_profile_id=resolved_profile_id,
+            resolved_model=resolved_model,
+        )
+        resolved_clone_prompt_file: str | None = None
+        if prompt_file:
+            with contextlib.suppress(OSError):
+                resolved_clone_prompt_file = str(Path(prompt_file).expanduser().resolve())
         try:
             job = dispatch_employee_clone_async(
                 mode=mode,
@@ -1951,8 +1983,14 @@ def employee_clone(
                 task_summary=label or task_text[:200],
                 label=label,
                 resume=clean_resume,
-                model=resolved_model,
-                profile_id=resolved_profile_id,
+                model=clone_meta["model"],
+                profile_id=clone_meta["profile_id"],
+                profile_name=clone_meta["profile_name"],
+                model_source=clone_meta["model_source"] or "unknown",
+                prompt_source="file" if resolved_clone_prompt_file else "inline",
+                prompt_file=resolved_clone_prompt_file,
+                user_prompt=task_text,
+                expects_callback=True,
                 timeout=int(timeout_s) if timeout_s > 0 else None,
             )
         except TargetSessionBusyError as exc:
