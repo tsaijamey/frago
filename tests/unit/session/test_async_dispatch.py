@@ -580,6 +580,8 @@ def test_tmux_core_process_marks_previous_run_superseded_without_killing_new_pan
 
         return _Res()
 
+    monkeypatch.setattr(pane_host, "assert_tmux_allowed", lambda *_a, **_k: None)
+    monkeypatch.setattr(pane_host, "detect_tmux_version", lambda *_a, **_k: (3, 4))
     monkeypatch.setattr(pane_host.subprocess, "run", fake_subprocess_run)
 
     sid = "core_167b99d9aafc4e2f9a7401c02f69c989"

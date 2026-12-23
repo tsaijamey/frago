@@ -175,7 +175,7 @@ class TestActivateProfile:
     """Test activate_profile."""
 
     def test_activate_writes_settings(self, tmp_profiles_path, sample_profile):
-        """Activate profile calls configurator functions and updates active_profile_id."""
+        """无目标参数激活默认落到 coreagent，不再隐式写入已临时禁用的 Claude Code 配置。"""
         add_profile(sample_profile)
 
         with (
@@ -185,29 +185,22 @@ class TestActivateProfile:
             patch("frago.init.config_manager.load_config") as mock_load_config,
             patch("frago.init.config_manager.save_config") as mock_save_config,
         ):
-            mock_config = MagicMock()
-            mock_load_config.return_value = mock_config
-            mock_build.return_value = {"ANTHROPIC_API_KEY": "sk-test-key-1234567890"}
+            mock_load_config.return_value = MagicMock()
 
-            activate_profile("test1234")
+            activated = activate_profile("test1234")
 
-            mock_build.assert_called_once_with(
-                endpoint_type="deepseek",
-                api_key="sk-test-key-1234567890",
-                custom_url=None,
-                default_model=None,
-                sonnet_model=None,
-                haiku_model=None,
-                context_window=None,
-            )
-            mock_ensure.assert_called_once()
-            mock_save_settings.assert_called_once()
-            mock_save_config.assert_called_once()
-            assert mock_config.auth_method == "custom"
+            assert activated == ["coreagent"]
+            mock_build.assert_not_called()
+            mock_ensure.assert_not_called()
+            mock_save_settings.assert_not_called()
+            mock_save_config.assert_not_called()
 
-        # Verify active_profile_id is set
+        # Verify active_profile_id and coreagent binding are set
         store = load_profiles()
         assert store.active_profile_id == "test1234"
+        assert store.active_targets == ["coreagent"]
+        assert store.coreagent_profile_id == "test1234"
+        assert store.harness_profiles["coreagent"] == "test1234"
 
     def test_activate_nonexistent_raises(self, tmp_profiles_path):
         """Raises ValueError for nonexistent profile."""
@@ -215,7 +208,7 @@ class TestActivateProfile:
             activate_profile("nonexistent")
 
     def test_activate_custom_type_passes_url(self, tmp_profiles_path):
-        """Custom endpoint type passes URL to build function."""
+        """Custom endpoint type preserves its URL and activates on default coreagent target."""
         profile = APIProfile(
             id="custom01",
             name="Custom",
@@ -227,30 +220,26 @@ class TestActivateProfile:
 
         with (
             patch("frago.init.configurator.build_claude_env_config") as mock_build,
-            patch("frago.init.configurator.save_claude_settings"),
+            patch("frago.init.configurator.save_claude_settings") as mock_save_settings,
             patch("frago.init.configurator.ensure_claude_json_for_custom_auth"),
-            patch("frago.init.config_manager.load_config") as mock_load_config,
+            patch("frago.init.config_manager.load_config", return_value=MagicMock()),
             patch("frago.init.config_manager.save_config"),
         ):
-            mock_load_config.return_value = MagicMock()
-            mock_build.return_value = {}
+            activated = activate_profile("custom01")
 
-            activate_profile("custom01")
+            assert activated == ["coreagent"]
+            mock_build.assert_not_called()
+            mock_save_settings.assert_not_called()
 
-            mock_build.assert_called_once_with(
-                endpoint_type="custom",
-                api_key="sk-custom",
-                custom_url="https://api.example.com/anthropic",
-                default_model=None,
-                sonnet_model=None,
-                haiku_model=None,
-                context_window=None,
-            )
+        store = load_profiles()
+        assert store.active_profile_id == "custom01"
+        assert store.coreagent_profile_id == "custom01"
+        assert get_profile("custom01").url == "https://api.example.com/anthropic"
 
     def test_activate_passes_the_context_window_to_the_claude_config(
         self, tmp_profiles_path
     ):
-        """窗口值挂在 profile 上，激活这一步就是它进入 Claude Code 配置的唯一通道。"""
+        """窗口值挂在 profile 上，默认激活将其绑定到内置 coreagent，不再触碰已禁用的 Claude 配置。"""
         add_profile(
             APIProfile(
                 id="window01",
@@ -265,43 +254,45 @@ class TestActivateProfile:
             patch("frago.init.configurator.build_claude_env_config") as mock_build,
             patch("frago.init.configurator.save_claude_settings"),
             patch("frago.init.configurator.ensure_claude_json_for_custom_auth"),
-            patch("frago.init.config_manager.load_config") as mock_load_config,
+            patch("frago.init.config_manager.load_config", return_value=MagicMock()),
             patch("frago.init.config_manager.save_config"),
         ):
-            mock_load_config.return_value = MagicMock()
-            mock_build.return_value = {}
+            activated = activate_profile("window01")
 
-            activate_profile("window01")
+            assert activated == ["coreagent"]
+            mock_build.assert_not_called()
 
-            assert mock_build.call_args.kwargs["context_window"] == 1_000_000
+        store = load_profiles()
+        assert store.coreagent_profile_id == "window01"
+        assert get_profile("window01").context_window == 1_000_000
 
 
 class TestDeactivateProfile:
     """Test deactivate_profile."""
 
     def test_deactivate_clears_settings(self, tmp_profiles_path, sample_profile):
-        """Deactivate clears API config and sets official auth."""
+        """默认取消激活归还 coreagent 绑定，不再触碰已临时禁用的 Claude Code 设置文件。"""
         add_profile(sample_profile)
-        store = load_profiles()
-        store.active_profile_id = "test1234"
-        save_profiles(store)
+        activate_profile("test1234")
 
         with (
             patch("frago.init.configurator.clear_api_env_from_settings") as mock_clear,
             patch("frago.init.config_manager.load_config") as mock_load_config,
             patch("frago.init.config_manager.save_config") as mock_save_config,
         ):
-            mock_config = MagicMock()
-            mock_load_config.return_value = mock_config
+            mock_load_config.return_value = MagicMock()
 
-            deactivate_profile()
+            handed_back = deactivate_profile()
 
-            mock_clear.assert_called_once()
-            mock_save_config.assert_called_once()
-            assert mock_config.auth_method == "official"
+            assert handed_back == ["coreagent"]
+            mock_clear.assert_not_called()
+            mock_save_config.assert_not_called()
 
         store = load_profiles()
         assert store.active_profile_id is None
+        assert store.active_targets == []
+        assert store.coreagent_profile_id is None
+        assert store.harness_profiles["coreagent"] == OFFICIAL_ID
 
 
 class TestActivationTargets:
@@ -314,16 +305,15 @@ class TestActivationTargets:
     @staticmethod
     @pytest.fixture
     def drivers():
-        """把三个 driver 换成 mock，并当作本机全都装了。
+        """把三个活跃外部 driver 换成 mock，并当作本机全都装了。
 
-        codex 照真实属性只吃 Responses 通道；另挂一个 "noprofile" 模拟接不了 profile
-        的那一家，守住「不支持就在写任何东西之前拒绝」。
+        codex 照真实属性只吃 Responses 通道，opencode 吃 Anthropic，agy 吃 Gemini/端点。
         """
         fakes = {}
         for agent_type, protocol in (
-            ("claude", "anthropic"),
             ("opencode", "anthropic"),
             ("codex", "responses"),
+            ("agy", "gemini"),
         ):
             fake = MagicMock()
             fake.profile_apply = MagicMock()
@@ -347,12 +337,12 @@ class TestActivationTargets:
     ):
         add_profile(sample_profile)
 
-        activated = activate_profile("test1234", ["claude", "opencode"])
+        activated = activate_profile("test1234", ["opencode", "agy"])
 
-        assert activated == ["claude", "opencode"]
-        drivers["claude"].profile_apply.assert_called_once()
+        assert activated == ["opencode", "agy"]
         drivers["opencode"].profile_apply.assert_called_once()
-        assert load_profiles().active_targets == ["claude", "opencode"]
+        drivers["agy"].profile_apply.assert_called_once()
+        assert load_profiles().active_targets == ["opencode", "agy"]
 
     def test_activating_on_opencode_alone_leaves_claude_untouched(
         self, tmp_profiles_path, sample_profile, drivers
@@ -361,7 +351,8 @@ class TestActivationTargets:
 
         activate_profile("test1234", ["opencode"])
 
-        drivers["claude"].profile_apply.assert_not_called()
+        drivers["agy"].profile_apply.assert_not_called()
+        drivers["codex"].profile_apply.assert_not_called()
         drivers["opencode"].profile_apply.assert_called_once()
 
     def test_dropping_a_target_hands_it_back(
@@ -369,13 +360,13 @@ class TestActivationTargets:
     ):
         """取消勾选 opencode 后它必须被还原，否则界面说关了、它还在跑旧 profile。"""
         add_profile(sample_profile)
-        activate_profile("test1234", ["claude", "opencode"])
+        activate_profile("test1234", ["opencode", "agy"])
 
-        activate_profile("test1234", ["claude"])
+        activate_profile("test1234", ["agy"])
 
         drivers["opencode"].profile_revert.assert_called_once()
-        drivers["claude"].profile_revert.assert_not_called()
-        assert load_profiles().active_targets == ["claude"]
+        drivers["agy"].profile_revert.assert_not_called()
+        assert load_profiles().active_targets == ["agy"]
 
     def test_switching_profiles_keeps_shared_targets_applied(
         self, tmp_profiles_path, sample_profile, drivers
@@ -384,12 +375,14 @@ class TestActivationTargets:
         add_profile(
             APIProfile(id="test5678", name="Other", endpoint_type="kimi", api_key="sk-k")
         )
-        activate_profile("test1234", ["claude", "opencode"])
+        activate_profile("test1234", ["opencode", "agy"])
 
-        activate_profile("test5678", ["claude", "opencode"])
+        activate_profile("test5678", ["opencode", "agy"])
 
         assert drivers["opencode"].profile_apply.call_count == 2
+        assert drivers["agy"].profile_apply.call_count == 2
         drivers["opencode"].profile_revert.assert_not_called()
+        drivers["agy"].profile_revert.assert_not_called()
 
     def test_unsupported_target_is_refused_before_anything_is_written(
         self, tmp_profiles_path, sample_profile, drivers
@@ -400,9 +393,9 @@ class TestActivationTargets:
         drivers["codex"].profile_unsupported_reason = "wire protocol mismatch"
 
         with pytest.raises(ValueError, match="cannot use frago profiles"):
-            activate_profile("test1234", ["claude", "codex"])
+            activate_profile("test1234", ["opencode", "codex"])
 
-        drivers["claude"].profile_apply.assert_not_called()
+        drivers["opencode"].profile_apply.assert_not_called()
 
     def test_profile_without_the_channel_a_target_needs_is_refused_first(
         self, tmp_profiles_path, drivers
@@ -419,9 +412,9 @@ class TestActivationTargets:
         )
 
         with pytest.raises(ValueError, match="OpenAI Responses"):
-            activate_profile("anth0001", ["claude", "codex"])
+            activate_profile("anth0001", ["opencode", "codex"])
 
-        drivers["claude"].profile_apply.assert_not_called()
+        drivers["opencode"].profile_apply.assert_not_called()
         drivers["codex"].profile_apply.assert_not_called()
 
     def test_profile_with_a_responses_channel_reaches_codex(
@@ -429,8 +422,20 @@ class TestActivationTargets:
     ):
         add_profile(APIProfile(id="ark00001", name="Ark", endpoint_type="volcengine_plan", api_key="k"))
 
-        assert activate_profile("ark00001", ["claude", "codex"]) == ["claude", "codex"]
+        assert activate_profile("ark00001", ["opencode", "codex"]) == ["opencode", "codex"]
+        drivers["opencode"].profile_apply.assert_called_once()
         drivers["codex"].profile_apply.assert_called_once()
+
+    def test_disabled_claude_target_is_refused_before_writing(
+        self, tmp_profiles_path, sample_profile, drivers
+    ):
+        """Claude Code 已临时禁用，任何包含 claude 的激活请求必须在落盘前直接拒绝。"""
+        add_profile(sample_profile)
+
+        with pytest.raises(ValueError, match="临时禁用"):
+            activate_profile("test1234", ["claude", "opencode"])
+
+        drivers["opencode"].profile_apply.assert_not_called()
 
     def test_auth_method_follows_claude_only(
         self, tmp_profiles_path, sample_profile, drivers
@@ -446,12 +451,12 @@ class TestActivationTargets:
         self, tmp_profiles_path, sample_profile, drivers
     ):
         add_profile(sample_profile)
-        activate_profile("test1234", ["claude", "opencode"])
+        activate_profile("test1234", ["opencode", "agy"])
 
         deactivate_profile()
 
-        drivers["claude"].profile_revert.assert_called_once()
         drivers["opencode"].profile_revert.assert_called_once()
+        drivers["agy"].profile_revert.assert_called_once()
         store = load_profiles()
         assert store.active_profile_id is None
         assert store.active_targets == []
@@ -459,20 +464,21 @@ class TestActivationTargets:
     def test_editing_the_active_profile_reaches_all_its_targets(
         self, tmp_profiles_path, sample_profile, drivers
     ):
-        """编辑激活中的 profile 不该把一次多目标激活悄悄收窄成只剩 claude。"""
+        """编辑激活中的 profile 不该把一次多目标激活悄悄收窄。"""
         add_profile(sample_profile)
-        activate_profile("test1234", ["claude", "opencode"])
+        activate_profile("test1234", ["opencode", "agy"])
 
         update_profile("test1234", {"default_model": "deepseek-v4-flash-vision-exp"})
 
         assert drivers["opencode"].profile_apply.call_count == 2
-        assert load_profiles().active_targets == ["claude", "opencode"]
+        assert drivers["agy"].profile_apply.call_count == 2
+        assert load_profiles().active_targets == ["opencode", "agy"]
 
     def test_deleting_the_active_profile_clears_its_targets(
         self, tmp_profiles_path, sample_profile, drivers
     ):
         add_profile(sample_profile)
-        activate_profile("test1234", ["claude"])
+        activate_profile("test1234", ["opencode"])
 
         store = delete_profile("test1234")
 
@@ -492,8 +498,8 @@ class TestActivatingTheBuiltInKernel:
     def drivers():
         fakes = {}
         for agent_type, protocol in (
-            ("claude", "anthropic"),
             ("opencode", "anthropic"),
+            ("agy", "gemini"),
         ):
             fake = MagicMock()
             fake.profile_apply = MagicMock()
@@ -518,14 +524,14 @@ class TestActivatingTheBuiltInKernel:
         """内核读的是角色字段，激活必须把它写上——这是窗口声明值到达内核的唯一路径。"""
         add_profile(sample_profile)
 
-        activated = activate_profile("test1234", ["claude", "coreagent"])
+        activated = activate_profile("test1234", ["opencode", "coreagent"])
 
-        assert activated == ["claude", "coreagent"]
+        assert activated == ["opencode", "coreagent"]
         store = load_profiles()
         assert store.coreagent_profile_id == "test1234"
         assert store.harness_profiles["coreagent"] == "test1234"
-        # 没有驱动、没有外部文件：只绑字段，不碰任何 CLI 配置。
-        drivers["claude"].profile_apply.assert_called_once()
+        # 没有驱动、没有外部文件：只绑字段，外部 CLI 走各自 driver。
+        drivers["opencode"].profile_apply.assert_called_once()
 
     def test_activating_without_coreagent_leaves_its_binding_alone(
         self, tmp_profiles_path, sample_profile, drivers
@@ -536,7 +542,7 @@ class TestActivatingTheBuiltInKernel:
         store.coreagent_profile_id = "kept0000"
         save_profiles(store)
 
-        activate_profile("test1234", ["claude"])
+        activate_profile("test1234", ["opencode"])
 
         assert load_profiles().coreagent_profile_id == "kept0000"
 
@@ -544,11 +550,13 @@ class TestActivatingTheBuiltInKernel:
         self, tmp_profiles_path, sample_profile, drivers
     ):
         add_profile(sample_profile)
-        activate_profile("test1234", ["claude", "coreagent"])
+        activate_profile("test1234", ["opencode", "coreagent"])
 
         handed_back = deactivate_profile()
 
         assert "coreagent" in handed_back
+        assert "opencode" in handed_back
+        drivers["opencode"].profile_revert.assert_called_once()
         store = load_profiles()
         assert store.coreagent_profile_id is None
         assert store.harness_profiles["coreagent"] == OFFICIAL_ID
@@ -573,8 +581,7 @@ class TestLegacyStoreWithoutTargets:
     """升级前存下的 profiles.json 没有 active_targets 这个键。"""
 
     def test_an_active_profile_is_read_as_active_on_claude(self, tmp_profiles_path):
-        """读成"哪里都没激活"的话，升级后第一次取消激活会认定无事可做，
-        端点就永远留在 settings.json 里了。"""
+        """缺少 active_targets 的旧文件读取时回落到安全活跃默认目标 coreagent，绝不隐式指向已禁用的 claude。"""
         tmp_profiles_path.write_text(
             json.dumps(
                 {
@@ -595,7 +602,7 @@ class TestLegacyStoreWithoutTargets:
             encoding="utf-8",
         )
 
-        assert load_profiles().active_targets == ["claude"]
+        assert load_profiles().active_targets == ["coreagent"]
 
     def test_nothing_active_stays_nothing_active(self, tmp_profiles_path):
         tmp_profiles_path.write_text(
@@ -746,6 +753,7 @@ class TestUpdateReachesTheLiveConfig:
     def test_editing_the_active_profile_rewrites_claude_settings(
         self, tmp_profiles_path, sample_profile
     ):
+        """编辑默认激活态的 profile 更新 coreagent 绑定且绝不触碰已禁用的 Claude settings。"""
         add_profile(sample_profile)
         store = load_profiles()
         store.active_profile_id = "test1234"
@@ -755,10 +763,13 @@ class TestUpdateReachesTheLiveConfig:
         with build as mock_build, save_settings as mock_save, ensure, load_cfg, save_cfg:
             update_profile("test1234", {"default_model": "deepseek-v4-flash-vision-exp"})
 
-            mock_save.assert_called_once()
-            assert mock_build.call_args.kwargs["default_model"] == (
-                "deepseek-v4-flash-vision-exp"
-            )
+            mock_save.assert_not_called()
+            mock_build.assert_not_called()
+
+        updated = load_profiles()
+        assert updated.active_targets == ["coreagent"]
+        assert updated.coreagent_profile_id == "test1234"
+        assert get_profile("test1234").default_model == "deepseek-v4-flash-vision-exp"
 
     def test_editing_an_inactive_profile_leaves_the_live_config_alone(
         self, tmp_profiles_path, sample_profile

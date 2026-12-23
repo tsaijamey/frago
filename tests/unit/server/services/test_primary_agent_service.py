@@ -167,14 +167,14 @@ class TestHeartbeat:
         return svc
 
     def test_deliver_pushes_text_with_route_context(self):
-        """Phase 2: deliver(text, route) → lifecycle.deliver(channel, {text}, reply_context=...)."""
+        """Phase 2: deliver(text, route) → lifecycle.deliver(channel, formatted reply_params, reply_context=...)."""
         svc = self._make_svc_for_reply()
         route = {"channel": "feishu", "task_id": "t1", "reply_context": {"chat_id": "c1"}}
         asyncio.run(svc.deliver("hi", route))
         _, kwargs = svc._lifecycle.deliver.call_args
         args = svc._lifecycle.deliver.call_args.args
         assert args[0] == "feishu"
-        assert args[1] == {"text": "hi"}
+        assert args[1] == {"text": "hi", "render_mode": "text", "clean_local_paths": False}
         assert kwargs["reply_context"] == {"chat_id": "c1"}
         assert kwargs["task_id"] == "t1"
 

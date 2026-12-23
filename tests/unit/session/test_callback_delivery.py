@@ -433,18 +433,32 @@ class TestCallbackDeliverySystemizedFixes:
         first_run_job = async_dispatch.execute_dispatch_job(job_file)
         assert first_run_job is not None
 
-        # 磁盘上的派发单真实经历跃迁：回退为 queued，delivery_attempts 记录增加，status != completed
+        # 磁盘上的派发单真实经历跃迁：回退为 queued，delivery_attempts 记录增加，写入退避窗口，status != completed
         disk_job = async_dispatch.load_dispatch_job("disp-real-retry-01")
         assert disk_job is not None
         assert disk_job.delivery_state == "queued"
         assert disk_job.delivery_attempts >= 1
+        assert disk_job.next_retry_at is not None
         assert disk_job.status == "delivering"
         # Option A 硬约束：绝对没有写入 Next Task 人类队列
         assert workbench_queue.list_queue(TEST_SID) == []
         assert TEST_SID in async_dispatch.list_active_callback_callers()
 
-        # 随后底层恢复正常，服务端 CallbackInbox 巡检介入并送达
+        # 退避窗口未到期前立即巡检，不抢跑重试
         failing = False
+        assert callback_inbox_dispatcher.patrol_callback_inboxes(debounce_ms=0) == []
+
+        # 推进 async_dispatch 视图内的时钟越过首次退避窗口，服务端 CallbackInbox 巡检介入并送达
+        real_time_mod = async_dispatch.time
+
+        class _ShiftedTime:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_time_mod, name)
+
+            def time(self) -> float:
+                return real_time_mod.time() + 120.0
+
+        monkeypatch.setattr(async_dispatch, "time", _ShiftedTime())
         patrol_res = callback_inbox_dispatcher.patrol_callback_inboxes(debounce_ms=0)
         assert TEST_SID in patrol_res
         assert len(sent_batches) == 1
@@ -527,13 +541,24 @@ class TestCallbackDeliverySystemizedFixes:
         patrol_thread.join(timeout=1.0)
         assert res_holder.get("delivered") is False
 
-        # 发送失败后已安全回退为 queued
+        # 发送失败后已安全回退为 queued 并写入退避时间窗
         rolled_back = async_dispatch.load_dispatch_job(job.job_id)
         assert rolled_back is not None
         assert rolled_back.delivery_state == "queued"
+        assert rolled_back.next_retry_at is not None
 
-        # 恢复正常发送后重投成功
+        # 恢复正常发送，推进时钟越过首次退避窗口后重投成功
         monkeypatch.setattr(workbench_queue, "_send_prompt", lambda _sid, _p, _c: True)
+        real_time_mod = async_dispatch.time
+
+        class _ShiftedTime:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(real_time_mod, name)
+
+            def time(self) -> float:
+                return real_time_mod.time() + 120.0
+
+        monkeypatch.setattr(async_dispatch, "time", _ShiftedTime())
         ok_res = callback_inbox_dispatcher.try_deliver_callback_inbox(TEST_SID, debounce_ms=0)
         assert ok_res["delivered"] is True
         final = async_dispatch.load_dispatch_job(job.job_id)

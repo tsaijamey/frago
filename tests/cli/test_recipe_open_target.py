@@ -40,7 +40,7 @@ def no_open_webui(monkeypatch) -> list[tuple]:
     """没有开着的 WebUI。NEVER 让用例真去问本机正在跑的服务——那会把人的界面切走。"""
     asked: list[tuple] = []
 
-    def fake_show(origin, name, slot):
+    def fake_show(origin, name, slot, **_kwargs):
         asked.append((origin, name, slot))
         return False
 
@@ -104,7 +104,7 @@ def test_open_webui_takes_it_and_no_tab_is_opened(runner, app_state_dir, monkeyp
     _publish(app_state_dir, 'demo_recipe')
     tabs: list[str] = []
     monkeypatch.setattr('webbrowser.open', lambda url: tabs.append(url) or True)
-    monkeypatch.setattr('frago.viewer.browser._show_in_open_webui', lambda *_: True)
+    monkeypatch.setattr('frago.viewer.browser._show_in_open_webui', lambda *_, **__: True)
     result = runner.invoke(recipe_group, ['open', 'demo_recipe'])
     assert result.exit_code == 0, result.output
     assert tabs == []

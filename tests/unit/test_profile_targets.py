@@ -49,7 +49,10 @@ def test_codex_is_supported_and_speaks_responses() -> None:
     assert status.supported
     assert status.unsupported_reason is None
     assert status.protocol == "responses"
-    assert target_status("claude").protocol == "anthropic"
+    assert target_status("opencode").protocol == "anthropic"
+    assert target_status("coreagent").protocol == "anthropic"
+    with pytest.raises(KeyError, match="temporarily disabled"):
+        target_status("claude")
 
 
 def _without_apply(agent_type: str):
@@ -72,34 +75,40 @@ def test_an_unsupported_agent_is_listed_with_its_reason() -> None:
 
 
 def test_claude_and_opencode_are_supported() -> None:
-    assert target_status("claude").supported
+    """活跃目标 opencode/codex/coreagent 均支持激活，已禁用的 claude 不在活跃目标名单中。"""
+    assert "claude" not in AGENT_TARGETS
     assert target_status("opencode").supported
+    assert target_status("codex").supported
+    assert target_status("coreagent").supported
 
 
 def test_selectable_needs_both_supported_and_installed() -> None:
     with _installed("claude"):
-        assert selectable_targets() == ["claude"]
-    with _installed("claude", "opencode", "codex"):
-        assert selectable_targets() == ["claude", "opencode", "codex"]
-    with _installed("claude", "opencode", "codex"), _without_apply("codex"):
+        # Claude Code 已临时禁用，即使本机装了也不得进入可选名单。
+        assert selectable_targets() == []
+    with _installed("opencode"):
+        assert selectable_targets() == ["opencode"]
+    with _installed("opencode", "codex"):
+        assert selectable_targets() == ["opencode", "codex"]
+    with _installed("opencode", "codex"), _without_apply("codex"):
         # 装了也不可选：不可选的原因是不支持，不是安装。
-        assert selectable_targets() == ["claude", "opencode"]
-    with _installed("claude", "opencode", "codex", "coreagent"):
-        assert selectable_targets() == ["claude", "opencode", "codex", "coreagent"]
+        assert selectable_targets() == ["opencode"]
+    with _installed("opencode", "codex", "agy", "coreagent"):
+        assert selectable_targets() == ["opencode", "codex", "agy", "coreagent"]
 
 
 # ── 请求校验 ───────────────────────────────────────────────────────
 def test_no_targets_means_the_historical_default() -> None:
-    """老调用方（CLI、旧客户端、编辑后重新落盘）行为一个字不变。"""
+    """不传目标时回落至安全活跃默认目标（coreagent），且不做本机安装检查。"""
     with _installed():  # 什么都没装
         assert resolve_targets(None) == list(DEFAULT_TARGETS)
 
 
 def test_explicit_targets_are_ordered_and_deduplicated() -> None:
-    with _installed("claude", "opencode"):
-        assert resolve_targets(["opencode", "claude", "opencode"]) == [
-            "claude",
+    with _installed("opencode", "codex"):
+        assert resolve_targets(["codex", "opencode", "codex"]) == [
             "opencode",
+            "codex",
         ]
 
 
@@ -110,12 +119,17 @@ def test_empty_selection_is_refused() -> None:
 
 def test_unknown_agent_is_refused() -> None:
     with pytest.raises(ValueError, match="Unknown agent CLI"):
-        resolve_targets(["claude", "aider"])
+        resolve_targets(["opencode", "aider"])
+
+
+def test_disabled_claude_is_refused() -> None:
+    with pytest.raises(ValueError, match="临时禁用"):
+        resolve_targets(["claude"])
 
 
 def test_unsupported_agent_is_refused_with_its_reason() -> None:
     with (
-        _installed("claude", "codex"),
+        _installed("opencode", "codex"),
         _without_apply("codex"),
         pytest.raises(ValueError, match="cannot use frago profiles: no responses here"),
     ):
@@ -127,7 +141,8 @@ def test_anthropic_only_profile_cannot_go_to_codex() -> None:
     profile = APIProfile(
         name="Only Anthropic", endpoint_type="custom", api_key="k", url="https://x.example.com"
     )
-    assert missing_channel_reason(profile, "claude") is None
+    assert missing_channel_reason(profile, "opencode") is None
+    assert missing_channel_reason(profile, "coreagent") is None
     reason = missing_channel_reason(profile, "codex")
     assert reason and "OpenAI Responses" in reason and "Codex CLI" in reason
 
@@ -139,5 +154,5 @@ def test_profile_with_responses_channel_can_go_to_codex() -> None:
 
 def test_uninstalled_agent_says_it_is_not_installed() -> None:
     """拒绝的理由必须可行动：'没装'能去装，'不能激活'去不了任何地方。"""
-    with _installed("claude"), pytest.raises(ValueError, match="not installed on this machine"):
-        resolve_targets(["claude", "opencode"])
+    with _installed("opencode"), pytest.raises(ValueError, match="not installed on this machine"):
+        resolve_targets(["opencode", "codex"])

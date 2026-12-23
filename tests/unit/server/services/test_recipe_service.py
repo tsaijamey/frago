@@ -5,7 +5,6 @@ Tests recipe loading, caching, and execution.
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-
 from frago.server.services.recipe_service import RecipeService
 
 
@@ -139,30 +138,36 @@ class TestRecipeServiceGetRecipe:
 
     def test_fallback_to_list_on_registry_failure(self):
         """Should fallback to list lookup when registry raises."""
-        with patch(
-            "frago.recipes.registry.get_registry",
-            side_effect=Exception("registry error")
+        with (
+            patch(
+                "frago.recipes.registry.get_registry",
+                side_effect=Exception("registry error"),
+            ),
+            patch.object(
+                RecipeService,
+                "get_recipes",
+                return_value=[{"name": "target-recipe", "description": "Found via list"}],
+            ),
         ):
-            with patch.object(
-                RecipeService, "get_recipes",
-                return_value=[{"name": "target-recipe", "description": "Found via list"}]
-            ):
-                result = RecipeService.get_recipe("target-recipe")
+            result = RecipeService.get_recipe("target-recipe")
 
         assert result is not None
         assert result["name"] == "target-recipe"
 
     def test_returns_none_when_not_found(self):
         """Should return None when recipe not found."""
-        with patch(
-            "frago.recipes.registry.get_registry",
-            side_effect=Exception("not found")
+        with (
+            patch(
+                "frago.recipes.registry.get_registry",
+                side_effect=Exception("not found"),
+            ),
+            patch.object(
+                RecipeService,
+                "get_recipes",
+                return_value=[],
+            ),
         ):
-            with patch.object(
-                RecipeService, "get_recipes",
-                return_value=[]
-            ):
-                result = RecipeService.get_recipe("nonexistent")
+            result = RecipeService.get_recipe("nonexistent")
 
         assert result is None
 
@@ -259,5 +264,10 @@ class TestRecipeServiceRunRecipe:
         # show_page defaults to True: only a run from the recipe's own page
         # passes False, so a result's open_url does not reopen that page.
         mock_runner.run.assert_called_once_with(
-            "param-recipe", {"key": "value"}, timeout=None, ctx=None, show_page=True
+            "param-recipe",
+            {"key": "value"},
+            timeout=None,
+            ctx=None,
+            show_page=True,
+            secret_profile=None,
         )

@@ -244,7 +244,7 @@ class TestCrossPlatformPathConsumers:
         from frago.agent_driver import tmux_session as ts
         from frago.agent_driver.driver import AgentDriver, PaneMatcher
 
-        sent: list[str] = []
+        launched: list[list[str]] = []
 
         driver = AgentDriver(
             agent_type="agy",
@@ -256,8 +256,10 @@ class TestCrossPlatformPathConsumers:
         )
 
         def fake_runner(argv: list[str]) -> str:
-            if argv[:2] == ["tmux", "send-keys"]:
-                sent.append(" ".join(argv))
+            if argv[:2] == ["tmux", "-V"]:
+                return "tmux 3.4"
+            if argv[:2] == ["tmux", "new-session"]:
+                launched.append(argv)
             if argv[:2] == ["tmux", "capture-pane"]:
                 return "READY"
             return ""
@@ -272,10 +274,12 @@ class TestCrossPlatformPathConsumers:
         )
         assert sess.cwd == "C:/Users/11744"
         sess.open(ready_timeout_s=1.0)
-        cd_cmds = [s for s in sent if "cd " in s]
-        assert cd_cmds, f"expected cd command in {sent}"
-        assert "cd C:/Users/11744 &&" in cd_cmds[0]
-        assert "/C:/Users/11744" not in cd_cmds[0]
+        assert launched, "expected tmux new-session invocation"
+        new_sess = launched[0]
+        assert new_sess[-3:-1] == ["/bin/sh", "-c"]
+        launch_body = new_sess[-1]
+        assert "cd C:/Users/11744 &&" in launch_body
+        assert "/C:/Users/11744" not in launch_body
 
     def test_image_commands_file_uri_windows_drive(self):
         from frago.cli.agent_friendly import BusinessError

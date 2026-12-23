@@ -4,7 +4,6 @@ Tests initialization wizard functionality.
 """
 from unittest.mock import MagicMock, patch
 
-
 from frago.server.services.init_service import InitService, _dependency_to_dict
 
 
@@ -102,20 +101,32 @@ class TestInitServiceCheckDependencies:
     """Test InitService.check_dependencies() method."""
 
     def test_returns_all_satisfied_when_deps_met(self):
-        """Should return all_satisfied=True when all dependencies met."""
+        """Should return all_satisfied=True when required built-in frago-core is met."""
         mock_node = MagicMock()
         mock_node.name = "node"
         mock_node.installed = True
         mock_node.version_sufficient = True
+        mock_node.optional = True
 
         mock_claude = MagicMock()
         mock_claude.name = "claude-code"
         mock_claude.installed = True
         mock_claude.version_sufficient = True
+        mock_claude.optional = True
+
+        mock_core = MagicMock()
+        mock_core.name = "frago-core"
+        mock_core.installed = True
+        mock_core.version_sufficient = True
+        mock_core.optional = False
 
         with patch(
             "frago.server.services.init_service.parallel_dependency_check",
-            return_value={"node": mock_node, "claude-code": mock_claude},
+            return_value={
+                "node": mock_node,
+                "claude-code": mock_claude,
+                "frago-core": mock_core,
+            },
         ):
             result = InitService.check_dependencies()
 

@@ -160,7 +160,26 @@ def _normalize_exe_name(token: str) -> str:
     return base
 
 
-def _detect_blocked_spawn(args) -> str | None:
+def _is_in_allowed_temp_root(token: str, allowed_temp_root: Path | None) -> bool:
+    """仅当 token 显式指向当前用例 tmp_path 内的假桩可执行文件时返回 True。
+
+    使用 resolve() 防止符号链接逃逸到真实系统/用户二进制（如 ~/.frago/bin/frago-core）。
+    """
+    if allowed_temp_root is None or not token:
+        return False
+    if "/" not in token and "\\" not in token:
+        return False
+    try:
+        candidate = Path(token)
+        if not candidate.is_absolute():
+            return False
+        resolved = candidate.resolve()
+        return resolved.is_relative_to(allowed_temp_root)
+    except (OSError, ValueError):
+        return False
+
+
+def _detect_blocked_spawn(args, *, allowed_temp_root: Path | None = None) -> str | None:
     """若命令行试图真实启动 tmux 或外部 CLI Agent，返回命中的目标名；常规命令返回 None。"""
     parts = _command_parts(args)
     if not parts:
@@ -174,7 +193,19 @@ def _detect_blocked_spawn(args) -> str | None:
         if idx >= len(parts):
             return None
 
-    exe = _normalize_exe_name(parts[idx])
+    raw_exe = parts[idx]
+    exe = _normalize_exe_name(raw_exe)
+    if _is_in_allowed_temp_root(raw_exe, allowed_temp_root):
+        return None
+    if exe == "frago-core":
+        # 放行纯离线无副作用的规则引擎验证与元数据子命令（不启会话、不碰 tmux、不写宿主机库）
+        rest = parts[idx + 1 :]
+        if rest and (
+            rest[0] in ("hooks", "hook", "--engine", "--match-only", "--help", "-h", "--version", "-V", "version")
+            or any(flag in rest for flag in ("--match-only", "--engine"))
+            or (rest[0] == "ask" and any(flag in rest[1:] for flag in ("--help", "-h")))
+        ):
+            return None
     if exe in _BLOCKED_SPAWN_BINARIES:
         return exe
 
@@ -185,7 +216,10 @@ def _detect_blocked_spawn(args) -> str | None:
             if flag == "-c" or (flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]):
                 script = parts[flag_pos + 1]
                 for m in _SHELL_CMD_SEGMENT_RE.finditer(script):
-                    cand = _normalize_exe_name(m.group(1))
+                    cand_raw = m.group(1)
+                    if _is_in_allowed_temp_root(cand_raw, allowed_temp_root):
+                        continue
+                    cand = _normalize_exe_name(cand_raw)
                     if cand in _BLOCKED_SPAWN_BINARIES:
                         return f"{exe} -c ... {cand}"
                 break
@@ -204,12 +238,13 @@ def _scrub_registered_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
+def _guard_real_agent_and_tmux_spawn(request, tmp_path, monkeypatch):
     """全局子进程启动硬总闸：阻断未授权单测真实启动 tmux 或外部 CLI Agent。
 
     放行条件（满足其一）：
     1. 用例显式标记 ``@pytest.mark.real_agent``；
-    2. 环境显式设置 ``FRAGO_TEST_REAL_STAGE=1``。
+    2. 环境显式设置 ``FRAGO_TEST_REAL_STAGE=1``；
+    3. 被执行的可执行文件是显式绝对路径且 resolve 后严格位于当前用例的 ``tmp_path`` 内的假桩脚本。
 
     常规无害只读系统命令（如 ``git``、``ps``、``ls``、``python``）一律放行，
     确保不误拦 ``_get_process_start_time`` 等辅助调用。
@@ -219,12 +254,18 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
     if os.environ.get("FRAGO_TEST_REAL_STAGE") == "1":
         return
 
-    # 阻断未授权单测经 session.storage._live_tmux_session_ids() 静默探测宿主机真实 tmux，
-    # 同时保留单测自行 monkeypatch._live_tmux_session_ids 的覆盖能力。
+    allowed_temp_root = tmp_path.resolve()
+
+    # 阻断未授权单测经 session.storage._live_tmux_session_ids() / tmux_sessions_service._tmux()
+    # 静默探测宿主机真实 tmux，同时保留单测自行 monkeypatch 覆盖能力。
     with contextlib.suppress(Exception):
         import frago.session.storage as _session_storage
 
         monkeypatch.setattr(_session_storage, "_live_tmux_session_ids", lambda: set())
+    with contextlib.suppress(Exception):
+        from frago.server.services import tmux_sessions_service as _tss
+
+        monkeypatch.setattr(_tss, "_tmux", lambda *args, **kwargs: "")
 
     def _reject(target_name: str, cmd_args) -> None:
         raise RuntimeError(
@@ -239,20 +280,23 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
 
     def _guarded_run(*args, **kwargs):
         cmd_args = kwargs.get("args", args[0] if args else None)
-        hit = _detect_blocked_spawn(cmd_args)
+        hit = _detect_blocked_spawn(cmd_args, allowed_temp_root=allowed_temp_root)
         if hit is not None:
             _reject(hit, cmd_args)
         return orig_run(*args, **kwargs)
 
-    def _guarded_popen(*args, **kwargs):
-        cmd_args = kwargs.get("args", args[0] if args else None)
-        hit = _detect_blocked_spawn(cmd_args)
-        if hit is not None:
-            _reject(hit, cmd_args)
-        return orig_popen(*args, **kwargs)
+    class _GuardedPopen(orig_popen):
+        """保持 subprocess.Popen 为类（兼容 isinstance(proc, subprocess.Popen)）的同时拦截非法子进程。"""
+
+        def __init__(self, *args, **kwargs):
+            cmd_args = kwargs.get("args", args[0] if args else None)
+            hit = _detect_blocked_spawn(cmd_args, allowed_temp_root=allowed_temp_root)
+            if hit is not None:
+                _reject(hit, cmd_args)
+            super().__init__(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", _guarded_run)
-    monkeypatch.setattr(subprocess, "Popen", _guarded_popen)
+    monkeypatch.setattr(subprocess, "Popen", _GuardedPopen)
 
     for fn_name in ("execv", "execve", "execvp", "execvpe"):
         orig_fn = getattr(os, fn_name, None)
@@ -261,7 +305,9 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
 
         def _make_exec_guard(_orig, _name):
             def _guarded(file, args, *rest):
-                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                hit = _detect_blocked_spawn(
+                    [file], allowed_temp_root=allowed_temp_root
+                ) or _detect_blocked_spawn(args, allowed_temp_root=allowed_temp_root)
                 if hit is not None:
                     _reject(f"{_name}:{hit}", (file, args))
                 return _orig(file, args, *rest)
@@ -277,7 +323,9 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
 
         def _make_execl_guard(_orig, _name):
             def _guarded(file, *args):
-                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                hit = _detect_blocked_spawn(
+                    [file], allowed_temp_root=allowed_temp_root
+                ) or _detect_blocked_spawn(args, allowed_temp_root=allowed_temp_root)
                 if hit is not None:
                     _reject(f"{_name}:{hit}", (file, args))
                 return _orig(file, *args)
@@ -293,7 +341,9 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
 
         def _make_spawn_guard(_orig, _name):
             def _guarded(mode, file, args, *rest):
-                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                hit = _detect_blocked_spawn(
+                    [file], allowed_temp_root=allowed_temp_root
+                ) or _detect_blocked_spawn(args, allowed_temp_root=allowed_temp_root)
                 if hit is not None:
                     _reject(f"{_name}:{hit}", (file, args))
                 return _orig(mode, file, args, *rest)
@@ -309,7 +359,9 @@ def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
 
         def _make_spawnl_guard(_orig, _name):
             def _guarded(mode, file, *args):
-                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                hit = _detect_blocked_spawn(
+                    [file], allowed_temp_root=allowed_temp_root
+                ) or _detect_blocked_spawn(args, allowed_temp_root=allowed_temp_root)
                 if hit is not None:
                     _reject(f"{_name}:{hit}", (file, args))
                 return _orig(mode, file, *args)
@@ -394,7 +446,7 @@ def _pin_agent_kernel_availability(monkeypatch):
             agent_core.core_installed is _orig_installed
             and agent_core.coreagent_connection_missing in (_orig_missing, _pinned_missing)
         ):
-            return {kernel: KERNEL_READY for kernel in sorted(known_agent_cores())}
+            return dict.fromkeys(sorted(known_agent_cores()), KERNEL_READY)
         return _orig_map()
 
     monkeypatch.setattr(agent_core, "coreagent_connection_missing", _pinned_missing)
