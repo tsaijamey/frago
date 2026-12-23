@@ -3,13 +3,18 @@ import asyncio
 import builtins
 import contextlib
 import os
+import re
+import shlex
 import shutil
+import subprocess
 import sys
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from frago.env_registry import test_scrub_env
 
 # The CLI refuses to run from the source checkout (frago.server.launch_guard),
 # but the suite necessarily does exactly that: it lives in the repo, runs in the
@@ -91,6 +96,220 @@ def _is_protected(target) -> bool:
     except (TypeError, ValueError):
         return False
     return any(p == base or base in p.parents for base in _PROTECTED_PATHS)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """注册 real_agent 标记，允许显式授权的集成测试跳过子进程硬总闸。"""
+    config.addinivalue_line(
+        "markers",
+        "real_agent: 显式允许启动真实 tmux 或外部 CLI Agent 进程（需配合容器隔离）",
+    )
+
+
+def clean_frago_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """白名单式清空 env_registry 中全部 test_policy='scrub' 的环境变量。
+
+    供测试夹具复用，彻底取代各测试文件里手工抄写的 delenv 黑名单。
+    """
+    for key in test_scrub_env():
+        monkeypatch.delenv(key, raising=False)
+
+
+def clean_frago_env_dict(env: dict[str, str]) -> dict[str, str]:
+    """原地清空字典中全部 test_policy='scrub' 的环境变量，并返回该字典。"""
+    for key in test_scrub_env():
+        env.pop(key, None)
+    return env
+
+
+# 禁止在未授权单测中真实拉起的外部 CLI Agent 与 tmux 二进制名（小写 basename）。
+_BLOCKED_SPAWN_BINARIES = frozenset(
+    {
+        "tmux",
+        "codex",
+        "claude",
+        "agy",
+        "antigravity-cli",
+        "opencode",
+        "frago-core",
+    }
+)
+_SHELL_BINARIES = frozenset({"sh", "bash", "zsh", "dash"})
+_SHELL_CMD_SEGMENT_RE = re.compile(
+    r"(?:^|[;&|(\n]|\&\&|\|\|)\s*(?:env\s+(?:-\S+\s+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S*)\s+)*([^\s;&|()]+)"
+)
+
+
+def _command_parts(args) -> list[str]:
+    """把 subprocess / exec / spawn 的 args 归一化为字符串列表。"""
+    if isinstance(args, (str, bytes, os.PathLike)):
+        text = os.fsdecode(args)
+        try:
+            return shlex.split(text)
+        except ValueError:
+            return text.split()
+    if isinstance(args, (list, tuple)):
+        return [os.fsdecode(a) for a in args]
+    return []
+
+
+def _normalize_exe_name(token: str) -> str:
+    base = Path(token.replace("\\", "/")).name.lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _detect_blocked_spawn(args) -> str | None:
+    """若命令行试图真实启动 tmux 或外部 CLI Agent，返回命中的目标名；常规命令返回 None。"""
+    parts = _command_parts(args)
+    if not parts:
+        return None
+    idx = 0
+    # 跳过前导 env K=V 包装
+    if _normalize_exe_name(parts[idx]) == "env":
+        idx += 1
+        while idx < len(parts) and ("=" in parts[idx] or parts[idx].startswith("-")):
+            idx += 1
+        if idx >= len(parts):
+            return None
+
+    exe = _normalize_exe_name(parts[idx])
+    if exe in _BLOCKED_SPAWN_BINARIES:
+        return exe
+
+    # 检查 sh/bash -c "<脚本>" 包裹形态；仅匹配命令位置，不误拦 git/ps 等常规命令参数
+    if exe in _SHELL_BINARIES and idx + 2 < len(parts):
+        for flag_pos in range(idx + 1, len(parts) - 1):
+            flag = parts[flag_pos]
+            if flag == "-c" or (flag.startswith("-") and not flag.startswith("--") and "c" in flag[1:]):
+                script = parts[flag_pos + 1]
+                for m in _SHELL_CMD_SEGMENT_RE.finditer(script):
+                    cand = _normalize_exe_name(m.group(1))
+                    if cand in _BLOCKED_SPAWN_BINARIES:
+                        return f"{exe} -c ... {cand}"
+                break
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _scrub_registered_env(monkeypatch):
+    """白名单式「先清后填」：每个用例启动前自动清空所有已登记的污染敏感变量。
+
+    防止外层宿主会话残留的 FRAGO_CLI_AGENT=agy、CLAUDECODE=1、CODEX_SANDBOX=1、
+    FRAGO_EMPLOYEE_ID、FRAGO_CLONE_DEPTH、FRAGO_SESSION_ID、FRAGO_TEST_* 等变量
+    静默穿透进单测（2026-12-23 单测穿透事故根因）。
+    """
+    clean_frago_env(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_agent_and_tmux_spawn(request, monkeypatch):
+    """全局子进程启动硬总闸：阻断未授权单测真实启动 tmux 或外部 CLI Agent。
+
+    放行条件（满足其一）：
+    1. 用例显式标记 ``@pytest.mark.real_agent``；
+    2. 环境显式设置 ``FRAGO_TEST_REAL_STAGE=1``。
+
+    常规无害只读系统命令（如 ``git``、``ps``、``ls``、``python``）一律放行，
+    确保不误拦 ``_get_process_start_time`` 等辅助调用。
+    """
+    if request.node.get_closest_marker("real_agent") is not None:
+        return
+    if os.environ.get("FRAGO_TEST_REAL_STAGE") == "1":
+        return
+
+    def _reject(target_name: str, cmd_args) -> None:
+        raise RuntimeError(
+            f"测试 {request.node.nodeid} 试图未经授权真实启动外部进程 [{target_name}]：{cmd_args!r}\n"
+            f"这会穿透宿主机 tmux server 或真实 CLI Agent 会话库（2026-12-23 事故防线）。\n"
+            f"请改用 fake runner / mock subprocess，或对确需真实进程的容器集成测试显式标注 "
+            f"@pytest.mark.real_agent / 设置 FRAGO_TEST_REAL_STAGE=1。"
+        )
+
+    orig_run = subprocess.run
+    orig_popen = subprocess.Popen
+
+    def _guarded_run(*args, **kwargs):
+        cmd_args = kwargs.get("args", args[0] if args else None)
+        hit = _detect_blocked_spawn(cmd_args)
+        if hit is not None:
+            _reject(hit, cmd_args)
+        return orig_run(*args, **kwargs)
+
+    def _guarded_popen(*args, **kwargs):
+        cmd_args = kwargs.get("args", args[0] if args else None)
+        hit = _detect_blocked_spawn(cmd_args)
+        if hit is not None:
+            _reject(hit, cmd_args)
+        return orig_popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _guarded_run)
+    monkeypatch.setattr(subprocess, "Popen", _guarded_popen)
+
+    for fn_name in ("execv", "execve", "execvp", "execvpe"):
+        orig_fn = getattr(os, fn_name, None)
+        if orig_fn is None:
+            continue
+
+        def _make_exec_guard(_orig, _name):
+            def _guarded(file, args, *rest):
+                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                if hit is not None:
+                    _reject(f"{_name}:{hit}", (file, args))
+                return _orig(file, args, *rest)
+
+            return _guarded
+
+        monkeypatch.setattr(os, fn_name, _make_exec_guard(orig_fn, fn_name))
+
+    for fn_name in ("execl", "execle", "execlp", "execlpe"):
+        orig_fn = getattr(os, fn_name, None)
+        if orig_fn is None:
+            continue
+
+        def _make_execl_guard(_orig, _name):
+            def _guarded(file, *args):
+                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                if hit is not None:
+                    _reject(f"{_name}:{hit}", (file, args))
+                return _orig(file, *args)
+
+            return _guarded
+
+        monkeypatch.setattr(os, fn_name, _make_execl_guard(orig_fn, fn_name))
+
+    for fn_name in ("spawnv", "spawnve", "spawnvp", "spawnvpe"):
+        orig_fn = getattr(os, fn_name, None)
+        if orig_fn is None:
+            continue
+
+        def _make_spawn_guard(_orig, _name):
+            def _guarded(mode, file, args, *rest):
+                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                if hit is not None:
+                    _reject(f"{_name}:{hit}", (file, args))
+                return _orig(mode, file, args, *rest)
+
+            return _guarded
+
+        monkeypatch.setattr(os, fn_name, _make_spawn_guard(orig_fn, fn_name))
+
+    for fn_name in ("spawnl", "spawnle", "spawnlp", "spawnlpe"):
+        orig_fn = getattr(os, fn_name, None)
+        if orig_fn is None:
+            continue
+
+        def _make_spawnl_guard(_orig, _name):
+            def _guarded(mode, file, *args):
+                hit = _detect_blocked_spawn([file]) or _detect_blocked_spawn(args)
+                if hit is not None:
+                    _reject(f"{_name}:{hit}", (file, args))
+                return _orig(mode, file, *args)
+
+            return _guarded
+
+        monkeypatch.setattr(os, fn_name, _make_spawnl_guard(orig_fn, fn_name))
 
 
 @pytest.fixture(autouse=True)

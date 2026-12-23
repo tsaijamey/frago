@@ -468,7 +468,9 @@ def test_open_caller_env_overrides_driver_session_env() -> None:
 
 
 def test_open_without_session_env_unchanged(monkeypatch) -> None:
-    """未声明 session_env 的 driver 行为完全不变：只有调用方给的 env。"""
+    """未声明 session_env 的 driver 仅注入调用方 env 与注册表声明的隔离路径透传变量。"""
+    from frago.env_registry import tmux_isolation_path_env
+
     _without_proxy_env(monkeypatch)
     fake = FakeTmux(["READY"])
     sess = TmuxAgentSession(
@@ -481,8 +483,13 @@ def test_open_without_session_env_unchanged(monkeypatch) -> None:
     )
     sess.open(ready_timeout_s=5)
     new_sess = [c for c in fake.commands if c[1:2] == ["new-session"]][0]
-    assert new_sess.count("-e") == 1
+    injected_keys = {
+        new_sess[i + 1].split("=", 1)[0]
+        for i, tok in enumerate(new_sess)
+        if tok == "-e"
+    }
     assert "X=1" in new_sess
+    assert injected_keys - set(tmux_isolation_path_env()) == {"X"}
 
 
 def test_open_raises_on_startup_failure_instead_of_blind_ready() -> None:
@@ -556,11 +563,12 @@ def test_attach_mode_enters_existing_session_without_new_session(monkeypatch) ->
     assert sess.status == "ready"
     assert sess.tmux_name == "frago-stage"
     assert "new-session" not in host.verbs()
-    typed = [c for c in host.commands if c[1:2] == ["send-keys"] and "-l" in c][0]
-    line = typed[-1]
+    line = "".join(c[-1] for c in host.commands if c[1:2] == ["send-keys"] and "-l" in c)
     # 先进工作目录，再把环境变量以前缀方式带上启动命令——借住的会话早起好了，
-    # new-session -e 那条路不存在。
-    assert line.startswith("cd /home/me && clear && env FRAGO_AGENT_ROLE=worker echo-agent")
+    # new-session -e 那条路不存在。Phase 2 起隔离路径变量一并显式透传。
+    assert line.startswith("cd /home/me && clear && env FRAGO_AGENT_ROLE=worker ")
+    assert line.endswith(" echo-agent")
+    assert "HOME=" in line
     assert all(c[3] == "frago-stage" for c in host.commands if c[1] == "send-keys")
 
 
@@ -1295,6 +1303,57 @@ def test_open_lets_the_caller_env_win_over_inherited_proxy(monkeypatch) -> None:
     pairs = [new_session[i + 1] for i, a in enumerate(new_session) if a == "-e"]
     assert "HTTPS_PROXY=http://10.0.0.1:3128" in pairs
     assert "HTTPS_PROXY=http://127.0.0.1:7890" not in pairs
+
+
+def test_open_forwards_isolation_path_env_with_caller_override(monkeypatch, tmp_path) -> None:
+    """Phase 2：tmux_session.open() 显式透传注册表中的隔离路径变量（调用方显式 env 优先）。"""
+    monkeypatch.setenv("FRAGO_HOME", str(tmp_path / "frago_home"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex_home"))
+    monkeypatch.setenv("FRAGO_SESSION_DIR", str(tmp_path / "sessions"))
+    monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(tmp_path / "employees"))
+    monkeypatch.setenv("FRAGO_COREAGENT_PANES_DIR", str(tmp_path / "panes"))
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path / "tmux_tmp"))
+    fake = FakeTmux(["READY"])
+    sess = TmuxAgentSession(
+        "iso-1",
+        _echo_driver(),
+        cwd="/tmp",
+        runner=fake,
+        sleep=_no_sleep,
+        env={"FRAGO_SESSION_DIR": str(tmp_path / "explicit_sessions")},
+    )
+    sess.open()
+    new_session = [c for c in fake.commands if c[1:2] == ["new-session"]][0]
+    pairs = [new_session[i + 1] for i, a in enumerate(new_session) if a == "-e"]
+    assert f"FRAGO_HOME={tmp_path / 'frago_home'}" in pairs
+    assert f"CODEX_HOME={tmp_path / 'codex_home'}" in pairs
+    assert f"FRAGO_EMPLOYEES_DIR={tmp_path / 'employees'}" in pairs
+    assert f"FRAGO_COREAGENT_PANES_DIR={tmp_path / 'panes'}" in pairs
+    assert f"TMUX_TMPDIR={tmp_path / 'tmux_tmp'}" in pairs
+    assert f"FRAGO_SESSION_DIR={tmp_path / 'explicit_sessions'}" in pairs
+    assert f"FRAGO_SESSION_DIR={tmp_path / 'sessions'}" not in pairs
+
+
+def test_native_tmux_refused_under_pytest_without_real_stage(monkeypatch) -> None:
+    """Phase 2 二次硬拒：PYTEST_CURRENT_TEST 且无 FRAGO_TEST_REAL_STAGE=1 时拒绝连接真实 tmux。"""
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/fake.py::test_x")
+    monkeypatch.delenv("FRAGO_TEST_REAL_STAGE", raising=False)
+    sess = TmuxAgentSession("guard-1", _echo_driver(), cwd="/tmp", sleep=_no_sleep)
+    with pytest.raises(RuntimeError, match="PYTEST_CURRENT_TEST"):
+        sess._tmux("list-sessions")
+
+
+def test_native_tmux_uses_isolated_socket_when_authorized(monkeypatch) -> None:
+    """Phase 2：显式授权真实阶段测试且配置 FRAGO_TMUX_SOCKET 时强制追加 -L <name>。"""
+    from frago.agent_driver import tmux_session as mod
+
+    seen: list[list[str]] = []
+    monkeypatch.setenv("FRAGO_TEST_REAL_STAGE", "1")
+    monkeypatch.setenv("FRAGO_TMUX_SOCKET", "frago-iso-test-sock")
+    monkeypatch.setattr(mod, "_default_runner", lambda argv: (seen.append(argv) or ""))
+    sess = TmuxAgentSession("sock-1", _echo_driver(), cwd="/tmp", sleep=_no_sleep)
+    sess._tmux("list-sessions")
+    assert seen == [["tmux", "-L", "frago-iso-test-sock", "list-sessions"]]
 
 
 def test_send_text_off_windows_never_gates(monkeypatch) -> None:

@@ -217,19 +217,10 @@ def _run_hook_engine(
     env["TMPDIR"] = str(temp_dir)
     env["TEMP"] = str(temp_dir)
     env["TMP"] = str(temp_dir)
-    for key in (
-        "FRAGO_PA",
-        "FRAGO_CONV_KEY",
-        "FRAGO_AGENT_ROLE",
-        "FRAGO_STOP_CHECK",
-        "FRAGO_SURFACE",
-        "FRAGO_SESSION_ORIGIN",
-        "FRAGO_CHANNEL",
-        "FRAGO_HARNESS",
-        "FRAGO_UNATTENDED",
-        "FRAGO_EMPLOYEE_ID",
-    ):
-        env.pop(key, None)
+    from tests.conftest import clean_frago_env_dict
+
+    clean_frago_env_dict(env)
+    env.pop("FRAGO_PA", None)
     for k, v in env_overrides.items():
         if v is None:
             env.pop(k, None)
@@ -302,6 +293,7 @@ class TestB2EnvHooksAndPrompts:
         assert r_cli.env["FRAGO_SURFACE"] == "webui"
         assert "FRAGO_CHANNEL" not in r_cli.env
 
+    @pytest.mark.real_agent
     def test_frago_core_audit_rules_passes(self, tmp_path: Path) -> None:
         """Validate all bundled builtin-rules.json rules via frago-core --match-only.
 
@@ -405,6 +397,7 @@ class TestB2EnvHooksAndPrompts:
         assert "builtin-prompt-decision-card-channel" not in wb_prompt
         assert "builtin-post-tool-cite-sources" in wb_post
 
+    @pytest.mark.real_agent
     def test_hook_isolation_feishu_vs_webui_via_real_frago_core_engine(
         self, tmp_path: Path
     ) -> None:

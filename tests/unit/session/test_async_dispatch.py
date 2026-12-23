@@ -21,11 +21,13 @@ import frago.cli.employee_commands as emp_cli
 from frago.employee import EmployeeOntologyService, get_post, save_post
 from frago.server.services import workbench_queue
 from frago.session import async_dispatch, session_origin
+from tests.conftest import clean_frago_env
 
 
 @pytest.fixture()
 def isolated_frago_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """隔离 FRAGO_HOME、员工目录、派发账本、会话关系账本与 CoreAgent 窗格留底目录。"""
+    clean_frago_env(monkeypatch)
     monkeypatch.setenv("FRAGO_HOME", str(tmp_path))
     monkeypatch.setenv("FRAGO_EMPLOYEES_DIR", str(tmp_path / "employees"))
     monkeypatch.setenv("FRAGO_TEST_ALLOW_ASYNC_DISPATCH", "1")
@@ -34,19 +36,6 @@ def isolated_frago_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # `FRAGO_COREAGENT_PANES_DIR` 覆写口。少了这一句，任何一次「拉起会话终端」的动作都会
     # 撞上真人数据守门人。
     monkeypatch.setenv("FRAGO_COREAGENT_PANES_DIR", str(tmp_path / "coreagent" / "panes"))
-    for k in (
-        "CLAUDE_CODE_SESSION_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "CODEX_THREAD_ID",
-        "OPENCODE_SESSION_ID",
-        "FRAGO_SESSION_ID",
-        "FRAGO_LAUNCH_HANDLE",
-        "FRAGO_CALLBACK_SESSION_ID",
-        "FRAGO_EMPLOYEE_ID",
-        "FRAGO_CURRENT_RUN",
-        "FRAGO_EXECUTION_ID",
-    ):
-        monkeypatch.delenv(k, raising=False)
 
     monkeypatch.setattr(
         session_origin,
@@ -59,6 +48,11 @@ def isolated_frago_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         tmp_path / "sessions" / "parent-scan.json",
     )
     session_origin.clear_cache()
+    # 阻断 EmployeeOntologyService.hire -> sync_employee_ledger -> _live_tmux_session_ids
+    # 访问宿主机真实 tmux server（硬总闸已验证会拦截该路径）。
+    from frago.session import storage as session_storage
+
+    monkeypatch.setattr(session_storage, "_live_tmux_session_ids", lambda: set())
     for sub in ("data", "recipes", "books", "sessions", "employees"):
         (tmp_path / sub).mkdir(parents=True, exist_ok=True)
     return tmp_path

@@ -54,6 +54,7 @@ from frago.ontology import (
     compute_callback_wait_disposition,
     ontological_action,
 )
+from frago.env_registry import child_agent_strip_env
 from frago.session.hot_cache import register_hot_cache
 from frago.session.report_offload import (
     current_next_seq,
@@ -2790,9 +2791,11 @@ def resolve_caller_session_id(explicit_caller_sid: str | None = None) -> str | N
     3. ``resolve_self()``（覆盖 CLAUDE_CODE_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID /
        CODEX_THREAD_ID / OPENCODE_SESSION_ID / FRAGO_SESSION_ID / FRAGO_LAUNCH_HANDLE）
 
-    注：在 pytest 运行期间，为防止外层宿主会话环境变量污染无关单测，除非显式传入
-    ``explicit_caller_sid``、设置了 ``FRAGO_CALLBACK_SESSION_ID`` 或
-    ``FRAGO_TEST_ALLOW_ASYNC_DISPATCH=1``，否则默认不读取外层环境身份。
+    注：在 pytest 运行期间，``tests/conftest.py`` 会在每个用例前清空全部已登记的
+    宿主身份与控制变量；且除非显式传入 ``explicit_caller_sid``、设置了
+    ``FRAGO_CALLBACK_SESSION_ID`` 或 ``FRAGO_TEST_ALLOW_ASYNC_DISPATCH=1``，
+    否则默认不读取环境身份。即使开启 ``FRAGO_TEST_ALLOW_ASYNC_DISPATCH=1``，
+    也只能读到用例自身显式 ``monkeypatch.setenv`` 注入的值。
     """
     if explicit_caller_sid and explicit_caller_sid.strip():
         resolved, _ = _resolve_bound_session_id(explicit_caller_sid.strip())
@@ -2891,16 +2894,8 @@ def sanitize_child_env(
 ) -> dict[str, str]:
     """清洗子进程环境，剥离父会话的身份变量，注入子会话自身身份。"""
     env = dict(base_env if base_env is not None else os.environ)
-    for k in SESSION_IDENTITY_ENV:
+    for k in child_agent_strip_env():
         env.pop(k, None)
-    for extra_k in (
-        "FRAGO_CALLBACK_SESSION_ID",
-        "FRAGO_EMPLOYEE_ID",
-        "FRAGO_EMPLOYEE_ROLE_TYPE",
-        "FRAGO_CLONE_DEPTH",
-        "FRAGO_LAUNCH_HANDLE",
-    ):
-        env.pop(extra_k, None)
     if target_session_id:
         env["FRAGO_SESSION_ID"] = target_session_id
     if target_employee_id and int(clone_depth or 0) >= 1:
@@ -4927,14 +4922,9 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             target_employee_id=job.employee_id,
             clone_depth=max(1, int(job.clone_depth or 1)) if job.kind == "clone" else 0,
         )
+        strip_keys = frozenset(child_agent_strip_env())
         for k in list(os.environ.keys()):
-            if k in SESSION_IDENTITY_ENV or k in (
-                "FRAGO_CALLBACK_SESSION_ID",
-                "FRAGO_EMPLOYEE_ID",
-                "FRAGO_EMPLOYEE_ROLE_TYPE",
-                "FRAGO_CLONE_DEPTH",
-                "FRAGO_LAUNCH_HANDLE",
-            ):
+            if k in strip_keys:
                 os.environ.pop(k, None)
         for k, v in cleaned.items():
             os.environ[k] = v

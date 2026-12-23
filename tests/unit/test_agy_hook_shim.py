@@ -589,8 +589,9 @@ def test_会话里起的agy会话折到发起它那一场下面(ledger, monkeypa
 
 def test_终端里直接起的agy会话不记(ledger, monkeypatch):
     """认不出派活者就是人在终端里敲的 ``agy -p``，没有派人——按人开的算。"""
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    monkeypatch.delenv("FRAGO_SESSION_ID", raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
     # 兜底那条「按当前目录最近写入的记录推断」不算数：它 certain=False，认父亲时一律不用。
     monkeypatch.setattr("frago.session.self_id.resolve_self", lambda **_: None)
     agy_hook._record_launch_relation({"conversationId": "human-conv", "workspacePaths": ["/tmp"]})
@@ -601,8 +602,9 @@ def test_终端里直接起的agy会话不记(ledger, monkeypatch):
 
 def test_环境里那个编号就是本场自己时不记(ledger, monkeypatch):
     """frago 起的会话，环境里声明的是它自己的编号——那不是父亲，父子另由派活那一刻记。"""
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
     monkeypatch.setenv("FRAGO_SESSION_ID", "same-conv")
     agy_hook._record_launch_relation({"conversationId": "same-conv"})
     index = _origin_index(ledger)
@@ -653,9 +655,9 @@ def test_session_start_binds_webui_launch_handle_without_marking_worker(
 
     handle = "webui-f622777a-4561-4fc5-a61e-f76986e12ae0"
     cid = "82d53e1b-fe99-4d8a-888c-42c4c1936473"
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
-    monkeypatch.delenv("FRAGO_SESSION_ID", raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
     monkeypatch.setenv("FRAGO_LAUNCH_HANDLE", handle)
 
     result, _seen = _feed(
@@ -696,9 +698,9 @@ def test_session_start_binds_employee_launch_handle_and_inherits_prerecorded_par
         prompt_head="排查同侪派发父会话挂接延迟",
     )
 
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
-    monkeypatch.delenv("FRAGO_SESSION_ID", raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
     monkeypatch.setenv("FRAGO_LAUNCH_HANDLE", handle)
 
     result, _seen = _feed(

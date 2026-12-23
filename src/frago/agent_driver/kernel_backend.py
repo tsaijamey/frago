@@ -55,6 +55,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from frago.env_registry import kernel_cred_env
+
 #: 内核报的连接/凭据问题都带这个 ``error_kind``（实测：``--as-profile`` 给一个
 #: profiles.json 里没有的 id → ``credential``）。这一类"再试一次还是同样的结果，得人去
 #: 修"，与 :data:`_AUTH_WALL` 归同一档。
@@ -84,13 +86,7 @@ _AUTH_WALL = re.compile(
 _TERM_GRACE_S = 5.0
 _KILL_GRACE_S = 3.0
 
-_KERNEL_CRED_ENVS: tuple[str, ...] = (
-    "FRAGO_KERNEL_MODEL",
-    "FRAGO_KERNEL_ENDPOINT",
-    "FRAGO_KERNEL_API_KEY",
-    "FRAGO_KERNEL_WIRE",
-    "FRAGO_KERNEL_PROTOCOL",
-)
+_KERNEL_CRED_ENVS: tuple[str, ...] = kernel_cred_env()
 
 
 @dataclass(frozen=True)

@@ -112,9 +112,9 @@ def test_attach_command_errors_without_conv_key(tmp_path, monkeypatch):
 
     f = tmp_path / "out.md"
     f.write_text("done", encoding="utf-8")
-    monkeypatch.delenv("FRAGO_CONV_KEY", raising=False)
-    monkeypatch.delenv("FRAGO_SESSION_ID", raising=False)
-    monkeypatch.delenv("FRAGO_AGENT_ROLE", raising=False)
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
 
     result = CliRunner().invoke(agent, ["attach", "--files", json.dumps([str(f)])])
     assert result.exit_code == 1

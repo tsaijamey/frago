@@ -34,6 +34,7 @@ from frago.agent_driver.driver import (
     load_driver,
 )
 from frago.compat import strip_windows_drive_leading_slash
+from frago.env_registry import proxy_env_names, tmux_isolation_path_env
 
 if TYPE_CHECKING:
     from frago.session.models import SessionSource
@@ -52,17 +53,12 @@ _WINDOWS = platform.system() == "Windows"
 _PATH_LIKE_COMMAND = re.compile(r"[\\/]|^[A-Za-z]:")
 
 # 出网代理设置：起会话时按会话注入（见 open()），不依赖 tmux server 的继承环境。
-# 大小写两套都带：requests/httpx 认小写，Node 与多数 CLI 认大写，agent 那边两种都有。
-_PROXY_ENV_NAMES = (
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-)
+# 从 frago.env_registry 派生（单一权威真源），保留 _PROXY_ENV_NAMES 供 coreagent_pane_host 复用。
+_PROXY_ENV_NAMES = proxy_env_names()
+
+# 隔离路径设置：起会话时显式透传给子窗格（调用方显式 env 优先），避免子 CLI 进程
+# 继承宿主机 tmux server 的默认家目录 / 会话库（2026-12-23 单测穿透事故防线）。
+_ISOLATION_PATH_ENV_NAMES = tmux_isolation_path_env()
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _KERNEL_ERROR_LINE_RE = re.compile(
@@ -554,6 +550,20 @@ class TmuxAgentSession:
 
     # ── tmux 三件套 ────────────────────────────────────────────────
     def _tmux(self, *args: str) -> str:
+        if (
+            self._native_client
+            and self._run is _default_runner
+            and os.environ.get("PYTEST_CURRENT_TEST")
+            and os.environ.get("FRAGO_TEST_REAL_STAGE") != "1"
+        ):
+            raise RuntimeError(
+                "TmuxAgentSession 在 PYTEST_CURRENT_TEST 下拒绝连接真实 tmux 客户端 "
+                f"(args={args!r})。请传入 fake runner，或对容器隔离集成测试显式设置 "
+                "FRAGO_TEST_REAL_STAGE=1（推荐同时指定 FRAGO_TMUX_SOCKET 或 TMUX_TMPDIR）。"
+            )
+        sock = os.environ.get("FRAGO_TMUX_SOCKET", "").strip()
+        if sock and self._native_client:
+            return self._run(["tmux", "-L", sock, *args])
         return self._run(["tmux", *args])
 
     def _pin_windows_default_shell(self, bash: str) -> None:
@@ -828,6 +838,17 @@ class TmuxAgentSession:
             _proxy_val = os.environ.get(_proxy_name)
             if _proxy_val:
                 merged_env.setdefault(_proxy_name, _proxy_val)
+        # 隔离路径变量随会话透传（调用方显式传入优先）：确保容器/测试/多实例场景下
+        # 子窗格内的 codex / claude / agy / opencode / frago-core 均写入重定向目录，
+        # 而非继承宿主机默认 tmux server 的 ~/.codex 或 ~/.frago。
+        for _iso_name in _ISOLATION_PATH_ENV_NAMES:
+            _iso_val = os.environ.get(_iso_name)
+            if _iso_val:
+                merged_env.setdefault(_iso_name, _iso_val)
+        # 若显式指定 TMUX_TMPDIR，一并透传给子窗格内可能再拉起的隔离 tmux。
+        _tmux_tmpdir = os.environ.get("TMUX_TMPDIR")
+        if _tmux_tmpdir and "TMUX_TMPDIR" not in merged_env:
+            merged_env["TMUX_TMPDIR"] = _tmux_tmpdir
         if self.conv_key:
             merged_env.setdefault("FRAGO_CONV_KEY", self.conv_key)
         # 把"我是清单上的哪一场"写进会话环境。**会话里再起会话时，靠的就是这一条**：

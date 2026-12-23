@@ -472,7 +472,9 @@ def test_boundary_3b_manual_stop_without_live_tmux_cancels_unfinished_and_broadc
     from frago.session.store import SessionOntologyStore
 
     stale_child_sid = "core_e2e_no_tmux_child_stp_0001"
-    # 实测确认底层确实无存活 tmux 会话（严禁 mock find_for_session）
+    # 适配 main 新增的 tmux 启动硬总闸：仅隔离底层 _tmux 调用返回空输出（零存活会话），
+    # 保持 find_for_session 本体未 mock 并实测返回 None，不穿透宿主机 tmux server。
+    monkeypatch.setattr(tmux_sessions_service, "_tmux", lambda *_args: "")
     assert tmux_sessions_service.find_for_session(stale_child_sid) is None
 
     # 建一条隔离的子会话本体记录，验证无存活进程时关单同样会递增 abort_epoch（不碰宿主目录）

@@ -10,12 +10,10 @@ from frago.cli.todo_commands import todo_group
 
 @pytest.fixture
 def runner(tmp_path, monkeypatch):
+    from tests.conftest import clean_frago_env
+
+    clean_frago_env(monkeypatch)
     monkeypatch.setenv("FRAGO_TODO_DIR", str(tmp_path))
-    # 会话来源逐条掐断：默认没有任何声明，也不去真实的 ~/.claude/projects 里
-    # 猜——用例要什么会话，自己 setenv。
-    monkeypatch.delenv("FRAGO_SESSION_ID", raising=False)
-    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
-    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
     monkeypatch.setattr(
         "frago.session.self_id.CLAUDE_PROJECTS_DIR", tmp_path / "no-such-projects"
     )

@@ -39,6 +39,7 @@ import os
 import sys
 from pathlib import Path
 
+from frago.env_registry import daemon_strip_env, kernel_runtime_env
 from frago.session.self_id import SESSION_IDENTITY_ENV
 
 logger = logging.getLogger(__name__)
@@ -49,18 +50,10 @@ logger = logging.getLogger(__name__)
 SPAWN_TOKEN_ENV = "FRAGO_DAEMON_SPAWN_TOKEN"
 SPAWN_TOKEN_VALUE = "frago-sanctioned-daemon-spawn-v1"
 
-# 会话身份变量直接从 frago.session.self_id.SESSION_IDENTITY_ENV 导入（由 *ENV_KEYS 展开），
-# 保持识别与剥离单一真源，避免新增会话身份环境变量时守护进程漏剥。
-
-# CoreAgent 内核运行期注入给单场子进程的模型/连接覆盖与工作目录同步环境变量。
-# 守护进程启动时必须一并剥离，防止子会话执行 frago server restart 时将自身模型覆盖污染到常驻服务。
-KERNEL_RUNTIME_ENV = (
-    "FRAGO_KERNEL_MODEL",
-    "FRAGO_KERNEL_ENDPOINT",
-    "FRAGO_KERNEL_API_KEY",
-    "FRAGO_KERNEL_WIRE",
-    "FRAGO_COREAGENT_CWD_FILE",
-)
+# 会话身份与内核运行期变量全部从 frago.env_registry 派生（单一权威真源），
+# 保留 SESSION_IDENTITY_ENV 与 KERNEL_RUNTIME_ENV 导出以兼容既有引用与断言。
+KERNEL_RUNTIME_ENV = kernel_runtime_env()
+DAEMON_STRIP_ENV = daemon_strip_env()
 
 
 def sanctioned_spawn_env(base: dict[str, str] | None = None) -> dict[str, str]:
@@ -70,13 +63,14 @@ def sanctioned_spawn_env(base: dict[str, str] | None = None) -> dict[str, str]:
     daemon child passes Gate 1. Defaults to a copy of the current environment so
     ``VIRTUAL_ENV`` and friends are preserved.
 
-    Session identity and kernel runtime overrides are stripped (see
-    ``SESSION_IDENTITY_ENV`` and ``KERNEL_RUNTIME_ENV``): the daemon outlives
+    All variables marked ``strip_on_daemon=True`` in ``frago.env_registry`` are
+    stripped (covering ``SESSION_IDENTITY_ENV``, ``KERNEL_RUNTIME_ENV``, implicit
+    kernel markers, lineage/recipe context and test flags): the daemon outlives
     whoever started it, so inheriting their identity or model overrides would
     attribute later work to an ended session or hijack lightagent calls.
     """
     env = dict(os.environ if base is None else base)
-    for key in (*SESSION_IDENTITY_ENV, *KERNEL_RUNTIME_ENV):
+    for key in DAEMON_STRIP_ENV:
         env.pop(key, None)
     env[SPAWN_TOKEN_ENV] = SPAWN_TOKEN_VALUE
     return env

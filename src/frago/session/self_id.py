@@ -33,6 +33,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from frago.env_registry import child_agent_strip_env, session_identity_env
 from frago.session.claude_sessions import CLAUDE_PROJECTS_DIR
 from frago.session.monitor import encode_project_path
 from frago.session.transcript_completion import locate_transcript
@@ -48,21 +49,8 @@ ENV_KEYS = (
 )
 
 # 各家 CLI Agent 注入给子进程、代表「当前处在哪场会话 / 哪个角色」的全部环境变量。
-# 守护进程（如 frago server）启动时直接引用本元组剥离会话身份，单一真源维护在此，
-# 防止 ENV_KEYS 新增变量时守护进程剥离名单漏改。
-SESSION_IDENTITY_ENV = (
-    *ENV_KEYS,
-    "FRAGO_CALLBACK_SESSION_ID",
-    "FRAGO_EMPLOYEE_ID",
-    "FRAGO_EMPLOYEE_ROLE_TYPE",
-    "FRAGO_ASYNC_DISPATCH_CHILD",
-    "FRAGO_AGENT_ROLE",
-    "FRAGO_CLI_AGENT",
-    "ANTIGRAVITY_AGENT",
-    "ANTIGRAVITY_CLI_ALIAS",
-    "ANTIGRAVITY_TRAJECTORY_ID",
-    "ANTIGRAVITY_SOURCE_METADATA",
-)
+# 统一从 frago.env_registry 派生（单一权威真源），守护进程启动与子会话剥离共用。
+SESSION_IDENTITY_ENV = session_identity_env()
 
 # 按内核划分允许采信的会话身份环境变量：跨内核子会话继承了父会话变量时，
 # 只采信当前内核自己的变量，绝不采信别家内核的会话编号（#122）。
@@ -78,7 +66,7 @@ _KERNEL_ENV_KEYS: dict[str, tuple[str, ...]] = {
 def inherited_session_identity_unset_keys(keep: set[str] | frozenset[str] | tuple[str, ...] = ()) -> tuple[str, ...]:
     """返回拉起子会话时必须彻底清除的父会话身份环境变量名单（排除本次显式注入的键）。"""
     keep_set = set(keep)
-    return tuple(k for k in SESSION_IDENTITY_ENV if k not in keep_set)
+    return tuple(k for k in child_agent_strip_env() if k not in keep_set)
 
 # 兜底时只认「最近还在写」的记录：当前这场会话每调一次工具就会追加一行，文件修改
 # 时间是秒级新鲜的。一小时以外的那些是别的会话留下的，认了就是认错人。

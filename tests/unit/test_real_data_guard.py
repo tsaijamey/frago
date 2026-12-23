@@ -115,3 +115,94 @@ class TestWriteGuard:
         target = _REAL_HOME / ".frago"
         assert _is_protected(target)
         target.exists()  # 不抛
+
+
+class TestEnvScrubAndSpawnGuard:
+    """2026-12-23 单测穿透事故回归防线：白名单式环境净化 + 真实进程硬总闸。"""
+
+    def test_scrub_removes_host_identity_and_cli_agent_flags(self, monkeypatch):
+        """模拟宿主注入 FRAGO_CLI_AGENT=agy 等变量，clean_frago_env 必须全部清除。"""
+        import os
+
+        from frago.session import async_dispatch
+        from tests.conftest import clean_frago_env
+
+        dirty = {
+            "FRAGO_CLI_AGENT": "agy",
+            "CLAUDECODE": "1",
+            "CODEX_SANDBOX": "1",
+            "FRAGO_EMPLOYEE_ID": "lenovo",
+            "FRAGO_CLONE_DEPTH": "2",
+            "FRAGO_SESSION_ID": "dirty-parent",
+            "FRAGO_TEST_ALLOW_ASYNC_DISPATCH": "1",
+        }
+        for k, v in dirty.items():
+            monkeypatch.setenv(k, v)
+
+        clean_frago_env(monkeypatch)
+        for k in dirty:
+            assert k not in os.environ, f"{k} 未被 clean_frago_env 清理"
+
+        # 即使开启 FRAGO_TEST_ALLOW_ASYNC_DISPATCH=1，也只能看到用例显式注入的值
+        monkeypatch.setenv("FRAGO_TEST_ALLOW_ASYNC_DISPATCH", "1")
+        monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "test-claude-only")
+        assert async_dispatch.resolve_caller_session_id() == "test-claude-only"
+
+    def test_autouse_scrub_isolates_outer_frago_cli_agent(self):
+        """若外层进程注入了 FRAGO_CLI_AGENT/CLAUDECODE/FRAGO_SESSION_ID，本用例启动时已为空。"""
+        import os
+
+        for k in (
+            "FRAGO_CLI_AGENT",
+            "CLAUDECODE",
+            "CODEX_SANDBOX",
+            "FRAGO_CLONE_DEPTH",
+            "FRAGO_SESSION_ID",
+            "FRAGO_EMPLOYEE_ID",
+        ):
+            assert k not in os.environ, f"宿主残留 {k}={os.environ.get(k)!r} 穿透了 autouse 净化"
+
+    @pytest.mark.parametrize(
+        "cmd",
+        [
+            ["tmux", "list-sessions"],
+            ["/usr/bin/tmux", "ls"],
+            ["codex", "exec", "hi"],
+            ["claude", "-p", "hi"],
+            ["agy", "chat"],
+            ["antigravity-cli", "--version"],
+            ["opencode", "run"],
+            ["frago-core", "--version"],
+            ["sh", "-c", "tmux ls"],
+            ["bash", "-c", "FRAGO_FOO=1 codex exec hi"],
+            ["env", "FOO=1", "tmux", "ls"],
+        ],
+    )
+    def test_spawn_guard_blocks_real_tmux_and_agents_run(self, cmd):
+        """漏 mock 时试图真实启动 tmux 或外部 CLI Agent 必须立即抛出 RuntimeError。"""
+        import subprocess
+
+        with pytest.raises(RuntimeError, match="2026-12-23"):
+            subprocess.run(cmd, check=False)
+
+    def test_spawn_guard_blocks_popen_codex(self):
+        import subprocess
+
+        with pytest.raises(RuntimeError, match="codex"):
+            subprocess.Popen(["codex", "--version"])
+
+    def test_spawn_guard_allows_benign_readonly_commands(self):
+        """常规无害只读命令（如 git、ps）绝不被硬总闸误拦（兼容 _get_process_start_time）。"""
+        import os
+        import subprocess
+
+        res_git = subprocess.run(["git", "--version"], capture_output=True, text=True, check=False)
+        assert res_git.returncode == 0
+        res_ps = subprocess.run(
+            ["ps", "-o", "pid=", "-p", str(os.getpid())],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res_ps.returncode == 0
+        assert str(os.getpid()) in res_ps.stdout
