@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "frago bridge",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "frago agent OS — browser bridge & session context panel.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA01yvqkJGY42v37WEUKr5qqH+bToHgjWePd2t/QmLQZJu7Fi5mcArGXXGMYOyYpqeB/k7Cx8wTcLsdJ/fmDMMi6M2dCowgyMSyLQKDqvM+0q2newhcp9B68NkFy7OrjpkNLiovrsBf/pYjziZ8l/VE6+ETvxhCmtB7T9XQ3ODcI8X4gNrHuO9emGIUWS/qqKpHi8Yp9WGFbVWzia8bKuxIqYeCnv/PFaHoWqrh2apVNQib7XKbwH+erSakhe+POyn/cahZhmoSRJHm5VuMOoBw8MB3+2wGENzmC1/cU5o9ON2xx1gSDt8FtNxgzdCFPMFSnmkZIkwVaK1ZfLWMX0PmQIDAQAB",
   "permissions": [
@@ -17,8 +17,18 @@
     "alarms",
     "proxy",
     "sidePanel",
-    "contextMenus"
+    "contextMenus",
+    "declarativeNetRequestWithHostAccess"
   ],
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "wechat_ua_ruleset",
+        "enabled": true,
+        "path": "rules/wechat_ua.json"
+      }
+    ]
+  },
   "host_permissions": [
     "<all_urls>"
   ],
@@ -30,6 +40,20 @@
     "default_path": "sidepanel/index.html"
   },
   "content_scripts": [
+    {
+      "matches": [
+        "https://mp.weixin.qq.com/s*",
+        "http://mp.weixin.qq.com/s*",
+        "https://mp.weixin.qq.com/mp/*",
+        "http://mp.weixin.qq.com/mp/*"
+      ],
+      "js": [
+        "content/wechat_ua_spoof.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    },
     {
       "matches": [
         "<all_urls>"

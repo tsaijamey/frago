@@ -1,0 +1,354 @@
+[
+  {
+    "id": 1,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/s^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 2,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/wappoc_appmsgcaptcha^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 3,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/appmsg^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 4,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/appmsg_",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 5,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/getappmsgext^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 6,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/homepage^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 7,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/profile_ext^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 8,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/rumor^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 9,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/show_refutation^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 10,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/readtemplate^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 11,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/videoplayer^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 12,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/newappmsgvote^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 13,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/reward^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 14,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/relatedarticle^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 15,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/wapcommreport^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  },
+  {
+    "id": 16,
+    "priority": 1,
+    "action": {
+      "type": "modifyHeaders",
+      "requestHeaders": [
+        {
+          "header": "User-Agent",
+          "operation": "set",
+          "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 NetType/WIFI MicroMessenger/7.0.20.1781(0x6700143B) MacWechat/3.8.9(0x13080910) UnifiedPCMacWechat(0xf264011d) XWEB/14197"
+        },
+        { "header": "Sec-CH-UA", "operation": "remove" },
+        { "header": "Sec-CH-UA-Mobile", "operation": "remove" },
+        { "header": "Sec-CH-UA-Platform", "operation": "remove" }
+      ]
+    },
+    "condition": {
+      "urlFilter": "||mp.weixin.qq.com/mp/underline^",
+      "isUrlFilterCaseSensitive": false,
+      "resourceTypes": ["main_frame", "sub_frame", "xmlhttprequest"]
+    }
+  }
+]
