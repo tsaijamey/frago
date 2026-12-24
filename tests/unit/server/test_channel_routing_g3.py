@@ -36,12 +36,9 @@ from frago.server.services.primary import watcher as pa_watcher
 from frago.server.services.primary_agent_service import PrimaryAgentService
 from frago.server.services.routing import channel_route_resolver as resolver_mod
 from frago.server.services.routing.channel_route_resolver import (
-    ChannelNotFoundError,
-    ChannelRouteError,
     ChannelRouteResolver,
     core_session_id_for_conv,
     get_channel_route_resolver,
-    session_id_for_conv_kernel,
 )
 
 
@@ -469,7 +466,8 @@ def test_pa_tmux_runner_multi_kernel_isolation_and_fingerprint_eviction(
         binding_fingerprint="fp-1",
     )
     assert res1.text == "coreagent ok"
-    assert len(core_calls) == 2  # bootstrap + prompt
+    assert len(core_calls) == 1  # 冷启动单轮合拼 bootstrap + prompt
+    assert "boot-ops" in core_calls[0]["prompt"] and "hello" in core_calls[0]["prompt"]
     assert core_calls[0]["profile_id"] == "p-ds"
     assert core_calls[0]["extra_env"]["FRAGO_EMPLOYEE_ID"] == "ops-bot"
     assert "feishu:p2p:ou_1" in runner.active_session_keys()
@@ -646,7 +644,7 @@ def test_dispatcher_watcher_lifecycle_rotation_and_pa_routes(
     assert svc._accumulated_tokens["feishu:p2p:ou_rot"] == 0
 
     # /api/pa/sessions 与 /api/pa/sessions/send 多内核透传
-    cfg = config_manager.load_config()
+    config_manager.load_config()
     cfg_raw = json.loads(config_manager.CONFIG_PATH.read_text(encoding="utf-8"))
     cfg_raw["primary_agent"] = {"warm_convs": ["feishu:p2p:ou_ops"]}
     config_manager.CONFIG_PATH.write_text(json.dumps(cfg_raw), encoding="utf-8")

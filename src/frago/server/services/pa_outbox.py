@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,91 @@ def _outbox_path(conv_key: str) -> Path:
     return outbox_dir() / f"{_sanitize(conv_key)}.jsonl"
 
 
+def _scoped_outbox_path(conv_key: str, session_id: str) -> Path:
+    return outbox_dir() / f"{_sanitize(conv_key)}__sid_{_sanitize(session_id)}.jsonl"
+
+
+def _append_records(path: Path, records: list[dict[str, Any]]) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _drain_file(
+    path: Path,
+    *,
+    expected_conv_key: str,
+    expected_session_id: str | None = None,
+    require_unscoped: bool = False,
+) -> list[dict[str, Any]]:
+    """原子摘取指定 outbox 文件并按 ``(conv_key, session_id)`` 精确过滤归还非本键记录。"""
+    if not path.exists():
+        return []
+    draining = path.with_name(f".{path.name}.drain.{os.getpid()}.{time.monotonic_ns()}")
+    try:
+        os.replace(path, draining)
+    except FileNotFoundError:
+        return []
+
+    matched: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+    try:
+        for line in draining.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            rec_conv = rec.get("conv_key")
+            rec_sid = (str(rec.get("session_id") or "").strip()) or None
+            if rec_conv is not None and str(rec_conv) != expected_conv_key:
+                unmatched.append(rec)
+                continue
+            if require_unscoped and rec_sid is not None:
+                unmatched.append(rec)
+                continue
+            if expected_session_id is not None and rec_sid != expected_session_id:
+                unmatched.append(rec)
+                continue
+            matched.append(rec)
+    finally:
+        draining.unlink(missing_ok=True)
+    if unmatched:
+        _append_records(path, unmatched)
+    return matched
+
+
+def _peek_file(
+    path: Path,
+    *,
+    expected_conv_key: str | None = None,
+    expected_session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        with contextlib.suppress(json.JSONDecodeError):
+            rec = json.loads(line)
+            if not isinstance(rec, dict):
+                continue
+            if expected_conv_key is not None and rec.get("conv_key") != expected_conv_key:
+                continue
+            if expected_session_id is not None:
+                rec_sid = (str(rec.get("session_id") or "").strip()) or None
+                if rec_sid != expected_session_id:
+                    continue
+            out.append(rec)
+    return out
+
+
 def classify(path: str) -> str:
     """把一个路径归类成 outbox 记录的 ``kind``：dir / image / file。"""
     p = Path(path).expanduser()
@@ -62,13 +148,14 @@ def append(
     *,
     files: list[str] | None = None,
     dirs: list[str] | None = None,
+    session_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """把文件/目录登记进该 conv 的 outbox（追加）。返回本次登记的记录列表。
+    """把文件/目录登记进该 ``(conv_key, session_id)`` 的 outbox（追加）。返回本次登记记录列表。
 
     路径统一展开 ``~`` 并经由受控附件安全门禁校验（敏感黑名单、软链接逃逸、
     控制字符注入、非常规文件拦截），最终以规范化真实路径落盘——attach 在 worker
     的 cwd 里跑，交付层在 server 进程 drain，相对路径会失锚。文件按扩展名分
-    image / file，目录记 dir。
+    image / file，目录记 dir。未传 ``session_id`` 时写入旧版单键文件，供当前活跃代认领。
     """
     from frago.recipes.attachment_security import (
         AttachmentSecurityError,
@@ -82,11 +169,15 @@ def append(
             code="FALLBACK_ATTACHMENT_BLOCKED",
         )
 
+    clean_sid = (session_id or "").strip() or None
     records: list[dict[str, Any]] = []
     for raw in files or []:
         real_path = validate_controlled_file_path(raw, allow_dir=False)
         abspath = str(real_path)
-        records.append({"kind": classify(abspath), "path": abspath, "conv_key": conv_key})
+        rec: dict[str, Any] = {"kind": classify(abspath), "path": abspath, "conv_key": conv_key}
+        if clean_sid:
+            rec["session_id"] = clean_sid
+        records.append(rec)
     for raw in dirs or []:
         real_dir = validate_controlled_file_path(raw, allow_dir=True)
         if not real_dir.is_dir():
@@ -95,46 +186,87 @@ def append(
                 path=raw,
                 code="NOT_A_DIRECTORY",
             )
-        records.append({"kind": "dir", "path": str(real_dir), "conv_key": conv_key})
+        rec = {"kind": "dir", "path": str(real_dir), "conv_key": conv_key}
+        if clean_sid:
+            rec["session_id"] = clean_sid
+        records.append(rec)
     if not records:
         return []
-    path = _outbox_path(conv_key)
-    with path.open("a", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    path = _scoped_outbox_path(conv_key, clean_sid) if clean_sid else _outbox_path(conv_key)
+    _append_records(path, records)
     return records
 
 
-def drain(conv_key: str) -> list[dict[str, Any]]:
-    """读取并清空该 conv 的 outbox。无则返回空列表。
+def drain(
+    conv_key: str,
+    *,
+    session_id: str | None = None,
+    active_session_id: str | None = None,
+    include_legacy: bool | None = None,
+) -> list[dict[str, Any]]:
+    """读取并清空指定 ``(conv_key, session_id)`` 的 outbox。无则返回空列表。
 
-    drain 后删除文件，避免下一轮交付误带旧附件（spec 关键实现点：drain 后清空）。
+    双键围栏规则：
+    - 传入 ``session_id`` 时，仅认领该代专属附件，绝不串取其他代文件；
+    - 未传 ``session_id`` 的旧记录（legacy 单键文件）仅在调用方属于当前活跃代
+      （``active_session_id is None`` 或 ``active_session_id == session_id``）时才认领；
+    - 旧调用 ``drain(conv_key)`` 未传 ``session_id`` 时仅认领 legacy 文件（若同时显式
+      给出 ``active_session_id`` 则连带认领该活跃代专属文件），绝不盲取其他代文件。
     """
-    path = _outbox_path(conv_key)
-    if not path.exists():
-        return []
+    clean_sid = (session_id or "").strip() or None
+    clean_active = (active_session_id or "").strip() or None
     records: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            records.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    path.unlink(missing_ok=True)
+
+    if clean_sid is not None:
+        records.extend(
+            _drain_file(
+                _scoped_outbox_path(conv_key, clean_sid),
+                expected_conv_key=conv_key,
+                expected_session_id=clean_sid,
+            )
+        )
+        allow_legacy = (
+            include_legacy
+            if include_legacy is not None
+            else (clean_active is None or clean_active == clean_sid)
+        )
+        if allow_legacy:
+            records.extend(
+                _drain_file(
+                    _outbox_path(conv_key),
+                    expected_conv_key=conv_key,
+                    require_unscoped=True,
+                )
+            )
+        return records
+
+    allow_legacy = include_legacy if include_legacy is not None else True
+    if allow_legacy:
+        records.extend(
+            _drain_file(
+                _outbox_path(conv_key),
+                expected_conv_key=conv_key,
+                require_unscoped=True,
+            )
+        )
+    if clean_active is not None:
+        records.extend(
+            _drain_file(
+                _scoped_outbox_path(conv_key, clean_active),
+                expected_conv_key=conv_key,
+                expected_session_id=clean_active,
+            )
+        )
     return records
 
 
-def peek(conv_key: str) -> list[dict[str, Any]]:
-    """只读该 conv 的 outbox（不清空）。测试 / 观测用。"""
-    path = _outbox_path(conv_key)
-    if not path.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line:
-            with contextlib.suppress(json.JSONDecodeError):
-                out.append(json.loads(line))
-    return out
+def peek(conv_key: str, *, session_id: str | None = None) -> list[dict[str, Any]]:
+    """只读该 ``(conv_key, session_id)`` 的 outbox（不清空）。测试 / 观测用。"""
+    clean_sid = (session_id or "").strip() or None
+    if clean_sid is not None:
+        return _peek_file(
+            _scoped_outbox_path(conv_key, clean_sid),
+            expected_conv_key=conv_key,
+            expected_session_id=clean_sid,
+        )
+    return _peek_file(_outbox_path(conv_key), expected_conv_key=conv_key)

@@ -74,13 +74,12 @@ def warn_bareword_paths(
         )
 
 
-async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
+async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
     """Push the agent's natural-language text back to the source channel.
 
-    Phase 2: the resident agent's final text IS the reply content. ``route``
-    is the inbound queue message (carries channel + reply_context, optionally
-    task_id / msg_id for board fallback). Empty text is skipped — no empty
-    reply is pushed (Edge Cases: agent 最终输出为空 → 跳过、记日志、不重试).
+    Returns a structured outcome dict with ``status`` and ``advance_marker`` so
+    the transcript watcher advances its marker only after confirmed delivery or
+    when no further retry should occur.
     """
     from frago.decision_inbox.card_parser import split_text_and_decision_card
     from frago.decision_inbox.service import (
@@ -98,36 +97,68 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
 
     if not clean_text and card_detail is None:
         logger.info("deliver skipped: empty agent output (channel=%s)", channel)
-        return
+        return {"status": "skipped", "reason": "empty", "advance_marker": True}
     if not channel:
         logger.warning("deliver skipped: no channel on route (route keys=%s)", list(route))
-        return
+        return {"status": "skipped", "reason": "no_channel", "advance_marker": False}
     if channel in NON_DELIVERABLE_CHANNELS:
         logger.info(
             "deliver skipped: internal channel %s has no outbound destination "
             "(text dropped, no reply_failed re-enqueued)", channel,
         )
-        return
+        return {"status": "skipped", "reason": "non_deliverable", "advance_marker": True}
 
     conv_key = route.get("conv_key")
+    cached_route = (
+        (getattr(svc, "_conv_route_cache", None) or {}).get(str(conv_key))
+        if conv_key
+        else None
+    )
+    cached_meta = (
+        (getattr(svc, "_conv_session_meta", None) or {}).get(str(conv_key))
+        if conv_key
+        else None
+    )
+    session_id = (
+        str(route.get("session_id") or "").strip()
+        or str((cached_route or {}).get("session_id") or "").strip()
+        or str((cached_meta or {}).get("session_id") or (cached_meta or {}).get("core_sid") or "").strip()
+        or None
+    )
+    employee_id = (
+        str(route.get("employee_id") or "").strip()
+        or str((cached_route or {}).get("employee_id") or "").strip()
+        or str((cached_meta or {}).get("employee_id") or "").strip()
+        or None
+    )
+    active_session_id = (
+        str((cached_meta or {}).get("session_id") or (cached_meta or {}).get("core_sid") or "").strip()
+        or str((cached_route or {}).get("session_id") or "").strip()
+        or session_id
+    )
     reply_context = (
         route.get("reply_context")
         or (svc._reply_context_cache.get(f"conv:{conv_key}") if conv_key else None)
         or svc._reply_context_cache.get(f"channel:{channel}")
     )
     task_id = route.get("task_id", "") or ""
-    msg_id = route.get("msg_id", "") or ""
+    msg_id = route.get("inbound_msg_id") or route.get("msg_id", "") or ""
 
-    # Phase 8（spec 20260627 交付即核心）：转发 pane 文本前 drain 该 conv 的
-    # outbox——agent 经 ``frago agent attach`` 登记的文件作真附件随文本一起送达。
+    # Phase 8（spec 20260627 交付即核心）：转发 pane 文本前按 (conv_key, session_id)
+    # 双键 drain 该代 outbox——agent 经 ``frago agent attach`` 登记的文件作真附件随文本送达。
     # 兜底会话 (__fallback__) 严禁读取或跨群静默代发业务附件（SEC-E01）。
     is_fallback = (not conv_key) or (str(conv_key) == _FALLBACK_SESSION_KEY)
     attachments: list[dict[str, Any]] = []
-    if conv_key and str(conv_key) != _FALLBACK_SESSION_KEY:
+    if conv_key and str(conv_key) != _FALLBACK_SESSION_KEY and not route.get("skip_outbox"):
         from frago.server.services import pa_outbox
 
-        attachments = await asyncio.to_thread(pa_outbox.drain, conv_key)
-        svc._warn_bareword_paths(clean_text, attachments, conv_key)
+        attachments = await asyncio.to_thread(
+            pa_outbox.drain,
+            str(conv_key),
+            session_id=session_id,
+            active_session_id=active_session_id,
+        )
+        svc._warn_bareword_paths(clean_text, attachments, str(conv_key))
 
     outbound_card: dict[str, Any] | None = None
     if card_detail is not None:
@@ -143,8 +174,8 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
                 channel=channel,
                 turn_marker=route.get("turn_marker"),
                 reply_context=reply_context if isinstance(reply_context, dict) else None,
-                session_id=route.get("session_id"),
-                employee_id=route.get("employee_id"),
+                session_id=session_id,
+                employee_id=employee_id,
             )
             outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
 
@@ -215,6 +246,11 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             msg_id=msg_id or None,
             event=f"reply 成功: {channel}",
         )
+        return {
+            "status": "ok",
+            "advance_marker": True,
+            "external_message_id": result.get("external_message_id"),
+        }
     elif result.get("status") == "error":
         error_detail = result.get("error", "unknown")
         sent_atts = list(result.get("sent_attachments") or [])
@@ -272,7 +308,12 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
                 msg_id=msg_id or None,
                 event=f"reply_failed 触发防环熔断 (depth={current_depth})",
             )
-            return
+            return {
+                "status": "error",
+                "reason": "circuit_broken",
+                "advance_marker": True,
+                "error": error_detail,
+            }
 
         next_depth = current_depth + 1
         depth_map[depth_key] = next_depth
@@ -291,6 +332,10 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             fail_msg["conv_key"] = effective_tid
             if isinstance(reply_context, dict) and reply_context:
                 fail_msg["reply_context"] = dict(reply_context)
+            if session_id:
+                fail_msg["session_id"] = session_id
+            if employee_id:
+                fail_msg["employee_id"] = employee_id
             fail_msg["sent_attachments"] = sent_atts
             fail_msg["failed_attachments"] = failed_atts
             if skipped_atts:
@@ -302,3 +347,18 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> None:
             fail_msg["failed_attachments_count"] = len(failed_atts)
 
         await svc.enqueue_message(fail_msg)
+        # 若正文已送达（仅附件部分失败），避免 watcher 下一拍重发正文造成双份消息。
+        if text_delivered:
+            return {
+                "status": "error",
+                "reason": "partial_failure_enqueued",
+                "advance_marker": True,
+                "error": error_detail,
+            }
+        return {
+            "status": "error",
+            "reason": "send_failed",
+            "advance_marker": False,
+            "error": error_detail,
+        }
+    return {"status": str(result.get("status") or "unknown"), "advance_marker": False}

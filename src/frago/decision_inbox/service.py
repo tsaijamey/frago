@@ -372,7 +372,20 @@ class DecisionInboxService:
                     "conv_key": clean_conv_key or existing.get("conv_key"),
                     "channel": clean_channel or existing.get("channel"),
                     "external_message_id": clean_ext_msg_id or existing.get("external_message_id"),
-                    "reply_context": clean_reply_context or existing.get("reply_context"),
+                    "reply_context": (
+                        {
+                            **(
+                                {"secret_profile": existing["reply_context"]["secret_profile"]}
+                                if isinstance(existing.get("reply_context"), dict)
+                                and existing["reply_context"].get("secret_profile")
+                                and not clean_reply_context.get("secret_profile")
+                                else {}
+                            ),
+                            **clean_reply_context,
+                        }
+                        if clean_reply_context
+                        else existing.get("reply_context")
+                    ),
                     # 关键不变量：去重命中时严禁重置 created_at/expires_at，也不把 snoozed 翻回 pending
                     "status": existing["status"],
                     "created_at": existing["created_at"],
@@ -531,11 +544,19 @@ class DecisionInboxService:
             suggestion_str = card["suggestion"].strip()
 
         clean_marker = (turn_marker or "").strip()
-        dedup_key = (
-            f"channel:{clean_conv}:{clean_marker}"
-            if clean_marker
-            else build_dedup_key(question=question, session_id=clean_conv, employee_id=employee_id)
-        )
+        clean_sid = (session_id or "").strip() or None
+        if clean_marker:
+            dedup_key = (
+                f"channel:{clean_conv}:{clean_sid}:{clean_marker}"
+                if clean_sid
+                else f"channel:{clean_conv}:{clean_marker}"
+            )
+        else:
+            dedup_key = build_dedup_key(
+                question=question,
+                session_id=clean_sid or clean_conv,
+                employee_id=employee_id,
+            )
 
         return self.propose(
             question=question,

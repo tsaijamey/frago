@@ -20,7 +20,7 @@ import contextlib
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from frago.decision_inbox import (
@@ -52,7 +52,7 @@ def _track_bg_task(task: asyncio.Task[Any]) -> None:
 
 def _iso_time(ts: float | None) -> str:
     val = float(ts) if ts is not None else time.time()
-    return datetime.fromtimestamp(val, tz=timezone.utc).astimezone().isoformat(timespec="seconds")
+    return datetime.fromtimestamp(val, tz=UTC).astimezone().isoformat(timespec="seconds")
 
 
 def _extract_operator(payload: dict[str, Any]) -> tuple[str, list[str], str]:
@@ -150,9 +150,8 @@ def _authorize_operator(
     chat_type = str(rc.get("chat_type") or "").strip().lower()
     expected_owner = str(rc.get("open_id") or rc.get("sender_id") or "").strip()
 
-    if chat_type == "p2p" and expected_owner:
-        if not aliases or expected_owner not in aliases:
-            return False, "私聊决策卡仅限原对话发起人操作"
+    if chat_type == "p2p" and expected_owner and (not aliases or expected_owner not in aliases):
+        return False, "私聊决策卡仅限原对话发起人操作"
 
     allowed = rc.get("allowed_operators") or rc.get("allowed_senders")
     if isinstance(allowed, list) and allowed:
@@ -286,9 +285,16 @@ async def patch_card_for_item(
         from frago.recipes.runner import RecipeRunner
         from frago.server.services.task_lifecycle import TaskLifecycle
 
-        notify_recipe = TaskLifecycle()._resolve_notify_recipe(channel)
+        notify_recipe, cfg_secret_profile = TaskLifecycle._resolve_channel_delivery(channel)
         if not notify_recipe:
             return None
+
+        rc = item.get("reply_context") if isinstance(item.get("reply_context"), dict) else {}
+        secret_profile = (
+            str(rc.get("secret_profile") or "").strip()
+            or (cfg_secret_profile or "").strip()
+            or None
+        )
 
         runner = RecipeRunner()
         params = {
@@ -298,7 +304,13 @@ async def patch_card_for_item(
             "summary_text": summary_text,
             "title": str(item.get("title") or ""),
         }
-        return await asyncio.to_thread(runner.run, notify_recipe, params=params)
+        return await asyncio.to_thread(
+            TaskLifecycle._invoke_runner,
+            runner,
+            notify_recipe,
+            params=params,
+            secret_profile=secret_profile,
+        )
     except Exception:
         logger.warning(
             "patch_card failed (non-fatal) for proposal=%s channel=%s message_id=%s",

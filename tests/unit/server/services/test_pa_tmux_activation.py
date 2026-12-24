@@ -72,18 +72,16 @@ def _fresh_pa() -> PrimaryAgentService:
 
 
 def test_runner_reuses_session_and_injects_bootstrap_once():
-    """同一 session_key 连发两条：首轮 bootstrap 独立一轮 + 消息一轮，次轮只发 prompt、复用同一会话。"""
+    """同一 session_key 连发两条：首轮冷启动单轮合拼 bootstrap+msg-1，次轮只发 msg-2、复用同一会话。"""
     pool = FakePool()
     runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
 
     runner.run("thread-A", "msg-1", bootstrap="BOOT")
     runner.run("thread-A", "msg-2", bootstrap="BOOT")
 
-    assert [sid for sid, _ in pool.runs] == ["thread-A", "thread-A", "thread-A"]
-    # 首轮：bootstrap 作为独立一轮先注入，再发 msg-1；次轮只发 msg-2（会话已暖，不重注入）。
-    assert pool.runs[0][1] == "BOOT"
-    assert pool.runs[1][1] == "msg-1"
-    assert pool.runs[2][1] == "msg-2"
+    assert [sid for sid, _ in pool.runs] == ["thread-A", "thread-A"]
+    assert "BOOT" in pool.runs[0][1] and "msg-1" in pool.runs[0][1]
+    assert pool.runs[1][1] == "msg-2"
 
 
 def test_runner_fallback_key_when_no_thread():
@@ -94,14 +92,15 @@ def test_runner_fallback_key_when_no_thread():
 
 
 def test_runner_evict_rebuilds_with_bootstrap():
-    """evict 后下一轮 run 重新注入 bootstrap（会话已不在）。"""
+    """evict 后下一轮 run 重新单轮合拼注入 bootstrap（会话已不在）。"""
     pool = FakePool()
     runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
-    runner.run("thread-A", "msg-1", bootstrap="BOOT")  # runs: BOOT, msg-1
+    runner.run("thread-A", "msg-1", bootstrap="BOOT")
     assert runner.evict("thread-A") is True
-    runner.run("thread-A", "msg-2", bootstrap="BOOT")  # 会话已驱逐 → 重注入: BOOT, msg-2
-    assert pool.runs[2][1] == "BOOT"
-    assert pool.runs[3][1] == "msg-2"
+    runner.run("thread-A", "msg-2", bootstrap="BOOT")
+    assert len(pool.runs) == 2
+    assert "BOOT" in pool.runs[0][1] and "msg-1" in pool.runs[0][1]
+    assert "BOOT" in pool.runs[1][1] and "msg-2" in pool.runs[1][1]
     assert pool.evicted == ["thread-A"]
 
 
@@ -151,30 +150,27 @@ def test_runner_returns_full_turnresult():
 
 
 def test_run_sets_no_wall_clock_by_default():
-    """不传 timeout：bootstrap 那一轮和真实消息那一轮都不设上限。
-
-    从前这里压着 180 秒缺省。到点时会话没被杀、活还在干，但 ``send`` 已按超时返回，
-    把仍在生成的会话标成 ``idle``——这场正干活的会话于是可被池的数量上限当"闲会话"
-    挤掉，一轮的工具调用与后台 worker 连同产出一起丢。
-    """
+    """冷启动合拼后的单轮同样不设墙钟上限。"""
     pool = FakePool()
     runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
 
     runner.run("thread-A", "msg-1", bootstrap="BOOT")
 
-    assert [p for _, p in pool.runs] == ["BOOT", "msg-1"]
-    assert pool.timeouts == [None, None]
+    assert len(pool.runs) == 1
+    assert "BOOT" in pool.runs[0][1] and "msg-1" in pool.runs[0][1]
+    assert pool.timeouts == [None]
 
 
 def test_run_and_warm_inject_bootstrap_with_the_same_cap():
-    """同一件事（注入 bootstrap）在 run / warm 两条路上 MUST 是同一个值。"""
+    """run（单轮合拼）与无历史 warm（显式 bootstrap）都不设墙钟上限。"""
     run_pool = FakePool()
     PaTmuxRunner(pool=run_pool, cwd="/tmp", agent_type="codex").run("conv-x", "msg", bootstrap="BOOT")
 
     warm_pool = FakePool()
     PaTmuxRunner(pool=warm_pool, cwd="/tmp", agent_type="codex").warm("conv-x", bootstrap="BOOT")
 
-    assert run_pool.runs[0][1] == warm_pool.runs[0][1] == "BOOT"
+    assert "BOOT" in run_pool.runs[0][1] and "msg" in run_pool.runs[0][1]
+    assert warm_pool.runs[0][1] == "BOOT"
     assert run_pool.timeouts[0] == warm_pool.timeouts[0] is None
 
 
@@ -203,7 +199,7 @@ def test_dispatch_does_not_impose_a_wall_clock(monkeypatch):
     group = [{"type": "user_message", "channel": "lark", "prompt": "yo", "thread_id": "thread-A"}]
     asyncio.run(svc._dispatch_group_tmux("thread-A", group))
 
-    assert pool.timeouts == [None, None]
+    assert pool.timeouts == [None]
 
 
 def test_needs_input_delivers_prompt_and_suspends_without_requeue(monkeypatch):

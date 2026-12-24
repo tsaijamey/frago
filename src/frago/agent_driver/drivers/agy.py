@@ -983,6 +983,40 @@ def _pane_looks_busy(pane: str) -> bool:
     return is_terminal_busy(pane)
 
 
+# transcript 判完但 agy 窗格可能仍在重绘/收尾（典型 ~6s），有界短稳态等待参数。
+AGY_IDLE_SETTLE_POLL_S = 0.2
+AGY_IDLE_SETTLE_MAX_S = 8.0
+
+
+def wait_until_pane_not_busy(
+    session: Any,
+    *,
+    poll_s: float = AGY_IDLE_SETTLE_POLL_S,
+    max_wait_s: float = AGY_IDLE_SETTLE_MAX_S,
+    clock: Any = None,
+    sleep_fn: Any = None,
+) -> bool:
+    """对转录已落盘但窗格仍呈忙态的 agy 会话执行有界短稳态等待（默认 0.2s 步长、上限 8s）。
+
+    返回 True 表示窗格已脱离忙态；False 表示达到上限仍忙碌。
+    """
+    capture = getattr(session, "capture_pane", None)
+    if not callable(capture):
+        return True
+    now_fn = clock or time.monotonic
+    do_sleep = sleep_fn or getattr(session, "_sleep", None) or time.sleep
+    deadline = now_fn() + max(0.0, float(max_wait_s))
+    step = max(0.01, float(poll_s))
+    while True:
+        pane = _capture_pane_safe(session)
+        if not is_terminal_busy(pane):
+            return True
+        remaining = deadline - now_fn()
+        if remaining <= 0:
+            return False
+        do_sleep(min(step, remaining))
+
+
 # 文本进框到按第一次 Enter 之间的短静置窗口，降低粘贴突发期间 Enter 被吞的概率。
 _PASTE_SETTLE_S = 0.25
 # 清残留探针：C-u 清缓冲区后敲入探针字符强制重绘，确认输入框仅剩 ``> x`` 后退格删除。

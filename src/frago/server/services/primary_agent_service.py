@@ -142,7 +142,10 @@ class PrimaryAgentService:
         # _bootstrapping_convs: 正在注入 bootstrap 的 conv，转发器此窗口内跳过该 conv，
         #   避免把 bootstrap 那一轮回复当新终答抢先投出（baseline 尚未锚定的竞态）。
         self._conv_route_cache: dict[str, dict[str, Any]] = {}
-        self._last_delivered_marker: dict[str, str | None] = {}
+        self._last_delivered_marker: dict[Any, str | None] = {}
+        # 单轮冻结路由快照表（conv_key -> TurnRouteSnapshot）与单对话投递互斥锁。
+        self._inflight_turn_routes: dict[str, Any] = {}
+        self._conv_delivery_locks: dict[str, asyncio.Lock] = {}
         # _watch_mtime: conv_key → 上拍看到的 transcript mtime。转发器每拍先 stat（微秒级），
         #   mtime 没变就跳过全量解析——空闲会话（绝大多数时间）不再每 1.5s 重读重解几 MB。
         self._watch_mtime: dict[str, float] = {}
@@ -356,7 +359,7 @@ class PrimaryAgentService:
                 )
                 runner.evict(conv_key)
                 self._conv_session_meta.pop(conv_key, None)
-                self._last_delivered_marker.pop(conv_key, None)
+                pa_watcher.pop_conv_markers(self, conv_key)
                 self._watch_mtime.pop(conv_key, None)
 
     def _build_bootstrap_prompt(self, thread_id: str | None = None, create_reason: str | None = None) -> tuple[str, str]:
@@ -409,32 +412,68 @@ class PrimaryAgentService:
         reply_ctx = msg.get("reply_context")
         conv_key = msg.get("conv_key") or msg.get("thread_id")
         channel = msg.get("channel")
-        if msg.get("type") == "user_message" and conv_key:
+        msg_type = str(msg.get("type") or "")
+        if msg_type == "user_message" and conv_key:
             # A fresh human message resets consecutive reply_failed circuit-breaker depth.
             self._reply_failed_depth.pop(str(conv_key), None)
+
+        ck_str = str(conv_key) if conv_key else ""
+        existing_route = self._conv_route_cache.get(ck_str) if ck_str else None
+        existing_channel = str((existing_route or {}).get("channel") or "").strip().lower()
+        has_external_route = bool(
+            existing_channel
+            and existing_channel != "cli"
+            and existing_channel not in NON_DELIVERABLE_CHANNELS
+        )
+        is_cli_channel = str(channel or "").strip().lower() == "cli"
+        has_reply_ctx = isinstance(reply_ctx, dict) and bool(reply_ctx)
+        is_internal_wakeup = msg_type in pa_dispatcher._INTERNAL_WAKEUP_TYPES
+        block_external_overwrite = has_external_route and (
+            is_cli_channel or (is_internal_wakeup and not has_reply_ctx)
+        )
+
         if reply_ctx:
-            if conv_key:
+            if conv_key and not block_external_overwrite:
                 self._reply_context_cache[f"conv:{conv_key}"] = reply_ctx
-            if channel:
+            if channel and not (is_cli_channel and has_external_route):
                 self._reply_context_cache[f"channel:{channel}"] = reply_ctx
 
         # Phase 6: 持续转发器投递时需要一份完整 route（channel + conv_key +
-        # reply_context）。入队即缓存，转发器按 conv_key 取它做 deliver 的 route，
-        # 不必再回溯入队消息。最新消息覆盖（reply 目标随新消息更新），但内部告警
-        # 或空 reply_context 不得冲掉已有更完整的群聊 reply_context。
-        if conv_key and channel and channel not in NON_DELIVERABLE_CHANNELS:
-            ck = str(conv_key)
-            existing = self._conv_route_cache.get(ck) or {}
+        # reply_context + session_id + employee_id）。严禁 channel="cli" 或无外部
+        # reply_context 的内部唤醒消息覆写已有外部渠道 _conv_route_cache。
+        if (
+            conv_key
+            and channel
+            and channel not in NON_DELIVERABLE_CHANNELS
+            and not block_external_overwrite
+        ):
+            existing = existing_route or {}
+            session_meta = (getattr(self, "_conv_session_meta", None) or {}).get(ck_str) or {}
             merged_ctx = (
                 reply_ctx
-                if (isinstance(reply_ctx, dict) and reply_ctx)
+                if has_reply_ctx
                 else (existing.get("reply_context") or {})
             )
-            self._conv_route_cache[ck] = {
+            route_entry: dict[str, Any] = {
                 "channel": channel,
-                "conv_key": ck,
+                "conv_key": ck_str,
                 "reply_context": merged_ctx,
             }
+            resolved_sid = (
+                str(msg.get("session_id") or "").strip()
+                or str(existing.get("session_id") or "").strip()
+                or str(session_meta.get("session_id") or session_meta.get("core_sid") or "").strip()
+            )
+            resolved_emp = (
+                str(msg.get("employee_id") or "").strip()
+                or str(existing.get("employee_id") or "").strip()
+                or str(session_meta.get("employee_id") or "").strip()
+            )
+            if resolved_sid:
+                route_entry["session_id"] = resolved_sid
+            if resolved_emp:
+                route_entry["employee_id"] = resolved_emp
+            self._conv_route_cache[ck_str] = route_entry
 
         await self._message_queue.put(msg)
         logger.debug("Message enqueued: type=%s", msg.get("type", "unknown"))
@@ -662,9 +701,9 @@ class PrimaryAgentService:
         """兜底观测裸路径（delegates to delivery）。"""
         pa_delivery.warn_bareword_paths(text, attachments, conv_key)
 
-    async def deliver(self, text: str, route: dict[str, Any]) -> None:
+    async def deliver(self, text: str, route: dict[str, Any]) -> dict[str, Any]:
         """Push agent text back to source channel (delegates to delivery)."""
-        await pa_delivery.deliver(self, text, route)
+        return await pa_delivery.deliver(self, text, route)
 
     def _writeback_schedules(
         self, group: list[dict], *, status: str = "dispatched"
@@ -691,9 +730,27 @@ class PrimaryAgentService:
         """stat transcript + 条件解析（delegates to watcher）。"""
         return pa_watcher.watch_poll(self, conv_key, since_mtime)
 
-    def _seed_marker(self, conv_key: str | None) -> None:
+    def _seed_marker(
+        self, conv_key: str | None, *, session_id: str | None = None
+    ) -> None:
         """锚 baseline marker（delegates to watcher）。"""
-        pa_watcher.seed_marker(self, conv_key)
+        pa_watcher.seed_marker(self, conv_key, session_id=session_id)
+
+    async def _flush_conv_delivery(
+        self,
+        conv_key: str,
+        *,
+        turn_route: dict[str, Any] | None = None,
+        bypass_mtime_cache: bool = True,
+    ) -> bool:
+        """同步刷清指定对话当前未投终答（delegates to watcher）。"""
+        return await pa_watcher.flush_conv_delivery(
+            self,
+            conv_key,
+            fallback_key=PaTmuxRunner_FALLBACK,
+            turn_route=turn_route,
+            bypass_mtime_cache=bypass_mtime_cache,
+        )
 
     async def _transcript_watch_loop(self) -> None:
         """transcript 持续转发器循环（delegates to watcher）。"""
