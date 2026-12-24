@@ -677,3 +677,95 @@ class TestCallbackInboxRestAndStaleRecovery:
         assert imm_body["delivered_job_ids"] == ["disp-rest-imm-3"]
         assert len(sent) == 2
         callback_inbox_dispatcher.cancel_debounced_callback_drain(TEST_SID)
+
+    def test_callback_inbox_drain_immediate_waits_for_transient_inject_lock(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """immediate=true 遇短暂 injecting 互斥锁时有界退避重试成功，超时或 immediate=false 仍返回 injecting。"""
+        import threading
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from frago.server.routes import workbench as workbench_route
+        from frago.server.services import workbench_queue
+        from frago.session import record_reader
+
+        app = FastAPI()
+        app.include_router(workbench_route.router, prefix="/api")
+        client = TestClient(app)
+
+        records = [
+            {"id": "r1", "seq": 1, "kind": "user.say", "agent_path": [], "payload": {"text": "go"}},
+            {"id": "r2", "seq": 2, "kind": "agent.say", "agent_path": [], "payload": {"text": "ok"}, "group_id": "g1"},
+        ]
+        monkeypatch.setattr(record_reader, "detect_family", lambda _sid: "claude")
+        monkeypatch.setattr(record_reader, "read_records", lambda *_a, **_k: list(records))
+        monkeypatch.setattr(workbench_queue, "is_session_busy", lambda _sid: False)
+        monkeypatch.setattr(workbench_route, "_CALLBACK_DRAIN_IMMEDIATE_LOCK_WAIT_S", 0.3)
+        monkeypatch.setattr(workbench_route, "_CALLBACK_DRAIN_IMMEDIATE_LOCK_POLL_S", 0.02)
+
+        sent: list[str] = []
+        monkeypatch.setattr(
+            workbench_queue,
+            "_send_prompt",
+            lambda _sid, prompt, _cwd=None: sent.append(prompt) or True,
+        )
+
+        # 1. 短暂持锁（0.08s < 0.3s）：immediate=true 等待锁释放后投递成功；immediate=false 不阻塞直返 injecting
+        _make_queued_job("disp-rest-lock-1", snippet="lock ok", task_summary="lock task")
+        locked_evt = threading.Event()
+        release_evt = threading.Event()
+
+        def _hold_briefly() -> None:
+            with workbench_queue.cross_process_inject_guard(TEST_SID) as acquired:
+                assert acquired is True
+                locked_evt.set()
+                release_evt.wait(timeout=2.0)
+
+        holder = threading.Thread(target=_hold_briefly, daemon=True)
+        holder.start()
+        assert locked_evt.wait(timeout=2.0)
+
+        auto_resp = client.post(f"/api/workbench/sessions/{TEST_SID}/callback-inbox/drain")
+        assert auto_resp.status_code == 200
+        assert auto_resp.json()["delivered"] is False
+        assert auto_resp.json()["reason"] == "injecting"
+
+        releaser = threading.Timer(0.08, release_evt.set)
+        releaser.daemon = True
+        releaser.start()
+        imm_resp = client.post(
+            f"/api/workbench/sessions/{TEST_SID}/callback-inbox/drain?immediate=true"
+        )
+        holder.join(timeout=2.0)
+        assert imm_resp.status_code == 200
+        assert imm_resp.json()["delivered"] is True
+        assert imm_resp.json()["delivered_job_ids"] == ["disp-rest-lock-1"]
+        assert len(sent) == 1
+
+        # 2. 长时间持锁（超过 0.3s 有界窗口）：immediate=true 仍安全返回 reason=injecting 不死等
+        _make_queued_job("disp-rest-lock-2", snippet="lock timeout", task_summary="lock timeout")
+        locked2 = threading.Event()
+        release2 = threading.Event()
+
+        def _hold_long() -> None:
+            with workbench_queue.cross_process_inject_guard(TEST_SID) as acquired:
+                assert acquired is True
+                locked2.set()
+                release2.wait(timeout=2.0)
+
+        holder2 = threading.Thread(target=_hold_long, daemon=True)
+        holder2.start()
+        assert locked2.wait(timeout=2.0)
+        try:
+            timeout_resp = client.post(
+                f"/api/workbench/sessions/{TEST_SID}/callback-inbox/drain?immediate=true"
+            )
+            assert timeout_resp.status_code == 200
+            assert timeout_resp.json()["delivered"] is False
+            assert timeout_resp.json()["reason"] == "injecting"
+            assert len(sent) == 1
+        finally:
+            release2.set()
+            holder2.join(timeout=2.0)

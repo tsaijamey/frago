@@ -137,7 +137,11 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
     )
     from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-    native_sid = session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
+    native_sid = (
+        session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
+        if slot_key and slot_key != conv_key
+        else session_id_for_conv_kernel(conv_key, kernel)
+    )
     adapter = get_kernel_session_adapter(kernel)
 
     if kernel == "opencode":
@@ -231,7 +235,11 @@ def watch_poll(
         from frago.session import opencode_store
         from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-        native_sid = session_id_for_conv_kernel(conv_key, "opencode", slot_key=slot_key)
+        native_sid = (
+            session_id_for_conv_kernel(conv_key, "opencode", slot_key=slot_key)
+            if slot_key and slot_key != conv_key
+            else session_id_for_conv_kernel(conv_key, "opencode")
+        )
         turn = opencode_store.latest_turn(native_sid)
         if turn is not None:
             pseudo_mtime = (
@@ -266,7 +274,11 @@ def watch_poll(
     )
     from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-    native_sid = session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
+    native_sid = (
+        session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
+        if slot_key and slot_key != conv_key
+        else session_id_for_conv_kernel(conv_key, kernel)
+    )
     adapter = get_kernel_session_adapter(kernel)
     path = adapter.locate_transcript(native_sid)
     if path is None:
@@ -346,11 +358,12 @@ def resolve_conv_session_id(svc: Any, conv_key: str) -> str:
                 session_id_for_conv_kernel,
             )
 
+            slot_key = _active_slot_key_for_conv(svc, conv_key)
             resolved = str(
-                session_id_for_conv_kernel(
-                    conv_key,
-                    kernel,
-                    slot_key=_active_slot_key_for_conv(svc, conv_key),
+                (
+                    session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
+                    if slot_key and slot_key != conv_key
+                    else session_id_for_conv_kernel(conv_key, kernel)
                 )
                 or ""
             ).strip()

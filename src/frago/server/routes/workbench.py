@@ -4649,6 +4649,10 @@ async def get_workbench_session_callback_inbox(sid: str) -> dict[str, Any]:
     return {"sid": sid, **payload}
 
 
+_CALLBACK_DRAIN_IMMEDIATE_LOCK_WAIT_S = 0.5
+_CALLBACK_DRAIN_IMMEDIATE_LOCK_POLL_S = 0.05
+
+
 @router.post("/workbench/sessions/{sid}/callback-inbox/drain")
 async def drain_workbench_session_callback_inbox(
     sid: str,
@@ -4658,7 +4662,8 @@ async def drain_workbench_session_callback_inbox(
 
     - ``immediate=False``（默认，供后台子任务完成唤醒）：遵守 ``CALLBACK_INBOX_DEBOUNCE_MS``（400ms）
       空闲防抖窗口；窗口未满时在服务端挂单次可重置延迟定时器，令并发完成的多个子任务合批投递。
-    - ``immediate=True``（供人工显式触发）：跳过防抖等待（``debounce_ms=0``），在满足门禁时立即投递。
+    - ``immediate=True``（供人工显式触发）：跳过防抖等待（``debounce_ms=0``）；若恰逢后台
+      防抖收尾短暂持有注入互斥锁，按 ``session_inject_lock`` 同款有界窗口短暂退避重试。
     """
     from frago.session import async_dispatch
 
@@ -4669,6 +4674,16 @@ async def drain_workbench_session_callback_inbox(
             sid,
             debounce_ms=effective_debounce_ms,
         )
+        if immediate and outcome.get("reason") == "injecting":
+            deadline = time.monotonic() + max(0.0, _CALLBACK_DRAIN_IMMEDIATE_LOCK_WAIT_S)
+            poll_s = max(0.01, _CALLBACK_DRAIN_IMMEDIATE_LOCK_POLL_S)
+            while outcome.get("reason") == "injecting" and time.monotonic() < deadline:
+                await asyncio.sleep(poll_s)
+                outcome = await asyncio.to_thread(
+                    callback_inbox_dispatcher.try_deliver_callback_inbox,
+                    sid,
+                    debounce_ms=effective_debounce_ms,
+                )
     except UnknownSessionFamily as e:
         raise HTTPException(
             status_code=404,

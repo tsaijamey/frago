@@ -323,32 +323,38 @@ def try_deliver_callback_inbox(
         if sent:
             cancel_debounced_callback_drain(sid)
             async_dispatch.finalize_claimed_callbacks(sid, to_send, success=True)
-            broadcast_callback_inbox_updated(sid, reason="callback_inbox_delivered")
-            broadcast_dispatch_updated(
-                sid,
-                job_id=to_send[-1].job_id if to_send else None,
-            )
-            return {
+            broadcast_kind = "delivered"
+            broadcast_reason = "callback_inbox_delivered"
+            broadcast_job_id = to_send[-1].job_id if to_send else None
+            outcome = {
                 "delivered": True,
                 "reason": "delivered",
                 "delivered_job_ids": [j.job_id for j in claimed],
                 "count": len(to_send),
             }
+        else:
+            async_dispatch.finalize_claimed_callbacks(
+                sid,
+                to_send,
+                success=False,
+                reason=send_err or "Target session did not accept callback batch",
+            )
+            broadcast_kind = "retry"
+            broadcast_reason = "callback_inbox_retry"
+            broadcast_job_id = None
+            outcome = {
+                "delivered": False,
+                "reason": "send_failed",
+                "error": send_err or "not_accepted",
+                "delivered_job_ids": [j.job_id for j in already_delivered],
+                "count": 0,
+            }
 
-        async_dispatch.finalize_claimed_callbacks(
-            sid,
-            to_send,
-            success=False,
-            reason=send_err or "Target session did not accept callback batch",
-        )
-        broadcast_callback_inbox_updated(sid, reason="callback_inbox_retry")
-        return {
-            "delivered": False,
-            "reason": "send_failed",
-            "error": send_err or "not_accepted",
-            "delivered_job_ids": [j.job_id for j in already_delivered],
-            "count": 0,
-        }
+    # 广播放在释放 cross_process_inject_guard 之后，缩短临界区持锁时间
+    broadcast_callback_inbox_updated(sid, reason=broadcast_reason)
+    if broadcast_kind == "delivered":
+        broadcast_dispatch_updated(sid, job_id=broadcast_job_id)
+    return outcome
 
 
 def _build_callback_inbox_ws_message(
