@@ -15,6 +15,7 @@ Based on ~/.frago/config.json configuration written by `frago init`:
 import contextlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1052,12 +1053,24 @@ def should_use_ccr(config: dict | None, force_ccr: bool = False) -> tuple[bool, 
 
 # 动词名 → frago agent 的常驻会话子命令（实现在 drive_command）及身份自查子命令。
 _AGENT_SUBCOMMANDS = frozenset({"start", "send", "peek", "ls", "stop", "attach", "self", "whoami", "list-types"})
-# 常见子命令误写拦截名单（#124，PM-RELEASE-20261204-AGENT-CLI-TYPO-GUARD-1）：
-# 仅在无 --prompt-file / --resume 且仅有单个位置参数时拦截，避免误派空转 Worker。
+# 常见子命令误写拦截名单（#124 + PM-RELEASE-20261224-AGENT-STATUS-RECURSION-1）：
+# 在无 --prompt-file / --resume 时覆盖单词、带开关、两词与实体 ID 形态，防止误派空转 Worker。
 _AGENT_TYPO_SUBCOMMANDS = frozenset({
     "status", "list", "ls", "ps", "help", "stop", "kill",
     "logs", "cancel", "info", "show", "version",
 })
+# Frago 会话 / 派发 / 定时任务 / 认领把手等实体 ID 形态（C2 规则 4）
+_AGENT_ENTITY_ID_RE = re.compile(
+    r"^(?:"
+    r"core_[A-Za-z0-9_-]+"
+    r"|disp-[A-Za-z0-9_-]+"
+    r"|sch_[A-Za-z0-9_-]+"
+    r"|ses_[A-Za-z0-9_-]+"
+    r"|webui-[A-Za-z0-9_-]+"
+    r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|[0-9a-fA-F]{8,}"
+    r")$"
+)
 # 隐藏的默认命令名：承载原 `frago agent <prompt> [options]` 全部逻辑。
 _DEFAULT_RUN_CMD = "__run__"
 
@@ -1072,31 +1085,101 @@ class AgentGroup(AgentFriendlyGroup):
     其余一切（选项开头、裸 prompt、空参）原样转交隐藏的默认命令，保证旧用法零破坏。
     """
 
+    def _run_option_sets(self) -> tuple[frozenset[str], frozenset[str]]:
+        """按 `_DEFAULT_RUN_CMD` 真实 Click 选项表区分无值开关与带值选项，避免前置选项绕过。"""
+        run_cmd = self.commands.get(_DEFAULT_RUN_CMD)
+        flag_opts: set[str] = {"--help", "-h"}
+        value_opts: set[str] = set()
+        if run_cmd is not None:
+            for param in run_cmd.params:
+                if isinstance(param, click.Option):
+                    bucket = flag_opts if param.is_flag else value_opts
+                    bucket.update(param.opts)
+                    bucket.update(param.secondary_opts)
+        return frozenset(flag_opts), frozenset(value_opts)
+
+    def _extract_positionals_for_typo_guard(
+        self, args: list[str]
+    ) -> tuple[bool, list[tuple[int, str]]]:
+        """剥离 `agent_run` 已知选项（含前置与交错选项），返回 `(has_explicit_input, positionals)`。"""
+        flag_opts, value_opts = self._run_option_sets()
+        has_explicit_input = False
+        positionals: list[tuple[int, str]] = []
+        i = 0
+        after_double_dash = False
+        while i < len(args):
+            tok = args[i]
+            if after_double_dash:
+                positionals.append((i, tok))
+                i += 1
+                continue
+            if tok == "--":
+                after_double_dash = True
+                i += 1
+                continue
+            if (
+                tok == "--prompt-file"
+                or tok.startswith("--prompt-file=")
+                or tok == "--resume"
+                or tok.startswith("--resume=")
+            ):
+                has_explicit_input = True
+            if tok in value_opts:
+                i += 2
+                continue
+            if tok.startswith("-"):
+                opt_head = tok.split("=", 1)[0]
+                if opt_head in value_opts or tok in flag_opts:
+                    i += 1
+                    continue
+                # 未知选项（例如误敲的 `--limit`、`--all`）不作为位置词吞掉，保留给紧邻开关规则判断
+                i += 1
+                continue
+            positionals.append((i, tok))
+            i += 1
+        return has_explicit_input, positionals
+
     def parse_args(self, ctx, args):
         if args and (args[0] in _AGENT_SUBCOMMANDS or args[0] in ("--help", "-h")):
             return super().parse_args(ctx, args)
-        # PM-RELEASE-20261204-AGENT-CLI-TYPO-GUARD-1（#124）：
-        # 拦截敲错的单个子命令词（如 `frago agent status` / `frago agent list`），防止被当成裸 prompt 派出空转 Worker。
-        has_explicit_input = any(
-            a == "--prompt-file"
-            or a.startswith("--prompt-file=")
-            or a == "--resume"
-            or a.startswith("--resume=")
-            for a in args
-        )
-        if not has_explicit_input and args and not args[0].startswith("-"):
-            positionals = [a for a in args if not a.startswith("-")]
-            if len(positionals) == 1 and positionals[0].strip().lower() in (
-                _AGENT_TYPO_SUBCOMMANDS | _AGENT_SUBCOMMANDS
-            ):
-                bad = positionals[0].strip()
-                raise click.UsageError(
-                    f"未知子命令 '{bad}'（已拦截，未派出后台 Worker）。\n"
-                    f"合法子命令：{', '.join(sorted(_AGENT_SUBCOMMANDS))}；"
-                    "查看会话列表请用 `frago session list` 或 `frago agent ls`。\n"
-                    "若您确实要将该词作为任务内容执行，请使用 `--prompt-file` 传入或写明完整任务句子。",
-                    ctx=ctx,
+        # PM-RELEASE-20261204-AGENT-CLI-TYPO-GUARD-1（#124）+
+        # PM-RELEASE-20261224-AGENT-STATUS-RECURSION-1（C2）：
+        # 先按 `agent_run` 已知选项表剥离前置/交错选项再提取位置参数，覆盖：
+        # 1) 单位置词（`frago agent status` / `frago agent --json status`）；
+        # 2) 首位置词紧跟 `-` 开关（`frago agent list --limit 10` / `frago agent "list --limit 10 --all"`）；
+        # 3) 两词 `<typo> <target>`（`frago agent status core_xxx` / `frago agent "status core_xxx"`）；
+        # 4) 3 词及以上但第 2 词呈 Frago 实体 ID 形态（`core_*`/`ses_*`/`webui-*`/`disp-*`/`sch_*`/UUID/8+ hex）。
+        has_explicit_input, positionals = self._extract_positionals_for_typo_guard(args)
+        if not has_explicit_input and positionals:
+            first_idx, first_pos = positionals[0]
+            tokens = [word for _, pos in positionals for word in pos.split()]
+            if tokens and tokens[0].lower() in (_AGENT_TYPO_SUBCOMMANDS | _AGENT_SUBCOMMANDS):
+                first_pos_is_single_word = len(first_pos.split()) == 1
+                next_arg_is_flag = (
+                    first_pos_is_single_word
+                    and first_idx + 1 < len(args)
+                    and args[first_idx + 1].startswith("-")
                 )
+                second_token_is_flag = len(tokens) >= 2 and tokens[1].startswith("-")
+                second_token_is_entity_id = len(tokens) >= 2 and bool(
+                    _AGENT_ENTITY_ID_RE.match(tokens[1])
+                )
+                if (
+                    len(tokens) == 1
+                    or next_arg_is_flag
+                    or second_token_is_flag
+                    or len(tokens) == 2
+                    or second_token_is_entity_id
+                ):
+                    bad = tokens[0]
+                    raise click.UsageError(
+                        f"未知子命令 '{bad}'（已拦截，未派出后台 Worker）。\n"
+                        f"合法子命令：{', '.join(sorted(_AGENT_SUBCOMMANDS))}；\n"
+                        "只读查状态/查看会话请用：`frago session list`、`frago session show <id>`、"
+                        "`frago agent ls`、`frago agent peek <name>`。\n"
+                        "若您确实要将该内容作为任务提示词执行，请使用 `--prompt-file` 传入或写明完整任务句子。",
+                        ctx=ctx,
+                    )
         # 旧的裸 prompt / 选项在前 / 空参 → 默认命令，参数原样透传。
         return super().parse_args(ctx, [_DEFAULT_RUN_CMD, *args])
 
@@ -1341,17 +1424,23 @@ def agent_run(
         click.echo("Error: prompt cannot be empty", err=True)
         sys.exit(1)
 
-    # 执行职能技术性否决（PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1）：
+    # 执行职能与角色递归技术性否决（PM-RELEASE-20261202-EMPLOYEE-ROLE-TYPE-1 +
+    # PM-RELEASE-20261224-AGENT-STATUS-RECURSION-1）：
     # 置于 --resume 解析之前，全量覆盖新开、--resume、--wait/--async、--prompt-file 与 CoreAgent/tmux 模式。
     from frago.employee.service import (
         CloneRecursionForbiddenError,
         ExecutionRoleDispatchForbiddenError,
+        WorkerRecursionForbiddenError,
         check_execution_role_worker_dispatch_guard,
     )
 
     try:
-        check_execution_role_worker_dispatch_guard(callback_session_id)
-    except (CloneRecursionForbiddenError, ExecutionRoleDispatchForbiddenError) as exc:
+        check_execution_role_worker_dispatch_guard(callback_session_id, action="frago agent")
+    except (
+        WorkerRecursionForbiddenError,
+        CloneRecursionForbiddenError,
+        ExecutionRoleDispatchForbiddenError,
+    ) as exc:
         if json_out:
             click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
         else:

@@ -1572,6 +1572,12 @@ def send_cmd(
         cwd_hint=os.getcwd(),
         wait=True,
     )
+    caller_role = os.environ.get("FRAGO_AGENT_ROLE", "").strip().lower() or None
+    if not caller_role:
+        from frago.employee.service import resolve_caller_clone_depth
+
+        if resolve_caller_clone_depth() >= 1:
+            caller_role = "employee_clone"
 
     try:
         if interrupt:
@@ -1580,6 +1586,7 @@ def send_cmd(
                 message=clean_msg,
                 source="cli",
                 origin="terminal",
+                caller_role=caller_role,
                 runtime_ops=hooks,
             )
         else:
@@ -1588,6 +1595,7 @@ def send_cmd(
                 message=clean_msg,
                 source="cli",
                 origin="terminal",
+                caller_role=caller_role,
                 runtime_ops=hooks,
             )
     except (

@@ -470,6 +470,10 @@ class SessionOntologyService:
             raise ActionContractError(
                 "Caller bearing SubtaskWorkerRole is strictly prohibited from dispatching cross-session sends."
             )
+        if caller_role == "employee_clone":
+            raise ActionContractError(
+                "Caller bearing employee_clone (depth >= 1) is strictly prohibited from dispatching cross-session sends."
+            )
         if is_async_callback:
             raise ActionContractError(
                 "CallbackDeliveryProcess MUST NOT be enqueued into human Next Task queue."
@@ -750,6 +754,10 @@ class SessionOntologyService:
         if caller_is_worker or caller_role in {"worker", "SubtaskWorkerRole"}:
             raise ActionContractError(
                 "Caller bearing SubtaskWorkerRole is strictly prohibited from interrupting sessions."
+            )
+        if caller_role == "employee_clone":
+            raise ActionContractError(
+                "Caller bearing employee_clone (depth >= 1) is strictly prohibited from interrupting sessions."
             )
 
         ops = self._resolve_ops(runtime_ops)

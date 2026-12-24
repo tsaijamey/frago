@@ -597,6 +597,8 @@
         "context_type": "AgentSessionProcess",
         "current_code_locations": [
           "src/frago/cli/agent_command.py",
+          "src/frago/cli/session_commands.py",
+          "src/frago/employee/service.py",
           "src/frago/agent_driver/pool.py"
         ],
         "description": "子任务执行角色（Worker）：由 frago agent 拉起，专注完成有界子任务并通过 attach 交回产物，禁止再拉起下级会话。"

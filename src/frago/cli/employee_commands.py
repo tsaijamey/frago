@@ -1292,6 +1292,7 @@ def employee_invoke(
     """Invoke a domain employee guarded by the `invoke_domain_employee` kinetic contract."""
     from frago.employee.service import (
         CloneRecursionForbiddenError,
+        WorkerRecursionForbiddenError,
         check_clone_recursion_guard,
     )
     from frago.session.async_dispatch import (
@@ -1301,7 +1302,7 @@ def employee_invoke(
 
     try:
         check_clone_recursion_guard(callback_session_id, action="frago employee invoke")
-    except CloneRecursionForbiddenError as exc:
+    except (WorkerRecursionForbiddenError, CloneRecursionForbiddenError) as exc:
         if as_json:
             click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
         else:
@@ -1501,6 +1502,7 @@ def employee_ask(
     """向同侪领域员工发起协查提问（在会话内默认非阻塞派发并自动回投结果至当前会话流，加 `--wait` 转为同步等待）。"""
     from frago.employee.service import (
         CloneRecursionForbiddenError,
+        WorkerRecursionForbiddenError,
         check_clone_recursion_guard,
     )
     from frago.session.async_dispatch import (
@@ -1510,7 +1512,7 @@ def employee_ask(
 
     try:
         check_clone_recursion_guard(callback_session_id, action="frago employee ask")
-    except CloneRecursionForbiddenError as exc:
+    except (WorkerRecursionForbiddenError, CloneRecursionForbiddenError) as exc:
         if as_json:
             click.echo(json.dumps(exc.to_json_payload(), ensure_ascii=False))
         else:
@@ -1916,6 +1918,7 @@ def employee_clone(
         CloneRecursionForbiddenError,
         CloneRoutingError,
         ManagementRoleCloneForbiddenError,
+        WorkerRecursionForbiddenError,
         check_employee_clone_dispatch_guard,
         resolve_and_validate_clone_routing,
     )
@@ -1941,10 +1944,11 @@ def employee_clone(
 
     merged_kernel = _merge_harness_and_agent_type(agent_type, harness)
 
-    # 三道防套娃硬闸（硬闸 1：depth=1 禁递归；硬闸 2：管理岗禁起分身；非执行岗禁起分身）——全部退出码 3
+    # 四道防套娃硬闸（硬闸 0：Worker 禁递归；硬闸 1：depth=1 禁递归；硬闸 2：管理岗禁起分身；非执行岗禁起分身）——全部退出码 3
     try:
         record = check_employee_clone_dispatch_guard(callback_session_id)
     except (
+        WorkerRecursionForbiddenError,
         CloneRecursionForbiddenError,
         ManagementRoleCloneForbiddenError,
         CloneCallerNotExecutionError,

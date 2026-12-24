@@ -904,7 +904,7 @@
       },
       "action": {
         "type": "inject_literal",
-        "text": "【判后动与三档快速响应 MUST】先按功能判四形态：命令→照字面进第 3 档严谨执行｜真提问与模糊句→进第 2 档有界只读速查（15–30s 基线，`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo/schedule/agent status`、`frago session search --no-expand`/`ask`，物理只读零副作用、严禁误派后台 Worker，模糊句答完末留「需要我按这个结果去调整吗？」）｜反问质疑→立刻定位修正撤回不递菜单｜宣泄→最短回复。复合句「先查 X 再做 Y」走两段接力：先 30s 内快查亮出 X 事实与出处；Y 涉高风险/不可逆或 X 有歧义则停下确认，清晰无歧义且低风险可逆则热传递证据包免重复查证。全文：frago book prompt-form-protocol"
+        "text": "【判后动与三档快速响应 MUST】先按功能判四形态：命令→照字面进第 3 档严谨执行｜真提问与模糊句→进第 2 档有界只读速查（15–30s 基线，`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo list`、`frago schedule list`、`frago agent ls`、`frago session list`/`show`、`frago session search --no-expand`/`ask`，物理只读零副作用、严禁误派后台 Worker，模糊句答完末留「需要我按这个结果去调整吗？」）｜反问质疑→立刻定位修正撤回不递菜单｜宣泄→最短回复。复合句「先查 X 再做 Y」走两段接力：先 30s 内快查亮出 X 事实与出处；Y 涉高风险/不可逆或 X 有歧义则停下确认，清晰无歧义且低风险可逆则热传递证据包免重复查证。全文：frago book prompt-form-protocol"
       },
       "dedup_scope": "always",
       "priority": 180,

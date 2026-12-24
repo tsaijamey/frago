@@ -401,6 +401,7 @@ def drive_start(
         CloneRecursionForbiddenError,
         CloneRoutingError,
         ExecutionRoleDispatchForbiddenError,
+        WorkerRecursionForbiddenError,
         check_execution_role_worker_dispatch_guard,
         resolve_and_validate_session_routing,
     )
@@ -413,8 +414,12 @@ def drive_start(
     from frago.ontology.runtime import ROLE_MAIN, is_kernel_disabled
 
     try:
-        check_execution_role_worker_dispatch_guard()
-    except (CloneRecursionForbiddenError, ExecutionRoleDispatchForbiddenError) as exc:
+        check_execution_role_worker_dispatch_guard(action="frago agent start")
+    except (
+        WorkerRecursionForbiddenError,
+        CloneRecursionForbiddenError,
+        ExecutionRoleDispatchForbiddenError,
+    ) as exc:
         click.echo(exc.message, err=True)
         sys.exit(3)
 
@@ -632,12 +637,20 @@ def drive_send(
     from frago.employee.service import (
         CloneRecursionForbiddenError,
         ExecutionRoleDispatchForbiddenError,
+        WorkerRecursionForbiddenError,
         check_execution_role_worker_dispatch_guard,
     )
 
     try:
-        check_execution_role_worker_dispatch_guard(callback_session_id)
-    except (CloneRecursionForbiddenError, ExecutionRoleDispatchForbiddenError) as exc:
+        check_execution_role_worker_dispatch_guard(
+            callback_session_id,
+            action="frago agent send",
+        )
+    except (
+        WorkerRecursionForbiddenError,
+        CloneRecursionForbiddenError,
+        ExecutionRoleDispatchForbiddenError,
+    ) as exc:
         click.echo(exc.message, err=True)
         sys.exit(3)
 

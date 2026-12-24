@@ -35,7 +35,7 @@
 ## 三档响应分层（合并快速响应与长程执行）
 
 1. **第 1 档 · 秒级上下文直答（3–8 秒）**：当前对话、首屏语境、近期活跃事项或业务词汇表已有明确答案，直接作答，不触发外部检索、不派后台任务。
-2. **第 2 档 · 有界只读快查（15–30 秒基线）**：缺一手证据但属于只读问询、状态/列表/待办核对或知识查证（含模糊边界句），直接走零副作用的有界只读速查与统一快查入口（`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo/schedule/agent status`、`frago session search --no-expand`、`frago session ask`），拼包严格受体量预算保护（`Tok/1.5`：`<30k` 固定序全拼、`30k–50k` 冷查 Top-15、`>50k` 与业务数据目录硬锁 `≤25k`），严禁拉起重量级后台 Worker，物理锁死零写盘零副作用，答完即停。
+2. **第 2 档 · 有界只读快查（15–30 秒基线）**：缺一手证据但属于只读问询、状态/列表/待办核对或知识查证（含模糊边界句），直接走零副作用的有界只读速查与统一快查入口（`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo list`、`frago schedule list`、`frago agent ls`、`frago session list`/`show`、`frago session search --no-expand`、`frago session ask`），拼包严格受体量预算保护（`Tok/1.5`：`<30k` 固定序全拼、`30k–50k` 冷查 Top-15、`>50k` 与业务数据目录硬锁 `≤25k`），严禁拉起重量级后台 Worker，物理锁死零写盘零副作用，答完即停。
 3. **第 3 档 · 长程严谨后台执行**：涉及状态变更（写代码、改文件、改配置/账本、发外部消息）、重度源码检索、多步工具编排或需独立交叉验收，走既有严谨执行与终态回读闭环。
 
 ## 复合句「先查 X 再做 Y」两段接力协议

@@ -1179,7 +1179,7 @@ class EmployeeOntologyService:
                 "  - **第 1 档（秒级上下文直答，3–8 秒）**：当前对话、首屏语境、近期活跃事项或业务词汇表已有明确答案，当场直答。"
             )
             lines.append(
-                "  - **第 2 档（有界轻量只读速查，15–30 秒基线 · 明确放行）**：缺一手证据但属于只读问询（查状态/列表/待办、查单域或跨多域知识、查产物位置、追溯历史结论）时，**允许直接在当前会话执行零副作用有界只读速查**（最多 3 条轻量只读命令或 1 次统一快查入口：`frago def search` / `frago def pack` / `frago def recall` / `frago def ask` / `frago <domain> find` / `frago context data:<关键词>` / `frago todo list` / `frago schedule list` / `frago agent status` / `frago session search --no-expand` / `frago session ask`；拼包严格按 `Tok/1.5` 封顶：`<30k` 全拼、`30k–50k` 冷查 Top-15、`>50k` 与业务数据目录硬锁 `≤25k`），答完即停，**严禁将短问询误派后台 Worker**。"
+                "  - **第 2 档（有界轻量只读速查，15–30 秒基线 · 明确放行）**：缺一手证据但属于只读问询（查状态/列表/待办、查单域或跨多域知识、查产物位置、追溯历史结论）时，**允许直接在当前会话执行零副作用有界只读速查**（最多 3 条轻量只读命令或 1 次统一快查入口：`frago def search` / `frago def pack` / `frago def recall` / `frago def ask` / `frago <domain> find` / `frago context data:<关键词>` / `frago todo list` / `frago schedule list` / `frago agent ls` / `frago session list` / `frago session show` / `frago session search --no-expand` / `frago session ask`；拼包严格按 `Tok/1.5` 封顶：`<30k` 全拼、`30k–50k` 冷查 Top-15、`>50k` 与业务数据目录硬锁 `≤25k`），答完即停，**严禁将短问询误派后台 Worker**。"
             )
             lines.append(
                 "  - **第 3 档（长程严谨后台执行）**：涉及改代码、写文件、改配置/账本、发外部消息、重度翻源码、多步编排或独立验收时，按上方红线路由对口同侪或派发 Worker 完成并验收。"
@@ -1198,7 +1198,7 @@ class EmployeeOntologyService:
             )
             lines.append("【三档响应分层、入口四形态与复合句两段接力】")
             lines.append(
-                "  - **第 1 档（上下文直答）**：已有明确答案当场直答；**第 2 档（15–30 秒有界只读速查）**：纯问询或模糊句走零副作用速查（`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo/schedule/agent status`、`frago session search --no-expand`/`ask`；`>50k` 域与数据目录硬锁 `≤25k` `Tok/1.5`），只答不动并在模糊句末尾交还动手权；**第 3 档（严谨执行）**：明确状态变更按本岗规范闭环交付。遇「先查 X 再做 Y」复合句，前段 X 30 秒内亮证据，后段 Y 高风险/有歧义则停下确认，清晰无歧义且低风险可逆则复用前段证据包推进。"
+                "  - **第 1 档（上下文直答）**：已有明确答案当场直答；**第 2 档（15–30 秒有界只读速查）**：纯问询或模糊句走零副作用速查（`frago def search/pack/recall/ask`、`frago <domain> find`、`frago context data:`、`frago todo list`、`frago schedule list`、`frago agent ls`、`frago session list`/`show`、`frago session search --no-expand`/`ask`；`>50k` 域与数据目录硬锁 `≤25k` `Tok/1.5`），只答不动并在模糊句末尾交还动手权；**第 3 档（严谨执行）**：明确状态变更按本岗规范闭环交付。遇「先查 X 再做 Y」复合句，前段 X 30 秒内亮证据，后段 Y 高风险/有歧义则停下确认，清晰无歧义且低风险可逆则复用前段证据包推进。"
             )
         else:
             lines.append("【职能定位：待确认（尚未配置 role_type）】")
@@ -2272,8 +2272,20 @@ def ensure_builtin_desktop_operator_employee(
 
 EXECUTION_ROLE_DISPATCH_FORBIDDEN_CODE: str = "EXECUTION_ROLE_DISPATCH_FORBIDDEN"
 CLONE_RECURSION_FORBIDDEN_CODE: str = "CLONE_RECURSION_FORBIDDEN"
+WORKER_RECURSION_FORBIDDEN_CODE: str = "WORKER_RECURSION_FORBIDDEN"
 MANAGEMENT_ROLE_CLONE_FORBIDDEN_CODE: str = "MANAGEMENT_ROLE_CLONE_FORBIDDEN"
 CLONE_CALLER_NOT_EXECUTION_CODE: str = "CLONE_CALLER_NOT_EXECUTION"
+
+
+def format_worker_recursion_forbidden_message(action: str = "dispatch") -> str:
+    """硬闸 0（SubtaskWorkerRole 本体契约）：FRAGO_AGENT_ROLE=worker 禁止再派发或驱动下级会话。"""
+    return (
+        f"【已拒绝：子任务执行角色（SubtaskWorkerRole）禁止再派发下级会话】"
+        f"当前会话带有 `FRAGO_AGENT_ROLE=worker`，本次动作（{action}）已被系统硬闸拦截。"
+        f"按本体契约，后台 Worker 仅负责在当前会话内直接完成有界子任务并交回产物，"
+        f"严禁再调用 `frago agent`、`frago agent start/send`、`frago employee invoke/ask/clone` 或 `frago session send` 派生或驱动其他会话。"
+        f"若需只读查询状态，请改用 `frago session list`、`frago session show <id>`、`frago agent ls` 或 `frago agent peek <name>`。"
+    )
 
 
 def format_execution_role_dispatch_forbidden_message(member_post_id: str) -> str:
@@ -2330,6 +2342,26 @@ class ExecutionRoleDispatchForbiddenError(PermissionError):
             "error_code": self.error_code,
             "employee_id": self.employee_id,
             "role_type": self.role_type,
+            "message": self.message,
+        }
+
+
+class WorkerRecursionForbiddenError(PermissionError):
+    """SubtaskWorkerRole（FRAGO_AGENT_ROLE=worker）尝试再次派发或驱动下级会话时抛出的技术性否决异常（硬闸 0）。"""
+
+    def __init__(self, *, action: str = "dispatch") -> None:
+        self.agent_role = "worker"
+        self.action = action
+        self.error_code = WORKER_RECURSION_FORBIDDEN_CODE
+        self.message = format_worker_recursion_forbidden_message(action=action)
+        super().__init__(self.message)
+
+    def to_json_payload(self) -> dict[str, Any]:
+        return {
+            "status": "error",
+            "error_code": self.error_code,
+            "agent_role": self.agent_role,
+            "action": self.action,
             "message": self.message,
         }
 
@@ -2542,13 +2574,28 @@ def resolve_caller_clone_depth(
     return 0
 
 
+def check_worker_recursion_guard(
+    *,
+    action: str = "dispatch",
+) -> None:
+    """硬闸 0：落实 `SubtaskWorkerRole` 本体契约，禁止 `FRAGO_AGENT_ROLE=worker` 再派生下级会话。
+
+    判定真源严格保持为当前进程环境变量 `FRAGO_AGENT_ROLE == "worker"`，
+    严禁仅凭 `FRAGO_SESSION_ID` 在存储中 `origin=="worker"` 反查，以免误伤后台 watcher
+    在剥离父角色后调用 `_run_worker_turn_sync()` 启动目标 Worker。
+    """
+    if os.environ.get("FRAGO_AGENT_ROLE", "").strip().lower() == "worker":
+        raise WorkerRecursionForbiddenError(action=action)
+
+
 def check_clone_recursion_guard(
     callback_session_id: str | None = None,
     *,
     action: str = "dispatch",
     base_dir: Path | None = None,
 ) -> None:
-    """硬闸 1：若当前会话本身已是同岗分身（depth >= 1），拒绝一切再派发。"""
+    """硬闸 0 + 硬闸 1：拒绝 `SubtaskWorkerRole`（worker）及 1 层同岗分身（depth >= 1）的一切再派发。"""
+    check_worker_recursion_guard(action=action)
     depth = resolve_caller_clone_depth(callback_session_id)
     if depth >= 1:
         emp_id = resolve_caller_employee_id_for_guard(
@@ -2606,17 +2653,19 @@ def check_employee_clone_dispatch_guard(
 def check_execution_role_worker_dispatch_guard(
     callback_session_id: str | None = None,
     *,
+    action: str = "frago agent",
     base_dir: Path | None = None,
 ) -> None:
-    """技术性否决守卫：优先执行硬闸 1（分身禁递归），再执行硬闸 3（执行职能禁止派发裸 Worker）。
+    """技术性否决守卫：依次执行硬闸 0（Worker 禁递归）、硬闸 1（分身禁递归）与硬闸 3（执行职能禁止派发裸 Worker）。
 
+    - 当前会话为 `FRAGO_AGENT_ROLE=worker` -> 立即抛出 `WorkerRecursionForbiddenError`；
     - 当前会话为同岗分身（depth >= 1）-> 立即抛出 `CloneRecursionForbiddenError`；
     - `role_type == "execution"` -> 立即抛出 `ExecutionRoleDispatchForbiddenError`；
     - `role_type == "management"`、`role_type is None`（缺字段过渡态）、非员工会话 -> 放行。
     """
     check_clone_recursion_guard(
         callback_session_id,
-        action="frago agent",
+        action=action,
         base_dir=base_dir,
     )
     emp_id = resolve_caller_employee_id_for_guard(
