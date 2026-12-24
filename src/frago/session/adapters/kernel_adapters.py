@@ -14,13 +14,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
 import re
+import sqlite3
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from frago.session.unified_record import UnifiedRecord
+from frago.session.usage_tick import infer_context_window
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +35,7 @@ __all__ = [
     "AgySessionAdapter",
     "ClaudeCodeSessionAdapter",
     "CodexSessionAdapter",
+    "ContextWatermarkSnapshot",
     "CoreAgentSessionAdapter",
     "HarnessIdleVerdict",
     "KernelSessionAdapter",
@@ -37,6 +44,7 @@ __all__ = [
     "TurnCompletionVerdict",
     "get_kernel_session_adapter",
     "list_kernel_session_adapters",
+    "probe_context_watermark",
     "register_kernel_session_adapter",
 ]
 
@@ -77,6 +85,484 @@ class TurnCompletionVerdict:
     stale_bg_converged: bool = False
 
 
+@dataclass(frozen=True)
+class ContextWatermarkSnapshot:
+    """五内核统一只读上下文水位快照（严格复用 ``frago.session.usage_tick`` 唯一换算口径）。
+
+    - 未知模型且无显式窗口、或转录缺失用量时：``context_window=None, context_ratio=None, degraded=True``；
+    - 严禁除零，严禁使用硬编码假窗口伪造比例。
+    """
+
+    user_turns: int = 0
+    assistant_steps: int = 0
+    tool_calls: int = 0
+    context_tokens: int = 0
+    context_window: int | None = None
+    context_ratio: float | None = None
+    transcript_bytes: int = 0
+    model: str | None = None
+    degraded: bool = False
+
+
+def _empty_degraded_watermark(transcript_bytes: int = 0) -> ContextWatermarkSnapshot:
+    return ContextWatermarkSnapshot(
+        user_turns=0,
+        assistant_steps=0,
+        tool_calls=0,
+        context_tokens=0,
+        context_window=None,
+        context_ratio=None,
+        transcript_bytes=max(0, int(transcript_bytes)),
+        model=None,
+        degraded=True,
+    )
+
+
+def _snapshot_from_unified_records(
+    records: Sequence[UnifiedRecord],
+    *,
+    transcript_bytes: int = 0,
+    assistant_steps_override: int | None = None,
+    fallback_model: str | None = None,
+) -> ContextWatermarkSnapshot:
+    """Aggregate a unified record stream into `ContextWatermarkSnapshot` using `usage_tick` rules."""
+    user_turns = 0
+    tool_calls = 0
+    usage_ticks: list[dict[str, Any]] = []
+    finish_envelopes = 0
+    distinct_step_keys: set[str] = set()
+    detected_model: str | None = None
+
+    for rec in records:
+        kind = rec.kind
+        if kind == "user.say":
+            user_turns += 1
+        elif kind == "tool.call":
+            tool_calls += 1
+        elif kind == "usage.tick":
+            usage_ticks.append(rec.payload)
+        elif kind == "call.envelope" and rec.payload.get("phase") == "finish":
+            finish_envelopes += 1
+        if kind in ("agent.say", "agent.think", "tool.call"):
+            step_key = rec.id.split(":", 1)[0] if rec.id else (rec.group_id or "")
+            if step_key:
+                distinct_step_keys.add(step_key)
+        raw_m = rec.payload.get("model")
+        if isinstance(raw_m, str) and raw_m.strip():
+            detected_model = raw_m.strip()
+        elif kind == "session.state" and rec.payload.get("field") == "model":
+            to_m = rec.payload.get("to")
+            if isinstance(to_m, str) and to_m.strip():
+                detected_model = to_m.strip()
+
+    if assistant_steps_override is not None:
+        assistant_steps = max(0, int(assistant_steps_override))
+    elif finish_envelopes > 0:
+        assistant_steps = finish_envelopes
+    elif usage_ticks:
+        assistant_steps = len(usage_ticks)
+    else:
+        assistant_steps = len(distinct_step_keys)
+
+    if not usage_ticks:
+        return ContextWatermarkSnapshot(
+            user_turns=user_turns,
+            assistant_steps=assistant_steps,
+            tool_calls=tool_calls,
+            context_tokens=0,
+            context_window=None,
+            context_ratio=None,
+            transcript_bytes=max(0, int(transcript_bytes)),
+            model=detected_model or fallback_model,
+            degraded=True,
+        )
+
+    last_tick = usage_ticks[-1]
+    raw_tick_model = last_tick.get("model")
+    tick_model = (
+        raw_tick_model.strip()
+        if isinstance(raw_tick_model, str) and raw_tick_model.strip()
+        else None
+    )
+    model = tick_model or detected_model or fallback_model
+
+    raw_ctx = last_tick.get("context_tokens")
+    if isinstance(raw_ctx, int | float) and not isinstance(raw_ctx, bool) and raw_ctx >= 0:
+        context_tokens = int(raw_ctx)
+    else:
+        context_tokens = 0
+
+    raw_win = last_tick.get("context_window")
+    explicit_win = (
+        raw_win
+        if isinstance(raw_win, int | float) and not isinstance(raw_win, bool) and raw_win > 0
+        else None
+    )
+    context_window = infer_context_window(model, explicit_win)
+    if context_window is not None and context_window > 0:
+        context_ratio: float | None = context_tokens / context_window
+        degraded = False
+    else:
+        context_window = None
+        context_ratio = None
+        degraded = True
+
+    return ContextWatermarkSnapshot(
+        user_turns=user_turns,
+        assistant_steps=assistant_steps,
+        tool_calls=tool_calls,
+        context_tokens=context_tokens,
+        context_window=context_window,
+        context_ratio=context_ratio,
+        transcript_bytes=max(0, int(transcript_bytes)),
+        model=model,
+        degraded=degraded,
+    )
+
+
+def _file_size_safe(path: Path) -> int:
+    try:
+        return max(0, int(path.stat().st_size))
+    except OSError:
+        return 0
+
+
+def _probe_claude_like_watermark(target: Path | None) -> ContextWatermarkSnapshot:
+    if target is None or not target.is_file():
+        return _empty_degraded_watermark()
+    from frago.session.adapters.claude_code_records import to_unified
+
+    tx_bytes = _file_size_safe(target)
+    records = to_unified(target)
+    seen_assistant_ids: set[str] = set()
+    fallback_assistant_lines = 0
+    with contextlib.suppress(OSError), target.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(row, dict) or row.get("type") != "assistant":
+                continue
+            msg = row.get("message")
+            dedup = (
+                (msg.get("id") if isinstance(msg, dict) else None)
+                or row.get("requestId")
+                or row.get("uuid")
+            )
+            if dedup:
+                seen_assistant_ids.add(str(dedup))
+            else:
+                fallback_assistant_lines += 1
+    assistant_steps = len(seen_assistant_ids) + fallback_assistant_lines
+    return _snapshot_from_unified_records(
+        records,
+        transcript_bytes=tx_bytes,
+        assistant_steps_override=assistant_steps if assistant_steps > 0 else None,
+    )
+
+
+def _probe_agy_watermark(
+    session_id: str,
+    target: Path | None,
+    *,
+    allow_session_model_lookup: bool,
+) -> ContextWatermarkSnapshot:
+    if target is None or not target.is_file():
+        return _empty_degraded_watermark()
+    from frago.session import agy_store
+    from frago.session.adapters import agy_records
+
+    tx_bytes = _file_size_safe(target)
+    pending: dict[str, list[str]] = {}
+    usage = agy_records._Usage()
+    turn: str | None = None
+    drafts: list[Any] = []
+    planner_steps = 0
+    fallback_model: str | None = None
+    fallback_loaded = not allow_session_model_lookup
+
+    try:
+        raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return _empty_degraded_watermark(tx_bytes)
+
+    for line_no, raw in enumerate(raw_lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        if record.get("type") == agy_store.RECORD_PLANNER:
+            planner_steps += 1
+            raw_model = record.get("model")
+            if not (isinstance(raw_model, str) and raw_model.strip()) and not fallback_loaded:
+                fallback_model = agy_store.session_model(session_id)
+                fallback_loaded = True
+        produced, turn = agy_records._drafts_for(
+            record, line_no, turn, pending, usage, fallback_model
+        )
+        drafts.extend(produced)
+
+    records = [
+        UnifiedRecord(
+            id=d.id,
+            session_id=session_id,
+            group_id=d.group_id,
+            seq=idx,
+            ts=d.ts,
+            kind=d.kind,
+            agent_path=[],
+            payload=d.payload,
+            raw_available=d.raw_available,
+        )
+        for idx, d in enumerate(drafts)
+    ]
+    return _snapshot_from_unified_records(
+        records,
+        transcript_bytes=tx_bytes,
+        assistant_steps_override=planner_steps,
+        fallback_model=fallback_model,
+    )
+
+
+def _probe_codex_watermark(session_id: str, target: Path | None) -> ContextWatermarkSnapshot:
+    if target is None or not target.is_file():
+        return _empty_degraded_watermark()
+    from frago.session.adapters import codex_records
+
+    tx_bytes = _file_size_safe(target)
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return _empty_degraded_watermark(tx_bytes)
+
+    user_from_items = not codex_records.has_user_events(lines)
+    drafts: list[Any] = []
+    turn: str | None = None
+    last_total: Any = None
+    fallback_model: str | None = None
+    token_count_steps = 0
+
+    for line_no, raw in enumerate(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            record = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        outer = record.get("type")
+        payload = record.get("payload")
+        if outer == "turn_context" and isinstance(payload, dict):
+            raw_m = payload.get("model")
+            if isinstance(raw_m, str) and raw_m.strip():
+                fallback_model = raw_m.strip()
+        produced, turn = codex_records._drafts_for(
+            record, line_no, turn, user_from_items=user_from_items
+        )
+        for d in produced:
+            if d.kind == "usage.tick":
+                total = d.payload.get("total_tokens")
+                if total == last_total:
+                    continue
+                last_total = total
+                token_count_steps += 1
+            drafts.append(d)
+
+    records = [
+        UnifiedRecord(
+            id=d.id,
+            session_id=session_id,
+            group_id=d.group_id,
+            seq=idx,
+            ts=d.ts,
+            kind=d.kind,
+            agent_path=[],
+            payload=d.payload,
+            raw_available=d.raw_available,
+        )
+        for idx, d in enumerate(drafts)
+    ]
+    return _snapshot_from_unified_records(
+        records,
+        transcript_bytes=tx_bytes,
+        assistant_steps_override=token_count_steps if token_count_steps > 0 else None,
+        fallback_model=fallback_model,
+    )
+
+
+def _probe_opencode_watermark_from_db(
+    session_id: str,
+    db_file: Path,
+) -> ContextWatermarkSnapshot:
+    if not db_file.is_file():
+        return _empty_degraded_watermark()
+    from frago.session.adapters import opencode_records
+
+    conn: sqlite3.Connection | None = None
+    tx_bytes = 0
+    envelopes: list[Any] = []
+    parts_by_message: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    step_finishes = 0
+    try:
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        msg_rows = conn.execute(
+            "SELECT id, time_created, data FROM message "
+            "WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        msg_roles: dict[str, str] = {}
+        for msg_id, time_created, raw_data in msg_rows:
+            if isinstance(raw_data, str):
+                tx_bytes += len(raw_data.encode("utf-8"))
+                try:
+                    data = json.loads(raw_data)
+                except (ValueError, TypeError):
+                    data = {}
+            elif isinstance(raw_data, dict):
+                data = raw_data
+            else:
+                data = {}
+            if not isinstance(data, dict):
+                data = {}
+            role = str(data.get("role") or "assistant")
+            msg_roles[str(msg_id)] = role
+            time_block = data.get("time") if isinstance(data.get("time"), dict) else {}
+            envelopes.append(
+                opencode_records._Envelope(
+                    message_id=str(msg_id),
+                    role=role,
+                    time_created=int(time_created or 0),
+                    time_completed=(
+                        int(time_block["completed"])
+                        if isinstance(time_block.get("completed"), int | float)
+                        else None
+                    ),
+                    error=data.get("error") if isinstance(data.get("error"), dict) else None,
+                    model_id=(
+                        str(data["modelID"]).strip()
+                        if isinstance(data.get("modelID"), str) and data["modelID"].strip()
+                        else None
+                    ),
+                    provider_id=(
+                        str(data["providerID"]).strip()
+                        if isinstance(data.get("providerID"), str) and data["providerID"].strip()
+                        else None
+                    ),
+                    agent=(
+                        str(data["agent"]).strip()
+                        if isinstance(data.get("agent"), str) and data["agent"].strip()
+                        else None
+                    ),
+                    synthetic=False,
+                )
+            )
+        part_rows = conn.execute(
+            "SELECT id, message_id, time_created, time_updated, data FROM part "
+            "WHERE session_id = ? ORDER BY time_created ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        for part_id, msg_id, created, updated, raw_part in part_rows:
+            if isinstance(raw_part, str):
+                tx_bytes += len(raw_part.encode("utf-8"))
+                try:
+                    part = json.loads(raw_part)
+                except (ValueError, TypeError):
+                    continue
+            elif isinstance(raw_part, dict):
+                part = raw_part
+            else:
+                continue
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "step-finish":
+                step_finishes += 1
+            created_int = int(created) if isinstance(created, int | float) else 0
+            updated_int = int(updated) if isinstance(updated, int | float) else created_int
+            parts_by_message[str(msg_id)].append(
+                {
+                    "part": part,
+                    "role": msg_roles.get(str(msg_id), "assistant"),
+                    "message_id": str(msg_id),
+                    "time_created": created_int,
+                    "time_updated": updated_int,
+                    "part_id": str(part_id),
+                }
+            )
+    except sqlite3.Error:
+        return _empty_degraded_watermark()
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if not envelopes and not parts_by_message:
+        return _empty_degraded_watermark(tx_bytes)
+
+    drafts: list[Any] = []
+    for env in envelopes:
+        parts = parts_by_message.get(env.message_id, [])
+        counts = opencode_records._step_counts(parts)
+        for item in parts:
+            drafts.extend(opencode_records._part_drafts(item, env, counts))
+        err_draft = opencode_records._envelope_error_draft(env, parts)
+        if err_draft is not None:
+            drafts.append(err_draft)
+    model_by_msg = {e.message_id: e.model_id for e in envelopes if e.model_id}
+    drafts = opencode_records._with_usage_ticks(drafts, model_by_msg=model_by_msg)
+    records = [
+        UnifiedRecord(
+            id=d.id,
+            session_id=session_id,
+            group_id=d.group_id,
+            seq=idx,
+            ts=d.ts,
+            kind=d.kind,
+            agent_path=[],
+            payload=d.payload,
+            raw_available=d.raw_available,
+        )
+        for idx, d in enumerate(drafts)
+    ]
+    return _snapshot_from_unified_records(
+        records,
+        transcript_bytes=tx_bytes,
+        assistant_steps_override=step_finishes if step_finishes > 0 else None,
+        fallback_model=next((e.model_id for e in reversed(envelopes) if e.model_id), None),
+    )
+
+
+def _opencode_session_bytes(session_id: str) -> int:
+    from frago.session import opencode_store
+
+    total = 0
+    conn = None
+    with contextlib.suppress(Exception):
+        conn = opencode_store._connect()
+        if conn is None:
+            return 0
+        for tbl in ("message", "part"):
+            row = conn.execute(
+                f"SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM {tbl} WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is not None and row[0]:
+                total += int(row[0])
+    if conn is not None:
+        with contextlib.suppress(Exception):
+            conn.close()
+    return max(0, total)
+
+
 @runtime_checkable
 class KernelSessionAdapter(Protocol):
     """五内核统一会话适配器协议契约。"""
@@ -105,6 +591,12 @@ class KernelSessionAdapter(Protocol):
         self, session_id: str, path: Path | None = None
     ) -> TurnCompletionVerdict:
         """探针检测最新轮次是否已完成（交还给人）及结束原因。"""
+        ...
+
+    def probe_context_watermark(
+        self, session_id: str, path: Path | None = None
+    ) -> ContextWatermarkSnapshot:
+        """探针读取会话真实上下文水位与有效执行步数（复用 `frago.session.usage_tick`）。"""
         ...
 
     def probe_harness_idle(
@@ -204,6 +696,12 @@ class ClaudeCodeSessionAdapter:
             final_text=verdict.final_text or "",
             unknown=False,
         )
+
+    def probe_context_watermark(
+        self, session_id: str, path: Path | None = None
+    ) -> ContextWatermarkSnapshot:
+        target = path or self.locate_transcript(session_id)
+        return _probe_claude_like_watermark(target)
 
     def probe_harness_idle(
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""  # noqa: ARG002
@@ -354,6 +852,12 @@ class CoreAgentSessionAdapter:
             final_text=verdict.final_text or "",
             unknown=False,
         )
+
+    def probe_context_watermark(
+        self, session_id: str, path: Path | None = None
+    ) -> ContextWatermarkSnapshot:
+        target = path or self.locate_transcript(session_id)
+        return _probe_claude_like_watermark(target)
 
     def probe_harness_idle(
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""
@@ -562,6 +1066,16 @@ class AgySessionAdapter:
             stale_bg_converged=False,
         )
 
+    def probe_context_watermark(
+        self, session_id: str, path: Path | None = None
+    ) -> ContextWatermarkSnapshot:
+        target = path if path is not None else self.locate_transcript(session_id)
+        return _probe_agy_watermark(
+            session_id,
+            target,
+            allow_session_model_lookup=(path is None),
+        )
+
     def probe_harness_idle(
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""
     ) -> HarnessIdleVerdict:
@@ -676,6 +1190,12 @@ class CodexSessionAdapter:
             return TurnCompletionVerdict(done=False, stop_reason=None, unknown=True)
         return TurnCompletionVerdict(done=False, stop_reason=None, unknown=False)
 
+    def probe_context_watermark(
+        self, session_id: str, path: Path | None = None
+    ) -> ContextWatermarkSnapshot:
+        target = path if path is not None else self.locate_transcript(session_id)
+        return _probe_codex_watermark(session_id, target)
+
     def probe_harness_idle(
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""
     ) -> HarnessIdleVerdict:
@@ -750,6 +1270,19 @@ class OpencodeSessionAdapter:
                 unknown=False,
             )
         return TurnCompletionVerdict(done=False, stop_reason=None, unknown=True)
+
+    def probe_context_watermark(
+        self, session_id: str, path: Path | None = None
+    ) -> ContextWatermarkSnapshot:
+        if path is not None:
+            return _probe_opencode_watermark_from_db(session_id, path)
+        records = self.read_unified_records(session_id)
+        if not records:
+            return _empty_degraded_watermark()
+        return _snapshot_from_unified_records(
+            records,
+            transcript_bytes=_opencode_session_bytes(session_id),
+        )
 
     def probe_harness_idle(
         self, session_id: str, pane_text: str = "", pane_ansi: str = ""
@@ -834,6 +1367,16 @@ def list_kernel_session_adapters() -> dict[str, KernelSessionAdapter]:
     """返回当前已注册适配器副本。"""
     _load_kernel_builtins()
     return dict(_KERNEL_SESSION_REGISTRY)
+
+
+def probe_context_watermark(
+    family: str,
+    session_id: str,
+    path: Path | None = None,
+) -> ContextWatermarkSnapshot:
+    """五内核统一上下文水位只读探针入口（供 `ContextWatermarkFacet` 与上层编排共用）。"""
+    adapter = get_kernel_session_adapter(family)
+    return adapter.probe_context_watermark(session_id, path=path)
 
 
 _load_kernel_builtins()

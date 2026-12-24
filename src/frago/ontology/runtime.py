@@ -3417,3 +3417,272 @@ def build_recall_multilayer_fast_query_contract(
         },
         return_type=dict,
     )
+
+
+# ============================================================================
+# Channel Conversation Rollover & Inbound Reply Contracts (v1.5.0)
+# ============================================================================
+
+_LOCAL_HOME_PATH_RE = re.compile(
+    r"file://|/Users/[^/\s]+/\.frago/|/home/[^/\s]+/\.frago/",
+    re.IGNORECASE,
+)
+
+
+class ChannelConversationState(StrEnum):
+    UNBOUND = "unbound"
+    ACTIVE = "active"
+    ROLLOVER_PENDING = "rollover_pending"
+    ROLLING_OVER = "rolling_over"
+    SUSPENDED = "suspended"
+
+
+CHANNEL_CONVERSATION_STATES: tuple[str, ...] = tuple(
+    _get_domain_spec("ChannelConversationBindingState").get("allowed_values")
+    or tuple(s.value for s in ChannelConversationState)
+)
+CHANNEL_ROLLOVER_TRIGGER_TIERS: tuple[str, ...] = ("soft", "hard", "manual")
+_DEFAULT_CHANNEL_ROLLOVER_FALLBACK: dict[str, Any] = {
+    "enabled": True,
+    "soft_assistant_steps": 60,
+    "hard_assistant_steps": 100,
+    "soft_user_turns": 25,
+    "soft_context_ratio": 0.35,
+    "soft_context_tokens": 180_000,
+    "hard_context_ratio": 0.65,
+    "hard_context_tokens": 320_000,
+    "idle_rollover_seconds": 21_600,
+    "idle_min_assistant_steps": 15,
+    "idle_min_context_tokens": 60_000,
+    "cooldown_min_assistant_steps": 3,
+    "handoff_artifact_max_chars": 12_000,
+}
+CHANNEL_ROLLOVER_POLICY_DEFAULTS: Mapping[str, Any] = {
+    **_DEFAULT_CHANNEL_ROLLOVER_FALLBACK,
+    **dict(_get_domain_spec("ChannelSessionRolloverPolicy").get("defaults") or {}),
+}
+
+
+def build_rollover_channel_session_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the `rollover_channel_session` kinetic action contract (v1.5.0 Gate 1/3)."""
+    max_handoff_chars = int(
+        CHANNEL_ROLLOVER_POLICY_DEFAULTS.get("handoff_artifact_max_chars", 12_000)
+    )
+
+    def _non_empty_str(val: Any) -> bool:
+        return isinstance(val, str) and bool(val.strip())
+
+    def _valid_generation_advance(args: Mapping[str, Any]) -> bool:
+        from_gen = args.get("from_generation")
+        to_gen = args.get("to_generation")
+        conv_key = args.get("conv_key")
+        slot_key = args.get("slot_key")
+        if (
+            not isinstance(from_gen, int)
+            or isinstance(from_gen, bool)
+            or not isinstance(to_gen, int)
+            or isinstance(to_gen, bool)
+        ):
+            return False
+        if from_gen < 1 or to_gen != from_gen + 1:
+            return False
+        if not _non_empty_str(conv_key) or not _non_empty_str(slot_key):
+            return False
+        return str(slot_key).strip() == f"{str(conv_key).strip()}#g{to_gen}"
+
+    def _valid_soft_guards(args: Mapping[str, Any]) -> bool:
+        tier = str(args.get("trigger_tier") or "").strip().lower()
+        if tier not in CHANNEL_ROLLOVER_TRIGGER_TIERS:
+            return False
+        if tier == "soft":
+            if bool(args.get("has_active_dispatches")):
+                return False
+            if bool(args.get("has_pending_decisions")):
+                return False
+        return True
+
+    def _valid_handoff_budget(ctx: Mapping[str, Any]) -> bool:
+        raw_chars = ctx.get("handoff_artifact_chars")
+        if raw_chars is None:
+            res = ctx.get("result")
+            if isinstance(res, Mapping):
+                raw_chars = res.get("handoff_artifact_chars")
+        if raw_chars is None:
+            return True
+        return (
+            isinstance(raw_chars, int)
+            and not isinstance(raw_chars, bool)
+            and 0 <= raw_chars <= max_handoff_chars
+        )
+
+    def _valid_zero_llm(ctx: Mapping[str, Any]) -> bool:
+        llm_calls = ctx.get("llm_calls")
+        if llm_calls is None:
+            res = ctx.get("result")
+            if isinstance(res, Mapping):
+                llm_calls = res.get("llm_calls")
+        if llm_calls is None:
+            return True
+        return (
+            isinstance(llm_calls, int)
+            and not isinstance(llm_calls, bool)
+            and llm_calls == 0
+        )
+
+    def _post_rollover_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if not isinstance(res, Mapping):
+            return False
+        if int(res.get("active_generation", -1)) != int(ctx["to_generation"]):
+            return False
+        if str(res.get("slot_key") or "").strip() != str(ctx["slot_key"]).strip():
+            return False
+        rel_kind = res.get("relation_kind", "handoff")
+        return rel_kind == "handoff"
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "rollover_channel_session",
+        preconditions=(
+            ConditionCheck(
+                description="conv_key, from_session_id, slot_key, and reason MUST be non-empty strings.",
+                predicate=lambda args: (
+                    _non_empty_str(args.get("conv_key"))
+                    and _non_empty_str(args.get("from_session_id"))
+                    and _non_empty_str(args.get("slot_key"))
+                    and _non_empty_str(args.get("reason"))
+                ),
+            ),
+            ConditionCheck(
+                description="from_generation >= 1, to_generation == from_generation + 1, and slot_key == f'{conv_key}#g{to_generation}'.",
+                predicate=_valid_generation_advance,
+            ),
+            ConditionCheck(
+                description="carry_handoff_context MUST be a bool and old_turn_drained MUST be True.",
+                predicate=lambda args: (
+                    isinstance(args.get("carry_handoff_context"), bool)
+                    and args.get("old_turn_drained") is True
+                ),
+            ),
+            ConditionCheck(
+                description="trigger_tier MUST be in {'soft', 'hard', 'manual'}; soft rollover MUST defer when active dispatches or pending decisions exist.",
+                predicate=_valid_soft_guards,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="Channel session rollover MUST remain strictly zero-LLM (llm_calls == 0).",
+                predicate=_valid_zero_llm,
+            ),
+            ConditionCheck(
+                description=f"SessionHandoffArtifact length MUST NOT exceed {max_handoff_chars} chars.",
+                predicate=_valid_handoff_budget,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Result advances active_generation, binds expected slot_key, and uses relation_kind == 'handoff'.",
+                predicate=_post_rollover_ok,
+            ),
+        ),
+        input_types={
+            "conv_key": str,
+            "from_session_id": str,
+            "from_generation": int,
+            "to_generation": int,
+            "slot_key": str,
+            "carry_handoff_context": bool,
+            "reason": str,
+            "trigger_tier": str,
+            "old_turn_drained": bool,
+            "has_active_dispatches": bool,
+            "has_pending_decisions": bool,
+        },
+        return_type=dict,
+    )
+
+
+def build_reply_to_inbound_channel_contract(
+    introspector: OntologyIntrospector | None = None,
+) -> OntologicalActionContract:
+    """Build the activated `reply_to_inbound_channel` kinetic action contract (v1.5.0)."""
+
+    def _channel_matches_source(args: Mapping[str, Any]) -> bool:
+        ch = str(args.get("channel_id") or "").strip()
+        src = args.get("source_channel_id")
+        if not ch:
+            return False
+        if src is None or not str(src).strip():
+            return True
+        return ch == str(src).strip()
+
+    def _fallback_blocks_attachments(args: Mapping[str, Any]) -> bool:
+        is_fallback = bool(args.get("is_fallback_session")) or (
+            str(args.get("conv_key") or "").strip() == "__fallback__"
+        )
+        if not is_fallback:
+            return True
+        attachments = args.get("attachments")
+        return not attachments
+
+    def _no_secret_or_forbidden_paths(ctx: Mapping[str, Any]) -> bool:
+        payload = ctx.get("reply_payload")
+        if not isinstance(payload, str):
+            return False
+        if _SECRET_LEAK_PATTERN.search(payload):
+            return False
+        supports_uri = ctx.get("supports_file_uri")
+        return not (supports_uri is False and _LOCAL_HOME_PATH_RE.search(payload))
+
+    def _post_delivery_event_ok(ctx: Mapping[str, Any]) -> bool:
+        res = ctx.get("result")
+        if isinstance(res, Event):
+            return res.event_type == "outbound_reply_delivered"
+        if isinstance(res, Mapping):
+            evt_type = res.get("event_type", "outbound_reply_delivered")
+            return evt_type == "outbound_reply_delivered"
+        return False
+
+    insp = introspector if introspector is not None else get_default_introspector()
+    return insp.build_action_contract(
+        "reply_to_inbound_channel",
+        preconditions=(
+            ConditionCheck(
+                description="channel_id and inbound_message_id MUST be non-empty strings and match source_channel_id when provided.",
+                predicate=lambda args: (
+                    isinstance(args.get("channel_id"), str)
+                    and isinstance(args.get("inbound_message_id"), str)
+                    and bool(str(args.get("inbound_message_id") or "").strip())
+                    and _channel_matches_source(args)
+                ),
+            ),
+            ConditionCheck(
+                description="reply_payload MUST be a string.",
+                predicate=lambda args: isinstance(args.get("reply_payload"), str),
+            ),
+            ConditionCheck(
+                description="SEC-E01: __fallback__ sessions MUST NOT deliver business attachments.",
+                predicate=_fallback_blocks_attachments,
+            ),
+        ),
+        invariants=(
+            ConditionCheck(
+                description="reply_payload MUST NOT leak secrets, and channels with supports_file_uri == False MUST NOT receive raw file:// or local .frago paths.",
+                predicate=_no_secret_or_forbidden_paths,
+            ),
+        ),
+        postconditions=(
+            ConditionCheck(
+                description="Emits or returns an outbound_reply_delivered outcome.",
+                predicate=_post_delivery_event_ok,
+            ),
+        ),
+        input_types={
+            "channel_id": str,
+            "inbound_message_id": str,
+            "reply_payload": str,
+        },
+        return_type=None,
+    )

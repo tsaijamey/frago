@@ -162,6 +162,18 @@ class ContextWatermarkFacet:
 
     known_models: tuple[str, ...] = ()
     capability_level: str = "adapted"
+    probe_watermark: Callable[..., Any] | None = None
+
+
+def _bind_context_watermark_probe(agent_type: str) -> Callable[..., Any]:
+    """Bind `ContextWatermarkFacet.probe_watermark` to `kernel_adapters.probe_context_watermark`."""
+
+    def _probe(session_id: str, path: Any = None) -> Any:
+        from frago.session.adapters.kernel_adapters import probe_context_watermark
+
+        return probe_context_watermark(agent_type, session_id, path=path)
+
+    return _probe
 
 
 @dataclass(frozen=True)
@@ -449,6 +461,7 @@ class AgentDriver:
             context_watermark=ContextWatermarkFacet(
                 known_models=self.known_models,
                 capability_level=self.get_capability_level("context_watermark"),
+                probe_watermark=_bind_context_watermark_probe(self.agent_type),
             ),
             hook_injection=HookInjectionFacet(
                 profile_mode=resolved_profile_mode,

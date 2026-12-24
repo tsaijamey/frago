@@ -62,12 +62,12 @@ def _clean_reporting_env(monkeypatch: pytest.MonkeyPatch):
 
 
 class TestOntologyIntegrity:
-    """AC-02: Authority ontology v1.4.0 integrity and 10 orthogonal archetypes."""
+    """AC-02: Authority ontology v1.5.0 integrity and 10 orthogonal archetypes."""
 
     def test_schema_integrity_and_new_classes(self):
         intro = OntologyIntrospector()
         assert intro.validate_schema_integrity() == []
-        assert intro.schema["ontology_version"] == "1.4.0"
+        assert intro.schema["ontology_version"] == "1.5.0"
 
         aud_spec = DEFAULT_DOMAIN_REGISTRY.get_spec("ReportingAudienceState")
         assert aud_spec["rigidity"] == "~R"

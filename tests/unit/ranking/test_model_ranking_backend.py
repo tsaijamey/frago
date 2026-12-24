@@ -81,7 +81,7 @@ def _isolate_frago_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
 class TestOntologyV130FourGates:
     def test_gate1_schema_version_and_integrity(self) -> None:
         insp = OntologyIntrospector()
-        assert insp.schema["ontology_version"] == "1.4.0"
+        assert insp.schema["ontology_version"] == "1.5.0"
         assert insp.validate_schema_integrity() == []
         assert "subscription_probe" in AGENT_ORTHOGONAL_FACETS
         for kernel in ("claude", "agy", "codex", "opencode", "coreagent"):

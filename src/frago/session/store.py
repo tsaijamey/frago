@@ -23,11 +23,13 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +46,7 @@ DEFAULT_SESSION_DB_PATH = DEFAULT_WORKBENCH_DIR / "session-ontology.db"
 # Captured once at import time as str (not Path) so pytest conftest path/HOME
 # redirections never confuse redirected tmp_path DBs with the real host DB.
 _REAL_HOST_DB_PATH_STR = str(DEFAULT_SESSION_DB_PATH.resolve())
+_REAL_HOST_FRAGO_HOME_STR = str(DEFAULT_WORKBENCH_DIR.parent.resolve())
 # Alias kept pointing to the SQLite single-database path so all existing
 # `store.store_path != DEFAULT_SESSION_STORE_PATH` isolation guards work seamlessly.
 DEFAULT_SESSION_STORE_PATH = DEFAULT_SESSION_DB_PATH
@@ -54,8 +57,35 @@ LEDGER_LIMIT = 4000
 LEGACY_RELATION_KINDS: frozenset[str] = frozenset({"dispatch", "branch", "handoff", "clone"})
 DISPATCH_PARENT_HISTORY_LIMIT = 20
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
 _MIGRATION_META_KEY = "migrated_from_json_v1"
+_BACKFILL_V2_META_KEY = "backfilled_channel_conversations_v2"
+
+_CHANNEL_BINDING_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("agy-sessions.json", "agy_conversation_id", "agy"),
+    ("codex-sessions.json", "codex_session_id", "codex"),
+    ("opencode-sessions.json", "opencode_session_id", "opencode"),
+)
+_KNOWN_CHANNEL_PREFIXES: frozenset[str] = frozenset(
+    {"feishu", "lark", "email", "slack", "voice", "teams", "wechat"}
+)
+_GEN_SLOT_SUFFIX_RE = re.compile(r"#g\d+$")
+_CHANNEL_CONV_STATES: frozenset[str] = frozenset(
+    {"unbound", "active", "rollover_pending", "rolling_over", "suspended"}
+)
+
+_SESSION_STATE_V2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("assistant_steps", "INTEGER NOT NULL DEFAULT 0"),
+    ("tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("context_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("context_window", "INTEGER"),
+    ("watermark_updated_at", "INTEGER"),
+)
+_CHANNEL_CONV_V2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("inflight_progress_msg_id", "TEXT"),
+    ("inflight_progress_turn_marker", "TEXT"),
+    ("inflight_progress_updated_at", "INTEGER"),
+)
 
 _SCHEMA_DDL = """
 CREATE TABLE IF NOT EXISTS store_meta (
@@ -83,6 +113,11 @@ CREATE TABLE IF NOT EXISTS session_state (
     turn_seq INTEGER NOT NULL DEFAULT 0,
     abort_epoch INTEGER NOT NULL DEFAULT 0,
     step_count INTEGER NOT NULL DEFAULT 0,
+    assistant_steps INTEGER NOT NULL DEFAULT 0,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
+    context_window INTEGER,
+    watermark_updated_at INTEGER,
     queue_suspended INTEGER NOT NULL DEFAULT 0,
     block_reason TEXT,
     waiting_reason TEXT,
@@ -104,12 +139,57 @@ CREATE TABLE IF NOT EXISTS session_relations (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS channel_conversations (
+    conv_key TEXT PRIMARY KEY,
+    channel_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL DEFAULT '',
+    chat_type TEXT NOT NULL DEFAULT '',
+    thread_id TEXT,
+    state TEXT NOT NULL DEFAULT 'active',
+    active_session_id TEXT,
+    active_generation INTEGER NOT NULL DEFAULT 1,
+    slot_key TEXT NOT NULL,
+    rollover_reason TEXT,
+    binding_fingerprint TEXT,
+    last_delivered_session_id TEXT,
+    last_delivered_turn_marker TEXT,
+    last_user_activity_at INTEGER,
+    inflight_progress_msg_id TEXT,
+    inflight_progress_turn_marker TEXT,
+    inflight_progress_updated_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channel_conversation_generations (
+    conv_key TEXT NOT NULL REFERENCES channel_conversations(conv_key) ON DELETE CASCADE,
+    generation INTEGER NOT NULL,
+    slot_key TEXT NOT NULL,
+    session_id TEXT,
+    agent_kernel TEXT,
+    rollover_reason TEXT,
+    carry_handoff_context INTEGER NOT NULL DEFAULT 1,
+    superseded_by TEXT,
+    handoff_id TEXT,
+    handoff_artifact_json TEXT,
+    assistant_steps INTEGER NOT NULL DEFAULT 0,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    context_tokens INTEGER NOT NULL DEFAULT 0,
+    context_window INTEGER,
+    created_at INTEGER NOT NULL,
+    retired_at INTEGER,
+    PRIMARY KEY (conv_key, generation)
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_origin_worker ON sessions(origin, is_worker);
 CREATE INDEX IF NOT EXISTS idx_sessions_employee ON sessions(employee_id);
 CREATE INDEX IF NOT EXISTS idx_state_lifecycle ON session_state(lifecycle_state);
 CREATE INDEX IF NOT EXISTS idx_state_updated ON session_state(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rel_parent ON session_relations(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_rel_kind ON session_relations(relation_kind);
+CREATE INDEX IF NOT EXISTS idx_chan_conv_state ON channel_conversations(state);
+CREATE INDEX IF NOT EXISTS idx_chan_conv_active_sid ON channel_conversations(active_session_id);
+CREATE INDEX IF NOT EXISTS idx_chan_gen_session ON channel_conversation_generations(session_id);
 """
 
 _RELATION_EXTRA_KEYS: frozenset[str] = frozenset({"anchor", "note", "closed_at", "closed_by"})
@@ -170,6 +250,11 @@ class SessionOntologyRecord:
     cwd: str = ""
     transcript_uri: str = ""
     step_count: int = 0
+    assistant_steps: int = 0
+    tool_calls: int = 0
+    context_tokens: int = 0
+    context_window: int | None = None
+    watermark_updated_at: int | None = None
     turn_seq: int = 0
     abort_epoch: int = 0
     queue_suspended: bool = False
@@ -310,6 +395,22 @@ class SessionOntologyRecord:
             cwd=str(d.get("cwd") or ""),
             transcript_uri=str(d.get("transcript_uri") or d.get("source_file") or ""),
             step_count=int(d.get("step_count", 0)),
+            assistant_steps=max(0, int(d.get("assistant_steps") or 0)),
+            tool_calls=max(0, int(d.get("tool_calls") or 0)),
+            context_tokens=max(0, int(d.get("context_tokens") or 0)),
+            context_window=(
+                int(d["context_window"])
+                if isinstance(d.get("context_window"), int | float)
+                and not isinstance(d.get("context_window"), bool)
+                and int(d["context_window"]) > 0
+                else None
+            ),
+            watermark_updated_at=(
+                int(d["watermark_updated_at"])
+                if isinstance(d.get("watermark_updated_at"), int | float)
+                and not isinstance(d.get("watermark_updated_at"), bool)
+                else None
+            ),
             turn_seq=max(0, int(d.get("turn_seq") or 0)),
             abort_epoch=max(0, int(d.get("abort_epoch") or 0)),
             queue_suspended=bool(d.get("queue_suspended", False)),
@@ -536,6 +637,19 @@ def _row_to_record(row: sqlite3.Row) -> SessionOntologyRecord:
         cwd=str(row["cwd"] or ""),
         transcript_uri=str(row["transcript_uri"] or ""),
         step_count=int(row["step_count"] or 0),
+        assistant_steps=int(row["assistant_steps"] or 0),
+        tool_calls=int(row["tool_calls"] or 0),
+        context_tokens=int(row["context_tokens"] or 0),
+        context_window=(
+            int(row["context_window"])
+            if row["context_window"] is not None
+            else None
+        ),
+        watermark_updated_at=(
+            int(row["watermark_updated_at"])
+            if row["watermark_updated_at"] is not None
+            else None
+        ),
         turn_seq=int(row["turn_seq"] or 0),
         abort_epoch=int(row["abort_epoch"] or 0),
         queue_suspended=bool(row["queue_suspended"]),
@@ -616,6 +730,11 @@ SELECT
     st.turn_seq,
     st.abort_epoch,
     st.step_count,
+    st.assistant_steps,
+    st.tool_calls,
+    st.context_tokens,
+    st.context_window,
+    st.watermark_updated_at,
     st.queue_suspended,
     st.block_reason,
     st.waiting_reason,
@@ -659,6 +778,91 @@ JOIN sessions s ON s.session_id = r.child_session_id
 """
 
 
+def _parse_channel_conv_key(raw_key: str) -> tuple[str, str, str] | None:
+    """Parse a bare G1 channel `conv_key` into `(channel_id, chat_id, chat_type)` or None."""
+    key = str(raw_key or "").strip()
+    if not key or key == "__fallback__" or key.startswith("webui-"):
+        return None
+    if _GEN_SLOT_SUFFIX_RE.search(key) or ":" not in key:
+        return None
+    parts = key.split(":")
+    prefix = parts[0].strip().lower()
+    if prefix not in _KNOWN_CHANNEL_PREFIXES or len(parts) < 2:
+        return None
+    channel_id = ":".join(parts[:-1]).strip()
+    chat_id = parts[-1].strip()
+    if not channel_id or not chat_id:
+        return None
+    if chat_id.startswith("oc_"):
+        chat_type = "group"
+    elif chat_id.startswith("ou_") or prefix in ("email", "voice"):
+        chat_type = "p2p"
+    else:
+        chat_type = ""
+    return channel_id, chat_id, chat_type
+
+
+def _parse_timestamp_int(raw: Any, default: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, int | float):
+        val = int(raw)
+        if val <= 0:
+            return default
+        return val // 1000 if val > 10_000_000_000 else val
+    text = str(raw).strip()
+    if not text:
+        return default
+    with contextlib.suppress(ValueError):
+        num = float(text)
+        if num > 0:
+            val = int(num)
+            return val // 1000 if val > 10_000_000_000 else val
+    with contextlib.suppress(ValueError):
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return max(1, int(dt.timestamp()))
+    return default
+
+
+def _table_column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {
+        str(row[1])
+        for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+
+
+def _opt_non_neg_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int | float):
+        return max(0, int(val))
+    try:
+        return max(0, int(float(str(val).strip())))
+    except ValueError:
+        return default
+
+
+def _opt_nullable_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int | float):
+        return int(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
+
+def _opt_nullable_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    text = str(val).strip()
+    return text or None
+
+
 class SessionOntologyStore:
     """Thread-safe and multi-process-safe SQLite WAL single-database store for session ontology records."""
 
@@ -668,6 +872,7 @@ class SessionOntologyStore:
         *,
         legacy_ledger_path: Path | None = None,
         legacy_store_path: Path | None = None,
+        bindings_root: Path | None = None,
     ) -> None:
         db_path, resolved_legacy_store, resolved_legacy_ledger = resolve_session_db_paths(
             store_path,
@@ -678,6 +883,7 @@ class SessionOntologyStore:
         self.store_path = db_path
         self.legacy_store_path = resolved_legacy_store
         self.legacy_ledger_path = resolved_legacy_ledger
+        self._bindings_root = Path(bindings_root) if bindings_root is not None else None
 
         self._local = threading.local()
         self._init_lock = threading.Lock()
@@ -805,6 +1011,245 @@ class SessionOntologyStore:
                     conn.execute("ROLLBACK")
             raise
 
+    def _ensure_v2_columns(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add schema v2 columns onto pre-existing v1 tables."""
+        state_cols = _table_column_names(conn, "session_state")
+        for col_name, col_ddl in _SESSION_STATE_V2_COLUMNS:
+            if col_name not in state_cols:
+                conn.execute(
+                    f"ALTER TABLE session_state ADD COLUMN {col_name} {col_ddl}"
+                )
+        chan_cols = _table_column_names(conn, "channel_conversations")
+        for col_name, col_ddl in _CHANNEL_CONV_V2_COLUMNS:
+            if col_name not in chan_cols:
+                conn.execute(
+                    f"ALTER TABLE channel_conversations ADD COLUMN {col_name} {col_ddl}"
+                )
+
+    def _resolve_bindings_root_for_backfill(self) -> Path | None:
+        """Resolve `*-sessions.json` root while strictly guarding against host `~/.frago/` leakage in tests."""
+        if self._bindings_root is not None:
+            return self._bindings_root
+        real_host_db = Path(_REAL_HOST_DB_PATH_STR)
+        real_frago_home = Path(_REAL_HOST_FRAGO_HOME_STR)
+        db_resolved = self.db_path.resolve()
+        is_real_host_db = (
+            db_resolved == real_host_db
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+            and self.store_path == DEFAULT_SESSION_STORE_PATH
+        )
+        if is_real_host_db:
+            return real_frago_home
+        candidate = (
+            db_resolved.parent.parent
+            if db_resolved.parent.name == "workbench"
+            else db_resolved.parent
+        )
+        try:
+            candidate.relative_to(real_frago_home)
+            return None
+        except ValueError:
+            return candidate
+
+    def _backfill_channel_conversations_unlocked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        bindings_root: Path | None,
+    ) -> int:
+        """Losslessly backfill G1 (`generation=1`, `slot_key=conv_key`) rows from binding JSONs and known channel sessions."""
+        now_ts = int(time.time())
+        inserted = 0
+
+        def _seed_g1(
+            *,
+            conv_key: str,
+            session_id: str | None,
+            agent_kernel: str | None,
+            created_at: int,
+            assistant_steps: int = 0,
+            tool_calls: int = 0,
+            context_tokens: int = 0,
+            context_window: int | None = None,
+        ) -> None:
+            nonlocal inserted
+            parsed = _parse_channel_conv_key(conv_key)
+            if parsed is None:
+                return
+            channel_id, chat_id, chat_type = parsed
+            clean_sid = _opt_nullable_str(session_id)
+            clean_kernel = _opt_nullable_str(agent_kernel)
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_conversations(
+                    conv_key, channel_id, chat_id, chat_type, thread_id,
+                    state, active_session_id, active_generation, slot_key,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, NULL, 'active', ?, 1, ?, ?, ?)
+                """,
+                (
+                    conv_key,
+                    channel_id,
+                    chat_id,
+                    chat_type,
+                    clean_sid,
+                    conv_key,
+                    created_at,
+                    created_at,
+                ),
+            )
+            if cur.rowcount and cur.rowcount > 0:
+                inserted += 1
+            elif clean_sid:
+                # Backfill missing active_session_id on a pre-existing G1 row without touching G2+.
+                conn.execute(
+                    """
+                    UPDATE channel_conversations
+                    SET active_session_id = ?, updated_at = ?
+                    WHERE conv_key = ? AND active_generation = 1 AND (active_session_id IS NULL OR active_session_id = '')
+                    """,
+                    (clean_sid, now_ts, conv_key),
+                )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_conversation_generations(
+                    conv_key, generation, slot_key, session_id, agent_kernel,
+                    carry_handoff_context, assistant_steps, tool_calls,
+                    context_tokens, context_window, created_at
+                ) VALUES (?, 1, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    conv_key,
+                    conv_key,
+                    clean_sid,
+                    clean_kernel,
+                    max(0, int(assistant_steps or 0)),
+                    max(0, int(tool_calls or 0)),
+                    max(0, int(context_tokens or 0)),
+                    context_window,
+                    created_at,
+                ),
+            )
+
+        # 1. Existing channel sessions in SQLite (covers coreagent and already-registered kernels)
+        rows = conn.execute(
+            """
+            SELECT
+                s.session_id,
+                s.agent_kernel_id,
+                s.created_at,
+                s.extra_json,
+                st.assistant_steps,
+                st.tool_calls,
+                st.context_tokens,
+                st.context_window
+            FROM sessions s
+            JOIN session_state st ON st.session_id = s.session_id
+            WHERE s.origin = 'channel' OR s.extra_json LIKE '%"conv_key"%'
+            ORDER BY st.updated_at DESC, s.created_at DESC
+            """
+        ).fetchall()
+        for row in rows:
+            raw_extra = row["extra_json"]
+            if not raw_extra:
+                continue
+            extra: Any = None
+            with contextlib.suppress(json.JSONDecodeError, ValueError):
+                extra = json.loads(raw_extra)
+            if not isinstance(extra, dict):
+                continue
+            conv_key = str(extra.get("conv_key") or extra.get("FRAGO_CONV_KEY") or "").strip()
+            if not conv_key:
+                continue
+            _seed_g1(
+                conv_key=conv_key,
+                session_id=str(row["session_id"]),
+                agent_kernel=str(row["agent_kernel_id"] or ""),
+                created_at=_parse_timestamp_int(row["created_at"], now_ts),
+                assistant_steps=int(row["assistant_steps"] or 0),
+                tool_calls=int(row["tool_calls"] or 0),
+                context_tokens=int(row["context_tokens"] or 0),
+                context_window=(
+                    int(row["context_window"])
+                    if row["context_window"] is not None
+                    else None
+                ),
+            )
+
+        # 2. Binding JSON files (agy-sessions.json, codex-sessions.json, opencode-sessions.json)
+        if bindings_root is not None and bindings_root.is_dir():
+            for filename, id_field, kernel in _CHANNEL_BINDING_SPECS:
+                binding_path = bindings_root / filename
+                if not binding_path.is_file():
+                    continue
+                raw_bindings = _read_legacy_json_readonly(binding_path, expected_type=dict)
+                if not isinstance(raw_bindings, dict):
+                    continue
+                for raw_key, entry in raw_bindings.items():
+                    if not isinstance(raw_key, str) or not isinstance(entry, dict):
+                        continue
+                    native_sid = entry.get(id_field)
+                    if not isinstance(native_sid, str) or not native_sid.strip():
+                        continue
+                    ts = _parse_timestamp_int(
+                        entry.get("bound_at")
+                        or entry.get("claimed_at")
+                        or entry.get("created_at")
+                        or entry.get("updated_at"),
+                        now_ts,
+                    )
+                    _seed_g1(
+                        conv_key=raw_key.strip(),
+                        session_id=native_sid.strip(),
+                        agent_kernel=kernel,
+                        created_at=ts,
+                    )
+
+        return inserted
+
+    def _run_v2_migration_if_needed(self, conn: sqlite3.Connection) -> None:
+        """Idempotently upgrade schema_version to v2 and run one-shot lossless G1 backfill."""
+        meta_rows = {
+            str(r[0]): str(r[1])
+            for r in conn.execute(
+                "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?)",
+                (_BACKFILL_V2_META_KEY,),
+            ).fetchall()
+        }
+        if (
+            meta_rows.get("schema_version") == _SCHEMA_VERSION
+            and _BACKFILL_V2_META_KEY in meta_rows
+        ):
+            return
+
+        bindings_root = self._resolve_bindings_root_for_backfill()
+        with self._write_tx(conn):
+            in_tx = {
+                str(r[0]): str(r[1])
+                for r in conn.execute(
+                    "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?)",
+                    (_BACKFILL_V2_META_KEY,),
+                ).fetchall()
+            }
+            if (
+                in_tx.get("schema_version") == _SCHEMA_VERSION
+                and _BACKFILL_V2_META_KEY in in_tx
+            ):
+                return
+            self._ensure_v2_columns(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
+                ("schema_version", _SCHEMA_VERSION),
+            )
+            if _BACKFILL_V2_META_KEY not in in_tx:
+                self._backfill_channel_conversations_unlocked(
+                    conn, bindings_root=bindings_root
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
+                    (_BACKFILL_V2_META_KEY, str(int(time.time()))),
+                )
+
     def _ensure_initialized(self, conn: sqlite3.Connection) -> None:
         with self._init_lock:
             if self._initialized:
@@ -814,11 +1259,13 @@ class SessionOntologyStore:
                 with self._write_tx(conn):
                     for stmt in ddl_statements:
                         conn.execute(stmt)
+                    self._ensure_v2_columns(conn)
             except sqlite3.DatabaseError as exc:
                 raise ProtectedFileReadError(
                     f"Refusing destructive reset because SQLite session store {self.db_path} failed schema init: {exc}"
                 ) from exc
             self._run_legacy_migration_if_needed(conn)
+            self._run_v2_migration_if_needed(conn)
             self._initialized = True
 
     def _run_legacy_migration_if_needed(self, conn: sqlite3.Connection) -> None:
@@ -982,14 +1429,21 @@ class SessionOntologyStore:
                 """
                 INSERT INTO session_state(
                     session_id, lifecycle_state, turn_seq, abort_epoch,
-                    step_count, queue_suspended, block_reason, waiting_reason,
+                    step_count, assistant_steps, tool_calls, context_tokens,
+                    context_window, watermark_updated_at,
+                    queue_suspended, block_reason, waiting_reason,
                     summary, updated_at, state_extra_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
                 ON CONFLICT(session_id) DO UPDATE SET
                     lifecycle_state = excluded.lifecycle_state,
                     turn_seq = excluded.turn_seq,
                     abort_epoch = excluded.abort_epoch,
                     step_count = excluded.step_count,
+                    assistant_steps = excluded.assistant_steps,
+                    tool_calls = excluded.tool_calls,
+                    context_tokens = excluded.context_tokens,
+                    context_window = excluded.context_window,
+                    watermark_updated_at = excluded.watermark_updated_at,
                     queue_suspended = excluded.queue_suspended,
                     block_reason = excluded.block_reason,
                     waiting_reason = excluded.waiting_reason,
@@ -1002,6 +1456,11 @@ class SessionOntologyStore:
                     rec.turn_seq,
                     rec.abort_epoch,
                     rec.step_count,
+                    rec.assistant_steps,
+                    rec.tool_calls,
+                    rec.context_tokens,
+                    rec.context_window,
+                    rec.watermark_updated_at,
                     1 if rec.queue_suspended else 0,
                     rec.block_reason,
                     rec.waiting_reason,
@@ -1036,9 +1495,11 @@ class SessionOntologyStore:
                 """
                 INSERT OR IGNORE INTO session_state(
                     session_id, lifecycle_state, turn_seq, abort_epoch,
-                    step_count, queue_suspended, block_reason, waiting_reason,
+                    step_count, assistant_steps, tool_calls, context_tokens,
+                    context_window, watermark_updated_at,
+                    queue_suspended, block_reason, waiting_reason,
                     summary, updated_at, state_extra_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
                 """,
                 (
                     rec.session_id,
@@ -1046,6 +1507,11 @@ class SessionOntologyStore:
                     rec.turn_seq,
                     rec.abort_epoch,
                     rec.step_count,
+                    rec.assistant_steps,
+                    rec.tool_calls,
+                    rec.context_tokens,
+                    rec.context_window,
+                    rec.watermark_updated_at,
                     1 if rec.queue_suspended else 0,
                     rec.block_reason,
                     rec.waiting_reason,
@@ -1307,6 +1773,12 @@ class SessionOntologyStore:
                     record.abort_epoch = existing.abort_epoch
                 if not record.employee_id and existing.employee_id:
                     record.employee_id = existing.employee_id
+                if record.watermark_updated_at is None and existing.watermark_updated_at is not None:
+                    record.assistant_steps = existing.assistant_steps
+                    record.tool_calls = existing.tool_calls
+                    record.context_tokens = existing.context_tokens
+                    record.context_window = existing.context_window
+                    record.watermark_updated_at = existing.watermark_updated_at
             record.updated_at = int(time.time())
             self._upsert_full_record_unlocked(conn, record, overwrite=True)
         return True
@@ -1846,6 +2318,190 @@ class SessionOntologyStore:
             conn.execute(
                 "UPDATE session_state SET updated_at = ? WHERE session_id = ?",
                 (rec.updated_at, clean_id),
+            )
+            return rec
+
+    def schema_version(self) -> str:
+        """Return the persisted SQLite schema version string."""
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT value FROM store_meta WHERE key = 'schema_version'"
+        ).fetchone()
+        return str(row[0]) if row is not None else "0"
+
+    def backfill_channel_conversations(self, *, bindings_root: Path | None = None) -> int:
+        """Explicitly run idempotent G1 channel conversation backfill (strictly respects isolation guard)."""
+        conn = self._get_conn()
+        root = Path(bindings_root) if bindings_root is not None else self._resolve_bindings_root_for_backfill()
+        with self._write_tx(conn):
+            return self._backfill_channel_conversations_unlocked(conn, bindings_root=root)
+
+    def get_channel_conversation(self, conv_key: str) -> dict[str, Any] | None:
+        """Fetch a `channel_conversations` row by `conv_key`."""
+        clean_key = str(conv_key or "").strip()
+        if not clean_key or not self._has_any_backing_file():
+            return None
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT * FROM channel_conversations WHERE conv_key = ?",
+            (clean_key,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_channel_conversations(self) -> list[dict[str, Any]]:
+        """List all persisted `channel_conversations` rows ordered by `updated_at DESC`."""
+        if not self._has_any_backing_file():
+            return []
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT * FROM channel_conversations ORDER BY updated_at DESC, conv_key ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
+        """List ordered generation rows for a `conv_key` (`generation ASC`)."""
+        clean_key = str(conv_key or "").strip()
+        if not clean_key or not self._has_any_backing_file():
+            return []
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT * FROM channel_conversation_generations
+            WHERE conv_key = ?
+            ORDER BY generation ASC
+            """,
+            (clean_key,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def upsert_channel_conversation(self, record: Mapping[str, Any]) -> bool:
+        """Atomically upsert a `channel_conversations` row (including 3 nullable `inflight_progress_*` slots)."""
+        conv_key = str(record.get("conv_key") or "").strip()
+        channel_id = str(record.get("channel_id") or "").strip()
+        if not conv_key or not channel_id:
+            return False
+        state = str(record.get("state") or "active").strip() or "active"
+        if state not in _CHANNEL_CONV_STATES:
+            raise ValueError(
+                f"Invalid channel conversation state {state!r}; expected one of {sorted(_CHANNEL_CONV_STATES)}"
+            )
+        active_generation = max(1, _opt_non_neg_int(record.get("active_generation"), 1))
+        slot_key = str(record.get("slot_key") or conv_key).strip()
+        if not slot_key:
+            return False
+        now_ts = int(time.time())
+        created_at = _parse_timestamp_int(record.get("created_at"), now_ts)
+        updated_at = _parse_timestamp_int(record.get("updated_at"), now_ts)
+
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            conn.execute(
+                """
+                INSERT INTO channel_conversations(
+                    conv_key, channel_id, chat_id, chat_type, thread_id,
+                    state, active_session_id, active_generation, slot_key,
+                    rollover_reason, binding_fingerprint,
+                    last_delivered_session_id, last_delivered_turn_marker,
+                    last_user_activity_at,
+                    inflight_progress_msg_id, inflight_progress_turn_marker,
+                    inflight_progress_updated_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conv_key) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    chat_id = excluded.chat_id,
+                    chat_type = excluded.chat_type,
+                    thread_id = excluded.thread_id,
+                    state = excluded.state,
+                    active_session_id = excluded.active_session_id,
+                    active_generation = excluded.active_generation,
+                    slot_key = excluded.slot_key,
+                    rollover_reason = excluded.rollover_reason,
+                    binding_fingerprint = excluded.binding_fingerprint,
+                    last_delivered_session_id = excluded.last_delivered_session_id,
+                    last_delivered_turn_marker = excluded.last_delivered_turn_marker,
+                    last_user_activity_at = excluded.last_user_activity_at,
+                    inflight_progress_msg_id = excluded.inflight_progress_msg_id,
+                    inflight_progress_turn_marker = excluded.inflight_progress_turn_marker,
+                    inflight_progress_updated_at = excluded.inflight_progress_updated_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    conv_key,
+                    channel_id,
+                    str(record.get("chat_id") or "").strip(),
+                    str(record.get("chat_type") or "").strip(),
+                    _opt_nullable_str(record.get("thread_id")),
+                    state,
+                    _opt_nullable_str(record.get("active_session_id")),
+                    active_generation,
+                    slot_key,
+                    _opt_nullable_str(record.get("rollover_reason")),
+                    _opt_nullable_str(record.get("binding_fingerprint")),
+                    _opt_nullable_str(record.get("last_delivered_session_id")),
+                    _opt_nullable_str(record.get("last_delivered_turn_marker")),
+                    _opt_nullable_int(record.get("last_user_activity_at")),
+                    _opt_nullable_str(record.get("inflight_progress_msg_id")),
+                    _opt_nullable_str(record.get("inflight_progress_turn_marker")),
+                    _opt_nullable_int(record.get("inflight_progress_updated_at")),
+                    created_at,
+                    updated_at,
+                ),
+            )
+        return True
+
+    def update_session_watermark(
+        self,
+        session_id: str,
+        *,
+        assistant_steps: int,
+        tool_calls: int,
+        context_tokens: int,
+        context_window: int | None,
+        watermark_updated_at: int | None = None,
+        step_count: int | None = None,
+    ) -> SessionOntologyRecord | None:
+        """Atomically persist probed context watermark counters into `session_state`."""
+        clean_id = str(session_id or "").strip()
+        if not clean_id:
+            return None
+        ts = int(time.time()) if watermark_updated_at is None else int(watermark_updated_at)
+        win_val = (
+            int(context_window)
+            if isinstance(context_window, int) and not isinstance(context_window, bool) and context_window > 0
+            else None
+        )
+        conn = self._get_conn()
+        with self._write_tx(conn):
+            rec = self._get_unlocked(conn, clean_id)
+            if rec is None:
+                return None
+            rec.assistant_steps = max(0, int(assistant_steps))
+            rec.tool_calls = max(0, int(tool_calls))
+            rec.context_tokens = max(0, int(context_tokens))
+            rec.context_window = win_val
+            rec.watermark_updated_at = ts
+            if step_count is not None:
+                rec.step_count = max(0, int(step_count))
+            rec.updated_at = max(int(rec.updated_at or 0), ts)
+            conn.execute(
+                """
+                UPDATE session_state
+                SET assistant_steps = ?, tool_calls = ?, context_tokens = ?,
+                    context_window = ?, watermark_updated_at = ?, step_count = ?,
+                    updated_at = ?
+                WHERE session_id = ?
+                """,
+                (
+                    rec.assistant_steps,
+                    rec.tool_calls,
+                    rec.context_tokens,
+                    rec.context_window,
+                    rec.watermark_updated_at,
+                    rec.step_count,
+                    rec.updated_at,
+                    clean_id,
+                ),
             )
             return rec
 

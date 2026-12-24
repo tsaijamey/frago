@@ -101,10 +101,10 @@ $$\text{入参 (Parameters)} \subset \text{签名 (Signature)} \subset \text{契
 ### 2.1 [`frago.json`](./frago.json) 的核心定位：驱动 Python 运行时的原始数据模型
 
 [`src/frago/ontology/frago.json`](./frago.json) 不是静态说明文档，而是驱动 `frago` 本体包构建 Python 类、关系签名与动作契约的**唯一原始数据源**：
-- [`DomainClassRegistry`](./registry.py) 在启动时直接读取 `frago.json`，将其中声明的全部 **97 个领域类（11 个分组）**动态编译为强类型的 [`OntologyEntity`](./metamodel.py) 子类，自动注入 `OntoClean` 刚性标记、状态机合法状态集、`QualityState` 允许取值集合以及 `Role`/`Capability` 宿主约束。
+- [`DomainClassRegistry`](./registry.py) 在启动时直接读取 `frago.json`，将其中声明的全部 **101 个领域类（11 个分组）**动态编译为强类型的 [`OntologyEntity`](./metamodel.py) 子类，自动注入 `OntoClean` 刚性标记、状态机合法状态集、`QualityState` 允许取值集合以及 `Role`/`Capability` 宿主约束。
 - [`build_relations_from_schema()`](./relations.py) 直接从 `frago.json` 的 `relation_signatures` 构建全部 **12 条一等公民关系签名**及其逆关系。
 
-> **本节所有规模数字均为实测值，随时可复算**（2026-12-23 工作区，`ontology_version` = `1.4.0`）：
+> **本节所有规模数字均为实测值，随时可复算**（2026-12-24 工作区，`ontology_version` = `1.5.0`）：
 > ```bash
 > uv run python -c "
 > from frago.ontology.introspection import OntologyIntrospector
@@ -115,8 +115,8 @@ $$\text{入参 (Parameters)} \subset \text{签名 (Signature)} \subset \text{契
 > print('kinetic_action_contracts:', len(s['kinetic_action_contracts']))
 > print('defined_classes:', len(s['defined_classes']))
 > "
-> # integrity: []  domain_classes: 97 / groups: 11  relation_signatures: 12
-> # kinetic_action_contracts: 32 (27 active + 5 planned)  defined_classes: 4
+> # integrity: []  domain_classes: 101 / groups: 11  relation_signatures: 12
+> # kinetic_action_contracts: 33 (29 active + 4 planned)  defined_classes: 4
 > ```
 
 ---
@@ -187,22 +187,22 @@ flowchart TD
 
 ---
 
-### 2.4 五根支柱与领域类全景映射表（v1.4.0，共 97 类）
+### 2.4 五根支柱与领域类全景映射表（v1.5.0，共 101 类）
 
-[`frago.json`](./frago.json) 将 `src/frago/` 下全部 26 个子系统目录映射到 11 个超类路径分组下的 **97 个领域类**（核心代表类见下表，完整定义以 `./frago.json` 为准）（含 `CallerZoneRole` 的 3 个子角色与 `TeamPeerRole` 的 2 个子角色）：
+[`frago.json`](./frago.json) 将 `src/frago/` 下全部 26 个子系统目录映射到 11 个超类路径分组下的 **101 个领域类**（核心代表类见下表，完整定义以 `./frago.json` 为准；含 `CallerZoneRole` 的 3 个子角色与 `TeamPeerRole` 的 2 个子角色）：
 
 | 分组 | 超类路径 | 类数 | 刚性 |
 |---|---|---|---|
 | （1） | `Continuant.IndependentContinuant.Actor` | 2 | `+R` |
-| （2） | `Continuant.IndependentContinuant.Resource` | 14 | `+R` |
-| （3） | `Continuant.DependentContinuant.Role` | 6 | `~R` |
-| （4a） | `Continuant.DependentContinuant.Capability` | 4 | `~R` |
-| （4b） | `Continuant.DependentContinuant.QualityState` | 6 | `~R` |
-| （5） | `Occurrent.Process` | 12 | `+R` |
-| （6） | `Occurrent.Event` | 6 | `+R` |
-| （7） | `NormativeEntity`（`RulePolicy` 6 + `Contract` 2 + `Specification` 3） | 11 | `+R` |
-| （8） | `InformationEntity` | 8 | `+R` |
-| **合计** | 11 个分组 | **69** | — |
+| （2） | `Continuant.IndependentContinuant.Resource` | 16 | `+R` |
+| （3） | `Continuant.DependentContinuant.Role` | 7 | `~R` |
+| （4a） | `Continuant.DependentContinuant.Capability` | 6 | `~R` |
+| （4b） | `Continuant.DependentContinuant.QualityState` | 21 | `~R` |
+| （5） | `Occurrent.Process` | 17 | `+R` |
+| （6） | `Occurrent.Event` | 7 | `+R` |
+| （7） | `NormativeEntity`（`RulePolicy` 10 + `Contract` 2 + `Specification` 3） | 15 | `+R` |
+| （8） | `InformationEntity` | 10 | `+R` |
+| **合计** | 11 个分组 | **101** | — |
 
 #### （1）独立延续体 · 主体（`Continuant.IndependentContinuant.Actor`，共 2 类，刚性 `+R`）
 
@@ -281,7 +281,7 @@ flowchart TD
 | `SessionStepEvent` | 3. 记忆与召回 | `user`、`assistant`、`tool_call`、`tool_result`、`system` | `session/models.py`、`session/unified_record.py` | 会话过程中不可篡改的单步事实记录 |
 | `CommandGrantAuditedEvent` | 4. 配方 | 命令首次放行审计 | `recipes/command_grants.py` | 配方首次调用 `uses_commands` 外部命令经 CoreAgent 审计写入 `grants.json` 的事件 |
 | `ScheduledTriggerEvent` | 5. 边界 | `cron_fired`、`overdue_alert`、`change_notification` | `recipes/schedule.py`、`cli/schedule_commands.py` | 时钟按 cron 触发定时任务、逾期告警或变更通知的瞬时事件 |
-| `ChannelMessageEvent` | 5. 边界 | `inbound_task_received`、`outbound_reply_delivered` | `cli/channel_commands.py`、`cli/reply_command.py` | 外部渠道进件到达与 `frago reply` 原路回传完成的瞬时事件 |
+| `ChannelMessageEvent` | 5. 边界 | `inbound_task_received`、`outbound_reply_delivered`、`outbound_progress_updated` | `cli/channel_commands.py`、`cli/reply_command.py` | 外部渠道进件到达、`frago reply` 原路回传完成与进度卡刷新（`WP-2B` 预留）的瞬时事件 |
 | `TelemetryEvent` | 跨层底座 | 运行期遥测指标 | `telemetry/` | 系统运行期采集的遥测与性能指标瞬时事件 |
 
 #### （7）规范体（`NormativeEntity`，共 11 类，刚性 `+R`，版本化不可变 `versioned_immutable`）
@@ -345,9 +345,13 @@ flowchart TD
 
 ---
 
-### 2.7 三十二条动能层动作契约（27 条 `active` + 5 条 `planned`）（[`runtime.py`](./runtime.py)）
+### 2.7 三十三条动能层动作契约（29 条 `active` + 4 条 `planned`）（[`runtime.py`](./runtime.py)）
 
-`frago.json`（v1.4.0）的 `kinetic_action_contracts` 共登记 **32 条**动作契约，全部显式标注 `lifecycle_status`（**27 条 `active`** 生产挂载或就绪 + **5 条 `planned`** 远期保留蓝图；详见 `./frago.json`），核心代表分组如下：
+`frago.json`（v1.5.0）的 `kinetic_action_contracts` 共登记 **33 条**动作契约，全部显式标注 `lifecycle_status`（**29 条 `active`** 生产挂载或就绪 + **4 条 `planned`** 远期保留蓝图；详见 `./frago.json`）。v1.5.0 新增与状态变更：
+- **新增 `rollover_channel_session`（`active`）**：发起域 `PrimarySchedulerRole | HumanPrincipal` → 目标值域 `ChannelConversationUnit`，约束 `to_generation == from_generation + 1`、`slot_key == f"{conv_key}#g{to_generation}"`、`old_turn_drained == True`、软切代遇在途派单或待决卡禁切、零 LLM 交接且制品 `<= 12,000` 字符。
+- **激活 `reply_to_inbound_channel`（`planned → active`）**：强制 `channel_id` 一致性、`SEC-E01`（`__fallback__` 禁发业务附件）、脱敏与 `supports_file_uri == false` 路径拦截。
+
+核心代表分组如下：
 
 #### （a）底座与桌面（3 条，2026-10-27 框架地基）
 
@@ -390,7 +394,13 @@ flowchart TD
 | `probe_harness_lifecycle` | `PrimarySchedulerRole \| CompanionJudgeRole` | `AgentHarness` | 只读探针：按 `harness_id` + `now_ts` 算出即时态（`active`/`cooling`/`evictable`/`protected`/`terminated`），不改变任何持久状态 |
 | `reclaim_harness` | `PrimarySchedulerRole` | `AgentHarness` | 只有 `evictable` 的承载实例才可回收；命中六道安全守卫（`protected`）一律拒；回收前必须确认该槽位无活跃会话 |
 
-**合计：3 + 2 + 2 + 7 + 2 = 16 条**（`ontology_version` = `1.2.0`）。
+**v1.5.0 全量规模：33 条动作契约（29 `active` + 4 `planned`）**（完整清单以 `./frago.json` 为准）。
+
+### 2.7.1 v1.5.0 渠道会话自动衔接与 WP-2B 预留切面
+
+- **刚性/反刚性解耦（4 个新增类）**：`ChannelConversationUnit`（`Resource`，`+R`，身份 `conv_key`）、`ChannelConversationBindingState`（`QualityState`，`~R`，`exhibits_state` 挂载，含 `inflight_progress_msg_id` / `inflight_progress_turn_marker` / `inflight_progress_updated_at` 3 个可空预留槽位）、`ChannelSessionRolloverPolicy`（`RulePolicy`，`+R`，三轴复合默认阈值：有效步数 `60/100`、真实上下文 `35% / 180k` 与 `65% / 320k`、长静默 `>=6h` 且 `>=15步` 或 `>=60k`、冷却 `assistant_steps < 3`、交接包 `<= 12,000` 字符）、`SessionHandoffArtifact`（`InformationEntity`，`+R`，零 LLM 交接制品）。
+- **既有实体增量**：`ChannelRenderingCapability.channel_profiles` 增补只读 `supports_card_patch`（`feishu=true`，其余 `false`）；`ChannelMessageEvent.event_types` 预留 `outbound_progress_updated`；`AgentSessionProcess.audit_fields` 增补 `step_count`、`assistant_steps`、`tool_calls`、`context_tokens`、`context_window`、`conv_key`、`generation`、`superseded_by`（`allowed_relation_kinds` 保持既有 4 项不变，自动衔接复用 `handoff`）。
+- **存储与水位探针**：SQLite WAL `session-ontology.db` 升至 `schema v2`（`channel_conversations`、`channel_conversation_generations` 及 `session_state` 水位列），五内核统一 `probe_context_watermark` 复用 `frago.session.usage_tick` 唯一换算口径（未知模型或缺失用量返回 `degraded=True`）。
 
 ---
 
@@ -518,12 +528,12 @@ flowchart LR
 
 | 文件路径 | 核心类与函数 | 模块职责说明 |
 |---|---|---|
-| [`frago.json`](./frago.json) | 3 条正交轴、4 大超类、12 条关系、97 个领域类（11 分组）、4 个定义类、32 个动作契约（27 active + 5 planned） | `frago` Agent OS 操作型本体的唯一原始数据模型（v1.4.0） |
+| [`frago.json`](./frago.json) | 3 条正交轴、4 大超类、12 条关系、101 个领域类（11 分组）、4 个定义类、33 个动作契约（29 active + 4 planned） | `frago` Agent OS 操作型本体的唯一原始数据模型（v1.5.0） |
 | [`metamodel.py`](./metamodel.py) | [`OntologyEntity`](./metamodel.py)、[`Continuant`](./metamodel.py)、[`Occurrent`](./metamodel.py)、[`NormativeEntity`](./metamodel.py)、[`InformationEntity`](./metamodel.py) | 四大超类、OntoClean 刚性继承校验器、同一性判据、状态机跃迁与不可变护栏 |
 | [`relations.py`](./relations.py) | [`RelationSignature`](./relations.py)、[`OntologyGraph`](./relations.py)、[`build_relations_from_schema()`](./relations.py) | 一等公民关系签名、定义域/值域检查、逆关系自动派生、函数性/非对称性/反自反性/传递闭包图谱引擎 |
 | [`contracts.py`](./contracts.py) | [`DefinedClass`](./contracts.py)、[`ActionSignature`](./contracts.py)、[`OntologicalActionContract`](./contracts.py)、[`@ontological_action`](./contracts.py) | 公理驱动分类器与「入参 ⊂ 签名 ⊂ 契约」三层同心圆防线执行器 |
 | [`introspection.py`](./introspection.py) | [`OntologyIntrospector`](./introspection.py)、[`load_ontology_schema()`](./introspection.py) | 全图谱自省器：完整性校验、按支柱/超类/代码路径反查本体类、查询主体可执行动作契约 |
-| [`registry.py`](./registry.py) | [`DomainClassRegistry`](./registry.py)、[`DEFAULT_DOMAIN_REGISTRY`](./registry.py) | 动态领域类编译器：按需懒加载编译 `frago.json` 中的全部 97 个领域类为受 OntoClean 约束的 Python 子类 |
+| [`registry.py`](./registry.py) | [`DomainClassRegistry`](./registry.py)、[`DEFAULT_DOMAIN_REGISTRY`](./registry.py) | 动态领域类编译器：按需懒加载编译 `frago.json` 中的全部 101 个领域类为受 OntoClean 约束的 Python 子类 |
 | [`runtime.py`](./runtime.py) | [`AgentTurnRuntime`](./runtime.py)、[`DesktopStageLifecycleRuntime`](./runtime.py)、[`CliActionRegistry`](./runtime.py)、[`RecipeAndBoundaryRuntime`](./runtime.py) | 核心建模主线与全部活跃动作契约构建器（纯函数，零 I/O）（**纯函数，无任何 I/O**：持久态一律由调用方注入） |
 | [`reasoning.py`](./reasoning.py) | [`OntologyReasoner`](./reasoning.py)、[`SparqlQuery`](./reasoning.py)、[`serialize_graph_jsonl()`](./reasoning.py)、[`merge_graph_snapshots()`](./reasoning.py) | 跨会话 JSONL 图谱快照序列化、SPARQL 风格属性路径查询与多跳因果溯源引擎 |
 | [`projectors.py`](./projectors.py) | [`FivePillarShadowProjector`](./projectors.py) 及 18 个子系统投影函数（含 `project_session_process_dict` / `project_callback_delivery_dict`） | 真实磁盘 JSON 字典（会话、虚拟桌面、配方、钩子、待办、知识域、结对、安全区等）到本体图谱的零侵入影子投影器；`AGENT_ORTHOGONAL_FACETS` 声明**八大切面**（含 `subscription_probe`） |

@@ -2255,3 +2255,189 @@ def derive_model_routing_mode(
     )
 
 
+# ============================================================================
+# Channel Conversation Unit & Binding State Projection (v1.5.0)
+# ============================================================================
+
+CHANNEL_CONVERSATION_STATES: tuple[str, ...] = (
+    "unbound",
+    "active",
+    "rollover_pending",
+    "rolling_over",
+    "suspended",
+)
+
+CHANNEL_CONVERSATION_PUBLIC_FIELDS: tuple[str, ...] = (
+    "conv_key",
+    "channel_id",
+    "chat_id",
+    "chat_type",
+    "thread_id",
+    "state",
+    "active_session_id",
+    "active_generation",
+    "slot_key",
+    "rollover_reason",
+    "binding_fingerprint",
+    "last_delivered_session_id",
+    "last_delivered_turn_marker",
+    "last_user_activity_at",
+    "inflight_progress_msg_id",
+    "inflight_progress_turn_marker",
+    "inflight_progress_updated_at",
+    "created_at",
+    "updated_at",
+)
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int | float):
+        return int(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChannelConversationProjection:
+    """Whitelisted projection of `ChannelConversationUnit` (+R) + `ChannelConversationBindingState` (~R)."""
+
+    conv_key: str
+    channel_id: str
+    chat_id: str
+    chat_type: str
+    thread_id: str | None
+    state: str
+    active_session_id: str | None
+    active_generation: int
+    slot_key: str
+    rollover_reason: str | None
+    binding_fingerprint: str | None
+    last_delivered_session_id: str | None
+    last_delivered_turn_marker: str | None
+    last_user_activity_at: int | None
+    inflight_progress_msg_id: str | None
+    inflight_progress_turn_marker: str | None
+    inflight_progress_updated_at: int | None
+    created_at: int | None
+    updated_at: int | None
+    unit: Resource
+    binding_state: QualityState
+    policy: RulePolicy | None
+    graph: OntologyGraph
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize strictly through `CHANNEL_CONVERSATION_PUBLIC_FIELDS` whitelist."""
+        return {field: getattr(self, field) for field in CHANNEL_CONVERSATION_PUBLIC_FIELDS}
+
+
+def project_channel_conversation_dict(
+    raw_conv: Mapping[str, Any],
+    *,
+    registry: DomainClassRegistry | None = None,
+    graph: OntologyGraph | None = None,
+) -> ChannelConversationProjection:
+    """Project a `channel_conversations` row/dict into `ChannelConversationUnit` (+R) and `ChannelConversationBindingState` (~R)."""
+    registry = registry if registry is not None else get_default_domain_registry()
+    g = graph if graph is not None else OntologyGraph()
+
+    conv_key = str(raw_conv.get("conv_key") or "").strip()
+    channel_id = str(raw_conv.get("channel_id") or "").strip()
+    if not conv_key or not channel_id:
+        raise ProjectionValidationError(
+            "ChannelConversationUnit requires non-empty 'conv_key' and 'channel_id'."
+        )
+
+    state = str(raw_conv.get("state") or "active").strip() or "active"
+    if state not in CHANNEL_CONVERSATION_STATES:
+        raise ProjectionValidationError(
+            f"Invalid ChannelConversationBindingState '{state}'; expected one of {list(CHANNEL_CONVERSATION_STATES)}."
+        )
+
+    raw_gen = raw_conv.get("active_generation", 1)
+    active_generation = _opt_int(raw_gen)
+    if active_generation is None or active_generation < 1:
+        raise ProjectionValidationError(
+            f"ChannelConversationBindingState active_generation must be int >= 1, got {raw_gen!r}."
+        )
+
+    slot_key = str(raw_conv.get("slot_key") or conv_key).strip()
+    if not slot_key:
+        raise ProjectionValidationError(
+            "ChannelConversationBindingState requires non-empty 'slot_key'."
+        )
+
+    chat_id = str(raw_conv.get("chat_id") or "").strip()
+    chat_type = str(raw_conv.get("chat_type") or "").strip()
+    thread_id = _opt_clean_str(raw_conv.get("thread_id"))
+    active_session_id = _opt_clean_str(raw_conv.get("active_session_id"))
+    rollover_reason = _opt_clean_str(raw_conv.get("rollover_reason"))
+    binding_fingerprint = _opt_clean_str(raw_conv.get("binding_fingerprint"))
+    last_delivered_session_id = _opt_clean_str(raw_conv.get("last_delivered_session_id"))
+    last_delivered_turn_marker = _opt_clean_str(raw_conv.get("last_delivered_turn_marker"))
+    last_user_activity_at = _opt_int(raw_conv.get("last_user_activity_at"))
+    inflight_progress_msg_id = _opt_clean_str(raw_conv.get("inflight_progress_msg_id"))
+    inflight_progress_turn_marker = _opt_clean_str(raw_conv.get("inflight_progress_turn_marker"))
+    inflight_progress_updated_at = _opt_int(raw_conv.get("inflight_progress_updated_at"))
+    created_at = _opt_int(raw_conv.get("created_at"))
+    updated_at = _opt_int(raw_conv.get("updated_at"))
+
+    unit = registry.create("ChannelConversationUnit", uid=f"channel_conv:{conv_key}")
+    assert isinstance(unit, Resource)
+    binding_state = registry.create(
+        "ChannelConversationBindingState",
+        bearer_id=unit.ontological_id(),
+        context_id=slot_key,
+        value=state,
+    )
+    assert isinstance(binding_state, QualityState)
+    g.link(unit, "exhibits_state", binding_state)
+
+    policy = registry.create(
+        "ChannelSessionRolloverPolicy",
+        norm_id=f"channel_rollover_policy:{channel_id}",
+    )
+    assert isinstance(policy, RulePolicy)
+    g.register_entity(policy)
+
+    if active_session_id:
+        proc = registry.create(
+            "AgentSessionProcess",
+            process_uid=f"session:{active_session_id}",
+        )
+        assert isinstance(proc, Process)
+        g.link(proc, "governed_by", policy)
+
+    return ChannelConversationProjection(
+        conv_key=conv_key,
+        channel_id=channel_id,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        thread_id=thread_id,
+        state=state,
+        active_session_id=active_session_id,
+        active_generation=active_generation,
+        slot_key=slot_key,
+        rollover_reason=rollover_reason,
+        binding_fingerprint=binding_fingerprint,
+        last_delivered_session_id=last_delivered_session_id,
+        last_delivered_turn_marker=last_delivered_turn_marker,
+        last_user_activity_at=last_user_activity_at,
+        inflight_progress_msg_id=inflight_progress_msg_id,
+        inflight_progress_turn_marker=inflight_progress_turn_marker,
+        inflight_progress_updated_at=inflight_progress_updated_at,
+        created_at=created_at,
+        updated_at=updated_at,
+        unit=unit,
+        binding_state=binding_state,
+        policy=policy,
+        graph=g,
+    )
+
+
