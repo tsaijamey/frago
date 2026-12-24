@@ -76,17 +76,10 @@ def _build_system_env(model_id: str) -> str:
     )
 
 
-def _detect_model_id() -> str:
-    try:
-        settings_path = Path.home() / ".claude" / "settings.json"
-        if settings_path.exists():
-            settings = json.loads(settings_path.read_text(encoding="utf-8"))
-            custom_model = settings.get("ANTHROPIC_MODEL")
-            if isinstance(custom_model, str) and custom_model:
-                return custom_model
-    except Exception:
-        pass
-    return "claude default"
+def _detect_model_id(model_id: str | None = None) -> str:
+    """优先使用路由显式传入的模型标识，严禁硬读本机 ``~/.claude/settings.json``。"""
+    clean = str(model_id or "").strip()
+    return clean if clean else "route-managed"
 
 
 def _build_reborn_info(reason: str, rotation_count: int) -> str | None:
@@ -180,11 +173,16 @@ def build_bootstrap(
     rotation_count: int,
     create_reason: str | None = None,
     thread_id: str | None = None,
+    *,
+    model_id: str | None = None,
+    include_legacy_history: bool = False,
 ) -> tuple[str, str]:
     """Build the full bootstrap prompt for a new PA session.
 
-    ``thread_id`` optional: when set, the board view is filtered to only that
-    thread (Phase 3 per-conversation routing). Default None = full view.
+    ``thread_id`` optional: retained for caller compatibility.
+    ``model_id``: explicit model id resolved by ChannelRouteResolver (never reads ~/.claude/settings.json).
+    ``include_legacy_history``: defaults to False to drop cross-channel history replay;
+    conversation continuity is handled by native transcripts and SessionHandoffArtifact.
 
     Returns (bootstrap_prompt, reborn_reason).
     reborn_reason is one of: "rotation", "server_restart", "respawn", "fresh_start".
@@ -193,20 +191,19 @@ def build_bootstrap(
 
     sections: list[str] = []
 
-    model_id = _detect_model_id()
-    sections.append(_build_system_env(model_id))
+    resolved_model_id = _detect_model_id(model_id)
+    sections.append(_build_system_env(resolved_model_id))
 
     reborn_info = _build_reborn_info(reason, rotation_count)
     if reborn_info:
         sections.append(reborn_info)
 
-    # Phase 3 (去账本): 不再注入 board view / thread folded view——历史与任务状态由
-    # 常驻会话自带上下文 + claude 原生 transcript 承担。bootstrap 只留系统环境 +
-    # 人格(reborn) + 会话回顾 + 知识索引。``thread_id`` 形参保留以兼容调用方签名。
+    # WP-2: 默认剔除旧跨渠道历史回放，前情衔接统一由原生 transcript 或零 LLM SessionHandoffArtifact 承担。
     _ = thread_id
-    conversation = _build_conversation_history()
-    if conversation:
-        sections.append(conversation)
+    if include_legacy_history:
+        conversation = _build_conversation_history()
+        if conversation:
+            sections.append(conversation)
 
     knowledge = _build_knowledge_index()
     if knowledge:

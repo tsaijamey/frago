@@ -543,7 +543,12 @@ class TestDeclarativePathAccessAndEdgeFiles:
             / "recipe.md"
         )
         parsed = parse_metadata_file(bundled_md)
-        assert set(read_file_input_names(parsed)) == {"file_path", "image_path", "inline_images"}
+        assert set(read_file_input_names(parsed)) == {
+            "file_path",
+            "image_path",
+            "inline_images",
+            "audio_path",
+        }
 
     @pytest.mark.skipif(platform.system() != "Darwin", reason="macOS sandbox-exec kernel check")
     def test_sec_c03_mode_0600_and_special_filename_chars(self, fake_home, tmp_path):

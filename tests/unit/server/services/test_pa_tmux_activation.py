@@ -486,13 +486,40 @@ class _CompactPool(FakePool):
         return list(self.live)
 
 
-def test_compact_idle_sends_slash_compact_and_keeps_session_alive(monkeypatch):
-    """真空闲：发 /compact + 提交，重置计数 + rotation_count+1，会话保活（未 evict）。"""
+def test_compact_idle_refuses_blind_compact_on_unsupported_kernel(monkeypatch):
+    """WP-2: 对 codex/agy/opencode 等不支持内核严禁盲敲 /compact，改为复位计数并留待延迟切代。"""
     svc = _fresh_pa()
     sess = _IdleSession(idle=True)
     pool = _CompactPool(session=sess)
     pool.live.add("thread-A")
     svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
+    svc._accumulated_tokens["thread-A"] = 999
+    svc._total_turns["thread-A"] = 7
+    svc._rotation_count["thread-A"] = 2
+
+    monkeypatch.setattr(svc, "_is_truly_idle", lambda key: True)  # noqa: ARG005
+    seeded: list[str | None] = []
+    monkeypatch.setattr(svc, "_seed_marker", lambda ck: seeded.append(ck))
+
+    asyncio.run(svc._compact_tmux_session("thread-A"))
+
+    assert sess.sent_text == []                     # 严禁盲敲 /compact
+    assert ("Enter",) not in sess.sent_keys
+    assert pool.evicted == []                       # 不提前 kill
+    assert svc._accumulated_tokens["thread-A"] == 0
+    assert svc._total_turns["thread-A"] == 0
+    assert svc._rotation_count["thread-A"] == 3
+    assert seeded == []
+    assert "thread-A" not in svc._compacting_convs
+
+
+def test_compact_idle_claude_still_sends_slash_compact(monkeypatch):
+    """claude 内核在真空闲时仍兼容 /compact，会话保活（未 evict）。"""
+    svc = _fresh_pa()
+    sess = _IdleSession(idle=True)
+    pool = _CompactPool(session=sess)
+    pool.live.add("thread-A")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="claude")
     svc._accumulated_tokens["thread-A"] = 999
     svc._total_turns["thread-A"] = 7
     svc._rotation_count["thread-A"] = 2
@@ -514,12 +541,12 @@ def test_compact_idle_sends_slash_compact_and_keeps_session_alive(monkeypatch):
 
 
 def test_compact_busy_skips_without_kill(monkeypatch):
-    """超时仍 busy：跳过本次 compact，NEVER 发 /compact、NEVER evict、计数不动。"""
+    """超时仍 busy（claude）：跳过本次 compact，NEVER 发 /compact、NEVER evict、计数不动。"""
     svc = _fresh_pa()
     sess = _IdleSession(idle=False)
     pool = _CompactPool(session=sess)
     pool.live.add("thread-A")
-    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="codex")
+    svc._pa_tmux_runner = PaTmuxRunner(pool=pool, cwd="/tmp", agent_type="claude")
     svc._accumulated_tokens["thread-A"] = 999
     svc._rotation_count["thread-A"] = 2
 

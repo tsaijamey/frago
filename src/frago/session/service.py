@@ -54,6 +54,7 @@ from frago.ontology.runtime import (
     build_interrupt_and_restart_send_contract,
     build_launch_agent_session_contract,
     build_record_session_step_contract,
+    build_rollover_channel_session_contract,
     build_terminate_agent_session_contract,
     build_yield_awaiting_input_contract,
     normalize_session_lifecycle_state,
@@ -101,6 +102,9 @@ _ENQUEUE_OR_DISPATCH_NEXT_TASK_CONTRACT = build_enqueue_or_dispatch_next_task_co
     _SESSION_ACTION_CONTRACTS
 )
 _INTERRUPT_AND_RESTART_SEND_CONTRACT = build_interrupt_and_restart_send_contract(
+    _SESSION_ACTION_CONTRACTS
+)
+_ROLLOVER_CHANNEL_SESSION_CONTRACT = build_rollover_channel_session_contract(
     _SESSION_ACTION_CONTRACTS
 )
 
@@ -1359,6 +1363,1057 @@ class SessionOntologyService:
             except Exception:
                 logger.debug("Skipping invalid session projection for %s", rec.session_id, exc_info=True)
         return g
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Channel Conversation Rollover, Watermark Sync & Callback Redirection (WP-2)
+    # ──────────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _parse_conv_key_parts(conv_key: str) -> tuple[str, str, str]:
+        clean = str(conv_key or "").strip()
+        if ":" not in clean:
+            return ("channel", clean, "")
+        parts = clean.split(":")
+        channel_id = parts[0].strip() or "channel"
+        if len(parts) >= 3:
+            return (channel_id, parts[2].strip(), parts[1].strip())
+        return (channel_id, parts[1].strip(), "")
+
+    def get_channel_conversation(self, conv_key: str) -> dict[str, Any] | None:
+        return self._store.get_channel_conversation(conv_key)
+
+    def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
+        return self._store.get_channel_conversation_generations(conv_key)
+
+    def _ensure_channel_conv_row_unlocked(
+        self,
+        conn: Any,
+        *,
+        conv_key: str,
+        channel_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "",
+        thread_id: str | None = None,
+        active_session_id: str | None = None,
+        agent_kernel: str = "",
+        binding_fingerprint: str | None = None,
+        now_ts: int,
+    ) -> dict[str, Any]:
+        row = conn.execute(
+            "SELECT * FROM channel_conversations WHERE conv_key = ?",
+            (conv_key,),
+        ).fetchone()
+        if row is not None:
+            return dict(row)
+        p_ch, p_chat, p_type = self._parse_conv_key_parts(conv_key)
+        eff_ch = (channel_id or p_ch).strip() or "channel"
+        eff_chat = (chat_id or p_chat).strip()
+        eff_type = (chat_type or p_type).strip()
+        eff_sid = (active_session_id or "").strip() or None
+        conn.execute(
+            """
+            INSERT INTO channel_conversations(
+                conv_key, channel_id, chat_id, chat_type, thread_id,
+                state, active_session_id, active_generation, slot_key,
+                binding_fingerprint, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'active', ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                conv_key,
+                eff_ch,
+                eff_chat,
+                eff_type,
+                (thread_id or "").strip() or None,
+                eff_sid,
+                conv_key,
+                (binding_fingerprint or "").strip() or None,
+                now_ts,
+                now_ts,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO channel_conversation_generations(
+                conv_key, generation, slot_key, session_id, agent_kernel,
+                carry_handoff_context, created_at
+            ) VALUES (?, 1, ?, ?, ?, 1, ?)
+            """,
+            (
+                conv_key,
+                conv_key,
+                eff_sid,
+                (agent_kernel or "").strip() or None,
+                now_ts,
+            ),
+        )
+        created = conn.execute(
+            "SELECT * FROM channel_conversations WHERE conv_key = ?",
+            (conv_key,),
+        ).fetchone()
+        return dict(created)
+
+    def ensure_channel_conversation(
+        self,
+        conv_key: str,
+        *,
+        channel_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "",
+        thread_id: str | None = None,
+        active_session_id: str | None = None,
+        agent_kernel: str = "",
+        binding_fingerprint: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently ensure a G1 row exists for ``conv_key``."""
+        clean_conv = str(conv_key or "").strip()
+        now_ts = int(time.time())
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            return self._ensure_channel_conv_row_unlocked(
+                conn,
+                conv_key=clean_conv,
+                channel_id=channel_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                thread_id=thread_id,
+                active_session_id=active_session_id,
+                agent_kernel=agent_kernel,
+                binding_fingerprint=binding_fingerprint,
+                now_ts=now_ts,
+            )
+
+    def mark_channel_rollover_pending(
+        self,
+        conv_key: str,
+        *,
+        reason: str,
+        active_session_id: str | None = None,
+        channel_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "",
+        agent_kernel: str = "",
+        last_user_activity_at: int | None = None,
+    ) -> dict[str, Any]:
+        """Phase A: persist ``rollover_pending`` without spawning the next generation."""
+        clean_conv = str(conv_key or "").strip()
+        now_ts = int(time.time())
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            cur = self._ensure_channel_conv_row_unlocked(
+                conn,
+                conv_key=clean_conv,
+                channel_id=channel_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                active_session_id=active_session_id,
+                agent_kernel=agent_kernel,
+                now_ts=now_ts,
+            )
+            eff_sid = (active_session_id or "").strip() or cur.get("active_session_id")
+            eff_activity = (
+                int(last_user_activity_at)
+                if last_user_activity_at is not None
+                else cur.get("last_user_activity_at")
+            )
+            # Do not downgrade an in-flight rolling_over compensation state back to pending.
+            next_state = (
+                "rolling_over"
+                if cur.get("state") == "rolling_over"
+                else "rollover_pending"
+            )
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET state = ?, rollover_reason = ?, active_session_id = ?,
+                    last_user_activity_at = ?, updated_at = ?
+                WHERE conv_key = ?
+                """,
+                (next_state, str(reason or "").strip(), eff_sid, eff_activity, now_ts, clean_conv),
+            )
+            if eff_sid:
+                conn.execute(
+                    """
+                    UPDATE channel_conversation_generations
+                    SET session_id = COALESCE(NULLIF(session_id, ''), ?),
+                        agent_kernel = COALESCE(NULLIF(agent_kernel, ''), ?)
+                    WHERE conv_key = ? AND generation = ?
+                    """,
+                    (
+                        eff_sid,
+                        (agent_kernel or "").strip() or None,
+                        clean_conv,
+                        int(cur.get("active_generation") or 1),
+                    ),
+                )
+            return dict(
+                conn.execute(
+                    "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                    (clean_conv,),
+                ).fetchone()
+            )
+
+    def record_channel_user_activity(
+        self,
+        conv_key: str,
+        *,
+        active_session_id: str | None = None,
+        channel_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "",
+        agent_kernel: str = "",
+        activity_ts: int | None = None,
+        clear_pending_reason: bool = False,
+    ) -> dict[str, Any]:
+        """Persist latest user activity timestamp without disturbing pending/rolling_over unless asked."""
+        clean_conv = str(conv_key or "").strip()
+        now_ts = int(time.time())
+        ts = now_ts if activity_ts is None else int(activity_ts)
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            cur = self._ensure_channel_conv_row_unlocked(
+                conn,
+                conv_key=clean_conv,
+                channel_id=channel_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                active_session_id=active_session_id,
+                agent_kernel=agent_kernel,
+                now_ts=now_ts,
+            )
+            eff_sid = (active_session_id or "").strip() or cur.get("active_session_id")
+            if clear_pending_reason and cur.get("state") == "rollover_pending":
+                next_state = "active"
+                next_reason = None
+            else:
+                next_state = str(cur.get("state") or "active")
+                next_reason = cur.get("rollover_reason")
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET state = ?, rollover_reason = ?, active_session_id = ?,
+                    last_user_activity_at = ?, updated_at = ?
+                WHERE conv_key = ?
+                """,
+                (next_state, next_reason, eff_sid, ts, now_ts, clean_conv),
+            )
+            return dict(
+                conn.execute(
+                    "SELECT * FROM channel_conversations WHERE conv_key = ?",
+                    (clean_conv,),
+                ).fetchone()
+            )
+
+    def prepare_channel_rollover(
+        self,
+        *,
+        conv_key: str,
+        from_session_id: str,
+        from_generation: int,
+        to_generation: int,
+        slot_key: str,
+        carry_handoff_context: bool,
+        reason: str,
+        agent_kernel: str = "",
+        handoff_artifact: Mapping[str, Any] | None = None,
+        channel_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "",
+    ) -> dict[str, Any]:
+        """Phase B step 1: persist ``SessionHandoffArtifact`` and enter ``rolling_over`` before launch.
+
+        Keeping ``active_generation == from_generation`` until launch succeeds ensures a
+        startup error (429 / auth / ``TmuxStartupError``) never loses the handoff artifact
+        and permits idempotent retry on the next inbound message.
+        """
+        clean_conv = str(conv_key or "").strip()
+        clean_from = str(from_session_id or "").strip()
+        now_ts = int(time.time())
+        artifact_dict = dict(handoff_artifact) if isinstance(handoff_artifact, Mapping) else None
+        handoff_id = str((artifact_dict or {}).get("handoff_id") or "").strip() or None
+        artifact_json = (
+            json.dumps(artifact_dict, ensure_ascii=False, separators=(",", ":"))
+            if artifact_dict is not None
+            else None
+        )
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            self._ensure_channel_conv_row_unlocked(
+                conn,
+                conv_key=clean_conv,
+                channel_id=channel_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                active_session_id=clean_from or None,
+                agent_kernel=agent_kernel,
+                now_ts=now_ts,
+            )
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET state = 'rolling_over', rollover_reason = ?, updated_at = ?
+                WHERE conv_key = ?
+                """,
+                (str(reason or "").strip(), now_ts, clean_conv),
+            )
+            if clean_from:
+                conn.execute(
+                    """
+                    UPDATE channel_conversation_generations
+                    SET session_id = COALESCE(NULLIF(session_id, ''), ?),
+                        agent_kernel = COALESCE(NULLIF(agent_kernel, ''), ?)
+                    WHERE conv_key = ? AND generation = ?
+                    """,
+                    (clean_from, (agent_kernel or "").strip() or None, clean_conv, int(from_generation)),
+                )
+            conn.execute(
+                """
+                INSERT INTO channel_conversation_generations(
+                    conv_key, generation, slot_key, session_id, agent_kernel,
+                    rollover_reason, carry_handoff_context, handoff_id,
+                    handoff_artifact_json, created_at
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conv_key, generation) DO UPDATE SET
+                    slot_key = excluded.slot_key,
+                    agent_kernel = COALESCE(excluded.agent_kernel, channel_conversation_generations.agent_kernel),
+                    rollover_reason = excluded.rollover_reason,
+                    carry_handoff_context = excluded.carry_handoff_context,
+                    handoff_id = COALESCE(excluded.handoff_id, channel_conversation_generations.handoff_id),
+                    handoff_artifact_json = COALESCE(excluded.handoff_artifact_json, channel_conversation_generations.handoff_artifact_json)
+                """,
+                (
+                    clean_conv,
+                    int(to_generation),
+                    str(slot_key).strip(),
+                    (agent_kernel or "").strip() or None,
+                    str(reason or "").strip(),
+                    1 if carry_handoff_context else 0,
+                    handoff_id,
+                    artifact_json,
+                    now_ts,
+                ),
+            )
+            return dict(
+                conn.execute(
+                    "SELECT * FROM channel_conversation_generations WHERE conv_key = ? AND generation = ?",
+                    (clean_conv, int(to_generation)),
+                ).fetchone()
+            )
+
+    @staticmethod
+    def _record_handoff_relation_unlocked(
+        conn: Any,
+        *,
+        from_session_id: str,
+        to_session_id: str,
+        note: str,
+        now_ts: int,
+        conv_key: str,
+        to_generation: int,
+        slot_key: str,
+        agent_kernel: str = "",
+        cwd: str = "",
+        employee_id: str | None = None,
+    ) -> None:
+        """Ensure target session row exists and record ``session_relations(kind='handoff')``."""
+        if not from_session_id or not to_session_id or from_session_id == to_session_id:
+            return
+        # Ensure target session record exists so foreign keys & relation graph remain consistent.
+        target_row = conn.execute(
+            "SELECT session_id, extra_json FROM sessions WHERE session_id = ?",
+            (to_session_id,),
+        ).fetchone()
+        if target_row is None:
+            src_row = conn.execute(
+                "SELECT agent_kernel_id, cwd, employee_id FROM sessions WHERE session_id = ?",
+                (from_session_id,),
+            ).fetchone()
+            eff_kernel = (
+                (agent_kernel or "").strip()
+                or (str(src_row["agent_kernel_id"]) if src_row is not None else "")
+                or "coreagent"
+            )
+            if eff_kernel == "claude-code":
+                eff_kernel = "claude"
+            eff_cwd = cwd or (str(src_row["cwd"]) if src_row is not None else "")
+            eff_emp = employee_id or (str(src_row["employee_id"]) if src_row is not None and src_row["employee_id"] else None)
+            extra_str = json.dumps(
+                {
+                    "conv_key": conv_key,
+                    "generation": int(to_generation),
+                    "slot_key": slot_key,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            conn.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, agent_kernel_id, origin, is_worker, cwd,
+                    employee_id, transcript_uri, prompt_head, clone_depth,
+                    created_at, extra_json
+                ) VALUES (?, ?, 'channel', 0, ?, ?, '', '', 0, ?, ?)
+                """,
+                (to_session_id, eff_kernel, eff_cwd, eff_emp, now_ts, extra_str),
+            )
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO session_state(
+                    session_id, lifecycle_state, turn_seq, abort_epoch,
+                    step_count, assistant_steps, tool_calls, context_tokens,
+                    context_window, watermark_updated_at,
+                    queue_suspended, block_reason, waiting_reason,
+                    summary, updated_at, state_extra_json
+                ) VALUES (?, 'running', 1, 0, 0, 0, 0, 0, NULL, NULL, 0, NULL, NULL, '', ?, '{}')
+                """,
+                (to_session_id, now_ts),
+            )
+
+        # Persist superseded_by marker on old session extra_json for direct session-chain walks.
+        old_row = conn.execute(
+            "SELECT extra_json FROM sessions WHERE session_id = ?",
+            (from_session_id,),
+        ).fetchone()
+        if old_row is not None:
+            old_extra: dict[str, Any] = {}
+            with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
+                parsed = json.loads(old_row["extra_json"] or "{}")
+                if isinstance(parsed, dict):
+                    old_extra = parsed
+            old_extra["superseded_by"] = to_session_id
+            old_extra.setdefault("conv_key", conv_key)
+            conn.execute(
+                "UPDATE sessions SET extra_json = ? WHERE session_id = ?",
+                (json.dumps(old_extra, ensure_ascii=False, separators=(",", ":")), from_session_id),
+            )
+
+        conn.execute(
+            """
+            INSERT INTO session_relations(
+                child_session_id, parent_session_id, relation_kind,
+                anchor_id, note, closed, closed_at, closed_by,
+                created_at, updated_at
+            ) VALUES (?, ?, 'handoff', NULL, ?, 0, NULL, NULL, ?, ?)
+            ON CONFLICT(child_session_id) DO UPDATE SET
+                parent_session_id = excluded.parent_session_id,
+                relation_kind = 'handoff',
+                note = excluded.note,
+                updated_at = excluded.updated_at
+            """,
+            (to_session_id, from_session_id, note, now_ts, now_ts),
+        )
+
+    @ontological_action(_ROLLOVER_CHANNEL_SESSION_CONTRACT)
+    def rollover_channel_session(
+        self,
+        *,
+        conv_key: str,
+        from_session_id: str,
+        from_generation: int,
+        to_generation: int,
+        slot_key: str,
+        carry_handoff_context: bool = True,
+        reason: str = "soft_steps",
+        trigger_tier: str = "soft",
+        old_turn_drained: bool = True,  # noqa: ARG002 — enforced by Ring 3 contract
+        has_active_dispatches: bool = False,  # noqa: ARG002 — enforced by Ring 3 contract
+        has_pending_decisions: bool = False,  # noqa: ARG002 — enforced by Ring 3 contract
+        channel_id: str = "",
+        chat_id: str = "",
+        chat_type: str = "",
+        thread_id: str | None = None,
+        agent_kernel: str = "",
+        employee_id: str | None = None,
+        cwd: str = "",
+        binding_fingerprint: str | None = None,
+        to_session_id: str | None = None,
+        handoff_artifact: Mapping[str, Any] | None = None,
+        handoff_artifact_chars: int = 0,
+        llm_calls: int = 0,
+        last_user_activity_at: int | None = None,
+        watermark_snapshot: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically advance a channel conversation generation under Ring 3 contract guardrails."""
+        clean_conv = str(conv_key or "").strip()
+        clean_from = str(from_session_id or "").strip()
+        clean_slot = str(slot_key or "").strip()
+        clean_to = (str(to_session_id or "").strip() or None)
+        clean_reason = str(reason or "").strip()
+        clean_tier = str(trigger_tier or "soft").strip().lower()
+        now_ts = int(time.time())
+
+        artifact_dict = dict(handoff_artifact) if isinstance(handoff_artifact, Mapping) else None
+        eff_handoff_id = str((artifact_dict or {}).get("handoff_id") or "").strip() or None
+        artifact_json = (
+            json.dumps(artifact_dict, ensure_ascii=False, separators=(",", ":"))
+            if artifact_dict is not None
+            else None
+        )
+        eff_chars = int(handoff_artifact_chars or 0)
+        if artifact_dict is not None and eff_chars == 0:
+            eff_chars = int(
+                artifact_dict.get("char_count")
+                or len(str(artifact_dict.get("content") or ""))
+            )
+
+        is_auto = clean_tier != "manual"
+        rel_note = f"{'auto_rollover' if is_auto else 'manual'}:{clean_reason}"
+        superseded_marker = clean_to if clean_to else f"slot:{clean_slot}"
+
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            cur = self._ensure_channel_conv_row_unlocked(
+                conn,
+                conv_key=clean_conv,
+                channel_id=channel_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                thread_id=thread_id,
+                active_session_id=clean_from or None,
+                agent_kernel=agent_kernel,
+                binding_fingerprint=binding_fingerprint,
+                now_ts=now_ts,
+            )
+            eff_activity = (
+                int(last_user_activity_at)
+                if last_user_activity_at is not None
+                else cur.get("last_user_activity_at")
+            )
+            wm = watermark_snapshot if isinstance(watermark_snapshot, Mapping) else None
+            if wm is not None:
+                conn.execute(
+                    """
+                    UPDATE channel_conversation_generations
+                    SET session_id = COALESCE(NULLIF(session_id, ''), ?),
+                        agent_kernel = COALESCE(NULLIF(agent_kernel, ''), ?),
+                        superseded_by = ?,
+                        rollover_reason = ?,
+                        assistant_steps = ?,
+                        tool_calls = ?,
+                        context_tokens = ?,
+                        context_window = ?,
+                        retired_at = ?
+                    WHERE conv_key = ? AND generation = ?
+                    """,
+                    (
+                        clean_from or None,
+                        (agent_kernel or "").strip() or None,
+                        superseded_marker,
+                        clean_reason,
+                        max(0, int(wm.get("assistant_steps") or 0)),
+                        max(0, int(wm.get("tool_calls") or 0)),
+                        max(0, int(wm.get("context_tokens") or 0)),
+                        wm.get("context_window"),
+                        now_ts,
+                        clean_conv,
+                        int(from_generation),
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE channel_conversation_generations
+                    SET session_id = COALESCE(NULLIF(session_id, ''), ?),
+                        agent_kernel = COALESCE(NULLIF(agent_kernel, ''), ?),
+                        superseded_by = ?,
+                        rollover_reason = ?,
+                        retired_at = ?
+                    WHERE conv_key = ? AND generation = ?
+                    """,
+                    (
+                        clean_from or None,
+                        (agent_kernel or "").strip() or None,
+                        superseded_marker,
+                        clean_reason,
+                        now_ts,
+                        clean_conv,
+                        int(from_generation),
+                    ),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO channel_conversation_generations(
+                    conv_key, generation, slot_key, session_id, agent_kernel,
+                    rollover_reason, carry_handoff_context, handoff_id,
+                    handoff_artifact_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conv_key, generation) DO UPDATE SET
+                    slot_key = excluded.slot_key,
+                    session_id = COALESCE(excluded.session_id, channel_conversation_generations.session_id),
+                    agent_kernel = COALESCE(excluded.agent_kernel, channel_conversation_generations.agent_kernel),
+                    rollover_reason = excluded.rollover_reason,
+                    carry_handoff_context = excluded.carry_handoff_context,
+                    handoff_id = COALESCE(excluded.handoff_id, channel_conversation_generations.handoff_id),
+                    handoff_artifact_json = COALESCE(excluded.handoff_artifact_json, channel_conversation_generations.handoff_artifact_json)
+                """,
+                (
+                    clean_conv,
+                    int(to_generation),
+                    clean_slot,
+                    clean_to,
+                    (agent_kernel or "").strip() or None,
+                    clean_reason,
+                    1 if carry_handoff_context else 0,
+                    eff_handoff_id,
+                    artifact_json,
+                    now_ts,
+                ),
+            )
+
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET state = 'active',
+                    active_session_id = ?,
+                    active_generation = ?,
+                    slot_key = ?,
+                    rollover_reason = ?,
+                    binding_fingerprint = COALESCE(?, binding_fingerprint),
+                    last_user_activity_at = ?,
+                    updated_at = ?
+                WHERE conv_key = ?
+                """,
+                (
+                    clean_to,
+                    int(to_generation),
+                    clean_slot,
+                    clean_reason,
+                    (binding_fingerprint or "").strip() or None,
+                    eff_activity,
+                    now_ts,
+                    clean_conv,
+                ),
+            )
+
+            if clean_to and clean_from and clean_to != clean_from:
+                self._record_handoff_relation_unlocked(
+                    conn,
+                    from_session_id=clean_from,
+                    to_session_id=clean_to,
+                    note=rel_note,
+                    now_ts=now_ts,
+                    conv_key=clean_conv,
+                    to_generation=int(to_generation),
+                    slot_key=clean_slot,
+                    agent_kernel=agent_kernel,
+                    cwd=cwd,
+                    employee_id=employee_id,
+                )
+            elif clean_from:
+                # Pending claim (agy/codex/opencode): store slot:<slot_key> so callbacks can wait/follow.
+                old_row = conn.execute(
+                    "SELECT extra_json FROM sessions WHERE session_id = ?",
+                    (clean_from,),
+                ).fetchone()
+                if old_row is not None:
+                    old_extra = {}
+                    with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
+                        parsed = json.loads(old_row["extra_json"] or "{}")
+                        if isinstance(parsed, dict):
+                            old_extra = parsed
+                    old_extra["superseded_by"] = superseded_marker
+                    old_extra.setdefault("conv_key", clean_conv)
+                    conn.execute(
+                        "UPDATE sessions SET extra_json = ? WHERE session_id = ?",
+                        (json.dumps(old_extra, ensure_ascii=False, separators=(",", ":")), clean_from),
+                    )
+
+        return {
+            "conv_key": clean_conv,
+            "from_session_id": clean_from,
+            "to_session_id": clean_to,
+            "active_generation": int(to_generation),
+            "slot_key": clean_slot,
+            "relation_kind": "handoff",
+            "auto_rollover": is_auto,
+            "trigger_tier": clean_tier,
+            "reason": clean_reason,
+            "handoff_id": eff_handoff_id,
+            "handoff_artifact_chars": eff_chars,
+            "llm_calls": int(llm_calls),
+            "state": "active",
+        }
+
+    def bind_claimed_channel_generation(
+        self,
+        conv_key: str,
+        slot_key: str,
+        claimed_session_id: str,
+        *,
+        agent_kernel: str = "",
+        cwd: str = "",
+        employee_id: str | None = None,
+    ) -> bool:
+        """Atomically backfill the real ``session_id`` once a claim-based kernel claims ``slot_key``."""
+        clean_conv = str(conv_key or "").strip()
+        clean_slot = str(slot_key or "").strip()
+        clean_sid = str(claimed_session_id or "").strip()
+        if not clean_conv or not clean_slot or not clean_sid:
+            return False
+        now_ts = int(time.time())
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            gen_row = conn.execute(
+                """
+                SELECT generation, session_id, rollover_reason
+                FROM channel_conversation_generations
+                WHERE conv_key = ? AND slot_key = ?
+                ORDER BY generation DESC LIMIT 1
+                """,
+                (clean_conv, clean_slot),
+            ).fetchone()
+            if gen_row is None:
+                return False
+            target_gen = int(gen_row["generation"])
+            reason = str(gen_row["rollover_reason"] or "rollover")
+            conn.execute(
+                """
+                UPDATE channel_conversation_generations
+                SET session_id = ?,
+                    agent_kernel = COALESCE(NULLIF(?, ''), agent_kernel)
+                WHERE conv_key = ? AND generation = ?
+                """,
+                (clean_sid, (agent_kernel or "").strip(), clean_conv, target_gen),
+            )
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET active_session_id = ?, updated_at = ?
+                WHERE conv_key = ? AND slot_key = ?
+                """,
+                (clean_sid, now_ts, clean_conv, clean_slot),
+            )
+            if target_gen > 1:
+                prev_row = conn.execute(
+                    """
+                    SELECT session_id FROM channel_conversation_generations
+                    WHERE conv_key = ? AND generation = ?
+                    """,
+                    (clean_conv, target_gen - 1),
+                ).fetchone()
+                conn.execute(
+                    """
+                    UPDATE channel_conversation_generations
+                    SET superseded_by = ?
+                    WHERE conv_key = ? AND generation = ?
+                    """,
+                    (clean_sid, clean_conv, target_gen - 1),
+                )
+                prev_sid = str(prev_row["session_id"] or "").strip() if prev_row is not None else ""
+                if prev_sid and prev_sid != clean_sid:
+                    is_manual = reason.startswith("manual")
+                    note = f"{'manual' if is_manual else 'auto_rollover'}:{reason}"
+                    self._record_handoff_relation_unlocked(
+                        conn,
+                        from_session_id=prev_sid,
+                        to_session_id=clean_sid,
+                        note=note,
+                        now_ts=now_ts,
+                        conv_key=clean_conv,
+                        to_generation=target_gen,
+                        slot_key=clean_slot,
+                        agent_kernel=agent_kernel,
+                        cwd=cwd,
+                        employee_id=employee_id,
+                    )
+        return True
+
+    def update_channel_delivery_receipt(
+        self,
+        conv_key: str,
+        *,
+        session_id: str | None,
+        turn_marker: str | None,
+    ) -> bool:
+        """Persist confirmed outbound delivery cursor onto ``channel_conversations``."""
+        clean_conv = str(conv_key or "").strip()
+        clean_marker = str(turn_marker or "").strip()
+        if not clean_conv or not clean_marker:
+            return False
+        now_ts = int(time.time())
+        conn = self._store._get_conn()
+        with self._store._write_tx(conn):
+            row = conn.execute(
+                "SELECT conv_key FROM channel_conversations WHERE conv_key = ?",
+                (clean_conv,),
+            ).fetchone()
+            if row is None:
+                self._ensure_channel_conv_row_unlocked(
+                    conn,
+                    conv_key=clean_conv,
+                    active_session_id=session_id,
+                    now_ts=now_ts,
+                )
+            conn.execute(
+                """
+                UPDATE channel_conversations
+                SET last_delivered_session_id = ?,
+                    last_delivered_turn_marker = ?,
+                    updated_at = ?
+                WHERE conv_key = ?
+                """,
+                ((session_id or "").strip() or None, clean_marker, now_ts, clean_conv),
+            )
+        return True
+
+    def resolve_effective_callback_target(
+        self,
+        caller_session_id: str,
+        *,
+        caller_conv_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Follow the ``superseded_by`` chain (cycle-safe) to the active channel generation."""
+        orig_sid = str(caller_session_id or "").strip()
+        if not orig_sid:
+            return {
+                "target_session_id": "",
+                "redirected_from": None,
+                "pending_claim": False,
+                "conv_key": caller_conv_key,
+                "slot_key": None,
+                "active_generation": None,
+                "superseded": False,
+            }
+        if not self._store._has_any_backing_file():
+            return {
+                "target_session_id": orig_sid,
+                "redirected_from": None,
+                "pending_claim": False,
+                "conv_key": caller_conv_key,
+                "slot_key": None,
+                "active_generation": None,
+                "superseded": False,
+            }
+
+        conn = self._store._get_conn()
+        cur = orig_sid
+        visited: set[str] = set()
+        conv_key: str | None = (str(caller_conv_key or "").strip() or None)
+        slot_key: str | None = None
+        active_gen: int | None = None
+        pending_claim = False
+        superseded = False
+
+        for _ in range(32):
+            if not cur or cur in visited:
+                break
+            visited.add(cur)
+
+            if cur.startswith("slot:"):
+                raw_slot = cur[5:].strip()
+                slot_key = raw_slot
+                superseded = True
+                slot_row = conn.execute(
+                    """
+                    SELECT conv_key, generation, session_id, superseded_by
+                    FROM channel_conversation_generations
+                    WHERE slot_key = ?
+                    ORDER BY generation DESC LIMIT 1
+                    """,
+                    (raw_slot,),
+                ).fetchone()
+                if slot_row is not None:
+                    conv_key = str(slot_row["conv_key"] or conv_key or "").strip() or conv_key
+                    active_gen = int(slot_row["generation"])
+                    claimed_sid = str(slot_row["session_id"] or "").strip()
+                    nxt = str(slot_row["superseded_by"] or "").strip()
+                    if claimed_sid and claimed_sid not in visited:
+                        cur = claimed_sid
+                        continue
+                    if nxt and nxt not in visited:
+                        cur = nxt
+                        continue
+                if conv_key:
+                    crow = conn.execute(
+                        "SELECT active_session_id, active_generation, slot_key FROM channel_conversations WHERE conv_key = ?",
+                        (conv_key,),
+                    ).fetchone()
+                    if crow is not None:
+                        active_gen = int(crow["active_generation"] or 1)
+                        slot_key = str(crow["slot_key"] or slot_key or "").strip() or slot_key
+                        active_sid = str(crow["active_session_id"] or "").strip()
+                        if active_sid and active_sid not in visited:
+                            cur = active_sid
+                            continue
+                pending_claim = True
+                break
+
+            gen_row = conn.execute(
+                """
+                SELECT conv_key, generation, slot_key, superseded_by
+                FROM channel_conversation_generations
+                WHERE session_id = ?
+                ORDER BY generation DESC LIMIT 1
+                """,
+                (cur,),
+            ).fetchone()
+            if gen_row is not None:
+                conv_key = str(gen_row["conv_key"] or conv_key or "").strip() or conv_key
+                slot_key = str(gen_row["slot_key"] or slot_key or "").strip() or slot_key
+                active_gen = int(gen_row["generation"])
+                nxt = str(gen_row["superseded_by"] or "").strip()
+                if nxt:
+                    superseded = True
+                    if nxt not in visited:
+                        cur = nxt
+                        continue
+                    break
+
+            s_row = conn.execute(
+                "SELECT extra_json FROM sessions WHERE session_id = ?",
+                (cur,),
+            ).fetchone()
+            if s_row is not None and s_row["extra_json"]:
+                extra: Any = None
+                with contextlib.suppress(json.JSONDecodeError, ValueError, TypeError):
+                    extra = json.loads(s_row["extra_json"])
+                if isinstance(extra, dict):
+                    if not conv_key and extra.get("conv_key"):
+                        conv_key = str(extra["conv_key"]).strip() or None
+                    nxt_extra = str(extra.get("superseded_by") or "").strip()
+                    if nxt_extra:
+                        superseded = True
+                        if nxt_extra not in visited:
+                            cur = nxt_extra
+                            continue
+                        break
+
+            # Final fallback: if caller_conv_key is known and points to a newer claimed generation, follow it.
+            if conv_key:
+                crow = conn.execute(
+                    "SELECT active_session_id, active_generation, slot_key FROM channel_conversations WHERE conv_key = ?",
+                    (conv_key,),
+                ).fetchone()
+                if crow is not None:
+                    c_gen = int(crow["active_generation"] or 1)
+                    c_sid = str(crow["active_session_id"] or "").strip()
+                    c_slot = str(crow["slot_key"] or "").strip()
+                    if active_gen is not None and c_gen > active_gen:
+                        superseded = True
+                        active_gen = c_gen
+                        slot_key = c_slot or slot_key
+                        if c_sid and c_sid not in visited:
+                            cur = c_sid
+                            continue
+                        if not c_sid:
+                            pending_claim = True
+                            break
+            break
+
+        effective_sid = orig_sid if pending_claim else (cur if not cur.startswith("slot:") else orig_sid)
+        redirected_from = (
+            orig_sid
+            if (not pending_claim and effective_sid and effective_sid != orig_sid)
+            else None
+        )
+        return {
+            "target_session_id": effective_sid,
+            "redirected_from": redirected_from,
+            "pending_claim": pending_claim,
+            "conv_key": conv_key,
+            "slot_key": slot_key,
+            "active_generation": active_gen,
+            "superseded": superseded,
+        }
+
+    def sync_session_watermark(
+        self,
+        session_id: str,
+        *,
+        agent_kernel: str | None = None,
+        path: Path | None = None,
+        snapshot: Any | None = None,
+        conv_key: str | None = None,
+        slot_key: str | None = None,
+    ) -> Any | None:
+        """Probe (via ``ContextWatermarkFacet``) and persist real watermark counters into ``session_state``."""
+        clean_sid = str(session_id or "").strip()
+        if not clean_sid:
+            return None
+        rec = self._store.get(clean_sid)
+        eff_kernel = str(
+            agent_kernel
+            or (rec.agent_kernel if rec is not None else "")
+            or ""
+        ).strip().lower()
+        if snapshot is None:
+            if not eff_kernel:
+                return None
+            probe_fn = None
+            with contextlib.suppress(Exception):
+                from frago.agent_driver.driver import load_driver
+
+                driver = load_driver(eff_kernel)
+                facet = getattr(driver, "watermark", None)
+                candidate = getattr(facet, "probe_watermark", None)
+                if callable(candidate):
+                    probe_fn = candidate
+            if probe_fn is not None:
+                snapshot = probe_fn(clean_sid, path=path)
+            else:
+                from frago.session.adapters.kernel_adapters import (
+                    probe_context_watermark,
+                )
+
+                adapter_family = "claude-code" if eff_kernel == "claude" else eff_kernel
+                snapshot = probe_context_watermark(adapter_family, clean_sid, path=path)
+
+        if snapshot is None:
+            return None
+        now_ts = int(time.time())
+        a_steps = max(0, int(getattr(snapshot, "assistant_steps", 0) or 0))
+        t_calls = max(0, int(getattr(snapshot, "tool_calls", 0) or 0))
+        u_turns = max(0, int(getattr(snapshot, "user_turns", 0) or 0))
+        c_tokens = max(0, int(getattr(snapshot, "context_tokens", 0) or 0))
+        raw_win = getattr(snapshot, "context_window", None)
+        c_window = (
+            int(raw_win)
+            if isinstance(raw_win, int) and not isinstance(raw_win, bool) and raw_win > 0
+            else None
+        )
+        new_step_count = (a_steps + t_calls + u_turns) if (a_steps or t_calls or u_turns) else None
+        if rec is not None:
+            if new_step_count is not None:
+                new_step_count = max(int(rec.step_count or 0), new_step_count)
+            self._store.update_session_watermark(
+                clean_sid,
+                assistant_steps=a_steps,
+                tool_calls=t_calls,
+                context_tokens=c_tokens,
+                context_window=c_window,
+                watermark_updated_at=now_ts,
+                step_count=new_step_count,
+            )
+
+        eff_conv = str(
+            conv_key
+            or ((rec.extra.get("conv_key") if rec is not None else "") or "")
+        ).strip()
+        if eff_conv:
+            conn = self._store._get_conn()
+            with self._store._write_tx(conn):
+                if slot_key:
+                    conn.execute(
+                        """
+                        UPDATE channel_conversation_generations
+                        SET session_id = COALESCE(NULLIF(session_id, ''), ?),
+                            assistant_steps = ?, tool_calls = ?,
+                            context_tokens = ?, context_window = ?
+                        WHERE conv_key = ? AND slot_key = ?
+                        """,
+                        (clean_sid, a_steps, t_calls, c_tokens, c_window, eff_conv, str(slot_key).strip()),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE channel_conversation_generations
+                        SET assistant_steps = ?, tool_calls = ?,
+                            context_tokens = ?, context_window = ?
+                        WHERE conv_key = ? AND session_id = ?
+                        """,
+                        (a_steps, t_calls, c_tokens, c_window, eff_conv, clean_sid),
+                    )
+        return snapshot
 
 
 _DEFAULT_SESSION_SERVICE = SessionOntologyService()

@@ -19,6 +19,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from frago.server.services.primary import rotation as pa_rotation
 from frago.server.services.primary import watcher as pa_watcher
 from frago.server.services.primary.helpers import NON_DELIVERABLE_CHANNELS
 
@@ -552,7 +553,8 @@ def is_truly_idle(svc: Any, session_key: str) -> bool:
             core_session_id_for_conv,
         )
 
-        core_sid = (meta or {}).get("core_sid") or core_session_id_for_conv(session_key)
+        slot_key = str((meta or {}).get("slot_key") or session_key).strip()
+        core_sid = (meta or {}).get("core_sid") or core_session_id_for_conv(slot_key)
         return not coreagent_runner.busy(core_sid)
 
     session = runner.session(session_key)
@@ -579,7 +581,8 @@ def is_truly_idle(svc: Any, session_key: str) -> bool:
     )
     from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-    native_sid = session_id_for_conv_kernel(session_key, driver_type)
+    slot_key = str((meta or {}).get("slot_key") or session_key).strip()
+    native_sid = session_id_for_conv_kernel(session_key, driver_type, slot_key=slot_key)
     adapter = get_kernel_session_adapter(driver_type)
     pane_text = session.capture_pane() if hasattr(session, "capture_pane") else None
     verdict = adapter.probe_harness_idle(native_sid, pane_text=pane_text)
@@ -651,9 +654,6 @@ async def dispatch_group_tmux(
         )
 
     merged = svc._format_queue_messages(group)
-    bootstrap, _ = svc._build_bootstrap_prompt(
-        thread_id=tid, create_reason="message_dispatch"
-    )
     session_key = tid or fallback_key
 
     # 真实 conv_key（非 None / 非 __fallback__）这条路径：把它提到 warm_convs 最前、
@@ -667,6 +667,8 @@ async def dispatch_group_tmux(
     from frago.server.services.routing.channel_route_resolver import (
         core_session_id_for_conv,
         get_channel_route_resolver,
+        resolve_active_slot_for_conv,
+        slot_key_for_generation,
     )
 
     route_info = svc._route_for_group(group)
@@ -676,10 +678,144 @@ async def dispatch_group_tmux(
         channel, tid or "", reply_ctx if isinstance(reply_ctx, dict) else {}
     )
 
+    if _accepts_kwarg(svc._build_bootstrap_prompt, "model_id"):
+        bootstrap, _ = svc._build_bootstrap_prompt(
+            thread_id=tid, create_reason="message_dispatch", model_id=resolved.model
+        )
+    else:
+        bootstrap, _ = svc._build_bootstrap_prompt(
+            thread_id=tid, create_reason="message_dispatch"
+        )
+
+    # WP-2: 解析显式人类逃生舱指令 /new 与 /handoff（严格词边界 + 群聊触发门禁）。
+    manual_cmd = pa_rotation.parse_explicit_rollover_command(group) if tid else None
+    if manual_cmd is not None and manual_cmd.body:
+        body_group = [
+            {**m, "prompt": manual_cmd.body}
+            if isinstance(m, dict) and m.get("type") == "user_message"
+            else m
+            for m in group
+        ]
+        merged = svc._format_queue_messages(body_group)
+
     session_meta_map = getattr(svc, "_conv_session_meta", None)
+    active_slot_key, active_gen, db_active_sid = (
+        resolve_active_slot_for_conv(tid) if tid else (session_key, 1, None)
+    )
+    if not active_slot_key:
+        active_slot_key = slot_key_for_generation(session_key, active_gen)
+    current_sid_before_rollover = (
+        db_active_sid
+        or _resolve_snapshot_session_id(
+            runner, active_slot_key, resolved.agent_kernel
+        )
+    )
+
+    inbound_msg_id = str(
+        route_info.get("inbound_msg_id")
+        or route_info.get("msg_id")
+        or route_info.get("channel_message_id")
+        or ""
+    ).strip()
+    max_reply_failed_depth = max(
+        (int(m.get("reply_failed_depth") or 0) for m in group if isinstance(m, dict)),
+        default=0,
+    )
+
+    # WP-2 Phase B：延迟切代检查（rollover_pending / rolling_over 故障恢复 / 长静默边界 / /new & /handoff）。
+    prepared_rollover = (
+        pa_rotation.prepare_pending_rollover_if_needed(
+            svc,
+            tid,
+            current_session_id=current_sid_before_rollover,
+            agent_kernel=resolved.agent_kernel,
+            channel=channel,
+            reply_context=reply_ctx if isinstance(reply_ctx, dict) else {},
+            employee_id=resolved.employee_id,
+            manual_command=manual_cmd,
+        )
+        if tid
+        else None
+    )
+
+    if prepared_rollover is not None and tid:
+        pre_flush_snapshot = TurnRouteSnapshot.freeze(
+            channel=channel,
+            conv_key=session_key,
+            session_id=current_sid_before_rollover,
+            inbound_msg_id=inbound_msg_id,
+            reply_context=reply_ctx if isinstance(reply_ctx, dict) else {},
+            employee_id=resolved.employee_id,
+            task_id=str(route_info.get("task_id") or ""),
+            reply_failed_depth=max_reply_failed_depth,
+        )
+        # 切代前同步 flush 旧代未投终答，确保零漏答且不串到新代。
+        await _flush_conv_delivery_for(
+            svc,
+            session_key,
+            fallback_key=fallback_key,
+            turn_route=pre_flush_snapshot.to_route_dict(),
+        )
+        if hasattr(runner, "evict"):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(runner.evict, session_key)
+        pa_watcher.pop_conv_markers(svc, tid)
+        svc._watch_mtime.pop(tid, None)
+        svc._total_turns.pop(tid, None)
+        svc._accumulated_tokens.pop(tid, None)
+
+        target_slot_key = prepared_rollover.new_slot_key
+        target_gen = prepared_rollover.to_generation
+
+        # 裸发 /new 或 /handoff：不空跑 LLM，原子切代后直接回标准纯文本。
+        if manual_cmd is not None and not manual_cmd.body:
+            pa_rotation.commit_prepared_rollover(
+                prepared_rollover,
+                actual_to_session_id=prepared_rollover.to_session_id,
+                agent_kernel=resolved.agent_kernel,
+                channel=channel,
+                reply_context=reply_ctx if isinstance(reply_ctx, dict) else {},
+                employee_id=resolved.employee_id,
+                cwd=resolved.cwd,
+                binding_fingerprint=resolved.fingerprint,
+            )
+            if isinstance(session_meta_map, dict):
+                bare_meta: dict[str, Any] = {
+                    "agent_kernel": resolved.agent_kernel,
+                    "cwd": resolved.cwd,
+                    "employee_id": resolved.employee_id,
+                    "profile_id": resolved.kernel_profile_id or resolved.profile_id,
+                    "fingerprint": resolved.fingerprint,
+                    "skills": list(resolved.skills),
+                    "conv_key": tid,
+                    "slot_key": target_slot_key,
+                    "generation": target_gen,
+                }
+                if prepared_rollover.to_session_id:
+                    bare_meta["session_id"] = prepared_rollover.to_session_id
+                    if resolved.agent_kernel == "coreagent":
+                        bare_meta["core_sid"] = prepared_rollover.to_session_id
+                session_meta_map[session_key] = bare_meta
+            reply_text = pa_rotation.format_manual_rollover_reply(
+                manual_cmd,
+                has_active_dispatches=prepared_rollover.has_active_dispatches,
+            )
+            bare_route = pre_flush_snapshot.to_route_dict()
+            bare_route["session_id"] = prepared_rollover.to_session_id or current_sid_before_rollover
+            bare_route["skip_outbox"] = True
+            await svc.deliver(reply_text, bare_route)
+            return
+    else:
+        target_slot_key = active_slot_key
+        target_gen = active_gen
+
     if isinstance(session_meta_map, dict):
         prev_meta = session_meta_map.get(session_key)
-        if prev_meta is not None and prev_meta.get("fingerprint") != resolved.fingerprint:
+        if (
+            prepared_rollover is None
+            and prev_meta is not None
+            and prev_meta.get("fingerprint") != resolved.fingerprint
+        ):
             logger.info(
                 "Binding fingerprint changed for conv=%s (%s -> %s); evicting old session",
                 session_key,
@@ -701,15 +837,21 @@ async def dispatch_group_tmux(
             "profile_id": resolved.profile_id,
             "fingerprint": resolved.fingerprint,
             "skills": list(resolved.skills),
+            "conv_key": tid or session_key,
+            "slot_key": target_slot_key,
+            "generation": target_gen,
         }
         if resolved.agent_kernel == "coreagent":
-            core_sid = core_session_id_for_conv(session_key)
+            core_sid = core_session_id_for_conv(target_slot_key)
             meta_entry["core_sid"] = core_sid
             meta_entry["session_id"] = core_sid
+        elif prepared_rollover is not None:
+            if prepared_rollover.to_session_id:
+                meta_entry["session_id"] = prepared_rollover.to_session_id
         else:
             existing_sid = _resolve_snapshot_session_id(
                 runner,
-                session_key,
+                target_slot_key,
                 resolved.agent_kernel,
                 fallback_sid=str((prev_meta or {}).get("session_id") or "") or None,
             )
@@ -733,6 +875,10 @@ async def dispatch_group_tmux(
         parts.append(PA_FALLBACK_BOUNDARY_NOTE)
     if resolved.business_context_block:
         parts.append(resolved.business_context_block)
+    if prepared_rollover is not None and prepared_rollover.carry_context:
+        handoff_content = str(prepared_rollover.artifact.get("content") or "").strip()
+        if handoff_content:
+            parts.append(handoff_content)
     parts.append(bootstrap)
     full_bootstrap = "\n\n".join(parts)
     if resolved.skills:
@@ -748,16 +894,10 @@ async def dispatch_group_tmux(
             logger.debug("Dispatch embed_skills failed for conv=%s", session_key, exc_info=True)
 
     # 冻结本轮不可变路由快照：flush_conv_delivery 与双键 outbox 严格绑定本轮上下文。
-    initial_sid = _resolve_snapshot_session_id(runner, session_key, resolved.agent_kernel)
-    inbound_msg_id = str(
-        route_info.get("inbound_msg_id")
-        or route_info.get("msg_id")
-        or route_info.get("channel_message_id")
-        or ""
-    ).strip()
-    max_reply_failed_depth = max(
-        (int(m.get("reply_failed_depth") or 0) for m in group if isinstance(m, dict)),
-        default=0,
+    initial_sid = (
+        prepared_rollover.to_session_id
+        if prepared_rollover is not None
+        else _resolve_snapshot_session_id(runner, target_slot_key, resolved.agent_kernel)
     )
     turn_snapshot = TurnRouteSnapshot.freeze(
         channel=channel,
@@ -782,15 +922,18 @@ async def dispatch_group_tmux(
 
     input_len = len(merged)
     logger.info(
-        "Queue consumer [tmux]: sending %d merged messages to PA (thread=%s, kernel=%s, employee=%s, %d chars)",
-        len(group), tid, resolved.agent_kernel, resolved.employee_id or "-", len(merged),
+        "Queue consumer [tmux]: sending %d merged messages to PA (thread=%s, slot=%s, gen=%d, kernel=%s, employee=%s, %d chars)",
+        len(group), tid, target_slot_key, target_gen, resolved.agent_kernel, resolved.employee_id or "-", len(merged),
     )
 
     from frago.agent_driver.tmux_session import TmuxSendError, TmuxStartupError
 
     # 禁常规热轮调用 _seed_marker / 置位 _bootstrapping_convs：
-    # 仅真正冷启动（或尚未成功落地首轮 bootstrap）才锚定 baseline。
-    is_cold_start = _is_cold_start_session(runner, session_key, resolved.agent_kernel)
+    # 仅真正冷启动（或显式换代启动）才锚定 baseline。
+    is_cold_start = (
+        prepared_rollover is not None
+        or _is_cold_start_session(runner, target_slot_key, resolved.agent_kernel)
+    )
 
     def _on_ready(_key: str) -> None:
         svc._seed_marker(tid)
@@ -808,6 +951,10 @@ async def dispatch_group_tmux(
             employee_id=resolved.employee_id,
             binding_fingerprint=resolved.fingerprint,
         )
+    if _accepts_kwarg(runner.run, "slot_key"):
+        base_run_kwargs["slot_key"] = target_slot_key
+    if _accepts_kwarg(runner.run, "generation"):
+        base_run_kwargs["generation"] = target_gen
 
     failures_map = _consecutive_failures_map(svc)
     busy_retries = 0
@@ -1033,7 +1180,7 @@ async def dispatch_group_tmux(
 
         # 若本轮冷启动期间才完成原生 session_id 认领，只补齐冻结快照的 session_id。
         resolved_post_sid = _resolve_snapshot_session_id(
-            runner, session_key, resolved.agent_kernel, fallback_sid=active_snapshot.session_id
+            runner, target_slot_key, resolved.agent_kernel, fallback_sid=active_snapshot.session_id
         )
         if resolved_post_sid and active_snapshot.session_id != resolved_post_sid:
             active_snapshot = replace(active_snapshot, session_id=resolved_post_sid)
@@ -1122,6 +1269,25 @@ async def dispatch_group_tmux(
             )
             return
 
+        # WP-2 Phase B commit: 新代首轮正常完成（ok / needs_input）后才经 Ring 3 契约提交切代；
+        # 失败时保留 rolling_over 状态与持久化 SessionHandoffArtifact 供下次幂等续切。
+        if prepared_rollover is not None and tid:
+            commit_sid = (
+                resolved_post_sid
+                if resolved_post_sid and resolved_post_sid not in (tid, target_slot_key)
+                else prepared_rollover.to_session_id
+            )
+            pa_rotation.commit_prepared_rollover(
+                prepared_rollover,
+                actual_to_session_id=commit_sid,
+                agent_kernel=resolved.agent_kernel,
+                channel=channel,
+                reply_context=reply_ctx if isinstance(reply_ctx, dict) else {},
+                employee_id=resolved.employee_id,
+                cwd=resolved.cwd,
+                binding_fingerprint=resolved.fingerprint,
+            )
+
         failures_map.pop(session_key, None)
         for m in group:
             if isinstance(m, dict):
@@ -1166,9 +1332,18 @@ async def dispatch_group_tmux(
             turn_route=active_snapshot.to_route_dict(),
         )
 
-        # Rotation is token-driven; Phase 7: 就地驱动 /compact 真压上下文、会话保活。
-        if svc._should_rotate(tid):
-            await svc._compact_tmux_session(tid)
+        # WP-2 Phase A：回合收尾同步真实水位并按三轴默认策略评估（仅持久化 rollover_pending，零提前拉起、零盲敲 /compact）。
+        if tid:
+            pa_rotation.evaluate_post_turn_rollover(
+                svc,
+                tid,
+                session_id=active_snapshot.session_id,
+                slot_key=target_slot_key,
+                agent_kernel=resolved.agent_kernel,
+                channel=channel,
+                reply_context=reply_ctx if isinstance(reply_ctx, dict) else {},
+                employee_id=resolved.employee_id,
+            )
     finally:
         if tid and inflight_map.get(tid) is active_snapshot:
             inflight_map.pop(tid, None)

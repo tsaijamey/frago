@@ -149,6 +149,31 @@ def try_deliver_callback_inbox(
     if not sid:
         return {"delivered": False, "reason": "invalid_session", "delivered_job_ids": [], "count": 0}
 
+    # WP-2: 沿 superseded_by 链重定向回调至当前活跃代，并持久化 redirected_from。
+    redir = async_dispatch.resolve_effective_callback_target(sid)
+    if redir.get("pending_claim"):
+        return {"delivered": False, "reason": "pending_claim", "delivered_job_ids": [], "count": 0}
+    if redir.get("redirected_from") and redir.get("target_session_id"):
+        new_sid = str(redir["target_session_id"]).strip()
+        if new_sid and new_sid != sid:
+            orig_sid = sid
+            for pending_job in async_dispatch.list_callback_inbox_jobs(orig_sid, states=("queued", "delivering")):
+                jp = async_dispatch.dispatch_store_dir() / f"{pending_job.job_id}.json"
+                with async_dispatch.locked_file(jp):
+                    disk_job = async_dispatch.load_dispatch_job(jp)
+                    if disk_job is not None and disk_job.caller_session_id == orig_sid:
+                        disk_job.redirected_from = disk_job.redirected_from or orig_sid
+                        if not disk_job.caller_conv_key and redir.get("conv_key"):
+                            disk_job.caller_conv_key = str(redir["conv_key"])
+                        disk_job.caller_session_id = new_sid
+                        disk_job.wait_disposition = None
+                        disk_job.unreachable_since = None
+                        disk_job.unreachable_scan_count = 0
+                        async_dispatch.save_dispatch_job(disk_job)
+            async_dispatch.register_active_callback_caller(new_sid)
+            async_dispatch.unregister_active_callback_caller(orig_sid)
+            sid = new_sid
+
     with workbench_queue.cross_process_inject_guard(sid) as acquired:
         if not acquired:
             return {"delivered": False, "reason": "injecting", "delivered_job_ids": [], "count": 0}

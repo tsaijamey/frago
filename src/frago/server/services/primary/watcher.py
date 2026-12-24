@@ -78,9 +78,33 @@ def _verdict_to_turn_completion(
     )
 
 
+def _active_slot_key_for_conv(svc: Any, conv_key: str) -> str:
+    """解析逻辑 ``conv_key`` 当前活跃的 ``slot_key``（G1 等于 ``conv_key``，G2+ 为 ``conv_key#g<N>``）。"""
+    meta = (getattr(svc, "_conv_session_meta", None) or {}).get(conv_key)
+    if isinstance(meta, dict) and meta.get("slot_key"):
+        return str(meta["slot_key"]).strip()
+    runner = getattr(svc, "_pa_tmux_runner", None)
+    if runner is not None and hasattr(runner, "active_slot_key"):
+        slot = str(runner.active_slot_key(conv_key) or "").strip()
+        if slot:
+            return slot
+    try:
+        from frago.server.services.routing.channel_route_resolver import (
+            resolve_active_slot_for_conv,
+        )
+
+        slot, _gen, _sid = resolve_active_slot_for_conv(conv_key)
+        if slot:
+            return slot
+    except Exception:  # noqa: BLE001
+        pass
+    return conv_key
+
+
 def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
-    """按 conv 绑定的实际内核读取会话转录/状态，返回 TurnCompletion-like（无则 None）。"""
+    """按 conv 当前活跃代（``slot_key``）绑定的实际内核读取会话转录/状态，返回 TurnCompletion-like（无则 None）。"""
     kernel, cwd = _resolve_conv_transcript_target(svc, conv_key)
+    slot_key = _active_slot_key_for_conv(svc, conv_key)
 
     if kernel == "claude":
         from frago.agent_driver.drivers.claude import claude_session_uuid
@@ -89,7 +113,7 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
             locate_transcript,
         )
 
-        sid = claude_session_uuid(conv_key)
+        sid = claude_session_uuid(slot_key)
         path = locate_transcript(sid, cwd=cwd)
         if path is None:
             return None
@@ -102,7 +126,7 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
         from frago.session import coreagent_store
         from frago.session.transcript_completion import evaluate_file
 
-        core_sid = core_session_id_for_conv(conv_key)
+        core_sid = core_session_id_for_conv(slot_key)
         path = coreagent_store.find_session_file(core_sid)
         if path is None:
             return None
@@ -113,7 +137,7 @@ def eval_conv_transcript(svc: Any, conv_key: str) -> Any | None:
     )
     from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-    native_sid = session_id_for_conv_kernel(conv_key, kernel)
+    native_sid = session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
     adapter = get_kernel_session_adapter(kernel)
 
     if kernel == "opencode":
@@ -160,6 +184,7 @@ def watch_poll(
     import os as _os
 
     kernel, cwd = _resolve_conv_transcript_target(svc, conv_key)
+    slot_key = _active_slot_key_for_conv(svc, conv_key)
 
     if kernel == "claude":
         from frago.agent_driver.drivers.claude import claude_session_uuid
@@ -168,7 +193,7 @@ def watch_poll(
             locate_transcript,
         )
 
-        sid = claude_session_uuid(conv_key)
+        sid = claude_session_uuid(slot_key)
         path = locate_transcript(sid, cwd=cwd)
         if path is None:
             return None, None
@@ -187,7 +212,7 @@ def watch_poll(
         from frago.session import coreagent_store
         from frago.session.transcript_completion import evaluate_file
 
-        core_sid = core_session_id_for_conv(conv_key)
+        core_sid = core_session_id_for_conv(slot_key)
         path = coreagent_store.find_session_file(core_sid)
         if path is None:
             return None, None
@@ -206,7 +231,7 @@ def watch_poll(
         from frago.session import opencode_store
         from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-        native_sid = session_id_for_conv_kernel(conv_key, "opencode")
+        native_sid = session_id_for_conv_kernel(conv_key, "opencode", slot_key=slot_key)
         turn = opencode_store.latest_turn(native_sid)
         if turn is not None:
             pseudo_mtime = (
@@ -241,7 +266,7 @@ def watch_poll(
     )
     from frago.session.adapters.kernel_adapters import get_kernel_session_adapter
 
-    native_sid = session_id_for_conv_kernel(conv_key, kernel)
+    native_sid = session_id_for_conv_kernel(conv_key, kernel, slot_key=slot_key)
     adapter = get_kernel_session_adapter(kernel)
     path = adapter.locate_transcript(native_sid)
     if path is None:
@@ -321,7 +346,14 @@ def resolve_conv_session_id(svc: Any, conv_key: str) -> str:
                 session_id_for_conv_kernel,
             )
 
-            resolved = str(session_id_for_conv_kernel(conv_key, kernel) or "").strip()
+            resolved = str(
+                session_id_for_conv_kernel(
+                    conv_key,
+                    kernel,
+                    slot_key=_active_slot_key_for_conv(svc, conv_key),
+                )
+                or ""
+            ).strip()
             if resolved and resolved != conv_key:
                 return resolved
         except Exception:  # noqa: BLE001
@@ -462,6 +494,24 @@ async def flush_conv_delivery(
             or _resolve_conv_employee_id(svc, conv_key)
         )
         marker_key = (conv_key, session_id)
+        if marker_key not in svc._last_delivered_marker:
+            # AC-5: 服务重启后内存字典清空时，从 SQLite channel_conversations 恢复持久化投递水标。
+            try:
+                from frago.session.service import (
+                    SessionOntologyService,
+                    can_write_ontology_store,
+                )
+
+                session_svc = SessionOntologyService()
+                if can_write_ontology_store(session_svc):
+                    row = session_svc.get_channel_conversation(conv_key)
+                    if isinstance(row, dict):
+                        persisted_marker = str(row.get("last_delivered_turn_marker") or "").strip()
+                        persisted_sid = str(row.get("last_delivered_session_id") or "").strip()
+                        if persisted_marker and (not persisted_sid or persisted_sid == session_id):
+                            svc._last_delivered_marker[marker_key] = persisted_marker
+            except Exception:  # noqa: BLE001
+                logger.debug("Restore persisted delivery marker failed for conv=%s", conv_key, exc_info=True)
         if svc._last_delivered_marker.get(marker_key) == marker:
             return False
 

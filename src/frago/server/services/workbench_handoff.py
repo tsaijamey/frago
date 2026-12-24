@@ -42,7 +42,8 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Sequence
+import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -415,3 +416,256 @@ def strip_image_refs(text: str) -> str:
     的图，不是原话里那张）。图不随交接、分支带过去：新会话要看，自己回原会话翻。
     """
     return _IMAGE_REF.sub("（这里附了图）", text)
+
+
+#: 渠道自动/手动换场交接制品字符硬上限（对齐 ChannelSessionRolloverPolicy.handoff_artifact_max_chars）。
+CHANNEL_HANDOFF_MAX_CHARS = 12_000
+_CHANNEL_HANDOFF_HEADER = (
+    "【前情衔接（内部上下文，严禁向用户播报换场/代际/编号）】\n"
+    "以下是同一对话上一阶段的核心上下文。读完记住即可，直接回应本轮用户消息；"
+    "需要细节时按末尾指针按需回查，不要整场读取。"
+)
+
+
+def _format_pending_decisions(
+    pending_decisions: Sequence[Mapping[str, Any] | str],
+) -> list[str]:
+    lines: list[str] = []
+    for item in pending_decisions:
+        if isinstance(item, str):
+            clean = item.strip()
+            if clean:
+                lines.append(f"- {clean}")
+        elif isinstance(item, Mapping):
+            pid = str(item.get("proposal_id") or item.get("id") or "").strip()
+            q = str(
+                item.get("question")
+                or item.get("title")
+                or item.get("summary")
+                or ""
+            ).strip()
+            st = str(item.get("status") or "pending").strip()
+            label = f"[{pid}] " if pid else ""
+            if q:
+                lines.append(f"- {label}{q}（{st}）")
+            elif pid:
+                lines.append(f"- {label}待决事项（{st}）")
+    return lines
+
+
+def _safe_load_channel_slots_and_records(
+    session_id: str,
+    records: Sequence[UnifiedRecord] | None,
+) -> tuple[dict[str, Any], list[UnifiedRecord]]:
+    """无侵入读取已有槽位与会话记录（缺失转录时不报错，保留回查指针兜底）。"""
+    clean_sid = (session_id or "").strip()
+    slots: dict[str, Any] = {}
+    if clean_sid:
+        try:
+            family = record_reader.detect_family(clean_sid)
+            slots = _load_slots(clean_sid, family)
+        except Exception:  # noqa: BLE001
+            slots = {}
+    if records is not None:
+        return slots, list(records)
+    if not clean_sid:
+        return slots, []
+    try:
+        return slots, _recent_records(clean_sid)
+    except Exception:  # noqa: BLE001
+        return slots, []
+
+
+def _clip_to_budget(text: str, budget: int) -> tuple[str, bool]:
+    if budget <= 0:
+        return "", bool(text)
+    if len(text) <= budget:
+        return text, False
+    suffix = "…（已按预算截断）"
+    if budget <= len(suffix):
+        return text[:budget], True
+    return text[: budget - len(suffix)].rstrip() + suffix, True
+
+
+def compose_channel_handoff(
+    session_id: str,
+    *,
+    conv_key: str,
+    generation_from: int,
+    generation_to: int,
+    pending_decisions: Sequence[Mapping[str, Any] | str] = (),
+    carry_context: bool = True,
+    core_constraints: Sequence[str] = (),
+    recent_conclusions: Sequence[str] = (),
+    records: Sequence[UnifiedRecord] | None = None,
+    max_chars: int = CHANNEL_HANDOFF_MAX_CHARS,
+) -> dict[str, Any]:
+    """100% 零 LLM 确定性拼装渠道换代 ``SessionHandoffArtifact``（硬封顶 ``<= 12,000`` 字符）。
+
+    优先级保留顺序：
+    1. 核心约束（``core_constraints`` + ``anchor`` 槽位）
+    2. 近期结论与待决（``recent_conclusions`` + ``happened``/``tail``/``decision`` + ``pending_decisions``）
+    3. 末 5 轮原话（最近 5 句人类原话 + 最后一段助手回复）
+    4. 关键文件路径（``touched_files``）
+    5. ``frago session show/search`` 回查指针（恒定保留）
+
+    严禁包含 WebUI 手动交接的「已接手，等你下一句 / 请停下」阻塞话术。
+    """
+    clean_sid = str(session_id or "").strip()
+    clean_conv = str(conv_key or "").strip()
+    safe_conv = re.sub(r"[^A-Za-z0-9_-]+", "_", clean_conv)[-24:] or "conv"
+    handoff_id = f"ho-{safe_conv}-g{generation_from}to{generation_to}-{uuid.uuid4().hex[:8]}"
+    created_at = int(time.time())
+
+    if not carry_context:
+        return {
+            "handoff_id": handoff_id,
+            "conv_key": clean_conv,
+            "from_session_id": clean_sid,
+            "generation_from": int(generation_from),
+            "generation_to": int(generation_to),
+            "carry_context": False,
+            "content": "",
+            "char_count": 0,
+            "truncated": False,
+            "sections": [],
+            "llm_calls": 0,
+            "created_at": created_at,
+        }
+
+    cap = min(max(1, int(max_chars)), CHANNEL_HANDOFF_MAX_CHARS)
+    slots, loaded_records = _safe_load_channel_slots_and_records(clean_sid, records)
+
+    # 1. 核心约束
+    constraint_lines: list[str] = [
+        f"- {c.strip()}" for c in core_constraints if isinstance(c, str) and c.strip()
+    ]
+    anchor = slots.get("anchor")
+    anchor_text = anchor.get("text") if isinstance(anchor, dict) else None
+    if isinstance(anchor_text, str) and anchor_text.strip():
+        constraint_lines.append(f"- 当前主线：{anchor_text.strip()}")
+    sec_constraints = (
+        ("constraints", "## 核心约束\n" + "\n".join(constraint_lines))
+        if constraint_lines
+        else None
+    )
+
+    # 2. 近期结论与待决
+    conclusion_lines: list[str] = [
+        f"- {c.strip()}" for c in recent_conclusions if isinstance(c, str) and c.strip()
+    ]
+    happened = [
+        h.strip() for h in (slots.get("happened") or []) if isinstance(h, str) and h.strip()
+    ]
+    for item in happened[-HAPPENED_KEEP:]:
+        conclusion_lines.append(f"- {item}")
+    tail = slots.get("tail")
+    tail_text = tail.get("text") if isinstance(tail, dict) else None
+    if isinstance(tail_text, str) and tail_text.strip():
+        kind = "产出" if tail.get("kind") == session_observer.TAIL_OUTPUT else "停点"
+        conclusion_lines.append(f"- （{kind}）{tail_text.strip()}")
+    slot_decision = str(slots.get("decision") or "").strip()
+    if slot_decision:
+        conclusion_lines.append(f"- 待拍板：{slot_decision}")
+    conclusion_lines.extend(_format_pending_decisions(pending_decisions))
+    sec_conclusions = (
+        ("conclusions_and_pending", "## 近期结论与待决\n" + "\n".join(conclusion_lines))
+        if conclusion_lines
+        else None
+    )
+
+    # 3. 末 5 轮原话与最后一段回复
+    humans = human_lines(loaded_records)
+    reply_text = last_reply(loaded_records)
+    turn_parts: list[str] = []
+    if humans:
+        quoted = "\n\n".join(f'"""\n{h}\n"""' for h in humans)
+        turn_parts.append(f"### 末 {len(humans)} 轮用户原话（从旧到新）\n{quoted}")
+    if reply_text:
+        turn_parts.append(f'### 上一阶段最后回复\n"""\n{reply_text}\n"""')
+    sec_turns = (
+        ("recent_turns", "## 末 5 轮原话\n" + "\n\n".join(turn_parts))
+        if turn_parts
+        else None
+    )
+
+    # 4. 关键文件路径
+    files = touched_files(loaded_records)
+    sec_files = (
+        ("key_files", "## 关键文件路径\n" + "\n".join(f"- {f}" for f in files))
+        if files
+        else None
+    )
+
+    # 5. 回查指针（恒定保留）
+    pointer_sid = clean_sid or clean_conv
+    pointer_body = "## 按需回查指针\n" + lookup_hint(pointer_sid)
+    sec_pointer = ("lookup_pointer", pointer_body)
+
+    # 先锁定头部与回查指针的最小预算，再按优先级填满剩余额度
+    header_text = strip_image_refs(_CHANNEL_HANDOFF_HEADER)
+    pointer_text = strip_image_refs(sec_pointer[1])
+    sep = "\n\n"
+
+    ordered_optional = [
+        sec for sec in (sec_constraints, sec_conclusions, sec_turns, sec_files) if sec is not None
+    ]
+    truncated = False
+    chosen_blocks: list[tuple[str, str]] = [("header", header_text)]
+    fixed_pointer_reserve = len(sep) + len(pointer_text)
+    if len(header_text) + fixed_pointer_reserve > cap:
+        # 极端小 max_chars 兜底
+        combined = strip_image_refs(f"{header_text}{sep}{pointer_text}")
+        clipped, _ = _clip_to_budget(combined, cap)
+        return {
+            "handoff_id": handoff_id,
+            "conv_key": clean_conv,
+            "from_session_id": clean_sid,
+            "generation_from": int(generation_from),
+            "generation_to": int(generation_to),
+            "carry_context": True,
+            "content": clipped,
+            "char_count": len(clipped),
+            "truncated": len(clipped) < len(combined),
+            "sections": ["header", "lookup_pointer"],
+            "llm_calls": 0,
+            "created_at": created_at,
+        }
+
+    used = len(header_text) + fixed_pointer_reserve
+    for sec_name, sec_raw in ordered_optional:
+        sec_clean = strip_image_refs(sec_raw)
+        remaining = cap - used - len(sep)
+        if remaining <= 0:
+            truncated = True
+            continue
+        if len(sec_clean) <= remaining:
+            chosen_blocks.append((sec_name, sec_clean))
+            used += len(sep) + len(sec_clean)
+        else:
+            clipped, was_clipped = _clip_to_budget(sec_clean, remaining)
+            if clipped:
+                chosen_blocks.append((sec_name, clipped))
+                used += len(sep) + len(clipped)
+            truncated = truncated or was_clipped
+
+    chosen_blocks.append(sec_pointer[0:1] + (pointer_text,))
+    content = sep.join(body for _, body in chosen_blocks)
+    if len(content) > cap:
+        content, _ = _clip_to_budget(content, cap)
+        truncated = True
+
+    return {
+        "handoff_id": handoff_id,
+        "conv_key": clean_conv,
+        "from_session_id": clean_sid,
+        "generation_from": int(generation_from),
+        "generation_to": int(generation_to),
+        "carry_context": True,
+        "content": content,
+        "char_count": len(content),
+        "truncated": truncated,
+        "sections": [name for name, _ in chosen_blocks],
+        "llm_calls": 0,
+        "created_at": created_at,
+    }

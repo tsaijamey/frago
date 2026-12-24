@@ -76,6 +76,8 @@ class PaTmuxRunner:
         self._session_fingerprints: dict[str, str] = {}
         self._session_meta: dict[str, dict[str, Any]] = {}
         self._coreagent_keys: set[str] = set()
+        # 逻辑 conv_key -> 当前活跃 slot_key（G1 等于 conv_key，G2+ 为 conv_key#g<N>）。
+        self._conv_active_slots: dict[str, str] = {}
         # 冷启动合拼轮若在首轮提交前抛出 busy/瞬态异常，保留该标记以确保原位重试不丢 bootstrap。
         self._unsubmitted_bootstrap_keys: set[str] = set()
 
@@ -91,31 +93,71 @@ class PaTmuxRunner:
     def _key(self, session_key: str | None) -> str:
         return session_key or self.FALLBACK_KEY
 
+    def active_slot_key(self, session_key: str | None) -> str:
+        """返回逻辑 ``conv_key`` 当前绑定的池键/驱动键 ``slot_key``（兼容直接传入 ``slot_key``）。"""
+        raw = self._key(session_key)
+        if raw in self._session_meta or (hasattr(self._pool, "has") and self._pool.has(raw)) or raw in self._coreagent_keys:
+            return raw
+        mapped = self._conv_active_slots.get(raw)
+        if mapped:
+            return mapped
+        try:
+            from frago.server.services.routing.channel_route_resolver import (
+                is_generation_slot_key,
+                resolve_active_slot_for_conv,
+            )
+
+            if raw != self.FALLBACK_KEY and not is_generation_slot_key(raw):
+                slot, _gen, _sid = resolve_active_slot_for_conv(raw)
+                if slot:
+                    return slot
+        except Exception:  # noqa: BLE001
+            pass
+        return raw
+
+    def _resolve_pool_key(self, session_key: str | None, slot_key: str | None) -> tuple[str, str]:
+        logical = self._key(session_key)
+        if slot_key and str(slot_key).strip():
+            return logical, str(slot_key).strip()
+        return logical, self.active_slot_key(logical)
+
     def session(self, session_key: str | None) -> TmuxAgentSession | None:
-        """取该 key 当前常驻的 tmux 会话对象（真空闲判定 / 喂料门用）。无则 None。"""
-        return self._pool.peek(self._key(session_key))
+        """取该 key（或当前活跃 ``slot_key``）常驻的 tmux 会话对象。无则 None。"""
+        return self._pool.peek(self.active_slot_key(session_key))
 
     def session_meta(self, session_key: str | None) -> dict[str, Any] | None:
-        """返回该 key 最近一次路由/启动元数据。"""
-        return self._session_meta.get(self._key(session_key))
+        """返回该 key（或当前活跃 ``slot_key``）最近一次路由/启动元数据。"""
+        return self._session_meta.get(self.active_slot_key(session_key))
 
     def active_session_keys(self) -> list[str]:
-        """当前常驻的全部 session_key（包含 tmux 会话与 coreagent 常驻会话）。"""
-        keys = list(self._pool.active_ids())
-        seen = set(keys)
+        """当前常驻的全部逻辑 ``conv_key``（内部池键为 ``slot_key``，向外归并逻辑对话键）。"""
+        slot_to_conv = {
+            slot: str(meta.get("conv_key") or slot)
+            for slot, meta in self._session_meta.items()
+            if isinstance(meta, dict)
+        }
+        keys: list[str] = []
+        seen: set[str] = set()
+        for raw_key in self._pool.active_ids():
+            logical = slot_to_conv.get(raw_key, raw_key)
+            if logical not in seen:
+                keys.append(logical)
+                seen.add(logical)
         if self._coreagent_keys:
             from frago.server.services import coreagent_runner
             from frago.server.services.routing.channel_route_resolver import (
                 core_session_id_for_conv,
             )
 
-            for key in list(self._coreagent_keys):
-                core_sid = (self._session_meta.get(key) or {}).get(
+            for slot in list(self._coreagent_keys):
+                core_sid = (self._session_meta.get(slot) or {}).get(
                     "core_sid"
-                ) or core_session_id_for_conv(key)
-                if coreagent_runner.running(core_sid) and key not in seen:
-                    keys.append(key)
-                    seen.add(key)
+                ) or core_session_id_for_conv(slot)
+                if coreagent_runner.running(core_sid):
+                    logical = slot_to_conv.get(slot, slot)
+                    if logical not in seen:
+                        keys.append(logical)
+                        seen.add(logical)
         return keys
 
     def _call_pool_run(
@@ -183,9 +225,11 @@ class PaTmuxRunner:
             model=model,
         )
 
-    def has_live_session(self, session_key: str | None) -> bool:
-        """判断该 key 是否已有活跃常驻会话（且不存在尚未成功落地的冷启动 bootstrap）。"""
-        key = self._key(session_key)
+    def has_live_session(
+        self, session_key: str | None, *, slot_key: str | None = None
+    ) -> bool:
+        """判断该 key（或指定 ``slot_key``）是否已有活跃常驻会话。"""
+        _logical, key = self._resolve_pool_key(session_key, slot_key)
         if key in self._unsubmitted_bootstrap_keys:
             return False
         if key in self._coreagent_keys:
@@ -302,20 +346,23 @@ class PaTmuxRunner:
         profile_id: str | None = None,
         employee_id: str | None = None,
         binding_fingerprint: str | None = None,
+        slot_key: str | None = None,
+        generation: int | None = None,
     ) -> TurnResult:
-        """取/建该 key 的常驻会话，投喂一轮，返回完整 ``TurnResult``。
+        """取/建该 ``slot_key``（G1 兼容裸 ``conv_key``，G2+ 为 ``conv_key#g<N>``）常驻会话并投喂一轮。
 
         冷启动且伴随真实用户消息时，将系统约束/员工语境与首条用户消息合拼为单次提交，
         不再拆出独立初始化空跑轮。已存在常驻会话的常规热轮不触发 ``on_ready``。
         """
-        key = self._key(session_key)
+        logical_key, key = self._resolve_pool_key(session_key, slot_key)
         eff_kernel = self._default_kernel(agent_type)
         eff_cwd = cwd or self._cwd
+        self._conv_active_slots[logical_key] = key
 
         if binding_fingerprint is not None:
             prev_fp = self._session_fingerprints.get(key)
             if prev_fp is not None and prev_fp != binding_fingerprint:
-                self.evict(session_key)
+                self.evict(session_key, slot_key=key)
             self._session_fingerprints[key] = binding_fingerprint
 
         prev_meta = self._session_meta.get(key) or {}
@@ -324,7 +371,13 @@ class PaTmuxRunner:
             "cwd": eff_cwd,
             "profile_id": profile_id or "",
             "employee_id": employee_id,
+            "conv_key": logical_key,
+            "slot_key": key,
         }
+        if generation is not None:
+            meta_entry["generation"] = int(generation)
+        elif prev_meta.get("generation") is not None:
+            meta_entry["generation"] = int(prev_meta["generation"])
         if prev_meta.get("session_id") and prev_meta.get("agent_kernel") == eff_kernel:
             meta_entry["session_id"] = prev_meta["session_id"]
         self._session_meta[key] = meta_entry
@@ -341,7 +394,12 @@ class PaTmuxRunner:
                 profile_id=profile_id,
             )
             native_sid = self._register_channel_session(
-                key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+                logical_key,
+                slot_key=key,
+                generation=meta_entry.get("generation"),
+                agent_kernel=eff_kernel,
+                cwd=eff_cwd,
+                employee_id=employee_id,
             )
             if native_sid:
                 self._session_meta.setdefault(key, {})["session_id"] = native_sid
@@ -354,7 +412,7 @@ class PaTmuxRunner:
             self._unsubmitted_bootstrap_keys.add(key)
 
         if is_new and on_ready is not None:
-            on_ready(key)
+            on_ready(logical_key)
 
         res = self._call_pool_run(
             effective_prompt,
@@ -368,7 +426,12 @@ class PaTmuxRunner:
         )
         self._unsubmitted_bootstrap_keys.discard(key)
         native_sid = self._register_channel_session(
-            key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+            logical_key,
+            slot_key=key,
+            generation=meta_entry.get("generation"),
+            agent_kernel=eff_kernel,
+            cwd=eff_cwd,
+            employee_id=employee_id,
         )
         if native_sid:
             self._session_meta.setdefault(key, {})["session_id"] = native_sid
@@ -387,28 +450,36 @@ class PaTmuxRunner:
         profile_id: str | None = None,
         employee_id: str | None = None,
         binding_fingerprint: str | None = None,
+        slot_key: str | None = None,
+        generation: int | None = None,
     ) -> bool:
-        """预热该 key 的常驻会话（重启后预热用）。
+        """预热该 key（或当前活跃 ``slot_key``）的常驻会话（重启后预热用）。
 
         已活则直接复用返回 ``False``；磁盘上已有历史会话时仅恢复进程（``acquire``），
         不向模型发起独立空跑初始化轮。
         """
-        key = self._key(session_key)
+        logical_key, key = self._resolve_pool_key(session_key, slot_key)
         eff_kernel = self._default_kernel(agent_type)
         eff_cwd = cwd or self._cwd
+        self._conv_active_slots[logical_key] = key
 
         if binding_fingerprint is not None:
             prev_fp = self._session_fingerprints.get(key)
             if prev_fp is not None and prev_fp != binding_fingerprint:
-                self.evict(session_key)
+                self.evict(session_key, slot_key=key)
             self._session_fingerprints[key] = binding_fingerprint
 
-        self._session_meta[key] = {
+        meta_entry: dict[str, Any] = {
             "agent_kernel": eff_kernel,
             "cwd": eff_cwd,
             "profile_id": profile_id or "",
             "employee_id": employee_id,
+            "conv_key": logical_key,
+            "slot_key": key,
         }
+        if generation is not None:
+            meta_entry["generation"] = int(generation)
+        self._session_meta[key] = meta_entry
 
         has_history = self._has_existing_session_history(
             key, agent_kernel=eff_kernel, cwd=eff_cwd
@@ -428,9 +499,14 @@ class PaTmuxRunner:
                 return False
             if has_history:
                 if on_ready is not None:
-                    on_ready(key)
+                    on_ready(logical_key)
                 self._register_channel_session(
-                    key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+                    logical_key,
+                    slot_key=key,
+                    generation=meta_entry.get("generation"),
+                    agent_kernel=eff_kernel,
+                    cwd=eff_cwd,
+                    employee_id=employee_id,
                 )
                 return False
             if bootstrap is not None:
@@ -443,9 +519,14 @@ class PaTmuxRunner:
                 )
             self._coreagent_keys.add(key)
             if on_ready is not None:
-                on_ready(key)
+                on_ready(logical_key)
             native_sid = self._register_channel_session(
-                key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+                logical_key,
+                slot_key=key,
+                generation=meta_entry.get("generation"),
+                agent_kernel=eff_kernel,
+                cwd=eff_cwd,
+                employee_id=employee_id,
             )
             if native_sid:
                 self._session_meta.setdefault(key, {})["session_id"] = native_sid
@@ -466,7 +547,7 @@ class PaTmuxRunner:
                 model=model,
             )
             if on_ready is not None:
-                on_ready(key)
+                on_ready(logical_key)
         else:
             self._call_pool_acquire(
                 eff_kernel,
@@ -477,9 +558,14 @@ class PaTmuxRunner:
                 model=model,
             )
             if has_history and on_ready is not None:
-                on_ready(key)
+                on_ready(logical_key)
         native_sid = self._register_channel_session(
-            key, agent_kernel=eff_kernel, cwd=eff_cwd, employee_id=employee_id
+            logical_key,
+            slot_key=key,
+            generation=meta_entry.get("generation"),
+            agent_kernel=eff_kernel,
+            cwd=eff_cwd,
+            employee_id=employee_id,
         )
         if native_sid:
             self._session_meta.setdefault(key, {})["session_id"] = native_sid
@@ -489,26 +575,39 @@ class PaTmuxRunner:
     def _register_channel_session(
         conv_key: str,
         *,
+        slot_key: str | None = None,
+        generation: int | None = None,
         agent_kernel: str,
         cwd: str,
         employee_id: str | None,
     ) -> str | None:
-        """将外部渠道（如飞书）常驻会话登记到本体存储，明确标为 origin='channel' 与归属员工，防止被误归为 worker。"""
+        """将外部渠道（如飞书）常驻会话登记到本体存储，并在认领完成时原子回填 ``channel_conversations``。"""
         try:
             from frago.server.services.routing.channel_route_resolver import (
                 session_id_for_conv_kernel,
             )
-            from frago.session.service import SessionOntologyService
+            from frago.session.service import (
+                SessionOntologyService,
+                can_write_ontology_store,
+            )
 
-            native_sid = str(session_id_for_conv_kernel(conv_key, agent_kernel) or "").strip()
+            eff_slot = str(slot_key or conv_key).strip()
+            native_sid = str(
+                session_id_for_conv_kernel(conv_key, agent_kernel, slot_key=eff_slot) or ""
+            ).strip()
             if not native_sid or (
-                agent_kernel in ("agy", "codex", "opencode") and native_sid == conv_key
+                agent_kernel in ("agy", "codex", "opencode") and native_sid in (conv_key, eff_slot)
             ):
                 return None
 
             svc = SessionOntologyService()
+            if not can_write_ontology_store(svc):
+                return native_sid
             existing = svc.store.get(native_sid)
             clean_emp = (employee_id or "").strip() or None
+            extra_payload: dict[str, Any] = {"conv_key": conv_key, "slot_key": eff_slot}
+            if generation is not None:
+                extra_payload["generation"] = int(generation)
             if existing is None:
                 svc.launch_agent_session(
                     session_id=native_sid,
@@ -517,7 +616,7 @@ class PaTmuxRunner:
                     is_worker=False,
                     cwd=cwd,
                     employee_id=clean_emp,
-                    extra={"conv_key": conv_key},
+                    extra=extra_payload,
                 )
             else:
                 changed = False
@@ -530,35 +629,66 @@ class PaTmuxRunner:
                 if clean_emp and existing.employee_id != clean_emp:
                     existing.employee_id = clean_emp
                     changed = True
+                for ek, ev in extra_payload.items():
+                    if existing.extra.get(ek) != ev:
+                        existing.extra[ek] = ev
+                        changed = True
                 if changed:
                     svc.store.save(existing)
+
+            # 若该 slot_key 正在等待认领回填，原子写回 active_session_id 与 superseded_by。
+            if conv_key and conv_key != "__fallback__":
+                svc.bind_claimed_channel_generation(
+                    conv_key,
+                    eff_slot,
+                    native_sid,
+                    agent_kernel=agent_kernel,
+                    cwd=cwd,
+                    employee_id=clean_emp,
+                )
             return native_sid
         except Exception:
             logger.debug("Failed to register channel session for conv=%s", conv_key, exc_info=True)
             return None
 
     def compact(self, session_key: str | None) -> bool:
-        """向该 key 的常驻会话就地发 ``/compact`` slash 命令并提交（仅 tmux 会话适用）。"""
+        """禁止对不支持的内核（如 agy/codex/opencode/coreagent）盲发 ``/compact``。"""
         from frago.agent_driver.pane_lock import pane_write_lock
 
-        key = self._key(session_key)
+        key = self.active_slot_key(session_key)
         if key in self._coreagent_keys:
             return False
+        meta = self._session_meta.get(key) or {}
+        kernel = str(meta.get("agent_kernel") or self._agent_type or "").strip().lower()
         session = self._pool.peek(key)
         if session is None:
+            return False
+        driver_type = str(
+            getattr(getattr(session, "driver", None), "agent_type", None) or kernel
+        ).strip().lower()
+        if driver_type != "claude":
+            logger.warning(
+                "Refusing blind /compact on unsupported kernel=%s (slot=%s)",
+                driver_type,
+                key,
+            )
             return False
         with pane_write_lock(tmux_name=getattr(session, "tmux_name", None), session_id=key):
             session.send_text("/compact")
             session.send_keys("Enter")
         return True
 
-    def evict(self, session_key: str | None) -> bool:
-        """驱逐该 key 的常驻会话（rotation 或绑定变更用）。返回是否命中。"""
-        key = self._key(session_key)
+    def evict(
+        self, session_key: str | None, *, slot_key: str | None = None
+    ) -> bool:
+        """驱逐该 key（或指定 ``slot_key``）的常驻会话。返回是否命中。"""
+        logical_key, key = self._resolve_pool_key(session_key, slot_key)
         hit = self._pool.evict(key)
         meta = self._session_meta.pop(key, None)
         self._session_fingerprints.pop(key, None)
         self._unsubmitted_bootstrap_keys.discard(key)
+        if self._conv_active_slots.get(logical_key) == key:
+            self._conv_active_slots.pop(logical_key, None)
         was_core = key in self._coreagent_keys or (meta or {}).get("agent_kernel") == "coreagent"
         self._coreagent_keys.discard(key)
         if was_core:
@@ -588,4 +718,5 @@ class PaTmuxRunner:
         self._session_meta.clear()
         self._session_fingerprints.clear()
         self._unsubmitted_bootstrap_keys.clear()
+        self._conv_active_slots.clear()
         self._pool.shutdown()

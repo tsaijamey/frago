@@ -362,15 +362,22 @@ class PrimaryAgentService:
                 pa_watcher.pop_conv_markers(self, conv_key)
                 self._watch_mtime.pop(conv_key, None)
 
-    def _build_bootstrap_prompt(self, thread_id: str | None = None, create_reason: str | None = None) -> tuple[str, str]:
-        """Build bootstrap context (board view + conversation history + knowledge).
-
-        ``thread_id`` optional: when set, board view is filtered to that thread only
-        (Phase 3 per-conversation routing). Default None = full view for fallback.
-        """
+    def _build_bootstrap_prompt(
+        self,
+        thread_id: str | None = None,
+        create_reason: str | None = None,
+        *,
+        model_id: str | None = None,
+    ) -> tuple[str, str]:
+        """Build bootstrap context (environment + knowledge; explicit model_id from route)."""
         from frago.server.services.pa_context_builder import build_bootstrap
 
-        return build_bootstrap(self._rotation_count.get(thread_id, 0) if thread_id else self._fallback_rotation_count, create_reason=create_reason, thread_id=thread_id)
+        return build_bootstrap(
+            self._rotation_count.get(thread_id, 0) if thread_id else self._fallback_rotation_count,
+            create_reason=create_reason,
+            thread_id=thread_id,
+            model_id=model_id,
+        )
 
     # -- PA event broadcast --
 

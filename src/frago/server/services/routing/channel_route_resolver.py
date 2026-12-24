@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +43,7 @@ from frago.server.services.profile_launch import (
 logger = logging.getLogger(__name__)
 
 _COREAGENT_CONV_NS = uuid.UUID("c04ea8e7-7a1d-4d62-9b1c-83b0f5e1a410")
+_GEN_SLOT_SUFFIX_RE = re.compile(r"#g(\d+)$")
 
 
 class ChannelRouteError(ValueError):
@@ -52,33 +54,114 @@ class ChannelNotFoundError(KeyError):
     """目标渠道在 config.json 中不存在（对应 HTTP 404）。"""
 
 
+def is_generation_slot_key(key: str) -> bool:
+    """判断字符串是否已携带代际后缀（``<conv_key>#g<N>``）。"""
+    return bool(_GEN_SLOT_SUFFIX_RE.search(str(key or "").strip()))
+
+
+def strip_generation_slot_suffix(key: str) -> str:
+    """剥离 ``#g<N>`` 后缀，返回逻辑 ``conv_key``。"""
+    return _GEN_SLOT_SUFFIX_RE.sub("", str(key or "").strip())
+
+
+def slot_key_for_generation(conv_key: str, generation: int) -> str:
+    """为指定逻辑对话与代际生成规范 ``slot_key``（``G1`` 兼容存量裸 ``conv_key``，``G2+`` 用 ``conv_key#g<N>``）。"""
+    base = strip_generation_slot_suffix(conv_key)
+    gen = max(1, int(generation or 1))
+    if gen <= 1:
+        return base
+    return f"{base}#g{gen}"
+
+
+def resolve_active_slot_for_conv(
+    conv_key: str,
+    *,
+    store: Any | None = None,
+) -> tuple[str, int, str | None]:
+    """从 ``channel_conversations`` 解析逻辑 ``conv_key`` 当前活跃的 ``(slot_key, active_generation, active_session_id)``。"""
+    raw = str(conv_key or "").strip()
+    if not raw:
+        return "", 1, None
+    m = _GEN_SLOT_SUFFIX_RE.search(raw)
+    if m:
+        return raw, max(1, int(m.group(1))), None
+    try:
+        from frago.session.store import get_default_session_store
+
+        st = store if store is not None else get_default_session_store()
+        row = st.get_channel_conversation(raw)
+        if isinstance(row, dict):
+            gen = max(1, int(row.get("active_generation") or 1))
+            slot = str(row.get("slot_key") or "").strip() or slot_key_for_generation(raw, gen)
+            active_sid = str(row.get("active_session_id") or "").strip() or None
+            return slot, gen, active_sid
+    except Exception:  # noqa: BLE001
+        logger.debug("Lookup channel_conversations slot failed for conv=%s", raw, exc_info=True)
+    return raw, 1, None
+
+
 def core_session_id_for_conv(conv_key: str) -> str:
-    """为指定 ``conv_key`` 派生确定性的 ``core_<hex32>`` CoreAgent 会话 ID。"""
+    """为指定 ``slot_key`` / ``conv_key`` 派生确定性的 ``core_<hex32>`` CoreAgent 会话 ID。"""
     return f"core_{uuid.uuid5(_COREAGENT_CONV_NS, conv_key).hex}"
 
 
-def session_id_for_conv_kernel(conv_key: str, agent_kernel: str) -> str:
-    """按内核类型返回 ``conv_key`` 对应的规范会话 ID（供清单与续接使用）。"""
+def session_id_for_conv_kernel(
+    conv_key: str,
+    agent_kernel: str,
+    *,
+    slot_key: str | None = None,
+) -> str:
+    """按内核类型返回 ``conv_key`` 当前代（或显式 ``slot_key``）对应的规范会话 ID。
+
+    - 若未显式传入 ``slot_key`` 且 ``conv_key`` 不含 ``#g<N>``，优先查询 ``channel_conversations``
+      当前活跃代的 ``slot_key`` / ``active_session_id``；
+    - ``G1`` 保持 100% 存量兼容（``slot_key == conv_key``），``G2+`` 使用 ``conv_key#g<N>``。
+    """
     kernel = (agent_kernel or "").strip().lower()
+    if slot_key:
+        effective_slot = str(slot_key).strip()
+        active_sid = None
+        active_gen = 1
+    elif is_generation_slot_key(conv_key):
+        effective_slot = str(conv_key).strip()
+        active_sid = None
+        active_gen = 2
+    else:
+        effective_slot, active_gen, active_sid = resolve_active_slot_for_conv(conv_key)
+        if active_sid and active_gen >= 2:
+            if kernel == "coreagent" and active_sid.startswith("core_"):
+                return active_sid
+            if kernel != "coreagent" and not active_sid.startswith("core_"):
+                return active_sid
+
     if kernel == "coreagent":
-        return core_session_id_for_conv(conv_key)
+        return core_session_id_for_conv(effective_slot)
     if kernel == "claude":
         from frago.agent_driver.drivers.claude import claude_session_uuid
 
-        return claude_session_uuid(conv_key)
+        return claude_session_uuid(effective_slot)
     if kernel == "codex":
         from frago.session import codex_store
 
-        return codex_store.get_binding(conv_key) or conv_key
+        bound = codex_store.get_binding(effective_slot)
+        if bound:
+            return bound
+        return active_sid if (active_sid and active_gen >= 2) else effective_slot
     if kernel == "opencode":
         from frago.session import opencode_store
 
-        return opencode_store.get_binding(conv_key) or conv_key
+        bound = opencode_store.get_binding(effective_slot)
+        if bound:
+            return bound
+        return active_sid if (active_sid and active_gen >= 2) else effective_slot
     if kernel == "agy":
         from frago.session import agy_store
 
-        return agy_store.get_binding(conv_key) or conv_key
-    return conv_key
+        bound = agy_store.get_binding(effective_slot)
+        if bound:
+            return bound
+        return active_sid if (active_sid and active_gen >= 2) else effective_slot
+    return active_sid or effective_slot
 
 
 def _resolve_fallback_kernel(configured_pref: str | None = None) -> str:
@@ -254,7 +337,7 @@ class ChannelRouteResolver:
 
     def validate_and_build_channel_update(
         self,
-        ch: TaskIngestionChannel,
+        ch: TaskIngestionChannel,  # noqa: ARG002
         *,
         default_employee_id: str | None = None,
         default_agent_kernel: str | None = None,

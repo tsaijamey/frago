@@ -9,12 +9,55 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from frago.ontology.contracts import ontological_action
+from frago.ontology.introspection import get_default_introspector
+from frago.ontology.runtime import build_reply_to_inbound_channel_contract
 from frago.server.services.primary.helpers import NON_DELIVERABLE_CHANNELS
 
 logger = logging.getLogger(__name__)
+
+_REPLY_TO_INBOUND_CHANNEL_CONTRACT = build_reply_to_inbound_channel_contract(
+    get_default_introspector()
+)
+_EXTERNAL_LOCAL_PATH_RE = re.compile(
+    r"file://[^\s)]+|/Users/[^/\s]+/\.frago/[^\s)]+|/home/[^/\s]+/\.frago/[^\s)]+",
+    re.IGNORECASE,
+)
+
+
+@ontological_action(_REPLY_TO_INBOUND_CHANNEL_CONTRACT)
+def _guard_reply_to_inbound_channel(
+    *,
+    channel_id: str,
+    inbound_message_id: str,
+    reply_payload: str,  # noqa: ARG001 — enforced by Ring 3 contract
+    source_channel_id: str | None = None,  # noqa: ARG001 — enforced by Ring 3 contract
+    conv_key: str | None = None,
+    is_fallback_session: bool = False,
+    attachments: Sequence[Any] = (),
+    supports_file_uri: bool = True,
+) -> dict[str, Any]:
+    """Ring 3 ``reply_to_inbound_channel`` 出站同心圆护栏。"""
+    return {
+        "event_type": "outbound_reply_delivered",
+        "channel_id": channel_id,
+        "inbound_message_id": inbound_message_id,
+        "conv_key": conv_key,
+        "attachment_count": len(attachments),
+        "is_fallback_session": bool(is_fallback_session),
+        "supports_file_uri": bool(supports_file_uri),
+    }
+
+
+def _sanitize_external_payload_paths(text: str, *, supports_file_uri: bool) -> str:
+    if supports_file_uri or not text:
+        return text
+    return _EXTERNAL_LOCAL_PATH_RE.sub("（本机文件）", text)
 
 # Maximum consecutive reply_failed re-enqueues per conversation before circuit-breaking.
 # Depth 1 means: first delivery failure notifies the original session once; if the
@@ -179,6 +222,7 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
             )
             outbound_card = build_outbound_decision_card(inbox_item, source_card=card_detail)
 
+    from frago.server.services.channel_policy import get_channel_policy
     from frago.server.services.primary.outbound_formatter import format_outbound_reply
 
     plan = await asyncio.to_thread(
@@ -190,6 +234,51 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
         reply_context=reply_context if isinstance(reply_context, dict) else None,
         is_fallback_session=is_fallback,
     )
+
+    capability = get_channel_policy(channel).capability
+    supports_file_uri = bool(getattr(capability, "supports_file_uri", False))
+    sanitized_text = _sanitize_external_payload_paths(
+        str(plan.reply_params.get("text") or ""),
+        supports_file_uri=supports_file_uri,
+    )
+    if sanitized_text != str(plan.reply_params.get("text") or ""):
+        plan.reply_params["text"] = sanitized_text
+
+    source_channel_id = str(
+        route.get("source_channel_id")
+        or (reply_context.get("channel") if isinstance(reply_context, dict) else "")
+        or ""
+    ).strip() or None
+    effective_inbound_msg_id = (
+        str(msg_id or "").strip()
+        or str(route.get("turn_marker") or "").strip()
+        or f"outbound:{str(conv_key or channel).strip()}"
+    )
+    try:
+        _guard_reply_to_inbound_channel(
+            channel_id=str(channel).strip(),
+            inbound_message_id=effective_inbound_msg_id,
+            reply_payload=sanitized_text,
+            source_channel_id=source_channel_id,
+            conv_key=(str(conv_key) if conv_key else None),
+            is_fallback_session=is_fallback,
+            attachments=(() if is_fallback else plan.attachments),
+            supports_file_uri=supports_file_uri,
+        )
+    except Exception as guard_exc:
+        plan.cleanup_staging()
+        logger.error(
+            "deliver blocked by reply_to_inbound_channel contract (conv=%s, channel=%s): %s",
+            conv_key or _FALLBACK_SESSION_KEY,
+            channel,
+            guard_exc,
+        )
+        return {
+            "status": "error",
+            "reason": "ontology_guard_rejected",
+            "advance_marker": True,
+            "error": str(guard_exc),
+        }
 
     try:
         result = await asyncio.to_thread(
@@ -216,6 +305,27 @@ async def deliver(svc: Any, text: str, route: dict[str, Any]) -> dict[str, Any]:
 
     if result.get("status") == "ok":
         depth_map.pop(depth_key, None)
+        turn_marker = str(route.get("turn_marker") or "").strip()
+        if effective_tid and turn_marker:
+            try:
+                from frago.session.service import (
+                    SessionOntologyService,
+                    can_write_ontology_store,
+                )
+
+                session_svc = SessionOntologyService()
+                if can_write_ontology_store(session_svc):
+                    session_svc.update_channel_delivery_receipt(
+                        effective_tid,
+                        session_id=session_id,
+                        turn_marker=turn_marker,
+                    )
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "Persist channel delivery receipt failed (conv=%s)",
+                    effective_tid,
+                    exc_info=True,
+                )
         _reply_data = {
             "task_id": task_id or "",
             "msg_id": msg_id or "",

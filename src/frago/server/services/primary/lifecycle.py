@@ -208,12 +208,15 @@ async def send_heartbeat(svc: Any) -> None:
         logger.debug("Heartbeat skipped: PA is busy")
         return
 
-    # Idle rotation check: iterate all conv keys with accrued token counters.
+    # Idle rotation check: channel conversations use Phase A/B lazy rollover,
+    # never blind /compact on unsupported kernels.
+    from frago.server.services.primary import rotation as pa_rotation
+
     for tid in list(svc._accumulated_tokens.keys()):
         if svc._should_rotate(tid):
-            await svc._compact_tmux_session(tid)
+            await pa_rotation.compact_tmux_session(svc, tid, "__fallback__")
     if svc._should_rotate(None):
-        await svc._compact_tmux_session(None)
+        await pa_rotation.compact_tmux_session(svc, None, "__fallback__")
 
     # Phase 6: 周期回收真空闲超阈值的常驻会话（关 tmux）。仅当真空闲才参与回收，
     # 在跑活的会话返回 None 永不回收；回收后再来消息走 Phase 5 --resume 接回。
@@ -256,7 +259,7 @@ async def evict_idle_sessions(svc: Any) -> None:
                 )
 
                 sid_key = getattr(session, "session_id", "") or ""
-                native_sid = session_id_for_conv_kernel(sid_key, driver_type)
+                native_sid = session_id_for_conv_kernel(sid_key, driver_type, slot_key=sid_key)
                 pane_text = session.capture_pane() if hasattr(session, "capture_pane") else ""
                 verdict = get_kernel_session_adapter(driver_type).probe_harness_idle(
                     native_sid, pane_text=pane_text
@@ -298,13 +301,15 @@ async def evict_idle_sessions(svc: Any) -> None:
                 await asyncio.to_thread(runner.evict, ck)
                 evicted.append(ck)
 
+    from frago.server.services.primary import watcher as pa_watcher
+
     meta_map = getattr(svc, "_conv_session_meta", None)
     for sid in evicted:
         logger.info("PA idle eviction: closed resident session conv=%s", sid)
         # 重置该 key 的轮换计数（与 rotation 一致），下条消息触发干净重建 + resume。
         svc._total_turns.pop(sid, None)
         svc._accumulated_tokens.pop(sid, None)
-        svc._last_delivered_marker.pop(sid, None)
+        pa_watcher.pop_conv_markers(svc, sid)
         svc._watch_mtime.pop(sid, None)
         if isinstance(meta_map, dict):
             meta_map.pop(sid, None)

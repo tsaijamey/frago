@@ -640,6 +640,8 @@ class AsyncDispatchJob:
     blocked_reason: str | None = None
     blocked_hint: str | None = None
     caller_audience: str | None = None
+    caller_conv_key: str | None = None
+    redirected_from: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -2707,6 +2709,69 @@ def has_pending_async_work(session_id: str) -> bool:
     return len(active) > 0
 
 
+def resolve_effective_callback_target(
+    caller_session_id: str,
+    *,
+    caller_conv_key: str | None = None,
+) -> dict[str, Any]:
+    """沿 ``superseded_by`` 链（防环）解析至当前活跃渠道代，返回重定向信息字典。"""
+    clean_sid = str(caller_session_id or "").strip()
+    fallback = {
+        "target_session_id": clean_sid,
+        "redirected_from": None,
+        "pending_claim": False,
+        "conv_key": (str(caller_conv_key or "").strip() or None),
+        "slot_key": None,
+        "active_generation": None,
+        "superseded": False,
+    }
+    if not clean_sid:
+        return fallback
+    try:
+        from frago.session.service import SessionOntologyService
+
+        return SessionOntologyService().resolve_effective_callback_target(
+            clean_sid,
+            caller_conv_key=caller_conv_key,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug(
+            "resolve_effective_callback_target failed for caller=%s",
+            clean_sid,
+            exc_info=True,
+        )
+        return fallback
+
+
+def _maybe_redirect_callback_job_locked(job: AsyncDispatchJob) -> tuple[str, bool, bool]:
+    """在持锁派发单上解析继任代并按需重定向。
+
+    返回 ``(effective_caller_session_id, pending_claim, changed)``。
+    """
+    orig_sid = str(job.caller_session_id or "").strip()
+    if not orig_sid:
+        return "", False, False
+    res = resolve_effective_callback_target(
+        orig_sid,
+        caller_conv_key=getattr(job, "caller_conv_key", None),
+    )
+    if res.get("pending_claim"):
+        return orig_sid, True, False
+    target_sid = str(res.get("target_session_id") or orig_sid).strip()
+    redirected_from = res.get("redirected_from")
+    if redirected_from and target_sid and target_sid != orig_sid:
+        if not getattr(job, "redirected_from", None):
+            job.redirected_from = str(redirected_from)
+        if not getattr(job, "caller_conv_key", None) and res.get("conv_key"):
+            job.caller_conv_key = str(res["conv_key"])
+        job.caller_session_id = target_sid
+        job.wait_disposition = None
+        job.unreachable_since = None
+        job.unreachable_scan_count = 0
+        return target_sid, False, True
+    return orig_sid, False, False
+
+
 def sync_claimed_target_session_id(
     handle_or_old_sid: str,
     claimed_session_id: str,
@@ -2721,6 +2786,25 @@ def sync_claimed_target_session_id(
     new_sid = (claimed_session_id or "").strip()
     if not old_sid or not new_sid or old_sid == new_sid:
         return []
+    # 若该 handle 恰好是某渠道对话的 slot_key（G1 裸 conv_key 或 G2+ conv_key#g<N>），
+    # 在认领瞬间原子回填 channel_conversations.active_session_id 与旧代 superseded_by。
+    with contextlib.suppress(Exception):
+        from frago.session.service import (
+            SessionOntologyService,
+            can_write_ontology_store,
+        )
+
+        s_svc = SessionOntologyService()
+        if can_write_ontology_store(s_svc):
+            base_conv = re.sub(r"#g\d+$", "", old_sid)
+            if ":" in base_conv:
+                s_svc.bind_claimed_channel_generation(
+                    base_conv,
+                    old_sid,
+                    new_sid,
+                    agent_kernel=(agent_type or ""),
+                    cwd=(cwd or ""),
+                )
     updated_job_ids: list[str] = []
     root = dispatch_store_dir()
     for raw_job in _refresh_dispatch_bucket(root):
@@ -3474,6 +3558,13 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
     is_card_blocked = getattr(job, "blocked_reason", None) == "decision_card"
     blocked_attr = ' blocked="decision_card"' if is_card_blocked else ""
+    redir_from = str(getattr(job, "redirected_from", None) or "").replace('"', "'").strip()
+    redirected_attr = f' redirected_from="{redir_from}"' if redir_from else ""
+    redirected_line = (
+        f"- 回调重定向：原发起会话 `{redir_from}` 已衔接至当前活跃代\n"
+        if redir_from
+        else ""
+    )
     blocked_lines = ""
     if is_card_blocked:
         hint_text = (getattr(job, "blocked_hint", None) or "").strip()
@@ -3517,10 +3608,11 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         return (
             f"<frago-async-callback kind=\"clone\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs}{blocked_attr} "
+            f"session_id=\"{job.target_session_id}\" clone_depth=\"{depth}\"{extra_attrs}{blocked_attr}{redirected_attr} "
             f"status=\"{status_label}\" caller_audience=\"{recv_audience}\">\n"
             f"【同岗分身异步回传】来自 `{job.employee_id}` 的 1 层同岗分身（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
+            f"{redirected_line}"
             f"{label_line}"
             f"- 分派子任务：{job.task_summary}\n"
             f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
@@ -3539,10 +3631,11 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
         return (
             f"<frago-async-callback kind=\"employee\" mode=\"{job.mode}\" "
             f"job_id=\"{job.job_id}\" employee_id=\"{job.employee_id or ''}\" "
-            f"session_id=\"{job.target_session_id}\"{blocked_attr} "
+            f"session_id=\"{job.target_session_id}\"{blocked_attr}{redirected_attr} "
             f"status=\"{status_label}\" caller_audience=\"{recv_audience}\">\n"
             f"【同侪员工异步回传】来自 `{job.employee_id}`（会话 `{job.target_session_id}`，模式：{mode_zh}）\n"
             f"- 派发单号：`{job.job_id}`\n"
+            f"{redirected_line}"
             f"- 原始诉求：{job.task_summary}\n"
             f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
             f"{blocked_lines}"
@@ -3562,10 +3655,11 @@ def format_callback_prompt(job: AsyncDispatchJob) -> str:
     recv_audience, closing_text = _callback_closing_instructions(job, kind="worker")
     return (
         f"<frago-async-callback kind=\"worker\" mode=\"{job.mode}\" "
-        f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\"{blocked_attr} "
+        f"job_id=\"{job.job_id}\" worker_session_id=\"{job.target_session_id}\"{blocked_attr}{redirected_attr} "
         f"status=\"{status_label}\" caller_audience=\"{recv_audience}\">\n"
         f"【下属 Worker 异步回传】来自 Worker 会话 `{job.target_session_id}`（模式：{mode_zh}，内核：`{job.agent}`）\n"
         f"- 派发单号：`{job.job_id}`\n"
+        f"{redirected_line}"
         f"- 任务摘要：{job.task_summary}\n"
         f"- 执行状态：`{status_label}` (exit_code={job.exit_code})\n"
         f"{blocked_lines}"
@@ -3588,6 +3682,9 @@ def _format_compact_callback_item(
     status_label = "completed" if job.exit_code == 0 and job.status != "failed" else "failed"
     is_card_blocked = getattr(job, "blocked_reason", None) == "decision_card"
     blocked_attr = ' blocked="decision_card"' if is_card_blocked else ""
+    redir_from = str(getattr(job, "redirected_from", None) or "").replace('"', "'").strip()
+    redirected_attr = f' redirected_from="{redir_from}"' if redir_from else ""
+    redirected_line = f"- 重定向：原 `{redir_from}` → 当前活跃代\n" if redir_from else ""
     blocked_line = ""
     if is_card_blocked:
         hint_compact = " ".join((getattr(job, "blocked_hint", None) or "").split())[:160]
@@ -3639,8 +3736,9 @@ def _format_compact_callback_item(
         )
         source_desc = f"Worker `{job.target_session_id}`"
     return (
-        f"<frago-async-callback {attrs}>\n"
+        f"<frago-async-callback {attrs}{redirected_attr}>\n"
         f"- 来源：{source_desc} | 派发单号：`{job.job_id}` | 状态：`{status_label}` (exit_code={job.exit_code})\n"
+        f"{redirected_line}"
         f"- 诉求：{summary}\n"
         f"{blocked_line}"
         f"{snippet_line}"
@@ -3905,6 +4003,30 @@ def deliver_callback_to_session(
     if not caller_session_id or not callback_prompt.strip():
         return False
 
+    # WP-2: 沿 superseded_by 链自动重定向至当前活跃代，并注入 redirected_from。
+    orig_caller = str(caller_session_id).strip()
+    redir = resolve_effective_callback_target(orig_caller)
+    if redir.get("pending_claim"):
+        logger.info(
+            "[async_dispatch] callback target pending claim for %s (slot=%s); deferring delivery",
+            orig_caller,
+            redir.get("slot_key"),
+        )
+        return False
+    if redir.get("redirected_from") and redir.get("target_session_id"):
+        new_caller = str(redir["target_session_id"]).strip()
+        if new_caller and new_caller != orig_caller:
+            caller_session_id = new_caller
+            if (
+                f'redirected_from="{orig_caller}"' not in callback_prompt
+                and "<frago-async-callback " in callback_prompt
+            ):
+                callback_prompt = callback_prompt.replace(
+                    "<frago-async-callback ",
+                    f'<frago-async-callback redirected_from="{orig_caller}" ',
+                    1,
+                )
+
     if _callback_sender_override is not None:
         return bool(_callback_sender_override(caller_session_id, callback_prompt, cwd_hint))
 
@@ -3973,7 +4095,12 @@ def deliver_callback_to_session(
                     return False
                 if (job.delivery_state or "").strip().lower() == "delivered":
                     return True
-                dirty = False
+                eff_sid, pending_claim, redirected = _maybe_redirect_callback_job_locked(job)
+                if pending_claim:
+                    return False
+                dirty = redirected
+                if redirected:
+                    caller_session_id = eff_sid
                 if job.status in ("pending", "running"):
                     job.status = "delivering"
                     dirty = True
@@ -4176,6 +4303,7 @@ def dispatch_employee_turn_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
+            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -4287,6 +4415,7 @@ def dispatch_employee_clone_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
+            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -4402,6 +4531,7 @@ def dispatch_worker_turn_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
+            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -4504,6 +4634,7 @@ def dispatch_drive_send_async(
             abort_epoch=_current_abort_epoch_for_target(target_session_id),
             supersede_key=clean_key,
             caller_audience=eff_caller_audience,
+            caller_conv_key=(os.environ.get("FRAGO_CONV_KEY") or "").strip() or None,
         )
         job_path = save_dispatch_job(job)
         notify_dispatch_updated(caller_session_id, job_id=job.job_id)
@@ -6484,13 +6615,29 @@ def reconcile_callback_ledger_and_orphans(
                     continue
 
                 if cur_status == "delivering" and cur_ds == "queued":
-                    cid = (job.caller_session_id or "").strip()
-                    if cid and caller_disp is None:
+                    # WP-2 孤儿豁免与继任重定向：若旧代已被衔接至活跃继任代（或正在认领新代），
+                    # 严禁按 orphan_caller_unreachable 销毁派单。
+                    eff_cid, pending_claim, redirected = _maybe_redirect_callback_job_locked(job)
+                    if redirected:
+                        save_dispatch_job(job)
+                        register_active_callback_caller(eff_cid)
+                        cid = eff_cid
                         cached = caller_probe_cache.get(cid)
                         if cached is None:
                             cached = compute_caller_wait_disposition(cid)
                             caller_probe_cache[cid] = cached
                         caller_disp, caller_alive, caller_gone = cached
+                        summary.setdefault("redirected", []).append(job.job_id)
+                    elif pending_claim:
+                        continue
+                    else:
+                        cid = (job.caller_session_id or "").strip()
+                        if cid and caller_disp is None:
+                            cached = caller_probe_cache.get(cid)
+                            if cached is None:
+                                cached = compute_caller_wait_disposition(cid)
+                                caller_probe_cache[cid] = cached
+                            caller_disp, caller_alive, caller_gone = cached
 
                     if caller_disp is not None and _apply_wait_disposition_fields_locked(
                         job,
