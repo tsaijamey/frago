@@ -394,6 +394,8 @@ class FeishuStreamMessages(Recipe):
         target_chat_id = str(self.params.get("chat_id") or "").strip()
         days_raw = self.params.get("days")
         days: int | None = None
+        if isinstance(days_raw, float) and not days_raw.is_integer():
+            raise self.fail(f"days 参数必须是正整数或留空/max，收到 {days_raw!r}")
         if days_raw not in (None, "", 0, "0", "max", "all"):
             try:
                 days = max(1, int(days_raw))

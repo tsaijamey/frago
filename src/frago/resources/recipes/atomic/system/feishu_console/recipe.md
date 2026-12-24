@@ -70,6 +70,7 @@ inputs:
 
 - `open`（默认）：读取当前配置摘要，调用 `self.publish(...)` 与 `self.open_page(...)` 打开交互页面。
 - `status` / `directory` / `catalog`（`@export`）：只读返回本地持久化的配置、上游会话名录（合并 `p2p` / `group` 与同步计数）和本机数字员工 / CLI Agent / Profile 候选列表。
+- `read_group_messages`（`@export`）：委托流式配方查询群历史。可选透传参数：`chat_id`（单个群）、`days`（整数或整数字符串；留空、0、max、all 取最大时间窗）、`max_pages_per_chat`（默认 10，上限 40）、`page_size`（1–50，默认 50）、`save_snapshot`（默认 true）、`secret_profile`（机器人密钥槽位）。
 - `save_bindings` / `toggle_channel`（`@action`）：校验并将配置原子写入 `self.store`（`config.json`），同步刷新页面发布状态。
 
 ## 它不做什么

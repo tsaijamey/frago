@@ -859,8 +859,14 @@ def test_multi_bot_secret_profile_isolation_and_console_crud(
     assert RecipeSecretsService.get_recipe_secrets("feishu_stream_messages")["fields"][0]["has_value"] is True
 
 
+@pytest.mark.parametrize(
+    ("days", "expected_days", "via_console"),
+    [(None, None, False), ("max", None, False), ("all", None, False),
+     ("0", None, False), (0, None, False), ("7", 7, False),
+     (7, 7, False), (7, 7, True)],
+)
 def test_feishu_read_group_messages_max_window_and_per_chat_isolation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, days: int | str | None, expected_days: int | None, via_console: bool
 ) -> None:
     """验证 read_group_messages 按飞书最大时间窗拉取全部已在群消息、单群权限报错不阻断其他群并落盘快照。"""
     import sys
@@ -898,7 +904,13 @@ def test_feishu_read_group_messages_max_window_and_per_chat_isolation(
     _TestStream = type("_TestStream", (StreamCls,), {"store": property(lambda self: mem)})
     obj = object.__new__(_TestStream)
     obj.name = "feishu_stream_messages"
-    obj.params = {}
+    from frago.recipes.metadata import parse_metadata_file, validate_params
+
+    params: dict[str, Any] = {"mode": "read_group_messages"}
+    if days is not None:
+        params["days"] = days
+    metadata = parse_metadata_file(bundled_root / "feishu_stream_messages" / "recipe.md")
+    obj.params = params
     obj.warnings = []
 
     monkeypatch.setenv("FRAGO_SECRETS", json.dumps({"app_id": "cli_test", "app_secret": "sec_test"}))
@@ -911,7 +923,10 @@ def test_feishu_read_group_messages_max_window_and_per_chat_isolation(
     def _fake_fetch(**kw: Any) -> tuple[list[dict[str, Any]], bool]:
         if kw["chat_id"] == "oc_denied":
             raise RuntimeError("code=99991672 missing im:message.group_msg")
-        assert kw["start_time"] == ""  # 默认 feishu_max 不截断 start_time
+        if expected_days is None:
+            assert kw["start_time"] == ""
+        else:
+            assert int(kw["end_time"]) - int(kw["start_time"]) == expected_days * 86400
         return (
             [
                 {
@@ -930,15 +945,54 @@ def test_feishu_read_group_messages_max_window_and_per_chat_isolation(
         )
 
     obj._fetch_chat_messages = _fake_fetch
-    res = obj.mode_read_group_messages()
+    if via_console:
+        console_path = bundled_root / "feishu_console" / "recipe.py"
+        console_ns: dict[str, Any] = {"__name__": "feishu_console_history_test"}
+        source = console_path.read_text(encoding="utf-8").replace("\nFeishuConsole.main()\n", "\n")
+        exec(compile(source, str(console_path), "exec"), console_ns)
+        console = object.__new__(console_ns["FeishuConsole"])
+        console.params = params
+
+        def _ask(recipe, mode, params, timeout):
+            assert (recipe, mode) == ("feishu_stream_messages", "read_group_messages")
+            obj.params = {"mode": mode, **params}
+            validate_params(metadata, obj.params)
+            return obj.mode_read_group_messages()
+
+        console.ask = _ask
+        res = console.mode_read_group_messages()
+    else:
+        validate_params(metadata, params)
+        res = obj.mode_read_group_messages()
     assert res["source"] == "live"
-    assert res["window"] == "feishu_max"
+    assert res["window"] == (f"last_{expected_days}_days" if expected_days else "feishu_max")
     assert res["group_count"] == 2
     assert res["total_messages"] == 1
     assert res["error_count"] == 1
     assert "group_messages_latest.json" in mem.files
     assert res["groups"][0]["messages"][0]["text"] == "hello group"
     assert "im:message.group_msg" in res["groups"][1]["error"]
+
+
+def test_feishu_history_fractional_days_are_not_truncated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from frago.recipes.metadata import parse_metadata_file, validate_params
+
+    src = Path(__file__).resolve().parents[3] / "src" / "frago"
+    recipe = src / "resources" / "recipes" / "atomic" / "system" / "feishu_stream_messages"
+    monkeypatch.syspath_prepend(str(src / "recipes" / "runtime"))
+    from frago_recipe import RecipeFailed
+
+    namespace: dict[str, Any] = {"__name__": "feishu_history_fraction_test"}
+    source = (recipe / "recipe.py").read_text(encoding="utf-8").replace("\nFeishuStreamMessages.main()\n", "\n")
+    exec(compile(source, str(recipe / "recipe.py"), "exec"), namespace)
+    obj = object.__new__(namespace["FeishuStreamMessages"])
+    obj.name = "feishu_stream_messages"
+    obj.params = {"mode": "read_group_messages", "days": 1.5}
+    obj._load_credentials = lambda: ("synthetic", "synthetic")
+    obj._fetch_tenant_token = lambda *_: pytest.fail("invalid days must not start a request")
+    validate_params(parse_metadata_file(recipe / "recipe.md"), obj.params)
+    with pytest.raises(RecipeFailed, match="days"):
+        obj.mode_read_group_messages()
 
 
 def test_feishu_channel_session_registered_as_channel_origin_not_worker(
