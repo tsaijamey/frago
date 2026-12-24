@@ -10,9 +10,13 @@
  * Nothing here needs to change when routing rules change.
  *
  * Event mapping (opencode -> Claude Code):
- *   chat.message (first of a session) -> SessionStart, then UserPromptSubmit
- *   chat.message (subsequent)         -> UserPromptSubmit
- *   tool.execute.before               -> PreToolUse
+ *   prompt hook / chat.message (first of a session) -> SessionStart, then UserPromptSubmit
+ *   prompt hook / chat.message (subsequent)         -> UserPromptSubmit
+ *   execute.before / tool.execute.before            -> PreToolUse
+ *
+ * opencode V2 loads the default export ({id, setup}); V1 releases load the
+ * named FragoHookPlugin export (and 1.18.29+ can also call the default
+ * export's server()). Both implementations are kept in this one file.
  *
  * PreToolUse is the one place the two runtimes differ. Claude Code lets a
  * PreToolUse hook return context that reaches the model before the tool
@@ -676,22 +680,242 @@ function denialCommand(reason, original) {
   return `printf '%s\\n' ${shellQuote(body)} >&2; exit 1`
 }
 
+function createBridgeState(directory) {
+  return {
+    directory,
+    // Sessions whose SessionStart has already fired. opencode has no
+    // session-start hook, so it is derived from the first prompt.
+    started: new Set(),
+    // callID -> context awaiting attachment to that call's result.
+    pending: new Map(),
+    // sessionID -> `provider/model`. Tool hooks are told which session they
+    // belong to but not which model is driving it, and the vision gate needs
+    // the model; the prompt hook sees both, and always fires first.
+    sessionModel: new Map(),
+    // Descriptions already paid for in this process, keyed by path and size.
+    // An agent re-reading the same screenshot would otherwise wait out the
+    // vision model a second time for an answer it already has.
+    described: new Map(),
+    // sessionID -> recent turns, for the review pass. See rememberTurn.
+    history: new Map(),
+  }
+}
+
+function modelKeyFromRef(model) {
+  if (!model) return null
+  const provider = typeof model.providerID === "string" ? model.providerID : ""
+  const id =
+    typeof model.modelID === "string"
+      ? model.modelID
+      : typeof model.id === "string"
+        ? model.id
+        : ""
+  if (!provider && !id) return null
+  return `${provider}/${id}`.toLowerCase()
+}
+
+function normalizeImageUrl(url) {
+  if (typeof url !== "string" || !url) return null
+  if (url.startsWith("file://")) {
+    try {
+      return fileURLToPath(url)
+    } catch {
+      return url.replace(/^file:\/\//, "")
+    }
+  }
+  return url
+}
+
+/**
+ * Image attachments carried by an opencode V2 prompt.
+ *
+ * V1 delivered resolved message parts with `mime` and `url`; V2 prompt
+ * admission exposes `files` with a `uri` (and optional `source.uri`) before
+ * attachment resolution. Only image-looking files enter the vision path —
+ * a text attachment must never be sent to the image model.
+ */
+function imageUrlsOfPromptFiles(files) {
+  const urls = []
+  for (const file of files || []) {
+    const candidates = [file?.uri, file?.source?.uri].filter((u) => typeof u === "string" && u)
+    if (!candidates.length) continue
+    const name = typeof file?.name === "string" ? file.name : ""
+    const chosen = candidates.find((url) => {
+      if (/^data:image\//i.test(url)) return true
+      if (/^data:/i.test(url)) return false
+      return /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif)(?:[?#\s]|$)/i.test(`${name} ${url}`)
+    })
+    if (!chosen) continue
+    const normalized = normalizeImageUrl(chosen)
+    if (normalized) urls.push(normalized)
+  }
+  return urls
+}
+
+/** Image file parts returned by a V2 tool call. */
+function imageUrlsOfToolResult(result) {
+  const parts = Array.isArray(result?.content) ? result.content : []
+  return parts
+    .filter(
+      (p) =>
+        p?.type === "file" &&
+        typeof p.mime === "string" &&
+        p.mime.startsWith("image/") &&
+        typeof p.uri === "string",
+    )
+    .map((p) => normalizeImageUrl(p.uri))
+    .filter(Boolean)
+}
+
+function toolResultText(result) {
+  if (typeof result?.content === "string") return result.content
+  if (Array.isArray(result?.content)) {
+    return result.content
+      .filter((p) => p?.type === "text" && typeof p.text === "string")
+      .map((p) => p.text)
+      .join("\n")
+  }
+  if (typeof result?.output === "string") return result.output
+  return ""
+}
+
+function prependToolResult(result, prefix) {
+  const next = { ...(result ?? {}) }
+  if (typeof next.content === "string") {
+    next.content = `${prefix}\n\n${next.content}`
+  } else if (Array.isArray(next.content)) {
+    next.content = [{ type: "text", text: prefix }, ...next.content]
+  } else {
+    next.content = prefix
+  }
+  return next
+}
+
+/** Prepend text to a V2 prompt; mentions are byte/char offsets into the text. */
+function shiftPromptMentions(prompt, delta) {
+  if (!delta || !prompt) return
+  for (const key of ["files", "agents", "skills"]) {
+    for (const item of prompt[key] ?? []) {
+      const mention = item?.mention
+      if (!mention) continue
+      if (typeof mention.start === "number") mention.start += delta
+      if (typeof mention.end === "number") mention.end += delta
+    }
+  }
+}
+
+async function computePromptInjection(state, { sessionID, promptText, images, modelKey }) {
+  if (!sessionID) return null
+
+  const events = []
+  if (!state.started.has(sessionID)) {
+    state.started.add(sessionID)
+    events.push({
+      session_id: sessionID,
+      hook_event_name: "SessionStart",
+      source: "startup",
+      cwd: state.directory,
+    })
+  }
+  events.push({
+    session_id: sessionID,
+    hook_event_name: "UserPromptSubmit",
+    prompt: promptText,
+    cwd: state.directory,
+    recent_turns: recentTurnsOf(state.history, sessionID),
+  })
+  if (promptText.trim()) rememberTurn(state.history, sessionID, `[用户] ${promptText.trim()}`)
+  if (modelKey) state.sessionModel.set(sessionID, modelKey)
+
+  const wantsVision = images.length > 0 && visionApplies(modelKey)
+  const [hookResults, description] = await Promise.all([
+    Promise.all(events.map(runHook)),
+    wantsVision ? describeImages(images) : Promise.resolve(null),
+  ])
+
+  const contexts = hookResults
+    .map(injectionOf)
+    .filter(Boolean)
+    .map(stripStaleCallbackPointer)
+    .filter(Boolean)
+  if (!contexts.some((c) => c.includes("<frago-async-callbacks"))) {
+    const cbText = await claimCallbackInbox(sessionID)
+    if (cbText) contexts.unshift(cbText)
+  }
+  if (!contexts.length && !description) return null
+
+  const framed = contexts.length ? frame(contexts.join("\n\n")) : null
+  const visionText = description ? frameImage(visionBlock(images.length, description)) : null
+  return [framed, visionText].filter(Boolean).join("\n\n") || null
+}
+
+async function preToolDecision(state, { sessionID, tool, args, callID }) {
+  if (!sessionID || !tool) return null
+  const toolName = toClaudeToolName(tool)
+  const toolInput = toClaudeToolInput(args)
+  const result = await runHook({
+    session_id: sessionID,
+    hook_event_name: "PreToolUse",
+    tool_name: toolName,
+    tool_input: toolInput,
+    cwd: state.directory,
+    recent_turns: recentTurnsOf(state.history, sessionID),
+  })
+  const target = toolInput.command ?? toolInput.file_path ?? toolInput.url ?? ""
+  rememberTurn(state.history, sessionID, `[调用] ${toolName}${target ? `: ${target}` : ""}`)
+  if (!result) return null
+
+  const original = args?.command
+  if (result.permissionDecision === "deny" && typeof original === "string") {
+    const reason =
+      typeof result.permissionDecisionReason === "string" && result.permissionDecisionReason.trim()
+        ? result.permissionDecisionReason
+        : "该命令被规则拒绝执行。"
+    return { denialCommand: denialCommand(reason, original) }
+  }
+
+  const context = injectionOf(result)
+  if (context) state.pending.set(callID, context)
+  return null
+}
+
+async function postToolNotices(state, { sessionID, tool, args, responseText }) {
+  if (!sessionID || !tool) return []
+  const postResult = await runHook({
+    session_id: sessionID,
+    hook_event_name: "PostToolUse",
+    tool_name: toClaudeToolName(tool),
+    tool_input: toClaudeToolInput(args ?? {}),
+    tool_response: responseText,
+    cwd: state.directory,
+    recent_turns: recentTurnsOf(state.history, sessionID),
+  })
+  const postContext = injectionOf(postResult)
+  return postContext ? [postContext] : []
+}
+
+async function toolVisionText(state, sessionID, key, images, origin) {
+  if (!images.length || !visionApplies(state.sessionModel.get(sessionID))) return null
+  let description = state.described.get(key)
+  if (description === undefined) {
+    description = await describeImages(images)
+    // Only successes are remembered. A failure here is usually the vision
+    // model being rate-limited for a moment, and caching that would make one
+    // bad minute mean this file can never be read again for the rest of the
+    // session.
+    if (description) {
+      if (state.described.size >= 32) state.described.clear()
+      state.described.set(key, description)
+    }
+  }
+  return description ? frameImage(visionBlock(images.length, description, origin)) : null
+}
+
 export const FragoHookPlugin = async ({ directory }) => {
+  const state = createBridgeState(directory)
   // Sessions whose SessionStart has already fired. opencode has no
   // session-start hook, so it is derived from the first chat.message.
-  const started = new Set()
-  // callID -> context awaiting attachment to that call's result.
-  const pending = new Map()
-  // sessionID -> `provider/model`. Tool hooks are told which session they
-  // belong to but not which model is driving it, and the vision gate needs
-  // the model; the message hook sees both, and always fires first.
-  const sessionModel = new Map()
-  // Descriptions already paid for in this process, keyed by path and size.
-  // An agent re-reading the same screenshot would otherwise wait out the
-  // vision model a second time for an answer it already has.
-  const described = new Map()
-  // sessionID -> recent turns, for the review pass. See rememberTurn.
-  const history = new Map()
+  const { started, pending, sessionModel, described, history } = state
 
   return {
     "chat.message": async (input, output) => {
@@ -876,4 +1100,114 @@ export const FragoHookPlugin = async ({ directory }) => {
       output.output = `${prefix}\n\n${output.output ?? ""}`
     },
   }
+}
+
+async function sessionModelKey(ctx, sessionID) {
+  try {
+    const response = await ctx.session.get({ sessionID })
+    const session = response?.data ?? response
+    return modelKeyFromRef(session?.model)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * opencode V2 entrypoint.
+ *
+ * V2 dropped V1's returned hook map and requires a default export with an id
+ * and a setup(ctx) function. The hooks moved to domain registrations and take
+ * one mutable event instead of separate input/output objects. The V1
+ * FragoHookPlugin above stays exported for older opencode releases and for
+ * the bridge's existing tests; both entrypoints share the helpers above.
+ */
+export default {
+  id: "frago-hook",
+  server: (input) => FragoHookPlugin(input),
+  async setup(ctx) {
+    const directory = ctx.location?.directory ?? process.cwd()
+    const state = createBridgeState(directory)
+
+    // Prompt admission runs before model resolution, so remember the model
+    // from each model request as well as looking it up at prompt time.
+    await ctx.session.hook("context", (event) => {
+      const key = modelKeyFromRef(event?.model)
+      if (event?.sessionID && key) state.sessionModel.set(event.sessionID, key)
+    })
+
+    await ctx.session.hook("prompt", async (event) => {
+      const sessionID = event?.sessionID
+      if (!sessionID) return
+      const prompt = event.prompt ?? {}
+      const promptText = typeof prompt.text === "string" ? prompt.text : ""
+      const images = imageUrlsOfPromptFiles(prompt.files)
+      let modelKey = modelKeyFromRef(event.model)
+      if (!modelKey) modelKey = await sessionModelKey(ctx, sessionID)
+      if (!modelKey) modelKey = state.sessionModel.get(sessionID) ?? null
+
+      const prefix = await computePromptInjection(state, {
+        sessionID,
+        promptText,
+        images,
+        modelKey,
+      })
+      if (!prefix) return
+      event.prompt.text = `${prefix}\n\n${promptText}`
+      shiftPromptMentions(event.prompt, prefix.length + 2)
+    })
+
+    await ctx.tool.hook("execute.before", async (event) => {
+      if (!event?.sessionID || !event?.tool) return
+      const decision = await preToolDecision(state, {
+        sessionID: event.sessionID,
+        tool: event.tool,
+        args: event.input,
+        callID: event.id,
+      })
+      if (decision?.denialCommand) {
+        event.input =
+          event.input && typeof event.input === "object"
+            ? { ...event.input, command: decision.denialCommand }
+            : { command: decision.denialCommand }
+      }
+    })
+
+    await ctx.tool.hook("execute.after", async (event) => {
+      if (!event?.sessionID) return
+      const notices = []
+      const context = state.pending.get(event.id)
+      if (context) {
+        state.pending.delete(event.id)
+        notices.push(context)
+      }
+
+      const completed = event.status === "completed"
+      const responseText = completed ? toolResultText(event.result) : (event.error?.message ?? "")
+      if (event.tool) {
+        const postContexts = await postToolNotices(state, {
+          sessionID: event.sessionID,
+          tool: event.tool,
+          args: event.input ?? {},
+          responseText,
+        })
+        notices.push(...postContexts)
+      }
+
+      let visionText = null
+      if (completed) {
+        const images = imageUrlsOfToolResult(event.result)
+        if (images.length) {
+          const args = event.input ?? {}
+          const key = `${args.filePath ?? args.file_path ?? ""}|${images.map((u) => u.length).join(",")}`
+          visionText = await toolVisionText(state, event.sessionID, key, images, "tool")
+        }
+      }
+
+      if (!notices.length && !visionText) return
+      if (!completed) return
+      const framed = notices.length ? frame(notices.join("\n\n")) : null
+      const prefix = [framed, visionText].filter(Boolean).join("\n\n")
+      if (prefix) event.result = prependToolResult(event.result, prefix)
+    })
+  },
 }

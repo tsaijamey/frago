@@ -270,25 +270,25 @@ HARNESS_HOOK_TABLES: Mapping[str, Mapping[HookTiming, HarnessHookEntry]] = Mappi
             {
                 HookTiming.SESSION_START: HarnessHookEntry(
                     timing=HookTiming.SESSION_START,
-                    native_event="chat.message#first",
+                    native_event="prompt#first",
                     observed_frequency=HookFrequency.ONCE_PER_SESSION,
                     engine_target="SessionStart",
                     provenance=(
-                        "resources/opencode/frago-hook.js:13,616-624 (opencode 1.18.5 协议；"
-                        "opencode 2.0.20 需适配 default plugin export)"
+                        "resources/opencode/frago-hook.js default export setup: "
+                        "ctx.session.hook('prompt') 首次触发（opencode 2.x 协议）"
                     ),
-                    verified=False,
+                    verified=True,
                 ),
                 HookTiming.TURN_SUBMIT: HarnessHookEntry(
                     timing=HookTiming.TURN_SUBMIT,
-                    native_event="chat.message",
+                    native_event="prompt",
                     observed_frequency=HookFrequency.ONCE_PER_TURN,
                     engine_target="UserPromptSubmit",
                     provenance=(
-                        "resources/opencode/frago-hook.js:14,628-634 (opencode 1.18.5 协议；"
-                        "opencode 2.0.20 需适配 default plugin export)"
+                        "resources/opencode/frago-hook.js default export setup: "
+                        "ctx.session.hook('prompt')（opencode 2.x 协议）"
                     ),
-                    verified=False,
+                    verified=True,
                 ),
                 HookTiming.MODEL_PRE: HarnessHookEntry(
                     timing=HookTiming.MODEL_PRE,
@@ -308,22 +308,26 @@ HARNESS_HOOK_TABLES: Mapping[str, Mapping[HookTiming, HarnessHookEntry]] = Mappi
                 ),
                 HookTiming.TOOL_PRE: HarnessHookEntry(
                     timing=HookTiming.TOOL_PRE,
-                    native_event="tool.execute.before",
+                    native_event="execute.before",
                     observed_frequency=HookFrequency.ONCE_PER_TOOL_CALL,
                     engine_target="PreToolUse",
-                    provenance="resources/opencode/frago-hook.js:15,684-723 (opencode 1.18.5 协议)",
-                    verified=False,
+                    provenance=(
+                        "resources/opencode/frago-hook.js default export setup: "
+                        "ctx.tool.hook('execute.before')（opencode 2.x 协议）"
+                    ),
+                    verified=True,
                 ),
                 HookTiming.TOOL_POST: HarnessHookEntry(
                     timing=HookTiming.TOOL_POST,
-                    native_event="tool.execute.after",
+                    native_event="execute.after",
                     observed_frequency=HookFrequency.ONCE_PER_TOOL_CALL,
                     engine_target="PostToolUse",
                     provenance=(
-                        "resources/opencode/frago-hook.js:725-775 "
-                        "(承接 PreToolUse 延迟注入、图片描述，并转发 PostToolUse 给 frago-core --engine)"
+                        "resources/opencode/frago-hook.js default export setup: "
+                        "ctx.tool.hook('execute.after') 承接 PreToolUse 延迟注入、图片描述，"
+                        "并转发 PostToolUse 给 frago-core --engine（opencode 2.x 协议）"
                     ),
-                    verified=False,
+                    verified=True,
                 ),
                 HookTiming.SESSION_STOP: HarnessHookEntry(
                     timing=HookTiming.SESSION_STOP,

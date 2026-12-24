@@ -39,6 +39,12 @@ def test_bundled_plugin_registers_expected_hooks():
         assert f'"{hook}"' in body
     for event in ("SessionStart", "UserPromptSubmit", "PreToolUse"):
         assert event in body
+    # opencode 2.x only loads a default export with an id and setup(), using
+    # the domain hook APIs instead of the V1 returned hook map.
+    assert "export default {" in body
+    assert 'id: "frago-hook"' in body
+    for hook in ('hook("prompt"', 'hook("context"', 'hook("execute.before"', 'hook("execute.after"'):
+        assert hook in body
 
 
 def test_bundled_plugin_translates_tool_shape():
