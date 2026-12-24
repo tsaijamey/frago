@@ -24,7 +24,7 @@ page: false
 
 ## 核心规则
 
-1. **账本隔离**：持久化至 `self.store` 的 `group_docs.json`，主键为 `app_id::chat_id`，记录 `doc_token`、`doc_url`、`title`、`pin_message_id`、`tab_id`、`permission_status`、`recent_entries`（最近 10 条）。
+1. **账本隔离与并发锁**：持久化至 `self.store` 的 `group_docs.json`，主键为 `app_id::chat_id`，记录 `doc_token`、`doc_url`、`title`、`pin_message_id`、`tab_id`、`permission_status`、`recent_entries`（最近 10 条）；所有 `group_docs.json` 读-改-写均受 `self.lock("group_docs")` 保护，避免并发 `append` 丢失条目。
 2. **单群双层承载（决策 2）**：
    - `ensure` 幂等建档 → 优先授本群可读（`openchat` + `view`），失败回落 `tenant_readable` → 发 1 张索引卡并 `POST /im/v1/pins` 置顶 → 若有 `im:chat.tabs:write_only` 顺手挂群顶标签页（无权限则记 `missing_optional_scopes` 不阻塞）；
    - `append` 本地编译 Markdown 为 Docx v1 Block 并分批按 `index=0` 倒序插在文档顶部，写入前自动清洗本机 `file://` 与隐私路径前缀，随后原地 `PATCH` 刷新置顶索引卡，严禁重复置顶；

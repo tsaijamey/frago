@@ -652,8 +652,11 @@ class FeishuGroupDoc(Recipe):
             "created_at": _now_iso(),
             "updated_at": _now_iso(),
         }
-        bindings[key] = record
-        self._write_ledger(ledger)
+
+        def _apply_ensure(latest: dict) -> None:
+            latest.setdefault("bindings", {})[key] = record
+
+        self._mutate_ledger(_apply_ensure)
 
         out = {
             "doc_available": perm_info["permission_status"] != "restricted",
@@ -754,8 +757,22 @@ class FeishuGroupDoc(Recipe):
         else:
             pin_warning = "未记录 pin_message_id，可调 sync_pin 重建置顶索引卡"
 
-        bindings[key] = record
-        self._write_ledger(ledger)
+        def _apply_append(latest: dict) -> int:
+            latest_bindings = latest.setdefault("bindings", {})
+            cur = latest_bindings.get(key)
+            if isinstance(cur, dict):
+                merged = dict(cur)
+                base_recent = cur.get("recent_entries") or []
+            else:
+                merged = dict(record)
+                base_recent = record.get("recent_entries") or []
+            new_recent = [entry_meta, *base_recent][:MAX_RECENT_ENTRIES]
+            merged["recent_entries"] = new_recent
+            merged["updated_at"] = _now_iso()
+            latest_bindings[key] = merged
+            return len(new_recent)
+
+        recent_count = self._mutate_ledger(_apply_append)
 
         return {
             "doc_available": True,
@@ -770,7 +787,7 @@ class FeishuGroupDoc(Recipe):
             "pin_message_id": pin_id,
             "pin_patched": pin_patched,
             "pin_warning": pin_warning,
-            "recent_count": len(recent),
+            "recent_count": recent_count,
         }
 
     # ── sync_pin ───────────────────────────────────────────────────────────
@@ -802,9 +819,16 @@ class FeishuGroupDoc(Recipe):
         if old_pin_id and not force_rebuild:
             try:
                 self._api_patch_card(token, old_pin_id, pin_card)
-                record["updated_at"] = _now_iso()
-                bindings[key] = record
-                self._write_ledger(ledger)
+                updated_at = _now_iso()
+
+                def _apply_patch(latest: dict) -> None:
+                    latest_bindings = latest.setdefault("bindings", {})
+                    cur = latest_bindings.get(key)
+                    merged = dict(cur) if isinstance(cur, dict) else dict(record)
+                    merged["updated_at"] = updated_at
+                    latest_bindings[key] = merged
+
+                self._mutate_ledger(_apply_patch)
                 return {
                     "chat_id": chat_id,
                     "doc_token": record["doc_token"],
@@ -817,11 +841,18 @@ class FeishuGroupDoc(Recipe):
 
         new_pin_id = self._api_send_card(token, chat_id, pin_card)
         self._api_pin_message(token, new_pin_id)
-        record["pin_message_id"] = new_pin_id
-        record["pin_status"] = "pinned"
-        record["updated_at"] = _now_iso()
-        bindings[key] = record
-        self._write_ledger(ledger)
+        updated_at = _now_iso()
+
+        def _apply_rebuild(latest: dict) -> None:
+            latest_bindings = latest.setdefault("bindings", {})
+            cur = latest_bindings.get(key)
+            merged = dict(cur) if isinstance(cur, dict) else dict(record)
+            merged["pin_message_id"] = new_pin_id
+            merged["pin_status"] = "pinned"
+            merged["updated_at"] = updated_at
+            latest_bindings[key] = merged
+
+        self._mutate_ledger(_apply_rebuild)
 
         return {
             "chat_id": chat_id,
@@ -868,6 +899,14 @@ class FeishuGroupDoc(Recipe):
 
     def _write_ledger(self, ledger: dict) -> None:
         self.store.write_json(ledger, LEDGER_FILENAME)
+
+    def _mutate_ledger(self, mutator):
+        """在基类文件锁 self.lock 保护下执行 group_docs.json 读-改-写，防止并发写入丢更新。"""
+        with self.lock("group_docs", stale_after=30):
+            ledger = self._read_ledger()
+            result = mutator(ledger)
+            self._write_ledger(ledger)
+            return result
 
     def _peek_credentials(self) -> tuple[str, str]:
         raw = (os.environ.get("FRAGO_SECRETS") or "").strip() or "{}"

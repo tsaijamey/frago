@@ -2,11 +2,12 @@
 name: feishu_send_message
 type: atomic
 runtime: python
-version: 4.1.0
-description: "飞书智能出站：按内容自动分流 Card 2.0 阅读卡、富文本 post 与轻量纯文本，自动拦截并双层渲染 Mermaid 流程图（真图直嵌 + 视觉进度条兜底），自动清洗本机路径，支持图文混排、引用回复、通用卡片刷新与撤回"
+version: 4.2.0
+description: "飞书智能出站：按内容自动分流 Card 2.0 阅读卡、富文本 post 与轻量纯文本，支持原生语音消息（audio/opus）、Mermaid 双层渲染兜底、路径清洗、图文混排、引用回复、通用卡片刷新与撤回"
 use_cases:
   - "常驻 PA 或员工会话答完一轮，将结构化回复自动排版为 Card 2.0 阅读卡并清洗不可点 file:// 路径"
   - "极短确认句（<=120 字、<=2 行、无 Markdown）保持轻量纯文本气泡，兼顾轻快呼吸感"
+  - "通过 audio_path 发送飞书原生可点播语音条（msg_type=audio，支持 Ogg Opus 直传或常见音频自动转码并带精准时长）"
   - "将多张本地图片内嵌卡片图文混排，或在底部挂接跳转按钮与折叠详情区"
   - "通过 patch_card 原地冻结决策卡，或通过 card_json / text 通用刷新群置顶索引卡等任意卡片"
   - "通过 reply_to_message_id 发起飞书原生引用回复，或按 message_id 撤回消息"
@@ -16,6 +17,8 @@ tags:
   - bot
   - communication
   - card
+  - audio
+  - voice
 output_targets:
   - stdout
 imports:
@@ -49,7 +52,11 @@ inputs:
   reply_context:
     type: object
     required: false
-    description: "服务端递来的回复上下文，支持从中读取 chat_id 与 open_id"
+    description: "服务端递来的回复上下文，支持从中读取 chat_id、open_id 与 secret_profile"
+  secret_profile:
+    type: string
+    required: false
+    description: "可选：多飞书机器人并发时指定密钥槽位名；反查 p2p chat_id 时自动透传给 feishu_stream_messages:directory"
   reply_to_message_id:
     type: string
     required: false
@@ -99,6 +106,15 @@ inputs:
     type: string
     required: false
     description: "文本正文；与 decision_card 同传时作为卡片导语，为空时按 status / result_summary / error 模板兜底"
+  audio_path:
+    type: string
+    required: false
+    path_access: read_file
+    description: "本地音频绝对路径，按飞书原生语音消息（msg_type=audio）发送。支持标准 Ogg Opus（.opus）直传，其余常见音频在 0700 临时目录自动转码为 libopus 16kHz 单声道并解析时长；绝不静默降级为 file 附件"
+  audio_duration_ms:
+    type: integer
+    required: false
+    description: "可选，原生语音时长（毫秒，正整数）。缺省时自动从 Ogg Opus 音频流精确解析，上传 /im/v1/files 时随 duration 字段提交"
   image_path:
     type: string
     required: false
@@ -108,7 +124,7 @@ inputs:
     type: string
     required: false
     path_access: read_file
-    description: "本地文件绝对路径。优先级 decision_card > file_path > image_path > card_json > text"
+    description: "本地文件绝对路径。优先级 decision_card > audio_path > file_path > image_path > card_json > text"
   status:
     type: string
     required: false
@@ -155,10 +171,10 @@ outputs:
     description: "发出去、更新或撤掉的那条消息的 id"
   form:
     type: string
-    description: "形态路由：decision_card | file | image | card_json | text（send）"
+    description: "形态路由：decision_card | audio | file | image | card_json | text（send）"
   actual_render_format:
     type: string
-    description: "实际送达渲染形态：card_v2 | rich_post | plain_text | decision_card | file | image（send）"
+    description: "实际送达渲染形态：card_v2 | rich_post | plain_text | decision_card | audio | file | image（send）"
   degraded:
     type: boolean
     description: "本次发送是否发生平滑降级（send）"
@@ -182,10 +198,16 @@ outputs:
     description: "图片上传后的 image_key（仅 image 形态）"
   file_key:
     type: string
-    description: "文件上传后的 file_key（仅 file 形态）"
+    description: "文件或原生语音上传后的 file_key（file / audio 形态）"
   file_type:
     type: string
-    description: "上传时声明的类型：opus | pdf | doc | xls | ppt | stream（仅 file 形态）"
+    description: "上传时声明的类型：opus | pdf | doc | xls | ppt | stream（file / audio 形态；audio 恒为 opus）"
+  audio_duration_ms:
+    type: integer
+    description: "上传飞书时声明的语音时长（毫秒，仅 audio 形态）"
+  audio_transcoded:
+    type: boolean
+    description: "发送前是否自动转码为飞书规范 Ogg Opus（仅 audio 形态）"
   recalled:
     type: boolean
     description: "撤回成功（recall）"
@@ -200,13 +222,13 @@ dependencies: []
 ---
 # feishu_send_message
 
-frago 的飞书无状态智能出站配方（v4.1.0）。100% 兼容 v3.0.0 / v4.0.0 全参数与 `TaskLifecycle` 调用，按 C2 冻结阈值自动在轻量纯文本、Card JSON 2.0 阅读卡与富文本 `post` 之间分流并支持三级平滑降级；全面拦截飞书不原生渲染的 ```` ```mermaid ```` 代码块并提供「真图直嵌 + 视觉进度条」双层零失败兜底。
+frago 的飞书无状态智能出站配方（v4.2.0）。100% 兼容 v3.0.0 / v4.0.0 / v4.1.0 全参数与 `TaskLifecycle` 调用，按 C2 冻结阈值自动在轻量纯文本、Card JSON 2.0 阅读卡与富文本 `post` 之间分流并支持三级平滑降级；支持飞书原生语音消息（`msg_type="audio"`）；全面拦截飞书不原生渲染的 ```` ```mermaid ```` 代码块并提供「真图直嵌 + 视觉进度条」双层零失败兜底。
 
 ## 它做什么
 
 | mode | 输入 | 输出 | 只读？ | 不可逆？ |
 |---|---|---|---|---|
-| `send`（默认，不导出） | `chat_id` / `open_id` / `receive_id` / `reply_context` / `reply_to_message_id` + `text` / `card_json` / `decision_card` / `file_path` / `image_path` + `render_mode` 等 | `message_id`、`form`、`actual_render_format`、`degraded`、`degrade_reason`、`inline_images_count` 等 | 否 | **是** |
+| `send`（默认，不导出） | `chat_id` / `open_id` / `receive_id` / `reply_context` / `reply_to_message_id` + `text` / `card_json` / `decision_card` / `audio_path`（+ `audio_duration_ms`） / `file_path` / `image_path` + `render_mode` 等 | `message_id`、`form`、`actual_render_format`、`degraded`、`degrade_reason`、`inline_images_count`、`file_key`、`audio_duration_ms`、`audio_transcoded` 等 | 否 | **是** |
 | `patch_card`（不导出） | `message_id` + (`card_json` 或 `text`/`card_title`/`action_links` 或 v3 冻结参数 `status`/`summary_text`/`title`) | `message_id` / `patched` / `status` | 否 | 原地覆盖原卡片 |
 | `recall`（不导出） | `message_id` | `message_id` / `recalled` | 否 | **是** |
 
@@ -218,6 +240,10 @@ frago 的飞书无状态智能出站配方（v4.1.0）。100% 兼容 v3.0.0 / v4
 4. **Mermaid 双层渲染兜底（v4.1.0）**：
    - **第一层（真图直嵌，首选）**：拦截正文、二级章节、折叠区与透传 `card_json` 中的全部 ```` ```mermaid ```` 围栏，在 `0700` 独立临时目录（`tempfile.TemporaryDirectory`，退出自动清理，零落盘）渲染为柔白留白圆角高清 PNG（macOS 沙盒内走原生 `WKWebView` + 包内 `mermaid.min.js`/`frago-theme.js` 并修复 WebKit `foreignObject` 伪元素定位，Linux 跨平台走无头 Chromium / CLI SVG 备选），经 `POST /im/v1/images` 上传后在原位插入 `{"tag": "img", "img_key": ..., "mode": "fit_horizontal", "alt": {"tag": "plain_text", "content": "流程图"}}`，避免被误折进代码折叠面板；
    - **第二层（零失败视觉进度条兜底）**：当渲染失败、超时、无渲染器、上传失败、离线单测或降级到 `post`/`text` 时，自动解析 `flowchart`/`graph` 节点状态（`:::done`→✅、`:::doing`→🔄、`:::todo`→⬜、`:::blocked`→⛔、`:::pick`→🎯、普通→•）与流向为视觉进度链，解析 `sequenceDiagram`/`stateDiagram` 为参与方与步骤箭头清单，严禁裸露原始 Mermaid 源码。
+5. **飞书原生语音消息（v4.2.0）**：
+   - 传入 `audio_path` 走原生语音条路径：以 `file_type="opus"` + 毫秒级 `duration` 上传 `POST /im/v1/files`，再以 `msg_type="audio"`、`content={"file_key": "..."}` 发送（同样支持 `reply_to_message_id` 引用回复）；
+   - 原生 Ogg Opus（`.opus`）直接由纯 Python 校验头部并解析精确毫秒时长，零外部依赖；其他音频格式在 `0700` 独立临时目录调用 `ffmpeg` 转码为 `libopus` 16kHz 单声道后上传并自动清理临时文件；
+   - **绝不静默降级为 `msg_type="file"`**：格式不合规、转码失败、时长不可解析或飞书返回权限/协议错误时，直接失败并原样透传错误码与详情。
 
 ## 它不做什么
 

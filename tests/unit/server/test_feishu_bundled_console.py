@@ -721,6 +721,7 @@ def test_feishu_stream_directory_live_sync_backup_prune_and_fallback(
     obj.params = {}
     obj.warnings = []
 
+    monkeypatch.setenv("FRAGO_RECIPE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("FRAGO_SECRETS", json.dumps({"app_id": "cli_new_org", "app_secret": "sec_new"}))
     obj._fetch_live_chats = lambda aid, sec: [
         {"chat_id": "oc_new_1", "name": "蔡佳", "chat_type": "group"},

@@ -30,11 +30,16 @@ import os
 import re
 import socket
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
 from frago_recipe import BusUnavailable, Recipe, RecipeFailed, export
+
+#: 进程内名录读-改-写互斥锁（叠加 self.lock 跨进程文件锁）。
+_DIRECTORY_THREAD_LOCK = threading.Lock()
 
 # 飞书是国内服务，出口可能经过代理。
 # 仅清理代理环境变量还不够：Python 的 requests / urllib 在无环境变量时会回退读取
@@ -97,7 +102,7 @@ def _safe_str(val) -> str:
     return str(val or "").strip()
 
 
-def build_card_action_event(event) -> dict:
+def build_card_action_event(event, *, secret_profile: str = "") -> dict:
     """将飞书 `card.action.trigger` 事件载荷提取为标准化 `card_action` 字典（契约 §3.3）。"""
     ev = getattr(event, "event", event)
     operator = getattr(ev, "operator", None)
@@ -121,6 +126,13 @@ def build_card_action_event(event) -> dict:
             raw_form = {}
     if not isinstance(raw_form, dict):
         raw_form = {}
+
+    chat_type = _safe_str(
+        getattr(context, "chat_type", "")
+        or getattr(ev, "chat_type", "")
+        or raw_value.get("chat_type")
+    )
+    resolved_profile = _safe_str(secret_profile)
 
     correlation_id = _safe_str(
         raw_value.get("correlation_id") or raw_form.get("correlation_id")
@@ -153,6 +165,7 @@ def build_card_action_event(event) -> dict:
     return {
         "type": "card_action",
         "channel": "feishu",
+        "secret_profile": resolved_profile,
         "correlation_id": correlation_id,
         "operator": {
             "open_id": _safe_str(getattr(operator, "open_id", "")),
@@ -161,11 +174,13 @@ def build_card_action_event(event) -> dict:
         "context": {
             "open_message_id": _safe_str(getattr(context, "open_message_id", "")),
             "open_chat_id": _safe_str(getattr(context, "open_chat_id", "")),
+            "chat_type": chat_type,
         },
         "submission": {
             "action_kind": action_kind,
             "selected_keys": selected_keys,
             "text": text,
+            "raw_value": dict(raw_value),
             "raw_form_value": raw_form,
         },
         "triggered_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -274,6 +289,8 @@ class FeishuStreamMessages(Recipe):
         self._p2p_policy: dict = dict(DEFAULT_P2P_POLICY)
         self._chat_bindings: dict = {}
         self._api = None
+        self._chat_name_cache: dict[str, tuple[float, str]] = {}
+        self._chat_name_cache_ttl = 300.0
 
     # ── stream ─────────────────────────────────────────────────────────────
 
@@ -411,17 +428,24 @@ class FeishuStreamMessages(Recipe):
 
         token = self._fetch_tenant_token(app_id, app_secret)
         if target_chat_id:
-            # 指定单个群时无需拉取全量群列表，优先从本地名录补群名，显著降低按需查上下文延迟
+            # 指定单个会话时优先从本地名录读取名称与真实 chat_type，严禁硬写 "group"（B11）
             cached_name = target_chat_id
+            cached_chat_type = ""
             try:
                 book = self._read_directory()
                 for c in book.get("chats") or []:
                     if isinstance(c, dict) and c.get("chat_id") == target_chat_id:
                         cached_name = str(c.get("name") or target_chat_id)
+                        raw_ctype = str(c.get("chat_type") or "").strip()
+                        if raw_ctype in ("p2p", "group"):
+                            cached_chat_type = raw_ctype
                         break
             except Exception:
                 pass
-            groups = [{"chat_id": target_chat_id, "name": cached_name, "chat_type": "group"}]
+            if not cached_chat_type:
+                explicit_ctype = str(self.params.get("chat_type") or "").strip()
+                cached_chat_type = explicit_ctype if explicit_ctype in ("p2p", "group") else "unknown"
+            groups = [{"chat_id": target_chat_id, "name": cached_name, "chat_type": cached_chat_type}]
         else:
             groups = self._fetch_live_chats(app_id, app_secret, token=token)
 
@@ -435,6 +459,7 @@ class FeishuStreamMessages(Recipe):
         for g in groups:
             cid = g["chat_id"]
             gname = g.get("name") or cid
+            gtype = str(g.get("chat_type") or "").strip() or "unknown"
             try:
                 msgs, has_more = self._fetch_chat_messages(
                     token=token,
@@ -448,6 +473,7 @@ class FeishuStreamMessages(Recipe):
                 results.append({
                     "chat_id": cid,
                     "name": gname,
+                    "chat_type": gtype,
                     "message_count": len(msgs),
                     "has_more": has_more,
                     "messages": msgs,
@@ -458,6 +484,7 @@ class FeishuStreamMessages(Recipe):
                 results.append({
                     "chat_id": cid,
                     "name": gname,
+                    "chat_type": gtype,
                     "message_count": 0,
                     "has_more": False,
                     "error": err_msg,
@@ -858,66 +885,75 @@ class FeishuStreamMessages(Recipe):
     def _reconcile_directory_with_live(
         self, book: dict, app_id: str, live_chats: list[dict]
     ) -> dict:
-        """以当前 app_id 的实时群列表为准清理旧组织残留，落盘前先备份旧账本。"""
-        prev_app_id = str(book.get("app_id") or "").strip()
-        old_chats = [c for c in (book.get("chats") or []) if isinstance(c, dict) and c.get("chat_id")]
-        old_senders = [s for s in (book.get("senders") or []) if isinstance(s, dict) and s.get("sender_id")]
-
-        live_by_id = {c["chat_id"]: c for c in live_chats}
-        same_app = bool(prev_app_id and prev_app_id == app_id)
-
-        merged_chats: dict[str, dict] = {cid: dict(c) for cid, c in live_by_id.items()}
-        pruned_count = 0
-
-        if same_app:
-            # 同一个 app_id：保留已记录的 1v1 p2p 会话；已退群/不存在的旧群从名录移除
-            for c in old_chats:
-                cid = str(c["chat_id"]).strip()
-                ctype = str(c.get("chat_type") or "group").strip()
-                if ctype == "p2p":
-                    merged_chats[cid] = dict(c)
-                elif cid not in live_by_id:
-                    pruned_count += 1
-            valid_cids = set(merged_chats.keys())
-            kept_senders: list[dict] = []
-            for s in old_senders:
-                s_copy = dict(s)
-                cids = [x for x in (s_copy.get("chat_ids") or []) if x in valid_cids]
-                if cids:
-                    s_copy["chat_ids"] = sorted(set(cids))
-                    kept_senders.append(s_copy)
-        else:
-            # 切换了 app_id 或历史无 app_id 标记的旧账本：旧组织残留全部清理，仅保留当前 app_id 实时群
-            pruned_count = sum(1 for c in old_chats if str(c["chat_id"]).strip() not in live_by_id)
-            kept_senders = []
-
-        backup_file = ""
-        if (not same_app or pruned_count > 0) and (old_chats or old_senders):
-            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            backup_file = f"directory.legacy.{ts}.json"
+        """以当前 app_id 的实时群列表为准清理旧组织残留，落盘前加锁并按 <slug> 备份旧账本。"""
+        with self._directory_lock():
             try:
-                self.store.write_json(book, backup_file)
+                latest_book = self._read_directory()
+            except RecipeFailed:
+                latest_book = book
+            prev_app_id = str(latest_book.get("app_id") or "").strip()
+            old_chats = [
+                c for c in (latest_book.get("chats") or []) if isinstance(c, dict) and c.get("chat_id")
+            ]
+            old_senders = [
+                s for s in (latest_book.get("senders") or []) if isinstance(s, dict) and s.get("sender_id")
+            ]
+
+            live_by_id = {c["chat_id"]: c for c in live_chats}
+            same_app = bool(prev_app_id and prev_app_id == app_id)
+
+            merged_chats: dict[str, dict] = {cid: dict(c) for cid, c in live_by_id.items()}
+            pruned_count = 0
+
+            if same_app:
+                # 同一个 app_id：保留已记录的 1v1 p2p 会话；已退群/不存在的旧群从名录移除
+                for c in old_chats:
+                    cid = str(c["chat_id"]).strip()
+                    ctype = str(c.get("chat_type") or "group").strip()
+                    if ctype == "p2p":
+                        merged_chats[cid] = dict(c)
+                    elif cid not in live_by_id:
+                        pruned_count += 1
+                valid_cids = set(merged_chats.keys())
+                kept_senders: list[dict] = []
+                for s in old_senders:
+                    s_copy = dict(s)
+                    cids = [x for x in (s_copy.get("chat_ids") or []) if x in valid_cids]
+                    if cids:
+                        s_copy["chat_ids"] = sorted(set(cids))
+                        kept_senders.append(s_copy)
+            else:
+                # 切换了 app_id 或历史无 app_id 标记的旧账本：旧组织残留全部清理，仅保留当前 app_id 实时群
+                pruned_count = sum(1 for c in old_chats if str(c["chat_id"]).strip() not in live_by_id)
+                kept_senders = []
+
+            backup_file = ""
+            if (not same_app or pruned_count > 0) and (old_chats or old_senders):
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                backup_file = self._legacy_directory_filename(ts)
+                try:
+                    self.store.write_json(latest_book, backup_file)
+                except (RecipeFailed, OSError) as err:
+                    self.warn(f"旧名录备份失败（{err}），仍继续写入新名录")
+                    backup_file = ""
+
+            payload = {
+                "app_id": app_id,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "chats": sorted(merged_chats.values(), key=lambda c: c.get("name") or c["chat_id"]),
+                "senders": sorted(kept_senders, key=lambda s: s["sender_id"]),
+            }
+            try:
+                self.store.write_json(payload, self._directory_filename())
             except (RecipeFailed, OSError) as err:
-                self.warn(f"旧名录备份失败（{err}），仍继续写入新名录")
-                backup_file = ""
+                self.warn(f"名录写不动：{err}")
 
-        payload = {
-            "app_id": app_id,
-            "synced_at": datetime.now(timezone.utc).isoformat(),
-            "chats": sorted(merged_chats.values(), key=lambda c: c.get("name") or c["chat_id"]),
-            "senders": sorted(kept_senders, key=lambda s: s["sender_id"]),
-        }
-        try:
-            self.store.write_json(payload, self._directory_filename())
-        except (RecipeFailed, OSError) as err:
-            self.warn(f"名录写不动：{err}")
-
-        return {
-            "chats": payload["chats"],
-            "senders": payload["senders"],
-            "pruned_legacy_count": pruned_count,
-            "backup_file": backup_file,
-        }
+            return {
+                "chats": payload["chats"],
+                "senders": payload["senders"],
+                "pruned_legacy_count": pruned_count,
+                "backup_file": backup_file,
+            }
 
     def _fetch_bot_open_id(self, app_id: str, app_secret: str) -> str:
         try:
@@ -995,6 +1031,16 @@ class FeishuStreamMessages(Recipe):
         slug = self._profile_slug()
         return f"directory.{slug}.json" if slug else "directory.json"
 
+    def _legacy_directory_filename(self, ts: str) -> str:
+        slug = self._profile_slug() or "default"
+        return f"directory.legacy.{slug}.{ts}.json"
+
+    @contextlib.contextmanager
+    def _directory_lock(self):
+        """名录读写互斥：进程内线程锁 + 基类跨进程文件锁 self.lock("directory")。"""
+        with _DIRECTORY_THREAD_LOCK, self.lock("directory", stale_after=30):
+            yield
+
     def _snapshot_filename(self) -> str:
         slug = self._profile_slug()
         return f"group_messages_latest.{slug}.json" if slug else "group_messages_latest.json"
@@ -1017,73 +1063,77 @@ class FeishuStreamMessages(Recipe):
         chat_type: str = "group",
         open_id: str = "",
     ) -> None:
-        """把观察到的一个会话（群聊或 p2p 私聊）+ 一个人合并进 directory.json。"""
+        """加锁把观察到的一个会话（群聊或 p2p 私聊）+ 一个人合并进 directory.json。"""
         try:
-            book = self._read_directory()
-        except RecipeFailed as err:
-            self.warn(f"名录读不动（{err}），本条不记，原文保持不动")
-            return
+            with self._directory_lock():
+                try:
+                    book = self._read_directory()
+                except RecipeFailed as err:
+                    self.warn(f"名录读不动（{err}），本条不记，原文保持不动")
+                    return
 
-        app_id, _ = self._peek_credentials()
-        prev_app_id = str(book.get("app_id") or "").strip()
-        if app_id and prev_app_id and prev_app_id != app_id:
-            # 检测到应用切换，先备份旧账本再从空账本记录新组织会话
-            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            with contextlib.suppress(RecipeFailed, OSError):
-                self.store.write_json(book, f"directory.legacy.{ts}.json")
-            book = {"app_id": app_id, "chats": [], "senders": []}
+                app_id, _ = self._peek_credentials()
+                prev_app_id = str(book.get("app_id") or "").strip()
+                if app_id and prev_app_id and prev_app_id != app_id:
+                    # 检测到应用切换，先按 <slug> 备份旧账本再从空账本记录新组织会话
+                    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    with contextlib.suppress(RecipeFailed, OSError):
+                        self.store.write_json(book, self._legacy_directory_filename(ts))
+                    book = {"app_id": app_id, "chats": [], "senders": []}
 
-        chats: dict[str, dict] = {}
-        for c in book.get("chats") or []:
-            if isinstance(c, dict) and c.get("chat_id"):
-                cid = c["chat_id"]
-                entry = {"chat_id": cid, "name": c.get("name") or cid}
-                if c.get("chat_type"):
-                    entry["chat_type"] = c["chat_type"]
-                if c.get("open_id"):
-                    entry["open_id"] = c["open_id"]
-                chats[cid] = entry
+                chats: dict[str, dict] = {}
+                for c in book.get("chats") or []:
+                    if isinstance(c, dict) and c.get("chat_id"):
+                        cid = c["chat_id"]
+                        entry = {"chat_id": cid, "name": c.get("name") or cid}
+                        if c.get("chat_type"):
+                            entry["chat_type"] = c["chat_type"]
+                        if c.get("open_id"):
+                            entry["open_id"] = c["open_id"]
+                        chats[cid] = entry
 
-        if chat_id:
-            prev = chats.get(chat_id, {})
-            entry = {
-                "chat_id": chat_id,
-                "name": chat_name or prev.get("name") or chat_id,
-                "chat_type": chat_type or prev.get("chat_type") or "group",
-            }
-            resolved_oid = open_id or prev.get("open_id") or ""
-            if resolved_oid:
-                entry["open_id"] = resolved_oid
-            chats[chat_id] = entry
-
-        senders = {}
-        for s in book.get("senders") or []:
-            if isinstance(s, dict) and s.get("sender_id"):
-                senders[s["sender_id"]] = dict(s)
-        if sender_id:
-            cur = senders.get(sender_id)
-            if cur:
-                ids = set(cur.get("chat_ids") or [])
                 if chat_id:
-                    ids.add(chat_id)
-                cur["chat_ids"] = sorted(ids)
-                cur["last_seen"] = last_seen
-            else:
-                senders[sender_id] = {
-                    "sender_id": sender_id,
-                    "chat_ids": [chat_id] if chat_id else [],
-                    "last_seen": last_seen,
-                }
+                    prev = chats.get(chat_id, {})
+                    entry = {
+                        "chat_id": chat_id,
+                        "name": chat_name or prev.get("name") or chat_id,
+                        "chat_type": chat_type or prev.get("chat_type") or "group",
+                    }
+                    resolved_oid = open_id or prev.get("open_id") or ""
+                    if resolved_oid:
+                        entry["open_id"] = resolved_oid
+                    chats[chat_id] = entry
 
-        payload = {
-            "app_id": app_id or prev_app_id,
-            "chats": sorted(chats.values(), key=lambda c: c.get("name") or c["chat_id"]),
-            "senders": [senders[k] for k in sorted(senders)],
-        }
-        try:
-            self.store.write_json(payload, self._directory_filename())
-        except (RecipeFailed, OSError) as err:
-            self.warn(f"名录写不动：{err}")
+                senders = {}
+                for s in book.get("senders") or []:
+                    if isinstance(s, dict) and s.get("sender_id"):
+                        senders[s["sender_id"]] = dict(s)
+                if sender_id:
+                    cur = senders.get(sender_id)
+                    if cur:
+                        ids = set(cur.get("chat_ids") or [])
+                        if chat_id:
+                            ids.add(chat_id)
+                        cur["chat_ids"] = sorted(ids)
+                        cur["last_seen"] = last_seen
+                    else:
+                        senders[sender_id] = {
+                            "sender_id": sender_id,
+                            "chat_ids": [chat_id] if chat_id else [],
+                            "last_seen": last_seen,
+                        }
+
+                payload = {
+                    "app_id": app_id or prev_app_id,
+                    "chats": sorted(chats.values(), key=lambda c: c.get("name") or c["chat_id"]),
+                    "senders": [senders[k] for k in sorted(senders)],
+                }
+                try:
+                    self.store.write_json(payload, self._directory_filename())
+                except (RecipeFailed, OSError) as err:
+                    self.warn(f"名录写不动：{err}")
+        except RecipeFailed as err:
+            self.warn(f"名录加锁失败（{err}），本条暂不记名录")
 
     # ── 附件 ───────────────────────────────────────────────────────────────
 
@@ -1158,6 +1208,35 @@ class FeishuStreamMessages(Recipe):
         return None
 
     # ── 正文 ───────────────────────────────────────────────────────────────
+
+    @classmethod
+    def _extract_text_only(cls, msg_type: str, content_str: str) -> str:
+        """纯文本提取（绝不下载图片/文件附件），用于 J3 关键词前置门禁。"""
+        try:
+            content = json.loads(content_str)
+        except (json.JSONDecodeError, TypeError):
+            return str(content_str or "")
+        if not isinstance(content, dict):
+            return ""
+        if msg_type == "text":
+            return content.get("text", "") or ""
+        if msg_type == "post":
+            title = content.get("title", "")
+            text_parts = [title] if title else []
+            for lang_content in content.values():
+                if not isinstance(lang_content, list):
+                    continue
+                for para in lang_content:
+                    if not isinstance(para, list):
+                        continue
+                    for elem in para:
+                        if isinstance(elem, dict) and elem.get("tag") == "text":
+                            text_parts.append(elem.get("text", "") or "")
+            return "\n".join(text_parts)
+        if msg_type == "interactive":
+            extracted = cls._extract_history_text("interactive", content_str)
+            return extracted if extracted != "[interactive]" else ""
+        return ""
 
     def _extract(self, msg_type: str, content_str: str, message_id: str) -> tuple:
         try:
@@ -1253,12 +1332,31 @@ class FeishuStreamMessages(Recipe):
             self.warn(f"表情回执没打上 {message_id}：{err}")
 
     def _chat_name(self, chat_id: str) -> str:
+        if not chat_id:
+            return ""
+        cache = getattr(self, "_chat_name_cache", None)
+        if cache is None:
+            cache = {}
+            self._chat_name_cache = cache
+        ttl = float(getattr(self, "_chat_name_cache_ttl", 300.0))
+        now = time.monotonic()
+        hit = cache.get(chat_id)
+        if hit is not None and (now - hit[0]) < ttl:
+            return hit[1]
         try:
             from lark_oapi.api.im.v1 import GetChatRequest
             req = GetChatRequest.builder().chat_id(chat_id).build()
             resp = self._api.im.v1.chat.get(req)
             if resp.success() and resp.data:
-                return resp.data.name or chat_id
+                name = resp.data.name or chat_id
+                if len(cache) >= 512:
+                    expired = [k for k, (ts, _) in cache.items() if (now - ts) >= ttl]
+                    for k in expired:
+                        cache.pop(k, None)
+                    if len(cache) >= 512:
+                        cache.clear()
+                cache[chat_id] = (now, name)
+                return name
         except Exception as err:  # noqa: BLE001
             self.warn(f"取不到群名 {chat_id}：{err}")
         return chat_id
@@ -1349,7 +1447,10 @@ class FeishuStreamMessages(Recipe):
             )
 
     def _handle_card_action(self, event):
-        payload = build_card_action_event(event)
+        payload = build_card_action_event(
+            event,
+            secret_profile=str(self.params.get("secret_profile") or "").strip(),
+        )
         try:
             body = self.bus._call("/api/bus/card-action", payload, timeout=2.3)
         except BusUnavailable as err:
@@ -1495,21 +1596,23 @@ class FeishuStreamMessages(Recipe):
             )
             return
 
-        # 正文和附件。
+        # J3（P1/P3/P4 前置门禁）｜先纯文本提取判定关键词，未命中绝不调用 _extract 下载附件（B4）。
+        probe_text = self._extract_text_only(msg_type, msg.content or "{}")
+        frago_keyword_hit = bool(probe_text and re.search(r"frago", probe_text, re.IGNORECASE))
+        bare_frago_mention = bool(probe_text and re.search(r"@frago", probe_text, re.IGNORECASE))
+        if needs_keyword and not (bot_mentioned or frago_keyword_hit):
+            self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递、不下载附件")
+            return
+
+        # J5｜system 消息直接跳过，避免触发无谓附件下载。
+        if msg_type == "system":
+            return
+
+        # 正文和附件（仅通过门禁后才下载图片/文件附件）。
         body_text, placeholder, attachments = self._extract(
             msg_type, msg.content or "{}", msg_id
         )
 
-        # J3（P1/P3/P4）｜群聊按三档互斥优先级判定；1v1 私聊默认直接放行（除非配置了 require_keyword）。
-        frago_keyword_hit = bool(body_text and re.search(r"frago", body_text, re.IGNORECASE))
-        bare_frago_mention = bool(body_text and re.search(r"@frago", body_text, re.IGNORECASE))
-        if needs_keyword and not (bot_mentioned or frago_keyword_hit):
-            self.log(f"没 @ 也没提 frago，{msg_id} 只当上下文，不投递")
-            return
-
-        # J5｜不是 system、不是撤回提示；仅有 @ 没正文时不能丢弃，交给 Agent 结合本群上下文回复。
-        if msg_type == "system":
-            return
         if "This message was recalled" in body_text or "This message was recalled" in placeholder:
             return
         clean_body = self._strip_mentions(body_text, mentions) if body_text else ""
@@ -1533,6 +1636,10 @@ class FeishuStreamMessages(Recipe):
         if quoted:
             prompt = f"<quoted_message>{quoted}</quoted_message>\n{prompt}"
 
+        event_id = _safe_str(getattr(getattr(event, "header", None), "event_id", None))
+        root_id = _safe_str(getattr(msg, "root_id", None))
+        thread_id = _safe_str(getattr(msg, "thread_id", None))
+
         reply_context = {
             "chat_id": chat_id,
             "chat_name": chat_name,
@@ -1540,6 +1647,11 @@ class FeishuStreamMessages(Recipe):
             "message_id": msg_id,
             "parent_message_id": parent_id,
             "sender_id": sender_id,
+            "create_time": _safe_str(create_time),
+            "event_id": event_id,
+            "msg_type": _safe_str(msg_type),
+            "root_id": root_id,
+            "thread_id": thread_id,
         }
         profile_name = str(self.params.get("secret_profile") or "").strip()
         if profile_name:

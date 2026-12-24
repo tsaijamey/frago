@@ -982,7 +982,7 @@ class TestB3OutboundFormatterAndCapabilityNegotiation:
             / "feishu_send_message"
         )
         recipe_md = (bundled_dir / "recipe.md").read_text(encoding="utf-8")
-        assert "version: 4.1.0" in recipe_md
+        assert "version: 4.2.0" in recipe_md
         had_pycache = (bundled_dir / "__pycache__").exists()
 
         # Copy into tmp_path before importing so Python never creates __pycache__ inside bundled resources

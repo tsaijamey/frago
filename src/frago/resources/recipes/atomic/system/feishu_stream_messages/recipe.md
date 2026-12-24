@@ -36,7 +36,11 @@ inputs:
   chat_id:
     type: string
     required: false
-    description: "read_group_messages 可选：指定单个群 chat_id；留空则遍历当前机器人所在全部群"
+    description: "read_group_messages 可选：指定单个会话 chat_id；留空则遍历当前机器人所在全部群"
+  chat_type:
+    type: string
+    required: false
+    description: "read_group_messages 可选：指定单会话且本地名录暂无记录时的会话类型（p2p | group）；未命中时返回 unknown，绝不硬编码 group"
   days:
     type: string
     required: false
@@ -108,11 +112,17 @@ outputs:
     2. 未 `@本机器人`，但存在指向其他机器人、群内成员或 `@所有人`（`@_all`）的有效显式 `@` → 严格拦截，放弃 `frago` 关键词唤醒，不投递、不打表情；
     3. 无任何有效显式 `@`，且正文包含 `frago`（忽略大小写，含纯文本 `@frago`）→ 关键词兜底放行；其余跳过不投递。
   - **1v1 私聊（`p2p`）**：默认**豁免** `@机器人` / `frago` 硬门禁，直接放行；仅当显式开启 `p2p_require_keyword=true` 时才要求触发词。
+  - **附件下载前置门禁**：J3 关键词门禁使用纯文本提取（`_extract_text_only`）在 `_extract` 之前执行；群聊未命中 `@本机器人` 或 `frago` 时绝不下载图片与大文件附件。
+
+### 出站元数据透传（零会话状态）
+
+- `reply_context` 在原有字段之外只读补传 5 项飞书原生字段：`create_time`、`event_id`、`msg_type`、`root_id`、`thread_id`。
+- `_chat_name(chat_id)` 启用进程内短时 TTL 缓存（默认 300 秒，失败不缓存）；`_record` 与 `mode_directory` 名录更新均受线程锁与 `self.lock("directory")` 保护，切换应用或清理旧群时按 `directory.legacy.<slug>.<ts>.json` 备份。
 
 ### 交互卡片回调（`card.action.trigger`）
 
 长连接调度器同时挂载 `register_p2_card_action_trigger`：
-1. 标准化提取 `correlation_id`、`operator`、`context`、`submission` 为 `card_action` 载荷；
+1. 标准化提取 `secret_profile`、`correlation_id`、`operator`、`context`（含 `chat_type`）、`submission`（含只读 `raw_value` 与 `raw_form_value`）为 `card_action` 载荷；
 2. 通过 `self.bus`（`POST /api/bus/card-action`）在 2.3 秒内向底座同步提交（满足飞书 3 秒 SLA）；
 3. 底座就绪且 `ok: true` 时返回 `toast` 与无按钮冻结态 Card 2.0；
 4. 若底座 G2 接口尚未就绪（无 `FRAGO_BUS_URL` 或 404/405/501）或超时，返回友好 warning Toast，不冻结原卡片。

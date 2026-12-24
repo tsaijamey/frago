@@ -6,16 +6,15 @@
 # requires-python = ">=3.9"
 # dependencies = ["lark-oapi"]
 # ///
-"""飞书出站 v4.1.0：智能排版（Card 2.0 / 富文本 post / 轻量纯文本）、Mermaid 双层渲染兜底、路径清洗、图文混排、引用回复、通用卡片刷新与撤回。
+"""飞书出站 v4.2.0：智能排版（Card 2.0 / 富文本 post / 轻量纯文本）、原生语音消息（audio/opus）、Mermaid 双层渲染兜底、路径清洗、图文混排、引用回复、通用卡片刷新与撤回。
 
 支持群聊（chat_id）与 1v1 私聊（open_id / p2p chat_id / receive_id_type）。
-100% 兼容 v3.0.0 / v4.0.0 全部参数与 TaskLifecycle 调用。
+100% 兼容 v3.0.0 / v4.0.0 / v4.1.0 全部参数与 TaskLifecycle 调用。
 三个 mode（send | recall | patch_card）均不导出，防止总线只读探问误发外呼消息。
 凭证只走 FRAGO_SECRETS 这一条路，由平台注入。
-本模块严格无状态、绝不触碰落点存储；Mermaid 渲染仅在 0700 独立临时目录完成并在 finally 清理。
+本模块严格无状态、绝不触碰落点存储；Mermaid 渲染与非 Opus 音频转码仅在 0700 独立临时目录完成并在退出时彻底清理。
 """
 
-import contextlib
 import copy
 import html
 import importlib.resources
@@ -119,6 +118,8 @@ COLLAPSE_LONG_TEXT_THRESHOLD = 1000
 COLLAPSE_TITLE_MAX_CHARS = 12
 MAX_CARD_JSON_BYTES = 28000
 MAX_POST_JSON_BYTES = 28000
+MAX_AUDIO_FILE_BYTES = 30 * 1024 * 1024
+AUDIO_TRANSCODE_TIMEOUT_SECONDS = 30.0
 MERMAID_RENDER_TIMEOUT_SECONDS = 10.0
 MAX_MERMAID_DIAGRAMS_PER_CARD = 8
 _MERMAID_SLOT_PREFIX = "\x02FRAGO_MERMAID_SLOT_"
@@ -687,7 +688,7 @@ def _can_read_mermaid_dir(candidate: Path) -> tuple[Path, Path] | None:
 
 
 def _find_mermaid_assets() -> tuple[Path, Path] | None:
-    """定位本机 frago 包内置的 mermaid.min.js 与 frago-theme.js（零用户家目录硬编码依赖，沙盒只读友好，零写盘）。"""
+    """定位本机 frago 包内置的 mermaid.min.js 与 frago-theme.js（零 Path.home() 依赖，沙盒只读友好，零写盘）。"""
     candidates: list[Path] = []
 
     # 1. 当前 Python 环境可直接 import frago 时优先读取
@@ -966,8 +967,10 @@ def render_mermaid_to_png(
 
     with tempfile.TemporaryDirectory(prefix="feishu-mermaid-") as td:
         tmp_dir = Path(td)
-        with contextlib.suppress(OSError):
+        try:
             os.chmod(tmp_dir, 0o700)
+        except OSError:
+            pass
 
         assets = _find_mermaid_assets()
         if assets is not None:
@@ -1137,7 +1140,7 @@ def _flowchart_to_visual_text(lines: list[str]) -> str:
 
     # 统计出入度，判断是否为纯粹单线进度链
     out_adj: dict[str, list[tuple[str, str]]] = {nid: [] for nid in node_order}
-    in_deg: dict[str, int] = dict.fromkeys(node_order, 0)
+    in_deg: dict[str, int] = {nid: 0 for nid in node_order}
     for src, dst, el in edges:
         out_adj.setdefault(src, []).append((dst, el))
         in_deg[dst] = in_deg.get(dst, 0) + 1
@@ -2122,11 +2125,192 @@ def _normalize_inline_images(raw_val) -> list[tuple[str, str]]:
     return result
 
 
+def _find_media_tool(tool_name: str) -> str | None:
+    """定位常见音频处理工具（ffmpeg / ffprobe），优先 PATH，兜底常见安装目录。"""
+    found = shutil.which(tool_name)
+    if found:
+        return found
+    for candidate in (
+        f"/opt/homebrew/bin/{tool_name}",
+        f"/usr/local/bin/{tool_name}",
+        f"/usr/bin/{tool_name}",
+    ):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def inspect_ogg_opus(path: Path) -> tuple[bool, int | None, str]:
+    """纯 Python 校验标准 Ogg Opus（RFC 3533 + RFC 7845）并计算精确毫秒时长。
+
+    返回 (is_valid_ogg_opus, duration_ms_or_none, detail)。
+    Ogg Opus 规范中 granule_position 恒按 48000 Hz 计数，与原始输入采样率无关。
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as err:
+        return False, None, f"读取音频文件失败：{err}"
+
+    size = len(raw)
+    if size < 47:
+        return False, None, f"文件过小（{size} 字节），不是合法 Ogg Opus"
+    if raw[:4] != b"OggS":
+        return False, None, "文件头缺少 OggS 魔数（非 Ogg Opus 容器）"
+
+    pos = 0
+    page_index = 0
+    opus_serial: int | None = None
+    pre_skip = 0
+    max_granule = -1
+
+    while pos + 27 <= size:
+        if raw[pos : pos + 4] != b"OggS":
+            if page_index == 0:
+                return False, None, "首个 Ogg 页魔数无效"
+            return False, None, f"Ogg 容器在第 {page_index} 页偏移 {pos} 处损坏"
+        version = raw[pos + 4]
+        if version != 0:
+            return False, None, f"不支持的 Ogg 版本号：{version}"
+
+        granule_raw = int.from_bytes(raw[pos + 6 : pos + 14], "little", signed=False)
+        serial = int.from_bytes(raw[pos + 14 : pos + 18], "little", signed=False)
+        num_segments = raw[pos + 26]
+        seg_table_end = pos + 27 + num_segments
+        if seg_table_end > size:
+            return False, None, "Ogg 页段表越界（文件截断）"
+
+        payload_len = sum(raw[pos + 27 : seg_table_end])
+        payload_start = seg_table_end
+        payload_end = payload_start + payload_len
+        if payload_end > size:
+            return False, None, "Ogg 页载荷越界（文件截断）"
+
+        if page_index == 0:
+            payload = raw[payload_start:payload_end]
+            if len(payload) < 19 or not payload.startswith(b"OpusHead"):
+                return False, None, "Ogg 首包不是 OpusHead（不是 Opus 编码）"
+            opus_serial = serial
+            pre_skip = int.from_bytes(payload[10:12], "little", signed=False)
+        elif serial == opus_serial and granule_raw != 0xFFFFFFFFFFFFFFFF:
+            granule_signed = int.from_bytes(raw[pos + 6 : pos + 14], "little", signed=True)
+            if granule_signed > max_granule:
+                max_granule = granule_signed
+
+        pos = payload_end
+        page_index += 1
+
+    if opus_serial is None:
+        return False, None, "未识别到 OpusHead 音频头"
+    if pos != size:
+        return False, None, f"Ogg 尾部存在 {size - pos} 字节未对齐残余数据"
+
+    if max_granule > pre_skip:
+        samples = max_granule - pre_skip
+        duration_ms = max(1, int(round(samples * 1000.0 / 48000.0)))
+        return True, duration_ms, f"ok ({page_index} pages, {duration_ms}ms)"
+    return True, None, f"opus_header_ok_but_missing_granule ({page_index} pages)"
+
+
+def probe_audio_duration_ms(path: Path) -> int | None:
+    """获取音频精确毫秒时长：优先纯 Python Ogg Opus 解析，必要时回退 ffprobe。"""
+    is_opus, dur_ms, _ = inspect_ogg_opus(path)
+    if is_opus and dur_ms and dur_ms > 0:
+        return dur_ms
+
+    ffprobe_bin = _find_media_tool("ffprobe")
+    if not ffprobe_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if res.returncode != 0:
+        return None
+    raw_val = (res.stdout or "").strip()
+    try:
+        seconds = float(raw_val)
+    except ValueError:
+        return None
+    if seconds <= 0:
+        return None
+    return max(1, int(round(seconds * 1000.0)))
+
+
+def transcode_to_feishu_opus(
+    src_path: Path,
+    dst_opus: Path,
+    *,
+    timeout: float = AUDIO_TRANSCODE_TIMEOUT_SECONDS,
+) -> tuple[bool, int | None, str]:
+    """按飞书官方语音规范将任意常见音频转码为 Ogg Opus（libopus / 单声道 / 16kHz / 32kbps）。"""
+    ffmpeg_bin = _find_media_tool("ffmpeg")
+    if not ffmpeg_bin:
+        return (
+            False,
+            None,
+            "未检测到 ffmpeg，无法将非 Opus 音频自动转码为飞书语音所需的 Ogg Opus；"
+            "请先自行转码为标准 .opus（libopus, 16kHz, 单声道）或安装 ffmpeg",
+        )
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(src_path),
+        "-vn",
+        "-acodec",
+        "libopus",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "32k",
+        "-f",
+        "opus",
+        str(dst_opus),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, None, f"ffmpeg 转码超时（>{timeout:g}s）"
+    except OSError as err:
+        return False, None, f"调用 ffmpeg 失败：{err}"
+
+    if res.returncode != 0:
+        err_tail = (res.stderr or "").strip()[:300] or f"rc={res.returncode}"
+        return False, None, f"ffmpeg 转码失败：{err_tail}"
+
+    is_valid, dur_ms, detail = inspect_ogg_opus(dst_opus)
+    if not is_valid:
+        return False, None, f"转码产物未通过 Ogg Opus 校验：{detail}"
+    if dur_ms is None:
+        dur_ms = probe_audio_duration_ms(dst_opus)
+    return True, dur_ms, "transcoded_ok"
+
+
 class FeishuSendMessage(Recipe):
-    """飞书出站 v4.1.0：智能渲染（Card 2.0 / post / text）、Mermaid 真图直嵌与视觉进度条双层兜底、路径清洗、图文混排、引用回复与通用卡片刷新。"""
+    """飞书出站 v4.2.0：智能渲染（Card 2.0 / post / text）、原生语音消息（audio/opus）、Mermaid 双层兜底、路径清洗、图文混排、引用回复与通用卡片刷新。"""
 
     name = "feishu_send_message"
-    version = "4.1.0"
+    version = "4.2.0"
 
     default_mode = "send"
 
@@ -2206,6 +2390,88 @@ class FeishuSendMessage(Recipe):
                 "message_id": message_id,
                 "correlation_id": str(card_obj.get("correlation_id") or ""),
                 "actual_render_format": "decision_card",
+            }
+
+        if form == "audio":
+            src_path = Path(payload)
+            explicit_dur = extra.get("audio_duration_ms")
+            is_valid_opus, parsed_dur_ms, opus_detail = inspect_ogg_opus(src_path)
+
+            if is_valid_opus:
+                duration_ms = explicit_dur or parsed_dur_ms or probe_audio_duration_ms(src_path)
+                if not duration_ms or duration_ms <= 0:
+                    raise self.fail(
+                        f"无法解析 Ogg Opus 音频时长（{opus_detail}），请传入正整数 audio_duration_ms 或检查音频完整性。"
+                        "严禁静默降级为文件附件。"
+                    )
+                upload_name = (
+                    src_path.name
+                    if src_path.suffix.lower() == ".opus"
+                    else f"{src_path.stem or 'voice'}.opus"
+                )
+                self.progress(f"上传原生语音（opus，{duration_ms}ms）", step=1, of=2)
+                file_key = self._upload_file(
+                    client,
+                    src_path,
+                    "opus",
+                    duration_ms=duration_ms,
+                    file_name=upload_name,
+                )
+                transcoded = False
+            else:
+                if src_path.suffix.lower() == ".opus":
+                    self.warn(f"输入虽为 .opus 后缀但未通过 Ogg Opus 校验（{opus_detail}），尝试自动转码为规范 Ogg Opus")
+                with tempfile.TemporaryDirectory(prefix="feishu-audio-") as td:
+                    tmp_dir = Path(td)
+                    try:
+                        os.chmod(tmp_dir, 0o700)
+                    except OSError:
+                        pass
+                    upload_name = f"{src_path.stem or 'voice'}.opus"
+                    tmp_opus = tmp_dir / upload_name
+                    self.progress("转码音频为飞书规范 Ogg Opus（16kHz 单声道）", step=1, of=3)
+                    ok, transcoded_dur_ms, tc_detail = transcode_to_feishu_opus(src_path, tmp_opus)
+                    if not ok:
+                        raise self.fail(
+                            f"飞书原生语音准备失败（绝不降级为 file 附件）：{tc_detail}"
+                        )
+                    if tmp_opus.stat().st_size > MAX_AUDIO_FILE_BYTES:
+                        raise self.fail(
+                            f"转码后的 Opus 音频超过飞书 30MB 上传上限（{tmp_opus.stat().st_size} 字节）"
+                        )
+                    duration_ms = explicit_dur or transcoded_dur_ms
+                    if not duration_ms or duration_ms <= 0:
+                        raise self.fail(
+                            "转码后的 Opus 音频无法解析有效时长，请传入正整数 audio_duration_ms。"
+                            "严禁静默降级为文件附件。"
+                        )
+                    self.progress(f"上传原生语音（opus，{duration_ms}ms）", step=2, of=3)
+                    file_key = self._upload_file(
+                        client,
+                        tmp_opus,
+                        "opus",
+                        duration_ms=duration_ms,
+                        file_name=upload_name,
+                    )
+                transcoded = True
+
+            self.progress("发送飞书原生语音消息 (audio)", step=3 if transcoded else 2, of=3 if transcoded else 2)
+            message_id = self._deliver_message(
+                client,
+                receive_id,
+                "audio",
+                {"file_key": file_key},
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+            )
+            return {
+                **out_base,
+                "message_id": message_id,
+                "file_key": file_key,
+                "file_type": "opus",
+                "audio_duration_ms": duration_ms,
+                "audio_transcoded": transcoded,
+                "actual_render_format": "audio",
             }
 
         if form == "file":
@@ -2586,6 +2852,22 @@ class FeishuSendMessage(Recipe):
             if not Path(img_path).exists():
                 problems.append(f"inline_images: 图片不存在：{img_path}")
 
+        raw_audio_dur = self.params.get("audio_duration_ms")
+        audio_duration_ms: int | None = None
+        if raw_audio_dur is not None and str(raw_audio_dur).strip() != "":
+            if isinstance(raw_audio_dur, bool):
+                problems.append("audio_duration_ms: 必须是正整数毫秒值，不能是布尔值")
+            else:
+                try:
+                    parsed_dur = int(raw_audio_dur)
+                except (TypeError, ValueError):
+                    problems.append(f"audio_duration_ms: 必须是正整数毫秒值，收到 {raw_audio_dur!r}")
+                else:
+                    if parsed_dur <= 0:
+                        problems.append(f"audio_duration_ms: 必须大于 0，收到 {parsed_dur}")
+                    else:
+                        audio_duration_ms = parsed_dur
+
         form = self._pick_form()
         payload = None
 
@@ -2609,6 +2891,26 @@ class FeishuSendMessage(Recipe):
                     problems.append("decision_card.question: 不能为空")
                 intro = self._resolve_text()
                 payload = {"card": raw_card, "intro_text": intro}
+        elif form == "audio":
+            given = str(self.params.get("audio_path") or "").strip()
+            ap = Path(given)
+            if not ap.exists():
+                problems.append(f"audio_path: 音频文件不存在：{given}")
+            elif not ap.is_file():
+                problems.append(f"audio_path: 不是常规文件：{given}")
+            else:
+                try:
+                    st_size = ap.stat().st_size
+                except OSError as err:
+                    problems.append(f"audio_path: 无法读取音频文件信息：{err}")
+                else:
+                    if st_size <= 0:
+                        problems.append(f"audio_path: 音频文件为空（0 字节）：{given}")
+                    elif st_size > MAX_AUDIO_FILE_BYTES:
+                        problems.append(
+                            f"audio_path: 音频文件超过飞书 30MB 限制（当前 {st_size} 字节）：{given}"
+                        )
+            payload = given
         elif form == "file":
             given = str(self.params.get("file_path") or "").strip()
             if not Path(given).exists():
@@ -2651,15 +2953,32 @@ class FeishuSendMessage(Recipe):
             "collapsible_sections": self.params.get("collapsible_sections") or [],
             "reply_to_message_id": reply_to_message_id,
             "clean_local_paths": bool(self.params.get("clean_local_paths", True)),
+            "audio_duration_ms": audio_duration_ms,
         }
         return receive_id_type, receive_id, open_id, form, payload, extra
+
+    def _resolve_secret_profile(self) -> str:
+        """解析多飞书机器人密钥槽位名（优先入参，其次 reply_context）。"""
+        prof = str(self.params.get("secret_profile") or "").strip()
+        if prof:
+            return prof
+        ctx = self.params.get("reply_context")
+        if isinstance(ctx, dict):
+            return str(ctx.get("secret_profile") or "").strip()
+        return ""
 
     def _lookup_p2p_chat_id(self, open_id: str) -> str:
         """只读查询 feishu_stream_messages 名录，反查 open_id 对应的 p2p chat_id。"""
         if not open_id:
             return ""
+        secret_profile = self._resolve_secret_profile()
+        ask_params = {"secret_profile": secret_profile} if secret_profile else None
         try:
-            res = self.ask("feishu_stream_messages", "directory", timeout=5)
+            res = (
+                self.ask("feishu_stream_messages", "directory", params=ask_params, timeout=5)
+                if ask_params
+                else self.ask("feishu_stream_messages", "directory", timeout=5)
+            )
         except Exception:  # noqa: BLE001
             return ""
         if not isinstance(res, dict):
@@ -2713,8 +3032,9 @@ class FeishuSendMessage(Recipe):
         return explicit_type or "chat_id", "", ""
 
     def _pick_form(self) -> str:
-        """形态按参数选，优先级 decision_card > file_path > image_path > card_json > text。"""
+        """形态按参数选，优先级 decision_card > audio_path > file_path > image_path > card_json > text。"""
         has_card = bool(self.params.get("decision_card"))
+        has_audio = bool(str(self.params.get("audio_path") or "").strip())
         has_file = bool(str(self.params.get("file_path") or "").strip())
         has_image = bool(str(self.params.get("image_path") or "").strip())
         has_card_json = bool(self.params.get("card_json"))
@@ -2724,6 +3044,7 @@ class FeishuSendMessage(Recipe):
             conflicts = [
                 n
                 for n, flag in (
+                    ("audio_path", has_audio),
                     ("file_path", has_file),
                     ("image_path", has_image),
                     ("card_json", has_card_json),
@@ -2733,13 +3054,14 @@ class FeishuSendMessage(Recipe):
             if conflicts:
                 self.warn(
                     f"同时给了 decision_card 与 {'、'.join(conflicts)}，"
-                    f"按优先级 decision_card > file_path > image_path > card_json > text，本次走的是 decision_card"
+                    f"按优先级 decision_card > audio_path > file_path > image_path > card_json > text，本次走的是 decision_card"
                 )
             return "decision_card"
 
         given = [
             n
             for n, flag in (
+                ("audio_path", has_audio),
                 ("file_path", has_file),
                 ("image_path", has_image),
                 ("card_json", has_card_json),
@@ -2748,7 +3070,9 @@ class FeishuSendMessage(Recipe):
             if flag
         ]
         form = "text"
-        if has_file:
+        if has_audio:
+            form = "audio"
+        elif has_file:
             form = "file"
         elif has_image:
             form = "image"
@@ -2758,7 +3082,7 @@ class FeishuSendMessage(Recipe):
         if len(given) >= 2:
             self.warn(
                 f"同时给了 {len(given)} 个形态参数（{'、'.join(given)}），"
-                f"按优先级 decision_card > file_path > image_path > card_json > text，本次走的是 {form}"
+                f"按优先级 decision_card > audio_path > file_path > image_path > card_json > text，本次走的是 {form}"
             )
         return form
 
@@ -2800,8 +3124,10 @@ class FeishuSendMessage(Recipe):
         slot_map: dict[str, dict] = {}
         with tempfile.TemporaryDirectory(prefix="feishu-mermaid-upload-") as td:
             tmp_dir = Path(td)
-            with contextlib.suppress(OSError):
+            try:
                 os.chmod(tmp_dir, 0o700)
+            except OSError:
+                pass
 
             def _handle_block(mermaid_code: str) -> str:
                 idx = counter[0]
@@ -2926,12 +3252,22 @@ class FeishuSendMessage(Recipe):
             raise self.fail(f"上传图片失败：code={response.code}, msg={response.msg}")
         return response.data.image_key
 
-    def _upload_file(self, client, path: Path, file_type: str) -> str:
+    def _upload_file(
+        self,
+        client,
+        path: Path,
+        file_type: str,
+        *,
+        duration_ms: int | None = None,
+        file_name: str | None = None,
+    ) -> str:
         body = (
             CreateFileRequestBody.builder()
             .file_type(file_type)
-            .file_name(path.name)
+            .file_name(file_name or path.name)
         )
+        if duration_ms is not None and duration_ms > 0:
+            body = body.duration(int(duration_ms))
         with open(path, "rb") as fh:
             response = client.im.v1.file.create(
                 CreateFileRequest.builder().request_body(body.file(fh).build()).build()
