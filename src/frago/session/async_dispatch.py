@@ -4522,7 +4522,11 @@ def dispatch_drive_send_async(
     return job
 
 
+_AGY_MID_TURN_EXIT_PREFIX = "agy 本轮执行中途退出"
+
+
 _DRIVER_EMPTY_ERROR_PREFIXES: tuple[str, ...] = (
+    _AGY_MID_TURN_EXIT_PREFIX,
     "agy 本轮结束但未产出有效文本输出",
     "agy 启动期/早期无声退出",
     "agy 在进入就绪前等待人工确认",
@@ -4538,6 +4542,41 @@ def _is_driver_empty_error_text(text: str) -> bool:
     if any(clean.startswith(prefix) for prefix in _DRIVER_EMPTY_ERROR_PREFIXES):
         return True
     return clean.startswith("tmux session ") and "disappeared mid-turn" in clean
+
+
+def _agy_empty_exit_replay_block_reason(
+    job: AsyncDispatchJob,
+    resolved_sid: str,
+    *,
+    baseline_seq: int | None,
+    answer_text: str,
+    has_substantive: bool,
+) -> str:
+    """Only replay an empty failure when it is not an interrupted turn.
+
+    Text output is insufficient evidence: tool calls may already have run.
+    A resumed session with an unknown boundary is not safe to replay either.
+    """
+    if str(job.agent or "").strip().lower() != "agy":
+        return ""
+    clean = str(answer_text or "").strip()
+    if clean.startswith(_AGY_MID_TURN_EXIT_PREFIX):
+        return clean + " 未自动重试。"
+    if clean.startswith("tmux session ") and "disappeared mid-turn" in clean:
+        return f"agy 本轮执行中途退出，可能已产生副作用，未自动重试：{clean}"
+    if has_substantive:
+        return ""
+    is_resume = bool(job.resume) or job.mode in {"resume", "clone_resume"}
+    if baseline_seq is None and not is_resume:
+        baseline_seq = 0  # A newly allocated session has no previous turn.
+    next_seq = current_next_seq(resolved_sid)
+    if baseline_seq is not None and next_seq is not None and next_seq > baseline_seq:
+        return "agy 本轮转录已推进，可能已产生副作用，未自动重试。"
+    if is_resume and (
+        baseline_seq is None or next_seq is None or next_seq < baseline_seq
+    ):
+        return "agy 无法确认续接轮次未执行，可能已产生副作用，未自动重试。"
+    return ""
 
 
 def _has_substantive_turn_reply(
@@ -4638,6 +4677,7 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     turn_status = "error"
     answer_text = ""
     retries_done = 0
+    replay_block_reason = ""
     last_exc: Exception | None = None
     exc_detail = ""
 
@@ -4691,10 +4731,18 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             baseline_seq=pre_baseline_seq,
             answer_text=answer_text,
         )
+        replay_block_reason = _agy_empty_exit_replay_block_reason(
+            job,
+            resolved_attempt_sid,
+            baseline_seq=pre_baseline_seq,
+            answer_text=answer_text,
+            has_substantive=has_substantive,
+        )
         if (
             attempt == 0
             and is_agy
             and not has_substantive
+            and not replay_block_reason
             and not is_job_superseded(job)[0]
         ):
             retries_done = 1
@@ -4709,7 +4757,7 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
                 norm_attempt_status,
             )
             continue
-        if last_exc is not None and retries_done == 0:
+        if last_exc is not None and retries_done == 0 and not replay_block_reason:
             raise last_exc
         turn_status = norm_attempt_status
         break
@@ -4780,6 +4828,9 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
 
     if ok:
         err = ""
+    elif replay_block_reason:
+        err = replay_block_reason + (f"：{exc_detail}" if exc_detail else "")
+        clean_ans = ""
     elif (
         is_agy
         and norm_status != "needs_input"
@@ -4835,6 +4886,7 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     turn_status = "error"
     answer_text = ""
     retries_done = 0
+    replay_block_reason = ""
     last_exc: Exception | None = None
     exc_detail = ""
 
@@ -4889,17 +4941,25 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             baseline_seq=pre_baseline_seq,
             answer_text=answer_text,
         )
+        replay_block_reason = _agy_empty_exit_replay_block_reason(
+            job,
+            resolved_attempt_sid,
+            baseline_seq=pre_baseline_seq,
+            answer_text=answer_text,
+            has_substantive=has_substantive,
+        )
         if (
             attempt == 0
             and is_agy
             and not has_substantive
+            and not replay_block_reason
             and not is_job_superseded(job)[0]
         ):
             retries_done = 1
             if job.mode != "clone_resume":
                 active_target = str(uuid.uuid4())
             continue
-        if last_exc is not None and retries_done == 0:
+        if last_exc is not None and retries_done == 0 and not replay_block_reason:
             raise last_exc
         turn_status = norm_attempt_status
         break
@@ -4943,6 +5003,9 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
 
     if ok:
         err = ""
+    elif replay_block_reason:
+        err = replay_block_reason + (f"：{exc_detail}" if exc_detail else "")
+        clean_ans = ""
     elif (
         is_agy
         and norm_status != "needs_input"
@@ -4998,6 +5061,7 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     turn_status = "error"
     answer_text = ""
     retries_done = 0
+    replay_block_reason = ""
     last_exc: Exception | None = None
     exc_detail = ""
 
@@ -5050,10 +5114,18 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
             baseline_seq=pre_baseline_seq,
             answer_text=answer_text,
         )
+        replay_block_reason = _agy_empty_exit_replay_block_reason(
+            job,
+            resolved_attempt_sid,
+            baseline_seq=pre_baseline_seq,
+            answer_text=answer_text,
+            has_substantive=has_substantive,
+        )
         if (
             attempt == 0
             and is_agy
             and not has_substantive
+            and not replay_block_reason
             and not is_job_superseded(job)[0]
         ):
             retries_done = 1
@@ -5068,7 +5140,7 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
                 norm_attempt_status,
             )
             continue
-        if last_exc is not None and retries_done == 0:
+        if last_exc is not None and retries_done == 0 and not replay_block_reason:
             raise last_exc
         turn_status = norm_attempt_status
         break
@@ -5111,6 +5183,9 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
 
     if ok:
         err = ""
+    elif replay_block_reason:
+        err = replay_block_reason + (f"：{exc_detail}" if exc_detail else "")
+        clean_ans = ""
     elif (
         is_agy
         and norm_status != "needs_input"

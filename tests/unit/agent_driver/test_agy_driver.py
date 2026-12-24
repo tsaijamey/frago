@@ -1315,6 +1315,13 @@ def test_ut04_completion_probe_detects_startup_silent_exit_and_idle_unfinished_t
         ],
     )
 
+    # A claimed turn with an actual tool call is not a startup failure.
+    v_interrupted = agy_driver._completion_probe(_DeadAfterClaim())
+    assert v_interrupted is not None and v_interrupted.status == "error"
+    assert v_interrupted.marker == "0:shell-exited"
+    assert "中途退出" in v_interrupted.text
+    assert "启动期/早期" not in v_interrupted.text
+
     class _IdleUnfinishedSession:
         session_id = CONVERSATION_ID
         cwd = "/tmp/proj"

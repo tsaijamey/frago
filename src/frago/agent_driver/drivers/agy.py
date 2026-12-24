@@ -1313,6 +1313,9 @@ _TURN_CANCELED_NOTE = agy_store.TURN_CANCELED_MESSAGE
 _STARTUP_EMPTY_EXIT_NOTE = (
     "agy 启动期/早期无声退出且未产出任何有效文本回复（可能登录态失效、模型不可用或进程异常退出）。"
 )
+_MID_TURN_EXIT_NOTE = (
+    "agy 本轮执行中途退出，可能已执行工具或产生副作用，请检查会话记录后再决定是否重新派发。"
+)
 _STARTUP_NEEDS_INPUT_NOTE = "agy 在进入就绪前等待人工确认或认证输入。"
 _PENDING_BG_IDLE_TIMEOUT_NOTE = (
     "agy 后台任务挂账未销账且终端长期处于空闲就绪态、转录无进展，已触发安全兜底收口。"
@@ -1619,7 +1622,10 @@ def _completion_probe(session: TmuxAgentSession) -> CompletionVerdict | None:
             )
             return CompletionVerdict(
                 done=True,
-                text=turn.error or _STARTUP_EMPTY_EXIT_NOTE,
+                text=(
+                    f"{_MID_TURN_EXIT_NOTE} (turn={turn.turn_id or '0'})"
+                    + (f"：{turn.error}" if turn.error else "")
+                ),
                 marker=f"{turn.turn_id or '0'}:shell-exited",
                 status="error",
             )
