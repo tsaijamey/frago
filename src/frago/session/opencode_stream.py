@@ -23,6 +23,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable
+from typing import Any
 
 from frago.session.opencode_store import db_path, latest_turn
 from frago.session.service import SessionOntologyService
@@ -65,6 +66,7 @@ class OpencodeStream:
         self._session_seqs: dict[str, int] = {}
         self._session_done: dict[str, bool] = {}
         self._watched: set[str] = set()
+        self._observed_origin_cache: dict[str, str] = {}
         self._state_lock = threading.Lock()
 
         self._thread: threading.Thread | None = None
@@ -113,6 +115,7 @@ class OpencodeStream:
             self._watched.discard(session_id)
             self._session_seqs.pop(session_id, None)
             self._session_done.pop(session_id, None)
+            self._observed_origin_cache.pop(session_id, None)
 
     # ---- internal ---------------------------------------------------------
 
@@ -144,30 +147,58 @@ class OpencodeStream:
                 )
 
     def _observed_origin(self, session_id: str) -> str:
-        try:
-            from frago.session.session_origin import load_origin_index
+        """O(1) 主键点查 + 实例内缓存判定出身，避免每轮轮询触发全库 ``load_origin_index()``。"""
+        cached = self._observed_origin_cache.get(session_id)
+        if cached is not None:
+            return cached
 
-            idx = load_origin_index()
-            if hasattr(idx, "origin_of"):
-                obs = idx.origin_of(session_id)
-                if obs in {"worker", "schedule"}:
-                    return obs
-            elif idx.is_worker(session_id):
-                return "worker"
+        resolved: str | None = None
+        rel: dict[str, Any] | None = None
+        is_worker_shape = None
+        try:
+            from frago.session.session_origin import (
+                find_relation,
+            )
+            from frago.session.session_origin import (
+                is_worker_shape as _is_ws,
+            )
+
+            is_worker_shape = _is_ws
+            rel = find_relation(session_id)
+            if isinstance(rel, dict) and str(rel.get("kind") or "").strip().lower() == "dispatch":
+                resolved = "worker"
         except Exception:  # noqa: BLE001
-            logger.debug("could not read origin index for %s", session_id, exc_info=True)
-        if self._ontology_service is not None:
+            logger.debug("could not query relation for %s", session_id, exc_info=True)
+
+        if resolved is None and self._ontology_service is not None:
             try:
                 existing = self._ontology_service.get_session(session_id)
                 if existing is not None:
                     if getattr(existing, "is_worker", False) is True:
-                        return "worker"
-                    ex_origin = getattr(existing, "origin", None)
-                    if isinstance(ex_origin, str) and ex_origin in {"worker", "schedule"}:
-                        return ex_origin
+                        resolved = "worker"
+                    else:
+                        ex_origin = getattr(existing, "origin", None)
+                        if isinstance(ex_origin, str) and ex_origin in {"worker", "schedule"}:
+                            resolved = ex_origin
             except Exception:  # noqa: BLE001
                 pass
-        return self._origin
+
+        if resolved is None:
+            rel_kind = str(rel.get("kind") or "").strip().lower() if isinstance(rel, dict) else ""
+            if rel_kind not in ("branch", "handoff", "clone") and callable(is_worker_shape):
+                try:
+                    if is_worker_shape(session_id):
+                        resolved = "worker"
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if resolved is None:
+            resolved = self._origin
+
+        if len(self._observed_origin_cache) >= 4096:
+            self._observed_origin_cache.clear()
+        self._observed_origin_cache[session_id] = resolved
+        return resolved
 
     @staticmethod
     def _map_record_to_step_type(kind: str) -> str:

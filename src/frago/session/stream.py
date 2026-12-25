@@ -40,12 +40,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from frago.session.adapters import get_kernel_session_adapter
 from frago.session.claude_sessions import CLAUDE_PROJECTS_DIR
@@ -122,6 +124,8 @@ class SessionStream:
 
         # 谁在被看。空集合 = 谁都不看，事件直接丢（纪律 3）。
         self._watch_ids: set[str] = set()
+        # 实例内 O(1) 刚性出身缓存（session_id -> origin），严禁每 0.3s 拉全库 load_origin_index()。
+        self._observed_origin_cache: dict[str, str] = {}
 
         # 去抖：事件只往这里登记「这个文件最后一次动是什么时候」，等待与处理由工作线程做。
         self._pending: dict[str, float] = {}
@@ -230,6 +234,7 @@ class SessionStream:
         """撤掉一场会话的登记与确凿映射，连同其水位一起忘掉。"""
         with self._cv:
             self._watch_ids.discard(session_id)
+            self._observed_origin_cache.pop(session_id, None)
             bound_path = self._session_to_path.pop(session_id, None)
             if bound_path is not None:
                 self._path_to_session_id.pop(bound_path, None)
@@ -287,40 +292,61 @@ class SessionStream:
         return None
 
     def _observed_origin(self, session_id: str) -> str:
-        """这场会话是从哪个面来的。
+        """这场会话是从哪个面来的（O(1) 主键点查 + 流实例缓存，绝不扫全库）。
 
-        判据次序：账本上明记的派活最硬（**认不认得出父亲都算 worker**，与
-        ``session_origin`` 那套出身判定同一个口径），其余取这条流的观测面
-        （``web`` / ``terminal`` / ``schedule`` / ``channel``）。
-
-        从前这里没有这一格，补档一律写死 ``"terminal"``：人在页面上新开的那场会话
-        于是在本体里也记成终端开的，页面按出身分栏时归错地方。出身只有观测方知道，
-        这里就是那个观测方。
+        判据次序：
+        1. 实例内已解析缓存；
+        2. SQLite 主键 O(1) 点查 ``session_relations``（``dispatch`` 一律判 ``worker``；
+           ``branch``/``handoff``/``clone`` 保留非 worker 归属）；
+        3. SQLite 主键 O(1) 点查 ``sessions``（已纳管 ``is_worker`` / ``worker`` / ``schedule``）；
+        4. 纯字符串形态判定 ``is_worker_shape(session_id)``；
+        5. 退回本流观测面（``web`` / ``terminal`` / ``schedule`` / ``channel``）。
         """
-        try:
-            from frago.session.session_origin import load_origin_index
+        cached = self._observed_origin_cache.get(session_id)
+        if cached is not None:
+            return cached
 
-            idx = load_origin_index()
-            if hasattr(idx, "origin_of"):
-                obs = idx.origin_of(session_id)
-                if obs in {"worker", "schedule"}:
-                    return obs
-            elif idx.is_worker(session_id):
-                return "worker"
-        except Exception:  # noqa: BLE001 — 判出身失败退回观测面，NEVER 因此不补档
-            logger.debug("could not read origin index for %s", session_id, exc_info=True)
-        if self._ontology_service is not None:
+        resolved: str | None = None
+        rel: dict[str, Any] | None = None
+        try:
+            from frago.session.session_origin import find_relation, is_worker_shape
+
+            rel = find_relation(session_id)
+            if isinstance(rel, dict):
+                kind = str(rel.get("kind") or "").strip().lower()
+                if kind == "dispatch":
+                    resolved = "worker"
+        except Exception:  # noqa: BLE001 — 判出身失败退回本体/观测面，NEVER 因此不补档
+            is_worker_shape = None  # type: ignore[assignment]
+            logger.debug("could not query relation for %s", session_id, exc_info=True)
+
+        if resolved is None and self._ontology_service is not None:
             try:
                 existing = self._ontology_service.get_session(session_id)
                 if existing is not None:
                     if getattr(existing, "is_worker", False) is True:
-                        return "worker"
-                    ex_origin = getattr(existing, "origin", None)
-                    if isinstance(ex_origin, str) and ex_origin in {"worker", "schedule"}:
-                        return ex_origin
+                        resolved = "worker"
+                    else:
+                        ex_origin = getattr(existing, "origin", None)
+                        if isinstance(ex_origin, str) and ex_origin in {"worker", "schedule"}:
+                            resolved = ex_origin
             except Exception:  # noqa: BLE001
                 pass
-        return self._origin
+
+        if resolved is None:
+            rel_kind = str(rel.get("kind") or "").strip().lower() if isinstance(rel, dict) else ""
+            if rel_kind not in ("branch", "handoff", "clone") and callable(is_worker_shape):
+                with contextlib.suppress(Exception):
+                    if is_worker_shape(session_id):
+                        resolved = "worker"
+
+        if resolved is None:
+            resolved = self._origin
+
+        if len(self._observed_origin_cache) >= 4096:
+            self._observed_origin_cache.clear()
+        self._observed_origin_cache[session_id] = resolved
+        return resolved
 
     @staticmethod
     def _map_record_to_step_type(kind: str) -> str:

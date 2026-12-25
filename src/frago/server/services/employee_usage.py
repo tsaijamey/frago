@@ -318,15 +318,35 @@ def _compute_usage_counts_and_work_summary(
         open_names = set()
         core_alive = {}
 
+    onto_by_sid: dict[str, Any] | None = None
+
+    def _get_onto_by_sid() -> dict[str, Any]:
+        nonlocal onto_by_sid
+        if onto_by_sid is None:
+            try:
+                from frago.session.service import get_default_session_service
+
+                onto_by_sid = {
+                    rec.session_id: rec
+                    for rec in get_default_session_service().list_sessions()
+                    if getattr(rec, "session_id", None)
+                }
+            except Exception:  # noqa: BLE001
+                onto_by_sid = {}
+        return onto_by_sid
+
     liveness = _UsageLiveness(open_names, core_alive, tmux_name_for)
     try:
         sig = inspect.signature(record_reader.list_sessions)
-        accepts_liveness = "liveness" in sig.parameters or any(
+        has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
         )
-        cards = record_reader.list_sessions(
-            **({"liveness": liveness} if accepts_liveness else {}),
-        )
+        list_kwargs: dict[str, Any] = {}
+        if "liveness" in sig.parameters or has_var_kw:
+            list_kwargs["liveness"] = liveness
+        if "onto_by_sid" in sig.parameters or has_var_kw:
+            list_kwargs["onto_by_sid"] = _get_onto_by_sid()
+        cards = record_reader.list_sessions(**list_kwargs)
     except Exception:  # noqa: BLE001 — 会话目录不可读时降级，不阻断员工清单
         cards = []
 
@@ -393,24 +413,8 @@ def _compute_usage_counts_and_work_summary(
     now_s = time.time()
     now_ms = int(now_s * 1000)
 
-    onto_by_sid: dict[str, Any] | None = None
     probes: Any | None = None
     probes_loaded = False
-
-    def _get_onto_by_sid() -> dict[str, Any]:
-        nonlocal onto_by_sid
-        if onto_by_sid is None:
-            try:
-                from frago.session.service import get_default_session_service
-
-                onto_by_sid = {
-                    rec.session_id: rec
-                    for rec in get_default_session_service().list_sessions()
-                    if getattr(rec, "session_id", None)
-                }
-            except Exception:  # noqa: BLE001
-                onto_by_sid = {}
-        return onto_by_sid
 
     def _get_probes() -> Any | None:
         nonlocal probes, probes_loaded

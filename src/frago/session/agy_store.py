@@ -117,8 +117,24 @@ _TAIL_BYTES = 256 * 1024
 
 
 # ── 路径 ────────────────────────────────────────────────────────────
+_ORIG_PATH_HOME = Path.home
+_APP_DIR_CACHE_KEY: tuple[str, str, str, str] | None = None
+_APP_DIR_CACHE_VAL: Path | None = None
+_BRAIN_ROOT_PARENT: Path | None = None
+_BRAIN_ROOT_CACHE_VAL: Path | None = None
+
+
+def _app_dir_env_key() -> tuple[str, str, str, str]:
+    return (
+        os.environ.get("FRAGO_AGY_APP_DIR", ""),
+        os.environ.get("HOME", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("APPDATA", ""),
+    )
+
+
 def get_app_data_dir() -> Path:
-    """agy 的应用数据目录。
+    """agy 的应用数据目录（按环境变量签名缓存，消除高频 Path.home() 重复构造）。
 
     官方文档把它称为 app data directory，Antigravity CLI 在 POSIX 下是
     ``~/.gemini/antigravity-cli``。这里写死 CLI 那一份：frago 驱动的就是 CLI。
@@ -127,9 +143,19 @@ def get_app_data_dir() -> Path:
     在所有候选目录均未创建时，Windows 默认回退到 %LOCALAPPDATA%（或 %APPDATA%）
     标准路径，POSIX 默认返回 ~/.gemini/antigravity-cli。
     """
-    override = os.environ.get("FRAGO_AGY_APP_DIR")
+    global _APP_DIR_CACHE_KEY, _APP_DIR_CACHE_VAL
+    can_cache = Path.home == _ORIG_PATH_HOME
+    env_key = _app_dir_env_key()
+    if can_cache and env_key == _APP_DIR_CACHE_KEY and _APP_DIR_CACHE_VAL is not None:
+        return _APP_DIR_CACHE_VAL
+
+    override = env_key[0]
     if override:
-        return Path(override).expanduser()
+        resolved = Path(override).expanduser()
+        if can_cache:
+            _APP_DIR_CACHE_KEY = env_key
+            _APP_DIR_CACHE_VAL = resolved
+        return resolved
 
     if sys.platform == "win32":
         # 1. 优先探测 Windows 标准环境变量路径是否存在
@@ -138,20 +164,34 @@ def get_app_data_dir() -> Path:
             if val:
                 cand = Path(val) / "Gemini" / "antigravity-cli"
                 if cand.is_dir():
+                    if can_cache:
+                        _APP_DIR_CACHE_KEY = env_key
+                        _APP_DIR_CACHE_VAL = cand
                     return cand
 
         # 2. 其次探测用户主目录下的 ~/.gemini/antigravity-cli
         default_dir = Path.home() / ".gemini" / "antigravity-cli"
         if default_dir.is_dir():
+            if can_cache:
+                _APP_DIR_CACHE_KEY = env_key
+                _APP_DIR_CACHE_VAL = default_dir
             return default_dir
 
         # 3. 零先验未创建场景：Windows 默认回退标准 LOCALAPPDATA / APPDATA
         local_app_data = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
         if local_app_data:
-            return Path(local_app_data) / "Gemini" / "antigravity-cli"
-        return Path.home() / "AppData" / "Local" / "Gemini" / "antigravity-cli"
+            resolved = Path(local_app_data) / "Gemini" / "antigravity-cli"
+        else:
+            resolved = Path.home() / "AppData" / "Local" / "Gemini" / "antigravity-cli"
+        if can_cache:
+            _APP_DIR_CACHE_KEY = env_key
+            _APP_DIR_CACHE_VAL = resolved
+        return resolved
 
     default_dir = Path.home() / ".gemini" / "antigravity-cli"
+    if can_cache:
+        _APP_DIR_CACHE_KEY = env_key
+        _APP_DIR_CACHE_VAL = default_dir
     return default_dir
 
 
@@ -161,8 +201,15 @@ def is_agy_present() -> bool:
 
 
 def brain_root() -> Path:
-    """会话原文的根目录（不创建）。"""
-    return get_app_data_dir() / "brain"
+    """会话原文的根目录（不创建；按 app data dir 缓存）。"""
+    global _BRAIN_ROOT_PARENT, _BRAIN_ROOT_CACHE_VAL
+    app_dir = get_app_data_dir()
+    if app_dir == _BRAIN_ROOT_PARENT and _BRAIN_ROOT_CACHE_VAL is not None:
+        return _BRAIN_ROOT_CACHE_VAL
+    resolved = app_dir / "brain"
+    _BRAIN_ROOT_PARENT = app_dir
+    _BRAIN_ROOT_CACHE_VAL = resolved
+    return resolved
 
 
 def summaries_db_path() -> Path:

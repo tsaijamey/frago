@@ -694,7 +694,7 @@ def _parse_dispatch_ts(raw_ts: Any, fallback_mtime: float = 0.0) -> int:
 def latest_dispatch_parents_by_target(
     dispatch_dir: Path | None = None,
 ) -> dict[str, tuple[str, int]]:
-    """从权威异步派发账本反查每条 worker 的最新调用方归属。
+    """从权威异步派发账本反查每条 worker 的最新调用方归属（复用内存增量快照桶，零全盘重读）。
 
     返回 ``{target_session_id: (latest_caller_session_id, created_at_epoch)}``。
     按派发创建时刻 ``created_at``（同秒时按 ``turn_seq``、``job_id`` 递增）取最新一条，
@@ -707,36 +707,49 @@ def latest_dispatch_parents_by_target(
     )
     if not target_dir.is_dir():
         return {}
+    _refresh_dispatch_bucket(target_dir)
+    key = os.path.abspath(target_dir)
+    with _DISPATCH_INDEX_LOCK:
+        bucket = _DISPATCH_INDEX_BUCKETS.get(key)
+        if bucket is None:
+            return {}
+        if (
+            bucket.target_parents is not None
+            and bucket.target_parents_rev == bucket.entries_rev
+        ):
+            return dict(bucket.target_parents)
+        entries_snapshot = list(bucket.entries.items())
+        snap_rev = bucket.entries_rev
+
     best: dict[str, tuple[int, int, str, str]] = {}
-    for path in target_dir.glob("*.json"):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("读取派发单反查父会话归属失败：%s（%s）", path, exc)
-            continue
-        if not isinstance(raw, dict):
-            continue
-        kind = str(raw.get("kind") or "").strip().lower()
+    for name, snap in entries_snapshot:
+        job = snap.job
+        kind = str(job.kind or "").strip().lower()
         if kind not in ("worker", "employee"):
             continue
-        caller = str(raw.get("caller_session_id") or "").strip()
+        caller = str(job.caller_session_id or "").strip()
         if not caller:
             continue
-        fallback_mtime = 0.0
-        with contextlib.suppress(OSError):
-            fallback_mtime = path.stat().st_mtime
-        ts = _parse_dispatch_ts(raw.get("created_at"), fallback_mtime=fallback_mtime)
-        turn_seq = int(raw.get("turn_seq") or 0)
-        job_id = str(raw.get("job_id") or path.stem).strip()
+        fallback_mtime = snap.sig[0] / 1e9 if snap.sig[0] > 0 else 0.0
+        ts = _parse_dispatch_ts(job.created_at, fallback_mtime=fallback_mtime)
+        turn_seq = int(job.turn_seq or 0)
+        job_id = str(job.job_id or name[:-5]).strip()
         rank = (ts, turn_seq, job_id)
-        for key in ("target_session_id", "resume"):
-            child = str(raw.get(key) or "").strip()
+        for raw_child in (job.target_session_id, job.resume):
+            child = str(raw_child or "").strip()
             if not child or child == caller:
                 continue
             prev = best.get(child)
             if prev is None or rank >= (prev[0], prev[1], prev[2]):
                 best[child] = (ts, turn_seq, job_id, caller)
-    return {child: (item[3], item[0]) for child, item in best.items()}
+
+    result = {child: (item[3], item[0]) for child, item in best.items()}
+    with _DISPATCH_INDEX_LOCK:
+        live_bucket = _DISPATCH_INDEX_BUCKETS.get(key)
+        if live_bucket is not None and live_bucket.entries_rev == snap_rev:
+            live_bucket.target_parents = result
+            live_bucket.target_parents_rev = snap_rev
+    return dict(result)
 
 
 def _can_write_relation_ledger() -> bool:
@@ -792,19 +805,44 @@ class _DispatchDirBucket:
     initialized: bool = False
     entries: dict[str, _DispatchSnapshotEntry] = dataclasses.field(default_factory=dict)
     by_caller: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    active_names: set[str] = dataclasses.field(default_factory=set)
+    reconcile_names: set[str] = dataclasses.field(default_factory=set)
     deleted_gen: dict[str, int] = dataclasses.field(default_factory=dict)
     scan_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     dir_mtime_ns: int = 0
     last_full_scan_mono: float = 0.0
+    entries_rev: int = 0
+    sorted_jobs_rev: int = -1
+    sorted_jobs: list[AsyncDispatchJob] | None = None
+    target_parents_rev: int = -1
+    target_parents: dict[str, tuple[str, int]] | None = None
+
+
+def _needs_superseded_reconcile(job: AsyncDispatchJob) -> bool:
+    return job.status == "superseded" and (
+        (getattr(job, "delivery_state", "queued") or "queued") in ("queued", "delivering")
+    )
 
 
 def _rebuild_bucket_by_caller_locked(bucket: _DispatchDirBucket) -> None:
     by_caller: dict[str, set[str]] = {}
+    active_names: set[str] = set()
+    reconcile_names: set[str] = set()
     for name, entry in bucket.entries.items():
         cid = (entry.job.caller_session_id or "").strip()
         if cid:
             by_caller.setdefault(cid, set()).add(name)
+        if entry.job.status in _DISPATCH_ACTIVE_STATUSES:
+            active_names.add(name)
+            reconcile_names.add(name)
+        elif _needs_superseded_reconcile(entry.job):
+            reconcile_names.add(name)
     bucket.by_caller = by_caller
+    bucket.active_names = active_names
+    bucket.reconcile_names = reconcile_names
+    bucket.entries_rev += 1
+    bucket.sorted_jobs = None
+    bucket.target_parents = None
 
 
 def _update_bucket_entry_locked(
@@ -819,6 +857,8 @@ def _update_bucket_entry_locked(
             bucket.by_caller[old_cid].discard(name)
             if not bucket.by_caller[old_cid]:
                 bucket.by_caller.pop(old_cid, None)
+        bucket.active_names.discard(name)
+        bucket.reconcile_names.discard(name)
     if new_entry is None:
         bucket.entries.pop(name, None)
     else:
@@ -826,10 +866,27 @@ def _update_bucket_entry_locked(
         new_cid = (new_entry.job.caller_session_id or "").strip()
         if new_cid:
             bucket.by_caller.setdefault(new_cid, set()).add(name)
+        if new_entry.job.status in _DISPATCH_ACTIVE_STATUSES:
+            bucket.active_names.add(name)
+            bucket.reconcile_names.add(name)
+        elif _needs_superseded_reconcile(new_entry.job):
+            bucket.reconcile_names.add(name)
+    bucket.entries_rev += 1
+    bucket.sorted_jobs = None
+    bucket.target_parents = None
+
+
+def _get_sorted_bucket_jobs_locked(bucket: _DispatchDirBucket) -> list[AsyncDispatchJob]:
+    if bucket.sorted_jobs is not None and bucket.sorted_jobs_rev == bucket.entries_rev:
+        return list(bucket.sorted_jobs)
+    ordered = [bucket.entries[name].job for name in sorted(bucket.entries)]
+    bucket.sorted_jobs = ordered
+    bucket.sorted_jobs_rev = bucket.entries_rev
+    return list(ordered)
 
 
 _DISPATCH_FAST_PATH_MIN_ENTRIES = 64
-_DISPATCH_FULL_SCAN_INTERVAL_S = 5.0
+_DISPATCH_FULL_SCAN_INTERVAL_S = 120.0
 _DISPATCH_ACTIVE_STATUSES = frozenset({"pending", "running", "delivering"})
 
 
@@ -903,6 +960,7 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
         now_mono = time.monotonic()
         with _DISPATCH_INDEX_LOCK:
             prev_entries = dict(orig_bucket.entries)
+            prev_active_names = list(orig_bucket.active_names)
             scan_gen = _DISPATCH_WRITE_GEN
             can_fast_recheck = (
                 orig_bucket.initialized
@@ -912,15 +970,15 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
             )
 
         if can_fast_recheck:
-            # 大目录快速增量路径（0 sidecar 文件）：目录 mtime 未变且在 5s 对账窗内，
-            # 仅对当前活跃（非终态）任务单做 stat() 校验，避免每 2s 巡检重复对数千个历史终态文件 scandir+stat。
+            # 大目录快速增量路径（0 sidecar 文件）：目录 mtime 未变且在对账窗内，
+            # 仅对当前活跃（非终态）任务单做 stat() 校验，避免重复遍历数千个历史终态文件。
             updated_entries: dict[str, _DispatchSnapshotEntry] = {}
             removed_names: set[str] = set()
-            fast_hits = 0
+            fast_hits = max(0, len(prev_entries) - len(prev_active_names))
             fast_reloads = 0
-            for name, cached in prev_entries.items():
-                if cached.job.status not in _DISPATCH_ACTIVE_STATUSES:
-                    fast_hits += 1
+            for name in prev_active_names:
+                cached = prev_entries.get(name)
+                if cached is None:
                     continue
                 fpath = root / name
                 try:
@@ -951,7 +1009,7 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
                         live = orig_bucket.entries.get(name)
                         if live is None or live.written_gen <= scan_gen:
                             _update_bucket_entry_locked(orig_bucket, name, new_entry)
-                    return [orig_bucket.entries[name].job for name in sorted(orig_bucket.entries)]
+                    return _get_sorted_bucket_jobs_locked(orig_bucket)
                 merged = dict(prev_entries)
                 for name in removed_names:
                     merged.pop(name, None)
@@ -1009,12 +1067,20 @@ def _refresh_dispatch_bucket(root: Path) -> list[AsyncDispatchJob]:
                         new_entries[name] = live_entry
             elif orig_bucket.deleted_gen:
                 orig_bucket.deleted_gen.clear()
-            orig_bucket.entries = new_entries
-            _rebuild_bucket_by_caller_locked(orig_bucket)
+            entries_unchanged = (
+                orig_bucket.initialized
+                and reloads == 0
+                and misses == 0
+                and len(new_entries) == len(prev_entries)
+                and scan_gen == _DISPATCH_WRITE_GEN
+            )
+            if not entries_unchanged:
+                orig_bucket.entries = new_entries
+                _rebuild_bucket_by_caller_locked(orig_bucket)
             orig_bucket.initialized = True
             orig_bucket.dir_mtime_ns = cur_dir_mtime_ns
             orig_bucket.last_full_scan_mono = time.monotonic()
-            return [new_entries[name].job for name in sorted(new_entries)]
+            return _get_sorted_bucket_jobs_locked(orig_bucket)
 
 
 def _refresh_dispatch_bucket_for_caller(root: Path, caller_session_id: str) -> list[AsyncDispatchJob]:
@@ -1159,11 +1225,17 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
     """持久化异步派发任务单（fsync 原子写盘、更新活跃索引与水标并写通内存快照）。"""
     job.updated_at = _utc_now()
     path = dispatch_store_dir() / f"{job.job_id}.json"
+    before_dir_mtime_ns: int | None = None
+    with contextlib.suppress(OSError):
+        before_dir_mtime_ns = os.stat(path.parent).st_mtime_ns
     atomic_write_text(
         path,
         json.dumps(job.to_dict(), ensure_ascii=False, indent=2) + "\n",
         save_lkg=False,
     )
+    after_dir_mtime_ns: int | None = None
+    with contextlib.suppress(OSError):
+        after_dir_mtime_ns = os.stat(path.parent).st_mtime_ns
     if (job.caller_session_id or "").strip():
         try:
             bump_caller_inbox_rev(job.caller_session_id)
@@ -1203,6 +1275,13 @@ def save_dispatch_job(job: AsyncDispatchJob) -> Path:
                     written_gen=gen,
                 ),
             )
+            if (
+                bucket.initialized
+                and before_dir_mtime_ns is not None
+                and after_dir_mtime_ns is not None
+                and bucket.dir_mtime_ns == before_dir_mtime_ns
+            ):
+                bucket.dir_mtime_ns = after_dir_mtime_ns
             _DISPATCH_CACHE_STATS["write_throughs"] += 1
     try:
         _sync_active_dispatch_index_for_job(job)
@@ -2674,6 +2753,22 @@ def list_dispatch_jobs(
         return []
     if caller_session_id:
         source_jobs = _refresh_dispatch_bucket_for_caller(root, caller_session_id)
+    elif active_only:
+        _refresh_dispatch_bucket(root)
+        key = os.path.abspath(root)
+        with _DISPATCH_INDEX_LOCK:
+            bucket = _DISPATCH_INDEX_BUCKETS.get(key)
+            if bucket is None:
+                source_jobs = []
+            else:
+                target_names = (
+                    bucket.reconcile_names if _reconcile else bucket.active_names
+                )
+                source_jobs = [
+                    bucket.entries[name].job
+                    for name in sorted(target_names)
+                    if name in bucket.entries
+                ]
     else:
         source_jobs = _refresh_dispatch_bucket(root)
     jobs: list[AsyncDispatchJob] = []

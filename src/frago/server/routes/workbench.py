@@ -2104,12 +2104,20 @@ async def _collect_workbench_session_rows_impl(
         get_default_session_service,
     )
 
-    # 一次问清哪些 tmux 会话与 CoreAgent 场次还活着，并作为真实存活映射传入 record_reader，
-    # 防止无 liveness 调用把刚 start_turn() 的新轮次反手覆写回 error 或被 90 秒窗口吞掉 error。
-    open_names, core_alive = await asyncio.gather(
-        asyncio.to_thread(tsvc.open_session_names),
-        asyncio.to_thread(coreagent_runner.live_states),
+    # 一次问清存活态、本体全表与轻量元数据，并把 onto_by_sid 透传给 record_reader.list_sessions，
+    # 彻底消除原先连续调用 2 遍全表 8,955 行 onto_svc.list_sessions() 的重复扫库。
+    onto_svc = get_default_session_service()
+    open_names, core_alive, onto_records, titles, local_ops_ids, employee_posts = (
+        await asyncio.gather(
+            asyncio.to_thread(tsvc.open_session_names),
+            asyncio.to_thread(coreagent_runner.live_states),
+            asyncio.to_thread(onto_svc.list_sessions),
+            asyncio.to_thread(workbench_titles.load),
+            asyncio.to_thread(workbench_groups.local_ops_session_ids),
+            asyncio.to_thread(list_posts),
+        )
     )
+    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     now_s = time.time()
     live_tmux_ids = {
         n[len("frago-agent-") :] for n in open_names if n.startswith("frago-agent-")
@@ -2130,15 +2138,9 @@ async def _collect_workbench_session_rows_impl(
         list_kwargs["liveness"] = liveness
     if "probes" in sig.parameters or has_var_kw:
         list_kwargs["probes"] = probes
+    if "onto_by_sid" in sig.parameters or has_var_kw:
+        list_kwargs["onto_by_sid"] = onto_by_sid
     cards = await asyncio.to_thread(record_reader.list_sessions, **list_kwargs)
-    onto_svc = get_default_session_service()
-    onto_records, titles, local_ops_ids, employee_posts = await asyncio.gather(
-        asyncio.to_thread(onto_svc.list_sessions),
-        asyncio.to_thread(workbench_titles.load),
-        asyncio.to_thread(workbench_groups.local_ops_session_ids),
-        asyncio.to_thread(list_posts),
-    )
-    onto_by_sid = {rec.session_id: rec for rec in onto_records if rec.session_id}
     return await _finalize_workbench_rows(
         cards=cards,
         open_names=open_names,

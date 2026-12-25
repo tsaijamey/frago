@@ -60,9 +60,10 @@ DISPATCH_PARENT_HISTORY_LIMIT = 20
 DEFAULT_MAX_POOL_SIZE = 8
 DEFAULT_POOL_IDLE_TIMEOUT_S = 60.0
 
-_SCHEMA_VERSION = "2"
+_SCHEMA_VERSION = "3"
 _MIGRATION_META_KEY = "migrated_from_json_v1"
 _BACKFILL_V2_META_KEY = "backfilled_channel_conversations_v2"
+_RELATIONS_VERSION_META_KEY = "relations_version"
 
 _CHANNEL_BINDING_SPECS: tuple[tuple[str, str, str], ...] = (
     ("agy-sessions.json", "agy_conversation_id", "agy"),
@@ -190,6 +191,9 @@ CREATE INDEX IF NOT EXISTS idx_state_lifecycle ON session_state(lifecycle_state)
 CREATE INDEX IF NOT EXISTS idx_state_updated ON session_state(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rel_parent ON session_relations(parent_session_id);
 CREATE INDEX IF NOT EXISTS idx_rel_kind ON session_relations(relation_kind);
+CREATE INDEX IF NOT EXISTS idx_rel_created_at ON session_relations(created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_rel_parent_created ON session_relations(parent_session_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_rel_kind_created ON session_relations(relation_kind, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_state ON channel_conversations(state);
 CREATE INDEX IF NOT EXISTS idx_chan_conv_active_sid ON channel_conversations(active_session_id);
 CREATE INDEX IF NOT EXISTS idx_chan_gen_session ON channel_conversation_generations(session_id);
@@ -930,6 +934,45 @@ class SessionOntologyStore:
         with self._write_gen_lock:
             self._local_write_gen += 1
 
+    @staticmethod
+    def _bump_relations_version_unlocked(conn: sqlite3.Connection) -> None:
+        """Atomically increment ``store_meta['relations_version']`` inside an active SQLite write tx.
+
+        Follows OntoClean ``+R`` / ``~R`` separation: bumped ONLY when rigid lineage
+        (``session_relations``, ``sessions.origin``, ``sessions.is_worker``,
+        ``sessions.clone_depth``, or ``sessions.employee_id``) changes. High-frequency
+        volatile ``session_state`` writes NEVER touch this counter.
+        """
+        conn.execute(
+            """
+            INSERT INTO store_meta(key, value) VALUES (?, '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """,
+            (_RELATIONS_VERSION_META_KEY,),
+        )
+
+    @staticmethod
+    def _record_affects_relations_version(
+        existing: SessionOntologyRecord | None,
+        record: SessionOntologyRecord,
+    ) -> bool:
+        """Return True iff persisting *record* modifies rigid origin/worker/relation metadata."""
+        if existing is None:
+            return True
+        if (
+            existing.origin != record.origin
+            or existing.is_worker != record.is_worker
+            or existing.parent_session_id != record.parent_session_id
+            or existing.relation_kind != record.relation_kind
+            or existing.clone_depth != record.clone_depth
+            or existing.employee_id != record.employee_id
+        ):
+            return True
+        for key in ("anchor", "note", "closed_at", "closed_by", "parent_updated_at"):
+            if existing.extra.get(key) != record.extra.get(key):
+                return True
+        return False
+
     def pool_stats(self) -> dict[str, int]:
         """Return bounded SQLite connection pool occupancy metrics (diagnostic/test helper)."""
         with self._pool_lock:
@@ -1425,17 +1468,18 @@ class SessionOntologyStore:
         return inserted
 
     def _run_v2_migration_if_needed(self, conn: sqlite3.Connection) -> None:
-        """Idempotently upgrade schema_version to v2 and run one-shot lossless G1 backfill."""
+        """Idempotently upgrade schema_version to v3 (v2 G1 backfill + v3 relation indexes/meta)."""
         meta_rows = {
             str(r[0]): str(r[1])
             for r in conn.execute(
-                "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?)",
-                (_BACKFILL_V2_META_KEY,),
+                "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?, ?)",
+                (_BACKFILL_V2_META_KEY, _RELATIONS_VERSION_META_KEY),
             ).fetchall()
         }
         if (
             meta_rows.get("schema_version") == _SCHEMA_VERSION
             and _BACKFILL_V2_META_KEY in meta_rows
+            and _RELATIONS_VERSION_META_KEY in meta_rows
         ):
             return
 
@@ -1444,16 +1488,21 @@ class SessionOntologyStore:
             in_tx = {
                 str(r[0]): str(r[1])
                 for r in conn.execute(
-                    "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?)",
-                    (_BACKFILL_V2_META_KEY,),
+                    "SELECT key, value FROM store_meta WHERE key IN ('schema_version', ?, ?)",
+                    (_BACKFILL_V2_META_KEY, _RELATIONS_VERSION_META_KEY),
                 ).fetchall()
             }
             if (
                 in_tx.get("schema_version") == _SCHEMA_VERSION
                 and _BACKFILL_V2_META_KEY in in_tx
+                and _RELATIONS_VERSION_META_KEY in in_tx
             ):
                 return
             self._ensure_v2_columns(conn)
+            conn.execute(
+                "INSERT OR IGNORE INTO store_meta(key, value) VALUES (?, '0')",
+                (_RELATIONS_VERSION_META_KEY,),
+            )
             conn.execute(
                 "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
                 ("schema_version", _SCHEMA_VERSION),
@@ -1477,6 +1526,10 @@ class SessionOntologyStore:
                     for stmt in ddl_statements:
                         conn.execute(stmt)
                     self._ensure_v2_columns(conn)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO store_meta(key, value) VALUES (?, '0')",
+                        (_RELATIONS_VERSION_META_KEY,),
+                    )
             except sqlite3.DatabaseError as exc:
                 raise ProtectedFileReadError(
                     f"Refusing destructive reset because SQLite session store {self.db_path} failed schema init: {exc}"
@@ -1514,6 +1567,7 @@ class SessionOntologyStore:
             if merged:
                 for rec in merged.values():
                     self._upsert_full_record_unlocked(conn, rec, overwrite=False)
+                self._bump_relations_version_unlocked(conn)
 
             conn.execute(
                 "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
@@ -1589,6 +1643,8 @@ class SessionOntologyStore:
                         # Merge missing branch close/anchor if legacy carries it
                         _keep_closed_branch(rec, existing)
                         self._upsert_full_record_unlocked(conn, existing, overwrite=True)
+                if imported > 0 or raw_legacy:
+                    self._bump_relations_version_unlocked(conn)
                 conn.execute(
                     "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, ?)",
                     (meta_key, str(int(time.time()))),
@@ -1885,6 +1941,26 @@ class SessionOntologyStore:
                 gen = self._local_write_gen
         return (ino, ext_gen, gen)
 
+    def relations_version(self) -> tuple[int | None, int]:
+        """Return `(db_ino, relations_version)` via O(1) PK lookup on `store_meta`.
+
+        Unlike ``data_version()``, this monotonic watermark is immune to high-frequency
+        ``~R`` ``session_state`` updates (e.g. ``increment_step``, lifecycle transitions)
+        and advances ONLY when ``session_relations`` or rigid session origin/worker
+        attributes change, across both local and external processes.
+        """
+        if not self._has_any_backing_file():
+            return (None, 0)
+        with self._borrow_conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM store_meta WHERE key = ?",
+                (_RELATIONS_VERSION_META_KEY,),
+            ).fetchone()
+            ver = int(row[0]) if row is not None else 0
+            sig = self._file_sig(self.db_path)
+            ino = sig[2] if sig is not None else None
+        return (ino, ver)
+
     def get(self, session_id: str) -> SessionOntologyRecord | None:
         """Fetch a session record by session_id."""
         clean_id = str(session_id or "").strip()
@@ -2009,7 +2085,10 @@ class SessionOntologyStore:
                     record.context_window = existing.context_window
                     record.watermark_updated_at = existing.watermark_updated_at
             record.updated_at = int(time.time())
+            affects_rel = self._record_affects_relations_version(existing, record)
             self._upsert_full_record_unlocked(conn, record, overwrite=True)
+            if affects_rel:
+                self._bump_relations_version_unlocked(conn)
         return True
 
     def upsert_relation(self, record: SessionOntologyRecord) -> bool:
@@ -2028,6 +2107,7 @@ class SessionOntologyStore:
                     record.parent_session_id = None
                 record.updated_at = int(time.time())
                 self._upsert_full_record_unlocked(conn, record, overwrite=True)
+                self._bump_relations_version_unlocked(conn)
                 return True
 
             changed = False
@@ -2116,6 +2196,7 @@ class SessionOntologyStore:
                 return True
             existing.updated_at = max(int(existing.updated_at or 0), int(time.time()))
             self._upsert_full_record_unlocked(conn, existing, overwrite=True)
+            self._bump_relations_version_unlocked(conn)
             return True
 
     def start_turn(
@@ -2478,6 +2559,8 @@ class SessionOntologyStore:
                 rec.updated_at = max(int(rec.updated_at or 0), now_ts)
                 self._upsert_full_record_unlocked(conn, rec, overwrite=True)
                 changed += 1
+            if changed > 0:
+                self._bump_relations_version_unlocked(conn)
         return changed
 
     def increment_step(self, session_id: str) -> int:
@@ -2536,6 +2619,7 @@ class SessionOntologyStore:
                 "UPDATE session_state SET updated_at = ? WHERE session_id = ?",
                 (rec.updated_at, clean_id),
             )
+            self._bump_relations_version_unlocked(conn)
             return rec
 
     def schema_version(self) -> str:

@@ -846,20 +846,24 @@ def _index_stamp(
     dispatch_stamp: tuple[int, int, int] | None = None,
 ) -> tuple[
     str | None,
-    tuple[int | None, int, int] | None,
+    tuple[int | None, int] | None,
     tuple[int, int, int] | None,
     tuple[tuple[int, int] | None, ...],
 ]:
-    """合并 SQLite 单库 `PRAGMA data_version` 指纹、异步派发目录指纹与认领绑定表指纹。"""
+    """合并 SQLite 单库 `store_meta['relations_version']` 刚性血缘水印、异步派发目录指纹与认领绑定表指纹。
+
+    遵循 OntoClean ``+R`` / ``~R`` 刚性分层：高频 ``session_state`` 步数与生命周期状态写入
+    不递增 ``relations_version``，杜绝日志流写入击穿出身索引缓存。
+    """
     db_key: str | None = None
-    db_ver: tuple[int | None, int, int] | None = None
+    rel_ver: tuple[int | None, int] | None = None
     with contextlib.suppress(Exception):
         store = _get_store()
         db_key = str(store.db_path)
-        db_ver = store.data_version()
+        rel_ver = store.relations_version()
     if dispatch_stamp is None and dispatch_dir is not None:
         dispatch_stamp = _async_dispatch_stamp(dispatch_dir)
-    return (db_key, db_ver, dispatch_stamp, _bindings_stamp())
+    return (db_key, rel_ver, dispatch_stamp, _bindings_stamp())
 
 
 _memo: tuple[
@@ -867,7 +871,7 @@ _memo: tuple[
     OriginIndex,
     tuple[
         str | None,
-        tuple[int | None, int, int] | None,
+        tuple[int | None, int] | None,
         tuple[int, int, int] | None,
         tuple[tuple[int, int] | None, ...],
     ],
@@ -880,7 +884,7 @@ def load_origin_index(
     now: float | None = None,
     use_memo: bool = True,
 ) -> OriginIndex:
-    """取出身索引。基于 SQLite WAL 单次索引查询与 `PRAGMA data_version` 缓存失效。"""
+    """取出身索引。基于 SQLite WAL 索引查询与 ``relations_version`` 刚性水印缓存失效。"""
     global _memo
     clock = _now() if now is None else now
     dispatch_dir = _async_dispatch_root()

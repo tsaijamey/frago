@@ -1797,6 +1797,7 @@ class SessionOntologyService:
             """,
             (to_session_id, from_session_id, note, now_ts, now_ts),
         )
+        SessionOntologyStore._bump_relations_version_unlocked(conn)
 
     @ontological_action(_ROLLOVER_CHANNEL_SESSION_CONTRACT)
     def rollover_channel_session(

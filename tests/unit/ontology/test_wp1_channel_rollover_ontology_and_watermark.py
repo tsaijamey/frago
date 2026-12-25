@@ -434,9 +434,9 @@ class TestSqliteSchemaV2MigrationAndBackfill:
             encoding="utf-8",
         )
 
-        # 1st open triggers v1 -> v2 upgrade and lossless G1 backfill
+        # 1st open triggers v1 -> v2 -> v3 upgrade and lossless G1 backfill
         store = SessionOntologyStore(db_path)
-        assert store.schema_version() == "2"
+        assert store.schema_version() == "3"
 
         convs = {c["conv_key"]: c for c in store.list_channel_conversations()}
         assert set(convs) == {
@@ -518,7 +518,7 @@ class TestSqliteSchemaV2MigrationAndBackfill:
 
         # Re-open idempotent
         store2 = SessionOntologyStore(db_path)
-        assert store2.schema_version() == "2"
+        assert store2.schema_version() == "3"
         assert len(store2.get_channel_conversation_generations("feishu:cli_bot:oc_agy1")) == 1
         store2.close()
 

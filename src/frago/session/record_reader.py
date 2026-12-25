@@ -671,12 +671,20 @@ def _codex_cards(
     return _cards_from_codex_rows(metas, entries, origins, liveness=liveness)
 
 
-def _agy_moment(conv: agy_store.AgyConversation, *, last_reply_ts: float | None = None) -> float | None:
+def _agy_moment(
+    conv: agy_store.AgyConversation,
+    *,
+    last_reply_ts: float | None = None,
+    transcript_mtime: float | None = None,
+    has_transcript_mtime: bool = False,
+) -> float | None:
     """取 agy 会话最后活动时刻：综合摘要库、实时转录文件修改时间与最后回复时间取最大值。
 
     Antigravity 在对话进行中实时追加 ``transcript.jsonl``，但 SQLite 摘要库的
     ``last_modified_time`` 常滞后数分钟甚至数小时；只取摘要库会导致
     ``last_active_at < last_reply_at`` 倒挂，并触发非 tmux 活跃会话误报异常中断。
+    调用方若已从 :func:`agy_tail_signals` 透传 ``transcript_mtime``（``has_transcript_mtime=True``），
+    直接复用该值，避免对上千场会话重复执行第二遍 ``os.stat()``。
     """
     candidates: list[float] = []
     for candidate in (conv.last_modified, conv.last_user_input):
@@ -684,12 +692,16 @@ def _agy_moment(conv: agy_store.AgyConversation, *, last_reply_ts: float | None 
             candidates.append(float(candidate))
     if last_reply_ts is not None and last_reply_ts > 0:
         candidates.append(float(last_reply_ts))
-    try:
-        t_mtime = agy_store.transcript_path(conv.conversation_id).stat().st_mtime
-        if t_mtime > 0:
-            candidates.append(float(t_mtime))
-    except OSError:
-        pass
+    if has_transcript_mtime:
+        if transcript_mtime is not None and transcript_mtime > 0:
+            candidates.append(float(transcript_mtime))
+    else:
+        try:
+            t_mtime = agy_store.transcript_path(conv.conversation_id).stat().st_mtime
+            if t_mtime > 0:
+                candidates.append(float(t_mtime))
+        except OSError:
+            pass
     return max(candidates) if candidates else None
 
 
@@ -705,7 +717,12 @@ def _cards_from_agy_convs(
         cid = conv.conversation_id
         entry = entries.get(cid)
         tail = entry.tail if entry is not None else TailSignals()
-        moment = _agy_moment(conv, last_reply_ts=tail.last_reply_ts)
+        moment = _agy_moment(
+            conv,
+            last_reply_ts=tail.last_reply_ts,
+            transcript_mtime=entry.transcript_mtime if entry is not None else None,
+            has_transcript_mtime=entry is not None,
+        )
         if moment is None:
             logger.debug("agy conversation %s has neither a timestamp nor a transcript", cid)
             continue
@@ -762,7 +779,16 @@ def _agy_cards(
     那是一条空壳会话（agy 连一次输入都没记下），摆出来就是一张时刻为 0 的卡。
     """
     convs = agy_store.list_conversations()
-    entries = session_index.agy_tail_signals(convs, translate_fn=translate_agy_session)
+    active_ids = (
+        {sid for sid, alive in liveness.items() if alive}
+        if liveness is not None
+        else None
+    )
+    entries = session_index.agy_tail_signals(
+        convs,
+        translate_fn=translate_agy_session,
+        active_ids=active_ids,
+    )
     return _cards_from_agy_convs(convs, entries, origins, liveness=liveness)
 
 
@@ -864,6 +890,7 @@ def list_sessions(
     liveness: Mapping[str, bool] | None = None,
     *,
     probes: Any | None = None,
+    onto_by_sid: Mapping[str, Any] | None = None,
 ) -> list[SessionCard]:
     """五家的会话合并成一份清单，按创建时刻倒序（见 :func:`sort_key`）。
 
@@ -892,7 +919,12 @@ def list_sessions(
         )
     # 同刻时按会话编号定序，让同一份数据两次调用的结果一致。
     cards.sort(key=lambda card: (sort_key(card), card.session_id), reverse=True)
-    return _apply_ontology_alignment(cards, liveness=liveness, probes=probes)
+    return _apply_ontology_alignment(
+        cards,
+        liveness=liveness,
+        probes=probes,
+        onto_by_sid=onto_by_sid,
+    )
 
 
 def list_sessions_for_ids(
