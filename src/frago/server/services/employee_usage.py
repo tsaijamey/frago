@@ -12,11 +12,13 @@ Truth source hierarchy (no fragile sidecar state; strictly in-process memory SWR
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import os
 import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from typing import Any
 
@@ -55,6 +57,18 @@ _inflight_event: threading.Event | None = None
 _inflight_result: _SnapshotTuple | None = None
 _inflight_error: BaseException | None = None
 _bg_refresh_keys: set[tuple[tuple[str, str, str], tuple[tuple[str, tuple[str, ...]], ...]]] = set()
+_bg_refresh_executor: ThreadPoolExecutor | None = None
+
+
+def shutdown_background_executor(*, wait: bool = False) -> None:
+    """Shut down the shared single-worker SWR refresh executor on server teardown."""
+    global _bg_refresh_executor
+    with _lock:
+        executor = _bg_refresh_executor
+        _bg_refresh_executor = None
+    if executor is not None:
+        with contextlib.suppress(Exception):
+            executor.shutdown(wait=wait, cancel_futures=True)
 
 
 def _env_key() -> tuple[str, str, str]:
@@ -1128,12 +1142,19 @@ def _schedule_background_refresh(
     sig: tuple[tuple[str, tuple[str, ...]], ...],
     records: tuple[EmployeePostRecord, ...],
 ) -> bool:
-    """Singleflight 后台异步刷新进程内内存快照；同 key 已在飞则合并跳过。"""
+    """Singleflight 后台异步刷新进程内内存快照；复用常驻单线程执行器避免短命线程抖动。"""
+    global _bg_refresh_executor
     key = (env, sig)
     with _lock:
         if key in _bg_refresh_keys or _inflight_key == key:
             return False
         _bg_refresh_keys.add(key)
+        if _bg_refresh_executor is None:
+            _bg_refresh_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="frago-employee-usage-swr",
+            )
+        executor = _bg_refresh_executor
 
     def _worker() -> None:
         try:
@@ -1148,12 +1169,12 @@ def _schedule_background_refresh(
             with _lock:
                 _bg_refresh_keys.discard(key)
 
-    thread = threading.Thread(
-        target=_worker,
-        name="frago-employee-usage-swr",
-        daemon=True,
-    )
-    thread.start()
+    try:
+        executor.submit(_worker)
+    except RuntimeError:
+        with _lock:
+            _bg_refresh_keys.discard(key)
+        return False
     return True
 
 

@@ -529,6 +529,22 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     # 常驻的 CoreAgent 会话进程也收掉（关 stdin 让内核自己退，见 coreagent_runner）
     coreagent_runner.shutdown()
 
+    # 统一回收定时轮、常驻后台执行器与 SQLite 会话本体连接池，确保优雅停机零句柄滞留
+    with contextlib.suppress(Exception):
+        from frago.server.services.timer_wheel import shutdown_default_timer_scheduler
+
+        shutdown_default_timer_scheduler(wait=False)
+    with contextlib.suppress(Exception):
+        from frago.server.services import employee_usage
+
+        employee_usage.shutdown_background_executor(wait=False)
+    with contextlib.suppress(Exception):
+        workbench_queue.shutdown_patrol_executor(wait=False)
+    with contextlib.suppress(Exception):
+        from frago.session.store import reset_default_session_store_cache
+
+        reset_default_session_store_cache()
+
 
 async def _start_ingestion_scheduler(logger):
     """Initialize the task ingestion scheduler (always registered for hot-reload) and start if enabled."""

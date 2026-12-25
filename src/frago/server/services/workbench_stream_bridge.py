@@ -21,6 +21,7 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+from frago.server.services.timer_wheel import TimerHandle, get_default_timer_scheduler
 from frago.server.websocket import create_message, manager
 from frago.session.opencode_stream import OpencodeStream
 from frago.session.stream import SessionStream
@@ -75,8 +76,8 @@ class WorkbenchStreamBridge:
         self._opened: OrderedDict[str, None] = OrderedDict()
         # 游标后已发生、尚未触发成组总结的对话块计数（session_id → count）。
         self._pending_blocks: dict[str, int] = {}
-        # 凑不够成组数量但会话已停下时的时间维度兜底定时器（session_id → Timer）。
-        self._settle_timers: dict[str, threading.Timer] = {}
+        # 凑不够成组数量但会话已停下时的时间维度兜底定时器（session_id → TimerHandle）。
+        self._settle_timers: dict[str, TimerHandle] = {}
         self._settle_timeout_s: float = 10.0
         # 会话单调轮次序号（session_id -> turn_seq），防止迟到 turn_complete 误触发旧轮结算。
         self._turn_seq_by_session: dict[str, int] = {}
@@ -282,15 +283,16 @@ class WorkbenchStreamBridge:
         if self._settle_timeout_s <= 0:
             self._on_settle_timeout(session_id)
             return
-        timer = threading.Timer(
-            self._settle_timeout_s,
-            self._on_settle_timeout,
-            args=(session_id,),
-        )
-        timer.daemon = True
         with self._lock:
+            old = self._settle_timers.pop(session_id, None)
+            timer = get_default_timer_scheduler().schedule(
+                self._settle_timeout_s,
+                self._on_settle_timeout,
+                args=(session_id,),
+            )
             self._settle_timers[session_id] = timer
-        timer.start()
+        if old is not None:
+            old.cancel()
 
     def _on_settle_timeout(self, session_id: str) -> None:
         from frago.server.services.session_observer import SETTLE_TRIGGER

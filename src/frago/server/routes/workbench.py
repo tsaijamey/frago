@@ -5694,7 +5694,11 @@ def _ensure_watching(session_id: str) -> None:
 
 
 def _keep_watching_only(session_ids: set[str]) -> None:
-    """只留这几场的监听，其余撤掉，并顺带巡检存在待发队列的后台会话。撤不掉不打断取清单。"""
+    """只留这几场的监听，其余撤掉，并确保活跃待发队列会话保持监听。
+
+    注：不再在此重复派生一次性 ``workbench-queue-patrol`` 线程——常驻的
+    :class:`WorkbenchQueuePatrolService` 已在服务端每 2 秒统一巡检活跃队列。
+    """
     try:
         from frago.server.services.workbench_stream_bridge import (
             WorkbenchStreamBridge,
@@ -5709,7 +5713,6 @@ def _keep_watching_only(session_ids: set[str]) -> None:
             ]
         for sid in queued_alive:
             bridge.ensure_watching(sid)
-        workbench_queue.patrol_active_queues_async()
     except Exception:
         import logging
 

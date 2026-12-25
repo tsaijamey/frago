@@ -31,6 +31,63 @@ from frago.server.utils import (
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_NOFILE_SOFT_LIMIT = 16384
+
+
+def ensure_nofile_rlimit(target: int = DEFAULT_NOFILE_SOFT_LIMIT) -> tuple[int, int] | None:
+    """Raise POSIX ``RLIMIT_NOFILE`` soft limit at server startup when below *target*.
+
+    macOS LaunchAgents inherit a default soft limit of 256 file descriptors,
+    which leaves zero-prior installations vulnerable to ``EMFILE`` under normal
+    concurrent WebUI / SQLite / WebSocket load. This helper raises the soft
+    limit safely without ever failing startup on Windows or restricted containers.
+    """
+    try:
+        import resource
+    except ImportError:
+        return None
+
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except (OSError, ValueError):
+        return None
+
+    desired = max(256, int(target))
+    if soft >= desired:
+        return (soft, hard)
+
+    unlimited = getattr(resource, "RLIM_INFINITY", -1)
+    effective_hard = desired if hard in (unlimited, -1) else min(desired, hard)
+    if effective_hard <= soft:
+        return (soft, hard)
+
+    candidates: list[int] = [effective_hard]
+    for fallback in (8192, 4096, 2048, 1024):
+        if soft < fallback < effective_hard:
+            candidates.append(fallback)
+
+    for candidate in candidates:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (candidate, hard))
+            new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            logger.info(
+                "Raised RLIMIT_NOFILE soft limit from %d to %d (hard=%d)",
+                soft,
+                new_soft,
+                new_hard,
+            )
+            return (new_soft, new_hard)
+        except (OSError, ValueError):
+            continue
+
+    logger.debug(
+        "Unable to raise RLIMIT_NOFILE soft limit from %d (hard=%d, target=%d)",
+        soft,
+        hard,
+        desired,
+    )
+    return (soft, hard)
+
 
 def open_browser(url: str, delay: float = 0.5) -> None:
     """Open the browser after a short delay.
@@ -85,6 +142,9 @@ def run_server(
             format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
             stream=sys.stderr,
         )
+
+    # Raise low POSIX soft FD limits (e.g., macOS LaunchAgent default 256) early.
+    ensure_nofile_rlimit()
 
     # Port availability check
     if not is_port_available(port, host):
@@ -367,6 +427,10 @@ def run_daemon_server() -> None:
 
     log_config = _build_daemon_log_config(str(log_file))
     logging.config.dictConfig(log_config)
+
+    # Raise low POSIX soft FD limits (e.g., macOS LaunchAgent default 256) as soon
+    # as daemon logging is ready, before any state migration or DB/socket open.
+    ensure_nofile_rlimit()
 
     # Tighten what earlier versions left world-readable, and say so loudly if
     # this looks like a reverse-proxy deployment that has not disabled
