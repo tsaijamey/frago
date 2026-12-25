@@ -26,12 +26,13 @@ import shutil
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 import requests
+
+from frago.server.services.io_pool import get_shared_io_executor
 
 logger = logging.getLogger(__name__)
 
@@ -411,8 +412,9 @@ class EnvironmentService:
     def _collect_local(self, items: list[Item], refresh: bool) -> dict[str, str | None]:
         if not refresh and self._local and time.time() - self._local_at < LOCAL_TTL_SECONDS:
             return self._local
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            versions = list(pool.map(lambda i: probe_local(i.id), items))
+        pool = get_shared_io_executor()
+        futures = [pool.submit(probe_local, item.id) for item in items]
+        versions = [f.result() for f in futures]
         self._local = {
             item.id: version for item, version in zip(items, versions, strict=True)
         }
@@ -435,8 +437,9 @@ class EnvironmentService:
                 # 问不到就沿用上一次的答案：一次跨境失败不该让整张表突然空掉。
                 return item_id, self._latest.get(item_id)
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            results = dict(pool.map(one, sources))
+        pool = get_shared_io_executor()
+        futures = [pool.submit(one, pair) for pair in sources]
+        results = dict(f.result() for f in futures)
 
         self._latest = results
         self._latest_at = time.time()

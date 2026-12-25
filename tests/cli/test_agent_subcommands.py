@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -313,8 +314,9 @@ def test_send_clears_residual_input_then_sends(fake):
     res = CliRunner().invoke(agent, ["send", "smoke", "hi"])
     assert res.exit_code == 0, res.output
     assert "DRIVE_OK" in res.output
-    assert ["tmux", "send-keys", "-t", "frago-agent-smoke", "C-u"] in fake.commands
-    assert ["tmux", "send-keys", "-t", "frago-agent-smoke", "BSpace"] in fake.commands
+    normalized = [[Path(c[0]).name, *c[1:]] for c in fake.commands]
+    assert ["tmux", "send-keys", "-t", "frago-agent-smoke", "C-u"] in normalized
+    assert ["tmux", "send-keys", "-t", "frago-agent-smoke", "BSpace"] in normalized
 
 
 # ── 负反馈 3：等不到 done_signal 超时 → timeout + 末屏 + 接管提示 ────────────

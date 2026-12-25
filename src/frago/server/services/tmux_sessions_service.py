@@ -32,14 +32,20 @@ import logging
 import os
 import re
 import subprocess
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from frago.agent_driver.tmux_cmd import build_tmux_argv
+from frago.agent_driver.tmux_cmd import (
+    build_tmux_argv,
+    capture_panes_batch,
+    is_readonly_tmux_args,
+    should_use_macos_posix_spawn,
+)
 from frago.ontology.projectors import (
     CAPABILITY_ADAPTED,
     CAPABILITY_FALLBACK,
@@ -47,6 +53,7 @@ from frago.ontology.projectors import (
     CAPABILITY_UNSUPPORTED,
     get_agent_capability_level,
 )
+from frago.server.services.io_pool import get_shared_io_executor
 
 logger = logging.getLogger(__name__)
 
@@ -131,16 +138,99 @@ class TmuxWaitingInfo:
 CLOSING_CHARS = 600
 
 
+_TMUX_LIST_CACHE_TTL_S = 2.5
+
+
+class _SingleflightTTLCache:
+    """进程内 Singleflight + 短 TTL 缓存，合并高并发 ``list_waiting`` / ``list_sessions`` 探测。"""
+
+    def __init__(self, ttl_s: float = _TMUX_LIST_CACHE_TTL_S) -> None:
+        self._ttl_s = max(0.0, float(ttl_s))
+        self._lock = threading.Lock()
+        self._entries: dict[Any, tuple[float, list[Any]]] = {}
+        self._inflight: dict[Any, tuple[threading.Event, list[Any]]] = {}
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def get_or_compute(self, key: Any, compute: Callable[[], list[Any]]) -> list[Any]:
+        now = time.monotonic()
+        with self._lock:
+            hit = self._entries.get(key)
+            if hit is not None and (now - hit[0]) < self._ttl_s:
+                return list(hit[1])
+            inflight = self._inflight.get(key)
+            if inflight is None:
+                ev = threading.Event()
+                holder: list[Any] = []
+                self._inflight[key] = (ev, holder)
+                is_leader = True
+            else:
+                ev, holder = inflight
+                is_leader = False
+
+        if not is_leader:
+            ev.wait(timeout=15.0)
+            if holder:
+                return list(holder[0])
+            return compute()
+
+        try:
+            computed = list(compute())
+            with self._lock:
+                self._entries[key] = (time.monotonic(), computed)
+                holder.append(computed)
+            return list(computed)
+        finally:
+            with self._lock:
+                self._inflight.pop(key, None)
+            ev.set()
+
+
+_WAITING_CACHE = _SingleflightTTLCache(ttl_s=_TMUX_LIST_CACHE_TTL_S)
+_SESSIONS_CACHE = _SingleflightTTLCache(ttl_s=_TMUX_LIST_CACHE_TTL_S)
+
+
+def clear_tmux_list_caches() -> None:
+    """清空 ``list_waiting`` / ``list_sessions`` 的 Singleflight 短 TTL 缓存。"""
+    _WAITING_CACHE.clear()
+    _SESSIONS_CACHE.clear()
+
+
 def _tmux(*args: str) -> str:
     """跑一条 tmux 命令拿标准输出；失败返回空串（tmux 没起来也算「零个会话」）。"""
+    argv = build_tmux_argv(*args)
+    use_posix = should_use_macos_posix_spawn(argv, readonly=is_readonly_tmux_args(args))
     try:
         proc = subprocess.run(
-            build_tmux_argv(*args), capture_output=True, text=True, timeout=10
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            close_fds=not use_posix,
         )
     except (OSError, subprocess.SubprocessError) as e:
         logger.debug("tmux %s failed: %s", args[:1], e)
         return ""
     return proc.stdout
+
+
+_DEFAULT_TMUX_FN = _tmux
+
+
+def _capture_panes(names: list[str]) -> dict[str, str]:
+    """统一批量抓取窗格内容：生产走单飞分批 ``capture_panes_batch``，单测覆写 ``_tmux`` 时复用常驻有界 I/O 池。"""
+    if not names:
+        return {}
+    if _tmux is _DEFAULT_TMUX_FN:
+        return capture_panes_batch(names, timeout=10.0, native_client=False)
+    if len(names) == 1:
+        n = names[0]
+        return {n: _tmux("capture-pane", "-p", "-e", "-t", n)}
+    pool = get_shared_io_executor()
+    futures = [pool.submit(_tmux, "capture-pane", "-p", "-e", "-t", n) for n in names]
+    return {n: f.result() for n, f in zip(names, futures, strict=True)}
 
 
 def _session_sid_map() -> tuple[list[str], dict[str, str], dict[str, str]]:
@@ -806,13 +896,29 @@ def _pending_caller_session_ids(open_names: list[str] | set[str] | None = None) 
         return set()
 
 
-def list_waiting() -> list[TmuxWaitingInfo]:
-    """「For you」待输入判定清单，接入 Agent Ontology 三级降级回退链：
+def list_waiting(*, use_cache: bool = True) -> list[TmuxWaitingInfo]:
+    """「For you」待输入判定清单，接入 Agent Ontology 三级降级回退链与 2.5s Singleflight 缓存：
 
     1. native/adapted（Claude / Codex / CoreAgent）：100% 保持原有专用探针与转录判定逻辑不变；
     2. fallback（agy / opencode 等）：通用启发式兜底探针（3 秒静默 + 末条回复完工 + O(1) 缓存）；
     3. unsupported / 未知：返回 None 并显式携带 ``capability_level`` 与 ``unsupported_reason``。
     """
+    can_cache = (
+        use_cache
+        and _tmux is _DEFAULT_TMUX_FN
+        and _session_names is _DEFAULT_SESSION_NAMES_FN
+        and _pane_commands is _DEFAULT_PANE_COMMANDS_FN
+    )
+    if can_cache:
+        cache_key = (
+            os.environ.get("FRAGO_TMUX_SOCKET", ""),
+            os.environ.get("HOME", ""),
+        )
+        return _WAITING_CACHE.get_or_compute(cache_key, _compute_list_waiting)
+    return _compute_list_waiting()
+
+
+def _compute_list_waiting() -> list[TmuxWaitingInfo]:
     if _session_names is _DEFAULT_SESSION_NAMES_FN:
         names, _, name_to_sid = _session_sid_map()
     else:
@@ -821,19 +927,7 @@ def list_waiting() -> list[TmuxWaitingInfo]:
     commands = _pane_commands()
     pending_callers = _pending_caller_session_ids(open_names=names)
     frago_names = [n for n in names if n.startswith(_PREFIX)]
-    pane_by_name: dict[str, str] = {}
-    if len(frago_names) == 1:
-        n = frago_names[0]
-        pane_by_name[n] = _tmux("capture-pane", "-p", "-e", "-t", n)
-    elif len(frago_names) > 1:
-        with ThreadPoolExecutor(max_workers=min(8, len(frago_names))) as pool:
-            captured = list(
-                pool.map(
-                    lambda n: _tmux("capture-pane", "-p", "-e", "-t", n),
-                    frago_names,
-                )
-            )
-        pane_by_name = dict(zip(frago_names, captured, strict=False))
+    pane_by_name = _capture_panes(frago_names)
 
     rows: list[TmuxWaitingInfo] = []
     for name in names:
@@ -1228,11 +1322,33 @@ def _managed_ids() -> set[str]:
         return set()
 
 
-def list_sessions(*, excerpt_chars: int = DEFAULT_EXCERPT_CHARS) -> list[TmuxSessionInfo]:
-    """清点本机全部 frago tmux 会话，按闲置由久到近排。
+def list_sessions(
+    *, excerpt_chars: int = DEFAULT_EXCERPT_CHARS, use_cache: bool = True
+) -> list[TmuxSessionInfo]:
+    """清点本机全部 frago tmux 会话，按闲置由久到近排（接入 2.5s Singleflight 短缓存）。
 
     ``excerpt_chars`` 决定正文截多长——够不够认出会话由调用方定，这里不写死。
     """
+    can_cache = (
+        use_cache
+        and _tmux is _DEFAULT_TMUX_FN
+        and _session_names is _DEFAULT_SESSION_NAMES_FN
+        and _pane_commands is _DEFAULT_PANE_COMMANDS_FN
+        and _pane_pids is _DEFAULT_PANE_PIDS_FN
+    )
+    if can_cache:
+        cache_key = (
+            os.environ.get("FRAGO_TMUX_SOCKET", ""),
+            os.environ.get("HOME", ""),
+            int(excerpt_chars),
+        )
+        return _SESSIONS_CACHE.get_or_compute(
+            cache_key, lambda: _compute_list_sessions(excerpt_chars=excerpt_chars)
+        )
+    return _compute_list_sessions(excerpt_chars=excerpt_chars)
+
+
+def _compute_list_sessions(*, excerpt_chars: int = DEFAULT_EXCERPT_CHARS) -> list[TmuxSessionInfo]:
     from frago.session import transcript_completion as tc
 
     if _session_names is _DEFAULT_SESSION_NAMES_FN:
@@ -1252,20 +1368,8 @@ def list_sessions(*, excerpt_chars: int = DEFAULT_EXCERPT_CHARS) -> list[TmuxSes
     pending_callers = _pending_caller_session_ids(open_names=names)
     now = time.time()
 
-    # 并发抓屏线程池（避免 N 会话全串行 capture-pane）
-    pane_by_name: dict[str, str] = {}
-    if len(names) == 1:
-        n = names[0]
-        pane_by_name[n] = _tmux("capture-pane", "-p", "-e", "-t", n)
-    elif len(names) > 1:
-        with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
-            captured = list(
-                pool.map(
-                    lambda n: _tmux("capture-pane", "-p", "-e", "-t", n),
-                    names,
-                )
-            )
-        pane_by_name = dict(zip(names, captured, strict=False))
+    # 批量抓屏（生产走分批 capture_panes_batch 消除并发 __fork；测试覆写复用常驻有界 I/O 池）
+    pane_by_name = _capture_panes(names)
 
     rows: list[TmuxSessionInfo] = []
     for name in names:

@@ -49,14 +49,15 @@ def test_rename_tmux_takes_the_name_of_the_claimed_session():
     assert session.rename_tmux(_CLAIMED) is True
 
     assert session.tmux_name == f"frago-agent-{_CLAIMED}"
+    normalized_calls = [[c[0].rsplit("/", 1)[-1], *c[1:]] for c in runner.calls]
     assert [
         "tmux",
         "rename-session",
         "-t",
         f"frago-agent-{_HANDLE}",
         f"frago-agent-{_CLAIMED}",
-    ] in runner.calls
-    assert runner.calls[-1] == [
+    ] in normalized_calls
+    assert normalized_calls[-1] == [
         "tmux",
         "set-option",
         "-t",
@@ -110,7 +111,9 @@ def test_handed_over_name_still_renames_and_closes_its_own_window():
 
     session.close()
 
-    assert runner.calls[-1] == ["tmux", "kill-session", "-t", f"frago-agent-{_CLAIMED}"]
+    last_call = runner.calls[-1]
+    assert last_call[0].endswith("tmux")
+    assert last_call[1:] == ["kill-session", "-t", f"frago-agent-{_CLAIMED}"]
 
 
 def test_created_at_reads_the_session_creation_time():
@@ -124,8 +127,8 @@ def test_created_at_reads_the_session_creation_time():
     session = _session(runner)
 
     assert session.created_at() == 1791941895.0
-    assert calls[-1] == [
-        "tmux",
+    assert calls[-1][0].rsplit("/", 1)[-1] == "tmux"
+    assert calls[-1][1:] == [
         "display-message",
         "-p",
         "-t",

@@ -541,6 +541,10 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     with contextlib.suppress(Exception):
         workbench_queue.shutdown_patrol_executor(wait=False)
     with contextlib.suppress(Exception):
+        from frago.server.services.io_pool import shutdown_shared_io_executor
+
+        shutdown_shared_io_executor(wait=False)
+    with contextlib.suppress(Exception):
         from frago.session.store import reset_default_session_store_cache
 
         reset_default_session_store_cache()
