@@ -381,6 +381,7 @@ class TestWPBScanAndDeduplicationG4:
             )
 
         try:
+            stats_before_prime = async_dispatch.dispatch_cache_stats()
             # Cold prime (reads 4,002 JSON files once).
             pairs0 = async_dispatch.latest_dispatch_parents_by_target(dispatch_dir)
             assert len(pairs0) == 4002
@@ -422,7 +423,7 @@ class TestWPBScanAndDeduplicationG4:
             assert "target-new-9999" in pairs2
             assert stats_after_inc["misses"] - stats_before_inc["misses"] == 1
             assert stats_after_inc["reloads"] - stats_before_inc["reloads"] == 0
-            assert stats_after_prime["misses"] == 4002
+            assert stats_after_prime["misses"] - stats_before_prime["misses"] == 4002
         finally:
             async_dispatch.clear_dispatch_cache()
 
