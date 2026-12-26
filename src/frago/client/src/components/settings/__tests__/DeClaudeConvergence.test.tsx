@@ -490,4 +490,172 @@ describe('De-Claude 全前端收敛与历史只读兼容', () => {
     const input = screen.getByTestId('composer-input');
     expect(input).toBeDisabled();
   });
+
+  it('恢复态（disabled_harnesses: []）：GeneralSettings 恢复 Claude Code 行与 Main/Worker anthropic 协议过滤，且 Danger Zone 可选 claude', async () => {
+    apiMocks.getMainConfig.mockResolvedValue({
+      agent_core: 'agy',
+      language: 'zh',
+      api_config: null,
+    });
+    apiMocks.getProfiles.mockResolvedValue({
+      profiles: [
+        {
+          id: 'p-anth',
+          name: 'Anthropic Ready',
+          kind: 'endpoint',
+          endpoint_type: 'custom',
+          url: 'https://api.example.com/anthropic',
+          channels: [{ protocol: 'anthropic', url: 'https://api.example.com/anthropic', models: ['claude-sonnet-4.6'] }],
+          api_key_masked: 'sk-a****1234',
+          is_active: false,
+          created_at: '2026-01-01',
+          updated_at: '2026-01-01',
+        },
+        {
+          id: 'p-resp-only',
+          name: 'Responses Only',
+          kind: 'endpoint',
+          endpoint_type: 'custom',
+          url: 'https://api.example.com/responses',
+          channels: [{ protocol: 'responses', url: 'https://api.example.com/responses', models: ['gpt-5.3-codex'] }],
+          api_key_masked: 'sk-r****5678',
+          is_active: false,
+          created_at: '2026-01-01',
+          updated_at: '2026-01-01',
+        },
+      ],
+      active_profile_id: null,
+      worker_profile_id: null,
+      active_targets: [],
+    });
+    // 模拟旧后端未返回 harnesses 列表时，使用 DEFAULT_HARNESSES 兜底（含 claude）
+    apiMocks.getConnections.mockResolvedValue({
+      connections: [],
+      bindings: [],
+      harnesses: [],
+    });
+    apiMocks.getHookReviewStatus.mockResolvedValue({ enabled: true });
+    apiMocks.getDecisionModelSettings.mockResolvedValue(null);
+    apiMocks.getAgentDefaults.mockResolvedValue({
+      main: {
+        role: 'main',
+        agent_kernel: 'agy',
+        follows_main: false,
+        effective_kernel: 'agy',
+        availability: 'ready',
+        blocked: false,
+        block_reason: null,
+      },
+      worker: {
+        role: 'worker',
+        agent_kernel: null,
+        follows_main: true,
+        effective_kernel: 'agy',
+        availability: 'ready',
+        blocked: false,
+        block_reason: null,
+      },
+      availability: { agy: 'ready', codex: 'ready', opencode: 'ready', claude: 'ready', coreagent: 'ready' },
+      follow_main_value: 'follow',
+    });
+
+    render(<GeneralSettings />);
+
+    // DEFAULT_HARNESSES 补回 claude 后，Main 与 Worker 下拉框均出现且对缺少 anthropic 通道的端点置灰禁用
+    const claudeDailySelect = (await screen.findByLabelText('Claude Code 日常会话配置')) as HTMLSelectElement;
+    const claudeWorkerSelect = screen.getByLabelText('Claude Code 派活 Worker 配置') as HTMLSelectElement;
+
+    const dailyRespOpt = Array.from(claudeDailySelect.options).find((o) => o.value === 'p-resp-only');
+    const dailyAnthOpt = Array.from(claudeDailySelect.options).find((o) => o.value === 'p-anth');
+    expect(dailyRespOpt?.disabled).toBe(true);
+    expect(dailyRespOpt?.textContent).toContain('缺 Anthropic 通道');
+    expect(dailyAnthOpt?.disabled).toBe(false);
+
+    const workerRespOpt = Array.from(claudeWorkerSelect.options).find((o) => o.value === 'p-resp-only');
+    const workerAnthOpt = Array.from(claudeWorkerSelect.options).find((o) => o.value === 'p-anth');
+    expect(workerRespOpt?.disabled).toBe(true);
+    expect(workerRespOpt?.textContent).toContain('缺 Anthropic 通道');
+    expect(workerAnthOpt?.disabled).toBe(false);
+
+    // Danger Zone 包含 claude 选项
+    const dangerZone = screen.getByTestId('zone-danger');
+    const dangerSelect = dangerZone.querySelector('select') as HTMLSelectElement;
+    expect(Array.from(dangerSelect.options).some((o) => o.value === 'claude')).toBe(true);
+  });
+
+  it('恢复态（disabled_harnesses: []）：EmployeeDetailDialog 允许固定 claude 岗位并正常保存', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => ({
+          agents: [
+            {
+              agent_type: 'agy',
+              display_name: 'Antigravity CLI',
+              installed: true,
+              path: '/usr/local/bin/agy',
+              family: 'agy',
+              selectable: true,
+              reason: null,
+              id_origin: 'claimed',
+            },
+            {
+              agent_type: 'claude',
+              display_name: 'Claude Code',
+              installed: true,
+              path: '/usr/local/bin/claude',
+              family: 'claude-code',
+              selectable: true,
+              reason: null,
+              id_origin: 'caller',
+            },
+          ],
+          default: 'agy',
+          main_default: {
+            role: 'main',
+            agent_kernel: 'agy',
+            follows_main: false,
+            resolution_source: 'main_default',
+            availability: 'ready',
+            blocked: false,
+            block_reason: null,
+          },
+          availability: { agy: 'ready', claude: 'ready' },
+          disabled_harnesses: [],
+        }),
+      })),
+    );
+    apiMocks.fetchEmployee.mockRejectedValue(new Error('offline detail'));
+
+    render(
+      <EmployeeDetailDialog
+        post={{
+          member_post_id: 'claude-post',
+          title: 'Claude 专岗',
+          agent_kernel: 'claude',
+          kernel_mode: 'pinned',
+          description: '',
+          work_scope: '',
+          cwd: '/tmp',
+          knowledge_domains: [],
+          recipes: [],
+          data_slots: [],
+          schedule_ids: [],
+          active_session_ids: [],
+          allowed_commands: [],
+          created_at: '',
+          updated_at: '',
+          last_used_at: null,
+        }}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('employee-save')).not.toBeDisabled();
+    });
+    expect(screen.queryByTestId('emp-kernel-pinned-disabled')).not.toBeInTheDocument();
+  });
 });

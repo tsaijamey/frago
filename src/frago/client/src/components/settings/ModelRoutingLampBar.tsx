@@ -235,10 +235,15 @@ export default function ModelRoutingLampBar({
   const primaryDisplayName =
     primaryQuota?.display_name || routingLamp.main_harness || t('settings.models.routing.meta.unknownHarness');
 
+  const isAgyPrimary = (primaryQuota?.agent_type || routingLamp.main_harness) === 'agy';
   const weeklyPct = primaryQuota?.weekly_remaining_pct ?? null;
   const shortPct = primaryQuota?.short_window_remaining_pct ?? null;
+  const displayShortPct = isAgyPrimary ? null : shortPct;
   const effectivePct = primaryQuota?.effective_remaining_pct ?? null;
   const resetText = primaryQuota?.reset_at ? formatShortTimestamp(primaryQuota.reset_at) : null;
+  const quotaRuleKey = `settings.models.routing.meta.${isAgyPrimary ? 'agyQuotaRule' : 'quotaRule'}${
+    isFallback ? 'Fallback' : isHybrid ? 'Hybrid' : 'Abundant'
+  }${(isFallback || isHybrid) && resetText ? 'Reset' : ''}`;
 
   const renderSourcePill = (item: ModelRankingItem) => {
     const isOfficial = isOfficialSourceKind(item.source_kind);
@@ -390,11 +395,15 @@ export default function ModelRoutingLampBar({
                   </span>
                 </div>
 
-                {weeklyPct !== null || shortPct !== null ? (
+                {weeklyPct !== null || displayShortPct !== null ? (
                   <div className="mrank-qlist">
                     {weeklyPct !== null && (
                       <div className="mrank-qrow" data-testid="mrank-lamp-weekly-row">
-                        <span>{t('settings.models.routing.meta.weeklyWindow')}</span>
+                        <span>
+                          {isAgyPrimary
+                            ? t('settings.models.routing.meta.agyWeeklyWindow')
+                            : t('settings.models.routing.meta.weeklyWindow')}
+                        </span>
                         <span className="mrank-qbar">
                           <i
                             className={resolveQuotaBarClass(weeklyPct, QUOTA_WEEKLY_TIGHT_THRESHOLD)}
@@ -408,25 +417,25 @@ export default function ModelRoutingLampBar({
                         </span>
                       </div>
                     )}
-                    {shortPct !== null && (
+                    {displayShortPct !== null && (
                       <div className="mrank-qrow" data-testid="mrank-lamp-short-row">
                         <span>{t('settings.models.routing.meta.shortWindow')}</span>
                         <span className="mrank-qbar">
                           <i
                             className={resolveQuotaBarClass(
-                              shortPct,
+                              displayShortPct,
                               QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD,
                             )}
-                            style={{ width: `${Math.max(shortPct, 2)}%` }}
+                            style={{ width: `${Math.max(displayShortPct, 2)}%` }}
                           />
                         </span>
                         <span
                           className={`qval ${resolveQuotaBarClass(
-                            shortPct,
+                            displayShortPct,
                             QUOTA_SHORT_WINDOW_TIGHT_THRESHOLD,
                           )}`}
                         >
-                          {shortPct}%
+                          {displayShortPct}%
                         </span>
                       </div>
                     )}
@@ -439,16 +448,8 @@ export default function ModelRoutingLampBar({
                   </div>
                 )}
 
-                <div className="mrank-lamp-note">
-                  {isFallback
-                    ? resetText
-                      ? t('settings.models.routing.meta.quotaRuleFallbackReset', { time: resetText })
-                      : t('settings.models.routing.meta.quotaRuleFallback')
-                    : isHybrid
-                      ? resetText
-                        ? t('settings.models.routing.meta.quotaRuleHybridReset', { time: resetText })
-                        : t('settings.models.routing.meta.quotaRuleHybrid')
-                      : t('settings.models.routing.meta.quotaRuleAbundant')}
+                <div className="mrank-lamp-note" data-testid="mrank-lamp-quota-rule">
+                  {t(quotaRuleKey, resetText ? { time: resetText } : undefined)}
                 </div>
               </div>
 

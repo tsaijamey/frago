@@ -1412,6 +1412,314 @@ describe('ModelEfficiencySettings · 全边界态与交互契约单测', () => {
       );
     });
   });
+
+  it('AGY 周额度规则：仅渲染 Gemini Models 周周期余量且隐去 5 小时短窗，保留非 agy 底座通用双窗口径', async () => {
+    const agySubs: HarnessSubscriptionsResponse = {
+      server_boot_id: 'boot-agy-weekly',
+      probe_rev: 8,
+      probing: false,
+      snapshot_at: '2026-12-25T10:00:00+08:00',
+      never_probed: false,
+      harnesses: [
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          protocol_label: 'Gemini',
+          subscription_capability: 'native',
+          subscription_status: 'subscribed',
+          has_official_subscription: true,
+          binding_mode: 'official_subscription',
+          bound_model: 'gemini-4-hydrogen-xhigh',
+          official_models_count: 3,
+          quota_status: 'abundant',
+          effective_remaining_pct: 99,
+          active_signal_count: 0,
+          quota_groups: [
+            {
+              group_name: 'Gemini Models',
+              weekly_remaining_pct: 99,
+              short_window_remaining_pct: 12,
+            },
+          ],
+        },
+        {
+          agent_type: 'codex',
+          display_name: 'Codex CLI',
+          installed: true,
+          protocol_label: 'Responses',
+          subscription_capability: 'native',
+          subscription_status: 'subscribed',
+          has_official_subscription: true,
+          binding_mode: 'official_subscription',
+          bound_model: 'gpt-5.3-codex',
+          official_models_count: 2,
+          quota_status: 'abundant',
+          effective_remaining_pct: 40,
+          quota_groups: [],
+        },
+      ],
+    };
+
+    const makeAgyRankings = (
+      mode: 'subscription_first' | 'hybrid_overflow' | 'api_fallback',
+      weeklyPct: number,
+      resetAt: string | null,
+    ): ModelRankingsResponse => ({
+      server_boot_id: 'boot-agy-weekly',
+      ranking_rev: 20,
+      probe_rev: 8,
+      snapshot_date: '2026-12-25',
+      generated_at: '2026-12-25T10:00:00+08:00',
+      status: 'completed',
+      stale: false,
+      refreshing: false,
+      main_harness: 'agy',
+      disabled_harnesses: ['claude'],
+      routing_mode: mode,
+      routing_reason_code:
+        mode === 'subscription_first'
+          ? 'routing.subscriptionAbundant'
+          : mode === 'hybrid_overflow'
+            ? 'routing.primaryQuotaTight'
+            : 'routing.allSubscriptionsExhausted',
+      harness_quotas: [
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          subscription_status: 'subscribed',
+          quota_status:
+            mode === 'subscription_first'
+              ? 'abundant'
+              : mode === 'hybrid_overflow'
+                ? 'tight'
+                : 'exhausted',
+          effective_remaining_pct: weeklyPct,
+          weekly_remaining_pct: weeklyPct,
+          // 模拟旧版后端仍携带 5h 短窗低余量字段，前端不得展示且不得重算覆盖 effective_remaining_pct
+          short_window_remaining_pct: 12,
+          reset_at: resetAt,
+          quota_source: 'official_usage',
+          active_signal_count: 0,
+        },
+      ],
+      quota_signals: [],
+      summary: {
+        total_candidates: 2,
+        verified_count: 2,
+        degraded_count: 0,
+        unreachable_count: 0,
+        subscribed_harnesses: ['agy'],
+        profile_count: 1,
+        active_count: 2,
+      },
+      recommendations: {
+        best_efficiency: 'profile:p-or:deepseek-v4.1-flash',
+        fastest_lookup: 'profile:p-or:deepseek-v4.1-flash',
+        strongest_reasoning: 'official:agy:gemini-4-hydrogen-xhigh',
+        long_context: 'official:agy:gemini-4-hydrogen-xhigh',
+        concrete_execution: 'profile:p-or:deepseek-v4.1-flash',
+        hybrid_overflow_api: 'profile:p-or:deepseek-v4.1-flash',
+      },
+      items: [
+        {
+          candidate_key: 'official:agy:gemini-4-hydrogen-xhigh',
+          rank: 1,
+          display_name: 'Gemini Hydrogen',
+          model_id: 'gemini-4-hydrogen-xhigh',
+          source_kind: 'official_subscription',
+          source_label: 'agy',
+          primary_harness: 'agy',
+          health_status: 'verified',
+          supports_vision: true,
+          capability_score: 96,
+          speed_score: 88,
+          ttft_ms: 480,
+          tps: 84,
+          efficiency_score: 92,
+        },
+        {
+          candidate_key: 'profile:p-or:deepseek-v4.1-flash',
+          rank: 2,
+          display_name: 'DeepSeek v4.1 Flash',
+          model_id: 'deepseek-v4.1-flash',
+          source_kind: 'profile_api',
+          source_label: 'OpenRouter',
+          profile_id: 'p-or',
+          profile_name: 'OpenRouter',
+          primary_harness: 'coreagent',
+          health_status: 'verified',
+          supports_vision: false,
+          capability_score: 88,
+          speed_score: 95,
+          ttft_ms: 310,
+          tps: 120,
+          efficiency_score: 91,
+        },
+      ],
+      unavailable_items: [],
+    });
+
+    mocks.getHarnessSubscriptions.mockResolvedValue(agySubs);
+    mocks.getModelRankings.mockResolvedValue(
+      makeAgyRankings('subscription_first', 99, null),
+    );
+
+    const { unmount } = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    const weeklyRow = await screen.findByTestId('mrank-lamp-weekly-row');
+    expect(weeklyRow).toHaveTextContent('Gemini 周额度');
+    expect(weeklyRow).toHaveTextContent('99%');
+    expect(screen.getByTestId('mrank-lamp-quota-box')).toHaveTextContent('有效 99%');
+    expect(screen.queryByTestId('mrank-lamp-short-row')).not.toBeInTheDocument();
+
+    const ruleAbundant = screen.getByTestId('mrank-lamp-quota-rule');
+    expect(ruleAbundant).toHaveTextContent('仅按 Gemini Models 周周期余量判定');
+    expect(ruleAbundant).toHaveTextContent('不在多个模型组或 5 小时短窗里取最小值');
+    expect(ruleAbundant.textContent).not.toContain('取周余量与 5 小时短窗较小值');
+    unmount();
+
+    // 混合分流（无重置时间 & 含重置时间）
+    mocks.getModelRankings.mockResolvedValue(
+      makeAgyRankings('hybrid_overflow', 16, null),
+    );
+    const hybridNoReset = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    expect(await screen.findByTestId('mrank-lamp-quota-rule')).toHaveTextContent(
+      '低于 20% 或捕获运行期限流时开启混合分流',
+    );
+    expect(screen.queryByTestId('mrank-lamp-short-row')).not.toBeInTheDocument();
+    hybridNoReset.unmount();
+
+    mocks.getModelRankings.mockResolvedValue(
+      makeAgyRankings('hybrid_overflow', 16, '2026-12-26T08:00:00+08:00'),
+    );
+    const hybridWithReset = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    expect(await screen.findByTestId('mrank-lamp-quota-rule')).toHaveTextContent(
+      '不在多个模型组或 5 小时短窗里取最小值',
+    );
+    expect(screen.getByTestId('mrank-lamp-quota-rule')).toHaveTextContent('重置');
+    expect(screen.queryByTestId('mrank-lamp-short-row')).not.toBeInTheDocument();
+    hybridWithReset.unmount();
+
+    // 兜底态（无重置时间 & 含重置时间 + 英文双语核验）
+    mocks.getModelRankings.mockResolvedValue(
+      makeAgyRankings('api_fallback', 3, null),
+    );
+    const fallbackNoReset = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    expect(await screen.findByTestId('mrank-lamp-quota-rule')).toHaveTextContent(
+      '无可用官方订阅或余量触及 5% 以下耗尽线时自动切至健康外部接口兜底',
+    );
+    expect(screen.queryByTestId('mrank-lamp-short-row')).not.toBeInTheDocument();
+    fallbackNoReset.unmount();
+
+    await act(async () => {
+      await i18n.changeLanguage('en');
+    });
+    mocks.getModelRankings.mockResolvedValue(
+      makeAgyRankings('api_fallback', 3, '2026-12-26T08:00:00+08:00'),
+    );
+    const fallbackEn = render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+    const weeklyRowEn = await screen.findByTestId('mrank-lamp-weekly-row');
+    expect(weeklyRowEn).toHaveTextContent('Gemini weekly');
+    expect(weeklyRowEn).toHaveTextContent('3%');
+    expect(screen.queryByTestId('mrank-lamp-short-row')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mrank-lamp-quota-rule')).toHaveTextContent(
+      'judged solely by Gemini Models weekly quota',
+    );
+    expect(screen.getByTestId('mrank-lamp-quota-rule')).toHaveTextContent(
+      'expected recovery at',
+    );
+    fallbackEn.unmount();
+
+    // 非 agy 主底座保留原有通用双窗与规则文案
+    await act(async () => {
+      await i18n.changeLanguage('zh');
+    });
+    const codexRankings = makeAgyRankings('subscription_first', 72, null);
+    codexRankings.main_harness = 'codex';
+    codexRankings.harness_quotas = [
+      {
+        agent_type: 'codex',
+        display_name: 'Codex CLI',
+        installed: true,
+        subscription_status: 'subscribed',
+        quota_status: 'abundant',
+        effective_remaining_pct: 40,
+        weekly_remaining_pct: 72,
+        short_window_remaining_pct: 40,
+        reset_at: null,
+        quota_source: 'official_usage',
+        active_signal_count: 0,
+      },
+    ];
+    mocks.getModelRankings.mockResolvedValue(codexRankings);
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    const codexWeekly = await screen.findByTestId('mrank-lamp-weekly-row');
+    expect(codexWeekly).toHaveTextContent('周周期余量');
+    expect(codexWeekly.textContent).not.toContain('Gemini Models');
+    const codexShort = screen.getByTestId('mrank-lamp-short-row');
+    expect(codexShort).toHaveTextContent('5 小时短窗');
+    expect(codexShort).toHaveTextContent('40%');
+    expect(screen.getByTestId('mrank-lamp-quota-rule')).toHaveTextContent(
+      '取周余量与 5 小时短窗较小值',
+    );
+  });
+
+  it('恢复态（disabled_harnesses: []）：Zone A 还原 2×2 栅格并完整展现全部 4 家外部底座（含 claude）', async () => {
+    // 核验 settings.css .mrank-hgrid 已还原为 2×2 对称栅格，而非 De-Claude 3 列布局
+    const fsMod = (await import(/* @vite-ignore */ ['node', 'fs'].join(':'))) as {
+      readFileSync: (path: string, encoding: string) => string;
+    };
+    const pathMod = (await import(/* @vite-ignore */ ['node', 'path'].join(':'))) as {
+      resolve: (...segments: string[]) => string;
+    };
+    const proc = (globalThis as unknown as { process: { cwd: () => string } }).process;
+    const settingsCssSource = fsMod.readFileSync(
+      pathMod.resolve(proc.cwd(), 'src/styles/pages/settings.css'),
+      'utf8',
+    );
+    expect(settingsCssSource).toMatch(
+      /\.mrank-hgrid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/s,
+    );
+
+    mocks.getHarnessSubscriptions.mockResolvedValue(mkHealthySubscriptions());
+    mocks.getModelRankings.mockResolvedValue(
+      mkHealthyRankings({
+        disabled_harnesses: [],
+        main_harness: 'agy',
+        routing_mode: 'subscription_first',
+        routing_reason_code: 'routing.subscriptionAbundant',
+        harness_quotas: [
+          {
+            agent_type: 'claude',
+            display_name: 'Claude Code',
+            installed: true,
+            subscription_status: 'subscribed',
+            quota_status: 'abundant',
+            effective_remaining_pct: 90,
+          },
+          {
+            agent_type: 'agy',
+            display_name: 'Antigravity CLI',
+            installed: true,
+            subscription_status: 'subscribed',
+            quota_status: 'abundant',
+            effective_remaining_pct: 82,
+          },
+        ],
+      }),
+    );
+
+    render(<ModelEfficiencySettings onOpenGeneralSubTab={vi.fn()} />);
+
+    expect(await screen.findByTestId('harness-card-claude')).toBeInTheDocument();
+    expect(screen.getByTestId('harness-card-agy')).toBeInTheDocument();
+    expect(screen.getByTestId('harness-card-codex')).toBeInTheDocument();
+    expect(screen.getByTestId('harness-card-opencode')).toBeInTheDocument();
+    expect(screen.getByTestId('mrank-meta-sub-count')).toHaveTextContent('2 / 4');
+  });
 });
 
 // Ensure unused type import stays clean

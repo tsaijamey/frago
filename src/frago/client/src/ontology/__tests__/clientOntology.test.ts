@@ -10,7 +10,13 @@ import readonlyProjectionSource from '../readonlyProjection.ts?raw';
 import {
   CLIENT_ONTOLOGY_SCHEMA,
   ACTIVE_DISPATCH_RUN_STATES,
+  CHANNEL_ROLLOVER_KINDS,
   DISPATCH_EXECUTION_OUTCOMES,
+  buildDesktopHandoffLayout,
+  groupChannelConversations,
+  isChannelSessionProjection,
+  normalizeChannelRolloverKind,
+  normalizeChannelRolloverReason,
   DISPATCH_KINDS,
   DISPATCH_MODES,
   DISPATCH_MODEL_SOURCES,
@@ -143,10 +149,10 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     }
   });
 
-  it('v2.5.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/会话启动 17 字段/路由状态灯/派遣过程守卫通过自省', () => {
-    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.5.0');
+  it('v2.6.0 轻投影增量声明：+R 严格锁定 3 个不新增，只读表面投影登记表与单调水标/硬隔离/双层脱敏/员工工位/会话启动 17 字段/路由状态灯/派遣过程/消息通道换代守卫通过自省', () => {
+    expect(CLIENT_ONTOLOGY_SCHEMA.ontology_version).toBe('2.6.0');
     expect(CLIENT_ONTOLOGY_SCHEMA.projection_release_ref).toBe(
-      'PM-RELEASE-20261223-DISPATCH-CARD-AND-STATE-1',
+      'PM-SPEC-20261225-SESSION-AVATAR-CHANNEL-FOLD',
     );
     expect(CLIENT_ONTOLOGY_SCHEMA.cross_layer_bridge.watermark_fields).toContain('dispatch_rev');
     expect(CLIENT_ONTOLOGY_SCHEMA.domain_classes.RigidEntity).toHaveLength(3);
@@ -158,6 +164,7 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
       'SessionLaunchStageProjection',
       'ModelRoutingLampProjection',
       'DispatchRunProjection',
+      'ChannelSessionRolloverProjection',
     ]);
 
     const routingProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
@@ -180,8 +187,9 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     expect(projectModelRoutingLamp({ main_harness: 'agy' })).toBeNull();
     expect(projectModelRoutingLamp({ routing_mode: 'invalid_mode' })).toBeNull();
 
-    // 禁用底座过滤、家族归一与敏感凭据二次脱敏
+    // 禁用底座过滤、家族归一与敏感凭据二次脱敏（默认空禁用表恢复放行 claude，动态返回禁用表才过滤）
     expect(normalizeHarnessId('claude-code')).toBe('claude');
+    expect(isHarnessDisabled('claude-code', [])).toBe(false);
     expect(isHarnessDisabled('claude-code', ['claude'])).toBe(true);
     expect(isHarnessDisabled('agy', ['claude'])).toBe(false);
 
@@ -189,6 +197,50 @@ describe('Rev.3 Gate 1 · 前端本体公理自省与零侵入隔离', () => {
     expect(isQuotaGroupLow(60, 12)).toBe(true);
     expect(isQuotaGroupLow(18, 90)).toBe(true);
     expect(isQuotaGroupLow(20, 15)).toBe(false);
+
+    // 恢复态（disabled_harnesses: []）下 claude 额度与冷却信号均完整保留，零硬编码过滤
+    const projectedRestored = projectModelRoutingLamp({
+      main_harness: 'agy',
+      disabled_harnesses: [],
+      routing_mode: 'subscription_first',
+      routing_reason_code: 'routing.subscriptionAbundant',
+      harness_quotas: [
+        {
+          agent_type: 'claude',
+          display_name: 'Claude Code',
+          installed: true,
+          subscription_status: 'subscribed',
+          quota_status: 'abundant',
+          effective_remaining_pct: 92,
+        },
+        {
+          agent_type: 'agy',
+          display_name: 'Antigravity CLI',
+          installed: true,
+          subscription_status: 'subscribed',
+          quota_status: 'abundant',
+          effective_remaining_pct: 85,
+        },
+      ],
+      quota_signals: [
+        {
+          signal_id: 'claude:default:rate_limited',
+          harness: 'claude',
+          kind: 'rate_limited',
+          summary: 'claude rate limited',
+        },
+      ],
+    });
+    expect(projectedRestored?.disabled_harnesses).toEqual([]);
+    expect(projectedRestored?.harness_quotas.map((h) => h.agent_type)).toEqual(['claude', 'agy']);
+    expect(projectedRestored?.quota_signals.map((s) => s.signal_id)).toEqual([
+      'claude:default:rate_limited',
+    ]);
+
+    // 队列故障熔断白名单严禁被冷启动瞬态 409 失败码污染（PM-RELEASE-20261225-COLD-START-RESUME-2）
+    expect(isQueueCircuitBreakerBlockReason('session_record_missing')).toBe(false);
+    expect(isQueueCircuitBreakerBlockReason('startup_auth_or_trust_blocked')).toBe(false);
+    expect(isQueueCircuitBreakerBlockReason('startup_process_exited')).toBe(false);
 
     const projected = projectModelRoutingLamp({
       main_harness: 'agy',
@@ -1555,5 +1607,151 @@ describe('v2.5.0 Gate 1 · DispatchRunProjection 只读投影、单调 dispatch_
     expect(grouped.attention.map((i) => i.job_id)).toEqual(['d-dec', 'd-stall']);
     expect(grouped.running.map((i) => i.job_id)).toEqual(['d-run']);
     expect(grouped.awaitingDelivery.map((i) => i.job_id)).toEqual(['d-rcpt']);
+  });
+});
+
+describe('Gate 1–3：ChannelSessionRolloverProjection（事项 B 消息通道换代与桌面交接正向排布）', () => {
+  it('本体契约精确登记 4 个只读字段与 3 个受控换代枚举值', () => {
+    const chProj = CLIENT_ONTOLOGY_SCHEMA.readonly_surface_projections.find(
+      (p) => p.projection_id === 'ChannelSessionRolloverProjection'
+    ) as
+      | {
+          projection_fields?: string[];
+          allowed_rollover_kinds?: string[];
+        }
+      | undefined;
+    expect(chProj?.projection_fields).toEqual([
+      'channel_conv_key',
+      'channel_generation',
+      'channel_rollover_kind',
+      'channel_rollover_reason',
+    ]);
+    expect(chProj?.allowed_rollover_kinds).toEqual([...CHANNEL_ROLLOVER_KINDS]);
+    expect(normalizeChannelRolloverKind('auto')).toBe('auto');
+    expect(normalizeChannelRolloverKind('MANUAL_NEW')).toBe('manual_new');
+    expect(normalizeChannelRolloverKind('invalid')).toBeNull();
+    expect(normalizeChannelRolloverReason('context_watermark')).toBe('context_watermark');
+    expect(normalizeChannelRolloverReason('中文文案不允许透传')).toBeNull();
+  });
+
+  it('groupChannelConversations 严格按 channel_conv_key 归组并按代次倒序，隔离同员工多对话与非渠道会话', () => {
+    const items = [
+      {
+        session_id: 'desktop-1',
+        origin: 'web',
+        work_source: 'human',
+        created_at: 1000,
+        last_active_at: 1000,
+        last_reply_at: 1000,
+        parent_session_id: null,
+      },
+      {
+        session_id: 'stock-g1',
+        origin: 'channel',
+        work_source: 'channel',
+        created_at: 100,
+        last_active_at: 110,
+        last_reply_at: 110,
+        parent_session_id: null,
+        channel_conv_key: 'feishu:bot1:oc_stock',
+        channel_generation: 1,
+      },
+      {
+        session_id: 'stock-g3',
+        origin: 'channel',
+        work_source: 'channel',
+        created_at: 300,
+        last_active_at: 350,
+        last_reply_at: 350,
+        parent_session_id: 'stock-g2',
+        channel_conv_key: 'feishu:bot1:oc_stock',
+        channel_generation: 3,
+      },
+      {
+        session_id: 'stock-g2',
+        origin: 'channel',
+        work_source: 'channel',
+        created_at: 200,
+        last_active_at: 210,
+        last_reply_at: 210,
+        parent_session_id: 'stock-g1',
+        channel_conv_key: 'feishu:bot1:oc_stock',
+        channel_generation: 2,
+      },
+      {
+        session_id: 'pa-g1',
+        origin: 'channel',
+        work_source: 'channel',
+        created_at: 250,
+        last_active_at: 260,
+        last_reply_at: 260,
+        parent_session_id: null,
+        channel_conv_key: 'feishu:bot2:oc_pa',
+        channel_generation: 1,
+      },
+    ];
+    expect(isChannelSessionProjection(items[0])).toBe(false);
+    expect(isChannelSessionProjection(items[1])).toBe(true);
+
+    const groups = groupChannelConversations(items);
+    expect(groups).toHaveLength(2);
+    expect(groups[0].convKey).toBe('feishu:bot1:oc_stock');
+    expect(groups[0].latest.session_id).toBe('stock-g3');
+    expect(groups[0].prevs.map((s) => s.session_id)).toEqual(['stock-g2', 'stock-g1']);
+    expect(groups[0].totalGenerations).toBe(3);
+    expect(groups[1].convKey).toBe('feishu:bot2:oc_pa');
+    expect(groups[1].latest.session_id).toBe('pa-g1');
+  });
+
+  it('buildDesktopHandoffLayout 把最新接棒放顶层主卡、已交棒前代挂在下方，且不拖出跨来源渠道父会话', () => {
+    const desktop = [
+      {
+        session_id: 'd3',
+        origin: 'human',
+        title: '重构 #3',
+        created_at: 300,
+        last_active_at: 300,
+        last_reply_at: 300,
+        parent_session_id: 'd2',
+        relation: { kind: 'handoff', closed: false },
+      },
+      {
+        session_id: 'd2',
+        origin: 'human',
+        title: '重构 #2',
+        created_at: 200,
+        last_active_at: 200,
+        last_reply_at: 200,
+        parent_session_id: 'd1',
+        relation: { kind: 'handoff', closed: false },
+      },
+      {
+        session_id: 'd1',
+        origin: 'human',
+        title: '重构 #1',
+        created_at: 100,
+        last_active_at: 100,
+        last_reply_at: 100,
+        parent_session_id: null,
+        relation: null,
+      },
+      {
+        session_id: 'cross-desk',
+        origin: 'terminal',
+        title: '桌面手动接手飞书会话',
+        created_at: 400,
+        last_active_at: 400,
+        last_reply_at: 400,
+        parent_session_id: 'feishu-g5',
+        relation: { kind: 'handoff', closed: false },
+      },
+    ];
+    const layout = buildDesktopHandoffLayout(desktop, new Map());
+    expect(layout.supersededBelowOf.get('d3')?.map((s) => s.session_id)).toEqual(['d2', 'd1']);
+    expect(layout.supersededIds.has('d3')).toBe(false);
+    expect(layout.supersededIds.has('d2')).toBe(true);
+    expect(layout.supersededIds.has('d1')).toBe(true);
+    expect(layout.supersededIds.has('cross-desk')).toBe(false);
+    expect(layout.supersededBelowOf.get('cross-desk')).toBeUndefined();
   });
 });

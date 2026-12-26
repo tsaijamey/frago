@@ -130,6 +130,17 @@ const DEFAULT_HARNESSES: HarnessBinding[] = [
     worker_profile_id: 'follow',
     supports_native_login: true,
   },
+  {
+    agent_type: 'claude',
+    display_name: 'Claude Code',
+    protocol: 'anthropic',
+    protocol_label: 'Anthropic',
+    config_path: '~/.claude/settings.json',
+    installed: true,
+    main_profile_id: 'official',
+    worker_profile_id: 'follow',
+    supports_native_login: true,
+  },
 ];
 
 const SIDECAR_ROLE_IDS = ['lightagent', 'observer', 'asr', 'decision'] as const;
@@ -1414,6 +1425,7 @@ export default function GeneralSettings({
                                 }
                                 if (
                                   (h.agent_type === 'coreagent' ||
+                                    h.agent_type === 'claude' ||
                                     h.agent_type === 'opencode') &&
                                   !hasProtocolChannel(p, 'anthropic')
                                 ) {
@@ -1572,6 +1584,7 @@ export default function GeneralSettings({
                                 }
                                 if (
                                   (h.agent_type === 'coreagent' ||
+                                    h.agent_type === 'claude' ||
                                     h.agent_type === 'opencode') &&
                                   !hasProtocolChannel(p, 'anthropic')
                                 ) {
