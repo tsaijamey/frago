@@ -1280,7 +1280,8 @@ def _wait_for_turn(sess: _Session, wait_s: float) -> dict[str, object]:
             got = dict(sess.last_result)
         if got and state in ("idle", "absent"):
             return got
-        if state == "absent" and sess.pending.qsize() == 0:
+        # 喂料线程可能先看到 closed 退出，队列里只剩唤醒它的哨兵。
+        if state == "absent" and (sess.closed or sess.pending.qsize() == 0):
             return {}  # 进程没了、也没有下一句在跑：等下去不会有结论
         time.sleep(0.1)
     with sess.lock:
@@ -1402,6 +1403,23 @@ def _collect_pending(sess: _Session) -> list[str]:
     return items
 
 
+def _preserve_pending(session_id: str, cwd: str, prompts: list[str]) -> int:
+    """将未投喂的消息依次转存，等会话恢复后再投喂。"""
+    saved = 0
+    for prompt in prompts:
+        try:
+            from frago.server.services import workbench_queue
+
+            workbench_queue.enqueue(
+                session_id, text=prompt, prompt=prompt, cwd=cwd, auto_schedule=False
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("转存待发消息失败（session=%s）", session_id, exc_info=True)
+        else:
+            saved += 1
+    return saved
+
+
 def _note_stopped(
     session_id: str, cwd: str, by: str, busy: bool, preserved: int
 ) -> None:
@@ -1462,22 +1480,7 @@ def stop(session_id: str, *, by: str = "页面上的人") -> dict[str, object]:
         sess.turn_done.set()  # 正在等这一轮的人别再等下去
         cwd = sess.cwd
 
-    preserved_count = len(preserved_prompts) + in_flight_extra
-    if preserved_prompts:
-        try:
-            from frago.server.services import workbench_queue
-
-            for item_prompt in preserved_prompts:
-                with contextlib.suppress(workbench_queue.QueueError):
-                    workbench_queue.enqueue(
-                        session_id,
-                        text=item_prompt,
-                        prompt=item_prompt,
-                        cwd=cwd,
-                        auto_schedule=False,
-                    )
-        except Exception:  # noqa: BLE001
-            logger.warning("叫停时转存待发队列失败（session=%s）", session_id, exc_info=True)
+    preserved_count = _preserve_pending(session_id, cwd, preserved_prompts) + in_flight_extra
 
     if proc is not None:
         _note_stopped(session_id, cwd, by, busy, preserved_count)
@@ -1509,11 +1512,15 @@ def evict_session(session_id: str) -> bool:
         sess.state = "absent"
         sess.closed = True
         sess.in_flight = 0
-        if proc is not None:
-            _terminate(proc)
-        _drain_pending(sess)
-        _wake_feeder(sess)
-        sess.turn_done.set()
+        try:
+            pending = _collect_pending(sess)
+        finally:
+            _wake_feeder(sess)
+            sess.turn_done.set()
+    preserved = _preserve_pending(session_id, sess.cwd, pending)
+    if proc is not None:
+        _terminate(proc)
+    logger.info("coreagent 驱逐（session=%s preserved=%s）", session_id, preserved)
     return True
 
 
