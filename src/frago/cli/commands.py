@@ -1159,7 +1159,7 @@ def _maybe_sweep_expired_groups(host: str, port: int) -> None:
         get_logger().warning("Expired group sweep failed", exc_info=True)
 
 
-def _touch_active_tab(session: CDPSession, host: str, port: int) -> None:
+def _touch_active_tab(session: "CDPSession", host: str, port: int) -> None:
     """Update last_activity timestamp for the currently connected tab."""
     try:
         from ..browser.cdp.tab_manager import TabManager
