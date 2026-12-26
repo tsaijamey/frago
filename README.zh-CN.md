@@ -157,6 +157,16 @@ frago employee clone --label "auth-tests" --cwd ../wt-auth "Write OAuth tests"  
 
 社区：[社区配方仓库](https://github.com/tsaijamey/frago-recipe-community) · [讨论区](https://github.com/tsaijamey/frago/discussions) · [Issues](https://github.com/tsaijamey/frago/issues)
 
+---
+
+## 贡献者
+
+感谢所有为 frago 做出贡献的伙伴。
+
+<a href="https://github.com/tsaijamey/frago/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=tsaijamey/frago" alt="frago 贡献者" />
+</a>
+
 <div align="center">
 <sub>MIT License · 你的数字员工与本机数据永远属于你自己<br/>注：frago 为独立开源项目，与 OpenClaw 及其关联方无任何关联。</sub>
 </div>
