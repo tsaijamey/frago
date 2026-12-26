@@ -79,8 +79,8 @@ WS_SESSION_QUEUE_UPDATE = "session_queue_update"
 _HARD_FAILURE_BACKOFF_SCHEDULE_S: tuple[float, ...] = (5.0, 15.0)
 _MAX_CONSECUTIVE_HARD_FAILURES: int = 3
 _MAX_VIEW_DRIFT_AUTO_REBUILDS: int = 1
-#: 后台巡检遭遇 ``kind=busy``（上层判闲但驱动层瞬时拒发）时的纯内存指数退避阶梯（秒）：
-#: 仅抑制后台 1 秒高频空转（弹出/归还队首/刷 queue_rev 与日志），不落盘、不计入硬失败、不触发熔断。
+#: 队首投喂遭遇 ``kind=busy``（上层判闲但驱动层瞬时拒发）时的纯内存指数退避阶梯（秒）：
+#: 抑制巡检和 drain 的高频空转（弹出/归还队首/刷 queue_rev 与日志），不落盘、不计入硬失败、不触发熔断。
 _BUSY_BACKOFF_SCHEDULE_S: tuple[float, ...] = (2.0, 4.0, 8.0, 15.0)
 
 
@@ -148,7 +148,7 @@ _seeded_from_disk: bool = False
 #: 每场会话的后台静置重试定时器（session_id → Timer），用于跨过 Stop hook 忙碌窗口。
 _settle_timers: dict[str, threading.Timer] = {}
 
-#: 后台巡检瞬时 ``kind=busy`` 退避内存态：``session_id -> (item_id, consecutive_busy, next_retry_monotonic)``。
+#: 队首投喂瞬时 ``kind=busy`` 退避内存态：``session_id -> (item_id, consecutive_busy, next_retry_monotonic)``。
 _busy_retry_state: dict[str, tuple[str, int, float]] = {}
 
 
@@ -3065,16 +3065,16 @@ def try_auto_inject(
                     "next_retry_after_ms": int(next_retry_after_ms),
                     **state,
                 }
-        if not sync:
-            busy_wait_s = _busy_retry_remaining_s(session_id, head_item_id)
-            if busy_wait_s > 0.0:
-                return {
-                    "injected": False,
-                    "reason": "busy_backoff",
-                    "item": None,
-                    "retry_after_s": round(busy_wait_s, 2),
-                    **state,
-                }
+        # 常驻巡检与 WebUI drain 都用同步投喂，同一队首共用忙态退避。
+        busy_wait_s = _busy_retry_remaining_s(session_id, head_item_id)
+        if busy_wait_s > 0.0:
+            return {
+                "injected": False,
+                "reason": "busy_backoff",
+                "item": None,
+                "retry_after_s": round(busy_wait_s, 2),
+                **state,
+            }
 
         acquired_guard = _acquire_inject_guard_token(session_id, cross_thread=not sync)
         if acquired_guard is None:
@@ -3182,7 +3182,7 @@ def try_auto_inject(
                 res = _send_prompt(session_id, earliest["prompt"], earliest.get("cwd"))
                 send_ok = bool(res is None or res)
                 if not send_ok:
-                    # 正常忙态 / 瞬时未就绪：绝不计入硬失败计数，不触发退避或熔断。
+                    # 正常忙态 / 瞬时未就绪只做内存退避，不计入硬失败或触发熔断。
                     send_error = RuntimeError("终端瞬时忙碌或提交未被会话接收")
             except TmuxSendError as exc:
                 err_kind = getattr(exc, "error_kind", "other")
