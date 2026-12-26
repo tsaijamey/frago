@@ -36,6 +36,7 @@ import {
   type ReactNode,
   type UIEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowDown,
@@ -1743,14 +1744,20 @@ export interface RecordStreamProps {
   forYou?: boolean;
   /** 新建会话提交后的原地启动态：由真实对话流直接承接，彻底撤销独立假壳。 */
   pendingLaunch?: SessionLaunch | null;
+  /** 启动失败时原位重新发起会话的回调。 */
+  onRetryLaunch?: () => void;
+  /** 原位重试进行中标记。 */
+  retryingLaunch?: boolean;
   /** 启动失败时放弃本次新建的回调。 */
   onDismissLaunch?: () => void;
-  /** 启动失败时回到新建页编辑重发的回调。 */
+  /** 启动失败时无损回填原话以编辑重发的回调。 */
   onEditRetryLaunch?: () => void;
   /** 受控的右侧原位文档预览侧栏目标（由 SessionWorkbenchPage 托管通栏分栏时传入）。 */
   citeDrawer?: CiteDrawerTarget | null;
   /** 受控更新右侧原位文档预览侧栏目标。 */
   onCiteDrawerChange?: (target: CiteDrawerTarget | null) => void;
+  /** 为真时收起右侧 152px 暂存文字标签轨（仅保留极细 12px 刻度条），供 OS 2.0 窄列或伴读抽屉共存。 */
+  hideStackRail?: boolean;
   /** 为真时由外层容器（SessionWorkbenchPage）托管渲染 CiteDrawer，RecordStream 不在内部重复渲染。 */
   externalCiteDrawer?: boolean;
   /** 外层托管的 CiteDrawer 点击「弹窗打开」时发来的全文预览请求。 */
@@ -2059,10 +2066,13 @@ export default function RecordStream({
   onCloseFileViewer,
   forYou = false,
   pendingLaunch = null,
+  onRetryLaunch,
+  retryingLaunch = false,
   onDismissLaunch,
   onEditRetryLaunch,
   citeDrawer: citeDrawerProp,
   onCiteDrawerChange,
+  hideStackRail = false,
   externalCiteDrawer = false,
   citePeekRequest = null,
 }: RecordStreamProps) {
@@ -2160,10 +2170,27 @@ export default function RecordStream({
   }, [sessionId, closeCitations]);
 
   useEffect(() => {
-    if (stackPopover || fileViewerOpen || filesOpen || terminalOpen || watcherOpen || peek) {
+    if (fileViewerOpen || filesOpen || terminalOpen || watcherOpen || peek) {
       closeCitations();
+    } else if (stackPopover) {
+      if (stackPopover.placement === 'above-left') {
+        clearCiteHoverTimer();
+        setCitePopover(null);
+        setCiteExtModal(null);
+      } else {
+        closeCitations();
+      }
     }
-  }, [stackPopover, fileViewerOpen, filesOpen, terminalOpen, watcherOpen, peek, closeCitations]);
+  }, [
+    stackPopover,
+    fileViewerOpen,
+    filesOpen,
+    terminalOpen,
+    watcherOpen,
+    peek,
+    closeCitations,
+    clearCiteHoverTimer,
+  ]);
 
   useEffect(() => {
     return () => clearCiteHoverTimer();
@@ -3563,16 +3590,20 @@ export default function RecordStream({
       setBranchMenu(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setBranchMenu(null);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setBranchMenu(null);
+      }
     };
     const onScroll = () => setBranchMenu(null);
     const box = scrollRef.current;
     document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     box?.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
       box?.removeEventListener('scroll', onScroll);
     };
   }, [branchMenu]);
@@ -3780,6 +3811,7 @@ export default function RecordStream({
     !filesOpen &&
     !terminalOpen &&
     !citeDrawer &&
+    !hideStackRail &&
     marks.some((m) => (m.kind === 'stack' && !m.used) || m.kind === 'quote');
   const streamNonRail =
     !sessionId || !showMinimap || filesOpen || terminalOpen;
@@ -4144,6 +4176,8 @@ export default function RecordStream({
           {pendingLaunch && !records.length && !watcherOpen ? (
             <LaunchStreamEntry
               launch={pendingLaunch}
+              onRetry={onRetryLaunch}
+              retrying={retryingLaunch}
               onDismiss={onDismissLaunch}
               onBackToEdit={onEditRetryLaunch}
             />
@@ -5052,7 +5086,7 @@ export default function RecordStream({
           activePopover={stackPopover}
           onOpenPopover={onOpenStackPopover}
           onLocateMark={onLocateMark}
-          showStackRail={!filesOpen && !terminalOpen}
+          showStackRail={!filesOpen && !terminalOpen && !citeDrawer && !hideStackRail}
         />
       ) : null}
 
@@ -5193,48 +5227,59 @@ export default function RecordStream({
         })()
       ) : null}
 
-      {branchMenu ? (
-        <div
-          ref={branchMenuEl}
-          role="menu"
-          data-testid="branch-mark-menu"
-          style={{ left: branchMenu.x, top: branchMenu.y + 6 }}
-          className="fixed z-30 flex min-w-[132px] flex-col rounded-[8px] border border-border-color bg-bg-card py-1 shadow-lg"
-        >
-          {onOpenBranch && branchMenu.mark.child_session_id ? (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="branch-mark-open"
-              onClick={() => {
-                const child = branchMenu.mark.child_session_id as string;
-                setBranchMenu(null);
-                onOpenBranch(child);
-              }}
-              className="flex items-center gap-2 px-3 py-1 text-left text-[12px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-            >
-              <ExternalLink size={12} />
-              {t('workbench.branch.menuOpen')}
-            </button>
-          ) : null}
-          {onCloseBranch ? (
-            <button
-              type="button"
-              role="menuitem"
-              data-testid="branch-mark-close"
-              onClick={() => {
-                const mark = branchMenu.mark;
-                setBranchMenu(null);
-                onCloseBranch(mark);
-              }}
-              className="flex items-center gap-2 px-3 py-1 text-left text-[12px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
-            >
-              <CheckCheck size={12} />
-              {t('workbench.branch.menuClose')}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+      {branchMenu
+        ? (() => {
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+            const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+            const left = Math.min(Math.max(12, branchMenu.x), Math.max(12, vw - 168));
+            const top = Math.min(Math.max(12, branchMenu.y + 6), Math.max(12, vh - 96));
+            const menuNode = (
+              <div
+                ref={branchMenuEl}
+                role="menu"
+                data-testid="branch-mark-menu"
+                style={{ left, top }}
+                className="fixed z-[55] flex min-w-[132px] flex-col rounded-[8px] border border-border-color bg-bg-card py-1 shadow-lg"
+              >
+                {onOpenBranch && branchMenu.mark.child_session_id ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="branch-mark-open"
+                    onClick={() => {
+                      const child = branchMenu.mark.child_session_id as string;
+                      setBranchMenu(null);
+                      onOpenBranch(child);
+                    }}
+                    className="flex items-center gap-2 px-3 py-1 text-left text-[12px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                  >
+                    <ExternalLink size={12} />
+                    {t('workbench.branch.menuOpen')}
+                  </button>
+                ) : null}
+                {onCloseBranch ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="branch-mark-close"
+                    onClick={() => {
+                      const mark = branchMenu.mark;
+                      setBranchMenu(null);
+                      onCloseBranch(mark);
+                    }}
+                    className="flex items-center gap-2 px-3 py-1 text-left text-[12px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                  >
+                    <CheckCheck size={12} />
+                    {t('workbench.branch.menuClose')}
+                  </button>
+                ) : null}
+              </div>
+            );
+            return typeof document !== 'undefined'
+              ? createPortal(menuNode, document.body)
+              : menuNode;
+          })()
+        : null}
     </div>
   );
 }

@@ -3,8 +3,7 @@
  *
  * 严格对齐视觉定稿与唯一主原型：
  * 1. `OsV2LaunchPlaceholderCard`：L2 运转中列顶部多槽位启动占位卡（3 步条、实时计时、活体保活提示、失败原位保留草稿「放弃 / 编辑重发」）；
- * 2. `OsV2CrossLaunchBanner`：切离原页时的 1320px 齐边三态高对比跨页提醒条（准备中 / 已就绪不强跳 / 启动失败）；
- * 3. `OsV2L3WarmingCard`：L3 预热空窗期流内翠绿光轨预热卡（与顶栏、输入区五处同频）。
+ * 2. `OsV2CrossLaunchBanner`：切离原页时的 1320px 齐边三态高对比跨页提醒条（准备中 / 已就绪不强跳 / 启动失败）。
  */
 
 import { useEffect, useState } from 'react';
@@ -384,58 +383,6 @@ export function OsV2CrossLaunchBanner({
             <X size={13} strokeWidth={2} />
           </button>
         </div>
-      </div>
-    </div>
-  );
-}
-
-export interface OsV2L3WarmingCardProps {
-  launch: SessionLaunch;
-}
-
-export function OsV2L3WarmingCard({ launch }: OsV2L3WarmingCardProps) {
-  const { t, i18n } = useTranslation();
-  const now = useLiveClock(launch.phase !== 'failed');
-  const elapsedTxt = formatLaunchClock(computeLaunchElapsedMs(launch, now));
-  const promptPreview = extractLaunchPromptPreview(launch.text, 500);
-  const stageText = resolveLaunchStageText(launch, t, i18n.language);
-
-  return (
-    <div className="v2-warm-stream" data-testid="v2-l3-warming-stream">
-      {promptPreview ? (
-        <div className="v2-warm-user-msg" data-testid="v2-l3-warming-prompt">
-          <div className="v2-warm-user-meta">
-            <strong>{t('osV2.launch.youLabel')}</strong>
-            <span>{t('osV2.launch.justNow')}</span>
-          </div>
-          <div className="v2-warm-user-text">{promptPreview}</div>
-        </div>
-      ) : null}
-
-      <div className="v2-warm-card" data-testid="v2-l3-warm-card">
-        <div className="v2-xlaunch-rail" aria-hidden="true" />
-        <div className="v2-launch-top">
-          <span className="v2-launch-status is-green">
-            <span className="v2-spinner is-sm" aria-hidden="true" />
-            <span>
-              {launch.sessionId
-                ? t('osV2.launch.warmingClaimedTitle')
-                : t('osV2.launch.cardLaunchingTag', { stage: stageText })}
-            </span>
-          </span>
-          <span className="v2-launch-clock">{elapsedTxt}</span>
-        </div>
-
-        <OsV2LaunchStepsBar launch={launch} />
-
-        {launch.livenessGuardActive ? (
-          <div className="v2-launch-liveness" data-testid="v2-l3-warming-liveness">
-            <ShieldCheck size={14} strokeWidth={2} aria-hidden="true" />
-            <span>{t('osV2.launch.livenessGuardHint')}</span>
-          </div>
-        ) : (
-          <div className="v2-warm-desc">{t('osV2.launch.warmingDesc')}</div>
-        )}
       </div>
     </div>
   );

@@ -35,7 +35,12 @@ import {
 } from '@/hooks/useWorkbenchSessions';
 import { useWorkbenchRecords } from '@/hooks/useWorkbenchRecords';
 import { useDecisionCards } from '@/hooks/useDecisionCards';
-import { useSessionLaunch, type SessionLaunch } from '@/hooks/useSessionLaunch';
+import {
+  useSessionLaunch,
+  type LaunchFollowUpDraft,
+  type SessionLaunch,
+} from '@/hooks/useSessionLaunch';
+import type { AttachedDoc, AttachedImage } from '@/hooks/useAttachments';
 import { useSessionQueue } from '@/hooks/useSessionQueue';
 import { useCallbackInbox } from '@/hooks/useCallbackInbox';
 import { useSessionDispatches } from '@/hooks/useSessionDispatches';
@@ -76,8 +81,19 @@ function launchTitle(launch: SessionLaunch): string {
 interface InlineSessionPaneProps {
   session: WorkbenchSession | null;
   pendingLaunch?: SessionLaunch | null;
+  onRetryLaunch?: () => void;
   onDismissLaunch?: () => void;
   onEditRetryLaunch?: () => void;
+  onEnqueueLaunchFollowUp?: (draft: Omit<LaunchFollowUpDraft, 'id' | 'createdAt'>) => void;
+  onRemoveLaunchFollowUp?: (itemId: string) => void;
+  onMoveLaunchFollowUp?: (itemId: string, direction: 'up' | 'down') => void;
+  onReplaceLaunchFollowUps?: (items: LaunchFollowUpDraft[]) => void;
+  onResendFromFailedLaunch?: (draft: {
+    text: string;
+    images: AttachedImage[];
+    documents: AttachedDoc[];
+    skills: string[];
+  }) => Promise<void> | void;
   onRecordsReady?: (sessionId: string | null, count: number) => void;
   onSessionReplied?: (sessionId: string) => void;
   onSelectSession?: (sessionId: string) => void;
@@ -89,8 +105,14 @@ interface InlineSessionPaneProps {
 function InlineSessionPane({
   session,
   pendingLaunch = null,
+  onRetryLaunch,
   onDismissLaunch,
   onEditRetryLaunch,
+  onEnqueueLaunchFollowUp,
+  onRemoveLaunchFollowUp,
+  onMoveLaunchFollowUp,
+  onReplaceLaunchFollowUps,
+  onResendFromFailedLaunch,
   onRecordsReady,
   onSessionReplied,
   onSelectSession,
@@ -110,9 +132,34 @@ function InlineSessionPane({
   const activeSessionId = projectedSession?.session_id ?? pendingLaunch?.sessionId ?? null;
   const launchingActive = Boolean(pendingLaunch && pendingLaunch.phase !== 'failed');
   const launchFailed = Boolean(pendingLaunch && pendingLaunch.phase === 'failed');
-  const running = projectedSession ? isSessionRunning(projectedSession) : launchingActive;
+  const running = projectedSession
+    ? isSessionRunning(projectedSession) || launchingActive
+    : launchingActive;
   const errored = projectedSession ? !running && isSessionError(projectedSession) : launchFailed;
-  const live = projectedSession ? isSessionAlive(projectedSession) || running : launchingActive;
+  const live = Boolean(
+    (projectedSession ? isSessionAlive(projectedSession) || running : launchingActive) ||
+      launchingActive
+  );
+  const [failedLaunchPrefill, setFailedLaunchPrefill] = useState<{
+    text: string;
+    images?: AttachedImage[];
+    documents?: AttachedDoc[];
+    at: number;
+  } | null>(null);
+  const failedPrefillSeqRef = useRef(0);
+  const handleInPlaceEditRetry = useCallback(() => {
+    if (pendingLaunch && onResendFromFailedLaunch) {
+      failedPrefillSeqRef.current += 1;
+      setFailedLaunchPrefill({
+        text: pendingLaunch.draft?.text ?? pendingLaunch.text,
+        images: pendingLaunch.draft?.images ?? [],
+        documents: pendingLaunch.draft?.documents ?? [],
+        at: failedPrefillSeqRef.current,
+      });
+      return;
+    }
+    onEditRetryLaunch?.();
+  }, [pendingLaunch, onResendFromFailedLaunch, onEditRetryLaunch]);
 
   const { t } = useTranslation();
   const showToast = useUIStore((s) => s.showToast);
@@ -182,7 +229,6 @@ function InlineSessionPane({
     Boolean(projectedSession?.need_decision);
   const hasBottomCoaxialBar =
     sessionDispatches.dispatches.active_count > 0 || callbackInbox.inbox.count > 0;
-  const [scrollTarget, setScrollTarget] = useState<{ recordId: string; at: number } | null>(null);
   const ledgerEntry = useSessionLedgerStore((state) =>
     activeSessionId ? state.sessionsById[activeSessionId] : undefined
   );
@@ -288,10 +334,6 @@ function InlineSessionPane({
     void reload();
   }, [activeSessionId, onSessionReplied, reload]);
 
-  const handleShowInStream = useCallback((recordId: string) => {
-    setScrollTarget({ recordId, at: Date.now() });
-  }, []);
-
   const title = projectedSession ? cleanTitle(projectedSession) : pendingLaunch ? launchTitle(pendingLaunch) : '';
   const relTime = projectedSession
     ? shortAge(activityTs(projectedSession))
@@ -313,17 +355,15 @@ function InlineSessionPane({
                   : ''
           }`}
         >
-          {pendingLaunch?.phase === 'claiming'
-            ? '准备会话中'
-            : running
-              ? '运行中'
-              : errored
-                ? launchFailed
-                  ? '启动失败'
-                  : '异常'
-                : projectedSession?.need_decision
-                  ? '待拍板'
-                  : '已完成'}
+          {running
+            ? '运行中'
+            : errored
+              ? launchFailed
+                ? '启动失败'
+                : '异常'
+              : projectedSession?.need_decision
+                ? '待拍板'
+                : '已完成'}
         </span>
         <span className="empf-main-ttl" title={title} data-testid="emp-focus-active-session-title">
           {title}
@@ -336,8 +376,10 @@ function InlineSessionPane({
           <RecordStream
             sessionId={activeSessionId}
             pendingLaunch={pendingLaunch}
+            onRetryLaunch={onRetryLaunch}
+            retryingLaunch={Boolean(pendingLaunch?.retrying)}
             onDismissLaunch={onDismissLaunch}
-            onEditRetryLaunch={onEditRetryLaunch}
+            onEditRetryLaunch={handleInPlaceEditRetry}
             records={scopedRecords}
             loading={loading}
             loadingOlder={loadingOlder}
@@ -347,7 +389,6 @@ function InlineSessionPane({
             awaitingAgent={awaitingAgent}
             sessionRunning={running}
             trails={trails}
-            scrollTarget={scrollTarget}
             sessionFiles={sessionFiles.files}
             onRevealFile={handleRevealFile}
             childrenData={sessionChildren.data}
@@ -361,60 +402,69 @@ function InlineSessionPane({
           />
         </div>
 
-        {launchFailed ? null : (
-          <div className="empf-composer" data-testid="emp-focus-composer">
-            <Composer
-              sessionId={activeSessionId}
-              family={projectedSession?.family ?? session?.family ?? null}
-              readOnly={Boolean(
-                (projectedSession ?? session)?.read_only ||
-                  ((projectedSession ?? session) &&
-                    isHarnessDisabled((projectedSession ?? session)!.family, disabledHarnesses))
-              )}
-              launchPending={Boolean(pendingLaunch && !activeSessionId && !launchFailed)}
-              running={running}
-              onSendStart={cards.onSendStart}
-              onSent={() => {
-                handleSent();
-                void callbackInbox.reload();
-                void sessionDispatches.reload();
-              }}
-              onSendFailed={cards.onSendFailed}
-              deliveredAt={deliveredAt}
-              outbound={outbound}
-              trails={trails}
-              onShowInStream={handleShowInStream}
-              answer={cards.answer}
-              notice={inlineNotice}
-              queueItems={sessionQueue.items}
-              queueBlockedByCard={sessionQueue.blockedByCard}
-              queueSuspended={sessionQueue.queueSuspended}
-              queueBlockReason={sessionQueue.blockReason}
-              callbackInbox={callbackInbox.inbox}
-              callbackHolding={callbackHolding}
-              dispatches={sessionDispatches.dispatches}
-              onLocateDispatch={handleLocateDispatch}
-              onJumpDispatch={(sid) => onSelectSession?.(sid)}
-              onStopDispatch={async (dispatch) => {
-                if (!dispatch.target_session_id) return;
-                await sessionDispatches.stopChildSession(dispatch.target_session_id);
-                void sessionChildren.reload();
-              }}
-              onEnqueue={sessionQueue.enqueue}
-              onRemoveQueueItem={sessionQueue.remove}
-              onMoveQueueItem={sessionQueue.move}
-              onInterruptSent={() => {
-                void sessionQueue.reload();
-                void reload();
-              }}
-              onStopped={() => {
-                void reload();
-                void sessionChildren.reload();
-                void sessionDispatches.reload();
-              }}
-            />
-          </div>
-        )}
+        <div className="empf-composer" data-testid="emp-focus-composer">
+          <Composer
+            sessionId={activeSessionId}
+            family={projectedSession?.family ?? session?.family ?? null}
+            readOnly={Boolean(
+              (projectedSession ?? session)?.read_only ||
+                ((projectedSession ?? session) &&
+                  isHarnessDisabled((projectedSession ?? session)!.family, disabledHarnesses))
+            )}
+            launchPending={Boolean(
+              launchingActive &&
+                (!activeSessionId || (!projectedSession && scopedRecords.length === 0))
+            )}
+            launchFailed={launchFailed}
+            launchFollowUps={pendingLaunch?.queuedFollowUps}
+            onEnqueueLaunchFollowUp={onEnqueueLaunchFollowUp}
+            onRemoveLaunchFollowUp={onRemoveLaunchFollowUp}
+            onMoveLaunchFollowUp={onMoveLaunchFollowUp}
+            onReplaceLaunchFollowUps={onReplaceLaunchFollowUps}
+            onStopLaunch={onDismissLaunch}
+            failedLaunchPrefill={failedLaunchPrefill}
+            onResendFromFailedLaunch={onResendFromFailedLaunch}
+            running={running}
+            onSendStart={cards.onSendStart}
+            onSent={() => {
+              handleSent();
+              void callbackInbox.reload();
+              void sessionDispatches.reload();
+            }}
+            onSendFailed={cards.onSendFailed}
+            deliveredAt={deliveredAt}
+            outbound={outbound}
+            trails={trails}
+            answer={cards.answer}
+            notice={inlineNotice}
+            queueItems={sessionQueue.items}
+            queueBlockedByCard={sessionQueue.blockedByCard}
+            queueSuspended={sessionQueue.queueSuspended}
+            queueBlockReason={sessionQueue.blockReason}
+            callbackInbox={callbackInbox.inbox}
+            callbackHolding={callbackHolding}
+            dispatches={sessionDispatches.dispatches}
+            onLocateDispatch={handleLocateDispatch}
+            onJumpDispatch={(sid) => onSelectSession?.(sid)}
+            onStopDispatch={async (dispatch) => {
+              if (!dispatch.target_session_id) return;
+              await sessionDispatches.stopChildSession(dispatch.target_session_id);
+              void sessionChildren.reload();
+            }}
+            onEnqueue={sessionQueue.enqueue}
+            onRemoveQueueItem={sessionQueue.remove}
+            onMoveQueueItem={sessionQueue.move}
+            onInterruptSent={() => {
+              void sessionQueue.reload();
+              void reload();
+            }}
+            onStopped={() => {
+              void reload();
+              void sessionChildren.reload();
+              void sessionDispatches.reload();
+            }}
+          />
+        </div>
       </DecisionCardContext.Provider>
     </div>
   );
@@ -487,13 +537,23 @@ export default function EmployeeFocusWorkspace({
     onSessionCreated?.();
   }, [empSessionsState, onSessionCreated]);
 
-  const { launch, begin: beginLaunch, dismiss: dismissLaunch } = useSessionLaunch({
+  const {
+    launch,
+    begin: beginLaunch,
+    dismiss: dismissLaunch,
+    enqueueFollowUp,
+    removeFollowUp,
+    moveFollowUp,
+    replaceFollowUps,
+    retry: retryLaunch,
+  } = useSessionLaunch({
     sessions: allSessions,
     reload: handleReloadAll,
     onReady: (sid) => {
       setSelectedSessionId(sid);
       setCreatingNew(false);
     },
+    viewingSessionId: selectedSessionId,
     recordsSessionId: paneRecordsMeta.sessionId,
     recordCount: paneRecordsMeta.count,
   });
@@ -727,11 +787,7 @@ export default function EmployeeFocusWorkspace({
                     <span
                       className={`empf-st ${launch.phase === 'failed' ? 'is-err is-fail' : 'is-run'}`}
                     >
-                      {launch.phase === 'failed'
-                        ? '启动失败'
-                        : launch.phase === 'claiming'
-                          ? '准备会话中'
-                          : '运行中'}
+                      {launch.phase === 'failed' ? '启动失败' : '运行中'}
                     </span>
                     <span className="empf-tm">{shortAge(launch.at)}</span>
                   </span>
@@ -850,6 +906,14 @@ export default function EmployeeFocusWorkspace({
             key={`launch-${launch.handle}`}
             session={activeSession}
             pendingLaunch={launch}
+            onRetryLaunch={() => {
+              void retryLaunch(launch.handle).then((nextPending) => {
+                if (nextPending) {
+                  setSelectedSessionId(nextPending.session_id);
+                  onSessionCreated?.();
+                }
+              });
+            }}
             onDismissLaunch={dismissLaunch}
             onEditRetryLaunch={() => {
               setRetryDraft(
@@ -862,6 +926,17 @@ export default function EmployeeFocusWorkspace({
               );
               dismissLaunch();
               setCreatingNew(true);
+            }}
+            onEnqueueLaunchFollowUp={(draft) => enqueueFollowUp(launch.handle, draft)}
+            onRemoveLaunchFollowUp={(itemId) => removeFollowUp(launch.handle, itemId)}
+            onMoveLaunchFollowUp={(itemId, dir) => moveFollowUp(launch.handle, itemId, dir)}
+            onReplaceLaunchFollowUps={(items) => replaceFollowUps(launch.handle, items)}
+            onResendFromFailedLaunch={async (draft) => {
+              const nextPending = await retryLaunch(launch.handle, draft);
+              if (nextPending) {
+                setSelectedSessionId(nextPending.session_id);
+                onSessionCreated?.();
+              }
             }}
             onRecordsReady={handleRecordsReady}
             onSessionReplied={onSessionReplied}

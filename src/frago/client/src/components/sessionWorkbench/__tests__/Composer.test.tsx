@@ -605,8 +605,7 @@ describe('待发的气泡：与记录流里的「你说」同一种画法', () =
     expect(screen.queryByTestId('composer-moved-up')).toBeNull();
   });
 
-  it('全部落进记录流之后留一行「移进上面的对话 · 看看」，点看看交出那条记录', () => {
-    const onShow = vi.fn();
+  it('待发气泡全部落进记录流之后不再渲染 Show 提示条（方案 A 已移除）', () => {
     const { rerender } = render(
       <Composer
         sessionId={SID}
@@ -614,9 +613,10 @@ describe('待发的气泡：与记录流里的「你说」同一种画法', () =
         onSent={NOOP}
         outbound={[WAITING]}
         trails={[trail()]}
-        onShowInStream={onShow}
       />
     );
+    expect(screen.getByTestId('composer-outbound')).toBeTruthy();
+
     rerender(
       <Composer
         sessionId={SID}
@@ -624,13 +624,11 @@ describe('待发的气泡：与记录流里的「你说」同一种画法', () =
         onSent={NOOP}
         outbound={[]}
         trails={[trail({ recordId: 'rec-9', steps: { on_its_way: 1, in_the_session: 2 } })]}
-        onShowInStream={onShow}
       />
     );
-    const line = screen.getByTestId('composer-moved-up');
-    expect(line.textContent).toContain('这句话已经移进上面的对话');
-    fireEvent.click(screen.getByTestId('composer-moved-up-show'));
-    expect(onShow).toHaveBeenCalledWith('rec-9');
+    expect(screen.queryByTestId('composer-outbound')).toBeNull();
+    expect(screen.queryByTestId('composer-moved-up')).toBeNull();
+    expect(screen.queryByTestId('composer-moved-up-show')).toBeNull();
   });
 
   it('发送中那颗按钮变灰，这一屏没有实心绿', async () => {
@@ -1155,7 +1153,7 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     }
   });
 
-  it('乐观占位条目展示「入队中」微状态且禁止删除/排序，入队失败时回滚草稿并展示错误条', async () => {
+  it('乐观排队项实态落位（零转圈、零「入队中…」、零虚化，支持编辑回填与撤销），入队失败时无损回滚草稿', async () => {
     const onRemove = vi.fn();
     const onMove = vi.fn();
     const onEnqueue = vi.fn(async () => {
@@ -1194,13 +1192,20 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     expect(rows).toHaveLength(2);
     expect(rows[0].getAttribute('data-optimistic')).toBe('no');
     expect(rows[1].getAttribute('data-optimistic')).toBe('yes');
-    expect(screen.getAllByTestId('session-queue-optimistic-status')).toHaveLength(1);
-    expect(screen.getByTestId('session-queue-optimistic-status').textContent).toContain('入队中');
-    // 仅已落盘条目有删除按钮，占位条目不可误删
-    expect(screen.getAllByTestId('session-queue-delete')).toHaveLength(1);
+    // 零转圈、零「入队中…」、零虚化
+    expect(screen.queryByTestId('session-queue-optimistic-status')).toBeNull();
+    expect(rows[1].className).not.toContain('opacity-75');
+    // 已落盘条目与乐观条目均支持编辑回填与撤销
+    expect(screen.getAllByTestId('session-queue-edit')).toHaveLength(2);
+    expect(screen.getAllByTestId('session-queue-delete')).toHaveLength(2);
 
-    // 验证入队失败回滚草稿并显示错误提示
+    // 点击乐观条目的「编辑」会回填文本至输入框并触发撤销
+    fireEvent.click(screen.getAllByTestId('session-queue-edit')[1]);
+    expect(onRemove).toHaveBeenCalledWith('optimistic-1');
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
+    expect(input.value).toBe('正在提交的新任务');
+
+    // 验证入队失败回滚草稿并保持单一提示通道
     fireEvent.change(input, { target: { value: '失败后应回滚的草稿' } });
     fireEvent.click(screen.getByTestId('composer-send'));
     await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(1));
@@ -1414,7 +1419,57 @@ describe('胶囊输入框（#sessions/top2-send）、运行态按钮状态机、
     expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe('未确认保留草稿');
     unconfRender.unmount();
 
-    // 4. 任何未登记的英文 block_reason 都绝不裸显在界面上
+    // 4. PM-RELEASE-20261225-COLD-START-RESUME-2：新增三档冷启动 409 错误码（严守 R3-C5，零 detail 透传，不触发队列熔断横幅，草稿 100% 保留）
+    const coldStartCases = [
+      {
+        errorKind: 'session_record_missing',
+        rawDetail: 'RAW_MISSING_RECORD_UUID_1234',
+        draft: '原记录缺失保留草稿',
+        expectedCopy: '没发出去：原会话记录已不存在或无法读取，已保留输入内容，请新建任务继续',
+      },
+      {
+        errorKind: 'startup_auth_or_trust_blocked',
+        rawDetail: 'RAW_TRUST_DIALOG_BLOCKED',
+        draft: '授权信任阻断保留草稿',
+        expectedCopy: '没发出去：代理需要先完成登录授权或确认目录信任，已保留输入内容，完成授权后再试',
+      },
+      {
+        errorKind: 'startup_process_exited',
+        rawDetail: 'RAW_PROCESS_EXITED_RC1',
+        draft: '进程早退保留草稿',
+        expectedCopy: '没发出去：代理进程启动后立即退出，已保留输入内容；请重试或查看服务日志后再试',
+      },
+    ] as const;
+
+    for (const tc of coldStartCases) {
+      useSessionLedgerStore.getState().reset();
+      fetchMock.mockImplementationOnce(
+        async () =>
+          ({
+            ok: false,
+            status: 409,
+            json: async () => ({
+              detail: tc.rawDetail,
+              block_reason: null,
+              error_kind: tc.errorKind,
+            }),
+          }) as unknown as Response
+      );
+      const coldRender = render(<Composer sessionId={SID} family="claude-code" onSent={NOOP} />);
+      fireEvent.change(screen.getByTestId('composer-input'), { target: { value: tc.draft } });
+      fireEvent.click(screen.getByTestId('composer-send'));
+
+      await waitFor(() => expect(screen.getByTestId('composer-error')).toBeTruthy());
+      const errText = screen.getByTestId('composer-error').textContent ?? '';
+      expect(errText).toContain(tc.expectedCopy);
+      expect(errText).not.toContain(tc.rawDetail);
+      expect(errText).not.toContain(tc.errorKind);
+      expect(screen.queryByTestId('composer-server-block-reason')).toBeNull();
+      expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(tc.draft);
+      coldRender.unmount();
+    }
+
+    // 5. 任何未登记的英文 block_reason 都绝不裸显在界面上
     useSessionLedgerStore.getState().reset();
     const unknownBlockRender = render(
       <Composer

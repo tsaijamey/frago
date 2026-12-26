@@ -489,4 +489,196 @@ describe('新会话正在启动', () => {
     rerender({ sessions: [session(SID)], retire: true });
     expect(result.current.launches).toHaveLength(0);
   });
+
+  it('viewingSessionId 命中当前新会话但首条真实记录尚未落盘时，不因 inList 先到而提前蒸发首句气泡，待首条记录落盘后无缝退场', async () => {
+    const { result, rerender } = renderHook(
+      ({
+        sessions,
+        recordsSessionId,
+        recordCount,
+      }: {
+        sessions: WorkbenchSession[];
+        recordsSessionId: string | null;
+        recordCount: number;
+      }) =>
+        useSessionLaunch({
+          sessions,
+          reload: () => {},
+          onReady: () => {},
+          viewingSessionId: SID,
+          recordsSessionId,
+          recordCount,
+        }),
+      {
+        initialProps: {
+          sessions: [] as WorkbenchSession[],
+          recordsSessionId: null as string | null,
+          recordCount: 0,
+        },
+      }
+    );
+
+    act(() => {
+      result.current.begin(pending({ session_id: SID, stage: 'ready' }), '首句气泡绝不闪退');
+    });
+    expect(result.current.launch?.text).toBe('首句气泡绝不闪退');
+
+    // 新会话进入列表但首条真实记录尚未到达（recordCount=0）：首句气泡必须保持存活
+    rerender({
+      sessions: [session(SID)],
+      recordsSessionId: SID,
+      recordCount: 0,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(result.current.launch).not.toBeNull();
+    expect(result.current.launch?.text).toBe('首句气泡绝不闪退');
+
+    // 首条真实记录到达（recordCount=1）：原位无缝退场
+    rerender({
+      sessions: [session(SID)],
+      recordsSessionId: SID,
+      recordCount: 1,
+    });
+    await waitFor(() => expect(result.current.launch).toBeNull());
+  });
+
+  it('启动空窗期追问队列支持增删调序，且启动失败后原位重试（retry）完整保全原话、附件与已排队追问', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/workbench/sessions') && init?.method === 'POST') {
+        return {
+          ok: true,
+          json: async () =>
+            pending({
+              handle: 'launch-retried-2',
+              agent: 'codex',
+              display_name: 'codex',
+              session_id: 'sid-retried-2',
+              stage: 'ready',
+            }),
+        } as Response;
+      }
+      return {
+        ok: true,
+        json: async () => pending({ handle: 'launch-retried-2', session_id: 'sid-retried-2' }),
+      } as Response;
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const onReady = vi.fn();
+    const { result } = renderHook(() =>
+      useSessionLaunch({ sessions: [], reload: () => {}, onReady })
+    );
+
+    act(() => {
+      result.current.begin(
+        pending({ handle: 'launch-fail-1', stage: 'failed', error: '代理进程意外退出' }),
+        '检查仓库的 PR 请求',
+        {
+          text: '检查仓库的 PR 请求',
+          images: [],
+          documents: [],
+          cwd: '/Users/frago/Repos/frago',
+          agent: 'codex',
+        }
+      );
+      result.current.enqueueFollowUp('launch-fail-1', {
+        text: '追问一：按风险排序',
+        images: [],
+        documents: [],
+        skills: [],
+        employees: [],
+      });
+      result.current.enqueueFollowUp('launch-fail-1', {
+        text: '追问二：附带回归单测结果',
+        images: [],
+        documents: [],
+        skills: [],
+        employees: [],
+      });
+    });
+
+    expect(result.current.launch?.queuedFollowUps?.map((q) => q.text)).toEqual([
+      '追问一：按风险排序',
+      '追问二：附带回归单测结果',
+    ]);
+
+    const secondId = result.current.launch!.queuedFollowUps![1].id;
+    act(() => {
+      result.current.moveFollowUp('launch-fail-1', secondId, 'up');
+    });
+    expect(result.current.launch?.queuedFollowUps?.map((q) => q.text)).toEqual([
+      '追问二：附带回归单测结果',
+      '追问一：按风险排序',
+    ]);
+
+    await act(async () => {
+      await result.current.retry('launch-fail-1');
+    });
+
+    expect(result.current.launch?.handle).toBe('launch-retried-2');
+    expect(result.current.launch?.phase).toBe('warming');
+    expect(result.current.launch?.sessionId).toBe('sid-retried-2');
+    expect(result.current.launch?.queuedFollowUps?.map((q) => q.text)).toEqual([
+      '追问二：附带回归单测结果',
+      '追问一：按风险排序',
+    ]);
+    expect(onReady).toHaveBeenCalledWith('sid-retried-2');
+  });
+
+  it('启动空窗期尚有未移交的追问草稿时绝不提前退场，待草稿清空后再无缝卸载槽位', async () => {
+    const { result, rerender } = renderHook(
+      ({
+        sessions,
+        recordsSessionId,
+        recordCount,
+      }: {
+        sessions: WorkbenchSession[];
+        recordsSessionId: string | null;
+        recordCount: number;
+      }) =>
+        useSessionLaunch({
+          sessions,
+          reload: () => {},
+          onReady: () => {},
+          viewingSessionId: SID,
+          recordsSessionId,
+          recordCount,
+        }),
+      {
+        initialProps: {
+          sessions: [] as WorkbenchSession[],
+          recordsSessionId: null as string | null,
+          recordCount: 0,
+        },
+      }
+    );
+
+    act(() => {
+      result.current.begin(pending({ session_id: SID, stage: 'ready' }), '首句已发出');
+      result.current.enqueueFollowUp(HANDLE, {
+        text: '高速落盘时也不能丢的追问',
+        images: [],
+        documents: [],
+        skills: [],
+        employees: [],
+      });
+    });
+
+    // 即使列表与首条真实记录同时到达，只要 queuedFollowUps 尚未移交清空，槽位仍保留
+    rerender({
+      sessions: [session(SID)],
+      recordsSessionId: SID,
+      recordCount: 2,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(result.current.launch).not.toBeNull();
+    expect(result.current.launch?.queuedFollowUps).toHaveLength(1);
+
+    // 移交完毕清空追问列表后，槽位立即无缝退场
+    act(() => {
+      result.current.replaceFollowUps(HANDLE, []);
+    });
+    await waitFor(() => expect(result.current.launch).toBeNull());
+  });
 });

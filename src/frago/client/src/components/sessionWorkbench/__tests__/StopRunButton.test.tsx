@@ -67,7 +67,14 @@ describe('Close tmux session（菜单项）', () => {
   it('悬停说明写清关掉会怎样', () => {
     render(<SessionMenu session={SESSION} pinned={false} inTmux />);
     fireEvent.click(screen.getByTestId('session-menu-button'));
-    expect(screen.getByTestId('session-menu-close').getAttribute('title')).toContain('会话记录还在');
+    const closeItem = screen.getByTestId('session-menu-close');
+    expect(closeItem.textContent).toBe('结束后台运行');
+    expect(closeItem.getAttribute('title')).toContain('会话记录还在');
+    expect(closeItem.getAttribute('title')).not.toMatch(/tmux/i);
+    // 放进分组置灰占位保持原样不动
+    const groupItem = screen.getByTestId('session-menu-group') as HTMLButtonElement;
+    expect(groupItem.disabled).toBe(true);
+    expect(groupItem.textContent).toBe('放进分组');
   });
 
   it('本页知道还在干活：先确认，一个请求都不出门；确认了才带 force 去关', async () => {
@@ -77,7 +84,10 @@ describe('Close tmux session（菜单项）', () => {
 
     await clickClose();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(screen.getByTestId('session-menu-confirm-close').textContent).toContain('还在干活');
+    const confirmText = screen.getByTestId('session-menu-confirm-close').textContent ?? '';
+    expect(confirmText).toContain('还在干活');
+    expect(confirmText).not.toMatch(/tmux/i);
+    expect(screen.getByTestId('session-stop-run-confirm').textContent).toBe('结束');
 
     await act(async () => {
       fireEvent.click(screen.getByTestId('session-stop-run-confirm'));
@@ -134,7 +144,50 @@ describe('Close tmux session（菜单项）', () => {
     await waitFor(() =>
       expect(screen.getByTestId('session-stop-run-result').textContent).toContain('已经没有')
     );
+    expect(screen.getByTestId('session-stop-run-result').textContent).not.toMatch(/tmux/i);
     expect(screen.queryByTestId('session-stop-run-confirm')).toBeNull();
     expect(onStopped).toHaveBeenCalled();
+  });
+
+  it('英文界面同步为大白话，且不含 tmux 底层术语，放进分组占位保留', async () => {
+    await i18n.changeLanguage('en');
+    try {
+      mockStop({ alive: false, busy: false, stopped: false });
+      const onCopy = vi.fn();
+      const codexSession = { ...SESSION, family: 'codex' } as unknown as WorkbenchSession;
+      const { unmount } = render(<SessionMenu session={codexSession} pinned={false} inTmux onCopy={onCopy} />);
+      fireEvent.click(screen.getByTestId('session-menu-button'));
+
+      const groupItem = screen.getByTestId('session-menu-group') as HTMLButtonElement;
+      expect(groupItem.disabled).toBe(true);
+      expect(groupItem.textContent).toBe('Put in group');
+
+      const copyItem = screen.getByTestId('copy-resume');
+      expect(copyItem.textContent).toBe('Copy terminal command');
+      expect(copyItem.textContent).not.toMatch(/resume command/i);
+
+      const closeItem = screen.getByTestId('session-menu-close');
+      expect(closeItem.textContent).toBe('Stop background');
+      expect(closeItem.getAttribute('title')).not.toMatch(/tmux/i);
+
+      await act(async () => {
+        fireEvent.click(closeItem);
+      });
+      await waitFor(() => expect(screen.getByTestId('session-stop-run-result')).toBeTruthy());
+      const absentText = screen.getByTestId('session-stop-run-result').textContent ?? '';
+      expect(absentText).toContain('no longer running in the background');
+      expect(absentText).not.toMatch(/tmux/i);
+
+      // 校验英文忙碌确认弹窗与复制成功提示同样不含底层词
+      expect(i18n.t('workbench.rail.copied')).toBe('Terminal command copied');
+      expect(i18n.t('workbench.menu.closeBusyTitle')).not.toMatch(/tmux/i);
+      expect(i18n.t('workbench.menu.closeBusyBody')).not.toMatch(/tmux/i);
+      expect(i18n.t('workbench.stopRun.busyHint')).not.toMatch(/tmux/i);
+      expect(i18n.t('workbench.stopRun.ok')).toBe('Stop');
+      unmount();
+    } finally {
+      await i18n.changeLanguage('zh');
+    }
+    expect(i18n.t('workbench.rail.copied')).toBe('终端命令已复制');
   });
 });

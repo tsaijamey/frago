@@ -11,6 +11,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowLeft,
@@ -1355,7 +1356,7 @@ export default function FileViewer({
     );
   };
 
-  return (
+  const viewerNode = (
     <div
       data-testid="file-viewer"
       className={`fixed inset-0 z-[80] flex items-center justify-center ${
@@ -2423,4 +2424,8 @@ export default function FileViewer({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(viewerNode, document.body)
+    : viewerNode;
 }

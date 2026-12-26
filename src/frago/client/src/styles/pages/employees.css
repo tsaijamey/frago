@@ -1552,6 +1552,10 @@ button.emp-av:focus-visible {
   --av-cutout-local: var(--surface-fill, var(--av-cutout));
 }
 
+.si:hover:not([aria-current='true']) .emp-av-rail {
+  --av-cutout-local: var(--bg-hover);
+}
+
 .si[aria-current='true'] .emp-av-rail {
   --av-cutout-local: var(--sel-bg);
 }
@@ -1596,10 +1600,31 @@ button.emp-av:focus-visible {
   opacity: 0.72;
 }
 
-.emp-av-spacer {
-  width: 24px;
-  height: 24px;
+/* 事项 A：无数字员工会话 24px 中性默认圆章（复用 --av-bg / --av-ring，不响应按钮悬停放大） */
+.emp-av.is-default-sess {
+  cursor: inherit;
+  color: var(--text-muted);
+  transition: color 0.14s ease;
+}
+
+.emp-av.is-default-sess:hover {
+  transform: none;
+}
+
+.si[aria-current='true'] .emp-av.is-default-sess {
+  color: var(--text-secondary);
+}
+
+.sess-av-glyph {
+  width: 12px;
+  height: 12px;
+  display: block;
   flex-shrink: 0;
+}
+
+.emp-av-28.is-default-sess .sess-av-glyph {
+  width: 14px;
+  height: 14px;
 }
 
 .emp-name-link {
@@ -4410,53 +4435,6 @@ mark.emp-hl {
 
 .ns-unified-params .emp-launch-cwd-pill {
   max-width: 460px;
-}
-
-.cbox-launch-hint {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 7px;
-  padding: 5px 12px;
-  border-radius: 9px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-secondary);
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-
-.cbox-launch-hint .l {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.cbox-launch-btn-wait {
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--border-color);
-  background: var(--bg-secondary);
-  color: var(--text-secondary);
-  font-size: 12px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.cbox-launch-btn-wait:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-
-.cbox-launch-btn-wait.has-draft {
-  border-color: var(--sel-border);
-  background: var(--sel-bg);
-  color: var(--text-primary);
 }
 
 .launch-atts {

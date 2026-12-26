@@ -177,6 +177,9 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       'session_busy',
       'terminal_view_drifted',
       'submit_unconfirmed',
+      'session_record_missing',
+      'startup_auth_or_trust_blocked',
+      'startup_process_exited',
       'server_unavailable',
       'network_error',
       'reconcile_unconfirmed',
@@ -187,7 +190,7 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       'unknown_error',
     ] as const;
     const forbiddenRe =
-      /HTTP\s*\d+|\b(?:409|500|503)\b|queue_rev|inbox_rev|boot_id|ontology|watermark|session_busy|terminal_view_drifted|submit_unconfirmed|submit_view_drifted|error_kind|block_reason/i;
+      /HTTP\s*\d+|\b(?:409|500|503)\b|queue_rev|inbox_rev|boot_id|ontology|watermark|session_busy|terminal_view_drifted|submit_unconfirmed|session_record_missing|startup_auth_or_trust_blocked|startup_process_exited|submit_view_drifted|error_kind|block_reason/i;
 
     for (const lang of ['zh', 'en'] as const) {
       await i18n.changeLanguage(lang);
@@ -206,6 +209,28 @@ describe('Rev.3 · L4 Stability Gate 与六级互斥提示槽位协同', () => {
       const driftedCopy = mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'terminal_view_drifted');
       expect(driftedCopy).not.toMatch(/恢复队列|撤销队首|Resume Queue|cancel the first queued/i);
     }
+
+    // 精确核对 PM-RELEASE-20261225-COLD-START-RESUME-2 审定三组中英文受控文案
+    await i18n.changeLanguage('zh');
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'session_record_missing')).toBe(
+      '原会话记录已不存在或无法读取，已保留输入内容，请新建任务继续'
+    );
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'startup_auth_or_trust_blocked')).toBe(
+      '代理需要先完成登录授权或确认目录信任，已保留输入内容，完成授权后再试'
+    );
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'startup_process_exited')).toBe(
+      '代理进程启动后立即退出，已保留输入内容；请重试或查看服务日志后再试'
+    );
+    await i18n.changeLanguage('en');
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'session_record_missing')).toBe(
+      'The previous session record is no longer available. Your draft is preserved; please start a new task.'
+    );
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'startup_auth_or_trust_blocked')).toBe(
+      'The agent needs sign-in or workspace trust confirmation. Your draft is preserved; retry after authorizing.'
+    );
+    expect(mapIntentErrorCodeToCopy(i18n.t.bind(i18n), 'startup_process_exited')).toBe(
+      'The agent process exited right after startup. Your draft is preserved; retry or check service logs.'
+    );
     await i18n.changeLanguage('zh');
   });
 

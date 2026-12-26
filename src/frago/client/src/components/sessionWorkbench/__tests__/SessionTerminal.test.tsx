@@ -147,9 +147,17 @@ describe('SessionTerminal 空状态与本体映射', () => {
       command: "cd '/tmp/my dir'",
     });
 
-    // 历史 claude-code 会话隐藏续接命令，仅保留目录命令
+    // 活跃 claude-code 恢复生成续接命令；仅在动态禁用或只读态降级为目录命令
     const claude = makeSession({ family: 'claude-code', directory: '/tmp/my dir' });
     expect(buildTerminalSnippet(claude, true)).toEqual({
+      mode: 'resume',
+      command: "cd '/tmp/my dir' && claude --resume 11111111-2222-4333-8444-555555555555",
+    });
+    expect(buildTerminalSnippet(claude, true, ['claude'])).toEqual({
+      mode: 'cd',
+      command: "cd '/tmp/my dir'",
+    });
+    expect(buildTerminalSnippet({ ...claude, read_only: true }, true)).toEqual({
       mode: 'cd',
       command: "cd '/tmp/my dir'",
     });

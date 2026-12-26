@@ -211,7 +211,8 @@ describe('3. RecordStream 直接承接新建启动态 & 防止双气泡', () => 
     at: Date.now(),
   };
 
-  it('claiming / warming 态展示统一用户语言单行状态链，无底层工程术语；failed 态保留原话与附件', () => {
+  it('claiming / warming 态仅呈现标准首句气泡（零三步工程进度链、零跳秒）；failed 态保留原话、附件与保住的追问计数，提供原位重试/编辑重发/放弃', () => {
+    const onRetry = vi.fn();
     const onEdit = vi.fn();
     const onDismiss = vi.fn();
     const { rerender } = render(
@@ -227,15 +228,13 @@ describe('3. RecordStream 直接承接新建启动态 & 防止双气泡', () => 
       />
     );
 
-    const progress = screen.getByTestId('unified-launch-progress');
-    expect(progress.textContent).toContain('准备会话');
-    expect(progress.textContent).toContain('发送中');
-    expect(progress.textContent).toContain('已接手');
-    expect(progress.textContent).not.toContain('认领编号');
-    expect(progress.textContent).not.toContain('写下第一笔');
+    expect(screen.getByTestId('launch-first-message').textContent).toBe('帮我分析这份财报');
+    expect(screen.queryByTestId('unified-launch-progress')).toBeNull();
+    expect(screen.queryByTestId('launch-elapsed')).toBeNull();
+    expect(screen.queryByTestId('launch-step')).toBeNull();
     expect(screen.getByTestId('launch-attachments').textContent).toContain('chart.png');
 
-    // warming 态：前两步打勾，第三步进行中
+    // warming 态：同样保持静默稳态标准气泡，零进度链
     rerender(
       <RecordStream
         sessionId="sid-real-1"
@@ -248,16 +247,31 @@ describe('3. RecordStream 直接承接新建启动态 & 防止双气泡', () => 
         onLoadOlder={() => {}}
       />
     );
-    const steps = screen.getAllByTestId('launch-step');
-    expect(steps[0].getAttribute('data-state')).toBe('done');
-    expect(steps[1].getAttribute('data-state')).toBe('done');
-    expect(steps[2].getAttribute('data-state')).toBe('active');
+    expect(screen.getByTestId('launch-first-message').textContent).toBe('帮我分析这份财报');
+    expect(screen.queryByTestId('unified-launch-progress')).toBeNull();
+    expect(screen.queryByTestId('launch-elapsed')).toBeNull();
 
-    // failed 态：保留原话与附件，提供编辑重发/放弃
+    // failed 态：保留原话、附件与已排队追问计数，提供原位重试 / 编辑重发 / 放弃
     rerender(
       <RecordStream
         sessionId={null}
-        pendingLaunch={{ ...baseLaunch, phase: 'failed', error: '进程退出' }}
+        pendingLaunch={{
+          ...baseLaunch,
+          phase: 'failed',
+          error: '进程退出',
+          queuedFollowUps: [
+            {
+              id: 'fu-1',
+              text: '顺便把去年同期也列出来',
+              images: [],
+              documents: [],
+              skills: [],
+              employees: [],
+              createdAt: Date.now(),
+            },
+          ],
+        }}
+        onRetryLaunch={onRetry}
         onEditRetryLaunch={onEdit}
         onDismissLaunch={onDismiss}
         records={[]}
@@ -270,6 +284,9 @@ describe('3. RecordStream 直接承接新建启动态 & 防止双气泡', () => 
     );
     expect(screen.getByTestId('launch-first-message').textContent).toBe('帮我分析这份财报');
     expect(screen.getByTestId('launch-attachments').textContent).toContain('chart.png');
+    expect(screen.getByTestId('launch-failed-followups-kept').textContent).toContain('1');
+    fireEvent.click(screen.getByTestId('launch-retry'));
+    expect(onRetry).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByTestId('launch-back-to-edit'));
     expect(onEdit).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByTestId('launch-dismiss'));
@@ -303,43 +320,57 @@ describe('3. RecordStream 直接承接新建启动态 & 防止双气泡', () => 
   });
 });
 
-describe('4. Composer 新建空窗期允许打字草拟并在就绪后保留草稿', () => {
-  it('launchPending=true 时不渲染 composer-blocked、无叠字、不禁用输入框，编号就绪后草稿完整保留', async () => {
+describe('4. Composer 新建空窗期与常规运转态一致，追问 0ms 落入待发队列并无损衔接', () => {
+  it('launchPending=true 时无等待横栏、无禁用等待按钮、空框显示停止、输入即切排队发送并 0ms 入队，就绪后自动转入真实队列', async () => {
+    const onEnqueue = vi.fn(async () => ({}));
     const { rerender } = render(
-      <Composer sessionId={null} family={null} launchPending running onSent={() => {}} />
+      <Composer
+        sessionId={null}
+        family={null}
+        launchPending
+        running
+        onSent={() => {}}
+        onEnqueue={onEnqueue}
+      />
     );
 
-    // R4 核心断言：launchPending=true 时绝不渲染「从左边挑一项任务」误导条
+    // 无 composer-blocked、无等待横栏、空框显示常规停止按钮
     expect(screen.queryByTestId('composer-blocked')).toBeNull();
-
-    const waitHint = screen.getByTestId('composer-launch-wait-hint');
-    expect(waitHint.textContent).toContain('会话就绪后可继续追问');
+    expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
+    expect(screen.getByTestId('composer-stop-btn').textContent).toContain('停止');
 
     const textarea = screen.getByTestId('composer-input') as HTMLTextAreaElement;
     expect(textarea.disabled).toBe(false);
-    // 输入框 placeholder 与上方轻提示条文案不重复（消除叠字）
-    expect(textarea.placeholder).toBe('可先在此打字草拟下一句…');
-    expect(textarea.placeholder).not.toContain('会话就绪后可继续追问');
+    expect(textarea.placeholder).toBe('发下一条消息，敲 / 挑技能');
 
-    fireEvent.change(textarea, { target: { value: '顺便对比一下去年同期' } });
-    expect(textarea.value).toBe('顺便对比一下去年同期');
-
-    // 英文语境下同样无 composer-blocked 且无叠字
+    // 英文语境下同样为常规忙碌态占位字与停止按钮
     await act(async () => {
       await i18n.changeLanguage('en');
     });
     expect(screen.queryByTestId('composer-blocked')).toBeNull();
-    expect(screen.getByTestId('composer-launch-wait-hint').textContent).toContain(
-      'You can follow up once the session is ready'
-    );
+    expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
     expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).placeholder).toBe(
-      'Draft your next message here…'
+      'Send next message, or / for skills'
     );
+    expect(screen.getByTestId('composer-stop-btn').textContent).toContain('Stop');
     await act(async () => {
       await i18n.changeLanguage('zh');
     });
 
-    // 编号认领就绪后，草稿保留不丢失
+    // 键入追问即刻切换为实态可提交「排队发送」按钮，提交后 0ms 清空并落入待发队列
+    fireEvent.change(textarea, { target: { value: '顺便对比一下去年同期' } });
+    expect(screen.queryByTestId('composer-stop-btn')).toBeNull();
+    const sendBtn = screen.getByTestId('composer-send') as HTMLButtonElement;
+    expect(sendBtn.disabled).toBe(false);
+    expect(sendBtn.textContent).toContain('排队发送');
+
+    fireEvent.click(sendBtn);
+    expect(textarea.value).toBe('');
+    expect(screen.getByTestId('session-message-queue')).toBeTruthy();
+    expect(screen.queryByTestId('session-queue-optimistic-status')).toBeNull();
+    expect(screen.getByTestId('session-queue-item').textContent).toContain('顺便对比一下去年同期');
+
+    // 编号认领就绪后，空窗期排队的追问自动按序衔接入真实队列
     rerender(
       <Composer
         sessionId="sid-real-2"
@@ -347,13 +378,11 @@ describe('4. Composer 新建空窗期允许打字草拟并在就绪后保留草�
         launchPending={false}
         running
         onSent={() => {}}
+        onEnqueue={onEnqueue}
       />
     );
-    expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
-    expect(screen.queryByTestId('composer-blocked')).toBeNull();
-    expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(
-      '顺便对比一下去年同期'
-    );
+    await waitFor(() => expect(onEnqueue).toHaveBeenCalledTimes(1));
+    expect(onEnqueue).toHaveBeenCalledWith('顺便对比一下去年同期', [], [], []);
 
     // 对比：非新建等待态且无选中会话时，仍正常渲染 composer-blocked
     rerender(
@@ -580,21 +609,20 @@ describe('6. EmployeeFocusWorkspace 右栏原地内联新建与提交归属闭�
     fireEvent.change(textarea, { target: { value: '整理本周半导体板块资金流' } });
     fireEvent.click(screen.getByTestId('new-session-send'));
 
-    // 原地留在当前员工聚焦页，左栏顶部即刻出现高亮启动条目，右栏承接统一对话流与真实输入框
+    // 原地留在当前员工聚焦页，左栏顶部即刻出现高亮启动条目，右栏承接静默稳态首句气泡与可用输入框
     await waitFor(() => expect(screen.getByTestId('emp-focus-launching-row')).toBeTruthy());
     expect(screen.getByTestId('emp-focus-launching-row').textContent).toContain(
       '整理本周半导体板块资金流'
     );
-    expect(screen.getByTestId('unified-launch-progress')).toBeTruthy();
+    expect(screen.getByTestId('emp-focus-launching-row').textContent).toContain('运行中');
+    expect(screen.getByTestId('emp-focus-launching-row').textContent).not.toContain('准备会话中');
+    expect(screen.getByTestId('launch-first-message').textContent).toBe('整理本周半导体板块资金流');
+    expect(screen.queryByTestId('unified-launch-progress')).toBeNull();
+    expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
     expect(screen.getByTestId('emp-focus-composer')).toBeTruthy();
-    // 员工聚焦页 claiming 态同样不渲染 composer-blocked、无 head-dual-state 冲突、无叠字
     expect(screen.queryByTestId('composer-blocked')).toBeNull();
-    expect(screen.queryByTestId('head-dual-state')).toBeNull();
-    expect(screen.getByTestId('composer-launch-wait-hint').textContent).toContain(
-      '会话就绪后可继续追问'
-    );
     expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).placeholder).toBe(
-      '可先在此打字草拟下一句…'
+      '发下一条消息，敲 / 挑技能'
     );
     expect(onSessionCreated).toHaveBeenCalled();
   });
@@ -695,13 +723,16 @@ describe('6. EmployeeFocusWorkspace 右栏原地内联新建与提交归属闭�
     await waitFor(() => expect(screen.getByTestId('launch-failed-bar')).toBeTruthy());
     expect(screen.getByTestId('launch-error').textContent).toContain('冷启动未能完成首句认领');
     expect(screen.getByTestId('launch-first-message').textContent).toBe('请复盘本周医药板块');
-    expect(screen.queryByTestId('emp-focus-composer')).toBeNull();
+    // 失败态保留底部输入区，小人停步静坐
+    expect(screen.getByTestId('emp-focus-composer')).toBeTruthy();
+    expect(screen.getByTestId('composer-walker').getAttribute('data-walking')).toBe('no');
 
-    // 点击「编辑重发」无损回填原话
+    // 点击「编辑重发」无损回填原话至底部输入框
     fireEvent.click(screen.getByTestId('launch-back-to-edit'));
-    await waitFor(() => expect(screen.getByTestId('emp-focus-new-pane')).toBeTruthy());
-    expect((document.getElementById('new-session-input-box') as HTMLTextAreaElement).value).toBe(
-      '请复盘本周医药板块'
-    );
+    await waitFor(() => {
+      expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(
+        '请复盘本周医药板块'
+      );
+    });
   });
 });

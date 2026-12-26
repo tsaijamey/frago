@@ -1,11 +1,10 @@
 /**
- * PM-RELEASE-20261219-NEW-SESSION-RELIABILITY-1（前端 Track-FE · R4）页面级回归单测：
+ * PM-RELEASE-20261225-LAUNCH-WAIT-DECLUTTER-1 页面级回归单测：
  * 覆盖 SessionWorkbenchPage 在新建会话 claiming / warming / failed 三个阶段的表现：
- * 1. claiming 期：顶栏压制「忙碌态 · 默认排队下一条」徽标，仅保留「准备会话中」；
- *    底部 Composer 不渲染 composer-blocked（「从左边挑一项任务」），且轻提示条与 placeholder 不叠字；
- * 2. warming 期：顶栏恢复「忙碌态 · 默认排队下一条」与「运行中」；底部 Composer 退出 launchPending；
- * 3. failed 期：顶栏显示「启动失败」且不显示忙碌态徽标；底部 Composer 隐藏；
- *    记录流原位保留用户原话与附件并提供「编辑重发 / 放弃」，点击「编辑重发」无损回填草稿与附件。
+ * 1. claiming 期：顶栏与常规运转态对齐（忙碌态徽标 + 运行中），零工程步骤链、零等待横栏，底部输入框立即可用；
+ * 2. warming 期：顶栏保持忙碌态与运行中，底部无等待占位条；
+ * 3. failed 期：顶栏显示「启动失败」且无忙碌态徽标；底部输入框保留且小人停步静坐；
+ *    记录流原位保留用户原话与附件并提供「原位重试 / 编辑重发 / 放弃」，点击「编辑重发」无损回填草稿与附件。
  */
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +19,11 @@ const state = vi.hoisted(() => ({
   sessions: [] as WorkbenchSession[],
   dismiss: vi.fn(),
   begin: vi.fn(),
+  retry: vi.fn(async (..._args: unknown[]) => null),
+  enqueueFollowUp: vi.fn(),
+  removeFollowUp: vi.fn(),
+  moveFollowUp: vi.fn(),
+  replaceFollowUps: vi.fn(),
   reload: vi.fn(async () => {}),
 }));
 
@@ -66,8 +70,14 @@ vi.mock('@/hooks/useSessionLaunch', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   useSessionLaunch: () => ({
     launch: state.launch,
+    launches: state.launch ? [state.launch] : [],
     begin: (...args: unknown[]) => state.begin(...args),
     dismiss: () => state.dismiss(),
+    retry: (...args: unknown[]) => state.retry(...args),
+    enqueueFollowUp: (...args: unknown[]) => state.enqueueFollowUp(...args),
+    removeFollowUp: (...args: unknown[]) => state.removeFollowUp(...args),
+    moveFollowUp: (...args: unknown[]) => state.moveFollowUp(...args),
+    replaceFollowUps: (...args: unknown[]) => state.replaceFollowUps(...args),
   }),
 }));
 
@@ -123,6 +133,11 @@ beforeEach(() => {
   state.sessions = [];
   state.dismiss.mockReset();
   state.begin.mockReset();
+  state.retry.mockReset();
+  state.enqueueFollowUp.mockReset();
+  state.removeFollowUp.mockReset();
+  state.moveFollowUp.mockReset();
+  state.replaceFollowUps.mockReset();
   state.reload.mockClear();
   usePageStore.setState({ workbenchSessionId: null, pendingWorkbenchLaunch: null });
   vi.stubGlobal(
@@ -148,33 +163,37 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('SessionWorkbenchPage 新建会话过渡态（R4 回归验收）', () => {
-  it('claiming 阶段压制顶栏 head-dual-state 忙碌徽标，且底部无 composer-blocked 与文案叠字', () => {
+describe('SessionWorkbenchPage 新建会话过渡态（PM-RELEASE-20261225-LAUNCH-WAIT-DECLUTTER-1 回归验收）', () => {
+  it('claiming 阶段呈现与常规运转态一致的静默稳态：顶栏克制显示运行中、无工程进度条、无等待横栏、输入框立即可用', () => {
     state.launch = makeLaunch({ phase: 'claiming', sessionId: null });
 
     render(<SessionWorkbenchPage />);
 
-    // 顶栏仅保留克制的「准备会话中」，绝不并排亮出「忙碌态 · 默认排队下一条」
-    expect(screen.queryByTestId('head-dual-state')).toBeNull();
+    // 顶栏与常规运转态一致，不暴露「准备会话中」工程词
+    expect(screen.getByTestId('head-dual-state').getAttribute('data-state')).toBe('busy');
     const headStatus = screen.getByTestId('head-launch-status');
     expect(headStatus.getAttribute('data-phase')).toBe('claiming');
-    expect(headStatus.textContent).toContain('准备会话中');
+    expect(headStatus.textContent).toContain('运行中');
+    expect(headStatus.textContent).not.toContain('准备会话中');
 
-    // 主区展示统一用户语言单行投递链
-    expect(screen.getByTestId('unified-launch-progress').textContent).toContain('准备会话');
-
-    // 底部真实胶囊框：绝无「从左边挑一项任务」误导条，轻提示条与 placeholder 不叠字
-    expect(screen.queryByTestId('composer-blocked')).toBeNull();
-    expect(screen.getByTestId('composer-launch-wait-hint').textContent).toContain(
-      '会话就绪后可继续追问'
+    // 主区仅保留标准首句气泡，零三步进度链与跳秒计时器
+    expect(screen.getByTestId('launch-first-message').textContent).toBe(
+      'QA 新会话复现测试：仅回复 OK 即可'
     );
+    expect(screen.queryByTestId('unified-launch-progress')).toBeNull();
+    expect(screen.queryByTestId('launch-elapsed')).toBeNull();
+
+    // 底部真实胶囊框：无误导条、无等待横栏、空框显示停止、常规忙碌占位字、小人踱步
+    expect(screen.queryByTestId('composer-blocked')).toBeNull();
+    expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
+    expect(screen.getByTestId('composer-walker').getAttribute('data-walking')).toBe('yes');
+    expect(screen.getByTestId('composer-stop-btn').textContent).toContain('停止');
     const input = screen.getByTestId('composer-input') as HTMLTextAreaElement;
     expect(input.disabled).toBe(false);
-    expect(input.placeholder).toBe('可先在此打字草拟下一句…');
-    expect(input.placeholder).not.toContain('会话就绪后可继续追问');
+    expect(input.placeholder).toBe('发下一条消息，敲 / 挑技能');
   });
 
-  it('warming 阶段（已认领真实编号）恢复顶栏忙碌态徽标与运行中状态，并退出等待占位态', () => {
+  it('warming 阶段（已认领真实编号）保持顶栏忙碌态与运行中，底部无等待占位条', () => {
     state.launch = makeLaunch({ phase: 'warming', sessionId: 'sid-warm-1' });
     usePageStore.setState({ workbenchSessionId: 'sid-warm-1' });
 
@@ -190,7 +209,7 @@ describe('SessionWorkbenchPage 新建会话过渡态（R4 回归验收）', () =
     expect(screen.queryByTestId('composer-launch-wait-hint')).toBeNull();
   });
 
-  it('failed 阶段展示启动失败且不渲染忙碌徽标或输入框，原位保留原话与附件并支持编辑重发与放弃', async () => {
+  it('failed 阶段顶栏切为启动失败、小人停步静坐，原位保留原话与附件并提供原位重试 / 编辑重发 / 放弃', async () => {
     state.launch = makeLaunch({
       phase: 'failed',
       sessionId: null,
@@ -205,8 +224,9 @@ describe('SessionWorkbenchPage 新建会话过渡态（R4 回归验收）', () =
     expect(headStatus.getAttribute('data-phase')).toBe('failed');
     expect(headStatus.textContent).toContain('启动失败');
 
-    // 底部输入框在失败态隐藏
-    expect(screen.queryByTestId('composer')).toBeNull();
+    // 底部输入框保留且小人停步静坐
+    expect(screen.getByTestId('composer')).toBeTruthy();
+    expect(screen.getByTestId('composer-walker').getAttribute('data-walking')).toBe('no');
 
     // 主区完整保留用户原话、图片/文档附件与后端失败原因
     expect(screen.getByTestId('launch-first-message').textContent).toBe(
@@ -219,15 +239,19 @@ describe('SessionWorkbenchPage 新建会话过渡态（R4 回归验收）', () =
       '启动超时：40 秒内未能完成首句认领'
     );
 
-    // 点击「编辑重发」触发 dismiss 并无损回填原话与图片/文档附件到新建表单
+    // 点击「原位重试」调用 retry
+    fireEvent.click(screen.getByTestId('launch-retry'));
+    expect(state.retry).toHaveBeenCalledWith('webui-r4-test-1');
+
+    // 点击「编辑重发」无损回填原话与图片/文档附件到底部输入框
     fireEvent.click(screen.getByTestId('launch-back-to-edit'));
-    expect(state.dismiss).toHaveBeenCalledTimes(1);
     await waitFor(() => {
-      const box = document.getElementById('new-session-input-box') as HTMLTextAreaElement | null;
-      expect(box?.value).toBe('QA 新会话复现测试：仅回复 OK 即可');
+      expect((screen.getByTestId('composer-input') as HTMLTextAreaElement).value).toBe(
+        'QA 新会话复现测试：仅回复 OK 即可'
+      );
     });
     expect(screen.getByAltText('shot.png')).toBeTruthy();
-    expect(screen.getByTestId('new-session-doc').textContent).toContain('brief.md');
+    expect(screen.getByTestId('composer-doc').textContent).toContain('brief.md');
   });
 
   it('failed 阶段点击「放弃」调用 dismiss 退出启动态', () => {

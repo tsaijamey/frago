@@ -25,6 +25,7 @@ import {
 } from '@/hooks/useWorkbenchSessions';
 import type { ComposerUsage } from './Composer';
 import { FAMILY_ICON, relativeTime, resumeCommand, shellArg } from './SessionItem';
+import { useDisabledHarnesses } from '@/hooks/useAgentClients';
 import { formatDateTime } from './RecordCard';
 import { formatTokensK, shortenPathMiddle, withTilde } from './filePaths';
 
@@ -214,11 +215,12 @@ export function resolveTerminalEmptyState({
 /** 生成本地终端续接命令；无真实历史或不支持直连时优雅降级为目录命令或 null。 */
 export function buildTerminalSnippet(
   session: WorkbenchSession | null,
-  hasResumableHistory: boolean
+  hasResumableHistory: boolean,
+  disabledHarnesses?: readonly string[]
 ): { mode: 'resume' | 'cd'; command: string } | null {
   if (!session) return null;
   if (hasResumableHistory) {
-    const cmd = resumeCommand(session);
+    const cmd = resumeCommand(session, disabledHarnesses);
     if (cmd) {
       if (session.family === 'coreagent' || !session.directory) {
         return { mode: 'resume', command: cmd };
@@ -503,9 +505,10 @@ export function SessionTerminal({
       }),
     [session, snapshot, sessionRunning, awaitingTurn, usage, recordCounts]
   );
+  const disabledHarnesses = useDisabledHarnesses();
   const snippet = useMemo(
-    () => buildTerminalSnippet(session, emptySpec.hasResumableHistory),
-    [session, emptySpec.hasResumableHistory]
+    () => buildTerminalSnippet(session, emptySpec.hasResumableHistory, disabledHarnesses),
+    [session, emptySpec.hasResumableHistory, disabledHarnesses]
   );
 
   const familyMeta = session ? FAMILY_ICON[session.family] : null;

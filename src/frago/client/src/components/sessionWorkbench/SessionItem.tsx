@@ -1,7 +1,7 @@
 /**
  * SessionItem — 左栏清单里的一张会话卡（#2 两行极简结构 + #9 三态正交渲染）。
  *
- * 左侧固定 24×24px 头像列（员工会话为 EmployeeAvatar + 8.5px 状态角标；非员工补 `.emp-av-spacer`）：
+ * 左侧固定 24×24px 头像列（员工会话为 EmployeeAvatar + 8.5px 状态角标；非员工会话为 DefaultSessionAvatar 中性对话圆章 + 8.5px 状态角标）：
  * | 行 | 内容 |
  * |---|---|
  * | `.si-r1` | 单行标题（CSS 省略 + title 悬停）+ `.pin`（若置顶）+ 悬停 `...` 菜单 |
@@ -12,11 +12,17 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Loader2, Pin } from 'lucide-react';
 import i18n from '@/i18n';
-import EmployeeAvatar, { type AvatarStatusBadge } from '@/components/employees/EmployeeAvatar';
+import EmployeeAvatar, {
+  DefaultSessionAvatar,
+  type AvatarStatusBadge,
+} from '@/components/employees/EmployeeAvatar';
 import { formatClock } from './RecordCard';
 import { activityTs, type SessionFamily, type WorkbenchSession } from '@/hooks/useWorkbenchSessions';
 import { keepTail, type ForYouInfo } from '@/hooks/useForYou';
-import { isSessionRunningProjection } from '@/ontology/runtime';
+import { getCachedDisabledHarnesses } from '@/hooks/useAgentClients';
+import { isHarnessDisabled } from '@/ontology/readonlyProjection';
+import { isSessionRunningProjection, normalizeChannelRolloverKind } from '@/ontology/runtime';
+import { formatChannelGenerationHint } from '@/utils/channelRollover';
 import { stripTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { stripWebBridgeContext } from '@/utils/webBridgeContext';
 import { LiveBorder } from '@/components/ui/LiveEdge';
@@ -70,14 +76,20 @@ export function shellArg(value: string): string {
  *   的 agy 分支）；终端里直接粘会落在当前目录，接不到原来那场。这里仍给出命令本身，用的人
  *   需自己 `cd` 过去——与其余三家「在哪儿粘都行」不同，故这条注释留个记号。
  */
-export function resumeCommand(session: WorkbenchSession): string | null {
+export function resumeCommand(
+  session: WorkbenchSession,
+  disabledHarnesses?: readonly string[]
+): string | null {
   if (session.read_only) {
+    return null;
+  }
+  const effectiveDisabled = disabledHarnesses ?? getCachedDisabledHarnesses();
+  if (isHarnessDisabled(session.family, effectiveDisabled)) {
     return null;
   }
   switch (session.family) {
     case 'claude-code':
-      // Claude Code 当前代码层临时禁用，历史归档会话隐藏终端续接命令，避免误导用户拉起已停用客户端
-      return null;
+      return `claude --resume ${session.session_id}`;
     case 'opencode':
       return `opencode -s ${session.session_id}`;
     case 'codex':
@@ -369,6 +381,14 @@ export default function SessionItem({
   nested = false,
   branchCard = false,
   isBranch = false,
+  isHandoffPrev = false,
+  isChannelMain = false,
+  liftedChannel = false,
+  channelPrevCount = 0,
+  channelGenOpen = false,
+  onToggleChannelGen,
+  isChannelGenChild = false,
+  channelGenNumber = null,
   employeeFilterActive = false,
   runningCloneCount = 0,
   live = false,
@@ -404,6 +424,22 @@ export default function SessionItem({
   workersExpanded?: boolean;
   /** #2 平铺分支轻缩进标记（padding-left: 20px）。 */
   isBranch?: boolean;
+  /** 事项 B：桌面/终端手动交接已交棒前代行（挂在最新接棒主卡下方，1px 纵导轨 + 「已交棒」轻标）。 */
+  isHandoffPrev?: boolean;
+  /** 事项 B：外部消息通道对话主行（最新活跃代顶格加粗）。 */
+  isChannelMain?: boolean;
+  /** 事项 B：置顶或筛选直展时提升的通道主行（次行显示带细描边的来源芯片）。 */
+  liftedChannel?: boolean;
+  /** 事项 B：该外部对话可展开的前序历史换代数量（>0 时在次行尾渲染「前序 N ▸」胶囊）。 */
+  channelPrevCount?: number;
+  /** 事项 B：前序换代抽屉当前是否展开。 */
+  channelGenOpen?: boolean;
+  /** 事项 B：切换前序换代抽屉（不触发行选中）。 */
+  onToggleChannelGen?: () => void;
+  /** 事项 B：前序换代抽屉内的历史代子行（#4 → #1 倒序）。 */
+  isChannelGenChild?: boolean;
+  /** 事项 B：历史代子行显示的代次号（如 4）。 */
+  channelGenNumber?: number | null;
   /** 是否处于按单个 Employee 筛选视图（平铺极简形态：去绿框、隐重复员工名、次行显示极简来源文字）。 */
   employeeFilterActive?: boolean;
   /** 主视图父卡名下当前正在运行的同岗分身数量（>0 时在次行末尾附纯文字「N 分身在跑」，完成后自动消失）。 */
@@ -474,6 +510,172 @@ export default function SessionItem({
   const cleanTitle =
     stripTextQuoteBlocks(stripWebBridgeContext(session.title || '')) || session.title;
   const cloneDisplayTitle = (session.clone_label || '').trim() || cleanTitle;
+  const channelLabelText =
+    (session.channel_label || '').trim() || t('workbench.rail.channelDefaultLabel');
+  const rolloverKind = normalizeChannelRolloverKind(session.channel_rollover_kind);
+  const channelHintText = isChannelMain || isChannelGenChild
+    ? formatChannelGenerationHint(
+        t,
+        channelGenNumber ?? session.channel_generation,
+        rolloverKind,
+        session.channel_rollover_reason
+      )
+    : '';
+
+  if (isHandoffPrev) {
+    return (
+      <div className="relative">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onSelect(session.session_id)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelect(session.session_id);
+            }
+          }}
+          aria-current={selected ? 'true' : undefined}
+          data-testid="session-item"
+          data-handoff-prev="true"
+          data-origin={session.origin}
+          data-employee={empId ?? undefined}
+          title={`${cleanTitle} · ${t('workbench.rail.handoffSupersededHint')}`}
+          className={`si is-handoff-prev group/session relative z-[1] cursor-pointer text-left transition-colors duration-200 ${stateCls}`}
+        >
+          <div className="si-body">
+            <div className="si-r1 flex min-w-0 items-center gap-1.5">
+              <span
+                data-testid="session-title"
+                title={cleanTitle}
+                className="min-w-0 flex-1 truncate text-[12px] font-medium leading-[18px]"
+              >
+                {cleanTitle}
+              </span>
+              <SessionMenu
+                session={session}
+                pinned={pinned}
+                onTogglePin={onTogglePin}
+                pickedToday={pickedToday}
+                onRemoveToday={onRemoveToday}
+                inTmux={inTmux}
+                busyTurn={busyTurn}
+                onStopped={() => onStopped?.(session)}
+                onDeleted={(result) => onDeleted?.(session, result)}
+                onCopy={onCopy}
+                copied={copied}
+              />
+            </div>
+            <div
+              data-testid="session-status"
+              className="si-r2 flex min-w-0 items-center gap-1.5 text-[11px] text-text-muted"
+            >
+              <span className="ho-prev-tag" data-testid="handoff-superseded-tag">
+                {t('workbench.rail.handoffSupersededTag')}
+              </span>
+              {age ? (
+                <>
+                  <span aria-hidden="true" className="shrink-0 text-text-dim">
+                    ·
+                  </span>
+                  <span data-testid="session-age" className="min-w-0 truncate tabular-nums">
+                    {shortAge(age)}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (isChannelGenChild) {
+    const genDisplay = channelGenNumber ?? session.channel_generation ?? null;
+    return (
+      <div className="relative">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onSelect(session.session_id)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelect(session.session_id);
+            }
+          }}
+          aria-current={selected ? 'true' : undefined}
+          data-testid="session-item"
+          data-channel-gen-child="true"
+          data-channel-generation={genDisplay ?? undefined}
+          data-origin={session.origin}
+          data-employee={empId ?? undefined}
+          title={channelHintText || cleanTitle}
+          className={`si is-gen-child group/session relative z-[1] w-full cursor-pointer text-left transition-colors duration-200 ${stateCls}`}
+        >
+          <div className="si-body">
+            <div className="si-r1 flex min-w-0 items-center gap-1.5">
+              <span
+                data-testid="session-title"
+                title={channelHintText ? `${cleanTitle}\n${channelHintText}` : cleanTitle}
+                className="min-w-0 flex-1 truncate text-[12px] font-medium leading-[18px]"
+              >
+                {cleanTitle}
+              </span>
+              <SessionMenu
+                session={session}
+                pinned={pinned}
+                onTogglePin={onTogglePin}
+                pickedToday={pickedToday}
+                onRemoveToday={onRemoveToday}
+                inTmux={inTmux}
+                busyTurn={busyTurn}
+                onStopped={() => onStopped?.(session)}
+                onDeleted={(result) => onDeleted?.(session, result)}
+                onCopy={onCopy}
+                copied={copied}
+              />
+            </div>
+            <div
+              data-testid="session-status"
+              className="si-r2 flex min-w-0 items-center gap-1.5 text-[11px] text-text-muted"
+            >
+              {genDisplay ? (
+                <span className="gen-idx-lbl" data-testid="channel-gen-idx">
+                  #{genDisplay}
+                </span>
+              ) : null}
+              {rolloverKind === 'manual_new' ? (
+                <>
+                  {genDisplay ? (
+                    <span aria-hidden="true" className="shrink-0 text-text-dim">
+                      ·
+                    </span>
+                  ) : null}
+                  <span className="ho-prev-tag" data-testid="channel-manual-new-tag">
+                    {t('workbench.rail.channelManualNewTag')}
+                  </span>
+                </>
+              ) : null}
+              {age ? (
+                <>
+                  {genDisplay || rolloverKind === 'manual_new' ? (
+                    <span aria-hidden="true" className="shrink-0 text-text-dim">
+                      ·
+                    </span>
+                  ) : null}
+                  <span data-testid="session-age" className="min-w-0 truncate tabular-nums">
+                    {shortAge(age)}
+                  </span>
+                </>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const sourceLabel: string | null = isCloneSession
     ? t('workbench.rail.sourceClone')
     : isScheduled
@@ -482,7 +684,9 @@ export default function SessionItem({
         ? callerName
           ? t('workbench.rail.sourceFromEmployee', { name: callerName })
           : t('workbench.rail.sourceCrossDispatch')
-        : null;
+        : isChannelMain
+          ? channelLabelText
+          : null;
   const hasStatePart = Boolean(
     progress ||
       life.key === 'waiting' ||
@@ -494,7 +698,8 @@ export default function SessionItem({
     age &&
       !progress &&
       life.key !== 'callback' &&
-      (employeeFilterActive || life.key !== 'running')
+      (employeeFilterActive || life.key !== 'running') &&
+      !(isChannelMain && life.key === 'waiting')
   );
   const showRunningClones = !employeeFilterActive && runningCloneCount > 0;
   const runningClonesText =
@@ -503,7 +708,7 @@ export default function SessionItem({
       : t('workbench.rail.runningClones', { n: runningCloneCount });
   const showPrefix = employeeFilterActive
     ? Boolean(sourceLabel)
-    : Boolean(empId) || branchRow;
+    : Boolean(empId) || branchRow || isChannelMain;
   const hasAfterPrefix = hasStatePart || showAge || showRunningClones;
   const showLiveBorder = live && !isCloneSession && !employeeFilterActive;
 
@@ -528,6 +733,7 @@ export default function SessionItem({
           data-employee={empId ?? undefined}
           data-branch={branchRow ? 'true' : undefined}
           data-clone={isCloneSession ? 'true' : undefined}
+          data-channel-main={isChannelMain ? 'true' : undefined}
           className={`si group/session relative z-[1] w-full cursor-pointer rounded-[8px] px-3 pt-2 pb-[7px] text-left transition-colors duration-200 ${
             branchRow ? 'is-branch' : ''
           } ${stateCls}`}
@@ -560,7 +766,14 @@ export default function SessionItem({
                 ariaLabel={empTitle}
               />
             ) : (
-              <span className="emp-av-spacer" aria-hidden="true" />
+              <DefaultSessionAvatar
+                size={24}
+                statusBadge={railStatusBadge}
+                statusLabel={signalLabel}
+                statusSignal={signal}
+                className="emp-av-rail"
+                testId="default-session-avatar"
+              />
             )}
             <div className="si-body">
               {/* #2 第 1 行 .si-r1：单行标题（CSS 省略）+ 行尾置顶图钉 + 悬停「…」菜单 */}
@@ -604,12 +817,21 @@ export default function SessionItem({
                 <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
                   {employeeFilterActive ? (
                     sourceLabel ? (
-                      <span
-                        data-testid="session-source-tag"
-                        className="max-w-[140px] shrink-0 truncate text-text-muted"
-                      >
-                        {sourceLabel}
-                      </span>
+                      isChannelMain && (liftedChannel || pinned) ? (
+                        <span
+                          data-testid={`ch-src-chip-${session.session_id}`}
+                          className="ch-src-chip"
+                        >
+                          {sourceLabel}
+                        </span>
+                      ) : (
+                        <span
+                          data-testid="session-source-tag"
+                          className="max-w-[140px] shrink-0 truncate text-text-muted"
+                        >
+                          {sourceLabel}
+                        </span>
+                      )
                     ) : null
                   ) : empId ? (
                     <>
@@ -634,7 +856,23 @@ export default function SessionItem({
                           {empTitle}
                         </span>
                       )}
-                      {isCloneSession ? (
+                      {isChannelMain ? (
+                        <>
+                          <span aria-hidden="true" className="shrink-0 text-text-dim">
+                            ·
+                          </span>
+                          {liftedChannel || pinned ? (
+                            <span
+                              data-testid={`ch-src-chip-${session.session_id}`}
+                              className="ch-src-chip"
+                            >
+                              {channelLabelText}
+                            </span>
+                          ) : (
+                            <span className="ch-src-lbl">{channelLabelText}</span>
+                          )}
+                        </>
+                      ) : isCloneSession ? (
                         <>
                           <span aria-hidden="true" className="shrink-0 text-text-dim">
                             ·
@@ -648,6 +886,17 @@ export default function SessionItem({
                         </>
                       ) : null}
                     </>
+                  ) : isChannelMain ? (
+                    liftedChannel || pinned ? (
+                      <span
+                        data-testid={`ch-src-chip-${session.session_id}`}
+                        className="ch-src-chip"
+                      >
+                        {channelLabelText}
+                      </span>
+                    ) : (
+                      <span className="ch-src-lbl">{channelLabelText}</span>
+                    )
                   ) : branchRow ? (
                     <span data-testid="session-branch-tag" className="shrink-0 text-text-muted">
                       {t('workbench.rail.branchShort')}
@@ -665,22 +914,33 @@ export default function SessionItem({
                   ) : progress === 'agent' ? (
                     <AgentOnItChip />
                   ) : life.key === 'waiting' ? (
-                    <span
-                      data-testid="session-lifecycle"
-                      data-lifecycle="waiting"
-                      className={`st-wait ${
-                        life.label !== 'Awaiting input' ? 'is-decision' : ''
-                      } text-accent-warning font-semibold`}
-                    >
-                      {life.label !== 'Awaiting input' ? (
+                    isChannelMain ? (
+                      <span
+                        data-testid="session-lifecycle"
+                        data-lifecycle="waiting"
+                        className="ch-wait-mini"
+                      >
                         <i className="wd-dot" aria-hidden="true" />
-                      ) : null}
-                      <span>
-                        {life.label === 'Awaiting input'
-                          ? t('workbench.status.awaitingInput')
-                          : t('workbench.status.waitingDecision')}
+                        <span>{t('workbench.rail.channelWaitMini')}</span>
                       </span>
-                    </span>
+                    ) : (
+                      <span
+                        data-testid="session-lifecycle"
+                        data-lifecycle="waiting"
+                        className={`st-wait ${
+                          life.label !== 'Awaiting input' ? 'is-decision' : ''
+                        } text-accent-warning font-semibold`}
+                      >
+                        {life.label !== 'Awaiting input' ? (
+                          <i className="wd-dot" aria-hidden="true" />
+                        ) : null}
+                        <span>
+                          {life.label === 'Awaiting input'
+                            ? t('workbench.status.awaitingInput')
+                            : t('workbench.status.waitingDecision')}
+                        </span>
+                      </span>
+                    )
                   ) : life.key === 'callback' ? (
                     <span
                       data-testid="session-lifecycle"
@@ -769,6 +1029,26 @@ export default function SessionItem({
                     </>
                   ) : null}
                 </div>
+                {channelPrevCount > 0 && onToggleChannelGen ? (
+                  <button
+                    type="button"
+                    data-testid={`ch-gen-toggle-${session.session_id}`}
+                    aria-expanded={channelGenOpen}
+                    title={
+                      channelGenOpen
+                        ? t('workbench.rail.channelPrevCollapseHint', { n: channelPrevCount })
+                        : t('workbench.rail.channelPrevExpandHint', { n: channelPrevCount })
+                    }
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleChannelGen();
+                    }}
+                    className={`ch-gen-btn ${channelGenOpen ? 'on' : ''}`}
+                  >
+                    <span>{t('workbench.rail.channelPrevToggle', { n: channelPrevCount })}</span>
+                    <span aria-hidden="true">{channelGenOpen ? '▾' : '▸'}</span>
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>

@@ -316,6 +316,15 @@ describe('SessionRail 置顶区', () => {
     expect(shown[2]).toContain('重构会话工作台 #1');
     expect(shown[3]).toContain('另一场普通会话');
 
+    // 事项 B 正向排布核验：最新接棒 #3 顶格加粗为主卡，已交棒 #2 / #1 作为下方轻缩进前代行（消灭倒挂缩进）
+    const items = screen.getAllByTestId('session-item');
+    expect(items[0].getAttribute('data-handoff-prev')).toBeNull();
+    expect(items[0].getAttribute('data-branch')).toBeNull();
+    expect(items[1].getAttribute('data-handoff-prev')).toBe('true');
+    expect(items[1].textContent).toContain('已交棒');
+    expect(items[2].getAttribute('data-handoff-prev')).toBe('true');
+    expect(items[2].textContent).toContain('已交棒');
+
     expect(container.querySelectorAll('[data-branch-pos]')).toHaveLength(0);
     expect(screen.queryByTestId('branch-of')).toBeNull();
   });

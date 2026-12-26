@@ -46,8 +46,8 @@ function session(
 }
 
 describe('复制续接命令', () => {
-  it('活跃四家各给自己那一种写法，历史 claude-code 隐藏续接命令返回 null', () => {
-    expect(resumeCommand(session({ session_id: 'abc-123' }))).toBeNull();
+  it('活跃五家各给自己那一种写法，仅在动态禁用或只读态返回 null', () => {
+    expect(resumeCommand(session({ session_id: 'abc-123' }))).toBe('claude --resume abc-123');
     expect(resumeCommand(session({ session_id: 'ses_09', family: 'opencode' }))).toBe(
       'opencode -s ses_09'
     );
@@ -60,8 +60,11 @@ describe('复制续接命令', () => {
     expect(resumeCommand(session({ session_id: 'core_0a1b', family: 'coreagent' }))).toBe(
       'frago-core --resume core_0a1b --cwd /Users/frago/Repos/frago'
     );
+    // 服务端动态返回 disabled_harnesses: ['claude'] 时自动收敛隐藏
+    expect(resumeCommand(session({ session_id: 'abc-123' }), ['claude'])).toBeNull();
     // 任意带 read_only 标记的历史会话也隐藏续接命令
     expect(resumeCommand(session({ session_id: 'cx-ro', family: 'codex', read_only: true }))).toBeNull();
+    expect(resumeCommand(session({ session_id: 'cc-ro', family: 'claude-code', read_only: true }))).toBeNull();
   });
 
   it('antigravity NEVER 退回 claude 那一种', () => {
@@ -96,10 +99,24 @@ describe('复制续接命令', () => {
     ).toBe("frago-core --resume core_0a1b --cwd '/Users/a b/项目'");
   });
 
-  it('「…」菜单里这一项跟着命令走（历史 claude-code 隐藏，活跃底座展示）', () => {
+  it('「…」菜单里这一项跟着命令走（活跃五家展示，只读或无目录隐藏）', () => {
     const { rerender } = render(
       <SessionItem
         session={session({ session_id: 'abc-123' })}
+        selected={false}
+        copied={false}
+        onSelect={NOOP}
+        onCopy={NOOP}
+      />
+    );
+    fireEvent.click(screen.getByTestId('session-menu-button'));
+    expect(screen.getByTestId('copy-resume')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('session-menu-button'));
+
+    // 只读态历史 claude-code 隐藏复制终端命令
+    rerender(
+      <SessionItem
+        session={session({ session_id: 'abc-123', read_only: true })}
         selected={false}
         copied={false}
         onSelect={NOOP}

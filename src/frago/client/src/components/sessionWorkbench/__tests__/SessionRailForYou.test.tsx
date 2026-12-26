@@ -160,7 +160,13 @@ describe('For you 在清单上', () => {
     expect(empAv.className).toContain('emp-av-rail');
     expect(empAv.getAttribute('aria-label')).toBe('演示专员');
     expect(waiting.querySelector('[data-testid=rail-status-foryou]')?.className).toContain('st-fy');
-    expect(other.querySelector('.emp-av-spacer')).toBeTruthy();
+    const defaultAv = other.querySelector('[data-default-session-avatar="true"]')!;
+    expect(defaultAv).toBeTruthy();
+    expect(defaultAv.tagName).toBe('SPAN');
+    expect(defaultAv.className).toContain('emp-av-rail');
+    expect(defaultAv.querySelector('.sess-av-glyph')).toBeTruthy();
+    expect(defaultAv.querySelector('[data-status-badge="completed"]')).toBeTruthy();
+    expect(other.querySelector('.emp-av-spacer')).toBeNull();
   });
 
   it('主干固定按上游创建时间顺序：Waiting decision / Error / For you 与更新活跃时间都不重排列表', () => {

@@ -28,6 +28,7 @@ import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { CalendarMinus, Check, Copy, Folder, GitBranchPlus, Loader2, MoreHorizontal, Pin, SquareTerminal, Trash2 } from 'lucide-react';
 import type { WorkbenchSession } from '@/hooks/useWorkbenchSessions';
+import { useDisabledHarnesses } from '@/hooks/useAgentClients';
 import { menuOpensUp } from './StackPanel';
 import { resumeCommand } from './SessionItem';
 import { deleteErrorKey, useDeleteSession, type DeleteSessionResult } from './DeleteSessionButton';
@@ -98,7 +99,8 @@ export default function SessionMenu({
   const wrap = useRef<HTMLDivElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const cmd = onCopy ? resumeCommand(session) : null;
+  const disabledHarnesses = useDisabledHarnesses();
+  const cmd = onCopy ? resumeCommand(session, disabledHarnesses) : null;
 
   const closeMenu = () => {
     if (stopping || deleting) return;

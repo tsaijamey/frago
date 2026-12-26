@@ -1,79 +1,45 @@
 /**
- * LaunchStreamEntry — 直接嵌入真实 `RecordStream` 对话流内的新建会话首句与投递状态链。
+ * LaunchStreamEntry — 直接嵌入真实 `RecordStream` 对话流内的新建会话首句与真实失败原位兜底。
  *
- * 彻底撤销独立的假输入框过渡壳：新建提交后与已有会话发消息后共享同一套对话流骨架，
- * 首句即时上屏，下方紧跟统一用户语言单行状态链「准备会话 › 发送中 › 已接手」；
- * 启动失败时保留用户原话与附件标签，原位提供「编辑重发 / 放弃」。
+ * 遵循 PM-RELEASE-20261225-LAUNCH-WAIT-DECLUTTER-1：
+ * - 启动空窗期零三步工程进度链、零跳秒计时器，仅以标准「你说 / You said」气泡安静落位，
+ *   待首条真实记录到达后再由记录流原位无缝接管；
+ * - 仅当底层启动真实失败时，保留首句原话、附件标签与空窗期已排队的追问计数，
+ *   原位呈现柔和失败提示条与「原位重试 / 编辑重发 / 放弃」三阶兜底动作。
  */
 
-import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, Check, FileText, Image as ImageIcon, Loader2 } from 'lucide-react';
+import { AlertTriangle, FileText, Image as ImageIcon } from 'lucide-react';
 import type { SessionLaunch } from '@/hooks/useSessionLaunch';
 import { splitEmployeeBlocks } from '@/utils/employeeBlocks';
 import { splitSkillBlocks } from '@/utils/skillBlocks';
 import { parseTextQuoteBlocks } from '@/utils/textQuoteBlocks';
 import { parseWebBridgeContext } from '@/utils/webBridgeContext';
 import { EmployeeQuotes } from './EmployeeQuote';
-import { KIND_LABEL_KEY, formatClock, formatDuration } from './RecordCard';
+import { KIND_LABEL_KEY, formatClock } from './RecordCard';
 import { SkillQuotes } from './SkillQuote';
 import { TextQuoteBlocksView } from './TextQuote';
 import WebBridgeContextView from './WebBridgeContextView';
 
 export interface LaunchStreamEntryProps {
   launch: SessionLaunch;
+  onRetry?: () => void;
+  retrying?: boolean;
   onDismiss?: () => void;
   onBackToEdit?: () => void;
 }
 
-type StepState = 'waiting' | 'active' | 'done';
-
-function Step({ state, label }: { state: StepState; label: string }) {
-  return (
-    <span
-      data-testid="launch-step"
-      data-state={state}
-      className={`inline-flex items-center gap-1 text-[11px] ${
-        state === 'waiting'
-          ? 'text-text-muted'
-          : state === 'active'
-            ? 'font-medium text-text-primary'
-            : 'text-text-secondary'
-      }`}
-    >
-      <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-        {state === 'done' ? (
-          <Check size={12} className="text-accent-primary" />
-        ) : state === 'active' ? (
-          <Loader2 size={11} className="animate-spin text-text-secondary" />
-        ) : (
-          <span className="h-1.5 w-1.5 rounded-full bg-text-muted" />
-        )}
-      </span>
-      <span>{label}</span>
-    </span>
-  );
-}
-
 export default function LaunchStreamEntry({
   launch,
+  onRetry,
+  retrying = false,
   onDismiss,
   onBackToEdit,
 }: LaunchStreamEntryProps) {
   const { t } = useTranslation();
   const failed = launch.phase === 'failed';
-  const claiming = launch.phase === 'claiming';
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (failed) return;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(id);
-  }, [failed, launch.at]);
 
   const clock = formatClock(launch.at);
-  const elapsed = formatDuration(Math.max(1_000, now - launch.at));
   const { text: afterEmp, employees: launchEmployees } = splitEmployeeBlocks(launch.text ?? '');
   const { text: launchRawSaid, skills: launchSkills } = splitSkillBlocks(afterEmp);
   const launchBridge = parseWebBridgeContext(launchRawSaid);
@@ -82,19 +48,25 @@ export default function LaunchStreamEntry({
   const draftImages = launch.draft?.images ?? [];
   const draftDocs = launch.draft?.documents ?? [];
   const hasAttachments = draftImages.length > 0 || draftDocs.length > 0;
+  const keptFollowUpCount = launch.queuedFollowUps?.length ?? 0;
+  const failReason = (launch.error ?? '').trim();
 
   return (
     <div
       data-testid="unified-launch-entry"
       data-phase={launch.phase}
-      className="flex w-full min-w-0 flex-col gap-2"
+      className="flex w-full min-w-0 flex-col gap-3"
     >
       {launch.text || hasAttachments ? (
         <div className="flex min-w-0 flex-col gap-1.5">
           <div
             data-testid="trail-bubble"
-            data-fresh="true"
-            className="rounded-[9px] outline outline-1 outline-offset-2 outline-[var(--sel-border)]"
+            data-fresh={failed ? 'false' : 'true'}
+            className={
+              failed
+                ? 'rounded-[9px]'
+                : 'rounded-[9px] outline outline-1 outline-offset-2 outline-[var(--sel-border)]'
+            }
           >
             <article
               data-kind="user.say"
@@ -158,19 +130,52 @@ export default function LaunchStreamEntry({
       {failed ? (
         <div
           data-testid="launch-failed-bar"
-          className="flex flex-wrap items-center gap-2.5 rounded-[8px] border border-accent-error-border bg-accent-error-10 px-3.5 py-2.5 text-[12px] text-accent-error"
+          role="alert"
+          className="launch-failed-bar flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-accent-error-border bg-accent-error-10 px-3.5 py-3 text-[12px]"
         >
-          <AlertTriangle size={14} className="shrink-0 text-accent-error" />
-          <p data-testid="launch-error" className="min-w-0 flex-1 leading-5 text-accent-error">
-            {t('workbench.launch.failed', { reason: launch.error ?? '' })}
-          </p>
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle size={15} className="mt-0.5 shrink-0 text-accent-error" />
+            <div className="min-w-0 flex-1">
+              <p
+                data-testid="launch-error"
+                className="text-[13px] font-semibold leading-[1.45] text-text-primary"
+              >
+                {failReason
+                  ? t('workbench.launch.failedTitleWithReason', { reason: failReason })
+                  : t('workbench.launch.failedDefaultTitle')}
+              </p>
+              <p
+                data-testid="launch-failed-hint"
+                className="mt-0.5 text-[12px] leading-[1.45] text-text-secondary"
+              >
+                {t('workbench.launch.failedPreservedHint')}
+                {keptFollowUpCount > 0 ? (
+                  <span data-testid="launch-failed-followups-kept">
+                    {' · '}
+                    {t('workbench.launch.failedFollowUpsKept', { n: keptFollowUpCount })}
+                  </span>
+                ) : null}
+              </p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {onRetry ? (
+              <button
+                type="button"
+                data-testid="launch-retry"
+                disabled={retrying || launch.retrying}
+                onClick={onRetry}
+                className="h-[30px] rounded-[8px] bg-accent-primary px-3 text-[12px] font-semibold text-white transition-all hover:brightness-110 disabled:opacity-50"
+              >
+                {t('workbench.launch.retry')}
+              </button>
+            ) : null}
             {onBackToEdit ? (
               <button
                 type="button"
                 data-testid="launch-back-to-edit"
                 onClick={onBackToEdit}
-                className="rounded-[6px] border border-border-color bg-bg-card px-2.5 py-1 text-[12px] font-medium text-text-primary hover:bg-bg-hover"
+                className="h-[30px] rounded-[8px] border border-border-strong bg-bg-card px-3 text-[12px] font-semibold text-text-primary transition-colors hover:bg-bg-hover"
               >
                 {t('workbench.launch.backToEdit')}
               </button>
@@ -181,41 +186,14 @@ export default function LaunchStreamEntry({
                 data-testid="launch-dismiss"
                 onClick={onDismiss}
                 aria-label={t('workbench.launch.dismiss')}
-                className="rounded-[6px] border border-border-color bg-bg-card px-2.5 py-1 text-[12px] text-text-secondary hover:bg-bg-hover hover:text-text-primary"
+                className="h-[30px] rounded-[8px] px-2.5 text-[12px] font-medium text-text-muted transition-colors hover:bg-bg-hover hover:text-text-primary"
               >
                 {t('workbench.launch.dismiss')}
               </button>
             ) : null}
           </div>
         </div>
-      ) : (
-        <div
-          data-testid="unified-launch-progress"
-          className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-[11px]"
-        >
-          <Step state={claiming ? 'active' : 'done'} label={t('workbench.launch.stepPrepare')} />
-          <span aria-hidden className="text-text-dim">
-            ›
-          </span>
-          <Step state={claiming ? 'waiting' : 'done'} label={t('workbench.launch.stepSending')} />
-          <span aria-hidden className="text-text-dim">
-            ›
-          </span>
-          <Step
-            state={claiming ? 'waiting' : 'active'}
-            label={t('workbench.launch.stepPickedUp')}
-          />
-          <span aria-hidden className="text-text-dim">
-            ·
-          </span>
-          <span
-            data-testid="launch-elapsed"
-            className="shrink-0 font-mono text-[11px] text-text-dim"
-          >
-            {elapsed}
-          </span>
-        </div>
-      )}
+      ) : null}
     </div>
   );
 }
