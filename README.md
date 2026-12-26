@@ -155,6 +155,16 @@ Every secondary topic has one entry point. Pick the row that matches your questi
 
 Community: [Community Recipes](https://github.com/tsaijamey/frago-recipe-community) · [Discussions](https://github.com/tsaijamey/frago/discussions) · [Issues](https://github.com/tsaijamey/frago/issues)
 
+---
+
+## Contributors
+
+Thanks to everyone who has contributed to frago.
+
+<a href="https://github.com/tsaijamey/frago/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=tsaijamey/frago" alt="frago contributors" />
+</a>
+
 <div align="center">
 <sub>MIT License · Your digital employees and local data belong to you<br/>Note: frago is an independent open-source project and is not affiliated with OpenClaw.</sub>
 </div>
