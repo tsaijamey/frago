@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -310,6 +311,27 @@ def _load_handle_bindings() -> dict[str, str]:
                     ):
                         mapping[raw_handle] = bound.strip()
     return mapping
+
+
+def session_read_candidates(raw_id: str) -> Iterator[str]:
+    """先按原 ID 或前缀读取，查无结果才按已认领的启动把手重试。禁止用于写操作。"""
+    yield raw_id
+    needle = raw_id.strip()
+    if not needle:
+        return
+    bindings = _load_handle_bindings()
+    if needle not in bindings:
+        root = _async_dispatch_root()
+        _, claimed = _dispatch_pairs(root, _async_dispatch_stamp(root))
+        bindings = claimed | bindings
+    target = bindings.get(needle)
+    if not target:
+        matches = [sid for handle, sid in bindings.items() if handle.startswith(needle)]
+        if len(matches) != 1:
+            return
+        target = matches[0]
+    if target and target != needle and target not in (".", "..") and Path(target).name == target:
+        yield target
 
 
 def _bound_session_id_for_handle(
@@ -732,6 +754,7 @@ class OriginIndex:
     workers: frozenset[str]
     relations: dict[str, SessionRelation] = field(default_factory=dict)
     schedules: frozenset[str] = field(default_factory=frozenset)
+    handle_bindings: dict[str, str] = field(default_factory=dict)
 
     def parent_of(self, session_id: str) -> str | None:
         return self.parents.get(session_id)
@@ -796,16 +819,17 @@ def _async_dispatch_stamp(dispatch_dir: Path | None) -> tuple[int, int, int] | N
     return (st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
 
 
-_dispatch_memo: tuple[Path, tuple[int, int, int] | None, dict[str, tuple[str, int]]] | None = None
+_DispatchOrigins = tuple[dict[str, tuple[str, int]], dict[str, str]]
+_dispatch_memo: tuple[Path, tuple[int, int, int] | None, _DispatchOrigins] | None = None
 
 
 def _dispatch_pairs(
     dispatch_dir: Path | None,
     dispatch_stamp: tuple[int, int, int] | None,
-) -> dict[str, tuple[str, int]]:
+) -> _DispatchOrigins:
     global _dispatch_memo
     if dispatch_dir is None or dispatch_stamp is None:
-        return {}
+        return {}, {}
     if (
         _dispatch_memo is not None
         and _dispatch_memo[0] == dispatch_dir
@@ -815,10 +839,11 @@ def _dispatch_pairs(
     with contextlib.suppress(Exception):
         from frago.session import async_dispatch
 
-        pairs = async_dispatch.latest_dispatch_parents_by_target(dispatch_dir)
-        _dispatch_memo = (dispatch_dir, dispatch_stamp, pairs)
-        return pairs
-    return {}
+        claimed: dict[str, str] = {}
+        pairs = async_dispatch.latest_dispatch_parents_by_target(dispatch_dir, handle_bindings=claimed)
+        _dispatch_memo = (dispatch_dir, dispatch_stamp, (pairs, claimed))
+        return pairs, claimed
+    return {}, {}
 
 
 def _bindings_stamp() -> tuple[tuple[int, int] | None, ...]:
@@ -903,7 +928,8 @@ def load_origin_index(
     merged_relations.update(relations)
     merged_workers = set(workers)
 
-    dispatch_pairs = _dispatch_pairs(dispatch_dir, dispatch_stamp)
+    dispatch_pairs, claimed = _dispatch_pairs(dispatch_dir, dispatch_stamp)
+    handle_bindings = claimed | handle_bindings
     for raw_child, (raw_caller, dispatch_ts) in dispatch_pairs.items():
         caller = raw_caller
         if handle_bindings.get(caller) == raw_child:
@@ -937,6 +963,7 @@ def load_origin_index(
         workers=frozenset(merged_workers),
         relations=merged_relations,
         schedules=schedules,
+        handle_bindings=handle_bindings,
     )
     if use_memo:
         _memo = (clock, index, stamp)

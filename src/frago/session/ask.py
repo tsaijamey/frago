@@ -545,19 +545,24 @@ def ask_session(
     started = time.monotonic()
     terms = [t.strip() for t in (grep or "").split(",") if t.strip()] + literal_terms(question)
 
-    located = locate_session_file(session_id, root=root)
-    if located is not None:
-        source, full_sid, path = located
-        location = str(path)
-        records = load_records_from_jsonl(path, terms=terms)
+    from frago.session.session_origin import session_read_candidates
+
+    for candidate in session_read_candidates(session_id):
+        located = locate_session_file(candidate, root=root)
+        if located is not None:
+            source, full_sid, path = located
+            location = str(path)
+            records = load_records_from_jsonl(path, terms=terms)
+            break
+        live = _load_records_from_live_store(candidate, terms=terms)
+        if live is not None:
+            source, full_sid, location, records = live
+            break
     else:
-        live = _load_records_from_live_store(session_id, terms=terms)
-        if live is None:
-            raise SessionAskNotFound(
-                f"找不到会话「{session_id}」（已查 ~/.frago/sessions 备份库与本机实时会话）。"
-                f"可先跑 frago session search \"<关键词>\" 确认会话 ID。"
-            )
-        source, full_sid, location, records = live
+        raise SessionAskNotFound(
+            f"找不到会话「{session_id}」（已查 ~/.frago/sessions 备份库与本机实时会话）。"
+            f"可先跑 frago session search \"<关键词>\" 确认会话 ID。"
+        )
 
     if not records:
         return AskResult(
