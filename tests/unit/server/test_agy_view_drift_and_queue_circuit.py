@@ -212,6 +212,38 @@ class TestAgyViewDriftGate:
 
 
 class TestQueueCircuitBreakerAndRebuild:
+    def test_patrol_and_drain_share_busy_backoff_for_the_same_head(self, monkeypatch):
+        now = 1000.0
+        monkeypatch.setattr(workbench_queue.time, "monotonic", lambda: now)
+        send = MagicMock(side_effect=["not_now", "not_now", "landed"])
+        monkeypatch.setattr(session_send, "send_when_idle", send)
+        workbench_queue.enqueue(AGY_SID, text="排队消息", prompt="排队消息", auto_schedule=False)
+
+        assert workbench_queue.patrol_active_queues(sync=True) == []
+        assert send.call_count == 1
+        rev = workbench_queue.get_queue_control_state(AGY_SID)["queue_rev"]
+        now += 0.5
+        skipped, items, snapshot = workbench_queue.drain_queue_atomic(AGY_SID)
+        assert skipped["reason"] == "busy_backoff"
+        assert skipped["retry_after_s"] == 1.5
+        assert snapshot["queue_rev"] == rev
+        assert [item["text"] for item in items] == ["排队消息"]
+        assert send.call_count == 1
+
+        now += 1.5
+        failed, _, snapshot = workbench_queue.drain_queue_atomic(AGY_SID)
+        assert failed["reason"] == "send_failed"
+        assert send.call_count == 2
+        now += 2.0
+        assert workbench_queue.patrol_active_queues(sync=True) == []
+        assert send.call_count == 2
+        assert workbench_queue.get_queue_control_state(AGY_SID)["queue_rev"] == snapshot["queue_rev"]
+
+        now += 2.0
+        assert workbench_queue.patrol_active_queues(sync=True) == [AGY_SID]
+        assert send.call_count == 3
+        assert workbench_queue.list_queue(AGY_SID) == []
+
     def test_fifty_consecutive_busy_never_trips_circuit(self, monkeypatch):
         workbench_queue.enqueue(
             AGY_SID, text="正常排队消息", prompt="正常排队消息", auto_schedule=False
@@ -224,9 +256,12 @@ class TestQueueCircuitBreakerAndRebuild:
 
         monkeypatch.setattr(workbench_queue, "_send_prompt", fake_busy_send)
 
+        now = 1000.0
+        monkeypatch.setattr(workbench_queue.time, "monotonic", lambda: now)
         for _ in range(50):
             res = workbench_queue.try_auto_inject(AGY_SID, sync=True)
-            assert res["injected"] is False
+            assert res["reason"] == "send_failed"
+            now += 15.0
 
         assert busy_calls["n"] == 50
         ctrl = workbench_queue.get_queue_control_state(AGY_SID)
