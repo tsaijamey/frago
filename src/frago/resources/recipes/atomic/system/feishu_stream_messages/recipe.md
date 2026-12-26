@@ -42,9 +42,9 @@ inputs:
     required: false
     description: "read_group_messages 可选：指定单会话且本地名录暂无记录时的会话类型（p2p | group）；未命中时返回 unknown，绝不硬编码 group"
   days:
-    type: string
+    type: number|string
     required: false
-    description: "read_group_messages 可选：拉取最近 N 天消息；留空或传 max 表示按飞书允许的最大时间范围拉取"
+    description: "read_group_messages 可选：最近 N 天（整数或整数字符串）；留空、0、max 或 all 表示按飞书允许的最大时间范围拉取"
   max_pages_per_chat:
     type: integer
     required: false
