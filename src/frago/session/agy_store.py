@@ -468,7 +468,7 @@ _BG_TASK_DAEMON_DESC_RE = re.compile(
 _BG_TASK_COLLAB_DESC_RE = re.compile(
     r"(?im)(?:^\s*Task Description:\s*(?:Subagent|Workflow):|\b(?:invoke_subagent|run_workflow|subagent-\S+)\b)"
 )
-_BG_POLL_ONLY_TOOLS = frozenset({"schedule", "manage_task", "command_status"})
+_BG_POLL_ONLY_TOOLS = frozenset({"schedule", "manage_task", "command_status", "update_steps"})
 
 DEFAULT_ABANDONED_BG_IDLE_TIMEOUT_S = 60.0
 DEFAULT_PENDING_BG_IDLE_TIMEOUT_S = 600.0
@@ -1162,7 +1162,8 @@ def latest_turn(conversation_id: str) -> AgyTurn | None:
                 pending_cmd_daemon_flags.pop(0)
             if pending_cmd_collab_flags and record_type in ("RUN_COMMAND", "SCHEDULE"):
                 pending_cmd_collab_flags.pop(0)
-            if pending_bg_tasks and record_type not in ("SCHEDULE",):
+            # 轮询和业务工具都返回 GENERIC，是否推进已由 PLANNER_RESPONSE 的工具名判定。
+            if pending_bg_tasks and record_type not in ("SCHEDULE", "GENERIC"):
                 post_bg_tool_calls = True
 
         before_pending = set(pending_bg_tasks)
