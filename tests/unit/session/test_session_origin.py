@@ -749,6 +749,32 @@ class TestAttributedDispatch:
         assert index.origin_of(child) == "worker"
         assert index.parent_of(child) is None
 
+    def test_claimed_launch_and_native_relation_are_one_resumable_worker(self, ledger, monkeypatch):
+        from types import SimpleNamespace
+
+        from frago.employee.ledger import resolve_employee_worker_sessions
+        from frago.session import agy_store
+
+        handle, child = str(uuid.uuid4()), str(uuid.uuid4())
+        monkeypatch.setattr(agy_store, "BINDINGS_PATH", ledger / "agy-sessions.json")
+        post = SimpleNamespace(active_session_ids=[HUMAN_SID])
+
+        def workers():
+            return [w["session_id"] for w in resolve_employee_worker_sessions(post)]
+
+        assert session_origin.record_relation(
+            kind="dispatch", child_session_id=handle, parent_session_id=HUMAN_SID,
+            agent_type="agy", cwd=str(ledger),
+        )
+        assert workers() == [handle]
+        assert agy_store.put_binding(handle, child, str(ledger))
+        assert workers() == [child]
+        assert session_origin.record_relation(
+            kind="dispatch", child_session_id=child, parent_session_id=HUMAN_SID,
+            agent_type="agy", cwd=str(ledger),
+        )
+        assert workers() == [child]
+
     def test_异步派发把手预记账在认领时过户真实父亲_绝不认把手自己当父亲(
         self, ledger, empty_projects, tmp_path, monkeypatch
     ):

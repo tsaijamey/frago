@@ -544,15 +544,20 @@ def show_cmd(
     agent = AgentType(agent_type)
 
     # Support prefix matching, with multi-kernel fallback via record_reader
-    session = _find_session_by_prefix(session_id, agent)
-    rr_bundle = None
-    if not session or (
-        session.step_count == 0
-        and not is_managed_session(session.session_id, session.agent_type)
-    ):
-        rr_bundle = _resolve_session_via_record_reader(session_id)
-        if rr_bundle is not None:
-            session = rr_bundle[0]
+    from frago.session.session_origin import session_read_candidates
+
+    for candidate in session_read_candidates(session_id):
+        session = _find_session_by_prefix(candidate, agent)
+        rr_bundle = None
+        if not session or (
+            session.step_count == 0
+            and not is_managed_session(session.session_id, session.agent_type)
+        ):
+            rr_bundle = _resolve_session_via_record_reader(candidate)
+            if rr_bundle is not None:
+                session = rr_bundle[0]
+        if session:
+            break
 
     if not session:
         click.echo(f"Session not found: {session_id}", err=True)
@@ -920,13 +925,18 @@ def watch_cmd(
 
     if session_id:
         # Monitor specified session
-        session = _find_session_by_prefix(session_id, agent)
+        from frago.session.session_origin import session_read_candidates
+
+        for candidate in session_read_candidates(session_id):
+            session = _find_session_by_prefix(candidate, agent)
+            if session:
+                break
         if not session:
             click.echo(f"Session not found: {session_id}", err=True)
             sys.exit(1)
 
         click.echo(f"Monitoring session: {session.session_id[:8]}...")
-        watch_session(session.session_id, agent, json_output)
+        watch_session(session.session_id, session.agent_type, json_output)
     else:
         # Monitor latest active session
         watch_latest_session(agent, json_output)

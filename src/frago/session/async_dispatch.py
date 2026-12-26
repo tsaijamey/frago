@@ -693,10 +693,13 @@ def _parse_dispatch_ts(raw_ts: Any, fallback_mtime: float = 0.0) -> int:
 
 def latest_dispatch_parents_by_target(
     dispatch_dir: Path | None = None,
+    *,
+    handle_bindings: dict[str, str] | None = None,
 ) -> dict[str, tuple[str, int]]:
     """从权威异步派发账本反查每条 worker 的最新调用方归属（复用内存增量快照桶，零全盘重读）。
 
     返回 ``{target_session_id: (latest_caller_session_id, created_at_epoch)}``。
+    若传入 ``handle_bindings``，同时填入同一快照中已认领的启动把手到原生会话的映射。
     按派发创建时刻 ``created_at``（同秒时按 ``turn_seq``、``job_id`` 递增）取最新一条，
     绝不创建目录，也不修改任何磁盘文件。
     """
@@ -717,13 +720,26 @@ def latest_dispatch_parents_by_target(
             bucket.target_parents is not None
             and bucket.target_parents_rev == bucket.entries_rev
         ):
+            if handle_bindings is not None:
+                handle_bindings.update(bucket.claimed_handles)
             return dict(bucket.target_parents)
         entries_snapshot = list(bucket.entries.items())
         snap_rev = bucket.entries_rev
 
     best: dict[str, tuple[int, int, str, str]] = {}
+    # 仅查询父会话也会预热缓存，认领关系必须随同一版本一起构建。
+    claimed: dict[str, str] = {}
     for name, snap in entries_snapshot:
         job = snap.job
+        if job.session_jump_ready is True:
+            handle = job.launch_handle
+            target = job.target_session_id
+            if (
+                isinstance(handle, str) and handle
+                and isinstance(target, str) and target
+                and target not in (handle, job.caller_session_id)
+            ):
+                claimed[handle] = target
         kind = str(job.kind or "").strip().lower()
         if kind not in ("worker", "employee"):
             continue
@@ -748,7 +764,10 @@ def latest_dispatch_parents_by_target(
         live_bucket = _DISPATCH_INDEX_BUCKETS.get(key)
         if live_bucket is not None and live_bucket.entries_rev == snap_rev:
             live_bucket.target_parents = result
+            live_bucket.claimed_handles = claimed
             live_bucket.target_parents_rev = snap_rev
+    if handle_bindings is not None:
+        handle_bindings.update(claimed)
     return dict(result)
 
 
@@ -816,6 +835,7 @@ class _DispatchDirBucket:
     sorted_jobs: list[AsyncDispatchJob] | None = None
     target_parents_rev: int = -1
     target_parents: dict[str, tuple[str, int]] | None = None
+    claimed_handles: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def _needs_superseded_reconcile(job: AsyncDispatchJob) -> bool:
@@ -2905,23 +2925,27 @@ def sync_claimed_target_session_id(
     for raw_job in _refresh_dispatch_bucket(root):
         if raw_job.target_session_id != old_sid:
             continue
-        job = _clone_dispatch_job(raw_job)
-        if new_sid == (job.caller_session_id or "").strip():
-            logger.warning(
-                "Refusing to bind claimed target_session_id=%s equal to caller_session_id for job %s (handle=%s)",
-                new_sid,
-                job.job_id,
-                old_sid,
-            )
-            continue
-        if not job.launch_handle:
-            job.launch_handle = old_sid
-        job.target_session_id = new_sid
-        job.claimed_at = job.claimed_at or _utc_now()
-        job.session_jump_ready = True
-        if job.target_name == old_sid:
-            job.target_name = new_sid
-        save_dispatch_job(job)
+        path = root / f"{raw_job.job_id}.json"
+        with locked_file(path):
+            job = load_dispatch_job(path)
+            if job is None or job.target_session_id != old_sid:
+                continue
+            if new_sid == (job.caller_session_id or "").strip():
+                logger.warning(
+                    "Refusing to bind claimed target_session_id=%s equal to caller_session_id for job %s (handle=%s)",
+                    new_sid,
+                    job.job_id,
+                    old_sid,
+                )
+                continue
+            if not job.launch_handle:
+                job.launch_handle = old_sid
+            job.target_session_id = new_sid
+            job.claimed_at = job.claimed_at or _utc_now()
+            job.session_jump_ready = True
+            if job.target_name == old_sid:
+                job.target_name = new_sid
+            save_dispatch_job(job)
         notify_dispatch_updated(job.caller_session_id, job_id=job.job_id)
         updated_job_ids.append(job.job_id)
         with contextlib.suppress(Exception):
@@ -4884,6 +4908,42 @@ def _format_agy_empty_exit_error(*, retries_done: int, detail: str, turn_status:
     )
 
 
+def _merge_watcher_claim(job: AsyncDispatchJob, current: AsyncDispatchJob | None) -> None:
+    """持有任务单锁时合并认领结果。内核可能在 watcher 执行回合期间已认领。"""
+    if current is None or not current.session_jump_ready or job.session_jump_ready:
+        return
+    job.launch_handle = current.launch_handle
+    job.target_session_id = current.target_session_id
+    job.target_name = current.target_name
+    job.claimed_at = current.claimed_at
+    job.session_jump_ready = True
+
+
+def _save_resolved_target(job: AsyncDispatchJob, resolved_sid: str | None) -> None:
+    old_target = job.target_session_id
+    if not resolved_sid or resolved_sid == old_target:
+        return
+    path = dispatch_store_dir() / f"{job.job_id}.json"
+    with locked_file(path):
+        current = load_dispatch_job(path)
+        if _is_disk_job_superseded(current):
+            return
+        _merge_watcher_claim(job, current)
+        if job.target_session_id != old_target:
+            # 认领方已写入原生 ID 和时间戳，不能再用 watcher 的旧快照覆盖它。
+            return
+        if resolved_sid == job.caller_session_id:
+            return
+        job.target_session_id = resolved_sid
+        if job.target_name == old_target:
+            job.target_name = resolved_sid
+        if not job.session_jump_ready and _is_claim_based_new_dispatch(job.agent, job.mode, job.resume):
+            job.launch_handle = job.launch_handle or old_target
+            job.claimed_at = job.claimed_at or _utc_now()
+            job.session_jump_ready = True
+        save_dispatch_job(job)
+
+
 def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
     """在后台 watcher 中执行同侪员工回合。"""
     import inspect
@@ -4995,13 +5055,7 @@ def _execute_employee_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         or real_sid
         or active_target
     )
-    if resolved_sid and resolved_sid != old_target:
-        job.target_session_id = resolved_sid
-        if job.target_name == old_target:
-            job.target_name = resolved_sid
-        save_dispatch_job(job)
-    elif resolved_sid:
-        job.target_session_id = resolved_sid
+    _save_resolved_target(job, resolved_sid)
 
     norm_status = str(turn_status or "error").strip().lower()
     ok = norm_status == "ok"
@@ -5197,11 +5251,7 @@ def _execute_clone_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         or real_sid
         or active_target
     )
-    if resolved_sid and resolved_sid != old_target:
-        job.target_session_id = resolved_sid
-        save_dispatch_job(job)
-    elif resolved_sid:
-        job.target_session_id = resolved_sid
+    _save_resolved_target(job, resolved_sid)
 
     norm_status = str(turn_status or "error").strip().lower()
     ok = norm_status == "ok"
@@ -5378,13 +5428,7 @@ def _execute_worker_job(job: AsyncDispatchJob) -> tuple[int, str, str]:
         or real_sid
         or active_target
     )
-    if resolved_sid and resolved_sid != old_target:
-        job.target_session_id = resolved_sid
-        if job.target_name == old_target:
-            job.target_name = resolved_sid
-        save_dispatch_job(job)
-    elif resolved_sid:
-        job.target_session_id = resolved_sid
+    _save_resolved_target(job, resolved_sid)
 
     norm_status = str(turn_status or "error").strip().lower()
     ok = norm_status == "ok"
@@ -5547,18 +5591,22 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
         for k, v in cleaned.items():
             os.environ[k] = v
 
-        job.watcher_pid = os.getpid()
-        job.watcher_started_at = _get_process_start_time(job.watcher_pid) or time.time()
-        job.status = "running"
-        save_dispatch_job(job)
+        job_disk_path = dispatch_store_dir() / f"{job.job_id}.json"
+        with locked_file(job_disk_path):
+            current = load_dispatch_job(job_disk_path)
+            if _is_disk_job_superseded(current):
+                return current
+            _merge_watcher_claim(job, current)
+            job.watcher_pid = os.getpid()
+            job.watcher_started_at = _get_process_start_time(job.watcher_pid) or time.time()
+            job.status = "running"
+            save_dispatch_job(job)
 
         if job.kind == "worker" and job.mode == "new":
             baseline_seq: int | None = 0
         else:
             pre_sid = _resolve_bound_session_id(job.target_session_id)[0] or job.target_session_id
             baseline_seq = current_next_seq(pre_sid)
-
-        job_disk_path = dispatch_store_dir() / f"{job.job_id}.json"
 
         try:
             if job.kind == "clone":
@@ -5602,6 +5650,7 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
                 disk_job = load_dispatch_job(job_disk_path)
                 if _is_disk_job_superseded(disk_job):
                     return disk_job  # type: ignore[return-value]
+                _merge_watcher_claim(job, disk_job)
                 job.exit_code = int(rc)
                 job.output = full_out
                 job.error = err or ""
@@ -5621,6 +5670,7 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
                 disk_job = load_dispatch_job(job_disk_path)
                 if _is_disk_job_superseded(disk_job):
                     return disk_job  # type: ignore[return-value]
+                _merge_watcher_claim(job, disk_job)
                 job.exit_code = 1
                 job.error = str(exc)
                 job.execution_completed_at = job.execution_completed_at or _utc_now()
@@ -5636,6 +5686,7 @@ def execute_dispatch_job(job_path: Path) -> AsyncDispatchJob | None:
             disk_job = load_dispatch_job(job_disk_path)
             if _is_disk_job_superseded(disk_job):
                 return disk_job  # type: ignore[return-value]
+            _merge_watcher_claim(job, disk_job)
             disk_delivery_state = (
                 (getattr(disk_job, "delivery_state", None) or "").strip().lower()
                 if disk_job is not None
