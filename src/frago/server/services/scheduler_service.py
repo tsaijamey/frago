@@ -898,6 +898,12 @@ class SchedulerService:
                 continue
             if schedule.get("staleness_notified_at"):
                 continue
+            # last_success_at cannot advance until the current run finishes.
+            # Do not consume the one-shot staleness notice while it is running.
+            schedule_id = schedule["id"]
+            lock = self._schedule_locks.get(schedule_id)
+            if schedule_id in self._active_schedule_ids or (lock is not None and lock.locked()):
+                continue
             overdue = ex.is_stale(schedule, now, self._period_seconds(schedule))
             if overdue is None:
                 continue

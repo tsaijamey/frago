@@ -329,6 +329,69 @@ async def test_per_schedule_id_reentrancy_guard_skips_overlapping_trigger(svc, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("active_marker", [True, False])
+async def test_staleness_skips_running_schedule_but_still_notifies_idle(
+    svc, monkeypatch, active_marker
+):
+    import asyncio
+
+    from frago.server.services import schedule_executor as ex
+
+    now = datetime(2026, 12, 24, 19, 0)
+    monkeypatch.setattr(
+        "frago.server.services.scheduler_service._now_utc", lambda: now
+    )
+    running = svc.add_schedule(
+        name="long-running", prompt="work", cron="0 20 * * *",
+        timeout=7200, notify={"on": "change", "to": "desktop"},
+    )
+    idle = svc.add_schedule(
+        name="missed", prompt="work", cron="0 20 * * *",
+        timeout=7200, notify={"on": "change", "to": "desktop"},
+    )
+    started, finish = asyncio.Event(), asyncio.Event()
+    delivered = []
+
+    async def fake_run_scheduled(schedule):
+        started.set()
+        await finish.wait()
+        return ex.RunOutcome(ok=False, kind="prompt", error="timed out")
+
+    def deliver(schedule, text, _enqueue):
+        delivered.append(schedule["id"])
+        return {"status": "ok"}
+
+    monkeypatch.setattr(ex, "run_scheduled", fake_run_scheduled)
+    monkeypatch.setattr(ex, "deliver", deliver)
+    now = datetime(2026, 12, 24, 20, 0)
+    task = asyncio.create_task(svc._execute(running))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    try:
+        # A queued/manual invocation can discard the set entry while
+        # another invocation still holds the same per-schedule lock.
+        if not active_marker:
+            svc._active_schedule_ids.discard(running["id"])
+        now = datetime(2026, 12, 24, 21, 21)
+        assert ex.is_stale(running, now, svc._period_seconds(running)) is not None
+        await svc._check_staleness()
+        assert delivered == [idle["id"]]
+        stored = next(s for s in svc.list_schedules() if s["id"] == running["id"])
+        assert stored["staleness_notified_at"] is None
+    finally:
+        now = datetime(2026, 12, 24, 22, 0)
+        finish.set()
+        await task
+
+    delivered.clear()
+    await svc._check_staleness()
+    assert delivered == [running["id"]]
+    stored = next(s for s in svc.list_schedules() if s["id"] == running["id"])
+    assert stored["staleness_notified_at"] == now.isoformat()
+    await svc._check_staleness()
+    assert delivered == [running["id"]]
+
+
+@pytest.mark.asyncio
 async def test_enqueue_notice_accepted_by_primary_agent_and_rendered(svc, monkeypatch):
     """#151: notify.to='pa' delivers a valid schedule_notice that PA accepts and renders."""
     from frago.server.services import schedule_executor as ex
