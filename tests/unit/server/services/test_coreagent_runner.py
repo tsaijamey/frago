@@ -337,7 +337,8 @@ class TestStop:
         assert "页面上的人" in rows[-1]["content"]
         assert rows[-1]["sessionId"] == "core_note"
 
-    def test_叫停之后投喂线程当场收摊(self, fake_binary, no_real_popen):
+    @pytest.mark.parametrize("close", [cr.stop, cr.evict_session])
+    def test_叫停或驱逐之后投喂线程当场收摊(self, fake_binary, no_real_popen, close):
         """喂料线程平时阻塞在队列上等下一句话——不等整轮、也不按点轮询。叫停时塞一个哨子
         把它叫醒，它看见 closed 就退出去；不叫的话它会一直挂到这个进程结束。"""
         cr.send_queued("core_wake", "跑一下", cwd="/tmp")
@@ -345,9 +346,10 @@ class TestStop:
         sess = cr._sessions["core_wake"]
         assert sess.feeder is not None and sess.feeder.is_alive()
 
-        cr.stop("core_wake")
+        close("core_wake")
         sess.feeder.join(timeout=2.0)
 
+        assert sess.turn_done.is_set()
         assert not sess.feeder.is_alive(), "叫停后投喂线程要当场退出"
 
     def test_关_stdin_不退时先送_sigterm_再补刀(self, fake_binary, no_real_popen, monkeypatch):
@@ -407,6 +409,49 @@ class TestStop:
         time.sleep(0.3)
 
         assert cr.stop("core_boom")["stopped"] is True
+
+
+class TestEvictSession:
+    def test_驱逐按顺序转存待发消息且不自动投喂(self, tmp_path, monkeypatch):
+        from frago.server.services import workbench_queue
+
+        def unexpected_schedule(*_args, **_kwargs):
+            pytest.fail("驱逐时不能自动重启会话")
+
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda sid: tmp_path / sid)
+        monkeypatch.setattr(workbench_queue, "schedule_auto_inject_after_settle", unexpected_schedule)
+        sid = "core_evict"
+        sess = cr._session_for(sid, str(tmp_path), None)
+        sess.state = "idle"
+        proc = sess.proc = _FakeProc()
+        sess.pending.put_nowait("第一句")
+        sess.pending.put_nowait(cr._WAKE)
+        sess.pending.put_nowait("第二句")
+        waiter = threading.Thread(target=cr._wait_for_turn, args=(sess, 5), daemon=True)
+        waiter.start()
+
+        assert cr.evict_session(sid) is True
+        waiter.join(timeout=1)
+        assert not waiter.is_alive()
+        assert cr.evict_session(sid) is False
+        assert proc.stdin.closed and sess.closed and sess.turn_done.is_set()
+        items = workbench_queue.read_queue(tmp_path / sid)["items"]
+        assert [item["prompt"] for item in items] == ["第一句", "第二句"]
+        assert all(item["cwd"] == str(tmp_path) for item in items)
+
+    def test_驱逐时一条转存失败仍保留后续消息(self, tmp_path, monkeypatch, caplog):
+        from frago.server.services import workbench_queue
+
+        monkeypatch.setattr(workbench_queue, "queue_dir", lambda sid: tmp_path / sid)
+        sid = "core_evict_error"
+        sess = cr._session_for(sid, str(tmp_path), None)
+        sess.pending.put_nowait("<frago-async-callback/>")
+        sess.pending.put_nowait("这句需要保留")
+
+        assert cr.evict_session(sid) is True
+        assert sess.turn_done.is_set()
+        assert sid in caplog.text
+        assert [item["text"] for item in workbench_queue.list_queue(sid)] == ["这句需要保留"]
 
 
 class TestLiveSnapshot:
