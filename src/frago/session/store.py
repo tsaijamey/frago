@@ -611,6 +611,8 @@ def _row_to_record(row: sqlite3.Row) -> SessionOntologyRecord:
 
     rel_kind = row["relation_kind"]
     parent_id = row["parent_session_id"]
+    if rel_kind and row["note"] is not None:
+        extra.setdefault("note", str(row["note"]))
     if rel_kind == "branch":
         anchor_val = _deserialize_anchor(row["anchor_id"])
         if anchor_val is not None:
@@ -2673,6 +2675,37 @@ class SessionOntologyStore:
                 (clean_key,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_channel_generation_rows_by_session(self) -> dict[str, dict[str, Any]]:
+        """Batch-read all `channel_conversation_generations` rows keyed by `session_id` (zero N+1)."""
+        if not self._has_any_backing_file():
+            return {}
+        with self._borrow_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    conv_key,
+                    generation,
+                    slot_key,
+                    session_id,
+                    agent_kernel,
+                    rollover_reason,
+                    carry_handoff_context,
+                    superseded_by,
+                    handoff_id,
+                    created_at,
+                    retired_at
+                FROM channel_conversation_generations
+                WHERE session_id IS NOT NULL AND session_id != ''
+                ORDER BY generation DESC, created_at DESC
+                """
+            ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            sid = str(row["session_id"] or "").strip()
+            if sid and sid not in out:
+                out[sid] = dict(row)
+        return out
 
     def upsert_channel_conversation(self, record: Mapping[str, Any]) -> bool:
         """Atomically upsert a `channel_conversations` row (including 3 nullable `inflight_progress_*` slots)."""

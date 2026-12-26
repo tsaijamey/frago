@@ -943,7 +943,7 @@ def get_harness_worker_binding(store: ProfileStore, agent_type: str) -> str:
 
 def resolve_worker_profile(agent_type: str | None = None) -> APIProfile:
     """Resolve the connection a worker session runs on for ``agent_type``."""
-    from frago.init.profile_targets import HARNESS_TARGETS
+    from frago.init.profile_targets import active_harness_targets
 
     store = load_profiles()
     by_id = {p.id: p for p in store.profiles}
@@ -961,7 +961,7 @@ def resolve_worker_profile(agent_type: str | None = None) -> APIProfile:
 
     if store.worker_profile_id and store.worker_profile_id in by_id:
         return by_id[store.worker_profile_id]
-    for target in HARNESS_TARGETS:
+    for target in active_harness_targets():
         val = store.worker_harness_profiles.get(target)
         if val and val not in ("follow", OFFICIAL_ID) and val in by_id:
             return by_id[val]
@@ -1028,11 +1028,12 @@ def bind_harness(
     native_model: Any = _UNSET,
 ) -> APIProfile | None:
     """Bind a specific harness CLI's ``main`` (daily session) or ``worker`` role independently."""
-    from frago.init.profile_targets import HARNESS_TARGETS
+    from frago.init.profile_targets import active_harness_targets
 
-    if agent_type not in HARNESS_TARGETS:
+    harness_targets = active_harness_targets()
+    if agent_type not in harness_targets:
         raise ValueError(
-            f"Unknown harness '{agent_type}' (expected one of: {', '.join(HARNESS_TARGETS)})"
+            f"Unknown harness '{agent_type}' (expected one of: {', '.join(harness_targets)})"
         )
     if role not in (MAIN_ROLE, WORKER_ROLE):
         raise ValueError(f"Unknown harness role '{role}' (expected 'main' or 'worker')")
@@ -1050,7 +1051,7 @@ def _bind_harness_locked(
 ) -> APIProfile | None:
     from frago.init.config_manager import load_config, save_config
     from frago.init.profile_targets import (
-        HARNESS_TARGETS,
+        active_harness_targets,
         apply_native_model,
         apply_profile,
         can_apply_to,
@@ -1139,7 +1140,7 @@ def _bind_harness_locked(
             store.active_targets = [t for t in store.active_targets if t != agent_type]
             active_non_official = [
                 (t, pid)
-                for t in HARNESS_TARGETS
+                for t in active_harness_targets()
                 if t != "coreagent"
                 and (pid := store.harness_profiles.get(t))
                 and pid != OFFICIAL_ID

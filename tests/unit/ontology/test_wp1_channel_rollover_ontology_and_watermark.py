@@ -23,8 +23,11 @@ from frago.ontology import (
 )
 from frago.ontology.projectors import (
     CHANNEL_CONVERSATION_PUBLIC_FIELDS,
+    CHANNEL_ROLLOVER_KINDS,
+    CHANNEL_SESSION_WORKBENCH_PROJECTION_FIELDS,
     ProjectionValidationError,
     project_channel_conversation_dict,
+    project_channel_session_workbench_fields,
 )
 from frago.ontology.runtime import (
     CHANNEL_ROLLOVER_POLICY_DEFAULTS,
@@ -68,6 +71,10 @@ class TestOntologyV150SchemaAndContracts:
             "inflight_progress_turn_marker",
             "inflight_progress_updated_at",
         }
+        assert tuple(state["workbench_session_projection_fields"]) == (
+            CHANNEL_SESSION_WORKBENCH_PROJECTION_FIELDS
+        )
+        assert tuple(state["rollover_kinds"]) == CHANNEL_ROLLOVER_KINDS
 
         policy = insp.get_domain_class("ChannelSessionRolloverPolicy")
         assert policy is not None and policy["rigidity"] == "+R"
@@ -316,6 +323,105 @@ class TestOntologyV150SchemaAndContracts:
                     "state": "not_a_real_state",
                 }
             )
+
+    def test_channel_session_workbench_projection_pure_rules(self) -> None:
+        # 1. Non-channel session ALWAYS projects 4 None fields even if extra/gen_row passed.
+        non_ch = project_channel_session_workbench_fields(
+            is_channel_session=False,
+            gen_row={"conv_key": "feishu:cli_a:oc_1", "generation": 2, "rollover_reason": "hard_steps"},
+            session_extra={"conv_key": "feishu:cli_a:oc_1", "generation": 2},
+            relation_kind="handoff",
+            relation_note="auto_rollover:hard_steps",
+        )
+        assert non_ch.to_dict() == {
+            "channel_conv_key": None,
+            "channel_generation": None,
+            "channel_rollover_kind": None,
+            "channel_rollover_reason": None,
+        }
+
+        # 2. G1 root never inherits retirement rollover_reason written onto G1 row.
+        g1 = project_channel_session_workbench_fields(
+            is_channel_session=True,
+            gen_row={
+                "conv_key": "feishu:cli_stock:oc_group",
+                "generation": 1,
+                "slot_key": "feishu:cli_stock:oc_group",
+                "rollover_reason": "hard_steps",
+                "carry_handoff_context": 1,
+                "superseded_by": "sess-g2",
+            },
+            relation_kind=None,
+            relation_note=None,
+        )
+        assert g1.to_dict() == {
+            "channel_conv_key": "feishu:cli_stock:oc_group",
+            "channel_generation": 1,
+            "channel_rollover_kind": None,
+            "channel_rollover_reason": None,
+        }
+
+        # 3. Retired G2 uses session_relations.note (entry reason), NOT gen_row.rollover_reason (retirement).
+        g2 = project_channel_session_workbench_fields(
+            is_channel_session=True,
+            gen_row={
+                "conv_key": "feishu:cli_stock:oc_group",
+                "generation": 2,
+                "slot_key": "feishu:cli_stock:oc_group#g2",
+                "rollover_reason": "context_watermark",
+                "carry_handoff_context": 1,
+                "superseded_by": "sess-g3",
+            },
+            relation_kind="handoff",
+            relation_note="auto_rollover:hard_steps",
+        )
+        assert g2.to_dict() == {
+            "channel_conv_key": "feishu:cli_stock:oc_group",
+            "channel_generation": 2,
+            "channel_rollover_kind": "auto",
+            "channel_rollover_reason": "hard_steps",
+        }
+
+        # 4. Manual /handoff vs /new differentiated cleanly by carry_handoff_context + note.
+        m_ho = project_channel_session_workbench_fields(
+            is_channel_session=True,
+            gen_row={
+                "conv_key": "feishu:cli_pa:oc_grp",
+                "generation": 2,
+                "carry_handoff_context": 1,
+                "rollover_reason": "hard_steps",
+                "superseded_by": "sess-g3",
+            },
+            relation_kind="handoff",
+            relation_note="manual:manual_handoff",
+        )
+        assert m_ho.channel_rollover_kind == "manual_handoff"
+        assert m_ho.channel_rollover_reason == "manual_handoff"
+
+        m_new = project_channel_session_workbench_fields(
+            is_channel_session=True,
+            gen_row={
+                "conv_key": "feishu:cli_pa:oc_grp",
+                "generation": 3,
+                "carry_handoff_context": 0,
+                "rollover_reason": "context_watermark",
+                "superseded_by": "sess-g4",
+            },
+            relation_kind="handoff",
+            relation_note="manual:manual_new",
+        )
+        assert m_new.channel_rollover_kind == "manual_new"
+        assert m_new.channel_rollover_reason == "manual_new"
+
+        # 5. Structured reason code guard: non-ASCII UI prose is never emitted as channel_rollover_reason.
+        prose = project_channel_session_workbench_fields(
+            is_channel_session=True,
+            gen_row={"conv_key": "feishu:cli_a:oc_1", "generation": 2, "carry_handoff_context": 1},
+            relation_kind="handoff",
+            relation_note="auto_rollover:中文悬停文案禁止下发",
+        )
+        assert prose.channel_rollover_kind == "auto"
+        assert prose.channel_rollover_reason is None
 
 
 class TestSqliteSchemaV2MigrationAndBackfill:

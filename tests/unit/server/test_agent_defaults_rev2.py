@@ -61,7 +61,7 @@ class TestAgentDefaultsEndpoint:
         assert body["worker"]["follows_main"] is True
         assert body["worker"]["effective_kernel"] == "coreagent"
         assert body["follow_main_value"] == "follow_main"
-        assert set(body["availability"]) == {"codex", "opencode", "agy", "coreagent"}
+        assert set(body["availability"]) == {"claude", "codex", "opencode", "agy", "coreagent"}
 
     def test_two_slots_are_independent(self, client: TestClient) -> None:
         client.put("/api/settings/agent-defaults", json={"role": "main", "agent_kernel": "agy"})
@@ -146,9 +146,12 @@ class TestAgentDefaultsEndpoint:
         assert body["availability"]["agy"] == "not_installed"
 
     def test_legacy_disabled_claude_default_exposes_fallback_from(
-        self, client: TestClient
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """存量配置原设为已临时禁用的 claude：响应透传 fallback_from 供设置页展示提示条。"""
+        """当总闸将 claude 设为临时禁用时，存量 claude 配置透传 fallback_from 供设置页展示提示条。"""
+        import frago.ontology.runtime as ont_runtime
+
+        monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
         config_manager.save_config(Config(main_agent_kernel="claude"))
 
         body = client.get("/api/settings/agent-defaults").json()

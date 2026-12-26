@@ -270,10 +270,9 @@
           "agy",
           "coreagent"
         ],
-        "disabled_values": [
-          "claude"
-        ],
+        "disabled_values": [],
         "active_values": [
+          "claude",
           "codex",
           "opencode",
           "agy",
@@ -288,6 +287,7 @@
         "orthogonal_facets": [
           "identity_probe",
           "lifecycle_action",
+          "cold_start_prompt_delivery",
           "transcript_sync",
           "awaiting_input_probe",
           "busy_probe",
@@ -295,6 +295,20 @@
           "hook_injection",
           "subscription_probe"
         ],
+        "cold_start_prompt_delivery": {
+          "claude": "native",
+          "codex": "native",
+          "opencode": "native",
+          "agy": "native",
+          "coreagent": "native"
+        },
+        "cold_start_prompt_delivery_notes": {
+          "claude": "冷启动恢复携带 --resume <ID> -- \"<短指令>\"（25s 确认窗 + 目标目录 realpath 信任预写 + 本地 .jsonl 存在性硬校验 + 通用短载体）",
+          "codex": "冷启动恢复携带 resume <ID> \"<短指令>\"（10s 暂锁确认窗 + rollout 原目录 realpath 同目录锁定 + 存在性硬校验 + 通用短载体）",
+          "opencode": "-s <ID> -p \"<短指令>\" <session.directory> 直传 + 就绪后四条件唯一单键 Enter 竞态兜底（20s 确认窗 + 存在性硬校验 + 强绑定短载体）",
+          "agy": "冷启动恢复携带 --resume <ID> -i \"<短指令>\"（15s 确认窗 + realpath 目录信任预写 + 存在性硬校验 + 通用短载体）",
+          "coreagent": "流式 JSON 标准输入管道（stream-json），不经终端模拟输入"
+        },
         "supports_native_login": {
           "claude": true,
           "codex": true,
@@ -557,7 +571,8 @@
         ],
         "current_code_locations": [
           "src/frago/session/store.py",
-          "src/frago/ontology/projectors.py#ChannelConversationProjection"
+          "src/frago/ontology/projectors.py#ChannelConversationProjection",
+          "src/frago/ontology/projectors.py#ChannelSessionWorkbenchProjection"
         ],
         "description": "外部渠道内逻辑永生的对话单元（+R）：将稳定的外部对话身份（如飞书群或私聊）与物理有界的单场 AgentSessionProcess 解耦，支持 1:N 有序代际链滚动衔接；运行态绑定指针由反刚性子本体 ChannelConversationBindingState（~R）承载。"
       }
@@ -694,14 +709,17 @@
           "ready_signal",
           "done_signal",
           "transcript_completion_probe",
-          "exception_modal_handler"
+          "exception_modal_handler",
+          "cold_start_scrollback_error_probe",
+          "transcript_baseline_advancement_probe"
         ],
         "current_code_locations": [
           "src/frago/agent_driver/driver.py#PaneMatcher",
           "src/frago/agent_driver/driver.py#CompletionVerdict",
+          "src/frago/agent_driver/driver.py#ColdStartSpec",
           "src/frago/session/transcript_completion.py"
         ],
-        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL 完成度探针与异常弹窗自动消解。"
+        "description": "Harness 对被驱动 Agent 的感知与干预能力：正则屏面匹配、权威 JSONL/SQLite 完成度探针、冷启动全回滚区（capture-pane -p -S -）捕错与转录基线推进核验，以及异常弹窗自动消解。"
       },
       {
         "class_id": "ExternalCommandCapability",
@@ -1187,7 +1205,7 @@
           "src/frago/ontology/projectors.py#derive_harness_quota_status",
           "src/frago/ranking/engine.py#build_routing_overview"
         ],
-        "description": "表征某活跃 AgentKernel 当前周期额度与运行期冷却归并后的可用余量质量态（abundant 充裕、tight 紧张需混用、exhausted 耗尽或冷却中、unsubscribed 未订阅/内置），纯派生自官方双窗余量与运行期冷却信号，绝不写入 profiles.json 或 config.json。"
+        "description": "表征某活跃 AgentKernel 当前周期额度与运行期冷却归并后的可用余量质量态（abundant 充裕、tight 紧张需混用、exhausted 耗尽或冷却中、unsubscribed 未订阅/内置），纯派生自官方额度与运行期冷却信号（其中 agy 严格且唯一以 Gemini Models 周余量判定，严禁跨分组或与 5h 短窗取最小值），绝不写入 profiles.json 或 config.json。"
       },
       {
         "class_id": "RuntimeQuotaSignal",
@@ -1220,7 +1238,7 @@
           "src/frago/ontology/projectors.py#derive_model_routing_mode",
           "src/frago/ranking/engine.py#build_routing_overview"
         ],
-        "description": "本机当前模型路由两阶段策略质量态（subscription_first 订阅优先充裕态、hybrid_overflow 额度紧张混合分流态、api_fallback 无可用订阅外部接口兜底态），由后端唯一权威推导并同源投影至 WebUI 路由状态灯、WS 广播、CLI 与 Employee 首屏语境。"
+        "description": "本机当前模型路由两阶段策略质量态（subscription_first 订阅优先充裕态、hybrid_overflow 额度紧张混合分流态、api_fallback 无可用订阅外部接口兜底态），由后端唯一权威推导（agy 底座严格仅依据 Gemini Models 周余量及运行期冷却判定，不受 Claude and GPT models 分组或 5h 短窗拖累）并同源投影至 WebUI 路由状态灯、WS 广播、CLI 与 Employee 首屏语境。"
       },
       {
         "class_id": "ModelCandidateEvaluation",
@@ -1399,9 +1417,22 @@
           "inflight_progress_turn_marker",
           "inflight_progress_updated_at"
         ],
+        "workbench_session_projection_fields": [
+          "channel_conv_key",
+          "channel_generation",
+          "channel_rollover_kind",
+          "channel_rollover_reason"
+        ],
+        "rollover_kinds": [
+          "auto",
+          "manual_handoff",
+          "manual_new"
+        ],
         "current_code_locations": [
           "src/frago/session/store.py",
-          "src/frago/ontology/projectors.py#ChannelConversationProjection"
+          "src/frago/ontology/projectors.py#ChannelConversationProjection",
+          "src/frago/ontology/projectors.py#ChannelSessionWorkbenchProjection",
+          "src/frago/ontology/projectors.py#project_channel_session_workbench_fields"
         ],
         "description": "依附于 ChannelConversationUnit（+R）的反刚性当前代绑定运行态（~R，通过函数性关系 exhibits_state 挂载）：承载活跃代际号 active_generation、slot_key、active_session_id、延迟切代过渡态（rollover_pending / rolling_over）、持久化投递游标 last_delivered_turn_marker 与末次活跃时间；同步预留 WP-2B 进度卡原地刷新所需的 3 个可空槽位（inflight_progress_msg_id / inflight_progress_turn_marker / inflight_progress_updated_at）。"
       }
@@ -2641,7 +2672,7 @@
       "contract": {
         "preconditions": [
           "Caller MUST NOT bear SubtaskWorkerRole (workers are prohibited from spawning nested agent sessions).",
-          "AgentHarness MUST match ready_signal before submit is invoked.",
+          "Hot sessions and fallback cold-start paths MUST match ready_signal before submit is invoked; native cold_start_prompt_delivery paths skip ready_signal on detached non-borrowed cold start with initial_prompt, provided pre-launch target existence hard-check, workspace trust/modal pre-writes, bounded confirmation-window transcript baseline advancement and process liveness verification, and the three-condition full-scrollback silent fallback gate are enforced.",
           "If session_id is resumed, target AgentSessionProcess MUST NOT be in 'running' state."
         ],
         "postconditions": [

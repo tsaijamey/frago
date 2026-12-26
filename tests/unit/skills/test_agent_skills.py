@@ -39,13 +39,14 @@ class TestInputMethods:
     def test_四家都列出来_coreagent原生扫描frago数据目录与各家目录(self, tmp_path, monkeypatch):
         home = _home(tmp_path, monkeypatch)
         rows = {a.family: a for a in agent_skill_inputs(home)}
-        assert set(rows) == {"codex", "opencode", "coreagent"}
+        assert set(rows) == {"claude-code", "codex", "opencode", "coreagent"}
+        assert rows["claude-code"].native_syntax.startswith("/")
         assert rows["codex"].native_syntax.startswith("$")
         assert rows["opencode"].native_syntax is None
         assert rows["coreagent"].native_syntax.startswith("/")
         core_paths = [r.path for r in rows["coreagent"].roots]
         assert core_paths[0] == home / ".frago" / "skills"
-        assert home / ".claude" / "skills" not in core_paths
+        assert home / ".claude" / "skills" in core_paths
         assert home / ".codex" / "skills" in core_paths
         assert home / ".agents" / "skills" in core_paths
         assert home / ".config" / "opencode" / "skills" in core_paths
@@ -75,8 +76,10 @@ class TestDiscover:
         _skill(home / ".agents/skills/remotion", "remotion")
 
         names = {s.name for s in discover(agent_skill_inputs(home))}
-        # Claude Code 临时禁用期间不扫描 ~/.claude/skills 与 ~/.claude/plugins
         assert names == {
+            "git-push",
+            "anthropic-skills:docs",
+            "superpowers:brainstorming",
             "imagegen",
             "remotion",
         }

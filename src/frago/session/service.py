@@ -1382,8 +1382,14 @@ class SessionOntologyService:
     def get_channel_conversation(self, conv_key: str) -> dict[str, Any] | None:
         return self._store.get_channel_conversation(conv_key)
 
+    def list_channel_conversations(self) -> list[dict[str, Any]]:
+        return self._store.list_channel_conversations()
+
     def get_channel_conversation_generations(self, conv_key: str) -> list[dict[str, Any]]:
         return self._store.get_channel_conversation_generations(conv_key)
+
+    def list_channel_generation_rows_by_session(self) -> dict[str, dict[str, Any]]:
+        return self._store.list_channel_generation_rows_by_session()
 
     def _ensure_channel_conv_row_unlocked(
         self,

@@ -340,10 +340,13 @@ def test_start_unknown_agent_type_lists_known(monkeypatch, tmp_path):
     assert res.exit_code == 1
     assert "no driver registered" in res.output
     assert "codex" in res.output
-    assert "claude" not in res.output
+    assert "claude" in res.output
 
 
 def test_start_disabled_claude_is_rejected(monkeypatch, tmp_path):
+    import frago.ontology.runtime as ont_runtime
+
+    monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
     monkeypatch.setenv("FRAGO_DRIVE_DIR", str(tmp_path))
     res = CliRunner().invoke(agent, ["start", "claude"])
     assert res.exit_code == 2

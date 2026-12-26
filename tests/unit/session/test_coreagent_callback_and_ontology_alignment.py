@@ -230,7 +230,7 @@ class TestAgentOntologyAlignment:
 
     def test_schema_integrity_and_kernel_metadata_consistency(self) -> None:
         assert OntologyIntrospector().validate_schema_integrity() == []
-        assert set(list_agent_kernels()) == {"agy", "opencode", "codex", "coreagent"}
+        assert set(list_agent_kernels()) == {"claude", "agy", "opencode", "codex", "coreagent"}
         assert set(list_agent_kernels(include_disabled=True)) == {
             "claude",
             "agy",
@@ -270,6 +270,7 @@ class TestAgentOntologyAlignment:
     def test_profile_targets_includes_agy(self) -> None:
         assert "agy" in profile_targets.AGENT_TARGETS
         assert set(profile_targets.AGENT_TARGETS) == {
+            "claude",
             "opencode",
             "codex",
             "agy",
@@ -442,6 +443,7 @@ class TestAgentOntologyAlignment:
 
     def test_active_and_reserved_agent_type_partition(self) -> None:
         assert {t.value for t in ACTIVE_AGENT_TYPES} == {
+            "claude",
             "opencode",
             "codex",
             "coreagent",

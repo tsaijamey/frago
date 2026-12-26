@@ -149,12 +149,18 @@ class TestRoutingLampApiContract:
 
         assert body["status"] == "never_probed"
         assert body["main_harness"] == "agy"
-        assert body["disabled_harnesses"] == ["claude"]
+        assert body["disabled_harnesses"] == []
         assert body["routing_mode"] == "api_fallback"
         assert body["routing_reason_code"] == "routing.neverProbed"
         assert isinstance(body["routing_reason"], str) and body["routing_reason"]
-        assert len(body["harness_quotas"]) == 4
-        assert all(q["agent_type"] != "claude" for q in body["harness_quotas"])
+        assert len(body["harness_quotas"]) == 5
+        assert {q["agent_type"] for q in body["harness_quotas"]} == {
+            "claude",
+            "codex",
+            "opencode",
+            "agy",
+            "coreagent",
+        }
         assert body["quota_signals"] == []
         # 保留 4 个既有推荐键 + 2 个新增可选键
         for k in (
@@ -177,23 +183,23 @@ class TestRoutingLampApiContract:
         assert r_rank.status_code == 200
         b_rank = r_rank.json()
         assert b_rank["main_harness"] == "agy"
-        assert b_rank["disabled_harnesses"] == ["claude"]
+        assert b_rank["disabled_harnesses"] == []
         assert b_rank["routing_mode"] == "subscription_first"
         assert b_rank["routing_reason_code"] == "routing.subscriptionAbundant"
         agy_q = next(q for q in b_rank["harness_quotas"] if q["agent_type"] == "agy")
-        assert agy_q["weekly_remaining_pct"] == 60
-        assert agy_q["short_window_remaining_pct"] == 94
-        assert agy_q["effective_remaining_pct"] == 60
+        assert agy_q["weekly_remaining_pct"] == 77
+        assert agy_q["short_window_remaining_pct"] is None
+        assert agy_q["effective_remaining_pct"] == 77
         assert agy_q["quota_status"] == "abundant"
 
-        # 同步核验 GET /api/settings/harnesses/subscriptions 附带 5h 短窗与 quota_status
+        # 同步核验 GET /api/settings/harnesses/subscriptions 附带各分组探测明细（含 5h 短窗）与 Gemini 周权威余量
         r_sub = client.get("/api/settings/harnesses/subscriptions")
         assert r_sub.status_code == 200
         b_sub = r_sub.json()
-        assert b_sub["disabled_harnesses"] == ["claude"]
+        assert b_sub["disabled_harnesses"] == []
         agy_sub = next(h for h in b_sub["harnesses"] if h["agent_type"] == "agy")
         assert agy_sub["quota_status"] == "abundant"
-        assert agy_sub["effective_remaining_pct"] == 60
+        assert agy_sub["effective_remaining_pct"] == 77
         assert agy_sub["active_signal_count"] == 0
         assert any(g.get("short_window_remaining_pct") == 94 for g in agy_sub["quota_groups"])
 
@@ -225,17 +231,21 @@ class TestClearQuotaSignalsEndpointAndWsBroadcast:
         assert len(before["quota_signals"]) == 2
         rev_before = before["ranking_rev"]
 
-        # 1. Gate 3 拦截禁用 harness="claude" 与未知 harness
-        r_bad_claude = client.post(
-            "/api/settings/model-rankings/quota-signals/clear",
-            json={"harness": "claude"},
-        )
-        assert r_bad_claude.status_code == 400
+        # 1. Gate 3 拦截未知 harness 以及当总闸禁用某 harness 时的清除请求
         r_bad_unknown = client.post(
             "/api/settings/model-rankings/quota-signals/clear",
             json={"harness": "nonexistent"},
         )
         assert r_bad_unknown.status_code == 400
+        import frago.ontology.runtime as ont_runtime
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
+            r_bad_claude = client.post(
+                "/api/settings/model-rankings/quota-signals/clear",
+                json={"harness": "claude"},
+            )
+            assert r_bad_claude.status_code == 400
 
         # 2. 按 signal_id 精确清除 agy 信号 -> 立即恢复 subscription_first + ranking_rev 递增 + WS 推送
         r_clear_one = client.post(

@@ -186,11 +186,25 @@ class TestInitServiceInstallDependency:
         assert "successfully" in result["message"]
 
     def test_installs_claude_code_successfully(self):
-        """Claude Code 已临时禁用，install_dependency('claude-code') 必须明确拒绝安装。"""
-        result = InitService.install_dependency("claude-code")
+        """Claude Code 恢复启用后可正常安装；总闸禁用时拒绝安装并返回 KERNEL_DISABLED。"""
+        import frago.ontology.runtime as ont_runtime
 
-        assert result["status"] == "error"
-        assert result.get("error_code") == "KERNEL_DISABLED"
+        with (
+            patch("platform.system", return_value="Darwin"),
+            patch(
+                "frago.server.services.init_service.install_claude_code",
+                return_value=(True, None),
+            ),
+        ):
+            result = InitService.install_dependency("claude-code")
+
+        assert result["status"] == "ok"
+        assert "successfully" in result["message"]
+
+        with patch.object(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"})):
+            blocked = InitService.install_dependency("claude-code")
+        assert blocked["status"] == "error"
+        assert blocked.get("error_code") == "KERNEL_DISABLED"
 
     def test_handles_installation_failure(self):
         """Should handle installation failure gracefully."""

@@ -49,10 +49,9 @@ def test_codex_is_supported_and_speaks_responses() -> None:
     assert status.supported
     assert status.unsupported_reason is None
     assert status.protocol == "responses"
+    assert target_status("claude").protocol == "anthropic"
     assert target_status("opencode").protocol == "anthropic"
     assert target_status("coreagent").protocol == "anthropic"
-    with pytest.raises(KeyError, match="temporarily disabled"):
-        target_status("claude")
 
 
 def _without_apply(agent_type: str):
@@ -75,8 +74,9 @@ def test_an_unsupported_agent_is_listed_with_its_reason() -> None:
 
 
 def test_claude_and_opencode_are_supported() -> None:
-    """活跃目标 opencode/codex/coreagent 均支持激活，已禁用的 claude 不在活跃目标名单中。"""
-    assert "claude" not in AGENT_TARGETS
+    """五家活跃目标 claude/opencode/codex/agy/coreagent 均在活跃目标名单中且支持激活。"""
+    assert "claude" in AGENT_TARGETS
+    assert target_status("claude").supported
     assert target_status("opencode").supported
     assert target_status("codex").supported
     assert target_status("coreagent").supported
@@ -84,8 +84,7 @@ def test_claude_and_opencode_are_supported() -> None:
 
 def test_selectable_needs_both_supported_and_installed() -> None:
     with _installed("claude"):
-        # Claude Code 已临时禁用，即使本机装了也不得进入可选名单。
-        assert selectable_targets() == []
+        assert selectable_targets() == ["claude"]
     with _installed("opencode"):
         assert selectable_targets() == ["opencode"]
     with _installed("opencode", "codex"):
@@ -93,8 +92,8 @@ def test_selectable_needs_both_supported_and_installed() -> None:
     with _installed("opencode", "codex"), _without_apply("codex"):
         # 装了也不可选：不可选的原因是不支持，不是安装。
         assert selectable_targets() == ["opencode"]
-    with _installed("opencode", "codex", "agy", "coreagent"):
-        assert selectable_targets() == ["opencode", "codex", "agy", "coreagent"]
+    with _installed("claude", "opencode", "codex", "agy", "coreagent"):
+        assert selectable_targets() == ["claude", "opencode", "codex", "agy", "coreagent"]
 
 
 # ── 请求校验 ───────────────────────────────────────────────────────
@@ -122,7 +121,10 @@ def test_unknown_agent_is_refused() -> None:
         resolve_targets(["opencode", "aider"])
 
 
-def test_disabled_claude_is_refused() -> None:
+def test_disabled_claude_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    import frago.ontology.runtime as ont_runtime
+
+    monkeypatch.setattr(ont_runtime, "DISABLED_AGENT_KERNELS", frozenset({"claude"}))
     with pytest.raises(ValueError, match="临时禁用"):
         resolve_targets(["claude"])
 
