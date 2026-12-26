@@ -13,8 +13,8 @@
   agent 还活着没有。活着就**接管**，一秒不花；只剩 shell 壳才清掉重建。
 - **数量上限**：跳过正在干活的，也跳过调用方刚要到手的那一场；全都动不得时宁可暂时
   超编，等空闲巡检去收。
-- **空闲巡检**（``evict_idle``）：判据本来就只认"最新一轮确已终结"，仍在干活的一律
-  返回"判不出"、绝不回收。这一条一直是对的。
+- **空闲巡检**（``evict_idle``）：锁外探测最新一轮是否已终结，锁内复核会话仍是原来那场、
+  没有新活动且不在保护期，才摘除。
 """
 
 from __future__ import annotations
@@ -432,13 +432,31 @@ class WarmSessionPool:
         严格大于 ``timeout_s`` 才驱逐。返回被驱逐的 session_id 列表。
         """
         evicted: list[str] = []
-        # 先快照再驱逐，避免在迭代中改字典。
         with self._lock:
-            snapshot = list(self._sessions.items())
-        for session_id, session in snapshot:
+            now = self._clock()
+            snapshot = [
+                (sid, session, session.last_active_at)
+                for sid, session in self._sessions.items()
+                if not session._in_flight and not self._is_protected_locked(sid, None, now)
+            ]
+        for sid, session, last_active in snapshot:
+            # 工作台探针可把超时后滞留的 busy / timed_out 核实为 idle，故在探测后检查状态。
             age = idle_age_fn(session)
-            if age is not None and age > timeout_s and self.evict(session_id):
-                evicted.append(session_id)
+            if age is None or not age > timeout_s:
+                continue
+            with self._lock:
+                if (
+                    self._sessions.get(sid) is not session
+                    or session._in_flight
+                    or session.status in ("busy", "timed_out")
+                    or session.last_active_at != last_active
+                    or self._is_protected_locked(sid, None, self._clock())
+                ):
+                    continue
+                self._sessions.pop(sid)
+                self._drop_aliases(sid)
+            self._safe_close(session)
+            evicted.append(sid)
         return evicted
 
     def shutdown(self) -> None:
